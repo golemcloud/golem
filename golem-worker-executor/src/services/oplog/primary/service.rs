@@ -290,6 +290,27 @@ impl PrimaryOplogService {
         }
     }
 
+    pub(super) async fn delete_raw_payload(
+        blob_storage: Arc<dyn BlobStorage + Send + Sync>,
+        owned_agent_id: &OwnedAgentId,
+        agent_mode: AgentMode,
+        payload_id: PayloadId,
+        md5_hash: Vec<u8>,
+    ) -> Result<(), String> {
+        blob_storage
+            .with("oplog", "delete_payload")
+            .delete(
+                BlobStorageNamespace::OplogPayload {
+                    environment_id: owned_agent_id.environment_id(),
+                    agent_id: owned_agent_id.agent_id(),
+                    agent_mode,
+                },
+                Path::new(&format!("{}/{}", hex::encode(&md5_hash), payload_id.0)),
+            )
+            .await
+            .map_err(|e| format!("Failed deleting oplog data from the blob store {e}"))
+    }
+
     pub(super) async fn download_raw_payload(
         blob_storage: Arc<dyn BlobStorage + Send + Sync>,
         owned_agent_id: &OwnedAgentId,
@@ -846,6 +867,23 @@ impl OplogService for PrimaryOplogService {
         md5_hash: Vec<u8>,
     ) -> Result<Vec<u8>, String> {
         Self::download_raw_payload(
+            self.blob_storage.clone(),
+            owned_agent_id,
+            agent_mode,
+            payload_id,
+            md5_hash,
+        )
+        .await
+    }
+
+    async fn delete_raw_payload(
+        &self,
+        owned_agent_id: &OwnedAgentId,
+        agent_mode: AgentMode,
+        payload_id: PayloadId,
+        md5_hash: Vec<u8>,
+    ) -> Result<(), String> {
+        Self::delete_raw_payload(
             self.blob_storage.clone(),
             owned_agent_id,
             agent_mode,

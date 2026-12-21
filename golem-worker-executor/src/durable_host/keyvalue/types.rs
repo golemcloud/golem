@@ -12,13 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::io::Cursor;
 use std::marker::PhantomData;
 use std::pin::Pin;
 use std::sync::{Arc, RwLock};
 use std::task::{Context, Poll};
 
-use bytes::BytesMut;
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::oplog::host_functions::{
     P3KeyvalueCacheVacancyFill, P3KeyvalueTypesIncomingValueConsumeAsync,
@@ -33,6 +31,7 @@ use crate::durable_host::concurrent::{
     AccessClaimOptions, AccessorContext, CallReplayOutcome, Cancellable, DurableCallSession,
     InvocationIdSource, import_invocation_id, resolve_current_observational_owner,
 };
+use crate::durable_host::deferred_bytes::DeferredByteProducer;
 use crate::durable_host::durability::{GuestTaskContext, TerminalCallError};
 use crate::durable_host::tail_work::TailActivity;
 use crate::durable_host::{DurabilityHost, DurableWorkerCtx, LiveAuthorizationPermit};
@@ -44,89 +43,9 @@ use crate::workerctx::WorkerCtx;
 use wasmtime::AsContextMut;
 use wasmtime::StoreContextMut;
 use wasmtime::component::{
-    Access, Accessor, Destination, HasSelf, Resource, Source, StreamConsumer, StreamProducer,
-    StreamReader, StreamResult,
+    Access, Accessor, HasSelf, Resource, Source, StreamConsumer, StreamReader, StreamResult,
 };
 use wasmtime_wasi::IoView;
-
-const KEYVALUE_STREAM_BUFFER_CAPACITY: usize = 8192;
-
-enum DeferredIncomingValueStreamState {
-    Awaiting(tokio::sync::oneshot::Receiver<wasmtime::Result<Vec<u8>>>),
-    Streaming(Cursor<BytesMut>),
-    Done,
-}
-
-struct DeferredIncomingValueStreamProducer {
-    state: DeferredIncomingValueStreamState,
-}
-
-impl DeferredIncomingValueStreamProducer {
-    fn new(rx: tokio::sync::oneshot::Receiver<wasmtime::Result<Vec<u8>>>) -> Self {
-        Self {
-            state: DeferredIncomingValueStreamState::Awaiting(rx),
-        }
-    }
-}
-
-impl<D> StreamProducer<D> for DeferredIncomingValueStreamProducer {
-    type Item = u8;
-    type Buffer = BytesMut;
-
-    fn poll_produce<'a>(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        mut store: StoreContextMut<'a, D>,
-        dst: Destination<'a, Self::Item, Self::Buffer>,
-        _finish: bool,
-    ) -> Poll<wasmtime::Result<StreamResult>> {
-        loop {
-            match &mut self.state {
-                DeferredIncomingValueStreamState::Awaiting(rx) => match Pin::new(rx).poll(cx) {
-                    Poll::Pending => return Poll::Pending,
-                    Poll::Ready(Ok(Ok(contents))) => {
-                        self.state = DeferredIncomingValueStreamState::Streaming(Cursor::new(
-                            BytesMut::from(contents.as_slice()),
-                        ));
-                    }
-                    Poll::Ready(Ok(Err(error))) => {
-                        self.state = DeferredIncomingValueStreamState::Done;
-                        return Poll::Ready(Err(error));
-                    }
-                    Poll::Ready(Err(_)) => {
-                        self.state = DeferredIncomingValueStreamState::Done;
-                        return Poll::Ready(Err(wasmtime::Error::msg(
-                            "keyvalue incoming value replay task dropped",
-                        )));
-                    }
-                },
-                DeferredIncomingValueStreamState::Streaming(contents) => {
-                    if dst.remaining(store.as_context_mut()) == Some(0) {
-                        return Poll::Ready(Ok(StreamResult::Completed));
-                    }
-
-                    let bytes = contents.get_ref();
-                    let position = contents.position() as usize;
-                    if position >= bytes.len() {
-                        self.state = DeferredIncomingValueStreamState::Done;
-                        return Poll::Ready(Ok(StreamResult::Dropped));
-                    }
-
-                    let mut dst = dst.as_direct(store, KEYVALUE_STREAM_BUFFER_CAPACITY);
-                    let remaining = &bytes[position..];
-                    let n = remaining.len().min(dst.remaining().len());
-                    dst.remaining()[..n].copy_from_slice(&remaining[..n]);
-                    dst.mark_written(n);
-                    contents.set_position((position + n) as u64);
-                    return Poll::Ready(Ok(StreamResult::Completed));
-                }
-                DeferredIncomingValueStreamState::Done => {
-                    return Poll::Ready(Ok(StreamResult::Dropped));
-                }
-            }
-        }
-    }
-}
 
 struct IncomingValueConsumeTask<Ctx> {
     contents: Vec<u8>,
@@ -488,7 +407,7 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostIncomingValueWithStore<U>
         host.spawn(async move |host| captured.run(task.run(host)).await)?;
         Ok(Ok(StreamReader::new(
             &mut host,
-            DeferredIncomingValueStreamProducer::new(result_rx),
+            DeferredByteProducer::new(result_rx, "keyvalue incoming value replay task dropped"),
         )?))
     }
 }

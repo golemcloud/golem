@@ -246,12 +246,12 @@ fn p2_recorded_stat(attributes: AgentAttributes) -> Result<SerializableFileStat,
             .accessed
             .map(p2_agent_datetime)
             .transpose()?
-            .map(Into::into),
+            .map(crate::wasi_oplog::time::record_datetime),
         data_modification_timestamp: attributes
             .modified
             .map(p2_agent_datetime)
             .transpose()?
-            .map(Into::into),
+            .map(crate::wasi_oplog::time::record_datetime),
     })
 }
 
@@ -265,7 +265,7 @@ async fn p2_recorded_stat_result<R: Future<Output = Result<(), FsError>>>(
         impl FnOnce(Option<SystemTime>, Option<SystemTime>) -> Result<R, FsError>,
     >,
 ) -> Result<DescriptorStat, FsError> {
-    let stat = result.map_err(FsError::from)?;
+    let stat = result.map_err(crate::wasi_oplog::filesystem::replay_fs_error)?;
     if let Some(restore_times) = restore_times {
         let accessed = stat
             .data_access_timestamp
@@ -285,8 +285,12 @@ async fn p2_recorded_stat_result<R: Future<Output = Result<(), FsError>>>(
         },
         link_count: stat.link_count,
         size: stat.size,
-        data_access_timestamp: stat.data_access_timestamp.map(Into::into),
-        data_modification_timestamp: stat.data_modification_timestamp.map(Into::into),
+        data_access_timestamp: stat
+            .data_access_timestamp
+            .map(crate::wasi_oplog::time::replay_datetime),
+        data_modification_timestamp: stat
+            .data_modification_timestamp
+            .map(crate::wasi_oplog::time::replay_datetime),
         status_change_timestamp: None,
     })
 }
@@ -1388,7 +1392,7 @@ impl<Ctx: WorkerCtx> HostDescriptor for DurableWorkerCtx<Ctx> {
                 .run(self, async |ctx| -> wasmtime::Result<_> {
                     let stat = p2_local_stat(ctx.create_interrupt_signal(), call()).await?;
                     Ok(HostResponseFileSystemStat {
-                        result: stat.map_err(FileSystemError::from_result),
+                        result: stat.map_err(crate::wasi_oplog::filesystem::record_fs_error),
                     })
                 })
                 .await
@@ -1497,7 +1501,7 @@ impl<Ctx: WorkerCtx> HostDescriptor for DurableWorkerCtx<Ctx> {
                 .run(self, async |ctx| -> wasmtime::Result<_> {
                     let stat = p2_local_stat(ctx.create_interrupt_signal(), call()).await?;
                     Ok(HostResponseFileSystemStat {
-                        result: stat.map_err(FileSystemError::from_result),
+                        result: stat.map_err(crate::wasi_oplog::filesystem::record_fs_error),
                     })
                 })
                 .await

@@ -17,6 +17,7 @@ use crate::metrics::storage::{
     record_storage_objects_written,
 };
 use crate::model::ExecutionStatus;
+use crate::read_only_lock;
 use crate::services::oplog::ephemeral::EphemeralOplog;
 use crate::services::oplog::multilayer::BackgroundTransferMessage::{
     TransferFromLower, TransferFromPrimary,
@@ -44,10 +45,9 @@ use golem_common::model::type_id::TypeId;
 use golem_common::model::{
     AgentFingerprint, AgentId, AgentMetadata, AgentStatusRecord, OwnedAgentId, ScanCursor,
 };
-use golem_common::read_only_lock;
-use golem_common::related_span;
-use golem_common::tracing::TraceOrigin;
 use golem_service_base::error::worker_executor::WorkerExecutorError;
+use golem_service_support::related_span;
+use golem_service_support::tracing::TraceOrigin;
 use nonempty_collections::NEVec;
 use std::cmp::min;
 use std::collections::{BTreeMap, HashMap};
@@ -297,6 +297,17 @@ pub trait OplogArchiveService: Debug + Send + Sync {
         owned_agent_id: &OwnedAgentId,
         agent_mode: AgentMode,
     ) -> OplogArchiveResult<OplogIndex>;
+
+    /// The last index, as [`Self::get_last_index`], read for maintenance that visits many agents
+    /// once, such as the oplog sweep. A storage that keeps per-agent resources open does not keep
+    /// them for this read.
+    async fn inspect_last_index(
+        &self,
+        owned_agent_id: &OwnedAgentId,
+        agent_mode: AgentMode,
+    ) -> OplogArchiveResult<OplogIndex> {
+        self.get_last_index(owned_agent_id, agent_mode).await
+    }
 
     /// The meta-namespace whose keys list every agent this archive holds entries for, or `None`
     /// when the storage cannot list them, as for blob-backed archives.

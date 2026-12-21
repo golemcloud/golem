@@ -20,13 +20,13 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use futures::FutureExt;
 use golem_common::SafeDisplay;
-use golem_common::config::DbSqliteConfig;
-use golem_common::metrics::db::record_db_serialized_size;
 use golem_common::model::ShardEpoch;
 use golem_service_base::db::sqlite::{SqliteLabelledTransaction, SqlitePool};
 use golem_service_base::db::{LabelledPoolApi, LabelledPoolTransaction, Pool, PoolApi};
 use golem_service_base::migration::{IncludedMigrationsDir, Migrations};
 use golem_service_base::repo::RepoError;
+use golem_service_support::config::DbSqliteConfig;
+use golem_service_support::metrics::db::record_db_serialized_size;
 use include_dir::include_dir;
 use std::sync::Arc;
 use std::time::Duration;
@@ -209,58 +209,6 @@ impl SqliteIndexedStorage {
             .map_err(Self::classify_repo_error)
     }
 
-    pub(super) fn namespace(namespace: IndexedStorageNamespace) -> String {
-        match namespace {
-            IndexedStorageNamespace::OpLog {
-                owned_agent_id: _,
-                agent_mode,
-            } => {
-                let mode = super::agent_mode_prefix(agent_mode);
-                format!("{mode}-worker-oplog")
-            }
-            IndexedStorageNamespace::StagedOpLog {
-                owned_agent_id: _,
-                agent_mode,
-            } => {
-                let mode = super::agent_mode_prefix(agent_mode);
-                format!("{mode}-worker-staged-oplog")
-            }
-            IndexedStorageNamespace::ArchiveWriteClaim { agent_mode, .. } => {
-                let mode = super::agent_mode_prefix(agent_mode);
-                format!("{mode}-archive-write-claim")
-            }
-            IndexedStorageNamespace::CompressedOpLog {
-                owned_agent_id: _,
-                agent_mode,
-                level,
-            } => {
-                let mode = super::agent_mode_prefix(agent_mode);
-                format!("{mode}-worker-c{level}-oplog")
-            }
-            IndexedStorageNamespace::BlobOplogFence {
-                owned_agent_id: _,
-                agent_mode,
-                level,
-            } => {
-                let mode = super::agent_mode_prefix(agent_mode);
-                format!("{mode}-worker-b{level}-oplog")
-            }
-        }
-    }
-
-    fn meta_namespace(namespace: IndexedStorageMetaNamespace) -> String {
-        match namespace {
-            IndexedStorageMetaNamespace::Oplog { agent_mode } => {
-                let mode = super::agent_mode_prefix(agent_mode);
-                format!("{mode}-worker-oplog")
-            }
-            IndexedStorageMetaNamespace::CompressedOplog { agent_mode, level } => {
-                let mode = super::agent_mode_prefix(agent_mode);
-                format!("{mode}-worker-c{level}-oplog")
-            }
-        }
-    }
-
     /// sqlx has no `Encode<Sqlite>` for `u64`, so a value that must stay integer-bound (rather
     /// than go through `Json`, which encodes as TEXT - see [`Self::set_key_epoch`]) has to
     /// cross to `i64` first. Checked, like Postgres's own `to_i64`: an unchecked `as i64` on a
@@ -359,7 +307,7 @@ impl SqliteIndexedStorage {
             | IndexedStorageNamespace::BlobOplogFence { .. }
             | IndexedStorageNamespace::ArchiveWriteClaim { .. } => Self::classify_repo_error,
         };
-        let namespace = Self::namespace((*namespace).clone());
+        let namespace = namespace.sql_name();
         let key = key.to_string();
         for (_, value) in pairs.iter() {
             record_db_serialized_size(DB_TYPE, svc_name, entity_name, value.len());
@@ -408,7 +356,7 @@ impl SqliteIndexedStorage {
         key: &str,
         expected: ShardEpoch,
     ) -> Result<(), IndexedStorageError> {
-        let namespace = Self::namespace(namespace.clone());
+        let namespace = namespace.sql_name();
         let key = key.to_string();
         self.pool
             .with_tx_err::<(), FencedTxError, _>("oplog_archive", "check_epoch", |tx| {
@@ -467,7 +415,7 @@ impl SqliteIndexedStorage {
         claim: Option<(String, Vec<u8>)>,
     ) -> Result<bool, IndexedStorageError> {
         let delete_if_empty = matches!(&namespace, IndexedStorageNamespace::CompressedOpLog { .. });
-        let namespace = Self::namespace(namespace);
+        let namespace = namespace.sql_name();
         let key = key.to_string();
         self.pool
             .with_tx_err::<bool, FencedTxError, _>(svc_name, api_name, |tx| {
@@ -532,7 +480,7 @@ impl IndexedStorage for SqliteIndexedStorage {
         namespace: IndexedStorageNamespace,
         key: &str,
     ) -> Result<bool, IndexedStorageError> {
-        let namespace = Self::namespace(namespace);
+        let namespace = namespace.sql_name();
         let query = sqlx::query_as::<_, (bool,)>(
             "SELECT EXISTS(SELECT 1 FROM index_storage WHERE namespace IN (?, ?) AND key = ?);",
         )
@@ -558,7 +506,7 @@ impl IndexedStorage for SqliteIndexedStorage {
         count: u64,
     ) -> Result<(Option<ScanResume>, Vec<String>), IndexedStorageError> {
         let bounds = super::stable_scan_key_bounds(prefix, resume, "SQLite")?;
-        let namespace = Self::meta_namespace(namespace);
+        let namespace = namespace.sql_name();
         let count_param = sqlx::types::Json(count);
         let query = match (bounds.inclusive, bounds.upper) {
             (true, Some(upper)) => sqlx::query_as(SCAN_INCLUSIVE_BOUNDED_QUERY)
@@ -649,7 +597,7 @@ impl IndexedStorage for SqliteIndexedStorage {
         expected_epoch: Option<ShardEpoch>,
         claim: &[u8],
     ) -> Result<bool, IndexedStorageError> {
-        let claim_namespace = Self::namespace(namespace.archive_claim_of_layer(key)?);
+        let claim_namespace = namespace.archive_claim_of_layer(key)?.sql_name();
         self.append_many_if_claim(
             "oplog_archive",
             "append_if_archive_claim",
@@ -671,7 +619,7 @@ impl IndexedStorage for SqliteIndexedStorage {
         expected_epoch: Option<ShardEpoch>,
         claim: &[u8],
     ) -> Result<bool, IndexedStorageError> {
-        let claim_namespace = Self::namespace(namespace.archive_claim_of_layer(key)?);
+        let claim_namespace = namespace.archive_claim_of_layer(key)?.sql_name();
         self.drop_prefix_if_claim(
             "oplog_archive",
             "drop_prefix_if_archive_claim",
@@ -695,7 +643,7 @@ impl IndexedStorage for SqliteIndexedStorage {
         key: &str,
         new_epoch: ShardEpoch,
     ) -> Result<(), IndexedStorageError> {
-        let namespace = Self::namespace(namespace);
+        let namespace = namespace.sql_name();
         // `i64`, not `u64`: sqlx has no `Encode<Sqlite>` for `u64`, which is why ids elsewhere in
         // this file go through `Json`. That encodes as TEXT, and comparison affinity is applied
         // per operand, so this column stays integer-bound everywhere. Checked (see `to_i64`)
@@ -753,8 +701,8 @@ impl IndexedStorage for SqliteIndexedStorage {
         replacement: Option<&[u8]>,
         expected_epoch: Option<ShardEpoch>,
     ) -> Result<bool, IndexedStorageError> {
-        let fence_namespace = Self::namespace(namespace.archive_claim_fence(key)?);
-        let namespace = Self::namespace(namespace);
+        let fence_namespace = namespace.archive_claim_fence(key)?.sql_name();
+        let namespace = namespace.sql_name();
         let mut tx = self
             .pool
             .with_rw("oplog_archive", "compare_and_swap_claim")
@@ -804,7 +752,7 @@ impl IndexedStorage for SqliteIndexedStorage {
         key: &str,
         expected_epoch: Option<ShardEpoch>,
     ) -> Result<bool, IndexedStorageError> {
-        let namespace = Self::namespace(namespace);
+        let namespace = namespace.sql_name();
         let key = key.to_string();
         self.pool
             .with_tx_err::<bool, FencedTxError, _>(svc_name, api_name, |tx| {
@@ -847,8 +795,10 @@ impl IndexedStorage for SqliteIndexedStorage {
         key: &str,
         expected_epoch: Option<ShardEpoch>,
     ) -> Result<(), IndexedStorageError> {
-        let claim_namespace = namespace.archive_claim_of_oplog().map(Self::namespace);
-        let namespace = Self::namespace(namespace);
+        let claim_namespace = namespace
+            .archive_claim_of_oplog()
+            .map(|claim| claim.sql_name());
+        let namespace = namespace.sql_name();
         let key = key.to_string();
         self.pool
             .with_tx_err::<(), FencedTxError, _>(svc_name, api_name, |tx| {
@@ -928,8 +878,8 @@ impl IndexedStorage for SqliteIndexedStorage {
         let expected = i64::try_from(expected_last_id).map_err(|_| {
             IndexedStorageError::Other("source index tip exceeds storage range".into())
         })?;
-        let source_namespace = Self::namespace(source_namespace);
-        let target_namespace = Self::namespace(target_namespace);
+        let source_namespace = source_namespace.sql_name();
+        let target_namespace = target_namespace.sql_name();
         let source_key = source_key.to_string();
         let target_key = target_key.to_string();
         let result = self.pool
@@ -989,7 +939,7 @@ impl IndexedStorage for SqliteIndexedStorage {
         let query = sqlx::query_as::<_, (i64,)>(
             "SELECT COUNT(*) FROM index_storage WHERE namespace = ? AND key = ?;",
         )
-        .bind(Self::namespace(namespace))
+        .bind(namespace.sql_name())
         .bind(key);
 
         self.pool
@@ -1007,7 +957,7 @@ impl IndexedStorage for SqliteIndexedStorage {
         namespace: IndexedStorageNamespace,
         key: &str,
     ) -> Result<(), IndexedStorageError> {
-        let namespace = Self::namespace(namespace);
+        let namespace = namespace.sql_name();
         let query = sqlx::query("DELETE FROM index_storage WHERE namespace IN (?, ?) AND key = ?;")
             .bind(format!("{namespace}-present"))
             .bind(namespace)
@@ -1034,7 +984,7 @@ impl IndexedStorage for SqliteIndexedStorage {
         let query = sqlx::query_as(
             "SELECT id, value FROM index_storage WHERE namespace = ? AND key = ? AND id BETWEEN ? AND ?;",
         )
-            .bind(Self::namespace(namespace))
+            .bind(namespace.sql_name())
             .bind(key)
             .bind(sqlx::types::Json(start_id))
             .bind(sqlx::types::Json(end_id));
@@ -1058,7 +1008,7 @@ impl IndexedStorage for SqliteIndexedStorage {
         let query = sqlx::query_as(
                     "SELECT id, value FROM index_storage WHERE namespace = ? AND key = ? ORDER BY id ASC LIMIT 1;",
                 )
-                    .bind(Self::namespace(namespace))
+                    .bind(namespace.sql_name())
                     .bind(key);
 
         self.pool
@@ -1080,7 +1030,7 @@ impl IndexedStorage for SqliteIndexedStorage {
         let query = sqlx::query_as(
                     "SELECT id, value FROM index_storage WHERE namespace = ? AND key = ? ORDER BY id DESC LIMIT 1;",
                 )
-                .bind(Self::namespace(namespace))
+                .bind(namespace.sql_name())
                 .bind(key);
 
         self.pool
@@ -1102,7 +1052,7 @@ impl IndexedStorage for SqliteIndexedStorage {
         let query = sqlx::query_as::<_, (i64,)>(
             "SELECT id FROM index_storage WHERE namespace = ? AND key = ? ORDER BY id DESC LIMIT 1;",
         )
-        .bind(Self::namespace(namespace))
+        .bind(namespace.sql_name())
         .bind(key);
 
         self.pool
@@ -1125,7 +1075,7 @@ impl IndexedStorage for SqliteIndexedStorage {
         let query = sqlx::query_as(
             "SELECT id, value FROM index_storage WHERE namespace = ? AND key = ? AND id >= ? ORDER BY id ASC LIMIT 1;",
         )
-            .bind(Self::namespace(namespace))
+            .bind(namespace.sql_name())
             .bind(key)
             .bind(sqlx::types::Json(id));
 

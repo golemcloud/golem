@@ -78,7 +78,7 @@ use golem_common::model::oplog::payload::types::SerializableToolAdmissionRefusal
 use golem_common::schema::streaming::{
     decode_recursive_stream_value, decode_recursive_stream_value_with_schema,
     encode_recursive_stream_value_with_schema, preflight_proto_recursive_stream_value,
-    preflight_recursive_stream_value, remap_recursive_stream_references,
+    preflight_recursive_stream_value, remap_recursive_stream_references, stream_element_schema,
 };
 use golem_schema::proto::golem::schema::SchemaValue as ProtoSchemaValue;
 use golem_schema::schema::wit::{encode_value_with_streams, wire};
@@ -113,7 +113,7 @@ mod output_replay;
 
 pub(crate) use forwarding::strip_typed_streams;
 use forwarding::{
-    collect_stream_paths, forwarded_durable_input_reference, stream_element_schema,
+    collect_stream_paths, forwarded_durable_input_reference,
     validate_forwarded_durable_input_schemas,
 };
 pub use forwarding::{

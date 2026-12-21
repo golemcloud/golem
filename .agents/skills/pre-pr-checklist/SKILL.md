@@ -9,7 +9,7 @@ Validate the smallest dependency and behavior scope that fully covers the change
 
 ## 1. Classify the Change
 
-Inspect all files in the PR, including generated files. A change can belong to more than one row:
+Start with `bun --no-install .github/main-validation/affected.ts --base origin/main` from the repository root. Substitute the PR's actual local base ref for a stacked or maintenance PR. Without `--base`, the report omits committed changes. Inspect partial results and compare the suggestions with the full diff, including generated files. A change can belong to more than one row:
 
 | Scope | Minimum local verification |
 |---|---|
@@ -91,7 +91,7 @@ Broaden for a changed shared contract (step 1), for a specific affected contract
 | CLI structured output/schema | `cargo test -p golem-cli cli_output_schema_ --lib` + `cargo make check-cli-output-schema` |
 | CLI JSON output affecting skill tests | Update and run affected skill harness tests/scenarios; run harness build/tests only if harness code or tests changed |
 
-Never use `cargo make test` as a default. Whenever a test is modified, run that test. Build only the test components needed by the selected worker, integration, or CLI tests.
+Never use `cargo make test` as a default. Whenever a test is modified, run that test. For file-backed fixtures, follow **Test Components** in `testing` to discover dependencies before building. Discovery alone does not exercise a caller.
 
 ## 5. Regenerate Required Artifacts
 

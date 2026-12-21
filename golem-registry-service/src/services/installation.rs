@@ -101,10 +101,10 @@ fn ensure_same(configured: &GolemIssuer, stored: &GolemIssuer) -> anyhow::Result
 mod tests {
     use super::*;
     use crate::repo::installation::DbInstallationRepo;
-    use golem_common::config::DbSqliteConfig;
     use golem_service_base::db;
     use golem_service_base::db::sqlite::SqlitePool;
     use golem_service_base::migration::{Migrations, MigrationsDir};
+    use golem_service_support::config::DbSqliteConfig;
     use std::sync::Arc;
     use test_r::test;
 

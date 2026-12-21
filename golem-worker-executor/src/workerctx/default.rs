@@ -23,6 +23,7 @@ use crate::model::{AgentConfig, ExecutionStatus, HydratedUpdate, LastError, Trap
 use crate::preview2::golem::agent::host::{
     Host as AgentHost, HostInvocation, HostWasmRpc, Invocation, RpcError, WasmRpc,
 };
+use crate::resource_runtime::{ResourceStore, Uri};
 use crate::services::active_agents::ActiveAgents;
 use crate::services::agent_types::AgentTypesService;
 use crate::services::agent_webhooks::AgentWebhooksService;
@@ -76,8 +77,7 @@ use golem_common::model::regions::OplogRegion;
 use golem_common::model::{
     AgentId, AgentInvocationOutput, AgentStatusRecord, InvocationId, OwnedAgentId,
 };
-use golem_common::resource_runtime::Uri;
-use golem_common::resource_runtime::{ResourceStore, ResourceTypeId};
+use golem_common::resource_runtime::ResourceTypeId;
 use golem_common::schema::SchemaValue;
 use golem_service_base::error::worker_executor::{GolemSpecificWasmTrap, WorkerExecutorError};
 use golem_service_base::model::component::Component;
@@ -957,7 +957,7 @@ impl AgentHost for Context {
     async fn get_all_agent_types(
         &mut self,
     ) -> anyhow::Result<
-        Vec<golem_common::schema::agent::bindings::golem::agent::common::RegisteredAgentType>,
+        Vec<golem_component_host::bindings::golem::agent::common::RegisteredAgentType>,
     > {
         AgentHost::get_all_agent_types(&mut self.durable_ctx).await
     }
@@ -966,7 +966,7 @@ impl AgentHost for Context {
         &mut self,
         agent_type_name: String,
     ) -> anyhow::Result<
-        Option<golem_common::schema::agent::bindings::golem::agent::common::RegisteredAgentType>,
+        Option<golem_component_host::bindings::golem::agent::common::RegisteredAgentType>,
     > {
         AgentHost::get_agent_type(&mut self.durable_ctx, agent_type_name).await
     }
@@ -975,7 +975,7 @@ impl AgentHost for Context {
         &mut self,
         agent_id: golem_schema::schema::wit::wire::AgentId,
     ) -> anyhow::Result<
-        Option<golem_common::schema::agent::bindings::golem::agent::common::RegisteredAgentType>,
+        Option<golem_component_host::bindings::golem::agent::common::RegisteredAgentType>,
     > {
         AgentHost::get_agent_type_by_agent_id(&mut self.durable_ctx, agent_id).await
     }

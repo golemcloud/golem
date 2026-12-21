@@ -24,7 +24,10 @@ use golem_common::schema::graph::SchemaGraph;
 use golem_common::schema::schema_type::{
     NamedFieldType, ResultSpec, SchemaType, UnionBranch, VariantCaseType,
 };
-use golem_common::schema::schema_value::{DurationValuePayload, SchemaValue, UnionValuePayload};
+use golem_common::schema::schema_value::{
+    DurationValuePayload, ResultValuePayload, SchemaValue, UnionValuePayload, VariantValuePayload,
+};
+use heck::ToUpperCamelCase;
 use jiff::Timestamp;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -82,7 +85,35 @@ pub(super) trait Dialect: Sized {
         graph: &SchemaGraph,
         def_name: Option<&str>,
         cases: &[VariantCaseType],
-    ) -> Result<SchemaValue, ParseError>;
+    ) -> Result<SchemaValue, ParseError> {
+        if let Some(name) = def_name {
+            let camel = name.to_upper_camel_case();
+            if let Token::Ident(id) = lexer.peek()?
+                && id == &camel
+            {
+                lexer.next_token()?;
+                lexer.expect(&Token::DoubleColon)?;
+            }
+        }
+        let (case_name, cp, _) = lexer.expect_ident()?;
+        let (case_idx, case_def) = cases
+            .iter()
+            .enumerate()
+            .find(|(_, c)| c.name.to_upper_camel_case() == case_name)
+            .ok_or_else(|| perr(cp, &format!("unknown variant case '{case_name}'")))?;
+        let payload = if let Some(case_ty) = &case_def.payload {
+            lexer.expect(&Token::LParen)?;
+            let v = parse_cm_value::<Self>(lexer, graph, case_ty)?;
+            lexer.expect(&Token::RParen)?;
+            Some(Box::new(v))
+        } else {
+            None
+        };
+        Ok(SchemaValue::Variant(VariantValuePayload {
+            case: case_idx as u32,
+            payload,
+        }))
+    }
 
     fn parse_enum(
         lexer: &mut Lexer,
@@ -94,13 +125,60 @@ pub(super) trait Dialect: Sized {
         lexer: &mut Lexer,
         graph: &SchemaGraph,
         inner: &SchemaType,
-    ) -> Result<SchemaValue, ParseError>;
+    ) -> Result<SchemaValue, ParseError> {
+        let (ident, p, _) = lexer.expect_ident()?;
+        match ident.as_str() {
+            "None" => Ok(SchemaValue::Option { inner: None }),
+            "Some" => {
+                lexer.expect(&Token::LParen)?;
+                let v = parse_cm_value::<Self>(lexer, graph, inner)?;
+                lexer.expect(&Token::RParen)?;
+                Ok(SchemaValue::Option {
+                    inner: Some(Box::new(v)),
+                })
+            }
+            _ => Err(perr(p, &format!("expected Some or None, got '{ident}'"))),
+        }
+    }
 
     fn parse_result(
         lexer: &mut Lexer,
         graph: &SchemaGraph,
         spec: &ResultSpec,
-    ) -> Result<SchemaValue, ParseError>;
+    ) -> Result<SchemaValue, ParseError> {
+        let (ident, p, _) = lexer.expect_ident()?;
+        match ident.as_str() {
+            "Ok" => {
+                lexer.expect(&Token::LParen)?;
+                let v = if let Some(ok_ty) = &spec.ok {
+                    Some(Box::new(parse_cm_value::<Self>(lexer, graph, ok_ty)?))
+                } else {
+                    if *lexer.peek()? == Token::LParen {
+                        lexer.next_token()?;
+                        lexer.expect(&Token::RParen)?;
+                    }
+                    None
+                };
+                lexer.expect(&Token::RParen)?;
+                Ok(SchemaValue::Result(ResultValuePayload::Ok { value: v }))
+            }
+            "Err" => {
+                lexer.expect(&Token::LParen)?;
+                let v = if let Some(err_ty) = &spec.err {
+                    Some(Box::new(parse_cm_value::<Self>(lexer, graph, err_ty)?))
+                } else {
+                    if *lexer.peek()? == Token::LParen {
+                        lexer.next_token()?;
+                        lexer.expect(&Token::RParen)?;
+                    }
+                    None
+                };
+                lexer.expect(&Token::RParen)?;
+                Ok(SchemaValue::Result(ResultValuePayload::Err { value: v }))
+            }
+            _ => Err(perr(p, &format!("expected Ok or Err, got '{ident}'"))),
+        }
+    }
 
     fn parse_flags(
         lexer: &mut Lexer,

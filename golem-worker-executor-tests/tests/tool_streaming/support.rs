@@ -19,10 +19,8 @@ use futures::StreamExt;
 use golem_common::agent_key;
 use golem_common::model::account::{AccountEmail, AccountId};
 use golem_common::model::agent::AgentTypeName;
+use golem_common::model::agent::ExtractedComponentMetadata;
 use golem_common::model::agent::ParsedAgentKey;
-use golem_common::model::agent::extraction::{
-    ExtractedComponentMetadata, extract_component_metadata,
-};
 use golem_common::model::agent_secret::{
     AgentSecretId, AgentSecretOwner, AgentSecretRevision, CanonicalAgentSecretPath,
 };
@@ -62,6 +60,7 @@ use golem_common::{
         InvocationId, OwnedAgentId, RetryConfig,
     },
 };
+use golem_component_host::extraction::extract_component_metadata;
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_service_base::model::agent_secret::AgentSecret;
 use golem_service_base::model::component::Component as ComponentMetadata;

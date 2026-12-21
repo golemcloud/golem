@@ -138,7 +138,7 @@ pub fn install_runtime_metrics(
     sampling_interval: Duration,
     join_set: &mut JoinSet<Result<(), anyhow::Error>>,
 ) {
-    golem_common::metrics::catalog::register_process_metrics(&registry);
+    golem_service_support::metrics::catalog::register_process_metrics(&registry);
 
     let recorder = match metrics_prometheus::Recorder::builder()
         .with_registry(registry)
@@ -158,7 +158,7 @@ pub fn install_runtime_metrics(
         .with_metrics_transformer(|name| {
             metrics::Key::from_name(name.replacen(
                 "tokio_",
-                golem_common::metrics::catalog::TOKIO_RUNTIME.prefix,
+                golem_service_support::metrics::catalog::TOKIO_RUNTIME.prefix,
                 1,
             ))
         });

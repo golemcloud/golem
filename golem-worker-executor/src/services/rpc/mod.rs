@@ -593,7 +593,7 @@ impl From<crate::preview2::golem::agent::host::RpcError> for RpcError {
             WitRpcError::CannotCancelRunning(details) => Self::CannotCancelRunning { details },
             WitRpcError::ReentrantCall(details) => Self::ReentrantCall { details },
             WitRpcError::RemoteAgentError(err) => {
-                match golem_common::schema::agent::wit::decode_agent_error(err) {
+                match golem_component_host::agent::decode_agent_error(err) {
                     Ok(error) => Self::RemoteAgentError {
                         error: Box::new(error),
                     },
@@ -619,7 +619,7 @@ impl From<RpcError> for crate::preview2::golem::agent::host::RpcError {
             RpcError::CannotCancelRunning { details } => Self::CannotCancelRunning(details),
             RpcError::ReentrantCall { details } => Self::ReentrantCall(details),
             RpcError::RemoteAgentError { error } => {
-                match golem_common::schema::agent::wit::encode_agent_error(&error) {
+                match golem_component_host::agent::encode_agent_error(&error) {
                     Ok(error) => Self::RemoteAgentError(error),
                     Err(err) => Self::RemoteInternalError(format!(
                         "Failed to encode remote agent error: {err}"

@@ -15,6 +15,9 @@ harness = false
 [dependencies]
 golem-api-grpc = { workspace = true }
 golem-common = { workspace = true, default-features = true }
+golem-component-analysis = { workspace = true }
+golem-component-host = { workspace = true }
+golem-service-support = { workspace = true }
 golem-native-tool = { workspace = true }
 golem-schema = { workspace = true, features = ["host", "protobuf"] }
 golem-service-base = { workspace = true, features = ["worker-executor"] }
@@ -23,7 +26,6 @@ golem-worker-executor = { workspace = true, features = ["test-utils"] }
 golem-xfs-quotad = { workspace = true }
 
 anyhow = { workspace = true }
-applying = { workspace = true }
 async-lock = { workspace = true }
 async-trait = { workspace = true }
 axum = { workspace = true }

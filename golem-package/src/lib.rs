@@ -13,10 +13,11 @@
 // limitations under the License.
 
 use anyhow::{Context, bail, ensure};
-use golem_common::model::agent::{
-    AgentConfigSource, AgentTypeName, extraction::ExtractedComponentMetadata,
+use golem_common::base_model::agent::{
+    AgentConfigSource, AgentTypeName, ExtractedComponentMetadata,
 };
-use golem_common::model::component::{AgentFilePath, AgentFilePermissions, ComponentName};
+use golem_common::base_model::path::AgentFilePath;
+use golem_common::model::component::{AgentFilePermissions, ComponentName};
 use golem_common::model::tool::ToolName;
 use golem_common::model::tool_middleware::ToolMiddlewareName;
 use golem_common::schema::agent::AgentConfigDeclarationSchema;

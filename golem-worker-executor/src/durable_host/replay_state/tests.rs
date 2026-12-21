@@ -6496,239 +6496,8 @@ async fn replay_host_projection_observations_remain_skippable_hints() {
     );
 }
 
-#[test]
-async fn replay_start_claim_cannot_cross_a_guest_stream_observation() {
-    let rs = replay_state_over(vec![
-        OplogEntry::RecoverySucceeded {
-            timestamp: Timestamp::now_utc(),
-        },
-        consumer_observation(0, true, false),
-        start_now(),
-        end_for(3, 42),
-    ])
-    .await;
-    let mut claim = Box::pin(rs.claim_concurrent_start(
-        &HostFunctionName::MonotonicClockNow,
-        &DurableFunctionType::ReadLocal,
-    ));
-    assert!(futures::poll!(claim.as_mut()).is_pending());
-    let barrier = rs
-        .await_stream_observation(OplogIndex::from_u64(2))
-        .await
-        .unwrap();
-    assert!(futures::poll!(claim.as_mut()).is_pending());
-    barrier.acknowledge();
-    let handle = claim.await.unwrap();
-    assert!(
-        matches!(rs.await_resolution(handle).await.unwrap(), Resolution::Completed { end_idx, .. } if end_idx == OplogIndex::from_u64(4))
-    );
-}
-
-#[test]
-#[test_r::timeout("10s")]
-async fn guest_stream_observation_waits_for_unreached_direct_calls() {
-    for terminal in [false, true] {
-        let mut start = start_now();
-        let OplogEntry::Start { invocation_id, .. } = &mut start else {
-            unreachable!()
-        };
-        *invocation_id = Some(test_invocation_id(7));
-        let rs = replay_state_over(vec![
-            OplogEntry::RecoverySucceeded {
-                timestamp: Timestamp::now_utc(),
-            },
-            unpinned_invocation_started(),
-            start,
-            end_for(3, 42),
-            consumer_observation(0, true, terminal),
-            remove_retry_policy(),
-        ])
-        .await;
-        enter_invocation(&rs).await;
-        let order = GuestReadOrder {
-            anchor: OplogIndex::from_u64(2),
-        };
-        let mut delivery =
-            Box::pin(rs.await_guest_stream_observation(OplogIndex::from_u64(5), Some(order)));
-        assert!(
-            tokio::time::timeout(Duration::from_millis(50), delivery.as_mut())
-                .await
-                .is_err()
-        );
-        let ReplayStartClaimOutcome::Claimed { handle: call, .. } = rs
-            .claim_start_or_replay_end(
-                StartClaim::unowned(
-                    &HostFunctionName::MonotonicClockNow,
-                    &DurableFunctionType::ReadLocal,
-                )
-                .with_invocation_id(Some(test_invocation_id(7))),
-            )
-            .await
-            .unwrap()
-        else {
-            panic!("recorded direct call must be claimed")
-        };
-        let barrier = delivery.await.unwrap();
-        // A direct call can finish with the native read holding the advance gate.
-        assert!(
-            matches!(rs.await_resolution(call).await.unwrap(), Resolution::Completed { end_idx, .. } if end_idx == OplogIndex::from_u64(4))
-        );
-        barrier.acknowledge();
-        assert_eq!(
-            rs.get_oplog_entry(None).await.unwrap().0,
-            OplogIndex::from_u64(6)
-        );
-    }
-}
-
-#[test]
-#[test_r::timeout("10s")]
-async fn guest_stream_observation_waits_for_same_invocation_claims_only() {
-    for same_invocation in [false, true] {
-        let mut start = start_now();
-        let OplogEntry::Start { invocation_id, .. } = &mut start else {
-            unreachable!()
-        };
-        *invocation_id = Some(test_invocation_id(7));
-        let rs = replay_state_over(vec![
-            OplogEntry::RecoverySucceeded {
-                timestamp: Timestamp::now_utc(),
-            },
-            unpinned_invocation_started(),
-            start,
-            end_for(3, 42),
-            consumer_observation(0, true, false),
-            remove_retry_policy(),
-        ])
-        .await;
-        enter_invocation(&rs).await;
-        let order = GuestReadOrder {
-            anchor: OplogIndex::from_u64(if same_invocation { 2 } else { 10 }),
-        };
-        let mut delivery =
-            Box::pin(rs.await_guest_stream_observation(OplogIndex::from_u64(5), Some(order)));
-        if same_invocation {
-            assert!(
-                tokio::time::timeout(Duration::from_millis(50), delivery.as_mut())
-                    .await
-                    .is_err()
-            );
-        }
-        let claim = rs.claim_start_or_replay_end(
-            StartClaim::unowned(
-                &HostFunctionName::MonotonicClockNow,
-                &DurableFunctionType::ReadLocal,
-            )
-            .with_invocation_id(Some(test_invocation_id(7))),
-        );
-        let (barrier, outcome) = if same_invocation {
-            let outcome = claim.await.unwrap();
-            (delivery.await.unwrap(), outcome)
-        } else {
-            (delivery.await.unwrap(), claim.await.unwrap())
-        };
-        let ReplayStartClaimOutcome::Claimed { handle: call, .. } = outcome else {
-            panic!("recorded deferred call must be claimed")
-        };
-        assert!(matches!(
-            rs.await_resolution(call).await.unwrap(),
-            Resolution::Completed { .. }
-        ));
-        barrier.acknowledge();
-    }
-}
-
-#[test]
-#[test_r::timeout("10s")]
-async fn guest_stream_observation_waits_for_host_internal_claims_or_adoption() {
-    for cancelled in [false, true] {
-        let mut outer = start_named(HostFunctionName::P3MonotonicClockWaitFor);
-        let mut child = owned_start_now(3);
-        for start in [&mut outer, &mut child] {
-            let OplogEntry::Start { invocation_id, .. } = start else {
-                unreachable!()
-            };
-            *invocation_id = Some(test_invocation_id(7));
-        }
-        // Recovery, AgentInvocationStarted=2, Start A=3, Start B=4 (parent A), End B=5,
-        // terminal A=6, observation=7. Both Starts carry the same import id, including its
-        // ordinal.
-        let rs = replay_state_over(vec![
-            OplogEntry::RecoverySucceeded {
-                timestamp: Timestamp::now_utc(),
-            },
-            unpinned_invocation_started(),
-            outer,
-            child,
-            end_for(4, 43),
-            if cancelled {
-                cancelled_for(3)
-            } else {
-                end_for(3, 42)
-            },
-            consumer_observation(0, true, true),
-            remove_retry_policy(),
-        ])
-        .await;
-        enter_invocation(&rs).await;
-        let order = GuestReadOrder {
-            anchor: OplogIndex::from_u64(2),
-        };
-        let mut delivery =
-            Box::pin(rs.await_guest_stream_observation(OplogIndex::from_u64(7), Some(order)));
-        assert!(futures::poll!(delivery.as_mut()).is_pending());
-        let ReplayStartClaimOutcome::Claimed { handle: outer, .. } = rs
-            .claim_start_or_replay_end(
-                StartClaim::unowned(
-                    &HostFunctionName::P3MonotonicClockWaitFor,
-                    &DurableFunctionType::ReadLocal,
-                )
-                .with_invocation_id(Some(test_invocation_id(7)))
-                .with_host_internal_calls(true),
-            )
-            .await
-            .unwrap()
-        else {
-            panic!("recorded import must be claimed")
-        };
-        assert_eq!(outer.start_idx(), OplogIndex::from_u64(3));
-        if !cancelled {
-            assert!(futures::poll!(delivery.as_mut()).is_pending());
-            let ReplayStartClaimOutcome::Claimed { handle: child, .. } = rs
-                .claim_start_or_replay_end(
-                    StartClaim::owned(
-                        &HostFunctionName::MonotonicClockNow,
-                        &DurableFunctionType::ReadLocal,
-                        OplogIndex::from_u64(3),
-                    )
-                    .with_invocation_id(Some(test_invocation_id(7))),
-                )
-                .await
-                .unwrap()
-            else {
-                panic!("recorded internal call must be claimed")
-            };
-            assert_eq!(child.start_idx(), OplogIndex::from_u64(4));
-            assert!(
-                matches!(rs.await_resolution(child).await.unwrap(), Resolution::Completed { end_idx, .. } if end_idx == OplogIndex::from_u64(5))
-            );
-        }
-        let barrier = delivery.await.unwrap();
-        match rs.await_resolution(outer).await.unwrap() {
-            Resolution::Cancelled { partial: None, .. } => assert!(cancelled),
-            Resolution::Completed { end_idx, .. } => {
-                assert!(!cancelled);
-                assert_eq!(end_idx, OplogIndex::from_u64(6));
-            }
-            other => panic!("unexpected import resolution {other:?}"),
-        }
-        barrier.acknowledge();
-        assert_eq!(
-            rs.get_oplog_entry(None).await.unwrap().0,
-            OplogIndex::from_u64(8)
-        );
-    }
-}
+// Keep the test-r paths in replay_state::tests.
+include!("tests/guest_stream_observation.rs");
 
 #[test]
 async fn replay_delivery_marker_skips_following_hints_after_guest_boundary() {
@@ -8881,6 +8650,146 @@ async fn mismatched_invocation_rejects_before_later_delivery_but_waits_for_earli
             WorkerExecutorError::UnexpectedOplogEntry { .. }
         ));
     }
+}
+
+/// A call that the recorded invocation did not make has no `Start` with its invocation id. A
+/// delivery boundary after the invocation's terminal (a `Finished` or a local `Failed`) must not
+/// gate it: the invocation can only end after the guest returns, so a wait would never end. A
+/// delivery boundary of the invocation itself still gates the claim until it is delivered.
+#[test]
+#[test_r::timeout("10s")]
+async fn call_without_recorded_start_is_not_gated_by_a_delivery_of_a_later_invocation() {
+    let failed = OplogEntry::agent_invocation_failed(
+        None,
+        replayed_invocation_id(),
+        AgentError::InternalError("method gave up".into()),
+        OplogIndex::from_u64(2),
+        false,
+    );
+    for terminal in [invocation_finished(), failed] {
+        let rs = replay_state_over(vec![
+            OplogEntry::recovery_succeeded(),
+            unpinned_invocation_started(),
+            terminal,
+            invocation_started_for(other_invocation_id(), unpinned_wallet_pin()),
+            anchored_start(4, 0),
+            end_for(5, 42),
+            delivered_for(5),
+            invocation_finished_for(other_invocation_id()),
+        ])
+        .await;
+        enter_invocation(&rs).await;
+        let error = tokio::time::timeout(
+            Duration::from_secs(2),
+            rs.claim_start_or_replay_end(anchored_claim(2, 0)),
+        )
+        .await
+        .expect("a call the invocation did not make must diverge, not wait")
+        .map(|_| ())
+        .expect_err("a call without a recorded Start must be rejected");
+        assert!(matches!(
+            error,
+            WorkerExecutorError::UnexpectedOplogEntry { .. }
+        ));
+    }
+
+    let rs = replay_state_over(vec![
+        OplogEntry::recovery_succeeded(),
+        unpinned_invocation_started(),
+        anchored_start(2, 0),
+        end_for(3, 42),
+        delivered_for(3),
+        invocation_finished(),
+    ])
+    .await;
+    enter_invocation(&rs).await;
+    let extra = StartClaim::unowned(
+        &HostFunctionName::MonotonicClockResolution,
+        &DurableFunctionType::ReadLocal,
+    )
+    .with_invocation_id(Some(test_invocation_id(1)));
+    let mut claim = Box::pin(async { rs.claim_start_or_replay_end(extra).await.map(|_| ()) });
+    assert_pending(
+        &mut claim,
+        "a delivery of the current invocation still gates the claim",
+    )
+    .await;
+    let first = claim_anchored(&rs, 2, 0).await;
+    rs.await_resolution(first).await.unwrap();
+    rs.await_completion_delivery(OplogIndex::from_u64(3), OplogIndex::from_u64(5), None)
+        .await
+        .unwrap()
+        .acknowledge();
+    let error = tokio::time::timeout(Duration::from_secs(2), claim)
+        .await
+        .expect("after the delivery, the call must diverge, not wait")
+        .expect_err("a call without a recorded Start must be rejected");
+    assert!(matches!(
+        error,
+        WorkerExecutorError::UnexpectedOplogEntry { .. }
+    ));
+}
+
+/// The bound of a call without a recorded `Start` is the terminal of its own invocation, not the
+/// first terminal of any overlapping invocation. B finishes before A's delivery, and A's own
+/// positional entry is at the head, so a bound at B's terminal would reject A's call before A's
+/// delivery instead of waiting for it.
+#[test]
+#[test_r::timeout("10s")]
+async fn call_without_recorded_start_waits_for_its_delivery_after_an_overlapping_terminal() {
+    let rs = overlapping_replay_state_over(vec![
+        OplogEntry::recovery_succeeded(),
+        unpinned_invocation_started(),
+        invocation_started_for(other_invocation_id(), test_invocation_wallet_pin()),
+        anchored_start(2, 0),
+        end_for(4, 42),
+        invocation_remove_retry_policy(2, 1),
+        invocation_finished_for(other_invocation_id()),
+        delivered_for(4),
+        invocation_finished(),
+    ])
+    .await;
+    let anchor_a = start_open_invocation(&rs).await;
+    start_open_invocation(&rs).await;
+    let first = claim_anchored(&rs, 2, 0).await;
+    rs.await_resolution(first).await.unwrap();
+
+    let extra = StartClaim::unowned(
+        &HostFunctionName::MonotonicClockResolution,
+        &DurableFunctionType::ReadLocal,
+    )
+    .with_invocation_id(Some(test_invocation_id(2)));
+    let mut claim = Box::pin(async { rs.claim_start_or_replay_end(extra).await.map(|_| ()) });
+    assert_pending(
+        &mut claim,
+        "A's delivery after B's terminal still gates A's call",
+    )
+    .await;
+
+    let crate::durable_host::PositionalRead::Entry(index, _) =
+        positional_read_of(&rs, anchor_a).await.unwrap()
+    else {
+        panic!("A reads its own retry-policy change");
+    };
+    assert_eq!(index, OplogIndex::from_u64(6));
+    let (index, _) = read_open_anchor_terminal(&rs, other_invocation_id())
+        .await
+        .unwrap()
+        .expect("B's terminal is recorded");
+    assert_eq!(index, OplogIndex::from_u64(7));
+    assert_pending(&mut claim, "A's call before A's delivery").await;
+    rs.await_completion_delivery(OplogIndex::from_u64(4), OplogIndex::from_u64(8), None)
+        .await
+        .unwrap()
+        .acknowledge();
+    let error = tokio::time::timeout(Duration::from_secs(2), claim)
+        .await
+        .expect("after A's delivery, the call must diverge, not wait")
+        .expect_err("a call without a recorded Start must be rejected");
+    assert!(matches!(
+        error,
+        WorkerExecutorError::UnexpectedOplogEntry { .. }
+    ));
 }
 
 #[test]

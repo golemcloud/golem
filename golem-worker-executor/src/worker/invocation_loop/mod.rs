@@ -83,8 +83,8 @@ use golem_service_base::error::worker_executor::WorkerExecutorError;
 use uuid::Uuid;
 
 use golem_common::model::agent::structural_format::format_structural_typed;
-use golem_common::related_span;
-use golem_common::tracing::TraceOrigin;
+use golem_service_support::related_span;
+use golem_service_support::tracing::TraceOrigin;
 use std::collections::{HashSet, VecDeque};
 use std::future::Future;
 use std::panic::AssertUnwindSafe;

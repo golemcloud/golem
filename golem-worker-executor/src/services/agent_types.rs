@@ -15,7 +15,6 @@
 use crate::services::component::ComponentService;
 use crate::services::golem_config::AgentTypesServiceConfig;
 use async_trait::async_trait;
-use golem_common::cache::{BackgroundEvictionMode, Cache, FullCacheEvictionMode, SimpleCache};
 use golem_common::model::agent::{AgentTypeName, RegisteredAgentType};
 use golem_common::model::component::{ComponentId, ComponentRevision};
 use golem_common::model::environment::EnvironmentId;
@@ -24,6 +23,9 @@ use golem_common::schema::agent::RegisteredAgentTypeSchema;
 use golem_service_base::clients::registry::RegistryService;
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_service_base::service::type_id_resolution::InvalidationGenerations;
+use golem_service_support::cache::{
+    BackgroundEvictionMode, Cache, FullCacheEvictionMode, SimpleCache,
+};
 use std::sync::Arc;
 use std::time::Duration;
 
