@@ -37,6 +37,7 @@ import type { SchemaValueTree } from 'golem:core/types@2.0.0';
 import type { MarkerKindOf } from './schema/markers';
 import type { ScopeCard } from './host/permissions';
 import { StandardSchemaV1 } from './schema/standardSchema';
+import { nonEnumerableAliases } from './internal/nonEnumerableAliases';
 import type {
   FullAgentClientShape,
   MethodOnlyAgentClientDefinition,
@@ -162,7 +163,8 @@ export interface RemoteAgentIdAccessor {
 
 /**
  * A typed remote client: one async method per declared method on the def. A durable client also
- * has `agentId()`, so a durable agent type cannot declare a method named `agentId`.
+ * has `agentId()`, so a durable agent type cannot declare a method named `agentId`. Its `actorId()`
+ * is the same function, unless the agent type declares a method named `actorId`.
  */
 export type RemoteClient<
   Methods extends MethodsRecord,
@@ -171,7 +173,10 @@ export type RemoteClient<
   [K in keyof Methods]: Mode extends 'ephemeral'
     ? EphemeralRemoteMethodFor<Methods[K]>
     : DurableRemoteMethodFor<Methods[K]>;
-} & (Mode extends 'ephemeral' ? unknown : RemoteAgentIdAccessor);
+} & (Mode extends 'ephemeral'
+  ? unknown
+  : RemoteAgentIdAccessor &
+      ('actorId' extends keyof Methods ? unknown : { actorId: RemoteAgentIdAccessor['agentId'] }));
 
 type ConfigSecretFields<S> =
   MarkerKindOf<S> extends 'secret'
@@ -574,6 +579,10 @@ function createRemoteClient<Methods extends MethodsRecord, Mode extends 'durable
       );
     }
     client.agentId = () => remote.agentId();
+    if (!Object.prototype.hasOwnProperty.call(client, 'actorId')) {
+      client.actorId = client.agentId;
+      nonEnumerableAliases(client, 'actorId');
+    }
   }
   return client as RemoteClient<Methods, Mode>;
 }

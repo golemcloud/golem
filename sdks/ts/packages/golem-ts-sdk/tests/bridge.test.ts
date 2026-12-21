@@ -767,7 +767,9 @@ describe('public bridge runtime', () => {
 
   it('wraps malformed raw agent output with agent and method context', async () => {
     const remote = bridge.upsertRemoteAgent('Example', bridge.v.tuple([]));
-    await expect(remote.actorId()).resolves.toBe(await remote.agentId());
+    expect(remote.actorId).toBe(remote.agentId);
+    const { actorId } = remote;
+    await expect(actorId()).resolves.toBe(await remote.agentId());
     expect(Object.getOwnPropertyDescriptor(remote, 'actorId')?.enumerable).toBe(false);
     expect({ ...remote }).not.toHaveProperty('actorId');
     expect(JSON.parse(JSON.stringify(remote))).toEqual({ target: remote.target });

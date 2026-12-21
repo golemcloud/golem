@@ -989,6 +989,30 @@ describe("Client 1.6 config and ephemeral receipts", () => {
     }),
   )
 
+  it.effect("gives a durable typed client an actorId that is its agentId", () =>
+    Effect.gen(function* () {
+      const runtime = makeRuntime({ response: yield* encode(Schema.String, "own") })
+      const NamedActorId = defineAgent({
+        name: "NamedActorId",
+        mode: "durable",
+        id: {},
+        methods: { actorId: method({ input: {}, success: Schema.String }) },
+      })
+      const [ids, own] = yield* Effect.gen(function* () {
+        const remote = yield* Counter.client.upsert({ initial: 1 })
+        expect(remote.actorId).toBe(remote.agentId)
+        expect(Object.getOwnPropertyDescriptor(remote, "actorId")?.enumerable).toBe(false)
+        expect({ ...remote }).not.toHaveProperty("actorId")
+        const { actorId } = remote
+        const named = yield* NamedActorId.client.upsert({})
+        return [[yield* remote.agentId, yield* actorId], yield* named.actorId({})] as const
+      }).pipe(Effect.scoped, Effect.provide(runtime.layer))
+      expect(ids).toEqual([agentIdFor("upserted"), agentIdFor("upserted")])
+      expect(own).toBe("own")
+      expect(runtime.calls.map(({ method }) => method)).toEqual(["actorId"])
+    }),
+  )
+
   it.effect("uses one ephemeral client; metadata only on awaited results, IDs on handles", () =>
     Effect.gen(function* () {
       const runtime = makeRuntime({ response: yield* encode(Schema.String, "done") })
@@ -998,6 +1022,7 @@ describe("Client 1.6 config and ephemeral receipts", () => {
         expect((Worker.client as any).bindSelf).toBeUndefined()
         const remote = yield* Worker.client.upsert({ job: "j" })
         expect("agentId" in remote).toBe(false)
+        expect("actorId" in remote).toBe(false)
         const awaited = yield* remote.run({ times: 1 })
         expect(awaited).toEqual({ metadata: expectedMetadata("await"), value: "done" })
         const triggered = yield* remote.run.trigger({ times: 2 })

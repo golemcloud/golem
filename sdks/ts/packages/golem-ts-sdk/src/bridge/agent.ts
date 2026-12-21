@@ -803,9 +803,7 @@ function remoteTransport<Value>(
     {
       target,
       agentId,
-      actorId() {
-        return this.agentId();
-      },
+      actorId: agentId,
       invokeAndAwait: async (method, params, signal, scopeCard) =>
         (await awaitInvocation(method, params, signal, scopeCard)).value,
       invokeAndAwaitWithMetadata: awaitInvocation,

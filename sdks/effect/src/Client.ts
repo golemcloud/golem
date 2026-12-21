@@ -17,6 +17,7 @@ import type { Invocation, InvocationId } from "./InvocationId.js"
 import { AgentHostClient } from "./host/AgentHostClient.js"
 import { RpcClient, type RpcConnection } from "./host/RpcClient.js"
 import { agentIdFromWit, agentIdToWit } from "./internal/agentId.js"
+import { nonEnumerableAliases } from "./internal/nonEnumerableAliases.js"
 import {
   awaitInvocation,
   scheduleInvocation,
@@ -163,10 +164,12 @@ export interface EphemeralRemoteMethod<
  * cannot be called through a typed client.
  */
 const agentIdMember = "agentId"
+const actorIdMember = "actorId"
 
 /**
  * A client of one durable agent. `agentId` reads the ID of the agent from the host; on a client
- * of `upsert` it creates the agent when it is missing, without invoking a method.
+ * of `upsert` it creates the agent when it is missing, without invoking a method. `actorId` is the
+ * same Effect, unless the agent declares a method named `actorId`.
  */
 export type RemoteAgent<Methods extends Record<string, AnyMethodSpec>> = {
   readonly [K in Exclude<keyof Methods, typeof agentIdMember>]: Methods[K] extends MethodSpec<
@@ -176,7 +179,11 @@ export type RemoteAgent<Methods extends Record<string, AnyMethodSpec>> = {
   >
     ? RemoteMethod<P, S, E>
     : never
-} & { readonly agentId: Effect.Effect<AgentId, RemoteCallError> }
+} & {
+  readonly agentId: Effect.Effect<AgentId, RemoteCallError>
+} & (typeof actorIdMember extends keyof Methods
+    ? unknown
+    : { readonly actorId: Effect.Effect<AgentId, RemoteCallError> })
 export type EphemeralRemoteAgent<Methods extends Record<string, AnyMethodSpec>> = {
   readonly [K in keyof Methods]: Methods[K] extends MethodSpec<infer P, infer S, infer E>
     ? EphemeralRemoteMethod<P, S, E>
@@ -481,7 +488,13 @@ const buildRemote = (
       awaited(input, card)
     remote[name] = Object.assign(call, { trigger, schedule, withScopeCard })
   }
-  if (!ephemeral) remote[agentIdMember] = connectionAgentId(rpc)
+  if (!ephemeral) {
+    remote[agentIdMember] = connectionAgentId(rpc)
+    if (!Object.hasOwn(remote, actorIdMember)) {
+      remote[actorIdMember] = remote[agentIdMember]
+      nonEnumerableAliases(remote, actorIdMember)
+    }
+  }
   return remote
 }
 

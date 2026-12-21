@@ -771,6 +771,23 @@ describe('RPC client', () => {
     });
   });
 
+  it('gives a durable client an actorId that is its agentId', async () => {
+    const client = clientDef.client.upsert({ name: 'counter' });
+    expect(client.actorId).toBe(client.agentId);
+    expect(Object.getOwnPropertyDescriptor(client, 'actorId')?.enumerable).toBe(false);
+    expect({ ...client }).not.toHaveProperty('actorId');
+    const { actorId } = client;
+    await expect(actorId()).resolves.toBe('00000007-0000-8000-8000-000000000004');
+
+    const named = defineAgentClient({
+      name: 'ClientActorIdAgent',
+      id: {},
+      methods: { actorId: method({ input: {}, returns: z.string() }) },
+    }).client.upsert({});
+    expect(named.actorId).not.toBe(named.agentId);
+    expect(Object.getOwnPropertyDescriptor(named, 'actorId')?.enumerable).toBe(true);
+  });
+
   it('maps a create without keyed to the host create with keyed false and no overrides', async () => {
     const client = await clientDef.client.create({ name: 'counter' });
     expect(WasmRpc.create).toHaveBeenLastCalledWith(
@@ -879,6 +896,7 @@ describe('RPC client', () => {
     );
     expect(Object.keys(def.client)).toEqual(['upsert']);
     expect('agentId' in client).toBe(false);
+    expect('actorId' in client).toBe(false);
   });
 
   it('rejects a durable client whose agent type declares a method named agentId', () => {
