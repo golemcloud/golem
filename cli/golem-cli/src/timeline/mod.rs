@@ -515,6 +515,11 @@ pub(crate) fn operation(
             "process-oplog-entries".to_string(),
             Some(&params.caller),
         ),
+        I::WebhookDelivery(params) => (
+            Some(params.invocation_id),
+            format!("webhook-delivery:{}", params.webhook_number),
+            Some(&params.caller),
+        ),
         I::SaveSnapshot(params) => (None, "save-snapshot".to_string(), Some(&params.caller)),
         I::LoadSnapshot(params) => (None, "load-snapshot".to_string(), Some(&params.caller)),
         I::ManualUpdate(params) => (None, "manual-update".to_string(), Some(&params.requester)),

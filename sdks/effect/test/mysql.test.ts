@@ -4,12 +4,13 @@
  * decoding, transactions, streaming, and error classification.
  */
 import { beforeEach, expect, layer } from "@effect/vitest"
-import { Cause, Effect, Exit, Layer, Stream } from "effect"
+import { Cause, Effect, Exit, Fiber, Layer, Stream } from "effect"
 import { ConnectionError, SqlError, SqlSyntaxError, UnknownError } from "effect/sql/SqlError"
 import { vi } from "vitest"
 import { MysqlHostClient } from "../src/host/MysqlHostClient.js"
 import { MySql, MySqlClient } from "../src/Mysql/MySqlClient.js"
 import * as MockMy from "./mocks/golem-rdbms-mysql.js"
+import { __takeDroppedImports } from "./mocks/wasm-rquickjs-import-abort.js"
 import {
   __getExecuteLog,
   __getQueryLog,
@@ -66,6 +67,22 @@ layer(MySqlStub)("MySqlClient (mocked golem:rdbms/mysql@1.5.0)", (it) => {
       }),
     )
   }
+
+  it.effect("interrupting a pending stream open drops the import and frees the client", () =>
+    Effect.gen(function* () {
+      const sql = yield* MySqlClient.make({ connectionAddress: ADDR })
+      const open = vi
+        .spyOn(MockMy.DbConnection.prototype, "queryStream")
+        .mockImplementationOnce(() => new Promise<never>(() => {}))
+      __takeDroppedImports()
+      const stream = sql`SELECT n FROM t`.stream
+      const pending = yield* Effect.forkChild(Stream.runDrain(stream), { startImmediately: true })
+      expect(open).toHaveBeenCalledTimes(1)
+      yield* Fiber.interrupt(pending)
+      expect(__takeDroppedImports()).toBe(1)
+      expect(yield* Stream.runCollect(stream)).toEqual([])
+    }),
+  )
 
   it.effect("opens a connection and runs DDL via execute", () =>
     Effect.gen(function* () {

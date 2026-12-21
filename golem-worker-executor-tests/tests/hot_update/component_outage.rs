@@ -31,6 +31,7 @@ use tokio::sync::oneshot;
 
 inherit_test_dep!(WorkerExecutorTestDependencies);
 inherit_test_dep!(LastUniqueId);
+inherit_test_dep!(UpdateV2);
 inherit_test_dep!(
     #[tagged_as("agent_update_v1")]
     PrecompiledComponent
@@ -134,7 +135,7 @@ async fn reconstruction_applies_an_automatic_update_appended_after_its_status_co
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_update_v1")] agent_update_v1: &PrecompiledComponent,
-    #[tagged_as("agent_update_v2")] _agent_update_v2: &PrecompiledComponent,
+    #[tagged_as("agent_update_v2")] agent_update_v2: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
@@ -150,7 +151,9 @@ async fn reconstruction_applies_an_automatic_update_appended_after_its_status_co
     executor
         .invoke_and_await_agent(&component, &agent, "create_release_promise", data_value!())
         .await?;
-    let target = executor.update_component(&component.id, V2).await?;
+    let target = executor
+        .update_component(&component.id, &agent_update_v2.wasm_name)
+        .await?;
     executor.shutdown_and_wait_for_invocation_loops().await?;
     drop(executor);
 
@@ -251,6 +254,7 @@ async fn retain_cancelled_accessor_preparation(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     agent_update_v1: &PrecompiledComponent,
+    agent_update_v2: &PrecompiledComponent,
 ) -> anyhow::Result<RetainedPreparation> {
     let context = TestContext::new(last_unique_id);
     let outage = Arc::new(ComponentServiceOutage::default());
@@ -354,7 +358,9 @@ async fn retain_cancelled_accessor_preparation(
     .await??;
 
     // The source reads the config locally, the target from a secret.
-    let target = executor.update_component(&component.id, V2).await?;
+    let target = executor
+        .update_component(&component.id, &agent_update_v2.wasm_name)
+        .await?;
     for (metadata, source) in [
         (&component.metadata, AgentConfigSource::Local),
         (&target.metadata, AgentConfigSource::Secret),
@@ -488,11 +494,16 @@ async fn gol838_primary_reconstruction_retains_cancelled_accessor_preparation_wh
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_update_v1")] agent_update_v1: &PrecompiledComponent,
-    #[tagged_as("agent_update_v2")] _agent_update_v2: &PrecompiledComponent,
+    #[tagged_as("agent_update_v2")] agent_update_v2: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let retained =
-        retain_cancelled_accessor_preparation(last_unique_id, deps, agent_update_v1).await?;
+    let retained = retain_cancelled_accessor_preparation(
+        last_unique_id,
+        deps,
+        agent_update_v1,
+        agent_update_v2,
+    )
+    .await?;
     let executor = &retained.executor;
     let worker_id = &retained.worker_id;
 
@@ -550,11 +561,16 @@ async fn gol838_primary_reconstruction_retains_cancelled_accessor_preparation_wh
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_update_v1")] agent_update_v1: &PrecompiledComponent,
-    #[tagged_as("agent_update_v2")] _agent_update_v2: &PrecompiledComponent,
+    #[tagged_as("agent_update_v2")] agent_update_v2: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let retained =
-        retain_cancelled_accessor_preparation(last_unique_id, deps, agent_update_v1).await?;
+    let retained = retain_cancelled_accessor_preparation(
+        last_unique_id,
+        deps,
+        agent_update_v1,
+        agent_update_v2,
+    )
+    .await?;
     let executor = &retained.executor;
     let worker_id = &retained.worker_id;
     let outage = &retained.outage;
@@ -638,7 +654,7 @@ fn memory_budget_overrides(outage: &Arc<ComponentServiceOutage>) -> TestExecutor
 /// `(memory 65536 65536 shared)`, whose initial memory is 4 GiB.
 fn shared_memory_metadata(memory_wat: &str) -> anyhow::Result<ComponentMetadata> {
     let wasm = wat::parse_str(format!("(component (core module {memory_wat}))"))?;
-    Ok(ComponentMetadata::analyse_component(
+    Ok(golem_component_analysis::analyse_component(
         &wasm,
         Vec::new(),
         Default::default(),
@@ -651,6 +667,7 @@ async fn target_get_regression(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     agent_update_v1: &PrecompiledComponent,
+    v2: &UpdateV2,
     failure: Option<WorkerExecutorError>,
 ) -> anyhow::Result<()> {
     let outage = Arc::new(ComponentServiceOutage::default());
@@ -672,7 +689,7 @@ async fn target_get_regression(
     executor
         .invoke_and_await_agent(&component, &agent_id, "stable_value", data_value!())
         .await?;
-    let target = executor.update_component(&component.id, V2).await?;
+    let target = executor.update_component(&component.id, v2.0).await?;
     outage.affect(target.revision);
     let shared = failure.is_none();
     if let Some(error) = failure {
@@ -744,12 +761,14 @@ async fn runtime_target_get_retries_update_without_resume(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_update_v1")] agent_update_v1: &PrecompiledComponent,
+    v2: &UpdateV2,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     target_get_regression(
         last_unique_id,
         deps,
         agent_update_v1,
+        v2,
         Some(WorkerExecutorError::Runtime {
             details: "one-shot target fetch failure".to_string(),
         }),
@@ -763,12 +782,14 @@ async fn restart_target_get_retries_update_without_resume(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_update_v1")] agent_update_v1: &PrecompiledComponent,
+    v2: &UpdateV2,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     target_get_regression(
         last_unique_id,
         deps,
         agent_update_v1,
+        v2,
         Some(WorkerExecutorError::Interrupted {
             kind: InterruptKind::Restart,
         }),
@@ -782,9 +803,10 @@ async fn oversized_shared_memory_update_refused_before_target_get(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_update_v1")] agent_update_v1: &PrecompiledComponent,
+    v2: &UpdateV2,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    target_get_regression(last_unique_id, deps, agent_update_v1, None).await
+    target_get_regression(last_unique_id, deps, agent_update_v1, v2, None).await
 }
 
 #[test]
@@ -793,6 +815,7 @@ async fn refused_shared_target_readmits_the_next_queued_target(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_update_v1")] agent_update_v1: &PrecompiledComponent,
+    v2: &UpdateV2,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let outage = Arc::new(ComponentServiceOutage::default());
@@ -834,8 +857,8 @@ async fn refused_shared_target_readmits_the_next_queued_target(
         .await?;
 
     // Queue a shared target, then a supported target, as two revisions of the same wasm.
-    let shared = executor.update_component(&component.id, V2).await?;
-    let supported = executor.update_component(&component.id, V2).await?;
+    let shared = executor.update_component(&component.id, v2.0).await?;
+    let supported = executor.update_component(&component.id, v2.0).await?;
     let mut memories = Vec::new();
     for (revision, memory) in [
         (shared.revision, "(memory 65536 65536 shared)"),
@@ -892,6 +915,7 @@ async fn an_unavailable_component_service_delays_the_update_and_fails_nothing(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_update_v1")] agent_update_v1: &PrecompiledComponent,
+    v2: &UpdateV2,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let outage = Arc::new(ComponentServiceOutage::default());
@@ -910,7 +934,7 @@ async fn an_unavailable_component_service_delays_the_update_and_fails_nothing(
     let worker_id = executor
         .start_agent(&component.id, agent_id.clone())
         .await?;
-    let updated_component = executor.update_component(&component.id, V2).await?;
+    let updated_component = executor.update_component(&component.id, v2.0).await?;
 
     // Request the update while the component service is down for the target.
     outage.begin(updated_component.revision);
@@ -956,6 +980,7 @@ async fn a_failure_at_the_update_point_fails_the_update_once_and_keeps_the_sourc
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_update_v1")] agent_update_v1: &PrecompiledComponent,
+    v2: &UpdateV2,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let outage = Arc::new(ComponentServiceOutage::default());
@@ -981,7 +1006,7 @@ async fn a_failure_at_the_update_point_fails_the_update_once_and_keeps_the_sourc
     }
 
     // The target's metadata is lost once its component was fetched.
-    let updated_component = executor.update_component(&component.id, V2).await?;
+    let updated_component = executor.update_component(&component.id, v2.0).await?;
     outage.lose_metadata_after_get(updated_component.revision);
     executor
         .auto_update_worker(&worker_id, updated_component.revision, false)
@@ -1027,6 +1052,7 @@ async fn an_unavailable_component_service_at_a_host_call_update_point_retries_an
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_update_v1")] agent_update_v1: &PrecompiledComponent,
+    v2: &UpdateV2,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let outage = Arc::new(ComponentServiceOutage::default());
@@ -1051,7 +1077,7 @@ async fn an_unavailable_component_service_at_a_host_call_update_point_retries_an
             Vec::new(),
         )
         .await?;
-    let updated_component = executor.update_component(&component.id, V2).await?;
+    let updated_component = executor.update_component(&component.id, v2.0).await?;
 
     // Request the update while `f1` is held, with the target's metadata unavailable once its
     // component was fetched.

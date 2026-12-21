@@ -93,7 +93,7 @@ pub enum FileReadError {
     Busy,
 }
 
-impl crate::metrics::api::ApiErrorDetails for FileReadError {
+impl crate::model::error::ApiErrorDetails for FileReadError {
     fn trace_error_kind(&self) -> &'static str {
         match self {
             Self::InvalidTarget => "InvalidTarget",

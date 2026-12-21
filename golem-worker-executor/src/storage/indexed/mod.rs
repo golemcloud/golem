@@ -476,6 +476,21 @@ pub trait IndexedStorage: Debug + Sync {
         key: &str,
     ) -> Result<Option<u64>, IndexedStorageError>;
 
+    /// Gets the id of the last entry, as [`Self::last_id`], for maintenance that visits many keys
+    /// once. A storage that keeps per-key resources open, such as the pools of the multi-SQLite
+    /// storage, does not keep them for this read.
+    async fn inspect_last_id(
+        &self,
+        svc_name: &'static str,
+        api_name: &'static str,
+        entity_name: &'static str,
+        namespace: IndexedStorageNamespace,
+        key: &str,
+    ) -> Result<Option<u64>, IndexedStorageError> {
+        self.last_id(svc_name, api_name, entity_name, namespace, key)
+            .await
+    }
+
     /// Gets the entry with the closest id to the given id in the index of the given key,
     /// in a way that `id` is less or equal to the id of the returned entry.
     async fn closest(
@@ -1022,6 +1037,24 @@ impl<'a, S: ?Sized + IndexedStorage> LabelledEntityIndexedStorage<'a, S> {
             .await
     }
 
+    /// Gets the id of the last entry for maintenance; see [`IndexedStorage::inspect_last_id`].
+    pub async fn inspect_last_id(
+        &self,
+        namespace: IndexedStorageNamespace,
+        key: &str,
+    ) -> Result<Option<u64>, IndexedStorageError> {
+        self.record("last");
+        self.storage
+            .inspect_last_id(
+                self.svc_name,
+                self.api_name,
+                self.entity_name,
+                namespace,
+                key,
+            )
+            .await
+    }
+
     /// Gets the entry with the closest id to the given id in the index of the given key,
     /// in a way that `id` is less or equal to the id of the returned entry, returning as raw bytes
     pub async fn closest_raw(
@@ -1126,6 +1159,26 @@ pub enum IndexedStorageNamespace {
 }
 
 impl IndexedStorageNamespace {
+    fn sql_name(&self) -> String {
+        match *self {
+            Self::OpLog { agent_mode, .. } => {
+                IndexedStorageMetaNamespace::Oplog { agent_mode }.sql_name()
+            }
+            Self::CompressedOpLog {
+                agent_mode, level, ..
+            } => IndexedStorageMetaNamespace::CompressedOplog { agent_mode, level }.sql_name(),
+            Self::StagedOpLog { agent_mode, .. } => {
+                format!("{}-worker-staged-oplog", agent_mode_prefix(agent_mode))
+            }
+            Self::ArchiveWriteClaim { agent_mode, .. } => {
+                format!("{}-archive-write-claim", agent_mode_prefix(agent_mode))
+            }
+            Self::BlobOplogFence {
+                agent_mode, level, ..
+            } => format!("{}-worker-b{level}-oplog", agent_mode_prefix(agent_mode)),
+        }
+    }
+
     /// The archive write claim of the agent whose oplog layer this namespace is, for the agent's
     /// canonical key.
     fn archive_claim_of_layer(&self, key: &str) -> Result<Self, IndexedStorageError> {
@@ -1186,6 +1239,17 @@ pub enum IndexedStorageMetaNamespace {
     CompressedOplog { agent_mode: AgentMode, level: usize },
 }
 
+impl IndexedStorageMetaNamespace {
+    fn sql_name(&self) -> String {
+        match *self {
+            Self::Oplog { agent_mode } => format!("{}-worker-oplog", agent_mode_prefix(agent_mode)),
+            Self::CompressedOplog { agent_mode, level } => {
+                format!("{}-worker-c{level}-oplog", agent_mode_prefix(agent_mode))
+            }
+        }
+    }
+}
+
 /// The resume token for a page of an ordered walk: the last key handed back, or `None` once a
 /// short page shows the namespace is exhausted. Shared by every backend that pages in key order.
 pub fn last_key_resume(keys: &[String], count: u64) -> Option<ScanResume> {
@@ -1217,6 +1281,71 @@ mod tests {
     use test_r::test;
 
     test_r::enable!();
+
+    #[test]
+    fn indexed_sql_namespace_names() {
+        use super::IndexedStorageMetaNamespace::{CompressedOplog, Oplog};
+        use super::IndexedStorageNamespace::*;
+        use golem_common::model::environment::EnvironmentId;
+
+        let agent =
+            || OwnedAgentId::new(EnvironmentId(uuid::Uuid::nil()), &AgentId::from_parts(7, 1));
+        for (agent_mode, prefix) in [
+            (AgentMode::Durable, "durable"),
+            (AgentMode::Ephemeral, "ephemeral"),
+        ] {
+            let level = 12;
+            for (namespace, suffix) in [
+                (
+                    OpLog {
+                        owned_agent_id: agent(),
+                        agent_mode,
+                    },
+                    "worker-oplog",
+                ),
+                (
+                    StagedOpLog {
+                        owned_agent_id: agent(),
+                        agent_mode,
+                    },
+                    "worker-staged-oplog",
+                ),
+                (
+                    ArchiveWriteClaim {
+                        owned_agent_id: agent(),
+                        agent_mode,
+                    },
+                    "archive-write-claim",
+                ),
+                (
+                    CompressedOpLog {
+                        owned_agent_id: agent(),
+                        agent_mode,
+                        level,
+                    },
+                    "worker-c12-oplog",
+                ),
+                (
+                    BlobOplogFence {
+                        owned_agent_id: agent(),
+                        agent_mode,
+                        level,
+                    },
+                    "worker-b12-oplog",
+                ),
+            ] {
+                assert_eq!(namespace.sql_name(), format!("{prefix}-{suffix}"));
+            }
+            assert_eq!(
+                Oplog { agent_mode }.sql_name(),
+                format!("{prefix}-worker-oplog")
+            );
+            assert_eq!(
+                CompressedOplog { agent_mode, level }.sql_name(),
+                format!("{prefix}-worker-c12-oplog")
+            );
+        }
+    }
 
     #[test]
     async fn indexed_reads_expose_decode_errors_without_panicking() {

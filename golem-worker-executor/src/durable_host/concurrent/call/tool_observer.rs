@@ -146,10 +146,6 @@ impl DurableCallSession<GolemToolAwaitInvokeResults, Cancellable> {
         Ctx: WorkerCtx,
     {
         let context = self.trap_context();
-        if let Err(source) = self.ensure_accessor_terminal_supported("tool observer replay") {
-            self.abandon_for_trap();
-            return Err(TerminalCallError::new(source, context));
-        }
         // Validate synchronously, before the session leaves the caller. The task alone takes
         // the claim; there is never a second handle or a second resolver registration.
         if self.is_live() || self.state.is_released() {

@@ -20,6 +20,9 @@ use test_r::{inherit_test_dep, test, timeout};
 
 inherit_test_dep!(WorkerExecutorTestDependencies);
 inherit_test_dep!(LastUniqueId);
+inherit_test_dep!(UpdateV2);
+inherit_test_dep!(UpdateV3);
+inherit_test_dep!(UpdateV4);
 inherit_test_dep!(
     #[tagged_as("agent_update_v1")]
     PrecompiledComponent
@@ -68,6 +71,7 @@ async fn automatic_update_promotes_snapshot_from_previous_revision(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_update_v1")] agent_update_v1: &PrecompiledComponent,
+    v2: &UpdateV2,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let ExecutorTest {
@@ -104,7 +108,7 @@ async fn automatic_update_promotes_snapshot_from_previous_revision(
     let snapshots_before_update = snapshot_records(&executor, &worker_id).await?;
     assert!(snapshots_before_update > 0);
 
-    let updated_component = executor.update_component(&component.id, V2).await?;
+    let updated_component = executor.update_component(&component.id, v2.0).await?;
     executor
         .auto_update_worker(&worker_id, updated_component.revision, false)
         .await?;
@@ -144,6 +148,7 @@ async fn snapshot_after_auto_update_recovers_with_updated_component_context(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_update_v1")] agent_update_v1: &PrecompiledComponent,
+    v2: &UpdateV2,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let ExecutorTest {
@@ -162,7 +167,7 @@ async fn snapshot_after_auto_update_recovers_with_updated_component_context(
         worker_id,
     } = start_snapshot_update_agent(&executor, &component, HashMap::new()).await?;
 
-    let updated_component = executor.update_component(&component.id, V2).await?;
+    let updated_component = executor.update_component(&component.id, v2.0).await?;
     executor
         .auto_update_worker(&worker_id, updated_component.revision, false)
         .await?;
@@ -214,12 +219,14 @@ async fn snapshot_assisted_update_skips_pre_snapshot_history_and_replays_in_flig
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_update_v1")] agent_update_v1: &PrecompiledComponent,
+    v2: &UpdateV2,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     skips_pre_snapshot_history_and_replays_in_flight_tail(
         last_unique_id,
         deps,
         agent_update_v1,
+        v2,
         AgentFiles::Untouched,
     )
     .await
@@ -231,6 +238,7 @@ async fn snapshot_assisted_update_with_filesystem_snapshots_skips_pre_snapshot_h
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_update_v1")] agent_update_v1: &PrecompiledComponent,
+    v2: &UpdateV2,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     with_snapshot_store(|store| async move {
@@ -238,6 +246,7 @@ async fn snapshot_assisted_update_with_filesystem_snapshots_skips_pre_snapshot_h
             last_unique_id,
             deps,
             agent_update_v1,
+            v2,
             AgentFiles::Snapshotted(store),
         )
         .await
@@ -249,6 +258,7 @@ async fn skips_pre_snapshot_history_and_replays_in_flight_tail(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     agent_update_v1: &PrecompiledComponent,
+    v2: &UpdateV2,
     files: AgentFiles,
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
@@ -263,7 +273,7 @@ async fn skips_pre_snapshot_history_and_replays_in_flight_tail(
     let agent = start_snapshot_update_agent(&executor, &component, http_server.env()).await?;
 
     let update =
-        update_under_an_in_flight_tail(&executor, &mut http_server, &component, &agent, &files)
+        update_under_an_in_flight_tail(&executor, &mut http_server, &component, &agent, &files, v2)
             .await?;
 
     // Each start creates its own emulated worker service, so the restart starts the executor
@@ -312,6 +322,7 @@ async fn update_under_an_in_flight_tail(
     component: &ComponentDto,
     agent: &UpdateAgent,
     files: &AgentFiles,
+    v2: &UpdateV2,
 ) -> anyhow::Result<InFlightTailUpdate> {
     let UpdateAgent {
         agent_id,
@@ -352,7 +363,7 @@ async fn update_under_an_in_flight_tail(
     if files.snapshotted() {
         assert!(selected_record < last_start_of(executor, worker_id, "write_file").await?);
     }
-    let updated_component = executor.update_component(&component.id, V2).await?;
+    let updated_component = executor.update_component(&component.id, v2.0).await?;
 
     let mut control = http_server.f1_control(900).await;
     let invocation = executor.spawn_invoke_and_await(
@@ -556,12 +567,14 @@ async fn automatic_snapshot_assisted_rejects_agent_mode_change(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_update_v1")] agent_update_v1: &PrecompiledComponent,
+    v3: &UpdateV3,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     assert_automatic_update_rejects_agent_mode_change(
         last_unique_id,
         deps,
         agent_update_v1,
+        v3,
         EVERY_INVOCATION,
     )
     .await
@@ -574,6 +587,7 @@ async fn snapshot_assisted_replay_mismatch_fails_once_and_preserves_source(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_update_v1")] agent_update_v1: &PrecompiledComponent,
+    v2: &UpdateV2,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let ExecutorTest {
@@ -606,7 +620,7 @@ async fn snapshot_assisted_replay_mismatch_fails_once_and_preserves_source(
         .await?;
     assert_eq!(source_value, 1);
 
-    let updated_component = executor.update_component(&component.id, V2).await?;
+    let updated_component = executor.update_component(&component.id, v2.0).await?;
     executor
         .auto_update_worker(&worker_id, updated_component.revision, false)
         .await?;
@@ -658,6 +672,7 @@ async fn assert_snapshot_assisted_suffix_failure(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     agent_update_v1: &PrecompiledComponent,
+    v2: &UpdateV2,
     failure: SnapshotAssistedSuffixFailure,
     files: AgentFiles,
 ) -> anyhow::Result<()> {
@@ -715,7 +730,7 @@ async fn assert_snapshot_assisted_suffix_failure(
         .reject_record_after(&executor, &worker_id, function)
         .await?;
 
-    let updated_component = executor.update_component(&component.id, V2).await?;
+    let updated_component = executor.update_component(&component.id, v2.0).await?;
     executor
         .auto_update_worker(&worker_id, updated_component.revision, false)
         .await?;
@@ -793,12 +808,14 @@ async fn snapshot_assisted_host_call_divergence_preserves_source(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_update_v1")] agent_update_v1: &PrecompiledComponent,
+    v2: &UpdateV2,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     assert_snapshot_assisted_suffix_failure(
         last_unique_id,
         deps,
         agent_update_v1,
+        v2,
         SnapshotAssistedSuffixFailure::HostCallDivergence,
         AgentFiles::Untouched,
     )
@@ -811,6 +828,7 @@ async fn snapshot_assisted_host_call_divergence_with_filesystem_snapshots_preser
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_update_v1")] agent_update_v1: &PrecompiledComponent,
+    v2: &UpdateV2,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     with_snapshot_store(|store| async move {
@@ -818,6 +836,7 @@ async fn snapshot_assisted_host_call_divergence_with_filesystem_snapshots_preser
             last_unique_id,
             deps,
             agent_update_v1,
+            v2,
             SnapshotAssistedSuffixFailure::HostCallDivergence,
             AgentFiles::Snapshotted(store),
         )
@@ -832,12 +851,14 @@ async fn snapshot_assisted_guest_trap_preserves_source(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_update_v1")] agent_update_v1: &PrecompiledComponent,
+    v2: &UpdateV2,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     assert_snapshot_assisted_suffix_failure(
         last_unique_id,
         deps,
         agent_update_v1,
+        v2,
         SnapshotAssistedSuffixFailure::Trap,
         AgentFiles::Untouched,
     )
@@ -850,12 +871,14 @@ async fn snapshot_assisted_guest_exit_preserves_source(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_update_v1")] agent_update_v1: &PrecompiledComponent,
+    v2: &UpdateV2,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     assert_snapshot_assisted_suffix_failure(
         last_unique_id,
         deps,
         agent_update_v1,
+        v2,
         SnapshotAssistedSuffixFailure::Exit,
         AgentFiles::Untouched,
     )
@@ -868,6 +891,8 @@ async fn snapshot_assisted_schema_rejection_fails_once_and_allows_later_update(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_update_v1")] agent_update_v1: &PrecompiledComponent,
+    v2: &UpdateV2,
+    v4: &UpdateV4,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let ExecutorTest {
@@ -893,7 +918,7 @@ async fn snapshot_assisted_schema_rejection_fails_once_and_allows_later_update(
         .await?;
 
     // A target that rejects the snapshot fails the update once, at the source revision.
-    let rejecting = executor.update_component(&component.id, V4).await?;
+    let rejecting = executor.update_component(&component.id, v4.0).await?;
     executor
         .auto_update_worker(&worker_id, rejecting.revision, false)
         .await?;
@@ -910,7 +935,7 @@ async fn snapshot_assisted_schema_rejection_fails_once_and_allows_later_update(
     );
 
     // A later compatible update succeeds.
-    let compatible = executor.update_component(&component.id, V2).await?;
+    let compatible = executor.update_component(&component.id, v2.0).await?;
     executor
         .auto_update_worker(&worker_id, compatible.revision, false)
         .await?;
@@ -933,6 +958,7 @@ async fn snapshot_assisted_payload_download_failure_retries_the_same_record(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_update_v1")] agent_update_v1: &PrecompiledComponent,
+    v2: &UpdateV2,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
@@ -941,7 +967,7 @@ async fn snapshot_assisted_payload_download_failure_retries_the_same_record(
         default_snapshotting: EVERY_SECOND_INVOCATION,
         ..Default::default()
     };
-    let executor = start_customized(deps, &context, None, None, None, None, Some(config)).await?;
+    let executor = start_with_oplog_config(deps, &context, Some(config)).await?;
     let component = executor
         .component_dep(&context.default_environment_id, agent_update_v1)
         .store()
@@ -963,7 +989,7 @@ async fn snapshot_assisted_payload_download_failure_retries_the_same_record(
         .await?;
     executor.fail_snapshot_download_once(&worker_id.agent_id, snapshot_index);
 
-    let updated_component = executor.update_component(&component.id, V2).await?;
+    let updated_component = executor.update_component(&component.id, v2.0).await?;
     executor
         .auto_update_worker(&worker_id, updated_component.revision, false)
         .await?;
@@ -995,6 +1021,7 @@ async fn snapshot_assisted_missing_payload_fails_the_update_once(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_update_v1")] agent_update_v1: &PrecompiledComponent,
+    v2: &UpdateV2,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
@@ -1003,7 +1030,7 @@ async fn snapshot_assisted_missing_payload_fails_the_update_once(
         default_snapshotting: EVERY_SECOND_INVOCATION,
         ..Default::default()
     };
-    let executor = start_customized(deps, &context, None, None, None, None, Some(config)).await?;
+    let executor = start_with_oplog_config(deps, &context, Some(config)).await?;
     let component = executor
         .component_dep(&context.default_environment_id, agent_update_v1)
         .store()
@@ -1025,7 +1052,7 @@ async fn snapshot_assisted_missing_payload_fails_the_update_once(
         .await?;
     executor.lose_snapshot_payload(&worker_id.agent_id, snapshot_index);
 
-    let updated_component = executor.update_component(&component.id, V2).await?;
+    let updated_component = executor.update_component(&component.id, v2.0).await?;
     executor
         .auto_update_worker(&worker_id, updated_component.revision, false)
         .await?;
@@ -1066,6 +1093,7 @@ async fn automatic_update_contract_is_strict(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_update_v1")] agent_update_v1: &PrecompiledComponent,
+    v2: &UpdateV2,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let ExecutorTest {
@@ -1090,7 +1118,7 @@ async fn automatic_update_contract_is_strict(
         .wait_for_snapshot_after(&worker_id, OplogIndex::INITIAL, SETTLE_TIMEOUT)
         .await?;
 
-    let target = executor.update_component(&component.id, V2).await?;
+    let target = executor.update_component(&component.id, v2.0).await?;
     executor
         .auto_update_worker(&worker_id, target.revision, false)
         .await?;
@@ -1115,6 +1143,7 @@ async fn manual_update_contract_keeps_the_in_flight_call(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_update_v1")] agent_update_v1: &PrecompiledComponent,
+    v2: &UpdateV2,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
@@ -1128,7 +1157,7 @@ async fn manual_update_contract_keeps_the_in_flight_call(
         agent_id,
         worker_id,
     } = start_snapshot_update_agent(&executor, &component, http_server.env()).await?;
-    let target = executor.update_component(&component.id, V2).await?;
+    let target = executor.update_component(&component.id, v2.0).await?;
 
     let mut control = http_server.f1_control(700).await;
     let invocation = executor.spawn_invoke_and_await(
@@ -1169,12 +1198,14 @@ async fn snapshot_assisted_restart_before_attempt_and_later_update_modes_succeed
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_update_v1")] agent_update_v1: &PrecompiledComponent,
+    v2: &UpdateV2,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     restart_before_attempt_and_later_update_modes_succeed(
         last_unique_id,
         deps,
         agent_update_v1,
+        v2,
         AgentFiles::Untouched,
     )
     .await
@@ -1186,6 +1217,7 @@ async fn snapshot_assisted_restart_before_attempt_and_later_update_modes_with_fi
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_update_v1")] agent_update_v1: &PrecompiledComponent,
+    v2: &UpdateV2,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     with_snapshot_store(|store| async move {
@@ -1194,6 +1226,7 @@ async fn snapshot_assisted_restart_before_attempt_and_later_update_modes_with_fi
             last_unique_id,
             deps,
             agent_update_v1,
+            v2,
             AgentFiles::Snapshotted(store),
         )
         .await
@@ -1205,6 +1238,7 @@ async fn restart_before_attempt_and_later_update_modes_succeed(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     agent_update_v1: &PrecompiledComponent,
+    v2: &UpdateV2,
     files: AgentFiles,
 ) -> anyhow::Result<()> {
     let ExecutorTest {
@@ -1231,7 +1265,7 @@ async fn restart_before_attempt_and_later_update_modes_succeed(
         data_value!(901u64),
     );
     interrupt_held_invocation(&executor, &agent.worker_id, control, invocation).await?;
-    let assisted = admit_an_assisted_update(&executor, &component, &agent.worker_id).await?;
+    let assisted = admit_an_assisted_update(&executor, &component, &agent.worker_id, v2).await?;
 
     let executor = executor.restart(Teardown::Drop).await?;
     assert_the_admitted_update_succeeds_after_the_restart(
@@ -1241,7 +1275,7 @@ async fn restart_before_attempt_and_later_update_modes_succeed(
         snapshot_index,
     )
     .await?;
-    let manual = later_update_modes_succeed(&executor, &component, &agent).await?;
+    let manual = later_update_modes_succeed(&executor, &component, &agent, v2).await?;
 
     // The admission and the strategy entry of the first update, and the queued manual update
     // and its `PendingUpdate`, each name their own requester.
@@ -1311,8 +1345,9 @@ async fn admit_an_assisted_update(
     executor: &TestWorkerExecutor,
     component: &ComponentDto,
     worker_id: &OwnedAgentId,
+    v2: &UpdateV2,
 ) -> anyhow::Result<AdmittedUpdate> {
-    let target = executor.update_component(&component.id, V2).await?;
+    let target = executor.update_component(&component.id, v2.0).await?;
     // The strategy entry of this update is written after the restart: it must still name the
     // requester of the admission.
     let requester = callers::account(AccountId::new());
@@ -1370,12 +1405,13 @@ async fn later_update_modes_succeed(
     executor: &TestWorkerExecutor,
     component: &ComponentDto,
     agent: &UpdateAgent,
+    v2: &UpdateV2,
 ) -> anyhow::Result<AdmittedUpdate> {
     let UpdateAgent {
         agent_id,
         worker_id,
     } = agent;
-    let automatic_without_new_snapshot = executor.update_component(&component.id, V2).await?;
+    let automatic_without_new_snapshot = executor.update_component(&component.id, v2.0).await?;
     executor
         .auto_update_worker(worker_id, automatic_without_new_snapshot.revision, false)
         .await?;
@@ -1387,7 +1423,7 @@ async fn later_update_modes_succeed(
         )
         .await?;
 
-    let manual = executor.update_component(&component.id, V2).await?;
+    let manual = executor.update_component(&component.id, v2.0).await?;
     let manual_requester = callers::account(AccountId::new());
     let manual_attempt = executor
         .update_worker_as_caller(
@@ -1416,7 +1452,7 @@ async fn later_update_modes_succeed(
         .wait_for_snapshot_after(worker_id, before_snapshot, SETTLE_TIMEOUT)
         .await?;
 
-    let assisted_again = executor.update_component(&component.id, V2).await?;
+    let assisted_again = executor.update_component(&component.id, v2.0).await?;
     executor
         .auto_update_worker(worker_id, assisted_again.revision, false)
         .await?;
@@ -1440,6 +1476,7 @@ async fn queued_automatic_targets_select_strategy_when_each_reaches_queue_head(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_update_v1")] agent_update_v1: &PrecompiledComponent,
+    v2: &UpdateV2,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let ExecutorTest {
@@ -1474,8 +1511,8 @@ async fn queued_automatic_targets_select_strategy_when_each_reaches_queue_head(
     );
     interrupt_held_invocation(&executor, &worker_id, control, invocation).await?;
 
-    let revision_two = executor.update_component(&component.id, V2).await?;
-    let revision_three = executor.update_component(&component.id, V2).await?;
+    let revision_two = executor.update_component(&component.id, v2.0).await?;
+    let revision_three = executor.update_component(&component.id, v2.0).await?;
     // Two accounts each queue one update. The executor writes the strategy entry of each when it
     // reaches the head of the queue, with the requester of that update's own admission.
     let first_requester = callers::account(AccountId::new());
@@ -1553,12 +1590,14 @@ async fn snapshot_assisted_revert_retries_retained_successful_and_failed_request
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_update_v1")] agent_update_v1: &PrecompiledComponent,
+    v2: &UpdateV2,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     revert_retries_the_retained_request(
         last_unique_id,
         deps,
         agent_update_v1,
+        v2,
         AgentFiles::Untouched,
         true,
     )
@@ -1571,12 +1610,14 @@ async fn snapshot_assisted_revert_retries_retained_successful_and_failed_request
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_update_v1")] agent_update_v1: &PrecompiledComponent,
+    v2: &UpdateV2,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     revert_retries_the_retained_request(
         last_unique_id,
         deps,
         agent_update_v1,
+        v2,
         AgentFiles::Untouched,
         false,
     )
@@ -1589,6 +1630,7 @@ async fn snapshot_assisted_revert_with_filesystem_snapshots_retries_retained_req
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_update_v1")] agent_update_v1: &PrecompiledComponent,
+    v2: &UpdateV2,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     with_snapshot_store(|store| async move {
@@ -1596,6 +1638,7 @@ async fn snapshot_assisted_revert_with_filesystem_snapshots_retries_retained_req
             last_unique_id,
             deps,
             agent_update_v1,
+            v2,
             AgentFiles::Snapshotted(store),
             true,
         )
@@ -1610,6 +1653,7 @@ async fn snapshot_assisted_revert_with_filesystem_snapshots_retries_retained_req
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_update_v1")] agent_update_v1: &PrecompiledComponent,
+    v2: &UpdateV2,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     with_snapshot_store(|store| async move {
@@ -1617,6 +1661,7 @@ async fn snapshot_assisted_revert_with_filesystem_snapshots_retries_retained_req
             last_unique_id,
             deps,
             agent_update_v1,
+            v2,
             AgentFiles::Snapshotted(store),
             false,
         )
@@ -1631,6 +1676,7 @@ async fn revert_retries_the_retained_request(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     agent_update_v1: &PrecompiledComponent,
+    v2: &UpdateV2,
     files: AgentFiles,
     succeeds: bool,
 ) -> anyhow::Result<()> {
@@ -1672,7 +1718,7 @@ async fn revert_retries_the_retained_request(
             .invoke_and_await_agent(&component, &agent_id, "pre_snapshot_value", data_value!())
             .await?;
     }
-    let target = executor.update_component(&component.id, V2).await?;
+    let target = executor.update_component(&component.id, v2.0).await?;
     executor
         .auto_update_worker(&worker_id, target.revision, false)
         .await?;
@@ -1800,6 +1846,8 @@ async fn automatic_update_does_not_fallback_after_selected_snapshot_is_rejected(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_update_v1")] agent_update_v1: &PrecompiledComponent,
+    v2: &UpdateV2,
+    v4: &UpdateV4,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let ExecutorTest {
@@ -1818,7 +1866,7 @@ async fn automatic_update_does_not_fallback_after_selected_snapshot_is_rejected(
         worker_id,
     } = start_snapshot_update_agent(&executor, &component, HashMap::new()).await?;
 
-    let revision_two = executor.update_component(&component.id, V2).await?;
+    let revision_two = executor.update_component(&component.id, v2.0).await?;
     executor
         .manual_update_worker(&worker_id, revision_two.revision, false)
         .await?;
@@ -1851,7 +1899,7 @@ async fn automatic_update_does_not_fallback_after_selected_snapshot_is_rejected(
         .count_of(|entry| matches!(entry, PublicOplogEntry::Snapshot(_)));
     assert_eq!(snapshots_after_invocation, snapshots_before_invocation + 1);
 
-    let revision_four = executor.update_component(&component.id, V4).await?;
+    let revision_four = executor.update_component(&component.id, v4.0).await?;
     executor
         .auto_update_worker(&worker_id, revision_four.revision, false)
         .await?;
@@ -1944,6 +1992,7 @@ async fn an_automatic_update_after_a_file_write_without_filesystem_snapshots_rep
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_update_v1")] agent_update_v1: &PrecompiledComponent,
+    v2: &UpdateV2,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
@@ -1965,7 +2014,7 @@ async fn an_automatic_update_after_a_file_write_without_filesystem_snapshots_rep
         })
         .try_collect::<Vec<_>>()
         .await?;
-    let updated = executor.update_component(&component.id, V2).await?;
+    let updated = executor.update_component(&component.id, v2.0).await?;
 
     executor
         .auto_update_worker(&worker_id, updated.revision, false)
@@ -2015,6 +2064,7 @@ async fn a_host_call_divergence_of_an_automatic_update_after_a_file_write_withou
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_update_v1")] agent_update_v1: &PrecompiledComponent,
+    v2: &UpdateV2,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
@@ -2031,7 +2081,7 @@ async fn a_host_call_divergence_of_an_automatic_update_after_a_file_write_withou
     executor
         .invoke_and_await_agent(&component, &agent_id, "suffix_host_value", data_value!())
         .await?;
-    let updated = executor.update_component(&component.id, V2).await?;
+    let updated = executor.update_component(&component.id, v2.0).await?;
 
     executor
         .auto_update_worker(&worker_id, updated.revision, false)
@@ -2076,6 +2126,7 @@ async fn an_automatic_update_after_a_file_write_without_filesystem_snapshots_sur
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_update_v1")] agent_update_v1: &PrecompiledComponent,
+    v2: &UpdateV2,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
@@ -2103,7 +2154,7 @@ async fn an_automatic_update_after_a_file_write_without_filesystem_snapshots_sur
     executor
         .wait_for_status(&worker_id, AgentStatus::Interrupted, STATUS_TIMEOUT)
         .await?;
-    let updated = executor.update_component(&component.id, V2).await?;
+    let updated = executor.update_component(&component.id, v2.0).await?;
     executor
         .auto_update_worker(&worker_id, updated.revision, true)
         .await?;
@@ -2141,10 +2192,17 @@ async fn a_revert_of_an_automatic_update_after_a_file_write_without_filesystem_s
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_update_v1")] agent_update_v1: &PrecompiledComponent,
+    v2: &UpdateV2,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    revert_after_a_file_write_retries_the_full_replay(last_unique_id, deps, agent_update_v1, true)
-        .await
+    revert_after_a_file_write_retries_the_full_replay(
+        last_unique_id,
+        deps,
+        agent_update_v1,
+        v2,
+        true,
+    )
+    .await
 }
 
 #[test]
@@ -2153,10 +2211,17 @@ async fn a_revert_of_an_automatic_update_after_a_file_write_without_filesystem_s
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_update_v1")] agent_update_v1: &PrecompiledComponent,
+    v2: &UpdateV2,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    revert_after_a_file_write_retries_the_full_replay(last_unique_id, deps, agent_update_v1, false)
-        .await
+    revert_after_a_file_write_retries_the_full_replay(
+        last_unique_id,
+        deps,
+        agent_update_v1,
+        v2,
+        false,
+    )
+    .await
 }
 
 /// An automatic update after a file write without filesystem snapshots that `succeeds` or
@@ -2165,6 +2230,7 @@ async fn revert_after_a_file_write_retries_the_full_replay(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     agent_update_v1: &PrecompiledComponent,
+    v2: &UpdateV2,
     succeeds: bool,
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
@@ -2186,7 +2252,7 @@ async fn revert_after_a_file_write_retries_the_full_replay(
             .invoke_and_await_agent(&component, &agent_id, "pre_snapshot_value", data_value!())
             .await?;
     }
-    let target = executor.update_component(&component.id, V2).await?;
+    let target = executor.update_component(&component.id, v2.0).await?;
     executor
         .auto_update_worker(&worker_id, target.revision, false)
         .await?;
@@ -2277,6 +2343,7 @@ async fn a_snapshot_the_target_cannot_load_makes_the_next_request_of_the_same_up
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_update_v1")] agent_update_v1: &PrecompiledComponent,
+    v2: &UpdateV2,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let ExecutorTest {
@@ -2304,7 +2371,7 @@ async fn a_snapshot_the_target_cannot_load_makes_the_next_request_of_the_same_up
     executor
         .return_empty_snapshot_payload(&worker_id.agent_id, snapshot_index)
         .await?;
-    let target = executor.update_component(&component.id, V2).await?;
+    let target = executor.update_component(&component.id, v2.0).await?;
 
     executor
         .auto_update_worker(&worker_id, target.revision, false)
@@ -2355,6 +2422,8 @@ async fn an_automatic_update_from_a_promoted_snapshot_that_the_target_cannot_loa
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_update_v1")] agent_update_v1: &PrecompiledComponent,
+    v2: &UpdateV2,
+    v4: &UpdateV4,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let ExecutorTest {
@@ -2378,14 +2447,14 @@ async fn an_automatic_update_from_a_promoted_snapshot_that_the_target_cannot_loa
     executor
         .wait_for_snapshot_after(&worker_id, OplogIndex::INITIAL, SETTLE_TIMEOUT)
         .await?;
-    let assisted = executor.update_component(&component.id, V2).await?;
+    let assisted = executor.update_component(&component.id, v2.0).await?;
     executor
         .auto_update_worker(&worker_id, assisted.revision, false)
         .await?;
     executor
         .wait_for_update_counts(&worker_id, ONE_SUCCEEDED, SETTLE_TIMEOUT)
         .await?;
-    let rejecting = executor.update_component(&component.id, V4).await?;
+    let rejecting = executor.update_component(&component.id, v4.0).await?;
 
     executor
         .auto_update_worker(&worker_id, rejecting.revision, false)

@@ -2965,6 +2965,53 @@ async fn check_p3_zero_sleep_after_recovery(
     Ok(())
 }
 
+async fn ephemeral_promise_awaited_in_turns(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    host_api_tests: &PrecompiledComponent,
+) -> anyhow::Result<Vec<u8>> {
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start_with_overrides(
+        deps,
+        last_unique_id,
+        host_api_tests,
+        TestExecutorOverrides::configured(|config| {
+            config.suspend.ephemeral_max_sleep = EPHEMERAL_PROMISE_CAP;
+        }),
+    )
+    .await?;
+    // Four 1 s turns outlast the 3 s cap only if a turn's wait outlives the turn.
+    executor
+        .invoke_and_await_typed(
+            &component,
+            &agent_key!("EphemeralPromise", "turns"),
+            "await_promise_in_turns",
+            data_value!(4u32, 1000u64, true),
+        )
+        .await
+}
+
+const EPHEMERAL_PROMISE_CAP: Duration = Duration::from_secs(3);
+
+#[test]
+#[tracing::instrument]
+#[timeout("2m")]
+async fn ephemeral_promise_cap_counts_from_the_guests_latest_wait(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    // The guest leaves each turn's wait running, as a JavaScript guest does: it cannot cancel
+    // an import. The first wait must not trap while the guest keeps awaiting again.
+    let result = ephemeral_promise_awaited_in_turns(last_unique_id, deps, host_api_tests).await?;
+    assert_eq!(result, vec![7, 7]);
+    Ok(())
+}
+
 #[test]
 #[tracing::instrument]
 async fn p3_sleep_suspends_and_resumes(

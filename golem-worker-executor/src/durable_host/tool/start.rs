@@ -64,7 +64,7 @@ pub(super) async fn schedule<U: Send + 'static, Ctx: WorkerCtx>(
     command_path: Vec<String>,
     input: TypedSchemaValue,
 ) -> anyhow::Result<Result<Resource<InvocationEntry>, WitRpcError>> {
-    let scheduled_time: SerializableDateTime = scheduled_time.into();
+    let scheduled_time = crate::wasi_oplog::time::record_instant(scheduled_time);
     start::<U, Ctx, GolemToolRpcSchedule>(
         accessor,
         this,

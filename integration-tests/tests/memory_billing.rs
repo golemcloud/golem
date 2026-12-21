@@ -21,8 +21,10 @@ mod tests {
     use golem_common::model::account::{AccountRevision, AccountSetPlan};
     use golem_common::model::account_usage::{AccountUsageMetrics, BYTE_SECONDS_PER_GB_MONTH};
     use golem_common::model::component::{AgentFilePermissions, CanonicalFilePath};
-    use golem_common::tracing::{TracingConfig, init_tracing_with_default_debug_env_filter};
     use golem_common::{agent_key, data_value};
+    use golem_service_support::tracing::{
+        TracingConfig, init_tracing_with_default_debug_env_filter,
+    };
     use golem_test_framework::config::dsl_impl::TestUserContext;
     use golem_test_framework::config::{
         EnvBasedTestDependencies, EnvBasedTestDependenciesConfig, TestDependencies,

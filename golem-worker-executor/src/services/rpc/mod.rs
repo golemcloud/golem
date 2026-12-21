@@ -681,7 +681,7 @@ impl RpcError {
                 crate::durable_host::tool::project_tool_error(*error, ctx)
             }
             RpcError::RemoteAgentError { error } => {
-                match golem_common::schema::agent::wit::encode_agent_error(&error) {
+                match golem_component_host::agent::encode_agent_error(&error) {
                     Ok(error) => WitRpcError::RemoteAgentError(error),
                     Err(err) => WitRpcError::RemoteInternalError(format!(
                         "Failed to encode remote agent error: {err}"

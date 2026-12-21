@@ -216,7 +216,6 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
         D: HasData + ?Sized,
         Ctx: WorkerCtx,
     {
-        self.ensure_accessor_terminal_supported("cancel_access")?;
         let function_type = self.retry.function_type().clone();
         if self.is_live() {
             if self.state.is_recorded_execution() {
@@ -271,8 +270,6 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
             self.abandon_for_trap();
             return Err(err);
         }
-        self.ensure_accessor_terminal_supported("cancel_access_deferred")
-            .map_err(|source| TerminalCallError::new(source, context))?;
         let (replay, released) = self
             .take_replay_call()
             .map_err(|source| TerminalCallError::new(source, context))?

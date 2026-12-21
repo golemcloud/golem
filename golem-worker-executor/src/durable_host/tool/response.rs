@@ -58,7 +58,7 @@ pub(crate) fn project_tool_error<Ctx: WorkerCtx>(
         SerializableToolError::CustomError(value) => {
             match encode_typed_tool_value(&value.payload, ctx) {
                 Ok(payload) => {
-                    ToolError::CustomError(golem_common::schema::wit::wire::CustomToolError {
+                    ToolError::CustomError(golem_schema::schema::wit::wire::CustomToolError {
                         name: value.name,
                         payload,
                     })

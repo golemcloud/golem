@@ -50,7 +50,7 @@ use golem_common::model::oplog::payload::{
 };
 use golem_common::model::oplog::{AttributeMap, DurableFunctionType, SpanKind, SpanStarted};
 use golem_common::model::{AgentId, OwnedAgentId};
-use golem_common::schema::agent::bindings::golem::agent::common::TypedAgentConfigValue;
+use golem_component_host::bindings::golem::agent::common::TypedAgentConfigValue;
 use golem_schema::schema::wit::PermissionCardHandleRep;
 use golem_schema::schema::wit::decode_typed_rejecting_quota_with;
 use golem_schema::schema::wit::wire as core_wire;
@@ -269,7 +269,7 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostWasmRpcWithStore<U> for HasSelf<Dura
         })?;
         Ok(Ok(Created {
             client,
-            agent_id: creation.agent_id.into(),
+            agent_id: golem_component_host::agent::encode_agent_id(creation.agent_id),
         }))
     }
 
@@ -319,7 +319,9 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostWasmRpcWithStore<U> for HasSelf<Dura
                     ),
                 )))
             } else {
-                Ok(payload.remote_agent_id.agent_id.into())
+                Ok(golem_component_host::agent::encode_agent_id(
+                    payload.remote_agent_id.agent_id,
+                ))
             })
         })
     }
@@ -387,7 +389,7 @@ async fn replayed_creation<U: Send + 'static, Ctx: WorkerCtx>(
     })?;
     Ok(Ok(Created {
         client,
-        agent_id: agent_id.into(),
+        agent_id: golem_component_host::agent::encode_agent_id(agent_id),
     }))
 }
 

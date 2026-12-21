@@ -259,11 +259,6 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
             ));
         }
         DurabilityHost::observe_function_call(ctx, Pair::INTERFACE, Pair::FUNCTION);
-        if !is_accessor_supported_function_type(&function_type) {
-            return Err(WorkerExecutorError::runtime(format!(
-                "p3 accessor durable call path supports only ReadLocal/WriteLocal/ReadRemote/WriteRemote, got {function_type:?}"
-            )));
-        }
         if is_write_side_effect_for_access(&function_type)
             && let Err(GolemSpecificWasmTrap::WorkerReadOnlyViolation {
                 method,

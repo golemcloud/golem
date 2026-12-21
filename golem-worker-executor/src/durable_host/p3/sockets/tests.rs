@@ -14,12 +14,13 @@
 
 use super::*;
 use crate::durable_host::HostFailureKind;
+use crate::wasi_oplog::sockets as wire;
 use golem_common::model::oplog::host_functions::{
     P3SocketsTypesUdpSocketReceive, P3SocketsTypesUdpSocketSend,
 };
 use golem_common::model::oplog::types::{
-    SerializableIpAddress, SerializableIpAddresses, SerializableP3IpNameLookupError,
-    SerializableP3IpSocketAddress, SerializableP3SocketErrorCode, SerializableP3UdpDatagram,
+    SerializableIpAddress, SerializableP3IpNameLookupError, SerializableP3IpSocketAddress,
+    SerializableP3UdpDatagram,
 };
 use golem_common::model::oplog::{
     HostPayloadPair, HostRequest, HostRequestNoInput, HostRequestP3SocketsUdpSend, HostResponse,
@@ -38,8 +39,8 @@ fn p3_ip_name_lookup_address_payload_mapping_roundtrips() {
     let ipv4 = types::IpAddress::Ipv4((127, 0, 0, 1));
     let ipv6 = types::IpAddress::Ipv6((0, 0, 0, 0, 0, 0, 0, 1));
 
-    let serialized = SerializableIpAddresses::from(vec![ipv4, ipv6]);
-    let replayed = Vec::<types::IpAddress>::from(serialized);
+    let serialized = wire::record_p3_ips(vec![ipv4, ipv6]);
+    let replayed = wire::replay_p3_ips(serialized);
 
     assert_p3_ip_address_eq(replayed[0], ipv4);
     assert_p3_ip_address_eq(replayed[1], ipv6);
@@ -99,8 +100,8 @@ fn p3_ip_name_lookup_error_classification_matches_p2_semantics() {
 #[test]
 fn p3_ip_name_lookup_other_error_payload_mapping_preserves_message() {
     let error = ip_name_lookup::ErrorCode::Other(Some("resolver said no".to_string()));
-    let serialized = SerializableP3IpNameLookupError::from(error);
-    let replayed = ip_name_lookup::ErrorCode::from(serialized);
+    let serialized = wire::record_lookup_error(error);
+    let replayed = wire::replay_lookup_error(serialized);
 
     match replayed {
         ip_name_lookup::ErrorCode::Other(Some(message)) => {
@@ -131,8 +132,8 @@ fn p3_socket_error_payload_mapping_roundtrips_named_codes() {
 #[test]
 fn p3_socket_other_error_payload_mapping_preserves_message() {
     let error = types::ErrorCode::Other(Some("socket said no".to_string()));
-    let serialized = SerializableP3SocketErrorCode::from(error);
-    let replayed = types::ErrorCode::from(serialized);
+    let serialized = wire::record_p3_socket_code(error);
+    let replayed = wire::replay_p3_socket_code(serialized);
 
     match replayed {
         types::ErrorCode::Other(Some(message)) => assert_eq!(message, "socket said no"),
@@ -147,8 +148,8 @@ fn p3_udp_socket_address_payload_mapping_roundtrips_ipv4() {
         address: (127, 0, 0, 1),
     });
 
-    let serialized = SerializableP3IpSocketAddress::from(address);
-    let replayed = types::IpSocketAddress::from(serialized);
+    let serialized = wire::record_p3_address(address);
+    let replayed = wire::replay_p3_address(serialized);
 
     assert_p3_socket_address_eq(replayed, address);
 }
@@ -162,8 +163,8 @@ fn p3_udp_socket_address_payload_mapping_roundtrips_ipv6() {
         scope_id: 78,
     });
 
-    let serialized = SerializableP3IpSocketAddress::from(address);
-    let replayed = types::IpSocketAddress::from(serialized);
+    let serialized = wire::record_p3_address(address);
+    let replayed = wire::replay_p3_address(serialized);
 
     assert_p3_socket_address_eq(replayed, address);
 }
@@ -318,15 +319,15 @@ where
 
 fn assert_p3_ip_name_lookup_error_roundtrip(error: ip_name_lookup::ErrorCode) {
     let expected = format!("{error:?}");
-    let serialized = SerializableP3IpNameLookupError::from(error);
-    let replayed = ip_name_lookup::ErrorCode::from(serialized);
+    let serialized = wire::record_lookup_error(error);
+    let replayed = wire::replay_lookup_error(serialized);
     assert_eq!(format!("{replayed:?}"), expected);
 }
 
 fn assert_p3_socket_error_roundtrip(error: types::ErrorCode) {
     let expected = format!("{error:?}");
-    let serialized = SerializableP3SocketErrorCode::from(error);
-    let replayed = types::ErrorCode::from(serialized);
+    let serialized = wire::record_p3_socket_code(error);
+    let replayed = wire::replay_p3_socket_code(serialized);
     assert_eq!(format!("{replayed:?}"), expected);
 }
 

@@ -71,7 +71,9 @@ impl<Ctx: WorkerCtx> HostInvocation for DurableWorkerCtx<Ctx> {
         self.observe_function_call("golem::rpc::invocation", "get");
         let owner = match id.owner {
             core_wire::InvocationOwner::Agent(agent_id) => {
-                golem_common::model::InvocationOwner::Agent(agent_id.into())
+                golem_common::model::InvocationOwner::Agent(
+                    golem_component_host::agent::decode_agent_id(agent_id),
+                )
             }
             core_wire::InvocationOwner::Tool(tool) => golem_common::model::InvocationOwner::Tool(
                 tool.parse().map_err(anyhow::Error::msg)?,
@@ -302,7 +304,9 @@ pub fn wire_invocation_id(id: &OwnedInvocationId) -> core_wire::InvocationId {
     core_wire::InvocationId {
         owner: match id.owner() {
             golem_common::model::InvocationOwner::Agent(agent) => {
-                core_wire::InvocationOwner::Agent((*agent).into())
+                core_wire::InvocationOwner::Agent(golem_component_host::agent::encode_agent_id(
+                    *agent,
+                ))
             }
             golem_common::model::InvocationOwner::Tool(tool) => {
                 core_wire::InvocationOwner::Tool(tool.to_string())

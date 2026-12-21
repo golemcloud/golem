@@ -391,7 +391,7 @@ fn deserialize_write_admission(
     match result {
         Ok(()) => Ok(Ok(())),
         Err(SerializableP3FileSystemError::ErrorCode(error)) => {
-            Ok(Err(types::ErrorCode::from(error)))
+            Ok(Err(crate::wasi_oplog::filesystem::replay_p3_fs_code(error)))
         }
         Err(SerializableP3FileSystemError::Generic(error)) => Err(wasmtime::Error::msg(error)),
     }

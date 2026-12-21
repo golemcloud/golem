@@ -24,15 +24,15 @@ use super::{
     StreamCancellationRequest, StreamEndpointSide, StreamInvocationId, StreamItemsPayload,
     StreamRegistrationCoordinate, StreamRegistrationInvocation, StreamResumeCursor,
     StreamResumeOperation, StreamRootKind, StreamSession, StreamSessionMapping, StreamSourceKind,
-    StreamTerminal, StreamTerminalAuthor, StreamValuePathStep, ToolByteStreamRole,
-    ToolInvocationInput, ToolInvocationOutput, TransportStreamId, WorkerExecutorError,
-    decode_recursive_stream_value, decode_recursive_stream_value_with_schema,
-    durable_stream_mapping_from_proto, durable_stream_mapping_to_proto,
-    encode_recursive_stream_value_with_schema, invocation_request, invocation_response,
-    schema_fingerprint_v1,
+    StreamTerminal, StreamTerminalAuthor, ToolByteStreamRole, ToolInvocationInput,
+    ToolInvocationOutput, TransportStreamId, WorkerExecutorError, decode_recursive_stream_value,
+    decode_recursive_stream_value_with_schema, durable_stream_mapping_from_proto,
+    durable_stream_mapping_to_proto, encode_recursive_stream_value_with_schema, invocation_request,
+    invocation_response, schema_fingerprint_v1,
 };
 use crate::services::oplog::{OplogReadError, OplogReadSource, UnreadableOplog};
 use golem_common::model::caller::Caller;
+use golem_common::schema::streaming::input_stream_element_schema;
 
 /// The only detached streaming start is executor-produced trigger stdin. Public callers
 /// cannot turn an arbitrary Schedule request into a live attachment session.
@@ -418,7 +418,7 @@ pub(crate) fn build_durable_streaming_request<'a>(
         |stream, path| {
             let transport_stream_id = stream
                 .with_host_endpoint::<TransportStreamId, _>(|stream_id| stream_id.0)?;
-            let element = stream_element_schema(graph, &input_root, path)?;
+            let element = input_stream_element_schema(graph, &input_root, path)?;
             let element_schema_fingerprint = schema_fingerprint_v1(graph, element)
                 .map_err(|error| error.to_string())?;
             input_element_types.push((
@@ -584,7 +584,7 @@ pub(crate) fn build_durable_streaming_request<'a>(
                         component_revision,
                         element_schema_fingerprint: schema_fingerprint_v1(
                             early_output.graph(),
-                            stream_element_schema(
+                            input_stream_element_schema(
                                 early_output.graph(),
                                 early_output.root_type(),
                                 path,
@@ -729,7 +729,7 @@ fn decode_prepared_input(
                 .ok_or_else(|| {
                     "persisted canonical input references an unmapped stream".to_string()
                 })?;
-            let element = stream_element_schema(&graph, &input_root, path)?;
+            let element = input_stream_element_schema(&graph, &input_root, path)?;
             input_element_types.push((
                 mapping.transport_stream_id,
                 element.cloned().unwrap_or_else(SchemaType::u8),
@@ -922,82 +922,6 @@ pub(super) fn require_expected_callee_fingerprint(
         return Err(WorkerExecutorError::worker_not_found(*agent_id));
     }
     Ok(())
-}
-
-pub(crate) fn stream_element_schema<'a>(
-    graph: &'a SchemaGraph,
-    root: &'a SchemaType,
-    path: &[StreamValuePathStep],
-) -> Result<Option<&'a SchemaType>, String> {
-    let mut current = root;
-    for step in path {
-        current = graph
-            .resolve_ref(current)
-            .map_err(|error| error.to_string())?;
-        current = match (step, current) {
-            (StreamValuePathStep::RecordField(index), SchemaType::Record { fields, .. }) => {
-                &fields
-                    .get(*index as usize)
-                    .ok_or_else(|| "stream record path is out of range".to_string())?
-                    .body
-            }
-            (StreamValuePathStep::VariantCasePayload(index), SchemaType::Variant { cases, .. }) => {
-                cases
-                    .get(*index as usize)
-                    .and_then(|case| case.payload.as_ref())
-                    .ok_or_else(|| "stream variant path has no payload".to_string())?
-            }
-            (StreamValuePathStep::TupleElement(index), SchemaType::Tuple { elements, .. }) => {
-                elements
-                    .get(*index as usize)
-                    .ok_or_else(|| "stream tuple path is out of range".to_string())?
-            }
-            (StreamValuePathStep::ListElement(_), SchemaType::List { element, .. })
-            | (StreamValuePathStep::FixedListElement(_), SchemaType::FixedList { element, .. }) => {
-                element
-            }
-            (
-                StreamValuePathStep::MapEntry {
-                    side: golem_common::model::durable_stream::StreamMapSide::Key,
-                    ..
-                },
-                SchemaType::Map { key, .. },
-            ) => key,
-            (
-                StreamValuePathStep::MapEntry {
-                    side: golem_common::model::durable_stream::StreamMapSide::Value,
-                    ..
-                },
-                SchemaType::Map { value, .. },
-            ) => value,
-            (StreamValuePathStep::OptionSome, SchemaType::Option { inner, .. }) => inner,
-            (StreamValuePathStep::ResultOk, SchemaType::Result { spec, .. }) => spec
-                .ok
-                .as_deref()
-                .ok_or_else(|| "stream result ok path has no payload".to_string())?,
-            (StreamValuePathStep::ResultErr, SchemaType::Result { spec, .. }) => spec
-                .err
-                .as_deref()
-                .ok_or_else(|| "stream result error path has no payload".to_string())?,
-            (StreamValuePathStep::UnionBranch(index), SchemaType::Union { spec, .. }) => {
-                &spec
-                    .branches
-                    .get(*index as usize)
-                    .ok_or_else(|| "stream union path is out of range".to_string())?
-                    .body
-            }
-            _ => {
-                return Err("stream value path does not match the pinned input schema".to_string());
-            }
-        };
-    }
-    match graph
-        .resolve_ref(current)
-        .map_err(|error| error.to_string())?
-    {
-        SchemaType::Stream { inner, .. } => Ok(inner.as_deref()),
-        _ => Err("stream reference is not at a stream node in the pinned input schema".to_string()),
-    }
 }
 
 fn replace_streams_for_persistence(invocation: AgentInvocation) -> AgentInvocation {

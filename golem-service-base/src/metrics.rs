@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use golem_common::golem_version;
-use golem_common::metrics::catalog;
+use golem_service_support::metrics::catalog;
 use prometheus::IntGaugeVec;
 use std::sync::LazyLock;
 
@@ -25,7 +25,7 @@ pub fn record_build_info() {
 }
 
 pub mod storage {
-    use golem_common::metrics::catalog;
+    use golem_service_support::metrics::catalog;
     use lazy_static::lazy_static;
     use prometheus::*;
 
@@ -88,7 +88,7 @@ pub mod grpc {
 
     use std::time::Duration;
 
-    use golem_common::metrics::catalog;
+    use golem_service_support::metrics::catalog;
     use lazy_static::lazy_static;
     use prometheus::*;
 
@@ -126,7 +126,7 @@ pub mod tls {
 
     use std::time::SystemTime;
 
-    use golem_common::metrics::catalog;
+    use golem_service_support::metrics::catalog;
     use lazy_static::lazy_static;
     use prometheus::*;
 
@@ -153,7 +153,7 @@ pub mod tls {
 }
 
 pub mod authorization {
-    use golem_common::metrics::catalog;
+    use golem_service_support::metrics::catalog;
     use lazy_static::lazy_static;
     use prometheus::*;
 

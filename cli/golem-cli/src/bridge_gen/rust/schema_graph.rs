@@ -7,7 +7,7 @@
 //     http://license.golem.cloud/LICENSE
 
 use golem_common::schema::graph::SchemaGraph;
-use golem_common::schema::wit::{encode_graph, wire};
+use golem_schema::schema::wit::{encode_graph, wire};
 use proc_macro2::TokenStream;
 use quote::quote;
 

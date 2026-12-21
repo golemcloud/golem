@@ -447,6 +447,9 @@ where
     if full_rebuild && baseline.invocation_results.is_empty() {
         baseline.invocation_results = this.config().invocation_results.membership();
     }
+    if full_rebuild && baseline.finished_targets.is_empty() {
+        baseline.finished_targets = this.config().invocation_results.finished_targets();
+    }
 
     let last_oplog_index = reader.horizon;
 

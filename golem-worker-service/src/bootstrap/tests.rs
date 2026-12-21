@@ -14,9 +14,9 @@
 
 #[cfg(unix)]
 use futures::StreamExt;
-#[cfg(unix)]
-use golem_common::config::DbSqliteConfig;
 use golem_service_base::storage::blob::memory::InMemoryS3BlobStorageFactory;
+#[cfg(unix)]
+use golem_service_support::config::DbSqliteConfig;
 use test_r::test;
 
 #[test]
@@ -31,9 +31,9 @@ fn sqlite_session_state_is_independent_of_the_blob_root() {
             blobs.to_str().unwrap(),
         );
         jail.create_file("settings.toml", &settings)?;
-        let config = golem_common::config::ConfigLoader::<crate::config::WorkerServiceConfig>::new(
-            std::path::Path::new("settings.toml"),
-        )
+        let config = golem_service_support::config::ConfigLoader::<
+            crate::config::WorkerServiceConfig,
+        >::new(std::path::Path::new("settings.toml"))
         .for_service("worker_service")
         .load()?;
         assert!(!state.exists());
@@ -89,7 +89,7 @@ fn sqlite_session_database_accepts_a_basename_and_keeps_filesystem_errors() {
             .build()
             .unwrap()
             .block_on(async {
-                let config = golem_common::config::DbSqliteConfig {
+                let config = golem_service_support::config::DbSqliteConfig {
                     database: "basename-sessions.db".into(),
                     max_connections: 2,
                     foreign_keys: false,
@@ -99,7 +99,7 @@ fn sqlite_session_database_accepts_a_basename_and_keeps_filesystem_errors() {
                     .unwrap();
                 assert!(std::path::Path::new("basename-sessions.db").is_file());
                 pool.close().await;
-                let config = golem_common::config::DbSqliteConfig {
+                let config = golem_service_support::config::DbSqliteConfig {
                     database: "blocked/new/sessions.db".into(),
                     ..config
                 };

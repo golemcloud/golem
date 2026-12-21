@@ -462,6 +462,11 @@ impl<'a> PublicOplogAttributionResolver<'a> {
             | OplogEntry::SecretStandInCreated { .. }
             | OplogEntry::RpcWaiterRegistered { .. }
             | OplogEntry::RpcWaitersWoken { .. }
+            | OplogEntry::WebhookCreated { .. }
+            | OplogEntry::PromiseCreated { .. }
+            | OplogEntry::WebhookClosed { .. }
+            | OplogEntry::PromiseCompleted { .. }
+            | OplogEntry::WebhookGate { .. }
             | OplogEntry::OplogProcessorCheckpoint { .. } => None,
         };
 

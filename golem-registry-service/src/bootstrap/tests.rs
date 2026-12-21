@@ -23,7 +23,7 @@ fn s3_startup_failure_stops_registry_construction() {
     figment::Jail::expect_with(|jail| {
         jail.clear_env();
         let config = RegistryServiceConfig {
-            db: DbConfig::Sqlite(golem_common::config::DbSqliteConfig {
+            db: DbConfig::Sqlite(golem_service_support::config::DbSqliteConfig {
                 database: jail.directory().join("registry.db").display().to_string(),
                 max_connections: 1,
                 foreign_keys: true,

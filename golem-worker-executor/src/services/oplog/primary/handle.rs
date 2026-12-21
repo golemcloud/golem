@@ -805,6 +805,26 @@ impl Oplog for PrimaryOplog {
         result
     }
 
+    async fn delete_raw_payload(
+        &self,
+        payload_id: PayloadId,
+        md5_hash: Vec<u8>,
+    ) -> Result<(), String> {
+        // A retired oplog has no actor that gives the blob context.
+        if self.is_retired() {
+            return Err(format!("the oplog of {} is retired", self.owned_agent_id));
+        }
+        let ctx = self.run_job(|done| OplogJob::BlobContext { done }).await;
+        PrimaryOplogService::delete_raw_payload(
+            ctx.blob_storage,
+            &ctx.owned_agent_id,
+            ctx.agent_mode,
+            payload_id,
+            md5_hash,
+        )
+        .await
+    }
+
     async fn download_raw_payload(
         &self,
         payload_id: PayloadId,

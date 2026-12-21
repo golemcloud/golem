@@ -56,7 +56,6 @@ use golem_common::model::{
     AgentEvent, AgentFingerprint, AgentId, AgentStatus, IdempotencyKey, InvocationId,
     InvocationRequestKey, OwnedAgentId, PromiseId,
 };
-use golem_common::retriable_error::is_grpc_message_size_limit;
 use golem_common::schema::schema_value::ResultValuePayload;
 use golem_common::schema::{FromSchema, IntoSchema, SchemaValue, TypedSchemaValue};
 use golem_common::{agent_key, data_value};
@@ -65,6 +64,7 @@ use golem_schema::proto::golem::schema::{
 };
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_service_base::model::auth::AuthCtx;
+use golem_service_support::retriable_error::is_grpc_message_size_limit;
 use golem_test_framework::dsl::{
     AgentResult, CALL_TIMEOUT, GATE_TIMEOUT, OutputLedger, SETTLE_TIMEOUT, TestDsl, within,
 };
