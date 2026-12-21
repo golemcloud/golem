@@ -1357,5 +1357,6 @@ async fn begin_custom_invocation<U: Send + 'static, Ctx: WorkerCtx>(
     }
 }
 
+pub(crate) mod recipe;
 #[cfg(test)]
 mod tests;
