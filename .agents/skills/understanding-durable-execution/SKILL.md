@@ -2493,9 +2493,10 @@ waiting at the cursor's next delivery boundary: retained calls precede that boun
 This lets incompatible automatic updates fail instead of parking behind their own old history.
 When no `Start` has the invocation id at all, the next terminal of the claiming invocation
 (its `AgentInvocationFinished` or local `AgentInvocationFailed`, from the invocation boundaries)
-bounds the wait while the invocation's export has not returned: the invocation's own deliveries
-still come first, but a delivery of another invocation cannot postpone the divergence, because
-the cursor reaches it only after the guest call returns. A snapshot whose load makes the next
+bounds the wait while the invocation's export has not returned: every delivery before that
+terminal still comes first, whichever invocation it belongs to, but a delivery after the
+terminal cannot postpone the divergence, because the cursor reaches it only after the guest call
+returns. A snapshot whose load makes the next
 invocation call something it did not call live therefore fails and falls back instead of
 hanging.
 

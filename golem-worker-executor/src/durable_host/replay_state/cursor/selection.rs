@@ -786,7 +786,7 @@ impl CursorTx<'_> {
                 });
                 // A conflicting identity can be rejected at its Start. Waiting for a later
                 // delivery would deadlock if the changed guest can no longer produce it, and so
-                // would waiting for a delivery of another invocation when no Start has the id.
+                // would waiting for a delivery after the invocation's terminal when no Start has the id.
                 let bound = start
                     .or_else(|| self.unclaimed_start_ahead(invocation_id, |_| true))
                     .unwrap_or_else(|| self.missing_start_bound(invocation_id));
