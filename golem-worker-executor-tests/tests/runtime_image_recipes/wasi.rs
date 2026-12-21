@@ -16,8 +16,6 @@
 
 use super::*;
 use pretty_assertions::assert_eq;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use test_r::{inherit_test_dep, test, timeout};
 use tokio::io::AsyncReadExt;
 use tokio::net::{TcpListener, UdpSocket};
@@ -31,42 +29,77 @@ inherit_test_dep!(
 );
 inherit_test_dep!(Tracing);
 
-/// A TCP peer on `127.0.0.1` that accepts connections and keeps them open, or resets each after
-/// it reads one byte from it. It counts the connections it accepted.
+/// A TCP peer on `127.0.0.1` whose connections the test accepts and keeps open. The listener does
+/// not block, so a connection that a connect completed is in its queue when the test looks.
 pub(crate) struct TcpPeer {
     pub(crate) port: u16,
-    accepted: Arc<AtomicUsize>,
-    _task: AbortOnDropHandle<()>,
+    listener: std::net::TcpListener,
+    accepted: Vec<std::net::TcpStream>,
 }
 
 impl TcpPeer {
-    pub(crate) async fn start(reset: bool) -> anyhow::Result<Self> {
+    pub(crate) fn start() -> anyhow::Result<Self> {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        listener.set_nonblocking(true)?;
+        Ok(Self {
+            port: listener.local_addr()?.port(),
+            listener,
+            accepted: Vec::new(),
+        })
+    }
+
+    /// Accepts the next connection and keeps it open. Fails when no connection comes in time.
+    pub(crate) async fn accept(&mut self) -> anyhow::Result<()> {
+        let stream = within(PROBE_TIMEOUT, "a connection to the TCP peer", async {
+            loop {
+                match self.listener.accept() {
+                    Ok((stream, _)) => return Ok::<_, std::io::Error>(stream),
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        tokio::time::sleep(Duration::from_millis(10)).await
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+        })
+        .await??;
+        self.accepted.push(stream);
+        Ok(())
+    }
+
+    /// Whether a connection that the test did not accept is in the queue. A queued connection is
+    /// accepted and kept open.
+    pub(crate) fn has_queued_connection(&mut self) -> anyhow::Result<bool> {
+        match self.listener.accept() {
+            Ok((stream, _)) => {
+                self.accepted.push(stream);
+                Ok(true)
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => Ok(false),
+            Err(error) => Err(error.into()),
+        }
+    }
+}
+
+/// A TCP peer on `127.0.0.1` that resets each connection after it reads one byte from it.
+struct ResettingPeer {
+    port: u16,
+    _task: AbortOnDropHandle<()>,
+}
+
+impl ResettingPeer {
+    async fn start() -> anyhow::Result<Self> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let port = listener.local_addr()?.port();
-        let count = Arc::new(AtomicUsize::new(0));
-        let counted = count.clone();
         let task = tokio::spawn(async move {
-            let mut accepted = Vec::new();
             while let Ok((mut stream, _)) = listener.accept().await {
-                counted.fetch_add(1, Ordering::SeqCst);
-                if reset {
-                    let _ = stream.read_exact(&mut [0u8]).await;
-                    let _ = stream.set_zero_linger();
-                } else {
-                    accepted.push(stream);
-                }
+                let _ = stream.read_exact(&mut [0u8]).await;
+                let _ = stream.set_zero_linger();
             }
         });
         Ok(Self {
             port,
-            accepted: count,
             _task: AbortOnDropHandle::new(task),
         })
-    }
-
-    /// How many connections the peer accepted.
-    pub(crate) fn accepted(&self) -> usize {
-        self.accepted.load(Ordering::SeqCst)
     }
 }
 
@@ -128,7 +161,7 @@ async fn sockets_are_recreated_as_replay_reconstructs_them(
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
-    let tcp_peer = TcpPeer::start(false).await?;
+    let mut tcp_peer = TcpPeer::start()?;
     let udp_peer = UdpSocket::bind("127.0.0.1:0").await?;
     let holder = Holder::start(deps, &context, host_api_tests, "sockets").await?;
     for (method, params) in [
@@ -139,9 +172,14 @@ async fn sockets_are_recreated_as_replay_reconstructs_them(
         let held: Result<(), String> = holder.call(method, params).await?;
         assert_eq!(held, Ok(()), "{method}");
     }
+    tcp_peer.accept().await?;
 
     let observed = holder.observe().await?;
 
+    assert!(
+        !tcp_peer.has_queued_connection()?,
+        "neither replay nor the recreation connects to the peer"
+    );
     for (recipe, count) in [
         ("wasi:sockets@0.2/tcp-socket", 1),
         ("wasi:sockets@0.2/udp-socket", 1),
@@ -188,7 +226,7 @@ async fn a_stream_error_is_recreated_as_replay_reconstructs_it(
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
-    let resetting_peer = TcpPeer::start(true).await?;
+    let resetting_peer = ResettingPeer::start().await?;
     let holder = Holder::start(deps, &context, host_api_tests, "stream-error").await?;
     let held: Result<bool, String> = holder
         .call("hold_reset_error", data_value!(resetting_peer.port))
