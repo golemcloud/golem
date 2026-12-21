@@ -1524,6 +1524,10 @@ async fn a_revert_that_leaves_the_agent_idle_starts_nothing(
     executor
         .invoke_and_await_agent(&component, &agent, "increment", data_value!())
         .await?;
+    // The result is published before the invocation settles, so the cut waits for `Idle`.
+    executor
+        .wait_for_status(&agent_id, AgentStatus::Idle, SETTLE_TIMEOUT)
+        .await?;
     let retained_index = executor.oplog_max_index(&agent_id).await?;
     executor
         .invoke_and_await_agent(&component, &agent, "increment", data_value!())
