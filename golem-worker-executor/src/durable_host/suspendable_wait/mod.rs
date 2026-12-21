@@ -100,10 +100,11 @@ async fn max_sleep_after_latest_wait(promise: &PromiseHandle, max_sleep: Duratio
         if remaining.is_zero() {
             return;
         }
-        // A new wait can only extend this deadline. Recheck when the timer fires. The timer driver
+        // A new wait can only extend this deadline. Recheck when the timer fires. The timer is
+        // armed from `now`, so a delay before arming it does not extend the cap. The timer driver
         // rounds a deadline up, so a deadline near the last representable instant overflows;
-        // sleep at most about 30 years per turn, as later Tokio versions clamp `sleep` themselves.
-        tokio::time::sleep(remaining.min(MAX_TIMER_DURATION)).await;
+        // sleep at most about 30 years per turn.
+        tokio::time::sleep_until(now + remaining.min(MAX_TIMER_DURATION)).await;
     }
 }
 
