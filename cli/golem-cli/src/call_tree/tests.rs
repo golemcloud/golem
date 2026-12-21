@@ -125,6 +125,8 @@ struct Oplog {
 enum Refused {
     Search,
     RangeRead,
+    /// A range read that continues at a cursor.
+    LaterPage,
 }
 
 impl Oplog {
@@ -625,6 +627,8 @@ struct FakeServer {
     search_entries: u64,
     /// The `max_entry_bytes` of the walk.
     max_entry_bytes: u64,
+    /// The `page_size` of the walk.
+    page_size: u64,
     /// The agent and the index of every entry that the walk read alone.
     entry_reads: Mutex<Vec<(Uuid, u64)>>,
 }
@@ -639,6 +643,7 @@ impl FakeServer {
             scan_entries: 1000,
             search_entries: 1000,
             max_entry_bytes: DEFAULT_MAX_ENTRY_BYTES,
+            page_size: 100,
             entry_reads: Mutex::new(vec![]),
         }
     }
@@ -657,7 +662,7 @@ impl FakeServer {
             range_reads: self,
             environment_id: ENVIRONMENT,
             max_nodes,
-            page_size: 100,
+            page_size: self.page_size,
             max_entry_bytes: self.max_entry_bytes,
         }
     }
@@ -703,7 +708,11 @@ impl WorkerClient for FakeServer {
         } else {
             Refused::RangeRead
         };
-        if oplog.refused == Some(refused) {
+        if oplog.refused == Some(refused)
+            || (refused == Refused::RangeRead
+                && cursor.is_some()
+                && oplog.refused == Some(Refused::LaterPage))
+        {
             return Err(not_found());
         }
         let entries_from = |index: u64| oplog.entries[(index - 1) as usize..].iter();
@@ -2392,17 +2401,19 @@ async fn from_root_stops_at_parents_that_form_a_loop() {
     b_oplog.settled(ib.uuid());
     let server = FakeServer::new([(a, a_oplog), (b, b_oplog)]);
 
+    // The climb stops at I-A, which it already passed, and the walk down starts at I-B. The oplog
+    // of B has no call to A, so the walk down starts again at I-A, below I-B.
     let tree = server.trace_from_root(&ia, 10).await;
 
     assert_eq!(
         tree.stopped_at,
         Some(CallTreeStop {
-            agent_id: Some(a),
-            invocation_id: Some(ia.to_string()),
+            agent_id: Some(b),
+            invocation_id: Some(ib.to_string()),
             reason: CallTreeStopReason::Partial,
         })
     );
-    assert_eq!(tree.root.invocation_id, Some(ib.to_string()));
+    assert_eq!(ids(&tree.root), vec![(Some(ia.to_string()), true)]);
 }
 
 #[test]
@@ -2810,11 +2821,15 @@ async fn from_root_reads_past_the_settlement_of_a_parent_whose_late_task_made_th
 
     let tree = server.trace_from_root(&ib, 10).await;
     assert_eq!(
-        tree.root.state,
-        CallTreeNodeState::Partial,
-        "the walk did not find the call on the path"
+        tree.stopped_at,
+        Some(CallTreeStop {
+            agent_id: Some(a),
+            invocation_id: Some(ia.to_string()),
+            reason: CallTreeStopReason::Partial,
+        }),
+        "the walk down did not find the call on the path"
     );
-    assert_eq!(ids(&tree.root), vec![(Some(ia.to_string()), false)]);
+    assert_eq!(ids(&tree.root), vec![(Some(ib.to_string()), true)]);
 
     // The late task triggers B, and B calls C.
     let ic = awaited_id(c, "run", 0x31);
@@ -3064,4 +3079,325 @@ async fn from_root_shows_a_trigger_callee_created_again_after_the_climb_as_parti
             "the oplog of B has no start of the invocation because B was created again, end: {end}"
         );
     }
+}
+
+/// A calls B after four host calls, at oplog index 7, and B calls C.
+struct LateCall {
+    ia: OwnedInvocationId,
+    ib: OwnedInvocationId,
+    ic: OwnedInvocationId,
+    oplogs: Vec<(AgentId, Oplog)>,
+}
+
+fn late_call() -> LateCall {
+    let (a, b, c) = (agent(1), agent(2), agent(3));
+    let ia = OwnedInvocationId::new(a, InvocationId(Uuid::from_u128(0x10)));
+    let ib = awaited_id(b, "run", 0x21);
+    let ic = awaited_id(c, "run", 0x31);
+    let mut a_oplog = Oplog::new(a);
+    let started = a_oplog.started(ia.uuid(), "run");
+    for n in 0..4 {
+        a_oplog.host_call(Owner::Anchor(started), &format!("host call {n}"));
+    }
+    assert_eq!(
+        a_oplog.awaited_call(Owner::Anchor(started), b, "run", 0x21),
+        7
+    );
+    a_oplog.settled(ia.uuid());
+    let mut b_oplog = Oplog::new(b);
+    let b_started = b_oplog.started_by(
+        ib.uuid(),
+        "run",
+        Some(ParentInvocation::Invocation(ia.clone())),
+    );
+    b_oplog.awaited_call(Owner::Anchor(b_started), c, "run", 0x31);
+    b_oplog.settled(ib.uuid());
+    let mut c_oplog = Oplog::new(c);
+    c_oplog.started_by(
+        ic.uuid(),
+        "run",
+        Some(ParentInvocation::Invocation(ib.clone())),
+    );
+    c_oplog.settled(ic.uuid());
+    LateCall {
+        ia,
+        ib,
+        ic,
+        oplogs: vec![(a, a_oplog), (b, b_oplog), (c, c_oplog)],
+    }
+}
+
+#[test]
+async fn from_root_walks_down_again_below_a_call_on_the_path_that_the_scan_allowance_did_not_reach()
+{
+    // The first range read of A charges the 2 entries before its `Start`, so an allowance of 7
+    // reaches the call at index 7, and an allowance of 6 stops before it.
+    let LateCall { ia, ib, ic, oplogs } = late_call();
+    let mut server = FakeServer::new(oplogs);
+    server.scan_entries = 7;
+    let tree = server.trace_from_root(&ic, 10).await;
+    assert_eq!(tree.stopped_at, None);
+    assert_eq!(
+        ids(&tree.root),
+        vec![
+            (Some(ia.to_string()), false),
+            (Some(ib.to_string()), false),
+            (Some(ic.to_string()), true)
+        ]
+    );
+
+    // The walk down starts again at B, the highest invocation of the path that it did not place.
+    let LateCall { ia, ib, ic, oplogs } = late_call();
+    let mut server = FakeServer::new(oplogs);
+    server.scan_entries = 6;
+    let tree = server.trace_from_root(&ic, 10).await;
+    assert_eq!(
+        tree.stopped_at,
+        Some(CallTreeStop {
+            agent_id: ia.agent_id().copied(),
+            invocation_id: Some(ia.to_string()),
+            reason: CallTreeStopReason::Partial,
+        })
+    );
+    assert_eq!(tree.root.state, CallTreeNodeState::Read);
+    assert_eq!(
+        ids(&tree.root),
+        vec![(Some(ib.to_string()), false), (Some(ic.to_string()), true)]
+    );
+}
+
+#[test]
+async fn from_root_walks_down_again_below_a_parent_that_turned_opaque() {
+    for refused in [Refused::RangeRead, Refused::LaterPage] {
+        // The climb reads A, and then the walk down may not read the calls of A: none of
+        // them, or none after the first page, which places B.
+        let LateCall {
+            ia,
+            ib,
+            ic,
+            mut oplogs,
+        } = late_call();
+        oplogs[0].1.refused = Some(refused);
+        let mut server = FakeServer::new(oplogs);
+        server.page_size = 5;
+
+        let tree = server.trace_from_root(&ic, 10).await;
+
+        assert_eq!(
+            tree.stopped_at,
+            Some(CallTreeStop {
+                agent_id: ia.agent_id().copied(),
+                invocation_id: Some(ia.to_string()),
+                reason: CallTreeStopReason::Opaque,
+            })
+        );
+        assert_eq!(
+            ids(&tree.root),
+            vec![(Some(ib.to_string()), false), (Some(ic.to_string()), true)]
+        );
+    }
+}
+
+#[test]
+async fn from_root_walks_down_again_at_each_invocation_of_the_path_that_it_did_not_place() {
+    // The path is A → B → C → D. Without a refusal, A has no call to B and B has no call to C.
+    // With a refusal, B calls C on its first page, and the reader may not read its second page.
+    for refused in [None, Some(Refused::LaterPage)] {
+        let (a, b, c, d) = (agent(1), agent(2), agent(3), agent(4));
+        let ia = awaited_id(a, "run", 0x11);
+        let ib = awaited_id(b, "run", 0x21);
+        let ic = awaited_id(c, "run", 0x31);
+        let id = awaited_id(d, "run", 0x41);
+        let mut a_oplog = Oplog::new(a);
+        let started = a_oplog.started(ia.uuid(), "run");
+        if refused.is_some() {
+            a_oplog.awaited_call(Owner::Anchor(started), b, "run", 0x21);
+        }
+        a_oplog.settled(ia.uuid());
+        let mut b_oplog = Oplog::new(b);
+        let started = b_oplog.started_by(
+            ib.uuid(),
+            "run",
+            Some(ParentInvocation::Invocation(ia.clone())),
+        );
+        if refused.is_some() {
+            b_oplog.awaited_call(Owner::Anchor(started), c, "run", 0x31);
+            for n in 0..4 {
+                b_oplog.host_call(Owner::Anchor(started), &format!("host call {n}"));
+            }
+        }
+        b_oplog.settled(ib.uuid());
+        b_oplog.refused = refused;
+        let mut c_oplog = Oplog::new(c);
+        let started = c_oplog.started_by(
+            ic.uuid(),
+            "run",
+            Some(ParentInvocation::Invocation(ib.clone())),
+        );
+        c_oplog.awaited_call(Owner::Anchor(started), d, "run", 0x41);
+        c_oplog.settled(ic.uuid());
+        let mut d_oplog = Oplog::new(d);
+        d_oplog.started_by(
+            id.uuid(),
+            "run",
+            Some(ParentInvocation::Invocation(ic.clone())),
+        );
+        d_oplog.settled(id.uuid());
+        let mut server = FakeServer::new([(a, a_oplog), (b, b_oplog), (c, c_oplog), (d, d_oplog)]);
+        server.page_size = 2;
+
+        let tree = server.trace_from_root(&id, 4).await;
+
+        assert_eq!(
+            tree.stopped_at,
+            Some(CallTreeStop {
+                agent_id: Some(b),
+                invocation_id: Some(ib.to_string()),
+                reason: if refused.is_some() {
+                    CallTreeStopReason::Opaque
+                } else {
+                    CallTreeStopReason::Partial
+                },
+            }),
+            "refused: {}",
+            refused.is_some()
+        );
+        assert_eq!(
+            ids(&tree.root),
+            vec![(Some(ic.to_string()), false), (Some(id.to_string()), true)],
+            "refused: {}",
+            refused.is_some()
+        );
+        assert!(tree.complete, "refused: {}", refused.is_some());
+    }
+}
+
+#[test]
+async fn from_root_does_not_keep_the_node_limit_of_a_climb_that_the_walk_down_left_out() {
+    // B has no call to C, so the tree starts at C below B, whether the climb reached the node
+    // limit at A or not.
+    let LateCall {
+        ia,
+        ib,
+        ic,
+        mut oplogs,
+    } = late_call();
+    let mut b_oplog = Oplog::new(*ib.agent_id().unwrap());
+    b_oplog.started_by(ib.uuid(), "run", Some(ParentInvocation::Invocation(ia)));
+    b_oplog.settled(ib.uuid());
+    oplogs[1].1 = b_oplog;
+    let server = FakeServer::new(oplogs);
+
+    for max_nodes in [2, 10] {
+        let tree = server.trace_from_root(&ic, max_nodes).await;
+
+        assert_eq!(
+            tree.stopped_at,
+            Some(CallTreeStop {
+                agent_id: ib.agent_id().copied(),
+                invocation_id: Some(ib.to_string()),
+                reason: CallTreeStopReason::Partial,
+            }),
+            "max nodes: {max_nodes}"
+        );
+        assert_eq!(ids(&tree.root), vec![(Some(ic.to_string()), true)]);
+        assert!(tree.complete, "max nodes: {max_nodes}");
+    }
+}
+
+#[test]
+async fn from_root_walks_down_again_below_an_invocation_of_the_path_that_a_call_skipped() {
+    // The path is A → B → C → D, but A calls C, and C has no call to D.
+    let (a, b, c, d) = (agent(1), agent(2), agent(3), agent(4));
+    let ia = awaited_id(a, "run", 0x11);
+    let ib = awaited_id(b, "run", 0x21);
+    let ic = awaited_id(c, "run", 0x31);
+    let id = awaited_id(d, "run", 0x41);
+    let mut a_oplog = Oplog::new(a);
+    let started = a_oplog.started(ia.uuid(), "run");
+    a_oplog.awaited_call(Owner::Anchor(started), c, "run", 0x31);
+    a_oplog.settled(ia.uuid());
+    let mut b_oplog = Oplog::new(b);
+    b_oplog.started_by(ib.uuid(), "run", Some(ParentInvocation::Invocation(ia)));
+    b_oplog.settled(ib.uuid());
+    let mut c_oplog = Oplog::new(c);
+    c_oplog.started_by(
+        ic.uuid(),
+        "run",
+        Some(ParentInvocation::Invocation(ib.clone())),
+    );
+    c_oplog.settled(ic.uuid());
+    let mut d_oplog = Oplog::new(d);
+    d_oplog.started_by(
+        id.uuid(),
+        "run",
+        Some(ParentInvocation::Invocation(ic.clone())),
+    );
+    d_oplog.settled(id.uuid());
+    let server = FakeServer::new([(a, a_oplog), (b, b_oplog), (c, c_oplog), (d, d_oplog)]);
+
+    let tree = server.trace_from_root(&id, 10).await;
+
+    assert_eq!(
+        tree.stopped_at,
+        Some(CallTreeStop {
+            agent_id: Some(c),
+            invocation_id: Some(ic.to_string()),
+            reason: CallTreeStopReason::Partial,
+        })
+    );
+    assert_eq!(ids(&tree.root), vec![(Some(id.to_string()), true)]);
+}
+
+#[test]
+async fn from_root_starts_at_a_fork_whose_caller_called_the_source() {
+    // A calls the source agent. The fork copies the invocation of the source, with its parent A
+    // and its call to C, and C records the fork as its parent.
+    let (a, source, fork, c) = (agent(1), agent(2), agent(3), agent(4));
+    let ia = awaited_id(a, "run", 0x11);
+    let original = awaited_id(source, "run", 0x21);
+    let forked = OwnedInvocationId::new(fork, original.id());
+    let ic = awaited_id(c, "run", 0x31);
+    let mut a_oplog = Oplog::new(a);
+    let started = a_oplog.started(ia.uuid(), "run");
+    a_oplog.awaited_call(Owner::Anchor(started), source, "run", 0x21);
+    a_oplog.settled(ia.uuid());
+    let mut oplogs = vec![(a, a_oplog)];
+    for agent_id in [source, fork] {
+        let mut oplog = Oplog::new(agent_id);
+        let started = oplog.started_by(
+            original.uuid(),
+            "run",
+            Some(ParentInvocation::Invocation(ia.clone())),
+        );
+        oplog.awaited_call(Owner::Anchor(started), c, "run", 0x31);
+        oplog.settled(original.uuid());
+        oplogs.push((agent_id, oplog));
+    }
+    let mut c_oplog = Oplog::new(c);
+    c_oplog.started_by(
+        ic.uuid(),
+        "run",
+        Some(ParentInvocation::Invocation(forked.clone())),
+    );
+    c_oplog.settled(ic.uuid());
+    oplogs.push((c, c_oplog));
+
+    let tree = FakeServer::new(oplogs).trace_from_root(&ic, 10).await;
+
+    assert_eq!(
+        tree.stopped_at,
+        Some(CallTreeStop {
+            agent_id: Some(a),
+            invocation_id: Some(ia.to_string()),
+            reason: CallTreeStopReason::Partial,
+        })
+    );
+    assert_eq!(
+        ids(&tree.root),
+        vec![
+            (Some(forked.to_string()), false),
+            (Some(ic.to_string()), true)
+        ]
+    );
 }

@@ -236,7 +236,7 @@ impl TextOutput for InvocationTraceView {
                 (None, None) => String::new(),
             };
             logln(format_warn(&format!(
-                "The climb to the root stopped at {above} ({})",
+                "The trace stopped at {above} ({})",
                 enum_text(&stop.reason)
             )));
         }
