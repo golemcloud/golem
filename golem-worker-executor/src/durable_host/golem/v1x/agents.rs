@@ -121,7 +121,7 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostGetAgentsWithStore<U>
                 ctx.create_interrupt_signal(),
             ))
         })?;
-        let mut next_cursor = next_cursor.lock_owned().await;
+        let next_cursor = next_cursor.lock_owned().await;
         let Some(cursor) = next_cursor.clone() else {
             return Ok(Ok(None));
         };
@@ -255,12 +255,27 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostGetAgentsWithStore<U>
             })
         })
         .await?;
-        delivery.deliver_at_accessor_terminal(accessor).await?;
+        // The page moves the cursor only when the guest receives it, live or at its recorded
+        // `CompletionDelivered` on replay. The read holds the cursor until then, so a sibling
+        // read cannot pass a page that the guest discards.
+        let delivered_cursor = response
+            .result
+            .as_ref()
+            .ok()
+            .map(|(cursor, _)| cursor.clone());
+        let mut next_cursor = next_cursor;
+        delivery
+            .deliver_at_accessor_terminal_with_delivered(
+                accessor,
+                Box::new(move |_| {
+                    if let Some(cursor) = delivered_cursor {
+                        *next_cursor = cursor;
+                    }
+                }),
+            )
+            .await?;
         match response.result {
-            Ok((cursor, agents)) => {
-                *next_cursor = cursor;
-                Ok(Ok(Some(agents.into_iter().map(Into::into).collect())))
-            }
+            Ok((_, agents)) => Ok(Ok(Some(agents.into_iter().map(Into::into).collect()))),
             Err(error) => Ok(Err(agent_operation_error(error))),
         }
     }

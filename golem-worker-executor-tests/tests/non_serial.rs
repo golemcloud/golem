@@ -1508,6 +1508,109 @@ async fn a_held_import_yields_to_a_sibling_and_replays(
 }
 
 rust_guest_test!(
+    oplog_reader_dropped_batch,
+    an_oplog_reader_moves_only_past_batches_the_guest_receives()
+);
+
+/// A guest that drops a `get-oplog` read whose batch the executor already produced does not lose
+/// that batch: the next read of the same reader returns it again. Replay moves the reader past
+/// the batches that the guest received, so a read after a restart continues after them.
+async fn an_oplog_reader_moves_only_past_batches_the_guest_receives(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    guest: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    const READ_BATCH: &str = "read_oplog_batch";
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+    let agent = HeldCallAgent::start(
+        &executor,
+        &context,
+        guest,
+        None,
+        Addressing::ById,
+        "oplog batch read",
+    )
+    .await?;
+    let own_oplog = golem_schema::AgentId::new(agent.id.agent_id.as_uuid());
+    agent
+        .invoke::<()>(&executor, None, "open_oplog_reader", data_value!(own_oplog))
+        .await?;
+    let cancel = agent.create_release(&executor).await?;
+    let (read_entered, release_read) = executor.gate_next_oplog_function_end(
+        &agent.id.agent_id,
+        HostFunctionName::GolemApiGetOplogNext,
+        false,
+    );
+    let mut output = executor.make_worker_log_event_stream(&agent.id).await?;
+
+    // The executor reads the first batch, and the guest drops the read before it receives it.
+    let dropped_key = IdempotencyKey::fresh();
+    let dropped_args = data_value!(Some(cancel.clone()));
+    agent
+        .schedule(&executor, &dropped_key, READ_BATCH, dropped_args.clone())
+        .await?;
+    within(
+        GATE_TIMEOUT,
+        "the executor reads the first batch",
+        read_entered,
+    )
+    .await??;
+    let dropped: Option<bool> = agent
+        .drop_held_call(
+            &executor,
+            &mut output,
+            &cancel,
+            &dropped_key,
+            READ_BATCH,
+            dropped_args,
+        )
+        .await?;
+    assert_eq!(dropped, None);
+    let _ = release_read.send(());
+
+    // The next read returns the dropped batch again.
+    let after_drop: Option<bool> = agent
+        .invoke(
+            &executor,
+            None,
+            READ_BATCH,
+            data_value!(Option::<PromiseId>::None),
+        )
+        .await?;
+    assert_eq!(
+        after_drop,
+        Some(true),
+        "the read after the dropped batch starts again at the agent's create entry"
+    );
+    let history = agent.settled_history(&executor).await?;
+    let dropped_read = history.starts_of(HeldImport::ApiGetOplogNext.held_function())[0];
+    let dropped_read = history.call(dropped_read.oplog_index);
+    assert_eq!(
+        (dropped_read.deliveries.len(), dropped_read.discards.len()),
+        (0, 1),
+        "the dropped batch is discarded, not delivered"
+    );
+
+    // Replay moves the reader past the batch that the guest received.
+    let executor = executor.restart(Teardown::Drop).await?;
+    let after_restart: Option<bool> = agent
+        .invoke(
+            &executor,
+            None,
+            READ_BATCH,
+            data_value!(Option::<PromiseId>::None),
+        )
+        .await?;
+    assert_eq!(
+        after_restart,
+        Some(false),
+        "the read after the restart continues after the received batch"
+    );
+    Ok(())
+}
+
+rust_guest_test!(
     oplog_commit_live,
     a_held_oplog_commit_yields_and_completes(HeldCallScenario::Live)
 );

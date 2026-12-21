@@ -52,6 +52,15 @@ pub trait SharedTally {
     /// `false` when `cancel` completes first and the commit future is dropped.
     async fn commit_oplog_with_progress(&self, cancel: Option<PromiseId>) -> bool;
 
+    /// Opens a reader of the oplog of `agent_id` from its first entry. Later calls of
+    /// `read_oplog_batch` share it.
+    async fn open_oplog_reader(&self, agent_id: golem_rust::AgentId);
+
+    /// Reads the next batch of the reader that `open_oplog_reader` opened. Returns whether the
+    /// batch starts with the agent's `create` entry, or `None` when `cancel` completes first and
+    /// the read's future is dropped.
+    async fn read_oplog_batch(&self, cancel: Option<PromiseId>) -> Option<bool>;
+
     /// Runs the permission import named by `import` beside a sibling task that prints a line.
     /// `card-id`, `inspect`, `derive` and `derive-scope` first read the wallet and use its
     /// template card. `revoke` and `install` first derive a concrete card from the wallet and
@@ -522,6 +531,7 @@ struct SharedTallyImpl {
     file_lengths: RefCell<Vec<u64>>,
     probe_reports: Rc<RefCell<Vec<String>>>,
     shared_quota_token: RefCell<Option<Rc<QuotaToken>>>,
+    oplog_reader: RefCell<Option<Rc<golem_rust::bindings::golem::api::oplog::GetOplog>>>,
 }
 
 impl SharedTallyImpl {
@@ -583,6 +593,7 @@ impl SharedTally for SharedTallyImpl {
             file_lengths: RefCell::default(),
             probe_reports: Rc::default(),
             shared_quota_token: RefCell::default(),
+            oplog_reader: RefCell::default(),
         }
     }
 
@@ -850,6 +861,42 @@ impl SharedTally for SharedTallyImpl {
                 drop(commit);
                 println!("oplog commit future dropped");
                 false
+            }
+        }
+    }
+
+    async fn open_oplog_reader(&self, agent_id: golem_rust::AgentId) {
+        let reader = golem_rust::bindings::golem::api::oplog::GetOplog::new((&agent_id).into(), 1);
+        *self.oplog_reader.borrow_mut() = Some(Rc::new(reader));
+    }
+
+    async fn read_oplog_batch(&self, cancel: Option<PromiseId>) -> Option<bool> {
+        use golem_rust::bindings::golem::api::oplog::PublicOplogEntry;
+        let reader = self
+            .oplog_reader
+            .borrow()
+            .clone()
+            .expect("an open oplog reader");
+        let read = async {
+            let batch = reader.get_next().await.expect("oplog batch");
+            batch
+                .and_then(|entries| entries.into_iter().next())
+                .is_some_and(|first| matches!(first.entry, PublicOplogEntry::Create(_)))
+        };
+        let cancellation = async {
+            match cancel {
+                Some(cancel) => {
+                    await_promise(&cancel).await;
+                }
+                None => futures::future::pending::<()>().await,
+            }
+        };
+        match futures::future::select(Box::pin(read), Box::pin(cancellation)).await {
+            futures::future::Either::Left((starts_with_create, _)) => Some(starts_with_create),
+            futures::future::Either::Right(((), read)) => {
+                drop(read);
+                println!("oplog batch read future dropped");
+                None
             }
         }
     }

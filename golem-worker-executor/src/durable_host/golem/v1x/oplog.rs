@@ -22,7 +22,7 @@ use crate::durable_host::attribution::with_import_access;
 use crate::durable_host::authorization::targets::oplog_target;
 use crate::durable_host::call_coordinator::authorize_live_permissions_at_serialized_access;
 use crate::durable_host::concurrent::{
-    AccessClaimOptions, DeferredCallReplayOutcome, DurableCallSession, NotCancellable,
+    AccessClaimOptions, DeferredCallReplayOutcome, DurableCallSession, NotCancellable, OnDelivered,
     access_invocation_id,
 };
 use crate::model::public_oplog::OwnerStartAccess;
@@ -891,12 +891,15 @@ impl GuestOplogCursor {
 /// Reads the batch at `cursor` in a Store task. The `Start` of the call authorizes the batch;
 /// the owner lookup of that check and the read race the agent's interrupt signal. A replayed
 /// call returns its recorded batch, and a call whose `Start` is recorded without a terminal
-/// reads the batch again.
+/// reads the batch again. `on_delivered` builds the hook that runs when the guest receives the
+/// batch, live or at its recorded `CompletionDelivered` on replay; a batch that the guest
+/// discards never runs it.
 async fn read_guest_oplog_batch<U, Ctx, Pair>(
     accessor: &Accessor<U, HasSelf<DurableWorkerCtx<Ctx>>>,
     invocation_id: crate::durable_host::concurrent::InvocationIdSource,
     read: GuestOplogRead,
     cursor: GuestOplogCursor,
+    on_delivered: impl FnOnce(&HostResponseGolemApiOplogChunk) -> OnDelivered,
 ) -> anyhow::Result<HostResponseGolemApiOplogChunk>
 where
     U: Send + 'static,
@@ -965,8 +968,24 @@ where
         })
     })
     .await?;
-    delivery.deliver_at_accessor_terminal(accessor).await?;
+    delivery
+        .deliver_at_accessor_terminal_with_delivered(accessor, on_delivered(&response))
+        .await?;
     Ok(response)
+}
+
+/// The delivered hook of a batch read: it moves the reader past the batch when the guest
+/// receives it, then releases the reader. The read holds the reader until then, so a sibling
+/// read cannot start from a batch that the guest has not received; a discarded or torn delivery
+/// releases the reader where it was, live and on replay.
+fn advance_on_delivery<E: Send + 'static>(
+    mut entry: tokio::sync::OwnedMutexGuard<E>,
+    apply: fn(&mut E, &HostResponseGolemApiOplogChunk),
+) -> impl FnOnce(&HostResponseGolemApiOplogChunk) -> OnDelivered {
+    move |response| {
+        let response = response.clone();
+        Box::new(move |_| apply(&mut entry, &response))
+    }
 }
 
 /// The batch of a guest oplog read as the guest gets it. A denied batch is `permission-denied`.
@@ -1043,15 +1062,16 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostGetOplogWithStore<U>
             let reader = ctx.as_wasi_view().table().get(&self_)?.0.clone();
             Ok::<_, anyhow::Error>((reader, GuestOplogRead::capture(ctx)))
         })?;
-        let mut entry = reader.lock_owned().await;
+        let entry = reader.lock_owned().await;
+        let cursor = GuestOplogCursor::Get(entry.clone());
         let response = read_guest_oplog_batch::<_, _, GolemApiGetOplogNext>(
             accessor,
             invocation_id,
             read,
-            GuestOplogCursor::Get(entry.clone()),
+            cursor,
+            advance_on_delivery(entry, GetOplogEntry::apply),
         )
         .await?;
-        entry.apply(&response);
         guest_oplog_batch(response.result, TryInto::try_into)
     }
 }
@@ -1164,15 +1184,16 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostSearchOplogWithStore<U>
             let reader = ctx.as_wasi_view().table().get(&self_)?.0.clone();
             Ok::<_, anyhow::Error>((reader, GuestOplogRead::capture(ctx)))
         })?;
-        let mut entry = reader.lock_owned().await;
+        let entry = reader.lock_owned().await;
+        let cursor = GuestOplogCursor::Search(entry.clone());
         let response = read_guest_oplog_batch::<_, _, GolemApiSearchOplogNext>(
             accessor,
             invocation_id,
             read,
-            GuestOplogCursor::Search(entry.clone()),
+            cursor,
+            advance_on_delivery(entry, SearchOplogEntry::apply),
         )
         .await?;
-        entry.apply(&response);
         guest_oplog_batch(response.result, |entry| {
             let index: golem_api_1_x::oplog::OplogIndex = entry.oplog_index.into();
             Ok((index, entry.try_into()?))
