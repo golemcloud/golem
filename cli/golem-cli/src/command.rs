@@ -3611,27 +3611,48 @@ mod test {
             }
         }
 
-        fn assert_examples_use_new_spellings(path: &mut Vec<String>, command: &Command) {
-            path.push(command.get_name().to_string());
-            let help = command.clone().render_long_help().to_string();
-            for line in help.lines().map(str::trim_start) {
-                if line.starts_with("golem-cli ") {
-                    assert!(
-                        !line.split_whitespace().any(|token| matches!(
-                            token,
-                            "agent" | "agent-type" | "tool" | "update-agents" | "redeploy-agents"
-                        )),
-                        "{}: {line}",
-                        path.join(" ")
-                    );
+        fn collect_hidden_long_flags(command: &Command, flags: &mut BTreeSet<String>) {
+            for arg in command.get_arguments() {
+                let visible = arg.get_visible_aliases().unwrap_or_default();
+                for alias in arg.get_all_aliases().unwrap_or_default() {
+                    if !visible.contains(&alias) {
+                        flags.insert(format!("--{alias}"));
+                    }
                 }
             }
             for subcommand in command.get_subcommands() {
-                assert_examples_use_new_spellings(path, subcommand);
+                collect_hidden_long_flags(subcommand, flags);
+            }
+        }
+
+        fn assert_examples_use_new_spellings(
+            path: &mut Vec<String>,
+            command: &Command,
+            old_flags: &BTreeSet<String>,
+        ) {
+            path.push(command.get_name().to_string());
+            let help = command.clone().render_long_help().to_string();
+            for line in help.lines().map(str::trim_start) {
+                if line.starts_with("golem ") || line.starts_with("golem-cli ") {
+                    let old = line.split_whitespace().find(|token| {
+                        let name = token.split('=').next().unwrap_or(token);
+                        matches!(
+                            name,
+                            "agent" | "agent-type" | "tool" | "update-agents" | "redeploy-agents"
+                        ) || old_flags.contains(name)
+                    });
+                    assert!(old.is_none(), "{}: {old:?} in {line}", path.join(" "));
+                }
+            }
+            for subcommand in command.get_subcommands() {
+                assert_examples_use_new_spellings(path, subcommand, old_flags);
             }
             path.pop();
         }
-        assert_examples_use_new_spellings(&mut vec![], &GolemCliCommand::command());
+        let mut old_flags = BTreeSet::new();
+        collect_hidden_long_flags(&GolemCliCommand::command(), &mut old_flags);
+        assert!(old_flags.contains("--update-agents"), "{old_flags:?}");
+        assert_examples_use_new_spellings(&mut vec![], &GolemCliCommand::command(), &old_flags);
 
         let metadata = GolemCliCommand::collect_metadata_for_repl();
         let actor = metadata
