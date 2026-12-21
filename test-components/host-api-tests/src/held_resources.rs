@@ -2,9 +2,17 @@
 //! runtime image recipe tests. Each `hold_*` method makes resources as an agent does and keeps
 //! them; the test records and recreates them on the host.
 
+use golem_rust::bindings::golem::agent::host::WasmRpc;
+use golem_rust::bindings::golem::api::context::{InvocationContext, Span, current_context, start_span};
+use golem_rust::bindings::golem::api::oplog::{GetOplog, SearchOplog};
+use golem_rust::quota::{QuotaToken, Reservation};
+use golem_rust::retry::{
+    CountBoxConfig, NamedRetryPolicy, PolicyNode, PredicateNode, RetryPolicy, RetryPolicyGuard,
+    RetryPredicate, use_retry_policy,
+};
 use golem_rust::wasip3::filesystem::preopens as p3_preopens;
 use golem_rust::wasip3::filesystem::types as p3_types;
-use golem_rust::{agent_definition, agent_implementation};
+use golem_rust::{SchemaValue, agent_definition, agent_implementation};
 use std::cell::RefCell;
 use wasi::filesystem::types::{
     Descriptor, DescriptorFlags, DirectoryEntryStream, OpenFlags, PathFlags,
@@ -64,6 +72,16 @@ enum Held {
     P3Descriptor(p3_types::Descriptor),
     P3Tcp(golem_rust::wasip3::sockets::types::TcpSocket),
     P3Udp(golem_rust::wasip3::sockets::types::UdpSocket),
+    OplogRead(GetOplog),
+    OplogSearch(SearchOplog),
+    AgentListing(golem_rust::GetAgents),
+    PromiseResult(golem_rust::PromiseResult),
+    Span(Span),
+    Context(InvocationContext),
+    RetryScope(RetryPolicyGuard),
+    Reservation(Reservation),
+    Quota(QuotaToken),
+    Rpc(WasmRpc),
 }
 
 #[agent_definition(snapshotting = "enabled")]
@@ -96,6 +114,12 @@ pub trait HeldResources {
     /// `127.0.0.1` with a hop limit, and a P3 UDP socket bound on `127.0.0.1`.
     async fn hold_p3(&self, path: String) -> Result<(), String>;
     /// How many resources the agent keeps.
+    /// Keeps a read and a search of the agent's own oplog that each gave their first batch, a
+    /// listing of the `HeldResources` agents that gave its first batch, the result handle of a
+    /// new promise, an open span with an attribute, a finished span, the current invocation
+    /// context, a retry policy scope, a quota token of `resource` with a reservation of 3, and
+    /// an RPC client of the `HeldResources` agent `peer`.
+    async fn hold_golem(&self, resource: String, peer: String) -> Result<(), String>;
     fn held(&self) -> u32;
     /// Reads up to `len` bytes from the input stream at `index` of the ones the agent keeps. A
     /// failed read gives the debug string of its error, or `closed`.
@@ -304,6 +328,71 @@ impl HeldResources for HeldResourcesImpl {
         self.keep(Held::P3Descriptor(root));
         self.keep(Held::P3Tcp(tcp));
         self.keep(Held::P3Udp(udp));
+        Ok(())
+    }
+
+    async fn hold_golem(&self, resource: String, peer: String) -> Result<(), String> {
+        let agent_id = golem_rust::get_self_metadata().map_err(error)?.agent_id;
+        let read = GetOplog::new((&agent_id).into(), 1);
+        read.get_next().map_err(error)?;
+        let search = SearchOplog::new((&agent_id).into(), "hold");
+        search.get_next().map_err(error)?;
+        let listing = golem_rust::GetAgents::new("HeldResources", None, false);
+        listing.get_next().map_err(error)?;
+        let promise = golem_rust::get_promise(&golem_rust::create_promise());
+        let span = start_span("held");
+        span.set_attribute(
+            "kept",
+            &golem_rust::bindings::golem::api::context::AttributeValue::String("yes".to_string()),
+        );
+        let finished = start_span("finished");
+        finished.finish();
+        let context = current_context();
+        let scope = use_retry_policy(NamedRetryPolicy {
+            name: "held".to_string(),
+            priority: 3,
+            predicate: RetryPredicate {
+                nodes: vec![PredicateNode::PredTrue],
+            },
+            policy: RetryPolicy {
+                nodes: vec![
+                    PolicyNode::CountBox(CountBoxConfig {
+                        max_retries: 2,
+                        inner: 1,
+                    }),
+                    PolicyNode::Periodic(1_000_000_000),
+                ],
+            },
+        });
+        let token = QuotaToken::new(&resource, 10);
+        let reservation = token.reserve(3).map_err(error)?;
+        let rpc = WasmRpc::upsert(
+            "HeldResources",
+            golem_rust::encode_schema_value(&SchemaValue::Record {
+                fields: vec![SchemaValue::String(peer)],
+            })
+            .map_err(error)?,
+        )
+        .map_err(error)?;
+        rpc.invoke_and_await(
+            "held".to_string(),
+            golem_rust::encode_schema_value(&SchemaValue::Record { fields: vec![] })
+                .map_err(error)?,
+            None,
+        )
+            .await
+            .map_err(error)?;
+        self.keep(Held::Rpc(rpc));
+        self.keep(Held::Reservation(reservation));
+        self.keep(Held::Quota(token));
+        self.keep(Held::RetryScope(scope));
+        self.keep(Held::Context(context));
+        self.keep(Held::Span(finished));
+        self.keep(Held::Span(span));
+        self.keep(Held::PromiseResult(promise));
+        self.keep(Held::AgentListing(listing));
+        self.keep(Held::OplogSearch(search));
+        self.keep(Held::OplogRead(read));
         Ok(())
     }
 
