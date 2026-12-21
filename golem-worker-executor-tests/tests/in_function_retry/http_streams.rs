@@ -16,6 +16,7 @@ use super::InlineRetry;
 use super::count_oplog_errors_containing;
 use super::http_servers::start_gated_partial_response_http_server;
 use crate::Tracing;
+use golem_common::model::{NamedRetryPolicy, Predicate, PredicateValue, RetryPolicy};
 use golem_common::{agent_key, data_value};
 use golem_test_framework::dsl::TestDsl;
 use golem_test_framework::dsl::within;
@@ -37,6 +38,93 @@ inherit_test_dep!(
     PrecompiledComponent
 );
 inherit_test_dep!(Tracing);
+
+#[test]
+#[tracing::instrument]
+async fn response_body_retry_keeps_agent_type(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("http_tests")] http_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let (port, mut requests, connections, ready, release) =
+        start_gated_partial_response_http_server(1, b"hi".to_vec(), 206).await;
+    let context = TestContext::new(last_unique_id);
+    let executor = start_with_overrides(
+        deps,
+        &context,
+        TestExecutorOverrides {
+            retry_policies: Some(vec![
+                NamedRetryPolicy {
+                    name: "agent-body-read".into(),
+                    priority: 20,
+                    predicate: Predicate::True,
+                    policy: RetryPolicy::FilteredOn {
+                        predicate: Predicate::PropEq {
+                            property: "agent-type".into(),
+                            value: PredicateValue::Text("HttpClient4".into()),
+                        },
+                        inner: Box::new(RetryPolicy::CountBox {
+                            max_retries: 1,
+                            inner: Box::new(RetryPolicy::Immediate),
+                        }),
+                    },
+                },
+                NamedRetryPolicy {
+                    name: "no-body-read-retry".into(),
+                    priority: 10,
+                    predicate: Predicate::True,
+                    policy: RetryPolicy::Never,
+                },
+            ]),
+            ..Default::default()
+        },
+    )
+    .await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, http_tests)
+        .store()
+        .await?;
+    let name = agent_key!("HttpClient4");
+    let worker = executor
+        .start_agent_with(
+            &component.id,
+            name.clone(),
+            HashMap::from([("PORT".into(), port.to_string())]),
+            Vec::new(),
+        )
+        .await?;
+    let invocation = executor.invoke_and_await_agent(
+        &component,
+        &name,
+        "get_and_read_body_chunked",
+        data_value!(),
+    );
+    tokio::pin!(invocation);
+    let gate = async {
+        assert_eq!(requests.recv().await, Some(None));
+        assert_eq!(requests.recv().await, Some(Some(1)));
+        ready.notified().await;
+        release.notify_one();
+    };
+    tokio::select! {
+        result = within(Duration::from_secs(10), "the body-read resume request", gate) => result?,
+        result = &mut invocation => panic!("body read finished without its agent-type-filtered resume retry: {result:?}"),
+    }
+    assert_eq!(
+        within(Duration::from_secs(10), "the resumed body read", invocation)
+            .await??
+            .into_typed::<String>()?,
+        "200 hi"
+    );
+    assert_eq!(connections.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        count_oplog_errors_containing(&executor, &worker, "in-function retry").await?,
+        1
+    );
+    executor.check_oplog_is_queryable(&worker).await?;
+    Ok(())
+}
 
 async fn run_response_body_pool_limit_control(
     max_connections: usize,

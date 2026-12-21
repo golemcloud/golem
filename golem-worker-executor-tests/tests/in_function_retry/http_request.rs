@@ -60,6 +60,110 @@ const DRAIN_UPLOAD_FAILURE: &str = "injected request-body recording outage";
 #[test]
 #[timeout("2m")]
 #[tracing::instrument]
+async fn status_retry_selects_agent_type_before_stepping(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("http_tests")] http_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    for (body_filter, observational) in [(false, false), (true, false), (false, true), (true, true)]
+    {
+        let requests = Arc::new(AtomicUsize::new(0));
+        let (events, mut received) = tokio::sync::mpsc::unbounded_channel::<anyhow::Result<()>>();
+        let server = RawHttpServer::serve(events, {
+            let requests = requests.clone();
+            move |mut stream| {
+                let attempt = requests.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    read_request(&mut stream).await?;
+                    let status = if attempt == 0 { 503 } else { 200 };
+                    stream.write_all(format!(
+                        "HTTP/1.1 {status} Test\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+                    ).as_bytes()).await?;
+                    Ok(())
+                }
+            }
+        })
+        .await?;
+        let predicate = Predicate::And(
+            Box::new(Predicate::PropEq {
+                property: "status-code".into(),
+                value: PredicateValue::Integer(503),
+            }),
+            Box::new(Predicate::PropEq {
+                property: "agent-type".into(),
+                value: PredicateValue::Text("HttpClient4".into()),
+            }),
+        );
+        let budget = RetryPolicy::CountBox {
+            max_retries: 1,
+            inner: Box::new(RetryPolicy::Immediate),
+        };
+        let context = TestContext::new(last_unique_id);
+        let executor = start_with_overrides(
+            deps,
+            &context,
+            TestExecutorOverrides {
+                retry_policies: Some(vec![NamedRetryPolicy {
+                    name: "agent-status".into(),
+                    priority: 20,
+                    predicate: if body_filter {
+                        Predicate::True
+                    } else {
+                        predicate.clone()
+                    },
+                    policy: if body_filter {
+                        RetryPolicy::FilteredOn {
+                            predicate,
+                            inner: Box::new(budget),
+                        }
+                    } else {
+                        budget
+                    },
+                }]),
+                ..InlineRetry::FAST.overrides()
+            },
+        )
+        .await?;
+        let component = executor
+            .component_dep(&context.default_environment_id, http_tests)
+            .store()
+            .await?;
+        let name = agent_key!("HttpClient4");
+        let worker = executor
+            .start_agent_with(&component.id, name.clone(), server.env(), Vec::new())
+            .await?;
+
+        let result = executor
+            .invoke_and_await_agent(
+                &component,
+                &name,
+                if observational {
+                    "p3_terminal_post_in_custom_operation"
+                } else {
+                    "p3_terminal_post"
+                },
+                data_value!(),
+            )
+            .await?;
+
+        assert!(
+            result.into_typed::<String>()?.starts_with("200 ok"),
+            "agent-type must be present before selection: body_filter={body_filter}, observational={observational}"
+        );
+        assert_eq!(requests.load(Ordering::SeqCst), 2);
+        assert!(received.try_recv().is_err(), "the HTTP peer failed");
+        executor
+            .wait_for_status(&worker, AgentStatus::Idle, SETTLE_TIMEOUT)
+            .await?;
+        executor.check_oplog_is_queryable(&worker).await?;
+    }
+    Ok(())
+}
+
+#[test]
+#[timeout("2m")]
+#[tracing::instrument]
 async fn observational_status_retry_keeps_selected_policy(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
