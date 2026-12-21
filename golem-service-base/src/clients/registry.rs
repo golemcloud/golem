@@ -61,7 +61,6 @@ use golem_api_grpc::proto::golem::registry::v1::{
     get_golem_issuer_response, resolve_agent_type_name_response, resolve_tool_type_id_response,
 };
 use golem_api_grpc::proto::golem::registry::v1::{RecordAuditRequest, record_audit_response};
-use golem_common::config::{ConfigExample, HasConfigExamples};
 use golem_common::model::AgentId;
 use golem_common::model::account::AccountId;
 use golem_common::model::agent::{
@@ -85,6 +84,7 @@ use golem_common::model::quota::{ResourceDefinition, ResourceDefinitionId, Resou
 use golem_common::model::tool::{ToolDeploymentState, ToolName};
 use golem_common::model::type_id::{TypeId, TypeIdKind};
 use golem_common::{IntoAnyhow, SafeDisplay, grpc_uri};
+use golem_service_support::config::{ConfigExample, HasConfigExamples};
 use http::Uri;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;

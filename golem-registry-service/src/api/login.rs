@@ -22,9 +22,9 @@ use golem_common::model::auth::TokenWithSecret;
 use golem_common::model::login::{
     OAuth2Login, OAuth2WebflowData, OAuth2WebflowStart, OAuth2WebflowStateId,
 };
-use golem_common::recorded_http_api_request;
 use golem_schema::Empty;
 use golem_service_base::api_tags::ApiTags;
+use golem_service_support::recorded_http_api_request;
 use poem::{Request, RequestBody};
 use poem_openapi::error::ParseRequestPayloadError;
 use poem_openapi::param::Query;

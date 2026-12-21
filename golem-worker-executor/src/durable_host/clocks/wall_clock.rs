@@ -39,12 +39,12 @@ impl<Ctx: WorkerCtx> Host for DurableWorkerCtx<Ctx> {
                     Host::now(&mut view.clocks()).await?
                 };
                 Ok(HostResponseWallClock {
-                    time: result.into(),
+                    time: crate::wasi_oplog::time::record_datetime(result),
                 })
             })
             .await?;
 
-        Ok(result.time.into())
+        Ok(crate::wasi_oplog::time::replay_datetime(result.time))
     }
 
     async fn resolution(&mut self) -> wasmtime::Result<Datetime> {
@@ -60,9 +60,11 @@ impl<Ctx: WorkerCtx> Host for DurableWorkerCtx<Ctx> {
             .run(self, async |ctx| -> wasmtime::Result<_> {
                 let mut view = ctx.as_wasi_view();
                 let time = Host::resolution(&mut view.clocks()).await?;
-                Ok(HostResponseWallClock { time: time.into() })
+                Ok(HostResponseWallClock {
+                    time: crate::wasi_oplog::time::record_datetime(time),
+                })
             })
             .await?;
-        Ok(result.time.into())
+        Ok(crate::wasi_oplog::time::replay_datetime(result.time))
     }
 }

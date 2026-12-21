@@ -222,7 +222,7 @@ fn shared_memory_target_is_refused_without_a_snapshot_fault() {
         "(component (core module $m (memory 1 1 shared)) (core instance (instantiate $m)))",
     )
     .unwrap();
-    let metadata = golem_common::model::component_metadata::ComponentMetadata::analyse_component(
+    let metadata = golem_component_analysis::analyse_component(
         &bytes,
         Vec::new(),
         Default::default(),

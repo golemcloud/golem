@@ -3,6 +3,12 @@
 - Load `writing-executor-tests` before writing, refactoring or reviewing these tests. It also applies to their test-utils helpers and runtime test coordination; the authoring rules live here.
 - Test-running mechanics are in `testing`; durable-execution examples are in `understanding-durable-execution` (`reference/testing-patterns.md`). Tests here must never spawn external processes (see the repository `AGENTS.md`).
 
+## File-backed test components
+
+- For a precompiled component, use the tagged `PrecompiledComponent` dependency registered by `test_component!`. Reuse its `wasm_name` when the test needs the same file again.
+- If the test needs a file without warming the analysis cache, declare a name-only test-r dependency with `label("golem.wasm", "<export-stem>")` and pass its value to the consumer. See `update_target!` in `hot_update.rs`. Include each distinct target the case reads, not every version in the module.
+- For a variant created during the test, declare the input file. In-memory WAT needs no file label.
+
 ## Human-readable tests
 
 - Write each test as setup, action, then checks. Split independent scenarios into separate tests. Give phases that must share state across a restart their own named functions. Do not drive different lifecycle scenarios through one function that branches on scenario strings or flags, even behind macros that generate separate test names. Replacing the strings with an enum does not fix that structure.

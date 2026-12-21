@@ -22,7 +22,7 @@ before (value) {}
     Create { override (oplog::OplogEntry::Create(params)) => Ok(Self::CreateProjection {
         timestamp: timestamp_from_datetime(params.timestamp),
         parameters: Box::new(golem_common::model::oplog::CreateProjectionParameters {
-            agent_id: golem_common::model::AgentId::from(params.agent_id),
+            agent_id: golem_component_host::agent::decode_agent_id(params.agent_id),
             agent_type_name: params.agent_type_name.map(golem_common::model::agent::AgentTypeName),
             owner_kind: match params.owner_kind {
                 oplog::OwnerKind::ComponentAgent => {
@@ -57,7 +57,7 @@ before (value) {}
                     params.created_by.uuid.low_bits,
                 ),
             ),
-            parent: params.parent.map(golem_common::model::AgentId::from),
+            parent: params.parent.map(golem_component_host::agent::decode_agent_id),
             component_size: params.component_size,
             initial_total_linear_memory_size: params.initial_total_linear_memory_size,
             initial_active_plugins: params
@@ -374,6 +374,7 @@ before (value) {}
         timestamp: timestamp_from_datetime(params.timestamp),
         invocation_id: uuid::Uuid::from(params.invocation_id).into(),
         requester: optional_requester_from_wit(params.requester.as_deref())?,
+        removal_reason: params.removal_reason.map(Into::into),
     } }
     BeginRemoteTransaction { record (params) {
         timestamp: timestamp_from_datetime(params.timestamp),
@@ -418,7 +419,7 @@ before (value) {}
             uuid::Uuid::from_u64_pair(params.installation_id.uuid.high_bits, params.installation_id.uuid.low_bits),
         ),
         source_component_revision: params.source_component_revision.try_into()?,
-        target_agent_id: golem_common::model::AgentId::from(params.target_agent_id),
+        target_agent_id: golem_component_host::agent::decode_agent_id(params.target_agent_id),
         confirmed_up_to: golem_common::model::OplogIndex::from_u64(
             params.confirmed_up_to,
         ),
@@ -576,7 +577,7 @@ before (value) {}
     RpcWaiterRegistered { record (params) {
         timestamp: timestamp_from_datetime(params.timestamp),
         invocation_id: uuid::Uuid::from(params.invocation_id).into(),
-        waiter_agent_id: golem_common::model::AgentId::from(params.waiter_agent_id),
+        waiter_agent_id: golem_component_host::agent::decode_agent_id(params.waiter_agent_id),
         waiter_environment_id: EnvironmentId::from(uuid::Uuid::from_u64_pair(
             params.waiter_environment_id.uuid.high_bits,
             params.waiter_environment_id.uuid.low_bits,
@@ -602,6 +603,42 @@ before (value) {}
     ResumeRequested { record (params) {
         timestamp: timestamp_from_datetime(params.timestamp),
         requester: Box::new(requester_from_wit(&params.requester)?),
+    } }
+    WebhookCreated { record (params) {
+        timestamp: timestamp_from_datetime(params.timestamp),
+        number: params.number,
+        kind: params.kind.into(),
+        options: Box::new(params.options.into()),
+        creation_card: params
+        .creation_card
+        .map(|card| serde_json::from_slice(&card))
+        .transpose()
+        .map_err(|err| err.to_string())?,
+    } }
+    PromiseCreated { record (params) {
+        timestamp: timestamp_from_datetime(params.timestamp),
+        number: params.number,
+        schema: oplog_payload_from_wit(params.schema),
+        creating_invocation_id: uuid::Uuid::from(params.creating_invocation_id).into(),
+        creation_card: params
+        .creation_card
+        .map(|card| serde_json::from_slice(&card))
+        .transpose()
+        .map_err(|err| err.to_string())?,
+    } }
+    WebhookClosed { record (params) {
+        timestamp: timestamp_from_datetime(params.timestamp),
+        number: params.number,
+    } }
+    PromiseCompleted { record (params) {
+        timestamp: timestamp_from_datetime(params.timestamp),
+        number: params.number,
+        value: oplog_payload_from_wit(params.value),
+    } }
+    WebhookGate { record (params) {
+        timestamp: timestamp_from_datetime(params.timestamp),
+        number: params.number,
+        open: params.open,
     } }
 });
 
@@ -636,8 +673,8 @@ before (value) {}
                         never_live,
                     } = *parameters;
                     Ok(Self::Create(oplog::RawCreateParameters {
-                        timestamp: timestamp.into(),
-                        agent_id: agent_id.into(),
+                        timestamp: timestamp_to_instant(timestamp),
+                        agent_id: golem_component_host::agent::encode_agent_id(agent_id),
                         agent_type_name: agent_type_name.map(|name| name.0),
                         owner_kind: match owner_kind {
                             golem_common::model::agent::OwnerKind::ComponentAgent => {
@@ -659,8 +696,8 @@ before (value) {}
                         component_revision: component_revision.into(),
                         env,
                         environment_id: environment_id.into(),
-                        created_by: created_by.into(),
-                        parent: parent.map(|id| id.into()),
+                        created_by: golem_component_host::agent::encode_account_id(created_by),
+                        parent: parent.map(golem_component_host::agent::encode_agent_id),
                         component_size,
                         initial_total_linear_memory_size,
                         initial_active_plugins: initial_active_plugins
@@ -691,7 +728,7 @@ before (value) {}
                     }))
                 } }
     Start { record () => RawStartParameters {
-        timestamp: timestamp.into(),
+        timestamp: timestamp_to_instant(timestamp),
         parent_start_index: parent_start_index.map(|i| i.into()),
         function_name: function_name.to_string(),
         invocation_id: invocation_id.map(durable_invocation_id_to_wit),
@@ -702,7 +739,7 @@ before (value) {}
         denial: denial,
     } }
     End { record () => RawEndParameters {
-        timestamp: timestamp.into(),
+        timestamp: timestamp_to_instant(timestamp),
         start_index: start_index.into(),
         response: response.map(oplog_payload_to_wit).transpose()?,
         forced_commit: forced_commit,
@@ -710,13 +747,13 @@ before (value) {}
         span_attributes: span_attributes.map(raw_span_attributes_to_wit),
     } }
     Cancelled { record () => RawCancelledParameters {
-        timestamp: timestamp.into(),
+        timestamp: timestamp_to_instant(timestamp),
         start_index: start_index.into(),
         partial: partial.map(oplog_payload_to_wit).transpose()?,
         span_finished: span_finished.map(raw_span_finished_to_wit),
     } }
     AgentInvocationStarted { record () => RawAgentInvocationStartedParameters {
-        timestamp: timestamp.into(),
+        timestamp: timestamp_to_instant(timestamp),
         invocation_id: invocation_id.0.into(),
         operation: (*operation).into(),
         payload: oplog_payload_to_wit(payload)?,
@@ -727,14 +764,14 @@ before (value) {}
         ancestors: invocation_ancestors_to_wit(&ancestors),
     } }
     AgentInvocationReturned { record () => RawAgentInvocationReturnedParameters {
-        timestamp: timestamp.into(),
+        timestamp: timestamp_to_instant(timestamp),
         invocation_id: invocation_id.0.into(),
         result: oplog_payload_to_wit(result)?,
         method_name: method_name,
         component_revision: component_revision.get(),
     } }
     AgentInvocationFinished { record () => RawAgentInvocationFinishedParameters {
-        timestamp: timestamp.into(),
+        timestamp: timestamp_to_instant(timestamp),
         invocation_id: invocation_id.0.into(),
         result: match result {
             golem_common::model::oplog::FinishedResult::Payload(payload) => oplog::FinishedResult::Payload(oplog_payload_to_wit(payload)?),
@@ -746,34 +783,34 @@ before (value) {}
         awaits_settlement: awaits_settlement,
     } }
     AgentInvocationFailed { record (entity_parent_start_index) => RawAgentInvocationFailedParameters {
-        timestamp: timestamp.into(),
+        timestamp: timestamp_to_instant(timestamp),
         invocation_id: invocation_id.0.into(),
         error: error.into(),
         start_index: start_index.into(),
         awaits_settlement: awaits_settlement,
     } }
     AgentInvocationSettled { record () => RawAgentInvocationSettledParameters {
-        timestamp: timestamp.into(),
+        timestamp: timestamp_to_instant(timestamp),
         invocation_id: invocation_id.0.into(),
         consumed_fuel: consumed_fuel,
     } }
     Suspend { override (M::Suspend { timestamp }) => Ok(Self::Suspend(timestamp.into())) }
     Error { record (entity_parent_start_index) => RawErrorParameters {
-        timestamp: timestamp.into(),
+        timestamp: timestamp_to_instant(timestamp),
         kind: kind.into(),
         invocation_id: invocation_id.map(|id| id.0.into()),
         error: error.into(),
         retry_from: retry_from.into(),
         retry_policy_state: retry_policy_state.map(|s| s.into()),
-        retry_at: retry_at.map(Into::into),
+        retry_at: retry_at.map(timestamp_to_instant),
         retrying_start_index: retrying_start_index.map(Into::into),
     } }
     RecoverySucceeded { override (M::RecoverySucceeded { timestamp }) => Ok(Self::RecoverySucceeded(timestamp.into())) }
     Interrupted { override (M::Interrupted { timestamp }) => Ok(Self::Interrupted(timestamp.into())) }
     Exited { override (M::Exited { timestamp }) => Ok(Self::Exited(timestamp.into())) }
     PendingAgentInvocation { record () => RawPendingAgentInvocationParameters {
-        timestamp: timestamp.into(),
-        not_before: not_before.map(Into::into),
+        timestamp: timestamp_to_instant(timestamp),
+        not_before: not_before.map(timestamp_to_instant),
         invocation_id: invocation_id.0.into(),
         operation: (*operation).into(),
         payload: oplog_payload_to_wit(payload)?,
@@ -784,13 +821,13 @@ before (value) {}
         caller_waits: caller_waits,
     } }
     PendingUpdate { record () => RawPendingUpdateParameters {
-        timestamp: timestamp.into(),
+        timestamp: timestamp_to_instant(timestamp),
         description: description.try_into()?,
         update_attempt_index: update_attempt_index.map(Into::into),
         requester: requester_to_wit(&requester)?,
     } }
     SuccessfulUpdate { record (new_total_linear_memory_size) => RawSuccessfulUpdateParameters {
-        timestamp: timestamp.into(),
+        timestamp: timestamp_to_instant(timestamp),
         target_revision: target_revision.into(),
         new_component_size: new_component_size,
         new_active_plugins: new_active_plugins.into_iter().map(|g| g.into()).collect(),
@@ -805,7 +842,7 @@ before (value) {}
         bootstrap: bootstrap.map(oplog_region_to_wit),
     } }
     FailedUpdate { record (snapshot_fault) => FailedUpdateParameters {
-        timestamp: timestamp.into(),
+        timestamp: timestamp_to_instant(timestamp),
         target_revision: target_revision.into(),
         details: details,
         update_attempt_index: update_attempt_index.map(Into::into),
@@ -823,15 +860,15 @@ before (value) {}
             .transpose()?,
     } }
     GrowMemory { record () => GrowMemoryParameters {
-        timestamp: timestamp.into(),
+        timestamp: timestamp_to_instant(timestamp),
         delta: delta,
     } }
     MemorySizeReconciled { record () => MemorySizeReconciledParameters {
-        timestamp: timestamp.into(),
+        timestamp: timestamp_to_instant(timestamp),
         bytes: bytes,
     } }
     CreateResource { record (entity_parent_start_index) => RawCreateResourceParameters {
-        timestamp: timestamp.into(),
+        timestamp: timestamp_to_instant(timestamp),
         id: id.0,
         resource_type_id: oplog::ResourceTypeId {
             name: resource_type_id.name,
@@ -839,7 +876,7 @@ before (value) {}
         },
     } }
     DropResource { record (entity_parent_start_index) => RawDropResourceParameters {
-        timestamp: timestamp.into(),
+        timestamp: timestamp_to_instant(timestamp),
         id: id.0,
         resource_type_id: oplog::ResourceTypeId {
             name: resource_type_id.name,
@@ -847,7 +884,7 @@ before (value) {}
         },
     } }
     Log { record () => RawLogParameters {
-        timestamp: timestamp.into(),
+        timestamp: timestamp_to_instant(timestamp),
         parent_start_index: parent_start_index.map(|i| i.into()),
         invocation: invocation.map(|i| i.into()),
         level: level.into(),
@@ -857,21 +894,21 @@ before (value) {}
     } }
     Restart { override (M::Restart { timestamp }) => Ok(Self::Restart(timestamp.into())) }
     Resumed { record () => RawResumedParameters {
-        timestamp: timestamp.into(),
+        timestamp: timestamp_to_instant(timestamp),
         requester: optional_requester_to_wit(&requester)?,
     } }
     ActivatePlugin { record () => RawActivatePluginParameters {
-        timestamp: timestamp.into(),
+        timestamp: timestamp_to_instant(timestamp),
         installation_id: installation_id.into(),
         requester: requester_to_wit(&requester)?,
     } }
     DeactivatePlugin { record () => RawDeactivatePluginParameters {
-        timestamp: timestamp.into(),
+        timestamp: timestamp_to_instant(timestamp),
         installation_id: installation_id.into(),
         requester: requester_to_wit(&requester)?,
     } }
     Revert { record () => RawRevertParameters {
-        timestamp: timestamp.into(),
+        timestamp: timestamp_to_instant(timestamp),
         dropped_region: oplog::OplogRegion {
             start: dropped_region.start.into(),
             end: dropped_region.end.into(),
@@ -880,33 +917,34 @@ before (value) {}
         requester: requester_to_wit(&requester)?,
     } }
     CancelPendingInvocation { record () => RawCancelPendingInvocationParameters {
-        timestamp: timestamp.into(),
+        timestamp: timestamp_to_instant(timestamp),
         invocation_id: invocation_id.0.into(),
         requester: optional_requester_to_wit(&requester)?,
+        removal_reason: removal_reason.map(Into::into),
     } }
     BeginRemoteTransaction { record () => RawBeginRemoteTransactionParameters {
-        timestamp: timestamp.into(),
+        timestamp: timestamp_to_instant(timestamp),
         transaction_id: transaction_id.to_string(),
         original_begin_index: original_begin_index.into(),
     } }
     PreCommitRemoteTransaction { record () => RemoteTransactionParameters {
-        timestamp: timestamp.into(),
+        timestamp: timestamp_to_instant(timestamp),
         begin_index: begin_index.into(),
     } }
     PreRollbackRemoteTransaction { record () => RemoteTransactionParameters {
-        timestamp: timestamp.into(),
+        timestamp: timestamp_to_instant(timestamp),
         begin_index: begin_index.into(),
     } }
     CommittedRemoteTransaction { record () => RemoteTransactionParameters {
-        timestamp: timestamp.into(),
+        timestamp: timestamp_to_instant(timestamp),
         begin_index: begin_index.into(),
     } }
     RolledBackRemoteTransaction { record () => RemoteTransactionParameters {
-        timestamp: timestamp.into(),
+        timestamp: timestamp_to_instant(timestamp),
         begin_index: begin_index.into(),
     } }
     Snapshot { record () => RawSnapshotParameters {
-        timestamp: timestamp.into(),
+        timestamp: timestamp_to_instant(timestamp),
         data: oplog_payload_to_wit(data)?,
         mime_type: mime_type,
         active_cards: active_cards
@@ -918,49 +956,49 @@ before (value) {}
         bootstrap: bootstrap.map(oplog_region_to_wit),
     } }
     OplogProcessorCheckpoint { record () => RawOplogProcessorCheckpointParameters {
-        timestamp: timestamp.into(),
+        timestamp: timestamp_to_instant(timestamp),
         installation_id: installation_id.into(),
         source_component_revision: source_component_revision.into(),
-        target_agent_id: target_agent_id.into(),
+        target_agent_id: golem_component_host::agent::encode_agent_id(target_agent_id),
         confirmed_up_to: confirmed_up_to.into(),
         sending_up_to: sending_up_to.into(),
         last_batch_start: last_batch_start.into(),
         delivery: delivery,
     } }
     SetRetryPolicy { record (entity_parent_start_index) => SetRetryPolicyParameters {
-        timestamp: timestamp.into(),
+        timestamp: timestamp_to_instant(timestamp),
         invocation_id: invocation_id.map(durable_invocation_id_to_wit),
         policy: (*policy).into(),
     } }
     RemoveRetryPolicy { record (entity_parent_start_index) => RemoveRetryPolicyParameters {
-        timestamp: timestamp.into(),
+        timestamp: timestamp_to_instant(timestamp),
         invocation_id: invocation_id.map(durable_invocation_id_to_wit),
         name: name,
     } }
     CardEventQueued { record (entity_parent_start_index) => CardEventQueuedParameters {
-        timestamp: timestamp.into(),
+        timestamp: timestamp_to_instant(timestamp),
         event: raw_queued_card_event_to_wit(*event)?,
     } }
     CardInstalled { record (entity_parent_start_index) => RawCardInstalledParameters {
-        timestamp: timestamp.into(),
+        timestamp: timestamp_to_instant(timestamp),
         queued_event_index: queued_event_index.map(Into::into),
         card: serde_json::to_vec(&card).map_err(|err| err.to_string())?,
         wallet_generation: wallet_generation,
     } }
     CardInstallFailed { record (entity_parent_start_index) => CardInstallFailedParameters {
-        timestamp: timestamp.into(),
+        timestamp: timestamp_to_instant(timestamp),
         queued_event_index: queued_event_index.into(),
         card_id: card_id_to_wit(card_id),
         reason: card_install_failure_to_wit(reason),
     } }
     CardRevoked { record (entity_parent_start_index) => CardRevokedParameters {
-        timestamp: timestamp.into(),
+        timestamp: timestamp_to_instant(timestamp),
         queued_event_index: queued_event_index.into(),
         card_id: card_id_to_wit(card_id),
         wallet_generation: wallet_generation,
     } }
     CardExpired { record (entity_parent_start_index) => CardExpiredParameters {
-        timestamp: timestamp.into(),
+        timestamp: timestamp_to_instant(timestamp),
         card_id: card_id_to_wit(card_id),
         wallet_generation: wallet_generation,
     } }
@@ -985,7 +1023,7 @@ before (value) {}
                         .to_string(),
                 ) }
     HostStreamFrame { record () => RawHostStreamFrameParameters {
-        timestamp: timestamp.into(),
+        timestamp: timestamp_to_instant(timestamp),
         parent_start_index: parent_start_index.into(),
         kind: kind.into(),
         payload: oplog_payload_to_wit(payload)?,
@@ -999,7 +1037,7 @@ before (value) {}
                     use golem_common::schema::IntoTypedSchemaValue as _;
                     Ok(Self::ToolAttachmentRead(
                         oplog::RawToolAttachmentReadParameters {
-                            timestamp: timestamp.into(),
+                            timestamp: timestamp_to_instant(timestamp),
                             entity_parent_start_index: entity_parent_start_index.map(Into::into),
                             observation: encode_public_typed_schema_value(
                                 (*observation)
@@ -1019,7 +1057,7 @@ before (value) {}
                     use golem_common::schema::IntoTypedSchemaValue as _;
                     Ok(Self::ToolAttachmentControl(
                         oplog::RawToolAttachmentControlParameters {
-                            timestamp: timestamp.into(),
+                            timestamp: timestamp_to_instant(timestamp),
                             entity_parent_start_index: entity_parent_start_index.map(Into::into),
                             attachment: encode_public_typed_schema_value(
                                 attachment
@@ -1035,74 +1073,108 @@ before (value) {}
                     ))
                 } }
     StreamRegistered { record (entity_parent_start_index) => RawDurableStreamRecordParameters {
-        timestamp: timestamp.into(),
+        timestamp: timestamp_to_instant(timestamp),
         record: oplog_payload_to_wit(record)?,
         summary: summary.map(durable_stream_summary_to_wit),
     } }
     StreamItems { record (entity_parent_start_index) => RawDurableStreamRecordParameters {
-        timestamp: timestamp.into(),
+        timestamp: timestamp_to_instant(timestamp),
         record: oplog_payload_to_wit(record)?,
         summary: summary.map(durable_stream_summary_to_wit),
     } }
     StreamTerminal { record (entity_parent_start_index) => RawDurableStreamRecordParameters {
-        timestamp: timestamp.into(),
+        timestamp: timestamp_to_instant(timestamp),
         record: oplog_payload_to_wit(record)?,
         summary: summary.map(durable_stream_summary_to_wit),
     } }
     StreamSession { record (entity_parent_start_index) => RawDurableStreamRecordParameters {
-        timestamp: timestamp.into(),
+        timestamp: timestamp_to_instant(timestamp),
         record: oplog_payload_to_wit(record)?,
         summary: summary.map(durable_stream_summary_to_wit),
     } }
     CompletionDiscarded { record () => RawCompletionDiscardedParameters {
-        timestamp: timestamp.into(),
+        timestamp: timestamp_to_instant(timestamp),
         start_index: start_index.into(),
     } }
     CompletionDelivered { record () => RawCompletionDeliveredParameters {
-        timestamp: timestamp.into(),
+        timestamp: timestamp_to_instant(timestamp),
         start_index: start_index.into(),
     } }
     FilesystemOrderingPoint { record () => RawFilesystemOrderingPointParameters {
-        timestamp: timestamp.into(),
+        timestamp: timestamp_to_instant(timestamp),
         anchor: anchor.into(),
         point: point,
     } }
     SnapshotConfirmed { record () => SnapshotConfirmedParameters {
-        timestamp: timestamp.into(),
+        timestamp: timestamp_to_instant(timestamp),
         filesystem_snapshot: filesystem_snapshot.into(),
     } }
     SpanClosed { record () => RawSpanClosedParameters {
-        timestamp: timestamp.into(),
+        timestamp: timestamp_to_instant(timestamp),
         entity_parent_start_index: entity_parent_start_index.map(Into::into),
         resource_start_index: resource_start_index.map(Into::into),
         span_finished: raw_span_finished_to_wit(span_finished),
     } }
     SecretStandInCreated { record () => RawSecretStandInCreatedParameters {
-        timestamp: timestamp.into(),
+        timestamp: timestamp_to_instant(timestamp),
         mapping: serde_json::to_vec(&mapping).map_err(|error| error.to_string())?,
     } }
     RpcWaiterRegistered { record () => RpcWaiterRegisteredParameters {
-        timestamp: timestamp.into(),
+        timestamp: timestamp_to_instant(timestamp),
         invocation_id: invocation_id.0.into(),
-        waiter_agent_id: waiter_agent_id.into(),
+        waiter_agent_id: golem_component_host::agent::encode_agent_id(waiter_agent_id),
         waiter_environment_id: waiter_environment_id.into(),
         waiter_fingerprint: waiter_fingerprint.0.into(),
     } }
     RpcWaitersWoken { record () => RpcWaitersWokenParameters {
-        timestamp: timestamp.into(),
+        timestamp: timestamp_to_instant(timestamp),
         invocation_id: invocation_id.0.into(),
     } }
     PeriodicSnapshotRejections { record () => RawPeriodicSnapshotRejectionsParameters {
-        timestamp: timestamp.into(),
+        timestamp: timestamp_to_instant(timestamp),
         fingerprint: fingerprint.0.into(),
         indexes: indexes.into_iter().map(Into::into).collect(),
     } }
     SimulatedCrash { record () => RawSimulatedCrashParameters {
-        timestamp: timestamp.into(),
+        timestamp: timestamp_to_instant(timestamp),
         requester: requester_to_wit(&requester)?,
     } }
     ResumeRequested { record () => RawResumeRequestedParameters {
-        timestamp: timestamp.into(),
+        timestamp: timestamp_to_instant(timestamp),
         requester: requester_to_wit(&requester)?,
+    } }
+    WebhookCreated { record () => RawWebhookCreatedParameters {
+        timestamp: timestamp_to_instant(timestamp),
+        number: number,
+        kind: kind.into(),
+        options: (*options).into(),
+        creation_card: creation_card
+        .map(|card| serde_json::to_vec(&card))
+        .transpose()
+        .map_err(|err| err.to_string())?,
+    } }
+    PromiseCreated { record () => RawPromiseCreatedParameters {
+        timestamp: timestamp_to_instant(timestamp),
+        number: number,
+        schema: oplog_payload_to_wit(schema)?,
+        creating_invocation_id: creating_invocation_id.0.into(),
+        creation_card: creation_card
+        .map(|card| serde_json::to_vec(&card))
+        .transpose()
+        .map_err(|err| err.to_string())?,
+    } }
+    WebhookClosed { record () => WebhookClosedParameters {
+        timestamp: timestamp_to_instant(timestamp),
+        number: number,
+    } }
+    PromiseCompleted { record () => RawPromiseCompletedParameters {
+        timestamp: timestamp_to_instant(timestamp),
+        number: number,
+        value: oplog_payload_to_wit(value)?,
+    } }
+    WebhookGate { record () => WebhookGateParameters {
+        timestamp: timestamp_to_instant(timestamp),
+        number: number,
+        open: open,
     } }
 });

@@ -1,6 +1,5 @@
 use crate::app::build::extract_component_metadata::extract_and_store_component_metadata;
 use crate::app::build::task_result_marker::GenerateBridgeSdkMarkerHash;
-use crate::app::build::up_to_date_check::new_task_up_to_date_check;
 use crate::app::context::{BuildContext, ResolvedEnvironmentTool};
 use crate::bridge_gen::effect::effect_external::EffectExternalBridgeGenerator;
 use crate::bridge_gen::effect::effect_guest::EffectGuestBridgeGenerator;
@@ -38,7 +37,7 @@ use crate::model::tool_deployment::{
 };
 use anyhow::{Context, bail};
 use camino::Utf8PathBuf;
-use golem_common::model::agent::extraction::ExtractedComponentMetadata;
+use golem_common::model::agent::ExtractedComponentMetadata;
 use golem_common::model::component::ComponentName;
 use golem_common::model::tool::ToolName;
 use golem_common::model::tool_middleware::ToolMiddlewareInstallation;
@@ -206,7 +205,8 @@ pub(crate) async fn plan_explicit_manifest_guest_bridge_generation_for_component
     })
 }
 
-pub(crate) async fn plan_dependency_guest_bridge_generation_for_components_lenient(
+#[cfg(test)]
+async fn plan_dependency_guest_bridge_generation_for_components_lenient(
     ctx: &BuildContext<'_>,
     source_component_names: &[ComponentName],
     selection_scope_component_names: &[ComponentName],
@@ -478,7 +478,7 @@ async fn collect_manifest_targets_for_components_and_mode(
         .filter(|target| target.bridge_mode == BridgeMode::Guest)
     {
         if let BridgeSdkTargetSubject::Tool { rpc_name, .. } = &target.subject {
-            let metadata = ctx.extracted_metadata.lock().unwrap().clone();
+            let metadata = ctx.extracted_metadata();
             let bindings = ctx.application().environment_tool_bindings()?;
             for provider in
                 local_tool_middleware_components(ctx, bindings.get(rpc_name.as_str()), &metadata)?
@@ -487,7 +487,7 @@ async fn collect_manifest_targets_for_components_and_mode(
                     extract_and_store_component_metadata(ctx, &provider).await?;
                 }
             }
-            let metadata = ctx.extracted_metadata.lock().unwrap().clone();
+            let metadata = ctx.extracted_metadata();
             let missing =
                 local_tool_middleware_components(ctx, bindings.get(rpc_name.as_str()), &metadata)?
                     .into_iter()
@@ -501,7 +501,7 @@ async fn collect_manifest_targets_for_components_and_mode(
             }
         }
     }
-    let metadata = ctx.extracted_metadata.lock().unwrap().clone();
+    let metadata = ctx.extracted_metadata();
     let raw_guest_targets = targets
         .iter()
         .filter(|target| target.bridge_mode == BridgeMode::Guest)
@@ -648,7 +648,7 @@ fn collect_remote_tool_manifest_targets_for_entry(
         }
         let grant = ctx
             .release_grant_by_name(name)
-            .ok_or_else(|| crate::app::context::BuildMetadataRequired::Tool(name.clone()))?;
+            .with_context(|| format!("Remote tool '{name}' has no resolved bridge dependency"))?;
         targets.push(BridgeSdkTarget {
             source: BridgeSdkTargetSource::RemoteRelease {
                 release_id: grant.release.id,
@@ -737,8 +737,8 @@ async fn collect_tool_manifest_targets_for_entry(
             is_matching_component,
             &tools,
             ctx.application_context()
-                .installed_components
-                .contains_key(component_name),
+                .installed_component(component_name)
+                .is_some(),
             targets,
         )?;
     }
@@ -852,7 +852,7 @@ fn collect_local_tool_manifest_targets_for_component(
     Ok(())
 }
 
-fn component_tool_declarations(
+pub(super) fn component_tool_declarations(
     application: &crate::model::app::Application,
     component_name: &ComponentName,
     tools: &[Tool],
@@ -896,7 +896,6 @@ async fn collect_dependency_guest_bridge_targets(
     source_component_names: &[ComponentName],
     selection_scope_component_names: &[ComponentName],
 ) -> anyhow::Result<Vec<BridgeSdkTarget>> {
-    let mut targets = Vec::new();
     let mut extracted = BTreeMap::new();
 
     for component_name in source_component_names {
@@ -907,7 +906,27 @@ async fn collect_dependency_guest_bridge_targets(
             );
         }
     }
-    for (component_name, metadata) in &extracted {
+    let available_sources = extracted.keys().cloned().collect::<Vec<_>>();
+    extracted.extend(ctx.extracted_metadata());
+    resolve_dependency_guest_bridge_inputs(
+        ctx,
+        &available_sources,
+        selection_scope_component_names,
+        &extracted,
+    )
+}
+
+pub(super) fn resolve_dependency_guest_bridge_inputs(
+    ctx: &BuildContext<'_>,
+    source_component_names: &[ComponentName],
+    selection_scope_component_names: &[ComponentName],
+    extracted: &BTreeMap<ComponentName, ExtractedComponentMetadata>,
+) -> anyhow::Result<Vec<BridgeSdkTarget>> {
+    let mut targets = Vec::new();
+    for component_name in source_component_names {
+        let Some(metadata) = extracted.get(component_name) else {
+            continue;
+        };
         validate_no_ambient_tool_collisions(ctx, component_name, &metadata.tools)?;
         collect_dependency_agent_bridge_targets(
             ctx,
@@ -922,8 +941,8 @@ async fn collect_dependency_guest_bridge_targets(
             component_name,
             &metadata.tools,
             ctx.application_context()
-                .installed_components
-                .contains_key(component_name),
+                .installed_component(component_name)
+                .is_some(),
         ) {
             let dependency = ComponentDependency::Tool {
                 source: crate::model::app::SubjectSource::Local {
@@ -985,9 +1004,9 @@ async fn collect_dependency_guest_bridge_targets(
         else {
             unreachable!()
         };
-        let grant = ctx
-            .release_grant_by_name(tool_name)
-            .ok_or_else(|| crate::app::context::BuildMetadataRequired::Tool(tool_name.clone()))?;
+        let grant = ctx.release_grant_by_name(tool_name).with_context(|| {
+            format!("Remote tool '{tool_name}' has no resolved bridge dependency")
+        })?;
         for target_language in dependency_guest_bridge_target_languages(
             ctx,
             &dependency,
@@ -1057,8 +1076,7 @@ async fn collect_dependency_guest_bridge_targets(
         }
     }
 
-    extracted.extend(ctx.extracted_metadata.lock().unwrap().clone());
-    present_guest_tool_targets(ctx, targets, &extracted)
+    present_guest_tool_targets(ctx, targets, extracted)
 }
 
 fn present_guest_tool_targets(
@@ -1234,58 +1252,6 @@ pub(crate) fn local_tool_middleware_components(
     Ok(components)
 }
 
-pub(crate) fn component_tool_dependency_components(
-    ctx: &BuildContext<'_>,
-    component_name: &ComponentName,
-) -> BTreeSet<ComponentName> {
-    let mut components = BTreeSet::new();
-    let mut pending = vec![component_name.clone()];
-    while let Some(component) = pending.pop() {
-        if !components.insert(component.clone()) {
-            continue;
-        }
-        for dependency in &ctx
-            .application()
-            .component(&component)
-            .properties()
-            .dependencies
-        {
-            if let ComponentDependency::Tool {
-                source: crate::model::app::SubjectSource::Local { component_name },
-                ..
-            } = dependency
-            {
-                pending.push(component_name.clone());
-            }
-        }
-    }
-    components
-}
-
-pub(crate) fn build_owner_components(ctx: &BuildContext<'_>) -> BTreeSet<ComponentName> {
-    let mut pending = ctx
-        .application_context()
-        .selected_component_names()
-        .iter()
-        .cloned()
-        .collect::<Vec<_>>();
-    let mut owners = BTreeSet::new();
-    while let Some(name) = pending.pop() {
-        if !owners.insert(name.clone()) {
-            continue;
-        }
-        pending.extend(
-            ctx.application()
-                .component(&name)
-                .properties()
-                .dependencies
-                .iter()
-                .filter_map(|dependency| dependency.component_name().cloned()),
-        );
-    }
-    owners
-}
-
 pub(crate) fn validate_dependency_tool_bridge_presentations(
     ctx: &BuildContext<'_>,
     extracted: &BTreeMap<ComponentName, ExtractedComponentMetadata>,
@@ -1328,7 +1294,9 @@ pub(crate) fn validate_dependency_tool_bridge_presentations(
                 .clone(),
             BridgeSdkTargetSource::RemoteRelease { .. } => ctx
                 .release_grant_by_name(&tool_name)
-                .ok_or_else(|| crate::app::context::BuildMetadataRequired::Tool(tool_name.clone()))?
+                .with_context(|| {
+                    format!("Remote tool '{tool_name}' has no resolved bridge dependency")
+                })?
                 .release
                 .definition
                 .clone(),
@@ -1676,7 +1644,7 @@ async fn gen_bridge_sdk_target(
     let target_kind = target.subject.kind().as_str();
     let output_dir = Utf8PathBuf::try_from(target.output_dir)?;
 
-    new_task_up_to_date_check(ctx)
+    ctx.new_task_up_to_date_check()
         .with_task_result_marker(GenerateBridgeSdkMarkerHash {
             output_dir: output_dir.as_std_path(),
             source: &target.source,
@@ -1972,7 +1940,8 @@ bridge:
             ));
             let app_ctx = crate::app::context::ApplicationContext::for_test(application);
             let build_config = crate::model::app::BuildConfig::default();
-            let ctx = BuildContext::new(&app_ctx, &build_config);
+            let execution = crate::app::build::BuildExecution::default();
+            let ctx = BuildContext::new(&app_ctx, &build_config, &execution);
             let provider = ComponentName("app:provider".into());
             let consumer = ComponentName("app:consumer".into());
             let shopping_cart = agent_type("ShoppingCart");
@@ -2080,8 +2049,9 @@ tools:
             mcp_tools: tools.into(),
             mcp_diagnostics: Vec::new(),
         };
-        let ctx =
-            BuildContext::new(&app_ctx, &build_config).with_environment_tools(&environment_tools);
+        let execution = crate::app::build::BuildExecution::default()
+            .with_environment_tools(environment_tools.clone());
+        let ctx = BuildContext::new(&app_ctx, &build_config, &execution);
         let mut targets = vec![BridgeSdkTarget {
             source: BridgeSdkTargetSource::local(ComponentName("app:second".into())),
             subject: BridgeSdkTargetSubject::Tool {
@@ -2210,8 +2180,9 @@ mcp:
             }],
             mcp_diagnostics: Vec::new(),
         };
-        let ctx =
-            BuildContext::new(&app_ctx, &build_config).with_environment_tools(&environment_tools);
+        let execution = crate::app::build::BuildExecution::default()
+            .with_environment_tools(environment_tools.clone());
+        let ctx = BuildContext::new(&app_ctx, &build_config, &execution);
         let mut targets = Vec::new();
 
         collect_tool_manifest_targets_for_entry(
@@ -2263,8 +2234,9 @@ mcp:
                 reason: "unsupported schema".into(),
             }],
         };
-        let ctx =
-            BuildContext::new(&app_ctx, &build_config).with_environment_tools(&environment_tools);
+        let execution = crate::app::build::BuildExecution::default()
+            .with_environment_tools(environment_tools.clone());
+        let ctx = BuildContext::new(&app_ctx, &build_config, &execution);
 
         let error = collect_tool_manifest_targets_for_entry(
             &ctx,
@@ -2309,8 +2281,9 @@ components:
             mcp_tools: Vec::new(),
             mcp_diagnostics: Vec::new(),
         };
-        let ctx =
-            BuildContext::new(&app_ctx, &build_config).with_environment_tools(&environment_tools);
+        let execution = crate::app::build::BuildExecution::default()
+            .with_environment_tools(environment_tools.clone());
+        let ctx = BuildContext::new(&app_ctx, &build_config, &execution);
 
         let error = validate_no_ambient_tool_collisions(
             &ctx,
@@ -2356,10 +2329,12 @@ environments:
             mcp_tools: Vec::new(),
             mcp_diagnostics: Vec::new(),
         };
-        let original_ctx =
-            BuildContext::new(&app_ctx, &build_config).with_environment_tools(&original_tools);
-        let configured_ctx =
-            BuildContext::new(&app_ctx, &build_config).with_environment_tools(&configured_tools);
+        let original_execution = crate::app::build::BuildExecution::default()
+            .with_environment_tools(original_tools.clone());
+        let original_ctx = BuildContext::new(&app_ctx, &build_config, &original_execution);
+        let configured_execution = crate::app::build::BuildExecution::default()
+            .with_environment_tools(configured_tools.clone());
+        let configured_ctx = BuildContext::new(&app_ctx, &build_config, &configured_execution);
         let name = ToolName::try_from("search").unwrap();
         let output_dir = app_ctx
             .application()
@@ -2428,7 +2403,8 @@ components:
             let build_config = crate::model::app::BuildConfig::default();
             let consumer = ComponentName("app:consumer".into());
             let scope = [consumer];
-            let missing = BuildContext::new(&app_ctx, &build_config);
+            let missing_execution = crate::app::build::BuildExecution::default();
+            let missing = BuildContext::new(&app_ctx, &build_config, &missing_execution);
             let error = plan_dependency_guest_bridge_generation_for_components_lenient(
                 &missing,
                 &[],
@@ -2453,8 +2429,9 @@ components:
                 mcp_tools: tools.into(),
                 mcp_diagnostics: Vec::new(),
             };
-            let ctx = BuildContext::new(&app_ctx, &build_config)
-                .with_environment_tools(&environment_tools);
+            let execution = crate::app::build::BuildExecution::default()
+                .with_environment_tools(environment_tools.clone());
+            let ctx = BuildContext::new(&app_ctx, &build_config, &execution);
             let plan =
                 plan_dependency_guest_bridge_generation_for_components_lenient(&ctx, &[], &scope)
                     .await
@@ -2497,8 +2474,9 @@ components:
             mcp_tools: Vec::new(),
             mcp_diagnostics: Vec::new(),
         };
-        let ctx =
-            BuildContext::new(&app_ctx, &build_config).with_environment_tools(&environment_tools);
+        let execution = crate::app::build::BuildExecution::default()
+            .with_environment_tools(environment_tools.clone());
+        let ctx = BuildContext::new(&app_ctx, &build_config, &execution);
         let scope = [ComponentName("app:consumer".into())];
 
         let plan =
@@ -2623,7 +2601,8 @@ components:
         );
         let app_ctx = crate::app::context::ApplicationContext::for_test(application);
         let build_config = crate::model::app::BuildConfig::default();
-        let ctx = BuildContext::new(&app_ctx, &build_config);
+        let execution = crate::app::build::BuildExecution::default();
+        let ctx = BuildContext::new(&app_ctx, &build_config, &execution);
         let metadata_path = ctx
             .application()
             .repl_metadata_json(GuestLanguage::TypeScript);
@@ -2673,7 +2652,8 @@ components:
         );
         let app_ctx = crate::app::context::ApplicationContext::for_test(application);
         let build_config = crate::model::app::BuildConfig::default();
-        let ctx = BuildContext::new(&app_ctx, &build_config);
+        let execution = crate::app::build::BuildExecution::default();
+        let ctx = BuildContext::new(&app_ctx, &build_config, &execution);
         let target = CustomBridgeSdkTarget {
             agent_type_names: HashSet::new(),
             target_language: None,
@@ -3080,7 +3060,8 @@ components:
         crate::fs::write(application.component(&provider).wasm(), b"").unwrap();
         let app_ctx = crate::app::context::ApplicationContext::for_test(application);
         let config = crate::model::app::BuildConfig::default();
-        let ctx = BuildContext::new(&app_ctx, &config);
+        let execution = crate::app::build::BuildExecution::default();
+        let ctx = BuildContext::new(&app_ctx, &config, &execution);
         let metadata = BTreeMap::from([
             (
                 provider.clone(),
@@ -3101,10 +3082,9 @@ components:
                 },
             ),
         ]);
-        ctx.extracted_metadata
-            .lock()
-            .unwrap()
-            .extend(metadata.clone());
+        for (component, metadata) in &metadata {
+            ctx.store_extracted_component_metadata(component.clone(), metadata.clone());
+        }
         let dependency = plan_dependency_guest_bridge_generation_for_components_lenient(
             &ctx,
             std::slice::from_ref(&provider),
@@ -3133,6 +3113,82 @@ components:
             .collect::<BTreeSet<_>>();
         assert_eq!(names, BTreeSet::from(["audit", "report", "report-west"]));
         validate_dependency_tool_bridge_presentations(&ctx, &metadata, &manifest.targets).unwrap();
+    }
+
+    #[test]
+    fn manifest_aliases_select_remote_middleware_for_the_declared_component() {
+        use crate::app::build::plan::bridge_dependencies::BridgeDependencyId;
+
+        for (matcher, needs_middleware) in [
+            ("report-west", true),
+            ("*", true),
+            ("app:provider", true),
+            ("report", false),
+            ("app:other", false),
+        ] {
+            let (application, _dir) = application_from_manifest(&format!(
+                r#"
+app: alias-middleware
+environments:
+  local:
+    server: local
+    tools:
+      defaults: []
+components:
+  app:provider:
+    componentWasm: provider.wasm
+  app:other:
+    componentWasm: other.wasm
+tools:
+  report-west:
+    component: app:provider
+    tool: report
+    middleware: [audit]
+  middleware:
+    audit:
+      release:
+        releaseId: 00000000-0000-0000-0000-000000000001
+bridge:
+  rust:
+    internal:
+      tools: [{matcher:?}]
+"#
+            ));
+            let app_ctx = crate::app::context::ApplicationContext::for_test(application);
+            let config = crate::model::app::BuildConfig::default();
+            let execution = crate::app::build::BuildExecution::default();
+            let ctx = BuildContext::new(&app_ctx, &config, &execution);
+            let plan = crate::app::build::plan::plan_build(&ctx, true).unwrap();
+            let metadata = ["app:provider", "app:other"]
+                .into_iter()
+                .map(|name| {
+                    (
+                        ComponentName(name.into()),
+                        ExtractedComponentMetadata {
+                            oplog_processor_config: None,
+                            agent_types: vec![],
+                            tools: vec![tool("report")],
+                            tool_middlewares: vec![],
+                        },
+                    )
+                })
+                .collect();
+            let selected = plan
+                .bridge_dependencies()
+                .selected(
+                    &app_ctx,
+                    app_ctx.selected_component_names(),
+                    &metadata,
+                    None,
+                    plan.bridge_dependency_limits(),
+                )
+                .unwrap();
+            assert_eq!(
+                selected.contains(&BridgeDependencyId::Middleware("audit".try_into().unwrap())),
+                needs_middleware,
+                "matcher {matcher}"
+            );
+        }
     }
 
     fn bridge_sdk_target(
@@ -3329,13 +3385,15 @@ tools:
             }
             let app_ctx = crate::app::context::ApplicationContext::for_test(application);
             let build_config = crate::model::app::BuildConfig::default();
-            let ctx =
-                BuildContext::new_with_resolved_tool_grants(&app_ctx, &build_config, &tool_grants)
-                    .with_tool_middleware_grants(&middleware_grants);
+            let execution = crate::app::build::BuildExecution::with_resolved_grants(
+                tool_grants.clone(),
+                middleware_grants.clone(),
+            );
+            let ctx = BuildContext::new(&app_ctx, &build_config, &execution);
             let provider = ComponentName("app:provider".into());
             if !remote {
                 crate::fs::write(ctx.application().component(&provider).wasm(), b"").unwrap();
-                ctx.extracted_metadata.lock().unwrap().insert(
+                ctx.store_extracted_component_metadata(
                     ComponentName("app:provider".into()),
                     ExtractedComponentMetadata {
                         oplog_processor_config: None,
@@ -3400,10 +3458,11 @@ tools:
         );
         let app_ctx = crate::app::context::ApplicationContext::for_test(application);
         let build_config = crate::model::app::BuildConfig::default();
-        let ctx = BuildContext::new(&app_ctx, &build_config);
+        let execution = crate::app::build::BuildExecution::default();
+        let ctx = BuildContext::new(&app_ctx, &build_config, &execution);
         let provider = ComponentName("app:provider".into());
         crate::fs::write(ctx.application().component(&provider).wasm(), b"").unwrap();
-        ctx.extracted_metadata.lock().unwrap().insert(
+        ctx.store_extracted_component_metadata(
             ComponentName("app:provider".into()),
             ExtractedComponentMetadata {
                 oplog_processor_config: None,
@@ -3414,7 +3473,7 @@ tools:
         );
         let mut adapter = presenting_adapter();
         adapter.aliases.push("qualified-adapter".into());
-        ctx.extracted_metadata.lock().unwrap().insert(
+        ctx.store_extracted_component_metadata(
             ComponentName("app:first".into()),
             ExtractedComponentMetadata {
                 agent_types: vec![],
@@ -3430,7 +3489,7 @@ tools:
         )
         .await
         .unwrap();
-        let mut metadata = ctx.extracted_metadata.lock().unwrap().clone();
+        let mut metadata = ctx.extracted_metadata();
         let incomplete =
             validate_dependency_tool_bridge_presentations(&ctx, &metadata, &plan.targets)
                 .unwrap_err();
@@ -3450,7 +3509,7 @@ tools:
             );
         }
         validate_dependency_tool_bridge_presentations(&ctx, &metadata, &plan.targets).unwrap();
-        ctx.extracted_metadata.lock().unwrap().insert(
+        ctx.store_extracted_component_metadata(
             ComponentName("app:second".into()),
             ExtractedComponentMetadata {
                 agent_types: vec![],
@@ -3512,10 +3571,11 @@ bridge:
                 ));
                 let app_ctx = crate::app::context::ApplicationContext::for_test(application);
                 let build_config = crate::model::app::BuildConfig::default();
-                let ctx = BuildContext::new(&app_ctx, &build_config);
+                let execution = crate::app::build::BuildExecution::default();
+                let ctx = BuildContext::new(&app_ctx, &build_config, &execution);
                 let provider = ComponentName("app:provider".into());
                 crate::fs::write(ctx.application().component(&provider).wasm(), b"").unwrap();
-                ctx.extracted_metadata.lock().unwrap().insert(
+                ctx.store_extracted_component_metadata(
                     ComponentName("app:provider".into()),
                     ExtractedComponentMetadata {
                         oplog_processor_config: None,
@@ -3573,10 +3633,9 @@ bridge:
                     .unwrap()
                     .tool_middlewares
                     .push(presenting_adapter());
-                ctx.extracted_metadata
-                    .lock()
-                    .unwrap()
-                    .extend(metadata.clone());
+                for (name, value) in &metadata {
+                    ctx.store_extracted_component_metadata(name.clone(), value.clone());
+                }
                 let plan = plan_dependency_guest_bridge_generation_for_components_lenient(
                     &ctx,
                     std::slice::from_ref(&provider),
@@ -3635,7 +3694,9 @@ bridge:
                     .unwrap()
                     .tool_middlewares
                     .push(unrelated);
-                ctx.extracted_metadata.lock().unwrap().extend(metadata);
+                for (name, value) in metadata {
+                    ctx.store_extracted_component_metadata(name, value);
+                }
                 let selected = plan_dependency_guest_bridge_generation_for_components_lenient(
                     &ctx,
                     std::slice::from_ref(&provider),
@@ -3709,7 +3770,8 @@ tools:
             ));
             let app_ctx = crate::app::context::ApplicationContext::for_test(application);
             let config = crate::model::app::BuildConfig::default();
-            let ctx = BuildContext::new(&app_ctx, &config);
+            let execution = crate::app::build::BuildExecution::default();
+            let ctx = BuildContext::new(&app_ctx, &config, &execution);
             let target = BridgeSdkTarget {
                 source: BridgeSdkTargetSource::local(ComponentName("app:provider".into())),
                 subject: BridgeSdkTargetSubject::Tool {
@@ -3831,7 +3893,8 @@ agents:
                     ));
                     let app_ctx = crate::app::context::ApplicationContext::for_test(application);
                     let build_config = crate::model::app::BuildConfig::default();
-                    let ctx = BuildContext::new(&app_ctx, &build_config);
+                    let execution = crate::app::build::BuildExecution::default();
+                    let ctx = BuildContext::new(&app_ctx, &build_config, &execution);
                     let provider = ComponentName("app:provider".into());
                     crate::fs::write(ctx.application().component(&provider).wasm(), b"").unwrap();
                     let target = BridgeSdkTarget {
@@ -3883,10 +3946,9 @@ agents:
                     if artifact_less {
                         extracted.remove(&ComponentName("app:first".into()));
                     }
-                    ctx.extracted_metadata
-                        .lock()
-                        .unwrap()
-                        .extend(extracted.clone());
+                    for (component, metadata) in &extracted {
+                        ctx.store_extracted_component_metadata(component.clone(), metadata.clone());
+                    }
                     for caller in ["app:first", "app:second"] {
                         let plan = plan_dependency_guest_bridge_generation_for_components_lenient(
                             &ctx,

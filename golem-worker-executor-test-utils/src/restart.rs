@@ -16,13 +16,9 @@
 
 use crate::{
     AgentInitializationEnqueueGateHandle, TestContext, TestExecutorOverrides, TestWorkerExecutor,
-    WorkerExecutorTestDependencies, start_customized, start_with_overrides, start_with_redis_cache,
+    WorkerExecutorTestDependencies, start_with_overrides, start_with_redis_cache,
 };
 use anyhow::anyhow;
-use golem_common::model::RetryConfig;
-use golem_worker_executor::services::golem_config::{
-    HttpClientConfig, OplogConfig, SnapshotPolicy,
-};
 use tokio::task::JoinHandle;
 
 /// How [`TestWorkerExecutor::restart`] tears the old executor down before it starts the new one.
@@ -41,13 +37,6 @@ pub enum Teardown {
 /// The start function, and its arguments, that created an executor.
 #[derive(Clone)]
 pub(crate) enum StartedWith {
-    Customized {
-        system_memory_override: Option<u64>,
-        retry_override: Option<RetryConfig>,
-        snapshot_policy_override: Option<SnapshotPolicy>,
-        http_client_override: Option<HttpClientConfig>,
-        oplog_config_override: Box<Option<OplogConfig>>,
-    },
     Overrides(Box<TestExecutorOverrides>),
     RedisCache,
 }
@@ -59,24 +48,6 @@ impl StartedWith {
         context: &TestContext,
     ) -> anyhow::Result<TestWorkerExecutor> {
         match self {
-            StartedWith::Customized {
-                system_memory_override,
-                retry_override,
-                snapshot_policy_override,
-                http_client_override,
-                oplog_config_override,
-            } => {
-                start_customized(
-                    deps,
-                    context,
-                    system_memory_override,
-                    retry_override,
-                    snapshot_policy_override,
-                    http_client_override,
-                    *oplog_config_override,
-                )
-                .await
-            }
             StartedWith::Overrides(overrides) => {
                 start_with_overrides(deps, context, *overrides).await
             }
@@ -96,7 +67,7 @@ impl TestWorkerExecutor {
     /// made by [`TestWorkerExecutor::as_caller`].
     ///
     /// Supported for executors created by `start`, `start_with_snapshot_policy`,
-    /// `start_with_http_client_config`, `start_with_oplog_config`, `start_customized`,
+    /// `start_with_http_client_config`, `start_with_oplog_config`,
     /// `start_with_overrides` and `start_with_redis_cache`.
     /// For the others, `restart` fails before it tears anything down.
     pub async fn restart(self, teardown: Teardown) -> anyhow::Result<Self> {

@@ -14,7 +14,6 @@
 
 use super::*;
 use crate::base_model::worker::TypedAgentConfigEntry;
-use crate::component_introspection::{ExportedInstance, TopLevelExport};
 use crate::model::account::{AccountEmail, AccountId};
 use crate::model::agent::AgentTypeName;
 use crate::model::agent_secret::CanonicalAgentSecretPath;
@@ -37,56 +36,6 @@ use crate::schema::tool::{
 use crate::schema::{SchemaGraph, SchemaValue, TypedSchemaValue};
 use std::collections::BTreeSet;
 use test_r::test;
-
-fn instance_export(name: &str) -> TopLevelExport {
-    TopLevelExport::Instance(ExportedInstance {
-        name: name.to_string(),
-        functions: vec![],
-    })
-}
-
-#[test]
-fn extract_known_exports_collects_supported_interfaces() {
-    let exports = vec![
-        instance_export("example:ignored/foo@1.0.0"),
-        instance_export("golem:agent/guest@1.5.0"),
-        instance_export("golem:api/save-snapshot@1.5.0"),
-        instance_export("golem:api/load-snapshot@1.5.0"),
-        instance_export("golem:api/oplog-processor@1.5.0"),
-        instance_export("golem:tool/guest@0.1.0"),
-        instance_export("golem:tool/tool-middleware-guest@0.1.0"),
-    ];
-
-    let known = extract_known_exports(&exports).unwrap();
-
-    assert_eq!(
-        known,
-        KnownExports {
-            agent_guest_interface: Some("golem:agent/guest@1.5.0".to_string()),
-            save_snapshot_interface: Some("golem:api/save-snapshot@1.5.0".to_string()),
-            load_snapshot_interface: Some("golem:api/load-snapshot@1.5.0".to_string()),
-            oplog_processor_interface: Some("golem:api/oplog-processor@1.5.0".to_string()),
-            tool_guest_interface: Some("golem:tool/guest@0.1.0".to_string()),
-            tool_middleware_guest_interface: Some(
-                "golem:tool/tool-middleware-guest@0.1.0".to_string(),
-            ),
-        }
-    );
-}
-
-#[test]
-fn extract_known_exports_rejects_duplicate_capabilities() {
-    let exports = vec![
-        instance_export("golem:api/save-snapshot@1.5.0"),
-        instance_export("golem:api/save-snapshot@1.6.0"),
-    ];
-
-    let error = extract_known_exports(&exports).unwrap_err();
-
-    assert!(error.reason.contains("Duplicate save snapshot export"));
-    assert!(error.reason.contains("golem:api/save-snapshot@1.5.0"));
-    assert!(error.reason.contains("golem:api/save-snapshot@1.6.0"));
-}
 
 #[test]
 fn component_metadata_helpers_use_exact_known_export_names() {

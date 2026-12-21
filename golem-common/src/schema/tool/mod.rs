@@ -75,5 +75,7 @@ impl DiscoveredTool {
     }
 }
 
+#[cfg(any(test, feature = "proptest"))]
+pub mod test_support;
 #[cfg(test)]
 mod tests;

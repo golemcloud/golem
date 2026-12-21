@@ -657,7 +657,7 @@ impl<Ctx: WorkerCtx> permissions_types::Host for DurableWorkerCtx<Ctx> {
     ) -> anyhow::Result<permissions_types::CardId> {
         DurabilityHost::observe_function_call(self, "golem::permissions::types", "id");
         let card = resolve_permission_card_handle_or_trap(self, &c).await?;
-        Ok(card.card_id().into())
+        Ok(golem_component_host::agent::encode_card_id(card.card_id()))
     }
 
     async fn parents(
@@ -666,7 +666,12 @@ impl<Ctx: WorkerCtx> permissions_types::Host for DurableWorkerCtx<Ctx> {
     ) -> anyhow::Result<Vec<permissions_types::CardId>> {
         DurabilityHost::observe_function_call(self, "golem::permissions::types", "parents");
         let card = resolve_permission_card_handle_or_trap(self, &c).await?;
-        Ok(card.parent_ids().iter().copied().map(Into::into).collect())
+        Ok(card
+            .parent_ids()
+            .iter()
+            .copied()
+            .map(golem_component_host::agent::encode_card_id)
+            .collect())
     }
 
     async fn expires_at(

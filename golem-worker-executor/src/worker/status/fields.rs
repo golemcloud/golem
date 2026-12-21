@@ -1,10 +1,16 @@
 use super::*;
 use golem_common::base_model::oplog::QueuedCardEventTransfer;
+use golem_common::model::InvocationRequestOperation;
 use golem_common::model::agent::RpcWaiter;
+use golem_common::model::agent::{
+    FinishedTarget, FinishedTargetRecord, FinishedTargets, PromiseRecord, PromiseState,
+    QueuedWebhookDelivery, WebhookRecord, WebhookState,
+};
 use golem_common::model::card::{
     SourceCardTransferConfirmed, SourceCardTransferIndex, SourceCardTransferRecords,
     SourceCardTransferStarted, SourceCardTransferState, StoredCard,
 };
+use golem_common::model::webhook::{PendingInvocationRemovalReason, WebhookKind};
 use golem_common::model::{AgentId, InvocationId};
 
 pub(super) fn calculate_revoked_cards(
@@ -1256,4 +1262,278 @@ pub(super) fn calculate_plugin_status(
             (active_plugins, checkpoints),
             |plugin_status, (idx, entry)| apply_plugin_entry(plugin_status, *idx, entry),
         )
+}
+
+/// The owner's webhooks, promises, queued webhook deliveries and next webhook or promise number
+/// after `entries`.
+///
+/// A revert undoes the creation, the closing, the gate and the promise send that the reverted
+/// region holds, but the number of a reverted webhook or promise stays used: a number that the
+/// owner handed out must never name a second webhook or promise. A webhook delivery follows its
+/// pending invocation across a revert: a delivery accepted in the reverted region stays queued, a
+/// delivery whose start the revert drops never runs and leaves its webhook, and a delivery whose
+/// finish the revert drops runs again and still counts.
+///
+/// A delivery's request counts against its webhook until the delivery finishes, which buffers
+/// the request, or until a `CancelPendingInvocation` removes it. A failed delivery runs again,
+/// so its request still counts. Only the first send to a promise is kept.
+///
+/// A promise finishes at its first send, and a webhook when it is closed or used and no delivery
+/// of it is queued. The finished record leaves `webhooks` or `promises` for `finished`, by the
+/// entry that finished it.
+pub(super) struct WebhookAndPromiseFields {
+    pub webhooks: BTreeMap<u64, WebhookRecord>,
+    pub promises: BTreeMap<u64, PromiseRecord>,
+    pub webhook_deliveries: BTreeMap<InvocationId, QueuedWebhookDelivery>,
+    pub finished: FinishedTargets,
+    pub latest_promise_send: Option<OplogIndex>,
+    pub next_number: Option<u64>,
+    /// Whether a finished record can leave `finished`. An ephemeral agent keeps every one,
+    /// because no index holds the records that leave it.
+    pub evicts: bool,
+    /// Whether the fold read an entry that can change `webhooks`, `promises` or
+    /// `webhook_deliveries`. It is never reset.
+    pub open_changed: bool,
+}
+
+impl WebhookAndPromiseFields {
+    pub(super) fn fold(
+        mut self,
+        entries: &BTreeMap<OplogIndex, OplogEntry>,
+        deleted_regions: &DeletedRegions,
+    ) -> Self {
+        for (index, entry) in entries {
+            if deleted_regions.is_in_deleted_region(*index) {
+                match entry {
+                    OplogEntry::WebhookCreated { number, .. }
+                    | OplogEntry::PromiseCreated { number, .. } => {
+                        self.allocate(*number);
+                        continue;
+                    }
+                    OplogEntry::WebhookClosed { .. }
+                    | OplogEntry::WebhookGate { .. }
+                    | OplogEntry::PromiseCompleted { .. } => continue,
+                    // The delivery runs again from its retained start, so it still counts.
+                    OplogEntry::AgentInvocationFinished { .. } => continue,
+                    // The start took the delivery out of the pending invocations, and the
+                    // revert drops the start, so the delivery never runs.
+                    OplogEntry::AgentInvocationStarted { invocation_id, .. } => {
+                        self.dequeue(invocation_id, None, *index);
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+            match entry {
+                OplogEntry::WebhookCreated {
+                    number,
+                    kind,
+                    options,
+                    ..
+                } => {
+                    self.allocate(*number);
+                    self.open_changed = true;
+                    self.webhooks.entry(*number).or_insert(WebhookRecord {
+                        kind: *kind,
+                        options: options.as_ref().clone(),
+                        state: WebhookState::Open,
+                        pending_count: 0,
+                        pending_bytes: 0,
+                        gate_open: true,
+                        removed_by_age: 0,
+                        removed_after_failure: 0,
+                    });
+                }
+                OplogEntry::PromiseCreated {
+                    number,
+                    creating_invocation_id,
+                    ..
+                } => {
+                    self.allocate(*number);
+                    self.open_changed = true;
+                    self.promises.entry(*number).or_insert(PromiseRecord {
+                        schema_entry: *index,
+                        state: PromiseState::Open,
+                        creating_invocation_id: *creating_invocation_id,
+                    });
+                }
+                OplogEntry::WebhookClosed { number, .. } => {
+                    if let Some(webhook) = self.webhooks.get_mut(number) {
+                        self.open_changed = true;
+                        webhook.state = WebhookState::Closed;
+                        self.finish_drained_webhook(*number, *index);
+                    } else {
+                        self.finished.close_webhook(*number);
+                    }
+                }
+                OplogEntry::WebhookGate { number, open, .. } => {
+                    if let Some(webhook) = self.webhooks.get_mut(number) {
+                        self.open_changed = true;
+                        webhook.gate_open = *open;
+                    }
+                }
+                OplogEntry::PromiseCompleted { number, .. } => {
+                    if let Some(mut promise) = self.promises.remove(number) {
+                        self.open_changed = true;
+                        promise.state = PromiseState::Sent(*index);
+                        self.latest_promise_send = Some(*index);
+                        self.finished.insert(
+                            *number,
+                            *index,
+                            FinishedTarget::Promise(promise),
+                            self.evicts,
+                        );
+                    }
+                }
+                OplogEntry::PendingAgentInvocation {
+                    invocation_id,
+                    operation,
+                    ..
+                } => {
+                    if let InvocationRequestOperation::WebhookDelivery {
+                        webhook_number,
+                        request_bytes,
+                    } = operation.as_ref()
+                        && !self.webhook_deliveries.contains_key(invocation_id)
+                    {
+                        self.open_changed = true;
+                        self.webhook_deliveries.insert(
+                            *invocation_id,
+                            QueuedWebhookDelivery {
+                                webhook_number: *webhook_number,
+                                request_bytes: *request_bytes,
+                            },
+                        );
+                        if let Some(webhook) = self.webhooks.get_mut(webhook_number) {
+                            webhook.pending_count += 1;
+                            webhook.pending_bytes += request_bytes;
+                            if webhook.kind == WebhookKind::OneShot
+                                && webhook.state == WebhookState::Open
+                            {
+                                webhook.state = WebhookState::Used;
+                            }
+                        }
+                    }
+                }
+                OplogEntry::AgentInvocationFinished { invocation_id, .. } => {
+                    self.dequeue(invocation_id, None, *index);
+                }
+                OplogEntry::CancelPendingInvocation {
+                    invocation_id,
+                    removal_reason,
+                    ..
+                } => {
+                    self.dequeue(invocation_id, *removal_reason, *index);
+                }
+                _ => {}
+            }
+        }
+        self
+    }
+
+    /// Moves the next number past `number`.
+    fn allocate(&mut self, number: u64) {
+        if self.next_number.is_some_and(|next| next <= number) {
+            self.next_number = number.checked_add(1);
+        }
+    }
+
+    /// Takes the delivery `invocation_id` out of the queue of its webhook at the entry `index`.
+    fn dequeue(
+        &mut self,
+        invocation_id: &InvocationId,
+        removal_reason: Option<PendingInvocationRemovalReason>,
+        index: OplogIndex,
+    ) {
+        let Some(delivery) = self.webhook_deliveries.remove(invocation_id) else {
+            return;
+        };
+        self.open_changed = true;
+        if let Some(webhook) = self.webhooks.get_mut(&delivery.webhook_number) {
+            webhook.pending_count -= 1;
+            webhook.pending_bytes -= delivery.request_bytes;
+            match removal_reason {
+                Some(PendingInvocationRemovalReason::Age) => webhook.removed_by_age += 1,
+                Some(PendingInvocationRemovalReason::Failed) => webhook.removed_after_failure += 1,
+                None => {}
+            }
+            self.finish_drained_webhook(delivery.webhook_number, index);
+        }
+    }
+
+    /// Moves the webhook `number` to the finished records at the entry `index` when it is closed
+    /// or used and no delivery of it is queued.
+    fn finish_drained_webhook(&mut self, number: u64, index: OplogIndex) {
+        if let Some(webhook) = self.webhooks.remove(&number) {
+            if webhook.state != WebhookState::Open && webhook.pending_count == 0 {
+                self.finished
+                    .insert(number, index, FinishedTarget::Webhook(webhook), self.evicts);
+            } else {
+                self.webhooks.insert(number, webhook);
+            }
+        }
+    }
+}
+
+/// The open webhooks and promises, and the queued webhook deliveries, that the catch-up of the
+/// webhook and promise index carries from one oplog chunk to the next.
+#[derive(Clone, Debug, Default, PartialEq, desert_rust::BinaryCodec)]
+pub struct OpenWebhooksAndPromises {
+    pub webhooks: BTreeMap<u64, WebhookRecord>,
+    pub promises: BTreeMap<u64, PromiseRecord>,
+    pub webhook_deliveries: BTreeMap<InvocationId, QueuedWebhookDelivery>,
+}
+
+/// What the fold of one oplog chunk gives the webhook and promise index.
+pub(crate) struct FoldedChunk {
+    /// The webhooks and promises that the chunk finished, by the fold of the status.
+    pub finished: Vec<FinishedTargetRecord>,
+    /// The numbers of the webhooks that the chunk closed after an earlier chunk finished them as
+    /// used.
+    pub closed_after_finish: Vec<u64>,
+    /// Whether the chunk can have changed the open webhooks and promises or the queued
+    /// deliveries. When it is false, they are the same as before the chunk.
+    pub open_changed: bool,
+}
+
+/// Moves `open` past `entries` with the fold of the status.
+pub(crate) fn fold_finished_webhooks_and_promises(
+    open: &mut OpenWebhooksAndPromises,
+    deleted_regions: &DeletedRegions,
+    entries: &BTreeMap<OplogIndex, OplogEntry>,
+) -> FoldedChunk {
+    let folded = WebhookAndPromiseFields {
+        webhooks: std::mem::take(&mut open.webhooks),
+        promises: std::mem::take(&mut open.promises),
+        webhook_deliveries: std::mem::take(&mut open.webhook_deliveries),
+        finished: FinishedTargets::default(),
+        latest_promise_send: None,
+        next_number: None,
+        evicts: false,
+        open_changed: false,
+    }
+    .fold(entries, deleted_regions);
+    let closed_after_finish = entries
+        .iter()
+        .filter(|(index, _)| !deleted_regions.is_in_deleted_region(**index))
+        .filter_map(|(_, entry)| match entry {
+            OplogEntry::WebhookClosed { number, .. }
+                if !folded.webhooks.contains_key(number)
+                    && folded.finished.get(*number).is_none() =>
+            {
+                Some(*number)
+            }
+            _ => None,
+        })
+        .collect();
+    *open = OpenWebhooksAndPromises {
+        webhooks: folded.webhooks,
+        promises: folded.promises,
+        webhook_deliveries: folded.webhook_deliveries,
+    };
+    FoldedChunk {
+        finished: folded.finished.iter().cloned().collect(),
+        closed_after_finish,
+        open_changed: folded.open_changed,
+    }
 }

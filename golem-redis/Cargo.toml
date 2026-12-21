@@ -1,0 +1,23 @@
+[package]
+name = "golem-redis"
+version = "0.0.0"
+edition = "2024"
+license-file = "../LICENSE"
+description = "Redis pool and commands for Golem services"
+
+[lints]
+workspace = true
+
+[lib]
+harness = false
+
+[dependencies]
+golem-common = { workspace = true, features = ["full"] }
+golem-service-support = { workspace = true }
+
+desert_rust = { workspace = true }
+fred = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+test-r = { workspace = true }

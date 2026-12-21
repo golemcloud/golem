@@ -15,6 +15,8 @@ Read [`golem-worker-executor-tests/tests/AGENTS.md`](../../../golem-worker-execu
 
 ## Before handing back the change
 
+When a test gains or changes a file dependency, check its filtered discovery report against the files the scenario actually reads, including update targets. Follow the fixture declarations in the scoped rules and the discovery workflow in `testing`.
+
 Review every added or changed test body and helper against the scoped rules, after running the affected tests with `testing`. For a refactor, map the old scenarios, crash windows, effect counters and assertions to the new tests; preserve them all.
 
 Read each test from its entry point: can a reviewer see setup, action and explicit checks without following scenario dispatch? Follow shared-helper callers and runtime-hook declarations too. Fix violations rather than treating a passing test, macro-generated test names or use of `OplogShape` as a readability check. Report any remaining hook exception with its rationale.

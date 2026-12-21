@@ -34,11 +34,11 @@ use crate::model::text_format::log_text_view;
 use anyhow::{anyhow, bail};
 use golem_client::api::{EnvironmentClient, MeClient};
 use golem_client::model::{EnvironmentCreation, EnvironmentPluginGrantWithDetails};
-use golem_common::cache::SimpleCache;
 use golem_common::model::application::ApplicationId;
 use golem_common::model::diff;
 use golem_common::model::diff::Diffable;
 use golem_common::model::environment::{EnvironmentName, EnvironmentUpdate};
+use golem_service_support::cache::SimpleCache;
 use std::collections::HashMap;
 use std::sync::Arc;
 

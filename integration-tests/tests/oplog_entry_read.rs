@@ -16,7 +16,7 @@
 //! `revisionScan` that an earlier read gave. The test stops and starts the worker executors, so it
 //! has its own binary: no other test leaves agents that the executors recover at the start.
 
-use golem_common::tracing::{TracingConfig, init_tracing_with_default_debug_env_filter};
+use golem_service_support::tracing::{TracingConfig, init_tracing_with_default_debug_env_filter};
 use golem_test_framework::config::{
     DbType, EnvBasedTestDependencies, EnvBasedTestDependenciesConfig, TestDependencies,
 };

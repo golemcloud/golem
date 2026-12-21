@@ -7,14 +7,14 @@
 //     http://license.golem.cloud/LICENSE
 
 use anyhow::{Context, Result, bail};
-use golem_common::schema::agent::wit::wire as agent_wire;
 use golem_common::schema::tool::Tool;
-use golem_common::schema::tool::wit::wire as tool_wire;
-use golem_common::schema::wit::{decode_value, encode_typed, wire as schema_wire};
 use golem_common::schema::{SchemaValue, TypedSchemaValue};
 use golem_common::wasmtime_config::create_wasmtime_config_without_fs_cache;
+use golem_component_host::agent::wire as agent_wire;
 use golem_schema::schema::SchemaValueStreamHandleRep;
+use golem_schema::schema::tool::wit::wire as tool_wire;
 use golem_schema::schema::wit::{PermissionCardHandleRep, QuotaTokenHandleRep, SecretHandleRep};
+use golem_schema::schema::wit::{decode_value, encode_typed, wire as schema_wire};
 use golem_worker_executor_test_utils::callers;
 use golem_worker_executor_test_utils::{PrecompiledComponent, WorkerExecutorTestDependencies};
 use std::collections::HashMap;

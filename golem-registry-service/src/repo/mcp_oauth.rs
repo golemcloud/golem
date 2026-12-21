@@ -414,9 +414,9 @@ impl DbMcpOAuthGrantRepo<PostgresPool> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use golem_common::config::DbSqliteConfig;
     use golem_service_base::db;
     use golem_service_base::migration::{Migrations, MigrationsDir};
+    use golem_service_support::config::DbSqliteConfig;
     use jiff::{SignedDuration, Timestamp};
     use std::path::PathBuf;
     use test_r::test;

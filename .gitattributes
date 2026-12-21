@@ -1,0 +1,35 @@
+# wasm-rquickjs generates these declarations. The JS scripts also preserve handwritten files.
+sdks/effect/golem-types/*.d.ts linguist-generated=true
+sdks/effect/golem-types/node-sqlite-extensions.d.ts linguist-generated=false
+sdks/effect/golem-types/wasm-rquickjs-execution.d.ts linguist-generated=false
+sdks/scala/wit/dts/*.d.ts linguist-generated=true
+sdks/ts/packages/golem-ts-sdk/types/*.d.ts linguist-generated=true
+sdks/ts/packages/golem-ts-sdk/types/node-sqlite-extensions.d.ts linguist-generated=false
+sdks/ts/packages/golem-ts-sdk/types/wasm-rquickjs-execution.d.ts linguist-generated=false
+
+# Only pages that docs/openapi/gen-openapi.ts recreates from openapi/golem-service.yaml.
+docs/src/content/next/rest-api/account.mdx linguist-generated=true
+docs/src/content/next/rest-api/agent-secrets.mdx linguist-generated=true
+docs/src/content/next/rest-api/agent.mdx linguist-generated=true
+docs/src/content/next/rest-api/api-deployment.mdx linguist-generated=true
+docs/src/content/next/rest-api/api-domain.mdx linguist-generated=true
+docs/src/content/next/rest-api/api-security.mdx linguist-generated=true
+docs/src/content/next/rest-api/application.mdx linguist-generated=true
+docs/src/content/next/rest-api/card.mdx linguist-generated=true
+docs/src/content/next/rest-api/component.mdx linguist-generated=true
+docs/src/content/next/rest-api/environment-plugin-grants.mdx linguist-generated=true
+docs/src/content/next/rest-api/environment-tool-grants.mdx linguist-generated=true
+docs/src/content/next/rest-api/environment-tool-middleware-grants.mdx linguist-generated=true
+docs/src/content/next/rest-api/environment.mdx linguist-generated=true
+docs/src/content/next/rest-api/invocation.mdx linguist-generated=true
+docs/src/content/next/rest-api/login.mdx linguist-generated=true
+docs/src/content/next/rest-api/mcp-deployment.mdx linguist-generated=true
+docs/src/content/next/rest-api/me.mdx linguist-generated=true
+docs/src/content/next/rest-api/permission-shares.mdx linguist-generated=true
+docs/src/content/next/rest-api/plugin.mdx linguist-generated=true
+docs/src/content/next/rest-api/resources.mdx linguist-generated=true
+docs/src/content/next/rest-api/retry-policies.mdx linguist-generated=true
+docs/src/content/next/rest-api/token.mdx linguist-generated=true
+docs/src/content/next/rest-api/tool-middleware-releases.mdx linguist-generated=true
+docs/src/content/next/rest-api/tool-releases.mdx linguist-generated=true
+docs/src/content/next/rest-api/worker.mdx linguist-generated=true

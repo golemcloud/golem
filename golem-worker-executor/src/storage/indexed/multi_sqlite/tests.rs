@@ -99,14 +99,7 @@ async fn archive_claim_keeps_the_primary_file_until_the_exact_release() {
         .epoch_storage()
         .await
         .unwrap()
-        .save_database_epoch_snapshot(
-            &db,
-            vec![(
-                SqliteIndexedStorage::namespace(primary.clone()),
-                key.clone(),
-                21,
-            )],
-        )
+        .save_database_epoch_snapshot(&db, vec![(primary.sql_name(), key.clone(), 21)])
         .await
         .unwrap();
     assert!(!file.exists());
@@ -994,14 +987,7 @@ async fn deleting_last_snapshot_epoch_cleans_residual_files_before_metadata() {
         file.wait_retired().await;
         let metadata = storage.root.epoch_storage().await.unwrap();
         metadata
-            .save_database_epoch_snapshot(
-                &db,
-                vec![(
-                    SqliteIndexedStorage::namespace(ns.clone()),
-                    "key".into(),
-                    17,
-                )],
-            )
+            .save_database_epoch_snapshot(&db, vec![(ns.sql_name(), "key".into(), 17)])
             .await
             .unwrap();
         if fail_unlink {
@@ -1301,14 +1287,7 @@ async fn reclamation_drains_pools_and_preserves_all_epochs_for_recreation() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(
-        epochs,
-        vec![(
-            SqliteIndexedStorage::namespace(stage),
-            "unrelated".into(),
-            73
-        )]
-    );
+    assert_eq!(epochs, vec![(stage.sql_name(), "unrelated".into(), 73)]);
     assert!(!file.is_poisoned());
 }
 
@@ -1418,11 +1397,7 @@ async fn compressed_prefix_reclaims_and_retains_writer_epoch() {
             .database_epoch_snapshot(&db)
             .await
             .unwrap(),
-        Some(vec![(
-            SqliteIndexedStorage::namespace(ns.clone()),
-            "key".into(),
-            17
-        )])
+        Some(vec![(ns.sql_name(), "key".into(), 17)])
     );
     assert_eq!(
         storage
@@ -1643,16 +1618,8 @@ async fn absent_destructive_access_never_materializes_and_validates_snapshot_epo
         .save_database_epoch_snapshot(
             &db,
             vec![
-                (
-                    SqliteIndexedStorage::namespace(ns.clone()),
-                    "key".into(),
-                    53,
-                ),
-                (
-                    SqliteIndexedStorage::namespace(ns.clone()),
-                    "other".into(),
-                    97,
-                ),
+                (ns.sql_name(), "key".into(), 53),
+                (ns.sql_name(), "other".into(), 97),
             ],
         )
         .await
@@ -1691,11 +1658,7 @@ async fn absent_destructive_access_never_materializes_and_validates_snapshot_epo
         .unwrap();
     assert_eq!(
         metadata.database_epoch_snapshot(&db).await.unwrap(),
-        Some(vec![(
-            SqliteIndexedStorage::namespace(ns.clone()),
-            "other".into(),
-            97
-        )])
+        Some(vec![(ns.sql_name(), "other".into(), 97)])
     );
     assert!(
         storage
@@ -1792,11 +1755,7 @@ async fn restored_snapshot_delete_failures_do_not_publish_or_append() {
         let ns = oplog_namespace("snapshot-delete");
         let db = MultiSqliteIndexedStorage::namespace_to_db(&ns);
         let file = FileLifetime::get(storage.root.root_dir.join(&db));
-        let records = vec![(
-            SqliteIndexedStorage::namespace(ns.clone()),
-            "key".into(),
-            67,
-        )];
+        let records = vec![(ns.sql_name(), "key".into(), 67)];
         let metadata = storage.root.epoch_storage().await.unwrap();
         metadata
             .save_database_epoch_snapshot(&db, records.clone())
@@ -1938,11 +1897,7 @@ async fn restoration_failure_keeps_snapshot_and_registered_unpublished_pools() {
     let ns = oplog_namespace("restore-failure");
     let db = MultiSqliteIndexedStorage::namespace_to_db(&ns);
     let file = FileLifetime::get(storage.root.root_dir.join(&db));
-    let record = (
-        SqliteIndexedStorage::namespace(ns.clone()),
-        "key".into(),
-        67,
-    );
+    let record = (ns.sql_name(), "key".into(), 67);
     let metadata = storage.root.epoch_storage().await.unwrap();
     metadata
         .save_database_epoch_snapshot(&db, vec![record.clone(), record.clone()])
@@ -2075,4 +2030,168 @@ fn every_database_file_maps_to_the_listing_of_its_namespace() {
             );
         }
     }
+}
+
+/// A sweep over more cold files than the cache holds, which scans them and then inspects the
+/// last id of each, must not evict the pool of an active agent, and must close the pools that it
+/// opens.
+#[test]
+#[test_r::timeout("60s")]
+async fn scanning_cold_files_keeps_warm_pools_cached() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = MultiSqliteIndexedStorage::new(dir.path(), 1, false);
+    let cold_count = MULTI_SQLITE_CACHED_DATABASES + 6;
+    let mut cold = Vec::new();
+    for agent in 0..cold_count {
+        let ns = oplog_namespace(&format!("cold-{agent}"));
+        storage
+            .append(
+                "test",
+                "append",
+                "entry",
+                ns.clone(),
+                "key",
+                1,
+                vec![1],
+                None,
+            )
+            .await
+            .unwrap();
+        cold.push((MultiSqliteIndexedStorage::namespace_to_db(&ns), ns));
+    }
+    for (db, _) in &cold {
+        storage.root.cache.remove(db).await;
+    }
+    let warm_ns = oplog_namespace("warm");
+    storage
+        .append(
+            "test",
+            "append",
+            "entry",
+            warm_ns.clone(),
+            "key",
+            1,
+            vec![1],
+            None,
+        )
+        .await
+        .unwrap();
+    let warm_db = MultiSqliteIndexedStorage::namespace_to_db(&warm_ns);
+    let warm_pool = storage.root.cache.get(&warm_db).await.unwrap();
+
+    let meta = IndexedStorageMetaNamespace::Oplog {
+        agent_mode: AgentMode::Durable,
+    };
+    let (_, keys) = storage
+        .scan_stable("test", "scan", meta, None, None, 1000)
+        .await
+        .unwrap();
+
+    assert_eq!(keys.len(), cold_count + 1);
+    for (_, ns) in &cold {
+        let last = storage
+            .inspect_last_id("test", "inspect", "entry", ns.clone(), "key")
+            .await
+            .unwrap();
+        assert_eq!(last, Some(1));
+    }
+
+    let cached = storage.root.cache.get(&warm_db).await.unwrap();
+    assert!(
+        Arc::ptr_eq(&cached, &warm_pool),
+        "the warm pool was replaced"
+    );
+    for (db, _) in &cold {
+        assert!(storage.root.cache.get(db).await.is_none(), "{db} is cached");
+        FileLifetime::get(storage.root.root_dir.join(db))
+            .wait_retired()
+            .await;
+    }
+}
+
+/// A database that the cache evicts for capacity reopens with its rows and its writer epoch.
+#[test]
+#[test_r::timeout("60s")]
+async fn capacity_eviction_reopens_with_rows_and_fence() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = MultiSqliteIndexedStorage::new(dir.path(), 1, false);
+    let ns = oplog_namespace("evicted");
+    storage
+        .set_key_epoch("test", "epoch", ns.clone(), "key", ShardEpoch(7))
+        .await
+        .unwrap();
+    storage
+        .append(
+            "test",
+            "append",
+            "entry",
+            ns.clone(),
+            "key",
+            1,
+            vec![37],
+            Some(ShardEpoch(7)),
+        )
+        .await
+        .unwrap();
+    let db = MultiSqliteIndexedStorage::namespace_to_db(&ns);
+    assert!(storage.root.cache.get(&db).await.is_some());
+
+    for agent in 0..MULTI_SQLITE_CACHED_DATABASES {
+        storage
+            .append(
+                "test",
+                "append",
+                "entry",
+                oplog_namespace(&format!("other-{agent}")),
+                "key",
+                1,
+                vec![1],
+                None,
+            )
+            .await
+            .unwrap();
+    }
+    assert!(storage.root.cache.get(&db).await.is_none());
+    FileLifetime::get(storage.root.root_dir.join(&db))
+        .wait_retired()
+        .await;
+
+    assert_eq!(
+        storage
+            .read("test", "read", "entry", ns.clone(), "key", 1, 1)
+            .await
+            .unwrap(),
+        vec![(1, vec![37])]
+    );
+    assert!(matches!(
+        storage
+            .append(
+                "test",
+                "stale",
+                "entry",
+                ns.clone(),
+                "key",
+                2,
+                vec![2],
+                Some(ShardEpoch(6)),
+            )
+            .await,
+        Err(IndexedStorageError::Fenced {
+            actual: Some(ShardEpoch(7)),
+            ..
+        })
+    ));
+    storage
+        .append(
+            "test",
+            "append",
+            "entry",
+            ns,
+            "key",
+            2,
+            vec![2],
+            Some(ShardEpoch(7)),
+        )
+        .await
+        .unwrap();
 }

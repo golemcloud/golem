@@ -17,6 +17,44 @@ rewinding a cursor.
 - An invocation is accepted only after its `PendingAgentInvocation` entry is committed
   (`enqueue_worker_invocation_with_effect`). Never report acceptance to a caller — local or
   remote — before that commit.
+- A webhook delivery or a promise send goes through `Worker::send_to_owner` only: it acquires the
+  existing owner without creating it, and one status job (`StatusJob::AppendSend`) checks the
+  webhook or promise record (`send_decision`), appends and commits with `CommitLevel::Always` before
+  it answers. When the status after the send tracks the owner for recovery and the current status
+  does not (`send_starts_tracking`), the job adds the owner to `RunningWorkers` before the append,
+  so a crash after the commit cannot lose its start. A failed index write fails the send before
+  anything is stored. The send runs in a `TaskScope` bound to the owner's `WorkerTasks`, so a
+  deletion or a final retirement stops it before it stops the owner's oplog. Only after the commit
+  is a running owner signalled or the start of a sleeping one requested, without awaiting it. The
+  first send to a promise wins; a later send is `PromiseAlreadySent` and requests the start again,
+  because the start of the first send can be lost after its commit. Recovery after a shard
+  assignment also starts a suspended owner with a promise value after its `Suspend` entry
+  (`AgentStatusRecord::suspend_index`). A never-live owner refuses a new send with `AgentNeverLive`.
+  Unlike other admission, it does not refuse a failed owner: the send is kept, the owner is not
+  started for it and stays failed. Recovery after a shard assignment does not start a failed or
+  exited owner for a delivery or a promise value alone
+  (`AgentStatusRecord::has_pending_work_to_recover`).
+- A webhook delivery is deduplicated like keyed admission. Before the upload,
+  `try_lookup_invocation_result` reads every result of the owner: a known invocation ID with the
+  same request is `AlreadyAccepted`, and another request is an `IdempotencyConflict`. Then a
+  never-live owner and the webhook's record on the repaired status refuse a new delivery, before
+  the upload. The append job asks for a new lookup when the result generations changed, or another
+  send stored the delivery, after it (`append_delivery_if_version`). When the job refuses a
+  delivery or a promise value after its upload, fails before its append
+  (`SendAppendError::NotStored`, such as a failed index write), or the lifecycle lock fails after
+  the upload, the send deletes the upload (`Oplog::delete_raw_payload`). A failed append or commit
+  keeps it (`SendAppendError::MaybeStored`), because its commit outcome is unknown.
+- The status keeps only the open promises, the open webhooks, the closed or used webhooks with a
+  queued delivery, and the queued deliveries, each in a split field of its own. A promise finishes
+  at its first send, and a webhook when it is closed or used and no delivery of it is queued. The
+  finished record moves to `AgentStatusRecord::finished_targets`, which keeps the
+  `invocation_results.finished_webhooks_and_promises_capacity` latest ones of a durable owner. A
+  send that the status refuses as unknown is answered from the webhook and promise index
+  (`KeyValueStorageNamespace::AgentWebhookAndPromiseIndex`) when the status evicted a finished
+  record. The index answers only when it covers the status and has its revert generation; an
+  index that is still incomplete after one catch-up is a transient error, never `UnknownWebhook`
+  or `UnknownPromise`. A catch-up that needs an entry the oplog no longer keeps fails as
+  expired, because a fold from the retained start would miss the creation of a target.
 - Dedupe by invocation ID before appending (`lookup_invocation_result` ≠ `LookupResult::New`
   returns the existing invocation). Same invocation ID = same invocation, never new work. The
   same raw idempotency key from another caller scope or for another operation is a different

@@ -14,8 +14,8 @@
 
 use crate::clients::shard_manager::{ShardManager, ShardManagerError};
 use golem_common::SafeDisplay;
-use golem_common::cache::*;
 use golem_common::model::RoutingTable;
+use golem_service_support::cache::*;
 use serde::Deserialize;
 use serde::Serialize;
 use std::fmt::Write;

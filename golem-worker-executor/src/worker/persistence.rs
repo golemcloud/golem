@@ -387,6 +387,15 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     /// Every other storage failure keeps the fail-stop behaviour of
     /// [`Self::add_to_oplog_or_retire`].
     pub async fn add_and_commit_oplog(&self, entry: OplogEntry) -> Result<OplogIndex, OplogError> {
+        // Failure publication and manual-update admission share one order. Appending outside
+        // the status job would let admission observe healthy status ahead of an accepted failure.
+        if matches!(entry, OplogEntry::Error { .. } | OplogEntry::Exited { .. }) {
+            return self
+                .state_actor
+                .append_failure(entry)
+                .await
+                .map_err(|error| self.retire_if_fenced(error));
+        }
         let index = self.add_to_oplog(entry).await?;
         self.commit_oplog_and_update_state(CommitLevel::Always)
             .await?;

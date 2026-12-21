@@ -14,7 +14,6 @@
 
 mod agent_uuid;
 mod config;
-pub mod extraction;
 mod invocation;
 mod key;
 mod method_input;
@@ -38,15 +37,17 @@ pub use invocation::{
 pub use status::{
     AgentMetadata, AgentStatusRecord, AssistedSelection, AuthoritativeSnapshot,
     AuthoritativeSnapshotKind, AutomaticSnapshot, DEFAULT_INVOCATION_RESULT_BLOOM_BITS,
-    DEFAULT_INVOCATION_RESULT_BLOOM_HASHES, DEFAULT_RECENT_INVOCATION_RESULTS_CAPACITY,
-    DURABLE_STREAM_SESSION_RECENT_CAPACITY, DurableStreamSessionIndex, DurableStreamSessionStatus,
-    EntityReplayBoundary, EntityReplayProgress, ExportForkAdmissions, ExportForkReservation,
-    FailedUpdateRecord, InvocationEnd, InvocationOperation, InvocationRequestRef,
-    InvocationResultBloom, InvocationResultMembership, InvocationResultPosition,
-    MAX_INVOCATION_OPERATION_BYTES, OpenEntityReplayScope, OplogProcessorCheckpointState,
-    PendingCardEventRef, PendingUpdateKind, PendingUpdateRef, RpcWaiter, RunningInvocation,
+    DEFAULT_INVOCATION_RESULT_BLOOM_HASHES, DEFAULT_RECENT_FINISHED_TARGETS_CAPACITY,
+    DEFAULT_RECENT_INVOCATION_RESULTS_CAPACITY, DURABLE_STREAM_SESSION_RECENT_CAPACITY,
+    DurableStreamSessionIndex, DurableStreamSessionStatus, EntityReplayBoundary,
+    EntityReplayProgress, ExportForkAdmissions, ExportForkReservation, FailedUpdateRecord,
+    FinishedTarget, FinishedTargetRecord, FinishedTargets, InvocationEnd, InvocationOperation,
+    InvocationRequestRef, InvocationResultBloom, InvocationResultMembership,
+    InvocationResultPosition, MAX_INVOCATION_OPERATION_BYTES, OpenEntityReplayScope,
+    OplogProcessorCheckpointState, PendingCardEventRef, PendingUpdateKind, PendingUpdateRef,
+    PromiseRecord, PromiseState, QueuedWebhookDelivery, RpcWaiter, RunningInvocation,
     RunningInvocations, RunningPhase, SnapshotFiles, SuccessfulUpdateRecord,
-    UsableAutomaticSnapshot,
+    UsableAutomaticSnapshot, WebhookRecord, WebhookState,
 };
 
 #[cfg(test)]
