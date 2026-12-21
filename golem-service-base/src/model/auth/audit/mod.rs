@@ -465,7 +465,8 @@ pub fn audited_when_allowed(operation: CatalogOperation) -> bool {
         | DeleteSecurityScheme
         | ManageMcpOauth
         | InspectMcpImport
-        | PreviewMcpImport => true,
+        | PreviewMcpImport
+        | ListAccountCards => true,
     }
 }
 

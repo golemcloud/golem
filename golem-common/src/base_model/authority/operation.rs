@@ -828,6 +828,10 @@ catalog! {
         (Verb::Environment(EnvironmentVerb::Deploy), None, [Environment]),
         (Verb::Environment(EnvironmentVerb::ViewTools), None, [Environment]),
     ] linked by [SameTarget(0, 1), SameTarget(1, 2)],
+    /// Listing the cards of an account takes the account-wide card inspection.
+    ListAccountCards("list-account-cards") => [
+        (Verb::Card(CardVerb::Inspect), All, [Account]),
+    ],
 }
 
 /// One part of an operation: a verb, the resource it asks for, and the target it names. The class

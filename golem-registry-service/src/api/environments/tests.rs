@@ -306,6 +306,62 @@ async fn the_environment_check_for_the_worker_service_writes_no_audit_record() {
     answers().await;
 }
 
+/// An account that holds the card inspection of another account, as a permission share gives
+/// it, lists the cards of that account. The listing is one decision with one audit record.
+#[test]
+#[timeout("120s")]
+async fn a_listing_of_the_cards_of_another_account_writes_one_audit_record() {
+    use crate::services::card::AccountCardFilter;
+    use golem_common::model::card::owner::AccountOwnerPattern;
+    use golem_common::model::card::recipient::RecipientPattern;
+    use golem_common::model::card::{
+        CardResourcePattern, CardVerb, ClassPermissionPattern, PermissionPattern,
+    };
+
+    let fixture = fixture().await;
+    let root = RegistryServiceConfig::default().initial_accounts["root"].clone();
+    let email = AccountEmail::new("bob@test.invalid");
+    let recipient = RecipientPattern::Account {
+        account: email.clone(),
+    };
+    let inspect = PermissionPattern::Card(ClassPermissionPattern {
+        verb: Some(CardVerb::Inspect),
+        owner: AccountOwnerPattern::Account {
+            account: root.email.clone(),
+        },
+        recipient: recipient.clone(),
+        resource: CardResourcePattern::Any,
+    });
+    let bob = AuthCtx::agent_with_effective_surface(
+        AccountId::new(),
+        email,
+        EffectiveSurface::from_grants(&[inspect], &[], &[], &[], &recipient).unwrap(),
+    );
+    fixture.take_audit_operations().await;
+
+    let cards = fixture
+        .services
+        .card_service
+        .list_account_cards(
+            root.id,
+            AccountCardFilter {
+                root: true,
+                permission_share: false,
+                environment_default: false,
+                agent_initial: false,
+            },
+            &bob,
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(cards.len(), 1);
+    assert_eq!(
+        fixture.take_audit_operations().await,
+        ["list-account-cards"]
+    );
+}
+
 async fn body_text(response: poem::test::TestResponse) -> String {
     response.0.into_body().into_string().await.unwrap()
 }

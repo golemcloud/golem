@@ -512,6 +512,15 @@ mod tests {
                 card::card_check(&email, CardVerb::Inspect),
             ),
             (
+                "list the cards of an account",
+                single(
+                    CatalogOperation::ListAccountCards,
+                    Resource::All,
+                    account.clone(),
+                ),
+                card::card_check(&email, CardVerb::Inspect),
+            ),
+            (
                 "revoke a card",
                 single(
                     CatalogOperation::RevokeCard,
