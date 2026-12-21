@@ -188,54 +188,102 @@ describe('explicit multipart snapshots', () => {
     await expect(sdk.saveSnapshot.save()).rejects.toThrow(/not initialized/);
   });
 
-  it('persists schema input, restores transformed output into independent live state, and preserves principal/bytes', async () => {
+  it.each([
+    ['required', z.union([z.object({ tag: z.undefined(), text: z.string() }), z.object({})])],
+    [
+      'optional',
+      z.union([
+        z.object({ tag: z.string().exactOptional() }),
+        z.object({ tag: z.string().optional(), text: z.string() }),
+      ]),
+    ],
+  ])('rejects multipart omission that changes the %s union branch', async (label, item) => {
     const sdk = await import('../src');
+    const name = `MultipartUndefinedUnion${label}`;
+    sdk
+      .defineAgent({
+        name,
+        id: {},
+        methods: {},
+        snapshotting: { multipart: { state: z.object({ item }) } },
+      })
+      .implement({
+        init: () => ({}),
+        methods: {},
+        snapshot: {
+          save: () => ({
+            state: { item: { tag: undefined, text: 'keep me' } },
+            parts: new Map(),
+          }),
+          load: () => ({}),
+        },
+      });
+    (globalThis as { currentAgentId?: string }).currentAgentId =
+      `${name}(${JSON.stringify(input)})`;
+    await sdk.golemAgent200Guest.initialize(name, input, principal);
+    await expect(sdk.saveSnapshot.save()).rejects.toContain(
+      'snapshot state does not match its declared schema',
+    );
+  });
+
+  it('persists schema input, restores transformed output into independent live state, and preserves principal/bytes', async () => {
     let initCalls = 0;
     let loads = 0;
     let loadedBytes: Uint8Array | undefined;
-    sdk
-      .defineAgent({
-        name: 'MultipartIndex',
-        id: {},
-        methods: {},
-        snapshotting: {
-          multipart: { state: z.object({ revision: z.string().transform(Number) }) },
-        },
-      })
-      .implement({
-        init: () => {
-          initCalls++;
-          return { counter: 0, index: bytes };
-        },
-        methods: {},
-        snapshot: {
-          async save() {
-            return {
-              state: { revision: String(this.counter) },
-              parts: new Map([
-                ['index', { bytes: this.index, contentType: 'Application/Octet-Stream' }],
-                ['__proto__', { bytes: new Uint8Array(), contentType: 'text/plain' }],
-                ['state', { bytes: new Uint8Array([1]), contentType: 'application/json' }],
-              ]),
-            };
+    const register = async () => {
+      const sdk = await import('../src');
+      sdk
+        .defineAgent({
+          name: 'MultipartIndex',
+          id: {},
+          methods: {},
+          snapshotting: {
+            multipart: {
+              state: z.object({
+                revision: z.string().transform(Number),
+                tag: z.string().optional(),
+              }),
+            },
           },
-          async load(saved, ctx) {
-            loads++;
-            expect(saved.state.revision).toBe(17);
-            expect(ctx.principal).toMatchObject({ sub: principal.val.sub });
-            expect(ctx.actorId).toBe(ctx.agentId);
-            expect(Object.getOwnPropertyDescriptor(ctx, 'actorId')?.enumerable).toBe(false);
-            expect({ ...ctx }).not.toHaveProperty('actorId');
-            loadedBytes = sdk.Snapshot.requirePart(
-              saved.parts,
-              'index',
-              'APPLICATION/OCTET-STREAM',
-            );
-            expect([...saved.parts.keys()]).toEqual(['index', '__proto__', 'state']);
-            return { counter: saved.state.revision, index: loadedBytes };
+        })
+        .implement({
+          init: () => {
+            initCalls++;
+            return { counter: 0, index: bytes };
           },
-        },
-      });
+          methods: {},
+          snapshot: {
+            async save() {
+              return {
+                state: { revision: String(this.counter), tag: undefined },
+                parts: new Map([
+                  ['index', { bytes: this.index, contentType: 'Application/Octet-Stream' }],
+                  ['__proto__', { bytes: new Uint8Array(), contentType: 'text/plain' }],
+                  ['state', { bytes: new Uint8Array([1]), contentType: 'application/json' }],
+                ]),
+              };
+            },
+            async load(saved, ctx) {
+              loads++;
+              expect(saved.state.revision).toBe(17);
+              expect(saved.state).not.toHaveProperty('tag');
+              expect(ctx.principal).toMatchObject({ sub: principal.val.sub });
+              expect(ctx.actorId).toBe(ctx.agentId);
+              expect(Object.getOwnPropertyDescriptor(ctx, 'actorId')?.enumerable).toBe(false);
+              expect({ ...ctx }).not.toHaveProperty('actorId');
+              loadedBytes = sdk.Snapshot.requirePart(
+                saved.parts,
+                'index',
+                'APPLICATION/OCTET-STREAM',
+              );
+              expect([...saved.parts.keys()]).toEqual(['index', '__proto__', 'state']);
+              return { counter: saved.state.revision, index: loadedBytes };
+            },
+          },
+        });
+      return sdk;
+    };
+    const sdk = await register();
     (globalThis as { currentAgentId?: string }).currentAgentId =
       `MultipartIndex(${JSON.stringify(input)})`;
     await sdk.loadSnapshot.load(
@@ -261,6 +309,11 @@ describe('explicit multipart snapshots', () => {
       contentType: 'application/octet-stream',
       body: bytes,
     });
+    vi.resetModules();
+    const restored = await register();
+    await restored.loadSnapshot.load(saved);
+    expect(loads).toBe(2);
+    expect(initCalls).toBe(0);
   });
 
   it('always emits multipart with null state and no parts', async () => {
@@ -518,22 +571,25 @@ describe('explicit multipart snapshots', () => {
     }
   });
 
-  it('captures schema input before a mutating validator runs', async () => {
+  it.each([false, true])('isolates mutating validation with omission=%s', async (omitted) => {
     const sdk = await import('../src');
-    const schema: StandardSchemaV1<{ revision: string }, { revision: number }> = {
+    const schema: StandardSchemaV1<
+      { nested: { revision: string }; tag?: undefined },
+      { nested: { revision: number }; tag?: undefined }
+    > = {
       '~standard': {
         version: 1,
         vendor: 'mutating',
         validate(value) {
-          const state = value as { revision: string | number };
-          if (typeof state.revision !== 'string')
+          const state = value as { nested: { revision: string | number }; tag?: undefined };
+          if (typeof state.nested.revision !== 'string')
             return { issues: [{ message: 'revision must be input string' }] };
-          state.revision = Number(state.revision);
-          return { value: state as { revision: number } };
+          state.nested.revision = Number(state.nested.revision);
+          return { value: state as { nested: { revision: number }; tag?: undefined } };
         },
       },
     };
-    const projection = { revision: '17' };
+    const projection = { nested: { revision: '17' }, ...(omitted ? { tag: undefined } : {}) };
     sdk
       .defineAgent({
         name: 'MutatingParts',
@@ -546,19 +602,57 @@ describe('explicit multipart snapshots', () => {
         methods: {},
         snapshot: {
           save: () => ({ state: projection, parts: new Map() }),
-          load: (saved) => ({ counter: saved.state.revision }),
+          load: (saved) => ({ counter: saved.state.nested.revision }),
         },
       });
     (globalThis as { currentAgentId?: string }).currentAgentId =
       `MutatingParts(${JSON.stringify(input)})`;
-    await sdk.loadSnapshot.load(wireSnapshot({ revision: '17' }));
+    await sdk.loadSnapshot.load(wireSnapshot({ nested: { revision: '17' } }));
     for (let i = 0; i < 2; i++) {
       const saved = await sdk.saveSnapshot.save();
       const parts = decodeMultipart(saved.payload, extractBoundary(saved.mimeType)!);
-      expect(JSON.parse(new TextDecoder().decode(parts[0].body)).state).toEqual({ revision: '17' });
-      expect(projection).toEqual({ revision: '17' });
+      expect(JSON.parse(new TextDecoder().decode(parts[0].body)).state).toEqual({
+        nested: { revision: '17' },
+      });
+      expect(projection).toStrictEqual({
+        nested: { revision: '17' },
+        ...(omitted ? { tag: undefined } : {}),
+      });
     }
   });
+
+  it.each(['Date', 'Set'])(
+    'rejects opaque %s comparison outputs only on omission',
+    async (kind) => {
+      const sdk = await import('../src');
+      let omitted = false;
+      const schema = z.object({ tag: z.undefined().optional() }).transform((state) => {
+        const value = Object.hasOwn(state, 'tag') ? 17 : 23;
+        return { value: kind === 'Date' ? new Date(value) : new Set([value]) };
+      });
+      sdk
+        .defineAgent({
+          name: 'OpaqueParts',
+          id: {},
+          methods: {},
+          snapshotting: { multipart: { state: schema } },
+        })
+        .implement({
+          init: () => ({}),
+          methods: {},
+          snapshot: {
+            save: () => ({ state: omitted ? { tag: undefined } : {}, parts: new Map() }),
+            load: () => ({}),
+          },
+        });
+      (globalThis as { currentAgentId?: string }).currentAgentId =
+        `OpaqueParts(${JSON.stringify(input)})`;
+      await sdk.loadSnapshot.load(wireSnapshot({}));
+      await expect(sdk.saveSnapshot.save()).resolves.toBeDefined();
+      omitted = true;
+      await expect(sdk.saveSnapshot.save()).rejects.toContain('not a plain JSON value');
+    },
+  );
 
   it('rejects malformed multipart principals before loading or installing state', async () => {
     const sdk = await import('../src');

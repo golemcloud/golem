@@ -33,6 +33,7 @@ import {
 import { Result } from 'golem:agent/host@2.0.0';
 import { SchemaValueTree } from 'golem:core/types@2.0.0';
 import {
+  deepEqual,
   emptyMetadata,
   GraphEncoder,
   mergeGraphDefs,
@@ -53,7 +54,11 @@ import { ParsedAgentId } from './agentId';
 import { isSqliteResource, restoreDatabases, takeDatabases } from './internal/databaseSnapshot';
 import { MultipartPart } from './internal/multipart';
 import type { SnapshotTransport } from './internal/resolvedAgent';
-import { decodeSnapshotState, encodeSnapshotState } from './internal/snapshotState';
+import {
+  copySnapshotState,
+  decodeSnapshotState,
+  encodeSnapshotState,
+} from './internal/snapshotState';
 import {
   MultipartSnapshot,
   normalizeContentType,
@@ -819,11 +824,31 @@ class ResolvedAgentImpl {
       }
       // Standard Schema validates input but has no reverse encoder. Persist the
       // original JSON, not transformed output that may not validate on load.
-      const stateJson = JSON.stringify(encodeSnapshotState(saved.state));
-      await validateSnapshotState(
+      let omitted = false;
+      const stateJson = JSON.stringify(
+        encodeSnapshotState(saved.state, () => {
+          omitted = true;
+        }),
+      );
+      const state = omitted
+        ? await validateSnapshotState(
+            this.reg.multipartSnapshotSchema,
+            copySnapshotState(saved.state),
+          )
+        : undefined;
+      const restored = await validateSnapshotState(
         this.reg.multipartSnapshotSchema,
         decodeSnapshotState(JSON.parse(stateJson)),
       );
+      if (omitted) {
+        // The comparison only supports values whose contents the encoder can inspect.
+        encodeSnapshotState(state);
+        encodeSnapshotState(restored);
+        // Snapshot JSON treats -0 and 0 as the same value.
+        if (!deepEqual(state, restored, (left, right) => left === right)) {
+          throw 'snapshot state does not match its declared schema: the restored state differs';
+        }
+      }
       const parts: MultipartPart[] = Array.from(saved.parts, ([name, part]) => {
         validatePartName(name);
         if (!(part.bytes instanceof Uint8Array))
@@ -854,14 +879,22 @@ class ResolvedAgentImpl {
     }
 
     const state = await validateSnapshotState(this.reg.snapshotStateSchema, ordinary, true);
-    const encodedState = encodeSnapshotState(state);
+    let omitted = false;
+    const encodedState = encodeSnapshotState(state, () => {
+      omitted = true;
+    });
 
     const stateJson = JSON.stringify(encodedState);
-    if (!this.customSnapshot) {
-      await validateSnapshotState(
+    if (omitted && !this.customSnapshot) {
+      const restored = await validateSnapshotState(
         this.reg.snapshotStateSchema,
         decodeSnapshotState(JSON.parse(stateJson)),
       );
+      encodeSnapshotState(restored);
+      // Snapshot JSON treats -0 and 0 as the same value.
+      if (!deepEqual(state, restored, (left, right) => left === right)) {
+        throw 'snapshot state does not match its declared schema: the restored state differs';
+      }
     }
     if (databaseParts.length === 0) {
       return {
