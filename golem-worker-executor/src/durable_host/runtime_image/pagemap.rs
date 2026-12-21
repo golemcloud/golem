@@ -24,7 +24,6 @@ use super::codec::PAGE;
 const PRESENT: u64 = 1 << 63;
 const SWAPPED: u64 = 1 << 62;
 const FILE_OR_SHARED_ANON: u64 = 1 << 61;
-const EXCLUSIVE: u64 = 1 << 56;
 
 /// The numbers of the [`PAGE`]-sized pages of `memory` that were written since it was mapped,
 /// or `None` when this host cannot tell, in which case every page is a candidate.
@@ -41,11 +40,11 @@ pub fn written_pages(memory: &[u8]) -> Option<Vec<u32>> {
 }
 
 /// Whether the pagemap entry of a host page shows a page that may differ from the mapped file.
-/// A swapped-out page is anonymous, so it was written; a present page was written when it is
-/// exclusively mapped and not the file's page.
+/// A swapped-out page is anonymous, so it was written. A present page was written when it is not
+/// the file's page. Such a page is not always mapped exclusively: a forked process shares it
+/// until either side writes. The shared zero page also counts, which only adds a comparison.
 fn written(entry: u64) -> bool {
-    entry & SWAPPED != 0
-        || (entry & PRESENT != 0 && entry & EXCLUSIVE != 0 && entry & FILE_OR_SHARED_ANON == 0)
+    entry & SWAPPED != 0 || (entry & PRESENT != 0 && entry & FILE_OR_SHARED_ANON == 0)
 }
 
 /// Expands host page numbers that [`written`] accepted into [`PAGE`] numbers.
@@ -79,7 +78,7 @@ mod linux {
             .ok()?;
         let entries: Vec<u64> = bytes
             .chunks_exact(8)
-            .map(|entry| u64::from_le_bytes(entry.try_into().unwrap()))
+            .map(|entry| u64::from_ne_bytes(entry.try_into().unwrap()))
             .collect();
         Some(expand(&entries, host_page))
     }
@@ -90,19 +89,22 @@ mod tests {
     use super::*;
     use test_r::test;
 
+    const EXCLUSIVE: u64 = 1 << 56;
+
     #[test]
-    fn swapped_and_written_pages_are_candidates_and_read_pages_are_not() {
+    fn anonymous_and_swapped_pages_are_candidates_and_file_pages_are_not() {
         let entries = [
-            0,                             // never touched
-            PRESENT | FILE_OR_SHARED_ANON, // read from the image file
-            PRESENT,                       // the shared zero page, read
-            PRESENT | EXCLUSIVE,           // written
-            SWAPPED | FILE_OR_SHARED_ANON, // written, then swapped out
+            0,                                         // never touched
+            PRESENT | FILE_OR_SHARED_ANON,             // read from the image file
+            PRESENT | FILE_OR_SHARED_ANON | EXCLUSIVE, // the file's page, mapped only here
+            PRESENT | EXCLUSIVE,                       // written
+            PRESENT,                                   // written, shared with a forked child
+            SWAPPED | FILE_OR_SHARED_ANON,             // written, then swapped out
         ];
-        assert_eq!(expand(&entries, PAGE), vec![3, 4]);
+        assert_eq!(expand(&entries, PAGE), vec![3, 4, 5]);
         assert_eq!(
             expand(&entries, 4 * PAGE),
-            vec![12, 13, 14, 15, 16, 17, 18, 19]
+            vec![12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23]
         );
     }
 

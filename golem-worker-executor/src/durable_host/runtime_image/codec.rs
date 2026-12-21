@@ -20,7 +20,7 @@
 //! Globals, tables, dropped segments, the GC heap and the handle tables are small and are stored
 //! whole in every image. An image names what it may restore into ([`ImageBinding`]); anything else is a miss.
 
-use desert_rust::BinaryCodec;
+use desert_rust::{BinaryCodec, BinaryDeserializer, BinaryInput, DeserializationContext, Options};
 use golem_common::base_model::diff::Hash;
 use golem_common::model::component::ComponentRevision;
 use golem_common::model::oplog::OplogIndex;
@@ -34,16 +34,23 @@ pub const FORMAT_VERSION: u32 = 1;
 /// multiple of it.
 pub const PAGE: usize = 4096;
 
+/// The largest memory an image holds: the largest 32-bit linear memory.
+pub const MAX_MEMORY_BYTES: u64 = 1 << 32;
+
+/// The most images in a chain: a full image and its links. The executor writes a full image
+/// long before a chain gets this long.
+pub const MAX_CHAIN_LEN: usize = 256;
+
 const ZSTD_LEVEL: i32 = 1;
 
-/// What an image may restore into.
+/// What an image may restore into. The oplog index of the image is not part of it: the image is
+/// written before its `Snapshot` entry gets an index, and a restore takes the index from the
+/// entry.
 #[derive(Clone, Debug, PartialEq, Eq, BinaryCodec)]
 pub struct ImageBinding {
     pub format_version: u32,
     pub agent_id: AgentId,
     pub fingerprint: AgentFingerprint,
-    /// The index of the `Snapshot` entry that holds the image.
-    pub oplog_index: OplogIndex,
     pub component_revision: ComponentRevision,
     pub wasm_hash: Hash,
 }
@@ -56,6 +63,8 @@ pub enum ImageMiss {
         expected: Box<ImageBinding>,
         found: Box<ImageBinding>,
     },
+    /// The bytes are not the bytes the oplog entry recorded.
+    Digest,
     Decode(String),
     Shape(String),
 }
@@ -66,11 +75,22 @@ impl std::fmt::Display for ImageMiss {
             ImageMiss::Binding { expected, found } => {
                 write!(f, "the image is bound to {found:?}, not to {expected:?}")
             }
+            ImageMiss::Digest => write!(f, "the image bytes do not match the recorded digest"),
             ImageMiss::Decode(reason) => write!(f, "the image does not decode: {reason}"),
             ImageMiss::Shape(reason) => {
                 write!(f, "the image does not match the instance: {reason}")
             }
         }
+    }
+}
+
+/// Why an image cannot be written.
+#[derive(Debug)]
+pub struct EncodeError(pub String);
+
+impl std::fmt::Display for EncodeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the image cannot be encoded: {}", self.0)
     }
 }
 
@@ -83,7 +103,7 @@ pub struct MemoryDelta {
     pub index: u32,
     /// The length of the memory, in bytes.
     pub byte_len: u64,
-    /// The numbers of the stored pages, ascending.
+    /// The numbers of the stored pages, strictly ascending.
     pub pages: Vec<u32>,
     /// The stored pages, each XORed with the base's page, concatenated and compressed.
     pub xored: Vec<u8>,
@@ -91,16 +111,21 @@ pub struct MemoryDelta {
 
 impl MemoryDelta {
     /// Encodes `current` against `base`. `candidates` lists the only pages that can differ, such
-    /// as the pages written since `base` was mapped; `None` compares every page. A page past the
-    /// end of `base` is compared with zeros.
+    /// as the pages written since `base` was mapped, in any order; `None` compares every page. A
+    /// page past the end of `base` is compared with zeros.
     pub fn encode(
         instance: u32,
         index: u32,
         base: &[u8],
         current: &[u8],
         candidates: Option<&[u32]>,
-    ) -> MemoryDelta {
-        debug_assert_eq!(current.len() % PAGE, 0);
+    ) -> Result<MemoryDelta, EncodeError> {
+        if current.len() % PAGE != 0 || current.len() as u64 > MAX_MEMORY_BYTES {
+            return Err(EncodeError(format!(
+                "memory {index} of core instance {instance} has {} bytes",
+                current.len()
+            )));
+        }
         let page_count = current.len() / PAGE;
         let differs = |page: usize| {
             let range = page * PAGE..(page + 1) * PAGE;
@@ -110,11 +135,15 @@ impl MemoryDelta {
             }
         };
         let pages: Vec<u32> = match candidates {
-            Some(candidates) => candidates
-                .iter()
-                .copied()
-                .filter(|page| (*page as usize) < page_count && differs(*page as usize))
-                .collect(),
+            Some(candidates) => {
+                let mut candidates = candidates.to_vec();
+                candidates.sort_unstable();
+                candidates.dedup();
+                candidates
+                    .into_iter()
+                    .filter(|page| (*page as usize) < page_count && differs(*page as usize))
+                    .collect()
+            }
             None => (0..page_count)
                 .filter(|page| differs(*page))
                 .map(|page| page as u32)
@@ -134,25 +163,45 @@ impl MemoryDelta {
                 None => raw.extend_from_slice(current_page),
             }
         }
-        MemoryDelta {
+        let xored = zstd::bulk::compress(&raw, ZSTD_LEVEL)
+            .map_err(|error| EncodeError(error.to_string()))?;
+        Ok(MemoryDelta {
             instance,
             index,
             byte_len: current.len() as u64,
             pages,
-            xored: zstd::bulk::compress(&raw, ZSTD_LEVEL)
-                .expect("compressing to memory cannot fail"),
+            xored,
+        })
+    }
+
+    /// Checks the length and the page list without decompressing anything.
+    fn check(&self) -> Result<usize, ImageMiss> {
+        if self.byte_len > MAX_MEMORY_BYTES || self.byte_len % PAGE as u64 != 0 {
+            return Err(ImageMiss::Decode(format!(
+                "memory {} of instance {} has a length of {} bytes",
+                self.index, self.instance, self.byte_len
+            )));
         }
+        let page_count = (self.byte_len / PAGE as u64) as usize;
+        if self.pages.len() > page_count
+            || self.pages.windows(2).any(|pair| pair[0] >= pair[1])
+            || self
+                .pages
+                .last()
+                .is_some_and(|page| *page as usize >= page_count)
+        {
+            return Err(ImageMiss::Decode(format!(
+                "memory {} of instance {} lists pages that are not unique, ascending and inside \
+                 its {page_count} pages",
+                self.index, self.instance
+            )));
+        }
+        Ok(self.byte_len as usize)
     }
 
     /// Applies this delta to `memory`, which holds the base, and leaves the encoded memory in it.
     pub fn apply(&self, memory: &mut Vec<u8>) -> Result<(), ImageMiss> {
-        let byte_len = usize::try_from(self.byte_len)
-            .map_err(|_| ImageMiss::Decode("memory length overflows".to_string()))?;
-        if byte_len % PAGE != 0 {
-            return Err(ImageMiss::Decode(format!(
-                "memory length {byte_len} is not a whole number of pages"
-            )));
-        }
+        let byte_len = self.check()?;
         if byte_len < memory.len() {
             return Err(ImageMiss::Shape(format!(
                 "memory {} of instance {} shrank from {} to {byte_len} bytes",
@@ -161,22 +210,26 @@ impl MemoryDelta {
                 memory.len()
             )));
         }
-        let raw = zstd::bulk::decompress(&self.xored, self.pages.len() * PAGE)
+        let raw_len = self.pages.len() * PAGE;
+        let mut raw = Vec::new();
+        raw.try_reserve_exact(raw_len)
             .map_err(|error| ImageMiss::Decode(error.to_string()))?;
-        if raw.len() != self.pages.len() * PAGE {
+        raw.resize(raw_len, 0);
+        let written = zstd::bulk::decompress_to_buffer(&self.xored, &mut raw)
+            .map_err(|error| ImageMiss::Decode(error.to_string()))?;
+        if written != raw_len {
             return Err(ImageMiss::Decode(format!(
-                "{} bytes of pages for {} pages",
-                raw.len(),
+                "{written} bytes of pages for {} pages",
                 self.pages.len()
             )));
         }
+        memory
+            .try_reserve_exact(byte_len - memory.len())
+            .map_err(|error| ImageMiss::Decode(error.to_string()))?;
         memory.resize(byte_len, 0);
         for (page, xored) in self.pages.iter().zip(raw.chunks_exact(PAGE)) {
             let start = *page as usize * PAGE;
-            let target = memory.get_mut(start..start + PAGE).ok_or_else(|| {
-                ImageMiss::Decode(format!("page {page} is past the end of the memory"))
-            })?;
-            for (byte, x) in target.iter_mut().zip(xored) {
+            for (byte, x) in memory[start..start + PAGE].iter_mut().zip(xored) {
                 *byte ^= x;
             }
         }
@@ -213,7 +266,8 @@ pub struct GlobalImage {
     pub value: GlobalValue,
 }
 
-/// A funcref table, entry by entry.
+/// A table, entry by entry. A table of GC references is stored as nulls: a capture declines
+/// when such a table holds a reference, and when a table holds any other kind of reference.
 #[derive(Clone, Debug, PartialEq, Eq, BinaryCodec)]
 pub struct TableImage {
     pub instance: u32,
@@ -240,7 +294,7 @@ pub struct TypeKey {
 /// The copying collector's heap, as `wasmtime::snapshot::GcHeapImage`.
 #[derive(Clone, Debug, PartialEq, Eq, BinaryCodec)]
 pub struct GcHeapImage {
-    pub state: Vec<u32>,
+    pub state: [u32; 5],
     pub bytes: Vec<u8>,
     pub func_refs: Vec<Option<FuncRef>>,
     pub types: Vec<(u32, TypeKey)>,
@@ -268,6 +322,9 @@ pub struct HostResourceRecord {
     /// The (sub)instance and the guest handle index that hold the resource.
     pub instance: u32,
     pub handle: u32,
+    /// The representation of the resource at capture. A record of a resource that refers to
+    /// another names it by this value.
+    pub rep: u32,
     /// The name of the recipe that recreates the resource.
     pub recipe: String,
     pub payload: Vec<u8>,
@@ -297,14 +354,33 @@ pub struct RuntimeImage {
 }
 
 impl RuntimeImage {
-    pub fn to_bytes(&self) -> Vec<u8> {
-        desert_rust::serialize_to_byte_vec(self).expect("serializing to memory cannot fail")
+    pub fn to_bytes(&self) -> Result<Vec<u8>, EncodeError> {
+        desert_rust::serialize_to_byte_vec(self).map_err(|error| EncodeError(error.to_string()))
     }
 
-    /// Decodes an image and checks that it is bound to `expected`.
-    pub fn from_bytes(bytes: &[u8], expected: &ImageBinding) -> Result<RuntimeImage, ImageMiss> {
-        let image: RuntimeImage = desert_rust::deserialize(bytes)
+    /// The digest the `Snapshot` entry records for the image bytes.
+    pub fn digest(bytes: &[u8]) -> Hash {
+        Hash::new(blake3::hash(bytes))
+    }
+
+    /// Decodes an image whose bytes must have `digest`, as recorded in the oplog entry, and
+    /// checks that it is bound to `expected`.
+    pub fn from_bytes(
+        bytes: &[u8],
+        digest: &Hash,
+        expected: &ImageBinding,
+    ) -> Result<RuntimeImage, ImageMiss> {
+        if &Self::digest(bytes) != digest {
+            return Err(ImageMiss::Digest);
+        }
+        let mut context = DeserializationContext::new(bytes, Options::default());
+        let image = RuntimeImage::deserialize(&mut context)
             .map_err(|error| ImageMiss::Decode(error.to_string()))?;
+        if context.read_u8().is_ok() {
+            return Err(ImageMiss::Decode(
+                "bytes follow the end of the image".to_string(),
+            ));
+        }
         if &image.binding != expected {
             return Err(ImageMiss::Binding {
                 expected: Box::new(expected.clone()),
@@ -313,26 +389,86 @@ impl RuntimeImage {
         }
         Ok(image)
     }
+
+    fn memory_keys(&self) -> Result<Vec<(u32, u32)>, ImageMiss> {
+        let mut keys: Vec<(u32, u32)> = self
+            .memories
+            .iter()
+            .map(|delta| (delta.instance, delta.index))
+            .collect();
+        keys.sort_unstable();
+        if keys.windows(2).any(|pair| pair[0] == pair[1]) {
+            return Err(ImageMiss::Decode(
+                "an image holds the same memory twice".to_string(),
+            ));
+        }
+        Ok(keys)
+    }
 }
 
-/// Rebuilds the memories of the last image of a chain. `chain` starts with a full image and
-/// continues with links, each on top of the one before it; `fresh` gives the memory of a fresh
-/// instance, by core instance position and memory index.
+/// Rebuilds the memories of the last image of a chain. `chain` holds a full image and the links
+/// on top of it, each with the oplog index of the entry that holds it; `fresh` gives the memory
+/// of a fresh instance, by core instance position and memory index. `max_bytes` bounds the total
+/// length of the memories of each image.
+///
+/// Every image of the chain must be bound to the same agent and hold the same memories, and each
+/// link must be based on the image before it. The whole chain is checked before any memory is
+/// built.
 pub fn apply_chain(
-    chain: &[RuntimeImage],
+    chain: &[(OplogIndex, RuntimeImage)],
     mut fresh: impl FnMut(u32, u32) -> Option<Vec<u8>>,
+    max_bytes: u64,
 ) -> Result<Vec<((u32, u32), Vec<u8>)>, ImageMiss> {
-    let (first, links) = chain
+    let ((_, first), links) = chain
         .split_first()
         .ok_or_else(|| ImageMiss::Shape("the image chain is empty".to_string()))?;
+    if chain.len() > MAX_CHAIN_LEN {
+        return Err(ImageMiss::Shape(format!(
+            "the image chain holds {} images, more than {MAX_CHAIN_LEN}",
+            chain.len()
+        )));
+    }
     if first.base != ImageBase::Full {
         return Err(ImageMiss::Shape(
             "the image chain does not start with a full image".to_string(),
         ));
     }
-    let mut memories: Vec<((u32, u32), Vec<u8>)> = Vec::new();
+    let keys = first.memory_keys()?;
+    for (position, (index, image)) in chain.iter().enumerate() {
+        if image.binding != first.binding {
+            return Err(ImageMiss::Binding {
+                expected: Box::new(first.binding.clone()),
+                found: Box::new(image.binding.clone()),
+            });
+        }
+        if position > 0 {
+            let previous = chain[position - 1].0;
+            if image.base != (ImageBase::Link { base: previous }) || *index <= previous {
+                return Err(ImageMiss::Shape(format!(
+                    "the image at {index} is not a link on the image at {previous}"
+                )));
+            }
+            if image.memory_keys()? != keys {
+                return Err(ImageMiss::Shape(format!(
+                    "the link at {index} holds other memories than its base"
+                )));
+            }
+        }
+        let mut total: u64 = 0;
+        for delta in &image.memories {
+            total = total
+                .checked_add(delta.check()? as u64)
+                .filter(|total| *total <= max_bytes)
+                .ok_or_else(|| {
+                    ImageMiss::Shape(format!(
+                        "the memories of the image at {index} exceed {max_bytes} bytes"
+                    ))
+                })?;
+        }
+    }
+
+    let mut memories: Vec<((u32, u32), Vec<u8>)> = Vec::with_capacity(keys.len());
     for delta in &first.memories {
-        let key = (delta.instance, delta.index);
         let mut memory = fresh(delta.instance, delta.index).ok_or_else(|| {
             ImageMiss::Shape(format!(
                 "instance {} has no memory {}",
@@ -340,36 +476,18 @@ pub fn apply_chain(
             ))
         })?;
         delta.apply(&mut memory)?;
-        memories.push((key, memory));
+        memories.push(((delta.instance, delta.index), memory));
     }
-    let mut previous = first;
-    for link in links {
-        if link.base
-            != (ImageBase::Link {
-                base: previous.binding.oplog_index,
-            })
-        {
-            return Err(ImageMiss::Shape(format!(
-                "the link at {} is not based on the image at {}",
-                link.binding.oplog_index, previous.binding.oplog_index
-            )));
-        }
-        if link.memories.len() != memories.len() {
-            return Err(ImageMiss::Shape(
-                "a link holds other memories than its base".to_string(),
-            ));
-        }
+    for (_, link) in links {
         for delta in &link.memories {
-            let memory = memories
+            let (_, memory) = memories
                 .iter_mut()
                 .find(|(key, _)| *key == (delta.instance, delta.index))
-                .map(|(_, memory)| memory)
                 .ok_or_else(|| {
                     ImageMiss::Shape("a link holds other memories than its base".to_string())
                 })?;
             delta.apply(memory)?;
         }
-        previous = link;
     }
     Ok(memories)
 }
