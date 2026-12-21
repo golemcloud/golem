@@ -1094,7 +1094,7 @@ async fn restores_the_wasi_resources(
     host_api_tests: &PrecompiledComponent,
     store: &TestFilesystemSnapshotStore,
 ) -> anyhow::Result<()> {
-    let tcp_peer = TcpPeer::start(false).await?;
+    let mut tcp_peer = TcpPeer::start()?;
     let mut fixture =
         HeldResourcesFixture::start(deps, last_unique_id, host_api_tests, store, "wasi-restart")
             .await?;
@@ -1109,7 +1109,11 @@ async fn restores_the_wasi_resources(
         let held: Result<(), String> = fixture.call(method, params).await?;
         assert_eq!(held, Ok(()), "{method}");
     }
-    assert_eq!(tcp_peer.accepted(), 1, "the agent connects once");
+    tcp_peer.accept().await?;
+    assert!(
+        !tcp_peer.has_queued_connection()?,
+        "the agent connects once"
+    );
     let image = fixture.image_after_last_invocation().await?;
 
     let mut fixture = fixture.restart_from(image).await?;
@@ -1144,9 +1148,8 @@ async fn restores_the_wasi_resources(
         Err("connection reset".to_string()),
         "the first write of a lost connection fails with connection-reset"
     );
-    assert_eq!(
-        tcp_peer.accepted(),
-        1,
+    assert!(
+        !tcp_peer.has_queued_connection()?,
         "the restore does not connect to the peer again"
     );
     assert_settled(&fixture.executor, &fixture.worker_id).await
@@ -1176,12 +1179,13 @@ async fn restores_failed_tcp_streams(
     host_api_tests: &PrecompiledComponent,
     store: &TestFilesystemSnapshotStore,
 ) -> anyhow::Result<()> {
-    let tcp_peer = TcpPeer::start(false).await?;
+    let mut tcp_peer = TcpPeer::start()?;
     let mut fixture =
         HeldResourcesFixture::start(deps, last_unique_id, host_api_tests, store, "tcp-twice")
             .await?;
     let held: Result<(), String> = fixture.call("hold_tcp", data_value!(tcp_peer.port)).await?;
     assert_eq!(held, Ok(()));
+    tcp_peer.accept().await?;
     let image = fixture.image_after_last_invocation().await?;
     let mut fixture = fixture.restart_from(image).await?;
 
@@ -1220,6 +1224,9 @@ async fn restores_failed_tcp_streams(
         Err("closed".to_string()),
         "the output stream failed before the image, so it is closed"
     );
-    assert_eq!(tcp_peer.accepted(), 1, "no restore connects to the peer");
+    assert!(
+        !tcp_peer.has_queued_connection()?,
+        "no restore connects to the peer"
+    );
     assert_settled(&fixture.executor, &fixture.worker_id).await
 }
