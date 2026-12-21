@@ -2524,6 +2524,75 @@ async fn from_root_does_not_count_a_tool_that_holds_the_path_toward_the_node_lim
 }
 
 #[test]
+async fn from_root_shows_a_call_through_a_custom_durable_operation_of_a_tool_that_holds_the_path() {
+    let (a, b, c) = (agent(1), agent(2), agent(3));
+    let ia = OwnedInvocationId::new(a, InvocationId(Uuid::from_u128(0x10)));
+    let ib = awaited_id(b, "run", 0x21);
+    let ic = awaited_id(c, "run", 0x31);
+    for later in ["call", "tool"] {
+        // The tree has room for A and T1 besides the place of B, so it holds T2. A custom
+        // durable operation of T2 calls B, which shows T1 and T2 and takes them off the limit,
+        // and then makes another call or starts another tool, which fits.
+        let mut a_oplog = Oplog::new(a);
+        let started = a_oplog.started(ia.uuid(), "run");
+        let t1 = a_oplog.start(
+            GolemEntityInvoke::FQFN,
+            Owner::Anchor(started),
+            "outer".to_string().into_typed_schema_value().unwrap(),
+        );
+        let t2 = a_oplog.start(
+            GolemEntityInvoke::FQFN,
+            Owner::Anchor(t1),
+            "inner".to_string().into_typed_schema_value().unwrap(),
+        );
+        let operation = a_oplog.host_call(Owner::Anchor(t2), "custom operation");
+        a_oplog.awaited_call(Owner::Observed(operation), b, "run", 0x21);
+        if later == "call" {
+            a_oplog.awaited_call(Owner::Observed(operation), c, "run", 0x31);
+        } else {
+            a_oplog.start(
+                GolemEntityInvoke::FQFN,
+                Owner::Observed(operation),
+                "later".to_string().into_typed_schema_value().unwrap(),
+            );
+        }
+        a_oplog.settled(ia.uuid());
+        let mut b_oplog = Oplog::new(b);
+        b_oplog.started_by(
+            ib.uuid(),
+            "run",
+            Some(ParentInvocation::Invocation(ia.clone())),
+        );
+        b_oplog.settled(ib.uuid());
+        let server = FakeServer::new([
+            (a, a_oplog),
+            (b, b_oplog),
+            (c, callee_oplog(c, "run", 0x31)),
+        ]);
+
+        let tree = server.trace_from_root(&ib, 3).await;
+
+        assert!(tree.complete, "{later}");
+        assert_eq!(tree.root.state, CallTreeNodeState::Read, "{later}");
+        let later_node = match later {
+            "call" => (Some(ic.to_string()), false),
+            _ => (None, false),
+        };
+        assert_eq!(
+            ids(&tree.root),
+            vec![
+                (Some(ia.to_string()), false),
+                (None, false),
+                (None, false),
+                (Some(ib.to_string()), true),
+                later_node,
+            ],
+            "{later}"
+        );
+    }
+}
+
+#[test]
 async fn from_root_reports_a_call_below_a_held_tool_that_the_tree_omits() {
     let (a, b, c) = (agent(1), agent(2), agent(3));
     let ia = OwnedInvocationId::new(a, InvocationId(Uuid::from_u128(0x10)));
