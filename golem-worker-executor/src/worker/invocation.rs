@@ -181,6 +181,7 @@ impl<Ctx: WorkerCtx> super::Worker<Ctx> {
                 golem_common::model::oplog::OplogEntry::cancel_pending_invocation(
                     idempotency_key,
                     None,
+                    None,
                 ),
                 Some(super::WorkerCommand::WorkAvailable),
             )
@@ -5047,6 +5048,9 @@ pub fn lower_invocation<'a>(
         }),
         AgentInvocation::ManualUpdate { .. } => Err(WorkerExecutorError::invalid_request(
             "ManualUpdate should not be invoked as a wasm function directly".to_string(),
+        )),
+        AgentInvocation::WebhookDelivery { .. } => Err(WorkerExecutorError::runtime(
+            "the agent has no webhook handler to deliver the request to".to_string(),
         )),
         AgentInvocation::SaveSnapshot { caller, .. } => Ok(LoweredInvocation {
             display_name: "save-snapshot".to_string(),

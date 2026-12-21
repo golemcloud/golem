@@ -153,7 +153,7 @@ use golem_worker_executor::preview2::golem::agent::host::{
     HostInvocation, HostWasmRpc, Invocation, RpcError, WasmRpc,
 };
 use golem_worker_executor::services::HasWorker;
-use golem_worker_executor::services::active_agents::memory_probe::FixedProbe;
+use golem_worker_executor::services::active_agents::memory_probe::{FixedProbe, MemoryProbe};
 use golem_worker_executor::services::active_agents::{ActiveAgents, InvocationLoops};
 use golem_worker_executor::services::agent_types::AgentTypesService;
 use golem_worker_executor::services::agent_webhooks::AgentWebhooksService;
@@ -972,6 +972,7 @@ impl TestWorkerExecutor {
                 Payload::ProcessOplogEntries { caller, .. } => {
                     ("process-oplog-entries".to_string(), caller)
                 }
+                Payload::WebhookDelivery { caller, .. } => ("webhook-delivery".to_string(), caller),
                 Payload::ManualUpdate { .. } => continue,
             };
             rows.push((format!("{prefix}{name}"), caller));
@@ -1540,6 +1541,7 @@ impl TestWorkerExecutor {
             .worker_service()
             .get(&owned_agent_id)
             .await?
+            .filter(|metadata| metadata.status_is_cached)
             .and_then(|metadata| metadata.last_known_status)
             .map(|status| status.oplog_idx))
     }
@@ -1747,6 +1749,25 @@ impl TestWorkerExecutor {
                 AgentMode::Durable,
             )
             .await?)
+    }
+
+    /// Sends `send` to the existing durable agent of the incarnation `fingerprint`, through the
+    /// executor's one append path for webhook deliveries and promise sends.
+    pub async fn send_to_owner(
+        &self,
+        agent_id: &AgentId,
+        fingerprint: AgentFingerprint,
+        send: golem_worker_executor::worker::OwnerSend,
+    ) -> Result<golem_worker_executor::worker::SendOutcome, WorkerExecutorError> {
+        Worker::send_to_owner(
+            self.services
+                .as_ref()
+                .expect("test service graph is captured"),
+            &OwnedAgentId::new(self.context.default_environment_id, agent_id),
+            Some(fingerprint),
+            send,
+        )
+        .await
     }
 
     pub async fn attached_agent_status(
@@ -3471,6 +3492,7 @@ type WrapWorkerEnumerationServiceFn =
 type CreateCardServiceFn = dyn Fn() -> Arc<dyn CardService> + Send + Sync;
 type CreateDirectInvocationAuthFn = dyn Fn() -> Arc<dyn DirectInvocationAuthService> + Send + Sync;
 type WrapShardServiceFn = dyn Fn(Arc<dyn ShardService>) -> Arc<dyn ShardService> + Send + Sync;
+type CreateMemoryProbeFn = dyn Fn(u64) -> Box<dyn MemoryProbe> + Send + Sync;
 
 #[derive(Clone, Default)]
 pub struct TestExecutorOverrides {
@@ -3496,6 +3518,9 @@ pub struct TestExecutorOverrides {
     /// `Worker::wait_for_invocation_result` runs.
     pub wrap_shard_service: Option<Arc<WrapShardServiceFn>>,
     pub create_card_service: Option<Arc<CreateCardServiceFn>>,
+    /// Creates the measured-admission probe for the limit pinned by
+    /// `system_memory_override`, in place of the fixed probe that reports no usage.
+    pub create_memory_probe: Option<Arc<CreateMemoryProbeFn>>,
     /// Starts the production invalidation subscriber against the configured registry.
     pub start_registry_invalidation_handler: bool,
     pub create_direct_invocation_auth: Option<Arc<CreateDirectInvocationAuthFn>>,
@@ -5989,7 +6014,13 @@ impl Bootstrap<TestWorkerCtx> for TestServerBootstrap {
         shutdown_token: tokio_util::sync::CancellationToken,
     ) -> anyhow::Result<Arc<ActiveAgents<TestWorkerCtx>>> {
         Ok(Arc::new(
-            in_process_active_agents(golem_config, initial_files_service, shutdown_token).await?,
+            in_process_active_agents(
+                golem_config,
+                initial_files_service,
+                shutdown_token,
+                self.overrides.create_memory_probe.as_deref(),
+            )
+            .await?,
         ))
     }
 
@@ -6240,16 +6271,24 @@ struct ProductionContextTestServerBootstrap {
 /// test, so a process-RSS probe cannot see this executor's footprint. Measured admission is off
 /// for ordinary tests. A test that pins a limit with `system_memory_override` keeps admission,
 /// with a fixed probe that reports that limit and no usage, so admission depends only on the
-/// granted accounting against the pinned limit; `worker_memory_ratio` still applies.
+/// granted accounting against the pinned limit; `worker_memory_ratio` still applies. A test
+/// that supplies `create_memory_probe` gets its probe for the pinned limit instead.
 async fn in_process_active_agents<Ctx: WorkerCtx>(
     golem_config: &GolemConfig,
     initial_files_service: Arc<InitialAgentFilesService>,
     shutdown_token: tokio_util::sync::CancellationToken,
+    create_memory_probe: Option<&CreateMemoryProbeFn>,
 ) -> anyhow::Result<ActiveAgents<Ctx>> {
+    if create_memory_probe.is_some() && golem_config.memory.system_memory_override.is_none() {
+        return Err(anyhow!("create_memory_probe needs system_memory_override"));
+    }
     Ok(match golem_config.memory.system_memory_override {
         Some(limit) => {
             ActiveAgents::new_with_probe(
-                Box::new(FixedProbe::new(limit, 0)),
+                create_memory_probe.map_or_else(
+                    || Box::new(FixedProbe::new(limit, 0)) as Box<dyn MemoryProbe>,
+                    |create| create(limit),
+                ),
                 &golem_config.active_agents,
                 &golem_config.memory,
                 &golem_config.filesystem_storage,
@@ -6364,7 +6403,8 @@ impl Bootstrap<golem_worker_executor::workerctx::default::Context>
         shutdown_token: tokio_util::sync::CancellationToken,
     ) -> anyhow::Result<Arc<ActiveAgents<golem_worker_executor::workerctx::default::Context>>> {
         let active_agents = Arc::new(
-            in_process_active_agents(golem_config, initial_files_service, shutdown_token).await?,
+            in_process_active_agents(golem_config, initial_files_service, shutdown_token, None)
+                .await?,
         );
         self.active_agents
             .set(active_agents.clone())

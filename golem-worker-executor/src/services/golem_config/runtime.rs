@@ -14,9 +14,11 @@
 
 use golem_common::SafeDisplay;
 use golem_common::config::byte_size;
+use golem_common::model::agent::FinishedTargets;
 use golem_common::model::{
     DEFAULT_INVOCATION_RESULT_BLOOM_BITS, DEFAULT_INVOCATION_RESULT_BLOOM_HASHES,
-    DEFAULT_RECENT_INVOCATION_RESULTS_CAPACITY, InvocationResultMembership,
+    DEFAULT_RECENT_FINISHED_TARGETS_CAPACITY, DEFAULT_RECENT_INVOCATION_RESULTS_CAPACITY,
+    InvocationResultMembership,
 };
 use serde::{Deserialize, Serialize};
 use std::fmt::Write;
@@ -431,11 +433,14 @@ impl Default for AgentStatusFlushConfig {
     }
 }
 
-/// Controls the bounded in-memory and physical invocation-result lookup structures.
+/// Controls the bounded in-memory and physical invocation-result lookup structures, and the
+/// bounded set of finished webhooks and promises.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct InvocationResultsConfig {
     /// Maximum number of recent invocation results retained exactly in agent status.
     pub recent_capacity: usize,
+    /// Maximum number of finished webhooks and promises retained exactly in agent status.
+    pub finished_webhooks_and_promises_capacity: usize,
     /// Number of bits in the persistent invocation-result Bloom filter.
     pub bloom_bits: usize,
     /// Number of hash probes used by the persistent invocation-result Bloom filter.
@@ -466,12 +471,21 @@ impl InvocationResultsConfig {
     pub fn membership(&self) -> InvocationResultMembership {
         InvocationResultMembership::new(self.recent_capacity, self.bloom_bits, self.bloom_hashes)
     }
+
+    pub fn finished_targets(&self) -> FinishedTargets {
+        FinishedTargets::new(self.finished_webhooks_and_promises_capacity)
+    }
 }
 
 impl SafeDisplay for InvocationResultsConfig {
     fn to_safe_string(&self) -> String {
         let mut result = String::new();
         let _ = writeln!(&mut result, "recent capacity: {}", self.recent_capacity);
+        let _ = writeln!(
+            &mut result,
+            "finished webhooks and promises capacity: {}",
+            self.finished_webhooks_and_promises_capacity
+        );
         let _ = writeln!(&mut result, "bloom bits: {}", self.bloom_bits);
         let _ = writeln!(&mut result, "bloom hashes: {}", self.bloom_hashes);
         let _ = writeln!(
@@ -492,6 +506,7 @@ impl Default for InvocationResultsConfig {
     fn default() -> Self {
         Self {
             recent_capacity: DEFAULT_RECENT_INVOCATION_RESULTS_CAPACITY,
+            finished_webhooks_and_promises_capacity: DEFAULT_RECENT_FINISHED_TARGETS_CAPACITY,
             bloom_bits: DEFAULT_INVOCATION_RESULT_BLOOM_BITS,
             bloom_hashes: DEFAULT_INVOCATION_RESULT_BLOOM_HASHES,
             physical_index_catch_up_chunk_size: 1024,

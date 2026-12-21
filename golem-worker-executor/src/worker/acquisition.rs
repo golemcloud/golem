@@ -974,7 +974,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                             }
                         }
                     };
-                    if !invocation_loops.spawn_construction(construction) {
+                    if invocation_loops.spawn_transaction(construction).is_none() {
                         initializing.construction_failed();
                         return (
                             false,
@@ -1299,7 +1299,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             snapshot_exclusions: StdMutex::new(SnapshotExclusions::default()),
             startup_linear_memory_bytes: AtomicU64::new(0),
             memory_growth: StdMutex::new(Arc::new(PendingMemoryGrowth::default())),
-            memory_accounting: residency::MemoryAccounting::default(),
+            memory_accounting: Arc::default(),
             memory_limit_interrupt_queued: AtomicBool::new(false),
             current_component,
             read_only_cache,
@@ -1856,6 +1856,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                     },
                     active_plugins,
                     invocation_results: this.config().invocation_results.membership(),
+                    finished_targets: this.config().invocation_results.finished_targets(),
                     export_fork_admissions: golem_common::model::ExportForkAdmissions {
                         owner_fingerprint: Some(AgentFingerprint(instance_id)),
                         ..Default::default()

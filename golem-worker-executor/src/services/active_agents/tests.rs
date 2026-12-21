@@ -344,15 +344,19 @@ async fn shutdown_waits_for_construction_before_draining_registered_oplog() {
     });
     let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
     let (release_tx, release_rx) = tokio::sync::oneshot::channel();
-    assert!(tasks.spawn_construction({
-        let tasks = tasks.clone();
-        let oplog = oplog.clone();
-        async move {
-            entered_tx.send(()).unwrap();
-            release_rx.await.unwrap();
-            tasks.register_owner_oplog(oplog);
-        }
-    }));
+    assert!(
+        tasks
+            .spawn_transaction({
+                let tasks = tasks.clone();
+                let oplog = oplog.clone();
+                async move {
+                    entered_tx.send(()).unwrap();
+                    release_rx.await.unwrap();
+                    tasks.register_owner_oplog(oplog);
+                }
+            })
+            .is_some()
+    );
     entered_rx.await.unwrap();
     shutdown.cancel();
 
@@ -439,20 +443,109 @@ async fn shutdown_stops_worker_roots_before_joining_invocation_cleanup() {
 
 #[test]
 #[timeout("10s")]
-async fn construction_submitted_after_shutdown_barrier_is_rejected_without_polling() {
-    let shutdown = tokio_util::sync::CancellationToken::new();
-    let tasks = super::InvocationLoops::new(shutdown.clone());
-    shutdown.cancel();
-    tasks.wait_for_exit().await.unwrap();
-    let polled = Arc::new(std::sync::atomic::AtomicBool::new(false));
-
-    assert!(!tasks.spawn_construction({
-        let polled = polled.clone();
-        async move {
-            polled.store(true, std::sync::atomic::Ordering::Release);
+async fn transaction_submitted_after_shutdown_is_rejected_without_polling() {
+    for drain_first in [false, true] {
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let tasks = super::InvocationLoops::new(shutdown.clone());
+        shutdown.cancel();
+        if drain_first {
+            tasks.wait_for_exit().await.unwrap();
         }
-    }));
-    assert!(!polled.load(std::sync::atomic::Ordering::Acquire));
+        let polled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        assert!(
+            tasks
+                .spawn_transaction({
+                    let polled = polled.clone();
+                    async move {
+                        polled.store(true, std::sync::atomic::Ordering::Release);
+                    }
+                })
+                .is_none()
+        );
+        assert!(!polled.load(std::sync::atomic::Ordering::Acquire));
+        tasks.wait_for_exit().await.unwrap();
+    }
+}
+
+#[test]
+#[timeout("10s")]
+async fn shutdown_joins_detached_transactions_after_invocation_exit_before_closing_metadata() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use tokio::sync::oneshot;
+    use tokio_util::sync::CancellationToken;
+
+    for cancel_token in [false, true] {
+        let shutdown = CancellationToken::new();
+        let loops = super::InvocationLoops::new(shutdown.clone());
+        let worker_tasks = crate::worker::tasks::WorkerTasks::default();
+        let oplog = Arc::new(ShutdownDrainProbe {
+            attempts: Arc::new(AtomicUsize::new(0)),
+            fail_first: false,
+            close_gate: None,
+            tasks: Some(worker_tasks.clone()),
+        });
+        loops.register_owner_oplog(oplog.clone());
+        let (loop_entered_tx, loop_entered_rx) = oneshot::channel();
+        let invocation = loops.spawn(
+            async move {
+                loop_entered_tx.send(()).unwrap();
+                std::future::pending::<()>().await;
+            },
+            || Box::pin(async {}),
+        );
+        loop_entered_rx.await.unwrap();
+        let (continuation_tx, continuation_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        let finished = Arc::new(AtomicBool::new(false));
+        let transaction = loops
+            .spawn_transaction({
+                let finished = finished.clone();
+                async move {
+                    invocation.await.unwrap();
+                    continuation_tx.send(()).unwrap();
+                    release_rx.await.unwrap();
+                    finished.store(true, Ordering::Release);
+                }
+            })
+            .unwrap();
+        drop(transaction);
+        if cancel_token {
+            shutdown.cancel();
+        }
+
+        let mut wait = Box::pin(loops.wait_for_exit());
+        assert!(futures::poll!(wait.as_mut()).is_pending());
+        continuation_rx.await.unwrap();
+        assert!(futures::poll!(wait.as_mut()).is_pending());
+        assert_eq!(oplog.attempts.load(Ordering::Acquire), 0);
+        assert_eq!(
+            worker_tasks
+                .spawn_metadata(async { 42 })
+                .expect("metadata must remain available until the stop continuation finishes")
+                .await
+                .unwrap(),
+            42
+        );
+        let polled = Arc::new(AtomicBool::new(false));
+        assert!(
+            loops
+                .spawn_transaction({
+                    let polled = polled.clone();
+                    async move {
+                        polled.store(true, Ordering::Release);
+                    }
+                })
+                .is_none()
+        );
+        assert!(!polled.load(Ordering::Acquire));
+        assert!(!finished.load(Ordering::Acquire));
+
+        release_tx.send(()).unwrap();
+        wait.await.unwrap();
+        assert!(finished.load(Ordering::Acquire));
+        assert_eq!(oplog.attempts.load(Ordering::Acquire), 1);
+        assert!(worker_tasks.spawn_metadata(async {}).is_err());
+    }
 }
 
 #[test]

@@ -231,7 +231,8 @@ impl TestContext {
                         "account": BUILT_IN_TOOL_OWNER,
                         "name": tool,
                         "version": version,
-                    }
+                    },
+                    "filesystemAccess": "allowed",
                 }),
             );
         }

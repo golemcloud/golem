@@ -222,6 +222,19 @@ impl AgentStatusFlusher {
         }
     }
 
+    /// Adds the worker to the recovery index before a send that makes the index track it is
+    /// stored. `on_status_changed` adds the same member after the commit; the earlier write
+    /// covers a crash between the commit and that call. Skipped where `on_status_changed` skips
+    /// the index.
+    pub async fn track_before_send(&self) -> Result<(), String> {
+        if self.is_ephemeral || self.writes_stopped() {
+            return Ok(());
+        }
+        self.worker_service
+            .track_for_assignment_recovery(&self.owned_agent_id, self.fingerprint)
+            .await
+    }
+
     /// Marks the worker dirty and ensures it is enqueued for the next sweeper tick. The `dirty`
     /// flag is the source of truth; the queue entry is just a wakeup, so we only enqueue on the
     /// clean→dirty transition.

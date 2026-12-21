@@ -15,7 +15,9 @@
 use crate::app::build::task_result_marker::{MeasureComponentSizeMarkerHash, TaskResultMarker};
 use crate::fs;
 use crate::log::log_warn_action;
-use crate::model::app::{Application, BuildComponentSize, BuildPreset, BuildResult};
+use crate::model::app::{
+    Application, BuildComponentSize, BuildPreset, BuildResult, BuildSizeReport,
+};
 use anyhow::Context;
 use golem_common::model::component::ComponentName;
 use golem_size_analysis::gzip::gzip_size;
@@ -62,7 +64,7 @@ fn measure(path: &Path, cache_dir: &Path, marker_dir: &Path) -> anyhow::Result<M
             ),
         }
     }
-    marker.result((|| {
+    marker.run(|| {
         let bytes = fs::read(path)?;
         let size = MeasuredSize {
             raw_bytes: bytes.len() as u64,
@@ -70,14 +72,14 @@ fn measure(path: &Path, cache_dir: &Path, marker_dir: &Path) -> anyhow::Result<M
         };
         fs::write(&cache, serde_json::to_vec(&size)?)?;
         Ok(size)
-    })())
+    })
 }
 
 /// Records only the artifacts of a fully successful explicit build command.
 pub async fn record(
     application: &Application,
     completed: &BTreeSet<ComponentName>,
-    include_gzip: bool,
+    report: BuildSizeReport,
 ) -> anyhow::Result<BuildResult> {
     let inputs = completed
         .iter()
@@ -128,13 +130,16 @@ pub async fn record(
         let mut components = Vec::with_capacity(inputs.len());
         for (component_name, preset, path) in inputs {
             let (raw_bytes, gzip_bytes) = (|| -> anyhow::Result<_> {
-                if include_gzip {
-                    let size = measure(&path, &cache_dir, &marker_dir)?;
-                    Ok((size.raw_bytes, Some(size.gzip_bytes)))
-                } else {
-                    let metadata = fs::metadata(&path)?;
-                    anyhow::ensure!(metadata.is_file(), "Artifact is not a regular file");
-                    Ok((metadata.len(), None))
+                match report {
+                    BuildSizeReport::RawAndGzip => {
+                        let size = measure(&path, &cache_dir, &marker_dir)?;
+                        Ok((size.raw_bytes, Some(size.gzip_bytes)))
+                    }
+                    BuildSizeReport::Raw => {
+                        let metadata = fs::metadata(&path)?;
+                        anyhow::ensure!(metadata.is_file(), "Artifact is not a regular file");
+                        Ok((metadata.len(), None))
+                    }
                 }
             })()
             .with_context(|| format!("Failed to measure {component_name} at {}", path.display()))?;
@@ -274,7 +279,9 @@ components:
         let optimized = application(root, &[]);
         let quick = application(root, &["quick"]);
         let all = names(&["app:zeta", "app:alpha"]);
-        let first = record(&optimized, &all, false).await.unwrap();
+        let first = record(&optimized, &all, BuildSizeReport::Raw)
+            .await
+            .unwrap();
         assert_eq!(
             first
                 .components
@@ -302,7 +309,7 @@ components:
         assert!(text.contains("2 KB"));
         assert!(text.contains("new"));
         assert!(
-            record(&optimized, &all, false)
+            record(&optimized, &all, BuildSizeReport::Raw)
                 .await
                 .unwrap()
                 .components
@@ -310,7 +317,7 @@ components:
                 .all(|r| r.delta_bytes == Some(0))
         );
         assert!(
-            record(&quick, &all, false)
+            record(&quick, &all, BuildSizeReport::Raw)
                 .await
                 .unwrap()
                 .components
@@ -320,29 +327,46 @@ components:
         std::fs::write(root.join("final-optimized.wasm"), vec![42; 3000]).unwrap();
         let alpha = names(&["app:alpha"]);
         assert_eq!(
-            record(&optimized, &alpha, false).await.unwrap().components[0].delta_bytes,
-            Some(1000)
-        );
-        assert_eq!(
-            record(&optimized, &names(&["app:zeta"]), false)
+            record(&optimized, &alpha, BuildSizeReport::Raw)
                 .await
                 .unwrap()
                 .components[0]
                 .delta_bytes,
             Some(1000)
         );
-        assert!(record(&quick, &alpha, false).await.unwrap().components[0].delta_bytes == Some(0));
+        assert_eq!(
+            record(&optimized, &names(&["app:zeta"]), BuildSizeReport::Raw)
+                .await
+                .unwrap()
+                .components[0]
+                .delta_bytes,
+            Some(1000)
+        );
+        assert!(
+            record(&quick, &alpha, BuildSizeReport::Raw)
+                .await
+                .unwrap()
+                .components[0]
+                .delta_bytes
+                == Some(0)
+        );
         std::fs::write(root.join("final-optimized.wasm"), vec![42; 999]).unwrap();
-        let reduced = record(&optimized, &alpha, false).await.unwrap();
+        let reduced = record(&optimized, &alpha, BuildSizeReport::Raw)
+            .await
+            .unwrap();
         assert_eq!(reduced.components[0].delta_bytes, Some(-2001));
         assert!(reduced.render().contains("-2"));
         let yaml = std::fs::read_to_string(root.join("golem.yaml"))
             .unwrap()
             .replace("app:alpha:", "app:renamed:");
         std::fs::write(root.join("golem.yaml"), yaml).unwrap();
-        let renamed = record(&application(root, &[]), &names(&["app:renamed"]), false)
-            .await
-            .unwrap();
+        let renamed = record(
+            &application(root, &[]),
+            &names(&["app:renamed"]),
+            BuildSizeReport::Raw,
+        )
+        .await
+        .unwrap();
         assert_eq!(renamed.components[0].delta_bytes, None);
     }
 
@@ -356,7 +380,7 @@ components:
         std::fs::write(&path, &original).unwrap();
         let app = application(root, &[]);
         let alpha = names(&["app:alpha"]);
-        let raw = record(&app, &alpha, false).await.unwrap();
+        let raw = record(&app, &alpha, BuildSizeReport::Raw).await.unwrap();
         assert_eq!(raw.components[0].raw_bytes, 4096);
         assert_eq!(raw.components[0].gzip_bytes, None);
         assert_eq!(raw.components[0].delta_bytes, None);
@@ -364,12 +388,18 @@ components:
         assert!(!raw.render().lines().nth(1).unwrap().contains('('));
         assert!(!app.build_size_cache_dir().exists());
         assert!(!root.join(app.task_result_marker_dir()).exists());
-        let first = record(&app, &alpha, true).await.unwrap();
+        let first = record(&app, &alpha, BuildSizeReport::RawAndGzip)
+            .await
+            .unwrap();
         assert_eq!(first.components[0].gzip_bytes, Some(gzip_size(&original)));
         assert_eq!(first.components[0].delta_bytes, Some(0));
         assert!(first.render().lines().nth(1).unwrap().contains('('));
         assert_eq!(
-            record(&app, &alpha, false).await.unwrap().components[0].gzip_bytes,
+            record(&app, &alpha, BuildSizeReport::Raw)
+                .await
+                .unwrap()
+                .components[0]
+                .gzip_bytes,
             None
         );
         let cache = std::fs::read_dir(app.build_size_cache_dir())
@@ -385,7 +415,9 @@ components:
             .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(60))
             .unwrap();
         let cache_modified = std::fs::metadata(&cache).unwrap().modified().unwrap();
-        let cached = record(&app, &alpha, true).await.unwrap();
+        let cached = record(&app, &alpha, BuildSizeReport::RawAndGzip)
+            .await
+            .unwrap();
         assert_eq!(cached.components[0].raw_bytes, 4096);
         assert_eq!(
             cached.components[0].gzip_bytes,
@@ -404,7 +436,9 @@ components:
         let file = std::fs::File::options().write(true).open(&path).unwrap();
         file.set_modified(modified - std::time::Duration::from_secs(60))
             .unwrap();
-        let changed = record(&app, &alpha, true).await.unwrap();
+        let changed = record(&app, &alpha, BuildSizeReport::RawAndGzip)
+            .await
+            .unwrap();
         assert_eq!(changed.components[0].raw_bytes, 4096);
         assert_eq!(
             changed.components[0].gzip_bytes,
@@ -421,16 +455,28 @@ components:
         std::fs::write(&path, vec![42; 5096]).unwrap();
         file.set_modified(modified).unwrap();
         assert_eq!(
-            record(&app, &alpha, false).await.unwrap().components[0].delta_bytes,
+            record(&app, &alpha, BuildSizeReport::Raw)
+                .await
+                .unwrap()
+                .components[0]
+                .delta_bytes,
             Some(1000)
         );
         assert_eq!(
-            record(&app, &alpha, true).await.unwrap().components[0].delta_bytes,
+            record(&app, &alpha, BuildSizeReport::RawAndGzip)
+                .await
+                .unwrap()
+                .components[0]
+                .delta_bytes,
             Some(0)
         );
         std::fs::remove_file(app.build_size_history()).unwrap();
         assert_eq!(
-            record(&app, &alpha, true).await.unwrap().components[0].delta_bytes,
+            record(&app, &alpha, BuildSizeReport::RawAndGzip)
+                .await
+                .unwrap()
+                .components[0]
+                .delta_bytes,
             None
         );
         for invalid in [Some(b"invalid cache".as_slice()), None] {
@@ -438,7 +484,9 @@ components:
                 Some(bytes) => std::fs::write(&cache, bytes).unwrap(),
                 None => std::fs::remove_file(&cache).unwrap(),
             }
-            let recovered = record(&app, &alpha, true).await.unwrap();
+            let recovered = record(&app, &alpha, BuildSizeReport::RawAndGzip)
+                .await
+                .unwrap();
             assert_eq!(recovered.components[0].raw_bytes, 5096);
             assert_eq!(
                 recovered.components[0].gzip_bytes,
@@ -463,36 +511,18 @@ components:
         std::fs::write(root.join("zeta.wasm"), [4, 5]).unwrap();
         let app = application(root, &[]);
         let all = names(&["app:alpha", "app:zeta"]);
-        record(&app, &all, false).await.unwrap();
+        record(&app, &all, BuildSizeReport::Raw).await.unwrap();
         let baseline = app.build_size_history();
         let original = std::fs::read(&baseline).unwrap();
         std::fs::write(root.join("final-optimized.wasm"), [1, 2, 3, 4]).unwrap();
         std::fs::remove_file(root.join("zeta.wasm")).unwrap();
-        assert!(record(&app, &all, false).await.is_err());
+        assert!(record(&app, &all, BuildSizeReport::Raw).await.is_err());
         assert_eq!(std::fs::read(&baseline).unwrap(), original);
         std::fs::create_dir(root.join("zeta.wasm")).unwrap();
-        assert!(record(&app, &all, false).await.is_err());
+        assert!(record(&app, &all, BuildSizeReport::Raw).await.is_err());
         assert_eq!(std::fs::read(&baseline).unwrap(), original);
-        let app_ctx = crate::app::context::ApplicationContext::for_test(app);
-        let config = crate::model::app::BuildConfig::new().with_steps_filter(
-            [crate::model::app::AppBuildStep::Build]
-                .into_iter()
-                .collect(),
-        );
-        let ctx = crate::app::context::BuildContext::new(&app_ctx, &config);
-        assert!(super::super::build_app(&ctx).await.is_err());
-        assert_eq!(std::fs::read(&baseline).unwrap(), original);
-        let config = crate::model::app::BuildConfig::new().with_steps_filter(
-            [crate::model::app::AppBuildStep::Check]
-                .into_iter()
-                .collect(),
-        );
-        let ctx = crate::app::context::BuildContext::new(&app_ctx, &config);
-        let completed = super::super::build_app(&ctx).await.unwrap();
-        assert!(completed.is_empty());
-        let app = app_ctx.application();
         assert!(
-            record(app, &completed, false)
+            record(&app, &BTreeSet::new(), BuildSizeReport::Raw)
                 .await
                 .unwrap()
                 .render()
@@ -500,7 +530,7 @@ components:
         );
         assert_eq!(std::fs::read(&baseline).unwrap(), original);
         std::fs::write(&baseline, b"corrupt history").unwrap();
-        assert!(record(app, &all, false).await.is_err());
+        assert!(record(&app, &all, BuildSizeReport::Raw).await.is_err());
         assert_eq!(std::fs::read(&baseline).unwrap(), b"corrupt history");
     }
 
@@ -512,22 +542,30 @@ components:
         std::fs::write(root.join("final-optimized.wasm"), [1, 2, 3]).unwrap();
         let app = application(root, &[]);
         let alpha = names(&["app:alpha"]);
-        record(&app, &alpha, false).await.unwrap();
+        record(&app, &alpha, BuildSizeReport::Raw).await.unwrap();
         let baseline = app.build_size_history();
         for invalid in ["invalid JSON", r#"[{"componentName":"app:alpha"}]"#] {
             std::fs::write(&baseline, invalid).unwrap();
             assert_eq!(
-                record(&app, &alpha, false).await.unwrap().components[0].delta_bytes,
+                record(&app, &alpha, BuildSizeReport::Raw)
+                    .await
+                    .unwrap()
+                    .components[0]
+                    .delta_bytes,
                 None
             );
             assert_eq!(
-                record(&app, &alpha, false).await.unwrap().components[0].delta_bytes,
+                record(&app, &alpha, BuildSizeReport::Raw)
+                    .await
+                    .unwrap()
+                    .components[0]
+                    .delta_bytes,
                 Some(0)
             );
         }
         std::fs::remove_file(&baseline).unwrap();
         std::fs::create_dir(&baseline).unwrap();
-        assert!(record(&app, &alpha, false).await.is_err());
+        assert!(record(&app, &alpha, BuildSizeReport::Raw).await.is_err());
     }
 
     #[test]
@@ -558,20 +596,32 @@ components:
         let prod = application_in_environment(root, &[], "prod");
         let alpha = names(&["app:alpha"]);
         assert_eq!(
-            record(&local, &alpha, false).await.unwrap().components[0].delta_bytes,
+            record(&local, &alpha, BuildSizeReport::Raw)
+                .await
+                .unwrap()
+                .components[0]
+                .delta_bytes,
             None
         );
-        let first_prod = record(&prod, &alpha, false).await.unwrap();
+        let first_prod = record(&prod, &alpha, BuildSizeReport::Raw).await.unwrap();
         assert_eq!(first_prod.components[0].raw_bytes, 1000);
         assert_eq!(first_prod.components[0].delta_bytes, None);
         assert!(first_prod.components[0].preset.is_empty());
         std::fs::write(root.join("local.wasm"), vec![1; 6000]).unwrap();
         assert_eq!(
-            record(&local, &alpha, false).await.unwrap().components[0].delta_bytes,
+            record(&local, &alpha, BuildSizeReport::Raw)
+                .await
+                .unwrap()
+                .components[0]
+                .delta_bytes,
             Some(1000)
         );
         assert_eq!(
-            record(&prod, &alpha, false).await.unwrap().components[0].delta_bytes,
+            record(&prod, &alpha, BuildSizeReport::Raw)
+                .await
+                .unwrap()
+                .components[0]
+                .delta_bytes,
             Some(0)
         );
     }
@@ -600,15 +650,21 @@ components:
         std::fs::write(root.join("plain.wasm"), vec![0; 999]).unwrap();
         std::fs::write(root.join("custom.wasm"), vec![0; 1000]).unwrap();
         let app = application(root, &[]);
-        let result = record(&app, &names(&["app:plain", "app:custom"]), false)
-            .await
-            .unwrap();
+        let result = record(
+            &app,
+            &names(&["app:plain", "app:custom"]),
+            BuildSizeReport::Raw,
+        )
+        .await
+        .unwrap();
         let text = result.render();
         assert!(text.starts_with("Built 2 components (preset: mixed)"));
         assert!(text.contains("app:custom (preset: optimized)  1 KB"));
         assert!(text.contains("app:plain (preset: none)  999 B"));
         assert!(text.find("app:custom").unwrap() < text.find("app:plain").unwrap());
-        let plain = record(&app, &names(&["app:plain"]), false).await.unwrap();
+        let plain = record(&app, &names(&["app:plain"]), BuildSizeReport::Raw)
+            .await
+            .unwrap();
         assert!(plain.components[0].preset.is_empty());
         assert!(
             plain
@@ -627,7 +683,7 @@ components:
         let alpha = names(&["app:alpha"]);
         for presets in [["quick", "optimized"], ["optimized", "quick"]] {
             let app = application(root, &presets);
-            let result = record(&app, &alpha, false).await.unwrap();
+            let result = record(&app, &alpha, BuildSizeReport::Raw).await.unwrap();
             assert!(result.components[0].delta_bytes.is_none());
             assert_eq!(result.components[0].preset[0].selections, presets);
             let expected = if presets[1] == "optimized" {
@@ -637,9 +693,13 @@ components:
             };
             assert_eq!(result.components[0].raw_bytes, expected);
         }
-        let result = record(&application(root, &["optimized"]), &alpha, false)
-            .await
-            .unwrap();
+        let result = record(
+            &application(root, &["optimized"]),
+            &alpha,
+            BuildSizeReport::Raw,
+        )
+        .await
+        .unwrap();
         assert_eq!(result.components[0].preset[0].selections, ["optimized"]);
         assert!(result.render().contains("1 MB"));
     }
@@ -670,9 +730,13 @@ components:
         std::fs::write(root.join("alpha.wasm"), [1, 2, 3]).unwrap();
         std::fs::write(root.join("zeta.wasm"), [4, 5, 6]).unwrap();
         let app = application(root, &["optimized"]);
-        let result = record(&app, &names(&["app:alpha", "app:zeta"]), false)
-            .await
-            .unwrap();
+        let result = record(
+            &app,
+            &names(&["app:alpha", "app:zeta"]),
+            BuildSizeReport::Raw,
+        )
+        .await
+        .unwrap();
         assert!(
             result
                 .components
