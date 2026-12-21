@@ -50,6 +50,7 @@ pub mod type_ref;
 
 pub use type_name::GoTypeName;
 
+use crate::bridge_gen::agent_plan::AgentPlan;
 use crate::bridge_gen::go::go::{
     go_string, lower_first, one_field_struct, to_exported_ident, to_field_ident, to_param_ident,
     to_unexported_ident, unique_idents, unique_idents_with_reserved,
@@ -71,7 +72,7 @@ use golem_common::schema::agent::AgentConfigDeclarationSchema;
 use golem_common::schema::agent::contains_stream_in_graph;
 use golem_common::schema::graph::SchemaGraph;
 use golem_common::schema::schema_type::{DiscriminatorRule, SchemaType};
-use golem_common::schema::{AgentMethodSchema, AgentTypeSchema, InputSchema, OutputSchema};
+use golem_common::schema::{AgentTypeSchema, InputSchema, OutputSchema};
 use std::collections::HashMap;
 
 /// Import path of the guest SDK.
@@ -96,6 +97,7 @@ impl GoBridgeMode {
 
 pub struct GoBridgeGenerator {
     target_path: Utf8PathBuf,
+    plan: AgentPlan,
     agent_type: AgentTypeSchema,
     mode: GoBridgeMode,
     type_naming: TypeNaming<GoTypeName>,
@@ -261,6 +263,7 @@ impl GoBridgeGenerator {
 
         let mut generator = Self {
             target_path: target_path.to_path_buf(),
+            plan: AgentPlan::new(&agent_type),
             agent_type,
             mode,
             type_naming,
@@ -307,6 +310,7 @@ impl GoBridgeGenerator {
         )?;
         let mut generator = Self {
             target_path: target_path.to_path_buf(),
+            plan: AgentPlan::new(&agent_type),
             agent_type,
             mode: GoBridgeMode::GuestWasmRpc,
             type_naming,
@@ -862,7 +866,7 @@ impl GoBridgeGenerator {
         for (idx, method) in self.agent_type.methods.iter().enumerate() {
             // A method without parameters takes golem.Unit, as a hand-written
             // Go agent's would, rather than an empty struct of its own.
-            let input = if user_supplied_fields(&method.input_schema).is_empty() {
+            let input = if self.plan.methods[idx].unit_input {
                 "golem.Unit".to_string()
             } else {
                 let input = n.inputs[idx].clone();
@@ -1130,7 +1134,7 @@ impl GoBridgeGenerator {
         let descriptor = descriptor_var(&n.agent, &n.methods[idx]);
         let unit = matches!(method.output_schema, OutputSchema::Unit);
         let client = &n.client;
-        let streams = method_uses_streams(&self.agent_type.schema, method);
+        let streams = self.plan.methods[idx].uses_streams;
         if !streams {
             writer.import("time");
         }
@@ -1324,12 +1328,6 @@ fn input_uses_streams(graph: &SchemaGraph, input: &InputSchema) -> bool {
     user_supplied_fields(input)
         .iter()
         .any(|f| contains_stream_in_graph(graph, &f.schema))
-}
-
-/// True when a method takes or returns a stream anywhere in its schema.
-pub(super) fn method_uses_streams(graph: &SchemaGraph, method: &AgentMethodSchema) -> bool {
-    input_uses_streams(graph, &method.input_schema)
-        || matches!(&method.output_schema, OutputSchema::Single(t) if contains_stream_in_graph(graph, t))
 }
 
 /// The unexported variable a method's descriptor is bound to.
