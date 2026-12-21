@@ -110,9 +110,15 @@ pub trait Recipe<Ctx: WorkerCtx>: Send + Sync {
 pub fn recipes<Ctx: WorkerCtx>() -> Vec<Box<dyn Recipe<Ctx>>> {
     let mut recipes = Vec::new();
     crate::durable_host::cli::recipe::add(&mut recipes);
+    crate::durable_host::durability::recipe::add(&mut recipes);
+    crate::durable_host::golem::recipe::add(&mut recipes);
     crate::durable_host::io::recipe::add(&mut recipes);
     crate::durable_host::sockets::recipe::add(&mut recipes);
     crate::durable_host::p3::sockets::recipe::add(&mut recipes);
+    crate::durable_host::permissions::recipe::add(&mut recipes);
+    crate::durable_host::quota::recipe::add(&mut recipes);
+    crate::durable_host::rpc::recipe::add(&mut recipes);
+    crate::durable_host::secrets::recipe::add(&mut recipes);
     crate::wasi_filesystem::recipe::add(&mut recipes);
     recipes
 }
@@ -463,6 +469,46 @@ impl<Ctx: WorkerCtx, T: Send + 'static> Recipe<Ctx> for Stateless<Ctx, T> {
     }
 }
 
+/// The recipe of a resource type that replay rebuilds only inside the invocation that made it. A
+/// held resource of the type declines the capture with `reason`, so no image is taken while one
+/// exists.
+pub(crate) struct Declining<T: 'static> {
+    pub name: &'static str,
+    pub reason: &'static str,
+    pub _type: std::marker::PhantomData<fn() -> T>,
+}
+
+impl<Ctx: WorkerCtx, T: Send + 'static> Recipe<Ctx> for Declining<T> {
+    fn name(&self) -> &'static str {
+        self.name
+    }
+
+    fn resource_type(&self) -> ResourceType {
+        ResourceType::host::<T>()
+    }
+
+    fn record<'a>(
+        &'a self,
+        _ctx: &'a mut DurableWorkerCtx<Ctx>,
+        _rep: u32,
+    ) -> BoxFuture<'a, Result<Recorded, Decline>> {
+        Box::pin(async move { Err(Decline(self.reason.to_string())) })
+    }
+
+    fn recreate<'a>(
+        &'a self,
+        _ctx: &'a mut DurableWorkerCtx<Ctx>,
+        _payload: &'a [u8],
+        _depends: &'a [u32],
+    ) -> BoxFuture<'a, Result<u32, String>> {
+        Box::pin(async move { Err(self.reason.to_string()) })
+    }
+
+    fn discard(&self, ctx: &mut DurableWorkerCtx<Ctx>, rep: u32) -> Result<(), String> {
+        delete::<Ctx, T>(ctx, rep).map(drop)
+    }
+}
+
 /// Deletes the resource of type `T` at `rep` from the resource table and returns it. A resource
 /// that other resources refer to as their parent stays.
 pub(crate) fn delete<Ctx: WorkerCtx, T: 'static>(
@@ -472,6 +518,62 @@ pub(crate) fn delete<Ctx: WorkerCtx, T: 'static>(
     ctx.table()
         .delete(wasmtime::component::Resource::<T>::new_own(rep))
         .map_err(|error| error.to_string())
+}
+
+/// The recipe of a resource type whose resources hold only data and refer to no other resource:
+/// the record is the data that replay rebuilds the resource from.
+pub(crate) struct Plain<Ctx: WorkerCtx, T: 'static, R> {
+    pub name: &'static str,
+    pub record: fn(&T) -> Result<R, Decline>,
+    pub recreate: fn(&mut DurableWorkerCtx<Ctx>, R) -> Result<T, String>,
+}
+
+impl<Ctx, T, R> Recipe<Ctx> for Plain<Ctx, T, R>
+where
+    Ctx: WorkerCtx,
+    T: Send + 'static,
+    R: BinarySerializer + BinaryDeserializer + Send + Sync + 'static,
+{
+    fn name(&self) -> &'static str {
+        self.name
+    }
+
+    fn resource_type(&self) -> ResourceType {
+        ResourceType::host::<T>()
+    }
+
+    fn record<'a>(
+        &'a self,
+        ctx: &'a mut DurableWorkerCtx<Ctx>,
+        rep: u32,
+    ) -> BoxFuture<'a, Result<Recorded, Decline>> {
+        Box::pin(async move {
+            let resource = ctx
+                .table()
+                .get(&wasmtime::component::Resource::<T>::new_borrow(rep))
+                .map_err(declined)?;
+            Recorded::new(&(self.record)(resource)?)
+        })
+    }
+
+    fn recreate<'a>(
+        &'a self,
+        ctx: &'a mut DurableWorkerCtx<Ctx>,
+        payload: &'a [u8],
+        _depends: &'a [u32],
+    ) -> BoxFuture<'a, Result<u32, String>> {
+        Box::pin(async move {
+            let resource = (self.recreate)(ctx, decode(payload)?)?;
+            ctx.table()
+                .push(resource)
+                .map(|resource| resource.rep())
+                .map_err(|error| error.to_string())
+        })
+    }
+
+    fn discard(&self, ctx: &mut DurableWorkerCtx<Ctx>, rep: u32) -> Result<(), String> {
+        delete::<Ctx, T>(ctx, rep).map(drop)
+    }
 }
 
 pub(crate) fn encode<T: BinarySerializer>(value: &T) -> Result<Vec<u8>, Decline> {

@@ -321,9 +321,9 @@ impl<Ctx: WorkerCtx> Host for DurableWorkerCtx<Ctx> {
 }
 
 pub struct SpanEntry {
-    span_id: golem_common::model::invocation_context::SpanId,
-    creation_index: Option<OplogIndex>,
-    finished: bool,
+    pub(crate) span_id: golem_common::model::invocation_context::SpanId,
+    pub(crate) creation_index: Option<OplogIndex>,
+    pub(crate) finished: bool,
 }
 
 fn guest_span_started<Ctx: WorkerCtx>(
@@ -486,9 +486,9 @@ async fn set_guest_span_attributes<Ctx: WorkerCtx>(
 }
 
 pub struct InvocationContextEntry {
-    trace_id: golem_common::model::invocation_context::TraceId,
-    trace_states: Vec<String>,
-    span: Arc<InvocationContextSpan>,
+    pub(crate) trace_id: golem_common::model::invocation_context::TraceId,
+    pub(crate) trace_states: Vec<String>,
+    pub(crate) span: Arc<InvocationContextSpan>,
 }
 
 impl From<golem_common::model::invocation_context::AttributeValue> for AttributeValue {
