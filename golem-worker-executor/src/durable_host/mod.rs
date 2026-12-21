@@ -88,6 +88,7 @@ mod cli;
 mod clocks;
 pub(crate) mod concurrent;
 mod config;
+mod deferred_bytes;
 pub mod durability;
 pub mod durable_session;
 pub mod durable_stream;

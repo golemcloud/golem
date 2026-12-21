@@ -941,7 +941,7 @@ async fn snapshot_assisted_payload_download_failure_retries_the_same_record(
         default_snapshotting: EVERY_SECOND_INVOCATION,
         ..Default::default()
     };
-    let executor = start_customized(deps, &context, None, None, None, None, Some(config)).await?;
+    let executor = start_with_oplog_config(deps, &context, Some(config)).await?;
     let component = executor
         .component_dep(&context.default_environment_id, agent_update_v1)
         .store()
@@ -1003,7 +1003,7 @@ async fn snapshot_assisted_missing_payload_fails_the_update_once(
         default_snapshotting: EVERY_SECOND_INVOCATION,
         ..Default::default()
     };
-    let executor = start_customized(deps, &context, None, None, None, None, Some(config)).await?;
+    let executor = start_with_oplog_config(deps, &context, Some(config)).await?;
     let component = executor
         .component_dep(&context.default_environment_id, agent_update_v1)
         .store()

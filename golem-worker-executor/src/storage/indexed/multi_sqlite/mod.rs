@@ -452,7 +452,7 @@ impl MultiSqliteIndexedStorage {
         };
         let db = Self::namespace_to_db(namespace);
         let access = Access::DropPrefix {
-            namespace: SqliteIndexedStorage::namespace(namespace.clone()),
+            namespace: namespace.sql_name(),
             key: key.to_string(),
             expected: Some(expected),
         };
@@ -940,7 +940,7 @@ impl IndexedStorage for MultiSqliteIndexedStorage {
         expected_epoch: Option<ShardEpoch>,
     ) -> Result<bool, IndexedStorageError> {
         let access = Access::ArchiveClaim {
-            namespace: SqliteIndexedStorage::namespace(namespace.archive_claim_fence(key)?),
+            namespace: namespace.archive_claim_fence(key)?.sql_name(),
             key: key.to_owned(),
             expected: expected_epoch,
             insert: expected.is_none() && replacement.is_some(),
@@ -1033,7 +1033,7 @@ impl IndexedStorage for MultiSqliteIndexedStorage {
         let db = Self::namespace_to_db(&namespace);
         let key = key.to_string();
         let access = Access::SetEpoch {
-            namespace: SqliteIndexedStorage::namespace(namespace.clone()),
+            namespace: namespace.sql_name(),
             key: key.clone(),
             epoch: SqliteIndexedStorage::to_i64(new_epoch.0, "epoch")?,
         };
@@ -1062,7 +1062,7 @@ impl IndexedStorage for MultiSqliteIndexedStorage {
         let db = Self::namespace_to_db(&namespace);
         let key = key.to_string();
         let access = Access::Delete {
-            namespace: SqliteIndexedStorage::namespace(namespace.clone()),
+            namespace: namespace.sql_name(),
             key: key.clone(),
             expected: expected_epoch,
         };
@@ -1433,7 +1433,7 @@ impl IndexedStorage for MultiSqliteIndexedStorage {
         let db = Self::namespace_to_db(&namespace);
         let key = key.to_string();
         let access = Access::DropPrefix {
-            namespace: SqliteIndexedStorage::namespace(namespace.clone()),
+            namespace: namespace.sql_name(),
             key: key.clone(),
             expected: expected_epoch,
         };
@@ -1463,7 +1463,7 @@ impl IndexedStorage for MultiSqliteIndexedStorage {
         let db = Self::namespace_to_db(&namespace);
         let key = key.to_string();
         let access = Access::DeleteEmpty {
-            namespace: SqliteIndexedStorage::namespace(namespace.clone()),
+            namespace: namespace.sql_name(),
             key: key.clone(),
             expected: expected_epoch,
         };
