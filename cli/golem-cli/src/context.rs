@@ -1325,17 +1325,22 @@ impl Caches {
 #[cfg(test)]
 mod test {
     use super::{ResolvedServerConfig, application_source_from_global_flags};
+    use crate::command::GolemCliCommand;
     use crate::config::{
         AuthenticationConfig, DEFAULT_CLOUD_URL, NamedProfile, Profile, ProfileName,
     };
     use crate::context::Context;
+    use crate::log::Output;
     use crate::model::app_raw::{
         BuiltinServer, CustomServer, CustomServerAuth, Environment, Server,
     };
     use crate::model::environment::SelectedManifestEnvironment;
+    use clap::Parser;
     use golem_common::model::application::ApplicationName;
     use golem_common::model::environment::EnvironmentName;
+    use poem::listener::{Acceptor, Listener};
     use std::marker::PhantomData;
+    use std::sync::{Arc, Mutex};
     use test_r::test;
     use url::Url;
 
@@ -1434,6 +1439,65 @@ mod test {
                 assert_eq!(current, outdated);
             }
         }
+    }
+
+    #[test]
+    #[test_r::timeout("10s")]
+    async fn local_startup_and_server_id_discovery_send_no_credentials() {
+        let acceptor = poem::listener::TcpListener::bind("127.0.0.1:0")
+            .into_acceptor()
+            .await
+            .unwrap();
+        let port = acceptor.local_addr()[0].as_socket_addr().unwrap().port();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let endpoint = poem::endpoint::make({
+            let requests = requests.clone();
+            move |request| {
+                requests.lock().unwrap().push((
+                    request.uri().path().to_string(),
+                    request.headers().contains_key("authorization"),
+                ));
+                async {
+                    poem::web::Json(
+                        serde_json::json!({"version": "1.2.3", "serverId": "not-an-issuer"}),
+                    )
+                }
+            }
+        });
+        let server = tokio::spawn(poem::Server::new_with_acceptor(acceptor).run(endpoint));
+        let config_dir = tempfile::tempdir().unwrap();
+        let command = GolemCliCommand::try_parse_from([
+            "golem",
+            "-X",
+            "--profile",
+            "local",
+            "--config-dir",
+            config_dir.path().to_str().unwrap(),
+            "account",
+            "get",
+        ])
+        .unwrap();
+        let app_source = application_source_from_global_flags(&command.global_flags);
+        let mut context = Context::new(command.global_flags, Some(Output::None), app_source)
+            .await
+            .unwrap();
+        let url = Url::parse(&format!("http://fixture:password@127.0.0.1:{port}")).unwrap();
+        context.server_config =
+            ResolvedServerConfig::for_builtin_local_url(None, &local_profile(), url);
+
+        let error = context.golem_clients().await.err().unwrap();
+        server.abort();
+        assert_eq!(
+            *requests.lock().unwrap(),
+            [
+                ("/healthcheck".to_string(), false),
+                ("/version".to_string(), false)
+            ]
+        );
+        assert_eq!(
+            error.to_string(),
+            "The server returned an invalid server ID"
+        );
     }
 
     fn local_url() -> Url {

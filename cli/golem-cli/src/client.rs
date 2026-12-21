@@ -14,22 +14,24 @@
 
 use crate::auth::{Auth, Authentication};
 use crate::config::{AuthenticationConfigWithSource, ClientConfig, HttpClientConfig};
+use crate::error::service::MapServiceError;
 use crate::log::{LogIndent, log_warn_action, logln};
-use anyhow::bail;
+use anyhow::{Context as _, bail};
 use golem_client::api::{
     AccountClientLive, AccountSummaryClientLive, AgentClientLive, AgentSecretsClientLive,
     AgentTypesClientLive, ApiDeploymentClientLive, ApiDomainClientLive, ApiSecurityClientLive,
     ApplicationClientLive, CardClientLive, ComponentClientLive, DeploymentClientLive,
     EnvironmentClientLive, EnvironmentToolGrantsClientLive,
-    EnvironmentToolMiddlewareGrantsClientLive, InvocationClientLive, LoginClientLive,
-    McpDeploymentClientLive, MeClientLive, PermissionSharesClientLive, PluginClientLive,
-    ResourcesClientLive, RetryPoliciesClientLive, TokenClientLive,
-    ToolMiddlewareReleasesClientLive, ToolReleasesClientLive, WorkerClientLive,
+    EnvironmentToolMiddlewareGrantsClientLive, HealthCheckClient, HealthCheckClientLive,
+    InvocationClientLive, LoginClientLive, McpDeploymentClientLive, MeClientLive,
+    PermissionSharesClientLive, PluginClientLive, ResourcesClientLive, RetryPoliciesClientLive,
+    TokenClientLive, ToolMiddlewareReleasesClientLive, ToolReleasesClientLive, WorkerClientLive,
 };
 use golem_client::{Context as ClientContext, Security};
 use golem_common::base_model::api;
 use golem_common::model::account::AccountId;
 use golem_common::model::auth::TokenSecret;
+use golem_common::model::golem_issuer::GolemIssuer;
 use http::Extensions;
 use reqwest::header::{HeaderName, HeaderValue};
 use reqwest::{Request, Response, StatusCode};
@@ -264,6 +266,15 @@ const SERVER_STARTUP_WAIT_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 const SERVER_STARTUP_POLL_INTERVAL: Duration = Duration::from_secs(1);
 const SERVER_STARTUP_PROGRESS_LOG_INTERVAL: Duration = Duration::from_secs(5);
 
+fn unauthenticated_server_url(base_url: &Url) -> anyhow::Result<Url> {
+    // Reqwest turns URL user info into Basic auth, even with Security::Empty.
+    let mut url = base_url.clone();
+    url.set_username("")
+        .and_then(|()| url.set_password(None))
+        .map_err(|()| anyhow::anyhow!("Invalid server URL"))?;
+    Ok(url)
+}
+
 /// Waits while the server at `base_url` reports that it is still starting.
 ///
 /// Returns as soon as the server answers in any other way, including when it cannot be reached;
@@ -287,10 +298,10 @@ async fn wait_for_server_startup_with(
     timeout: Duration,
     poll_interval: Duration,
 ) -> anyhow::Result<()> {
-    let mut healthcheck_url = base_url.clone();
+    let mut healthcheck_url = unauthenticated_server_url(base_url)?;
     healthcheck_url
         .path_segments_mut()
-        .map_err(|_| anyhow::anyhow!("Invalid server URL: {base_url}"))?
+        .map_err(|_| anyhow::anyhow!("Invalid server URL"))?
         .pop_if_empty()
         .push("healthcheck");
 
@@ -390,6 +401,7 @@ impl Middleware for KillSwitchMiddleware {
 
 pub struct GolemClients {
     authentication: Authentication,
+    pub server_id: GolemIssuer,
 
     pub account: AccountClientLive,
     pub account_summary: AccountSummaryClientLive,
@@ -452,6 +464,20 @@ impl GolemClients {
             &MiddlewareConfig::without_retry(),
         )?;
 
+        let server_id = HealthCheckClientLive {
+            context: ClientContext {
+                client: service_http_client.clone(),
+                base_url: unauthenticated_server_url(&config.registry_url)?,
+                security_token: Security::Empty,
+            },
+        }
+        .version()
+        .await
+        .map_service_error()?
+        .server_id
+        .parse()
+        .context("The server returned an invalid server ID")?;
+
         let auth = Auth::new(LoginClientLive {
             context: ClientContext {
                 client: service_http_client.clone(),
@@ -459,7 +485,6 @@ impl GolemClients {
                 security_token: Security::Empty,
             },
         });
-
         let authentication = auth
             .authenticate(token_override, auth_config, config_dir)
             .await?;
@@ -498,6 +523,7 @@ impl GolemClients {
 
         Ok(GolemClients {
             authentication,
+            server_id,
             account: AccountClientLive {
                 context: registry_context(),
             },
@@ -721,11 +747,108 @@ pub async fn check_http_response_success(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::error::service::{ServiceError, ServiceErrorKind};
+    use crate::config::{AuthenticationConfig, AuthenticationSource, ProfileName};
+    use crate::error::service::ServiceError;
+    use crate::model::app_raw::{BuiltinServer, Server};
     use poem::listener::{Acceptor, Listener};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use test_r::test;
+
+    async fn connect(url: &Url) -> anyhow::Result<GolemClients> {
+        GolemClients::new(
+            &ClientConfig::from_server(&Server::Builtin(BuiltinServer::Local), url),
+            Some("test-token".into()),
+            &AuthenticationConfigWithSource {
+                authentication: AuthenticationConfig::static_builtin_local(),
+                source: AuthenticationSource::Profile(ProfileName::local()),
+            },
+            Path::new("."),
+        )
+        .await
+    }
+
+    #[test]
+    #[test_r::timeout("10s")]
+    async fn reads_server_id_without_credentials_before_authenticating() {
+        let acceptor = poem::listener::TcpListener::bind("127.0.0.1:0")
+            .into_acceptor()
+            .await
+            .unwrap();
+        let port = acceptor.local_addr()[0].as_socket_addr().unwrap().port();
+        let requests = Arc::new(AtomicUsize::new(0));
+        let endpoint = poem::endpoint::make({
+            let requests = requests.clone();
+            move |request| {
+                let index = requests.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    let authorization = request.headers().get("authorization");
+                    let body = match (index, request.uri().path()) {
+                        (0, "/version") => {
+                            assert!(authorization.is_none());
+                            serde_json::json!({"version": "1.2.3", "serverId": "https://id.example/golem"})
+                        }
+                        (1, "/v1/me/token") => {
+                            assert!(
+                                request
+                                    .headers()
+                                    .get_all("authorization")
+                                    .iter()
+                                    .any(|value| value == "Bearer test-token")
+                            );
+                            serde_json::json!({
+                                "id": "68d6bed4-386c-4b73-a731-b524480bb72f",
+                                "accountId": "a125d272-0238-4470-8d27-6db282ab001a",
+                                "createdAt": "2026-01-01T00:00:00Z",
+                                "expiresAt": "2027-01-01T00:00:00Z",
+                            })
+                        }
+                        _ => panic!("Unexpected request {index}: {}", request.uri()),
+                    };
+                    poem::web::Json(body)
+                }
+            }
+        });
+        let server = tokio::spawn(poem::Server::new_with_acceptor(acceptor).run(endpoint));
+        let url = Url::parse(&format!("http://user:password@127.0.0.1:{port}")).unwrap();
+        let clients = connect(&url).await.unwrap();
+        server.abort();
+
+        assert_eq!(clients.server_id.as_str(), "https://id.example/golem");
+        assert_eq!(requests.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    #[test_r::timeout("10s")]
+    async fn rejects_an_invalid_server_id_before_authenticating() {
+        let acceptor = poem::listener::TcpListener::bind("127.0.0.1:0")
+            .into_acceptor()
+            .await
+            .unwrap();
+        let port = acceptor.local_addr()[0].as_socket_addr().unwrap().port();
+        let requests = Arc::new(AtomicUsize::new(0));
+        let endpoint = poem::endpoint::make({
+            let requests = requests.clone();
+            move |_| {
+                requests.fetch_add(1, Ordering::SeqCst);
+                async {
+                    poem::web::Json(
+                        serde_json::json!({"version": "1.2.3", "serverId": "not-an-issuer"}),
+                    )
+                }
+            }
+        });
+        let server = tokio::spawn(poem::Server::new_with_acceptor(acceptor).run(endpoint));
+        let url = Url::parse(&format!("http://127.0.0.1:{port}")).unwrap();
+        let error = connect(&url).await.err().unwrap();
+        server.abort();
+
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            error.to_string(),
+            "The server returned an invalid server ID"
+        );
+    }
 
     fn starting_response() -> poem::Response {
         poem::Response::builder()
@@ -829,28 +952,13 @@ mod tests {
     }
 
     #[test]
-    async fn starting_server_is_reported_without_retries() {
+    async fn server_id_read_reports_starting_without_retries() {
         let (url, requests) = start_server(usize::MAX).await;
-        let client = new_reqwest_client(
-            &HttpClientConfig::new_for_service_calls(false),
-            &MiddlewareConfig::with_service_retry(),
-        )
-        .unwrap();
-
-        let error = client
-            .get(url.join("v1/me").unwrap())
-            .send()
-            .await
-            .unwrap_err();
-
+        let error = connect(&url).await.err().unwrap();
+        let error = error.downcast_ref::<ServiceError>().unwrap();
+        assert_eq!(error.error_code(), Some(api::error_code::SERVER_STARTING));
         assert_eq!(requests.load(Ordering::SeqCst), 1);
-        let rendered = strip_ansi_escapes::strip_str(
-            ServiceError {
-                service_name: "Me",
-                kind: ServiceErrorKind::MiddlewareError(error),
-            }
-            .to_string(),
-        );
+        let rendered = strip_ansi_escapes::strip_str(error.render());
         assert!(
             rendered.contains(
                 "The Golem server is still starting: provisioning built-in tools. Retry when the server is ready."
@@ -860,24 +968,10 @@ mod tests {
     }
 
     #[test]
-    async fn connection_failure_after_retries_names_the_server() {
-        let client = new_reqwest_client(
-            &HttpClientConfig::new_for_service_calls(false),
-            &MiddlewareConfig::with_service_retry(),
-        )
-        .unwrap();
-
-        let error = client
-            .get("http://127.0.0.1:1/v1/me")
-            .send()
-            .await
-            .unwrap_err();
-
-        let rendered = ServiceError {
-            service_name: "Me",
-            kind: ServiceErrorKind::MiddlewareError(error),
-        }
-        .render();
+    async fn server_id_connection_failure_names_the_server() {
+        let url = Url::parse("http://127.0.0.1:1").unwrap();
+        let error = connect(&url).await.err().unwrap();
+        let rendered = error.downcast_ref::<ServiceError>().unwrap().render();
         assert!(
             rendered.contains("Cannot connect to")
                 && rendered.contains("http://127.0.0.1:1")

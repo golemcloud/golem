@@ -19,7 +19,7 @@ use crate::durable_host::concurrent::{
 };
 use crate::durable_host::p3::{DurableP3, DurableP3View};
 use crate::durable_host::suspendable_wait::{
-    ParkOutcome, ephemeral_sleep_too_long_error, wait_for_ready,
+    ParkOutcome, WaitBound, ephemeral_sleep_too_long_error, wait_for_ready,
 };
 use crate::workerctx::WorkerCtx;
 use futures::executor::block_on;
@@ -294,7 +294,7 @@ async fn wait_until_live<U: Send + 'static, Ctx: WorkerCtx>(
     let outcome = wait_for_ready(
         mode,
         max_sleep,
-        Some(remaining),
+        WaitBound::Remaining(remaining),
         interrupt,
         tokio::time::sleep(remaining),
     )

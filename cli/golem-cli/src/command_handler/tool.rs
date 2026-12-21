@@ -68,7 +68,6 @@ use golem_common::model::tool_middleware_release::{
     ToolMiddlewareReleaseByCoordinates, ToolMiddlewareReleaseById, ToolMiddlewareReleaseReference,
 };
 use golem_common::model::{AgentId, IdempotencyKey};
-use golem_common::schema::tool::Tool;
 use golem_common::schema::{ExternalTypedSchemaValue, SchemaGraph, SchemaType, SchemaValue};
 use golem_schema::tool::argv as arguments;
 use jiff::Timestamp;
@@ -575,10 +574,14 @@ impl ToolCommandHandler {
             .map_service_error()?)
     }
 
-    /// The definitions of the tools registered in the owner's environment, from its current
-    /// deployment. Which of them are bound to the owner is a separate question; see
-    /// [`Self::describe_bound_tool`].
-    pub(crate) async fn registered_tools(&self, owner: &ToolOwner) -> anyhow::Result<Vec<Tool>> {
+    /// The declaration names of the tools registered in the owner's environment, from its current
+    /// deployment. A declaration can name a tool whose root command has another name; the owner's
+    /// own code reaches the tool by the declaration name. Which of them are bound to the owner is
+    /// a separate question; see [`Self::describe_bound_tool`].
+    pub(crate) async fn registered_tool_names(
+        &self,
+        owner: &ToolOwner,
+    ) -> anyhow::Result<Vec<String>> {
         let environment = &owner.environment;
         environment
             .with_current_deployment_revision_or_default_warn(|revision| async move {
@@ -595,7 +598,7 @@ impl ToolCommandHandler {
                     .map_service_error()?
                     .values
                     .into_iter()
-                    .map(|tool| tool.definition)
+                    .map(|tool| tool.name.to_string())
                     .collect())
             })
             .await

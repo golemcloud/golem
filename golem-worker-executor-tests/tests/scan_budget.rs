@@ -1616,6 +1616,27 @@ async fn overtaken_guest_batch(
     };
     let old_end = test.grow_target_past(next).await?;
 
+    // Publishing cached status follows result-index catch-up. Wait for it before arming the
+    // gate, so the status flusher cannot take the gate and block the deletion that waits for it.
+    poll_until(
+        Duration::from_secs(30),
+        Duration::from_millis(50),
+        "the target's cached status and result index to catch up",
+        || async {
+            let cached = test
+                .executor
+                .cached_status_index(&test.target_id.agent_id)
+                .await?;
+            Ok(if cached.is_some_and(|index| index.as_u64() >= old_end) {
+                Ok(())
+            } else {
+                Err(format!(
+                    "cached status at {cached:?}, waiting for {old_end}"
+                ))
+            })
+        },
+    )
+    .await?;
     let (read_entered, release_read) = test
         .executor
         .gate_next_oplog_service_read(&test.target_id.agent_id, OplogIndex::from_u64(next));

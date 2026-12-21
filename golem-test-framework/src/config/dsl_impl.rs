@@ -477,17 +477,21 @@ impl<Deps: TestDependencies> TestDsl for TestUserContext<Deps> {
             (None, None)
         };
 
-        let environment = client.get_environment(&environment_id.0).await?;
-        let application = self
-            .name_cache
-            .resolve_app_name(&environment.application_id, &client)
-            .await?;
-        let mut tool_deployment_configs = default_tool_deployment_configs(
-            &tools,
-            &self.account_email,
-            &application,
-            &environment.name,
-        )?;
+        let mut tool_deployment_configs = if tools.is_empty() {
+            BTreeMap::new()
+        } else {
+            let environment = client.get_environment(&environment_id.0).await?;
+            let application = self
+                .name_cache
+                .resolve_app_name(&environment.application_id, &client)
+                .await?;
+            default_tool_deployment_configs(
+                &tools,
+                &self.account_email,
+                &application,
+                &environment.name,
+            )?
+        };
         for (tool_name, agent_bindings) in tool_agent_bindings {
             let config = tool_deployment_configs
                 .get_mut(&tool_name)
@@ -585,20 +589,24 @@ impl<Deps: TestDependencies> TestDsl for TestUserContext<Deps> {
             let previous_component = client
                 .get_component_revision(&component_id.0, previous_revision.get())
                 .await?;
-            let environment = client
-                .get_environment(&previous_component.environment_id.0)
-                .await?;
-            let application = self
-                .name_cache
-                .resolve_app_name(&environment.application_id, &client)
-                .await?;
-            tool_deployment_config_updates = Some(default_tool_deployment_config_updates(
-                &metadata.tools,
-                &previous_component.metadata.tools,
-                &self.account_email,
-                &application,
-                &environment.name,
-            )?);
+            tool_deployment_config_updates = Some(if metadata.tools.is_empty() {
+                BTreeMap::new()
+            } else {
+                let environment = client
+                    .get_environment(&previous_component.environment_id.0)
+                    .await?;
+                let application = self
+                    .name_cache
+                    .resolve_app_name(&environment.application_id, &client)
+                    .await?;
+                default_tool_deployment_config_updates(
+                    &metadata.tools,
+                    &previous_component.metadata.tools,
+                    &self.account_email,
+                    &application,
+                    &environment.name,
+                )?
+            });
             let mut updates = agent_type_provision_config_updates.unwrap_or_default();
 
             for agent_type in &metadata.agent_types {
