@@ -56,13 +56,31 @@ fn lost_stream_error() -> StreamError {
 /// with `connection-reset`, the next ones report a closed stream, and it is always ready.
 #[derive(Default)]
 pub(crate) struct LostTcpInputStream {
-    failed: bool,
+    pub(crate) failed: bool,
 }
 
 /// The P2 output stream of a connection that a reconstruction lost; see [`LostTcpInputStream`].
 #[derive(Default)]
 pub(crate) struct LostTcpOutputStream {
-    failed: bool,
+    pub(crate) failed: bool,
+}
+
+/// A P2 TCP stream the guest holds: the rep of its socket, and whether one of its operations
+/// failed. Replay counts a recorded failure as the first failure of the stream's stand-in, so
+/// this tells whether the stand-in that replay leaves has failed.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct OpenTcpStream {
+    pub socket: u32,
+    pub failed: bool,
+}
+
+impl OpenTcpStream {
+    pub(crate) fn of(socket: u32) -> Self {
+        Self {
+            socket,
+            failed: false,
+        }
+    }
 }
 
 fn fail_once(failed: &mut bool) -> StreamError {
@@ -486,8 +504,12 @@ impl<Ctx: WorkerCtx> HostTcpSocket for DurableWorkerCtx<Ctx> {
                 entry.local_address = Some(local);
                 entry.remote_address = Some(remote);
                 entry.native_connect = false;
-                self.state.open_tcp_input_streams.insert(input.rep(), rep);
-                self.state.open_tcp_output_streams.insert(output.rep(), rep);
+                self.state
+                    .open_tcp_input_streams
+                    .insert(input.rep(), OpenTcpStream::of(rep));
+                self.state
+                    .open_tcp_output_streams
+                    .insert(output.rep(), OpenTcpStream::of(rep));
                 Ok((input, output))
             }
             Err(error) => {
@@ -529,10 +551,10 @@ impl<Ctx: WorkerCtx> HostTcpSocket for DurableWorkerCtx<Ctx> {
         let result = HostTcpSocket::accept(&mut self.as_wasi_view().sockets(), self_)?;
         self.state
             .open_tcp_input_streams
-            .insert(result.1.rep(), result.0.rep());
+            .insert(result.1.rep(), OpenTcpStream::of(result.0.rep()));
         self.state
             .open_tcp_output_streams
-            .insert(result.2.rep(), result.0.rep());
+            .insert(result.2.rep(), OpenTcpStream::of(result.0.rep()));
         Ok(result)
     }
 

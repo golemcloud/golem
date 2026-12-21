@@ -95,6 +95,17 @@ impl TcpStream {
         })
     }
 
+    /// Notes that an operation of the stream failed, live or in replay.
+    fn note_failure<Ctx: WorkerCtx>(self, ctx: &mut DurableWorkerCtx<Ctx>) {
+        let stream = match self {
+            Self::Input(rep) => ctx.state.open_tcp_input_streams.get_mut(&rep),
+            Self::Output(rep) => ctx.state.open_tcp_output_streams.get_mut(&rep),
+        };
+        if let Some(stream) = stream {
+            stream.failed = true;
+        }
+    }
+
     /// Makes a lost stand-in fail its first operation, which a replayed failure stands for, so
     /// its next operation reports a closed stream, as the native stream did after that failure.
     fn report_replayed_failure<Ctx: WorkerCtx>(
@@ -158,10 +169,13 @@ where
         match call.replay(ctx).await? {
             CallReplayOutcome::Replayed(recorded) => {
                 let result = recorded.into_result();
-                if result.is_err() && stream.is_lost(ctx).map_err(StreamError::Trap)? {
-                    stream
-                        .report_replayed_failure(ctx)
-                        .map_err(StreamError::Trap)?;
+                if result.is_err() {
+                    stream.note_failure(ctx);
+                    if stream.is_lost(ctx).map_err(StreamError::Trap)? {
+                        stream
+                            .report_replayed_failure(ctx)
+                            .map_err(StreamError::Trap)?;
+                    }
                 }
                 return result.map_err(crate::wasi_oplog::sockets::replay_stream_error);
             }
@@ -193,6 +207,9 @@ where
             }
         },
     };
+    if recorded.is_err() {
+        stream.note_failure(ctx);
+    }
     call.complete(
         ctx,
         <Pair::Resp as TcpStreamResponse>::new(recorded.clone()),

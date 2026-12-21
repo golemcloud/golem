@@ -25,7 +25,7 @@
 use crate::durable_host::DurableWorkerCtx;
 use crate::durable_host::runtime_image::codec::Decline;
 use crate::durable_host::runtime_image::recipes::{
-    Recipe, Recorded, Stateless, declined, decode, parent,
+    Recipe, Recorded, Stateless, declined, decode, delete, parent,
 };
 use crate::durable_host::sockets::udp::{
     DurableIncomingDatagramStream, DurableOutgoingDatagramStream,
@@ -263,9 +263,10 @@ impl<Ctx: WorkerCtx> Recipe<Ctx> for TcpSocketRecipe {
         })
     }
 
-    fn discard(&self, ctx: &mut DurableWorkerCtx<Ctx>, rep: u32) {
-        let _ = ctx.table().delete(Resource::<TcpSocket>::new_own(rep));
+    fn discard(&self, ctx: &mut DurableWorkerCtx<Ctx>, rep: u32) -> Result<(), String> {
+        delete::<Ctx, TcpSocket>(ctx, rep)?;
         ctx.state.socket_entries.remove(&rep);
+        Ok(())
     }
 }
 
@@ -331,9 +332,10 @@ impl<Ctx: WorkerCtx> Recipe<Ctx> for UdpSocketRecipe {
         })
     }
 
-    fn discard(&self, ctx: &mut DurableWorkerCtx<Ctx>, rep: u32) {
-        let _ = ctx.table().delete(Resource::<UdpSocket>::new_own(rep));
+    fn discard(&self, ctx: &mut DurableWorkerCtx<Ctx>, rep: u32) -> Result<(), String> {
+        delete::<Ctx, UdpSocket>(ctx, rep)?;
         ctx.state.socket_entries.remove(&rep);
+        Ok(())
     }
 }
 
@@ -353,6 +355,10 @@ impl<Ctx: WorkerCtx> Recipe<Ctx> for IncomingDatagramStreamRecipe {
 
     fn resource_type(&self) -> ResourceType {
         ResourceType::host::<IncomingDatagramStream>()
+    }
+
+    fn dependencies(&self, _payload: &[u8]) -> Result<Vec<ResourceType>, String> {
+        Ok(vec![ResourceType::host::<UdpSocket>()])
     }
 
     fn record<'a>(
@@ -377,7 +383,9 @@ impl<Ctx: WorkerCtx> Recipe<Ctx> for IncomingDatagramStreamRecipe {
         depends: &'a [u32],
     ) -> BoxFuture<'a, Result<u32, String>> {
         Box::pin(async move {
-            decode::<DatagramStreamRecord>(payload)?;
+            if decode::<DatagramStreamRecord>(payload)?.permit.is_some() {
+                return Err("the record of an incoming datagram stream has a permit".to_string());
+            }
             let socket = parent(depends)?;
             ctx.table()
                 .push_child(
@@ -392,10 +400,8 @@ impl<Ctx: WorkerCtx> Recipe<Ctx> for IncomingDatagramStreamRecipe {
         })
     }
 
-    fn discard(&self, ctx: &mut DurableWorkerCtx<Ctx>, rep: u32) {
-        let _ = ctx
-            .table()
-            .delete(Resource::<DurableIncomingDatagramStream>::new_own(rep));
+    fn discard(&self, ctx: &mut DurableWorkerCtx<Ctx>, rep: u32) -> Result<(), String> {
+        delete::<Ctx, DurableIncomingDatagramStream>(ctx, rep).map(drop)
     }
 }
 
@@ -408,6 +414,10 @@ impl<Ctx: WorkerCtx> Recipe<Ctx> for OutgoingDatagramStreamRecipe {
 
     fn resource_type(&self) -> ResourceType {
         ResourceType::host::<OutgoingDatagramStream>()
+    }
+
+    fn dependencies(&self, _payload: &[u8]) -> Result<Vec<ResourceType>, String> {
+        Ok(vec![ResourceType::host::<UdpSocket>()])
     }
 
     fn record<'a>(
@@ -444,7 +454,9 @@ impl<Ctx: WorkerCtx> Recipe<Ctx> for OutgoingDatagramStreamRecipe {
                     DurableOutgoingDatagramStream {
                         socket,
                         native: None,
-                        permit: record.permit.unwrap_or(0),
+                        permit: record.permit.ok_or_else(|| {
+                            "the record of an outgoing datagram stream has no permit".to_string()
+                        })?,
                     },
                     &Resource::<UdpSocket>::new_borrow(socket),
                 )
@@ -453,10 +465,8 @@ impl<Ctx: WorkerCtx> Recipe<Ctx> for OutgoingDatagramStreamRecipe {
         })
     }
 
-    fn discard(&self, ctx: &mut DurableWorkerCtx<Ctx>, rep: u32) {
-        let _ = ctx
-            .table()
-            .delete(Resource::<DurableOutgoingDatagramStream>::new_own(rep));
+    fn discard(&self, ctx: &mut DurableWorkerCtx<Ctx>, rep: u32) -> Result<(), String> {
+        delete::<Ctx, DurableOutgoingDatagramStream>(ctx, rep).map(drop)
     }
 }
 
@@ -522,9 +532,7 @@ impl<Ctx: WorkerCtx> Recipe<Ctx> for ResolveAddressStreamRecipe {
         })
     }
 
-    fn discard(&self, ctx: &mut DurableWorkerCtx<Ctx>, rep: u32) {
-        let _ = ctx
-            .table()
-            .delete(Resource::<ResolveAddressStream>::new_own(rep));
+    fn discard(&self, ctx: &mut DurableWorkerCtx<Ctx>, rep: u32) -> Result<(), String> {
+        delete::<Ctx, ResolveAddressStream>(ctx, rep).map(drop)
     }
 }

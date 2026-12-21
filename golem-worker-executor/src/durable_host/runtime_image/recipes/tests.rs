@@ -12,9 +12,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::dependency_order;
+use super::{RecordTypes, check_identities, dependency_order};
 use crate::durable_host::runtime_image::codec::{HostResourceRecord, ImageMiss};
 use test_r::test;
+use wasmtime::component::ResourceType;
+use wasmtime::snapshot::HandleInfo;
+
+struct Stream;
+struct Socket;
+struct Pollable;
 
 fn record(handle: u32, rep: u32, depends: &[u32]) -> HostResourceRecord {
     HostResourceRecord {
@@ -76,4 +82,110 @@ fn two_handles_of_one_resource_are_a_miss() {
         dependency_order(&records),
         Err(ImageMiss::Shape(_))
     ));
+}
+
+fn handle(index: u32, rep: u32, ty: ResourceType) -> HandleInfo {
+    HandleInfo {
+        instance: 0,
+        index,
+        table: 0,
+        rep,
+        ty,
+    }
+}
+
+fn types(resource: ResourceType, dependencies: &[ResourceType]) -> RecordTypes {
+    RecordTypes {
+        resource,
+        dependencies: dependencies.to_vec(),
+    }
+}
+
+/// A socket at handle 1, a stream of it at handle 2 and a pollable of the stream at handle 3.
+fn held() -> (Vec<HostResourceRecord>, Vec<RecordTypes>, Vec<HandleInfo>) {
+    let socket = ResourceType::host::<Socket>();
+    let stream = ResourceType::host::<Stream>();
+    let pollable = ResourceType::host::<Pollable>();
+    (
+        vec![
+            record(1, 10, &[]),
+            record(2, 20, &[10]),
+            record(3, 30, &[20]),
+        ],
+        vec![
+            types(socket, &[]),
+            types(stream, &[socket]),
+            types(pollable, &[stream]),
+        ],
+        vec![
+            handle(1, 10, socket),
+            handle(2, 20, stream),
+            handle(3, 30, pollable),
+        ],
+    )
+}
+
+fn is_miss(result: Result<(), ImageMiss>) -> bool {
+    matches!(result, Err(ImageMiss::Shape(_)))
+}
+
+#[test]
+fn records_that_match_the_handles_of_the_image_pass() {
+    let (records, types, handles) = held();
+
+    assert!(check_identities(&records, &types, &handles).is_ok());
+}
+
+#[test]
+fn a_record_with_another_rep_than_its_handle_is_a_miss() {
+    let (mut records, types, handles) = held();
+    records[0].rep = 11;
+    records[1].depends = vec![11];
+
+    assert!(is_miss(check_identities(&records, &types, &handles)));
+}
+
+#[test]
+fn a_record_of_another_type_than_its_handle_is_a_miss() {
+    let (records, mut types, handles) = held();
+    types[0].resource = ResourceType::host::<Stream>();
+
+    assert!(is_miss(check_identities(&records, &types, &handles)));
+}
+
+#[test]
+fn two_records_of_one_handle_are_a_miss() {
+    let (mut records, types, handles) = held();
+    records[2].handle = 2;
+
+    assert!(is_miss(check_identities(&records, &types, &handles)));
+}
+
+#[test]
+fn a_handle_without_a_record_is_a_miss() {
+    let (records, types, handles) = held();
+
+    assert!(is_miss(check_identities(
+        &records[..2],
+        &types[..2],
+        &handles
+    )));
+}
+
+#[test]
+fn a_pollable_of_a_resource_of_another_type_is_a_miss() {
+    // The pollable names the socket as its stream: Wasmtime would attach it, and polling it would
+    // downcast the socket to a stream.
+    let (mut records, types, handles) = held();
+    records[2].depends = vec![10];
+
+    assert!(is_miss(check_identities(&records, &types, &handles)));
+}
+
+#[test]
+fn a_record_with_more_dependencies_than_its_recipe_expects_is_a_miss() {
+    let (mut records, types, handles) = held();
+    records[2].depends = vec![20, 10];
+
+    assert!(is_miss(check_identities(&records, &types, &handles)));
 }
