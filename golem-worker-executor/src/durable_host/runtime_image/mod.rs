@@ -17,3 +17,4 @@
 
 pub mod codec;
 pub mod pagemap;
+pub(crate) mod recipes;
