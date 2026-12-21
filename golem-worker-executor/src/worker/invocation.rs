@@ -28,8 +28,8 @@ use crate::model::{FailureProvenance, TrapType};
 use crate::preview2::exports::golem::agent::guest as guest_exports;
 use crate::preview2::exports::golem::api1_5_0::load_snapshot as load_snapshot_exports;
 use crate::preview2::exports::golem::api1_5_0::save_snapshot as save_snapshot_exports;
+use crate::preview2::golem_api_1_x;
 use crate::preview2::oplog_processor_plugin::exports::golem::api1_5_0::oplog_processor as oplog_processor_exports;
-use crate::preview2::{golem_agent, golem_api_1_x};
 use crate::services::HasWorker;
 use crate::services::oplog::UnreadableOplog;
 use crate::workerctx::{PublicWorkerIo, ResultRecordedAt, WorkerCtx};
@@ -3459,8 +3459,8 @@ enum ExportKind {
 
 /// What the export task of an invocation in flight sends when the export returns.
 enum ExportOutput {
-    Initialize(Result<(), golem_agent::common::AgentError>),
-    Invoke(Result<Option<core_wire::SchemaValueTree>, golem_agent::common::AgentError>),
+    Initialize(Result<(), core_wire::AgentError>),
+    Invoke(Result<Option<core_wire::SchemaValueTree>, core_wire::AgentError>),
     ExternalTool(crate::durable_host::tool::ToolInvokeResponse),
 }
 
@@ -4197,7 +4197,7 @@ fn invoke_result_from_agent_error<Ctx: WorkerCtx>(
     store: &mut StoreContextMut<'_, Ctx>,
     kind: golem_common::model::agent::AgentInvocationKind,
     consumed_fuel: u64,
-    wire_err: golem_agent::common::AgentError,
+    wire_err: core_wire::AgentError,
 ) -> Result<InvokeResult, WorkerExecutorError> {
     let agent_error =
         decode_agent_error_rejecting_quota_with(wire_err, store.data_mut().durable_ctx_mut())

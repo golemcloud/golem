@@ -31,6 +31,6 @@ func HostInvocationOps(*host.Invocation) InvocationOps {
 }
 
 // GetInvocationOps is only available inside a component.
-func GetInvocationOps(types.InvocationId) InvocationOps {
+var GetInvocationOps = func(types.InvocationId) InvocationOps {
 	panic("golem: invocation handles are only available inside a component")
 }

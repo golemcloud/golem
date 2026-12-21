@@ -14,14 +14,14 @@ export class RpcHostError {
 }
 
 /** The handle of an accepted invocation. Mirrors the WIT `invocation` resource. */
-export interface RpcInvocation {
+export interface RpcInvocation<A = CoreTypes.SchemaValueTree | undefined> {
   readonly id: CoreTypes.InvocationId
   readonly status: () => Promise<AgentHost.InvocationStatus>
   /**
    * Mirrors `invocation.await`. Aborting `signal` drops the call; the invocation keeps running,
    * because the host treats a dropped await as a detach.
    */
-  readonly await: (signal: AbortSignal) => Promise<CoreTypes.SchemaValueTree | undefined>
+  readonly await: (signal: AbortSignal) => Promise<A>
   readonly cancel: () => Promise<boolean>
   readonly drop: () => void
 }
@@ -93,7 +93,16 @@ const dispose = (resource: unknown): void => {
 const wrapInvocation = (invocation: AgentHost.Invocation): RpcInvocation => ({
   id: invocation.id(),
   status: () => invocation.status(),
-  await: (signal) => withSignal(signal, () => invocation.await_()),
+  await: async (signal) => {
+    const output = await withSignal(signal, () => invocation.await_())
+    if (output.tag !== "agent") {
+      throw {
+        tag: "protocol-error",
+        val: `expected an agent invocation output, got ${output.tag}`,
+      } satisfies AgentHost.RpcError
+    }
+    return output.val
+  },
   cancel: () => invocation.cancel(),
   drop: () => dispose(invocation),
 })

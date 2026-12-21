@@ -1,3 +1,4 @@
+use golem_rust::agentic::spawn_local;
 use golem_rust::golem_agentic::golem::tool::host::ToolRpc;
 use golem_rust::wasip3::sockets::types::{
     IpAddressFamily, IpSocketAddress, Ipv4SocketAddress, TcpSocket,
@@ -43,15 +44,19 @@ impl TrappedLeafObserver for TrappedLeafObserverImpl {
         }
         .into_typed_schema_value()
         .expect("encode middleware input");
-        ToolRpc::create("middleware-probe")
-            .expect("create middleware tool")
-            .invoke(
-                &["apply".to_string()],
-                golem_rust::encode_typed_schema_value(&input)
-                    .expect("encode middleware wire input"),
-                None,
-            )
-            .expect("admit detached middleware invocation");
+        spawn_local(async move {
+            let _ = ToolRpc::create("middleware-probe")
+                .expect("create middleware tool")
+                .invoke_and_await(
+                    vec!["apply".to_string()],
+                    golem_rust::encode_typed_schema_value(&input)
+                        .expect("encode middleware wire input"),
+                    None,
+                    None,
+                    None,
+                )
+                .await;
+        });
 
         let (mut bytes, received) = socket.receive();
         let result = bytes.read(Vec::with_capacity(1)).await;

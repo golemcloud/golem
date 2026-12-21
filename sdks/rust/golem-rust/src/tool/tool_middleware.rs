@@ -137,6 +137,12 @@ pub enum ToolInvokeError<E> {
     UnknownCustomError(RawCustomToolError),
     ProtocolError(String),
     Denied(String),
+    NotFound(String),
+    Conflict(String),
+    CannotCancelRunning(String),
+    ReentrantCall(String),
+    #[cfg(feature = "export_golem_agentic")]
+    RemoteAgent(crate::agentic::reflection::RemoteAgentError),
     InternalError(String),
     Cancelled,
     ResourceExhausted(String),
@@ -158,6 +164,12 @@ impl<E> ToolInvokeError<E> {
             Self::UnknownCustomError(error) => ToolInvokeError::UnknownCustomError(error),
             Self::ProtocolError(message) => ToolInvokeError::ProtocolError(message),
             Self::Denied(message) => ToolInvokeError::Denied(message),
+            Self::NotFound(message) => ToolInvokeError::NotFound(message),
+            Self::Conflict(message) => ToolInvokeError::Conflict(message),
+            Self::CannotCancelRunning(message) => ToolInvokeError::CannotCancelRunning(message),
+            Self::ReentrantCall(message) => ToolInvokeError::ReentrantCall(message),
+            #[cfg(feature = "export_golem_agentic")]
+            Self::RemoteAgent(error) => ToolInvokeError::RemoteAgent(error),
             Self::InternalError(message) => ToolInvokeError::InternalError(message),
             Self::Cancelled => ToolInvokeError::Cancelled,
             Self::ResourceExhausted(message) => ToolInvokeError::ResourceExhausted(message),
@@ -187,6 +199,12 @@ impl<E: Display> Display for ToolInvokeError<E> {
             }
             Self::ProtocolError(message) => write!(f, "protocol error: {message}"),
             Self::Denied(message) => write!(f, "denied: {message}"),
+            Self::NotFound(message) => write!(f, "not found: {message}"),
+            Self::Conflict(message) => write!(f, "conflict: {message}"),
+            Self::CannotCancelRunning(message) => write!(f, "cannot cancel running: {message}"),
+            Self::ReentrantCall(message) => write!(f, "reentrant call: {message}"),
+            #[cfg(feature = "export_golem_agentic")]
+            Self::RemoteAgent(error) => write!(f, "remote agent error: {error}"),
             Self::InternalError(message) => write!(f, "internal error: {message}"),
             Self::Cancelled => write!(f, "underlying tool invocation was cancelled"),
             Self::ResourceExhausted(message) => write!(f, "resource exhausted: {message}"),
@@ -710,17 +728,24 @@ where
 
 #[cfg(feature = "export_golem_agentic")]
 fn decode_underlying_error<E>(
-    error: crate::tool_underlying_bindings::UnderlyingError,
+    error: crate::schema::wit::wire::RpcError,
     decode_custom_error: impl Fn(String, TypedSchemaValue) -> Result<Option<E>, String>,
 ) -> ToolInvokeError<E> {
-    use crate::tool_underlying_bindings::UnderlyingError;
+    use crate::schema::wit::wire::RpcError;
     match error {
-        UnderlyingError::ToolError(error) => decode_wire_error(error, decode_custom_error),
-        UnderlyingError::ProtocolError(message) => ToolInvokeError::ProtocolError(message),
-        UnderlyingError::Denied(message) => ToolInvokeError::Denied(message),
-        UnderlyingError::InternalError(message) => ToolInvokeError::InternalError(message),
-        UnderlyingError::Cancelled => ToolInvokeError::Cancelled,
-        UnderlyingError::ResourceExhausted(message) => ToolInvokeError::ResourceExhausted(message),
+        RpcError::RemoteToolError(error) => decode_wire_error(error, decode_custom_error),
+        RpcError::ProtocolError(message) => ToolInvokeError::ProtocolError(message),
+        RpcError::Denied(message) => ToolInvokeError::Denied(message),
+        RpcError::NotFound(message) => ToolInvokeError::NotFound(message),
+        RpcError::Conflict(message) => ToolInvokeError::Conflict(message),
+        RpcError::CannotCancelRunning(message) => ToolInvokeError::CannotCancelRunning(message),
+        RpcError::ReentrantCall(message) => ToolInvokeError::ReentrantCall(message),
+        RpcError::RemoteAgentError(error) => {
+            ToolInvokeError::RemoteAgent(crate::agentic::reflection::remote_agent_error(error))
+        }
+        RpcError::RemoteInternalError(message) => ToolInvokeError::InternalError(message),
+        RpcError::Cancelled(_) => ToolInvokeError::Cancelled,
+        RpcError::ResourceExhausted(message) => ToolInvokeError::ResourceExhausted(message),
     }
 }
 
@@ -890,6 +915,60 @@ mod tests {
 
     #[cfg(feature = "export_golem_agentic")]
     #[test]
+    fn shared_rpc_errors_preserve_underlying_failure_categories() {
+        use crate::schema::wit::wire::{AgentError, RpcError};
+        let cases = [
+            (
+                RpcError::ProtocolError("protocol".into()),
+                ToolInvokeError::ProtocolError("protocol".into()),
+            ),
+            (
+                RpcError::Denied("denied".into()),
+                ToolInvokeError::Denied("denied".into()),
+            ),
+            (
+                RpcError::NotFound("missing".into()),
+                ToolInvokeError::NotFound("missing".into()),
+            ),
+            (
+                RpcError::Conflict("conflict".into()),
+                ToolInvokeError::Conflict("conflict".into()),
+            ),
+            (
+                RpcError::CannotCancelRunning("running".into()),
+                ToolInvokeError::CannotCancelRunning("running".into()),
+            ),
+            (
+                RpcError::RemoteInternalError("internal".into()),
+                ToolInvokeError::InternalError("internal".into()),
+            ),
+            (
+                RpcError::Cancelled("cancelled".into()),
+                ToolInvokeError::Cancelled,
+            ),
+            (
+                RpcError::ResourceExhausted("limit".into()),
+                ToolInvokeError::ResourceExhausted("limit".into()),
+            ),
+            (
+                RpcError::RemoteAgentError(AgentError::InvalidInput("agent input".into())),
+                ToolInvokeError::RemoteAgent(crate::RemoteAgentError::InvalidInput(
+                    "agent input".into(),
+                )),
+            ),
+            (
+                RpcError::RemoteToolError(wire::ToolError::InvalidInput("tool input".into())),
+                ToolInvokeError::InvalidInput("tool input".into()),
+            ),
+        ];
+        for (error, expected) in cases {
+            let actual: ToolInvokeError<()> = decode_underlying_error(error, |_, _| unreachable!());
+            assert_eq!(actual, expected);
+        }
+    }
+
+    #[cfg(feature = "export_golem_agentic")]
+    #[test]
     fn stdout_write_result_classification_only_accepts_consumer_cancellation() {
         #[cfg(not(feature = "export_golem_agentic"))]
         use crate::bindings::golem::tool::streams::ByteStreamFailure;
@@ -967,11 +1046,17 @@ mod tests {
                 }
                 ToolInvokeError::ProtocolError(_)
                 | ToolInvokeError::Denied(_)
+                | ToolInvokeError::NotFound(_)
+                | ToolInvokeError::Conflict(_)
+                | ToolInvokeError::CannotCancelRunning(_)
+                | ToolInvokeError::ReentrantCall(_)
                 | ToolInvokeError::InternalError(_)
                 | ToolInvokeError::Cancelled
                 | ToolInvokeError::ResourceExhausted(_) => {
                     panic!("wire protocol error became an underlying lifecycle error")
                 }
+                #[cfg(feature = "export_golem_agentic")]
+                ToolInvokeError::RemoteAgent(_) => panic!("tool error became an agent error"),
             }
         }
     }

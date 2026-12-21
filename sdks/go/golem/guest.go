@@ -26,7 +26,7 @@ import (
 	common "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_agent_common"
 	apihost "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_api_host"
 	types "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_core_types"
-	witTypes "go.bytecodealliance.org/pkg/wit/types"
+	witTypes "github.com/golemcloud/golem/sdks/go/golem/internal/wittypes"
 )
 
 // Stages a dispatch can panic in, so a recovered panic can be attributed to the
@@ -85,8 +85,8 @@ func (e *decodeError) Error() string { return e.msg }
 // customError builds agent-error's custom-error case carrying a string payload:
 // the right bucket for failures that are neither bad input nor an unknown
 // method (a panic is not "invalid input").
-func customError(msg string) common.AgentError {
-	return common.MakeAgentErrorCustomError(types.TypedSchemaValue{
+func customError(msg string) types.AgentError {
+	return types.MakeAgentErrorCustomError(types.TypedSchemaValue{
 		Graph: types.SchemaGraph{
 			TypeNodes: []types.SchemaTypeNode{{Body: types.MakeSchemaTypeBodyStringType()}},
 			Root:      0,
@@ -99,10 +99,10 @@ func customError(msg string) common.AgentError {
 }
 
 // toAgentError maps an SDK or handler error onto the right agent-error case.
-func toAgentError(err error) common.AgentError {
+func toAgentError(err error) types.AgentError {
 	var de *decodeError
 	if errors.As(err, &de) {
-		return common.MakeAgentErrorInvalidInput(de.Error())
+		return types.MakeAgentErrorInvalidInput(de.Error())
 	}
 	return customError(err.Error())
 }
@@ -110,7 +110,7 @@ func toAgentError(err error) common.AgentError {
 // initializeAgent builds the worker's single agent instance from its type name
 // and constructor parameters, running the constructor. It backs the host's
 // `initialize` call for a new agent.
-func initializeAgent(agentType string, input types.SchemaValueTree, caller func() Caller) witTypes.Result[witTypes.Unit, common.AgentError] {
+func initializeAgent(agentType string, input types.SchemaValueTree, caller func() Caller) witTypes.Result[witTypes.Unit, types.AgentError] {
 	inst, idVal, res := beginAgent(agentType, input)
 	if inst == nil {
 		return res
@@ -143,9 +143,9 @@ func restoreAgent(agentType string, input types.SchemaValueTree, caller func() C
 //
 // The constructor input's cards are this component's: the ones the decode did
 // not take go back to the host however the call ends.
-func beginAgent(agentType string, input types.SchemaValueTree) (*instance, reflect.Value, witTypes.Result[witTypes.Unit, common.AgentError]) {
+func beginAgent(agentType string, input types.SchemaValueTree) (*instance, reflect.Value, witTypes.Result[witTypes.Unit, types.AgentError]) {
 	defer engine.ReleaseCardsIn(input.ValueNodes, releaseCard)
-	fail := func(e common.AgentError) (*instance, reflect.Value, witTypes.Result[witTypes.Unit, common.AgentError]) {
+	fail := func(e types.AgentError) (*instance, reflect.Value, witTypes.Result[witTypes.Unit, types.AgentError]) {
 		return nil, reflect.Value{}, witTypes.Err[witTypes.Unit](e)
 	}
 	// Route structured logging (slog, and via it the standard log package)
@@ -158,40 +158,40 @@ func beginAgent(agentType string, input types.SchemaValueTree) (*instance, refle
 	}
 	e := defs.agents[agentType]
 	if e == nil {
-		return fail(common.MakeAgentErrorInvalidType("unknown agent type: " + agentType))
+		return fail(types.MakeAgentErrorInvalidType("unknown agent type: " + agentType))
 	}
 	if active != nil {
 		return fail(customError("agent already initialized"))
 	}
 	idVal := reflect.New(e.idType).Elem()
 	if err := decodeParams(input, e.idFields, idVal); err != nil {
-		return fail(common.MakeAgentErrorInvalidInput(err.Error()))
+		return fail(types.MakeAgentErrorInvalidInput(err.Error()))
 	}
 	inst := &instance{def: e}
 	active = inst
-	return inst, idVal, witTypes.Ok[witTypes.Unit, common.AgentError](witTypes.Unit{})
+	return inst, idVal, witTypes.Ok[witTypes.Unit, types.AgentError](witTypes.Unit{})
 }
 
 func init() {
-	guestExports.Exports.Initialize = func(agentType string, input types.SchemaValueTree) witTypes.Result[witTypes.Unit, common.AgentError] {
+	guestExports.Exports.Initialize = func(agentType string, input types.SchemaValueTree) witTypes.Result[witTypes.Unit, types.AgentError] {
 		caller, end := lazyCaller()
 		defer end(false)
 		return initializeAgent(agentType, input, caller)
 	}
 
-	guestExports.Exports.Invoke = func(methodName string, input types.SchemaValueTree) witTypes.Result[witTypes.Option[types.SchemaValueTree], common.AgentError] {
+	guestExports.Exports.Invoke = func(methodName string, input types.SchemaValueTree) witTypes.Result[witTypes.Option[types.SchemaValueTree], types.AgentError] {
 		// The input's cards are this component's: the ones the decode did not
 		// take go back to the host however the invocation ends.
 		defer engine.ReleaseCardsIn(input.ValueNodes, releaseCard)
-		fail := func(e common.AgentError) witTypes.Result[witTypes.Option[types.SchemaValueTree], common.AgentError] {
+		fail := func(e types.AgentError) witTypes.Result[witTypes.Option[types.SchemaValueTree], types.AgentError] {
 			return witTypes.Err[witTypes.Option[types.SchemaValueTree]](e)
 		}
 		if active == nil {
-			return fail(common.MakeAgentErrorInvalidMethod("agent not initialized"))
+			return fail(types.MakeAgentErrorInvalidMethod("agent not initialized"))
 		}
 		m := active.def.methods[methodName]
 		if m == nil {
-			return fail(common.MakeAgentErrorInvalidMethod("unknown method: " + methodName))
+			return fail(types.MakeAgentErrorInvalidMethod("unknown method: " + methodName))
 		}
 		// The caller is read only when the handler asks for it: the read allocates, and an
 		// allocation can start a garbage collection whose clock reads the oplog records.
@@ -203,10 +203,10 @@ func init() {
 			return fail(toAgentError(err))
 		}
 		if out == nil {
-			return witTypes.Ok[witTypes.Option[types.SchemaValueTree], common.AgentError](
+			return witTypes.Ok[witTypes.Option[types.SchemaValueTree], types.AgentError](
 				witTypes.None[types.SchemaValueTree]())
 		}
-		return witTypes.Ok[witTypes.Option[types.SchemaValueTree], common.AgentError](
+		return witTypes.Ok[witTypes.Option[types.SchemaValueTree], types.AgentError](
 			witTypes.Some(*out))
 	}
 
@@ -229,12 +229,12 @@ func init() {
 		return common.AgentType{}
 	}
 
-	guestExports.Exports.DiscoverAgentTypes = func() witTypes.Result[[]common.AgentType, common.AgentError] {
-		types, ds := defs.discover()
+	guestExports.Exports.DiscoverAgentTypes = func() witTypes.Result[[]common.AgentType, types.AgentError] {
+		agentTypes, ds := defs.discover()
 		if len(ds) > 0 {
 			return witTypes.Err[[]common.AgentType](customError(engine.AllErrors(ds)))
 		}
-		return witTypes.Ok[[]common.AgentType, common.AgentError](types)
+		return witTypes.Ok[[]common.AgentType, types.AgentError](agentTypes)
 	}
 
 	// save/load-snapshot serialize and restore the running instance's state.

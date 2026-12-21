@@ -29,10 +29,10 @@ use crate::durable_host::concurrent::Cancellable;
 use crate::durable_host::concurrent::DurableCallSession;
 use crate::durable_host::concurrent::finish_span_in_memory;
 use crate::durable_host::golem::agent::schema_value_tree_to_typed_constructor_parameters;
-use crate::preview2::golem::agent::common::AgentError as WitAgentError;
 use crate::preview2::golem::agent::host::{
     CreateOptions, Created, HostWasmRpcWithStore, InvocationResultWithMetadata, RpcError,
 };
+use crate::preview2::golem::core::types::AgentError as WitAgentError;
 use crate::services::HasWorker;
 use crate::services::rpc::RpcError as InternalRpcError;
 use crate::worker::target::{keyed_target, unkeyed_target};
@@ -233,7 +233,7 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostWasmRpcWithStore<U> for HasSelf<Dura
                     )
                     .await?;
                 accessor.with(|mut access| finish_span_in_memory(access.get(), span.span_id()))?;
-                return Ok(Err(error.into()));
+                return Ok(Err(accessor.with(|mut access| error.into_wit(access.get()))));
             }
         };
         let reference = RpcAgentTypeReference::from(&creation.registered);
@@ -359,7 +359,9 @@ async fn replayed_creation<U: Send + 'static, Ctx: WorkerCtx>(
         Ok(created) => created,
         Err(error) => {
             accessor.with(|mut access| finish_span_in_memory(access.get(), span_id))?;
-            return Ok(Err(InternalRpcError::from(error).into()));
+            return Ok(Err(accessor.with(|mut access| {
+                InternalRpcError::from(error).into_wit(access.get())
+            })));
         }
     };
     let Some(reference) = response.agent_type else {

@@ -45,7 +45,7 @@ declare module 'golem:api/oplog@1.5.0' {
   export type SchemaGraph = golemCore200Types.SchemaGraph;
   export type SchemaValueTree = golemCore200Types.SchemaValueTree;
   export type TypedSchemaValue = golemCore200Types.TypedSchemaValue;
-  export type ToolRpcError = golemCore200Types.ToolRpcError;
+  export type RpcError = golemCore200Types.RpcError;
   export type ComponentRevision = golemApi150Host.ComponentRevision;
   export type OplogIndex = golemApi150Host.OplogIndex;
   export type EnvironmentId = golemApi150Host.EnvironmentId;
@@ -675,7 +675,7 @@ declare module 'golem:api/oplog@1.5.0' {
     result?: TypedSchemaValue;
   };
   export type ExternalToolResultParameters = {
-    result: Result<ToolInvocationResult, ToolRpcError>;
+    result: Result<ToolInvocationResult, RpcError>;
   };
   export type AgentInvocationOutputParameters = {
     output: TypedSchemaValue;

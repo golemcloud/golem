@@ -287,11 +287,26 @@ fn synthesize_leaf_method(
         quote! { __golem_param_values },
         crate::tool::descriptor::client_needs_descriptor_input(ir),
     );
+    let structured_args = input_args.iter().filter(|arg| match arg {
+        FnArg::Typed(arg) => !is_stream_type(&arg.ty),
+        FnArg::Receiver(_) => false,
+    });
+    let handles = synthesize_handle_methods(
+        ir,
+        cmd,
+        quote! { #(, #input_args)* },
+        schedule_args(ir, quote! { #(, #structured_args)* }),
+        quote! { #(#value_inserts)* },
+        quote! { #command_path_part },
+        input_expr.clone(),
+        stdin_expr.clone(),
+    );
 
     if has_output {
         let started_ty = started_result_type(&cmd.output);
         let start = start_call(&cmd.output, stdin_expr, has_stdout, has_stderr);
         return quote! {
+            #handles
             pub async fn #method_ident(&self, #(#input_args),*) -> #started_ty {
                 #(#value_inserts)*
 
@@ -305,6 +320,7 @@ fn synthesize_leaf_method(
     }
 
     quote! {
+        #handles
         pub async fn #method_ident(&self, #(#input_args),*) -> #result_ty {
             #(#value_inserts)*
 
@@ -402,11 +418,25 @@ fn synthesize_leaf_method_dynamic(
     let decode_result = decode_client_result(&cmd.output);
     let invoke = invoke_call(&cmd.output, stdin_expr.clone());
     let input_expr = input_build_expr(ir, cmd, tool_name, param_values.clone(), true);
+    let handles = synthesize_handle_methods(
+        ir,
+        cmd,
+        quote! { #input_args #stdin_arg },
+        schedule_args(ir, input_args.clone()),
+        quote! {
+            let mut #param_values: ::std::vec::Vec<golem_rust::agentic::DirectInputValue> =
+                ::std::vec![#value_inserts];
+        },
+        quote! { #command_path_part },
+        input_expr.clone(),
+        stdin_expr.clone(),
+    );
 
     if has_output {
         let result_ty = started_result_type(&cmd.output);
         let start = start_call(&cmd.output, stdin_expr, has_stdout, has_stderr);
         return quote! {
+            #handles
             pub async fn #method_ident(&self #input_args #stdin_arg) -> #result_ty {
                 let mut #param_values: ::std::vec::Vec<golem_rust::agentic::DirectInputValue> =
                     ::std::vec![#value_inserts];
@@ -421,6 +451,7 @@ fn synthesize_leaf_method_dynamic(
     }
 
     quote! {
+        #handles
         pub async fn #method_ident(&self #input_args #stdin_arg) -> #result_ty {
             let mut #param_values: ::std::vec::Vec<golem_rust::agentic::DirectInputValue> =
                 ::std::vec![#value_inserts];
@@ -1216,6 +1247,116 @@ fn client_result_type(output: &ReturnType, has_stdout: bool) -> TokenStream {
     quote! { ::std::result::Result<#ok_ty, golem_rust::agentic::ToolError<#err_ty>> }
 }
 
+fn handle_method_names(ir: &ToolDefinitionIr, command: &CommandIr) -> [Ident; 3] {
+    let mut names: ::std::collections::BTreeSet<_> = ir
+        .commands
+        .iter()
+        .map(|cmd| {
+            cmd.method_ident
+                .to_string()
+                .trim_start_matches("r#")
+                .to_string()
+        })
+        .collect();
+    for cmd in ir.commands.iter().filter(|cmd| cmd.subtree.is_none()) {
+        let generated = ["trigger", "schedule", "invocation"].map(|suffix| {
+            let mut name = format!(
+                "{}_{}",
+                cmd.method_ident.to_string().trim_start_matches("r#"),
+                suffix
+            );
+            while !names.insert(name.clone()) {
+                name.push('_');
+            }
+            format_ident!("{name}")
+        });
+        if cmd.method_ident == command.method_ident {
+            return generated;
+        }
+    }
+    unreachable!("handle methods belong to a leaf command")
+}
+
+fn schedule_args(ir: &ToolDefinitionIr, args: TokenStream) -> (Ident, TokenStream) {
+    let params = ir
+        .commands
+        .iter()
+        .flat_map(|cmd| cmd.params.iter())
+        .map(|param| &param.ident);
+    let at = crate::tool::helpers::fresh_internal_ident(
+        &quote! { #(#params)* },
+        "__golem_at",
+        proc_macro2::Span::call_site(),
+    );
+    (at, args)
+}
+
+fn synthesize_handle_methods(
+    ir: &ToolDefinitionIr,
+    cmd: &CommandIr,
+    trigger_args: TokenStream,
+    schedule: (Ident, TokenStream),
+    value_inserts: TokenStream,
+    command_path_part: TokenStream,
+    input_expr: TokenStream,
+    stdin_expr: TokenStream,
+) -> TokenStream {
+    let (at, schedule_args) = schedule;
+    let [trigger, schedule, invocation] = handle_method_names(ir, cmd);
+    let result = client_result_type(&cmd.output, false);
+    let handle = quote! { golem_rust::agentic::reflection::Invocation<#result> };
+    let (_, err) = split_result(&cmd.output);
+    let err_ty = err
+        .map(|ty| quote! { #ty })
+        .unwrap_or_else(|| quote! { ::std::convert::Infallible });
+    let decode = decode_client_result(&cmd.output);
+    let decoders = match err {
+        Some(err) => quote! {
+            <#err as golem_rust::agentic::DirectToolError>::recognizes_error_name,
+            <#err as golem_rust::agentic::DirectToolError>::from_direct_error_reader
+        },
+        None => quote! {
+            |_| false,
+            |_, _, _| ::std::result::Result::Ok(::std::option::Option::None)
+        },
+    };
+    let input = quote! {
+        #value_inserts
+        let mut __command_path = self.command_path.clone();
+        let mut __schema_path = self.schema_path.clone();
+        #command_path_part
+        let __input = #input_expr;
+    };
+    let schedule_method = if stream_idents(cmd).0.is_some_and(|(_, required)| required) {
+        quote! {}
+    } else {
+        quote! {
+            pub async fn #schedule(&self, #at: golem_rust::ScheduledTime #schedule_args) -> ::std::result::Result<#handle, golem_rust::agentic::ToolError<#err_ty>> {
+                #input
+                golem_rust::agentic::schedule_tool_invocation_direct_input(
+                    &self.rpc, #at, &__command_path, __input,
+                    |__result| { #decode }, #decoders,
+                ).await
+            }
+        }
+    };
+    quote! {
+        pub async fn #trigger(&self #trigger_args) -> ::std::result::Result<#handle, golem_rust::agentic::ToolError<#err_ty>> {
+            #input
+            golem_rust::agentic::trigger_tool_invocation_direct_input(
+                &self.rpc, &__command_path, __input, #stdin_expr,
+                |__result| { #decode }, #decoders,
+            ).await
+        }
+
+        #schedule_method
+
+        pub fn #invocation(&self, id: &golem_rust::agentic::reflection::OwnedInvocationId) -> #handle {
+            golem_rust::agentic::tool_invocation(id, |__result| { #decode }, #decoders)
+        }
+    }
+}
+
 fn started_result_type(output: &ReturnType) -> TokenStream {
     let (ok, err) = split_result(output);
     let ok = ok.map(|ty| quote! { #ty }).unwrap_or_else(|| quote! { () });
@@ -1307,8 +1448,7 @@ fn invoke_call(output: &ReturnType, stdin_expr: TokenStream) -> TokenStream {
     }
 }
 
-/// Only reached for commands without stdout; a stdout-bearing command returns a
-/// started invocation before this is used.
+/// Decodes the structured result independently of output attachments.
 fn decode_client_result(output: &ReturnType) -> TokenStream {
     let (ok, _) = split_result(output);
     match ok {
@@ -1437,4 +1577,276 @@ pub(crate) fn split_result(output: &ReturnType) -> (Option<&Type>, Option<&Type>
 
 fn is_unit(ty: &Type) -> bool {
     matches!(ty, Type::Tuple(t) if t.elems.is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use quote::ToTokens;
+    use test_r::test;
+
+    fn ir(item: syn::ItemTrait) -> ToolDefinitionIr {
+        crate::tool::definition::build_tool_definition_ir(&item, None).unwrap()
+    }
+
+    fn methods(tokens: TokenStream) -> Vec<syn::ImplItemFn> {
+        let item: syn::ItemImpl = syn::parse2(quote! { impl Client { #tokens } }).unwrap();
+        item.items
+            .into_iter()
+            .map(|item| match item {
+                syn::ImplItem::Fn(method) => method,
+                _ => panic!("expected a generated method"),
+            })
+            .collect()
+    }
+
+    fn method<'a>(methods: &'a [syn::ImplItemFn], name: &str) -> &'a syn::ImplItemFn {
+        methods
+            .iter()
+            .find(|method| method.sig.ident == name)
+            .unwrap()
+    }
+
+    fn inputs(method: &syn::ImplItemFn) -> Vec<String> {
+        method
+            .sig
+            .inputs
+            .iter()
+            .filter_map(|arg| match arg {
+                FnArg::Typed(arg) => Some(arg.pat.to_token_stream().to_string()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn root_handle_methods_keep_stdin_but_not_output_attachments() {
+        let ir = ir(syn::parse_quote! {
+            trait Demo {
+                #[arg(stderr, channel = "stderr")]
+                fn demo(&self, name: String, stdin: Option<golem_rust::agentic::InputStream>,
+                    stdout: golem_rust::agentic::OutputStream,
+                    stderr: Option<golem_rust::agentic::OutputStream>) -> Result<String, Failure>;
+            }
+        });
+        let methods = methods(synthesize_leaf_method(&ir, &ir.commands[0], "demo", &[]));
+        assert_eq!(inputs(method(&methods, "demo_trigger")), ["name", "stdin"]);
+        assert_eq!(
+            inputs(method(&methods, "demo_schedule")),
+            ["__golem_at", "name"]
+        );
+        assert_eq!(inputs(method(&methods, "demo_invocation")), ["id"]);
+        assert!(
+            method(&methods, "demo")
+                .sig
+                .output
+                .to_token_stream()
+                .to_string()
+                .contains("ToolInvocation < String , Failure >")
+        );
+        for name in ["demo_trigger", "demo_schedule", "demo_invocation"] {
+            let method = method(&methods, name);
+            let output = method.sig.output.to_token_stream().to_string();
+            assert!(output.contains("Invocation < :: std :: result :: Result < String , golem_rust :: agentic :: ToolError < Failure > > >"));
+            let body = method.block.to_token_stream().to_string();
+            assert!(body.contains("decode_direct_result_value :: < String , _ >"));
+            assert!(body.contains("recognizes_error_name"));
+            assert!(body.contains("from_direct_error_reader"));
+            assert!(!body.contains("__command_path . push"));
+            assert!(!body.contains("start_tool_invocation_direct_input"));
+        }
+        let trigger = method(&methods, "demo_trigger")
+            .block
+            .to_token_stream()
+            .to_string();
+        assert!(trigger.contains("__input , stdin ,"));
+        assert!(trigger.contains("self . inherited_prefix . clone"));
+        assert!(trigger.contains("encode_direct_tool_input"));
+        assert!(method(&methods, "demo_invocation").sig.asyncness.is_none());
+    }
+
+    #[test]
+    fn empty_and_infallible_handle_decoders_preserve_awaited_methods() {
+        let ir = ir(syn::parse_quote! {
+            trait Demo {
+                fn clear(&self);
+                fn check(&self) -> Result<(), Failure>;
+            }
+        });
+        for cmd in &ir.commands {
+            let methods = methods(synthesize_leaf_method(&ir, cmd, "demo", &[]));
+            let name = cmd.method_ident.to_string();
+            let awaited = method(&methods, &name).block.to_token_stream().to_string();
+            assert!(awaited.contains("invoke_and_await_direct"));
+            for suffix in ["trigger", "schedule", "invocation"] {
+                let method = method(&methods, &format!("{name}_{suffix}"));
+                assert!(
+                    method
+                        .block
+                        .to_token_stream()
+                        .to_string()
+                        .contains("decode_direct_result_empty")
+                );
+                let output = method.sig.output.to_token_stream().to_string();
+                assert!(output.contains("Invocation < :: std :: result :: Result < () ,"));
+                assert!(output.contains(if name == "clear" {
+                    "Infallible"
+                } else {
+                    "Failure"
+                }));
+            }
+        }
+    }
+
+    #[test]
+    fn required_stdin_has_trigger_but_no_schedule_on_root_or_grafted_clients() {
+        let ir = ir(syn::parse_quote! {
+            trait Demo {
+                fn run(&self, stdin: golem_rust::agentic::InputStream);
+            }
+        });
+        let cmd = &ir.commands[0];
+        for tokens in [
+            synthesize_leaf_method(&ir, cmd, "demo", &[]),
+            synthesize_leaf_method_dynamic(
+                &ir,
+                cmd,
+                "demo",
+                quote! {},
+                quote! {},
+                quote! { __values },
+            ),
+        ] {
+            let methods = methods(tokens);
+            assert!(
+                !methods
+                    .iter()
+                    .any(|method| method.sig.ident == "run_schedule")
+            );
+            assert!(
+                method(&methods, "run_trigger")
+                    .block
+                    .to_token_stream()
+                    .to_string()
+                    .contains("Option :: Some (stdin)")
+            );
+            method(&methods, "run_invocation");
+        }
+    }
+
+    #[test]
+    fn grafted_handle_methods_use_descriptor_and_omitted_values() {
+        let ir = ir(syn::parse_quote! {
+            trait Demo {
+                fn run(&self, shared: String, local: u32, stdin: Option<golem_rust::agentic::InputStream>) -> Result<u32, Failure>;
+            }
+        });
+        let cmd = &ir.commands[0];
+        let methods = methods(synthesize_leaf_method_dynamic(
+            &ir,
+            cmd,
+            "demo",
+            quote! { , local: u32 },
+            quote! { golem_rust::agentic::DirectInputValue::new("local", vec![], None, local) },
+            quote! { __values },
+        ));
+        assert_eq!(inputs(method(&methods, "run_trigger")), ["local", "stdin"]);
+        assert_eq!(
+            inputs(method(&methods, "run_schedule")),
+            ["__golem_at", "local"]
+        );
+        for name in ["run_trigger", "run_schedule"] {
+            let body = method(&methods, name).block.to_token_stream().to_string();
+            assert!(body.contains("encode_direct_tool_input_with_descriptor"));
+            assert!(body.contains("self . inherited_prefix . clone"));
+            assert!(body.contains("__command_path . push (\"run\" . to_string ())"));
+            assert!(body.contains("\"shared\" , \"local\""));
+            assert!(!body.contains("new (\"shared\""));
+        }
+        let generated = synthesize_subtree_client_macro(&ir, "demo").to_string();
+        assert!(generated.contains("fn run_trigger (& self $ ($ args) * , stdin"));
+        assert!(generated.contains(
+            "fn run_schedule (& self , __golem_at : golem_rust :: ScheduledTime $ ($ args) *"
+        ));
+        assert!(generated.contains("fn run_invocation"));
+    }
+
+    #[test]
+    fn handle_method_names_preserve_authored_commands_including_raw_identifiers() {
+        for suffix in ["trigger", "schedule", "invocation"] {
+            let conflicting = format_ident!("run_{suffix}");
+            let conflicting_fallback = format_ident!("run_{suffix}_");
+            let ir = ir(syn::parse_quote! {
+                trait Demo {
+                    fn r#run(&self);
+                    #[command(subtree = Child)]
+                    fn #conflicting(&self);
+                    fn #conflicting_fallback(&self);
+                }
+            });
+            let methods = methods(synthesize_leaf_method(&ir, &ir.commands[0], "demo", &[]));
+            method(&methods, &format!("run_{suffix}__"));
+            assert!(!synthesize_client(&ir).to_string().contains("compile_error"));
+        }
+    }
+
+    #[test]
+    fn schedule_deadline_does_not_shadow_tool_inputs() {
+        let ir = ir(syn::parse_quote! {
+            trait Demo { fn run(&self, __golem_at: String); }
+        });
+        let methods = methods(synthesize_leaf_method(&ir, &ir.commands[0], "demo", &[]));
+        let args = inputs(method(&methods, "run_schedule"));
+        assert_eq!(args.len(), 2);
+        assert_ne!(args[0], args[1]);
+        assert_eq!(args[1], "__golem_at");
+    }
+
+    #[test]
+    fn handle_inputs_share_refined_and_root_global_encoders() {
+        let refined = ir(syn::parse_quote! {
+            trait Refined {
+                #[arg(input = "option", regex = "x+")]
+                fn run(&self, input: String);
+            }
+        });
+        let globals = ir(syn::parse_quote! {
+            trait Globals {
+                #[arg(region = "global", aliases = ["location"])]
+                fn globals(&self, region: String);
+                fn run(&self, local: u32);
+            }
+        });
+        for (ir, cmd, encoder, omitted) in [
+            (
+                &refined,
+                &refined.commands[0],
+                "encode_direct_tool_input_with_schema",
+                vec![],
+            ),
+            (
+                &globals,
+                &globals.commands[1],
+                "encode_direct_tool_input (",
+                vec!["region".to_string(), "location".to_string()],
+            ),
+        ] {
+            let tool_name = to_kebab_case(&ir.trait_ident.to_string());
+            let methods = methods(synthesize_leaf_method(ir, cmd, &tool_name, &omitted));
+            for name in ["run", "run_trigger", "run_schedule"] {
+                let method = method(&methods, name);
+                let body = method.block.to_token_stream().to_string();
+                assert!(
+                    body.contains(encoder),
+                    "expected {encoder} in {name}: {body}"
+                );
+                assert!(!inputs(method).iter().any(|name| name == "region"));
+                if ir.trait_ident == "Globals" {
+                    assert!(body.contains("\"region\" , \"local\""));
+                    assert!(!body.contains("new (\"region\""));
+                    assert!(body.contains("self . inherited_prefix . clone"));
+                }
+            }
+        }
+    }
 }

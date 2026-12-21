@@ -406,6 +406,32 @@ impl<Ctx: WorkerCtx> DirectWorkerInvocationRpc<Ctx> {
 #[async_trait]
 #[golem_async_trait::region_simple]
 impl<Ctx: WorkerCtx> Rpc for DirectWorkerInvocationRpc<Ctx> {
+    async fn admit_external_tool(
+        &self,
+        request: InvocationStart,
+    ) -> Result<InvocationAccepted, RpcError> {
+        use crate::grpc::CanStartWorker;
+        let golem_common::model::agent::AgentTarget::Id(target) = request.agent_target()? else {
+            return Err(RpcError::ProtocolError {
+                details: "tool admission requires an owner ID".into(),
+            });
+        };
+        if self.shard_service().check_worker(&target).is_err() {
+            return self.remote_rpc.admit_external_tool(request).await;
+        }
+        let output = crate::grpc::admit_external_tool(self, &request).await?;
+        Ok(InvocationAccepted {
+            agent_id: output.agent_id.map(Into::into),
+            idempotency_key: output.idempotency_key.map(Into::into),
+            environment_id: request.environment_id,
+            component_revision: output.component_revision.map(|revision| revision.get()),
+            callee_fingerprint: output
+                .agent_fingerprint
+                .map(|fingerprint| fingerprint.0.into()),
+            ..Default::default()
+        })
+    }
+
     async fn invocation_handle(
         &self,
         invocation_id: &golem_common::model::OwnedInvocationId,
@@ -424,18 +450,23 @@ impl<Ctx: WorkerCtx> Rpc for DirectWorkerInvocationRpc<Ctx> {
                 "missing handle operation",
             ));
         }
-        let target = OwnedAgentId::new(
-            super::invocation_handle_environment(&caller.immediate)?,
-            super::invocation_handle_owner(invocation_id)?,
-        );
-        if self.shard_service().check_worker(&target.agent_id).is_err() {
+        let environment_id = super::invocation_handle_environment(&caller.immediate)?;
+        let owner = super::invocation_handle_owner(
+            invocation_id,
+            environment_id,
+            self.environment_state_service().as_ref(),
+        )
+        .await?;
+        let target = OwnedAgentId::new(environment_id, &owner);
+        let result = if self.shard_service().check_worker(&target.agent_id).is_err() {
             self.remote_rpc
                 .invocation_handle(invocation_id, caller, ancestors, operation, auth)
                 .await
         } else {
             self.local_invocation_handle(&target, invocation_id, caller, ancestors, operation, auth)
                 .await
-        }
+        };
+        result.map_err(|error| super::tool_handle_error(invocation_id, error))
     }
 
     async fn wake_waiter(
@@ -1128,14 +1159,12 @@ impl<Ctx: WorkerCtx> Rpc for DirectWorkerInvocationRpc<Ctx> {
 
         debug!(target = %target, "Routing durable stream attachment control within the local shard");
 
-        self.authorize(
-            auth_ctx.actor_account_id(),
-            &ResolvedTarget::existing(target.clone()),
-            AgentVerb::Invoke,
-            AgentResourcePattern::Any,
-            auth_ctx,
-        )
-        .await?;
+        if !matches!(auth_ctx, AuthCtx::System | AuthCtx::Agent(_)) {
+            return Err(RpcError::from(WorkerExecutorError::invalid_request(
+                "durable stream attachment control requires an authenticated internal caller",
+            ))
+            .into());
+        }
         let (worker, _response_lease) = Worker::find_durable_stream_worker(self, &target)
             .await
             .map_err(|error| error.map_other(RpcError::from))?
@@ -1178,14 +1207,12 @@ impl<Ctx: WorkerCtx> Rpc for DirectWorkerInvocationRpc<Ctx> {
 
         match &request {
             DurableStreamReadRequest::AttachedConsumer(_) => {
-                self.authorize(
-                    auth_ctx.actor_account_id(),
-                    &ResolvedTarget::existing(producer.clone()),
-                    AgentVerb::View,
-                    AgentResourcePattern::Any,
-                    auth_ctx,
-                )
-                .await?;
+                if !matches!(auth_ctx, AuthCtx::System | AuthCtx::Agent(_)) {
+                    return Err(RpcError::from(WorkerExecutorError::invalid_request(
+                        "durable stream segment reads require an authenticated internal caller",
+                    ))
+                    .into());
+                }
             }
             DurableStreamReadRequest::AuthorizedExport(_) => auth_ctx
                 .authorize_system_only("read authorized durable stream export")

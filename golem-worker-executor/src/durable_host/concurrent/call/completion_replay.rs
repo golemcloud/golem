@@ -955,7 +955,7 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
     /// call before it ran, so the repair completes the `Start` with the denied response and does
     /// not run the operation. A `Start` that opens a span gets the span transition that closes it
     /// as denied, as the live denial does. `None` when the `Start` records no denial.
-    async fn recorded_denied_response<Ctx: WorkerCtx>(
+    pub(super) async fn recorded_denied_response<Ctx: WorkerCtx>(
         &mut self,
         access: &mut impl DurableContext<Ctx>,
     ) -> Result<
@@ -1285,7 +1285,7 @@ pub(in crate::durable_host::concurrent) fn classify_replay_resolution(
 }
 
 /// Decodes a replayed delivery's recorded payload into the call's typed response.
-async fn decode_replayed_payload<Pair: HostPayloadPair>(
+pub(super) async fn decode_replayed_payload<Pair: HostPayloadPair>(
     oplog: &Arc<dyn Oplog>,
     start_idx: OplogIndex,
     payload: ReplayedPayload,

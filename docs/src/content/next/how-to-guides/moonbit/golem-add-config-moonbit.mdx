@@ -90,10 +90,10 @@ pub(all) struct DatabaseConfig {
 }
 ```
 
-Access the current secret value with `get()`. Import the agent common package as `@common` and propagate or handle `AgentError`:
+Access the current secret value with `get()`. Import `"golemcloud/golem_sdk/interface/golem/core/types" @types` in `moon.pkg` and propagate or handle `@types.AgentError`:
 
 ```moonbit
-pub fn MyAgent::connect(self : Self) -> Unit raise @common.AgentError {
+pub fn MyAgent::connect(self : Self) -> Unit raise @types.AgentError {
   let db = self.config.value.database
   let password = db.password.get()
   // use password...

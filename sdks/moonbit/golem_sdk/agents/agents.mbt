@@ -32,7 +32,7 @@ pub fn register_agent(agent : RegisteredAgent) -> Unit {
 /// Retains a declaration failure for discovery without trapping initialization.
 pub fn register_declaration_error(
   name : String,
-  error : @common.AgentError,
+  error : @types.AgentError,
 ) -> Unit {
   state.declaration_errors.push(name + ": " + repr(error))
 }
@@ -45,9 +45,9 @@ pub fn get_registered_agent(name : String) -> RegisteredAgent? {
 
 ///|
 /// Returns the `AgentType` definitions for all registered agents.
-pub fn get_all_registered_agents() -> Array[@common.AgentType] raise @common.AgentError {
+pub fn get_all_registered_agents() -> Array[@common.AgentType] raise @types.AgentError {
   if !state.declaration_errors.is_empty() {
-    raise @common.AgentError::InvalidInput(state.declaration_errors.join("\n"))
+    raise @types.AgentError::InvalidInput(state.declaration_errors.join("\n"))
   }
   state.registered_agents.to_array().map(kv => kv.1.agent_type)
 }
@@ -146,7 +146,7 @@ pub(all) struct SnapshotRestoreContext {
 pub fn[T : @schema.FromWire] SnapshotRestoreContext::identity(
   self : SnapshotRestoreContext,
   index : Int32,
-) -> T raise @common.AgentError {
+) -> T raise @types.AgentError {
   decode_wire_param(self.identity_fields, index, "\{self.agent_type}::new")
 }
 
@@ -157,10 +157,10 @@ pub fn[T : @schema.FromWire] SnapshotRestoreContext::identity(
 pub fn decode_snapshot_constructor(
   agent_type : String,
   input : @types.SchemaValueTree,
-) -> WireInput raise @common.AgentError {
+) -> WireInput raise @types.AgentError {
   guard get_registered_agent(agent_type) is Some(registered_agent) else {
     @model.drop_wit_capabilities(input)
-    raise @common.AgentError::InvalidType("Agent type not found: \{agent_type}")
+    raise @types.AgentError::InvalidType("Agent type not found: \{agent_type}")
   }
   let @common.InputSchema::Parameters(fields) = registered_agent.agent_type.constructor_.input_schema
   let arity = fields.filter(field => field.source is UserSupplied).length()
@@ -174,7 +174,7 @@ pub(all) struct RegisteredAgent {
   agent_type : @common.AgentType
   construct : async (@types.SchemaValueTree, InvocationContext) -> Result[
     ConstructedAgent,
-    @common.AgentError,
+    @types.AgentError,
   ]
   load_snapshot : (async (SnapshotData, SnapshotRestoreContext) -> Result[
     ConstructedAgent,
@@ -232,7 +232,7 @@ pub async fn construct_and_set_instance(
   agent_type : String,
   input : @types.SchemaValueTree,
   context : InvocationContext,
-) -> Result[Unit, @common.AgentError] {
+) -> Result[Unit, @types.AgentError] {
   match get_registered_agent(agent_type) {
     None =>
       panic_with_message(
@@ -297,5 +297,5 @@ pub(open) trait RawAgent {
     method_name : String,
     input : @types.SchemaValueTree,
     context : InvocationContext,
-  ) -> Result[@types.SchemaValueTree?, @common.AgentError]
+  ) -> Result[@types.SchemaValueTree?, @types.AgentError]
 }

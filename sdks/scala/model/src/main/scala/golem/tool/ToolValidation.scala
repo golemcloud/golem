@@ -395,7 +395,7 @@ object ToolValidation {
    * `^[a-z][a-z0-9]*(-[a-z0-9]+)*$`: lowercase kebab-case starting with a
    * letter, no leading/trailing or doubled dashes.
    */
-  private[tool] def isValidIdentifier(s: String): Boolean = {
+  private[golem] def isValidIdentifier(s: String): Boolean = {
     if (s.isEmpty || s.endsWith("-")) return false
     var prevDash = false
     var i        = 0

@@ -1060,11 +1060,7 @@ const mappedAdapterError = ToolInvokeError.tool(err('backend-failed', { code: 1 
 );
 const mappedAdapterCause:
   | { readonly tag: 'tool'; readonly error: ToolErr<'denied'> }
-  | { readonly tag: 'protocol-error'; readonly val: string }
-  | { readonly tag: 'denied'; readonly val: string }
-  | { readonly tag: 'internal-error'; readonly val: string }
-  | { readonly tag: 'cancelled' }
-  | { readonly tag: 'resource-exhausted'; readonly val: string }
+  | Exclude<import('golem:core/types@2.0.0').RpcError, { readonly tag: 'remote-tool-error' }>
   | { readonly tag: 'invalid-tool-name'; readonly val: string }
   | { readonly tag: 'invalid-command-path'; readonly val: string[] }
   | { readonly tag: 'invalid-input'; readonly val: string }

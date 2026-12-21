@@ -527,12 +527,15 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             result: Box::new(result),
         });
     }
-    /// Whether this owner accepts RPC waiters and wakes them. Only a durable component agent
-    /// does; a waiter on another owner polls.
+    /// Whether this owner accepts RPC waiters and wakes them. Durable agents and standalone
+    /// tools do; a waiter on another owner polls.
     pub(crate) fn wakes_rpc_waiters(&self) -> bool {
         self.agent_mode() == AgentMode::Durable
-            && self.get_initial_worker_metadata().owner_kind
-                == golem_common::model::agent::OwnerKind::ComponentAgent
+            && matches!(
+                self.get_initial_worker_metadata().owner_kind,
+                golem_common::model::agent::OwnerKind::ComponentAgent
+                    | golem_common::model::agent::OwnerKind::StandaloneTool
+            )
     }
 
     /// Records that `waiter` waits on `key`, unless the status already holds it.

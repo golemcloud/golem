@@ -3310,6 +3310,7 @@ fn fingerprint_in_customer_value_of_trusted_payload_stays_token() {
         args: vec![],
         input: typed(),
         has_stdin: false,
+        ancestors: Default::default(),
     }));
     assert!(format!("{tool_input:?}").contains(&fingerprint.to_string()));
     let invoke = start(

@@ -50,6 +50,87 @@ fn unreadable() -> UnreadableOplog {
     }
 }
 
+#[test]
+async fn detached_tool_trigger_stdin_requires_executor_origin_and_one_foreign_input() {
+    use golem_api_grpc::proto::golem::worker::{
+        AgentInvocationMode, ExternalToolInvocation, InvocationContext, StreamInvocationIdentity,
+    };
+    use golem_common::model::caller::{AgentPrincipal, Caller, Principal};
+    use golem_common::model::durable_stream::StreamSessionMappingRecord;
+
+    let (_, _, handle) = routed_stream_session(SessionStreamRole::Input).await;
+    let origin = &handle.source_invocation;
+    let request = InvocationStart {
+        mode: AgentInvocationMode::Schedule as i32,
+        requires_own_record: true,
+        external_tool: Some(ExternalToolInvocation {
+            stdin: true,
+            ..Default::default()
+        }),
+        origin_invocation: Some(StreamInvocationIdentity {
+            callee_environment_id: Some(origin.callee_environment_id.into()),
+            callee: Some(origin.callee.into()),
+            callee_fingerprint: Some(origin.callee_fingerprint.0.into()),
+            idempotency_key: Some(origin.idempotency_key.into()),
+        }),
+        context: Some(InvocationContext {
+            parent: Some(handle.producer.into()),
+            ..Default::default()
+        }),
+        caller: Some(
+            Caller::entry(Principal::Agent(AgentPrincipal::of_agent(
+                "https://issuer.example".into(),
+                handle.producer,
+                handle.expected_producer_fingerprint,
+                golem_common::model::agent::AgentTypeName("InputSource".into()),
+                handle.producer_environment_id,
+            )))
+            .into(),
+        ),
+        durable_input_mappings: vec![durable_stream_mapping_to_proto(
+            &StreamSessionMappingRecord {
+                transport_stream_id: 0,
+                handle: handle.clone(),
+                role: SessionStreamRole::ToolStdin,
+            },
+            None,
+        )],
+        ..Default::default()
+    };
+    request::validate_trigger_input(&request).unwrap();
+    let changes: &[fn(&mut InvocationStart)] = &[
+        |request| request.origin_invocation = None,
+        |request| request.caller = Some(Caller::anonymous().into()),
+        |request| {
+            request.schedule_at = Some(prost_types::Timestamp {
+                seconds: 17,
+                nanos: 3,
+            })
+        },
+        |request| request.external_tool.as_mut().unwrap().stdout = true,
+        |request| request.external_tool.as_mut().unwrap().stdin = false,
+        |request| request.requires_own_record = false,
+        |request| request.durable_input_mappings.clear(),
+        |request| {
+            request
+                .durable_input_mappings
+                .push(request.durable_input_mappings[0].clone())
+        },
+        |request| {
+            request.durable_input_mappings[0]
+                .handle
+                .as_mut()
+                .unwrap()
+                .producer = Some(AgentId::from_parts(7, 99).into())
+        },
+    ];
+    for change in changes {
+        let mut invalid = request.clone();
+        change(&mut invalid);
+        assert!(request::validate_trigger_input(&invalid).is_err());
+    }
+}
+
 async fn routed_stream_session(
     role: SessionStreamRole,
 ) -> (

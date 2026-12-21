@@ -288,12 +288,4 @@ interface common {
     value: typed-schema-value,
   }
 
-  /// Agent-level failures
-  variant agent-error {
-    invalid-input(string),
-    invalid-method(string),
-    invalid-type(string),
-    invalid-agent-id(string),
-    custom-error(typed-schema-value),
-  }
 }

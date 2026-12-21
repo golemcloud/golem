@@ -29,9 +29,9 @@ use crate::durable_host::concurrent::record_released_resource_span;
 use crate::durable_host::durability::HostFailureKind;
 use crate::durable_host::golem::agent::schema_value_tree_to_typed_constructor_parameters;
 use crate::durable_host::golem::v1x::agent_operation_denied;
-use crate::preview2::golem::agent::common::AgentError as WitAgentError;
 use crate::preview2::golem::agent::host::HostWasmRpc;
 use crate::preview2::golem::agent::host::RpcError;
+use crate::preview2::golem::core::types::AgentError as WitAgentError;
 use crate::services::HasWorker;
 use crate::services::rpc::RpcError as InternalRpcError;
 use crate::worker::target::{ResolvedTarget, keyed_target};
@@ -227,7 +227,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         Ok(response
             .result
             .map(|agent_id| agent_id.map(golem_component_host::agent::encode_agent_id))
-            .map_err(|error| InternalRpcError::from(error).into()))
+            .map_err(|error| InternalRpcError::from(error).into_wit(self)))
     }
 
     async fn live_keyed_agent_lookup(
@@ -649,7 +649,7 @@ impl<Ctx: WorkerCtx> HostWasmRpc for DurableWorkerCtx<Ctx> {
             Ok(binding) => binding,
             Err(error) => {
                 finish_span_in_memory(self, span.span_id())?;
-                return Ok(Err(InternalRpcError::from(error).into()));
+                return Ok(Err(InternalRpcError::from(error).into_wit(self)));
             }
         };
         let Some(reference) = response.agent_type else {
@@ -829,7 +829,7 @@ where
                     Ok(fingerprint) => fingerprint,
                     Err(error) => {
                         finish_span_in_memory(ctx, span.span_id())?;
-                        return Ok(Err(InternalRpcError::from(error).into()));
+                        return Ok(Err(InternalRpcError::from(error).into_wit(ctx)));
                     }
                 };
                 return reconstruct_wasm_rpc_resource(

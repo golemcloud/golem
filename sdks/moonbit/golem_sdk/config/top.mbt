@@ -20,12 +20,12 @@ pub(all) struct Secret[T] {
 
 ///|
 /// Build the `@model.SchemaGraph` for `T`, mapping schema construction /
-/// validation failures to `@common.AgentError::InvalidInput`.
+/// validation failures to `@types.AgentError::InvalidInput`.
 fn[T : @schema.IntoSchema] schema_graph_of(
   tag : @schema.TypeTag[T],
-) -> @model.SchemaGraph raise @common.AgentError {
+) -> @model.SchemaGraph raise @types.AgentError {
   @schema.into_schema_graph(tag) catch {
-    e => raise @common.AgentError::InvalidInput(repr(e))
+    e => raise @types.AgentError::InvalidInput(repr(e))
   }
 }
 
@@ -34,7 +34,7 @@ fn[T : @schema.IntoSchema] schema_graph_of(
 /// secret handle whose declared inner payload is `T`'s schema graph.
 fn[T : @schema.IntoSchema] secret_schema_graph_of(
   tag : @schema.TypeTag[T],
-) -> @model.SchemaGraph raise @common.AgentError {
+) -> @model.SchemaGraph raise @types.AgentError {
   let inner = schema_graph_of(tag)
   {
     defs: inner.defs,
@@ -46,22 +46,22 @@ fn[T : @schema.IntoSchema] secret_schema_graph_of(
 /// Load and decode a configuration value of type `T` from the given key path.
 pub fn[T : @schema.WireSchema + @schema.FromWire] load_config_value(
   key : Array[String],
-) -> T raise @common.AgentError {
+) -> T raise @types.AgentError {
   let wire_graph = @schema.canonical_config_graph(
     @schema.wire_schema((@schema.type_tag() : @schema.TypeTag[T])),
   ) catch {
     error =>
-      raise @common.AgentError::InvalidInput(
+      raise @types.AgentError::InvalidInput(
         "config " + key.join(".") + ": " + repr(error),
       )
   }
   let wire_value = match @host.get_config_value(key, wire_graph) {
     Ok(value) => value
     Err(@host.ConfigValueError::PermissionDenied) =>
-      raise @common.AgentError::InvalidInput("config access denied")
+      raise @types.AgentError::InvalidInput("config access denied")
   }
   @schema.from_wire(wire_value) catch {
-    e => raise @common.AgentError::InvalidInput(repr(e))
+    e => raise @types.AgentError::InvalidInput(repr(e))
   }
 }
 
@@ -69,7 +69,7 @@ pub fn[T : @schema.WireSchema + @schema.FromWire] load_config_value(
 /// Load a fresh opaque capability for this secret without revealing it.
 fn[T : @schema.WireSchema] Secret::load_handle(
   self : Secret[T],
-) -> @types.Secret raise @common.AgentError {
+) -> @types.Secret raise @types.AgentError {
   let tag = (@schema.TypeTag::{ } : @schema.TypeTag[T])
   let inner_wire_graph = @schema.wire_schema(tag)
   let nodes = inner_wire_graph.type_nodes.copy()
@@ -87,15 +87,15 @@ fn[T : @schema.WireSchema] Secret::load_handle(
     @host.get_config_value(self.key, secret_wire_graph) {
     Ok(value) => value
     Err(@host.ConfigValueError::PermissionDenied) =>
-      raise @common.AgentError::InvalidInput("config access denied")
+      raise @types.AgentError::InvalidInput("config access denied")
   }
   let handle : @model.GuestSecretHandle = @schema.from_wire(secret_wire_value) catch {
-    e => raise @common.AgentError::InvalidInput(repr(e))
+    e => raise @types.AgentError::InvalidInput(repr(e))
   }
   let raw_handle = match handle.take() {
     Some(h) => h
     None =>
-      raise @common.AgentError::InvalidInput(
+      raise @types.AgentError::InvalidInput(
         "secret handle has already been transferred and can no longer be revealed",
       )
   }
@@ -126,7 +126,7 @@ fn[R] with_owned_handle(
 /// Read the secret value, building its schema graph from `T`.
 pub fn[T : @schema.WireSchema + @schema.FromWire] Secret::get(
   self : Secret[T],
-) -> T raise @common.AgentError {
+) -> T raise @types.AgentError {
   let inner_wire_graph = @schema.wire_schema(
     (@schema.TypeTag::{ } : @schema.TypeTag[T]),
   )
@@ -137,11 +137,11 @@ pub fn[T : @schema.WireSchema + @schema.FromWire] Secret::get(
     Ok(v) => v
     Err(e) => {
       let msg = Repr(e)
-      raise @common.AgentError::InvalidInput("secret reveal failed: \{msg}")
+      raise @types.AgentError::InvalidInput("secret reveal failed: \{msg}")
     }
   }
   @schema.from_wire(revealed_wire_value) catch {
-    e => raise @common.AgentError::InvalidInput(repr(e))
+    e => raise @types.AgentError::InvalidInput(repr(e))
   }
 }
 
@@ -149,7 +149,7 @@ pub fn[T : @schema.WireSchema + @schema.FromWire] Secret::get(
 /// Materialize a `Config[T]` (loads every field from the empty root path).
 pub fn[T : ConfigField] load_config(
   _tag : @schema.TypeTag[T],
-) -> Config[T] raise @common.AgentError {
+) -> Config[T] raise @types.AgentError {
   Config::{ value: T::load([]), }
 }
 
@@ -158,7 +158,7 @@ pub fn[T : ConfigField] load_config(
 pub fn[T : ConfigField] load_snapshot_config(
   context : @agents.SnapshotRestoreContext,
   tag : @schema.TypeTag[T],
-) -> Config[T] raise @common.AgentError {
+) -> Config[T] raise @types.AgentError {
   let _ = context
   load_config(tag)
 }
@@ -168,7 +168,7 @@ pub fn[T : ConfigField] load_snapshot_config(
 pub fn[T : ConfigField] collect_entries_of(
   _tag : @schema.TypeTag[T],
   path : Array[String],
-) -> Array[@agents.AgentConfigDef] raise @common.AgentError {
+) -> Array[@agents.AgentConfigDef] raise @types.AgentError {
   T::collect_entries(path)
 }
 
@@ -177,7 +177,7 @@ pub fn[T : ConfigField] collect_entries_of(
 pub fn[T : ConfigField] load_field(
   _tag : @schema.TypeTag[T],
   path : Array[String],
-) -> T raise @common.AgentError {
+) -> T raise @types.AgentError {
   T::load(path)
 }
 
@@ -186,8 +186,8 @@ pub fn[T : ConfigField] load_field(
 /// for `#derive.config` structs; the SDK provides impls for primitives, the
 /// standard compounds, and `Secret[T]`.
 pub(open) trait ConfigField {
-  fn collect_entries(path : Array[String]) -> Array[@agents.AgentConfigDef] raise @common.AgentError
-  fn load(path : Array[String]) -> Self raise @common.AgentError
+  fn collect_entries(path : Array[String]) -> Array[@agents.AgentConfigDef] raise @types.AgentError
+  fn load(path : Array[String]) -> Self raise @types.AgentError
 }
 
 ///|
@@ -197,18 +197,18 @@ pub fn[T : @schema.IntoSchema] local_entry(
   tag : @schema.TypeTag[T],
   path : Array[String],
   default_value? : String,
-) -> Array[@agents.AgentConfigDef] raise @common.AgentError {
+) -> Array[@agents.AgentConfigDef] raise @types.AgentError {
   let graph = @model.schema_graph_from_wit(
     @schema.canonical_config_graph(
       @model.schema_graph_to_wit(schema_graph_of(tag)),
     ) catch {
       error =>
-        raise @common.AgentError::InvalidInput(
+        raise @types.AgentError::InvalidInput(
           "config " + path.join(".") + ": " + repr(error),
         )
     },
   ) catch {
-    e => raise @common.AgentError::InvalidInput(repr(e))
+    e => raise @types.AgentError::InvalidInput(repr(e))
   }
   [
     {
@@ -218,7 +218,7 @@ pub fn[T : @schema.IntoSchema] local_entry(
       default_value: default_value.map(json => {
         @reflection.SchemaRef::new(graph).pack_json(@json.parse(json)) catch {
           error =>
-            raise @common.AgentError::InvalidInput(
+            raise @types.AgentError::InvalidInput(
               "invalid config default at " + path.join(".") + ": " + repr(error),
             )
         }
@@ -233,7 +233,7 @@ pub fn[T : @schema.IntoSchema] local_entry(
 fn[T : @schema.IntoSchema] shared_entry(
   tag : @schema.TypeTag[T],
   path : Array[String],
-) -> Array[@agents.AgentConfigDef] raise @common.AgentError {
+) -> Array[@agents.AgentConfigDef] raise @types.AgentError {
   [
     {
       source: @common.AgentConfigSource::SECRET,

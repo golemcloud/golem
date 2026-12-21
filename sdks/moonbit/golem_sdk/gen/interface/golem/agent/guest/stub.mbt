@@ -5,15 +5,15 @@ pub(all) struct Handlers {
     String,
     @types.SchemaValueTree,
     @async-core.TaskGroup[Unit],
-  ) -> Result[Unit, @common.AgentError]
+  ) -> Result[Unit, @types.AgentError]
   invoke : async (String, @types.SchemaValueTree, @async-core.TaskGroup[Unit]) -> Result[
     @types.SchemaValueTree?,
-    @common.AgentError,
+    @types.AgentError,
   ]
   get_definition : () -> @common.AgentType
   discover_agent_types : () -> Result[
     Array[@common.AgentType],
-    @common.AgentError,
+    @types.AgentError,
   ]
 }
 
@@ -25,12 +25,12 @@ pub async fn initialize(
   agent_type : String,
   input : @types.SchemaValueTree,
   background_group : @async-core.TaskGroup[Unit],
-) -> Result[Unit, @common.AgentError] {
+) -> Result[Unit, @types.AgentError] {
   match handlers.val {
     Some(h) => (h.initialize)(agent_type, input, background_group)
     None => {
       @model.drop_wit_capabilities(input)
-      Err(@common.AgentError::InvalidType(agent_type))
+      Err(@types.AgentError::InvalidType(agent_type))
     }
   }
 }
@@ -40,12 +40,12 @@ pub async fn invoke(
   method_name : String,
   input : @types.SchemaValueTree,
   background_group : @async-core.TaskGroup[Unit],
-) -> Result[@types.SchemaValueTree?, @common.AgentError] {
+) -> Result[@types.SchemaValueTree?, @types.AgentError] {
   match handlers.val {
     Some(h) => (h.invoke)(method_name, input, background_group)
     None => {
       @model.drop_wit_capabilities(input)
-      Err(@common.AgentError::InvalidMethod(method_name))
+      Err(@types.AgentError::InvalidMethod(method_name))
     }
   }
 }
@@ -61,7 +61,7 @@ pub fn get_definition() -> @common.AgentType {
 ///|
 pub fn discover_agent_types() -> Result[
   Array[@common.AgentType],
-  @common.AgentError,
+  @types.AgentError,
 ] {
   match handlers.val {
     Some(h) => (h.discover_agent_types)()

@@ -2480,7 +2480,23 @@ fn guest_agent_and_tool_bridges_use_the_selected_sdk_source() {
 
 #[test]
 fn grep_tool_generation_decodes_error_cases_and_compiles() {
-    let (_dir, target_path) = generate_tool(grep_tool(), "grep-tool-guest-client");
+    let mut tool = grep_tool();
+    let stream = StreamSpec {
+        doc: doc("stream"),
+        mime: vec![],
+        required: true,
+    };
+    tool.commands.nodes[0].body.as_mut().unwrap().stdin = Some(StreamSpec {
+        required: false,
+        ..stream.clone()
+    });
+    let replace = tool.commands.nodes[1].body.as_mut().unwrap();
+    replace.stdin = Some(StreamSpec {
+        required: false,
+        ..stream.clone()
+    });
+    replace.stderr = Some(stream);
+    let (_dir, target_path) = generate_tool(tool, "grep-tool-guest-client");
     let lib_rs = std::fs::read_to_string(target_path.join("src/lib.rs")).unwrap();
     assert!(lib_rs.contains("pub async fn replace("), "{lib_rs}");
     assert!(
@@ -2522,6 +2538,36 @@ fn grep_tool_generation_decodes_error_cases_and_compiles() {
         );
     }
     assert!(!lib_rs.contains("expect_stdout"), "{lib_rs}");
+    let checks = r#"
+async fn check_root_and_output_tool_handles(
+    client: &GrepClient,
+    stdin: golem_rust::agentic::InputStream,
+    at: golem_rust::ScheduledTime,
+    id: &golem_rust::agentic::reflection::OwnedInvocationId,
+) {
+    use golem_rust::agentic::{ToolError, reflection::Invocation};
+    use std::convert::Infallible;
+    let _: Result<Invocation<Result<Vec<String>, ToolError<GrepError>>>, ToolError<GrepError>> =
+        client.grep_trigger(Default::default(), Default::default(), Default::default(),
+            Default::default(), Default::default(), Default::default(), Some(stdin)).await;
+    let _: Result<Invocation<Result<Vec<String>, ToolError<GrepError>>>, ToolError<GrepError>> =
+        client.grep_schedule(at, Default::default(), Default::default(), Default::default(),
+            Default::default(), Default::default(), Default::default()).await;
+    let _: Invocation<Result<Vec<String>, ToolError<GrepError>>> = client.grep_invocation(id);
+    let _: Result<Invocation<Result<(), ToolError<Infallible>>>, ToolError<Infallible>> =
+        client.replace_trigger(Default::default(), Default::default(), Default::default(),
+            Default::default(), None).await;
+    let _: Result<Invocation<Result<(), ToolError<Infallible>>>, ToolError<Infallible>> =
+        client.replace_schedule(at, Default::default(), Default::default(), Default::default(),
+            Default::default()).await;
+    let _: Invocation<Result<(), ToolError<Infallible>>> = client.replace_invocation(id);
+}
+"#;
+    std::fs::write(
+        target_path.join("src/lib.rs"),
+        format!("{lib_rs}\n{checks}"),
+    )
+    .unwrap();
     cargo_check(&target_path);
 }
 #[test]
@@ -2548,6 +2594,26 @@ fn subtree_tool_generation_emits_and_compiles() {
     ] {
         assert!(lib_rs.contains(shape), "missing {shape}:\n{lib_rs}");
     }
+    let checks = r#"
+async fn check_nested_tool_handles(
+    client: &GitStashClient,
+    at: golem_rust::ScheduledTime,
+    id: &golem_rust::agentic::reflection::OwnedInvocationId,
+) {
+    use golem_rust::agentic::{ToolError, reflection::Invocation};
+    use std::convert::Infallible;
+    let _: Result<Invocation<Result<(), ToolError<Infallible>>>, ToolError<Infallible>> =
+        client.pop_trigger(Default::default()).await;
+    let _: Result<Invocation<Result<(), ToolError<Infallible>>>, ToolError<Infallible>> =
+        client.pop_schedule(at, Default::default()).await;
+    let _: Invocation<Result<(), ToolError<Infallible>>> = client.pop_invocation(id);
+}
+"#;
+    std::fs::write(
+        target_path.join("src/lib.rs"),
+        format!("{lib_rs}\n{checks}"),
+    )
+    .unwrap();
     cargo_check(&target_path);
 }
 

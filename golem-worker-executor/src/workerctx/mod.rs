@@ -152,6 +152,10 @@ pub enum ReplayAdmissionStage {
     AfterScope,
     /// After the call claimed its own `Start`, before it resolves the recorded result.
     AfterStart,
+    /// After an owned tool observer takes its replay claim, before it resolves history.
+    BeforeToolObserverReplayResolution,
+    /// After observer history is incomplete, before its cancellable repair readiness wait.
+    BeforeToolObserverRepairReadiness,
     /// After a live call built its request, before it appends its `Start`.
     BeforeLiveStart,
     /// Before a deferred call is prepared, on both live execution and replay.
