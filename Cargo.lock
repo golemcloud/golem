@@ -12904,10 +12904,12 @@ dependencies = [
 
 [[package]]
 name = "wasm-rquickjs"
-version = "0.0.0"
-source = "git+https://github.com/golemcloud/wasm-rquickjs?rev=35c257866bcf1c642df069f2a291d156d064bc0e#35c257866bcf1c642df069f2a291d156d064bc0e"
+version = "0.5.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ebef86ca41c5c636126bccb932e001bf83b3d55e234f0cf96ef6c13e4ecb77d4"
 dependencies = [
  "anyhow",
+ "blake3",
  "bytes",
  "camino",
  "heck",
@@ -12917,9 +12919,12 @@ dependencies = [
  "proc-macro2",
  "quote",
  "rand 0.10.4",
+ "serde",
+ "serde_json",
  "syn 2.0.119",
  "tokio",
  "toml_edit 0.22.27",
+ "tracing",
  "wasm-encoder 0.251.0",
  "wasmparser 0.251.0",
  "wasmtime",
