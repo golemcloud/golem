@@ -649,8 +649,14 @@ where
                             break;
                         }
 
-                        let properties =
-                            RetryContext::http_with_response(method, uri, None, "transient");
+                        let properties = http_retry_properties::<Ctx, U>(
+                            accessor,
+                            method,
+                            uri,
+                            None,
+                            "transient",
+                            &resend.request.method,
+                        );
                         if resume_retry_ctx.is_none() {
                             resume_retry_ctx = Some(
                                 make_p3_http_retry_task_context::<Ctx, U>(
@@ -664,7 +670,7 @@ where
                         let retry_ctx = resume_retry_ctx
                             .as_mut()
                             .expect("resume retry context was just created");
-                        let properties = retry_ctx.retry_properties.clone();
+                        retry_ctx.retry_properties = properties.clone();
                         match resume_retry_state
                             .decide_retry_with_properties(retry_ctx, "http-zone2-read", &properties)
                             .await
