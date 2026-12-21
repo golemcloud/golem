@@ -1608,7 +1608,7 @@ test "parse_agents passes a declared snapshot kind to the agent type" {
 }
 
 ///|
-test "parse_agents rejects a snapshot kind without a trigger or with an unknown value" {
+test "parse_agents rejects a snapshot kind without a trigger, with an unknown value or with a non-string value" {
   for
     case in [
       (
@@ -1619,6 +1619,9 @@ test "parse_agents rejects a snapshot kind without a trigger or with an unknown 
       ),
       (
         "snapshotting=\"default\", snapshot_kind=\"runtime_image\"", "Unknown snapshot_kind value 'runtime_image'. Expected: application or runtime-image",
+      ),
+      (
+        "snapshotting=\"default\", snapshot_kind=runtime_image", "snapshot_kind must be a string: \"application\" or \"runtime-image\"",
       ),
     ] {
     let (props, expected) = case

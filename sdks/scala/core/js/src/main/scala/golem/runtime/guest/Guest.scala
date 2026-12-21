@@ -36,7 +36,15 @@ import golem.schema.AgentStreamOwnership
 import golem.tool.{ToolInputStream, ToolOutputStream}
 import golem.tool.wire.WitToolError
 import golem.FutureInterop
-import golem.runtime.{AgentMethodFailure, MultipartSnapshot, SnapshotData, SnapshotError, SnapshotPayload}
+import golem.runtime.{
+  AgentMethodFailure,
+  MultipartSnapshot,
+  SnapshotData,
+  SnapshotError,
+  SnapshotKind,
+  SnapshotPayload,
+  Snapshotting
+}
 import zio.blocks.schema.json.Json
 
 import scala.concurrent.Future
@@ -445,7 +453,16 @@ object Guest {
               }
             )
           case None =>
-            FutureInterop.toPromise(Future.successful(JsSnapshot(new Uint8Array(0), "application/octet-stream")))
+            r.defn.metadata.snapshotting match {
+              case Snapshotting.Enabled(_, Some(SnapshotKind.RuntimeImage)) =>
+                js.Promise.reject(
+                  SnapshotError(
+                    s"Agent type '${r.defn.typeName}' has no snapshot hooks, so it can only have runtime image snapshots"
+                  )
+                )
+              case _ =>
+                FutureInterop.toPromise(Future.successful(JsSnapshot(new Uint8Array(0), "application/octet-stream")))
+            }
         }
       }
   }

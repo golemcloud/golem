@@ -259,6 +259,15 @@ func TestMisuseSnapshotKindWithoutSnapshotting(t *testing.T) {
 	})
 }
 
+// A snapshot kind outside the declared constants is a definition error.
+func TestMisuseUnknownSnapshotKind(t *testing.T) {
+	type Id struct{ Name string }
+	withDefs(t, func(d *definitions) {
+		defineAgentInto[Id, NoConfig](d, Spec{Name: "A", Snapshot: SnapshotDefault.WithKind(SnapshotKind(99))})
+		mustDefErr(t, d, "WithKind(99): unknown snapshot kind")
+	})
+}
+
 // An ephemeral agent takes no snapshots, so a snapshot policy on one is a
 // definition error.
 func TestMisuseEphemeralWithSnapshotting(t *testing.T) {

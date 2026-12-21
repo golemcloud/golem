@@ -159,6 +159,12 @@ pub(crate) fn expand_agent_definition(
             let auto_snapshot_item =
                 get_auto_snapshot_item(snapshotting_enabled, runtime_image_snapshots);
             let agent_type_name_item = get_agent_type_name_item(&type_name);
+            let runtime_image_item: syn::TraitItem = syn::parse_quote! {
+                #[doc(hidden)]
+                fn __golem_runtime_image_snapshots() -> bool where Self: Sized {
+                    #runtime_image_snapshots
+                }
+            };
             let agent_implementation_annotation_item = get_agent_implementation_annotation_item();
 
             agent_definition_trait.items.push(load_snapshot_item);
@@ -179,6 +185,7 @@ pub(crate) fn expand_agent_definition(
             agent_definition_trait.items.push(auto_snapshot_item);
             agent_definition_trait.items.push(registration_function);
             agent_definition_trait.items.push(agent_type_name_item);
+            agent_definition_trait.items.push(runtime_image_item);
             agent_definition_trait
                 .items
                 .push(agent_implementation_annotation_item);
@@ -287,7 +294,10 @@ fn get_auto_snapshot_item(enabled: bool, runtime_image: bool) -> syn::TraitItem 
         syn::parse_quote! {
             #[doc(hidden)]
             fn __golem_auto_load_snapshot(_bytes: &[u8]) -> Result<Self, String> where Self: Sized {
-                Err("the agent takes runtime image snapshots and implements no load_snapshot hook".to_string())
+                Err(format!(
+                    "agent type '{}' has no snapshot hooks, so it can only have runtime image snapshots",
+                    Self::__golem_agent_type_name()
+                ))
             }
         }
     } else if enabled {

@@ -406,6 +406,49 @@ describe("snapshotting", () => {
     )
   })
 
+  it("rejects an unknown snapshot kind", async () => {
+    defineAgent({
+      name: "UnknownKindAgent",
+      id: {},
+      snapshotting: Snapshot.custom({
+        policy: Snapshot.policy.default,
+        kind: "image" as Snapshot.SnapshotKind,
+      }),
+      methods: { ping: method({ input: {}, success: Schema.Void }) },
+    }).implement({
+      init: () => Effect.succeed(new Uint8Array(new ArrayBuffer(0))),
+      methods: () => ({ ping: () => Effect.void }),
+      snapshot: {
+        save: (state) => Effect.succeed(state),
+        restore: (saved) => Effect.succeed(new Uint8Array(saved)),
+      },
+    })
+
+    let caught: unknown
+    try {
+      await guest.discoverAgentTypes()
+    } catch (e) {
+      caught = e
+    }
+    expect((caught as { val?: string } | undefined)?.val).toContain(
+      "agent 'UnknownKindAgent' snapshot: unknown snapshot kind 'image'",
+    )
+  })
+
+  it("declines to save a runtime image agent without snapshot hooks", async () => {
+    defineAgent({
+      name: "RuntimeImageSaveAgent",
+      id: {},
+      snapshotting: Snapshot.runtimeImage({ policy: Snapshot.policy.default }),
+      methods: { ping: method({ input: {}, success: Schema.Void }) },
+    }).implement({ init: () => Effect.void, methods: () => ({ ping: () => Effect.void }) })
+
+    await withCaller(anonymous, () => guest.initialize("RuntimeImageSaveAgent", wire()))
+    await expect(dispatchSaveSnapshot()).rejects.toBe(
+      "agent type 'RuntimeImageSaveAgent' has no snapshot hooks, so it can only have runtime image snapshots",
+    )
+  })
+
   // -------------------------------------------------------------------------
   // Auto round-trip
   // -------------------------------------------------------------------------

@@ -1519,7 +1519,7 @@ export const dispatchSaveSnapshot = async (): Promise<ApiHost.Snapshot> => {
     if (compiled.compiledSnapshot === null || agent.snapshot === null) {
       throw new Error(
         compiled.metadata.snapshotting?._tag === "RuntimeImageSnapshotDef"
-          ? `agent '${agent.name}' takes runtime image snapshots and has no snapshot strategy to save its state`
+          ? `agent type '${agent.name}' has no snapshot hooks, so it can only have runtime image snapshots`
           : `agent '${agent.name}' did not declare a snapshot definition; the host should not be calling save`,
       )
     }
@@ -1604,7 +1604,7 @@ export const dispatchLoadSnapshot = async (
   if (compiled.compiledSnapshot === null) {
     throw new Error(
       compiled.metadata.snapshotting?._tag === "RuntimeImageSnapshotDef"
-        ? `load-snapshot: agent '${agentTypeName}' takes runtime image snapshots and has no snapshot strategy to restore its state`
+        ? `load-snapshot: agent type '${agentTypeName}' has no snapshot hooks, so it can only have runtime image snapshots`
         : `load-snapshot: agent '${agentTypeName}' did not declare a snapshot definition`,
     )
   }

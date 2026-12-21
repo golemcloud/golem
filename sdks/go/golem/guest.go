@@ -243,6 +243,9 @@ func init() {
 		if active == nil {
 			panic(fmt.Errorf("golem: save-snapshot before initialize"))
 		}
+		if reason := noSnapshotHooks(active); reason != "" {
+			return witTypes.Err[apihost.Snapshot](reason)
+		}
 		snap, err := saveState(active.state)
 		if err != nil {
 			panic(fmt.Errorf("golem: snapshot save failed: %w", err))

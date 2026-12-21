@@ -139,6 +139,7 @@ pub fn agent_implementation_impl(_attrs: TokenStream, item: TokenStream) -> Toke
         &impl_block,
         &match_arms,
         agent_type_name.clone(),
+        &trait_path,
         &impl_generics,
         &ty_generics,
         where_clause,
@@ -433,6 +434,7 @@ fn generate_base_agent_impl(
     impl_block: &syn::ItemImpl,
     match_arms: &[proc_macro2::TokenStream],
     agent_type_name: proc_macro2::TokenStream,
+    trait_path: &syn::Path,
     impl_generics: &syn::ImplGenerics<'_>,
     ty_generics: &syn::TypeGenerics<'_>,
     where_clause: Option<&syn::WhereClause>,
@@ -463,6 +465,13 @@ fn generate_base_agent_impl(
         SnapshotMode::Auto => {
             quote! {
                 async fn save_snapshot_base(&self) -> Result<golem_rust::agentic::SnapshotData, String> {
+                    // A runtime image agent type without snapshot hooks has no state to save.
+                    if <#self_ty as #trait_path>::__golem_runtime_image_snapshots() {
+                        return Err(format!(
+                            "agent type '{}' has no snapshot hooks, so it can only have runtime image snapshots",
+                            #agent_type_name
+                        ));
+                    }
                     use golem_rust::agentic::snapshot_auto::SnapshotSaveFallback;
                     let helper = golem_rust::agentic::snapshot_auto::SaveHelper(self);
                     helper.snapshot_save()

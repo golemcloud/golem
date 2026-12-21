@@ -326,7 +326,8 @@ export type SnapshotKind = 'application' | 'runtime-image';
  * memory use; the host inline/blob threshold is not a snapshot size cap.
  */
 export type SnapshottingSpec<StateSchema extends StandardSchemaV1 = StandardSchemaV1> =
-  | SnapshotPolicy
+  | Exclude<SnapshotPolicy, object>
+  | (Extract<SnapshotPolicy, object> & { kind?: never })
   | { policy: SnapshotPolicy; kind: SnapshotKind; state?: never; multipart?: never }
   | { policy?: SnapshotPolicy; kind?: SnapshotKind; state: StateSchema; multipart?: never }
   | {
@@ -541,11 +542,13 @@ export function defineAgent<
           const policy = spec.snapshotting;
           const enabled = policy !== undefined && policy !== 'disabled';
           const hasStateSchema = typeof policy === 'object' && policy !== null && 'state' in policy;
+          // A periodic runtime image calls no hook, but the multipart form always needs both.
           const runtimeImage =
             typeof policy === 'object' &&
             policy !== null &&
             'kind' in policy &&
-            policy.kind === 'runtime-image';
+            policy.kind === 'runtime-image' &&
+            !('multipart' in policy);
           const hasCustomSnapshot = impl.snapshot !== undefined;
           if (
             hasCustomSnapshot &&
