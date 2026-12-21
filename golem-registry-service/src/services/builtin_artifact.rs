@@ -146,14 +146,7 @@ impl BuiltinArtifactResolver {
             cache_dir: config.resolved_cache_dir()?,
             sources: config.resolved_artifacts()?,
             client,
-            retries: RetryConfig {
-                // `get_delay` draws the jitter from `0..factor`, which is empty for zero.
-                max_jitter_factor: config
-                    .retries
-                    .max_jitter_factor
-                    .filter(|factor| *factor > 0.0),
-                ..config.retries.clone()
-            },
+            retries: config.retries.clone(),
             max_download_time: config.max_download_time,
             in_process_locks: Arc::new(Mutex::new(HashMap::new())),
             startup_progress,

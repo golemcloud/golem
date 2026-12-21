@@ -39,11 +39,13 @@ pub fn get_delay(config: &RetryConfig, attempts: u32) -> Option<Duration> {
             .saturating_mul(config.min_delay.as_millis() as u64);
 
         match config.max_jitter_factor {
-            Some(max_jitter_factor) => {
+            // `random_range` panics on an empty range, so a factor that is not positive, or
+            // not finite, means no jitter.
+            Some(max_jitter_factor) if max_jitter_factor > 0.0 && max_jitter_factor.is_finite() => {
                 let jitter_factor = rng().random_range(0.0f64..max_jitter_factor);
                 base_delay.saturating_add((base_delay as f64 * jitter_factor) as u64)
             }
-            None => base_delay,
+            _ => base_delay,
         }
     };
 
@@ -246,29 +248,38 @@ mod tests {
 
     #[test]
     pub fn get_delay_example_without_jitter() {
-        let config = RetryConfig {
-            max_attempts: 5,
-            min_delay: Duration::from_millis(100),
-            max_delay: Duration::from_secs(2),
-            multiplier: 2.0,
-            max_jitter_factor: None,
-        };
+        for max_jitter_factor in [
+            None,
+            Some(0.0),
+            Some(-0.1),
+            Some(f64::NAN),
+            Some(f64::INFINITY),
+        ] {
+            let config = RetryConfig {
+                max_attempts: 5,
+                min_delay: Duration::from_millis(100),
+                max_delay: Duration::from_secs(2),
+                multiplier: 2.0,
+                max_jitter_factor,
+            };
 
-        let mut delays: Vec<Duration> = Vec::new();
-        let mut attempts = 0;
+            let mut delays: Vec<Duration> = Vec::new();
+            let mut attempts = 0;
 
-        capture_delays(&config, &mut attempts, &mut delays);
+            capture_delays(&config, &mut attempts, &mut delays);
 
-        assert_eq!(attempts, 5);
-        assert_eq!(
-            delays,
-            vec![
-                Duration::from_millis(100), // after 1st attempt
-                Duration::from_millis(200), // after 2nd attempt
-                Duration::from_millis(400), // after 3rd attempt
-                Duration::from_millis(800), // after 4th attempt
-            ]
-        )
+            assert_eq!(attempts, 5);
+            assert_eq!(
+                delays,
+                vec![
+                    Duration::from_millis(100), // after 1st attempt
+                    Duration::from_millis(200), // after 2nd attempt
+                    Duration::from_millis(400), // after 3rd attempt
+                    Duration::from_millis(800), // after 4th attempt
+                ],
+                "{max_jitter_factor:?}"
+            )
+        }
     }
 
     #[test]
