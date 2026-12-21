@@ -86,6 +86,16 @@ The server default is disabled, so use `everyN(...)` or `periodic(...)` when per
 must actually occur. `everyN` accepts an integer from 1 through 65,535. Use `everyN(1)` when a
 recovery scenario must produce a snapshot after every successful invocation.
 
+### Snapshot Kind
+
+`kind` chooses what a periodic snapshot holds: `"application"` (the state that the strategy saves) or `"runtime-image"`. Without it, the server default applies, which is `"application"`. Pass `kind` to `Snapshot.define`, `Snapshot.custom` or `Snapshot.multipart`, or use `Snapshot.runtimeImage` for an agent with no snapshot strategy:
+
+```ts
+snapshotting: Snapshot.runtimeImage({ policy: Snapshot.policy.periodic("30 seconds") }),
+```
+
+With `runtime-image`, a periodic snapshot is an image of the agent's WebAssembly state, so periodic snapshots call no save or load hook and the agent needs none for them. **Manual snapshot-based updates still use save and load**, because an image restores only into the component revision that took it. An agent defined with `Snapshot.runtimeImage` has no strategy, so it cannot take a manual snapshot-based update; use `Snapshot.define({ schema, policy, kind: "runtime-image" })` when it must.
+
 ### State Rules
 
 - Use `Snapshot.ref<Saved>()` when state is a `Ref<Saved>` matching the snapshot schema.

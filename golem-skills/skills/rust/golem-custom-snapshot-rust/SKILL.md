@@ -43,6 +43,17 @@ The `snapshotting` attribute accepts these values:
 
 Snapshots are for durable actors only. An ephemeral actor takes no snapshots, and the SDK refuses an ephemeral actor definition whose `snapshotting` value is not disabled, with an error that names the actor.
 
+### Snapshot Kind
+
+`snapshot_kind` chooses what a periodic snapshot holds: `"application"` (the state that `save_snapshot` or the serde default returns) or `"runtime-image"`. Without it, the server default applies, which is `application`. It needs an enabled `snapshotting` value.
+
+```rust
+#[agent_definition(snapshotting = "periodic(30s)", snapshot_kind = "runtime-image")]
+pub trait ImageAgent { ... }
+```
+
+With `runtime-image`, a periodic snapshot is an image of the agent's WebAssembly state, so periodic snapshots call no save or load hook and the agent needs none for them. **Manual snapshot-based updates still use save and load**, because an image restores only into the component revision that took it. With `"runtime-image"` the agent struct does not need serde derives, and the generated JSON loader is not used: implement `save_snapshot` and `load_snapshot` if the agent takes manual snapshot-based updates.
+
 ```rust
 #[agent_definition(mount = "/periodic/{name}", snapshotting = "periodic(30s)")]
 pub trait PeriodicAgent { ... }

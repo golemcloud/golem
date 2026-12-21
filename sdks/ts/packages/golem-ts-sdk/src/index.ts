@@ -117,6 +117,7 @@ export type {
   AgentContext,
   IdRecord,
   InitContext,
+  SnapshotKind,
   SnapshotRestoreContext,
   SnapshotRestoreContextView,
   MethodsRecord,

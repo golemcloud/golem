@@ -60,6 +60,7 @@ pub(crate) fn expand_agent_definition(
         http_mount,
         snapshotting,
         snapshotting_enabled,
+        runtime_image_snapshots,
         serial,
         a2a,
     } = match parse_agent_definition_attributes(attrs, definition_kind) {
@@ -155,7 +156,8 @@ pub(crate) fn expand_agent_definition(
 
             let load_snapshot_item = get_load_snapshot_item();
             let save_snapshot_item = get_save_snapshot_item();
-            let auto_snapshot_item = get_auto_snapshot_item(snapshotting_enabled);
+            let auto_snapshot_item =
+                get_auto_snapshot_item(snapshotting_enabled, runtime_image_snapshots);
             let agent_type_name_item = get_agent_type_name_item(&type_name);
             let agent_implementation_annotation_item = get_agent_implementation_annotation_item();
 
@@ -280,8 +282,15 @@ fn get_load_snapshot_item() -> syn::TraitItem {
     }
 }
 
-fn get_auto_snapshot_item(enabled: bool) -> syn::TraitItem {
-    if enabled {
+fn get_auto_snapshot_item(enabled: bool, runtime_image: bool) -> syn::TraitItem {
+    if runtime_image {
+        syn::parse_quote! {
+            #[doc(hidden)]
+            fn __golem_auto_load_snapshot(_bytes: &[u8]) -> Result<Self, String> where Self: Sized {
+                Err("the agent takes runtime image snapshots and implements no load_snapshot hook".to_string())
+            }
+        }
+    } else if enabled {
         syn::parse_quote! {
             #[doc(hidden)]
             fn __golem_auto_load_snapshot(bytes: &[u8]) -> Result<Self, String>
@@ -1021,6 +1030,34 @@ mod tests {
             ),
         ] {
             let expanded = expand_a2a(attrs.clone());
+            assert!(
+                expanded.contains("compile_error") && expanded.contains(message),
+                "{attrs}: {expanded}"
+            );
+        }
+    }
+
+    #[test]
+    fn snapshot_kind_without_a_trigger_or_with_an_unknown_value_is_rejected() {
+        for (attrs, message) in [
+            (
+                quote! { snapshot_kind = "runtime-image" },
+                "snapshot_kind needs enabled snapshotting",
+            ),
+            (
+                quote! { snapshotting = "disabled", snapshot_kind = "application" },
+                "snapshot_kind needs enabled snapshotting",
+            ),
+            (
+                quote! { snapshotting = "enabled", snapshot_kind = "runtime_image" },
+                "invalid snapshot_kind value `runtime_image`",
+            ),
+            (
+                quote! { snapshotting = "enabled", snapshot_kind = "runtime-image", snapshot_kind = "application" },
+                "duplicate agent option",
+            ),
+        ] {
+            let expanded = expand(attrs.clone());
             assert!(
                 expanded.contains("compile_error") && expanded.contains(message),
                 "{attrs}: {expanded}"

@@ -55,6 +55,23 @@ trait PeriodicAgent extends BaseAgent { ... }
 trait BatchAgent extends BaseAgent { ... }
 ```
 
+### Snapshot Kind
+
+`snapshotKind` chooses what a periodic snapshot holds: `"application"` (the state that `Snapshotted[S]` or the
+custom hooks save) or `"runtime-image"` (an image of the agent's WebAssembly state). Without it, the server default
+applies, which is `application`. It needs enabled `snapshotting`.
+
+```scala
+import golem.runtime.SnapshotKind
+
+@agentDefinition(snapshotting = "periodic(30s)", snapshotKind = SnapshotKind.runtimeImage)
+trait ImageAgent extends BaseAgent { ... }
+```
+
+Periodic runtime image snapshots call no snapshot hook, so the implementation needs neither `Snapshotted[S]` nor
+`saveSnapshot`/`loadSnapshot` for them. Manual snapshot-based updates still use the hooks, because an image restores
+only into the component revision that took it.
+
 ---
 
 ## Automatic JSON Snapshotting with `Snapshotted[S]`

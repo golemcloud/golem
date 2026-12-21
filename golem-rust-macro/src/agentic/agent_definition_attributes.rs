@@ -27,6 +27,7 @@ pub struct AgentDefinitionAttributes {
     pub http_mount: Option<TokenStream>,
     pub snapshotting: TokenStream,
     pub snapshotting_enabled: bool,
+    pub runtime_image_snapshots: bool,
     pub serial: bool,
     pub a2a: Option<ParsedA2a>,
 }
@@ -50,10 +51,11 @@ pub fn parse_agent_definition_attributes(
         golem_rust::golem_agentic::golem::agent::common::AgentMode::Durable
     };
     let mut agent_is_durable = true;
-    let mut snapshotting = quote! {
+    let disabled_snapshotting = quote! {
         golem_rust::golem_agentic::golem::agent::common::Snapshotting::Disabled
     };
-    let mut snapshotting_enabled = false;
+    let mut snapshotting_trigger = None;
+    let mut snapshot_kind = None;
     let mut serial = true;
     let mut a2a = None;
     let mut http = ParsedHttpMount {
@@ -78,8 +80,9 @@ pub fn parse_agent_definition_attributes(
             agent_mode: mode,
             agent_is_durable,
             http_mount: None,
-            snapshotting,
-            snapshotting_enabled,
+            snapshotting: disabled_snapshotting,
+            snapshotting_enabled: false,
+            runtime_image_snapshots: false,
             serial,
             a2a,
         });
@@ -213,8 +216,7 @@ pub fn parse_agent_definition_attributes(
                     lit: Lit::Str(lit), ..
                 }) = &*assign.right
                 {
-                    snapshotting = parse_snapshotting_value(lit)?;
-                    snapshotting_enabled = lit.value() != "disabled";
+                    snapshotting_trigger = parse_snapshotting_value(lit)?;
                     continue;
                 } else {
                     return Err(Error::new_spanned(
@@ -223,9 +225,51 @@ pub fn parse_agent_definition_attributes(
                     ));
                 }
             }
+
+            if left.path.is_ident("snapshot_kind") {
+                if let Expr::Lit(ExprLit {
+                    lit: Lit::Str(lit), ..
+                }) = &*assign.right
+                {
+                    snapshot_kind = Some((lit.clone(), parse_snapshot_kind_value(lit)?));
+                    continue;
+                } else {
+                    return Err(Error::new_spanned(
+                        &assign.right,
+                        "snapshot_kind must be a string literal",
+                    ));
+                }
+            }
         }
         parse_http_expr(expr, &mut http)?;
     }
+
+    let snapshotting_enabled = snapshotting_trigger.is_some();
+    let runtime_image_snapshots =
+        matches!(&snapshot_kind, Some((lit, _)) if lit.value() == "runtime-image");
+    let snapshotting = match (snapshotting_trigger, snapshot_kind) {
+        (None, Some((lit, _))) => {
+            return Err(Error::new_spanned(
+                lit,
+                "snapshot_kind needs enabled snapshotting; declare a snapshotting trigger too",
+            ));
+        }
+        (None, None) => disabled_snapshotting,
+        (Some(trigger), kind) => {
+            let kind = match kind {
+                Some((_, kind)) => quote! { Some(#kind) },
+                None => quote! { None },
+            };
+            quote! {
+                golem_rust::golem_agentic::golem::agent::common::Snapshotting::Enabled(
+                    golem_rust::golem_agentic::golem::agent::common::EnabledSnapshotting {
+                        trigger: #trigger,
+                        kind: #kind,
+                    }
+                )
+            }
+        }
+    };
 
     let has_filesystem = !http.filesystem_bindings.is_empty();
     if http.agent_id_binding.is_some()
@@ -374,6 +418,7 @@ pub fn parse_agent_definition_attributes(
         http_mount: http_tokens,
         snapshotting,
         snapshotting_enabled,
+        runtime_image_snapshots,
         serial,
         a2a,
     })
@@ -813,7 +858,7 @@ fn parse_http_expr(expr: &Expr, out: &mut ParsedHttpMount) -> Result<(), Error> 
 
     Err(Error::new_spanned(
         expr,
-        "Unknown agent_definition parameter. Valid parameters are: name, mode, snapshotting, mount, agent_id, create_route, auth, phantom_agent, cors, webhook_suffix, static_files, filesystem_bindings, file_response_headers, openapi_provider_method",
+        "Unknown agent_definition parameter. Valid parameters are: name, mode, snapshotting, snapshot_kind, mount, agent_id, create_route, auth, phantom_agent, cors, webhook_suffix, static_files, filesystem_bindings, file_response_headers, openapi_provider_method",
     ))
 }
 
@@ -928,20 +973,12 @@ fn parse_file_mappings(expr: &Expr) -> Result<Vec<TokenStream>, Error> {
     }).collect()
 }
 
-fn parse_snapshotting_value(lit: &syn::LitStr) -> Result<TokenStream, Error> {
+fn parse_snapshotting_value(lit: &syn::LitStr) -> Result<Option<TokenStream>, Error> {
+    let config = quote! { golem_rust::golem_agentic::golem::agent::common::SnapshottingConfig };
     let value = lit.value();
     match value.as_str() {
-        "disabled" => Ok(quote! {
-            golem_rust::golem_agentic::golem::agent::common::Snapshotting::Disabled
-        }),
-        "enabled" => Ok(quote! {
-            golem_rust::golem_agentic::golem::agent::common::Snapshotting::Enabled(
-                golem_rust::golem_agentic::golem::agent::common::EnabledSnapshotting {
-                    trigger: golem_rust::golem_agentic::golem::agent::common::SnapshottingConfig::Default,
-                    kind: None,
-                }
-            )
-        }),
+        "disabled" => Ok(None),
+        "enabled" => Ok(Some(quote! { #config::Default })),
         other => {
             if let Some(inner) = other
                 .strip_prefix("periodic(")
@@ -954,14 +991,7 @@ fn parse_snapshotting_value(lit: &syn::LitStr) -> Result<TokenStream, Error> {
                     )
                 })?;
                 let nanos: u64 = duration.as_nanos() as u64;
-                Ok(quote! {
-                    golem_rust::golem_agentic::golem::agent::common::Snapshotting::Enabled(
-                        golem_rust::golem_agentic::golem::agent::common::EnabledSnapshotting {
-                            trigger: golem_rust::golem_agentic::golem::agent::common::SnapshottingConfig::Periodic(#nanos),
-                            kind: None,
-                        }
-                    )
-                })
+                Ok(Some(quote! { #config::Periodic(#nanos) }))
             } else if let Some(inner) = other
                 .strip_prefix("every(")
                 .and_then(|s| s.strip_suffix(')'))
@@ -972,14 +1002,7 @@ fn parse_snapshotting_value(lit: &syn::LitStr) -> Result<TokenStream, Error> {
                         format!("invalid count in every(`{}`), expected a u16 value", inner),
                     )
                 })?;
-                Ok(quote! {
-                    golem_rust::golem_agentic::golem::agent::common::Snapshotting::Enabled(
-                        golem_rust::golem_agentic::golem::agent::common::EnabledSnapshotting {
-                            trigger: golem_rust::golem_agentic::golem::agent::common::SnapshottingConfig::EveryNInvocation(#count),
-                            kind: None,
-                        }
-                    )
-                })
+                Ok(Some(quote! { #config::EveryNInvocation(#count) }))
             } else {
                 Err(Error::new_spanned(
                     lit,
@@ -990,6 +1013,20 @@ fn parse_snapshotting_value(lit: &syn::LitStr) -> Result<TokenStream, Error> {
                 ))
             }
         }
+    }
+}
+
+fn parse_snapshot_kind_value(lit: &syn::LitStr) -> Result<TokenStream, Error> {
+    let kind = quote! { golem_rust::golem_agentic::golem::agent::common::SnapshotKind };
+    match lit.value().as_str() {
+        "application" => Ok(quote! { #kind::Application }),
+        "runtime-image" => Ok(quote! { #kind::RuntimeImage }),
+        other => Err(Error::new_spanned(
+            lit,
+            format!(
+                "invalid snapshot_kind value `{other}`. Valid values are: application, runtime-image"
+            ),
+        )),
     }
 }
 

@@ -2141,6 +2141,85 @@ mod tests {
         }
     }
 
+    #[agent_definition(snapshotting = "periodic(5s)", snapshot_kind = "runtime-image")]
+    trait AgentSnapshottingRuntimeImage {
+        fn new(init: String) -> Self;
+        fn echo(&self, message: String) -> String;
+    }
+
+    // No serde derives: runtime image snapshots need no snapshot serialization.
+    struct AgentSnapshottingRuntimeImageImpl {
+        _id: String,
+    }
+
+    #[agent_implementation]
+    impl AgentSnapshottingRuntimeImage for AgentSnapshottingRuntimeImageImpl {
+        fn new(id: String) -> Self {
+            Self { _id: id }
+        }
+        fn echo(&self, message: String) -> String {
+            message
+        }
+    }
+
+    #[agent_definition(snapshot_kind = "application", snapshotting = "every(3)")]
+    trait AgentSnapshottingApplicationKind {
+        fn new(init: String) -> Self;
+        fn echo(&self, message: String) -> String;
+    }
+
+    #[derive(serde::Serialize, serde::Deserialize)]
+    struct AgentSnapshottingApplicationKindImpl {
+        _id: String,
+    }
+
+    #[agent_implementation]
+    impl AgentSnapshottingApplicationKind for AgentSnapshottingApplicationKindImpl {
+        fn new(id: String) -> Self {
+            Self { _id: id }
+        }
+        fn echo(&self, message: String) -> String {
+            message
+        }
+    }
+
+    #[test]
+    fn declared_snapshot_kind_reaches_the_agent_type() {
+        use golem_rust::agentic::get_all_agent_types;
+        use golem_rust::golem_agentic::golem::agent::common::SnapshotKind;
+
+        let agent_types = get_all_agent_types();
+        let snapshotting = |name: &str| {
+            agent_types
+                .iter()
+                .find(|a| a.type_name == name)
+                .unwrap_or_else(|| panic!("agent type {name} is not registered"))
+                .snapshotting
+        };
+
+        assert!(matches!(
+            snapshotting("AgentSnapshottingRuntimeImage"),
+            Snapshotting::Enabled(EnabledSnapshotting {
+                trigger: SnapshottingConfig::Periodic(5000000000),
+                kind: Some(SnapshotKind::RuntimeImage),
+            })
+        ));
+        assert!(matches!(
+            snapshotting("AgentSnapshottingApplicationKind"),
+            Snapshotting::Enabled(EnabledSnapshotting {
+                trigger: SnapshottingConfig::EveryNInvocation(3),
+                kind: Some(SnapshotKind::Application),
+            })
+        ));
+        assert!(matches!(
+            snapshotting("AgentSnapshottingPeriodic"),
+            Snapshotting::Enabled(EnabledSnapshotting {
+                trigger: SnapshottingConfig::Periodic(5000000000),
+                kind: None,
+            })
+        ));
+    }
+
     #[test]
     fn test_agent_snapshotting() {
         use golem_rust::agentic::get_all_agent_types;

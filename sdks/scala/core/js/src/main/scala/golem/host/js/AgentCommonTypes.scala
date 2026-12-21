@@ -402,17 +402,22 @@ object JsSnapshottingConfig {
 }
 
 /**
- * Snapshotting that is enabled: its trigger, and an unset snapshot kind, which
- * means the server default.
+ * Snapshotting that is enabled: its trigger, and its snapshot kind
+ * (`"application"` or `"runtime-image"`). An absent kind means the server
+ * default.
  */
 @js.native
 sealed trait JsEnabledSnapshotting extends js.Object {
   def trigger: JsSnapshottingConfig = js.native
+  def kind: js.UndefOr[String]      = js.native
 }
 
 object JsEnabledSnapshotting {
-  def apply(trigger: JsSnapshottingConfig): JsEnabledSnapshotting =
-    js.Dynamic.literal("trigger" -> trigger).asInstanceOf[JsEnabledSnapshotting]
+  def apply(trigger: JsSnapshottingConfig, kind: Option[String]): JsEnabledSnapshotting = {
+    val obj = js.Dynamic.literal("trigger" -> trigger)
+    kind.foreach(k => obj.updateDynamic("kind")(k))
+    obj.asInstanceOf[JsEnabledSnapshotting]
+  }
 }
 
 @js.native
@@ -429,6 +434,6 @@ object JsSnapshotting {
   def disabled: JsSnapshotting =
     JsShape.tagOnly[JsSnapshotting]("disabled")
 
-  def enabled(trigger: JsSnapshottingConfig): JsSnapshotting =
-    JsShape.tagged[JsSnapshotting]("enabled", JsEnabledSnapshotting(trigger))
+  def enabled(trigger: JsSnapshottingConfig, kind: Option[String]): JsSnapshotting =
+    JsShape.tagged[JsSnapshotting]("enabled", JsEnabledSnapshotting(trigger, kind))
 }
