@@ -2330,6 +2330,7 @@ impl RestHarness {
             input: Some(empty_constructor_parameters().try_into().unwrap()),
             mode: NativeToolInvocationMode::Await,
             schedule_at: None,
+            expected_fingerprint: None,
             env_overlay: Default::default(),
         }
     }
@@ -7443,6 +7444,7 @@ async fn unknown_agent_ids_require_environment_access_before_tag_resolution() {
                     .tool_target(
                         agent.environment_id,
                         Some(agent.agent_id),
+                        None,
                         &InvocationRequestKey::external(None, Some(&key)),
                         "weather",
                         &[],

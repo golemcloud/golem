@@ -283,7 +283,13 @@ pub enum PublicAgentTarget {
     deny_unknown_fields
 )]
 pub enum PublicNativeToolTarget {
-    Agent { agent_id: AgentId },
+    Agent {
+        agent_id: AgentId,
+        /// The incarnation that the invocation must run on. Another incarnation with the same
+        /// ID is not found.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_fingerprint: Option<AgentFingerprint>,
+    },
     Standalone {},
 }
 
@@ -1435,7 +1441,7 @@ fn validate_client_message(message: &PublicClientMessage) -> Result<(), PublicPr
                     "tool start names, command path segments, and idempotency key must not be empty",
                 ));
             }
-            if let PublicNativeToolTarget::Agent { agent_id } = target
+            if let PublicNativeToolTarget::Agent { agent_id, .. } = target
                 && (!agent_id.is_issued() || agent_id.type_id().is_none())
             {
                 return Err(PublicProtocolError::new(

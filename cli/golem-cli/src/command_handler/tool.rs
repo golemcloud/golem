@@ -482,6 +482,7 @@ impl ToolCommandHandler {
                 target: accepted.agent_id().map_or(public_target, |agent_id| {
                     PublicNativeToolTarget::Agent {
                         agent_id: *agent_id,
+                        expected_fingerprint: None,
                     }
                 }),
                 idempotency_key: accepted.id(),
@@ -631,6 +632,7 @@ impl ToolCommandHandler {
                     input,
                     mode,
                     schedule_at,
+                    expected_fingerprint: None,
                     env_overlay: Default::default(),
                 },
             )
@@ -880,6 +882,7 @@ pub(crate) fn public_target(owner: &ToolOwner) -> PublicNativeToolTarget {
     match &owner.agent_id {
         Some(agent_id) => PublicNativeToolTarget::Agent {
             agent_id: *agent_id,
+            expected_fingerprint: None,
         },
         None => PublicNativeToolTarget::Standalone {},
     }

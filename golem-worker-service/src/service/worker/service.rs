@@ -4572,9 +4572,12 @@ impl WorkerService {
         let env_name = EnvironmentName::try_from(start.environment)
             .map_err(WorkerServiceError::TypeChecker)?;
         let idempotency_key = IdempotencyKey::new(start.idempotency_key);
-        let agent_id = match start.target {
-            PublicNativeToolTarget::Agent { agent_id } => Some(agent_id),
-            PublicNativeToolTarget::Standalone {} => None,
+        let (agent_id, expected_fingerprint) = match start.target {
+            PublicNativeToolTarget::Agent {
+                agent_id,
+                expected_fingerprint,
+            } => (Some(agent_id), expected_fingerprint),
+            PublicNativeToolTarget::Standalone {} => (None, None),
         };
         let input_schema = start.input.graph;
         let value = decode_public_json_schema_value(
@@ -4598,6 +4601,7 @@ impl WorkerService {
             .tool_target(
                 start.environment_id,
                 agent_id,
+                expected_fingerprint,
                 &request_key,
                 &start.tool_name,
                 &start.command_path,

@@ -54,6 +54,7 @@ impl WorkerService {
         &self,
         environment_id: EnvironmentId,
         agent_id: Option<AgentId>,
+        expected_fingerprint: Option<AgentFingerprint>,
         request_key: &InvocationRequestKey,
         tool_name: &str,
         command_path: &[String],
@@ -85,7 +86,7 @@ impl WorkerService {
                 let agent = self
                     .managed_agent(
                         &OwnedAgentId::new(environment_id, &agent_id),
-                        None,
+                        expected_fingerprint,
                         auth,
                         &tool_access(
                             verb == AgentVerb::View,
@@ -133,6 +134,9 @@ impl WorkerService {
                     None,
                 ))
             }
+            None if expected_fingerprint.is_some() => Err(WorkerServiceError::TypeChecker(
+                "expected_fingerprint requires an agent_id target".to_string(),
+            )),
             None => {
                 let (target, identity, command_path, final_key, admitted_activation) = self
                     .standalone_tool_target(
@@ -218,6 +222,7 @@ impl WorkerService {
             .tool_target(
                 environment_id,
                 request.agent_id,
+                request.expected_fingerprint,
                 &request_key,
                 &request.tool_name,
                 &request.command_path,

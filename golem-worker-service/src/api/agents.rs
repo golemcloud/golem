@@ -671,6 +671,9 @@ pub struct NativeToolInvocationRequest {
     pub input: Option<ExternalTypedSchemaValue>,
     pub mode: NativeToolInvocationMode,
     pub schedule_at: Option<OpenApiTimestamp>,
+    /// The incarnation of the `agentId` agent that the invocation must run on. Another
+    /// incarnation with the same ID is not found. Only an `agentId` target takes it.
+    pub expected_fingerprint: Option<AgentFingerprint>,
     /// Environment variables for the invocation and every tool call it makes. They apply over
     /// the owner's `env` and never replace Golem's own variables.
     #[oai(default)]

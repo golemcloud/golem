@@ -8009,6 +8009,12 @@ components:
         scheduleAt:
           type: string
           format: date-time
+        expectedFingerprint:
+          type: string
+          format: uuid
+          description: |-
+            The incarnation of the `agentId` agent that the invocation must run on. Another
+            incarnation with the same ID is not found. Only an `agentId` target takes it.
         envOverlay:
           type: object
           description: |-
