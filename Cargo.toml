@@ -351,7 +351,7 @@ wasm-metadata = { version = "0.251.0", features = ["oci"] }
 wasm-rquickjs = { version = "0.5.8", features = ["optimize", "use-golem-wasmtime"] }
 wasmparser = "0.251.0"
 wasmprinter = "0.251.0"
-wasmtime = { version = "=50.0.1", features = ["component-model", "component-model-async", "component-model-bytes", "anyhow"] }
+wasmtime = { version = "=50.0.1", features = ["component-model", "component-model-async", "component-model-bytes", "anyhow", "snapshot"] }
 wasmtime-wasi = { version = "=50.0.1", default-features = false, features = ["p2", "p3"] }
 wasmtime-wasi-http = { version = "=50.0.1", features = ["p3"] }
 wat = "1.248.0"
@@ -366,10 +366,10 @@ x509-parser = "0.18.1"
 zstd = "0.13"
 
 [patch.crates-io]
-wasmtime = { git = "https://github.com/golemcloud/wasmtime.git", branch = "golem-wasmtime-v50.0.1-p3" }
-wasmtime-wasi = { git = "https://github.com/golemcloud/wasmtime.git", branch = "golem-wasmtime-v50.0.1-p3" }
-wasmtime-wasi-http = { git = "https://github.com/golemcloud/wasmtime.git", branch = "golem-wasmtime-v50.0.1-p3" }
-wasmtime-wizer = { git = "https://github.com/golemcloud/wasmtime.git", branch = "golem-wasmtime-v50.0.1-p3" }
+wasmtime = { git = "https://github.com/golemcloud/wasmtime.git", rev = "6a29657cc2b4070c9ef038046bb969f8344e4ec2" }
+wasmtime-wasi = { git = "https://github.com/golemcloud/wasmtime.git", rev = "6a29657cc2b4070c9ef038046bb969f8344e4ec2" }
+wasmtime-wasi-http = { git = "https://github.com/golemcloud/wasmtime.git", rev = "6a29657cc2b4070c9ef038046bb969f8344e4ec2" }
+wasmtime-wizer = { git = "https://github.com/golemcloud/wasmtime.git", rev = "6a29657cc2b4070c9ef038046bb969f8344e4ec2" }
 # Windows read-only metadata support on the fork's `fix-windows-permissions` branch.
 rustic_core = { git = "https://github.com/golemcloud/rustic_core", rev = "1b451593a0aa152438703d381fd718f47d4d2542" }
 
