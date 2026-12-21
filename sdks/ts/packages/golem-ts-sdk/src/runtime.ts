@@ -856,9 +856,20 @@ class ResolvedAgentImpl {
     const state = await validateSnapshotState(this.reg.snapshotStateSchema, ordinary, true);
     const encodedState = encodeSnapshotState(state);
 
-    const stateJson = new TextEncoder().encode(JSON.stringify(encodedState));
+    const stateJson = JSON.stringify(encodedState);
+    if (!this.customSnapshot) {
+      await validateSnapshotState(
+        this.reg.snapshotStateSchema,
+        decodeSnapshotState(JSON.parse(stateJson)),
+      );
+    }
     if (databaseParts.length === 0) {
-      return { kind: 'json', data: stateJson, mimeType: 'application/json', fileDatabases };
+      return {
+        kind: 'json',
+        data: new TextEncoder().encode(stateJson),
+        mimeType: 'application/json',
+        fileDatabases,
+      };
     }
     return { kind: 'multipart', state: encodedState, parts: databaseParts, fileDatabases };
   }
