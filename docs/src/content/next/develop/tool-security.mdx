@@ -34,7 +34,7 @@ A call succeeds only when the tool is both **exposed** and **authorized**:
 
 | Condition | Controlled by |
 | --- | --- |
-| The tool is visible to the agent | Component, environment, and agent tool bindings in `golem.yaml` |
+| The tool is visible to the agent | Caller declaration-name lists and environment defaults in `golem.yaml` |
 | The agent may invoke that command | A matching permission card in the agent's wallet |
 
 A binding does not grant authority, and a permission does not install a tool. This separation lets an operator expose a common catalog while granting each agent only the commands it needs. See [Tool authoring and lifecycle](/next/develop/tool-authoring) for bindings and [Application Manifest](/next/app-manifest) for the complete schema.
@@ -48,13 +48,13 @@ Permissions are opaque, host-maintained cards held in an agent's wallet. Two lay
 - A **tool grant** authorizes invocation of a command, including its command path, options, flags, and positionals.
 - A **resource grant** authorizes the operation the implementation performs, such as reading a filesystem path or acting on another agent.
 
-Authorizing `files read /reports/q3.csv` does not automatically authorize the underlying filesystem read. Conversely, filesystem authority alone does not authorize calling the tool. Tool and middleware instances act with the calling agent's wallet, narrowed by their binding; they do not receive independent ambient wallets.
+Authorizing `files read /reports/q3.csv` does not automatically authorize the underlying filesystem read. Conversely, filesystem authority alone does not authorize calling the tool. Hosted tool and middleware bodies use the hosting agent's wallet, subject to declaration policy. Standalone invocations use their accepted declaration activation.
 
 Cards can be derived, shared, revoked, and transferred, but derivation is attenuation-only: a child card can narrow authority and expiry, never broaden it. Runtime checks use the invocation's pinned wallet view so recovery and replay reproduce the same authorization decision.
 
 ### Tool permission patterns
 
-A permission has the form `tool(owner) @ recipient : invoke : pattern`. The owner identifies the tool in the **calling component's namespace**, not the component that implements the tool. In an initial card, for example, `tool(?component/git) @ ?agent : invoke : status` permits the agent to call its bound Git tool's `status` command.
+A permission has the form `tool(owner) @ recipient : invoke : pattern`. The owner identifies the declaration in the **environment's namespace**, independently of the component that implements the tool. In an initial card, for example, `tool(?env/git) @ ?agent : invoke : status` permits the agent to call the `git` declaration's `status` command. Guest code must also have `git` in its effective caller list.
 
 Tool patterns describe requirements, not an exact argv list:
 
@@ -88,13 +88,13 @@ The component's **WIT imports** are its structural capability declaration:
 - without the Golem agent host import, it cannot read agent configuration;
 - without the secret-reveal import, it cannot materialize secret plaintext.
 
-When an import is present, the host aliases the owning agent's corresponding view and may narrow it with tool or middleware binding policy. Current bindings can narrow configuration and secret-key access and allow or deny filesystem access. Path- and destination-specific authorization belongs to resource permissions; per-tool path and host binding allowlists are not currently available. A binding cannot grant access the agent did not have. The effective capability is always an intersection, never a union.
+When an import is present, the host aliases the owning agent's corresponding view and may narrow it with declaration or middleware policy. The declaration can narrow configuration and secret-key access and allow or deny filesystem access. Caller lists select names, not policy. Path- and destination-specific authorization belongs to resource permissions; per-tool path and host binding allowlists are not currently available. A declaration cannot grant access the agent did not have. The effective capability is always an intersection, never a union.
 
 This structural boundary complements middleware. Imports answer “can this component perform this class of effect at all?” Middleware and permission cards answer “may this invocation perform this particular operation?”
 
 ### Privileged host tools
 
-A host-native tool is the exception to WIT-import scoping because its implementation runs inside the host. It still uses the same typed metadata, permission checks, bindings, middleware chain, durable call model, streaming contract, and narrowing policy. Host implementation is not permission bypass: calls through Golem's configuration and resource helpers are checked against the effective agent scope.
+A host-native tool is the exception to WIT-import scoping because its implementation runs inside the host. Its protected, immutable release requires an explicit environment grant and tool declaration. Each declaration supplies shared configuration and reachability; aliases can select the same pinned implementation with different configuration. An alias cannot widen `configKeysReadable` beyond the host descriptor's readable scope. It still uses the same typed metadata, permission checks, bindings, middleware chain, durable call model, streaming contract, and narrowing policy. Host implementation is not permission bypass: calls through Golem's configuration and resource helpers are checked against the effective agent scope.
 
 ## Non-bypassable, durable middleware
 

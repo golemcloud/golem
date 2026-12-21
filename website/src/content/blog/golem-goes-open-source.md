@@ -1,5 +1,6 @@
 ---
 title: "Golem Goes Open Source"
+description: "Read the original announcement about releasing Golem’s source code and the roadmap the team set out for version 1.0."
 date: "2024-02-05"
 # date sourced from site-deploy timestamp "Mon Feb 05 2024" embedded in first wayback snapshot of post (web.archive.org/web/20240206092108/https://www.golem.cloud/post/golem-goes-open-source); related companion post "golem-goes-open-source-join-our-webinar-on-march-6th" announces a Mar 6 2024 webinar, consistent with an early-Feb publish date
 author: "John A. De Goes"

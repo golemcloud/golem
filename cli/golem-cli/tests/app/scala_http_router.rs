@@ -160,6 +160,10 @@ async fn test_scala_http_router_e2e() -> anyhow::Result<()> {
         formatdoc! {r#"
         manifestVersion: {version}
         app: scala-http-router
+        tools:
+          bash:
+            release: {{ account: builtin-tool-owner@golem.cloud, name: bash, version: "{bash_version}" }}
+            filesystemAccess: allowed
         environments:
           local:
             server: local
@@ -182,7 +186,7 @@ async fn test_scala_http_router_e2e() -> anyhow::Result<()> {
                   ScalaWebsite: {{}}
                   HttpDocuments: {{}}
                   ScalaCorpusRouter: {{}}
-    "#, version = versions::sdk::MANIFEST, port = ctx.custom_request_port()},
+    "#, version = versions::sdk::MANIFEST, port = ctx.custom_request_port(), bash_version = golem_common::model::tool::BUILTIN_BASH_TOOL_VERSION},
     )?;
     let output = ctx.cli([flag::YES, cmd::DEPLOY]).await;
     assert!(output.success_or_dump());

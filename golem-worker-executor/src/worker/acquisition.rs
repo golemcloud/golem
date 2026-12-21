@@ -479,7 +479,12 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         };
         let component = deps
             .component_service()
-            .get_metadata(owner.component_id, None)
+            .get_metadata(
+                owner.component_id.ok_or_else(|| {
+                    WorkerExecutorError::invalid_request("agent constructor requires a component")
+                })?,
+                None,
+            )
             .await?;
         let Some(agent_type) = component
             .metadata
@@ -1169,7 +1174,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             "worker_read_only_cache",
         );
 
-        let current_component = Arc::new(arc_swap::ArcSwap::from(initial_component.clone()));
+        let current_component = Arc::new(arc_swap::ArcSwapOption::from(initial_component.clone()));
 
         let last_known_status_detached = Arc::new(AtomicBool::new(false));
         let lost_shard = tokio::sync::watch::Sender::new(None);
@@ -1299,6 +1304,9 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             current_component,
             read_only_cache,
             read_only_cache_epoch: Arc::new(AtomicU64::new(0)),
+            agent_work_window: Arc::default(),
+            held_invocations: Arc::default(),
+            awaited_invocations: Arc::default(),
             read_only_misses: Arc::default(),
             external_reads: Arc::default(),
             durable_stream_producer: Arc::default(),
@@ -1342,10 +1350,12 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                     AgentInvocation::AgentInitialization {
                         idempotency_key,
                         input: agent_id.parameters.value().clone(),
+                        ancestors: create_request.ancestors.clone(),
                         invocation_context,
                         caller,
                     },
                     None,
+                    true,
                 )
                 .await?;
             let status = worker.state_actor.status().await;
@@ -1360,6 +1370,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                     idempotency_key,
                     status.invocation_results.change_generation(),
                     status.invocation_results.revert_generation(),
+                    None,
                     self.instance.clone().lock_owned().await,
                 )
                 .await?
@@ -1449,30 +1460,6 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         .map_err(WorkerExecutorError::from)?
         .ok_or_else(|| WorkerExecutorError::worker_not_found(owned_agent_id.agent_id()))?;
 
-        // Reconstruction is pinned to the revision and mode recorded by the Create entry.
-        let initial_component = this
-            .component_service()
-            .get_metadata(
-                component_id,
-                Some(initial_worker_metadata.last_known_status.component_revision),
-            )
-            .await?;
-        let current_status = Arc::new(arc_swap::ArcSwap::from_pointee(current_status));
-        let owner_context = match initial_worker_metadata.owner_kind {
-            OwnerKind::ComponentAgent => {
-                let agent = initial_worker_metadata
-                    .parse_agent_id(&initial_component.metadata)
-                    .map_err(WorkerExecutorError::invalid_request)?;
-                ResolvedOwnerContext::Agent(Box::new(agent))
-            }
-            kind => ResolvedOwnerContext::from_authoritative_kind(
-                kind,
-                &owned_agent_id.agent_id,
-                None,
-                &initial_component.metadata,
-            )
-            .map_err(WorkerExecutorError::invalid_request)?,
-        };
         if initial_worker_metadata.owner_kind == OwnerKind::StandaloneTool {
             let invocation = initial_worker_metadata
                 .standalone_tool
@@ -1482,30 +1469,90 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                         "standalone tool owner has no invocation identity",
                     )
                 })?;
-            let tool_type_id = owned_agent_id.agent_id.type_id().ok_or_else(|| {
-                WorkerExecutorError::invalid_request("standalone tool owner has a reserved tag")
-            })?;
+            invocation
+                .validate_owner(
+                    owned_agent_id.agent_id,
+                    owned_agent_id.environment_id,
+                    component_id,
+                )
+                .map_err(WorkerExecutorError::invalid_request)?;
             if agent_mode != AgentMode::Durable
-                || owned_agent_id.agent_id
-                    != AgentId::standalone_tool_invocation(
-                        owned_agent_id.environment_id,
-                        tool_type_id,
-                        invocation.invocation_id,
-                    )
+                || initial_worker_metadata.created_by != invocation.consumer.account_id
+                || invocation
+                    .executable_component()
+                    .is_some_and(|(_, revision)| {
+                        revision != initial_worker_metadata.last_known_status.component_revision
+                    })
             {
                 return Err(WorkerExecutorError::invalid_request(
-                    "invalid standalone tool owner identity or mode",
+                    "invalid standalone tool owner identity, mode, or executable revision",
                 ));
             }
         }
-        let ResolvedAgentProperties {
-            snapshot_policy, ..
-        } = resolve_agent_properties(
-            this,
-            &owner_context,
-            initial_worker_metadata.owner_kind,
-            &initial_component.metadata,
-        );
+
+        // Reconstruction is pinned to the revision and mode recorded by the Create entry.
+        let initial_component = match component_id {
+            Some(id) => Some(Arc::new(
+                this.component_service()
+                    .get_metadata(
+                        id,
+                        Some(initial_worker_metadata.last_known_status.component_revision),
+                    )
+                    .await?,
+            )),
+            None if initial_worker_metadata.owner_kind == OwnerKind::StandaloneTool => None,
+            None => {
+                return Err(WorkerExecutorError::invalid_request(
+                    "component owner has no executable",
+                ));
+            }
+        };
+        let current_status = Arc::new(arc_swap::ArcSwap::from_pointee(current_status));
+        let owner_context = match initial_worker_metadata.owner_kind {
+            OwnerKind::ComponentAgent => {
+                let agent = initial_worker_metadata
+                    .parse_agent_id(
+                        &initial_component
+                            .as_ref()
+                            .ok_or_else(|| {
+                                WorkerExecutorError::invalid_request(
+                                    "component agent has no executable",
+                                )
+                            })?
+                            .metadata,
+                    )
+                    .map_err(WorkerExecutorError::invalid_request)?;
+                ResolvedOwnerContext::Agent(Box::new(agent))
+            }
+            OwnerKind::StandaloneTool => ResolvedOwnerContext::StandaloneTool(
+                initial_worker_metadata
+                    .standalone_tool
+                    .clone()
+                    .ok_or_else(|| {
+                        WorkerExecutorError::invalid_request(
+                            "standalone owner has no accepted activation",
+                        )
+                    })?,
+            ),
+            kind => ResolvedOwnerContext::from_authoritative_kind(
+                kind,
+                &owned_agent_id.agent_id,
+                None,
+                &initial_component
+                    .as_ref()
+                    .ok_or_else(|| {
+                        WorkerExecutorError::invalid_request("component owner has no executable")
+                    })?
+                    .metadata,
+            )
+            .map_err(WorkerExecutorError::invalid_request)?,
+        };
+        let snapshot_policy = match &initial_component {
+            Some(component) if initial_worker_metadata.owner_kind != OwnerKind::StandaloneTool => {
+                resolve_agent_properties(this, &owner_context, &component.metadata).snapshot_policy
+            }
+            _ => SnapshotPolicy::Disabled,
+        };
         let execution_status = Arc::new(std::sync::RwLock::new(ExecutionStatus::Suspended {
             agent_mode,
             timestamp: Timestamp::now_utc(),
@@ -1532,7 +1579,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             owner_context,
             snapshot_policy,
             oplog,
-            initial_component: Arc::new(initial_component),
+            initial_component,
             reconstructed_ephemeral: agent_mode == AgentMode::Ephemeral,
             newly_created: false,
         })
@@ -1598,24 +1645,73 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                     );
                 };
                 let component_id = new_owner.component_id;
-                let component = this
-                    .component_service()
-                    .get_metadata(component_id, component_revision)
-                    .await?;
+                let component_revision = if owner_kind == OwnerKind::StandaloneTool {
+                    let accepted = new_owner.standalone_tool.as_ref().ok_or_else(|| {
+                        WorkerExecutorError::invalid_request(
+                            "standalone creation requires an accepted activation",
+                        )
+                    })?;
+                    accepted
+                        .validate_owner(
+                            owned_agent_id.agent_id,
+                            owned_agent_id.environment_id,
+                            component_id,
+                        )
+                        .map_err(WorkerExecutorError::invalid_request)?;
+                    accepted
+                        .executable_component()
+                        .map(|(_, revision)| revision)
+                } else {
+                    component_revision
+                };
+                let component = match component_id {
+                    Some(id) => Some(
+                        this.component_service()
+                            .get_metadata(id, component_revision)
+                            .await?,
+                    ),
+                    None if owner_kind == OwnerKind::StandaloneTool => None,
+                    None => {
+                        return Err(WorkerExecutorError::invalid_request(
+                            "component owner has no executable",
+                        )
+                        .into());
+                    }
+                };
 
-                let owner_context = ResolvedOwnerContext::from_authoritative_kind(
-                    owner_kind,
-                    &owned_agent_id.agent_id,
-                    new_owner.constructor.clone(),
-                    &component.metadata,
-                )
-                .map_err(WorkerExecutorError::invalid_request)?;
+                let owner_context = if owner_kind == OwnerKind::StandaloneTool {
+                    let accepted = new_owner.standalone_tool.as_ref().ok_or_else(|| {
+                        WorkerExecutorError::invalid_request(
+                            "standalone creation requires an accepted activation",
+                        )
+                    })?;
+                    ResolvedOwnerContext::StandaloneTool(accepted.clone())
+                } else {
+                    ResolvedOwnerContext::from_authoritative_kind(
+                        owner_kind,
+                        &owned_agent_id.agent_id,
+                        new_owner.constructor.clone(),
+                        &component
+                            .as_ref()
+                            .ok_or_else(|| {
+                                WorkerExecutorError::invalid_request(
+                                    "component owner has no executable",
+                                )
+                            })?
+                            .metadata,
+                    )
+                    .map_err(WorkerExecutorError::invalid_request)?
+                };
                 if let Some(constructor) = owner_context.agent() {
                     constructor
                         .validate_restrictions()
                         .map_err(WorkerExecutorError::invalid_request)?;
                 }
-                if component.environment_id != owned_agent_id.environment_id {
+                if owner_kind != OwnerKind::StandaloneTool
+                    && component.as_ref().is_some_and(|component| {
+                        component.environment_id != owned_agent_id.environment_id
+                    })
+                {
                     return Err(WorkerExecutorError::invalid_request(
                         "owner environment does not match the component environment",
                     )
@@ -1631,7 +1727,14 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                     })?;
                     crate::worker::invocation::validate_fresh_invocation(
                         invocation,
-                        &component.metadata,
+                        &component
+                            .as_ref()
+                            .ok_or_else(|| {
+                                WorkerExecutorError::invalid_request(
+                                    "component agent has no executable",
+                                )
+                            })?
+                            .metadata,
                         &owner_context,
                     )
                     .map_err(ConstructionError::RequestRejected)?;
@@ -1641,13 +1744,23 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 let ResolvedAgentProperties {
                     agent_mode,
                     snapshot_policy,
-                } = resolve_agent_properties(this, &owner_context, owner_kind, &component.metadata);
+                } = match &component {
+                    Some(component) => {
+                        resolve_agent_properties(this, &owner_context, &component.metadata)
+                    }
+                    None => ResolvedAgentProperties {
+                        agent_mode: AgentMode::Durable,
+                        snapshot_policy: SnapshotPolicy::Disabled,
+                    },
+                };
 
                 let execution_status = ExecutionStatus::Suspended {
                     agent_mode,
                     timestamp: Timestamp::now_utc(),
                 };
 
+                if owner_kind != OwnerKind::StandaloneTool
+                    && let Some(component) = &component
                 {
                     // The actual checks are performed in the DurableWorkerCtx on secret access.
                     // This is just to fail early with a nicer error.
@@ -1658,15 +1771,29 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                     ensure_required_agent_secrets_are_configured(
                         &agent_secrets,
                         agent_id.as_ref(),
-                        &component,
+                        component,
                     )?
                 };
 
-                let initial_agent_config = parse_worker_creation_agent_config(
-                    worker_agent_config,
-                    agent_id.as_ref(),
-                    &component,
-                )?;
+                let initial_agent_config = if owner_kind == OwnerKind::StandaloneTool {
+                    if !worker_agent_config.is_empty() {
+                        return Err(WorkerExecutorError::invalid_request(
+                            "standalone owner cannot have agent config",
+                        )
+                        .into());
+                    }
+                    Vec::new()
+                } else {
+                    parse_worker_creation_agent_config(
+                        worker_agent_config,
+                        agent_id.as_ref(),
+                        component.as_ref().ok_or_else(|| {
+                            WorkerExecutorError::invalid_request(
+                                "component owner has no executable",
+                            )
+                        })?,
+                    )?
+                };
                 // Store only the per-worker env overrides. Agent-type defaults are applied
                 // at runtime in get_environment
                 let worker_env: Vec<(String, String)> = worker_env.unwrap_or_default();
@@ -1680,6 +1807,12 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                         .collect()
                 } else {
                     component
+                        .as_ref()
+                        .ok_or_else(|| {
+                            WorkerExecutorError::invalid_request(
+                                "component owner has no executable",
+                            )
+                        })?
                         .metadata
                         .owner_plugins(owner_kind, agent_id.as_ref().map(|agent| &agent.agent_type))
                         .unwrap_or_default()
@@ -1696,17 +1829,30 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 });
                 // Note: Keep this in sync with the logic in crate::services::worker::WorkerService::get
                 let initial_status = AgentStatusRecord {
-                    component_revision: component.revision,
-                    component_revision_for_replay: component.revision,
+                    agent_id: Some(owned_agent_id.agent_id),
+                    component_revision: component
+                        .as_ref()
+                        .map(|component| component.revision)
+                        .unwrap_or(ComponentRevision::INITIAL),
+                    component_revision_for_replay: component
+                        .as_ref()
+                        .map(|component| component.revision)
+                        .unwrap_or(ComponentRevision::INITIAL),
                     component_size: if host_primary {
                         0
                     } else {
-                        component.component_size
+                        component
+                            .as_ref()
+                            .map(|component| component.component_size)
+                            .unwrap_or(0)
                     },
                     total_linear_memory_size: if host_primary {
                         0
                     } else {
-                        component.metadata.initial_linear_memory_bytes()
+                        component
+                            .as_ref()
+                            .map(|component| component.metadata.initial_linear_memory_bytes())
+                            .unwrap_or(0)
                     },
                     active_plugins,
                     invocation_results: this.config().invocation_results.membership(),
@@ -1718,9 +1864,19 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                     ..Default::default()
                 };
 
-                // The agent belongs to the component's owning account, not the caller's, for
-                // metric attribution and quota enforcement. Its environment is part of its ID
-                // and was checked against the component above.
+                let (created_by, created_by_email) = if let Some(accepted) =
+                    &new_owner.standalone_tool
+                {
+                    (
+                        accepted.consumer.account_id,
+                        accepted.consumer.account_email.clone(),
+                    )
+                } else {
+                    let component = component.as_ref().ok_or_else(|| {
+                        WorkerExecutorError::invalid_request("component owner has no executable")
+                    })?;
+                    (component.account_id, component.account_email.clone())
+                };
 
                 let initial_worker_metadata = AgentMetadata {
                     agent_id: owned_agent_id.agent_id(),
@@ -1735,9 +1891,9 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                     owner_kind,
                     env: worker_env,
                     config: initial_agent_config,
-                    environment_id: component.environment_id,
-                    created_by: component.account_id,
-                    created_by_email: component.account_email.clone(),
+                    environment_id: owned_agent_id.environment_id,
+                    created_by,
+                    created_by_email,
                     created_at,
                     parent,
                     last_known_status: initial_status.clone(),
@@ -1846,7 +2002,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                     owner_context,
                     snapshot_policy,
                     oplog,
-                    initial_component: Arc::new(component),
+                    initial_component: component.map(Arc::new),
                     reconstructed_ephemeral: false,
                     newly_created: true,
                 })
@@ -1858,10 +2014,13 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
 pub(in crate::worker) fn resolve_agent_properties<T: HasConfig>(
     deps: &T,
     owner_context: &ResolvedOwnerContext,
-    owner_kind: OwnerKind,
     metadata: &golem_common::model::component_metadata::ComponentMetadata,
 ) -> ResolvedAgentProperties {
     match owner_context {
+        ResolvedOwnerContext::StandaloneTool(_) => ResolvedAgentProperties {
+            agent_mode: AgentMode::Durable,
+            snapshot_policy: SnapshotPolicy::Disabled,
+        },
         ResolvedOwnerContext::Agent(agent_id) => {
             let agent_type = metadata
                 .find_agent_type_by_name_ref(&agent_id.agent_type)
@@ -1875,14 +2034,6 @@ pub(in crate::worker) fn resolve_agent_properties<T: HasConfig>(
                 snapshot_policy: snapshot_policy_of_mode(agent_type.mode, configured_policy),
             }
         }
-        ResolvedOwnerContext::ComponentBaseline => ResolvedAgentProperties {
-            agent_mode: if owner_kind == OwnerKind::StandaloneTool {
-                AgentMode::Durable
-            } else {
-                AgentMode::Ephemeral
-            },
-            snapshot_policy: SnapshotPolicy::Disabled,
-        },
         ResolvedOwnerContext::OplogProcessor => ResolvedAgentProperties {
             agent_mode: AgentMode::Durable,
             snapshot_policy: if metadata.has_save_snapshot() && metadata.has_load_snapshot() {

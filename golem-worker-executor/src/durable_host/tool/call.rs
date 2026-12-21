@@ -15,23 +15,23 @@
 use super::ToolAccess;
 use super::{
     AcceptedToolCall, Accessor, AccountEmail, AgentEntity, ApplicationName, Arc, AtomicBool,
-    ClassifiedHostError, ComponentName, DurableWorkerCtx, EntityCallMode,
-    EntityInvocationDescriptor, EntityInvocationDurability, EntityInvocationKeyContext,
-    EntityInvocationPlanReference, EnvOverlay, EnvironmentName, GolemSpecificWasmTrap,
-    GuestCallSettlementError, HasSelf, HostFailureKind, HostRequestGolemToolInvocationRejected,
-    ModelTypedSchemaValue, NamedToolErrorSchema, NativeToolTask, Ordering, PreparedToolCall,
-    ResolvedOwnerContext, Resource, SchemaType, SerializableToolError, SerializableToolRpcError,
-    StoreContextMut, Tool, ToolActivationOutcome, ToolActivationSnapshot, ToolBindingOwner,
-    ToolCallDispatch, ToolCallPreparation, ToolCallStdin, ToolCallTarget, ToolDiscoveryError,
-    ToolInputDecodeFailure, ToolInvocationAttempt, ToolInvocationDescriptor,
-    ToolInvocationReplayOutcome, ToolInvokeResponse, ToolName, ToolOutputContract, ToolOutputEntry,
-    ToolOwnerPattern, ToolRpcEntry, ToolRpcOwnerContext, ToolStdinEntry, TypedSchemaValue,
-    UnderlyingToolEntry, WorkerCtx, WorkerExecutorError, admit_tool_response_secret_holds, anyhow,
-    authorize_live_permissions_at_serialized_access, classify_tool_discovery_error,
-    cleanup_failed_tool_dispatch, close_stdin, decode_tool_terminal, decode_typed_tool_value,
-    durability, join_or_park_at_runtime_shutdown, mcp, observe_tool_invoke_plans, oneshot,
-    operation, record_tool_rejection_access, reject_output, resolve_tool_command,
-    run_guest_call_settled, spawn_tool_execution, tool_target, validate_stream_attachments,
+    ClassifiedHostError, DurableWorkerCtx, EntityCallMode, EntityInvocationDescriptor,
+    EntityInvocationDurability, EntityInvocationKeyContext, EntityInvocationPlanReference,
+    EnvOverlay, EnvironmentName, GolemSpecificWasmTrap, GuestCallSettlementError, HasSelf,
+    HostFailureKind, HostRequestGolemToolInvocationRejected, ModelTypedSchemaValue,
+    NamedToolErrorSchema, NativeToolTask, Ordering, PreparedToolCall, Resource, SchemaType,
+    SerializableToolError, SerializableToolRpcError, StoreContextMut, Tool, ToolActivationOutcome,
+    ToolActivationSnapshot, ToolBindingOwner, ToolCallDispatch, ToolCallPreparation, ToolCallStdin,
+    ToolCallTarget, ToolDiscoveryError, ToolInputDecodeFailure, ToolInvocationAttempt,
+    ToolInvocationDescriptor, ToolInvocationReplayOutcome, ToolInvokeResponse, ToolName,
+    ToolOutputContract, ToolOutputEntry, ToolOwnerPattern, ToolRpcEntry, ToolRpcOwnerContext,
+    ToolStdinEntry, TypedSchemaValue, UnderlyingToolEntry, WorkerCtx, WorkerExecutorError,
+    admit_tool_response_secret_holds, anyhow, authorize_live_permissions_at_serialized_access,
+    classify_tool_discovery_error, cleanup_failed_tool_dispatch, close_stdin, decode_tool_terminal,
+    decode_typed_tool_value, durability, join_or_park_at_runtime_shutdown, mcp,
+    observe_tool_invoke_plans, oneshot, operation, record_tool_rejection_access, reject_output,
+    resolve_tool_command, run_guest_call_settled, spawn_tool_execution, tool_target,
+    validate_stream_attachments,
 };
 use golem_common::model::caller::Caller;
 
@@ -72,14 +72,12 @@ pub(super) fn caller_tool_owner(
     account: &AccountEmail,
     application: &ApplicationName,
     environment: &EnvironmentName,
-    component: &ComponentName,
     tool_name: &ToolName,
 ) -> ToolOwnerPattern {
     ToolOwnerPattern::Tool {
         account: account.clone(),
         application: application.clone(),
         environment: environment.clone(),
-        component: component.clone(),
         tool: tool_name.to_string(),
     }
 }
@@ -291,16 +289,50 @@ pub async fn resolve_tool_activation<Ctx: WorkerCtx>(
     )
     .await
     .map_err(ToolDiscoveryError::Retrieval)?;
-    let (service, owner) = accessor.with_tool(|mut access| {
+    let (service, consumer, standalone) = accessor.with_tool(|mut access| {
         let ctx = access.get();
         (
             ctx.state.environment_state_service.clone(),
-            ctx.owner_component_metadata().clone(),
+            ctx.owner_environment_identity().clone(),
+            ctx.standalone_tool_pin(),
         )
     });
-    let deployment = service
-        .get_live_tool_deployment_state(rpc.owner.owner_id.environment_id, owner.id, owner.revision)
-        .await?;
+    let deployment = if let Some(pin) = standalone {
+        if !pin
+            .activation
+            .registered_tool
+            .configuration
+            .tools
+            .contains(&rpc.tool_name)
+        {
+            return Ok(ToolActivationOutcome::NotBound);
+        }
+        let deployment = service
+            .get_current_tool_deployment_state(rpc.owner.owner_id.environment_id)
+            .await?;
+        let Some(deployment) = deployment else {
+            return Ok(ToolActivationOutcome::NotRegistered);
+        };
+        return deployment
+            .declaration_activation(&rpc.tool_name, binding_owner)
+            .map(|activation| {
+                activation
+                    .map(|activation| ToolActivationOutcome::Ready(Box::new(activation)))
+                    .unwrap_or(ToolActivationOutcome::NotRegistered)
+            })
+            .map_err(|details| ToolDiscoveryError::InconsistentSnapshot { details });
+    } else {
+        let owner = accessor
+            .with_tool(|mut access| access.get().require_owner_component_metadata().cloned())
+            .map_err(ToolDiscoveryError::Retrieval)?;
+        service
+            .get_live_tool_deployment_state(
+                rpc.owner.owner_id.environment_id,
+                owner.id,
+                owner.revision,
+            )
+            .await?
+    };
     let fixed =
         get_tool_activation_from_deployment(deployment.as_deref(), binding_owner, &rpc.tool_name)?;
     if !matches!(fixed, ToolActivationOutcome::NotRegistered) {
@@ -343,7 +375,7 @@ pub async fn resolve_tool_activation<Ctx: WorkerCtx>(
                     observation.protocol_version,
                     tool,
                     &deployment,
-                    &owner,
+                    &consumer,
                     &binding_owner,
                 )
                 .map(|activation| ToolActivationOutcome::Ready(Box::new(activation)))
@@ -383,6 +415,8 @@ pub async fn prepare_tool_call<Ctx: WorkerCtx>(
         attempt_ordinal,
         invocation_id: _,
     } = attempt;
+    let externally_admitted =
+        pinned_activation.is_some() && matches!(&target, ToolCallTarget::Ambient(_));
     let tool_name = target.tool_name()?;
     let input = match input {
         Ok(input) => input,
@@ -430,19 +464,8 @@ pub async fn prepare_tool_call<Ctx: WorkerCtx>(
 
     let (effective_definition, activation, plan) = match &target {
         ToolCallTarget::Ambient(rpc) => {
-            let binding_owner = accessor.with_tool(|mut access| {
-                let state = access.get();
-                let component = state.owner_component_metadata();
-                match state.owner_context() {
-                    ResolvedOwnerContext::Agent(agent) => ToolBindingOwner::AgentType {
-                        agent_type_name: agent.agent_type.clone(),
-                    },
-                    ResolvedOwnerContext::ComponentBaseline
-                    | ResolvedOwnerContext::OplogProcessor => ToolBindingOwner::ComponentBaseline {
-                        component_id: component.id,
-                    },
-                }
-            });
+            let binding_owner =
+                accessor.with_tool(|mut access| access.get().tool_binding_owner())?;
             let activation_snapshot = if let Some(activation) = pinned_activation {
                 (*activation).clone()
             } else {
@@ -587,16 +610,14 @@ pub async fn prepare_tool_call<Ctx: WorkerCtx>(
         }
     };
 
-    // Every live admission is authorized, including middleware `Underlying` calls: the
-    // capability only makes the next layer reachable, so the command and arguments that layer
-    // receives after boundary projection must also be permitted under the logical tool name.
+    // External roots carry their admitted activation; body authority does not need self-Invoke.
+    // Guest and Underlying calls still require authority for the projected command and arguments.
     let permission_target = accessor.with_tool(|mut access| {
-        let component = access.get().owner_component_metadata();
+        let consumer = access.get().owner_environment_identity();
         let owner = caller_tool_owner(
-            &component.account_email,
-            &component.application_name,
-            &component.environment_name,
-            &component.component_name,
+            &consumer.account_email,
+            &consumer.application_name,
+            &consumer.environment_name,
             &tool_name,
         );
         let command_path = command_path.iter().map(String::as_str).collect::<Vec<_>>();
@@ -625,28 +646,32 @@ pub async fn prepare_tool_call<Ctx: WorkerCtx>(
             ));
         }
     };
-    let permit = match authorize_live_permissions_at_serialized_access(
-        accessor,
-        accessor.getter(),
-        &[permission_target],
-    )
-    .await?
-    {
-        Ok(permit) => permit,
-        Err(error) => {
-            return Ok(rejected_tool_call(
-                &tool_name,
-                attempt_ordinal,
-                &command_path,
-                Some(input),
-                None,
-                has_stdin,
-                stdout_requested,
-                stderr_requested,
-                call_mode,
-                SerializableToolRpcError::Denied(error.to_string()),
-                stdin,
-            ));
+    let permit = if externally_admitted {
+        None
+    } else {
+        match authorize_live_permissions_at_serialized_access(
+            accessor,
+            accessor.getter(),
+            &[permission_target],
+        )
+        .await?
+        {
+            Ok(permit) => Some(permit),
+            Err(error) => {
+                return Ok(rejected_tool_call(
+                    &tool_name,
+                    attempt_ordinal,
+                    &command_path,
+                    Some(input),
+                    None,
+                    has_stdin,
+                    stdout_requested,
+                    stderr_requested,
+                    call_mode,
+                    SerializableToolRpcError::Denied(error.to_string()),
+                    stdin,
+                ));
+            }
         }
     };
 
@@ -864,7 +889,7 @@ where
             ToolCallTarget::Ambient(_) => ctx.outgoing_caller(),
             ToolCallTarget::Underlying(_) => ctx.invocation_caller(),
         }
-    });
+    })?;
     let attempt = read_tool_attempt(accessor, target, input)?;
     dispatch_tool_attempt(
         accessor,

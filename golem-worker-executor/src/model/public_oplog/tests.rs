@@ -52,7 +52,7 @@ use golem_common::model::oplog::{
     HostResponseP3SocketsUdpReceive, HostResponseP3SocketsUdpSend, HostResponseSecretRevealed,
     HostStreamKind, LogLevel, OplogPayload,
 };
-use golem_common::model::oplog::{OplogCursor, OplogScanAllowance};
+use golem_common::model::oplog::{OplogCursor, OplogRevisionScan, OplogScanAllowance};
 use golem_common::model::regions::OplogRegion;
 use golem_common::model::tool::{
     CompiledToolBinding, SecretKeyScope, ToolFilesystemAccess, ToolName, ToolProvisionConfig,
@@ -696,7 +696,7 @@ fn make_agent_metadata(
 ) -> AgentMetadata {
     AgentMetadata {
         standalone_tool: None,
-        component_id: test_component_id(),
+        component_id: Some(test_component_id()),
         agent_type_name: None,
         canonical_key: None,
         agent_id,
@@ -1220,6 +1220,7 @@ fn test_entity_activation(entity: &AgentEntity) -> EntityActivation {
     let executable = ExecutableTarget::new(component_id, component_revision);
     let policy = match entity {
         AgentEntity::Tool(tool_name) => EntityActivationPolicy::Tool {
+            implementation_name: tool_name.clone(),
             provision: ToolProvisionConfig::default(),
             mcp_import: None,
             binding: Box::new(CompiledToolBinding {
@@ -3436,8 +3437,8 @@ async fn secret_disguise_public_result_redacts_the_stand_in() {
     let json = serde_json::to_string(&public).unwrap();
     assert!(!json.contains(&stand_in));
     assert!(json.contains("‹secret service.token›"));
-    assert!(public.matches(&Query::parse("service").unwrap()));
-    assert!(!public.matches(&Query::parse(&stand_in).unwrap()));
+    assert!(public.matches(&CompiledQuery::parse("service").unwrap()));
+    assert!(!public.matches(&CompiledQuery::parse(&stand_in).unwrap()));
     let PublicOplogEntry::End(end) = public else {
         unreachable!()
     };
@@ -3483,8 +3484,8 @@ async fn secret_disguise_public_result_redacts_the_stand_in() {
     let json = serde_json::to_string(&public).unwrap();
     assert!(!json.contains(&stand_in));
     assert!(json.contains("‹secret service.token›"));
-    assert!(public.matches(&Query::parse("service").unwrap()));
-    assert!(!public.matches(&Query::parse(&stand_in).unwrap()));
+    assert!(public.matches(&CompiledQuery::parse("service").unwrap()));
+    assert!(!public.matches(&CompiledQuery::parse(&stand_in).unwrap()));
     let proto: golem_api_grpc::proto::golem::worker::OplogEntry =
         public.clone().try_into().unwrap();
     assert_eq!(PublicOplogEntry::try_from(proto).unwrap(), public);
@@ -3985,8 +3986,11 @@ async fn pending_and_started_methods_expose_original_input_without_component_met
         context.trace_id.clone(),
         context.trace_states.clone(),
         context.to_oplog_data(),
+        Default::default(),
+        true,
     );
     let started = OplogEntry::AgentInvocationStarted {
+        ancestors: Default::default(),
         timestamp: Timestamp::now_utc(),
         invocation_id: key,
         operation: Box::new(operation),
@@ -4376,7 +4380,7 @@ async fn an_oplog_search_returns_at_most_count_matches_and_resumes_after_the_las
     );
 
     // A guest search has the same limit, and still reads no entry after its pinned end.
-    let query = Query::parse("needle").unwrap();
+    let query = CompiledQuery::parse("needle").unwrap();
     let guest = async |from: OplogIndex| {
         search_public_oplog(
             Arc::new(PanicComponentService),
@@ -4460,6 +4464,249 @@ async fn component_revision_lookup_reads_past_its_batch_size() {
     assert_eq!(
         revision_at(OplogIndex::NONE).await.unwrap(),
         ComponentRevision::INITIAL
+    );
+}
+
+/// A revision scan with a small allowance stops where it spent it, and a scan that continues from
+/// that progress charges only the entries after it. The scans together charge each entry before
+/// the target once, and give the revision that an unlimited scan gives. A progress after the
+/// target is an invalid request.
+#[test]
+async fn a_revision_scan_continues_where_its_allowance_ended() {
+    let (oplog_service, owned_agent_id, oplog) = open_test_oplog("revision-scan-resume").await;
+    let mut indices = Vec::new();
+    for i in 0..600 {
+        let entry = if i == 300 {
+            OplogEntry::SuccessfulUpdate {
+                timestamp: Timestamp::now_utc(),
+                target_revision: ComponentRevision::new(5).unwrap(),
+                new_component_size: 100,
+                new_total_linear_memory_size: None,
+                new_active_plugins: HashSet::new(),
+                snapshot_assisted_details: None,
+                bootstrap: None,
+            }
+        } else {
+            log_entry(0)
+        };
+        indices.push(oplog.add(entry).await.unwrap());
+    }
+    oplog.commit(CommitLevel::Always).await.unwrap();
+    let target = indices[599];
+    let oplog_service: Arc<dyn OplogService> = oplog_service;
+    let scan = |resume| {
+        scan_component_revision_within(
+            oplog_service.clone(),
+            &owned_agent_id,
+            AgentMode::Durable,
+            OplogRetention::FULL,
+            target,
+            resume,
+            OplogScanAllowance {
+                entries: 100,
+                millis: u64::MAX,
+            },
+        )
+    };
+
+    let mut resume = None;
+    let mut charged = Vec::new();
+    let revision = loop {
+        assert!(
+            charged.len() < 20,
+            "the scans make no progress: {charged:?}"
+        );
+        let (result, report) = scan(resume).await.unwrap();
+        charged.push(report.charged_entries);
+        match result {
+            RevisionScan::Found(revision) => break revision,
+            RevisionScan::Stopped(progress) => {
+                assert!(report.exhausted);
+                resume = Some(progress);
+            }
+        }
+    };
+
+    let before_target = target.as_u64() - 1;
+    assert_eq!(charged.iter().sum::<u64>(), before_target, "{charged:?}");
+    assert!(charged.iter().all(|entries| *entries <= 100), "{charged:?}");
+    assert_eq!(revision, ComponentRevision::new(5).unwrap());
+    assert_eq!(
+        revision,
+        scanned_revision(&oplog_service, &owned_agent_id, target)
+            .await
+            .unwrap()
+    );
+    let after_target = OplogRevisionScan {
+        next_oplog_index: target.next(),
+        component_revision: ComponentRevision::INITIAL,
+    };
+    assert!(matches!(
+        scan(Some(after_target)).await,
+        Err(WorkerExecutorError::InvalidRequest { .. })
+    ));
+}
+
+/// A single-entry read without a component revision scans for it within its allowance. A small
+/// allowance stops the read without an entry, at the point where the scan stopped; reads that
+/// continue from the point charge each entry before the target once, and the last one gives the
+/// entry that an unlimited read gives. A read with the revision charges nothing.
+#[test]
+async fn a_single_entry_read_continues_its_revision_scan_where_its_allowance_ended() {
+    let (oplog_service, owned_agent_id, oplog) = open_test_oplog("entry-read-resume").await;
+    let mut indices = Vec::new();
+    for i in 0..600 {
+        let entry = if i == 300 {
+            OplogEntry::SuccessfulUpdate {
+                timestamp: Timestamp::now_utc(),
+                target_revision: ComponentRevision::new(5).unwrap(),
+                new_component_size: 100,
+                new_total_linear_memory_size: None,
+                new_active_plugins: HashSet::new(),
+                snapshot_assisted_details: None,
+                bootstrap: None,
+            }
+        } else {
+            log_entry(i)
+        };
+        indices.push(oplog.add(entry).await.unwrap());
+    }
+    oplog.commit(CommitLevel::Always).await.unwrap();
+    let target = indices[599];
+    let oplog_service: Arc<dyn OplogService> = oplog_service;
+    let read = |component_revision, resume| {
+        read_public_oplog_entry_within(
+            Arc::new(PanicComponentService),
+            oplog_service.clone(),
+            &owned_agent_id,
+            AgentMode::Durable,
+            test_component_id(),
+            OwnerKind::ComponentAgent,
+            None,
+            target,
+            component_revision,
+            resume,
+            OplogScanAllowance {
+                entries: 250,
+                millis: u64::MAX,
+            },
+            ClaimVisibility::Hidden,
+        )
+    };
+
+    let mut resume = None;
+    let mut charged = Vec::new();
+    let read_entry = loop {
+        assert!(
+            charged.len() < 10,
+            "the reads make no progress: {charged:?}"
+        );
+        let result = read(None, resume).await.unwrap();
+        charged.push(result.scan.charged_entries);
+        match result.entry {
+            Some(entry) => {
+                assert!(!result.scan.exhausted);
+                assert_eq!(
+                    result.revision_scan,
+                    OplogRevisionScan {
+                        next_oplog_index: target,
+                        component_revision: ComponentRevision::new(5).unwrap(),
+                    }
+                );
+                break entry;
+            }
+            None => {
+                assert!(result.scan.exhausted);
+                assert!(result.revision_scan.next_oplog_index < target);
+                resume = Some(result.revision_scan);
+            }
+        }
+    };
+
+    assert!(charged.len() > 1, "{charged:?}");
+    assert_eq!(
+        charged.iter().sum::<u64>(),
+        target.as_u64() - 1,
+        "{charged:?}"
+    );
+    let unlimited = get_public_oplog_entry(
+        Arc::new(PanicComponentService),
+        oplog_service.clone(),
+        &owned_agent_id,
+        AgentMode::Durable,
+        test_component_id(),
+        OwnerKind::ComponentAgent,
+        None,
+        target,
+        None,
+        ClaimVisibility::Hidden,
+    )
+    .await
+    .unwrap();
+    assert_eq!(read_entry, unlimited);
+
+    let with_revision = read(Some(ComponentRevision::new(5).unwrap()), None)
+        .await
+        .unwrap();
+    assert_eq!(with_revision.entry, Some(unlimited));
+    assert_eq!(with_revision.scan.charged_entries, 0);
+}
+
+/// A scan with entries left in its allowance reads at least one batch, also when its time is
+/// spent before it starts, for example by the metadata reads before it. Otherwise each read that
+/// continues from the point of the one before it stops at the same point.
+#[test]
+async fn a_revision_scan_without_time_left_reads_one_batch() {
+    let (oplog_service, owned_agent_id, oplog) = open_test_oplog("entry-read-no-time").await;
+    let mut indices = Vec::new();
+    for i in 0..300 {
+        indices.push(oplog.add(log_entry(i)).await.unwrap());
+    }
+    oplog.commit(CommitLevel::Always).await.unwrap();
+    let target = indices[299];
+    let oplog_service: Arc<dyn OplogService> = oplog_service;
+
+    let mut resume = None;
+    let mut charged = Vec::new();
+    loop {
+        assert!(
+            charged.len() < 10,
+            "the reads make no progress: {charged:?}"
+        );
+        let read = read_public_oplog_entry_within(
+            Arc::new(PanicComponentService),
+            oplog_service.clone(),
+            &owned_agent_id,
+            AgentMode::Durable,
+            test_component_id(),
+            OwnerKind::ComponentAgent,
+            None,
+            target,
+            None,
+            resume,
+            OplogScanAllowance {
+                entries: 100,
+                millis: 0,
+            },
+            ClaimVisibility::Hidden,
+        )
+        .await
+        .unwrap();
+        charged.push(read.scan.charged_entries);
+        if read.entry.is_some() {
+            break;
+        }
+        resume = Some(read.revision_scan);
+    }
+
+    assert!(
+        charged.iter().all(|entries| (1..=100).contains(entries)),
+        "{charged:?}"
+    );
+    assert_eq!(
+        charged.iter().sum::<u64>(),
+        target.as_u64() - 1,
+        "{charged:?}"
     );
 }
 
@@ -4790,6 +5037,69 @@ fn external_tool_activation(
 }
 
 #[test]
+async fn componentless_standalone_create_renders_without_component_metadata() {
+    let (oplog_service, _, _) = open_test_oplog("componentless-standalone-create").await;
+    let golem_common::model::agent::ResolvedOwnerContext::StandaloneTool(accepted) =
+        crate::test_tools::standalone_owner()
+    else {
+        panic!("expected a standalone owner");
+    };
+    let agent_id = AgentId::standalone_tool_invocation(
+        accepted.consumer.environment_id,
+        17u32.try_into().unwrap(),
+        accepted.invocation_id,
+    );
+    let owner = OwnedAgentId::new(accepted.consumer.environment_id, &agent_id);
+    let mut create = crate::services::oplog::tests::create_test_entry(
+        agent_id,
+        AgentMode::Durable,
+        ComponentRevision::INITIAL,
+        owner.environment_id,
+        accepted.consumer.account_id,
+        Uuid::new_v4(),
+    );
+    let OplogEntry::Create { parameters, .. } = &mut create else {
+        panic!("expected Create");
+    };
+    parameters.component_id = None;
+    parameters.owner_kind = OwnerKind::StandaloneTool;
+    parameters.agent_type_name = None;
+    parameters.canonical_key = None;
+    parameters.constructor_parameters = None;
+    parameters.component_size = 0;
+    parameters.initial_total_linear_memory_size = 0;
+    parameters.standalone_tool = Some(accepted.clone());
+    let public = PublicOplogEntry::from_oplog_entry(
+        OplogIndex::INITIAL,
+        create,
+        oplog_service,
+        Arc::new(PanicComponentService),
+        &owner,
+        AgentMode::Durable,
+        None,
+        OwnerKind::StandaloneTool,
+        None,
+        ComponentRevision::INITIAL,
+        ClaimVisibility::Hidden,
+        Some(&[]),
+        None,
+        &mut UnrestrictedOwnerStarts,
+    )
+    .await
+    .unwrap();
+    let PublicOplogEntry::Create(parameters) = public else {
+        panic!("expected public Create");
+    };
+    assert_eq!(
+        parameters.standalone_tool,
+        Some(accepted.public(ClaimVisibility::Hidden))
+    );
+    assert_eq!(parameters.component_size, 0);
+    assert_eq!(parameters.initial_total_linear_memory_size, 0);
+    assert_eq!(parameters.created_by, accepted.consumer.account_id);
+}
+
+#[test]
 async fn standalone_create_and_confirmed_checkpoint_use_persisted_activation() {
     use crate::preview2::golem_api_1_x::oplog as wit;
     use golem_common::base_model::component_metadata::ComponentProvisionConfig;
@@ -4816,12 +5126,13 @@ async fn standalone_create_and_confirmed_checkpoint_use_persisted_activation() {
     };
     let tool_name = ToolName::try_from("grep").unwrap();
     let mut activation = external_tool_activation(&tool_name);
-    activation.registered_tool.provision.plugins = vec![plugin.clone()];
-    activation.registered_tool.provision.config =
+    activation.registered_tool.configuration.provision.plugins = vec![plugin.clone()];
+    activation.registered_tool.configuration.provision.config =
         NormalizedJsonValue::new(serde_json::json!({"secret": "activation-config-marker"}));
-    activation.registered_tool.provision.env =
+    activation.registered_tool.configuration.provision.env =
         BTreeMap::from([("TOKEN".to_string(), "activation-secret-marker".to_string())]);
     let standalone = StandaloneToolInvocation {
+        consumer: crate::test_tools::consumer_identity(owner.environment_id),
         tool_name,
         command_path: vec!["search".to_string()],
         invocation_id: Uuid::new_v4().into(),
@@ -4835,7 +5146,7 @@ async fn standalone_create_and_confirmed_checkpoint_use_persisted_activation() {
     let create = OplogEntry::Create {
         timestamp: Timestamp::from(1_000),
         parameters: Box::new(CreateParameters {
-            component_id: test_component_id(),
+            component_id: Some(test_component_id()),
             agent_type_name: None,
             canonical_key: None,
             constructor_parameters: None,
@@ -5122,6 +5433,7 @@ async fn add_invocation_entries(
         let bytes = golem_common::serialization::serialize(&stored).unwrap();
         let index = oplog
             .add(OplogEntry::AgentInvocationStarted {
+                ancestors: Default::default(),
                 timestamp: Timestamp::from(1_000),
                 invocation_id: Uuid::from_u128(0x100 + ordinal as u128).into(),
                 operation: Box::new(operation.clone()),
@@ -5146,6 +5458,7 @@ async fn add_invocation_entries(
         started.push(index);
         oplog
             .add(OplogEntry::PendingAgentInvocation {
+                ancestors: Default::default(),
                 timestamp: Timestamp::from(1_000),
                 not_before: None,
                 invocation_id: Uuid::from_u128(0x200 + ordinal as u128).into(),
@@ -5157,6 +5470,7 @@ async fn add_invocation_entries(
                 trace_id: golem_common::model::invocation_context::TraceId::generate(),
                 trace_states: Vec::new(),
                 invocation_context: Vec::new(),
+                caller_waits: true,
             })
             .await
             .unwrap();
@@ -5385,6 +5699,7 @@ async fn pending_update_public_form_shows_the_requester() {
     .into_stored();
     raw_oplog
         .add(OplogEntry::PendingAgentInvocation {
+            ancestors: Default::default(),
             timestamp: Timestamp::from(1_000),
             not_before: None,
             invocation_id: Uuid::from_u128(0x300).into(),
@@ -5396,6 +5711,7 @@ async fn pending_update_public_form_shows_the_requester() {
             trace_id: golem_common::model::invocation_context::TraceId::generate(),
             trace_states: Vec::new(),
             invocation_context: Vec::new(),
+            caller_waits: true,
         })
         .await
         .unwrap();
@@ -5486,10 +5802,6 @@ async fn control_records_public_forms_show_the_requester() {
         end: OplogIndex::from_u64(3),
     };
     for entry in [
-        OplogEntry::Interrupted {
-            timestamp: at,
-            requester: Some(Box::new(requester.clone())),
-        },
         OplogEntry::Resumed {
             timestamp: at,
             requester: Some(Box::new(requester.clone())),
@@ -5513,7 +5825,7 @@ async fn control_records_public_forms_show_the_requester() {
             restored_revision: ComponentRevision::INITIAL,
             requester: Box::new(requester.clone()),
         },
-        OplogEntry::Interrupted {
+        OplogEntry::Resumed {
             timestamp: at,
             requester: None,
         },
@@ -5548,10 +5860,6 @@ async fn control_records_public_forms_show_the_requester() {
             let wit = oplog::PublicOplogEntry::try_from(entry.entry.clone())
                 .unwrap_or_else(|error| panic!("{:?}: {error}", entry.entry));
             let (name, public, wit_requester) = match (&entry.entry, wit) {
-                (
-                    PublicOplogEntry::Interrupted(params),
-                    oplog::PublicOplogEntry::Interrupted(wit),
-                ) => ("interrupted", params.requester.clone(), wit.requester),
                 (PublicOplogEntry::Resumed(params), oplog::PublicOplogEntry::Resumed(wit)) => {
                     ("resumed", params.requester.clone(), wit.requester)
                 }
@@ -5610,13 +5918,12 @@ async fn control_records_public_forms_show_the_requester() {
         assert_eq!(
             seen,
             vec![
-                ("interrupted", true),
                 ("resumed", true),
                 ("simulated crash", true),
                 ("resume requested", true),
                 ("cancel", true),
                 ("revert", true),
-                ("interrupted", false),
+                ("resumed", false),
             ]
         );
     }
@@ -5728,6 +6035,7 @@ async fn the_public_enrich_request_holds_no_raw_entries() {
     }
     .into_stored();
     let raw_started = OplogEntry::AgentInvocationStarted {
+        ancestors: Default::default(),
         timestamp: Timestamp::from(1_000),
         invocation_id: Uuid::from_u128(0x100).into(),
         operation: Box::new(operation),
@@ -6192,6 +6500,152 @@ fn a_range_read_never_gets_more_than_the_configured_allowance() {
             millis: 0
         }
     );
+}
+
+/// The single-entry read takes the component revision of an entry from the status of the agent,
+/// and not from a scan of the oplog up to the entry. Both give the same revision at each entry
+/// after the `Create` entry: with no update, after an update, after a revert that drops the
+/// update, and in an oplog whose retained start is after the update and after the revert. At the
+/// `Create` entry, the status gives the revision of the `Create` entry.
+#[test]
+async fn the_status_gives_the_component_revision_that_a_scan_gives() {
+    use crate::services::oplog::retention::{RetentionOplogService, advance_oplog_retention};
+    use crate::storage::keyvalue::memory::InMemoryKeyValueStorage;
+    use crate::worker::status::{component_revision_at, update_status_with_new_entries};
+    use golem_common::model::caller::Caller;
+
+    let key_value_storage = Arc::new(InMemoryKeyValueStorage::new());
+    let primary = PrimaryOplogService::new(
+        Arc::new(InMemoryIndexedStorage::new()),
+        Arc::new(InMemoryBlobStorage::new()),
+        1,
+        1,
+        100,
+        32,
+        RetryConfig::default(),
+    )
+    .await;
+    let oplog_service: Arc<dyn OplogService> = Arc::new(RetentionOplogService::new(
+        Arc::new(primary),
+        key_value_storage.clone(),
+    ));
+    let environment_id = EnvironmentId::new();
+    let agent_id = AgentId::from_parts(7, 1);
+    let owned_agent_id = OwnedAgentId::new(environment_id, &agent_id);
+    let oplog = oplog_service
+        .open(
+            &mut oplog_service.lock_lifecycle(&agent_id).await,
+            &owned_agent_id,
+            AgentMode::Durable,
+            None,
+            make_agent_metadata(agent_id, AccountId::new(), environment_id),
+            default_last_known_status(),
+            default_execution_status(AgentMode::Durable),
+            None,
+        )
+        .await
+        .unwrap();
+    let revision = |value: u64| ComponentRevision::new(value).unwrap();
+    let created = revision(3);
+    let update = |target: u64| {
+        OplogEntry::pending_update(
+            UpdateDescription::Automatic {
+                target_revision: revision(target),
+            },
+            None,
+            Box::new(Caller::anonymous()),
+        )
+    };
+    let successful = |target: u64| {
+        OplogEntry::successful_update(revision(target), 100, None, HashSet::new(), None, None)
+    };
+    let entries: BTreeMap<OplogIndex, OplogEntry> = [
+        create_entry_with_revision(&owned_agent_id, created, None),
+        log_entry(2),
+        update(4),
+        successful(4),
+        log_entry(5),
+        OplogEntry::revert(
+            OplogRegion::from_range(3..=5),
+            created,
+            Box::new(Caller::anonymous()),
+        ),
+        log_entry(7),
+        update(6),
+        successful(6),
+        log_entry(10),
+        log_entry(11),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(position, entry)| (OplogIndex::from_u64(position as u64 + 1), entry))
+    .collect();
+    for entry in entries.values() {
+        oplog.add(entry.clone()).await.unwrap();
+    }
+    oplog.commit(CommitLevel::Always).await.unwrap();
+    let status = update_status_with_new_entries(
+        AgentMode::Durable,
+        AgentStatusRecord::default(),
+        entries,
+        &RetryConfig::default(),
+    )
+    .unwrap()
+    .expect("a fold from the beginning");
+    let from_status =
+        |index: u64| component_revision_at(&status, created, OplogIndex::from_u64(index));
+    let scanned = async |index: u64| {
+        let retention = oplog_service
+            .retention(&owned_agent_id, AgentMode::Durable)
+            .await
+            .unwrap();
+        find_component_revision_at(
+            oplog_service.clone(),
+            &owned_agent_id,
+            AgentMode::Durable,
+            retention,
+            OplogIndex::from_u64(index),
+        )
+        .await
+        .unwrap()
+    };
+    let advance = async |to: u64| {
+        advance_oplog_retention(
+            key_value_storage.as_ref(),
+            oplog_service.as_ref(),
+            &owned_agent_id,
+            AgentMode::Durable,
+            OplogIndex::from_u64(to),
+        )
+        .await
+        .unwrap()
+    };
+
+    assert_eq!(
+        [1, 2, 4, 5, 6, 7, 9, 10, 11].map(from_status),
+        [3, 3, 3, 4, 4, 3, 3, 6, 6].map(revision),
+        "the revision at each index: the Create entry, no update, after the update, after the \
+         revert and after the second update"
+    );
+    for index in 2..=11 {
+        assert_eq!(from_status(index), scanned(index).await, "at {index}");
+    }
+    advance(7).await;
+    for index in 7..=11 {
+        assert_eq!(
+            from_status(index),
+            scanned(index).await,
+            "at {index}, with the retained start after the revert"
+        );
+    }
+    advance(10).await;
+    for index in 10..=11 {
+        assert_eq!(
+            from_status(index),
+            scanned(index).await,
+            "at {index}, with the retained start after the second update"
+        );
+    }
 }
 
 #[test]
@@ -7178,7 +7632,7 @@ fn create_entry_with_revision(
 ) -> OplogEntry {
     OplogEntry::create(Box::new(golem_common::model::oplog::CreateParameters {
         agent_id: owned_agent_id.agent_id,
-        component_id: test_component_id(),
+        component_id: Some(test_component_id()),
         agent_type_name,
         canonical_key: None,
         owner_kind: OwnerKind::ComponentAgent,
@@ -7495,7 +7949,7 @@ async fn a_guest_search_validates_before_skipping_and_reads_only_revision_metada
     let invalid = "field:(";
     assert_eq!(
         search(invalid).await.err(),
-        Some(Query::parse(invalid).unwrap_err())
+        Some(CompiledQuery::parse(invalid).unwrap_err())
     );
     assert_eq!(retained.indexed_storage.reads(), 0);
 
@@ -7536,7 +7990,7 @@ async fn a_guest_search_that_ends_before_its_start_reads_nothing() {
         start,
         Some(OplogIndex::from_u64(4)),
         10,
-        &Query::parse("context").unwrap(),
+        &CompiledQuery::parse("context").unwrap(),
         ScanBudget::default(),
         ClaimVisibility::Hidden,
         &mut UnrestrictedOwnerStarts,
@@ -7740,7 +8194,7 @@ async fn a_guest_batch_names_the_divergences_outside_it_and_reads_their_requests
         after_start,
         None,
         3,
-        &Query::parse("failed-update").unwrap(),
+        &CompiledQuery::parse("failed-update").unwrap(),
         ScanBudget::default(),
         ClaimVisibility::Hidden,
         &mut UnrestrictedOwnerStarts,

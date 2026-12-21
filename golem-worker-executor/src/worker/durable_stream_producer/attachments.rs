@@ -18,8 +18,8 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     pub(in crate::worker) fn durable_stream_consumer_auth_ctx(
         &self,
     ) -> Result<Arc<AuthCtx>, WorkerExecutorError> {
-        let surface = crate::durable_host::owner_effective_surface_from_component_metadata(
-            self.current_component.load().as_ref(),
+        let surface = crate::durable_host::owner_effective_surface(
+            self.current_component.load().as_deref(),
             &self.owned_agent_id,
             &self.owner_context,
         )?;

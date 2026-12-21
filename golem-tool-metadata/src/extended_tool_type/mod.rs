@@ -157,6 +157,7 @@ pub struct ExtendedCommandBody<S: ToolSchemaRepr = SchemaGraph> {
     pub result: Option<ExtendedResultSpec<S>>,
     pub errors: Vec<ExtendedErrorCase<S>>,
     pub annotations: Option<CommandAnnotations>,
+    pub prompt_hint: Option<String>,
     /// The body's positional-eligible parameters, in declaration order, used to
     /// finalize the tail positional after inherited-global de-projection (see
     /// [`graft::reinfer_body_tail`]). The final surface of a `Vec<T>` candidate (tail

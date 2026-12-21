@@ -1,5 +1,6 @@
 ---
 title: "Golem Cloud Webinar: Exploring the API Gateway & Management Console"
+description: "Explore the API gateway and management console in a Golem Cloud webinar for developers deploying WebAssembly applications."
 date: "2023-10-06"
 author: "Golem Cloud"
 tags: ["Webinar", "API Gateway", "Management Console", "Durable Computing"]

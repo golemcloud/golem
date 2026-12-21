@@ -1,5 +1,6 @@
 ---
 title: "Golem 1.3's Code-first TypeScript agents"
+description: "See how Golem 1.3 lets you define a component’s interface directly in TypeScript and how that changes the development workflow."
 date: "2025-10-04"
 author: "Daniel Vigovszky"
 tags: ["Product Updates", "Announcements"]
@@ -287,7 +288,7 @@ The resulting WASM is ready to be composed with the prebuilt JavaScript engine. 
 
 As I wrote in the _History_ section of this post, Golem built directly on the WASM component model. Its component exports and invocation mechanism directly depend on analyzing the component's WIT exports and providing ways to invoke them remotely.
 
-We've also created a [scripting language called **Rib**](https://learn.golem.cloud/rib) that is used for defining HTTP APIs on top of Golem components as well as for playing with them through a REPL; this scripting language uses WASM-specific syntax and naming conventions to allow users to call component model interfaces through Golem. Rib here is just used as an example of something still depending on component exports. For more information check the linked official documentation, or [Afsal Thaj's presentation from Wasm I/O 2025](https://www.youtube.com/watch?v=vgrZxN0t-N0).
+We've also created a [scripting language called **Rib**](/blog/golem-1-2-release/#rib) that is used for defining HTTP APIs on top of Golem components as well as for playing with them through a REPL; this scripting language uses WASM-specific syntax and naming conventions to allow users to call component model interfaces through Golem. Rib here is just used as an example of something still depending on component exports. For more information check the linked official documentation, or [Afsal Thaj's presentation from Wasm I/O 2025](https://www.youtube.com/watch?v=vgrZxN0t-N0).
 
 Although we decided to move our user experience to the higher level agent interface described in this post, many parts of Golem still depend on components exporting their interfaces on the component model level. Most of these can be evolved in future versions to directly know about the agent type metadata, etc., but this is going to be a migration process through multiple Golem releases.
 

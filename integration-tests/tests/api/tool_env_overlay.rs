@@ -224,7 +224,6 @@ async fn rest_tool_env_overlay_is_fixed_at_start(
     let input = ExternalTypedSchemaValue::try_from(empty_input()?).map_err(anyhow::Error::msg)?;
     let rest_request = |env_overlay| NativeToolInvocationRequest {
         agent_id: Some(agent.as_uuid()),
-        component_id: None,
         tool_name: PROBE.to_string(),
         command_path: vec![OBSERVE.to_string()],
         input: Some(input.clone()),

@@ -230,8 +230,8 @@ mod create_config_admission;
 #[path = "invocation_receipts.rs"]
 mod invocation_receipts;
 
-/// A constructor that calls its own agent through RPC is rejected, and it records no method
-/// invocation.
+/// A constructor that calls its own agent through RPC is refused with `reentrant-call`, and it
+/// records no method invocation.
 #[test]
 #[timeout("3m")]
 async fn constructor_self_call_is_rejected(
@@ -267,10 +267,8 @@ async fn constructor_self_call_is_rejected(
     .await??
     .expect_err("a constructor that calls its own agent must fail the create");
     assert!(
-        error
-            .to_string()
-            .contains("RPC calls to the same agent are not supported"),
-        "{error}"
+        error.to_string().contains("RpcError::ReentrantCall"),
+        "a self-call from the constructor waits for the constructor, so it is refused: {error}"
     );
 
     let history = executor.stored_oplog(&id.agent_id).await;
@@ -468,7 +466,11 @@ async fn warm_get_or_create_does_not_wait_for_oplog_maintenance(
     let _maintenance = oplog_service.lock_lifecycle(&seed.agent_id()).await;
     let request = CreateWorkerRequest {
         idempotency_key: None,
-        ..system_create_request(&executor, &metadata.component_id, &seed_key())?
+        ..system_create_request(
+            &executor,
+            metadata.component_id.as_ref().unwrap(),
+            &seed_key(),
+        )?
     };
     let success = within(
         WARM_CREATE_TIMEOUT,
@@ -509,6 +511,7 @@ async fn fresh_ephemeral_streaming_preparation_skips_the_existence_lookup(
             &[],
             InvocationContextStack::fresh(),
             &callers::anonymous(),
+            &Default::default(),
             vec![],
             &AuthCtx::System,
             Some(key.clone()),
@@ -541,6 +544,7 @@ async fn fresh_ephemeral_streaming_preparation_skips_the_existence_lookup(
                     .clone()
                     .unwrap(),
             ),
+            &Default::default(),
             vec![],
             &AuthCtx::System,
             Some(key.clone()),
@@ -580,6 +584,7 @@ async fn fresh_ephemeral_streaming_preparation_skips_the_existence_lookup(
                     .clone()
                     .unwrap(),
             ),
+            &Default::default(),
             vec![],
             &AuthCtx::System,
             Some(key),
@@ -623,7 +628,10 @@ async fn grpc_ephemeral_streaming_preparation_validates_freshness_and_reuses_the
         invocation: Some(increment_invocation()),
         ..system_create_request(
             &executor,
-            &seed.get_initial_worker_metadata().component_id,
+            seed.get_initial_worker_metadata()
+                .component_id
+                .as_ref()
+                .unwrap(),
             &agent_key!("EphemeralCounter", "fresh-grpc-streaming-preparation"),
         )?
     };
@@ -718,6 +726,7 @@ async fn grpc_ephemeral_streaming_preparation_validates_freshness_and_reuses_the
                     .clone()
                     .unwrap(),
             ),
+            &Default::default(),
             vec![],
             &AuthCtx::System,
             Some(child_key),
@@ -754,7 +763,11 @@ async fn grpc_create_records_its_kind_key_and_caller(
                 ignore_already_existing,
                 caller: Some(caller.clone().into()),
                 idempotency_key: Some(key.clone().into()),
-                ..system_create_request(&executor, &metadata.component_id, &id.key)?
+                ..system_create_request(
+                    &executor,
+                    metadata.component_id.as_ref().unwrap(),
+                    &id.key,
+                )?
             })
             .await?;
         assert!(response.is_ok(), "{name}: {response:?}");
@@ -790,7 +803,7 @@ async fn grpc_create_waits_for_prepared_constructor(
     let name = agent_key!("ConstructorProbe", "grpc-constructor-gate", false, true);
     let metadata = seed.get_initial_worker_metadata();
     let id = crate::agent::keyed_agent_id(metadata.environment_id, &name);
-    let request = system_create_request(&executor, &metadata.component_id, &name)?;
+    let request = system_create_request(&executor, metadata.component_id.as_ref().unwrap(), &name)?;
     let fingerprint = create_waits_for_constructor_gate(&executor, &id, request.clone()).await?;
     drop(seed);
 
@@ -1020,7 +1033,7 @@ async fn grpc_create_reports_recorded_constructor_failure(
     let name = agent_key!("ConstructorProbe", "grpc-constructor-failure", true, false);
     let metadata = seed.get_initial_worker_metadata();
     let id = crate::agent::keyed_agent_id(metadata.environment_id, &name);
-    let request = system_create_request(&executor, &metadata.component_id, &name)?;
+    let request = system_create_request(&executor, metadata.component_id.as_ref().unwrap(), &name)?;
     drop(seed);
 
     // Two warm attempts and one after a restart report the same failure and change nothing.
@@ -1784,7 +1797,7 @@ async fn grpc_create_reports_typed_conflicts_and_keeps_the_winner(
     let request = CreateWorkerRequest {
         ignore_already_existing: false,
         env: [("OWNER".into(), "winner".into())].into(),
-        ..system_create_request(&executor, &metadata.component_id, &id.key)?
+        ..system_create_request(&executor, metadata.component_id.as_ref().unwrap(), &id.key)?
     };
     let fingerprint = executor
         .send_prepare_worker(request.clone())
@@ -2090,7 +2103,7 @@ fn ephemeral_target(
     ephemeral_invocation_target(
         metadata.environment_id,
         local_type_id(metadata.environment_id, &key.agent_type),
-        metadata.component_id,
+        metadata.component_id.unwrap(),
         key,
         owner_key,
     )
@@ -2119,6 +2132,7 @@ impl std::ops::Deref for Target {
 impl Target {
     fn invocation(&self) -> CreateIntent {
         CreateIntent::Invocation {
+            ancestors: Default::default(),
             owner: self.owner.clone(),
             idempotency_key: None,
             invocation: Some(Box::new(increment_invocation())),
@@ -2127,6 +2141,7 @@ impl Target {
 
     fn create(&self, exclusive: bool, idempotency_key: Option<IdempotencyKey>) -> CreateIntent {
         CreateIntent::Create {
+            ancestors: Default::default(),
             owner: self.owner.clone(),
             exclusive,
             idempotency_key,
@@ -2140,7 +2155,7 @@ fn target(seed: &Worker<TestWorkerCtx>, name: &str) -> Target {
     let key = agent_key!("Counter", name.to_string());
     Target {
         id: crate::agent::keyed_agent_id(metadata.environment_id, &key),
-        owner: NewOwner::keyed(metadata.component_id, key.clone()),
+        owner: NewOwner::keyed(metadata.component_id.unwrap(), key.clone()),
         key,
     }
 }
@@ -2154,7 +2169,7 @@ fn unkeyed_target(seed: &Worker<TestWorkerCtx>, agent_type: &str, name: &str) ->
             metadata.environment_id,
             &AgentId::random(local_type_id(metadata.environment_id, &key.agent_type)),
         ),
-        owner: NewOwner::unkeyed(metadata.component_id, key.clone()),
+        owner: NewOwner::unkeyed(metadata.component_id.unwrap(), key.clone()),
         key,
     }
 }
@@ -2230,6 +2245,7 @@ async fn rejected_fresh_initializer_does_not_reject_its_valid_follower(
                     callers::anonymous(),
                     InvocationFreshnessDisposition::MayExist,
                     CreateIntent::Invocation {
+                        ancestors: Default::default(),
                         owner: id.owner.clone(),
                         idempotency_key: None,
                         invocation: Some(Box::new(invocation)),
@@ -2745,7 +2761,7 @@ async fn restart_initializes_a_partially_created_agent_as_its_recorded_creator(
     for loader in loaders {
         let id = target(&seed, &format!("restart-creator-{loader}"));
         if loader == "existing-only" {
-            Worker::interrupt(seed.all(), &id, false, None, None).await?;
+            Worker::interrupt(seed.all(), &id, None).await?;
         }
         let worker = acquire(&seed, &id).await?;
         let entries = worker
@@ -2816,6 +2832,7 @@ async fn restart_initializes_a_partially_created_agent_as_its_recorded_creator(
             )),
             payload.clone(),
             creator_context.clone(),
+            Default::default(),
         );
         assert!(
             invocation.scope_card().is_none(),
@@ -2849,7 +2866,7 @@ async fn cancelled_creator_keeps_original_context_and_serializes_existing_only(
         InitializationTest::start(last_unique_id, deps, component).await?;
     let id = target(&seed, "cancelled-creator");
     let all = seed.all().clone();
-    Worker::interrupt(&all, &id, false, None, None).await?;
+    Worker::interrupt(&all, &id, None).await?;
     assert!(!executor.worker_is_cached(&id).await);
     assert!(
         !seed
@@ -2899,7 +2916,7 @@ async fn cancelled_creator_keeps_original_context_and_serializes_existing_only(
     .expect("creator must reach the initialization enqueue");
     creating.abort();
     assert!(creating.await.err().unwrap().is_cancelled());
-    let mut existing = Box::pin(Worker::interrupt(&all, &id, false, None, None));
+    let mut existing = Box::pin(Worker::interrupt(&all, &id, None));
     let mut competing = Box::pin(acquire(&seed, &id));
     assert!(poll!(&mut existing).is_pending());
     assert!(poll!(&mut competing).is_pending());
@@ -3205,6 +3222,8 @@ async fn prepare_session(
                 trace_id.clone(),
                 trace_states.clone(),
                 invocation_context.clone(),
+                Default::default(),
+                true,
             ))
             .await?,
         pending_index
@@ -3234,6 +3253,7 @@ async fn prepare_session(
     if completed {
         worker
             .add_and_commit_oplog(OplogEntry::AgentInvocationStarted {
+                ancestors: Default::default(),
                 timestamp: Timestamp::now_utc(),
                 invocation_id: idempotency_key,
                 operation: Box::new(operation),
@@ -3310,11 +3330,14 @@ async fn completion_receipt_precedes_fifo_status_fold(
             context.trace_id.clone(),
             context.trace_states.clone(),
             invocation_context.clone(),
+            Default::default(),
+            true,
         ))
         .await
         .unwrap();
     worker
         .add_and_commit_oplog(OplogEntry::AgentInvocationStarted {
+            ancestors: Default::default(),
             timestamp: Timestamp::now_utc(),
             invocation_id: idempotency_key,
             operation: Box::new(operation),
@@ -3470,6 +3493,7 @@ async fn pending_failure_waits_for_completion_projection_without_blocking_succes
         .await?;
     worker
         .add_to_oplog(OplogEntry::AgentInvocationStarted {
+            ancestors: Default::default(),
             timestamp: Timestamp::now_utc(),
             invocation_id: key,
             operation: Box::new(InvocationRequestOperation::AgentMethod {
@@ -3638,6 +3662,7 @@ async fn revert_projection_finishes_without_its_producer(
         let context = InvocationContextStack::fresh();
         let started = worker
             .add_and_commit_oplog(OplogEntry::AgentInvocationStarted {
+                ancestors: Default::default(),
                 timestamp: Timestamp::now_utc(),
                 invocation_id: key,
                 operation: Box::new(InvocationRequestOperation::AgentMethod {

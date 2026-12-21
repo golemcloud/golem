@@ -1,7 +1,7 @@
 use futures_concurrency::prelude::*;
 use golem_rust::agentic::{
-    AgentStream, InputStream, InvocationContext, OutputStream, Principal, Secret as ConfigSecret,
-    pump_tool_stdin, spawn_local,
+    AgentStream, Caller, InputStream, InvocationContext, OutputStream, Principal,
+    Secret as ConfigSecret, pump_tool_stdin, spawn_local,
 };
 use golem_rust::golem_agentic::golem::agent::host as agent_host;
 use golem_rust::golem_agentic::golem::tool::host::{self as tool_host, ByteStreamFailure, ToolRpc};
@@ -20,8 +20,10 @@ use golem_rust::{
     agent_definition, agent_implementation, decode_schema_value, encode_schema_graph,
     tool_definition, tool_implementation,
 };
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::sync::OnceLock;
+use std::task::{Poll, Waker};
 use wasi::filesystem::types::{DescriptorFlags, OpenFlags, PathFlags};
 
 mod wallet_recovery;
@@ -295,6 +297,22 @@ impl ConcurrentNapFetchOwner for ConcurrentNapFetchOwnerImpl {
 
     async fn follow_up(&self) -> String {
         "settled".to_string()
+    }
+}
+
+/// The caller that this component's start-up code read, in a Store that runs under Golem.
+static START_UP_CALLER: OnceLock<String> = OnceLock::new();
+
+/// Start-up code that reads the caller while the component starts. Rust 1.100 runs every
+/// constructor in the reactor `_initialize`, which the component's start function calls. It reads
+/// the caller only under Golem: metadata discovery starts the component without
+/// `GOLEM_AGENT_ID`, and every Golem host function traps there.
+#[ctor::ctor]
+fn read_the_caller_at_start_up() {
+    if std::env::var_os("GOLEM_AGENT_ID").is_some() {
+        let caller: Caller =
+            golem_rust::golem_agentic::golem::agent::invocation_context::caller().into();
+        let _ = START_UP_CALLER.set(caller_text(&caller));
     }
 }
 
@@ -1352,17 +1370,19 @@ struct RawBashInput {
     timeout: u32,
 }
 
+/// The result of `bash run`; the script's output is streamed, not part of it.
 #[derive(FromSchema)]
 struct BashOutput {
-    stdout: String,
-    stderr: String,
     exit_code: u8,
     #[allow(dead_code)]
     cwd: String,
 }
 
 /// Runs `script` with the built-in `bash` tool and returns what the script wrote to stdout.
+/// Bash streams the script's stdout and stderr, so both are read while the call runs.
 async fn run_bash(script: &str) -> String {
+    use futures_concurrency::prelude::*;
+
     let input = RawBashInput {
         script: script.to_string(),
         cwd: String::new(),
@@ -1370,24 +1390,39 @@ async fn run_bash(script: &str) -> String {
     }
     .into_typed_schema_value()
     .expect("encode bash input");
-    let result = ToolRpc::create("bash")
-        .expect("bash tool RPC creation failed")
-        .invoke_and_await(
-            vec!["run".to_string()],
-            golem_rust::encode_typed_schema_value(&input).expect("encode bash wire input"),
-            None,
-            None,
-            None,
-        )
-        .await
-        .expect("bash result");
+    let (stdout_target, mut stdout) = tool_host::create_output();
+    let (stderr_target, mut stderr) = tool_host::create_output();
+    let rpc = ToolRpc::create("bash").expect("bash tool RPC creation failed");
+    let run = rpc.invoke_and_await(
+        vec!["run".to_string()],
+        golem_rust::encode_typed_schema_value(&input).expect("encode bash wire input"),
+        None,
+        Some(stdout_target),
+        Some(stderr_target),
+    );
+    let read_stdout = async move {
+        let mut bytes = Vec::new();
+        while let Some(item) = stdout.next().await {
+            bytes.extend(item.expect("bash stdout failed"));
+        }
+        String::from_utf8(bytes).expect("bash stdout is UTF-8")
+    };
+    let read_stderr = async move {
+        let mut bytes = Vec::new();
+        while let Some(item) = stderr.next().await {
+            bytes.extend(item.expect("bash stderr failed"));
+        }
+        String::from_utf8_lossy(&bytes).into_owned()
+    };
+    let (result, stdout, stderr) = (run, read_stdout, read_stderr).join().await;
+    let result = result.expect("bash result");
     let value = golem_rust::decode_typed_schema_value_owned(
-        result.result.expect("bash returns its output"),
+        result.result.expect("bash returns its result"),
     )
-    .expect("decode bash output");
-    let output = BashOutput::from_value(value.value()).expect("bash output record");
-    assert_eq!(output.exit_code, 0, "bash failed: {}", output.stderr);
-    output.stdout
+    .expect("decode bash result");
+    let output = BashOutput::from_value(value.value()).expect("bash result record");
+    assert_eq!(output.exit_code, 0, "bash failed: {stderr}");
+    stdout
 }
 
 /// Writes `text` to stdout and finishes it.
@@ -2462,6 +2497,45 @@ impl Streaming for StreamingImpl {
         if mode == "caller" {
             return write_text(stdout, caller_text(context.caller())).await;
         }
+        if mode == "start-up-caller" {
+            let start_up = START_UP_CALLER.get().map_or("not set", String::as_str);
+            return write_text(
+                stdout,
+                format!("{start_up}\n{}", caller_text(context.caller())),
+            )
+            .await;
+        }
+        if let Some(name) = mode.strip_prefix("late-create-agent:") {
+            // A task of the body creates another agent once the body has returned its result. It
+            // waits on a signal that the body sets right before it returns. The executor drops a
+            // returned tool Store's pending calls, so the task makes only this one call.
+            let signal = Rc::new(RefCell::new((false, None::<Waker>)));
+            let wait = signal.clone();
+            let name = name.to_string();
+            spawn_local(async move {
+                std::future::poll_fn(|cx| {
+                    let mut state = wait.borrow_mut();
+                    if state.0 {
+                        Poll::Ready(())
+                    } else {
+                        state.1 = Some(cx.waker().clone());
+                        Poll::Pending
+                    }
+                })
+                .await;
+                let _created = CallerReportClient::upsert(name);
+            });
+            let summary = write_text(stdout, "started".to_string()).await;
+            let waker = {
+                let mut state = signal.borrow_mut();
+                state.0 = true;
+                state.1.take()
+            };
+            if let Some(waker) = waker {
+                waker.wake();
+            }
+            return summary;
+        }
         if mode == "nested-caller" {
             let nested = run_nested_caller().await;
             return write_text(
@@ -2948,6 +3022,18 @@ impl Streaming for StreamingImpl {
                 bytes_read: 0,
                 output_closed: false,
             });
+        }
+        if mode == "live-gate" {
+            // A first piece on each stream, with no newline: one ends inside a colour escape, the
+            // other in a byte that is not UTF-8. The rest follows once the gate opens.
+            stdout.write(b"\x1b[3".to_vec()).await.unwrap();
+            diagnostics.write(b"warn \xff".to_vec()).await.unwrap();
+            wait_at_promise_checkpoint("bash-live-first").await;
+            stdout.write(b"1mred\x1b[0m \xfe\n".to_vec()).await.unwrap();
+            diagnostics.write(b"\n".to_vec()).await.unwrap();
+            stdout.finish().await.unwrap();
+            diagnostics.finish().await.unwrap();
+            return Err(StreamingError::Declared { bytes_read: 0 });
         }
         announce_middleware_probe_effect(&format!("dual-reconstruct-{mode}")).await;
         match mode.as_str() {

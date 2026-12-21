@@ -20,6 +20,7 @@ pub mod mcp_import;
 pub mod plugin_registration;
 pub mod quota_lease;
 pub mod retry_policy;
+pub mod tool_command;
 
 use bytes::Bytes;
 use derive_more::Display;
@@ -69,7 +70,7 @@ impl From<CompleteParameters> for golem_api_grpc::proto::golem::worker::Complete
 pub struct DeleteWorkerResponse {}
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Ord, PartialOrd, Serialize, Deserialize, Object)]
-pub struct InterruptResponse {}
+pub struct SimulateCrashResponse {}
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Ord, PartialOrd, Serialize, Deserialize, Object)]
 pub struct ResumeResponse {}

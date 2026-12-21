@@ -2,9 +2,9 @@
 
 ## Overview
 
-There are no AI-specific libraries for MoonBit. To integrate with LLM providers, call the provider's REST API directly using **WASI HTTP** — the same HTTP mechanism available for all outgoing requests in MoonBit Golem agents.
+There are no AI-specific libraries for MoonBit. To integrate with LLM providers, call the provider's REST API directly using **WASI HTTP** — the same HTTP mechanism available for all outgoing requests in MoonBit Golem actors.
 
-See the [`golem-make-http-request-moonbit`](/v1.6/how-to-guides/moonbit/golem-make-http-request-moonbit) skill for full details on making HTTP requests from MoonBit agents.
+See [Making Outgoing HTTP Requests (MoonBit)](/v1.6/how-to-guides/moonbit/golem-make-http-request-moonbit) for full details on making HTTP requests from MoonBit actors.
 
 ## Calling an LLM API
 
@@ -60,7 +60,7 @@ fn chat_completion(prompt : String, api_key : String) -> String {
 
 ## Setting API Keys
 
-Store provider API keys as **secrets** using Golem's typed config system. See the [`golem-add-secret-moonbit`](/v1.6/how-to-guides/moonbit/golem-add-secret-moonbit) skill for full details. In brief, declare the key in a config struct:
+Store provider API keys as **secrets** using Golem's typed config system. See [Adding Secrets to a MoonBit Actor](/v1.6/how-to-guides/moonbit/golem-add-secret-moonbit) for full details. In brief, declare the key in a config struct:
 
 ```moonbit
 #derive.config
@@ -89,10 +89,10 @@ The same WASI HTTP approach works for any LLM provider — change the authority,
 | Groq | `api.groq.com` | `/openai/v1/chat/completions` | `Bearer $GROQ_API_KEY` |
 | Mistral | `api.mistral.ai` | `/v1/chat/completions` | `Bearer $MISTRAL_API_KEY` |
 
-## Complete Agent Example
+## Complete Actor Example
 
 ```moonbit
-#derive.agent
+#derive.actor
 pub(all) struct ChatAgent {
   chat_name : String
   mut messages : String
@@ -158,7 +158,7 @@ pub fn ChatAgent::ask(self : Self, question : String) -> String {
 ## Key Constraints
 
 - There are no AI-specific libraries for MoonBit — call provider REST APIs directly using WASI HTTP
-- See the [`golem-make-http-request-moonbit`](/v1.6/how-to-guides/moonbit/golem-make-http-request-moonbit) skill for full HTTP request patterns, error handling, and resource lifecycle rules
+- See [Making Outgoing HTTP Requests (MoonBit)](/v1.6/how-to-guides/moonbit/golem-make-http-request-moonbit) for full HTTP request patterns, error handling, and resource lifecycle rules
 - API keys should be stored as secrets using Golem's typed config system (See the [`golem-add-secret-moonbit`](/v1.6/how-to-guides/moonbit/golem-add-secret-moonbit) guide)
 - All HTTP requests are automatically durably persisted by Golem — responses are replayed from the oplog on recovery
 - Field values in WASI HTTP headers are `FixedArray[Byte]` — use byte literals (`b"..."`) or `.to_utf8_bytes()`

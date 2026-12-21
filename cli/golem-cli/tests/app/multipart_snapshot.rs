@@ -139,6 +139,10 @@ async fn recovery_and_update(template: &str, path: &str, source: &str) {
         formatdoc! {r#"
         manifestVersion: {version}
         app: {app}
+        tools:
+          bash:
+            release: {{ account: builtin-tool-owner@golem.cloud, name: bash, version: "{bash_version}" }}
+            filesystemAccess: allowed
         environments:
           local:
             server: local
@@ -146,7 +150,7 @@ async fn recovery_and_update(template: &str, path: &str, source: &str) {
         components:
           {component_name}:{dir}
             templates: {template}
-    "#, version = versions::sdk::MANIFEST},
+    "#, version = versions::sdk::MANIFEST, bash_version = golem_common::model::tool::BUILTIN_BASH_TOOL_VERSION},
     )
     .unwrap();
     assert!(ctx.cli([cmd::DEPLOY, flag::YES]).await.success_or_dump());

@@ -5,9 +5,9 @@ wrong implementations that recur are: duplicate execution hidden behind equal re
 tolerance machinery in replay, liveness inferred from cursor position, and resident state treated
 as authoritative. Each pattern below names the mistake it catches and an existing test to copy.
 
-Run tests with the `testing` skill (`cargo make worker-executor-tests-groupN` or a `cargo test -p
-golem-worker-executor --test <file> -- <filter>`); build the required WASM fixtures with
-`modifying-test-components`.
+Before writing or reviewing executor tests or their supporting helpers and runtime hooks, load `writing-executor-tests`; it routes to the authoring rules in `golem-worker-executor-tests/tests/AGENTS.md`. The examples below explain durability evidence, not permission to copy a scenario dispatcher or a test-only hook.
+
+Run tests with the `testing` skill; it gives the targeted `golem-worker-executor-tests --test integration` command and required stack setting. Build the required WASM fixtures with `modifying-test-components`.
 
 ## Tooling
 

@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use super::*;
+use golem_common::model::caller::Caller;
 
 impl OwnerGroupMetricsGuard {
     fn new() -> Self {
@@ -285,7 +286,7 @@ impl<Ctx: WorkerCtx> ActiveAgent<Ctx> {
     pub fn entity_instance_host(
         &self,
         activation: &EntityActivation,
-        owner_component_metadata: Arc<golem_service_base::model::component::Component>,
+        owner_component_metadata: Option<Arc<golem_service_base::model::component::Component>>,
     ) -> Result<InstanceHost<Ctx>, WorkerExecutorError> {
         let entity = activation.entity();
         let slot = self.entity_slot(&entity);
@@ -295,14 +296,15 @@ impl<Ctx: WorkerCtx> ActiveAgent<Ctx> {
     /// Starts one already-durable entity invocation in a fresh Store.
     ///
     /// Call-surface adapters resolve and pin the activation, append the owner-oplog Start, and then
-    /// enter here with its invocation scope. Middleware chain dispatch uses the same hook
+    /// enter here with its invocation scope and the caller of its call. Middleware chain dispatch uses the same hook
     /// recursively for each layer and the underlying tool; it does not instantiate Stores, register
     /// in the owner lane's call graph, or register slots itself.
     pub fn start_entity_invocation<R, F, Finalize, Finalized>(
         &self,
         parent: OwnerInvocationId,
+        caller: Caller,
         scope: EntityInvocationScope,
-        owner_component_metadata: Arc<golem_service_base::model::component::Component>,
+        owner_component_metadata: Option<Arc<golem_service_base::model::component::Component>>,
         mode: EntityCallMode,
         invoke: F,
         finalize: Finalize,
@@ -345,6 +347,7 @@ impl<Ctx: WorkerCtx> ActiveAgent<Ctx> {
             self.execution().suspension(),
             self.executor_tasks.clone(),
             parent,
+            caller,
             scope,
             mode,
             invoke,
@@ -355,7 +358,7 @@ impl<Ctx: WorkerCtx> ActiveAgent<Ctx> {
     pub(crate) fn start_registered_entity_invocation<R, F, Finalize, Finalized>(
         &self,
         scope: EntityInvocationScope,
-        owner_component_metadata: Arc<golem_service_base::model::component::Component>,
+        owner_component_metadata: Option<Arc<golem_service_base::model::component::Component>>,
         mode: EntityCallMode,
         graph_registration: OwnerInvocationRegistration,
         invoke: F,

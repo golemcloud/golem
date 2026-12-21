@@ -23,6 +23,28 @@ use crate::{declare_revision, declare_structs, declare_transparent_newtypes, new
 use derive_more::Display;
 use std::str::FromStr;
 
+/// The consumer identity used for ownership, authorization and resource accounting.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[cfg_attr(feature = "full", derive(desert_rust::BinaryCodec))]
+pub struct EnvironmentIdentity {
+    pub environment_id: EnvironmentId,
+    pub account_id: AccountId,
+    pub account_email: AccountEmail,
+    pub application_id: ApplicationId,
+    pub application_name: ApplicationName,
+    pub environment_name: EnvironmentName,
+}
+
+impl EnvironmentIdentity {
+    pub fn owner_pattern(&self) -> crate::base_model::card::owner::EnvironmentOwnerPattern {
+        crate::base_model::card::owner::EnvironmentOwnerPattern::Environment {
+            account: self.account_email.clone(),
+            application: self.application_name.clone(),
+            environment: self.environment_name.clone(),
+        }
+    }
+}
+
 newtype_uuid!(
     EnvironmentId,
     wit_name: "environment-id",

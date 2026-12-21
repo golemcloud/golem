@@ -344,13 +344,6 @@ pub const AGENT_UPDATE: &str = "Examples:
   # Do not wake suspended agents; update applies on next wake-up
   golem-cli agent update 'Counter(\"my-counter\")' --disable-wakeup";
 
-pub const AGENT_INTERRUPT: &str = "Examples:
-  # Interrupt a running agent
-  golem-cli agent interrupt 'CounterAgent(\"my-counter\")'
-
-  # Address an agent in a non-default environment
-  golem-cli agent interrupt 'staging/CounterAgent(\"my-counter\")'";
-
 pub const AGENT_RESUME: &str = "Examples:
   # Resume an interrupted agent
   golem-cli agent resume 'CounterAgent(\"my-counter\")'
@@ -359,7 +352,7 @@ pub const AGENT_RESUME: &str = "Examples:
   golem-cli agent resume 'staging/CounterAgent(\"my-counter\")'";
 
 pub const AGENT_SIMULATE_CRASH: &str = "Examples:
-  # Simulate a crash on an agent (it recovers automatically)
+  # Simulate a crash on an agent (a durable agent recovers automatically)
   golem-cli agent simulate-crash 'CounterAgent(\"my-counter\")'
 
   # Skip the interactive confirmation, for example in a script
@@ -400,6 +393,29 @@ pub const AGENT_OPLOG: &str = "Examples:
   # Write the obfuscated report into an HTML viewer and open it
   golem-cli agent oplog 'CounterAgent(\"my-counter\")' --obfuscate --html report.html --open";
 
+pub const AGENT_TIMELINE: &str = "Examples:
+  # Show the first page of an agent's timeline
+  golem-cli agent timeline 'CounterAgent(\"my-counter\")'
+
+  # Show the next page, with the cursor of the previous one
+  golem-cli agent timeline 'CounterAgent(\"my-counter\")' --cursor '<cursor-of-previous-page>'
+
+  # Read one page as one `agent.timeline` document
+  golem-cli --format json agent timeline 'CounterAgent(\"my-counter\")'";
+
+pub const AGENT_DIFF: &str = "Examples:
+  # Compare two agents from the start, and show where they part
+  golem-cli agent diff 'CounterAgent(\"c1\")' 'CounterAgent(\"c2\")'
+
+  # Find where the recorded histories first differ, entry by entry
+  golem-cli agent diff 'CounterAgent(\"c1\")' 'CounterAgent(\"c2\")' --align entry
+
+  # Show the next page, with the cursor and the alignment of the previous one
+  golem-cli agent diff 'CounterAgent(\"c1\")' 'CounterAgent(\"c2\")' --align entry --cursor '<cursor-of-previous-page>'
+
+  # Read one page as one `agent.diff` document
+  golem-cli --format json agent diff 'CounterAgent(\"c1\")' 'CounterAgent(\"c2\")'";
+
 pub const AGENT_REVERT: &str = "Examples:
   # Undo the agent's last N invocations
   golem-cli agent revert 'CounterAgent(\"c1\")' --number-of-invocations 1
@@ -431,6 +447,23 @@ pub const INVOCATION_LIST: &str = "Examples:
 
   # The next page, with the cursor printed by the previous one
   golem-cli invocation list --agent 'CounterAgent(\"my-counter\")' --cursor <CURSOR>";
+
+pub const INVOCATION_TIMELINE: &str = "Examples:
+  # Show the first page of the timeline of an invocation, by its ID as `invocation list` prints it
+  golem-cli invocation timeline '<AGENT ID>.<UUID>'
+
+  # Show the next page, with the cursor of the previous one
+  golem-cli invocation timeline '<AGENT ID>.<UUID>' --cursor '<cursor-of-previous-page>'";
+
+pub const INVOCATION_DIFF: &str = "Examples:
+  # Compare two runs of one method, by their IDs as `invocation list` prints them
+  golem-cli invocation diff '<AGENT ID>.<UUID>' '<AGENT ID>.<UUID>'
+
+  # Find where the recorded histories first differ, entry by entry
+  golem-cli invocation diff '<AGENT ID>.<UUID>' '<AGENT ID>.<UUID>' --align entry
+
+  # Show the next page, with the cursor and the alignment of the previous one
+  golem-cli invocation diff '<AGENT ID>.<UUID>' '<AGENT ID>.<UUID>' --align entry --cursor '<cursor-of-previous-page>'";
 
 pub const INVOCATION_CANCEL: &str = "Examples:
   # Cancel a still-pending invocation by its idempotency key
@@ -474,6 +507,9 @@ pub const AGENT_FILE_CONTENTS: &str = "Examples:
 
   # Load an unloaded agent and read its live file instead of its newest snapshot
   golem-cli agent file-contents 'CounterAgent(\"c1\")' /data/log.txt --latest
+
+  # Read the file a*b.log by the escaped name that a listing gives
+  golem-cli agent file-contents 'CounterAgent(\"c1\")' '/data/a\\*b.log'
 
   # Machine-readable metadata about the saved file
   golem-cli --format json agent file-contents 'CounterAgent(\"c1\")' /data/log.txt --output ./log.txt";

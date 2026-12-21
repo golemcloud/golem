@@ -3710,7 +3710,7 @@ async fn tool_card_derivations_freeze_aliases_across_reconstruction(
         .grant("ScopeCardAgent", scope_card_initial_permissions())
         .grant(
             "ScopeCardAgent",
-            parse_grants(&["tool(*/*/*/*/*) @ * : invoke : *"]),
+            parse_grants(&["tool(*/*/*/*) @ * : invoke : *"]),
         )
         .store()
         .await?;
@@ -3722,14 +3722,14 @@ async fn tool_card_derivations_freeze_aliases_across_reconstruction(
             1_u64.try_into().unwrap(),
             &[("tool", tool_component, true)],
         );
-        state
+        let name = ToolName::try_from("tool").unwrap();
+        let definition = &mut state
             .registered_tools
-            .get_mut(&ToolName::try_from("tool").unwrap())
+            .get_mut(&name)
             .unwrap()
             .registration
-            .definition
-            .commands
-            .nodes[0]
+            .definition;
+        definition.commands.nodes[0]
             .body
             .as_mut()
             .unwrap()
@@ -3746,6 +3746,11 @@ async fn tool_card_derivations_freeze_aliases_across_reconstruction(
                 env_var: None,
             });
         state
+            .tool_declaration_middleware_chains
+            .get_mut(&name)
+            .unwrap()
+            .effective_definition = definition.clone();
+        state
     };
     service.deploy_tools(&component, state(1, "path"));
     let caller = agent_key!("ScopeCardAgent", "tool-cards");
@@ -3756,12 +3761,7 @@ async fn tool_card_derivations_freeze_aliases_across_reconstruction(
         &caller,
         &caller,
         "derive_tool_cards_before_promise",
-        |release| {
-            data_value!(
-                "test@golem/test-app/test-env/tool-card-replay/tool".to_string(),
-                release
-            )
-        },
+        |release| data_value!("test@golem/test-app/test-env/tool".to_string(), release),
     )
     .await?;
     executor
@@ -4936,6 +4936,55 @@ async fn every_protected_p2_and_p3_filesystem_import_enforces_permissions(
             is_not_permitted,
             &format!("{preview} open-list must preflight List in addition to Read"),
         );
+    }
+    Ok(())
+}
+
+#[test]
+#[timeout("2m")]
+#[tracing::instrument]
+async fn a_filesystem_grant_names_a_guest_file_by_its_escaped_path(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let ScopeCardTest {
+        context,
+        authority,
+        executor,
+    } = ScopeCardTest::start(deps, last_unique_id).await?;
+    // `/a\nb` is the escaped path of the file `a`, a newline, `b`, not of the file `a\nb`.
+    let component = executor
+        .component_dep(&context.default_environment_id, host_api_tests)
+        .unique()
+        .without_default_host_permissions("FileSystem")
+        .grant("FileSystem", [filesystem_permission("write", "/a\\nb")])
+        .store()
+        .await?;
+    let agent_id = agent_key!("FileSystem", "escaped-grant");
+    start_card_agent(&executor, &authority, &component, &agent_id).await?;
+
+    for preview in ["probe_p2", "probe_p3"] {
+        for (path, permitted) in [("a\nb", true), ("a\\nb", false), ("a\nb", true)] {
+            let result = executor
+                .invoke_and_await_typed::<Result<(), String>>(
+                    &component,
+                    &agent_id,
+                    preview,
+                    data_value!("open-create", path, ""),
+                )
+                .await?;
+            if permitted {
+                assert_eq!(result, Ok(()), "{preview} must create {path:?}");
+            } else {
+                assert_guest_error(
+                    &result,
+                    is_not_permitted,
+                    &format!("{preview} must refuse {path:?}, which the grant does not name"),
+                );
+            }
+        }
     }
     Ok(())
 }
@@ -9599,7 +9648,7 @@ async fn start_remaining_host_facing_test(
                 "agent(?agent) @ * : view : *",
                 "config(?agent) @ * : read : private",
                 "oplog(?agent) @ * : read : *",
-                "tool(?env/*/*) @ * : invoke : *",
+                "tool(?env/*) @ * : invoke : *",
             ]),
         )
         .store()
@@ -10158,7 +10207,7 @@ async fn denied_tool_invocation_does_not_start_the_tool_component(
             .await
             .into_iter()
             .filter(|(_, worker)| {
-                worker.get_initial_worker_metadata().component_id == tool_component_id
+                worker.get_initial_worker_metadata().component_id == Some(tool_component_id)
             })
             .count()
     };
@@ -11835,6 +11884,7 @@ fn probe_fork_stand_in_resolution(
                                             .unwrap()
                                             .into(),
                                         location: (),
+                                        revision: None,
                                     }
                                 )
                                 .await?,
@@ -12490,6 +12540,7 @@ async fn p3_environment_replay_uses_the_recorded_filtered_result(
 
 mod dns_records;
 mod moonbit;
+pub mod secret_egress;
 mod socket_policy;
 mod unreadable_card_replay;
 

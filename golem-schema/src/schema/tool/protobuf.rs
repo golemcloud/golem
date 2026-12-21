@@ -305,6 +305,7 @@ impl From<CommandBody> for proto::CommandBody {
             result: value.result.map(Into::into),
             errors: value.errors.into_iter().map(Into::into).collect(),
             annotations: value.annotations.map(Into::into),
+            prompt_hint: value.prompt_hint,
         }
     }
 }
@@ -340,6 +341,7 @@ impl TryFrom<proto::CommandBody> for CommandBody {
                 .map(TryInto::try_into)
                 .collect::<Result<_, _>>()?,
             annotations: value.annotations.map(Into::into),
+            prompt_hint: value.prompt_hint,
         })
     }
 }

@@ -1,12 +1,12 @@
 # Configuring CORS for Effect HTTP Endpoints
 
-Effect Golem agents publish CORS as HTTP route metadata through the `Http` namespace from
+Effect Golem actors publish CORS as HTTP route metadata through the `Http` namespace from
 `@golemcloud/effect-golem`. The Golem host applies the policy and handles browser preflight; do not
 add application-side middleware or manually construct CORS responses.
 
 ## Mount-Level CORS
 
-Set the mount's `cors` option to allow origins for every endpoint on the agent:
+Set the mount's `cors` option to allow origins for every endpoint on the actor:
 
 ```typescript
 import { Http } from "@golemcloud/effect-golem";
@@ -33,7 +33,7 @@ Pass `cors` in the endpoint helper's options to add allowed origins for only tha
 combines these endpoint patterns with the mount-level patterns:
 
 ```typescript
-export const MyAgent = defineAgent({
+export const MyAgent = defineActor({
   name: "MyAgent",
   id: {
     name: Schema.String,

@@ -135,6 +135,7 @@ before (value) {}
                         trace_states: params.trace_states,
                         invocation_context,
                         wallet_pin: Box::new(invocation_wallet_pin_from_wit(params.wallet_pin)?),
+                        ancestors: Box::new(invocation_ancestors_from_wit(params.ancestors)),
                     })
                 } }
     AgentInvocationReturned { record (params) {
@@ -194,9 +195,8 @@ before (value) {}
     RecoverySucceeded { record (ts) {
         timestamp: timestamp_from_datetime(ts.timestamp),
     } }
-    Interrupted { record (params) {
-        timestamp: timestamp_from_datetime(params.timestamp),
-        requester: optional_requester_from_wit(params.requester.as_deref())?,
+    Interrupted { record (ts) {
+        timestamp: timestamp_from_datetime(ts.timestamp),
     } }
     Exited { record (ts) {
         timestamp: timestamp_from_datetime(ts.timestamp),
@@ -219,6 +219,8 @@ before (value) {}
                         trace_id,
                         trace_states: params.trace_states,
                         invocation_context,
+                        ancestors: Box::new(invocation_ancestors_from_wit(params.ancestors)),
+                        caller_waits: params.caller_waits,
                     })
                 } }
     PendingUpdate { record (params) {
@@ -722,6 +724,7 @@ before (value) {}
         trace_states: trace_states,
         invocation_context: invocation_context.into_iter().map(|s| s.into()).collect(),
         wallet_pin: invocation_wallet_pin_to_wit(*wallet_pin),
+        ancestors: invocation_ancestors_to_wit(&ancestors),
     } }
     AgentInvocationReturned { record () => RawAgentInvocationReturnedParameters {
         timestamp: timestamp.into(),
@@ -766,10 +769,7 @@ before (value) {}
         retrying_start_index: retrying_start_index.map(Into::into),
     } }
     RecoverySucceeded { override (M::RecoverySucceeded { timestamp }) => Ok(Self::RecoverySucceeded(timestamp.into())) }
-    Interrupted { record () => RawInterruptedParameters {
-        timestamp: timestamp.into(),
-        requester: optional_requester_to_wit(&requester)?,
-    } }
+    Interrupted { override (M::Interrupted { timestamp }) => Ok(Self::Interrupted(timestamp.into())) }
     Exited { override (M::Exited { timestamp }) => Ok(Self::Exited(timestamp.into())) }
     PendingAgentInvocation { record () => RawPendingAgentInvocationParameters {
         timestamp: timestamp.into(),
@@ -780,6 +780,8 @@ before (value) {}
         trace_id: trace_id.to_string(),
         trace_states: trace_states,
         invocation_context: invocation_context.into_iter().map(|s| s.into()).collect(),
+        ancestors: invocation_ancestors_to_wit(&ancestors),
+        caller_waits: caller_waits,
     } }
     PendingUpdate { record () => RawPendingUpdateParameters {
         timestamp: timestamp.into(),

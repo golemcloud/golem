@@ -125,10 +125,9 @@ fn request(
     }
 }
 
-const CONTROLS: [CatalogOperation; 4] = [
+const CONTROLS: [CatalogOperation; 3] = [
     CatalogOperation::DeleteAgent,
     CatalogOperation::RevertAgent,
-    CatalogOperation::InterruptAgent,
     CatalogOperation::SimulateCrash,
 ];
 

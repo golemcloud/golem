@@ -144,6 +144,9 @@ pub fn check_belongs_to_part(verb: Verb, check: &PermissionTarget) -> bool {
         (Verb::Tool(decision::ToolVerb::Invoke), Check::Tool(check)) => {
             check.verb == Some(ToolVerb::Invoke)
         }
+        (Verb::Tool(decision::ToolVerb::View), Check::Tool(check)) => {
+            check.verb == Some(ToolVerb::View)
+        }
         (Verb::Account(verb), Check::Account(check)) => {
             verb == decision::AccountVerb::Update && check.verb == Some(AccountVerb::Update)
         }
@@ -200,7 +203,7 @@ fn agent_verb(verb: decision::AgentVerb) -> Option<AgentVerb> {
         Part::Create | Part::Invoke => Some(AgentVerb::Invoke),
         Part::View => Some(AgentVerb::View),
         Part::Delete => Some(AgentVerb::Delete),
-        Part::Interrupt | Part::SimulateCrash => Some(AgentVerb::Interrupt),
+        Part::SimulateCrash => Some(AgentVerb::SimulateCrash),
         Part::Resume => Some(AgentVerb::Resume),
         Part::UpdateRevision => Some(AgentVerb::UpdateRevision),
         Part::Fork => Some(AgentVerb::Fork),

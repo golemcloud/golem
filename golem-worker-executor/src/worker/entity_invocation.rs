@@ -21,6 +21,7 @@ use super::owner_lane::{
 };
 use crate::durable_host::durability::DurabilityHost;
 use crate::workerctx::WorkerCtx;
+use golem_common::model::caller::Caller;
 use golem_common::model::entity::{EntityInvocationScope, InvocationExecutionMode};
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use std::future::Future;
@@ -397,7 +398,13 @@ where
             await_component_entity_body(_abort, Some(registration.cancellation()), Some(drain), finalization, async move {
                 match self
                     .host
-                    .instantiate_entity_with_scope(Some(&scope), filesystem)
+                    .instantiate_entity_with_scope(
+                        Some((
+                            &scope,
+                            EntityInvocationBody::<Ctx, R>::call_identity(&self.body),
+                        )),
+                        filesystem,
+                    )
                     .await
                 {
                     Ok(mut hosted_instance) => {
@@ -574,7 +581,6 @@ impl<Ctx: WorkerCtx> RetainedEntityStore for RetainedDisposedContext<Ctx> {
                     .drain_interruptibly(interrupt)
                     .await?;
             }
-            self.context.durable_ctx_mut().set_invocation_caller(None);
             self.context.set_entity_invocation_scope(None)?;
             self.prepared = true;
             Ok(())
@@ -648,10 +654,9 @@ impl<Ctx: WorkerCtx> RetainedNativeContext<Ctx> {
             .with_ctx(|ctx| *ctx.table() = wasmtime::component::ResourceTable::new());
         crate::durable_host::tool::durability::finish_producer_disposals(&mut self.context.shared)
             .await?;
-        self.context.shared.with_worker_ctx(|ctx| {
-            ctx.durable_ctx_mut().set_invocation_caller(None);
-            ctx.set_entity_invocation_scope(None)
-        })?;
+        self.context
+            .shared
+            .with_worker_ctx(|ctx| ctx.set_entity_invocation_scope(None))?;
         self.parent_end_prepared = true;
         Ok(())
     }
@@ -900,6 +905,7 @@ pub(crate) fn start_entity_invocation<Ctx, R, F, Finalize, Finalized>(
     suspension: Arc<super::suspension::OwnerSuspension>,
     executor_tasks: crate::services::active_agents::InvocationLoops,
     parent: OwnerInvocationId,
+    caller: Caller,
     scope: EntityInvocationScope,
     mode: EntityCallMode,
     invoke: F,
@@ -923,7 +929,7 @@ where
         .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?;
     let run = ComponentEntityRunner {
         host,
-        body: ClosureEntityInvocationBody(invoke),
+        body: ClosureEntityInvocationBody(caller, invoke),
     };
     start_entity_invocation_inner(
         slot,

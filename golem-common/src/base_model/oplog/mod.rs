@@ -19,6 +19,8 @@ pub(crate) mod public_types;
 mod replay_divergence;
 pub mod secret;
 
+#[cfg(feature = "full")]
+use crate::base_model::InvocationAncestors;
 use crate::base_model::agent::{AgentMode, AgentTypeName, OwnerKind};
 use crate::base_model::caller::PublicCaller;
 use crate::base_model::component::ComponentRevision;
@@ -206,11 +208,13 @@ oplog_entry! {
             trace_states: Vec<String>,
             invocation_context: Vec<SpanData>,
             wallet_pin: Box<InvocationWalletPin>,
+            ancestors: Box<InvocationAncestors>,
         }
         public {
             invocation_id: InvocationId,
             invocation: PublicAgentInvocation,
             wallet_pin: PublicInvocationWalletPin,
+            ancestors: Vec<PublicAgentAncestors>,
         }
     },
     /// The export of a method whose result type contains streams returned, before its drain ended.
@@ -351,18 +355,12 @@ oplog_entry! {
     },
     /// Indicates that the worker has been interrupted at this point.
     /// Only used to recompute the worker's (cached) status, has no effect on execution.
-    /// `requester` is who asked for the interrupt with a management interrupt; an internal
-    /// interrupt has none.
     Interrupted {
         hint: true
-        wit_raw_type: "raw-interrupted-parameters"
-        wit_public_type: "interrupted-parameters"
-        raw {
-            requester: Option<Box<Caller>>,
-        }
-        public {
-            requester: Option<PublicCaller>,
-        }
+        wit_raw_type: "timestamp"
+        wit_public_type: "timestamp"
+        raw {}
+        public {}
     },
     /// Indicates that the worker has been exited using WASI's exit function.
     Exited {
@@ -385,10 +383,13 @@ oplog_entry! {
             trace_id: TraceId,
             trace_states: Vec<String>,
             invocation_context: Vec<SpanData>,
+            ancestors: Box<InvocationAncestors>,
+            caller_waits: bool,
         }
         public {
             invocation: PublicAgentInvocation,
             not_before: Option<Timestamp>,
+            ancestors: Vec<PublicAgentAncestors>,
         }
     },
     /// An update request arrived and will be applied as soon the worker restarts

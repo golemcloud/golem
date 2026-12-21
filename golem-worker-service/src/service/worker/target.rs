@@ -95,15 +95,15 @@ impl RoutedTarget {
         })
     }
 
-    /// The fresh owner of a native tool that is called on `component_id` instead of on an
-    /// agent. The executor creates it.
-    pub fn fresh_tool_owner(agent_id: AgentId, component_id: ComponentId) -> Self {
+    /// The standalone owner of a consumer declaration. Its activation selects the executable,
+    /// if any; the request never selects an implementation component.
+    pub fn fresh_tool_owner(agent_id: AgentId) -> Self {
         Self {
             agent_id,
             agent_type: None,
             target: id_target(agent_id),
             constructor: None,
-            component_id: Some(component_id),
+            component_id: None,
         }
     }
 

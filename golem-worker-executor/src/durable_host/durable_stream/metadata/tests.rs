@@ -105,7 +105,9 @@ impl Fixture {
             standalone_tool: None,
             owner_kind: golem_common::model::agent::OwnerKind::ComponentAgent,
             agent_id: identity.agent_id,
-            component_id: golem_common::model::component::ComponentId(uuid::Uuid::nil()),
+            component_id: Some(golem_common::model::component::ComponentId(
+                uuid::Uuid::nil(),
+            )),
             agent_type_name: None,
             canonical_key: None,
             env: vec![],
@@ -129,7 +131,9 @@ impl Fixture {
         let create = OplogEntry::create(Box::new(golem_common::model::oplog::CreateParameters {
             standalone_tool: None,
             agent_id: identity.agent_id,
-            component_id: golem_common::model::component::ComponentId(uuid::Uuid::nil()),
+            component_id: Some(golem_common::model::component::ComponentId(
+                uuid::Uuid::nil(),
+            )),
             agent_type_name: None,
             canonical_key: None,
             owner_kind: golem_common::model::agent::OwnerKind::ComponentAgent,
@@ -1136,7 +1140,7 @@ async fn persisted_producer_cold_load_pages_only_requested_payloads() {
     for _ in 0..2100 {
         fixture
             .oplog
-            .add(OplogEntry::interrupted(None))
+            .add(OplogEntry::interrupted())
             .await
             .expect("oplog write");
     }
@@ -1482,7 +1486,7 @@ async fn archived_projection_extends_nested_chunk_and_replays_lazily() {
     for _ in 0..1021 {
         fixture
             .oplog
-            .add(OplogEntry::interrupted(None))
+            .add(OplogEntry::interrupted())
             .await
             .expect("oplog write");
     }

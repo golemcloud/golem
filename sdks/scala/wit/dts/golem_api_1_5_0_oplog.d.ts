@@ -865,11 +865,6 @@ declare module 'golem:api/oplog@1.5.0' {
     /** Who requested the revert */
     requester: PublicCaller;
   };
-  export type InterruptedParameters = {
-    timestamp: Datetime;
-    /** Who asked for the interrupt; none for an internal interrupt */
-    requester?: PublicCaller;
-  };
   export type ResumedParameters = {
     timestamp: Datetime;
     /**
@@ -943,12 +938,6 @@ declare module 'golem:api/oplog@1.5.0' {
     tag: 'manual-update'
     val: ManualUpdateParameters
   };
-  export type AgentInvocationStartedParameters = {
-    timestamp: Datetime;
-    invocationId: Uuid;
-    invocation: AgentInvocation;
-    walletPin: PublicInvocationWalletPin;
-  };
   export type SaveSnapshotResultParameters = {
     snapshot: SnapshotData;
   };
@@ -993,11 +982,6 @@ declare module 'golem:api/oplog@1.5.0' {
      * When false, this entry closes the invocation.
      */
     awaitsSettlement: boolean;
-  };
-  export type PendingAgentInvocationParameters = {
-    timestamp: Datetime;
-    invocation: AgentInvocation;
-    notBefore?: Datetime;
   };
   export type SnapshotParameters = {
     timestamp: Datetime;
@@ -1351,6 +1335,41 @@ declare module 'golem:api/oplog@1.5.0' {
   {
     tag: 'process-oplog-entries'
   };
+  /**
+   * One invocation that a call descends from, on the agent it runs on.
+   */
+  export type AncestorInvocation =
+  /** An agent or constructor invocation. */
+  {
+    tag: 'invocation'
+    val: Uuid
+  } |
+  /** A snapshot save, a snapshot load or one of their hooks. */
+  {
+    tag: 'agent-work'
+  };
+  /**
+   * The invocations on one agent that an invocation descends from.
+   */
+  export type AgentAncestors = {
+    agentId: AgentId;
+    invocations: AncestorInvocation[];
+  };
+  export type AgentInvocationStartedParameters = {
+    timestamp: Datetime;
+    invocationId: Uuid;
+    invocation: AgentInvocation;
+    walletPin: PublicInvocationWalletPin;
+    /** The call-tree ancestry of the invocation, by agent. */
+    ancestors: AgentAncestors[];
+  };
+  export type PendingAgentInvocationParameters = {
+    timestamp: Datetime;
+    invocation: AgentInvocation;
+    notBefore?: Datetime;
+    /** The call-tree ancestry of the invocation, by agent. */
+    ancestors: AgentAncestors[];
+  };
   export type RawAgentInvocationStartedParameters = {
     timestamp: Datetime;
     invocationId: Uuid;
@@ -1360,6 +1379,8 @@ declare module 'golem:api/oplog@1.5.0' {
     traceStates: string[];
     invocationContext: SpanData[];
     walletPin: RawInvocationWalletPin;
+    /** The call-tree ancestry of the invocation, by agent. */
+    ancestors: AgentAncestors[];
   };
   export type FinishedResult =
   {
@@ -1432,6 +1453,10 @@ declare module 'golem:api/oplog@1.5.0' {
     traceId: string;
     traceStates: string[];
     invocationContext: SpanData[];
+    /** The call-tree ancestry of the invocation, by agent. */
+    ancestors: AgentAncestors[];
+    /** Whether the caller waits for the result. A trigger does not. */
+    callerWaits: boolean;
   };
   export type RawSnapshotAssistedAutomaticUpdate = {
     targetRevision: ComponentRevision;
@@ -1536,14 +1561,6 @@ declare module 'golem:api/oplog@1.5.0' {
     restoredRevision: ComponentRevision;
     /** Who requested the revert, in the oplog's binary encoding of a caller */
     requester: Uint8Array;
-  };
-  export type RawInterruptedParameters = {
-    timestamp: Datetime;
-    /**
-     * Who asked for the interrupt, in the oplog's binary encoding of a caller; none for an
-     * internal interrupt
-     */
-    requester?: Uint8Array;
   };
   export type RawResumedParameters = {
     timestamp: Datetime;
@@ -1673,7 +1690,7 @@ declare module 'golem:api/oplog@1.5.0' {
    */
   {
     tag: 'interrupted'
-    val: RawInterruptedParameters
+    val: Timestamp
   } |
   /** Indicates that the agent has been exited using WASI's exit function. */
   {
@@ -1988,7 +2005,7 @@ declare module 'golem:api/oplog@1.5.0' {
    */
   {
     tag: 'interrupted'
-    val: InterruptedParameters
+    val: Timestamp
   } |
   /** Indicates that the agent has been exited using WASI's exit function. */
   {

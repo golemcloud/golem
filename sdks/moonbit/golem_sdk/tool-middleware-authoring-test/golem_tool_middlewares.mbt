@@ -2,68 +2,6 @@
 
 ///|
 ///
-#warnings("-unused_try")
-pub impl @tool.ToolErrorSchema for RunError with fn error_cases() {
-  Ok([
-    {
-      name: "broken",
-      doc: { summary: "", description: "", examples: [], },
-      kind: @toolCommon.ErrorKind::RUNTIME_ERROR,
-      exit_code: 1,
-      payload: Some(
-        @schema.into_schema_graph(
-          (@schema.TypeTag::{ } : @schema.TypeTag[String]),
-        ),
-      ),
-    },
-  ]) catch {
-    __golem_error =>
-      Err(@tool.ToolBuildError::schema_model(__golem_error.to_string()))
-  }
-}
-
-///|
-///
-pub impl @tool.ToolErrorSchema for RunError with fn to_error_payload_value(self) {
-  match self {
-    Broken(__golem_payload) =>
-      Ok(("broken", @schema.try_into_typed_schema_value(__golem_payload))) catch {
-        __golem_error => Err(__golem_error.to_string())
-      }
-  }
-}
-
-///|
-///
-pub impl @tool.ToolErrorSchema for RunError with fn from_error_payload_value(
-  __golem_name,
-  __golem_value,
-) {
-  match __golem_name {
-    "broken" => {
-      let __golem_decoded : String? = Some(
-        @schema.from_value_as(__golem_value.value),
-      ) catch {
-        _ => None
-      }
-      if __golem_decoded is Some(__golem_payload) {
-        return Ok(Broken(__golem_payload))
-      }
-      Err("remote tool error payload is malformed for case `broken`")
-    }
-    _ => Err("unknown remote tool error case `" + __golem_name + "`")
-  }
-}
-
-///|
-///
-extend RunError with @tool.ToolErrorSchema::{
-  error_cases,
-  to_error_payload_value,
-}
-
-///|
-///
 fn[T] __golem_middleware_tool_concat_array(
   left : Array[T],
   right : Array[T],
@@ -188,6 +126,7 @@ fn __golem_middleware_tool_def_raw_Presented() -> @tool.ToolDef {
               idempotent: false,
               open_world: true,
             }),
+            prompt_hint: None,
           }),
           http: None,
         },
@@ -240,6 +179,7 @@ fn __golem_middleware_tool_def_raw_Presented() -> @tool.ToolDef {
               idempotent: false,
               open_world: true,
             }),
+            prompt_hint: None,
           }),
           http: None,
         },
@@ -292,6 +232,7 @@ fn __golem_middleware_tool_def_raw_Presented() -> @tool.ToolDef {
               idempotent: false,
               open_world: true,
             }),
+            prompt_hint: None,
           }),
           http: None,
         },
@@ -321,6 +262,7 @@ fn __golem_middleware_tool_def_raw_Presented() -> @tool.ToolDef {
               idempotent: false,
               open_world: true,
             }),
+            prompt_hint: None,
           }),
           http: None,
         },
@@ -350,6 +292,7 @@ fn __golem_middleware_tool_def_raw_Presented() -> @tool.ToolDef {
               idempotent: false,
               open_world: true,
             }),
+            prompt_hint: None,
           }),
           http: None,
         },
@@ -406,6 +349,7 @@ fn __golem_middleware_tool_def_raw_Presented() -> @tool.ToolDef {
               idempotent: false,
               open_world: true,
             }),
+            prompt_hint: None,
           }),
           http: None,
         },
@@ -454,6 +398,7 @@ fn __golem_middleware_tool_def_raw_Presented() -> @tool.ToolDef {
               idempotent: false,
               open_world: true,
             }),
+            prompt_hint: None,
           }),
           http: None,
         },
@@ -620,6 +565,7 @@ fn __golem_middleware_tool_def_raw_Nested() -> @tool.ToolDef {
               idempotent: false,
               open_world: true,
             }),
+            prompt_hint: None,
           }),
           http: None,
         },
@@ -758,6 +704,7 @@ fn __golem_middleware_tool_def_raw_Storage() -> @tool.ToolDef {
               idempotent: false,
               open_world: true,
             }),
+            prompt_hint: None,
           }),
           http: None,
         },

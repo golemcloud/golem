@@ -1,5 +1,6 @@
 ---
 title: "Building a Distributed Shopping Application with Rust and Golem: An Agent-Based Architecture"
+description: "Walk through a distributed shopping app in Rust and see how its components divide responsibility for state and communication."
 date: "2025-10-20"
 # date sourced from site-deploy timestamp "Mon Oct 20 2025" embedded in first wayback snapshot of post (web.archive.org/web/20260207234104/https://www.golem.cloud/post/building-a-distributed-shopping-application-with-rust-and-golem-an-agent-based-architecture)
 author: "Peter Kotula"

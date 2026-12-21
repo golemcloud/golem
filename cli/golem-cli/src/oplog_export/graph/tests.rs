@@ -21,7 +21,7 @@ use golem_common::model::account::AccountId;
 use golem_common::model::agent::{AgentMode, AgentTypeName};
 use golem_common::model::caller::{Pair, PublicAgentPrincipal, PublicCaller, PublicPrincipal};
 use golem_common::model::component::ComponentRevision;
-use golem_common::model::lucene::Query;
+use golem_common::model::lucene::CompiledQuery;
 use golem_common::model::oplog::host_functions::{
     GolemApiFork, GolemApiForkWorker, GolemRpcWasmRpcCreate, GolemRpcWasmRpcGetById,
     GolemRpcWasmRpcInvokeAndAwaitResult, GolemRpcWasmRpcPrepareInvocation, GolemRpcWasmRpcSchedule,
@@ -288,7 +288,10 @@ fn selects(query: Option<&str>, fake: &FakeEntry) -> bool {
     let indexes: Result<Vec<u64>, _> = query.split(',').map(str::parse).collect();
     match indexes {
         Ok(indexes) => indexes.contains(&fake.entry.oplog_index.as_u64()),
-        Err(_) => fake.entry.entry.matches(&Query::parse(query).unwrap()),
+        Err(_) => fake
+            .entry
+            .entry
+            .matches(&CompiledQuery::parse(query).unwrap()),
     }
 }
 
@@ -485,6 +488,7 @@ fn invoke_request(target: u128, key: u128) -> HostRequest {
         remote_agent_type: None,
         remote_agent_parameters: None,
         scope_card: None,
+        ancestors: Default::default(),
     })
 }
 
@@ -619,6 +623,7 @@ fn started(index: u64, invocation_id: InvocationId) -> FakeEntry {
                 },
                 scope_card_id: None,
             },
+            ancestors: vec![],
         }),
     )
 }

@@ -275,6 +275,45 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
         }
     }
 
+    async fn simulate_crash(
+        &self,
+        request: Request<golem::workerexecutor::v1::SimulateCrashRequest>,
+    ) -> Result<Response<golem::workerexecutor::v1::SimulateCrashResponse>, Status> {
+        let request = request.into_inner();
+        let record = recorded_grpc_api_request!(
+            "simulate_crash",
+            agent_id = proto_agent_id_string(&request.agent_id),
+        );
+
+        match self
+            .simulate_crash_internal(request)
+            .instrument(record.span.clone())
+            .await
+        {
+            Ok(_) => record.succeed(Ok(Response::new(
+                golem::workerexecutor::v1::SimulateCrashResponse {
+                    result: Some(
+                        golem::workerexecutor::v1::simulate_crash_response::Result::Success(
+                            golem_schema::proto::golem::common::Empty {},
+                        ),
+                    ),
+                },
+            ))),
+            Err(mut err) => record.fail(
+                Ok(Response::new(
+                    golem::workerexecutor::v1::SimulateCrashResponse {
+                        result: Some(
+                            golem::workerexecutor::v1::simulate_crash_response::Result::Failure(
+                                err.clone().into(),
+                            ),
+                        ),
+                    },
+                )),
+                &mut err,
+            ),
+        }
+    }
+
     async fn revoke_shards(
         &self,
         request: Request<golem::workerexecutor::v1::RevokeShardsRequest>,
@@ -363,16 +402,20 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
             .instrument(record.span.clone())
             .await;
         match result {
-            Ok((result, retained_start)) => record.succeed(Ok(Response::new(
-                golem::workerexecutor::v1::GetAgentMetadataResponse {
-                    result: Some(
-                        golem::workerexecutor::v1::get_agent_metadata_response::Result::Success(
-                            result,
+            Ok((result, retained_start, standalone_tool, standalone_tool_input)) => {
+                record.succeed(Ok(Response::new(
+                    golem::workerexecutor::v1::GetAgentMetadataResponse {
+                        result: Some(
+                            golem::workerexecutor::v1::get_agent_metadata_response::Result::Success(
+                                result,
+                            ),
                         ),
-                    ),
-                    retained_start: retained_start.map(|start| start.as_u64()),
-                },
-            ))),
+                        retained_start: retained_start.map(|start| start.as_u64()),
+                        standalone_tool,
+                        standalone_tool_input,
+                    },
+                )))
+            }
             Err(err @ WorkerExecutorError::AgentNotFound { .. }) => record.succeed(Ok(
                 Response::new(golem::workerexecutor::v1::GetAgentMetadataResponse {
                     result: Some(
@@ -381,6 +424,8 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
                         ),
                     ),
                     retained_start: None,
+                    standalone_tool: None,
+                    standalone_tool_input: None,
                 }),
             )),
             Err(mut err) => record.fail(
@@ -392,6 +437,8 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
                             ),
                         ),
                         retained_start: None,
+                        standalone_tool: None,
+                        standalone_tool_input: None,
                     },
                 )),
                 &mut err,
@@ -645,7 +692,8 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
 
         use golem::workerexecutor::v1::get_oplog_entry_response::Result as Frame;
         let stream: Self::GetOplogEntryStream = match result {
-            Ok((encoded, admission)) => record.succeed(Box::pin(oplog_entry_frames(
+            Ok((scan, encoded, admission)) => record.succeed(Box::pin(oplog_entry_frames(
+                scan,
                 encoded,
                 OPLOG_ENTRY_CHUNK_SIZE,
                 admission,

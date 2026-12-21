@@ -70,6 +70,13 @@ entity `Start`.
 
 - `set_entity_invocation_scope` installs the card as `inherited_invocation_scope`, separate from
   `invocation_scope_card`, so `self_wallet` never hands the caller's scope to middleware code.
+- `set_entity_invocation_scope` also installs the call's `EntityCallIdentity`: the tool call's
+  caller and, for a middleware layer, the wrapped tool from the pinned plan.
+  `instantiate_entity_with_scope` installs both before the component starts, so start-up code
+  (the core module's `_initialize`, which runs Rust constructors) reads the call's caller and calls
+  out as the wrapped tool. Removing the scope removes both. The code of an open entity invocation
+  that has no caller gets `MissingCaller::into_host_error`, a permanent host error: the invocation
+  fails once and never acts as the agent.
 - The inherited scope applies as soon as it is installed. The entity's first live authority
   boundary checks its roots with the card service; an unknown root is an error, as in the primary
   Store after replay. A revoked or expired root removes the inherited scope, as it removes the
@@ -333,12 +340,15 @@ journal. Replaying changed bytes, terminals, channel identities, or structured r
 An `ExternalTool` result invalidates read-only method caches even when it contains a tool error:
 the body may have mutated owner state before returning that error.
 
-Tool owners use the resolved component baseline, never an arbitrary exported agent schema. A
-standalone invocation persists `OwnerKind::StandaloneTool` (wire value 2)
+Tool owners use the accepted environment-scoped declaration, never an arbitrary exported agent
+schema or a component baseline policy. The consumer `EnvironmentIdentity` supplies ownership;
+an optional component identity selects executable code only. A standalone invocation persists
+`OwnerKind::StandaloneTool` (wire value 2)
 and a non-reserved tool type tag. Its T3 address derives from the environment, registered tool
 type ID and invocation's unique part; that unique part is also its `InvocationId`. `Create`
-records the tool name, command path, invocation ID, caller and full `ToolActivationSnapshot`,
-along with the component revision. Fresh creation validates the expected deployment and canonical
+records the consumer, tool name, command path, invocation ID, caller and full
+`ToolActivationSnapshot`, including the immutable declaration revision and optional executable
+revision. Fresh creation validates the expected deployment and canonical
 command before Create. Pending derives its activation from the returned owner's winning Create
 pin, never an independently resolved candidate. Before Pending is accepted, an expected deployment
 revision must match that winning pin, including Create-only recovery and concurrent creation.
@@ -349,6 +359,21 @@ selects a different invocation. Imported tool presentations come from current mi
 retained-owner routing needs no upstream discovery. Acceptance still requires committed Pending.
 Another component or argument set at the same address is an idempotency conflict, not another
 invocation.
+
+Standalone nested calls use the accepted declaration's consumer-local reachability list. Each
+new callee resolves its current declaration and records its own activation; replay uses that
+recorded activation. The list is not a transitive deployment snapshot. Hosted bodies keep the
+host agent's reachability and authority. A granted release without exact consumer wiring has an
+empty nested list; publisher-local names and mutable publisher deployments supply no fallback.
+
+The accepted declaration's `initial_permissions` initializes a deterministic local card. Its
+recipient and filesystem owner name the consumer declaration, not the implementation component
+or publisher. Environment-relative templates resolve under that consumer; agent/component-relative
+templates fail. Host-only owners need no component metadata or Wasm memory. Hosted bodies retain
+their agent wallet. Starter checks use the exact durable acceptance pin, including before Pending;
+declaration View or Invoke grants alone confer no access to an existing standalone invocation.
+
+The owner wallet excludes only the exact intrinsic initial card derived from its accepted standalone activation from registry liveness checks and wallet interest. Registry absence does not revoke this local card. An explicit MCP import `initialCard` replaces the intrinsic resource-host/port default, including when empty. Deployment derives and atomically persists an issued card against the deployer's delegation surface. Its activation retains that card's identity and parent IDs; the executor monomorphizes it without replacing its ancestry. Issued import cards remain registry-backed, so parent revocation or expiry removes their authority at the ordinary synchronization boundary. Unchanged imports retain the same issued card across reorder and redeployment without recreating revoked records. Same-ID local cards with different payloads and unrelated system cards also remain registry-backed. Scope roots always require registry validation, including a root with the local card's ID. Recorded removal and expiry still remove wallet membership; the local classification never reinstalls a card.
 
 Standalone processor selection uses that pin: tool installations, then each middleware occurrence's
 installations in chain order. Repeated environment grants share one checkpoint and use the first
@@ -400,8 +425,8 @@ retry decision, permit-reacquisition flag and queue disposition; fencing and fat
 priority. Typed stream-terminal storage errors remain infrastructure failures, not semantic stops.
 Dropping the generation uses the same owner teardown and outer-loop reconstruction as a Wasm primary. Completed external calls
 replay their recorded results; incomplete calls repair under their original Start and runtime
-authority. The component baseline supplies provenance and configuration, not a second execution
-or processor-selection path. Automatic snapshots remain disabled for standalone owners.
+authority. The accepted declaration supplies configuration and processor selection; executable
+metadata supplies no owner authority. Automatic snapshots remain disabled for standalone owners.
 
 ### Native host operations
 

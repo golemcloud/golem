@@ -63,7 +63,7 @@ enum UpdateDecision {
     QueueAndRestart,
 }
 
-fn interrupt_decision(status: &AgentStatus, recover_immediately: bool) -> InterruptDecision {
+fn interrupt_decision(status: &AgentStatus, simulates_crash: bool) -> InterruptDecision {
     match status {
         AgentStatus::Exited
         | AgentStatus::Idle
@@ -71,7 +71,7 @@ fn interrupt_decision(status: &AgentStatus, recover_immediately: bool) -> Interr
         | AgentStatus::Interrupted
         | AgentStatus::Sandboxed => InterruptDecision::Ignore,
         AgentStatus::Running | AgentStatus::Suspended | AgentStatus::Retrying
-            if recover_immediately =>
+            if simulates_crash =>
         {
             InterruptDecision::Restart
         }
@@ -203,22 +203,42 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         }
     }
 
-    /// Interrupts the agent, or with `recover_immediately` simulates its crash. An interrupt
-    /// without a `requester` is internal work, whose `Interrupted` names no requester. A simulated
-    /// crash always names its requester.
+    /// Interrupts the agent as Golem's own work. Its `Interrupted` records only its time.
     pub async fn interrupt<T>(
         deps: &T,
         owned_agent_id: &OwnedAgentId,
-        recover_immediately: bool,
         expected_fingerprint: Option<AgentFingerprint>,
-        requester: Option<Caller>,
     ) -> Result<(), WorkerExecutorError>
     where
         T: HasAll<Ctx> + Send + Sync + Clone + 'static,
     {
-        if recover_immediately && requester.is_none() {
-            return Err(WorkerExecutorError::invalid_request("caller is missing"));
-        }
+        Self::interrupt_or_crash(deps, owned_agent_id, expected_fingerprint, None).await
+    }
+
+    /// Simulates a crash of the agent, with `requester` as the requester of its
+    /// `SimulatedCrash`.
+    pub async fn request_simulated_crash<T>(
+        deps: &T,
+        owned_agent_id: &OwnedAgentId,
+        expected_fingerprint: Option<AgentFingerprint>,
+        requester: Caller,
+    ) -> Result<(), WorkerExecutorError>
+    where
+        T: HasAll<Ctx> + Send + Sync + Clone + 'static,
+    {
+        Self::interrupt_or_crash(deps, owned_agent_id, expected_fingerprint, Some(requester)).await
+    }
+
+    /// Interrupts the agent, or simulates its crash when a `crash_requester` asks for one.
+    async fn interrupt_or_crash<T>(
+        deps: &T,
+        owned_agent_id: &OwnedAgentId,
+        expected_fingerprint: Option<AgentFingerprint>,
+        crash_requester: Option<Caller>,
+    ) -> Result<(), WorkerExecutorError>
+    where
+        T: HasAll<Ctx> + Send + Sync + Clone + 'static,
+    {
         let worker = match Self::get_existing_suspended(deps, owned_agent_id).await {
             Ok(worker) => worker,
             Err(WorkerExecutorError::AgentNotFound { .. }) => return Ok(()),
@@ -244,7 +264,10 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             ));
         }
 
-        let decision = interrupt_decision(&metadata.last_known_status.status, recover_immediately);
+        let decision = interrupt_decision(
+            &metadata.last_known_status.status,
+            crash_requester.is_some(),
+        );
         if decision == InterruptDecision::Ignore {
             match metadata.last_known_status.status {
                 AgentStatus::Exited => warn!("Attempted interrupting worker which already exited"),
@@ -274,21 +297,16 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             InterruptDecision::Restart => InterruptKind::Restart,
             InterruptDecision::Ignore => unreachable!(),
         };
-        if decision == InterruptDecision::Interrupt {
-            // The `Interrupted` that records this interrupt's stop reads its requester from the
-            // shell's retirement.
-            if let Some(requester) = requester {
-                worker.record_requested_retirement(interrupt_kind, requester);
+        match crash_requester {
+            Some(requester) if decision == InterruptDecision::Restart => {
+                if let Some(mut await_interruption) = worker.simulate_crash(requester).await? {
+                    await_interruption.recv().await.unwrap();
+                }
             }
-            worker
-                .interrupt_and_drain_projections(interrupt_kind)
-                .await?;
-        } else {
-            let Some(requester) = requester else {
-                return Err(WorkerExecutorError::invalid_request("caller is missing"));
-            };
-            if let Some(mut await_interruption) = worker.simulate_crash(requester).await? {
-                await_interruption.recv().await.unwrap();
+            _ => {
+                worker
+                    .interrupt_and_drain_projections(interrupt_kind)
+                    .await?;
             }
         }
         Ok(())
@@ -360,6 +378,19 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         }
     }
 
+    /// Starts or wakes the agent for a management resume by `requester`. The start runs in its
+    /// own task, so a request dropped once it is polled still finishes it: a stored `Resumed` or
+    /// `ResumeRequested` always gets its effect, the publish of the resume and the start or wake.
+    pub(in crate::worker) async fn start_for_resume(
+        self: Arc<Self>,
+        requester: Caller,
+    ) -> Result<(), WorkerExecutorError> {
+        tokio::spawn(Self::start_if_needed_by(self, 0, None, Some(requester)))
+            .await
+            .map_err(|error| WorkerExecutorError::runtime(format!("Resume failed: {error}")))?
+            .map(|_| ())
+    }
+
     pub async fn resume<T>(
         deps: &T,
         owned_agent_id: &OwnedAgentId,
@@ -426,8 +457,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                     ),
                     _ => unreachable!(),
                 }
-                Self::start_if_needed_by(worker, 0, None, Some(requester)).await?;
-                Ok(())
+                worker.start_for_resume(requester).await
             }
             ResumeDecision::Reject => Err(WorkerExecutorError::invalid_request(format!(
                 "Worker {agent_id} is not suspended, interrupted, idle, or retrying",
@@ -495,7 +525,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         if mode != UpdateMode::Automatic
             && let Ok(target_component_metadata) = deps
                 .component_service()
-                .get_metadata(metadata.component_id, Some(target_revision))
+                .get_metadata(worker.require_component_id()?, Some(target_revision))
                 .await
             && let Some(agent_type_name) = &metadata.agent_type_name
             && let Some(target_agent_type) = target_component_metadata
@@ -733,7 +763,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         let component_metadata = deps
             .component_service()
             .get_metadata(
-                metadata.component_id,
+                worker.require_component_id()?,
                 Some(metadata.last_known_status.component_revision),
             )
             .await?;
@@ -1406,6 +1436,81 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         }
     }
 
+    /// Ends each due pending invocation of `keys` whose caller waits for it and whose call tree
+    /// lists an invocation that occupies the agent, as the invocation loop found them waiting:
+    /// records its cancellation
+    /// with the `ReentrantCall` rejection and gives its waiters the `reentrant-call` error. Each
+    /// key is checked again against a repaired status under the instance lock, so an entry that a
+    /// cancel withdrew or the loop started meanwhile is left alone.
+    pub(in crate::worker) async fn end_reentrant_pending_invocations(
+        &self,
+        keys: &[InvocationId],
+    ) -> Result<(), WorkerExecutorError> {
+        let ended = {
+            // The running loop must not wait for a stopping instance to join this loop.
+            let instance = self.instance.lock().await;
+            if !matches!(instance.state(), super::WorkerInstance::Running(_))
+                || self.owner_retirement_requested.is_cancelled()
+            {
+                return Ok(());
+            }
+            let status = self.get_repaired_status().await?;
+            let now = Timestamp::now_utc();
+            let agent_work_runs = self.agent_work_runs();
+            let error = WorkerExecutorError::reentrant_call(&self.owned_agent_id.agent_id);
+            let mut ended = Vec::new();
+            for key in keys {
+                let reentrant = status.pending_invocations.iter().any(|pending| {
+                    pending.has_idempotency_key(key)
+                        && pending.is_due(now)
+                        && pending.caller_waits
+                        && super::invocation_loop::occupies(
+                            &pending.ancestors_here,
+                            &status.running,
+                            agent_work_runs,
+                        )
+                });
+                if !reentrant {
+                    continue;
+                }
+                // The pair of a request that never started, as a rejection records it.
+                self.add_to_oplog(OplogEntry::cancel_pending_invocation(*key, None))
+                    .await?;
+                self.add_and_commit_oplog_internal(
+                    &instance,
+                    OplogEntry::error(
+                        None,
+                        OplogErrorKind::Invocation,
+                        Some(*key),
+                        super::outcome::recovery_agent_error(&error),
+                        OplogIndex::INITIAL,
+                        None,
+                        None,
+                        None,
+                    ),
+                    Some(WorkerCommand::WorkAvailable),
+                )
+                .await?;
+                ended.push(*key);
+            }
+            if ended.is_empty() {
+                return Ok(());
+            }
+            (ended, error)
+        };
+        let (ended, error) = ended;
+        {
+            let mut hydrated = self.hydrated_invocation_results.write().await;
+            for key in &ended {
+                hydrated.remove(key);
+            }
+        }
+        for key in &ended {
+            self.publish_completion(key, Err(error.clone()));
+        }
+        Ok(())
+    }
+
     /// Withdraws validated pending work while its instance is locked against starting. A scheduled
     /// method on a never-started ephemeral target also owns the constructor reservation. Returns
     /// the withdrawn keys, after their cancellation is committed.
@@ -1820,7 +1925,8 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             self.commit_oplog_and_update_state(CommitLevel::Always)
                 .await?;
             self.hydrated_invocation_results.write().await.clear();
-            self.current_component.store(Arc::new(restored_component));
+            self.current_component
+                .store(restored_component.map(Arc::new));
             self.publish_cancelled(&cancelled_by_cut).await;
             Ok(reverted)
         }
@@ -1828,14 +1934,17 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     pub(in crate::worker) async fn preflight_revert_restoration(
         &self,
         status: &AgentStatusRecord,
-    ) -> Result<golem_service_base::model::component::Component, WorkerExecutorError> {
+    ) -> Result<Option<golem_service_base::model::component::Component>, WorkerExecutorError> {
+        let Some(component_id) = self.component_id() else {
+            return Ok(None);
+        };
         let checked_head = revert_checked_head(status);
         let active_revision = checked_head
             .map(|update| update.target_revision)
             .unwrap_or(status.component_revision);
         let (_, active_component) = self
             .component_service()
-            .get(&self.engine(), self.component_id(), active_revision)
+            .get(&self.engine(), component_id, active_revision)
             .await?;
 
         let selection = self.select_start(status);
@@ -1844,7 +1953,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             active_component.clone()
         } else {
             self.component_service()
-                .get_metadata(self.component_id(), Some(replay_revision))
+                .get_metadata(component_id, Some(replay_revision))
                 .await?
         };
 
@@ -1896,7 +2005,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         .await
         .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?;
 
-        Ok(active_component)
+        Ok(Some(active_component))
     }
     pub(in crate::worker) async fn preflight_snapshot_update_payload(
         &self,

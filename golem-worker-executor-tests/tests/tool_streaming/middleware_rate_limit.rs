@@ -1160,11 +1160,6 @@ fn deploy_changed_rate_limit(chain: &RateLimitChain) {
     for tool in deployment.registered_tools.values_mut() {
         tool.registration.deployment_revision = deployment.deployment_revision;
     }
-    for bindings in deployment.tool_bindings.values_mut() {
-        for binding in bindings.values_mut() {
-            binding.deployment_revision = deployment.deployment_revision;
-        }
-    }
     for middleware in deployment.registered_tool_middlewares.values_mut() {
         middleware.deployment_revision = deployment.deployment_revision;
     }

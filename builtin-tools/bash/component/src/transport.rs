@@ -1,4 +1,6 @@
-use super::{CommandOutput, Invocation, MAX_ATTACHMENT_BYTES, OutputFailure, failure};
+use super::{CommandOutput, Invocation, MAX_STDIN_ATTACHMENT_BYTES, failure};
+use bash_shell::commands::OutputWriter;
+use futures::{FutureExt, io::AsyncWriteExt};
 use golem_rust::{
     bindings::golem::tool::{host, streams},
     schema::wit::wire::ToolRpcError,
@@ -7,8 +9,8 @@ use golem_rust::{
 type OutputReader = wit_bindgen::StreamReader<Result<Vec<u8>, streams::ByteStreamFailure>>;
 
 /// Cancels an accepted tool operation if its caller disappears before the result arrives, for
-/// example when `kill` or the end of a `run` terminates the shell process that started it.
-/// Reader closure never reaches this: a bound tool writes its output only after completion.
+/// example when `kill` or the end of a `run` terminates the shell process that started it, or
+/// when the shell can no longer write the tool's output.
 struct CancelOnDrop(Option<host::FutureInvokeResult>);
 
 impl CancelOnDrop {
@@ -30,17 +32,24 @@ impl Drop for CancelOnDrop {
     }
 }
 
-pub(super) async fn invoke(call: &Invocation, stdin: Option<Vec<u8>>) -> CommandOutput {
+/// Runs one bound command and writes its declared output to the shell's `stdout` and `stderr`
+/// as each chunk arrives. A write that fails cancels the call and returns the write's error.
+pub(super) async fn invoke(
+    call: &Invocation,
+    stdin: Option<Vec<u8>>,
+    stdout: OutputWriter<'_>,
+    stderr: OutputWriter<'_>,
+) -> std::io::Result<CommandOutput> {
     let input = match golem_rust::encode_typed_schema_value(&call.input) {
         Ok(input) => input,
-        Err(error) => return failure(2, format!("invalid canonical input: {error:?}")),
+        Err(error) => return Ok(failure(2, format!("invalid canonical input: {error:?}"))),
     };
     let rpc = host::ToolRpc::new(&call.name);
     let (writer, stdin) = match stdin {
         Some(bytes) => {
-            if bytes.len() > MAX_ATTACHMENT_BYTES {
+            if bytes.len() > MAX_STDIN_ATTACHMENT_BYTES {
                 log::warn!("{}: stdin attachment limit exceeded", call.path.join(" "));
-                return failure(1, "stdin attachment limit exceeded");
+                return Ok(failure(1, "stdin attachment limit exceeded"));
             }
             let (writer, source, watcher) = host::create_stdin();
             // No native read is outstanding: the finite pump owns the bytes.
@@ -49,14 +58,14 @@ pub(super) async fn invoke(call: &Invocation, stdin: Option<Vec<u8>>) -> Command
         }
         None => (None, None),
     };
-    let (stdout, reader) = if call.stdout {
+    let (stdout_target, reader) = if call.stdout {
         let (target, reader) = host::create_output();
         (Some(target), Some(reader))
     } else {
         (None, None)
     };
     // Attached only when the tool declares stderr: the host rejects an undeclared attachment.
-    let (stderr, error_reader) = if call.stderr {
+    let (stderr_target, error_reader) = if call.stderr {
         let (target, reader) = host::create_output();
         (Some(target), Some(reader))
     } else {
@@ -71,26 +80,28 @@ pub(super) async fn invoke(call: &Invocation, stdin: Option<Vec<u8>>) -> Command
         }
         Ok::<_, streams::StreamWriteError>(())
     };
-    // Every reader is drained in the same join as the terminal wait: an undrained one would stall
-    // the provider once its buffer fills.
-    let (terminal, pumped, (stdout, stdout_failure), (stderr, stderr_failure)) = futures::join!(
-        CancelOnDrop(Some(
-            rpc.async_invoke_and_await(&call.path, input, stdin, stdout, stderr)
-        ))
-        .get(),
-        pump,
-        drain(reader),
-        drain(error_reader)
-    );
+    // Every reader is forwarded in the same join as the terminal wait: an unread one would stall
+    // the provider once its buffer fills. A failed write ends the join, and dropping the terminal
+    // wait cancels the call.
+    let (terminal, pumped, stdout_failure, stderr_failure) = futures::try_join!(
+        CancelOnDrop(Some(rpc.async_invoke_and_await(
+            &call.path,
+            input,
+            stdin,
+            stdout_target,
+            stderr_target
+        )))
+        .get()
+        .map(Ok),
+        pump.map(Ok),
+        forward(reader, stdout),
+        forward(error_reader, stderr)
+    )?;
     let command = super::command_label(&call.name, &call.path);
     let terminal = terminal.map_err(|error| super::rpc_failure(error, &call.errors));
     let call_error = terminal.as_ref().err().map(|(_, message)| message.as_str());
-    // The provider's own stderr comes first, then the shell's diagnostics about the call.
-    let mut output = CommandOutput {
-        stdout,
-        stderr,
-        ..Default::default()
-    };
+    // The provider's own stderr is already written; the shell's diagnostics about the call follow.
+    let mut output = CommandOutput::default();
     for (channel, failure) in [("stdout", stdout_failure), ("stderr", stderr_failure)] {
         if let Some(failure) = failure {
             let line = super::output_failure_line(&command, channel, &failure, call_error);
@@ -120,25 +131,23 @@ pub(super) async fn invoke(call: &Invocation, stdin: Option<Vec<u8>>) -> Command
             output.stderr.extend(format!("{message}\n").bytes());
         }
     }
-    output
+    Ok(output)
 }
 
-/// Reads one declared output channel to its end, keeping at most [`MAX_ATTACHMENT_BYTES`].
-async fn drain(reader: Option<OutputReader>) -> (Vec<u8>, Option<OutputFailure>) {
-    let mut bytes = Vec::new();
+/// Writes each chunk of one declared output channel to `writer` as it arrives, unchanged, and
+/// gives the failure item the channel ended with.
+async fn forward(
+    reader: Option<OutputReader>,
+    writer: OutputWriter<'_>,
+) -> std::io::Result<Option<streams::ByteStreamFailure>> {
     let Some(mut reader) = reader else {
-        return (bytes, None);
+        return Ok(None);
     };
     while let Some(item) = reader.next().await {
-        let chunk = match item {
-            Ok(chunk) => chunk,
-            Err(error) => return (bytes, Some(OutputFailure::Stream(error))),
-        };
-        let remaining = MAX_ATTACHMENT_BYTES - bytes.len();
-        bytes.extend(&chunk[..chunk.len().min(remaining)]);
-        if chunk.len() > remaining {
-            return (bytes, Some(OutputFailure::LimitExceeded));
+        match item {
+            Ok(chunk) => writer.write_all(&chunk).await?,
+            Err(failure) => return Ok(Some(failure)),
         }
     }
-    (bytes, None)
+    Ok(None)
 }

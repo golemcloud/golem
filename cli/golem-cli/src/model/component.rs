@@ -232,7 +232,7 @@ impl Masked for ComponentView {
         for provision in self
             .tools
             .values_mut()
-            .map(|tool| &mut tool.provision)
+            .map(|tool| &mut tool.configuration.provision)
             .chain(
                 self.tool_middlewares
                     .values_mut()
@@ -421,6 +421,27 @@ pub fn initial_permission_from_manifest_card(
         initial_card.upper_bound.negative.clone(),
     )
     .map_err(anyhow::Error::msg)
+}
+
+pub fn tool_initial_permission_from_manifest_card(
+    initial_card: Option<&app_raw::ManifestInitialCard>,
+    context: &golem_common::model::card::ToolPermissionMonomorphizationContext,
+) -> anyhow::Result<AgentTypeInitialPermissions> {
+    let Some(card) = initial_card else {
+        return Ok(AgentTypeInitialPermissions::from_patterns(
+            golem_common::model::card::default_tool_initial_permission_grants(context),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        ));
+    };
+    // A declaration has no agent or component recipient. Preserve polymorphic grants and
+    // reject manifest recipient placeholders that require such an owner.
+    serde_json::from_value(serde_json::to_value(card)?).map_err(|error| {
+        anyhow::anyhow!(
+            "Cannot resolve tool initialCard without an agent or component recipient: {error}"
+        )
+    })
 }
 
 /// The environment variables that hold the identity of the running agent: its ID and the name of
@@ -633,10 +654,12 @@ pub struct ToolManifestProvisionConfig {
 
 #[derive(Clone, Debug)]
 pub struct ToolManifestDeploymentConfig {
+    pub tool: ToolName,
     pub provision: ToolManifestProvisionConfig,
-    pub environment_binding: Option<golem_common::model::tool::ToolBindingInput>,
-    pub component_bindings: BTreeMap<ComponentName, golem_common::model::tool::ToolBindingInput>,
-    pub agent_bindings: BTreeMap<AgentTypeName, golem_common::model::tool::ToolBindingInput>,
+    pub binding: golem_common::model::tool::ToolBindingInput,
+    pub initial_permissions: AgentTypeInitialPermissions,
+    pub components: BTreeSet<ComponentName>,
+    pub agents: BTreeSet<AgentTypeName>,
 }
 
 pub fn initial_permission_recipient_context(
@@ -848,6 +871,93 @@ mod tests {
     use golem_schema::Empty;
     use test_r::test;
 
+    #[test]
+    fn tool_initial_card_preserves_polymorphic_grants_and_explicit_empty_replacement() {
+        let card: app_raw::ManifestInitialCard = serde_json::from_value(serde_json::json!({
+            "lowerBound": {"positive": ["filesystem(?agent) @ * : read : /data/**"]},
+            "upperBound": {"negative": ["filesystem(?agent) @ * : write : /secret/**"]}
+        }))
+        .unwrap();
+        let context = tool_context("report-west");
+        let permissions =
+            super::tool_initial_permission_from_manifest_card(Some(&card), &context).unwrap();
+        assert_eq!(permissions.lower_bound.positive.len(), 1);
+        assert_eq!(permissions.upper_bound.negative.len(), 1);
+        assert_eq!(
+            permissions.lower_bound.positive[0].render().unwrap(),
+            card.lower_bound.positive[0]
+        );
+        assert_eq!(
+            permissions.upper_bound.negative[0].render().unwrap(),
+            card.upper_bound.negative[0]
+        );
+        let empty: app_raw::ManifestInitialCard =
+            serde_json::from_value(serde_json::json!({})).unwrap();
+        assert_eq!(
+            super::tool_initial_permission_from_manifest_card(Some(&empty), &context).unwrap(),
+            golem_common::model::component::AgentTypeInitialPermissions::default(),
+        );
+    }
+
+    #[test]
+    fn tool_initial_card_does_not_invent_a_component_recipient() {
+        let card: app_raw::ManifestInitialCard = serde_json::from_value(serde_json::json!({
+            "lowerBound": {"positive": ["filesystem(?agent) @ ?component/* : read : /data/**"]}
+        }))
+        .unwrap();
+        assert!(
+            super::tool_initial_permission_from_manifest_card(Some(&card), &tool_context("report"))
+                .is_err()
+        );
+    }
+
+    fn tool_context(
+        name: &str,
+    ) -> golem_common::model::card::ToolPermissionMonomorphizationContext {
+        golem_common::model::card::ToolPermissionMonomorphizationContext {
+            account: AccountEmail::new("consumer@example.com"),
+            application: ApplicationName("shop".to_string()),
+            environment: EnvironmentName("prod".to_string()),
+            tool_name: name.try_into().unwrap(),
+        }
+    }
+
+    #[test]
+    fn omitted_tool_initial_card_uses_the_consumer_declaration_identity() {
+        for name in ["report-west", "report-east"] {
+            let context = tool_context(name);
+            let permissions =
+                super::tool_initial_permission_from_manifest_card(None, &context).unwrap();
+            assert!(!permissions.lower_bound.positive.is_empty());
+            assert!(
+                permissions
+                    .lower_bound
+                    .positive
+                    .iter()
+                    .all(|grant| { grant.recipient() == &context.recipient() })
+            );
+            let filesystem = permissions
+                .lower_bound
+                .positive
+                .iter()
+                .find_map(|grant| match grant {
+                    golem_common::model::card::PolymorphicPermissionPattern::Filesystem(
+                        pattern,
+                    ) => Some(&pattern.owner),
+                    _ => None,
+                })
+                .unwrap();
+            assert_eq!(
+                filesystem,
+                &golem_common::model::card::owner::PolymorphicFilesystemOwnerPattern::Tool(
+                    golem_common::model::card::owner::PolymorphicToolOwnerPattern::Concrete(
+                        context.owner_pattern()
+                    ),
+                )
+            );
+        }
+    }
+
     fn manifest_card() -> ParsedInitialPermissionCard {
         ParsedInitialPermissionCard::from_grant_strings(
             vec![
@@ -987,7 +1097,7 @@ mod tests {
                 "env(?env/payment-svc/PaymentAgent(*)) @ ?agent : read : *",
                 "config(?env/payment-svc/PaymentAgent(*)) @ ?agent : read : *",
                 "agent(?env/payment-svc/PaymentAgent(*)) @ ?agent : fork : ",
-                "agent(?env/payment-svc/PaymentAgent(*)) @ ?agent : interrupt : ",
+                "agent(?env/payment-svc/PaymentAgent(*)) @ ?agent : simulate-crash : ",
                 "agent(?env/payment-svc/PaymentAgent(*)) @ ?agent : resume : ",
             ]
         );
@@ -1506,7 +1616,11 @@ fn component_view_fields(view: &ComponentView) -> Vec<(String, String)> {
             },
         );
     for (name, tool) in &view.tools {
-        tool_provision_fields(&mut fields, &format!("[tool {name}] "), &tool.provision);
+        tool_provision_fields(
+            &mut fields,
+            &format!("[tool {name}] "),
+            &tool.configuration.provision,
+        );
     }
     for (name, middleware) in &view.tool_middlewares {
         tool_provision_fields(

@@ -44,11 +44,11 @@ export GOLEM__WORKER_EXECUTOR__FILESYSTEM_SNAPSHOTS__TYPE=Enabled
 golem server run --data-dir .golem/data
 ```
 
-The `--agent-filesystem-root` option changes the root and overrides both the file and environment variables. When you select a storage mode in the file or environment, set `root` with `type`: the new mode does not retain the replaced mode's root.
+The `--actor-filesystem-root` option changes the root and overrides both the file and environment variables. When you select a storage mode in the file or environment, set `root` with `type`: the new mode does not retain the replaced mode's root.
 
 There is no second switch for local filesystem snapshots. The macOS local server sets `filesystem_snapshots` to `Enabled`. A standalone executor must configure it explicitly; see [configuration](/v1.6/operate/filesystem_snapshots/configuration).
 
-`Enabled` requires a storage mode that makes copy-on-write copies. To use `Directory` or `Temporary` on the macOS local server, also set `filesystem_snapshots.type = "Disabled"`. Agents still need a [snapshotting policy](/v1.6/develop/snapshotting#configuring-snapshot-based-recovery).
+`Enabled` requires a storage mode that makes copy-on-write copies. To use `Directory` or `Temporary` on the macOS local server, also set `filesystem_snapshots.type = "Disabled"`. Actors still need a [snapshotting policy](/v1.6/develop/snapshotting#configuring-snapshot-based-recovery).
 
 ## Keep the repository key
 
@@ -58,7 +58,7 @@ Without a configured key, a corrupt key file makes startup fail. The server does
 
 ## Plan for APFS limits
 
-APFS does not enforce per-agent disk limits or provide filesystem usage metering. Keep `[resource_usage_metering] filesystem = false`. Agents share the volume's free space, and one agent can fill it.
+APFS does not enforce per-actor disk limits or provide filesystem usage metering. Keep `[resource_usage_metering] filesystem = false`. Actors share the volume's free space, and one actor can fill it.
 
 Free-space checks and byte targets in `[filesystem_storage.pressure]` use volume-wide observations. APFS volumes in one container share free bytes, so byte targets are approximate. APFS reports synthetic object counts, so configured object-count targets always pass. See [configuration](/v1.6/operate/filesystem_snapshots/configuration) for pressure settings.
 

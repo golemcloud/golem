@@ -33,7 +33,7 @@ message RawOplogEntry {
     RawAgentInvocationReturnedParameters agent_invocation_returned = 73;
     RawTimestampOnly suspend = 6;
     RawErrorParameters error = 7;
-    RawInterruptedParameters interrupted = 10;
+    RawTimestampOnly interrupted = 10;
     RawTimestampOnly exited = 11;
     RawPendingAgentInvocationParameters pending_agent_invocation = 16;
     RawPendingUpdateParameters pending_update = 17;
@@ -216,6 +216,7 @@ message RawCreateRequest {
   string trace_id = 4;
   repeated string trace_states = 5;
   repeated RawSpanData invocation_context = 6;
+  InvocationAncestors ancestors = 8;
 }
 
 message RawStartParameters {
@@ -311,6 +312,7 @@ message RawAgentInvocationStartedParameters {
   repeated RawSpanData invocation_context = 5;
   RawInvocationWalletPin wallet_pin = 6;
   RawInvocationRequestOperation operation = 7;
+  InvocationAncestors ancestors = 8;
 }
 
 // What a request runs. The payload of its entry is stored without it.
@@ -393,6 +395,8 @@ message RawPendingAgentInvocationParameters {
   repeated RawSpanData invocation_context = 5;
   google.protobuf.Timestamp not_before = 6;
   RawInvocationRequestOperation operation = 7;
+  InvocationAncestors ancestors = 8;
+  bool caller_waits = 9;
 }
 
 message RawPendingUpdateParameters {
@@ -492,11 +496,6 @@ message RawRevertParameters {
   uint64 restored_revision = 2;
   // Who requested the revert. Required.
   golem.component.Caller requester = 3;
-}
-
-message RawInterruptedParameters {
-  // Who asked for the interrupt. Absent for an internal interrupt.
-  optional golem.component.Caller requester = 1;
 }
 
 message RawResumedParameters {

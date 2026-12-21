@@ -166,9 +166,9 @@ mod tool_attachment_control_tests {
                 let decoded: PublicOplogEntry = proto.try_into().unwrap();
                 assert_eq!(decoded, public);
                 for value in ["toolattachmentcontrol", "tool-attachment-control"] {
-                    assert!(public.matches(&crate::model::lucene::Query::Term {
-                        value: value.to_string(),
-                    }));
+                    assert!(
+                        public.matches(&crate::model::lucene::CompiledQuery::parse(value).unwrap())
+                    );
                 }
                 let json = serde_json::to_value(&public).unwrap();
                 assert_eq!(json["type"], "ToolAttachmentControl");

@@ -1,4 +1,4 @@
-# Agent Reflection
+# Actor Reflection
 
 There are four client approaches. Normal RPC is the non-reflective baseline; the other three are
 reflection approaches that can be composed:
@@ -6,18 +6,18 @@ reflection approaches that can be composed:
 | Client approach | Choose it when | Identity and lifecycle | Validation |
 |---|---|---|---|
 | Normal RPC | Producer and caller share a source definition through the SDK's ordinary RPC mechanism | The shared definition owns durable, phantom, and ephemeral factories allowed by its mode | Its static codecs validate typed inputs and decode declared outputs |
-| Caller-defined static clients | The caller owns compile-time schemas and codecs without deployment discovery | Method-only agent clients bind an existing durable identity; full agent clients own lifecycle factories; typed tool definitions select commands | Local codecs validate calls and outputs; full clients also check the declared type name, constructor shape, and configuration |
-| Discovered clients | The deployed agent type, method, tool, or command is selected from the current environment | Discovery returns immutable, snapshot-backed `Reflected*` clients and factories for the discovered mode | The retained snapshot automatically validates inputs and declared outputs |
+| Caller-defined static clients | The caller owns compile-time schemas and codecs without deployment discovery | Method-only actor clients bind an existing durable identity; full actor clients own lifecycle factories; typed tool definitions select commands | Local codecs validate calls and outputs; full clients also check the declared type name, constructor shape, and configuration |
+| Discovered clients | The deployed actor type, method, tool, or command is selected from the current environment | Discovery returns immutable, snapshot-backed `Reflected*` clients and factories for the discovered mode | The retained snapshot automatically validates inputs and declared outputs |
 | Fully dynamic clients | Infrastructure transports already packed schema-native values without retaining a schema authority | `DynamicAgentClient` binds an existing durable canonical or phantom identity; `DynamicToolClient` invokes an explicit tool name and command path | The caller owns packing and validation policy; the host still performs authorization and target-side validation |
 
-Caller-defined static agent clients have two deliberately different options: method-only and full.
+Caller-defined static actor clients have two deliberately different options: method-only and full.
 Caller-defined static tool clients use caller-owned typed definitions.
 
-Agent identity strings are environment-scoped. Reflection identities do not include a component ID: the runtime resolves the agent type's implementing component within the caller's environment. Component-bearing IDs belong to lower-level host-management APIs, not reflection clients.
+Actor identity strings are environment-scoped. Reflection identities do not include a component ID: the runtime resolves the actor type's implementing component within the caller's environment. Component-bearing IDs belong to lower-level host-management APIs, not reflection clients.
 
-Constructor identity values contain only caller-supplied fields. The host injects principal fields separately, so a principal-scoped agent can be reconstructed from an identity returned by invocation metadata. A known ephemeral phantom can be constructed once; use the invocation metadata for its final identity. A final ephemeral identity cannot be bound for another call.
+Constructor identity values contain only caller-supplied fields. The host injects principal fields separately, so a principal-scoped actor can be reconstructed from an identity returned by invocation metadata. A known ephemeral phantom can be constructed once; use the invocation metadata for its final identity. A final ephemeral identity cannot be bound for another call.
 
-Discovery lookups are optional: a name or identity lookup returns no type when the deployment is missing, the identity is malformed, or the caller cannot view it. Parsing an identity is strict and reports malformed input. Identity discovery never creates the target agent.
+Discovery lookups are optional: a name or identity lookup returns no type when the deployment is missing, the identity is malformed, or the caller cannot view it. Parsing an identity is strict and reports malformed input. Identity discovery never creates the target actor.
 
 Reflected schema graphs and invocation metadata are immutable snapshots. Validate or pack JSON through the reflected constructor or method schema, and treat a missing, extra, graph-incompatible, or malformed declared output as a remote output error. Rediscover explicitly when a fresh deployment snapshot is required; a client never refreshes itself automatically.
 
@@ -29,7 +29,7 @@ Creation-time configuration overrides are optional because component defaults ma
 - Normal RPC and caller-defined static clients encode through their local schemas before opening RPC. Full-client binding also checks the declared type name and constructor value. Method-only binding cannot make either claim.
 - Reflected clients validate all discovered numeric, text, binary, path, URL, quantity, collection, discriminator, optional, default, and command-constraint rules before opening RPC. Namespace tool nodes stay discoverable but have no callable body.
 - The host remains authoritative for visibility, authorization, effective configuration, durable identity resolution, and the deployed target schema.
-- Awaited calls validate output cardinality and shape. Structured remote agent/tool errors and custom payloads stay structured rather than being reduced to messages.
+- Awaited calls validate output cardinality and shape. Structured remote actor and tool errors and custom payloads stay structured rather than being reduced to messages.
 
 ## Optional values and canonical JSON
 
@@ -59,8 +59,8 @@ environment discovery ──snapshot─> Reflected* ─────┘       │
 - Tool discovery can feed `DynamicToolClient`: preserve the discovered tool name, canonical command path, input graph, and result graph; pack and validate around the dynamic call yourself.
 
 Moving values or schemas obtained from discovery into a fully dynamic client does not transfer the
-reflected client's automatic validation policy. Method-only and fully dynamic agent clients expose
+reflected client's automatic validation policy. Method-only and fully dynamic actor clients expose
 no lifecycle factories. A final ephemeral identity cannot be rebound. Packed streams and owned
 handles still follow the SDK's transfer, consumption, cancellation, and cleanup rules.
 
-Load the language-specific reflection skill for concrete SDK APIs and examples.
+See [actor reflection](/v1.6/develop/reflection) for SDK examples.
