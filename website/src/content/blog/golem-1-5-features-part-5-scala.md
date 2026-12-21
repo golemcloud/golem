@@ -1,5 +1,6 @@
 ---
 title: "Golem 1.5 features — Part 5: Scala support"
+description: "Build a Scala application with the Golem CLI and explore the code-first features available in Golem 1.5."
 date: "2026-04-14T20:45:00Z"
 author: "Daniel Vigovszky"
 tags: ["Product Updates", "Engineering Articles"]

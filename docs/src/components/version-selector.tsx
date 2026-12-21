@@ -61,18 +61,16 @@ export function VersionSelector({ active, versions, manifest }: Props) {
   }
 
   return (
-    <div ref={containerRef} className="relative">
+    <div ref={containerRef} className="version-selector relative">
       <button
         type="button"
         aria-haspopup="listbox"
         aria-expanded={open}
         onClick={() => setOpen(o => !o)}
-        className="inline-flex items-center gap-1.5 rounded-md border px-2 py-1 text-xs font-medium text-gray-700 transition-colors hover:bg-gray-100 dark:border-neutral-700 dark:text-gray-200 dark:hover:bg-neutral-800"
+        className="inline-flex items-center gap-1.5 rounded-md border px-2 py-1 text-xs font-medium transition-colors"
       >
         <span>{active.label}</span>
-        <span className="rounded bg-gray-200 px-1.5 py-px text-[10px] uppercase tracking-wide text-gray-700 dark:bg-neutral-700 dark:text-gray-200">
-          {statusBadge(active.status)}
-        </span>
+        <span className="version-status">{statusBadge(active.status)}</span>
         <ChevronDownIcon
           className={`h-3.5 w-3.5 transition-transform ${open ? "rotate-180" : ""}`}
         />
@@ -81,7 +79,7 @@ export function VersionSelector({ active, versions, manifest }: Props) {
       {open && (
         <ul
           role="listbox"
-          className="absolute left-0 z-50 mt-1 min-w-[14rem] overflow-hidden rounded-md border bg-white py-1 text-sm shadow-lg dark:border-neutral-700 dark:bg-neutral-900"
+          className="absolute right-0 z-50 mt-1 min-w-[14rem] overflow-hidden rounded-md border py-1 text-sm shadow-lg"
         >
           {versions.map(v => {
             const isActive = v.slug === active.slug
@@ -92,15 +90,13 @@ export function VersionSelector({ active, versions, manifest }: Props) {
                   role="option"
                   aria-selected={isActive}
                   onClick={() => onSelect(v)}
-                  className={`flex w-full items-center justify-between gap-3 px-3 py-1.5 text-left transition-colors hover:bg-gray-100 dark:hover:bg-neutral-800 ${
+                  className={`flex w-full items-center justify-between gap-3 px-3 py-1.5 text-left transition-colors ${
                     isActive ? "font-semibold" : ""
                   }`}
                 >
                   <span className="flex items-center gap-2">
                     <span>{v.label}</span>
-                    <span className="rounded bg-gray-200 px-1.5 py-px text-[10px] uppercase tracking-wide text-gray-700 dark:bg-neutral-700 dark:text-gray-200">
-                      {statusBadge(v.status)}
-                    </span>
+                    <span className="version-status">{statusBadge(v.status)}</span>
                   </span>
                   {isActive && <CheckIcon className="h-3.5 w-3.5" />}
                 </button>

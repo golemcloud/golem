@@ -23,6 +23,7 @@ use goldenfile::differs::Differ;
 use golem_api_grpc::proto::golem::worker::RawOplogEntry;
 use golem_common::model::account::AccountId;
 use golem_common::model::agent::{AgentMode, OwnerKind};
+use golem_common::model::application::ApplicationId;
 use golem_common::model::caller::Caller;
 use golem_common::model::component::{
     ComponentId, ComponentRevision, InstalledPlugin, PluginPriority,
@@ -32,7 +33,7 @@ use golem_common::model::durable_stream::{
     StreamTerminalAuthor, StreamTerminalOrigin, StreamTerminalRecord,
 };
 use golem_common::model::entity::FilesystemCapability;
-use golem_common::model::environment::EnvironmentId;
+use golem_common::model::environment::{EnvironmentId, EnvironmentIdentity};
 use golem_common::model::invocation_context::TraceId;
 use golem_common::model::json::NormalizedJsonValue;
 use golem_common::model::oplog::payload::OplogPayload;
@@ -81,6 +82,7 @@ fn standalone_tool_activation() -> ToolActivationSnapshot {
                         vec![]
                     },
                     body: (index == 2).then(|| CommandBody {
+                        prompt_hint: None,
                         positionals: Default::default(),
                         options: vec![],
                         flags: vec![],
@@ -118,9 +120,7 @@ fn standalone_tool_activation() -> ToolActivationSnapshot {
     let binding = CompiledToolBinding {
         deployment_revision: 8u64.try_into().unwrap(),
         release_id: Some(Uuid::from_u128(22).into()),
-        owner: ToolBindingOwner::ComponentBaseline {
-            component_id: ComponentId(Uuid::from_u128(1)),
-        },
+        owner: ToolBindingOwner::Declaration,
         tool_name: "report".try_into().unwrap(),
         version: definition.version.clone(),
         metadata_version: "0.1.0".to_string(),
@@ -188,22 +188,30 @@ fn standalone_tool_activation() -> ToolActivationSnapshot {
             .collect(),
     };
     ToolActivationSnapshot {
+        declaration_revision: golem_common::model::tool::ToolDeclarationRevision::INITIAL,
         registered_tool: ToolRegistration {
+            shell: binding.shell,
+            name: binding.tool_name.clone(),
             deployment_revision: binding.deployment_revision,
             release_id: binding.release_id,
             definition,
-            provision: ToolProvisionConfig {
-                config: NormalizedJsonValue::new(serde_json::json!({"format": "json"})),
-                env: [("REPORT_BUCKET".to_string(), "daily-reports".to_string())].into(),
-                plugins: vec![plugin(30, "a"), plugin(31, "b")],
-                files: vec![],
+            configuration: golem_common::model::tool::ToolDeclarationConfig {
+                tools: Default::default(),
+                provision: ToolProvisionConfig {
+                    config: NormalizedJsonValue::new(serde_json::json!({"format": "json"})),
+                    env: [("REPORT_BUCKET".to_string(), "daily-reports".to_string())].into(),
+                    plugins: vec![plugin(30, "a"), plugin(31, "b")],
+                    files: vec![],
+                },
+                binding: Default::default(),
+                initial_permissions: Default::default(),
             },
-            component_bindings: Default::default(),
             source,
             owner_account_id: binding.account_id,
             owner_account_email: binding.account_email.clone(),
             metadata_version: binding.metadata_version.clone(),
             metadata_digest: binding.metadata_digest,
+            initial_card: None,
         },
         binding,
         filesystem: FilesystemCapability::Incapable,
@@ -217,7 +225,7 @@ fn standalone_tool_create_roundtrips() {
     let invocation_id = InvocationId(Uuid::from_u128(13));
     let activation = standalone_tool_activation();
     let metadata = CreateParameters {
-        component_id: ComponentId(Uuid::from_u128(1)),
+        component_id: Some(ComponentId(Uuid::from_u128(1))),
         agent_type_name: None,
         canonical_key: None,
         constructor_parameters: None,
@@ -244,6 +252,14 @@ fn standalone_tool_create_roundtrips() {
             ancestors: Default::default(),
         },
         standalone_tool: Some(Box::new(StandaloneToolInvocation {
+            consumer: EnvironmentIdentity {
+                environment_id: EnvironmentId(Uuid::from_u128(2)),
+                application_id: ApplicationId(Uuid::from_u128(3)),
+                account_id: AccountId(Uuid::from_u128(4)),
+                account_email: "report-owner@example.com".into(),
+                application_name: "reports".try_into().unwrap(),
+                environment_name: "production".try_into().unwrap(),
+            },
             tool_name: "report".to_string().try_into().unwrap(),
             command_path: vec!["daily".to_string(), "send".to_string()],
             invocation_id,

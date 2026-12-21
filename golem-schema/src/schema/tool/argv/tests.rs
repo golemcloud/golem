@@ -31,6 +31,7 @@ fn body() -> CommandBody {
         result: None,
         errors: vec![],
         annotations: None,
+        prompt_hint: None,
     }
 }
 

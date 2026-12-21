@@ -1,45 +1,29 @@
-## Getting Started
+# Golem Learn
 
-1. [Install Bun](https://bun.sh/docs/installation)
-2. Install dependencies
+[learn.golem.cloud](https://learn.golem.cloud/) is the versioned documentation site for Golem. It uses Next.js, Nextra and Bun. The [marketing site](../website/README.md) builds separately.
 
-   `bun install`
+## Run locally
 
-3. Run the development server
+Install [Bun](https://bun.sh/) and run these commands from `docs/`.
 
-   `bun run dev`
-
-4. Open http://localhost:3001 with your browser to see the result.
-
-## Development Guide
-
-This docs site is built with [Nextra](https://nextra.site/).
-
-## Adding a new page
-
-Each documentation page is created from a .mdx file. To add a new page, create a new .mdx file in the `src/pages` directory. The file name will be the URL path.
-
-For example, `src/pages/docs/getting-started.mdx` will be available at `/docs/getting-started`.
-
-### Changing page metadata
-
-To change the page title or its position in the left-hand sidebar, create a `_meta.json` file in the same directory as the .mdx file.
-
-[Read more about Nextra's \_meta.json files](https://nextra.site/docs/guide/organize-files#_metajson).
-
-[Read more about Nextra's docs theme](https://nextra.site/docs/docs-theme).
-
-If we had a page `/src/pages/docs/getting-started.mdx`, we could add a `_meta.json` file to change the title and make it the first entry in the sidebar.
-
-```json
-{
-  "getting-started": {
-    "title": "Getting Started - Overview"
-  },
-  "other-page": "Other Page"
-}
+```sh
+bun install --frozen-lockfile
+bun run dev --port 3001
 ```
 
-Note how the key in the JSON object matches the file name. This is how Nextra knows which page to apply the metadata to.
+Open [localhost:3001](http://localhost:3001). The root redirects to the current release.
 
-> If the value is a JSON object, you can set multiple parameters. If it's a string, it will just change the title.
+## Edit a guide
+
+1. Choose a version in [src/content](src/content/). Use [v1.6](src/content/v1.6/) for the current release and [next](src/content/next/) for unreleased behavior. [versions.ts](src/lib/versions.ts) defines the supported versions and the default.
+2. Edit the MDX file for the route. For example, [v1.6/quickstart.mdx](src/content/v1.6/quickstart.mdx) renders at [the v1.6 quickstart](https://learn.golem.cloud/v1.6/quickstart).
+3. Add new pages to the directory’s [`_meta.js`](src/content/v1.6/_meta.js). Include the version in internal page links, such as `/v1.6/quickstart`. Assets in [public](public/) use paths from the site root.
+4. Run `bun run check-links` and inspect the page, navigation and examples in the version you changed.
+
+The REST API reference and how-to guides in `next` are generated. For API changes, run `cargo make generate-openapi` from the repository root to regenerate the [OpenAPI spec](../openapi/golem-service.yaml) and reference pages from the services. For how-to guides, edit the [skill catalog](../golem-skills/skills/) and run `cargo make generate-docs-skills`.
+
+## Check and publish
+
+Follow the [SDK preparation instructions](AGENTS.md) before running `bun run build:check`. Run `bun run build` for the production site and Pagefind search index.
+
+The [Docs workflow](../.github/workflows/docs.yaml) checks changes and publishes eligible pull request previews to Vercel. The matching Netlify website preview links to that Learn preview. After a merge that changes Learn, check the production version at [learn.golem.cloud](https://learn.golem.cloud/).

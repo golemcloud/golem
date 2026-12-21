@@ -1,5 +1,6 @@
 ---
 title: "Golem 1.5 features — Part 17: Semantic retry policies"
+description: "Learn where to apply a retry policy in Golem 1.5 and how to handle failures that application code can recognize."
 date: "2026-04-24T16:00:00Z"
 author: "Daniel Vigovszky"
 tags: ["Product Updates", "Engineering Articles"]

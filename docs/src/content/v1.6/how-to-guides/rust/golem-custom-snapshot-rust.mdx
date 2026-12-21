@@ -1,22 +1,22 @@
 # Custom Snapshots in Rust
 
-Golem agents can implement custom `save_snapshot` and `load_snapshot` functions to support manual (snapshot-based) updates and snapshot-based recovery.
+Golem actors can implement custom `save_snapshot` and `load_snapshot` functions to support manual (snapshot-based) updates and snapshot-based recovery.
 
 ## When to Use Snapshotting
 
 Snapshotting solves two distinct problems:
 
-1. **Manual / snapshot-based component updates** — required when updating agents between incompatible component versions.
-2. **Fast recovery and oplog compaction** — for long-running agents whose oplog grows over time (heartbeats, polling loops, recurring tasks, agents with frequent state changes). Without snapshotting, every recovery replays the full oplog from the beginning, which becomes increasingly expensive. With periodic snapshotting (`every(N)` or `periodic(...)`), recovery starts from the latest snapshot and replays only the entries after it.
+1. **Manual / snapshot-based component updates** — required when updating actors between incompatible component versions.
+2. **Fast recovery and oplog compaction** — for long-running actors whose oplog grows over time (heartbeats, polling loops, recurring tasks, actors with frequent state changes). Without snapshotting, every recovery replays the full oplog from the beginning, which becomes increasingly expensive. With periodic snapshotting (`every(N)` or `periodic(...)`), recovery starts from the latest snapshot and replays only the entries after it.
 
-> **You cannot opt out of oplog writes for a durable agent.** If you are worried about oplog volume or replay cost, do *not* try to skip persistence — enable snapshot-based recovery here instead.
+> **You cannot opt out of oplog writes for a durable actor.** If you are worried about oplog volume or replay cost, do *not* try to skip persistence — enable snapshot-based recovery here instead.
 
 ## Enabling Snapshotting
 
-Snapshotting must be enabled via the `snapshotting` attribute on `#[agent_definition]`. Without it, snapshotting is disabled:
+Snapshotting must be enabled via the `snapshotting` attribute on `#[actor_definition]`. Without it, snapshotting is disabled:
 
 ```rust
-#[agent_definition(mount = "/counters/{name}", snapshotting = "every(1)")]
+#[actor_definition(mount = "/counters/{name}", snapshotting = "every(1)")]
 pub trait CounterAgent {
     fn new(name: String) -> Self;
 
@@ -36,25 +36,25 @@ The `snapshotting` attribute accepts these values:
 | `"every(N)"` | `snapshotting = "every(1)"` | Snapshot every N successful function calls (use `"every(1)"` for every invocation) |
 | `"periodic(duration)"` | `snapshotting = "periodic(30s)"` | Snapshot at most once per time interval (uses `humantime` durations) |
 
-Snapshots are for durable agents only. An ephemeral agent takes no snapshots, and the SDK refuses an ephemeral agent definition whose `snapshotting` value is not disabled, with an error that names the agent.
+Snapshots are for durable actors only. An ephemeral actor takes no snapshots, and the SDK refuses an ephemeral actor definition whose `snapshotting` value is not disabled, with an error that names the actor.
 
 ```rust
-#[agent_definition(mount = "/periodic/{name}", snapshotting = "periodic(30s)")]
+#[actor_definition(mount = "/periodic/{name}", snapshotting = "periodic(30s)")]
 pub trait PeriodicAgent { ... }
 
-#[agent_definition(mount = "/batch/{name}", snapshotting = "every(10)")]
+#[actor_definition(mount = "/batch/{name}", snapshotting = "every(10)")]
 pub trait BatchAgent { ... }
 ```
 
 ## Automatic Snapshotting (Default)
 
-When snapshotting is enabled and the implementation has no custom `save_snapshot`/`load_snapshot`, the SDK provides JSON-based snapshotting — no custom code needed. The agent struct must then implement `serde::Serialize` and `serde::de::DeserializeOwned`; otherwise the build fails. The macros generate the snapshot handlers.
+When snapshotting is enabled and the implementation has no custom `save_snapshot`/`load_snapshot`, the SDK provides JSON-based snapshotting — no custom code needed. The actor struct must then implement `serde::Serialize` and `serde::de::DeserializeOwned`; otherwise the build fails. The macros generate the snapshot handlers.
 
 ```rust
 use serde::{Serialize, Deserialize};
-use golem_rust::{agent_definition, agent_implementation, endpoint};
+use golem_rust::{actor_definition, actor_implementation, endpoint};
 
-#[agent_definition(mount = "/counters/{name}", snapshotting = "every(1)")]
+#[actor_definition(mount = "/counters/{name}", snapshotting = "every(1)")]
 pub trait CounterAgent {
     fn new(name: String) -> Self;
 
@@ -68,7 +68,7 @@ struct CounterImpl {
     count: u32,
 }
 
-#[agent_implementation(mount = "/counters/{name}")]
+#[actor_implementation(mount = "/counters/{name}")]
 impl CounterAgent for CounterImpl {
     fn new(name: String) -> Self {
         Self { name, count: 0 }
@@ -85,12 +85,12 @@ impl CounterAgent for CounterImpl {
 
 ## Custom Snapshotting
 
-For custom binary formats, compatibility with non-Rust components, or migration between different state schemas, implement both `save_snapshot` and `load_snapshot` on the agent implementation:
+For custom binary formats, compatibility with non-Rust components, or migration between different state schemas, implement both `save_snapshot` and `load_snapshot` on the actor implementation:
 
 ```rust
-use golem_rust::{agent_definition, agent_implementation, endpoint};
+use golem_rust::{actor_definition, actor_implementation, endpoint};
 
-#[agent_definition(mount = "/snapshot-counters/{name}", snapshotting = "every(1)")]
+#[actor_definition(mount = "/snapshot-counters/{name}", snapshotting = "every(1)")]
 pub trait CounterWithSnapshotAgent {
     fn new(name: String) -> Self;
 
@@ -103,7 +103,7 @@ struct CounterImpl {
     count: u32,
 }
 
-#[agent_implementation(mount = "/snapshot-counters/{name}")]
+#[actor_implementation(mount = "/snapshot-counters/{name}")]
 impl CounterWithSnapshotAgent for CounterImpl {
     fn new(name: String) -> Self {
         Self {
@@ -151,18 +151,18 @@ impl CounterWithSnapshotAgent for CounterImpl {
 - When custom implementations are present, automatic serde-based snapshotting is bypassed.
 - `save_snapshot` returns `Result<Vec<u8>, String>` — the bytes are the snapshot payload.
 - `load_snapshot` is an associated restoration factory. It receives `Vec<u8>` and `SnapshotRestoreContext`, then returns a complete `Self` in `Result<Self, String>`.
-- Restoration does not call `new`. Use the context's `parameters`, `principal`, `agent_type`, and `phantom_id` fields to reconstruct identity-dependent state. Agent config can be read through `Config::<T>::new().get()` while restoring.
+- Restoration does not call `new`. Use the context's `parameters`, `principal`, `agent_type`, and `phantom_id` fields to reconstruct identity-dependent state. Actor config can be read through `Config::<T>::new().get()` while restoring.
 - `parameters` is a `SchemaValueTree`. Pass it to `DirectAgentInput::new`, call `take::<T>()` once for each constructor parameter in declaration order, then call `finish()` to reject extra values and incomplete wire data. Each method returns a `WireError` on malformed input.
 - Both methods are `async` — they can perform asynchronous operations during serialization/deserialization.
-- Returning `Err` from `load_snapshot` rejects the incomplete instance. A manual update fails and remains on the previous component version. During automatic recovery, Golem recreates the component without the failed automatic snapshot. It then tries the previous usable automatic snapshot. After that, it uses the authoritative baseline of the last successful update or a full replay. During an automatic update, the update fails, and the agent stays on its source revision: with `UPDATE_SNAPSHOT_INCOMPATIBLE` when the update selected an automatic snapshot, else with `UPDATE_REPLAY_FAILED`. Without a pending update, when the snapshot of the last successful update does not load, the start of the agent fails.
+- Returning `Err` from `load_snapshot` rejects the incomplete instance. A manual update fails and remains on the previous component version. During automatic recovery, Golem recreates the component without the failed automatic snapshot. It then tries the previous usable automatic snapshot. After that, it uses the authoritative baseline of the last successful update or a full replay. During an automatic update, the update fails, and the actor stays on its source revision: with `UPDATE_SNAPSHOT_INCOMPATIBLE` when the update selected an automatic snapshot, else with `UPDATE_REPLAY_FAILED`. Without a pending update, when the snapshot of the last successful update does not load, the start of the actor fails.
 
 ## Method Signatures
 
 ```rust
-// Save: serialize the agent's current state to bytes
+// Save: serialize the actor's current state to bytes
 async fn save_snapshot(&self) -> Result<Vec<u8>, String>
 
-// Load: construct a complete agent from previously saved bytes and restore context
+// Load: construct a complete actor from previously saved bytes and restore context
 async fn load_snapshot(
     bytes: Vec<u8>,
     context: SnapshotRestoreContext,
@@ -171,13 +171,13 @@ async fn load_snapshot(
 
 ## Restoration Is Read-Only
 
-`load_snapshot` is a specially supported SDK lifecycle operation, not an agent method. Golem runs it in read-only mode and does not write anything it does to the oplog. Decoding, local computation, fresh randomness, config reads, and other permitted reads can be used to build the returned value. Mutating host operations and outgoing HTTP or agent RPC calls are rejected before they take effect.
+`load_snapshot` is a specially supported SDK lifecycle operation, not an actor method. Golem runs it in read-only mode and does not write anything it does to the oplog. Decoding, local computation, fresh randomness, config reads, and other permitted reads can be used to build the returned value. Mutating host operations and outgoing HTTP or actor RPC calls are rejected before they take effect.
 
 Do not initialize an ordinary instance and mutate it after loading. Construct and return the complete restored `Self`; the SDK installs it only after the factory succeeds.
 
-## A Restored Agent Must Behave Like the Live Agent
+## A Restored Actor Must Behave Like the Live Actor
 
-After `load_snapshot`, Golem replays the invocations recorded after the snapshot and compares every result with the oplog. The restored agent must give exactly the results that the live agent gave, for every later method result and host call. When a result differs, the replay diverges with `Unexpected oplog entry during replay: expected …, got …`, and the error names the oplog index of the snapshot that the failing replay started from, if any, and the oplog indexes of the snapshots that recovery rejected before it. After an automatic snapshot, Golem rejects the snapshot and tries an older restore point. But once the agent has run live from a faulty restore, for example after a restart right after a snapshot, no older restore point reproduces the results it recorded, and the agent fails with a `Recovery` error, possibly long after the snapshot was taken.
+After `load_snapshot`, Golem replays the invocations recorded after the snapshot and compares every result with the oplog. The restored actor must give exactly the results that the live actor gave, for every later method result and host call. When a result differs, the replay diverges with `Unexpected oplog entry during replay: expected …, got …`, and the error names the oplog index of the snapshot that the failing replay started from, if any, and the oplog indexes of the snapshots that recovery rejected before it. After an automatic snapshot, Golem rejects the snapshot and tries an older restore point. But once the actor has run live from a faulty restore, for example after a restart right after a snapshot, no older restore point reproduces the results it recorded, and the actor fails with a `Recovery` error, possibly long after the snapshot was taken.
 
 So `load_snapshot` must rebuild every value that a later result depends on in the same way as the live code keeps it. This also applies to the automatic serde snapshotting when fields use `#[serde(skip)]` or a custom deserializer. Common mistakes:
 
@@ -200,22 +200,22 @@ fn restored_state_behaves_like_live_state() {
 
 Comparing `save(load(save(x)))` with `save(x)` is not enough: it does not find a value that `save_snapshot` leaves out.
 
-## Agent Files
+## Actor Files
 
-A snapshot holds only the agent's in-memory state: the serde form of the agent, or the bytes that `save_snapshot` returns. It does not hold the files that the agent wrote.
+A snapshot holds only the actor's in-memory state: the serde form of the actor, or the bytes that `save_snapshot` returns. It does not hold the files that the actor wrote.
 
-- On an executor with filesystem snapshots, Golem captures the agent's files at the same point as the snapshot and restores them before `load_snapshot` runs, so `load_snapshot` can read them. The snapshot and the files form one restore point.
+- On an executor with filesystem snapshots, Golem captures the actor's files at the same point as the snapshot and restores them before `load_snapshot` runs, so `load_snapshot` can read them. The snapshot and the files form one restore point.
 - Do not write files in `save_snapshot` or `load_snapshot`, and do not copy file contents into the snapshot to keep them. Golem does not run `save_snapshot` again in a replay, and `load_snapshot` runs in read-only mode.
-- On an executor without filesystem snapshots, Golem takes a snapshot only while the agent's files are its initial files. After the agent changes its files, Golem takes no automatic snapshot: a start uses an older restore point or replays the full oplog, which writes the files again without data loss. A snapshot-based manual update fails with `UPDATE_NEEDS_FILESYSTEM_SNAPSHOTS`.
+- On an executor without filesystem snapshots, Golem takes a snapshot only while the actor's files are its initial files. After the actor changes its files, Golem takes no automatic snapshot: a start uses an older restore point or replays the full oplog, which writes the files again without data loss. A snapshot-based manual update fails with `UPDATE_NEEDS_FILESYSTEM_SNAPSHOTS`.
 
-Filesystem snapshots are off by default on standalone executors and on local servers, except `golem server run` on macOS. See [Agent files and snapshots](https://learn.golem.cloud/v1.6/develop/snapshotting#agent-files-and-snapshots).
+Filesystem snapshots are off by default on standalone executors and on local servers, except `golem server run` on macOS. See [Actor files and snapshots](/v1.6/develop/snapshotting#actor-files-and-snapshots).
 
 ## Best Practices
 
 1. **Prefer automatic (serde) snapshotting** unless you need a compact binary format or cross-version migration logic.
 2. **Keep snapshots small** — large snapshots impact recovery and update time.
 3. **Version your snapshot format** — include a version byte or tag so `load_snapshot` can handle snapshots from older versions.
-4. **Test round-trips by behavior** — verify that the state that `load_snapshot` returns, without calling `new`, gives the same method results as the live state. See [A Restored Agent Must Behave Like the Live Agent](#a-restored-agent-must-behave-like-the-live-agent).
+4. **Test round-trips by behavior** — verify that the state that `load_snapshot` returns, without calling `new`, gives the same method results as the live state. See [A Restored Actor Must Behave Like the Live Actor](#a-restored-actor-must-behave-like-the-live-actor).
 5. **Handle migration** — when the state schema changes between versions, `load_snapshot` in the new version should be able to parse snapshots from the old version.
 
 ## Project Template

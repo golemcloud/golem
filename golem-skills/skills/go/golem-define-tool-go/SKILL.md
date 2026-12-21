@@ -71,6 +71,12 @@ Every exported field must be bound; a mistake — an unbound field, a field boun
 
 Other command settings: `s.Description`, `s.Example`, `s.Aliases`, `s.ResultDoc`, `s.Formatter("json", "summary")` / `s.Formatters(…)` / `s.DefaultFormatter`, and the annotations `s.ReadOnly()`, `s.Destructive()`, `s.Idempotent()`, `s.OpenWorld()`.
 
+## Prompt hints and environment defaults
+
+Call `s.PromptHint("Use this command to greet someone.")` inside the command spec. The hint belongs only to that command body; it does not inherit from a parent or apply to siblings. Bodyless groups cannot carry a hint. Omission differs from `s.PromptHint("")`. This is discovery metadata, not MCP prompt serving.
+
+For the definition above, use `s.Option(&a.Times).Short('n').Default(1).Env("GREET_TIMES")` and `s.Flag(&a.Loud).Short('l').Env("GREET_LOUD")` in place of their existing bindings. `.Env` also supports list, map, and count-flag bindings. These annotations declare environment fallback metadata. For command-line parsing with a supplied call environment, an explicit argument wins over the named variable, which wins over the declared default. The metadata does not read host environment variables or make Bash forward exported variables; Bash integration is not yet implemented. Typed clients and MCP do not supply a shell environment.
+
 ## Implementation
 
 ```go

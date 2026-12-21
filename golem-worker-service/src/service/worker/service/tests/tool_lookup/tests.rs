@@ -1,15 +1,66 @@
 use super::*;
 use golem_common::model::tool::ToolSource;
-use golem_common::model::tool_middleware::CompiledToolMiddlewareChain;
+use golem_common::model::tool_middleware::CompiledToolDeclarationMiddlewareChain;
 use test_r::test;
+
+fn retain_tool_invocation(
+    harness: &RestHarness,
+    tool_name: &str,
+    type_id: u32,
+    invocation_id: golem_common::model::InvocationId,
+    auth: &AuthCtx,
+) {
+    let (consumer, state) = harness
+        .worker_client
+        .standalone_context
+        .lock()
+        .unwrap()
+        .clone()
+        .unwrap();
+    let mut activation = state
+        .declaration_activation(
+            &ToolName::try_from("weather").unwrap(),
+            &ToolBindingOwner::Declaration,
+        )
+        .unwrap()
+        .unwrap();
+    let name = ToolName::try_from(tool_name).unwrap();
+    activation.registered_tool.name = name.clone();
+    activation.registered_tool.definition.commands.nodes[0].name = tool_name.into();
+    activation.binding.tool_name = name.clone();
+    let owner = AgentId::standalone_tool_invocation(
+        harness.environment_id,
+        type_id.try_into().unwrap(),
+        invocation_id,
+    );
+    harness
+        .worker_client
+        .standalone_pins
+        .lock()
+        .unwrap()
+        .insert(
+            owner,
+            golem_common::model::oplog::StandaloneToolInvocation {
+                consumer,
+                tool_name: name,
+                command_path: vec!["current".into()],
+                invocation_id,
+                caller: harness.worker_service.rest_caller(auth),
+                activation,
+            },
+        );
+}
 
 #[test]
 async fn standalone_startup_failure_is_readable_by_public_id_and_tool_key() {
     use crate::api::invocation::{InvocationOutcome, InvocationState};
+    use golem_api_grpc::proto::golem::worker::ExternalToolInvocation;
     use golem_api_grpc::proto::golem::workerexecutor::v1::{
         InvocationKind, InvocationLifecycleState,
     };
-    use golem_common::model::{InvocationOwner, OwnedInvocationId, StandaloneToolInvocation};
+    use golem_common::model::{
+        InvocationId, InvocationOwner, OwnedInvocationId, StandaloneToolInvocation,
+    };
 
     let mut harness = RestHarness::new(AgentMode::Durable);
     let component = harness
@@ -66,12 +117,89 @@ async fn standalone_startup_failure_is_readable_by_public_id_and_tool_key() {
         TypeId::try_from(1u32).unwrap(),
         unique,
     );
+    retain_tool_invocation(&harness, "weather", 1, unique, &auth);
     *harness.worker_client.invocation_summary.lock().unwrap() = Some(invocation_summary_proto(
         unique,
         InvocationLifecycleState::Failed,
         InvocationKind::Tool,
         Some("tool:weather/current".into()),
     ));
+    let mut lookup = InvocationStart {
+        environment_id: Some(harness.environment_id.into()),
+        idempotency_key: Some(IdempotencyKey::from(unique.to_string()).into()),
+        mode: golem_api_grpc::proto::golem::worker::AgentInvocationMode::Lookup as i32,
+        external_tool: Some(ExternalToolInvocation {
+            tool_name: "weather".into(),
+            fresh_owner: true,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    RoutedTarget::existing(owner, None).apply(&mut lookup);
+    let mut starter_without_invoke = auth.clone();
+    let AuthCtx::Agent(starter) = &mut starter_without_invoke else {
+        unreachable!()
+    };
+    starter.effective_surface = Default::default();
+    for caller in [starter_without_invoke.clone(), scoped_invocation_auth()] {
+        let is_starter = caller == starter_without_invoke;
+        let one_shot = harness
+            .worker_service
+            .lookup_agent_invocation(lookup.clone(), caller.clone(), Surface::Rest)
+            .await;
+        let session = harness
+            .worker_service
+            .invoke_agent_session(
+                lookup.clone(),
+                Box::pin(stream::empty()),
+                false,
+                caller,
+                Surface::Attach,
+            )
+            .await;
+        assert_eq!(one_shot.is_ok(), is_starter, "{one_shot:?}");
+        assert_eq!(session.is_ok(), is_starter);
+    }
+    for invalid in 0..3 {
+        let mut request = lookup.clone();
+        match invalid {
+            0 => request.expected_callee_fingerprint = Some(AgentFingerprint::new().0.into()),
+            1 => {
+                request.idempotency_key =
+                    Some(IdempotencyKey::from(InvocationId::new().to_string()).into())
+            }
+            _ => RoutedTarget::existing(
+                AgentId::standalone_tool_invocation(
+                    harness.environment_id,
+                    1u32.try_into().unwrap(),
+                    InvocationId::new(),
+                ),
+                None,
+            )
+            .apply(&mut request),
+        }
+        assert!(
+            harness
+                .worker_service
+                .invoke_agent_session(
+                    request,
+                    Box::pin(stream::empty()),
+                    false,
+                    starter_without_invoke.clone(),
+                    Surface::Attach,
+                )
+                .await
+                .is_err()
+        );
+    }
+    assert!(
+        !harness
+            .worker_client
+            .effects
+            .lock()
+            .unwrap()
+            .contains(&"accepted_tool_input")
+    );
     *harness.worker_client.invocation_error.lock().unwrap() =
         Some(WorkerExecutorError::failed_to_resume_worker(
             owner,
@@ -167,6 +295,7 @@ async fn removed_tool_invocations_use_retained_names() {
         golem_common::model::InvocationOwner::Tool(tool.clone()),
         unique,
     );
+    retain_tool_invocation(&harness, "weather", 1, unique, &auth);
     *harness.worker_client.invocation_summary.lock().unwrap() = Some(invocation_summary_proto(
         unique,
         golem_api_grpc::proto::golem::workerexecutor::v1::InvocationLifecycleState::Pending,
@@ -185,6 +314,39 @@ async fn removed_tool_invocations_use_retained_names() {
         .await
         .unwrap();
     assert_eq!(direct.summary.invocation_id, id.to_string());
+    // Another principal's broad declaration/invocation grants do not make it the starter.
+    let other = scoped_invocation_auth();
+    assert!(
+        harness
+            .worker_service
+            .get_invocation(
+                harness.environment_id,
+                &id,
+                ClaimVisibility::Hidden,
+                other.clone(),
+                Surface::Rest,
+            )
+            .await
+            .is_err()
+    );
+    assert!(
+        harness
+            .worker_service
+            .cancel_invocation_by_id(harness.environment_id, &id, other, Surface::Rest)
+            .await
+            .is_err()
+    );
+    harness
+        .worker_service
+        .get_invocation(
+            harness.environment_id,
+            &id,
+            ClaimVisibility::Hidden,
+            AuthCtx::system(),
+            Surface::Rest,
+        )
+        .await
+        .unwrap();
     harness
         .worker_client
         .invocation_caller_reads
@@ -266,8 +428,38 @@ async fn removed_tool_invocations_use_retained_names() {
             )
             .await
             .unwrap_err();
-        assert!(matches!(error, WorkerServiceError::TypeChecker(_)));
-        assert!(error.to_string().contains("--command"));
+        if agent.is_some() {
+            assert!(matches!(error, WorkerServiceError::TypeChecker(_)));
+            assert!(error.to_string().contains("--command"));
+        } else {
+            assert!(
+                matches!(&error, WorkerServiceError::InvocationNotFound(message)
+                    if message == "no invocation of weather has this idempotency key"),
+                "{error:?}"
+            );
+        }
+    }
+    // A removed tool answers a caller with no grants as an absent tool does.
+    for name in ["weather", "absent"] {
+        let error = harness
+            .worker_service
+            .lookup_invocations(
+                harness.environment_id,
+                None,
+                &key,
+                None,
+                Some(&ToolName::try_from(name).unwrap()),
+                None,
+                auth_ctx_with_permissions(vec![]),
+                Surface::Rest,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&error, WorkerServiceError::InvocationNotFound(message)
+                if *message == format!("no invocation of {name} has this idempotency key")),
+            "{name}: {error:?}"
+        );
     }
     let old_address = harness.worker_client.invocation_reads.lock().unwrap()[0].0;
     assert_eq!(
@@ -282,6 +474,7 @@ async fn removed_tool_invocations_use_retained_names() {
         golem_common::model::InvocationOwner::Tool(ToolName::try_from("renamed-weather").unwrap()),
         unique,
     );
+    retain_tool_invocation(&harness, "renamed-weather", 44, unique, &auth);
     harness
         .worker_service
         .get_invocation(
@@ -324,7 +517,7 @@ async fn removed_tool_invocations_use_retained_names() {
 }
 
 #[test]
-async fn lookup_accepts_the_command_exposed_by_component_middleware() {
+async fn lookup_accepts_the_command_exposed_by_declaration_middleware() {
     let mut harness = RestHarness::new(AgentMode::Durable);
     let component = harness
         .worker_service
@@ -362,28 +555,16 @@ async fn lookup_accepts_the_command_exposed_by_component_middleware() {
     let mut presented = weather_tool_definition();
     presented.commands.nodes[1].name = "forecast".into();
     presented.commands.nodes[1].aliases = vec!["today".into()];
-    state.tool_middleware_chains.insert(
-        owner.clone(),
-        BTreeMap::from([(
-            tool_name.clone(),
-            CompiledToolMiddlewareChain {
-                deployment_revision: state.deployment_revision,
-                owner,
-                tool_name: tool_name.clone(),
-                effective_definition: presented,
-                occurrences: vec![],
-            },
-        )]),
+    state.tool_declaration_middleware_chains.insert(
+        tool_name.clone(),
+        CompiledToolDeclarationMiddlewareChain {
+            deployment_revision: state.deployment_revision,
+            tool_name: tool_name.clone(),
+            effective_definition: presented,
+            occurrences: vec![],
+        },
     );
-    let agent_owner = ToolBindingOwner::AgentType {
-        agent_type_name: harness.agent_type_name.clone(),
-    };
-    let mut agent_chain = state.tool_middleware_chains.values().next().unwrap()[&tool_name].clone();
-    agent_chain.owner = agent_owner.clone();
-    state.tool_middleware_chains.insert(
-        agent_owner,
-        BTreeMap::from([(tool_name.clone(), agent_chain)]),
-    );
+    harness.set_tool_deployment(state.clone());
     harness.worker_service.component_service = Arc::new(StaticComponentService {
         components: vec![component.clone()],
         tool_state: Some(state.clone()),

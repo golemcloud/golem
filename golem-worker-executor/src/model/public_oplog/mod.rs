@@ -29,11 +29,12 @@ use conversion::host_response_to_public_value;
 pub(crate) use conversion::with_expected_request;
 use invocation::{agent_invocation_result_to_public, agent_invocation_to_public};
 pub use reading::{
-    LOG_PAGE_CURSOR_QUERY, PublicOplogRangePage, check_oplog_cursor_query,
+    LOG_PAGE_CURSOR_QUERY, PublicOplogRangePage, RevisionScan, check_oplog_cursor_query,
     find_component_revision_at, get_public_log_page, get_public_oplog_chunk,
     get_public_oplog_entry, get_public_oplog_page, get_public_oplog_range_page, guest_search_start,
     oplog_page_cursor, oplog_page_start, oplog_range_allowance, read_expected_requests,
-    search_public_oplog_page, unread_expected_requests,
+    read_public_oplog_entry_within, scan_component_revision_within, search_public_oplog_page,
+    unread_expected_requests,
 };
 pub(crate) use reading::{get_guest_oplog_chunk, guest_oplog_read_error, search_guest_oplog};
 use snapshots::raw_snapshot_to_public;
@@ -53,7 +54,7 @@ use golem_common::model::entity::{
     AgentEntity, EntityCallMode, EntityInvocationDescriptor, EntityInvocationRequest,
 };
 use golem_common::model::invocation_context::InvocationContextStack;
-use golem_common::model::lucene::Query;
+use golem_common::model::lucene::CompiledQuery;
 use golem_common::model::oplog::host_functions::HostFunctionName;
 use golem_common::model::oplog::public_oplog_entry::{
     ActivatePluginParams, AgentInvocationFailedParams, AgentInvocationFinishedParams,
@@ -160,7 +161,7 @@ pub trait PublicOplogEntryOps: Sized {
         components: Arc<dyn ComponentService>,
         owned_agent_id: &OwnedAgentId,
         agent_mode: AgentMode,
-        owner_component_id: ComponentId,
+        owner_component_id: impl Into<Option<ComponentId>> + Send,
         owner_kind: OwnerKind,
         agent_type: Option<&AgentTypeName>,
         component_revision: ComponentRevision,
@@ -176,7 +177,7 @@ pub trait PublicOplogEntryOps: Sized {
             components,
             owned_agent_id,
             agent_mode,
-            owner_component_id,
+            owner_component_id.into(),
             owner_kind,
             agent_type,
             component_revision,
@@ -195,7 +196,7 @@ pub trait PublicOplogEntryOps: Sized {
         components: Arc<dyn ComponentService>,
         owned_agent_id: &OwnedAgentId,
         agent_mode: AgentMode,
-        owner_component_id: ComponentId,
+        owner_component_id: impl Into<Option<ComponentId>> + Send,
         owner_kind: OwnerKind,
         agent_type: Option<&AgentTypeName>,
         component_revision: ComponentRevision,

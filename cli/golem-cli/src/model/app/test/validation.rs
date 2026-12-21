@@ -57,7 +57,6 @@ fn remote_release_manifest_validation_reports_invalid_references() {
     "# });
 
     for expected in [
-        "declaration key must match",
         "cannot publish remote tool",
         "publishes undeclared tool",
         "name-only dependency",
@@ -69,7 +68,6 @@ fn remote_release_manifest_validation_reports_invalid_references() {
     }
 
     for expected_code in [
-        "InvalidName",
         "InvalidProvision",
         "MissingDeclaration",
         "InvalidDeclaration",
@@ -173,6 +171,31 @@ fn remote_tool_template_rejects_component_bound_variables() {
             "missing {expected:?} in {error:?}"
         );
     }
+}
+
+#[test]
+fn remote_release_declaration_alias_preserves_published_identity() {
+    let (app, _dir) = load_app_for_env(
+        indoc! {r#"
+        app: release-alias
+        environments:
+          local: { server: local }
+        tools:
+          report-west:
+            release:
+              account: publisher@example.com
+              name: report
+              version: "1.0.0"
+    "#},
+        "local",
+        &[],
+    );
+    let alias = ToolName::try_from("report-west").unwrap();
+    let reference = app.remote_release_reference(&alias).unwrap();
+    assert!(
+        matches!(reference, app_raw::RegistrySubject::ByCoordinates(reference) if reference.name == "report")
+    );
+    assert_eq!(app.remote_release_references().next().unwrap().0, &alias);
 }
 
 #[test]

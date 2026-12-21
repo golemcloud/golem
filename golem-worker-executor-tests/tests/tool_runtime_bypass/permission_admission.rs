@@ -18,8 +18,8 @@
 //! result: `ok:<leaf result>`, `denied`, or `error:<detail>`.
 
 use super::{
-    ENTITY_INVOKE, EffectServer, MIDDLEWARE_COMPONENT_NAME, MiddlewareChain, deployment_state,
-    install_chain, start_effect_server, store_middleware_chain,
+    ENTITY_INVOKE, EffectServer, MiddlewareChain, deployment_state, install_chain,
+    start_effect_server, store_middleware_chain,
 };
 use crate::Tracing;
 use anyhow::Context;
@@ -41,7 +41,7 @@ use golem_common::model::card::{
     PolymorphicCard, PolymorphicClassPermissionPattern, PolymorphicPermissionPattern, ScopeCard,
     StoredCard, ToolResourcePattern, ToolVerb,
 };
-use golem_common::model::component::{ComponentDto, ComponentName};
+use golem_common::model::component::ComponentDto;
 use golem_common::model::environment::{EnvironmentId, EnvironmentName};
 use golem_common::model::invocation_context::InvocationContextStack;
 use golem_common::model::oplog::payload::types::SerializableToolRpcError;
@@ -323,11 +323,11 @@ fn probe_invocation(command: &str, path: &str) -> ToolResourcePattern {
         .expect("valid permission-probe invocation")
 }
 
-/// Grants `<command> "<path>"` on the caller component's `permission-probe`.
+/// Grants `<command> "<path>"` on the consumer environment's `permission-probe`.
 fn owner_grant(command: &str, path: &str) -> PolymorphicPermissionPattern {
     PolymorphicPermissionPattern::Tool(PolymorphicClassPermissionPattern {
         verb: Some(ToolVerb::Invoke),
-        owner: PolymorphicToolOwnerPattern::ComponentTool {
+        owner: PolymorphicToolOwnerPattern::EnvTool {
             tool: PERMISSION_PROBE.to_string(),
         },
         recipient: RecipientPattern::Any,
@@ -335,13 +335,12 @@ fn owner_grant(command: &str, path: &str) -> PolymorphicPermissionPattern {
     })
 }
 
-/// Grants `<command> "<path>"` on a `permission-probe` owned by the middleware component.
-fn middleware_component_grant(command: &str, path: &str) -> PolymorphicPermissionPattern {
+/// Grants `<command> "<path>"` on another declaration in the same environment.
+fn other_declaration_grant(command: &str, path: &str) -> PolymorphicPermissionPattern {
     PolymorphicPermissionPattern::Tool(PolymorphicClassPermissionPattern {
         verb: Some(ToolVerb::Invoke),
         owner: PolymorphicToolOwnerPattern::EnvTool {
-            component: ComponentName(MIDDLEWARE_COMPONENT_NAME.to_string()),
-            tool: PERMISSION_PROBE.to_string(),
+            tool: "other-permission-probe".to_string(),
         },
         recipient: RecipientPattern::Any,
         resource: probe_invocation(command, path),
@@ -350,7 +349,7 @@ fn middleware_component_grant(command: &str, path: &str) -> PolymorphicPermissio
 
 /// The scope-card form of [`owner_grant`]: scope cards carry concrete owners.
 fn concrete_owner_grant(
-    fixture: &PermissionFixture,
+    _fixture: &PermissionFixture,
     command: &str,
     path: &str,
 ) -> PermissionPattern {
@@ -360,7 +359,6 @@ fn concrete_owner_grant(
             account: AccountEmail::new("test@golem"),
             application: ApplicationName::try_from("test-app".to_string()).unwrap(),
             environment: EnvironmentName::try_from("test-env").unwrap(),
-            component: fixture.owner_component.component_name.clone(),
             tool: PERMISSION_PROBE.to_string(),
         },
         recipient: RecipientPattern::Any,
@@ -780,13 +778,13 @@ async fn adapter_needs_caller_owned_grants_for_outer_and_inner_representations(
 
     install_card(
         &fixture,
-        tool_card(vec![middleware_component_grant("read", "/public")]),
+        tool_card(vec![other_declaration_grant("read", "/public")]),
     )
     .await?;
     assert_eq!(
         probe_fresh(&fixture, "read", "/alias/public", None).await?,
         inner_denied(),
-        "a grant naming the middleware component must not admit the inner call"
+        "a grant naming another declaration must not admit the inner call"
     );
     assert!(permission_effects(&fixture).is_empty());
 
@@ -816,8 +814,8 @@ async fn underlying_admission_composes_the_inherited_invocation_scope(
 
     assert_eq!(
         probe_fresh(&fixture, "read", "/alias/public", None).await?,
-        Outcome::Denied,
-        "without a scope the owner holds no Tool grant"
+        inner_denied(),
+        "without a scope the owner cannot authorize the underlying call"
     );
     let scope_lower = vec![
         concrete_owner_grant(&fixture, "read", "/alias/public"),
@@ -1012,7 +1010,7 @@ async fn wallet_card_revoked_between_underlying_calls_denies_the_later_admission
     .await?;
     assert_eq!(
         probe_fresh(&fixture, "read", "/public", None).await?,
-        Outcome::Denied,
+        inner_denied(),
         "the revoked wallet card must not authorize new work"
     );
     Ok(())
@@ -1037,7 +1035,7 @@ async fn recorded_admission_and_denials_replay_unchanged_after_grants_change(
 
     let admitted = IdempotencyKey::fresh();
     let inner_denial = IdempotencyKey::fresh();
-    let outer_denial = IdempotencyKey::fresh();
+    let delete_denial = IdempotencyKey::fresh();
     let recorded: [RecordedCall; 3] = [
         RecordedCall {
             key: admitted,
@@ -1054,11 +1052,11 @@ async fn recorded_admission_and_denials_replay_unchanged_after_grants_change(
             outcome: inner_denied(),
         },
         RecordedCall {
-            key: outer_denial,
+            key: delete_denial,
             command: "delete",
             path: "/public",
             scope: None,
-            outcome: Outcome::Denied,
+            outcome: inner_denied(),
         },
     ];
     for RecordedCall {
@@ -1091,7 +1089,7 @@ async fn recorded_admission_and_denials_replay_unchanged_after_grants_change(
 
     assert_eq!(
         probe_fresh(&fixture, "read", "/public", None).await?,
-        Outcome::Denied,
+        inner_denied(),
         "new work must use the changed grants"
     );
     assert_eq!(
@@ -1650,7 +1648,7 @@ async fn scope_revocation_consumed_by_middleware_gives_ambient_and_underlying_th
 
 #[test]
 #[timeout("3m")]
-async fn structural_wildcards_and_denials_apply_to_ambient_and_underlying_calls(
+async fn structural_wildcards_and_denials_apply_to_direct_and_aliased_underlying_calls(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("tool_runtime_bypass_owner")] owner: &PrecompiledComponent,
@@ -1676,9 +1674,9 @@ async fn structural_wildcards_and_denials_apply_to_ambient_and_underlying_calls(
     let cases = [
         ("/public/visible", ok("read:/public/visible")),
         ("/alias/public/visible", ok("read:/public/visible")),
-        ("/public/secret42", Outcome::Denied),
+        ("/public/secret42", inner_denied()),
         ("/alias/public/secret42", inner_denied()),
-        ("/public/nested/file", Outcome::Denied),
+        ("/public/nested/file", inner_denied()),
         ("/alias/public/nested/file", inner_denied()),
     ];
     for (path, expected) in cases {
@@ -1705,7 +1703,7 @@ async fn structural_wildcards_and_denials_apply_to_ambient_and_underlying_calls(
     // The broader grant must not remove the scope's structural denial on either target.
     assert_eq!(
         probe_fresh(&fixture, "read", "/public/secret42", Some(scope.clone())).await?,
-        Outcome::Denied
+        inner_denied()
     );
     assert_eq!(
         probe_fresh(&fixture, "read", "/alias/public/secret42", Some(scope)).await?,

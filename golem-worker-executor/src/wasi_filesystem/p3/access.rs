@@ -15,6 +15,7 @@
 use super::*;
 use crate::durable_host::concurrent::{CompletionDelivery, DurableAccess};
 use crate::worker::suspension::GuestBlockWaiter;
+use golem_common::SafeDisplay;
 
 pub(super) fn filesystem_interrupt<Ctx: WorkerCtx, U: Send + 'static>(
     accessor: &impl DurableAccess<U, DurableP3<Ctx>>,
@@ -261,10 +262,12 @@ fn p3_permission_targets<Ctx: WorkerCtx, U: 'static>(
     accessor: &Accessor<U, DurableP3<Ctx>>,
     requests: &[(FilesystemVerb, CanonicalGuestPath)],
 ) -> Result<Vec<PermissionTarget>, String> {
-    Ok(accessor.with(|mut access| {
-        let ctx = durable_worker_ctx::<Ctx, U>(access.data_mut());
-        filesystem_permission_targets(ctx, requests)
-    }))
+    accessor
+        .with(|mut access| {
+            let ctx = durable_worker_ctx::<Ctx, U>(access.data_mut());
+            filesystem_permission_targets(ctx, requests)
+        })
+        .map_err(|error| error.to_safe_string())
 }
 
 /// Runs a `ReadLocal` durable call that the filesystem permissions of `requests` can deny, and
@@ -432,11 +435,12 @@ where
 {
     let accessor = context.p3();
     let targets = context
-        .with_ctx(|ctx| filesystem_permission_targets(ctx, &[(FilesystemVerb::Write, path)]));
+        .with_ctx(|ctx| filesystem_permission_targets(ctx, &[(FilesystemVerb::Write, path)]))
+        .map_err(|error| error.to_safe_string());
     let access = run_deniable_filesystem_access::<Ctx, Ctx, Pair, NotCancellable>(
         &accessor,
         HostRequestNoInput {},
-        Ok(targets),
+        targets,
         async || Ok(HostResponseP3FileSystemWriteAdmission { result: Ok(()) }),
     )
     .await?;

@@ -1,5 +1,6 @@
 ---
 title: "Golem 1.0 Hackathon 2nd Place Winner: Glenn Lewis"
+description: "Glenn Lewis shares his hackathon experience and explains how durable in-memory functions can simplify distributed applications."
 author: "Golem Cloud"
 tags: ["Announcements", "Hackathon", "Interview"]
 slug: "golem-1-0-2nd-place-winner-glenn-lewis"

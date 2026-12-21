@@ -1039,7 +1039,9 @@ async fn update_component_revision_environment_variable(
     assert_eq!(revision, "0");
 
     // After an automatic update, the agent still sees the revision of its creation.
-    let updated_component_1 = executor.update_component(&component.id, V1).await?;
+    let updated_component_1 = executor
+        .update_component(&component.id, &agent_update_v1.wasm_name)
+        .await?;
     executor
         .auto_update_worker(&worker_id, updated_component_1.revision, false)
         .await?;
@@ -1072,7 +1074,9 @@ async fn update_component_revision_environment_variable(
     assert_eq!(revision, "1");
 
     // After a manual update, the agent sees the new revision.
-    let updated_component_2 = executor.update_component(&component.id, V1).await?;
+    let updated_component_2 = executor
+        .update_component(&component.id, &agent_update_v1.wasm_name)
+        .await?;
     executor
         .manual_update_worker(&worker_id, updated_component_2.revision, false)
         .await?;

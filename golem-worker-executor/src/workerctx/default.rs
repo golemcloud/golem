@@ -1196,7 +1196,7 @@ impl WorkerCtx for Context {
         self.durable_ctx.executable_component_metadata()
     }
 
-    fn component_metadata(&self) -> &Component {
+    fn component_metadata(&self) -> Option<&Component> {
         self.durable_ctx.component_metadata()
     }
 

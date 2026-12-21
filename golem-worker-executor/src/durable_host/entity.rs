@@ -2105,6 +2105,7 @@ pub(crate) mod tests {
             ExecutableTarget::new(component_id, component_revision),
             deployment_revision,
             EntityActivationPolicy::Tool {
+                implementation_name: binding.tool_name.clone(),
                 provision: ToolProvisionConfig::default(),
                 binding: Box::new(binding),
                 mcp_import: None,

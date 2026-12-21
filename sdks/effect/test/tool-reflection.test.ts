@@ -23,6 +23,75 @@ const registered = {
 }
 
 describe("native tool reflection", () => {
+  it("reflects command-local prompt hints without inheritance or normalization", () => {
+    const definition = toolDefinition("hints")
+      .body((b) => b.promptHint("  Parent guidance.  "))
+      .command("plain", (c) =>
+        c
+          .body((b) => b)
+          .command("empty", (c) => c.body((b) => b.promptHint("")))
+          .command("hinted", (c) => c.body((b) => b.promptHint("Nested guidance."))),
+      )
+    const tool = new ToolType({
+      ...registered,
+      lookupName: "hints",
+      definition: compileDefinition(definition).wire,
+    })
+    expect(tool.client.command([]).promptHint).toBe("  Parent guidance.  ")
+    expect(tool.client.command(["plain"]).promptHint).toBeUndefined()
+    expect(tool.client.command(["plain", "empty"]).promptHint).toBe("")
+    expect(tool.client.command(["plain", "hinted"]).promptHint).toBe("Nested guidance.")
+  })
+
+  it("emits command-local prompt hints and environment metadata", () => {
+    const definition = toolDefinition("hints")
+      .body((b) =>
+        b
+          .promptHint("Use this command for reports.")
+          .option("format", Schema.String, { env: "REPORT_FORMAT" })
+          .option("other", Schema.String, { envVar: "REPORT_OTHER" })
+          .flag("verbose", { env: "REPORT_VERBOSE" })
+          .flag("quiet", { envVar: "REPORT_QUIET" })
+          .countFlag("count", { env: "REPORT_COUNT" }),
+      )
+      .command("group", (c) =>
+        c
+          .command("plain", (c) => c.body((b) => b))
+          .command("empty", (c) => c.body((b) => b.promptHint("")))
+          .command("hinted", (c) => c.body((b) => b.promptHint("Nested guidance."))),
+      )
+    const wire = compileDefinition(definition).wire
+    const node = (name: string) => wire.commands.nodes.find((node) => node.name === name)!
+    expect(node("hints").body).toMatchObject({
+      promptHint: "Use this command for reports.",
+      options: [{ envVar: "REPORT_FORMAT" }, { envVar: "REPORT_OTHER" }],
+      flags: [{ envVar: "REPORT_VERBOSE" }, { envVar: "REPORT_QUIET" }, { envVar: "REPORT_COUNT" }],
+    })
+    const reflected = new ToolType({ ...registered, lookupName: "hints", definition: wire }).client
+      .command([])
+      .arguments.map((argument) => [argument.kind, argument.name, argument.envVar])
+    expect(reflected).toEqual([
+      ["option", "format", "REPORT_FORMAT"],
+      ["option", "other", "REPORT_OTHER"],
+      ["flag", "verbose", "REPORT_VERBOSE"],
+      ["flag", "quiet", "REPORT_QUIET"],
+      ["flag", "count", "REPORT_COUNT"],
+    ])
+    expect(node("group").body).toBeUndefined()
+    expect(node("plain").body?.promptHint).toBeUndefined()
+    expect(node("empty").body?.promptHint).toBe("")
+    expect(node("hinted").body?.promptHint).toBe("Nested guidance.")
+  })
+
+  it.each(["env", "envVar"])("rejects %s on positional and tail fields", (key) => {
+    for (const kind of ["positional", "tail"] as const) {
+      const definition = toolDefinition("invalid").body((b) =>
+        b[kind]("value", Schema.String, { [key]: "VALUE" } as never),
+      )
+      expect(() => compileDefinition(definition)).toThrow(/cannot declare env or envVar/)
+    }
+  })
+
   it.each(
     [
       "rejected",

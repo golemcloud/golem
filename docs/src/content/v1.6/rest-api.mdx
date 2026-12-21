@@ -4,7 +4,11 @@ import { GolemIcon } from "@/components/golem-logo"
 
 # REST API
 
+The **Agent API** manages [actors](/v1.6/concepts/agents). The REST API keeps its original [paths and field names](/v1.6/terminology#names-to-keep). For example, to invoke an actor, send `agentTypeName` to `POST /v1/agents/invoke-agent`.
+
 <Cards>
+  <Cards.Card title="Actors (Agent API)" href="rest-api/agent" />
+  <Cards.Card title="Actor secrets (Agent Secrets API)" href="rest-api/agent-secrets" />
   <Cards.Card title="Account" href="rest-api/account" />
   <Cards.Card title="Api Deployment" href="rest-api/api-deployment" />
   <Cards.Card title="Api Domain" href="rest-api/api-domain" />

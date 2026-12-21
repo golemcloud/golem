@@ -2,6 +2,20 @@ import { Context, Effect, Layer, Schema, Stream } from "effect"
 import { client, err, toolDefinition } from "../src/Tool.js"
 import { typed } from "../src/Middleware.js"
 
+toolDefinition("positional-env-types").body((body) => {
+  // @ts-expect-error positional fields cannot read environment variables
+  body.positional("value", Schema.String, { env: "VALUE" })
+  // @ts-expect-error positional fields cannot read environment variables
+  body.positional("value", Schema.String, { envVar: "VALUE" })
+  // @ts-expect-error tails cannot read environment variables
+  body.tail("values", Schema.String, { env: "VALUES" })
+  // @ts-expect-error tails cannot read environment variables
+  body.tail("values", Schema.String, { envVar: "VALUES" })
+  return body.promptHint("Guidance")
+})
+// @ts-expect-error prompt hints belong to command bodies, not bodyless groups
+toolDefinition("group").promptHint("Guidance")
+
 const definition = toolDefinition("typed").command("child", (command) =>
   command.body((body) =>
     body.option("labels", Schema.String, { repeatable: "repeated" }).returns(Schema.Number),

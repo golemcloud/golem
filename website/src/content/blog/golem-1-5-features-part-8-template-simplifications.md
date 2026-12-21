@@ -1,5 +1,6 @@
 ---
 title: "Golem 1.5 features — Part 8: Template simplifications and automatic updates"
+description: "Explore the simpler project templates in Golem 1.5 and learn how automatic updates affect an existing application."
 date: "2026-04-18T11:45:00Z"
 author: "Daniel Vigovszky"
 tags: ["Product Updates", "Engineering Articles"]

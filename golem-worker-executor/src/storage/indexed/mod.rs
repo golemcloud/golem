@@ -476,6 +476,21 @@ pub trait IndexedStorage: Debug + Sync {
         key: &str,
     ) -> Result<Option<u64>, IndexedStorageError>;
 
+    /// Gets the id of the last entry, as [`Self::last_id`], for maintenance that visits many keys
+    /// once. A storage that keeps per-key resources open, such as the pools of the multi-SQLite
+    /// storage, does not keep them for this read.
+    async fn inspect_last_id(
+        &self,
+        svc_name: &'static str,
+        api_name: &'static str,
+        entity_name: &'static str,
+        namespace: IndexedStorageNamespace,
+        key: &str,
+    ) -> Result<Option<u64>, IndexedStorageError> {
+        self.last_id(svc_name, api_name, entity_name, namespace, key)
+            .await
+    }
+
     /// Gets the entry with the closest id to the given id in the index of the given key,
     /// in a way that `id` is less or equal to the id of the returned entry.
     async fn closest(
@@ -1013,6 +1028,24 @@ impl<'a, S: ?Sized + IndexedStorage> LabelledEntityIndexedStorage<'a, S> {
         self.record("last");
         self.storage
             .last_id(
+                self.svc_name,
+                self.api_name,
+                self.entity_name,
+                namespace,
+                key,
+            )
+            .await
+    }
+
+    /// Gets the id of the last entry for maintenance; see [`IndexedStorage::inspect_last_id`].
+    pub async fn inspect_last_id(
+        &self,
+        namespace: IndexedStorageNamespace,
+        key: &str,
+    ) -> Result<Option<u64>, IndexedStorageError> {
+        self.record("last");
+        self.storage
+            .inspect_last_id(
                 self.svc_name,
                 self.api_name,
                 self.entity_name,

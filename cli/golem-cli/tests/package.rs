@@ -1113,6 +1113,12 @@ components:
   app:tool:
     componentWasm: tool.wasm
 tools:
+  bash:
+    release:
+      account: {bash_account}
+      name: bash
+      version: "{bash_version}"
+    filesystemAccess: allowed
   permission-probe: {{}}
   validation-probe: {{}}
   chain-probe:
@@ -1120,7 +1126,9 @@ tools:
     plugins:
     - {plugin}
 "#,
-                versions::sdk::MANIFEST
+                versions::sdk::MANIFEST,
+                bash_account = golem_common::model::tool::BUILTIN_TOOL_OWNER_ACCOUNT_EMAIL,
+                bash_version = golem_common::model::tool::BUILTIN_BASH_TOOL_VERSION,
             ),
         )
         .unwrap();
@@ -1166,8 +1174,13 @@ components:
   app:tool:
     componentWasm: tool.wasm
 tools:
+  bash:
+    release:
+      account: {bash_account}
+      name: bash
+      version: "{bash_version}"
+    filesystemAccess: allowed
   permission-probe: {{}}
-  validation-probe: {{}}
   chain-probe:
     component: app:tool
     files:
@@ -1177,7 +1190,9 @@ tools:
       example: ./not-an-input.txt
 "#,
         versions::sdk::MANIFEST,
-        endpoint.local_addr().unwrap()
+        endpoint.local_addr().unwrap(),
+        bash_account = golem_common::model::tool::BUILTIN_TOOL_OWNER_ACCOUNT_EMAIL,
+        bash_version = golem_common::model::tool::BUILTIN_BASH_TOOL_VERSION,
     );
     let source = crate::workspace_path()
         .join("test-components/golem_it_tool_runtime_bypass_provider_release.wasm");
@@ -1289,6 +1304,13 @@ tools:
                 .tools
                 .iter()
                 .any(|tool| tool.name() == Some("chain-probe"))
+        );
+        assert!(
+            component
+                .tools
+                .keys()
+                .any(|tool| tool.as_str() == "validation-probe"),
+            "an export without a top-level declaration is packed as an implicit declaration"
         );
         let provision = component.tools.values().next().unwrap();
         assert_eq!(

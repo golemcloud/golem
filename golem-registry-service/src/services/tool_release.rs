@@ -133,6 +133,9 @@ impl ToolReleaseService {
             let tool = registered_tools
                 .get(name)
                 .ok_or_else(|| ToolReleaseError::PublicationToolNotFound(name.clone()))?;
+            if tool.definition.name() != Some(name.as_str()) {
+                return Err(ToolReleaseError::PublicationToolNotFound(name.clone()));
+            }
             if tool.owner_account_id != environment.owner_account_id {
                 return Err(ToolReleaseError::PublicationOwnerMismatch(name.clone()));
             }
@@ -688,10 +691,7 @@ fn is_valid_system_release_source(
     matches!(
         (availability, source),
         (SystemToolAvailability::Ambient, ToolSource::Host { .. })
-            | (
-                SystemToolAvailability::Grantable,
-                ToolSource::Component { .. }
-            )
+            | (SystemToolAvailability::Grantable, _)
             | (SystemToolAvailability::AutoGranted, _)
     )
 }
@@ -792,7 +792,7 @@ mod tests {
             &component,
             SystemToolAvailability::Ambient
         ));
-        assert!(!is_valid_system_release_source(
+        assert!(is_valid_system_release_source(
             &host,
             SystemToolAvailability::Grantable
         ));

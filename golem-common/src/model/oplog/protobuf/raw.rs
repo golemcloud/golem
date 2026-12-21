@@ -523,7 +523,7 @@ impl TryFrom<OplogEntry> for golem_api_grpc::proto::golem::worker::RawOplogEntry
                     never_live,
                 } = *parameters;
                 Entry::Create(RawCreateParameters {
-                    component_id: Some(component_id.into()),
+                    component_id: component_id.map(Into::into),
                     agent_type_name: agent_type_name.map(|name| name.0),
                     canonical_key,
                     constructor_parameters,
@@ -1299,7 +1299,7 @@ impl TryFrom<golem_api_grpc::proto::golem::worker::RawOplogEntry> for OplogEntry
                 Ok(OplogEntry::Create {
                     timestamp,
                     parameters: Box::new(CreateParameters {
-                        component_id: p.component_id.ok_or("Missing component_id")?.try_into()?,
+                        component_id: p.component_id.map(TryInto::try_into).transpose()?,
                         agent_type_name: p.agent_type_name.map(crate::model::agent::AgentTypeName),
                         canonical_key: p.canonical_key,
                         constructor_parameters: p.constructor_parameters,

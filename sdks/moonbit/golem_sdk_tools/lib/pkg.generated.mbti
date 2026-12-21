@@ -451,6 +451,7 @@ pub(all) struct ToolCommandInfo {
   constraints : Array[ToolConstraintInfo]
   examples : Array[ToolExample]
   description : String
+  prompt_hint : String?
   is_root : Bool
   http : ToolHttpInfo?
 }

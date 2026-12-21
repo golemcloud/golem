@@ -113,7 +113,6 @@ mod snapshot_assisted;
 mod snapshot_decline;
 mod snapshot_recovery;
 
-const V1: &str = "it_agent_update_v1_release";
 const COUNTERS: &str = "it_agent_counters_release";
 
 // Unlike test_component!, an update target must not warm the analysis cache before the update.
@@ -129,6 +128,7 @@ macro_rules! update_target {
     };
 }
 
+update_target!(update_v1_wasm, UpdateV1, "it_agent_update_v1_release");
 update_target!(update_v2_wasm, UpdateV2, "it_agent_update_v2_release");
 update_target!(update_v3_wasm, UpdateV3, "it_agent_update_v3_release");
 update_target!(update_v4_wasm, UpdateV4, "it_agent_update_v4_release");

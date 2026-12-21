@@ -663,11 +663,7 @@ impl GrpcWorkerService for WorkerGrpcApi {
                     WorkerServiceError::AuthError(_)
                     | WorkerServiceError::AgentAccessDenied { .. }
                     | WorkerServiceError::LimitError(_) => InvocationRejectionReason::Unauthorized,
-                    WorkerServiceError::ComponentNotFound(_)
-                    | WorkerServiceError::AgentNotFound(_)
-                    | WorkerServiceError::AccountIdNotFound(_) => {
-                        InvocationRejectionReason::NotFound
-                    }
+                    error if error.is_not_found() => InvocationRejectionReason::NotFound,
                     WorkerServiceError::TypeChecker(_) => InvocationRejectionReason::Validation,
                     WorkerServiceError::InternalCallError(_) => InvocationRejectionReason::Internal,
                     _ => InvocationRejectionReason::Internal,

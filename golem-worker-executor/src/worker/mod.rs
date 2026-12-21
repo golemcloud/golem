@@ -271,9 +271,8 @@ pub(crate) enum WorkerCreationMode {
 /// The owner that a request creates when the owner it names does not exist yet.
 #[derive(Clone, Debug, PartialEq)]
 pub struct NewOwner {
-    /// The component that implements the agent type, or that a fresh external-tool owner or
-    /// oplog processor runs.
-    pub component_id: ComponentId,
+    /// Executable identity only. A host-only standalone tool has no component.
+    pub component_id: Option<ComponentId>,
     /// The type and constructor parameters of a component agent. Other owners have none.
     pub constructor: Option<ParsedAgentKey>,
     /// Whether the agent owns the key of `constructor`. Its ID then derives from the key.
@@ -284,7 +283,7 @@ pub struct NewOwner {
 impl NewOwner {
     pub fn keyed(component_id: ComponentId, key: ParsedAgentKey) -> Self {
         Self {
-            component_id,
+            component_id: Some(component_id),
             constructor: Some(key),
             keyed: true,
             standalone_tool: None,
@@ -293,20 +292,29 @@ impl NewOwner {
 
     pub fn unkeyed(component_id: ComponentId, constructor: ParsedAgentKey) -> Self {
         Self {
-            component_id,
+            component_id: Some(component_id),
             constructor: Some(constructor),
             keyed: false,
             standalone_tool: None,
         }
     }
 
-    /// An owner without an agent type: an external-tool owner or an oplog processor.
+    /// An oplog processor owner, without an agent type.
     pub fn untyped(component_id: ComponentId) -> Self {
         Self {
-            component_id,
+            component_id: Some(component_id),
             constructor: None,
             keyed: false,
             standalone_tool: None,
+        }
+    }
+
+    pub fn standalone(invocation: golem_common::model::oplog::StandaloneToolInvocation) -> Self {
+        Self {
+            component_id: invocation.executable_component().map(|(id, _)| id),
+            constructor: None,
+            keyed: false,
+            standalone_tool: Some(Box::new(invocation)),
         }
     }
 
@@ -493,7 +501,7 @@ struct ResolvedComponentCharge {
 }
 
 struct StartupComponentChargeRequirement {
-    component_id: ComponentId,
+    component_id: Option<ComponentId>,
     component_revision: ComponentRevision,
     module_bytes: u64,
     startup_linear_memory_bytes: u64,
@@ -731,13 +739,14 @@ pub struct ResolvedWorkerData<Ctx: WorkerCtx> {
     snapshot_exclusions: StdMutex<SnapshotExclusions>,
     startup_linear_memory_bytes: AtomicU64,
     memory_growth: StdMutex<Arc<PendingMemoryGrowth>>,
-    memory_accounting: residency::MemoryAccounting,
+    memory_accounting: Arc<residency::MemoryAccounting>,
     memory_limit_interrupt_queued: AtomicBool,
 
     /// Snapshot of the active component, refreshed by `create_instance`.
     /// Used by the read-only cache lookup without taking the wasm `Store`
     /// lock and while the worker is `Unloaded`.
-    current_component: Arc<arc_swap::ArcSwap<golem_service_base::model::component::Component>>,
+    current_component:
+        Arc<arc_swap::ArcSwapOption<golem_service_base::model::component::Component>>,
 
     /// Per-worker read-only method result cache. See
     /// [`crate::worker::read_only_cache`] for the design notes.
@@ -931,8 +940,33 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         self.owned_agent_id.agent_id()
     }
 
-    pub(crate) fn component_id(&self) -> ComponentId {
+    pub(crate) fn component_id(&self) -> Option<ComponentId> {
         self.initial_worker_metadata.component_id
+    }
+
+    pub(crate) fn require_component_id(&self) -> Result<ComponentId, WorkerExecutorError> {
+        self.component_id().ok_or_else(|| {
+            WorkerExecutorError::invalid_request("operation requires a component executable")
+        })
+    }
+
+    pub(crate) fn owner_environment_identity(
+        &self,
+    ) -> Result<golem_common::model::environment::EnvironmentIdentity, WorkerExecutorError> {
+        if let ResolvedOwnerContext::StandaloneTool(invocation) = &self.owner_context {
+            return Ok(invocation.consumer.clone());
+        }
+        let component = self.current_component.load_full().ok_or_else(|| {
+            WorkerExecutorError::invalid_request("component owner has no metadata")
+        })?;
+        Ok(golem_common::model::environment::EnvironmentIdentity {
+            environment_id: self.owned_agent_id.environment_id,
+            environment_name: component.environment_name.clone(),
+            account_id: component.account_id,
+            account_email: component.account_email.clone(),
+            application_id: component.application_id,
+            application_name: component.application_name.clone(),
+        })
     }
 
     pub fn owner_execution(&self) -> Arc<OwnerExecution> {
@@ -1096,11 +1130,17 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     /// runtime ends with the invocation and cannot retain a durable attachment for scalar work.
     pub(crate) fn invocation_needs_stream_session(&self, invocation: &AgentInvocation) -> bool {
         self.agent_mode() != AgentMode::Ephemeral
-            || crate::worker::invocation::invocation_uses_streams(
-                invocation,
-                &self.current_component.load().metadata,
-                self.parsed_agent_id.as_ref(),
-            )
+            || self
+                .current_component
+                .load()
+                .as_ref()
+                .is_none_or(|component| {
+                    crate::worker::invocation::invocation_uses_streams(
+                        invocation,
+                        &component.metadata,
+                        self.parsed_agent_id.as_ref(),
+                    )
+                })
     }
 
     /// Gets the timestamp of the last time the execution status changed
@@ -1578,7 +1618,7 @@ pub(crate) struct GetOrCreateWorkerResult {
     /// Loaded during `get_or_create_worker_metadata` and stored on the
     /// [`Worker`] so the read-only cache can resolve metadata without a new
     /// `component_service` lookup.
-    initial_component: Arc<golem_service_base::model::component::Component>,
+    initial_component: Option<Arc<golem_service_base::model::component::Component>>,
     /// Ephemeral agents are fail-stop: reconstructing one from its lower oplog is allowed for
     /// observation and invocation-result lookup, but the instance must never be started again.
     /// The one exception is an agent that never began executing (no `Restart`): it may run its

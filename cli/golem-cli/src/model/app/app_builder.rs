@@ -20,8 +20,8 @@ use self::deployment_domain::{
 use super::ResourceDefinitionCreation;
 use super::ResourceName;
 use super::{
-    DefaultTool, ToolEntityPath, ToolName, ToolValidationCode, ToolValidationIssue,
-    ToolValidationPhase, add_tool_issues, multiple_template_paths_error,
+    ToolEntityPath, ToolName, ToolValidationCode, ToolValidationIssue, ToolValidationPhase,
+    add_tool_issues, multiple_template_paths_error,
 };
 use crate::app::edit;
 use crate::fuzzy::FuzzySearch;
@@ -52,7 +52,7 @@ use golem_common::model::http_api_deployment::{
     HttpApiDeploymentAgentOptions, HttpApiDeploymentAgentSecurity, HttpApiDeploymentCreation,
     SecuritySchemeAgentSecurity, TestSessionHeaderAgentSecurity,
 };
-use golem_common::model::tool::{BUILTIN_TOOL_OWNER_ACCOUNT_EMAIL, DEFAULT_TOOLS};
+use golem_common::model::tool::DEFAULT_TOOLS;
 use golem_common::model::tool_middleware::ToolMiddlewareName;
 use golem_common::schema::config::{ConfigCatalogSources, ConfigOrigin};
 use indexmap::IndexMap;
@@ -239,7 +239,7 @@ struct AppBuilder {
     components: BTreeMap<ComponentName, WithSource<(ComponentProperties, ResolvedComponentLayers)>>,
     agents: BTreeMap<AgentTypeName, WithSource<app_raw::Agent>>,
     tool_declarations: BTreeMap<ToolName, WithSource<app_raw::ToolDeclaration>>,
-    default_tools: BTreeMap<ToolName, DefaultTool>,
+    default_tools: BTreeSet<ToolName>,
     tool_middleware_declarations:
         BTreeMap<ToolMiddlewareName, WithSource<app_raw::ToolMiddlewareDeclaration>>,
     tool_releases: BTreeMap<EnvironmentName, WithSource<IndexMap<String, app_raw::PublishTool>>>,
@@ -426,9 +426,7 @@ impl AppBuilder {
         })
     }
 
-    /// Declares the default tools as releases of the built-in tool owner and gives each an
-    /// environment-level binding that limits no config key and no secret, unless the selected
-    /// environment turns them off. A tool that the manifest declares is never replaced.
+    /// Selects initial caller names without declaring or registering tools.
     fn add_default_tools(&mut self, selected_environment: &EnvironmentName) {
         let Some(environment) = self.environments.get(selected_environment) else {
             return;
@@ -438,48 +436,10 @@ impl AppBuilder {
             environment_tools.and_then(|tools| tools.defaults.as_ref()),
             DEFAULT_TOOLS,
         );
-        let source = self
-            .environment_sources
-            .get(selected_environment)
-            .cloned()
-            .unwrap_or_default();
         for default_tool in default_tools {
             let tool_name = ToolName::try_from(default_tool.name)
                 .expect("default tool names are valid tool names");
-            if self.tool_declarations.contains_key(&tool_name) {
-                continue;
-            }
-            // A binding without scopes reads the config keys and secrets that its agent
-            // reads.
-            let mut environment_binding =
-                super::ToolBindingState::from_binding(app_raw::ToolBinding {
-                    filesystem_access: Some(default_tool.filesystem_access),
-                    ..Default::default()
-                });
-            if let Some(binding) =
-                environment_tools.and_then(|tools| tools.bindings.get(default_tool.name))
-            {
-                environment_binding.apply(binding.clone());
-            }
-            self.default_tools.insert(
-                tool_name,
-                DefaultTool {
-                    declaration: WithSource::new(
-                        source.clone(),
-                        app_raw::ToolDeclaration {
-                            release: Some(app_raw::RegistrySubject::ByCoordinates(
-                                app_raw::RegistrySubjectByCoordinates {
-                                    account: BUILTIN_TOOL_OWNER_ACCOUNT_EMAIL.to_string(),
-                                    name: default_tool.name.to_string(),
-                                    version: default_tool.version.to_string(),
-                                },
-                            )),
-                            ..Default::default()
-                        },
-                    ),
-                    environment_binding,
-                },
-            );
+            self.default_tools.insert(tool_name);
         }
     }
 
@@ -775,7 +735,6 @@ impl AppBuilder {
                                 }))
                                 .collect();
                             let tools = mcp_deployment.tools.into_iter().map(|(k, v)| (k, crate::model::mcp::McpDeploymentToolOptions {
-                                owner_component: v.owner_component,
                                 security_scheme: v.security_scheme,
                                 include: v.include,
                                 exclude: v.exclude,
@@ -1292,12 +1251,7 @@ impl AppBuilder {
             let Some(tools) = &environment.tools else {
                 continue;
             };
-            for installation in tools.middleware.iter().chain(
-                tools
-                    .bindings
-                    .values()
-                    .flat_map(|binding| binding.middleware.iter().flatten()),
-            ) {
+            for installation in &tools.middleware {
                 match installation.clone().into_common() {
                     Ok(installation) if !self.tool_middleware_declarations.contains_key(&installation.name) => validation.add_error(format!(
                         "Environment {environment_name} references undeclared tool middleware {}",
@@ -1322,6 +1276,11 @@ impl AppBuilder {
             }
         }
         for (tool_name, declaration) in &self.tool_declarations {
+            if declaration.value.tool.is_some() && declaration.value.component.is_none() {
+                validation.add_error(format!(
+                    "Tool {tool_name} specifies `tool` without `component`"
+                ));
+            }
             if declaration.value.component.is_some() && declaration.value.release.is_some() {
                 issues.push(ToolValidationIssue::error(
                     ToolValidationPhase::LocalResolution,
@@ -1344,30 +1303,16 @@ impl AppBuilder {
                 ));
             }
 
-            if let Some(release) = &declaration.value.release {
-                if let app_raw::RegistrySubject::ByCoordinates(reference) = release
-                    && reference.name != tool_name.as_str()
-                {
-                    issues.push(ToolValidationIssue::error(
-                        ToolValidationPhase::DeclarationDiscoveryIdentity,
-                        ToolValidationCode::InvalidName,
-                        ToolEntityPath::tool(tool_name, "tools.release.name"),
-                        Some(declaration.source.clone()),
-                        format!(
-                            "Remote tool declaration references published tool {}, but the declaration key must match the published tool name",
-                            reference.name
-                        ),
-                    ));
-                }
-                if let Err(error) = release.to_release_reference() {
-                    issues.push(ToolValidationIssue::error(
-                        ToolValidationPhase::DeclarationDiscoveryIdentity,
-                        ToolValidationCode::InvalidDeclaration,
-                        ToolEntityPath::tool(tool_name, "tools.release"),
-                        Some(declaration.source.clone()),
-                        format!("Invalid release reference: {error}"),
-                    ));
-                }
+            if let Some(release) = &declaration.value.release
+                && let Err(error) = release.to_release_reference()
+            {
+                issues.push(ToolValidationIssue::error(
+                    ToolValidationPhase::DeclarationDiscoveryIdentity,
+                    ToolValidationCode::InvalidDeclaration,
+                    ToolEntityPath::tool(tool_name, "tools.release"),
+                    Some(declaration.source.clone()),
+                    format!("Invalid release reference: {error}"),
+                ));
             }
         }
 
@@ -1650,7 +1595,11 @@ impl AppBuilder {
             component_presets,
             &ctx,
         ) {
-            Ok(component_layer_properties) => {
+            Ok(mut component_layer_properties) => {
+                component_layer_properties
+                    .properties
+                    .tool_bindings
+                    .initialize(self.default_tools.iter().map(ToString::to_string).collect());
                 if component_layer_properties
                     .properties
                     .node_http_routers

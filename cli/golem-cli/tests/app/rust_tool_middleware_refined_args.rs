@@ -16,6 +16,7 @@ use crate::Tracing;
 use crate::app::rust_refined_tool_args::set_golem_rust_regex_feature;
 use crate::app::{TestContext, cmd, flag};
 use golem_cli::{fs, versions};
+use golem_common::model::tool::BUILTIN_BASH_TOOL_VERSION as BASH_VERSION;
 use indoc::{formatdoc, indoc};
 use test_r::{inherit_test_dep, test, timeout};
 use uuid::Uuid;
@@ -99,18 +100,20 @@ async fn rust_tool_middleware_forwards_refined_arguments() {
                 templates: rust
 
             tools:
+              bash:
+                release: {{ account: builtin-tool-owner@golem.cloud, name: bash, version: "{BASH_VERSION}" }}
+                filesystemAccess: allowed
               slug:
                 component: refined-middleware:provider
+                middleware:
+                  - name: slug-audit
               middleware:
                 slug-audit:
                   component: refined-middleware:middleware
 
             agents:
               SlugConsumerAgent:
-                tools:
-                  slug:
-                    middleware:
-                      - name: slug-audit
+                tools: [slug]
         "#, MANIFEST_VERSION = versions::sdk::MANIFEST },
     )
     .unwrap();

@@ -33,7 +33,9 @@ use golem_common::model::environment::EnvironmentId;
 use golem_common::model::filesystem::{FileReadError, FileReadMode};
 use golem_common::model::oplog::OplogIndex;
 use golem_common::model::oplog::{OplogCursor, OplogScanAllowance};
-use golem_common::model::oplog::{OplogInclude, PublicOplogEntryWithIndex, PublicOplogPageEntry};
+use golem_common::model::oplog::{
+    OplogInclude, OplogRevisionScan, PublicOplogEntryRead, PublicOplogPageEntry,
+};
 use golem_common::model::{AgentFingerprint, AgentId, OwnedAgentId, PromiseId};
 use golem_service_base::api_tags::ApiTags;
 use golem_service_base::model::auth::surface::Surface;
@@ -456,8 +458,13 @@ impl WorkerApi {
     /// Oplog pages omit entries whose encoded form is larger than a server limit, and describe
     /// them by their type, timestamp, size and component revision. This endpoint returns such an
     /// entry in full. Pass the component revision of the description to save the server from
-    /// scanning the oplog for it. With `include=claims`, the users among the callers also show
-    /// their verified claims.
+    /// scanning the oplog for it. Without it, the server scans the oplog before the entry for the
+    /// revision within a scan allowance: `scanEntries` and `scanMillis`, or else its configured
+    /// allowance. When the scan spends the allowance, the response has no `entry`, `scan` has
+    /// `exhausted` set, and `revisionScan` is where the scan stopped: pass it back as
+    /// `revisionScan` to continue the scan, also for a read of a later entry. Otherwise
+    /// `revisionScan` names the entry and the component revision that decodes it. With
+    /// `include=claims`, the users among the callers also show their verified claims.
     #[oai(
         path = "/:environment_id/agents/:agent_id/oplog/:oplog_index",
         method = "get",
@@ -472,8 +479,18 @@ impl WorkerApi {
         component_revision: Query<Option<ComponentRevision>>,
         include: Query<Option<OplogInclude>>,
         #[oai(name = "expectedFingerprint")] expected_fingerprint: Query<Option<AgentFingerprint>>,
+        /// Where the scan for the component revision continues, as an earlier read of the same
+        /// oplog gave it, in the string form `<index>-<revision>` of its `revisionScan`.
+        #[oai(name = "revisionScan")]
+        revision_scan: Query<Option<String>>,
+        /// The remaining entry allowance of the scan. Goes with `scanMillis`.
+        #[oai(name = "scanEntries")]
+        scan_entries: Query<Option<u64>>,
+        /// The remaining time allowance of the scan, in milliseconds.
+        #[oai(name = "scanMillis")]
+        scan_millis: Query<Option<u64>>,
         token: GolemSecurityScheme,
-    ) -> Result<SerdeJson<PublicOplogEntryWithIndex>> {
+    ) -> Result<SerdeJson<PublicOplogEntryRead>> {
         let auth = self.auth_service.authenticate_token(token.secret()).await?;
         let agent_id = OwnedAgentId::new(environment_id.0, &agent_id.0);
         let record = recorded_http_api_request!(
@@ -483,20 +500,26 @@ impl WorkerApi {
         );
 
         let response = async {
-            let mut entry = self
+            let allowance = scan_allowance(scan_entries.0, scan_millis.0)?;
+            let revision_scan = parse_revision_scan(revision_scan.0.as_deref())?;
+            let mut read = self
                 .worker_service
                 .get_oplog_entry(
                     &agent_id,
                     OplogIndex::from_u64(oplog_index.0),
                     component_revision.0,
+                    revision_scan,
+                    allowance,
                     expected_fingerprint.0,
                     ClaimVisibility::from_include(include.0),
                     auth,
                     Surface::Rest,
                 )
                 .await?;
-            entry.entry.redact_host_managed_values_for_external();
-            Ok(SerdeJson(entry))
+            if let Some(entry) = &mut read.entry {
+                entry.entry.redact_host_managed_values_for_external();
+            }
+            Ok(SerdeJson(read))
         }
         .instrument(record.span.clone())
         .await;
@@ -959,6 +982,37 @@ fn make_component_file_path(name: String) -> Result<CanonicalFilePath> {
     })
 }
 
+/// The scan allowance of `scanEntries` and `scanMillis`, which go together.
+fn scan_allowance(
+    scan_entries: Option<u64>,
+    scan_millis: Option<u64>,
+) -> Result<Option<OplogScanAllowance>> {
+    match (scan_entries, scan_millis) {
+        (Some(entries), Some(millis)) => Ok(Some(OplogScanAllowance { entries, millis })),
+        (None, None) => Ok(None),
+        _ => Err(ApiEndpointError::bad_request(
+            api::error_code::INVALID_OPLOG_QUERY_PARAMS,
+            golem_common::safe(
+                "The 'scanEntries' and 'scanMillis' parameters go together".to_string(),
+            ),
+        )),
+    }
+}
+
+/// The point of a revision scan from its string form `<index>-<revision>`.
+fn parse_revision_scan(value: Option<&str>) -> Result<Option<OplogRevisionScan>> {
+    value
+        .map(|value| {
+            value.parse().map_err(|error: String| {
+                ApiEndpointError::bad_request(
+                    api::error_code::INVALID_OPLOG_QUERY_PARAMS,
+                    golem_common::safe(format!("Invalid 'revisionScan' parameter: {error}")),
+                )
+            })
+        })
+        .transpose()
+}
+
 /// The range selected by `to`, with optional paired entry and time allowances.
 fn oplog_range_read(
     from: Option<u64>,
@@ -973,15 +1027,7 @@ fn oplog_range_read(
             golem_common::safe(message.to_string()),
         )
     };
-    let allowance = match (scan_entries, scan_millis) {
-        (Some(entries), Some(millis)) => Some(OplogScanAllowance { entries, millis }),
-        (None, None) => None,
-        _ => {
-            return Err(invalid(
-                "The 'scanEntries' and 'scanMillis' parameters go together",
-            ));
-        }
-    };
+    let allowance = scan_allowance(scan_entries, scan_millis)?;
     let Some(to) = to else {
         if allowance.is_some() {
             return Err(invalid(

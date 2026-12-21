@@ -1,5 +1,6 @@
 ---
 title: "How does Golem stand out in the world of AI Agents?"
+description: "Explore the infrastructure behind an AI agent and how Golem handles state and execution when a model calls external services."
 date: "2025-10-13"
 author: "Afsal Thaj"
 tags: ["Industry Articles", "AI Agent"]

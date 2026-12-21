@@ -605,14 +605,24 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
     ) -> anyhow::Result<Result<AgentFingerprint, Denied>> {
         let Ok(first) = self
             .reads
-            .get_oplog_entry(&self.environment_id, &agent_id.0, 1, None, None, None)
+            .get_oplog_entry(
+                &self.environment_id,
+                &agent_id.0,
+                1,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
             .await
             .map(Ok)
             .or_else(denied)?
         else {
             return Ok(Err(Denied));
         };
-        match first.entry {
+        match first.into_entry().map_err(anyhow::Error::msg)?.entry {
             PublicOplogEntry::Create(create) => Ok(Ok(AgentFingerprint(create.instance_id))),
             _ => anyhow::bail!("the oplog of agent {agent_id} has no Create entry at index 1"),
         }
@@ -639,10 +649,17 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
                     Some(omitted.component_revision.into()),
                     None,
                     Some(&incarnation.fingerprint),
+                    None,
+                    None,
+                    None,
                 )
                 .await
-                .map(|entry| Ok(Some(entry)))
-                .or_else(denied),
+                .map(Ok)
+                .or_else(denied)
+                .and_then(|read| match read {
+                    Ok(read) => Ok(Ok(Some(read.into_entry().map_err(anyhow::Error::msg)?))),
+                    Err(denied) => Ok(Err(denied)),
+                }),
         }
     }
 }

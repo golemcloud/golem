@@ -78,7 +78,7 @@ The registry service's default login is GitHub OAuth2 with placeholder credentia
 The registry service creates the `default` plan from `initial_plans.default` at every start, and updates the plan when the values change. The defaults of the image limit applications, components, storage and uploads; set `GOLEM__INITIAL_PLANS__DEFAULT__<LIMIT>` to change them.
 
 <Callout type="warning">
-  With the default `Temporary` agent filesystem storage, an agent whose plan has a finite `max_disk_space_per_worker` does not start: the invocation fails with `failed to install limits without quota authority`. Set `GOLEM__INITIAL_PLANS__DEFAULT__MAX_DISK_SPACE_PER_WORKER=1000000000000000000`, the unlimited value, unless the executors use [`ManagedXfs` storage](/v1.6/operate/filesystem_snapshots/xfs#prepare-storage-with-project-quotas). Executors cache the limits they have read, so restart them after you change the plan.
+  With the default `Temporary` actor filesystem storage, an actor whose plan has a finite `max_disk_space_per_worker` does not start: the invocation fails with `failed to install limits without quota authority`. Set `GOLEM__INITIAL_PLANS__DEFAULT__MAX_DISK_SPACE_PER_WORKER=1000000000000000000`, the unlimited value, unless the executors use [`ManagedXfs` storage](/v1.6/operate/filesystem_snapshots/xfs#prepare-storage-with-project-quotas). Executors cache the limits they have read, so restart them after you change the plan.
 </Callout>
 
 ## Built-in plugins and tools
@@ -87,14 +87,14 @@ At every start, the registry service provisions Golem's built-in plugins and too
 
 ## Shard manager
 
-Run **one** shard manager replica in SQL mode (`GOLEM__PERSISTENCE__TYPE=Postgres`), and configure the platform to stop the old replica before it starts the new one. Two shard managers on one database can run the same agent twice. See [One shard manager](/v1.6/deploy/modes#one-shard-manager).
+Run **one** shard manager replica in SQL mode (`GOLEM__PERSISTENCE__TYPE=Postgres`), and configure the platform to stop the old replica before it starts the new one. Two shard managers on one database can run the same actor twice. See [One shard manager](/v1.6/deploy/modes#one-shard-manager).
 
 While the shard manager restarts, the executors keep their shards until their lease runs out (1 minute by default), but new executors cannot register. Raise `GOLEM__SHARD_MANAGER__RETRIES__MAX_ATTEMPTS` on the executors, so that an executor that starts during a shard manager restart retries its registration until the shard manager is back.
 
 etcd mode (`GOLEM__PERSISTENCE__TYPE=Etcd`) allows more than one replica, but only one of them, the leader, opens its gRPC port. Use it only where the platform sends traffic to the ready replica alone, such as Kubernetes with a readiness probe on the gRPC port. Platforms that replace a task that fails its health check, such as ECS, would replace every standby. etcd must run on volumes and on the private network, because the shard manager talks to it over plain HTTP. See [Shard Manager](/v1.6/deploy#shard-manager).
 
 <Callout type="warning">
-  Do not move the shard manager to another store, such as from Postgres to etcd, in a cluster that already runs agents. A new store starts the shard epochs over, and the executors refuse to write the oplogs of existing agents until the epochs are cleared as [Shard Manager](/v1.6/deploy#shard-manager) describes.
+  Do not move the shard manager to another store, such as from Postgres to etcd, in a cluster that already runs actors. A new store starts the shard epochs over, and the executors refuse to write the oplogs of existing actors until the epochs are cleared as [Shard Manager](/v1.6/deploy#shard-manager) describes.
 </Callout>
 
 ## Worker executors
@@ -103,7 +103,7 @@ Set the number of executors with the replica count of the platform. Each executo
 
 The shard manager records the source IP address of each executor's registration, and the worker service and the shard manager dial the executor's gRPC port at that address. On a network that translates source addresses, set `GOLEM__GRPC__ADVERTISED_IP` on each executor to its own reachable IP address. On an IPv6 network, set `GOLEM__BIND_ADDRESS=::` on every service. See [Network Addresses](/v1.6/deploy#network-addresses).
 
-The executor's agent files are in temporary directories by default, and nothing of an executor needs a volume. To keep agent files across executors, see [Filesystem snapshots](/v1.6/operate/filesystem_snapshots).
+The executor's actor files are in temporary directories by default, and nothing of an executor needs a volume. To keep actor files across executors, see [Filesystem snapshots](/v1.6/operate/filesystem_snapshots).
 
 ## Ingress
 

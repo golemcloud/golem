@@ -6,11 +6,6 @@ environments:
   local:
     server: local
     componentPresets: release
-    tools:
-      chunk-f-config-probe:
-        filesystemAccess: allowed
-      chunk-f-filesystem-probe:
-        filesystemAccess: allowed
 
 components:
   chunk-f:provider:
@@ -25,16 +20,20 @@ components:
         - chunk-f:provider/chunk-f-filesystem-probe
 
 tools:
-  chunk-f-config-probe: {}
-  chunk-f-filesystem-probe: {}
+  bash:
+    release:
+      account: builtin-tool-owner@golem.cloud
+      name: bash
+      version: "0.4.0"
+    filesystemAccess: allowed
+  chunk-f-config-probe:
+    filesystemAccess: allowed
+  chunk-f-filesystem-probe:
+    filesystemAccess: allowed
 
 agents:
   ChunkFPolicyAgent:
-    tools:
-      chunk-f-config-probe:
-        filesystemAccess: allowed
-      chunk-f-filesystem-probe:
-        filesystemAccess: allowed
+    tools: [chunk-f-config-probe, chunk-f-filesystem-probe]
 
 bridge:
   rust:
