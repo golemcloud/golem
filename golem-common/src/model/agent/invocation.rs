@@ -1275,11 +1275,22 @@ struct PendingSummary {
 }
 
 impl PendingSummary {
+    /// Collects the deadlines in one pass and sorts them once: an insertion per entry would
+    /// shift the whole list for each earlier deadline.
     fn of(list: &[PendingInvocationRef]) -> Self {
         let mut summary = Self::default();
         for pending in list {
-            summary.add(pending);
+            if !pending.is_manual_update() {
+                match pending.not_before {
+                    None => summary.unscheduled += 1,
+                    Some(deadline) => summary.deadlines.push(deadline),
+                }
+            }
+            if !pending.ancestors_here.is_empty() {
+                summary.listing_own_agent += 1;
+            }
         }
+        summary.deadlines.sort_unstable();
         summary
     }
 
