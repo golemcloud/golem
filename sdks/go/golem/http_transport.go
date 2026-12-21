@@ -64,6 +64,7 @@ func (HTTPTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	for name, values := range req.Header {
 		for _, v := range values {
 			if r := headers.Append(name, []byte(v)); r.IsErr() {
+				headers.Drop()
 				return nil, fmt.Errorf("golem/http: invalid header %q: %v", name, headerErr(r.Err()))
 			}
 		}

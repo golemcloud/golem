@@ -173,6 +173,19 @@ func init() {
 		}
 		return "body: " + string(body)
 	})
+	agent.Handle(httpcall.InvalidHeader, func(_ *golem.Context[state], _ golem.Unit) string {
+		req, err := http.NewRequest(http.MethodGet, "http://localhost:"+os.Getenv("PORT")+"/invalid-header", nil)
+		if err != nil {
+			return "new request error: " + err.Error()
+		}
+		req.Header["bad header"] = []string{"value"}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			return "request error: " + err.Error()
+		}
+		defer resp.Body.Close()
+		return "response: " + resp.Status
+	})
 	agent.Handle(httpcall.PostFailingBody, func(_ *golem.Context[state], _ golem.Unit) string {
 		url := "http://localhost:" + os.Getenv("PORT") + "/upload"
 		resp, err := http.Post(url, "text/plain", &failingReader{data: []byte("partial")})
