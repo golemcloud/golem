@@ -2221,6 +2221,22 @@ mod tests {
     }
 
     #[test]
+    async fn runtime_image_agent_without_hooks_declines_save_and_load() {
+        use golem_rust::agentic::BaseAgent;
+
+        let expected = "agent type 'AgentSnapshottingRuntimeImage' has no snapshot hooks, so it can only have runtime image snapshots";
+        let agent = AgentSnapshottingRuntimeImageImpl {
+            _id: "image".to_string(),
+        };
+        assert_eq!(
+            agent.save_snapshot_base().await.err().as_deref(),
+            Some(expected)
+        );
+        let loaded = <AgentSnapshottingRuntimeImageImpl as AgentSnapshottingRuntimeImage>::__golem_auto_load_snapshot(b"{}");
+        assert_eq!(loaded.err().as_deref(), Some(expected));
+    }
+
+    #[test]
     fn test_agent_snapshotting() {
         use golem_rust::agentic::get_all_agent_types;
 

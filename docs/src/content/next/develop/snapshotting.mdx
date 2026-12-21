@@ -940,7 +940,7 @@ When the agent type declares no kind, the server default applies. The executor s
 
 With `runtime-image`, Golem takes the image at the same safe invocation boundaries as an application snapshot and does not call the agent's save hook. **The agent therefore needs no save and load hooks for its automatic snapshots.** The SDKs accept a `runtime-image` agent type without hooks or JSON-serializable state.
 
-**Manual snapshot-based updates still use the save and load hooks**, because an image is bound to one component revision and cannot restore into another revision. A `runtime-image` agent that you update with a manual snapshot-based update still needs the same save and load support as an `application` agent, generated or custom. Without it, the save or the load fails and the update fails. For the same reason, a snapshot-assisted automatic update cannot use an image, and the agent replays its full oplog into the new revision instead.
+**Manual snapshot-based updates still use the save and load hooks**, because an image is bound to one component revision and cannot restore into another revision. A `runtime-image` agent that you update with a manual snapshot-based update still needs the same save and load support as an `application` agent, generated or custom. Without it, the save returns an error that says the agent type has no snapshot hooks, and the update fails. For the same reason, a snapshot-assisted automatic update cannot use an image, and the agent replays its full oplog into the new revision instead.
 
 If an image cannot be restored, Golem rejects that snapshot record and recovers from the previous usable record, as it does after a failed load. Declare `application` explicitly to keep application snapshots when the server default changes.
 
@@ -952,7 +952,7 @@ If an image cannot be restored, Golem rejects that snapshot record and recovers 
         snapshotting: { policy: { periodicSeconds: 5 }, kind: 'runtime-image' },
         ```
 
-        `kind` is also accepted next to `state` or `multipart`. With `kind: 'runtime-image'` and no state schema, `implement(...)` needs no `snapshot: { save, load }` block. A kind needs an enabled policy: `{ policy: 'disabled', kind }` is a definition error.
+        `kind` is also accepted next to `state` or `multipart`. With `kind: 'runtime-image'` and no state schema, `implement(...)` needs no `snapshot: { save, load }` block. A kind needs `policy`, `state` or `multipart` next to it and an enabled policy: `{ kind }`, `{ periodicSeconds: 5, kind }` and `{ policy: 'disabled', kind }` are definition errors. The `multipart` form needs both hooks, also with `runtime-image`.
     </Tabs.Tab>
     <Tabs.Tab>
         Use `Snapshot.runtimeImage(...)` for an agent with no snapshot strategy, or pass `kind` to `Snapshot.define(...)`, `Snapshot.custom(...)` or `Snapshot.multipart(...)`:
@@ -997,7 +997,7 @@ If an image cannot be restored, Golem rejects that snapshot record and recovers 
         Snapshot: golem.SnapshotPeriodic(5 * time.Second).WithKind(golem.SnapshotRuntimeImage),
         ```
 
-        The kinds are `golem.SnapshotApplication` and `golem.SnapshotRuntimeImage`; `golem.SnapshotServerDefault`, the zero value, leaves the kind to the server. A kind on `golem.SnapshotDisabled` is a definition error. The default JSON snapshot of the state, or its `Snapshotter`, still serves manual snapshot-based updates.
+        The kinds are `golem.SnapshotApplication` and `golem.SnapshotRuntimeImage`; `golem.SnapshotServerDefault`, the zero value, leaves the kind to the server. A kind on `golem.SnapshotDisabled` is a definition error. A `runtime-image` agent type serves manual snapshot-based updates only when its state implements `golem.Snapshotter` or `golem.MultipartSnapshotter`; without one, the save returns an error instead of the default JSON snapshot.
     </Tabs.Tab>
 </Tabs>
 

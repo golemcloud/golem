@@ -89,7 +89,7 @@ recovery scenario must produce a snapshot after every successful invocation.
 snapshotting: Snapshot.runtimeImage({ policy: Snapshot.policy.periodic("30 seconds") }),
 ```
 
-With `runtime-image`, a periodic snapshot is an image of the agent's WebAssembly state, so periodic snapshots call no save or load hook and the agent needs none for them. **Manual snapshot-based updates still use save and load**, because an image restores only into the component revision that took it. An agent defined with `Snapshot.runtimeImage` has no strategy, so it cannot take a manual snapshot-based update; use `Snapshot.define({ schema, policy, kind: "runtime-image" })` when it must.
+With `runtime-image`, a periodic snapshot is an image of the agent's WebAssembly state, so periodic snapshots call no save or load hook and the agent needs none for them. **Manual snapshot-based updates still use save and load**, because an image restores only into the component revision that took it. An agent defined with `Snapshot.runtimeImage` has no strategy, so it cannot take a manual snapshot-based update; use `Snapshot.define({ schema, policy, kind: "runtime-image" })` when it must. Without save and load support, the save returns an error that says the agent type has no snapshot hooks, so a manual snapshot-based update of the agent fails.
 
 ### State Rules
 

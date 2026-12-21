@@ -637,21 +637,32 @@ object AgentImplementationMacro {
   private def extractSnapshottingFromTrait(using Quotes)(traitSymbol: quotes.reflect.Symbol): Snapshotting = {
     import quotes.reflect.*
 
+    def strip(term: Term): Term = term match {
+      case Inlined(_, _, inner) => strip(inner)
+      case Typed(inner, _)      => strip(inner)
+      case other                => other
+    }
     // A literal, or a reference to a constant such as `SnapshotKind.runtimeImage`.
-    def constantString(term: Term): Option[String] = term match {
-      case Literal(StringConstant(v)) => Some(v)
-      case other                      =>
+    // An omitted argument is a reference to its default and gives no value.
+    def constantString(name: String, term: Term): Option[String] = strip(term) match {
+      case Literal(StringConstant(v))                       => Some(v)
+      case other if other.symbol.name.contains("$default$") => None
+      case other                                            =>
         other.tpe.widenTermRefByName match {
           case ConstantType(StringConstant(v)) => Some(v)
-          case _                               => None
+          case _                               =>
+            report.errorAndAbort(s"@agentDefinition $name must be a string literal or a string constant: ${other.show}")
         }
     }
     def stringArg(name: String, index: Int): Option[String] =
       traitSymbol.annotations.collectFirst {
         case Apply(Select(New(tpt), _), args)
             if tpt.tpe.dealias.typeSymbol.fullName == "golem.runtime.annotations.agentDefinition" =>
-          args.collectFirst { case NamedArg(`name`, value) => constantString(value) }.flatten.orElse {
-            args.lift(index).filterNot(_.isInstanceOf[NamedArg]).flatMap(constantString)
+          args.collectFirst { case NamedArg(`name`, value) => constantString(name, value) }.flatten.orElse {
+            args.lift(index).flatMap {
+              case NamedArg(_, _) => None
+              case value          => constantString(name, value)
+            }
           }
       }.flatten
 

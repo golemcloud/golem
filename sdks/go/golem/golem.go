@@ -137,7 +137,9 @@ const (
 	SnapshotApplication
 	// SnapshotRuntimeImage makes a periodic snapshot an image of the agent's
 	// Wasm state, so periodic snapshots do not save or load the agent's state.
-	// Snapshot-based manual updates still do.
+	// Snapshot-based manual updates still do, and need a state that implements
+	// [Snapshotter] or [MultipartSnapshotter]: without one, the save returns
+	// an error instead of the JSON default.
 	SnapshotRuntimeImage
 )
 
@@ -165,7 +167,13 @@ func SnapshotEveryN(n uint16) SnapshotPolicy {
 // A kind on [SnapshotDisabled] is a definition error.
 func (p SnapshotPolicy) WithKind(kind SnapshotKind) SnapshotPolicy {
 	p.kind = kind
-	if p.trigger == snapDisabled && kind != SnapshotServerDefault && p.invalid == "" {
+	if p.invalid != "" {
+		return p
+	}
+	switch {
+	case kind > SnapshotRuntimeImage:
+		p.invalid = fmt.Sprintf("WithKind(%d): unknown snapshot kind", kind)
+	case p.trigger == snapDisabled && kind != SnapshotServerDefault:
 		p.invalid = "SnapshotDisabled.WithKind: a snapshot kind needs an enabled snapshot policy"
 	}
 	return p

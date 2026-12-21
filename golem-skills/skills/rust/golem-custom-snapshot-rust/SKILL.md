@@ -52,7 +52,7 @@ Snapshots are for durable actors only. An ephemeral actor takes no snapshots, an
 pub trait ImageAgent { ... }
 ```
 
-With `runtime-image`, a periodic snapshot is an image of the agent's WebAssembly state, so periodic snapshots call no save or load hook and the agent needs none for them. **Manual snapshot-based updates still use save and load**, because an image restores only into the component revision that took it. With `"runtime-image"` the agent struct does not need serde derives, and the generated JSON loader is not used: implement `save_snapshot` and `load_snapshot` if the agent takes manual snapshot-based updates.
+With `runtime-image`, a periodic snapshot is an image of the agent's WebAssembly state, so periodic snapshots call no save or load hook and the agent needs none for them. **Manual snapshot-based updates still use save and load**, because an image restores only into the component revision that took it. With `"runtime-image"` the agent struct does not need serde derives, and the generated JSON loader is not used: implement `save_snapshot` and `load_snapshot` if the agent takes manual snapshot-based updates. Without save and load support, the save returns an error that says the agent type has no snapshot hooks, so a manual snapshot-based update of the agent fails.
 
 ```rust
 #[agent_definition(mount = "/periodic/{name}", snapshotting = "periodic(30s)")]
@@ -64,7 +64,7 @@ pub trait BatchAgent { ... }
 
 ## Automatic Snapshotting (Default)
 
-When snapshotting is enabled and the implementation has no custom `save_snapshot`/`load_snapshot`, the SDK provides JSON-based snapshotting — no custom code needed. The actor struct must then implement `serde::Serialize` and `serde::de::DeserializeOwned`; otherwise the build fails. The macros generate the snapshot handlers.
+When snapshotting is enabled and the implementation has no custom `save_snapshot`/`load_snapshot`, the SDK provides JSON-based snapshotting — no custom code needed. Unless the agent definition declares `snapshot_kind = "runtime-image"`, the actor struct must then implement `serde::Serialize` and `serde::de::DeserializeOwned`; otherwise the build fails. The macros generate the snapshot handlers.
 
 ```rust
 use serde::{Serialize, Deserialize};

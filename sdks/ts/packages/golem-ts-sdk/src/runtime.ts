@@ -367,18 +367,24 @@ function snapshotPolicyOf(spec: SnapshottingSpec | undefined): {
   policy: SnapshotPolicy | undefined;
   kind: SnapshotKind | undefined;
 } {
-  if (
-    spec !== undefined &&
-    typeof spec === 'object' &&
-    ('policy' in spec || 'kind' in spec || 'state' in spec || 'multipart' in spec)
-  )
-    return { policy: spec.policy ?? 'default', kind: spec.kind };
+  if (spec !== undefined && typeof spec === 'object') {
+    if ('policy' in spec || 'state' in spec || 'multipart' in spec)
+      return { policy: spec.policy ?? 'default', kind: spec.kind };
+    if ('kind' in spec)
+      throw new SnapshotError(
+        "a snapshot kind needs a 'policy', 'state' or 'multipart' next to it, as in { policy, kind }",
+      );
+  }
   return { policy: spec, kind: undefined };
 }
 
 /** Map the {@link SnapshottingSpec} to the WIT `snapshotting` variant. */
 function toWitSnapshotting(spec: SnapshottingSpec | undefined): Snapshotting {
   const { policy, kind } = snapshotPolicyOf(spec);
+  if (kind !== undefined && kind !== 'application' && kind !== 'runtime-image')
+    throw new SnapshotError(
+      `unknown snapshot kind '${String(kind)}', expected 'application' or 'runtime-image'`,
+    );
   if (policy === undefined || policy === 'disabled') {
     if (kind !== undefined)
       throw new SnapshotError(`snapshot kind '${kind}' needs an enabled snapshotting policy`);
@@ -1036,6 +1042,11 @@ class ResolvedAgentImpl {
       return { kind: 'binary', data, mimeType: 'application/octet-stream' };
     }
     if (!this.reg.snapshotStateSchema) {
+      const snapshotting = this.reg.agentType.snapshotting;
+      if (snapshotting.tag === 'enabled' && snapshotting.val.kind === 'runtime-image')
+        throw new SnapshotError(
+          `agent type "${this.reg.name}" has no snapshot hooks, so it can only have runtime image snapshots`,
+        );
       throw 'snapshot saving requires a declared state schema or custom save/load functions';
     }
 

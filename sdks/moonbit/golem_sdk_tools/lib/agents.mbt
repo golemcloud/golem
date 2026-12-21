@@ -371,6 +371,10 @@ fn extract_agent_snapshot_kind(
               raise AgentParseError(
                 "Unknown snapshot_kind value '\{s}'. Expected: application or runtime-image",
               )
+            Labeled("snapshot_kind", _) =>
+              raise AgentParseError(
+                "snapshot_kind must be a string: \"application\" or \"runtime-image\"",
+              )
             _ => ()
           }
         }
