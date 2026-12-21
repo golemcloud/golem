@@ -508,9 +508,8 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
         // invocation turns out to be below it. One from before the end that it still holds when
         // the step ends is a call that the tree omits.
         let mut held = HashMap::<u64, (Anchor, CallTreeNode, bool)>::new();
-        // A call did not fit in the tree, and the step read on, because the path has a callee
-        // that it did not place yet.
-        let mut overflowed = false;
+        // The tree omits a call or a tool invocation of the invocation that came before its end.
+        let mut omitted = false;
         // The trigger and schedule calls off the path whose `End` the walk has not read yet: only
         // their `End` gives the invocation that the walk reads next.
         let mut unresolved = HashMap::<u64, (usize, AgentCall)>::new();
@@ -627,39 +626,38 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
                             if ended && placed.is_none() {
                                 continue;
                             }
-                            let (parent, limit) = match (owner, &placed) {
+                            let parent = match (owner, &placed) {
                                 (Anchor::Slot(parent), None) => {
-                                    (parent, path.limit(self.max_nodes))
+                                    Some((parent, path.limit(self.max_nodes)))
                                 }
-                                (Anchor::Slot(parent), Some(_)) => (parent, usize::MAX),
-                                (Anchor::Held(tool), Some(_)) => {
-                                    (show_held(slots, &mut anchors, &mut held, tool), usize::MAX)
-                                }
-                                (Anchor::Held(_), None) => continue,
+                                (Anchor::Slot(parent), Some(_)) => Some((parent, usize::MAX)),
+                                (Anchor::Held(tool), Some(_)) => Some((
+                                    show_held(slots, &mut anchors, &mut held, tool),
+                                    usize::MAX,
+                                )),
+                                // A call below a held tool invocation that is not on the path.
+                                (Anchor::Held(_), None) => None,
                             };
-                            let Some(child) = push_child(
-                                slots,
-                                limit,
-                                parent,
-                                node(
-                                    Some(match call.kind {
-                                        AgentCallKind::Await => CallTreeCall::Await,
-                                        AgentCallKind::Trigger => CallTreeCall::Trigger,
-                                        AgentCallKind::Schedule => CallTreeCall::Schedule,
-                                    }),
-                                    call.agent_id,
-                                    Some(call.method_name.clone()),
-                                ),
-                                Target::Unresolved,
-                            ) else {
-                                slots[parent].truncated = true;
+                            let call_node = node(
+                                Some(match call.kind {
+                                    AgentCallKind::Await => CallTreeCall::Await,
+                                    AgentCallKind::Trigger => CallTreeCall::Trigger,
+                                    AgentCallKind::Schedule => CallTreeCall::Schedule,
+                                }),
+                                call.agent_id,
+                                Some(call.method_name.clone()),
+                            );
+                            let Some(child) = parent.and_then(|(parent, limit)| {
+                                push_child(slots, limit, parent, call_node, Target::Unresolved)
+                            }) else {
+                                omitted = true;
                                 if path.unplaced.is_empty() {
                                     break 'read CallTreeNodeState::Partial;
                                 }
-                                overflowed = true;
                                 continue;
                             };
                             if placed.is_some() {
+                                let parent = slots[child].parent;
                                 hold_path(slots, parent);
                             }
                             slots[child].node.traced = placed.is_some() && placed == path.traced;
@@ -738,7 +736,7 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
                     _ => {}
                 }
                 if ended && !path.holds(invocation_id) {
-                    break 'read read(unread || overflowed);
+                    break 'read read(unread);
                 }
             }
             let granted = match allowance {
@@ -753,7 +751,7 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
                 None if scan.exhausted || awaits_settlement || ended => {
                     break 'read CallTreeNodeState::Partial;
                 }
-                None => break 'read read(unread || overflowed),
+                None => break 'read read(unread),
                 Some(_) if scan.exhausted || remaining.is_spent() => {
                     break 'read CallTreeNodeState::Partial;
                 }
@@ -763,18 +761,11 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
                 }
             }
         };
-        let mut omitted = false;
-        for (owner, _, late) in held.values() {
-            if let (Anchor::Slot(parent), false) = (owner, late) {
-                slots[*parent].truncated = true;
-                omitted = true;
-            }
+        if omitted || held.values().any(|(_, _, late)| !late) {
+            slots[index].truncated = true;
+            return Ok(Ok(CallTreeNodeState::Partial));
         }
-        Ok(Ok(if omitted {
-            CallTreeNodeState::Partial
-        } else {
-            state
-        }))
+        Ok(Ok(state))
     }
 
     /// One step up: the parent of `invocation_id`, from its start entry, or from its pending entry
