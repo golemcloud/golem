@@ -191,7 +191,7 @@ Process-local observations of how long an executor takes to release the resource
 | `golem_agent_snapshot_declined_total` | counter |  | Actor snapshot saves that deliberately declined with a message |
 | `golem_runtime_image_capture_total` | counter | `outcome` | Runtime image captures at periodic snapshots, by outcome (full/link/declined) |
 | `golem_runtime_image_written_bytes_total` | counter |  | Bytes of the runtime image payloads that periodic snapshots wrote |
-| `golem_runtime_image_restore_total` | counter | `outcome` | Runtime image restores at agent starts, by outcome (restored/miss/broken) |
+| `golem_runtime_image_restore_total` | counter | `outcome` | Runtime image restores at agent starts, by outcome (restored/miss/unavailable/broken) |
 | `golem_replay_metadata_scan_entries_total` | counter | `start` | Oplog entries scanned for recovery metadata when a replay generation starts, by the start of the replayed history (snapshot/initial) |
 | `golem_agent_status_recompute_total` | counter | `source` | Actor status recomputes by the baseline used (cache/checkpoint/full) |
 | `golem_agent_status_checkpoint_write_total` | counter | `reason` | Clean actor status checkpoint writes by reason (snapshot/idle) |

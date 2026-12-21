@@ -892,7 +892,7 @@ catalog! {
             "Bytes of the runtime image payloads that periodic snapshots wrote");
         metric RUNTIME_IMAGE_RESTORE_TOTAL: CounterVec = Metric::new(
             "golem_runtime_image_restore_total", NoUnit, &["outcome"],
-            "Runtime image restores at agent starts, by outcome (restored/miss/broken)");
+            "Runtime image restores at agent starts, by outcome (restored/miss/unavailable/broken)");
         metric REPLAY_METADATA_SCAN_ENTRIES_TOTAL: CounterVec = Metric::new(
             "golem_replay_metadata_scan_entries_total", NoUnit, &["start"],
             "Oplog entries scanned for recovery metadata when a replay generation starts, by \
