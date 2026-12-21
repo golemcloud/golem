@@ -53,8 +53,8 @@ use uuid::Uuid;
 #[serde(rename_all = "camelCase")]
 pub struct CallTree {
     pub root: CallTreeNode,
-    /// `false` when the tree reached its node limit: a node in state `partial` can have more calls
-    /// than it shows.
+    /// `false` when the tree reached its node limit or its depth limit: a node in state `partial`
+    /// can have more calls than it shows.
     pub complete: bool,
 }
 
@@ -109,6 +109,15 @@ pub enum CallTreeNodeState {
     NotStarted,
 }
 
+/// The largest number of calls between the root of a call tree and a node. A node at this depth
+/// shows none of its calls, and is `partial` when it has any. Each level nests two JSON values
+/// in the output (the node and its `children`), and the document adds three, so the deepest
+/// value of a tree is at nesting level 3 + 2 × 50 = 103. serde_json, which parses the output of
+/// the command for MCP, reads at most 127 levels; the margin leaves room for an envelope, such
+/// as the JSON-RPC response of an MCP tool call, and a shallow tree keeps every recursive step on
+/// the tree, such as the text output and the serialization, small on the stack.
+pub const MAX_CALL_TREE_DEPTH: usize = 50;
+
 /// The oplog reads of a walk in one environment. `reads` may retry; `range_reads` must not,
 /// because a failed range read can have spent scan allowance on the server.
 pub struct CallTreeWalk<'a, C: WorkerClient> {
@@ -144,6 +153,8 @@ enum Target {
 struct Slot {
     node: CallTreeNode,
     target: Target,
+    /// The number of calls between the root and the node.
+    depth: usize,
     children: Vec<usize>,
     /// The node has a call that the full tree had no place for.
     truncated: bool,
@@ -170,6 +181,7 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
         let mut slots = vec![Slot {
             node: root_node,
             target: Target::Invocation(root.clone()),
+            depth: 0,
             children: vec![],
             truncated: false,
         }];
@@ -740,7 +752,8 @@ fn set_tool_states(slots: &mut [Slot], index: usize, state: CallTreeNodeState) {
     }
 }
 
-/// Adds a child to `parent`, or `None` when the tree has `max_nodes` nodes.
+/// Adds a child to `parent`, or `None` when the tree has `max_nodes` nodes or `parent` is at
+/// [`MAX_CALL_TREE_DEPTH`].
 fn push_child(
     slots: &mut Vec<Slot>,
     max_nodes: usize,
@@ -748,13 +761,14 @@ fn push_child(
     node: CallTreeNode,
     target: Target,
 ) -> Option<usize> {
-    if slots.len() >= max_nodes {
+    if slots.len() >= max_nodes || slots[parent].depth == MAX_CALL_TREE_DEPTH {
         slots[parent].truncated = true;
         return None;
     }
     slots.push(Slot {
         node,
         target,
+        depth: slots[parent].depth + 1,
         children: vec![],
         truncated: false,
     });

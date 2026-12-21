@@ -13,6 +13,9 @@
 // limitations under the License.
 
 use super::*;
+use crate::command_handler::log::render_command_output_document;
+use crate::model::format::Format;
+use crate::model::invocation::InvocationTraceView;
 use crate::oplog_export::export::DEFAULT_MAX_ENTRY_BYTES;
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -1119,6 +1122,106 @@ async fn the_node_limit_bounds_the_nodes_of_the_tree() {
             &[Some(CallTreeCall::Tool)]
         ]
         .concat()
+    );
+}
+
+/// The node and its first child, and the first child of that, down to a node without children.
+fn first_child_path(node: &CallTreeNode) -> Vec<&CallTreeNode> {
+    std::iter::successors(Some(node), |node| node.children.first()).collect()
+}
+
+#[test]
+async fn the_json_of_a_tree_at_the_mcp_node_limit_is_json_that_serde_json_parses() {
+    // A chain of awaited calls, each to an invocation on its own agent, as long as the 100 nodes
+    // that the MCP tool of `invocation trace` allows.
+    const LENGTH: usize = 100;
+    let chain: Vec<_> = (1..=LENGTH as u128).map(agent).collect();
+    let mut invocations = vec![Uuid::from_u128(0x10)];
+    let mut oplogs = vec![];
+    for (position, agent_id) in chain.iter().enumerate() {
+        let mut oplog = Oplog::new(*agent_id);
+        let started = oplog.started(invocations[position], "run");
+        if let Some(callee) = chain.get(position + 1) {
+            let key = 0x2000 + position as u128;
+            oplog.awaited_call(Owner::Anchor(started), *callee, "run", key);
+            invocations.push(awaited_id(*callee, "run", key).uuid());
+        }
+        oplog.settled(invocations[position]);
+        oplogs.push((*agent_id, oplog));
+    }
+    let server = FakeServer::new(oplogs);
+    let root = OwnedInvocationId::new(chain[0], InvocationId(invocations[0]));
+
+    let tree = server.trace(&root, LENGTH).await;
+
+    let json =
+        render_command_output_document(Format::Json, false, InvocationTraceView(tree.clone()))
+            .unwrap();
+    serde_json::from_str::<serde_json::Value>(&json)
+        .expect("the MCP server parses the output of the command with serde_json");
+    assert!(!tree.complete, "the depth limit cut the chain");
+    let path: Vec<_> = first_child_path(&tree.root)
+        .into_iter()
+        .map(|node| (node.agent_id, node.state, node.children.len()))
+        .collect();
+    let expected: Vec<_> = (0..=MAX_CALL_TREE_DEPTH)
+        .map(|depth| match depth {
+            MAX_CALL_TREE_DEPTH => (chain[depth], CallTreeNodeState::Partial, 0),
+            _ => (chain[depth], CallTreeNodeState::Read, 1),
+        })
+        .collect();
+    assert_eq!(
+        path, expected,
+        "the node at the depth limit is partial and shows none of its calls"
+    );
+}
+
+#[test]
+fn a_tree_deeper_than_the_stack_holds_stops_at_the_depth_limit() {
+    // 33,000 nested tools, as many levels as 1,000 invocations with 32 nested tools each make.
+    const DEPTH: u64 = 33_000;
+    // The stack of a spawned thread without `RUST_MIN_STACK`, so that the result does not depend
+    // on the stack of the test runner.
+    const STACK_SIZE: usize = 2 * 1024 * 1024;
+    let root_agent = agent(1);
+    let invocation = Uuid::from_u128(0x10);
+    let mut oplog = Oplog::new(root_agent);
+    let mut owner = oplog.started(invocation, "run");
+    for _ in 0..DEPTH {
+        owner = oplog.start(
+            GolemEntityInvoke::FQFN,
+            Owner::Anchor(owner),
+            "tool".to_string().into_typed_schema_value().unwrap(),
+        );
+    }
+    oplog.settled(invocation);
+    let mut server = FakeServer::new([(root_agent, oplog)]);
+    // One scan allowance covers the whole chain, so that only the depth limit stops the walk.
+    server.scan_entries = DEPTH + 10;
+    let root = OwnedInvocationId::new(root_agent, InvocationId(invocation));
+
+    let tree = std::thread::Builder::new()
+        .stack_size(STACK_SIZE)
+        .spawn(move || {
+            let tree = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap()
+                .block_on(server.trace(&root, usize::MAX));
+            render_command_output_document(Format::Json, false, InvocationTraceView(tree.clone()))
+                .unwrap();
+            tree
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+
+    assert!(!tree.complete, "the depth limit cut the chain");
+    let path = first_child_path(&tree.root);
+    assert_eq!(path.len(), MAX_CALL_TREE_DEPTH + 1);
+    assert!(
+        path.iter()
+            .all(|node| node.state == CallTreeNodeState::Partial),
+        "the step that read the chain stopped at the depth limit"
     );
 }
 

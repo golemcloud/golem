@@ -2944,7 +2944,9 @@ pub mod invocation {
         /// Show the call tree below an invocation
         ///
         /// Follows the calls that the invocation made, and the calls that those made, through
-        /// the oplogs of the agents. Each agent needs `oplog : read`; an agent without it shows
+        /// the oplogs of the agents, down to 50 calls below the invocation; a node at that depth
+        /// is partial when it made calls, and shows none of them. Each agent needs
+        /// `oplog : read`; an agent without it shows
         /// as opaque. A tool that agent code calls shows as a node of the agent that hosts it.
         #[command(after_help = crate::command_examples::INVOCATION_TRACE)]
         Trace {
