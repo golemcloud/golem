@@ -2992,7 +2992,7 @@ pub mod invocation {
             max_nodes: u32,
             /// Start the tree at the root above the invocation: the invocation that no other
             /// invocation called, or the highest one that the trace can show; `stoppedAt` says
-            /// why the climb stopped there. The tree is the tree of that root, plus the path to the
+            /// why the tree starts there. The tree is the tree of that root, plus the path to the
             /// invocation: past the end of an invocation, it shows only the calls on the path
             #[arg(long)]
             from_root: bool,

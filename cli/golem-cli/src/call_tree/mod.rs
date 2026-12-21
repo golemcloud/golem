@@ -64,13 +64,15 @@ pub struct CallTree {
     /// `false` when the tree reached its node limit: a node in state `partial` can have more calls
     /// than it shows.
     pub complete: bool,
-    /// Where the climb to the root stopped before it reached an invocation without a parent;
-    /// absent when the walk did not climb, or when `root` has no parent.
+    /// Where the tree stops below an invocation without a parent: the climb to the root did not
+    /// pass that node, or the walk down did not find the call from it to the next invocation of
+    /// the path. Absent when the walk did not climb, or when `root` has no parent.
     pub stopped_at: Option<CallTreeStop>,
 }
 
-/// Where the climb stopped: the parent of `root` that it did not pass, or `root` itself when the
-/// climb could not read the entry of `root`, which happens only for the traced invocation.
+/// Where the tree stops: the parent of `root` that the climb did not pass, or whose call to `root`
+/// the walk down did not find; or `root` itself when the climb could not read the entry of `root`,
+/// which happens only for the traced invocation.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CallTreeStop {
@@ -84,12 +86,15 @@ pub struct CallTreeStop {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum CallTreeStopReason {
-    /// The reader may not read the oplog of the node's agent, or the agent does not exist.
+    /// The reader may not read the oplog of the node's agent, or the agent does not exist. The
+    /// climb can read the node and the walk down still find it opaque, when a later page of the
+    /// oplog is refused.
     Opaque,
     /// The walk did not find the start or the pending entry of the invocation, for one of the
     /// reasons that leave a node `partial`; the climb reached `--max-nodes`, or an invocation
-    /// that it already passed; or the root is a constructor, and the walk down does not show the
-    /// create that started it.
+    /// that it already passed; the root is a constructor, and the walk down does not show the
+    /// create that started it; or the walk down did not find the call to the next invocation of
+    /// the path in the node's oplog.
     Partial,
     /// A snapshot save, a snapshot load or one of their hooks made the call. It is no invocation.
     AgentWork,
@@ -205,35 +210,67 @@ struct Incarnation {
 }
 
 /// The invocations below the root on the path to the traced invocation, each with the fingerprint
-/// of its agent, that the walk down has not placed yet. The tree keeps room for them.
+/// of its agent, and where the walk down placed them. The tree keeps room for the ones that it did
+/// not place yet.
 #[derive(Default)]
 struct Path {
-    /// The invocations of the path that the tree did not place yet, with the fingerprint of their
-    /// agent and their parent.
-    unplaced: Vec<(OwnedInvocationId, AgentFingerprint, OwnedInvocationId)>,
+    /// The invocations of the path below the root, the traced invocation first, each with the
+    /// fingerprint of its agent and its parent.
+    steps: Vec<PathStep>,
+    /// The slot of each step that the current walk down placed.
+    slots: Vec<Option<usize>>,
     traced: Option<OwnedInvocationId>,
 }
 
+/// An invocation of the path, the fingerprint of its agent, and its parent.
+type PathStep = (OwnedInvocationId, AgentFingerprint, OwnedInvocationId);
+
 impl Path {
-    /// Removes the invocation that `call` requested from the path, and gives it when it was there.
-    /// The callee of an agent call derives its invocation ID from the call's request key.
-    fn place(&mut self, call: &AgentCall) -> Option<OwnedInvocationId> {
-        let position = self.unplaced.iter().position(|(id, fingerprint, _)| {
-            id.agent_id() == Some(&call.agent_id) && call.awaited_invocation_id(*fingerprint) == *id
-        })?;
-        Some(self.unplaced.remove(position).0)
+    fn unplaced(&self) -> impl Iterator<Item = &PathStep> {
+        self.steps
+            .iter()
+            .zip(&self.slots)
+            .filter(|(_, slot)| slot.is_none())
+            .map(|(step, _)| step)
+    }
+
+    /// The step of the invocation that `call` requested, when the walk did not place it yet. The
+    /// callee of an agent call derives its invocation ID from the call's request key.
+    fn place(&self, call: &AgentCall) -> Option<usize> {
+        self.steps
+            .iter()
+            .zip(&self.slots)
+            .position(|((id, fingerprint, _), slot)| {
+                slot.is_none()
+                    && id.agent_id() == Some(&call.agent_id)
+                    && call.awaited_invocation_id(*fingerprint) == *id
+            })
+    }
+
+    /// Takes back the places of the steps in the slots from `len` on, which a step that turned
+    /// opaque removed.
+    fn unplace_from(&mut self, len: usize) {
+        for slot in &mut self.slots {
+            if slot.is_some_and(|slot| slot >= len) {
+                *slot = None;
+            }
+        }
+    }
+
+    /// The highest step that the walk did not place. Its parent is the root, or a step that the
+    /// walk placed.
+    fn highest_unplaced(&self) -> Option<usize> {
+        self.slots.iter().rposition(Option::is_none)
     }
 
     /// The path has a callee of `invocation` that the tree did not place yet.
     fn holds(&self, invocation: &OwnedInvocationId) -> bool {
-        self.unplaced
-            .iter()
-            .any(|(_, _, parent)| parent == invocation)
+        self.unplaced().any(|(_, _, parent)| parent == invocation)
     }
 
     /// The node limit for a node that is not on the path.
     fn limit(&self, max_nodes: usize) -> usize {
-        max_nodes - self.unplaced.len()
+        max_nodes - self.unplaced().count()
     }
 }
 
@@ -266,7 +303,7 @@ struct Link {
 
 impl<C: WorkerClient> CallTreeWalk<'_, C> {
     pub async fn walk(&self, root: &OwnedInvocationId) -> anyhow::Result<CallTree> {
-        self.walk_down(root, Path::default()).await
+        Ok(self.walk_down(root, &mut Path::default()).await?.0)
     }
 
     /// The whole call tree of `traced`: the climb follows the parent of each invocation up to the
@@ -328,21 +365,49 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
             path.push((current, link.fingerprint, parent.clone()));
             current = parent;
         };
-        let path = Path {
-            unplaced: path,
+        let mut path = Path {
+            steps: path,
+            slots: vec![],
             traced: Some(traced.clone()),
         };
-        let mut tree = self.walk_down(&current, path).await?;
-        tree.complete &= !at_limit;
-        tree.stopped_at = stop;
+        let (mut tree, edge_stop) = self.walk_down_through_path(current, &mut path).await?;
+        // A walk down again from below the climb's stop leaves the nodes of the climb out.
+        if edge_stop.is_none() {
+            tree.complete &= !at_limit;
+        }
+        tree.stopped_at = edge_stop.or(stop);
         Ok(tree)
     }
 
+    /// Walks down from `root` until the tree has every invocation of the path. When a walk down
+    /// does not place an invocation of the path, it walks down again from the highest such
+    /// invocation, and gives where it stopped: the parent of that invocation, with the reason
+    /// `opaque` when the parent turned opaque during the walk, and `partial` otherwise.
+    async fn walk_down_through_path(
+        &self,
+        mut root: OwnedInvocationId,
+        path: &mut Path,
+    ) -> anyhow::Result<(CallTree, Option<CallTreeStop>)> {
+        let mut stop = None;
+        loop {
+            let (tree, next) = self.walk_down(&root, path).await?;
+            let Some((step, edge_stop)) = next else {
+                return Ok((tree, stop));
+            };
+            root = path.steps[step].0.clone();
+            path.steps.truncate(step);
+            stop = Some(edge_stop);
+        }
+    }
+
+    /// Walks down from `root`, and gives the highest step of the path that the walk did not place,
+    /// if any, with where the walk stopped above it: its parent, and the reason.
     async fn walk_down(
         &self,
         root: &OwnedInvocationId,
-        mut path: Path,
-    ) -> anyhow::Result<CallTree> {
+        path: &mut Path,
+    ) -> anyhow::Result<(CallTree, Option<(usize, CallTreeStop)>)> {
+        path.slots = vec![None; path.steps.len()];
         let agent_id = standalone_tool_check(root)?;
         let mut root_node = node(None, *agent_id, None);
         root_node.invocation_id = Some(root.to_string());
@@ -373,14 +438,29 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
                 }
                 _ => {}
             }
-            self.read_node(&mut slots, &mut path, index).await?;
+            self.read_node(&mut slots, path, index).await?;
             queue.extend(slots[index].children.iter().copied());
         }
-        Ok(CallTree {
+        let next = path.highest_unplaced().map(|step| {
+            let parent = &path.steps[step].2;
+            // The steps above the highest unplaced one are all placed.
+            let slot = path.slots.get(step + 1).copied().flatten().unwrap_or(0);
+            let stop = CallTreeStop {
+                agent_id: parent.agent_id().copied(),
+                invocation_id: Some(parent.to_string()),
+                reason: match slots[slot].node.state {
+                    CallTreeNodeState::Opaque => CallTreeStopReason::Opaque,
+                    _ => CallTreeStopReason::Partial,
+                },
+            };
+            (step, stop)
+        });
+        let tree = CallTree {
             complete: !slots.iter().any(|slot| slot.truncated),
             root: assemble(&mut slots, 0),
             stopped_at: None,
-        })
+        };
+        Ok((tree, next))
     }
 
     /// Reads one node. A refused read makes the node opaque: it shows only what its parent
@@ -397,6 +477,7 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
             Ok(state) => state,
             Err(Denied) => {
                 slots.truncate(len);
+                path.unplace_from(len);
                 slots[index].children.clear();
                 slots[index].truncated = false;
                 slots[index].node = as_called;
@@ -657,7 +738,7 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
                                 push_child(slots, limit, parent, call_node, Target::Unresolved)
                             }) else {
                                 omitted = true;
-                                if path.unplaced.is_empty() {
+                                if path.unplaced().next().is_none() {
                                     break 'read CallTreeNodeState::Partial;
                                 }
                                 continue;
@@ -666,6 +747,10 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
                                 let parent = slots[child].parent;
                                 hold_path(slots, parent);
                             }
+                            let placed = placed.map(|step| {
+                                path.slots[step] = Some(child);
+                                path.steps[step].0.clone()
+                            });
                             slots[child].node.traced = placed.is_some() && placed == path.traced;
                             if start.denial.is_some() {
                                 // The host denied the call before it ran, so the callee never
@@ -702,7 +787,7 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
                                 None => {
                                     held.insert(entry_index, (owner, tool, ended));
                                     anchors.insert(entry_index, Anchor::Held(entry_index));
-                                    if path.unplaced.is_empty() {
+                                    if path.unplaced().next().is_none() {
                                         break 'read CallTreeNodeState::Partial;
                                     }
                                 }

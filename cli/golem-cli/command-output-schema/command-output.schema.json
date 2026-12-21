@@ -1943,7 +1943,7 @@
     },
     "invocation.trace": {
       "type": "object",
-      "description": "The call tree below an invocation, which `golem invocation trace` builds from the oplogs of the agents. A node that the reader may not read is `opaque`. `complete` is false when the tree reached `--max-nodes`. With `--from-root`, the tree starts at the root of the traced invocation's tree, or at the highest invocation that the reader can read; `stoppedAt` names the node above `root` where the climb stopped, and the traced node has `traced: true`.",
+      "description": "The call tree below an invocation, which `golem invocation trace` builds from the oplogs of the agents. A node that the reader may not read is `opaque`. `complete` is false when the tree reached `--max-nodes`. With `--from-root`, the tree starts at the root of the traced invocation's tree, or at the highest invocation that the reader can read; `stoppedAt` names the node above `root` where the climb or the walk down stopped, and the traced node has `traced: true`.",
       "x-golem-output-mode": "single",
       "x-golem-command": "invocation trace",
       "required": ["$type", "root", "complete", "stoppedAt"],
