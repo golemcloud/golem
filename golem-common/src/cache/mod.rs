@@ -872,8 +872,9 @@ impl<
         match value {
             Ok(success_value) => {
                 // Clone before taking the bucket lock. The swap leaves either the replaced
-                // pending entry or the unused value in `cached`, and it drops after the lock
-                // is released, so lookups of the key wait for no clone or destructor.
+                // pending entry or the unused value in `cached`. It drops at the end of this
+                // arm, after the lock is released and after the count includes a stored
+                // value, so lookups of the key wait for no clone or destructor.
                 let mut cached = Item::Cached {
                     value: success_value.clone(),
                     last_access: Instant::now(),
@@ -890,7 +891,6 @@ impl<
                     })
                     .await
                     .unwrap_or(false);
-                drop(cached);
                 if !stored {
                     return false;
                 }
