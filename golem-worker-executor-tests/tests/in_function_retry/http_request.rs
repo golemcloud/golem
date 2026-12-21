@@ -979,6 +979,8 @@ async fn stop_open_transport_retry_body(
     http_tests: &PrecompiledComponent,
     stop: DrainStop,
 ) -> anyhow::Result<()> {
+    const INTERRUPT_BACKOFF: Duration = Duration::from_secs(30);
+    let interrupt = matches!(stop, DrainStop::Interrupt);
     let guest_cancel = matches!(stop, DrainStop::GuestCancellation);
     let status_failure = matches!(stop, DrainStop::StatusRecordingFailure);
     let recording_failure = matches!(
@@ -1022,6 +1024,9 @@ async fn stop_open_transport_retry_body(
         &context,
         TestExecutorOverrides {
             configure: Some(Arc::new(move |config| {
+                if interrupt {
+                    config.max_in_function_retry_delay = INTERRUPT_BACKOFF;
+                }
                 if recording_failure {
                     config.oplog.max_payload_size = 0;
                     config.retry.min_delay = Duration::from_secs(60);
@@ -1051,7 +1056,11 @@ async fn stop_open_transport_retry_body(
                 },
                 policy: RetryPolicy::CountBox {
                     max_retries: 1,
-                    inner: Box::new(RetryPolicy::Immediate),
+                    inner: Box::new(if interrupt {
+                        RetryPolicy::Periodic(INTERRUPT_BACKOFF)
+                    } else {
+                        RetryPolicy::Immediate
+                    }),
                 },
             }]),
             ..Default::default()
