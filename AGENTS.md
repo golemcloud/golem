@@ -301,6 +301,10 @@ not require compatibility parsing or migration support.
 
 ## Dependency Management
 
+- Keep shared model types in `golem-common`. Put component analysis in `golem-component-analysis` and conversions that need generated host bindings in `golem-component-host`. Keep the default model dependency graph free of Wasmtime.
+- Put shared service infrastructure such as tracing, configuration and retries in `golem-service-support`, and Redis client and pool code in `golem-redis`.
+- After changing these dependencies or features, run `node .github/scripts/check-model-boundaries.mjs`. It checks each consumer separately because a workspace build can hide which consumer enabled host features.
+
 Dependencies of root Cargo workspace members must be declared centrally in the root `Cargo.toml`
 under `[workspace.dependencies]`. Workspace members must reference them using
 `x = { workspace = true }` rather than declaring them directly. Independently built Cargo
