@@ -162,15 +162,23 @@ export interface RemoteAgentIdAccessor {
 }
 
 /**
+ * The client property of an agent method. A method named `then` is exposed as `then_`, so that
+ * awaiting a client does not call the remote method; its invocations still name `then`.
+ */
+export type RemoteClientMethodName<K> = K extends 'then' ? 'then_' : K;
+
+/**
  * A typed remote client: one async method per declared method on the def. A durable client also
  * has `agentId()`, so a durable agent type cannot declare a method named `agentId`. Its `actorId()`
- * is the same function, unless the agent type declares a method named `actorId`.
+ * is the same function, unless the agent type declares a method named `actorId`. A method named
+ * `then` is exposed as `then_` (see {@link RemoteClientMethodName}), so an agent type cannot
+ * declare both `then` and `then_`.
  */
 export type RemoteClient<
   Methods extends MethodsRecord,
   Mode extends 'durable' | 'ephemeral' = 'durable',
 > = {
-  [K in keyof Methods]: Mode extends 'ephemeral'
+  [K in keyof Methods as RemoteClientMethodName<K>]: Mode extends 'ephemeral'
     ? EphemeralRemoteMethodFor<Methods[K]>
     : DurableRemoteMethodFor<Methods[K]>;
 } & (Mode extends 'ephemeral'
@@ -554,7 +562,13 @@ function createRemoteClient<Methods extends MethodsRecord, Mode extends 'durable
         throw streamingMethodNotAwaitedError(`Remote agent ${remote.target}.${method.name}`);
       }
     };
-    client[method.name] = Object.assign(methodFn, {
+    const property = method.name === 'then' ? 'then_' : method.name;
+    if (Object.prototype.hasOwnProperty.call(client, property)) {
+      throw new TypeError(
+        "A remote client cannot have methods named both 'then' and 'then_'; the client exposes 'then' as 'then_'",
+      );
+    }
+    client[property] = Object.assign(methodFn, {
       trigger: async (input: Record<string, unknown> = {}) => {
         rejectStreaming();
         return direct

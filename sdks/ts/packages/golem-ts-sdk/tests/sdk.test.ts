@@ -907,6 +907,37 @@ describe('RPC client', () => {
     await expect(def.client.upsert({})).rejects.toThrow(/cannot have a method named 'agentId'/);
   });
 
+  it('resolves a client whose agent type declares a method named then, exposed as then_', async () => {
+    const def = defineAgentClient({
+      name: 'ThenableMethodAgent',
+      id: { name: z.string() },
+      methods: { then: method({ input: {}, returns: z.string() }) },
+    });
+    const client = await def.client.upsert({ name: 'counter' });
+    expect('then' in client).toBe(false);
+    const rpc = await latestRpc();
+    expect(rpc.invokeAndAwait).not.toHaveBeenCalled();
+    rpc.invokeAndAwait.mockResolvedValueOnce(
+      hostInvocationResult({ valueNodes: [{ tag: 'string-value', val: 'done' }], root: 0 }),
+    );
+
+    await expect(client.then_()).resolves.toBe('done');
+    expect(rpc.invokeAndAwait).toHaveBeenCalledTimes(1);
+    expect(rpc.invokeAndAwait.mock.calls[0]![0]).toBe('then');
+  });
+
+  it('rejects a client whose agent type declares methods named both then and then_', async () => {
+    const def = defineAgentClient({
+      name: 'ThenCollisionAgent',
+      id: {},
+      methods: {
+        then: method({ input: {}, returns: z.string() }),
+        then_: method({ input: {}, returns: z.string() }),
+      },
+    });
+    await expect(def.client.upsert({})).rejects.toThrow(/both 'then' and 'then_'/);
+  });
+
   it('borrows the client default or per-call scope card for awaited calls only', async () => {
     const def = defineAgent({
       name: 'ScopeCardClientAgent',

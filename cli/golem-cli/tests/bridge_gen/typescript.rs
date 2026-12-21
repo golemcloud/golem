@@ -1433,6 +1433,7 @@ fn guest_scope_card_options_are_generated_reserved_and_compile() {
             ),
             method("withScopeCard", vec![], None),
             method("scopeCard", vec![], Some(SchemaType::u32())),
+            method("then", vec![], Some(SchemaType::string())),
         ],
         vec![],
         AgentMode::Durable,
@@ -1467,6 +1468,9 @@ fn guest_scope_card_options_are_generated_reserved_and_compile() {
     // Agent methods named like the new members are renamed instead of shadowing them.
     assert!(source.contains("readonly withScopeCard1: {"));
     assert!(source.contains("readonly scopeCard1: {"));
+    // The client of the async factories is not a thenable.
+    assert!(source.contains("readonly then1: {"));
+    assert!(!source.contains("readonly then: {"));
 
     let test_path = package_dir.join("test.ts");
     let mut test = std::fs::read_to_string(&test_path).unwrap_or_default();
@@ -1486,11 +1490,12 @@ export async function scopeCardUsage(
   const cleared: ScopedAgentClient = client.withScopeCard(undefined);
   await cleared.withScopeCard1();
   const count: number = await cleared.scopeCard1();
+  const thenResult: string = await cleared.then1();
   // @ts-expect-error a persistent permission card is not a scope card
   await client.run.withScopeCard(card, 'x');
   // @ts-expect-error the client default must be a scope card
   client.withScopeCard(card);
-  void [viaDefault, withoutScope, withScope, count];
+  void [viaDefault, withoutScope, withScope, count, thenResult];
 }
 "#,
     );

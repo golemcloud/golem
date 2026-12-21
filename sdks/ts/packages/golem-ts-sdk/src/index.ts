@@ -228,6 +228,7 @@ export type {
   RemoteClientOptions,
   RemoteClient,
   RemoteClientFactory,
+  RemoteClientMethodName,
   RemoteCreateOptions,
 } from './client';
 export {
