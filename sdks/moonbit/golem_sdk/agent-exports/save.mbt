@@ -30,12 +30,21 @@ fn binary_snapshot_envelope(state_bytes : Bytes) -> FixedArray[Byte] {
 /// Saves the component's state into a snapshot with a versioned envelope.
 /// JSON path: {"version":2, "state":<json>}
 /// Binary path: [0x03][state_bytes]
-#warnings("-unused_async")
 pub async fn save(
   _background_group : @async-core.TaskGroup[Unit],
 ) -> Result[@host.Snapshot, String] {
+  save_instance(@agents.get_agent_instance())
+}
+
+///|
+/// Saves the given agent instance. An agent type with runtime image snapshots
+/// and no snapshot hooks declines the save.
+#warnings("-unused_async")
+async fn save_instance(
+  instance : @agents.AgentInstance?,
+) -> Result[@host.Snapshot, String] {
   Ok(
-    match @agents.get_agent_instance() {
+    match instance {
       Some(instance) => {
         if instance.multipart_snapshottable is Some(saver) {
           let parts = match saver.save_snapshot_parts() {
@@ -72,7 +81,15 @@ pub async fn save(
               mime_type: "application/octet-stream",
             }
           }
-          _ => { payload: [], mime_type: "application/octet-stream", }
+          _ => {
+            if instance.agent_type.snapshotting
+              is Enabled({ kind: Some(RUNTIME_IMAGE), .. }) {
+              return Err(
+                "agent type '\{instance.agent_type.type_name}' has no snapshot hooks, so it can only have runtime image snapshots",
+              )
+            }
+            { payload: [], mime_type: "application/octet-stream", }
+          }
         }
       }
       None => { payload: [], mime_type: "application/octet-stream", }

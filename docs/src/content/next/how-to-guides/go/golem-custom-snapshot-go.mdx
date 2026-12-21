@@ -51,7 +51,7 @@ Snapshots are for durable actors only. An ephemeral actor takes no snapshots, an
 Snapshot: golem.SnapshotPeriodic(30 * time.Second).WithKind(golem.SnapshotRuntimeImage),
 ```
 
-With `runtime-image`, a periodic snapshot is an image of the agent's WebAssembly state, so periodic snapshots call no save or load hook and the agent needs none for them. **Manual snapshot-based updates still use save and load**, because an image restores only into the component revision that took it.
+With `runtime-image`, a periodic snapshot is an image of the agent's WebAssembly state, so periodic snapshots call no save or load hook and the agent needs none for them. **Manual snapshot-based updates still use save and load**, because an image restores only into the component revision that took it. A `runtime-image` agent type saves for them only when its state implements `golem.Snapshotter` or `golem.MultipartSnapshotter`; without one, the save returns an error that says the agent type has no snapshot hooks, instead of the JSON default, so a manual snapshot-based update of the agent fails.
 
 ```go
 Snapshot: golem.SnapshotEveryN(1)                     // every invocation

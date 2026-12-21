@@ -899,13 +899,23 @@ object AgentDefinitionMacro {
     Quotes
   )(symbol: quotes.reflect.Symbol, argName: String, positionalIndex: Int, trim: Boolean = true): Option[String] = {
     import quotes.reflect.*
+    def strip(term: Term): Term = term match {
+      case Inlined(_, _, inner) => strip(inner)
+      case Typed(inner, _)      => strip(inner)
+      case other                => other
+    }
     // A literal, or a reference to a constant such as `SnapshotKind.runtimeImage`.
-    def constantString(term: Term): Option[String] = term match {
-      case Literal(StringConstant(value)) => Some(value)
-      case other                          =>
+    // An omitted argument is a reference to its default and gives no value.
+    def constantString(term: Term): Option[String] = strip(term) match {
+      case Literal(StringConstant(value))                   => Some(value)
+      case other if other.symbol.name.contains("$default$") => None
+      case other                                            =>
         other.tpe.widenTermRefByName match {
           case ConstantType(StringConstant(value)) => Some(value)
-          case _                                   => None
+          case _                                   =>
+            report.errorAndAbort(
+              s"@agentDefinition $argName must be a string literal or a string constant: ${other.show}"
+            )
         }
     }
     symbol.annotations.collectFirst {
@@ -913,7 +923,10 @@ object AgentDefinitionMacro {
           if tpt.tpe.dealias.typeSymbol.fullName == "golem.runtime.annotations.agentDefinition" =>
         args.collectFirst { case NamedArg(`argName`, value) => constantString(value) }.flatten.orElse {
           if (positionalIndex >= 0)
-            args.lift(positionalIndex).filterNot(_.isInstanceOf[NamedArg]).flatMap(constantString)
+            args.lift(positionalIndex).flatMap {
+              case NamedArg(_, _) => None
+              case value          => constantString(value)
+            }
           else None
         }
     }.flatten.map(value => if (trim) value.trim else value).filter(_.nonEmpty)

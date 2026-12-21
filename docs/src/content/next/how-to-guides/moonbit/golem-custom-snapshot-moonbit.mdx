@@ -57,7 +57,7 @@ Snapshots are for durable actors only. An ephemeral actor takes no snapshots, an
 #derive.agent(snapshotting="every_n(5)", snapshot_kind="runtime-image")
 ```
 
-With `runtime-image`, a periodic snapshot is an image of the agent's WebAssembly state, so periodic snapshots call no save or load hook and the agent needs none for them. **Manual snapshot-based updates still use save and load**, because an image restores only into the component revision that took it. With `"runtime-image"` the agent needs neither `derive(ToJson, @json.FromJson)` nor a `Snapshottable` implementation; add one if the agent takes manual snapshot-based updates.
+With `runtime-image`, a periodic snapshot is an image of the agent's WebAssembly state, so periodic snapshots call no save or load hook and the agent needs none for them. **Manual snapshot-based updates still use save and load**, because an image restores only into the component revision that took it. With `"runtime-image"` the agent needs neither `derive(ToJson, @json.FromJson)` nor a `Snapshottable` implementation; add one if the agent takes manual snapshot-based updates. Without save and load support, the save returns an error that says the agent type has no snapshot hooks, so a manual snapshot-based update of the agent fails.
 
 ## Custom Snapshotting
 

@@ -357,6 +357,19 @@ describe('snapshot — typed state', () => {
     ).rejects.toThrow('restoration failed');
   });
 
+  it('declines to save a runtime image agent without snapshot hooks', async () => {
+    const name = 'RuntimeImageNoHooksSave';
+    defineAgent({
+      name,
+      id: { name: z.string() },
+      snapshotting: { policy: 'default', kind: 'runtime-image' },
+      methods: {},
+    }).implement({ init: () => ({}), methods: {} });
+    await expect((await initiate(name)).saveSnapshot()).rejects.toThrow(
+      `agent type "${name}" has no snapshot hooks, so it can only have runtime image snapshots`,
+    );
+  });
+
   it('refuses at save a state that holds a PrincipalRef and a field of the wrong type', async () => {
     for (const [label, wrong] of [
       ['number', 5],
