@@ -2120,6 +2120,9 @@ against the discovery schema before completing the resolution. Its `End` records
 `RegisteredAgentTypeImplementer` (component id, exact revision, component name, account id and
 email), plus a redacted validation error if the constructor is invalid (failing value paths and
 counts, never input values; `ConstructorInputError::redacted`), never the agent type schema.
+Full-schema and older compact `End`s record no validation outcome: the constructor is validated
+after the resolution and returns the detailed text that their executors returned, so replay
+reproduces the recorded guest result.
 Replay of a recorded rejection decodes the owned input to release resources, including unreachable
 streams, then returns the recorded error without discovery or provider metadata. Successful
 resolutions load the schema from the pinned revision during replay; valid constructors still need

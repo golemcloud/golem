@@ -12878,3 +12878,222 @@ async fn replay_resolutions_after_target_update(
     );
     Ok(())
 }
+
+/// Rewrites a recorded `WasmRpc.create` rejection into the record formats that store no
+/// validation outcome, and checks which rejection text each format returns. A newly recorded
+/// rejection keeps only the redacted text, live and on replay. A full-schema `Start`, as 1.6.4
+/// and 1.6.5 executors write it, and a compact `End` without a validation outcome return the
+/// detailed text that those executors returned.
+#[test]
+#[timeout("5m")]
+#[tracing::instrument]
+async fn rpc_constructor_rejection_text_follows_its_record_format(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_rpc_rust")] agent_rpc_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    use golem_common::model::oplog::host_functions::HostFunctionName;
+    use golem_common::model::oplog::{
+        HostResponse, HostResponseGolemRpcAgentTypeImplementer, OplogEntry, OplogPayload,
+    };
+    use golem_common::serialization::{deserialize, serialize};
+
+    // The guest returns the `Debug` form of the error, which escapes the quotes of the field name.
+    const REDACTED: &str = "Invalid constructor input: invalid input parameter value at $.field(";
+    const DETAILED: &str =
+        "Invalid constructor input: invalid input parameter value: shape mismatch";
+
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_rpc_rust)
+        .store()
+        .await?;
+    let caller_id = agent_id!("RustParent", "mistyped-constructor");
+    let caller = executor
+        .start_agent(&component.id, caller_id.clone())
+        .await?;
+    let key = IdempotencyKey::fresh();
+    let live = executor
+        .invoke_and_await_agent_with_key(
+            &component,
+            &caller_id,
+            &key,
+            "inspect_mistyped_rpc_constructor",
+            data_value!(),
+        )
+        .await?
+        .into_typed::<String>()?;
+    assert!(
+        live.contains(REDACTED) && !live.contains("shape mismatch"),
+        "{live}"
+    );
+    let oplog = executor.get_oplog(&caller, OplogIndex::INITIAL).await?;
+    let resolutions = rpc_resolutions(&oplog);
+    assert_eq!(resolutions.len(), 1, "{resolutions:?}");
+    assert!(
+        resolutions[0].1.contains("$.field(") && !resolutions[0].1.contains("shape mismatch"),
+        "the End records only the redacted rejection: {:?}",
+        resolutions[0]
+    );
+    drop(executor);
+
+    // Cold replay of the new record returns the same redacted text.
+    let executor = start(deps, &context).await?;
+    let again = executor
+        .invoke_and_await_agent_with_key(
+            &component,
+            &caller_id,
+            &key,
+            "inspect_mistyped_rpc_constructor",
+            data_value!(),
+        )
+        .await?
+        .into_typed::<String>()?;
+    assert_eq!(again, live);
+    drop(executor);
+
+    let owned = OwnedAgentId::new(context.default_environment_id, &caller);
+    let raw = golem_worker_executor_test_utils::agent_oplog_entries(deps, &context, &owned).await?;
+    let start_position = raw
+        .iter()
+        .position(|(_, entry)| {
+            matches!(
+                deserialize::<OplogEntry>(entry),
+                Ok(OplogEntry::Start {
+                    function_name: HostFunctionName::GolemRpcWasmRpcResolveAgentType,
+                    ..
+                })
+            )
+        })
+        .expect("the history records a resolution");
+    let start_index = raw[start_position].0;
+    let end_position = raw
+        .iter()
+        .position(|(_, entry)| {
+            matches!(
+                deserialize::<OplogEntry>(entry),
+                Ok(OplogEntry::End { start_index: index, .. }) if u64::from(index) == start_index
+            )
+        })
+        .expect("the resolution is complete");
+    let OplogEntry::End {
+        timestamp,
+        start_index: end_start,
+        response: Some(OplogPayload::SerializedInline { bytes, .. }),
+        forced_commit,
+        span_finished,
+        span_attributes,
+    } = deserialize::<OplogEntry>(&raw[end_position].1).map_err(anyhow::Error::msg)?
+    else {
+        panic!("the resolution End holds its response inline");
+    };
+    let HostResponse::GolemRpcInvalidConstructor(rejected) =
+        deserialize::<HostResponse>(&bytes).map_err(anyhow::Error::msg)?
+    else {
+        panic!("the resolution End records the rejection");
+    };
+
+    // A full-schema `Start` that a crash left without its `End`.
+    let mut full_schema = raw[..=start_position].to_vec();
+    let mut legacy_start =
+        deserialize::<OplogEntry>(&full_schema[start_position].1).map_err(anyhow::Error::msg)?;
+    let OplogEntry::Start { function_name, .. } = &mut legacy_start else {
+        unreachable!("the position holds a Start");
+    };
+    *function_name = HostFunctionName::GolemAgentGetAgentType;
+    full_schema[start_position].1 = serialize(&legacy_start).map_err(anyhow::Error::msg)?;
+
+    // A compact `End` that records the implementer and no validation outcome, before the
+    // invocation finished.
+    let mut compact = raw[..=end_position].to_vec();
+    compact[end_position].1 = serialize(&OplogEntry::End {
+        timestamp,
+        start_index: end_start,
+        response: Some(OplogPayload::Inline(Box::new(
+            HostResponse::GolemRpcAgentTypeImplementer(HostResponseGolemRpcAgentTypeImplementer {
+                result: Ok(Some(rejected.implemented_by.clone())),
+            }),
+        ))),
+        forced_commit,
+        span_finished,
+        span_attributes,
+    })
+    .map_err(anyhow::Error::msg)?;
+
+    for (history, full_schema_start) in [(full_schema, true), (compact, false)] {
+        let mut restored = TestContext::new(last_unique_id);
+        restored.account_id = context.account_id;
+        restored.application_id = context.application_id;
+        restored.default_environment_id = context.default_environment_id;
+        golem_worker_executor_test_utils::restore_agent_oplog(deps, &restored, &owned, &history)
+            .await?;
+        let executor = start(deps, &restored).await?;
+        let component: ComponentDto = executor
+            .store_component_with_id(
+                &std::path::Path::new("../test-components")
+                    .join(format!("{}.wasm", agent_rpc_rust.wasm_name)),
+                &component.component_name.0,
+                &component.id,
+                component.metadata.agent_type_provision_configs().clone(),
+                &context.default_environment_id,
+            )
+            .await?
+            .into();
+        let recovered = executor
+            .invoke_and_await_agent_with_key(
+                &component,
+                &caller_id,
+                &key,
+                "inspect_mistyped_rpc_constructor",
+                data_value!(),
+            )
+            .await?
+            .into_typed::<String>()?;
+        assert!(
+            recovered.contains(DETAILED) && !recovered.contains(REDACTED),
+            "full-schema Start: {full_schema_start}: {recovered}"
+        );
+        let oplog = executor.get_oplog(&caller, OplogIndex::INITIAL).await?;
+        if full_schema_start {
+            let legacy = resolutions_named(&oplog, LEGACY_RPC_RESOLVE);
+            assert_eq!(legacy.len(), 1, "{legacy:?}");
+            assert!(
+                legacy[0].1.contains("RustChild") && !legacy[0].1.contains("shape mismatch"),
+                "the full-schema Start completes with the schema: {legacy:?}"
+            );
+        } else {
+            assert_eq!(rpc_resolutions(&oplog).len(), 1);
+        }
+        drop(executor);
+
+        // Cold replay returns the same detailed text, or it diverges from the recorded result.
+        let executor = start(deps, &restored).await?;
+        let replayed = executor
+            .invoke_and_await_agent_with_key(
+                &component,
+                &caller_id,
+                &key,
+                "inspect_mistyped_rpc_constructor",
+                data_value!(),
+            )
+            .await?
+            .into_typed::<String>()?;
+        assert_eq!(replayed, recovered);
+        let fresh = executor
+            .invoke_and_await_agent(
+                &component,
+                &caller_id,
+                "inspect_mistyped_rpc_constructor",
+                data_value!(),
+            )
+            .await?
+            .into_typed::<String>()?;
+        assert!(
+            fresh.contains(REDACTED),
+            "a new resolution records the redacted text: {fresh}"
+        );
+    }
+    Ok(())
+}

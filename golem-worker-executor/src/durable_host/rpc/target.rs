@@ -28,6 +28,7 @@ use crate::durable_host::concurrent::NotCancellable;
 use crate::durable_host::concurrent::ResolvedCall;
 use crate::durable_host::concurrent::finish_span_in_memory;
 use crate::durable_host::durability::HostFailureKind;
+use crate::durable_host::golem::agent::ConstructorInputError;
 use crate::preview2::golem::agent::host::RpcError;
 use crate::services::oplog::OplogOps;
 use crate::services::rpc::Rpc;
@@ -879,15 +880,17 @@ pub(crate) async fn resolve_rpc_agent_type<Ctx: WorkerCtx>(
 
 /// Validation uses the authoritative discovery schema before completing a new resolution. Its
 /// rejection shares that End with the selection, so a crash cannot lose the rejection and force
-/// replay to load metadata before returning InvalidInput. Existing compact and legacy Ends retain
-/// their original validation-after-resolution behavior.
+/// replay to load metadata before returning InvalidInput. The End records the redacted rejection,
+/// which holds no caller data. Existing compact and legacy Ends record no validation outcome, so
+/// they validate after the resolution and return the detailed rejection that the guest received
+/// when they were recorded.
 pub(crate) async fn resolve_and_validate_rpc_agent_type<Ctx: WorkerCtx, T>(
     ctx: &mut DurableWorkerCtx<Ctx>,
     agent_type_name: &AgentTypeName,
     validate: impl FnOnce(
         &mut DurableWorkerCtx<Ctx>,
         &golem_common::schema::agent::AgentTypeSchema,
-    ) -> Result<T, String>,
+    ) -> Result<T, ConstructorInputError>,
 ) -> anyhow::Result<Result<Option<(RegisteredAgentTypeSchema, T)>, String>> {
     let mut validate = Some(validate);
     let mut live_registered = None;
@@ -943,7 +946,8 @@ pub(crate) async fn resolve_and_validate_rpc_agent_type<Ctx: WorkerCtx, T>(
             ))
         } else if let Ok(Some(registered)) = result {
             let validation =
-                validate.take().expect("validation runs once")(ctx, &registered.agent_type);
+                validate.take().expect("validation runs once")(ctx, &registered.agent_type)
+                    .map_err(|error| error.redacted());
             let response = match &validation {
                 Ok(_) => HostResponseGolemRpcAgentTypeResolution::Implementer(
                     HostResponseGolemRpcAgentTypeImplementer {
@@ -1028,6 +1032,7 @@ pub(crate) async fn resolve_and_validate_rpc_agent_type<Ctx: WorkerCtx, T>(
     };
     let validation = validated.unwrap_or_else(|| {
         validate.take().expect("validation runs once")(ctx, &registered.agent_type)
+            .map_err(|error| error.to_string())
     });
     Ok(validation.map(|input| Some((registered, input))))
 }

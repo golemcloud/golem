@@ -122,7 +122,6 @@ impl<Ctx: WorkerCtx> HostWasmRpc for DurableWorkerCtx<Ctx> {
                     agent_type,
                     ctx,
                 )
-                .map_err(|error| error.redacted())
             },
         )
         .await?;

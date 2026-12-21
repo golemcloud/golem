@@ -46,6 +46,7 @@ pub trait RustParent {
     async fn call_ts_agent(&self, name: String) -> f64;
     fn inspect_missing_rpc_type(&self) -> String;
     fn inspect_invalid_rpc_constructor(&self) -> String;
+    fn inspect_mistyped_rpc_constructor(&self) -> String;
     async fn inspect_invalid_rpc_constructor_streams(&self, unreachable: bool) -> (String, bool);
 }
 
@@ -89,6 +90,13 @@ impl RustParent for RustParentImpl {
         let constructor = encode_schema_value(&SchemaValue::Record { fields: Vec::new() })
             .expect("failed to encode empty RPC constructor");
         match WasmRpc::create("RustChild", constructor, None, Vec::new()) {
+            Ok(_) => "unexpected success".to_string(),
+            Err(error) => format!("{error:?}"),
+        }
+    }
+
+    fn inspect_mistyped_rpc_constructor(&self) -> String {
+        match WasmRpc::create("RustChild", encode_single_parameter(true), None, Vec::new()) {
             Ok(_) => "unexpected success".to_string(),
             Err(error) => format!("{error:?}"),
         }
