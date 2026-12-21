@@ -30,20 +30,20 @@ impl InvocationLoops {
     pub fn new(shutdown_token: CancellationToken) -> Self {
         let task_shutdown_token = CancellationToken::new();
         let owner_oplogs = Arc::new(Mutex::new(Vec::<RegisteredOwnerOplog>::new()));
-        let construction_admission = Arc::new(Mutex::new(true));
+        let transaction_admission = Arc::new(Mutex::new(true));
         let watcher_stop = CancellationToken::new();
         let watcher_lifetime = Arc::new(InvocationLoopWatcherLifetime(watcher_stop.clone()));
         tokio::spawn({
             let shutdown_token = shutdown_token.clone();
             let task_shutdown_token = task_shutdown_token.clone();
             let owner_oplogs = owner_oplogs.clone();
-            let construction_admission = construction_admission.clone();
+            let transaction_admission = transaction_admission.clone();
             async move {
                 tokio::select! {
                     _ = shutdown_token.cancelled() => {}
                     _ = watcher_stop.cancelled() => return,
                 }
-                *construction_admission.lock().unwrap() = false;
+                *transaction_admission.lock().unwrap() = false;
                 for registration in owner_oplogs.lock().unwrap().iter() {
                     registration.fence_executor_shutdown();
                 }
@@ -55,7 +55,7 @@ impl InvocationLoops {
             task_shutdown_token,
             tracker: TaskTracker::new(),
             owner_oplogs,
-            construction_admission,
+            transaction_admission,
             drain: Arc::default(),
             exit_stage: Arc::default(),
             _watcher_lifetime: watcher_lifetime,
@@ -82,17 +82,18 @@ impl InvocationLoops {
         }
     }
 
-    pub(crate) fn spawn_construction(
+    /// Admits work that must finish even after its caller or executor shuts down. Shutdown
+    /// refuses new transactions and joins admitted ones before closing worker metadata and oplogs.
+    pub(crate) fn spawn_transaction<T: Send + 'static>(
         &self,
-        construction: impl Future<Output = ()> + Send + 'static,
-    ) -> bool {
-        let mut admission = self.construction_admission.lock().unwrap();
+        transaction: impl Future<Output = T> + Send + 'static,
+    ) -> Option<JoinHandle<T>> {
+        let mut admission = self.transaction_admission.lock().unwrap();
         if !*admission || self.shutdown_token.is_cancelled() {
             *admission = false;
-            return false;
+            return None;
         }
-        self.tracker.spawn(construction);
-        true
+        Some(self.tracker.spawn(transaction))
     }
 
     pub(crate) fn spawn(
@@ -163,7 +164,7 @@ impl InvocationLoops {
     pub async fn wait_for_exit(&self) -> Result<(), String> {
         let _drain = self.drain.lock().await;
         self.set_exit_stage("worker roots");
-        *self.construction_admission.lock().unwrap() = false;
+        *self.transaction_admission.lock().unwrap() = false;
         {
             let owner_oplogs = self.owner_oplogs.lock().unwrap();
             for registration in owner_oplogs.iter() {
