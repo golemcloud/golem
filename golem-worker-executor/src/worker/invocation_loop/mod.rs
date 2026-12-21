@@ -1591,7 +1591,26 @@ enum PeriodicSnapshotAction {
     Wait(Duration),
 }
 
-struct PeriodicHost<'i, 'a, Ctx: WorkerCtx>(&'i mut Invocation<'a, Ctx>);
+struct PeriodicHost<'i, 'a, Ctx: WorkerCtx> {
+    invocation: &'i mut Invocation<'a, Ctx>,
+    /// Whether the record holds a runtime image in place of the save hook's snapshot.
+    runtime_image: bool,
+    /// The captured image whose record `entry` made, and the index that `write` appended the
+    /// record at. The image becomes the base of the next link once both are set.
+    written_image: std::sync::Mutex<WrittenImage>,
+}
+
+#[derive(Default)]
+struct WrittenImage {
+    pending: Option<crate::durable_host::runtime_image::agent::PendingImage>,
+    index: Option<OplogIndex>,
+}
+
+/// The guest's state that a periodic record holds.
+enum PeriodicSnapshot {
+    Application(golem_common::model::oplog::RawSnapshotData),
+    RuntimeImage(Box<crate::durable_host::runtime_image::agent::PendingImage>),
+}
 
 struct UpdateHost<'i, 'a, Ctx: WorkerCtx> {
     invocation: &'i mut Invocation<'a, Ctx>,

@@ -85,6 +85,7 @@ pub mod rdbms_concurrent;
 pub mod rdbms_guest;
 pub mod rdbms_service;
 pub mod readonly;
+pub mod runtime_images;
 pub mod reentrancy;
 pub mod resource_limits;
 pub mod retry_lifecycle;
