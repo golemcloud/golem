@@ -922,7 +922,7 @@ async fn concurrent_appends_keep_identity_in_both_completion_orders(
 /// failure; it does not order the steps.
 const EVICTION_SETTLE_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// How long a stalled memory reading blocks; longer than `SHORT_ATTEMPT_MS`, so the admission
+/// How long each stalled memory reading blocks; longer than `SHORT_ATTEMPT_MS`, so an admission
 /// that reads it finishes after the attempt deadline.
 const LATE_SNAPSHOT: Duration = Duration::from_millis(100);
 
@@ -938,8 +938,10 @@ enum ReadFailure {
 
 /// Memory usage that admission reads, controlled by the test. Under pressure the probe reports
 /// the whole limit. After `release_after`, it reports no usage once the delay passes, as a
-/// process RSS shows freed memory only some time after an evicted worker stops. A stalled reading
-/// blocks the caller of the next snapshot, as a slow synchronous read of the memory state does.
+/// process RSS shows freed memory only some time after an evicted worker stops. While stalled,
+/// every snapshot blocks its caller, as a slow synchronous read of the memory state does. Every
+/// snapshot stalls, not only the next one, because another admission of the executor, such as
+/// the start of an agent, can read the probe before the admission under test.
 #[derive(Debug, Default)]
 struct LaggingUsage {
     pressure: Mutex<Option<Option<Instant>>>,
@@ -947,8 +949,12 @@ struct LaggingUsage {
 }
 
 impl LaggingUsage {
-    fn stall_next_snapshot(&self, stall: Duration) {
+    fn stall_snapshots(&self, stall: Duration) {
         *self.stall.lock().unwrap() = Some(stall);
+    }
+
+    fn stop_stalling(&self) {
+        *self.stall.lock().unwrap() = None;
     }
 
     fn press(&self) {
@@ -972,7 +978,7 @@ struct LaggingProbe {
 
 impl MemoryProbe for LaggingProbe {
     fn snapshot(&self) -> MemorySnapshot {
-        let stall = self.usage.stall.lock().unwrap().take();
+        let stall = *self.usage.stall.lock().unwrap();
         if let Some(stall) = stall {
             std::thread::sleep(stall);
         }
@@ -1211,22 +1217,24 @@ async fn admission_that_finishes_after_the_deadline_times_out_without_charging_q
 
     // The memory reading blocks past the deadline and then shows room, so admission grants after
     // the deadline. The attempt drops the grant and charges no HTTP call.
-    usage.stall_next_snapshot(LATE_SNAPSHOT);
+    usage.stall_snapshots(LATE_SNAPSHOT);
     assert_eq!(
         read_once(&executor, &component, &agent, &server.url, SHORT_ATTEMPT_MS).await?,
         Err(ReadFailure::Timeout),
         "a grant after the deadline must report the timeout without charging the HTTP call"
     );
+    usage.stop_stalling();
 
     // The memory reading blocks past the deadline and shows no room, and nothing can be evicted,
     // so admission rejects after the deadline. The attempt reports its timeout, not the rejection.
     usage.press();
-    usage.stall_next_snapshot(LATE_SNAPSHOT);
+    usage.stall_snapshots(LATE_SNAPSHOT);
     assert_eq!(
         read_once(&executor, &component, &agent, &server.url, SHORT_ATTEMPT_MS).await?,
         Err(ReadFailure::Timeout),
         "a rejection after the deadline must report the timeout"
     );
+    usage.stop_stalling();
 
     assert_eq!(server.peer.reads.load(Ordering::SeqCst), 0);
     Ok(())
