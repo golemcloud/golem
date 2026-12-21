@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use super::*;
+use crate::read_only_lock;
 use crate::services::oplog::{DurableStreamOplogRecord, OplogFence};
 use golem_common::base_model::component_metadata::KnownExports;
 use golem_common::model::InvocationId;
@@ -27,7 +28,6 @@ use golem_common::model::diff;
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::plugin_registration::PluginRegistrationId;
 use golem_common::model::{AgentFingerprint, OplogProcessorCheckpointState, Timestamp};
-use golem_common::read_only_lock;
 use golem_service_base::model::component::Component;
 use test_r::test;
 
@@ -922,7 +922,7 @@ fn test_worker_metadata(
 
     let metadata = AgentMetadata {
         standalone_tool: None,
-        component_id: ComponentId(uuid::Uuid::from_u128(1)),
+        component_id: Some(ComponentId(uuid::Uuid::from_u128(1))),
         agent_type_name: Some(golem_common::model::agent::AgentTypeName(
             "TestPlugin".into(),
         )),
@@ -2343,12 +2343,10 @@ fn standalone_metadata(
     let mut activation = crate::test_tools::tool_activation(
         "report".try_into().unwrap(),
         source,
-        ToolBindingOwner::ComponentBaseline {
-            component_id: ComponentId::new(),
-        },
+        ToolBindingOwner::Declaration,
         AccountId::new(),
     );
-    activation.registered_tool.provision.plugins = tool_plugins;
+    activation.registered_tool.configuration.provision.plugins = tool_plugins;
     let binding = &activation.binding;
     let definition = &activation.registered_tool.definition;
     let occurrences = middleware_plugins
@@ -2409,6 +2407,7 @@ fn standalone_metadata(
     metadata.canonical_key = None;
     metadata.standalone_tool = Some(Box::new(
         golem_common::model::oplog::StandaloneToolInvocation {
+            consumer: crate::test_tools::consumer_identity(metadata.environment_id),
             tool_name: activation.binding.tool_name.clone(),
             command_path: vec![],
             invocation_id: InvocationId::new(),
@@ -2522,11 +2521,16 @@ async fn standalone_sends_tool_then_middleware_installations_without_metadata() 
 }
 
 #[test]
-async fn standalone_reconstructed_new_batches_keep_activation_despite_current_metadata_changes() {
+async fn standalone_reconstructed_batches_keep_installation_config_and_order() {
     for removed in [false, true] {
-        let plugin = named_processor("pinned");
-        let grant = plugin.installation_id;
-        let metadata = standalone_metadata(vec![plugin.clone()], vec![]);
+        let first = named_processor("first pinned installation");
+        let mut second = first.clone();
+        second.installation_id = PluginInstallationId::new();
+        second.installation_name = "second".into();
+        second
+            .parameters
+            .insert("descriptor".into(), "second pinned installation".into());
+        let metadata = standalone_metadata(vec![first.clone(), second.clone()], vec![]);
         let inner = Arc::new(InMemoryOplog::new());
         let processor = Arc::new(RecordingOplogProcessorPlugin::new());
         let mut state = standalone_state(
@@ -2551,17 +2555,18 @@ async fn standalone_reconstructed_new_batches_keep_activation_despite_current_me
         .unwrap()
         .unwrap();
         assert_eq!(
-            metadata.last_known_status.oplog_processor_checkpoints[&grant].confirmed_up_to,
+            metadata.last_known_status.oplog_processor_checkpoints[&first.installation_id]
+                .confirmed_up_to,
             OplogIndex::INITIAL
         );
         drop(state);
         let mut current = FakeComponentService::empty();
         if !removed {
-            let mut changed = plugin.clone();
+            let mut changed = first.clone();
             changed
                 .parameters
                 .insert("descriptor".into(), "current, not pinned".into());
-            current.installed_plugins = vec![changed];
+            current.installed_plugins = vec![second.clone(), changed];
         }
         let current = Arc::new(current);
         let status = read_only_lock::arc_swap::ReadOnlyView::new(Arc::new(
@@ -2583,14 +2588,22 @@ async fn standalone_reconstructed_new_batches_keep_activation_despite_current_me
         recovered.commit(CommitLevel::Always).await.unwrap();
         recovered.tick().await;
         let sends = processor.sends().await;
-        assert_eq!(sends.len(), 2);
-        assert_eq!(sends[1].plugin, plugin);
-        assert_eq!(sends[1].target_agent_id, sends[0].target_agent_id);
-        assert_eq!(sends[1].initial_oplog_index, OplogIndex::INITIAL.next());
-        assert!(matches!(
-            sends[1].entries.last(),
-            Some(OplogEntry::GrowMemory { delta: 2, .. })
-        ));
+        assert_eq!(sends.len(), 4);
+        for (offset, plugin) in [first, second].into_iter().enumerate() {
+            let original = &sends[offset];
+            let reconstructed = &sends[offset + 2];
+            assert_eq!(original.plugin, plugin);
+            assert_eq!(reconstructed.plugin, plugin);
+            assert_eq!(reconstructed.target_agent_id, original.target_agent_id);
+            assert_eq!(
+                reconstructed.initial_oplog_index,
+                OplogIndex::INITIAL.next()
+            );
+            assert!(matches!(
+                reconstructed.entries.last(),
+                Some(OplogEntry::GrowMemory { delta: 2, .. })
+            ));
+        }
         assert_eq!(current.metadata_calls.load(Ordering::Relaxed), 0);
     }
 }
@@ -2635,6 +2648,7 @@ async fn standalone_inflight_checkpoint_snapshot_overrides_changed_activation() 
             .unwrap()
             .activation
             .registered_tool
+            .configuration
             .provision
             .plugins[0]
             .parameters
@@ -2755,6 +2769,7 @@ async fn a_processor_batch_holds_no_user_claims_and_the_stored_oplog_keeps_them(
         authenticated_at: Timestamp::now_utc(),
     }));
     let report = OplogEntry::AgentInvocationStarted {
+        ancestors: Default::default(),
         timestamp: Timestamp::now_utc(),
         invocation_id: uuid::Uuid::from_u128(0x1).into(),
         operation: Box::new(

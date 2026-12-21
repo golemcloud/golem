@@ -46,9 +46,15 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                 .agent_type_provision_config()
                 .map(|c| c.env.clone())
                 .unwrap_or_default(),
-            golem_common::model::agent::ResolvedOwnerContext::ComponentBaseline
-            | golem_common::model::agent::ResolvedOwnerContext::OplogProcessor => self
-                .owner_component_metadata()
+            golem_common::model::agent::ResolvedOwnerContext::StandaloneTool(pin) => pin
+                .activation
+                .registered_tool
+                .configuration
+                .provision
+                .env
+                .clone(),
+            golem_common::model::agent::ResolvedOwnerContext::OplogProcessor => self
+                .require_owner_component_metadata()?
                 .metadata
                 .component_provision_config()
                 .env
@@ -64,7 +70,8 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             &self.owned_agent_id.agent_id,
             worker_metadata.canonical_key.as_deref(),
             &worker_metadata.agent_type_name,
-            self.owner_component_metadata().revision,
+            self.owner_component_metadata()
+                .map(|component| component.revision),
         );
 
         Ok(env)
@@ -75,7 +82,19 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
     /// in this Store. The overlay comes from the invocation's starter, not from the owner, so it
     /// is not filtered; it never replaces a Golem variable. The primary Store has no overlay.
     fn build_filtered_environment(&self) -> wasmtime::Result<FilteredEnvironment> {
-        let owner = agent_owner(self);
+        if matches!(
+            self.owner_context(),
+            golem_common::model::agent::ResolvedOwnerContext::StandaloneTool(_)
+        ) {
+            // A standalone declaration has no hosting agent environment to borrow. Its
+            // environment is the provisioning pinned when the invocation was accepted.
+            let mut environment = self.build_unfiltered_environment()?;
+            if let Some(scope) = self.entity_invocation_scope() {
+                AgentConfig::apply_env_overlay(&mut environment, scope.env_overlay());
+            }
+            return Ok((environment, Vec::new()));
+        }
+        let owner = agent_owner(self)?;
         let environment = self
             .build_unfiltered_environment()?
             .into_iter()

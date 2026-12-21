@@ -24,12 +24,14 @@ mod gol40_chunk_g_environment_resolution_acceptance;
 mod invocation_context;
 mod invocations;
 mod metrics_catalog;
+mod oplog_diff;
 mod otlp_plugin;
 mod owner_environment_resolution;
 mod permissions;
 mod plugins;
 mod quota;
 mod rich_types;
+mod timeline;
 mod worker;
 
 #[cfg(unix)]
@@ -39,7 +41,7 @@ mod platform;
 #[path = "platform/non_unix.rs"]
 mod platform;
 
-use golem_common::tracing::{TracingConfig, init_tracing_with_default_debug_env_filter};
+use golem_service_support::tracing::{TracingConfig, init_tracing_with_default_debug_env_filter};
 #[allow(unused_imports)]
 use golem_test_framework::config::WorkerExecutorClusterControl;
 use golem_test_framework::config::{

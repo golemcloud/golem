@@ -41,6 +41,11 @@ pub trait DurableStreamAgent {
     #[endpoint(put = "/trapped-output")]
     fn trapped_output(&self, input: AgentStream<String>) -> AgentStream<String>;
 
+    /// Forwards the output of `trapped_output` on a sibling agent, which traps, and reads its own
+    /// input until the input ends or fails. The invocation itself completes.
+    #[endpoint(put = "/forwarded-trap")]
+    async fn forwarded_trap(&self, input: AgentStream<String>) -> AgentStream<String>;
+
     #[endpoint(put = "/delayed-output/{handle_delay_ms}?delay_ms={delay_ms}")]
     async fn delayed_output(&self, handle_delay_ms: u64, delay_ms: u64) -> AgentStream<String>;
 
@@ -164,6 +169,21 @@ impl DurableStreamAgent for DurableStreamAgentImpl {
             panic!("durable stream producer trap");
         });
         stream
+    }
+
+    async fn forwarded_trap(&self, mut input: AgentStream<String>) -> AgentStream<String> {
+        let (mut writer, callee_input) = AgentStream::new();
+        spawn_local(async move {
+            let _ = writer.write_one("trap".to_string()).await;
+            let _ = writer.close().await;
+        });
+        spawn_local(async move {
+            while let Some(Ok(_)) = input.next().await {}
+        });
+        let callee = format!("{}-callee", golem_rust::agentic::get_agent_id().uuid);
+        DurableStreamAgentClient::upsert(callee)
+            .trapped_output(callee_input)
+            .await
     }
 
     async fn delayed_output(&self, handle_delay_ms: u64, delay_ms: u64) -> AgentStream<String> {

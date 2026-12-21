@@ -4,7 +4,7 @@
     reason = "acceptance fixture metadata is fixed and validated"
 )]
 use bash_shell::commands::{
-    CommandDescriptor, CommandFuture, CommandInvoker, CommandOutput, PreparedCommand,
+    CommandDescriptor, CommandFuture, CommandInvoker, CommandOutput, OutputWriter, PreparedCommand,
 };
 use brush_core::builtins::{ContentOptions, ContentType, SimpleCommand};
 use brush_core::commands::ExecutionContext;
@@ -100,9 +100,14 @@ impl PreparedCommand for Prepared {
     fn takes_stdin(&self) -> bool {
         self.0 == "input"
     }
-    fn invoke(&self, stdin: Option<Vec<u8>>) -> CommandFuture<'_> {
+    fn invoke<'a>(
+        &'a self,
+        stdin: Option<Vec<u8>>,
+        _: OutputWriter<'a>,
+        _: OutputWriter<'a>,
+    ) -> CommandFuture<'a> {
         Box::pin(async move {
-            match self.0.as_str() {
+            Ok(match self.0.as_str() {
                 "delay" => {
                     ACTIVE.fetch_add(1, Ordering::SeqCst);
                     let _pending = PendingCall;
@@ -135,7 +140,7 @@ impl PreparedCommand for Prepared {
                     ..Default::default()
                 },
                 _ => unreachable!("command validated during preparation"),
-            }
+            })
         })
     }
 }

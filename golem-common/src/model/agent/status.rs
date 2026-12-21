@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use desert_rust::{
@@ -41,7 +41,7 @@ use crate::model::{
 
 #[derive(Clone, Debug, PartialEq, BinaryCodec)]
 pub struct AgentMetadata {
-    pub component_id: crate::model::component::ComponentId,
+    pub component_id: Option<crate::model::component::ComponentId>,
     pub agent_type_name: Option<crate::model::agent::AgentTypeName>,
     pub canonical_key: Option<String>,
     /// The canonical constructor parameter text of a component agent, without its type name.
@@ -172,6 +172,7 @@ impl AgentFilter {
     }
 }
 pub const DEFAULT_RECENT_INVOCATION_RESULTS_CAPACITY: usize = 1024;
+pub const DEFAULT_RECENT_FINISHED_TARGETS_CAPACITY: usize = 128;
 // Four probes keep the false-positive rate below 2% through 100 times the default exact capacity.
 pub const DEFAULT_INVOCATION_RESULT_BLOOM_BITS: usize = 1 << 20;
 pub const DEFAULT_INVOCATION_RESULT_BLOOM_HASHES: u8 = 4;
@@ -946,6 +947,163 @@ pub struct UsableAutomaticSnapshot {
     pub bootstrap: Option<OplogRegion>,
 }
 
+/// Whether a webhook accepts requests.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, BinaryCodec)]
+pub enum WebhookState {
+    Open,
+    /// A one-shot webhook that accepted its request.
+    Used,
+    Closed,
+}
+
+/// A webhook of the owner, folded from its oplog.
+#[derive(Clone, Debug, PartialEq, BinaryCodec)]
+#[desert(evolution())]
+pub struct WebhookRecord {
+    pub kind: crate::model::webhook::WebhookKind,
+    pub options: crate::model::webhook::WebhookOptions,
+    pub state: WebhookState,
+    /// The accepted requests whose delivery has not buffered them.
+    pub pending_count: u64,
+    /// The bytes of those requests ([`crate::model::webhook::WebhookRequest::size_bytes`]).
+    pub pending_bytes: u64,
+    /// While the gate is closed, the next delivery of the webhook stays pending.
+    pub gate_open: bool,
+    /// The queued requests that Golem removed because they outlived the age bound.
+    pub removed_by_age: u64,
+    /// The requests that Golem removed after their reruns exhausted the retry policy.
+    pub removed_after_failure: u64,
+}
+
+/// Whether a promise still accepts a value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, BinaryCodec)]
+pub enum PromiseState {
+    Open,
+    /// The `PromiseCompleted` entry of the first send.
+    Sent(OplogIndex),
+}
+
+/// A promise of the owner, folded from its oplog.
+#[derive(Clone, Debug, PartialEq, BinaryCodec)]
+#[desert(evolution())]
+pub struct PromiseRecord {
+    /// The `PromiseCreated` entry, which holds the schema of the value.
+    pub schema_entry: OplogIndex,
+    pub state: PromiseState,
+    /// The invocation that created the promise. The promise belongs to the owner and stays
+    /// open after this invocation ends.
+    pub creating_invocation_id: InvocationId,
+}
+
+/// A webhook delivery whose request counts against the queued bounds of its webhook.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, BinaryCodec)]
+#[desert(evolution())]
+pub struct QueuedWebhookDelivery {
+    pub webhook_number: u64,
+    pub request_bytes: u64,
+}
+
+/// A webhook or a promise that takes no more sends. A promise finishes at its first send. A
+/// webhook finishes when it is closed or used and no delivery of it is queued.
+#[derive(Clone, Debug, PartialEq, BinaryCodec)]
+pub enum FinishedTarget {
+    Webhook(WebhookRecord),
+    Promise(PromiseRecord),
+}
+
+/// A finished webhook or promise of the owner, with the entry that finished it.
+#[derive(Clone, Debug, PartialEq, BinaryCodec)]
+#[desert(evolution())]
+pub struct FinishedTargetRecord {
+    pub number: u64,
+    pub finished_at: OplogIndex,
+    pub target: FinishedTarget,
+}
+
+/// The webhooks and promises of the owner that finished most recently, in the order of the
+/// entries that finished them. Above the capacity, the oldest record leaves the set.
+#[derive(Clone, Debug, PartialEq, BinaryCodec)]
+#[desert(evolution())]
+pub struct FinishedTargets {
+    recent: VecDeque<FinishedTargetRecord>,
+    capacity: usize,
+    /// Whether a record left the set because of the capacity.
+    evicted: bool,
+}
+
+impl FinishedTargets {
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            recent: VecDeque::new(),
+            capacity,
+            evicted: false,
+        }
+    }
+
+    pub fn get(&self, number: u64) -> Option<&FinishedTargetRecord> {
+        self.recent.iter().find(|record| record.number == number)
+    }
+
+    /// Adds the target `number`, which the entry `finished_at` finished. With `evicts`, the
+    /// oldest record leaves the set when it is full.
+    pub fn insert(
+        &mut self,
+        number: u64,
+        finished_at: OplogIndex,
+        target: FinishedTarget,
+        evicts: bool,
+    ) {
+        self.recent.push_back(FinishedTargetRecord {
+            number,
+            finished_at,
+            target,
+        });
+        while evicts && self.recent.len() > self.capacity {
+            self.recent.pop_front();
+            self.evicted = true;
+        }
+    }
+
+    /// Closes the finished webhook `number` when the set holds it: a used one-shot webhook can
+    /// be closed after its delivery.
+    pub fn close_webhook(&mut self, number: u64) {
+        if let Some(FinishedTargetRecord {
+            target: FinishedTarget::Webhook(webhook),
+            ..
+        }) = self
+            .recent
+            .iter_mut()
+            .find(|record| record.number == number)
+        {
+            webhook.state = WebhookState::Closed;
+        }
+    }
+
+    /// Whether a record left the set because of the capacity. Only then can a number below the
+    /// next number belong to a finished target that the set does not hold.
+    pub fn evicted(&self) -> bool {
+        self.evicted
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &FinishedTargetRecord> {
+        self.recent.iter()
+    }
+
+    pub fn len(&self) -> usize {
+        self.recent.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.recent.is_empty()
+    }
+}
+
+impl Default for FinishedTargets {
+    fn default() -> Self {
+        Self::new(DEFAULT_RECENT_FINISHED_TARGETS_CAPACITY)
+    }
+}
+
 /// Contains status information about a worker according to a given oplog index.
 ///
 /// This status is just cached information, all fields must be computable by the oplog alone.
@@ -954,6 +1112,8 @@ pub struct UsableAutomaticSnapshot {
 #[derive(Clone, Debug, PartialEq, BinaryCodec)]
 #[desert(evolution())]
 pub struct AgentStatusRecord {
+    /// The agent's own ID, from its `Create` entry. `None` before the `Create` entry is folded.
+    pub agent_id: Option<crate::model::AgentId>,
     pub status: AgentStatus,
     pub last_error_kind: Option<crate::base_model::oplog::OplogErrorKind>,
     /// The time of the entry that established the current failed or exited state, including
@@ -961,6 +1121,9 @@ pub struct AgentStatusRecord {
     pub terminal_failure_at: Option<Timestamp>,
     /// The oplog index of the entry identified by `terminal_failure_at`.
     pub terminal_failure_index: Option<OplogIndex>,
+    /// The oplog index of the `Suspend` entry that established the current suspended state.
+    /// Cleared when execution leaves that state.
+    pub suspend_index: Option<OplogIndex>,
     pub skipped_regions: DeletedRegions,
     pub overridden_retry_config: Option<RetryConfig>,
     pub pending_invocations: Vec<PendingInvocationRef>,
@@ -1003,6 +1166,20 @@ pub struct AgentStatusRecord {
     /// A registration recorded after a result position that the invocation results still hold is
     /// not added: the waiter learns the result from its registration.
     pub rpc_waiters: HashMap<InvocationId, Vec<RpcWaiter>>,
+    /// The owner's open webhooks, and its closed or used webhooks with a queued delivery, by
+    /// number.
+    pub webhooks: BTreeMap<u64, WebhookRecord>,
+    /// The owner's open promises, by number.
+    pub promises: BTreeMap<u64, PromiseRecord>,
+    /// The webhook deliveries whose request is still queued or not yet buffered, by invocation.
+    pub webhook_deliveries: BTreeMap<InvocationId, QueuedWebhookDelivery>,
+    /// The webhooks and promises that finished most recently.
+    pub finished_targets: FinishedTargets,
+    /// The `PromiseCompleted` entry of the latest first send to a promise.
+    pub latest_promise_send: Option<OplogIndex>,
+    /// The number of the next webhook or promise of the owner. `None` once the owner has used
+    /// the number `u64::MAX`: no number is ever given to a second webhook or promise.
+    pub next_webhook_or_promise_number: Option<u64>,
     /// The last invocation cancelled again while it was neither pending nor running. A rejection
     /// `Error` that follows it in a later fold does not replace its earlier cancellation.
     pub withdrawn_again: Option<InvocationId>,
@@ -1068,10 +1245,12 @@ pub struct AgentStatusRecord {
 impl Default for AgentStatusRecord {
     fn default() -> Self {
         AgentStatusRecord {
+            agent_id: None,
             status: AgentStatus::Idle,
             last_error_kind: None,
             terminal_failure_at: None,
             terminal_failure_index: None,
+            suspend_index: None,
             skipped_regions: DeletedRegions::new(),
             overridden_retry_config: None,
             pending_invocations: Vec::new(),
@@ -1094,6 +1273,12 @@ impl Default for AgentStatusRecord {
             pending_durable_stream_cancellations: HashMap::new(),
             running: RunningInvocations::default(),
             rpc_waiters: HashMap::new(),
+            webhooks: BTreeMap::new(),
+            promises: BTreeMap::new(),
+            webhook_deliveries: BTreeMap::new(),
+            finished_targets: FinishedTargets::default(),
+            latest_promise_send: None,
+            next_webhook_or_promise_number: Some(0),
             withdrawn_again: None,
             component_revision: ComponentRevision::INITIAL,
             component_size: 0,
@@ -1479,95 +1664,6 @@ impl DurableStreamSessionStatus {
 
 pub const DURABLE_STREAM_SESSION_RECENT_CAPACITY: usize = 128;
 
-#[derive(Clone, Debug, PartialEq, Eq, BinaryCodec)]
-pub enum DurableStreamPublicBinding {
-    Live {
-        session_key: InvocationId,
-        expiry_policy: crate::model::durable_stream::StreamSessionExpiryPolicy,
-        expiry_deadline_millis: Option<u64>,
-    },
-    Retired {
-        session_key: InvocationId,
-    },
-}
-
-impl DurableStreamPublicBinding {
-    pub fn fold(
-        current: Option<&Self>,
-        record: &crate::model::durable_stream::StreamSessionRecord,
-    ) -> Option<Self> {
-        use crate::model::durable_stream::StreamSessionRecord;
-
-        match record {
-            StreamSessionRecord::Attached(record) => match current {
-                None => Some(Self::Live {
-                    session_key: record.session_key,
-                    expiry_policy: record.acceptance.expiry_policy,
-                    expiry_deadline_millis: record.acceptance.expiry_deadline_millis,
-                }),
-                Some(Self::Retired { session_key }) if session_key != &record.session_key => {
-                    Some(Self::Live {
-                        session_key: record.session_key,
-                        expiry_policy: record.acceptance.expiry_policy,
-                        expiry_deadline_millis: record.acceptance.expiry_deadline_millis,
-                    })
-                }
-                Some(current) => Some(current.clone()),
-            },
-            StreamSessionRecord::ExportForkInitialized(record) => match current {
-                None => Some(Self::Live {
-                    session_key: record.session_key,
-                    expiry_policy: record.expiry_policy,
-                    expiry_deadline_millis: record.expiry_deadline_millis,
-                }),
-                Some(Self::Retired { session_key }) if session_key != &record.session_key => {
-                    Some(Self::Live {
-                        session_key: record.session_key,
-                        expiry_policy: record.expiry_policy,
-                        expiry_deadline_millis: record.expiry_deadline_millis,
-                    })
-                }
-                Some(current) => Some(current.clone()),
-            },
-            StreamSessionRecord::ExpiryRefreshed(record) => match current {
-                Some(Self::Live {
-                    session_key,
-                    expiry_policy,
-                    expiry_deadline_millis: Some(deadline),
-                }) if session_key == &record.session_key
-                    && *deadline == record.expected_deadline_millis
-                    && matches!(
-                        expiry_policy,
-                        crate::model::durable_stream::StreamSessionExpiryPolicy::Sliding { .. }
-                    ) =>
-                {
-                    Some(Self::Live {
-                        session_key: record.session_key,
-                        expiry_policy: *expiry_policy,
-                        expiry_deadline_millis: Some(record.deadline_millis),
-                    })
-                }
-                _ => current.cloned(),
-            },
-            StreamSessionRecord::Expired(record) => match current {
-                Some(Self::Live {
-                    session_key,
-                    expiry_deadline_millis: Some(deadline),
-                    ..
-                }) if session_key == &record.session_key
-                    && *deadline == record.expected_deadline_millis =>
-                {
-                    Some(Self::Retired {
-                        session_key: record.session_key,
-                    })
-                }
-                _ => current.cloned(),
-            },
-            _ => current.cloned(),
-        }
-    }
-}
-
 /// An oplog-derived index of unfinished sessions and a bounded set of recent completions.
 /// Values contain only oplog indices; canonical invocation and result payloads remain in the oplog.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -1772,6 +1868,27 @@ impl AgentStatusRecord {
             .iter()
             .any(|pending| pending.is_due(now))
             || !self.pending_updates.is_empty()
+    }
+
+    /// Whether the agent has pending work that a recovery after a shard assignment starts it
+    /// for. A suspended agent is started for a promise value sent after its `Suspend` entry,
+    /// because the start that the send requested can be lost after the commit. A failed or
+    /// exited agent is not started for a webhook delivery that it keeps. The delivery stays
+    /// pending until the agent can run again, for example after a revert.
+    pub fn has_pending_work_to_recover(&self, now: Timestamp) -> bool {
+        if !matches!(self.status, AgentStatus::Failed | AgentStatus::Exited) {
+            return self.has_pending_work(now)
+                || self.suspend_index.is_some_and(|suspended_at| {
+                    self.latest_promise_send
+                        .is_some_and(|sent_at| sent_at > suspended_at)
+                });
+        }
+        self.pending_invocations.iter().any(|pending| {
+            pending.is_due(now)
+                && !pending
+                    .idempotency_key
+                    .is_some_and(|key| self.webhook_deliveries.contains_key(&key))
+        }) || !self.pending_updates.is_empty()
     }
 }
 

@@ -35,7 +35,7 @@ fn redis_is_rejected_for_durable_storage_but_accepted_for_the_cache() {
         jail.create_dir("config")?;
         let redis = json!({
             "type": "Redis",
-            "config": toml::Value::try_from(golem_common::config::RedisConfig::default()).unwrap(),
+            "config": toml::Value::try_from(golem_service_support::config::RedisConfig::default()).unwrap(),
         });
         [
             json!({"key_value_storage": redis}),
@@ -62,7 +62,7 @@ fn redis_is_rejected_for_durable_storage_but_accepted_for_the_cache() {
         })?;
 
         [
-            json!({"type": "Redis", "config": toml::Value::try_from(golem_common::config::RedisConfig {
+            json!({"type": "Redis", "config": toml::Value::try_from(golem_service_support::config::RedisConfig {
                 host: "cache.example.com".into(),
                 port: 6391,
                 ..Default::default()
@@ -275,7 +275,7 @@ fn config_accepts_separate_s3_snapshot_buckets() {
 
 #[test]
 fn default_and_example_configs_are_valid() {
-    use golem_common::config::HasConfigExamples;
+    use golem_service_support::config::HasConfigExamples;
 
     GolemConfig::default().validate().unwrap();
     for (name, config) in GolemConfig::examples() {

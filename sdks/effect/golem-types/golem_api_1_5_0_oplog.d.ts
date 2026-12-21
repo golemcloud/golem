@@ -12,7 +12,9 @@ declare module 'golem:api/oplog@1.5.0' {
    * Enriches raw oplog entries into public oplog entries by resolving oplog payloads
    * and augmenting entries with component metadata and attribution. The attribution can read
    * the `start` entries of the entity invocations that own an entry, also when they are not
-   * in `entries`, so the oplog grant of the caller must cover them.
+   * in `entries`, so the oplog grant of the caller must cover them. The call fails with the
+   * error `the agent of the oplog read was not found` when the agent was deleted, or deleted
+   * and created again under the same ID, after the grant check of the call.
    * @throws string
    */
   export function enrichOplogEntries(environmentId: EnvironmentId, agentId: AgentId, entries: [OplogIndex, OplogEntry][], componentRevision: ComponentRevision): AttributedPublicOplogEntry[];
@@ -21,7 +23,9 @@ declare module 'golem:api/oplog@1.5.0' {
     /**
      * A batch is refused with `permission-denied` when the oplog grant of the caller does
      * not cover an entry that the batch reads, also a `start` entry outside the batch that
-     * the attribution of an entry reads.
+     * the attribution of an entry reads. A batch fails with `agent-not-found` when the
+     * agent does not exist, or when it is another incarnation than the one that the first
+     * batch read.
      * @throws OplogReadError
      */
     getNext(): AttributedPublicOplogEntry[] | undefined;
@@ -29,7 +33,8 @@ declare module 'golem:api/oplog@1.5.0' {
   export class SearchOplog {
     constructor(agentId: AgentId, text: string);
     /**
-     * A batch is refused with `permission-denied` like a batch of `get-oplog`.
+     * A batch is refused with `permission-denied`, and fails with `agent-not-found`, like a
+     * batch of `get-oplog`.
      * @throws OplogReadError
      */
     getNext(): [OplogIndex, AttributedPublicOplogEntry][] | undefined;
@@ -37,6 +42,7 @@ declare module 'golem:api/oplog@1.5.0' {
   export type Datetime = wasiClocks030SystemClock.Instant;
   export type AccountId = golemCore200Types.AccountId;
   export type CardId = golemCore200Types.CardId;
+  export type SchemaGraph = golemCore200Types.SchemaGraph;
   export type SchemaValueTree = golemCore200Types.SchemaValueTree;
   export type TypedSchemaValue = golemCore200Types.TypedSchemaValue;
   export type ToolRpcError = golemCore200Types.ToolRpcError;
@@ -327,6 +333,13 @@ declare module 'golem:api/oplog@1.5.0' {
     invocationId: Uuid;
     error: string;
     startIndex: OplogIndex;
+    /**
+     * The error was recorded at the export's return: the invocation's background work
+     * drains after this entry, and an `agent-invocation-settled` entry closes the invocation.
+     * When false, this entry closes the invocation, unless an entity body recorded it: such
+     * an entry ends only that entity body.
+     */
+    awaitsSettlement: boolean;
   };
   export type AgentInvocationSettledParameters = {
     timestamp: Datetime;
@@ -632,6 +645,32 @@ declare module 'golem:api/oplog@1.5.0' {
     invocationContext: SpanData[][];
     caller: PublicCaller;
   };
+  /**
+   * A header of a request that a webhook accepted
+   */
+  export type WebhookHeader = {
+    name: string;
+    value: Uint8Array;
+  };
+  /**
+   * A request that a webhook accepted
+   */
+  export type WebhookRequest = {
+    method: string;
+    headers: WebhookHeader[];
+    body: Uint8Array;
+  };
+  /**
+   * The delivery of a request that a webhook accepted
+   */
+  export type WebhookDeliveryParameters = {
+    invocationId: Uuid;
+    webhookNumber: bigint;
+    acceptedAt: Datetime;
+    request: WebhookRequest;
+    /** The provenance of the sender */
+    caller: PublicCaller;
+  };
   export type ToolInvocationResult = {
     result?: TypedSchemaValue;
   };
@@ -823,6 +862,8 @@ declare module 'golem:api/oplog@1.5.0' {
   };
   export type LogParameters = {
     timestamp: Datetime;
+    /** The invocation that wrote the line; absent for a line written outside any invocation, such as in a snapshot save or load hook or in oplog processing. */
+    invocationId?: Uuid;
     level: LogLevel;
     context: string;
     message: string;
@@ -851,11 +892,6 @@ declare module 'golem:api/oplog@1.5.0' {
     /** Who requested the revert */
     requester: PublicCaller;
   };
-  export type InterruptedParameters = {
-    timestamp: Datetime;
-    /** Who asked for the interrupt; none for an internal interrupt */
-    requester?: PublicCaller;
-  };
   export type ResumedParameters = {
     timestamp: Datetime;
     /**
@@ -878,11 +914,17 @@ declare module 'golem:api/oplog@1.5.0' {
     timestamp: Datetime;
     requester: PublicCaller;
   };
+  /**
+   * Why the owner removed a pending invocation without running it
+   */
+  export type PendingInvocationRemovalReason = "age" | "failed";
   export type CancelPendingInvocationParameters = {
     timestamp: Datetime;
     invocationId: Uuid;
     /** Who asked for the cancel; none for internal cleanup */
     requester?: PublicCaller;
+    /** None for an ordinary cancellation or rejection */
+    removalReason?: PendingInvocationRemovalReason;
   };
   export type BeginRemoteTransactionParameters = {
     timestamp: Datetime;
@@ -928,12 +970,10 @@ declare module 'golem:api/oplog@1.5.0' {
   {
     tag: 'manual-update'
     val: ManualUpdateParameters
-  };
-  export type AgentInvocationStartedParameters = {
-    timestamp: Datetime;
-    invocationId: Uuid;
-    invocation: AgentInvocation;
-    walletPin: PublicInvocationWalletPin;
+  } |
+  {
+    tag: 'webhook-delivery'
+    val: WebhookDeliveryParameters
   };
   export type SaveSnapshotResultParameters = {
     snapshot: SnapshotData;
@@ -973,11 +1013,12 @@ declare module 'golem:api/oplog@1.5.0' {
     methodName?: string;
     consumedFuel: bigint;
     componentRevision: bigint;
-  };
-  export type PendingAgentInvocationParameters = {
-    timestamp: Datetime;
-    invocation: AgentInvocation;
-    notBefore?: Datetime;
+    /**
+     * The result was recorded at the export's return: the invocation's background work
+     * drains after this entry, and an `agent-invocation-settled` entry closes the invocation.
+     * When false, this entry closes the invocation.
+     */
+    awaitsSettlement: boolean;
   };
   export type SnapshotParameters = {
     timestamp: Datetime;
@@ -1303,6 +1344,14 @@ declare module 'golem:api/oplog@1.5.0' {
     commandPath: string[];
   };
   /**
+   * The webhook delivery that a request runs
+   */
+  export type RawWebhookDeliveryOperation = {
+    webhookNumber: bigint;
+    /** The size of the request, for the pending accounting of the webhook */
+    requestBytes: bigint;
+  };
+  /**
    * What an accepted request runs. The request entries store it next to the payload, which
    * does not repeat it.
    */
@@ -1330,6 +1379,45 @@ declare module 'golem:api/oplog@1.5.0' {
   } |
   {
     tag: 'process-oplog-entries'
+  } |
+  {
+    tag: 'webhook-delivery'
+    val: RawWebhookDeliveryOperation
+  };
+  /**
+   * One invocation that a call descends from, on the agent it runs on.
+   */
+  export type AncestorInvocation =
+  /** An agent or constructor invocation. */
+  {
+    tag: 'invocation'
+    val: Uuid
+  } |
+  /** A snapshot save, a snapshot load or one of their hooks. */
+  {
+    tag: 'agent-work'
+  };
+  /**
+   * The invocations on one agent that an invocation descends from.
+   */
+  export type AgentAncestors = {
+    agentId: AgentId;
+    invocations: AncestorInvocation[];
+  };
+  export type AgentInvocationStartedParameters = {
+    timestamp: Datetime;
+    invocationId: Uuid;
+    invocation: AgentInvocation;
+    walletPin: PublicInvocationWalletPin;
+    /** The call-tree ancestry of the invocation, by agent. */
+    ancestors: AgentAncestors[];
+  };
+  export type PendingAgentInvocationParameters = {
+    timestamp: Datetime;
+    invocation: AgentInvocation;
+    notBefore?: Datetime;
+    /** The call-tree ancestry of the invocation, by agent. */
+    ancestors: AgentAncestors[];
   };
   export type RawAgentInvocationStartedParameters = {
     timestamp: Datetime;
@@ -1340,6 +1428,8 @@ declare module 'golem:api/oplog@1.5.0' {
     traceStates: string[];
     invocationContext: SpanData[];
     walletPin: RawInvocationWalletPin;
+    /** The call-tree ancestry of the invocation, by agent. */
+    ancestors: AgentAncestors[];
   };
   export type FinishedResult =
   {
@@ -1364,12 +1454,25 @@ declare module 'golem:api/oplog@1.5.0' {
     methodName?: string;
     consumedFuel: bigint;
     componentRevision: bigint;
+    /**
+     * The result was recorded at the export's return: the invocation's background work
+     * drains after this entry, and an `agent-invocation-settled` entry closes the invocation.
+     * When false, this entry closes the invocation.
+     */
+    awaitsSettlement: boolean;
   };
   export type RawAgentInvocationFailedParameters = {
     timestamp: Datetime;
     invocationId: Uuid;
     error: WorkerError;
     startIndex: OplogIndex;
+    /**
+     * The error was recorded at the export's return: the invocation's background work
+     * drains after this entry, and an `agent-invocation-settled` entry closes the invocation.
+     * When false, this entry closes the invocation, unless an entity body recorded it: such
+     * an entry ends only that entity body.
+     */
+    awaitsSettlement: boolean;
   };
   export type RawAgentInvocationSettledParameters = {
     timestamp: Datetime;
@@ -1399,6 +1502,10 @@ declare module 'golem:api/oplog@1.5.0' {
     traceId: string;
     traceStates: string[];
     invocationContext: SpanData[];
+    /** The call-tree ancestry of the invocation, by agent. */
+    ancestors: AgentAncestors[];
+    /** Whether the caller waits for the result. A trigger does not. */
+    callerWaits: boolean;
   };
   export type RawSnapshotAssistedAutomaticUpdate = {
     targetRevision: ComponentRevision;
@@ -1470,6 +1577,17 @@ declare module 'golem:api/oplog@1.5.0' {
     id: AgentResourceId;
     resourceTypeId: ResourceTypeId;
   };
+  export type RawLogParameters = {
+    timestamp: Datetime;
+    /** The entity `start` that encloses the writer. */
+    parentStartIndex?: OplogIndex;
+    /** The `agent-invocation-started` of the agent invocation that wrote the line with no enclosing entity `start`. */
+    invocation?: OplogIndex;
+    level: LogLevel;
+    context: string;
+    message: string;
+    traceContext?: LogTraceContext;
+  };
   export type RawActivatePluginParameters = {
     timestamp: Datetime;
     installationId: PluginInstallationId;
@@ -1492,14 +1610,6 @@ declare module 'golem:api/oplog@1.5.0' {
     restoredRevision: ComponentRevision;
     /** Who requested the revert, in the oplog's binary encoding of a caller */
     requester: Uint8Array;
-  };
-  export type RawInterruptedParameters = {
-    timestamp: Datetime;
-    /**
-     * Who asked for the interrupt, in the oplog's binary encoding of a caller; none for an
-     * internal interrupt
-     */
-    requester?: Uint8Array;
   };
   export type RawResumedParameters = {
     timestamp: Datetime;
@@ -1527,6 +1637,8 @@ declare module 'golem:api/oplog@1.5.0' {
      * cleanup
      */
     requester?: Uint8Array;
+    /** None for an ordinary cancellation or rejection */
+    removalReason?: PendingInvocationRemovalReason;
   };
   export type RawBeginRemoteTransactionParameters = {
     timestamp: Datetime;
@@ -1560,6 +1672,63 @@ declare module 'golem:api/oplog@1.5.0' {
   export type SecretStandInCreatedParameters = {
     timestamp: Datetime;
     secret: string;
+  };
+  export type WebhookKind = "one-shot" | "multishot";
+  export type WebhookOptions = {
+    /** The HTTP methods that the webhook accepts */
+    methods: string[];
+    maxBodyBytes: bigint;
+    /** How many accepted requests the webhook keeps pending */
+    bufferedCount: bigint;
+  };
+  export type RawWebhookCreatedParameters = {
+    timestamp: Datetime;
+    number: bigint;
+    kind: WebhookKind;
+    options: WebhookOptions;
+    /** The serialized card that gives the creator `send` on the webhook */
+    creationCard?: Uint8Array;
+  };
+  export type WebhookCreatedParameters = {
+    timestamp: Datetime;
+    number: bigint;
+    kind: WebhookKind;
+    options: WebhookOptions;
+    creationCardId?: CardId;
+  };
+  export type RawPromiseCreatedParameters = {
+    timestamp: Datetime;
+    number: bigint;
+    schema: OplogPayload;
+    creatingInvocationId: Uuid;
+    /** The serialized card that gives the creator `send` on the promise */
+    creationCard?: Uint8Array;
+  };
+  export type PromiseCreatedParameters = {
+    timestamp: Datetime;
+    number: bigint;
+    schema: SchemaGraph;
+    creatingInvocationId: Uuid;
+    creationCardId?: CardId;
+  };
+  export type WebhookClosedParameters = {
+    timestamp: Datetime;
+    number: bigint;
+  };
+  export type RawPromiseCompletedParameters = {
+    timestamp: Datetime;
+    number: bigint;
+    value: OplogPayload;
+  };
+  export type PromiseCompletedParameters = {
+    timestamp: Datetime;
+    number: bigint;
+    value: TypedSchemaValue;
+  };
+  export type WebhookGateParameters = {
+    timestamp: Datetime;
+    number: bigint;
+    open: boolean;
   };
   export type OplogEntry =
   /** The initial agent oplog entry */
@@ -1629,7 +1798,7 @@ declare module 'golem:api/oplog@1.5.0' {
    */
   {
     tag: 'interrupted'
-    val: RawInterruptedParameters
+    val: Timestamp
   } |
   /** Indicates that the agent has been exited using WASI's exit function. */
   {
@@ -1678,7 +1847,7 @@ declare module 'golem:api/oplog@1.5.0' {
   /** The agent emitted a log message */
   {
     tag: 'log'
-    val: LogParameters
+    val: RawLogParameters
   } |
   /** The agent has been restarted, forgetting all its history */
   {
@@ -1875,6 +2044,31 @@ declare module 'golem:api/oplog@1.5.0' {
   {
     tag: 'resume-requested'
     val: RawResumeRequestedParameters
+  } |
+  /** The owner created a webhook */
+  {
+    tag: 'webhook-created'
+    val: RawWebhookCreatedParameters
+  } |
+  /** The owner created a promise */
+  {
+    tag: 'promise-created'
+    val: RawPromiseCreatedParameters
+  } |
+  /** The owner closed a webhook */
+  {
+    tag: 'webhook-closed'
+    val: WebhookClosedParameters
+  } |
+  /** A sender completed a promise of the owner */
+  {
+    tag: 'promise-completed'
+    val: RawPromiseCompletedParameters
+  } |
+  /** The owner opened or closed the gate of a webhook */
+  {
+    tag: 'webhook-gate'
+    val: WebhookGateParameters
   };
   export type PublicOplogEntry =
   /** The initial agent oplog entry */
@@ -1944,7 +2138,7 @@ declare module 'golem:api/oplog@1.5.0' {
    */
   {
     tag: 'interrupted'
-    val: InterruptedParameters
+    val: Timestamp
   } |
   /** Indicates that the agent has been exited using WASI's exit function. */
   {
@@ -2190,6 +2384,31 @@ declare module 'golem:api/oplog@1.5.0' {
   {
     tag: 'resume-requested'
     val: ResumeRequestedParameters
+  } |
+  /** The owner created a webhook */
+  {
+    tag: 'webhook-created'
+    val: WebhookCreatedParameters
+  } |
+  /** The owner created a promise */
+  {
+    tag: 'promise-created'
+    val: PromiseCreatedParameters
+  } |
+  /** The owner closed a webhook */
+  {
+    tag: 'webhook-closed'
+    val: WebhookClosedParameters
+  } |
+  /** A sender completed a promise of the owner */
+  {
+    tag: 'promise-completed'
+    val: PromiseCompletedParameters
+  } |
+  /** The owner opened or closed the gate of a webhook */
+  {
+    tag: 'webhook-gate'
+    val: WebhookGateParameters
   };
   /**
    * The kind of an entity that runs inside an agent
@@ -2269,6 +2488,13 @@ declare module 'golem:api/oplog@1.5.0' {
   export type OplogReadError =
   {
     tag: 'permission-denied'
+  } |
+  /**
+   * The agent does not exist, or it is another incarnation than the one that the first
+   * batch of the read read: the agent was deleted and created again under the same ID.
+   */
+  {
+    tag: 'agent-not-found'
   } |
   {
     tag: 'internal-error'

@@ -22,6 +22,7 @@ use crate::versions;
 use anyhow::{anyhow, bail};
 use golem_common::base_model::application::ApplicationName;
 use golem_common::base_model::component::ComponentName;
+use golem_common::base_model::tool::{BUILTIN_BASH_TOOL_VERSION, BUILTIN_TOOL_OWNER_ACCOUNT_EMAIL};
 use heck::{ToKebabCase, ToSnakeCase};
 use include_dir::{Dir, DirEntry};
 use std::collections::BTreeMap;
@@ -57,6 +58,19 @@ impl TemplateGeneratorTargetFs for StdFs {
 #[derive(Debug, Default)]
 pub struct InMemoryFs {
     files: BTreeMap<PathBuf, String>,
+}
+
+#[derive(Debug)]
+pub struct GeneratedTemplate {
+    pub files: InMemoryFs,
+    pub manifest: Option<String>,
+}
+
+impl GeneratedTemplate {
+    pub(super) fn new(mut files: InMemoryFs, application_dir: &Path) -> Self {
+        let manifest = files.files.remove(&application_dir.join("golem.yaml"));
+        Self { files, manifest }
+    }
 }
 
 impl InMemoryFs {
@@ -156,7 +170,38 @@ pub fn generate_on_demand_commons_by_template<T: TemplateGeneratorTargetFs>(
         );
     }
 
-    let marker = template
+    let marker = on_demand_common_marker(template, application_name, target_path)?;
+    if marker.as_ref().is_some_and(TaskResultMarker::is_up_to_date) {
+        return Ok(target.finish());
+    }
+
+    let generate = || {
+        fs::remove(target_path)?;
+        generate_root_directory(
+            &mut target,
+            &GeneratorContext {
+                template,
+                application_name: Some(application_name),
+                application_dir,
+                component_name: None,
+                component_dir: None,
+                target_path,
+            },
+        )?;
+        Ok(target.finish())
+    };
+    match marker {
+        Some(marker) => marker.run(generate),
+        None => generate(),
+    }
+}
+
+pub(super) fn on_demand_common_marker(
+    template: &AppTemplate,
+    application_name: &ApplicationName,
+    target_path: &Path,
+) -> anyhow::Result<Option<TaskResultMarker>> {
+    template
         .content_hash
         .as_deref()
         .map(|content_hash| {
@@ -171,30 +216,7 @@ pub fn generate_on_demand_commons_by_template<T: TemplateGeneratorTargetFs>(
                 },
             )
         })
-        .transpose()?;
-    if marker.as_ref().is_some_and(TaskResultMarker::is_up_to_date) {
-        return Ok(target.finish());
-    }
-
-    fs::remove(target_path)?;
-
-    generate_root_directory(
-        &mut target,
-        &GeneratorContext {
-            template,
-            application_name: Some(application_name),
-            application_dir,
-            component_name: None,
-            component_dir: None,
-            target_path,
-        },
-    )?;
-
-    if let Some(marker) = marker {
-        marker.success()?;
-    }
-
-    Ok(target.finish())
+        .transpose()
 }
 
 pub fn generate_component_by_template<T: TemplateGeneratorTargetFs>(
@@ -426,6 +448,14 @@ fn transform(
                 replacements.insert(
                     "golem-manifest-version",
                     versions::sdk::MANIFEST.to_string(),
+                );
+                replacements.insert(
+                    "golem-builtin-tool-owner",
+                    BUILTIN_TOOL_OWNER_ACCOUNT_EMAIL.to_string(),
+                );
+                replacements.insert(
+                    "golem-builtin-bash-version",
+                    BUILTIN_BASH_TOOL_VERSION.to_string(),
                 );
                 replacements.insert(
                     "    # golem-app-manifest-dep-env-vars-doc",
@@ -743,6 +773,58 @@ mod tests {
     use test_r::test;
 
     #[test]
+    fn common_templates_declare_the_pinned_bash_release() {
+        use crate::app::template::AppTemplateRepo;
+        use crate::model::app_raw::{Application, ToolDeclaration};
+        use crate::model::language::GuestLanguage;
+        use golem_common::base_model::tool::{
+            BUILTIN_BASH_TOOL_NAME, BUILTIN_BASH_TOOL_VERSION, BUILTIN_TOOL_OWNER_ACCOUNT_EMAIL,
+        };
+        use strum::IntoEnumIterator;
+
+        let repo = AppTemplateRepo::get(false).unwrap();
+        let target = Path::new("generated-app");
+        for language in GuestLanguage::iter() {
+            let template = repo.common_template(language).unwrap();
+            let generated = super::generate_commons_by_template(
+                &template.as_ref().unwrap().0,
+                &golem_common::base_model::application::ApplicationName("generated-app".into()),
+                target,
+                super::InMemoryFs::new(),
+            )
+            .unwrap();
+            let yaml = generated.get(&target.join("golem.yaml")).unwrap();
+            let manifest: Application = serde_yaml::from_str(yaml).unwrap();
+            let value: serde_json::Value = serde_yaml::from_str(yaml).unwrap();
+            let schema: serde_json::Value =
+                serde_json::from_str(crate::APP_MANIFEST_JSON_SCHEMA).unwrap();
+            assert!(
+                jsonschema::is_valid(&schema, &value),
+                "{language:?}: {yaml}"
+            );
+            assert_eq!(
+                manifest.manifest_version.as_deref(),
+                Some(crate::versions::sdk::MANIFEST)
+            );
+            let declarations: Vec<_> = manifest.tools.into_entries().collect();
+            assert_eq!(declarations.len(), 1, "{language:?}");
+            assert_eq!(declarations[0].0, BUILTIN_BASH_TOOL_NAME);
+            let declaration: ToolDeclaration =
+                serde_json::from_value(declarations[0].1.clone()).unwrap();
+            assert!(declaration.component.is_none());
+            assert_eq!(
+                declarations[0].1["release"],
+                serde_json::json!({
+                    "account": BUILTIN_TOOL_OWNER_ACCOUNT_EMAIL,
+                    "name": BUILTIN_BASH_TOOL_NAME,
+                    "version": BUILTIN_BASH_TOOL_VERSION,
+                })
+            );
+            assert_eq!(declarations[0].1["filesystemAccess"], "allowed");
+        }
+    }
+
+    #[test]
     fn moonbit_common_template_generates_module_and_workspace() {
         use crate::app::template::AppTemplateRepo;
         use crate::model::language::GuestLanguage;
@@ -805,9 +887,17 @@ mod tests {
             )
             .unwrap()
         };
+        let name = golem_common::base_model::application::ApplicationName("generated-app".into());
+        let up_to_date = || {
+            super::on_demand_common_marker(&template.0, &name, &target)
+                .unwrap()
+                .is_some_and(|marker| marker.is_up_to_date())
+        };
+        assert!(!up_to_date());
         generate("generated-app");
         let manifest = target.join("golem.yaml");
         let generated = std::fs::read_to_string(&manifest).unwrap();
+        assert!(up_to_date());
         assert!(generated.contains("/build/{{ moonbitProducerName | default('generated-app') }}/"));
         std::fs::write(&manifest, "cached output").unwrap();
         generate("generated-app");
@@ -822,9 +912,13 @@ mod tests {
         let mut marker: TaskResult =
             serde_json::from_str(&std::fs::read_to_string(&marker_path).unwrap()).unwrap();
         marker.cli_version = format!("{}-other", crate::version());
-        std::fs::write(marker_path, serde_json::to_string(&marker).unwrap()).unwrap();
+        let stale_marker = serde_json::to_string(&marker).unwrap();
+        std::fs::write(&marker_path, &stale_marker).unwrap();
+        assert!(!up_to_date());
+        assert_eq!(std::fs::read_to_string(&marker_path).unwrap(), stale_marker);
         generate("generated-app");
         assert_eq!(std::fs::read_to_string(&manifest).unwrap(), generated);
+        assert!(up_to_date());
         generate("renamed-app");
         let renamed = std::fs::read_to_string(&manifest).unwrap();
         assert!(renamed.contains("/build/{{ moonbitProducerName | default('renamed-app') }}/"));

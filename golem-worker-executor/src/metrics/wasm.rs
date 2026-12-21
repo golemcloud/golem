@@ -14,12 +14,12 @@
 
 use std::time::Duration;
 
-use golem_common::metrics::catalog;
+use golem_service_support::metrics::catalog;
 use lazy_static::lazy_static;
 use prometheus::*;
 use tracing::debug;
 
-use golem_common::metrics::api::ApiErrorDetails;
+use golem_common::model::error::ApiErrorDetails;
 
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 

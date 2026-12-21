@@ -12,7 +12,7 @@
 
 use super::{Deps, PostgresDb, PostgresTlsDb, test_r_get_dep_tags_postgres_variant};
 use crate::repo::{TestDb, common, volumes};
-use golem_common::config::DbConfig;
+use golem_service_support::config::DbConfig;
 use test_r::{inherit_test_dep, test};
 
 inherit_test_dep!(PostgresDb);

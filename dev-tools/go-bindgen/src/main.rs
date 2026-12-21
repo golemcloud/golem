@@ -56,17 +56,46 @@ fn generate(wit: &Path, output: &Path) -> Result<()> {
         ..Default::default()
     };
     let (package, _) = resolve.push_path(wit)?;
-    let world = resolve.select_world(&[package], None)?;
+    let sdk_package = resolve.packages[package].name.namespace == "golem"
+        && resolve.packages[package].name.name == "agent-guest";
+    let world = resolve.select_world(&[package], sdk_package.then_some("bindings"))?;
     let mut files = Files::default();
-    wit_bindgen_go::Opts {
-        pkg_name: Some("github.com/golemcloud/golem/sdks/go/golem/internal/wit".into()),
-        export_pkg_name: Some("github.com/golemcloud/golem/sdks/go/golem/internal/exports".into()),
-        format: wit_bindgen_go::Format::False,
-        outline_memory: true,
-        ..Default::default()
+    let generate_world = |resolve: &mut Resolve, world, files: &mut Files| {
+        wit_bindgen_go::Opts {
+            pkg_name: Some("github.com/golemcloud/golem/sdks/go/golem/internal/wit".into()),
+            export_pkg_name: Some(
+                "github.com/golemcloud/golem/sdks/go/golem/internal/exports".into(),
+            ),
+            format: wit_bindgen_go::Format::False,
+            outline_memory: true,
+            ..Default::default()
+        }
+        .build()
+        .generate(resolve, world, files)
+    };
+    generate_world(&mut resolve, world, &mut files)?;
+
+    const GLUE: &str = "wit_exports/wit_exports.go";
+    if sdk_package {
+        // The Go linker retains every wasmexport in a linked package, even if the
+        // component's world does not export its interface.
+        files.remove(GLUE);
+        for (world_name, glue_path) in [
+            ("golem:agent-guest/agent-guest", GLUE),
+            (
+                "golem:agent-guest/oplog-processor-guest",
+                "wit_processor_exports/wit_exports.go",
+            ),
+        ] {
+            let world = resolve.select_world(&[package], Some(world_name))?;
+            let mut bindings = Files::default();
+            generate_world(&mut resolve, world, &mut bindings)?;
+            files.push(
+                glue_path,
+                &bindings.remove(GLUE).context("missing world export glue")?,
+            );
+        }
     }
-    .build()
-    .generate(&mut resolve, world, &mut files)?;
 
     // Generate successfully before replacing the old bindings.
     if output.exists() {

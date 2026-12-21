@@ -2,18 +2,22 @@
 // Keep this file small — section-specific copy lives in `homepage.ts`.
 
 export const site = {
-  title: "Golem — Agents, tools, and artifacts on one durable runtime",
+  title: "Golem — A secure, reliable cloud for apps and AI agents",
   description:
-    "Golem is the durable runtime for agents, their tools, and their artifacts — state persists, every tool call executes exactly once, and the host enforces every policy. Open source.",
+    "Run apps written by you or your AI. Golem resumes interrupted work after a crash and enforces the permissions you set, even for code you’ve never read.",
   brand: {
-    name: "Golem",
+    name: "Golem Cloud",
   },
 } as const;
+
+const docs = "https://learn.golem.cloud";
+export const learn = `${docs}/v1.6`;
 
 export const urls = {
   github: "https://github.com/golemcloud/golem",
   discord: "https://discord.com/invite/UjXeH8uG4x",
-  quickstart: "https://learn.golem.cloud/quickstart",
-  docs: "https://learn.golem.cloud",
+  quickstart: `${learn}/quickstart`,
+  tracker: `${learn}/spending-tracker`,
+  docs,
   releases: "https://github.com/golemcloud/golem/releases",
 } as const;

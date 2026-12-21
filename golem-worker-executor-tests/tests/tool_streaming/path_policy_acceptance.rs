@@ -13,16 +13,15 @@
 // limitations under the License.
 
 use super::support::{
-    CALLER_AGENT_TYPE, ENTITY_INVOKE_FN, ToolCallerFixture, agent_type_owner,
-    audit_middleware_parameters, extracted_metadata, filesystem_cursor_none,
-    filesystem_optional_line, filesystem_tool_input, install_middleware_chain,
-    invoke_filesystem_tool, invoke_filesystem_tool_success,
+    CALLER_AGENT_TYPE, ENTITY_INVOKE_FN, ToolCallerFixture, audit_middleware_parameters,
+    extracted_metadata, filesystem_cursor_none, filesystem_optional_line, filesystem_tool_input,
+    install_middleware_chain, invoke_filesystem_tool, invoke_filesystem_tool_success,
 };
 use super::*;
 use crate::agent::invoke_and_await_agent_by_id;
 use crate::fork::start_with_local_resume_and;
 use golem_common::model::AgentId;
-use golem_common::model::agent::extraction::ExtractedComponentMetadata;
+use golem_common::model::agent::ExtractedComponentMetadata;
 use golem_common::model::component::ComponentDto;
 use golem_common::schema::tool::Tool;
 use golem_test_framework::dsl::poll_until;
@@ -164,11 +163,8 @@ impl PathPolicySetup {
                 audit_middleware_parameters(audit, "path-policy-acceptance", &self.audit_sink.url),
             )],
         );
-        let owner = agent_type_owner(CALLER_AGENT_TYPE);
         let audit_occurrence = deployment
-            .tool_middleware_chains
-            .get_mut(&owner)
-            .unwrap()
+            .tool_declaration_middleware_chains
             .remove(&tool_name)
             .unwrap()
             .occurrences
@@ -188,19 +184,18 @@ impl PathPolicySetup {
             )],
         );
         let chain = deployment
-            .tool_middleware_chains
-            .get_mut(&owner)
-            .unwrap()
+            .tool_declaration_middleware_chains
             .get_mut(&tool_name)
             .unwrap();
         chain.occurrences[0].filesystem_access = ToolFilesystemAccess::Allowed;
         chain.occurrences.insert(0, audit_occurrence);
         deployment
-            .tool_bindings
-            .get_mut(&owner)
-            .unwrap()
+            .registered_tools
             .get_mut(&tool_name)
             .unwrap()
+            .registration
+            .configuration
+            .binding
             .filesystem_access = ToolFilesystemAccess::Allowed;
     }
 }
@@ -467,9 +462,7 @@ impl NamedForkOwner {
             );
             if !audited {
                 deployment
-                    .tool_middleware_chains
-                    .get_mut(&agent_type_owner(CALLER_AGENT_TYPE))
-                    .unwrap()
+                    .tool_declaration_middleware_chains
                     .get_mut(&ToolName::try_from(tool_name).unwrap())
                     .unwrap()
                     .occurrences

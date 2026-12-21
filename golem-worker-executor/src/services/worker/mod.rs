@@ -38,27 +38,32 @@ use crate::storage::keyvalue::{
     KeyValueStorage, KeyValueStorageLabelledApi, KeyValueStorageNamespace,
 };
 use crate::worker::status::calculate_last_known_status_with_checkpoint_reader;
-use crate::worker::status::{InvocationRequests, fold_invocation_result_entries};
+use crate::worker::status::{
+    InvocationRequests, OpenWebhooksAndPromises, fold_finished_webhooks_and_promises,
+    fold_invocation_result_entries,
+};
 use async_trait::async_trait;
 use desert_rust::BinarySerializer;
 use futures::future::BoxFuture;
 use golem_common::base_model::durable_stream::StreamSessionKey;
 use golem_common::model::InvocationEnd;
-use golem_common::model::agent::AgentMode;
+use golem_common::model::agent::{
+    AgentMode, FinishedTarget, FinishedTargetRecord, FinishedTargets, PromiseRecord,
+    QueuedWebhookDelivery, WebhookRecord, WebhookState,
+};
 use golem_common::model::card::CardTransferIndex;
 use golem_common::model::component::ComponentRevision;
 use golem_common::model::oplog::{OplogEntry, OplogIndex};
 use golem_common::model::regions::DeletedRegions;
 use golem_common::model::{
     AgentFingerprint, AgentId, AgentMetadata, AgentStatus, AgentStatusRecord,
-    DurableStreamPublicBinding, DurableStreamSessionStatus, FailedUpdateRecord, InvocationId,
-    InvocationResultMembership, InvocationResultPosition, OwnedAgentId, ReceivedCardTransferIndex,
-    ReceivedCardTransferState, ShardEpoch, ShardId, SourceCardTransferIndex,
-    SourceCardTransferState, SuccessfulUpdateRecord,
+    DurableStreamSessionStatus, FailedUpdateRecord, InvocationId, InvocationResultMembership,
+    InvocationResultPosition, OwnedAgentId, ReceivedCardTransferIndex, ReceivedCardTransferState,
+    ShardEpoch, ShardId, SourceCardTransferIndex, SourceCardTransferState, SuccessfulUpdateRecord,
 };
 use golem_common::serialization::{decode, serialize};
 use golem_service_base::error::worker_executor::WorkerExecutorError;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex as StdMutex, Weak};
 use tokio::sync::{Mutex as AsyncMutex, RwLock};
 use tracing::{debug, error};
@@ -109,6 +114,40 @@ pub enum InvocationResultIndexLookup {
     Incomplete,
 }
 
+const WEBHOOK_AND_PROMISE_INDEX_METADATA_FIELD: &str = "metadata";
+/// The open webhooks and promises and the queued deliveries that the catch-up carries to its next
+/// chunk (`open` -> `OpenWebhooksAndPromises`). A missing field holds none of them.
+const WEBHOOK_AND_PROMISE_INDEX_OPEN_FIELD: &str = "open";
+/// Prefix for the finished targets (`ft:{number}` -> `FinishedTargetRecord`).
+const WEBHOOK_AND_PROMISE_INDEX_FINISHED_PREFIX: &str = "ft:";
+/// Prefix for the finished webhooks closed after a used finish (`wc:{number}` -> `()`).
+const WEBHOOK_AND_PROMISE_INDEX_CLOSED_PREFIX: &str = "wc:";
+
+fn finished_target_field(number: u64) -> String {
+    format!("{WEBHOOK_AND_PROMISE_INDEX_FINISHED_PREFIX}{number}")
+}
+
+fn closed_webhook_field(number: u64) -> String {
+    format!("{WEBHOOK_AND_PROMISE_INDEX_CLOSED_PREFIX}{number}")
+}
+
+/// The oplog that the webhook and promise index covered. The index answers for a status only
+/// when it covers the whole status: a used one-shot webhook can be closed after its record left
+/// the recent set, and then only the index holds the close. A lookup reads it, so it holds nothing
+/// that grows with the open webhooks and promises: they are in a field of their own.
+#[derive(Debug, Clone, PartialEq, desert_rust::BinaryCodec)]
+pub struct WebhookAndPromiseIndexMetadata {
+    pub covered_through: OplogIndex,
+    pub revert_generation: u64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum FinishedTargetLookup {
+    Found(FinishedTargetRecord),
+    DefinitiveMiss,
+    Incomplete,
+}
+
 /// The result of computing a status cache write: `(fields_to_set, field_names_to_delete)`.
 type StatusFieldWrites = (Vec<(String, Vec<u8>)>, Vec<String>);
 
@@ -133,6 +172,10 @@ struct SplitStatusParts {
     component_revision_switches: Vec<(OplogIndex, ComponentRevision)>,
     skipped_regions: DeletedRegions,
     deleted_regions: DeletedRegions,
+    webhooks: BTreeMap<u64, WebhookRecord>,
+    promises: BTreeMap<u64, PromiseRecord>,
+    webhook_deliveries: BTreeMap<InvocationId, QueuedWebhookDelivery>,
+    finished_targets: FinishedTargets,
 }
 
 #[derive(Debug, Clone)]
@@ -256,15 +299,6 @@ pub trait WorkerService: Send + Sync {
         key: &InvocationId,
     ) -> Result<Option<DurableStreamSessionStatus>, SessionError>;
 
-    async fn lookup_durable_stream_public_binding(
-        &self,
-        owned_agent_id: &OwnedAgentId,
-        agent_mode: AgentMode,
-        fingerprint: AgentFingerprint,
-        route_scope: &str,
-        public_session_id: &str,
-    ) -> Result<Option<DurableStreamPublicBinding>, SessionError>;
-
     /// Reads per-session metadata through a captured persisted horizon, independently of status
     /// publication. Payloads remain in the oplog and are addressed by index.
     async fn lookup_durable_stream_control_metadata(
@@ -339,6 +373,31 @@ pub trait WorkerService: Send + Sync {
         Ok(InvocationResultIndexLookup::Incomplete)
     }
 
+    /// Folds the oplog after the covered index into the webhook and promise index, up to the
+    /// index of `status`. A newer revert generation resets the index first. Fails as expired when
+    /// the oplog no longer keeps an entry that the fold needs.
+    async fn catch_up_webhook_and_promise_index(
+        &self,
+        _owned_agent_id: &OwnedAgentId,
+        _agent_mode: AgentMode,
+        _fingerprint: AgentFingerprint,
+        _status: &AgentStatusRecord,
+    ) -> Result<(), WorkerExecutorError> {
+        Ok(())
+    }
+
+    /// The finished webhook or promise `number` in the webhook and promise index. The index
+    /// answers only when it is complete for `status` and has its revert generation.
+    async fn lookup_webhook_and_promise_index(
+        &self,
+        _owned_agent_id: &OwnedAgentId,
+        _fingerprint: AgentFingerprint,
+        _status: &AgentStatusRecord,
+        _number: u64,
+    ) -> Result<FinishedTargetLookup, String> {
+        Ok(FinishedTargetLookup::Incomplete)
+    }
+
     /// Every result in the persisted result index, or `None` when the index is not complete for
     /// `status` under the same rule as [`WorkerService::lookup_invocation_result_index`]. The
     /// recent results of `status` complete it.
@@ -385,6 +444,18 @@ pub trait WorkerService: Send + Sync {
         previous_status: Option<&AgentStatusRecord>,
         status_value: AgentStatusRecord,
     ) -> Result<AgentStatusRecord, WorkerExecutorError>;
+
+    /// Reads the worker's cached status, if any. A miss does not recompute the status.
+    ///
+    /// Returns `Ok(None)` on a cache miss or stale format, and `Err` when the storage could not be
+    /// read. The transient `agent_mode` field (not part of the persisted `core`) is restored from
+    /// `agent_mode`.
+    async fn read_cached_status(
+        &self,
+        owned_agent_id: &OwnedAgentId,
+        fingerprint: AgentFingerprint,
+        agent_mode: AgentMode,
+    ) -> Result<Option<AgentStatusRecord>, WorkerExecutorError>;
 
     /// Reads the worker's *clean* status checkpoint, if any.
     ///
@@ -436,6 +507,16 @@ pub trait WorkerService: Send + Sync {
         owned_agent_id: &OwnedAgentId,
         fingerprint: AgentFingerprint,
         status_value: &AgentStatusRecord,
+    ) -> Result<(), String>;
+
+    /// Adds the durable worker to the `RunningWorkers` recovery index before a commit that makes
+    /// `should_track_for_assignment_recovery` hold, so a crash between that commit and the
+    /// publication of its status cannot hide the worker from recovery. A commit that fails after
+    /// it leaves a stale member: recovery folds the oplog and skips a worker with no work.
+    async fn track_for_assignment_recovery(
+        &self,
+        owned_agent_id: &OwnedAgentId,
+        fingerprint: AgentFingerprint,
     ) -> Result<(), String>;
 
     /// Removes the recovery-index member of the incarnation `fingerprint` of the agent when it
@@ -630,6 +711,54 @@ impl DefaultWorkerService {
             "invocation-result index",
         )
         .await
+    }
+
+    fn webhook_and_promise_index_namespace(
+        owned_agent_id: &OwnedAgentId,
+        fingerprint: AgentFingerprint,
+    ) -> KeyValueStorageNamespace {
+        KeyValueStorageNamespace::AgentWebhookAndPromiseIndex {
+            owned_agent_id: owned_agent_id.clone(),
+            fingerprint,
+        }
+    }
+
+    /// Removes the persisted webhook and promise index of the incarnation. Its catch-up holds
+    /// the lock of the invocation result index, so the removal takes the same lock.
+    async fn clear_webhook_and_promise_index(
+        &self,
+        owned_agent_id: &OwnedAgentId,
+        fingerprint: AgentFingerprint,
+    ) -> Result<(), WorkerExecutorError> {
+        let lock = self.invocation_result_index_lock(owned_agent_id);
+        let _guard = lock.inner.lock().await;
+        self.remove_all_fields(
+            owned_agent_id,
+            Self::webhook_and_promise_index_namespace(owned_agent_id, fingerprint),
+            "webhook and promise index",
+        )
+        .await
+    }
+
+    /// Removes the metadata of the webhook and promise index when it still is `expected`, so the
+    /// next catch-up rebuilds the index from the oplog.
+    async fn invalidate_webhook_and_promise_index(
+        &self,
+        namespace: &KeyValueStorageNamespace,
+        expected: Option<&[u8]>,
+    ) -> Result<(), String> {
+        self.key_value_storage
+            .with_entity("worker", "invalidate_webhook_and_promise_index", "metadata")
+            .compare_and_mutate_many_raw(
+                namespace.clone(),
+                WEBHOOK_AND_PROMISE_INDEX_METADATA_FIELD,
+                expected,
+                &[],
+                &[WEBHOOK_AND_PROMISE_INDEX_METADATA_FIELD],
+                DERIVED_CACHE_EXPIRY,
+            )
+            .await
+            .map(|_| ())
     }
 
     async fn invalidate_invocation_result_index(

@@ -21,9 +21,7 @@ use axum::routing::post;
 use golem_common::agent_key;
 use golem_common::model::account::{AccountEmail, AccountId};
 use golem_common::model::agent::AgentTypeName;
-use golem_common::model::agent::extraction::{
-    ExtractedComponentMetadata, extract_component_metadata,
-};
+use golem_common::model::agent::ExtractedComponentMetadata;
 use golem_common::model::agent_secret::{
     AgentSecretId, AgentSecretOwner, AgentSecretRevision, CanonicalAgentSecretPath,
 };
@@ -34,12 +32,12 @@ use golem_common::model::oplog::payload::types::{SerializableToolError, Serializ
 use golem_common::model::oplog::{OplogIndex, PublicOplogEntryAttribution};
 use golem_common::model::quota::{Reservation, ReserveResult, ResourceName};
 use golem_common::model::tool::{
-    ConfigKeyScope, SecretKeyScope, ToolBindingOwner, ToolDeploymentState, ToolFilesystemAccess,
-    ToolName, ToolProvisionConfig,
+    ConfigKeyScope, SecretKeyScope, ToolDeploymentState, ToolFilesystemAccess, ToolName,
+    ToolProvisionConfig,
 };
 use golem_common::model::tool_middleware::{
-    CompiledToolMiddlewareChain, CompiledToolMiddlewareOccurrence, RegisteredToolMiddleware,
-    ToolMiddlewareName, ToolMiddlewareSource,
+    CompiledToolDeclarationMiddlewareChain, CompiledToolMiddlewareOccurrence,
+    RegisteredToolMiddleware, ToolMiddlewareName, ToolMiddlewareSource,
 };
 use golem_common::model::{
     AgentFingerprint, AgentId, AgentInvocationResult, IdempotencyKey, OwnedAgentId, PromiseId,
@@ -49,6 +47,7 @@ use golem_common::schema::tool::compatibility::{
 };
 use golem_common::schema::tool::{Tool, ToolMiddleware, ToolMiddlewareScope};
 use golem_common::schema::{FromSchema, SchemaGraph, SchemaType, SchemaValue, TypedSchemaValue};
+use golem_component_host::extraction::extract_component_metadata;
 use golem_service_base::model::agent_secret::AgentSecret;
 use golem_test_framework::dsl::{SETTLE_TIMEOUT, TestDsl, spin_until, within};
 use golem_test_framework::local_http::LocalHttpServer;
@@ -828,7 +827,7 @@ fn deployment_state(
 
 fn install_chain(
     deployment: &mut ToolDeploymentState,
-    agent_type: &AgentTypeName,
+    _agent_type: &AgentTypeName,
     tool_name: &ToolName,
     middleware_id: ComponentId,
     middleware_revision: ComponentRevision,
@@ -911,21 +910,13 @@ fn install_chain(
         .collect::<Vec<_>>();
     occurrences.reverse();
     deployment.registered_tool_middlewares.extend(registrations);
-    let owner = ToolBindingOwner::AgentType {
-        agent_type_name: agent_type.clone(),
-    };
-    deployment
-        .tool_middleware_chains
-        .entry(owner.clone())
-        .or_default()
-        .insert(
-            tool_name.clone(),
-            CompiledToolMiddlewareChain {
-                deployment_revision: deployment.deployment_revision,
-                owner,
-                tool_name: tool_name.clone(),
-                effective_definition: effective,
-                occurrences,
-            },
-        );
+    deployment.tool_declaration_middleware_chains.insert(
+        tool_name.clone(),
+        CompiledToolDeclarationMiddlewareChain {
+            deployment_revision: deployment.deployment_revision,
+            tool_name: tool_name.clone(),
+            effective_definition: effective,
+            occurrences,
+        },
+    );
 }

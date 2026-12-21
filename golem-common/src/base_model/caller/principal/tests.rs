@@ -81,6 +81,25 @@ fn tool(name: &str) -> ToolPrincipal {
 }
 
 #[test]
+fn starter_authority_distinguishes_users_of_the_same_tool() {
+    let alice = Caller::entry(user(ISSUER, "alice"));
+    let bob = Caller::entry(user(ISSUER, "bob"));
+    let alice_tool = alice.propagate(Principal::Tool(tool("report")));
+    assert!(alice_tool.is_same_starter(&alice_tool));
+    assert!(!alice_tool.is_same_starter(&bob.propagate(Principal::Tool(tool("report")))));
+    assert!(!alice_tool.is_same_starter(&alice.propagate(Principal::Tool(tool("audit")))));
+    assert!(alice.is_same_starter(&Caller::entry(user_with(
+        ISSUER,
+        "alice",
+        "{\"role\":\"new\"}",
+        42
+    ))));
+    let anonymous_tool = Caller::anonymous().propagate(Principal::Tool(tool("report")));
+    assert!(!anonymous_tool.is_same_starter(&anonymous_tool));
+    assert!(!Caller::anonymous().is_same_starter(&Caller::anonymous()));
+}
+
+#[test]
 fn pairs_that_differ_in_case_trailing_slash_or_normalization_are_different_principals() {
     let issuer = "https://login.acme.example";
     let subject = "\u{e9}l\u{e8}ve";

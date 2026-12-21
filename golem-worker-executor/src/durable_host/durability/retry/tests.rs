@@ -481,34 +481,49 @@ async fn elapsed_time_policy_returns_exhausted() {
     assert_eq!(ctx.retry_entries_appended, 0);
 }
 
-// WriteRemote is always eligible for in-function retry.
 #[test]
-async fn in_function_retry_eligible_for_write_remote() {
-    let mut ctx = MockDurabilityHost::new();
-    ctx.named_retry_policies = vec![NamedRetryPolicy {
-        name: "default".to_string(),
-        priority: 0,
-        predicate: Predicate::True,
-        policy: RetryPolicy::CountBox {
-            max_retries: 5,
-            inner: Box::new(RetryPolicy::Periodic(Duration::from_millis(1))),
-        },
-    }];
-    let mut controller = make_retry_controller(&mut ctx, DurableFunctionType::WriteRemote).await;
+async fn transient_failures_retry_inline_for_all_top_level_function_types() {
+    for function_type in [
+        DurableFunctionType::ReadRemote,
+        DurableFunctionType::ReadLocal,
+        DurableFunctionType::WriteLocal,
+        DurableFunctionType::WriteRemote,
+    ] {
+        let mut ctx = MockDurabilityHost::new();
+        ctx.named_retry_policies = vec![NamedRetryPolicy {
+            name: "default".to_string(),
+            priority: 0,
+            predicate: Predicate::True,
+            policy: RetryPolicy::CountBox {
+                max_retries: 5,
+                inner: Box::new(RetryPolicy::Periodic(Duration::from_millis(1))),
+            },
+        }];
+        let mut controller = make_retry_controller(&mut ctx, function_type.clone()).await;
+        assert!(
+            controller.can_reexecute_on_incomplete_replay(),
+            "{function_type:?}"
+        );
 
-    let result: Result<String, String> = Err("timeout".to_string());
-    let action = controller
-        .try_trigger_retry_or_loop_with_properties(
-            &mut ctx,
-            &result,
-            |_| HostFailureKind::Transient,
-            RetryProperties::new(),
-        )
-        .await
-        .expect("should not propagate error");
+        let result: Result<String, String> = Err("timeout".to_string());
+        let action = controller
+            .try_trigger_retry_or_loop_with_properties(
+                &mut ctx,
+                &result,
+                |_| HostFailureKind::Transient,
+                RetryProperties::new(),
+            )
+            .await
+            .expect("should not propagate error");
 
-    assert_eq!(action, InternalRetryResult::RetryInternally);
-    assert_eq!(ctx.trap_triggered_count, 0);
+        assert_eq!(
+            action,
+            InternalRetryResult::RetryInternally,
+            "{function_type:?}"
+        );
+        assert_eq!(ctx.retry_entries_appended, 1, "{function_type:?}");
+        assert_eq!(ctx.trap_triggered_count, 0, "{function_type:?}");
+    }
 }
 
 // Test 2: Fallback to trap when delay exceeds max_in_function_retry_delay
@@ -945,36 +960,6 @@ async fn decide_retry_for_named_policy_resets_stale_state_shape() {
     assert_eq!(ctx.retry_entries_appended, 1);
 }
 
-// Test: is_eligible_for_internal_retry covers all DurableFunctionType variants
-#[test]
-fn eligibility_matrix() {
-    let cases = vec![
-        (DurableFunctionType::ReadRemote, true),
-        (DurableFunctionType::ReadLocal, true),
-        (DurableFunctionType::WriteLocal, true),
-        (DurableFunctionType::WriteRemote, true),
-    ];
-
-    for (ft, expected) in cases {
-        let ctx = MockDurabilityHost::new();
-        let controller = InFunctionRetryController::new(
-            ft.clone(),
-            ctx.durable_execution_state(),
-            KeyvalueEventualGet::FQFN,
-        );
-        assert_eq!(
-            controller.is_eligible_for_internal_retry(),
-            expected,
-            "ft={ft:?}"
-        );
-        assert_eq!(
-            controller.can_reexecute_on_incomplete_replay(),
-            expected,
-            "ft={ft:?}"
-        );
-    }
-}
-
 /// Bug B reproducer: when the in-function HTTP status retry exhausts
 /// (so the guest finally sees the 500 and traps), the leftover
 /// `CountBox{Counter}` retry state at the request's begin index must
@@ -1325,4 +1310,125 @@ async fn the_error_count_reads_from_the_retry_point_or_the_retained_start() {
     assert_eq!(count(6).await, Ok(2));
     oplog.advance(11).await;
     assert_eq!(count(2).await, Ok(0), "no retained entry is left");
+}
+
+/// A policy that retries up to `max_retries` times, `delay` apart.
+fn periodic_policy(max_retries: u32, delay: Duration) -> Vec<NamedRetryPolicy> {
+    vec![NamedRetryPolicy {
+        name: "default".to_string(),
+        priority: 0,
+        predicate: Predicate::True,
+        policy: RetryPolicy::CountBox {
+            max_retries,
+            inner: Box::new(RetryPolicy::Periodic(delay)),
+        },
+    }]
+}
+
+#[test]
+async fn a_delay_floor_raises_the_policy_delay_for_one_decision() {
+    let mut ctx = MockDurabilityHost::new();
+    ctx.named_retry_policies = periodic_policy(5, Duration::from_millis(100));
+    let mut state = InFunctionRetryState::new();
+
+    state.raise_next_delay_to(Duration::from_secs(3));
+    let before = Timestamp::now_utc().to_millis();
+    let raised = state
+        .decide_retry_with_properties(&mut ctx, "test-fn", &RetryProperties::new())
+        .await;
+    let after = Timestamp::now_utc().to_millis();
+    assert!(
+        matches!(raised, AsyncRetryDecision::RetryAfterDelay(delay) if delay == Duration::from_secs(3)),
+        "the target's Retry-After outweighs the policy's 100 ms: {raised:?}"
+    );
+    let retry_at = ctx
+        .last_retry_at
+        .expect("the retry carries its deadline")
+        .to_millis();
+    assert!(
+        (before + 3_000..=after + 3_000).contains(&retry_at),
+        "retry_at {retry_at} records the raised delay"
+    );
+
+    let next = state
+        .decide_retry_with_properties(&mut ctx, "test-fn", &RetryProperties::new())
+        .await;
+    assert!(
+        matches!(next, AsyncRetryDecision::RetryAfterDelay(delay) if delay == Duration::from_millis(100)),
+        "the floor applies to one decision only: {next:?}"
+    );
+}
+
+#[test]
+async fn a_delay_floor_does_not_shorten_a_longer_policy_delay() {
+    let mut ctx = MockDurabilityHost::new();
+    ctx.named_retry_policies = periodic_policy(5, Duration::from_secs(5));
+    let mut state = InFunctionRetryState::new();
+
+    state.raise_next_delay_to(Duration::from_secs(1));
+    let decision = state
+        .decide_retry_with_properties(&mut ctx, "test-fn", &RetryProperties::new())
+        .await;
+    assert!(
+        matches!(decision, AsyncRetryDecision::RetryAfterDelay(delay) if delay == Duration::from_secs(5)),
+        "{decision:?}"
+    );
+}
+
+#[test]
+async fn a_delay_floor_never_retries_past_an_exhausted_policy() {
+    let mut ctx = MockDurabilityHost::new();
+    ctx.named_retry_policies = periodic_policy(0, Duration::from_millis(100));
+    let mut state = InFunctionRetryState::new();
+
+    state.raise_next_delay_to(Duration::from_secs(3));
+    let decision = state
+        .decide_retry_with_properties(&mut ctx, "test-fn", &RetryProperties::new())
+        .await;
+    assert!(
+        matches!(decision, AsyncRetryDecision::Exhausted),
+        "{decision:?}"
+    );
+    assert_eq!(ctx.retry_entries_appended, 0);
+}
+
+#[test]
+async fn a_raised_delay_above_the_inline_limit_waits_durably_when_it_can() {
+    let mut ctx = MockDurabilityHost::new();
+    ctx.named_retry_policies = periodic_policy(5, Duration::from_millis(100));
+    ctx.max_in_function_retry_delay = Duration::from_secs(20);
+    ctx.durable_wait = true;
+    let mut state = InFunctionRetryState::new();
+
+    state.raise_next_delay_to(Duration::from_secs(60));
+    let decision = state
+        .decide_retry_with_properties(&mut ctx, "test-fn", &RetryProperties::new())
+        .await;
+    assert!(
+        matches!(decision, AsyncRetryDecision::RetryAfterDelay(delay) if delay == Duration::from_secs(60)),
+        "a long Retry-After takes the durable wait, not the trap: {decision:?}"
+    );
+    assert_eq!(ctx.retry_entries_appended, 1);
+}
+
+#[test]
+async fn the_trap_fallback_carries_the_raised_delay() {
+    let mut ctx = MockDurabilityHost::new();
+    ctx.named_retry_policies = periodic_policy(5, Duration::from_millis(100));
+    ctx.max_in_function_retry_delay = Duration::from_secs(20);
+    let mut state = InFunctionRetryState::new();
+
+    state.raise_next_delay_to(Duration::from_secs(60));
+    let decision = state
+        .decide_retry_with_properties(&mut ctx, "test-fn", &RetryProperties::new())
+        .await;
+    match decision {
+        AsyncRetryDecision::FallBackToTrap(Some(semantic_override)) => assert_eq!(
+            semantic_override.verdict,
+            SemanticTrapRetryVerdict::Retry(Duration::from_secs(60)),
+            "recovery would otherwise wait only the policy's 100 ms"
+        ),
+        other => panic!("expected a trap fallback with the raised delay, got {other:?}"),
+    }
+    assert_eq!(ctx.retry_entries_appended, 0);
 }

@@ -389,6 +389,11 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
             .map_err(|err| self.trap(err))
     }
 
+    /// See [`crate::durable_host::durability::InFunctionRetryState::raise_next_delay_to`].
+    pub fn raise_next_retry_delay_to(&mut self, floor: std::time::Duration) {
+        self.retry.raise_next_retry_delay_to(floor);
+    }
+
     pub(crate) async fn try_trigger_retry_or_loop_context<T, D, Ctx, Ok, Err>(
         &mut self,
         store: &(impl DurableAccess<T, D> + ?Sized),
@@ -605,18 +610,7 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
         let call = Self::start_access_with_options(store, get_ctx, function_type, options, request)
             .await
             .map_err(|error| E::from_durable_call_trap(error.into()))?;
-        if call.is_live() {
-            call.run_live_action_access(store, get_ctx, live_action)
-                .await
-        } else {
-            match call.replay_access(store, get_ctx).await? {
-                CallReplayOutcome::Replayed(response) => Ok(response),
-                CallReplayOutcome::Incomplete(call) => {
-                    call.run_live_action_access(store, get_ctx, live_action)
-                        .await
-                }
-            }
-        }
+        call.run_access_action(store, get_ctx, live_action).await
     }
 
     /// Runs a host-internal call through the shared context protocol without guest delivery.
@@ -692,30 +686,41 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
         )
         .await
         .map_err(|error| E::from_durable_call_trap(error.into()))?;
-        let denied = decision
-            .as_ref()
-            .and_then(|decision| decision.as_ref().err())
-            .map(|denial| Pair::denied(&request, denial));
-        if call.is_live() {
-            match denied {
-                Some(response) => call
-                    .complete_access(store, get_ctx, response)
-                    .await
-                    .map_err(|error| E::from_durable_call_trap(error.into_marked_anyhow())),
-                None => {
-                    call.run_live_action_access(store, get_ctx, live_action)
-                        .await
-                }
-            }
-        } else {
-            match call.replay_access(store, get_ctx).await? {
-                CallReplayOutcome::Replayed(response) => Ok(response),
-                CallReplayOutcome::Incomplete(call) => {
-                    call.run_live_action_access(store, get_ctx, live_action)
-                        .await
-                }
-            }
+        // Borrow the decision so the authorization permit lives through completion.
+        if call.is_live()
+            && let Some(Err(denial)) = &decision
+        {
+            return call
+                .complete_access(store, get_ctx, Pair::denied(&request, denial))
+                .await
+                .map_err(|error| E::from_durable_call_trap(error.into_marked_anyhow()));
         }
+        call.run_access_action(store, get_ctx, live_action).await
+    }
+
+    async fn run_access_action<T, D, Ctx, A, E>(
+        self,
+        store: &Accessor<T, D>,
+        get_ctx: fn(&mut T) -> &mut DurableWorkerCtx<Ctx>,
+        live_action: A,
+    ) -> Result<Pair::Resp, E>
+    where
+        T: 'static,
+        D: HasData + ?Sized,
+        Ctx: WorkerCtx,
+        E: DurableCallTrapError,
+        A: AsyncFnOnce() -> Result<Pair::Resp, E>,
+    {
+        let call = if self.is_live() {
+            self
+        } else {
+            match self.replay_access(store, get_ctx).await? {
+                CallReplayOutcome::Replayed(response) => return Ok(response),
+                CallReplayOutcome::Incomplete(call) => call,
+            }
+        };
+        call.run_live_action_access(store, get_ctx, live_action)
+            .await
     }
 
     pub(crate) fn host_internal_owner(&self) -> HostInternalCallOwner {
@@ -819,9 +824,8 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
         }
         let context = call.trap_context();
         let (response, mut guard) = call
-            .complete_access_terminal(
-                store,
-                get_ctx,
+            .complete_terminal(
+                &mut AccessorContext::new(store, get_ctx),
                 response,
                 None,
                 AccessResultDestination::Host,

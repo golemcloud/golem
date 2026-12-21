@@ -1,5 +1,6 @@
 ---
 title: "Golem as a Coding Agent Engine"
+description: "Explore what a coding agent needs from its execution environment and how Golem can run the application behind it."
 date: "2026-03-29"
 author: "Daniel Vigovszky"
 tags: ["Product Updates"]

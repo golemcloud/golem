@@ -229,7 +229,7 @@ impl ForwardingOplogState {
         }
         match self
             .while_forwarding(self.components.get_metadata(
-                self.initial_worker_metadata.component_id,
+                self.initial_worker_metadata.component_id?,
                 Some(status.component_revision),
             ))
             .await?

@@ -19,13 +19,13 @@ External Durable Streams consumed by agent code are different: copied agent stat
 Given this source stream:
 
 ```text
-/echo/invocations/order-7/streams/input
+/echo/invocations/3b9e7a41-2c6d-4f8a-9b1e-5d7c0a2f4e68/streams/input
 ```
 
 the fork target is:
 
 ```text
-/echo/forks/retry-a/invocations/order-7/streams/input
+/echo/forks/retry-a/invocations/3b9e7a41-2c6d-4f8a-9b1e-5d7c0a2f4e68/streams/input
 ```
 
 <Steps>
@@ -36,7 +36,7 @@ Read the source and retain the opaque `Stream-Next-Offset` returned immediately 
 
 ```shell
 curl -i \
-  'https://api.example.com/echo/invocations/order-7/streams/input?offset=-1'
+  'https://api.example.com/echo/invocations/3b9e7a41-2c6d-4f8a-9b1e-5d7c0a2f4e68/streams/input?offset=-1'
 ```
 
 ### Create the fork
@@ -45,8 +45,8 @@ curl -i \
 
 ```shell
 curl -i -X PUT \
-  https://api.example.com/echo/forks/retry-a/invocations/order-7/streams/input \
-  -H 'Stream-Forked-From: /echo/invocations/order-7/streams/input' \
+  https://api.example.com/echo/forks/retry-a/invocations/3b9e7a41-2c6d-4f8a-9b1e-5d7c0a2f4e68/streams/input \
+  -H 'Stream-Forked-From: /echo/invocations/3b9e7a41-2c6d-4f8a-9b1e-5d7c0a2f4e68/streams/input' \
   -H 'Stream-Fork-Offset: 000000000000000000000000000000000000000000000000' \
   -H 'Content-Type: application/json' \
   --data '["fork-only"]'
@@ -60,7 +60,7 @@ Append to the source and fork URLs independently, then read each from `-1`. Both
 
 ### Inspect provenance
 
-`GET /echo/forks/retry-a/invocations/order-7` returns a manifest with every slot and a `fork` object containing `sourcePath`, `forkOffset`, and `subOffset`. Fork provenance is intentionally not repeated as response headers.
+`GET /echo/forks/retry-a/invocations/3b9e7a41-2c6d-4f8a-9b1e-5d7c0a2f4e68` returns a manifest with every slot and a `fork` object containing `sourcePath`, `forkOffset`, and `subOffset`. Fork provenance is intentionally not repeated as response headers.
 
 </Steps>
 
@@ -72,16 +72,16 @@ An [explicit mount selector](/next/invoke/making-custom-apis#selecting-an-agent-
 
 ```shell
 curl -i -X PUT \
-  'https://api.example.com/echo/forks/retry-a/invocations/order-7/streams/input?instance=dc7f9909-2975-82b3-9635-2f5ba7c73782' \
-  -H 'Stream-Forked-From: /echo/invocations/order-7/streams/input' \
+  'https://api.example.com/echo/forks/retry-a/invocations/3b9e7a41-2c6d-4f8a-9b1e-5d7c0a2f4e68/streams/input?instance=dc7f9909-2975-82b3-9635-2f5ba7c73782' \
+  -H 'Stream-Forked-From: /echo/invocations/3b9e7a41-2c6d-4f8a-9b1e-5d7c0a2f4e68/streams/input' \
   -H 'Content-Type: application/json'
 ```
 
-This forks `order-7` from the selected agent, not from the keyed agent. The source header is still a **path only**, as required by the Durable Streams fork protocol. It inherits the target URL's selected root; do not put the query selector in `Stream-Forked-From`. Cross-root source references are not supported. With a path selector, retain the same selector segment in source and target paths.
+This forks session `3b9e7a41-2c6d-4f8a-9b1e-5d7c0a2f4e68` from the selected agent, not from the keyed agent. The source header is still a **path only**, as required by the Durable Streams fork protocol. It inherits the target URL's selected root; do not put the query selector in `Stream-Forked-From`. Cross-root source references are not supported. With a path selector, retain the same selector segment in source and target paths.
 
 Returned `Location` and stream URLs retain the canonical selector. For example, the fork URL above retains `?instance=dc7f9909-2975-82b3-9635-2f5ba7c73782`; following that link stays within the same root. Other Durable Streams controls such as `offset` can be added to the query normally.
 
-The public fork name `retry-a` is **not** an agent ID. Golem derives the fork's agent ID from the root agent's ID and the public name. Two roots using `retry-a` and `order-7` therefore address different forks. A fork-of-fork still resolves both public fork names within the same selected root namespace.
+The public fork name `retry-a` is **not** an agent ID. Golem derives the fork's agent ID from the root agent's ID and the public name. Two roots that both use `retry-a` therefore address different forks. A fork-of-fork still resolves both public fork names within the same selected root namespace.
 
 If you already know a Durable Streams fork's actual agent ID, selecting it on a non-`/forks/` URL addresses that exact agent and can read its published sessions, provided the agent type, method and slot match. `/forks/<that-uuid>` does something different: it treats the UUID text as a public fork name and derives another agent ID. A further named fork from a directly selected fork agent uses that agent as its new root namespace.
 

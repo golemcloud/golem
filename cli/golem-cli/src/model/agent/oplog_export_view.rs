@@ -18,9 +18,9 @@ use crate::log::logln;
 use crate::model::cli_output::StructuredOutput;
 use crate::model::text_format::*;
 use crate::oplog_export::model::{
-    CaseNode, CoverageList, KnownRole, ListNode, MapNode, OplogExportCoverage, OplogExportHeader,
-    OplogExportReport, QuantityNode, RecordNode, ReportEntry, ReportNode, ScalarNode, StrNode,
-    TypeDescription,
+    CaseNode, CoverageList, GraphCoverage, KnownRole, ListNode, MapNode, OplogExportCoverage,
+    OplogExportHeader, OplogExportReport, Pairing, QuantityNode, RecordNode, ReportAgentDocument,
+    ReportEntry, ReportLink, ReportNode, ReportToken, ScalarNode, StrNode, TypeDescription,
 };
 use serde::{Deserialize, Serialize};
 
@@ -28,6 +28,16 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct AgentOplogExportHeaderView(pub OplogExportHeader);
+
+/// The agent of the entries that follow in a graph export.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct AgentOplogExportAgentView(pub ReportAgentDocument);
+
+/// One link of a graph export, after the entry that records it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct AgentOplogExportLinkView(pub ReportLink);
 
 /// One entry of an export.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -72,6 +82,14 @@ impl StructuredOutput for AgentOplogExportHeaderView {
     const KIND: &'static str = "agent.oplog-export-header";
 }
 
+impl StructuredOutput for AgentOplogExportAgentView {
+    const KIND: &'static str = "agent.oplog-export-agent";
+}
+
+impl StructuredOutput for AgentOplogExportLinkView {
+    const KIND: &'static str = "agent.oplog-export-link";
+}
+
 impl StructuredOutput for AgentOplogExportEntryView {
     const KIND: &'static str = "agent.oplog-export-entry";
 }
@@ -87,6 +105,49 @@ impl TextOutput for AgentOplogExportHeaderView {
         for line in header_lines(&self.0) {
             logln(line);
         }
+    }
+}
+
+impl TextOutput for AgentOplogExportAgentView {
+    fn log(&self) {
+        let call = match &self.0.call {
+            Some(call) => format!(
+                ", called at {} #{}",
+                call.caller_agent_id, call.caller_index
+            ),
+            None => String::new(),
+        };
+        logln(format_message_highlight(&format!(
+            "AGENT {} (depth {}{call})",
+            self.0.agent.label(),
+            self.0.depth
+        )));
+    }
+}
+
+impl TextOutput for AgentOplogExportLinkView {
+    fn log(&self) {
+        let ReportLink {
+            target,
+            oplog_index,
+            kind,
+            not_exported,
+            pairing,
+        } = &self.0;
+        let mut line = format!("{PAD}link #{oplog_index} {} -> {target}", serde_text(kind));
+        if let Some(reason) = not_exported {
+            line.push_str(&format!(", not exported: {}", serde_text(reason)));
+        }
+        match pairing {
+            Some(Pairing::Paired { callee_index }) => {
+                line.push_str(&format!(", callee invocation at #{callee_index}"));
+            }
+            Some(Pairing::NotPaired { reason }) => {
+                line.push_str(&format!(", not paired: {}", serde_text(reason)));
+            }
+            None => {}
+        }
+        logln(line);
     }
 }
 
@@ -209,11 +270,13 @@ fn coverage_lines(coverage: &OplogExportCoverage) -> Vec<String> {
         schema_less_rpc_values,
         host_type_mismatches,
         notes,
+        graph,
     } = coverage;
     let mut lines = vec![format_message_highlight("COVERAGE")];
     push_list(&mut lines, "omitted entries", hydration_failures, |item| {
         format!(
-            "#{:0>5} {} ({} bytes, {})",
+            "{} #{:0>5} {} ({} bytes, {})",
+            item.agent_id,
             item.index,
             item.kind,
             item.size,
@@ -221,20 +284,73 @@ fn coverage_lines(coverage: &OplogExportCoverage) -> Vec<String> {
         )
     });
     push_list(&mut lines, "unknown Start", start_unknown, |item| {
-        format!("#{:0>5} (Start #{:0>5})", item.index, item.start_index)
+        format!(
+            "{} #{:0>5} (Start #{:0>5})",
+            item.agent_id, item.index, item.start_index
+        )
     });
     push_list(
         &mut lines,
         "schema-less RPC values",
         schema_less_rpc_values,
-        |item| format!("#{:0>5} {}", item.index, item.path),
+        |item| format!("{} #{:0>5} {}", item.agent_id, item.index, item.path),
     );
     push_list(
         &mut lines,
         "host payloads with another type",
         host_type_mismatches,
-        |item| format!("#{:0>5} {}", item.index, serde_text(&item.direction)),
+        |item| {
+            format!(
+                "{} #{:0>5} {}",
+                item.agent_id,
+                item.index,
+                serde_text(&item.direction)
+            )
+        },
     );
+    if let Some(GraphCoverage {
+        follow_rpc,
+        truncated_agents,
+        not_exported,
+        links_unknown,
+        not_paired,
+    }) = graph.as_deref()
+    {
+        lines.push(format!(
+            "{PAD}followed RPC depth: {} of {}",
+            follow_rpc.reached, follow_rpc.requested
+        ));
+        push_list(&mut lines, "truncated agents", truncated_agents, |item| {
+            let last = item
+                .last_exported_index
+                .map_or("no entries".to_string(), |index| format!("to #{index:0>5}"));
+            format!("{} {} ({})", item.agent_id, last, serde_text(&item.reason))
+        });
+        push_list(&mut lines, "links not exported", not_exported, |item| {
+            format!(
+                "{} #{:0>5} {} {} ({})",
+                item.source_agent_id,
+                item.oplog_index,
+                serde_text(&item.kind),
+                item.target,
+                serde_text(&item.reason)
+            )
+        });
+        push_list(
+            &mut lines,
+            "entries with unknown links",
+            links_unknown,
+            |item| format!("{} #{:0>5} {}", item.agent_id, item.index, item.kind),
+        );
+        push_list(&mut lines, "calls not paired", not_paired, |item| {
+            format!(
+                "{} #{:0>5} ({})",
+                item.caller_agent_id,
+                item.caller_index,
+                serde_text(&item.reason)
+            )
+        });
+    }
     for note in notes {
         lines.push(format!("{PAD}note: {note}"));
     }
@@ -343,7 +459,7 @@ fn push_node(lines: &mut Vec<String>, pad: &str, label: Option<&str>, node: &Rep
             token,
             elements,
         }) => {
-            head(format!("list{} {token}", length_text(length)));
+            head(format!("list{}{}", length_text(length), token_text(token)));
             for (i, element) in elements.iter().flatten().enumerate() {
                 push_node(lines, &inner, Some(&format!("#{i}")), element);
             }
@@ -353,18 +469,22 @@ fn push_node(lines: &mut Vec<String>, pad: &str, label: Option<&str>, node: &Rep
             token,
             entries,
         }) => {
-            head(format!("map{} {token}", length_text(length)));
+            head(format!("map{}{}", length_text(length), token_text(token)));
             for (i, entry) in entries.iter().flatten().enumerate() {
                 push_node(lines, &inner, Some(&format!("key #{i}")), &entry.key);
                 push_node(lines, &inner, Some(&format!("value #{i}")), &entry.value);
             }
         }
         ReportNode::Bytes(bytes) => {
-            head(format!(
-                "bytes{} {}",
+            let mut text = format!(
+                "bytes{}{}",
                 length_text(&bytes.length),
-                bytes.token
-            ));
+                token_text(&bytes.token)
+            );
+            if let Some(elements) = &bytes.elements {
+                text.push_str(&format!(" {elements:?}"));
+            }
+            head(text);
         }
         ReportNode::Scalar(ScalarNode {
             scalar_kind,
@@ -372,10 +492,10 @@ fn push_node(lines: &mut Vec<String>, pad: &str, label: Option<&str>, node: &Rep
             token,
         }) => {
             let shown = match value {
-                Some(value) => value.to_string(),
-                None => token.to_string(),
+                Some(value) => format!(" {value}"),
+                None => token_text(token),
             };
-            head(format!("{} {shown}", serde_text(scalar_kind)));
+            head(format!("{}{shown}", serde_text(scalar_kind)));
         }
         ReportNode::Quantity(QuantityNode {
             mantissa,
@@ -398,7 +518,7 @@ fn push_node(lines: &mut Vec<String>, pad: &str, label: Option<&str>, node: &Rep
                 text.push_str(&format!(" unit {unit_token}"));
             }
             if mantissa.is_none() && scale.is_none() {
-                text.push_str(&format!(" {token}"));
+                text.push_str(&token_text(token));
             }
             head(text);
         }
@@ -430,6 +550,13 @@ fn annotations(type_name: &Option<String>, role: &Option<KnownRole>) -> String {
         text.push_str(&format!(" ({})", serde_text(role)));
     }
     text
+}
+
+fn token_text(token: &Option<ReportToken>) -> String {
+    match token {
+        Some(token) => format!(" {token}"),
+        None => String::new(),
+    }
 }
 
 fn length_text(length: &Option<u64>) -> String {
@@ -514,13 +641,13 @@ mod tests {
     fn report_node_renderer_prints_only_what_the_node_holds() {
         let list = ReportNode::List(ListNode {
             length: None,
-            token: token("list", 1),
+            token: Some(token("list", 1)),
             elements: None,
         });
         assert_eq!(text(&list), format!("list {}", token("list", 1)));
         let list = ReportNode::List(ListNode {
             length: Some(3),
-            token: token("list", 1),
+            token: Some(token("list", 1)),
             elements: Some(vec![ReportNode::Number(NumberNode { value: 42 })]),
         });
         assert_eq!(
@@ -530,12 +657,13 @@ mod tests {
 
         let bytes = ReportNode::Bytes(BytesNode {
             length: None,
-            token: token("bytes", 2),
+            elements: None,
+            token: Some(token("bytes", 2)),
         });
         assert!(!text(&bytes).contains("length"));
         let map = ReportNode::Map(MapNode {
             length: Some(1),
-            token: token("map", 3),
+            token: Some(token("map", 3)),
             entries: Some(vec![MapEntryNode {
                 key: ReportNode::Text(TextNode { value: "k".into() }),
                 value: ReportNode::Flag(FlagNode { value: true }),
@@ -600,7 +728,7 @@ mod tests {
             ReportNode::Scalar(ScalarNode {
                 scalar_kind: ScalarKind::Int,
                 value,
-                token: token("int", 7),
+                token: Some(token("int", 7)),
             })
         };
         assert_eq!(text(&scalar(None)), format!("int {}", token("int", 7)));
@@ -612,7 +740,7 @@ mod tests {
                 scale,
                 unit: None,
                 unit_token: None,
-                token: token("quantity", 8),
+                token: Some(token("quantity", 8)),
             })
         };
         assert_eq!(
@@ -726,11 +854,16 @@ mod tests {
         }
     }
 
+    fn coverage_agent() -> golem_common::model::AgentId {
+        golem_common::model::AgentId(uuid::Uuid::from_u128(0xa9e17))
+    }
+
     #[test]
     fn coverage_renders_every_list_with_discovered_and_notes() {
         let mut coverage = OplogExportCoverage::new(vec!["NOTE-TEXT".into()]);
         coverage.hydration_failures = CoverageList {
             shown: vec![OmittedEntryRef {
+                agent_id: coverage_agent(),
                 index: 11,
                 kind: "Start".into(),
                 size: 99,
@@ -740,6 +873,7 @@ mod tests {
         };
         coverage.start_unknown = CoverageList {
             shown: vec![StartUnknownRef {
+                agent_id: coverage_agent(),
                 index: 12,
                 start_index: 3,
             }],
@@ -747,6 +881,7 @@ mod tests {
         };
         coverage.schema_less_rpc_values = CoverageList {
             shown: vec![SchemaLessRpcValueRef {
+                agent_id: coverage_agent(),
                 index: 13,
                 path: "request.input".into(),
             }],
@@ -754,6 +889,7 @@ mod tests {
         };
         coverage.host_type_mismatches = CoverageList {
             shown: vec![HostTypeMismatchRef {
+                agent_id: coverage_agent(),
                 index: 14,
                 direction: HostPayloadDirection::Response,
             }],

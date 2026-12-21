@@ -1,6 +1,6 @@
-# Adding Typed Configuration to an Agent (Rust)
+# Adding Typed Configuration to an Actor (Rust)
 
-Golem agents can receive typed configuration via `Config<T>` from `golem_rust::agentic::Config`. Configuration values are validated against a schema derived from your Rust struct.
+Golem actors can receive typed configuration via `Config<T>` from `golem_rust::agentic::Config`. Configuration values are validated against a schema derived from your Rust struct.
 
 ## 1. Define a Config Struct
 
@@ -28,15 +28,15 @@ pub struct NestedConfig {
 - Nested structs require the `#[config_schema(nested)]` annotation.
 - `Option<T>` fields are optional and default to `None` if not provided.
 
-## 2. Add `Config<T>` to the Agent Constructor
+## 2. Add `Config<T>` to the Actor Constructor
 
 Annotate the config parameter with `#[agent_config]`:
 
 ```rust
-use golem_rust::{agent_definition, agent_implementation};
+use golem_rust::{actor_definition, actor_implementation};
 use golem_rust::agentic::Config;
 
-#[agent_definition]
+#[actor_definition]
 pub trait MyAgent {
     fn new(name: String, #[agent_config] config: Config<MyAgentConfig>) -> Self;
     fn get_foo(&self) -> i32;
@@ -46,7 +46,7 @@ struct MyAgentImpl {
     config: Config<MyAgentConfig>,
 }
 
-#[agent_implementation]
+#[actor_implementation]
 impl MyAgent for MyAgentImpl {
     fn new(_name: String, #[agent_config] config: Config<MyAgentConfig>) -> Self {
         Self { config }
@@ -81,10 +81,10 @@ Config values in `golem.yaml` use **camelCase** keys — Rust snake_case fields 
 
 ## 4. Pass Config via CLI
 
-Override or supply config when creating an agent instance:
+Override or supply config when creating an actor instance:
 
 ```shell
-golem agent new 'MyAgent("agent-1")' \
+golem actor new 'MyAgent("agent-1")' \
   --config foo=42 \
   --config bar=hello \
   --config nested.a=true \
@@ -95,7 +95,7 @@ Dot-separated keys address nested struct fields.
 
 ## 5. RPC Config Overrides
 
-When calling an agent via RPC, use the generated `*ConfigRpc` type and `get_with_config` to override config at call time:
+When calling an actor via RPC, use the generated `*ConfigRpc` type and `get_with_config` to override config at call time:
 
 ```rust
 let agent = MyAgentConfigRpc::get_with_config(name, config_overrides);
@@ -105,8 +105,8 @@ let agent = MyAgentConfigRpc::get_with_config(name, config_overrides);
 
 Config values follow the same cascade as environment variables:
 
-**componentTemplates → components → agents → presets**
+**componentTemplates → components → actors → presets**
 
 - Values in `golem.yaml` act as defaults.
-- Values passed via `golem agent new --config` or RPC `get_with_config` override those defaults.
+- Values passed via `golem actor new --config` or RPC `get_with_config` override those defaults.
 - If the config includes `Secret<T>` fields, also use [`golem-add-secret-rust`](/v1.6/how-to-guides/rust/golem-add-secret-rust) for secret-specific declaration and CLI guidance.

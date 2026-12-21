@@ -14,7 +14,3 @@
 
 mod a2a_handler_tests;
 mod placement_tests;
-mod subtyping_tests;
-mod value_tests;
-mod well_formedness_tests;
-mod wellformed_strategy;

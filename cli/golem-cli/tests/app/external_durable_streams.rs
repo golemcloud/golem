@@ -293,7 +293,10 @@ async fn streaming_template_walkthrough(language: &str, append: &str, read: &str
         .build()
         .unwrap();
     let origin = format!("http://{hostname}:{}", ctx.custom_request_port());
-    let base = format!("{origin}/durable-stream-agents/protocol/echo/invocations/template-session");
+    let base = format!(
+        "{origin}/durable-stream-agents/protocol/echo/invocations/{}",
+        uuid::Uuid::new_v4()
+    );
     let source = format!("{base}/streams/input");
     assert_eq!(
         client.put(&source).send().await.unwrap().status(),
@@ -356,8 +359,10 @@ async fn streaming_template_walkthrough(language: &str, append: &str, read: &str
             json!(items).to_string()
         }
     };
-    let guest_base =
-        format!("{origin}/durable-stream-agents/protocol/echo/invocations/guest-local-session");
+    let guest_base = format!(
+        "{origin}/durable-stream-agents/protocol/echo/invocations/{}",
+        uuid::Uuid::new_v4()
+    );
     let guest_source = format!("{guest_base}/streams/input");
     assert_eq!(
         client.put(&guest_source).send().await.unwrap().status(),
@@ -495,6 +500,10 @@ async fn agent_list_pages_cross_the_components_of_an_application() {
         formatdoc! {r#"
         manifestVersion: {version}
         app: two-component-agent-list
+        tools:
+          bash:
+            release: {{ account: builtin-tool-owner@golem.cloud, name: bash, version: "{bash_version}" }}
+            filesystemAccess: allowed
         environments:
           local:
             server: local
@@ -542,7 +551,7 @@ async fn agent_list_pages_cross_the_components_of_an_application() {
             config:
               connectionGroup:
                 http2Port: 23
-    "#, version = versions::sdk::MANIFEST},
+    "#, version = versions::sdk::MANIFEST, bash_version = golem_common::model::tool::BUILTIN_BASH_TOOL_VERSION},
     )
     .unwrap();
     assert!(ctx.cli([cmd::DEPLOY, flag::YES]).await.success_or_dump());
@@ -697,6 +706,10 @@ async fn external_durable_streams_golem_gateway_e2e() {
         formatdoc! {r#"
         manifestVersion: {version}
         app: external-durable-streams-gateway
+        tools:
+          bash:
+            release: {{ account: builtin-tool-owner@golem.cloud, name: bash, version: "{bash_version}" }}
+            filesystemAccess: allowed
         environments:
           local:
             server: local
@@ -750,7 +763,7 @@ async fn external_durable_streams_golem_gateway_e2e() {
               - domain: localhost:{port}
                 agents:
                   DurableStreamAgent: {{}}
-    "#, version = versions::sdk::MANIFEST, port = ctx.custom_request_port()},
+    "#, version = versions::sdk::MANIFEST, port = ctx.custom_request_port(), bash_version = golem_common::model::tool::BUILTIN_BASH_TOOL_VERSION},
     )
     .unwrap();
     assert!(ctx.cli([cmd::DEPLOY, flag::YES]).await.success_or_dump());
@@ -758,8 +771,10 @@ async fn external_durable_streams_golem_gateway_e2e() {
     let origin = format!("http://localhost:{}", ctx.custom_request_port());
 
     for transport in ["catch-up", "long-poll"] {
-        let session =
-            format!("{origin}/durable-stream-agents/{transport}/echo/invocations/session");
+        let session = format!(
+            "{origin}/durable-stream-agents/{transport}/echo/invocations/{}",
+            uuid::Uuid::new_v4()
+        );
         let input = format!("{session}/streams/input");
         let output = format!("{session}/streams/output");
         let created = client.put(&input).send().await.unwrap();
@@ -886,7 +901,10 @@ async fn external_durable_streams_golem_gateway_e2e() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let proxy_task = tokio::spawn(async move { axum::serve(listener, proxy).await.unwrap() });
-    let path = "/durable-stream-agents/live/echo/invocations/session/streams/input";
+    let path = format!(
+        "/durable-stream-agents/live/echo/invocations/{}/streams/input",
+        uuid::Uuid::new_v4()
+    );
     let input = format!("{origin}{path}");
     assert_eq!(
         client.put(&input).send().await.unwrap().status(),
@@ -969,6 +987,10 @@ async fn external_durable_streams_reference_server_e2e() {
         formatdoc! {r#"
         manifestVersion: {version}
         app: external-durable-streams-reference
+        tools:
+          bash:
+            release: {{ account: builtin-tool-owner@golem.cloud, name: bash, version: "{bash_version}" }}
+            filesystemAccess: allowed
         environments:
           local:
             server: local
@@ -978,7 +1000,7 @@ async fn external_durable_streams_reference_server_e2e() {
         components:
           golem-it:external-durable-streams:
             componentWasm: external-durable-streams.wasm
-    "#, version = versions::sdk::MANIFEST},
+    "#, version = versions::sdk::MANIFEST, bash_version = golem_common::model::tool::BUILTIN_BASH_TOOL_VERSION},
     )
     .unwrap();
     ctx.start_server().await;

@@ -1074,7 +1074,10 @@ async fn run_call<Hooks: CommandHandlerHooks + 'static>(
     };
     let confirmed = command.global_flags.yes;
 
-    let ctx = match server_ctx.for_tool_call(confirmed, environment.clone(), cancellation) {
+    let ctx = match server_ctx
+        .for_tool_call(confirmed, environment.clone(), cancellation)
+        .await
+    {
         Ok(ctx) => Arc::new(ctx),
         Err(error) => {
             let tool_error = classify(&error, Some(tool));
@@ -1109,7 +1112,10 @@ async fn run_oplog_export_call(
     // agent ID or data of the agent.
     let result = {
         let _silent = (LogOutput::new(Output::None), TracingSuppression::new());
-        match server_ctx.for_tool_call(false, environment.clone(), cancellation) {
+        match server_ctx
+            .for_tool_call(false, environment.clone(), cancellation)
+            .await
+        {
             Ok(ctx) => oplog_export::run(Arc::new(ctx), arguments, OUTPUT_CAPTURE_LIMIT).await,
             Err(error) => Err(error),
         }
@@ -1970,6 +1976,8 @@ mod tests {
             "keep_shape",
             "keep_error_text",
             "max_entry_bytes",
+            "follow_rpc",
+            "max_agents",
         ] {
             assert!(
                 properties.get(export).is_none(),

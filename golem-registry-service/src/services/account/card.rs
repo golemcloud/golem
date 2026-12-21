@@ -386,7 +386,13 @@ fn add_account_grants(
         }),
         PermissionPattern::Filesystem(ClassPermissionPattern {
             verb: None,
-            owner: agent_owner.clone(),
+            owner: agent_owner.clone().into(),
+            recipient: RecipientPattern::Any,
+            resource: FilesystemResourcePattern::any(),
+        }),
+        PermissionPattern::Filesystem(ClassPermissionPattern {
+            verb: None,
+            owner: tool_owner.clone().into(),
             recipient: RecipientPattern::Any,
             resource: FilesystemResourcePattern::any(),
         }),
@@ -453,6 +459,30 @@ mod tests {
         assert!(
             delegation
                 .validate_attenuation(&[other_account], &[], &[], &[])
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn account_root_card_delegates_the_filesystems_of_own_tool_declarations() {
+        let delegation = DelegationSurface::from_cards(&[root_card(
+            &AccountEmail::new("tool-owner@example.com"),
+            &[],
+        )]);
+        let own_declaration =
+            parse_permission("filesystem(tool-owner@example.com/shop/prod/bash) @ * : read : /**")
+                .unwrap();
+        assert!(
+            delegation
+                .validate_attenuation(&[own_declaration], &[], &[], &[])
+                .is_ok()
+        );
+        let other_declaration =
+            parse_permission("filesystem(other@example.com/shop/prod/bash) @ * : read : /**")
+                .unwrap();
+        assert!(
+            delegation
+                .validate_attenuation(&[other_declaration], &[], &[], &[])
                 .is_err()
         );
     }

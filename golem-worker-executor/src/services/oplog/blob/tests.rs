@@ -20,7 +20,6 @@ use crate::services::oplog::OplogArchiveService;
 use crate::services::oplog::tests::TEST_FINGERPRINT;
 use crate::storage::indexed::memory::InMemoryIndexedStorage;
 use futures::StreamExt;
-use golem_common::config::DbSqliteConfig;
 use golem_common::model::agent::AgentMode;
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::oplog::{LogLevel, OplogEntry, OplogIndex};
@@ -30,6 +29,7 @@ use golem_service_base::storage::blob::fs::FileSystemBlobStorage;
 use golem_service_base::storage::blob::memory::InMemoryBlobStorage;
 use golem_service_base::storage::blob::sqlite::SqliteBlobStorage;
 use golem_service_base::storage::blob::{BlobStorage, BlobStorageNamespace};
+use golem_service_support::config::DbSqliteConfig;
 use pretty_assertions::assert_eq;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -67,6 +67,7 @@ fn owned_agent_id(environment_id: EnvironmentId, h: u128) -> OwnedAgentId {
 
 fn log_entry(message: &str) -> OplogEntry {
     OplogEntry::log(
+        None,
         None,
         LogLevel::Debug,
         "test".to_string(),

@@ -13,10 +13,11 @@
 // limitations under the License.
 
 use anyhow::{Context, bail, ensure};
-use golem_common::model::agent::{
-    AgentConfigSource, AgentTypeName, extraction::ExtractedComponentMetadata,
+use golem_common::base_model::agent::{
+    AgentConfigSource, AgentTypeName, ExtractedComponentMetadata,
 };
-use golem_common::model::component::{AgentFilePath, AgentFilePermissions, ComponentName};
+use golem_common::base_model::path::AgentFilePath;
+use golem_common::model::component::{AgentFilePermissions, ComponentName};
 use golem_common::model::tool::ToolName;
 use golem_common::model::tool_middleware::ToolMiddlewareName;
 use golem_common::schema::agent::AgentConfigDeclarationSchema;
@@ -153,7 +154,7 @@ pub struct PluginInstallation {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub component: Option<ComponentName>,
     #[serde(default, skip_serializing_if = "std::collections::HashMap::is_empty")]
-    pub parameters: std::collections::HashMap<String, String>,
+    pub parameters: std::collections::HashMap<String, Value>,
 }
 
 pub enum PluginSource<'a> {
@@ -166,6 +167,13 @@ pub enum PluginSource<'a> {
 }
 
 impl PluginInstallation {
+    pub fn installation_parameters(&self) -> BTreeMap<String, String> {
+        self.parameters
+            .iter()
+            .map(|(key, value)| (key.clone(), value.to_string()))
+            .collect()
+    }
+
     pub fn source(&self) -> anyhow::Result<PluginSource<'_>> {
         match (&self.component, &self.name, &self.version) {
             (Some(component), None, None) if self.account.is_none() => {

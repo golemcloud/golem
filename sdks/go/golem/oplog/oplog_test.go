@@ -121,9 +121,8 @@ func TestControlEffectsKeepBothRolesOfTheirRequester(t *testing.T) {
 	}
 	some := witTypes.Some(requester)
 	entries := []Entry{
-		oplogwit.MakePublicOplogEntryInterrupted(InterruptedParameters{Requester: some}),
-		oplogwit.MakePublicOplogEntryInterrupted(InterruptedParameters{Requester: witTypes.None[oplogwit.PublicCaller]()}),
 		oplogwit.MakePublicOplogEntryResumed(ResumedParameters{Requester: some}),
+		oplogwit.MakePublicOplogEntryResumed(ResumedParameters{Requester: witTypes.None[oplogwit.PublicCaller]()}),
 		oplogwit.MakePublicOplogEntryCancelPendingInvocation(CancelPendingInvocationParameters{Requester: some}),
 		oplogwit.MakePublicOplogEntrySimulatedCrash(SimulatedCrashParameters{Requester: requester}),
 		oplogwit.MakePublicOplogEntryResumeRequested(ResumeRequestedParameters{Requester: requester}),
@@ -137,9 +136,6 @@ func TestControlEffectsKeepBothRolesOfTheirRequester(t *testing.T) {
 	for _, e := range entries {
 		var requested witTypes.Option[oplogwit.PublicCaller]
 		switch e.Tag() {
-		case Interrupted:
-			requested = e.Interrupted().Requester
-			got = append(got, "interrupted")
 		case Resumed:
 			requested = e.Resumed().Requester
 			got = append(got, "resumed")
@@ -176,7 +172,7 @@ func TestControlEffectsKeepBothRolesOfTheirRequester(t *testing.T) {
 			t.Fatalf("immediate = %+v", caller.Immediate)
 		}
 	}
-	want := []string{"interrupted", "interrupted (internal)", "resumed", "cancel-pending-invocation", "simulated-crash", "resume-requested", "revert"}
+	want := []string{"resumed", "resumed (internal)", "cancel-pending-invocation", "simulated-crash", "resume-requested", "revert"}
 	if !slices.Equal(got, want) {
 		t.Fatalf("cases = %v, want %v", got, want)
 	}

@@ -1,5 +1,6 @@
 ---
 title: "Using MoonBit with Golem Cloud"
+description: "Follow the first integration of MoonBit with Golem Cloud and see how a new language fits into the WebAssembly runtime."
 date: "2025-01-03"
 author: "Daniel Vigovszky"
 tags: ["MoonBit", "WebAssembly", "Golem Cloud", "Cloud Computing", "Distributed Systems"]

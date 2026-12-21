@@ -71,14 +71,15 @@ pub mod tool_middleware_release;
 pub mod tool_release;
 pub mod type_id;
 pub mod volume;
+pub mod webhook;
 pub mod worker;
 pub mod worker_filter;
 
 pub use durable_stream::*;
 pub use interrupt::InterruptKind;
 pub use invocation_id::{
-    IdempotencyScope, InvocationOwner, InvocationRequestKey, OwnedInvocationId,
-    StandaloneToolInvocation,
+    AncestorInvocation, IdempotencyScope, InvocationAncestors, InvocationOwner,
+    InvocationRequestKey, OwnedInvocationId, StandaloneToolInvocation,
 };
 pub use worker_filter::*;
 
@@ -94,6 +95,7 @@ use uuid::{Uuid, uuid};
 declare_structs! {
     pub struct VersionInfo {
         pub version: String,
+        pub server_id: String,
     }
 }
 
@@ -190,17 +192,6 @@ newtype_uuid!(
 
 // The unique part of an accepted invocation identity, without its owning agent.
 newtype_uuid!(InvocationId);
-
-#[cfg(feature = "full")]
-impl From<Timestamp> for wasmtime_wasi::p3::bindings::clocks::system_clock::Instant {
-    fn from(value: Timestamp) -> Self {
-        let ms = value.to_millis();
-        Self {
-            seconds: (ms / 1000) as i64,
-            nanoseconds: ((ms % 1000) * 1_000_000) as u32,
-        }
-    }
-}
 
 #[derive(
     Clone, Copy, Debug, Eq, PartialEq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,

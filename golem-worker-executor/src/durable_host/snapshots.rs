@@ -88,7 +88,11 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                     .durable_ctx()
                     .reconcile_memory_accounting(true)
                     .await?;
-                let component_metadata = store.as_context().data().component_metadata().clone();
+                let component_metadata = store
+                    .as_context()
+                    .data()
+                    .require_component_metadata()?
+                    .clone();
                 let agent_type_provision_config = store
                     .as_context()
                     .data()
@@ -148,7 +152,8 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         let component_metadata = store
             .as_context()
             .data()
-            .component_metadata()
+            .require_component_metadata()
+            .map_err(|error| ManualLoadResult::Failed(error.to_string()))?
             .metadata
             .clone();
 
@@ -434,12 +439,10 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             return SnapshotRecoveryResult::Failed(error, FailureProvenance::Host);
         }
 
-        let component_metadata = store
-            .as_context()
-            .data()
-            .component_metadata()
-            .metadata
-            .clone();
+        let component_metadata = match store.as_context().data().require_component_metadata() {
+            Ok(component) => component.metadata.clone(),
+            Err(error) => return SnapshotRecoveryResult::Failed(error, FailureProvenance::Host),
+        };
 
         let idempotency_key = golem_common::model::InvocationId::from(Uuid::new_v4());
         store

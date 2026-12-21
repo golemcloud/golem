@@ -19,7 +19,6 @@ use crate::repo::component::{ComponentRepo, DbComponentRepo};
 use crate::repo::model::audit::DeletableRevisionAuditFields;
 use crate::repo::model::component::ComponentRevisionRecord;
 use crate::repo::model::hash::SqlBlake3Hash;
-use golem_common::config::{DbConfig, DbSqliteConfig};
 use golem_common::model::account::AccountId;
 use golem_common::model::application::{ApplicationCreation, ApplicationName};
 use golem_common::model::component_metadata::{ComponentMetadata, KnownExports};
@@ -27,7 +26,9 @@ use golem_common::model::deployment::DeploymentPlan;
 use golem_common::model::diff::Hashable;
 use golem_common::model::environment::{EnvironmentCreation, EnvironmentId, EnvironmentName};
 use golem_common::model::environment_tool_grant::EnvironmentToolGrantCreation;
-use golem_common::model::tool::{ToolDeploymentMetadata, ToolName, ToolProvisionConfig};
+use golem_common::model::tool::{
+    ToolDeclarationConfig, ToolDeploymentMetadata, ToolName, ToolProvisionConfig,
+};
 use golem_common::model::tool_release::{
     ToolReleaseByCoordinates, ToolReleaseLifecycle, ToolReleaseReference,
 };
@@ -38,6 +39,7 @@ use golem_service_base::config::BlobStorageConfig;
 use golem_service_base::db::sqlite::SqlitePool;
 use golem_service_base::model::auth::AuthCtx;
 use golem_service_base::repo::Blob;
+use golem_service_support::config::{DbConfig, DbSqliteConfig};
 use poem::http::StatusCode;
 use poem::test::TestClient;
 use serde_json::{Value, json};
@@ -96,10 +98,14 @@ async fn store_zeta_component(
         ToolName::try_from("zeta".to_string()).unwrap(),
         ToolDeploymentMetadata {
             definition: tool,
-            provision: ToolProvisionConfig::default(),
-            environment_binding: None,
-            component_bindings: BTreeMap::new(),
-            agent_bindings: BTreeMap::new(),
+            configuration: ToolDeclarationConfig {
+                tools: Default::default(),
+                provision: ToolProvisionConfig::default(),
+                binding: Default::default(),
+                initial_permissions: Default::default(),
+            },
+            components: Default::default(),
+            agents: Default::default(),
         },
     )]);
     let metadata = ComponentMetadata::from_parts_with_tools(
@@ -557,6 +563,7 @@ async fn agent_config_defaults_are_resolved_only_when_config_is_supplied() {
             current_revision,
             component_provision_config: None,
             agent_types: Some(vec![schema]),
+            oplog_processor_config: None,
             agent_type_provision_config_updates: config.map(|config| {
                 BTreeMap::from([(
                     agent_type_name.clone(),

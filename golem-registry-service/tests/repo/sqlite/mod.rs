@@ -14,7 +14,6 @@
 
 use crate::Tracing;
 use crate::repo::{Deps, TestDb};
-use golem_common::config::DbSqliteConfig;
 use golem_registry_service::repo::account::DbAccountRepo;
 use golem_registry_service::repo::account_resource_override::DbAccountResourceOverrideRepo;
 use golem_registry_service::repo::account_tree::{DbAccountTreeRepo, preview_schema};
@@ -41,6 +40,7 @@ use golem_registry_service::repo::tool_release::DbToolReleaseRepo;
 use golem_service_base::db;
 use golem_service_base::db::sqlite::SqlitePool;
 use golem_service_base::migration::{Migrations, MigrationsDir};
+use golem_service_support::config::DbSqliteConfig;
 use test_r::test;
 use test_r::{inherit_test_dep, test_dep};
 use tracing::info;
@@ -311,6 +311,91 @@ async fn test_card_store_writes_no_row_per_agent(deps: &Deps) {
 }
 
 #[test]
+async fn test_limit_store_roundtrip_and_target_isolation(deps: &Deps) {
+    crate::repo::common::test_limit_store_roundtrip_and_target_isolation(deps).await;
+}
+
+#[test]
+async fn test_limit_changes_require_owner_scope(deps: &Deps) {
+    crate::repo::common::test_limit_changes_require_owner_scope(deps).await;
+}
+
+#[test]
+async fn test_limit_changes_refuse_self_and_enclosing_targets(deps: &Deps) {
+    crate::repo::common::test_limit_changes_refuse_self_and_enclosing_targets(deps).await;
+}
+
+#[test]
+async fn test_limit_survives_redeployment(deps: &Deps) {
+    crate::repo::common::test_limit_survives_redeployment(deps).await;
+}
+
+#[test]
+async fn test_limit_store_refuses_agent_rows(deps: &Deps) {
+    crate::repo::common::test_limit_store_refuses_agent_rows(deps).await;
+}
+
+#[test]
+async fn test_limit_store_accepts_the_longest_deployable_names(deps: &Deps) {
+    crate::repo::common::test_limit_store_accepts_the_longest_deployable_names(deps).await;
+}
+
+#[test]
+async fn test_card_token_hash_only_and_metadata_listing(deps: &Deps) {
+    crate::repo::common::test_card_token_hash_only_and_metadata_listing(deps).await;
+}
+
+#[test]
+async fn test_card_token_format_and_checksum(deps: &Deps) {
+    crate::repo::common::test_card_token_format_and_checksum(deps).await;
+}
+
+#[test]
+async fn test_card_token_malformed_values_do_not_read(deps: &Deps) {
+    crate::repo::common::test_card_token_malformed_values_do_not_read(deps).await;
+}
+
+#[test]
+async fn test_card_token_unique_hash_and_id(deps: &Deps) {
+    crate::repo::common::test_card_token_unique_hash_and_id(deps).await;
+}
+
+#[test]
+async fn test_card_token_creation_rejects_invalid_card_or_expiry(deps: &Deps) {
+    crate::repo::common::test_card_token_creation_rejects_invalid_card_or_expiry(deps).await;
+}
+
+#[test]
+async fn test_card_token_revoke_preserves_card_and_first_time(deps: &Deps) {
+    crate::repo::common::test_card_token_revoke_preserves_card_and_first_time(deps).await;
+}
+
+#[test]
+async fn test_card_token_recovery_failure_prevents_revoke(deps: &Deps) {
+    crate::repo::common::test_card_token_recovery_failure_prevents_revoke(deps).await;
+}
+
+#[test]
+async fn test_card_token_keeps_typed_card_ids(deps: &Deps) {
+    crate::repo::common::test_card_token_keeps_typed_card_ids(deps).await;
+}
+
+#[test]
+async fn test_card_token_accepts_initial_cards_of_any_size(deps: &Deps) {
+    crate::repo::common::test_card_token_accepts_initial_cards_of_any_size(deps).await;
+}
+
+#[test]
+async fn test_card_token_lent_child_copy_and_ancestors(deps: &Deps) {
+    crate::repo::common::test_card_token_lent_child_copy_and_ancestors(deps).await;
+}
+
+#[test]
+async fn test_card_token_final_outcome_ends_only_child_tokens(deps: &Deps) {
+    crate::repo::common::test_card_token_final_outcome_ends_only_child_tokens(deps).await;
+}
+
+#[test]
 async fn test_card_store_accepts_holders_and_initial_cards_of_any_size(deps: &Deps) {
     crate::repo::common::test_card_store_accepts_holders_and_initial_cards_of_any_size(deps).await;
 }
@@ -501,6 +586,11 @@ async fn test_component_upload_reference_lifetime(deps: &Deps) {
 #[test]
 async fn test_component_stage(deps: &Deps) {
     crate::repo::common::test_component_stage(deps).await;
+}
+
+#[test]
+async fn test_component_executable_revision(deps: &Deps) {
+    crate::repo::common::test_component_executable_revision(deps).await;
 }
 
 #[test]
@@ -833,6 +923,11 @@ async fn test_tool_release_and_grant_repository_contracts(deps: &Deps) {
 #[test]
 async fn test_tool_middleware_release_and_grant_repository_contracts(deps: &Deps) {
     crate::repo::common::test_tool_middleware_release_and_grant_repository_contracts(deps).await;
+}
+
+#[test]
+async fn test_tool_declaration_revisions(deps: &Deps) {
+    crate::repo::common::test_tool_declaration_revisions(deps).await;
 }
 
 #[test]

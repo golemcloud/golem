@@ -75,34 +75,21 @@ tools:
 
 agents:
   ToolStreamingCaller:
-    tools:
-      streaming: {}
-      capable-streaming: {}
-      typed-output-stream: {}
-      clock-race: {}
-      matrix-core: {}
+    tools: [streaming, capable-streaming, typed-output-stream, clock-race, matrix-core]
   ConcurrentStreamingCaller:
-    tools:
-      streaming: {}
+    tools: [streaming]
   RustResourceToolStreamingCaller:
-    tools:
-      matrix-resource: {}
-      matrix-permission-issuer: {}
+    tools: [matrix-resource, matrix-permission-issuer]
   ToolSecretCaller:
-    tools:
-      secret-policy-probe: {}
+    tools: [secret-policy-probe]
   EnvironmentProbeCaller:
-    tools:
-      environment-probe: {}
+    tools: [environment-probe]
   EnvOverlayCaller:
-    tools:
-      env-overlay-probe: {}
+    tools: [env-overlay-probe]
   OverlappingEnvOverlayCaller:
-    tools:
-      env-overlay-probe: {}
+    tools: [env-overlay-probe]
   WalletRecoveryProbe:
-    tools:
-      wallet-mutation: {}
+    tools: [wallet-mutation]
 
 bridge:
   rust:

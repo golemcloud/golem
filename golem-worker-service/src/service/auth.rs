@@ -15,7 +15,6 @@
 use crate::config::AuthServiceConfig;
 use anyhow::anyhow;
 use async_trait::async_trait;
-use golem_common::cache::{BackgroundEvictionMode, Cache, FullCacheEvictionMode, SimpleCache};
 use golem_common::model::account::AccountId;
 use golem_common::model::auth::TokenSecret;
 use golem_common::model::environment::EnvironmentId;
@@ -24,6 +23,9 @@ use golem_service_base::clients::registry::{RegistryService, RegistryServiceErro
 use golem_service_base::model::auth::AuthCtx;
 use golem_service_base::model::auth::AuthorizationError;
 use golem_service_base::service::type_id_resolution::InvalidationGenerations;
+use golem_service_support::cache::{
+    BackgroundEvictionMode, Cache, FullCacheEvictionMode, SimpleCache,
+};
 use std::sync::Arc;
 
 #[derive(Debug, thiserror::Error)]

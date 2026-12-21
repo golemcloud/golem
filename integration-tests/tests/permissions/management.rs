@@ -186,6 +186,15 @@ const CONNECTION_OUTPUT: (Grant, LooksLike) = (
     grant("invocation", "read", On::TargetInvocations, ""),
     LooksLike::MissingAgent,
 );
+/// The recorded output of `agent log`, which the oplog holds and which names no
+/// invocation: the output of every invocation of the agent, as the live
+/// connection carries it. Without `invocation : read` the server refuses the
+/// read. The read addresses the agent by its ID, so the refusal is the
+/// response for an agent that does not exist.
+const RECORDED_OUTPUT: (Grant, LooksLike) = (
+    grant("invocation", "read", On::TargetInvocations, ""),
+    LooksLike::MissingAgent,
+);
 /// A saved session names its invocation by a server-signed token. The token
 /// is bound to the account and the principal that started the session: the
 /// server refuses it for anyone else with `Unauthorized` before any
@@ -219,15 +228,9 @@ const INVOKE_ADD: (Grant, LooksLike) = (
     grant("agent", "invoke", On::Target, "add"),
     LooksLike::UnknownAgent,
 );
-/// The owner's interrupt of a missing agent succeeds and changes nothing. It
-/// moves to `MissingAgent` when the server answers it with the `404`.
-const INTERRUPT: (Grant, LooksLike) = (
-    grant("agent", "interrupt", On::Target, ""),
-    LooksLike::UnknownAgent,
-);
 /// The owner's simulated crash of a missing agent succeeds and changes
-/// nothing, as its interrupt does. It moves to `MissingAgent` when the server
-/// answers it with the `404`.
+/// nothing. It moves to `MissingAgent` when the server answers it with the
+/// `404`.
 const SIMULATE_CRASH: (Grant, LooksLike) = (
     grant("agent", "simulate-crash", On::Target, ""),
     LooksLike::UnknownAgent,
@@ -397,6 +400,13 @@ const CASES: &[Case] = &[
         "read-agent-output @agent",
         &[CONNECTION_OUTPUT],
     ),
+    case(
+        &["agent", "log"],
+        "read",
+        InvocationGrant,
+        "read-agent-output @agent",
+        &[RECORDED_OUTPUT],
+    ),
     recorded(
         Record::Requester("PendingUpdate"),
         case(
@@ -423,16 +433,6 @@ const CASES: &[Case] = &[
         ),
     ),
     recorded(
-        Record::Requester("Interrupted"),
-        case(
-            &["agent", "interrupt"],
-            "interrupt",
-            ManagementControl,
-            "interrupt-agent @agent",
-            &[INTERRUPT],
-        ),
-    ),
-    recorded(
         Record::Requester("Resumed or ResumeRequested"),
         case(
             &["agent", "resume"],
@@ -454,6 +454,22 @@ const CASES: &[Case] = &[
     ),
     case(
         &["agent", "oplog"],
+        "read",
+        ManagementRead,
+        "read-agent-oplog @agent",
+        &[OPLOG_READ],
+    ),
+    case(
+        &["agent", "timeline"],
+        "read",
+        ManagementRead,
+        "read-agent-oplog @agent",
+        &[OPLOG_READ],
+    ),
+    // The operation once on each of the two agents; a caller who may read
+    // only one of them gets no page.
+    case(
+        &["agent", "diff"],
         "read",
         ManagementRead,
         "read-agent-oplog @agent",
@@ -593,7 +609,31 @@ const CASES: &[Case] = &[
         "read-agent-oplog @agent",
         &[OPLOG_READ],
     ),
+    // The timeline of an invocation reads the oplog of the agent that its ID
+    // names.
+    case(
+        &["invocation", "timeline"],
+        "read",
+        ManagementRead,
+        "read-agent-oplog @agent",
+        &[OPLOG_READ],
+    ),
+    // The diff of the agents that the two invocation IDs name, once on each.
+    case(
+        &["invocation", "diff"],
+        "read",
+        ManagementRead,
+        "read-agent-oplog @agent",
+        &[OPLOG_READ],
+    ),
     case(&["ssh"], "session", ExecClass, HOSTED_START, SESSION_EXEC),
+    case(
+        &["tool", "invoke"],
+        "standalone-start",
+        InvocationGrant,
+        "invoke-tool @tool | if tool-reads-static-file-config: pending catalog operation",
+        &[TOOL_INVOKE_RUN],
+    ),
     selected(
         "agent",
         case(
@@ -605,13 +645,13 @@ const CASES: &[Case] = &[
         ),
     ),
     selected(
-        "component",
+        "tool_args=tool-help",
         case(
             &["tool", "invoke"],
-            "standalone-start",
-            InvocationGrant,
-            "invoke-tool @tool | if tool-reads-static-file-config: pending catalog operation",
-            &[TOOL_INVOKE_RUN],
+            "standalone-help",
+            ManagementRead,
+            "view-tool @tool",
+            &[TOOL_VIEW],
         ),
     ),
     selected(
@@ -622,16 +662,6 @@ const CASES: &[Case] = &[
             ManagementRead,
             "view-hosted-tool @agent @tool",
             VIEW_HOSTED_TOOL,
-        ),
-    ),
-    selected(
-        "component, tool_args=tool-help",
-        case(
-            &["tool", "invoke"],
-            "standalone-help",
-            ManagementRead,
-            "view-tool @tool",
-            &[TOOL_VIEW],
         ),
     ),
 ];

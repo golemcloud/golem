@@ -97,7 +97,7 @@ async fn start<U: Send + 'static, Ctx: WorkerCtx>(
     let request_target = call_target.clone();
     let request_method_name = prepared.rpc.method_name.clone();
     let request_input = prepared.rpc.input_value.clone();
-    let request_datetime: SerializableDateTime = datetime.into();
+    let request_datetime: SerializableDateTime = crate::wasi_oplog::time::record_instant(datetime);
     let handle = ScheduleCall::start_access_with_agent_authority_and_indexed_request(
         accessor,
         accessor.getter(),
@@ -231,7 +231,7 @@ fn prepare_schedule<Ctx: WorkerCtx>(
         InvocationContextSpan::external_parent(invocation_state.current_span_id.clone()),
         invocation_state.invocation_context.trace_states.clone(),
     );
-    let remote = RemoteCall::of(ctx, &rpc.connection_span_id);
+    let remote = RemoteCall::of(ctx, &rpc.connection_span_id)?;
     Ok(Ok((
         PreparedSchedule {
             rpc,

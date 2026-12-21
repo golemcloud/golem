@@ -18,7 +18,7 @@
 //!   gRPC and wasm-rpc);
 //! - on the Await path (`Worker::invoke_and_await`), concurrent first-time
 //!   misses on the same `ReadOnlyCacheKey` *coalesce* through
-//!   `golem_common::cache::Cache::get_or_insert_simple`: only the first
+//!   `golem_service_support::cache::Cache::get_or_insert_simple`: only the first
 //!   caller runs the underlying invocation and populates the cache, every
 //!   concurrent Await caller receives the same result;
 //! - on the fire-and-forget path (`Worker::invoke`), misses do not block:
@@ -220,7 +220,8 @@ pub fn classify_invocation(
         | AgentInvocation::ManualUpdate { .. }
         | AgentInvocation::LoadSnapshot { .. }
         | AgentInvocation::SaveSnapshot { .. }
-        | AgentInvocation::ProcessOplogEntries { .. } => InvocationEffect::Mutating,
+        | AgentInvocation::ProcessOplogEntries { .. }
+        | AgentInvocation::WebhookDelivery { .. } => InvocationEffect::Mutating,
     }
 }
 
@@ -284,6 +285,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         };
 
         let snapshot = self.current_component.load();
+        let snapshot = snapshot.as_ref()?;
         let component_revision = snapshot.revision;
         let metadata = &snapshot.metadata;
         let agent_type_opt = self.parsed_agent_id.as_ref().map(|p| p.agent_type.clone());
@@ -349,6 +351,9 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     /// whether to bump the read-only cache epoch on successful completion
     pub fn agent_method_invalidates_read_only_cache(&self, method_name: &str) -> bool {
         let snapshot = self.current_component.load();
+        let Some(snapshot) = snapshot.as_ref() else {
+            return true;
+        };
         let metadata = &snapshot.metadata;
         let Some(parsed) = self.parsed_agent_id.as_ref() else {
             return true;
@@ -371,7 +376,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
 ///
 /// Free function so the observer task does not pin the worker.
 pub(in crate::worker) async fn populate_read_only_cache(
-    cache: &golem_common::cache::Cache<
+    cache: &golem_service_support::cache::Cache<
         read_only_cache::ReadOnlyCacheKey,
         read_only_cache::PendingReadOnlyCacheEntry,
         Arc<read_only_cache::ReadOnlyCacheEntry>,

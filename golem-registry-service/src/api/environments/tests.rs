@@ -15,12 +15,12 @@
 use crate::api::make_open_api_service;
 use crate::bootstrap::Services;
 use crate::config::{ComponentCompilationConfig, LoginConfig, RegistryServiceConfig};
-use golem_common::config::{DbConfig, DbSqliteConfig};
 use golem_common::model::application::{ApplicationCreation, ApplicationName};
 use golem_common::model::environment::{EnvironmentCreation, EnvironmentId, EnvironmentName};
 use golem_schema::Empty;
 use golem_service_base::config::BlobStorageConfig;
 use golem_service_base::model::auth::AuthCtx;
+use golem_service_support::config::{DbConfig, DbSqliteConfig};
 use poem::http::StatusCode;
 use poem::test::TestClient;
 use serde_json::{Value, json};
@@ -300,7 +300,6 @@ mod stored_invalid_binding_name {
     use crate::api::make_open_api_service;
     use crate::bootstrap::Services;
     use crate::config::{ComponentCompilationConfig, LoginConfig, RegistryServiceConfig};
-    use golem_common::config::{DbConfig, DbSqliteConfig};
     use golem_common::model::application::{ApplicationCreation, ApplicationName};
     use golem_common::model::component::{
         ComponentCreation, ComponentName, ComponentUpdate, ToolDeploymentConfigUpdate,
@@ -309,7 +308,8 @@ mod stored_invalid_binding_name {
     use golem_common::model::environment::{EnvironmentCreation, EnvironmentName};
     use golem_common::model::json::NormalizedJsonValue;
     use golem_common::model::tool::{
-        ToolBindingInput, ToolDeploymentMetadata, ToolName, ToolProvisionConfig,
+        ToolBindingInput, ToolDeclarationConfig, ToolDeploymentMetadata, ToolName,
+        ToolProvisionConfig,
     };
     use golem_common::model::tool_middleware::{ToolMiddlewareInstallation, ToolMiddlewareName};
     use golem_common::schema::SchemaGraph;
@@ -320,6 +320,7 @@ mod stored_invalid_binding_name {
     use golem_service_base::config::{BlobStorageConfig, LocalFileSystemBlobStorageConfig};
     use golem_service_base::model::auth::AuthCtx;
     use golem_service_base::repo::Blob;
+    use golem_service_support::config::{DbConfig, DbSqliteConfig};
     use poem::http::StatusCode;
     use poem::test::TestClient;
     use serde_json::json;
@@ -354,6 +355,7 @@ mod stored_invalid_binding_name {
             body,
         };
         let body = CommandBody {
+            prompt_hint: None,
             positionals: Positionals::default(),
             options: Vec::new(),
             flags: Vec::new(),
@@ -387,6 +389,7 @@ mod stored_invalid_binding_name {
             component_name: ComponentName("probe-tools".into()),
             component_provision_config: Default::default(),
             agent_types: Vec::new(),
+            oplog_processor_config: None,
             agent_type_provision_configs: BTreeMap::new(),
             tools: Vec::new(),
             tool_deployment_configs: BTreeMap::new(),
@@ -422,18 +425,14 @@ mod stored_invalid_binding_name {
                 ToolName::try_from("probe").unwrap(),
                 ToolDeploymentMetadata {
                     definition: probe_tool(),
-                    provision: ToolProvisionConfig {
-                        config: NormalizedJsonValue::new(json!({})),
-                        env: BTreeMap::new(),
-                        plugins: Vec::new(),
-                        files: Vec::new(),
-                    },
-                    environment_binding: None,
-                    component_bindings: BTreeMap::from([(
-                        ComponentName("absent-component".into()),
+                    configuration: ToolDeclarationConfig {
+                        tools: Default::default(),
+                        provision: ToolProvisionConfig::default(),
                         binding,
-                    )]),
-                    agent_bindings: BTreeMap::new(),
+                        initial_permissions: Default::default(),
+                    },
+                    components: [ComponentName("absent-component".into())].into(),
+                    agents: Default::default(),
                 },
             )]),
         )
@@ -575,9 +574,17 @@ mod stored_invalid_binding_name {
             .unwrap();
         assert_eq!(
             stored.metadata.tools()[&ToolName::try_from("probe").unwrap()]
-                .component_bindings
+                .configuration
+                .binding
+                .middleware
+                .as_ref()
+                .unwrap()
                 .len(),
             1
+        );
+        assert_eq!(
+            stored.metadata.tools()[&ToolName::try_from("probe").unwrap()].components,
+            std::collections::BTreeSet::from([ComponentName("absent-component".into())])
         );
 
         services
@@ -589,15 +596,18 @@ mod stored_invalid_binding_name {
                     current_revision: component.revision,
                     component_provision_config: None,
                     agent_types: None,
+                    oplog_processor_config: None,
                     agent_type_provision_config_updates: None,
                     tools: None,
                     tool_deployment_config_updates: Some(BTreeMap::from([(
                         ToolName::try_from("probe").unwrap(),
                         ToolDeploymentConfigUpdate {
+                            tool: None,
                             provision: None,
-                            environment_binding: Default::default(),
-                            component_bindings: Some(BTreeMap::new()),
-                            agent_bindings: None,
+                            binding: Some(ToolBindingInput::default()),
+                            initial_permissions: None,
+                            components: Some(Default::default()),
+                            agents: None,
                         },
                     )])),
                     tool_middlewares: None,
@@ -617,7 +627,14 @@ mod stored_invalid_binding_name {
             .unwrap();
         assert!(
             updated.metadata.tools()[&ToolName::try_from("probe").unwrap()]
-                .component_bindings
+                .configuration
+                .binding
+                .middleware
+                .is_none()
+        );
+        assert!(
+            updated.metadata.tools()[&ToolName::try_from("probe").unwrap()]
+                .components
                 .is_empty()
         );
         api.get(format!("/v1/components/{}", component.id))

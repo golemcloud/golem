@@ -389,11 +389,8 @@
           "type": "string",
           "enum": ["ts", "effect", "rust", "scala", "moonbit", "go"]
         },
-        "toolsMergeMode": {
-          "$ref": "#/definitions/mapMergeMode"
-        },
         "tools": {
-          "$ref": "#/definitions/toolBindings"
+          "$ref": "#/definitions/toolNames"
         },
         "templates": {
           "$ref": "#/definitions/lenientTokenList"
@@ -481,11 +478,8 @@
       "additionalProperties": false,
       "properties": {
         "nodeHttpRouters": { "$ref": "#/definitions/nodeHttpRouters" },
-        "toolsMergeMode": {
-          "$ref": "#/definitions/mapMergeMode"
-        },
         "tools": {
-          "$ref": "#/definitions/toolBindings"
+          "$ref": "#/definitions/toolNames"
         },
         "templates": {
           "$ref": "#/definitions/lenientTokenList"
@@ -575,11 +569,8 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
-        "toolsMergeMode": {
-          "$ref": "#/definitions/mapMergeMode"
-        },
         "tools": {
-          "$ref": "#/definitions/toolBindings"
+          "$ref": "#/definitions/toolNames"
         },
         "config": {},
         "initialCard": {
@@ -670,11 +661,8 @@
       "additionalProperties": false,
       "properties": {
         "nodeHttpRouters": { "$ref": "#/definitions/nodeHttpRouters" },
-        "toolsMergeMode": {
-          "$ref": "#/definitions/mapMergeMode"
-        },
         "tools": {
-          "$ref": "#/definitions/toolBindings"
+          "$ref": "#/definitions/toolNames"
         },
         "config": {},
         "initialCard": {
@@ -797,11 +785,8 @@
             "$ref": "#/definitions/initialComponentFile"
           }
         },
-        "toolsMergeMode": {
-          "$ref": "#/definitions/mapMergeMode"
-        },
         "tools": {
-          "$ref": "#/definitions/toolBindings"
+          "$ref": "#/definitions/toolNames"
         },
         "presets": {
           "type": "object",
@@ -849,11 +834,8 @@
             "$ref": "#/definitions/initialComponentFile"
           }
         },
-        "toolsMergeMode": {
-          "$ref": "#/definitions/mapMergeMode"
-        },
         "tools": {
-          "$ref": "#/definitions/toolBindings"
+          "$ref": "#/definitions/toolNames"
         },
         "default": {
           "const": true
@@ -898,11 +880,8 @@
             "$ref": "#/definitions/initialComponentFile"
           }
         },
-        "toolsMergeMode": {
-          "$ref": "#/definitions/mapMergeMode"
-        },
         "tools": {
-          "$ref": "#/definitions/toolBindings"
+          "$ref": "#/definitions/toolNames"
         }
       }
     },
@@ -918,7 +897,7 @@
       },
       "if": { "required": ["package"] },
       "then": { "propertyNames": { "enum": ["package", "tool"] } },
-      "else": { "not": { "required": ["tool"] } },
+      "else": { "dependencies": { "tool": ["component"] } },
       "properties": {
         "package": {
           "type": "string",
@@ -927,7 +906,7 @@
         "tool": {
           "type": "string",
           "pattern": "^[a-z][a-z0-9]*(-[a-z0-9]+)*$",
-          "description": "Published tool name. Required when the package contains several tools."
+          "description": "Guest tool definition exported by the local component, or published tool name from the installed file package. Requires component or package. For a local component, defaults to the declaration name. For a package, required when the package contains several tools."
         },
         "component": {
           "type": "string",
@@ -938,6 +917,50 @@
         },
         "templates": {
           "$ref": "#/definitions/lenientTokenList"
+        },
+        "initialCard": {
+          "$ref": "#/definitions/initialCard"
+        },
+        "version": {
+          "type": "string"
+        },
+        "parametersMergeMode": {
+          "$ref": "#/definitions/mapMergeMode"
+        },
+        "parameters": {
+          "type": "object",
+          "additionalProperties": {}
+        },
+        "account": {
+          "type": "string"
+        },
+        "configKeysReadableMergeMode": {
+          "$ref": "#/definitions/secretKeyMergeMode"
+        },
+        "configKeysReadable": {
+          "$ref": "#/definitions/configKeyScope"
+        },
+        "secretKeysReadableMergeMode": {
+          "$ref": "#/definitions/secretKeyMergeMode"
+        },
+        "secretKeysReadable": {
+          "$ref": "#/definitions/secretKeyScope"
+        },
+        "secretKeysRevealableMergeMode": {
+          "$ref": "#/definitions/secretKeyMergeMode"
+        },
+        "secretKeysRevealable": {
+          "$ref": "#/definitions/secretKeyScope"
+        },
+        "filesystemAccess": {
+          "$ref": "#/definitions/toolFilesystemAccess"
+        },
+        "middleware": {
+          "type": "array",
+          "items": { "$ref": "#/definitions/toolMiddlewareInstallation" }
+        },
+        "middlewareMergeMode": {
+          "$ref": "#/definitions/toolMiddlewareMergeMode"
         },
         "config": {},
         "envMergeMode": {
@@ -983,50 +1006,9 @@
         "default": {
           "const": true
         },
-        "config": {},
-        "envMergeMode": {
-          "$ref": "#/definitions/mapMergeMode"
+        "initialCard": {
+          "$ref": "#/definitions/initialCard"
         },
-        "env": {
-          "type": "object",
-          "additionalProperties": {
-            "type": "string"
-          }
-        },
-        "pluginsMergeMode": {
-          "$ref": "#/definitions/vecMergeMode"
-        },
-        "plugins": {
-          "type": "array",
-          "items": {
-            "$ref": "#/definitions/pluginInstallation"
-          }
-        },
-        "filesMergeMode": {
-          "$ref": "#/definitions/vecMergeMode"
-        },
-        "files": {
-          "type": "array",
-          "items": {
-            "$ref": "#/definitions/initialComponentFile"
-          }
-        }
-      }
-    },
-    "toolBindings": {
-      "type": "object",
-      "description": "Source-neutral bindings by tool name",
-      "propertyNames": {
-        "pattern": "^[a-z][a-z0-9]*(-[a-z0-9]+)*$"
-      },
-      "additionalProperties": {
-        "$ref": "#/definitions/toolBinding"
-      }
-    },
-    "toolBinding": {
-      "type": "object",
-      "additionalProperties": false,
-      "properties": {
         "version": {
           "type": "string"
         },
@@ -1067,16 +1049,44 @@
         },
         "middlewareMergeMode": {
           "$ref": "#/definitions/toolMiddlewareMergeMode"
+        },
+        "config": {},
+        "envMergeMode": {
+          "$ref": "#/definitions/mapMergeMode"
+        },
+        "env": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "pluginsMergeMode": {
+          "$ref": "#/definitions/vecMergeMode"
+        },
+        "plugins": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/pluginInstallation"
+          }
+        },
+        "filesMergeMode": {
+          "$ref": "#/definitions/vecMergeMode"
+        },
+        "files": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/initialComponentFile"
+          }
         }
       }
     },
-    "environmentToolBinding": {
-      "allOf": [
-        { "$ref": "#/definitions/toolBinding" },
-        {
-          "not": { "required": ["middlewareMergeMode"] }
-        }
-      ]
+    "toolNames": {
+      "type": "array",
+      "description": "Tool declaration names. Omission inherits the previous layer; an explicit list replaces it, and [] clears it.",
+      "items": {
+        "type": "string",
+        "pattern": "^[a-z][a-z0-9]*(-[a-z0-9]+)*$"
+      }
     },
     "toolMiddlewareInstallation": {
       "oneOf": [
@@ -1105,10 +1115,10 @@
             { "type": "array", "items": { "type": "string", "not": { "const": "*" } } }
           ],
           "default": "*",
-          "description": "The default built-in tools that the CLI adds to every deployment of this environment and binds to every agent type: `\"*\"` for all of them, `[]` for none, or a list of their names. `bash`, with access to the agent's files, is the only default tool now. A binding with the name of a default tool in this object sets what that tool may read. A tool that the manifest declares under `tools` is never replaced."
+          "description": "The default built-in tools that the CLI adds to every deployment of this environment and binds to every agent type: `\"*\"` for all of them, `[]` for none, or a list of their names. `bash`, with access to the agent's files, is the only default tool now. A tool that the manifest declares under `tools` is never replaced."
         }
       },
-      "additionalProperties": { "$ref": "#/definitions/environmentToolBinding" }
+      "additionalProperties": false
     },
     "secretKeyMergeMode": {
       "type": "string",
@@ -1271,7 +1281,8 @@
         "prefix": { "type": "string" },
         "include": { "type": "array", "items": { "type": "string" } },
         "exclude": { "type": "array", "items": { "type": "string" } },
-        "version": { "type": "string" }
+        "version": { "type": "string" },
+        "initialCard": { "$ref": "#/definitions/initialCard" }
       }
     },
     "mcpImportAuth": {
@@ -1346,9 +1357,7 @@
     "mcpDeploymentToolOptions": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["ownerComponent"],
       "properties": {
-        "ownerComponent": { "type": "string" },
         "securityScheme": { "type": "string" },
         "include": { "type": "array", "items": { "type": "string" } },
         "exclude": { "type": "array", "items": { "type": "string" } }
@@ -1943,10 +1952,8 @@
         },
         "parameters": {
           "type": "object",
-          "description": "Key-value pairs for configuring the plugin installation",
-          "additionalProperties": {
-            "type": "string"
-          }
+          "description": "Installation config values. Each value must match the processor's declared config type.",
+          "additionalProperties": true
         }
       },
       "required": [

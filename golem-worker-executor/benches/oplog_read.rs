@@ -31,13 +31,14 @@ use golem_common::base_model::account::{AccountEmail, AccountId};
 use golem_common::base_model::agent::AgentMode;
 use golem_common::base_model::component::ComponentId;
 use golem_common::base_model::environment::EnvironmentId;
+use golem_common::model::Timestamp;
 use golem_common::model::oplog::{AgentError, OplogEntry, OplogErrorKind, OplogIndex};
 use golem_common::model::{
     AgentFingerprint, AgentId, AgentMetadata, AgentStatusRecord, OwnedAgentId, RetryConfig,
 };
-use golem_common::{model::Timestamp, read_only_lock};
 use golem_service_base::storage::blob::memory::InMemoryBlobStorage;
 use golem_worker_executor::model::ExecutionStatus;
+use golem_worker_executor::read_only_lock;
 use golem_worker_executor::services::oplog::{
     BlobOplogArchiveService, CommitLevel, CompressedOplogArchiveService, MultiLayerOplog,
     MultiLayerOplogService, Oplog, OplogArchiveService, OplogService, PrimaryOplogService,
@@ -85,7 +86,7 @@ fn metadata(
     environment_id: EnvironmentId,
 ) -> AgentMetadata {
     AgentMetadata {
-        component_id: ComponentId::new(),
+        component_id: Some(ComponentId::new()),
         agent_type_name: None,
         canonical_key: None,
         owner_kind: golem_common::model::agent::OwnerKind::ComponentAgent,

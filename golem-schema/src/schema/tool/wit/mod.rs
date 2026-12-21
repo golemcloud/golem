@@ -203,7 +203,7 @@ fn decode_tool_value(
 //
 // These native <-> wire conversions need neither the shared graph
 // encoder/decoder nor any fallible value decoding, so they are expressed as
-// `From` impls (mirroring `crate::schema::agent::wit`). They are taken by
+// `From` impls (mirroring `golem_component_host::agent`). They are taken by
 // reference because their call sites already hold borrows of the surrounding
 // records.
 // ============================================================
@@ -595,6 +595,7 @@ fn encode_command_body(
             .map(|e| encode_error_case(enc, e))
             .collect::<Result<Vec<_>, _>>()?,
         annotations: b.annotations.as_ref().map(wire::CommandAnnotations::from),
+        prompt_hint: b.prompt_hint.clone(),
     })
 }
 
@@ -811,6 +812,7 @@ fn decode_command_body(
             .map(|e| decode_error_case(dec, e))
             .collect::<Result<Vec<_>, _>>()?,
         annotations: b.annotations.as_ref().map(CommandAnnotations::from),
+        prompt_hint: b.prompt_hint.clone(),
     })
 }
 

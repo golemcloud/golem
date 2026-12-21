@@ -56,7 +56,6 @@ use golem_common::model::{
     AgentEvent, AgentFingerprint, AgentId, AgentStatus, IdempotencyKey, InvocationId,
     InvocationRequestKey, OwnedAgentId, PromiseId,
 };
-use golem_common::retriable_error::is_grpc_message_size_limit;
 use golem_common::schema::schema_value::ResultValuePayload;
 use golem_common::schema::{FromSchema, IntoSchema, SchemaValue, TypedSchemaValue};
 use golem_common::{agent_key, data_value};
@@ -65,6 +64,7 @@ use golem_schema::proto::golem::schema::{
 };
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_service_base::model::auth::AuthCtx;
+use golem_service_support::retriable_error::is_grpc_message_size_limit;
 use golem_test_framework::dsl::{
     AgentResult, CALL_TIMEOUT, GATE_TIMEOUT, OutputLedger, SETTLE_TIMEOUT, TestDsl, within,
 };
@@ -10973,6 +10973,8 @@ async fn assert_kept_rpc_call_is_not_found(
     caller: &ParsedAgentKey,
     method: &str,
 ) -> anyhow::Result<()> {
+    let caller_id = crate::agent::keyed_agent_id(caller_component.environment_id, caller);
+    let caller_fingerprint = executor.get_worker_metadata(&caller_id).await?.fingerprint;
     let result = executor
         .invoke_and_await_typed::<Result<(), String>>(
             caller_component,
@@ -10984,6 +10986,14 @@ async fn assert_kept_rpc_call_is_not_found(
     assert!(
         is_rpc_not_found(&result),
         "{method} through a handle to a deleted incarnation must fail as not found: {result:?}"
+    );
+    executor
+        .invoke_and_await_agent(caller_component, caller, "get_self_uri", data_value!())
+        .await?;
+    assert_eq!(
+        executor.get_worker_metadata(&caller_id).await?.fingerprint,
+        caller_fingerprint,
+        "{method} must leave the caller usable as the same incarnation, not a recreated one"
     );
     Ok(())
 }
@@ -11121,6 +11131,15 @@ async fn rpc_handle_does_not_reach_a_recreated_child(
         .invoke_and_await_typed::<u32>(&counter_component, &counter, "increment", data_value!())
         .await?;
     assert_eq!(recreated, 1);
+    assert!(
+        executor
+            .worker_is_loaded(&crate::agent::keyed_agent_id(
+                caller_component.environment_id,
+                &caller
+            ))
+            .await,
+        "the stale-client check must run with the caller still loaded"
+    );
 
     for method in KEPT_RPC_CALLS {
         assert_kept_rpc_call_is_not_found(&executor, &caller_component, &caller, method).await?;

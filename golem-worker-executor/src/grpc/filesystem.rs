@@ -180,17 +180,20 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
         }
     }
 
-    /// Reads or lists the files of an unloaded or failed agent in `mode` without a start:
-    /// `use_snapshot` takes the filesystem snapshot that a start restores now, which is not the
-    /// agent's live files. A file read and a listing select the same snapshot. `NewestSnapshot`
-    /// mode does this for an agent that can run, and either mode for an agent that failed or
-    /// exited, which gives `FilesNotReconstructible` without a snapshot. A failed or exited
-    /// ephemeral agent always gives `FilesNotReconstructible`. `None` leaves the request to the
-    /// live files, which a start loads: the agent is starting, it is loaded and has not failed, it
-    /// is reserved, it is ephemeral and has not failed, it can run and has no snapshot, or it is
-    /// never-live, which the start refuses. A failed agent can stay loaded, but its instance
-    /// refuses all work. As a start does, the request skips a periodic record whose snapshot the
-    /// store cannot restore and selects again; the skip holds for this request only.
+    /// Reads or lists the files of an unloaded agent or of an agent that cannot run in `mode`
+    /// without a start: `use_snapshot` takes the filesystem snapshot that a start restores now,
+    /// which is not the agent's live files. A file read and a listing select the same snapshot.
+    /// `NewestSnapshot` mode does this for an unloaded agent that can run, and either mode for an
+    /// agent that cannot run, which gives `FilesNotReconstructible` without a snapshot. An agent
+    /// cannot run when it failed or exited, or when it is never-live: a never-live agent starts
+    /// only for a pending update and never goes live, so a file read or a listing of it never takes
+    /// the live path, also while the agent is loaded or starting for its update. A failed or
+    /// exited ephemeral agent always gives `FilesNotReconstructible`. `None` leaves the request to
+    /// the live files, which a start loads: the agent can run, and it is starting, it is loaded, it
+    /// is reserved, it is ephemeral and has not failed, or it has no snapshot. A failed agent can
+    /// stay loaded, but its instance refuses all work. As a start does, the request skips a
+    /// periodic record whose snapshot the store cannot restore and selects again; the skip holds
+    /// for this request only.
     async fn without_start<T, Fut>(
         &self,
         request: &impl CanStartWorker,
@@ -208,6 +211,7 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
         }
         self.ensure_worker_belongs_to_this_executor(&owned_agent_id)?;
         if let Some(worker) = self.ensure_not_being_deleted(&owned_agent_id).await?
+            && !worker.never_live()
             && (worker.pending_startup_attempt().is_some()
                 || (worker.is_loaded().await
                     && !has_failed(
@@ -250,10 +254,10 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
         .await?;
         let status =
             Self::not_found_if_deleting(&worker, worker.try_get_last_known_status().await).await?;
-        let failed = has_failed(status.status);
-        if status.never_live
-            || worker.pending_startup_attempt().is_some()
-            || (!failed && (mode == FileReadMode::Latest || worker.is_loaded().await))
+        let cannot_run = status.never_live || has_failed(status.status);
+        if !status.never_live
+            && (worker.pending_startup_attempt().is_some()
+                || (!cannot_run && (mode == FileReadMode::Latest || worker.is_loaded().await)))
         {
             return Ok(None);
         }
@@ -267,7 +271,7 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
             )
             .await?;
             let Some(snapshot) = snapshot else {
-                return Ok(failed.then_some(Err(FileReadError::FilesNotReconstructible)));
+                return Ok(cannot_run.then_some(Err(FileReadError::FilesNotReconstructible)));
             };
             let result = use_snapshot(
                 owned_agent_id.environment_id,

@@ -1,0 +1,30 @@
+// Generated using `moon info`, DON'T EDIT IT
+package "golemcloud/golem_sdk/oplog-processor"
+
+import {
+  "golemcloud/golem_sdk/config",
+  "golemcloud/golem_sdk/interface/golem/api/host",
+  "golemcloud/golem_sdk/interface/golem/api/oplog",
+  "golemcloud/golem_sdk/schema",
+}
+
+// Values
+pub fn[T : @config.WireConfigField] register(@schema.TypeTag[T], async (Batch) -> Result[Unit, String]) -> Unit
+
+// Errors
+
+// Types and methods
+pub struct Batch {
+  account_id : @schema.Uuid
+  agent_id : @schema.AgentId
+  metadata : @host.AgentMetadata
+  first_entry_index : UInt64
+  entries : Array[@oplog.OplogEntry]
+}
+
+// Type aliases
+pub using @host {type AgentMetadata}
+
+pub using @oplog {type OplogEntry}
+
+// Traits

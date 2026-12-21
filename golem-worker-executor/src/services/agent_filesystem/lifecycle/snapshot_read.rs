@@ -21,6 +21,7 @@ use crate::filesystem_snapshot::{SavedEntry, SavedListing, SavedNode, SavedNodeK
 use crate::services::file_loader::FileLoader;
 use bytes::Bytes;
 use futures::StreamExt as _;
+use golem_common::base_model::path::escape_file_path;
 use golem_common::model::component::AgentFilePermissions;
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::filesystem::{
@@ -435,7 +436,7 @@ async fn list(
             .strip_prefix(relative)
             .ok()
             .and_then(|rest| rest.components().next())
-            .map(|component| component.as_os_str().to_string_lossy().to_string())
+            .map(|component| escape_file_path(component.as_os_str().as_encoded_bytes()))
         else {
             continue;
         };
@@ -539,7 +540,7 @@ impl<'a, Restore: RestoreFile> SavedFiles<'a, Restore> {
                     .get(path)
                     .ok_or(SnapshotReadFailure::Restore)?;
                 Ok(Some(ComponentFileSystemNode {
-                    name: name.to_string_lossy().to_string(),
+                    name: escape_file_path(name.as_encoded_bytes()),
                     last_modified: std::time::SystemTime::UNIX_EPOCH,
                     details: ComponentFileSystemNodeDetails::File {
                         permissions: AgentFilePermissions::ReadOnly,
@@ -583,7 +584,7 @@ fn component_node(node: &SavedNode, name: &OsStr) -> Option<ComponentFileSystemN
         SavedNodeKind::Symlink | SavedNodeKind::Other => return None,
     };
     Some(ComponentFileSystemNode {
-        name: name.to_string_lossy().to_string(),
+        name: escape_file_path(name.as_encoded_bytes()),
         last_modified: node.modified.unwrap_or(std::time::SystemTime::UNIX_EPOCH),
         details,
     })

@@ -17,15 +17,12 @@ use crate::metrics::component::record_compilation_time;
 use crate::services::compilation_limiter::CompilationLimiter;
 use async_trait::async_trait;
 use golem_common::SafeDisplay;
-use golem_common::cache::SimpleCache;
-use golem_common::cache::{BackgroundEvictionMode, Cache, FullCacheEvictionMode};
 use golem_common::model::account::AccountId;
 use golem_common::model::application::ApplicationId;
 use golem_common::model::component::{ComponentId, ComponentRevision};
 use golem_common::model::component_metadata::ComponentMetadata;
 use golem_common::model::diff::Hash;
 use golem_common::model::environment::EnvironmentId;
-use golem_common::tracing::TraceOrigin;
 use golem_service_base::clients::registry::{RegistryService, RegistryServiceError};
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_service_base::model::component::Component;
@@ -33,6 +30,9 @@ use golem_service_base::service::compiled_component::CompiledComponentService;
 use golem_service_base::service::compiled_component::CompiledComponentServiceConfig;
 use golem_service_base::service::type_id_resolution::InvalidationGenerations;
 use golem_service_base::storage::blob::BlobStorage;
+use golem_service_support::cache::SimpleCache;
+use golem_service_support::cache::{BackgroundEvictionMode, Cache, FullCacheEvictionMode};
+use golem_service_support::tracing::TraceOrigin;
 use std::sync::Arc;
 use std::time::Duration;
 use std::time::Instant;
@@ -117,7 +117,7 @@ pub struct ComponentServiceDefault {
     component_cache: LoadedComponentCache,
     component_metadata_cache: Cache<ComponentKey, (), Component, WorkerExecutorError>,
     current_component_metadata_cache:
-        Cache<ComponentId, (), FetchedCurrentMetadata, WorkerExecutorError>,
+        Cache<ComponentId, (), FetchedCurrentMetadata, FailedCurrentMetadata>,
     current_metadata_generations: Arc<InvalidationGenerations<EnvironmentId>>,
     compiled_component_service: Arc<dyn CompiledComponentService>,
     registry_client: Arc<dyn RegistryService>,
@@ -128,6 +128,12 @@ pub struct ComponentServiceDefault {
 struct FetchedCurrentMetadata {
     generation: u64,
     metadata: Component,
+}
+
+#[derive(Clone)]
+struct FailedCurrentMetadata {
+    generation: u64,
+    error: WorkerExecutorError,
 }
 
 impl ComponentServiceDefault {
@@ -184,7 +190,7 @@ impl ComponentService for ComponentServiceDefault {
         let result = self
             .component_cache
             .get_or_insert_simple_spawned(&key, move || {
-                let span = golem_common::related_span!(origin, tracing::Level::INFO, "Load shared component", %wasm_hash);
+                let span = golem_service_support::related_span!(origin, tracing::Level::INFO, "Load shared component", %wasm_hash);
                 async move {
                     service
                         .load_component(&load_engine, &load_metadata)
@@ -207,6 +213,7 @@ impl ComponentService for ComponentServiceDefault {
         component_id: ComponentId,
         forced_revision: Option<ComponentRevision>,
     ) -> Result<Component, WorkerExecutorError> {
+        let mut retry_cutoff = None;
         match forced_revision {
             Some(component_revision) => {
                 let client = self.registry_client.clone();
@@ -238,22 +245,46 @@ impl ComponentService for ComponentServiceDefault {
             None => loop {
                 let client = self.registry_client.clone();
                 let generations = self.current_metadata_generations.clone();
-                let fetched = self
+                let fetched = match self
                     .current_component_metadata_cache
                     .get_or_insert_simple_spawned(&component_id, move || async move {
                         let generation = generations.current();
-                        let metadata = client
-                            .get_deployed_component_metadata(component_id)
-                            .await
-                            .map_err(|error| {
-                            registry_error(RegistryCall::Metadata, component_id, None, error)
-                        })?;
-                        Ok(FetchedCurrentMetadata {
-                            generation,
-                            metadata,
-                        })
+                        match client.get_deployed_component_metadata(component_id).await {
+                            Ok(metadata) => Ok(FetchedCurrentMetadata {
+                                generation,
+                                metadata,
+                            }),
+                            Err(error) => Err(FailedCurrentMetadata {
+                                generation,
+                                error: registry_error(
+                                    RegistryCall::Metadata,
+                                    component_id,
+                                    None,
+                                    error,
+                                ),
+                            }),
+                        }
                     })
-                    .await?;
+                    .await
+                {
+                    Ok(fetched) => fetched,
+                    // A missing component names no environment, and a later deployment can
+                    // restore it, so any invalidation since its call makes the failure stale.
+                    // The lookup retries only failures whose call started before the first
+                    // stale failure it saw, so unrelated invalidations cannot keep it retrying.
+                    Err(failed)
+                        if matches!(
+                            failed.error,
+                            WorkerExecutorError::ComponentNotFound { .. }
+                        ) && self.current_metadata_generations.current() > failed.generation
+                            && retry_cutoff.is_none_or(|cutoff| failed.generation < cutoff) =>
+                    {
+                        retry_cutoff
+                            .get_or_insert_with(|| self.current_metadata_generations.current());
+                        continue;
+                    }
+                    Err(failed) => return Err(failed.error),
+                };
 
                 if self
                     .current_metadata_generations
@@ -480,7 +511,7 @@ fn create_component_metadata_cache(
 fn create_current_component_metadata_cache(
     max_capacity: usize,
     time_to_idle: Duration,
-) -> Cache<ComponentId, (), FetchedCurrentMetadata, WorkerExecutorError> {
+) -> Cache<ComponentId, (), FetchedCurrentMetadata, FailedCurrentMetadata> {
     Cache::new(
         Some(max_capacity),
         FullCacheEvictionMode::LeastRecentlyUsed(1),
@@ -620,7 +651,7 @@ mod tests {
             ),
         ] {
             let bytes = wat::parse_str(format!("(component (core module {memory}))")).unwrap();
-            let metadata = ComponentMetadata::analyse_component(
+            let metadata = golem_component_analysis::analyse_component(
                 &bytes,
                 Vec::new(),
                 Default::default(),
@@ -672,12 +703,22 @@ mod tests {
 
         fn set_deployed_revision(&self, component_id: ComponentId, revision: u64) {
             let mut deployed = self.deployed_revisions.lock().unwrap();
-            let previous = deployed[&component_id];
             let mut components = self.components.lock().unwrap();
-            let mut component = components[&(component_id, previous)].clone();
+            let mut component = components
+                .iter()
+                .find(|((id, _), _)| *id == component_id)
+                .map(|(_, component)| component.clone())
+                .unwrap();
             component.revision = ComponentRevision::new(revision).unwrap();
             deployed.insert(component_id, component.revision);
             components.insert((component_id, component.revision), component);
+        }
+
+        fn undeploy(&self, component_id: ComponentId) {
+            self.deployed_revisions
+                .lock()
+                .unwrap()
+                .remove(&component_id);
         }
 
         fn gate_deployed_lookup(&self, component_id: ComponentId) -> Arc<MetadataLookupGate> {
@@ -794,15 +835,17 @@ mod tests {
             }
             let component = {
                 let deployed = self.deployed_revisions.lock().unwrap();
-                let revision = deployed.get(&component_id).ok_or_else(|| {
-                    RegistryServiceError::NotFound("missing component".to_string())
-                })?;
-                self.components
-                    .lock()
-                    .unwrap()
-                    .get(&(component_id, *revision))
-                    .cloned()
-                    .unwrap()
+                deployed
+                    .get(&component_id)
+                    .map(|revision| {
+                        self.components
+                            .lock()
+                            .unwrap()
+                            .get(&(component_id, *revision))
+                            .cloned()
+                            .unwrap()
+                    })
+                    .ok_or_else(|| RegistryServiceError::NotFound("missing component".to_string()))
             };
             let gate = self
                 .deployed_lookup_gates
@@ -814,7 +857,7 @@ mod tests {
                 gate.started.notify_one();
                 gate.release.notified().await;
             }
-            Ok(component)
+            component
         }
 
         async fn get_all_deployed_component_revisions(
@@ -1283,6 +1326,94 @@ mod tests {
                 2
             );
         }
+    }
+
+    #[test]
+    #[timeout("10s")]
+    async fn current_metadata_lookup_retries_a_failure_crossing_invalidation() {
+        for global in [false, true] {
+            let component_id = ComponentId::new();
+            let environment_id = EnvironmentId::new();
+            let registry = Arc::new(MockRegistryService::new([make_component(
+                component_id,
+                environment_id,
+            )]));
+            registry.undeploy(component_id);
+            let service = Arc::new(ComponentServiceDefault::new(
+                registry.clone(),
+                1,
+                8,
+                Duration::from_secs(60),
+                0,
+                Arc::new(CompiledComponentServiceDisabled::new()),
+            ));
+            assert!(service.get_metadata(component_id, None).await.is_err());
+
+            let gate = registry.gate_deployed_lookup(component_id);
+            let first = tokio::spawn({
+                let service = service.clone();
+                async move { service.get_metadata(component_id, None).await }
+            });
+            gate.started.notified().await;
+            registry.set_deployed_revision(component_id, 2);
+            if global {
+                service.invalidate_all().await;
+            } else {
+                service
+                    .invalidate_current_deployed_metadata_for_environment(environment_id)
+                    .await;
+            }
+            let mut second = service.get_metadata(component_id, None);
+            assert!(futures::poll!(&mut second).is_pending());
+            gate.release.notify_one();
+
+            assert_eq!(first.await.unwrap().unwrap().revision.get(), 2);
+            assert_eq!(second.await.unwrap().revision.get(), 2);
+        }
+    }
+
+    #[test]
+    #[timeout("10s")]
+    async fn current_metadata_lookup_bounds_retries_of_a_missing_component() {
+        let component_id = ComponentId::new();
+        let environment_id = EnvironmentId::new();
+        let registry = Arc::new(MockRegistryService::new([make_component(
+            component_id,
+            environment_id,
+        )]));
+        registry.undeploy(component_id);
+        let gates = [
+            registry.gate_deployed_lookup(component_id),
+            registry.gate_deployed_lookup(component_id),
+        ];
+        let service = Arc::new(ComponentServiceDefault::new(
+            registry.clone(),
+            1,
+            8,
+            Duration::from_secs(60),
+            0,
+            Arc::new(CompiledComponentServiceDisabled::new()),
+        ));
+        let lookup = tokio::spawn({
+            let service = service.clone();
+            async move { service.get_metadata(component_id, None).await }
+        });
+        for gate in gates {
+            gate.started.notified().await;
+            service
+                .invalidate_current_deployed_metadata_for_environment(EnvironmentId::new())
+                .await;
+            gate.release.notify_one();
+        }
+
+        assert!(matches!(
+            lookup.await.unwrap(),
+            Err(WorkerExecutorError::ComponentNotFound { .. })
+        ));
+        assert_eq!(
+            registry.deployed_component_calls.lock().unwrap()[&component_id],
+            2
+        );
     }
 
     #[test]

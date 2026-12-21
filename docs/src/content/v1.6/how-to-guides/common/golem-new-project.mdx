@@ -30,9 +30,9 @@ golem new --template <LANGUAGE> --yes <APPLICATION_PATH>
 | `--application-name <NAME>` | Override the application name (defaults to the folder name). |
 | `--component-name <NAMESPACE:NAME>` | Set a specific component name. Must follow `namespace:name` format. Defaults to a name derived from the application name and language. |
 
-## Agent skills installed by `golem new`
+## Coding agent skills installed by `golem new`
 
-Running `golem new` deploys a large number of agent skills into the new project's `.agents/skills/` and `.claude/skills/` directories. Coding agents may not pick up these new skills automatically — you may need to explicitly reload the agent's skill list (or restart the agent) before the newly installed skills become available.
+The CLI installs skills in `.agents/skills/` and `.claude/skills/`. If your coding agent started before you created the project, reload its skills or restart the coding agent to pick them up.
 
 ## Supported languages
 

@@ -20,6 +20,7 @@ pub mod mcp_import;
 pub mod plugin_registration;
 pub mod quota_lease;
 pub mod retry_policy;
+pub mod tool_command;
 
 use bytes::Bytes;
 use derive_more::Display;
@@ -32,7 +33,7 @@ use golem_common::model::component::{
     AgentFilePermissions, ComponentRevision, PluginInstallationAction,
 };
 use golem_common::model::filesystem::{FileReadError, FileReadHead, FileReadSource};
-use golem_common::model::oplog::{OplogCursor, OplogScan, PublicOplogPageEntry};
+use golem_common::model::oplog::{AgentLogPageEntry, OplogCursor, OplogScan, PublicOplogPageEntry};
 use golem_common::model::{
     AgentFilter, AgentFingerprint, AgentId, OplogIndex, PageScanRequest, ScanCursor,
 };
@@ -69,7 +70,7 @@ impl From<CompleteParameters> for golem_api_grpc::proto::golem::worker::Complete
 pub struct DeleteWorkerResponse {}
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Ord, PartialOrd, Serialize, Deserialize, Object)]
-pub struct InterruptResponse {}
+pub struct SimulateCrashResponse {}
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Ord, PartialOrd, Serialize, Deserialize, Object)]
 pub struct ResumeResponse {}
@@ -95,6 +96,32 @@ pub struct RevertWorkerResponse {}
 #[oai(rename_all = "camelCase")]
 pub struct ForkWorkerResponse {
     pub agent_id: AgentId,
+}
+
+/// A page of an agent's recorded output: its lines and the cursor of the next page.
+#[derive(Debug, Clone, Serialize, Deserialize, Object)]
+#[serde(rename_all = "camelCase")]
+#[oai(rename_all = "camelCase")]
+pub struct AgentLogPage {
+    pub entries: Vec<AgentLogPageEntry>,
+    pub next: Option<OplogCursor>,
+    /// The last oplog index when the page was read.
+    pub last_index: u64,
+}
+
+impl From<GetOplogResponse> for AgentLogPage {
+    /// The output of a page of `Log` oplog entries, without their attribution and trace context.
+    fn from(page: GetOplogResponse) -> Self {
+        Self {
+            entries: page
+                .entries
+                .into_iter()
+                .filter_map(AgentLogPageEntry::from_oplog_page_entry)
+                .collect(),
+            next: page.next,
+            last_index: page.last_index,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Object)]

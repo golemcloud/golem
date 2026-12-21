@@ -76,12 +76,12 @@ async fn unallocated_dynamic_tool_denial_uses_ordinary_audit_and_never_dispatche
                     .invoke_agent_session(
                         InvocationStart {
                             environment_id: Some(harness.environment_id.into()),
-                            component_id: Some(harness.component_id.into()),
                             mode: golem_api_grpc::proto::golem::worker::AgentInvocationMode::Await
                                 as i32,
                             method_name: Some("run".into()),
                             external_tool: Some(ExternalToolInvocation {
                                 tool_name: "weather".into(),
+                                input: Some(empty_constructor_parameters().try_into().unwrap()),
                                 fresh_owner: true,
                                 ..Default::default()
                             }),
@@ -106,19 +106,17 @@ async fn unallocated_dynamic_tool_denial_uses_ordinary_audit_and_never_dispatche
             }
             {
                 let requests = registry.tool_allocation_requests();
-                assert_eq!(requests.len(), 1);
-                assert_eq!(requests[0].environment_id, harness.environment_id);
-                assert_eq!(requests[0].component_id, harness.component_id);
-                assert_eq!(requests[0].tool_name.as_str(), "weather");
-                assert!(requests[0].command_path.is_empty());
-                assert_eq!(
-                    requests[0].method_name.as_deref(),
-                    match surface {
-                        Surface::Rest => None,
-                        Surface::Attach => Some("run"),
-                        _ => unreachable!(),
-                    }
-                );
+                if ordinary_allows {
+                    assert_eq!(requests.len(), 1);
+                    let request = &requests[0];
+                    assert_eq!(request.environment_id, harness.environment_id);
+                    assert_eq!(request.tool_name.as_str(), "weather");
+                    assert!(request.command_path.is_empty());
+                    assert_eq!(request.input, empty_constructor_parameters());
+                } else {
+                    assert!(requests.is_empty());
+                    assert!(registry.mcp_requests().is_empty());
+                }
             }
             let records = sink.records();
             if ordinary_allows || audit_fails {
@@ -129,26 +127,19 @@ async fn unallocated_dynamic_tool_denial_uses_ordinary_audit_and_never_dispatche
                 assert_eq!(records[0].operation, CatalogOperation::InvokeTool.name());
                 assert_ne!(records[0].outcome, AuditOutcome::Allowed);
             }
-            assert!(
-                harness
-                    .worker_client
-                    .invocation_session_starts
-                    .lock()
-                    .unwrap()
-                    .is_empty()
-            );
+            assert_eq!(harness.worker_client.invocation_session_start_count(), 0);
             if ordinary_allows {
                 let lookup = harness
                     .worker_service
                     .invoke_agent_session(
                         InvocationStart {
                             environment_id: Some(harness.environment_id.into()),
-                            component_id: Some(harness.component_id.into()),
                             mode: golem_api_grpc::proto::golem::worker::AgentInvocationMode::Lookup
                                 as i32,
                             idempotency_key: Some(RestHarness::tool_key().into()),
                             external_tool: Some(ExternalToolInvocation {
                                 tool_name: "weather".into(),
+                                input: Some(empty_constructor_parameters().try_into().unwrap()),
                                 fresh_owner: true,
                                 ..Default::default()
                             }),
@@ -161,7 +152,7 @@ async fn unallocated_dynamic_tool_denial_uses_ordinary_audit_and_never_dispatche
                     )
                     .await;
                 assert!(
-                    matches!(lookup, Err(WorkerServiceError::TypeChecker(message)) if message.contains("not registered"))
+                    matches!(lookup, Err(WorkerServiceError::TypeChecker(message)) if message == "target not found")
                 );
                 assert_eq!(registry.tool_allocation_requests().len(), 1);
             }
@@ -260,6 +251,7 @@ async fn accepted_dynamic_tool_retry_survives_unavailable_discovery() {
                     },
                 );
         }
+        harness.set_tool_deployment(registry.deployed_tools.lock().unwrap().clone().unwrap());
         registry.set_mcp_observation(Some(Ok(McpImportObservation {
             source: McpImportSource {
                 environment_id: harness.environment_id,
@@ -268,7 +260,7 @@ async fn accepted_dynamic_tool_retry_survives_unavailable_discovery() {
                 upstream_tool_name: String::new(),
             },
             protocol_version: "2025-06-18".into(),
-            tools: vec![projection],
+            tools: vec![projection.clone()],
             diagnostics: vec![],
         })));
         harness
@@ -327,6 +319,53 @@ async fn accepted_dynamic_tool_retry_survives_unavailable_discovery() {
             .lock()
             .unwrap()[0]
             .clone();
+        let consumer = harness
+            .registry
+            .get_environment_owner(harness.environment_id)
+            .await
+            .unwrap();
+        let state = registry.deployed_tools.lock().unwrap().clone().unwrap();
+        let activation = golem_service_base::model::mcp_import::tool_activation_from_mcp(
+            McpImportSource {
+                environment_id: harness.environment_id,
+                deployment_revision: DeploymentRevision::INITIAL,
+                import_index: 0,
+                upstream_tool_name: String::new(),
+            },
+            "2025-06-18".into(),
+            projection,
+            &state,
+            &consumer,
+            &ToolBindingOwner::Declaration,
+        )
+        .unwrap();
+        harness
+            .worker_client
+            .standalone_pins
+            .lock()
+            .unwrap()
+            .insert(
+                owner,
+                golem_common::model::oplog::StandaloneToolInvocation {
+                    consumer,
+                    tool_name: ToolName::try_from("weather").unwrap(),
+                    command_path: accepted
+                        .external_tool
+                        .as_ref()
+                        .unwrap()
+                        .command_path
+                        .clone(),
+                    invocation_id: accepted
+                        .idempotency_key
+                        .as_ref()
+                        .unwrap()
+                        .value
+                        .parse()
+                        .unwrap(),
+                    caller: Caller::try_from(accepted.caller.clone().unwrap()).unwrap(),
+                    activation,
+                },
+            );
         harness
             .worker_client
             .set_metadata_component_revision(harness.component_revision);
@@ -352,16 +391,58 @@ async fn accepted_dynamic_tool_retry_survives_unavailable_discovery() {
         if named {
             request.command_path = vec!["current".into()];
         }
+        let retained = harness
+            .worker_client
+            .retained_metadata
+            .lock()
+            .unwrap()
+            .remove(&owner)
+            .unwrap();
+        let mut narrow = auth.clone();
+        let AuthCtx::Agent(caller) = &mut narrow else {
+            unreachable!()
+        };
+        let PermissionTarget::Tool(grant) = &mut caller.effective_surface.lower[0].positive[0]
+        else {
+            unreachable!()
+        };
+        grant.verb = Some(golem_common::model::card::ToolVerb::Invoke);
+        grant.resource = golem_common::model::card::ToolResourcePattern::parse_with_definition(
+            "unrelated /allowed",
+            None,
+        )
+        .unwrap();
+        let error = harness
+            .worker_service
+            .invoke_tool_rest(
+                harness.environment_id,
+                request.clone(),
+                Some(key.clone()),
+                narrow,
+                Surface::Rest,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, WorkerServiceError::RegistryServiceError(RegistryServiceError::InternalServerError(ref message)) if message.contains("discovery unavailable")),
+            "a possible narrow grant needs the authoritative definition: {error:?}"
+        );
+        harness
+            .worker_client
+            .retained_metadata
+            .lock()
+            .unwrap()
+            .insert(owner, retained);
         let discovery_requests = registry.mcp_requests().len();
         let mut view_only = auth.clone();
         let AuthCtx::Agent(caller) = &mut view_only else {
             unreachable!()
         };
-        let PermissionTarget::Agent(grant) = &mut caller.effective_surface.lower[0].positive[0]
+        let PermissionTarget::Tool(grant) = &mut caller.effective_surface.lower[0].positive[0]
         else {
             unreachable!()
         };
-        grant.verb = Some(AgentVerb::View);
+        grant.verb = Some(golem_common::model::card::ToolVerb::View);
         assert_eq!(
             harness.worker_service.rest_idempotency_scope(&view_only),
             harness.worker_service.rest_idempotency_scope(&auth),
@@ -575,6 +656,7 @@ async fn accepted_dynamic_tool_retry_survives_unavailable_discovery() {
                 scope.presented.commands.nodes[1].name = "forecast".into();
                 scope.presented.commands.nodes[1].aliases = vec!["current".into(), "now".into()];
             }
+            harness.set_tool_deployment(registry.deployed_tools.lock().unwrap().clone().unwrap());
             harness
                 .worker_service
                 .component_service
@@ -669,6 +751,7 @@ async fn a_previous_canonical_command_uses_its_current_alias_target() {
             component_id: harness.component_id,
         }],
     );
+    harness.set_tool_deployment(state.clone());
     harness.worker_service.component_service = Arc::new(StaticComponentService {
         components,
         tool_state: Some(state),
@@ -732,6 +815,7 @@ async fn static_root_invocation_needs_invoke_not_environment_view() {
     let mut definition = weather_tool_definition();
     definition.commands.nodes[0].body = definition.commands.nodes[1].body.take();
     definition.commands.nodes[0].subcommands.clear();
+    definition.commands.nodes.truncate(1);
     let state = crate::service::component::tests::tool_deployment_state(
         &components[0],
         "weather",
@@ -740,16 +824,17 @@ async fn static_root_invocation_needs_invoke_not_environment_view() {
             component_id: harness.component_id,
         }],
     );
+    harness.set_tool_deployment(state.clone());
     harness.worker_service.component_service = Arc::new(StaticComponentService {
         components,
         tool_state: Some(state),
         tool_queries: Mutex::new(vec![]),
         revision_gate: Mutex::new(None),
     });
-    let auth = auth_ctx_with_permissions(vec![PermissionTarget::Agent(ClassPermissionTarget {
-        owner: AgentOwnerPattern::AnyAgents,
-        verb: Some(AgentVerb::Invoke),
-        resource: AgentResourcePattern::Any,
+    let auth = auth_ctx_with_permissions(vec![PermissionTarget::Tool(ClassPermissionTarget {
+        owner: golem_common::model::card::owner::ToolOwnerPattern::AnyTools,
+        verb: Some(golem_common::model::card::ToolVerb::Invoke),
+        resource: golem_common::model::card::ToolResourcePattern::AnyInvocation,
     })]);
     let mut request = harness.tool_request();
     request.command_path.clear();
@@ -787,6 +872,21 @@ async fn static_root_invocation_needs_invoke_not_environment_view() {
         .get_metadata(&owner, harness.environment_id, false, auth.clone())
         .await
         .unwrap();
+    let pin = metadata.standalone_tool.as_ref().unwrap();
+    let admitted: (
+        EnvironmentIdentity,
+        golem_common::model::tool::ToolActivationSnapshot,
+    ) = golem_common::serialization::deserialize(
+        start
+            .external_tool
+            .as_ref()
+            .unwrap()
+            .admitted_activation
+            .as_ref()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(admitted, (pin.consumer.clone(), pin.activation.clone()));
     *harness
         .worker_client
         .metadata_component_revision
@@ -805,7 +905,7 @@ async fn static_root_invocation_needs_invoke_not_environment_view() {
             harness.environment_id,
             request,
             Some(key),
-            auth,
+            auth.clone(),
             Surface::Rest,
         )
         .await
@@ -815,6 +915,23 @@ async fn static_root_invocation_needs_invoke_not_environment_view() {
         1,
         "one decision for a retained static root"
     );
+    let mut submitted = start.clone();
+    submitted
+        .external_tool
+        .as_mut()
+        .unwrap()
+        .admitted_activation = Some(vec![0xff]);
+    let _session = harness
+        .worker_service
+        .invoke_agent_session(
+            submitted,
+            Box::pin(stream::empty()),
+            false,
+            auth,
+            Surface::Attach,
+        )
+        .await
+        .expect("the service replaces an untrusted admission pin");
     let error = harness
         .worker_service
         .invoke_agent_session(
@@ -834,11 +951,57 @@ async fn static_root_invocation_needs_invoke_not_environment_view() {
         ),
         "{error:?}"
     );
-    let starts = harness
-        .worker_client
-        .invocation_session_starts
-        .lock()
-        .unwrap();
-    assert_eq!(starts.len(), 2);
-    assert_eq!(starts[0].0, starts[1].0);
+    let base = {
+        let starts = harness.worker_client.invocation_session_starts();
+        assert_eq!(starts.len(), 3);
+        assert_eq!(starts[0].0, starts[1].0);
+        for (_, request) in starts.iter() {
+            let actual: (
+                EnvironmentIdentity,
+                golem_common::model::tool::ToolActivationSnapshot,
+            ) = golem_common::serialization::deserialize(
+                request
+                    .external_tool
+                    .as_ref()
+                    .unwrap()
+                    .admitted_activation
+                    .as_ref()
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(actual, admitted, "retries carry the retained admission pin");
+        }
+        starts[0].1.clone()
+    };
+    for submitted_pin in [None, Some(vec![0xff])] {
+        let mut lookup = base.clone();
+        lookup.mode = golem_api_grpc::proto::golem::worker::AgentInvocationMode::Lookup as i32;
+        lookup.external_tool.as_mut().unwrap().admitted_activation = submitted_pin;
+        let _session = harness
+            .worker_service
+            .invoke_agent_session(
+                lookup,
+                Box::pin(stream::empty()),
+                false,
+                AuthCtx::system(),
+                Surface::Attach,
+            )
+            .await
+            .expect("a fresh-owner lookup needs no admission pin");
+        let (_, forwarded) = harness
+            .worker_client
+            .invocation_session_starts()
+            .last()
+            .cloned()
+            .unwrap();
+        assert_eq!(
+            forwarded.mode,
+            golem_api_grpc::proto::golem::worker::AgentInvocationMode::Lookup as i32
+        );
+        assert_eq!(
+            forwarded.external_tool.unwrap().admitted_activation,
+            None,
+            "a lookup never forwards a client's admission pin"
+        );
+    }
 }

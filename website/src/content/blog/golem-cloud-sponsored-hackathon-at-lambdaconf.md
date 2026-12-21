@@ -1,5 +1,6 @@
 ---
 title: "Golem Cloud Sponsored Hackathon at LambdaConf, May 8th, Estes Park, Colorado"
+description: "Review the Golem Cloud coding challenge, judging criteria and prizes for the LambdaConf hackathon in Estes Park."
 date: "2025-05-08"
 author: "Sandra Wolf"
 slug: "golem-cloud-sponsored-hackathon-at-lambdaconf"

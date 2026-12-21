@@ -19,15 +19,24 @@ use golem_common::model::InterruptKind;
 use golem_common::model::invocation_context::InvocationContextStack;
 use golem_common::model::{AgentInvocation, AgentInvocationResult, IdempotencyKey, InvocationId};
 use golem_common::schema::SchemaValue;
-use golem_test_framework::dsl::{assert_pending, within};
+use golem_test_framework::assert_worker_error;
+use golem_test_framework::dsl::{GATE_TIMEOUT, assert_pending, within};
 use golem_worker_executor::worker::ResultOrSubscription;
 use golem_worker_executor_test_utils::Teardown;
 use pretty_assertions::{assert_eq, assert_ne};
+use std::pin::pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::task::Poll;
 use test_r::{inherit_test_dep, test, timeout};
+use tokio::task::JoinHandle;
 
 inherit_test_dep!(WorkerExecutorTestDependencies);
 inherit_test_dep!(LastUniqueId);
+inherit_test_dep!(UpdateV1);
+inherit_test_dep!(UpdateV2);
+inherit_test_dep!(UpdateV3);
+inherit_test_dep!(UpdateV4);
+inherit_test_dep!(CountersV2);
 inherit_test_dep!(
     #[tagged_as("agent_update_v1")]
     PrecompiledComponent
@@ -67,12 +76,423 @@ const DEADLOCK_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long the interrupt gets to reach the worker lifecycle lock that the held enqueue keeps.
 const STOP_REACHES_LOCK_WINDOW: Duration = Duration::from_millis(200);
 
+/// The refusal of a manual update of a failed agent.
+const FAILED_REFUSAL: &str =
+    "Cannot manually update a failed worker. Use revert or an automatic update to recover it";
+/// The refusal of a manual update of an exited agent.
+const EXITED_REFUSAL: &str = "Cannot update an exited worker";
+
+/// A `SnapshotUpdateTest` agent that completed one invocation, on an executor whose component
+/// service the test can gate, and the stored revision that its updates target.
+struct TerminalUpdateTest {
+    executor: TestWorkerExecutor,
+    component: ComponentDto,
+    outage: Arc<ComponentServiceOutage>,
+    agent_id: ParsedAgentKey,
+    worker_id: OwnedAgentId,
+    target: ComponentDto,
+}
+
+/// A method that ends the agent, and the status it leaves the agent in.
+struct AgentEnd {
+    method: &'static str,
+    status: AgentStatus,
+}
+
+impl AgentEnd {
+    /// Checks the error of the invocation that ended the agent.
+    fn assert_ended(&self, error: &anyhow::Error) {
+        match self.status {
+            AgentStatus::Failed => {
+                assert_worker_error!(*error, WorkerExecutorError::InvocationFailed { .. })
+            }
+            AgentStatus::Exited => assert_worker_error!(
+                *error,
+                WorkerExecutorError::Runtime { details } if details == "Process exited"
+            ),
+            other => panic!("{other} is not the status of an ended agent"),
+        }
+    }
+}
+
+impl TerminalUpdateTest {
+    async fn start(
+        deps: &WorkerExecutorTestDependencies,
+        last_unique_id: &LastUniqueId,
+        component: &PrecompiledComponent,
+        v1: &UpdateV1,
+    ) -> anyhow::Result<Self> {
+        let outage = Arc::new(ComponentServiceOutage::default());
+        let ExecutorTest {
+            executor,
+            component,
+            ..
+        } = ExecutorTest::start_with_overrides(
+            deps,
+            last_unique_id,
+            component,
+            TestExecutorOverrides::default().with_component_service_outage(&outage),
+        )
+        .await?;
+        let UpdateAgent {
+            agent_id,
+            worker_id,
+        } = start_snapshot_update_agent(&executor, &component, HashMap::new()).await?;
+        executor
+            .invoke_and_await_agent(&component, &agent_id, "stable_value", data_value!())
+            .await?;
+        let target = executor.update_component(&component.id, v1.0).await?;
+        Ok(Self {
+            executor,
+            component,
+            outage,
+            agent_id,
+            worker_id,
+            target,
+        })
+    }
+
+    /// Ends the agent with `end` and waits until it reports the end's status.
+    async fn end_agent(&self, end: &AgentEnd) -> anyhow::Result<()> {
+        let error = self
+            .executor
+            .invoke_and_await_agent(&self.component, &self.agent_id, end.method, data_value!())
+            .await
+            .expect_err("the method ends the agent");
+        end.assert_ended(&error);
+        self.executor
+            .wait_for_status(&self.worker_id, end.status, STATUS_TIMEOUT)
+            .await?;
+        Ok(())
+    }
+
+    /// Starts a manual update to the target in a background task.
+    fn spawn_manual_update(&self, disable_wakeup: bool) -> JoinHandle<anyhow::Result<()>> {
+        let executor = self.executor.clone();
+        let worker_id = self.worker_id.clone();
+        let target_revision = self.target.revision;
+        spawn(async move {
+            executor
+                .manual_update_worker(&worker_id, target_revision, disable_wakeup)
+                .await
+        })
+    }
+
+    /// Checks that `error` is `refusal`, and that the refused update left the agent `status` on
+    /// its revision, with `pending_invocations` pending invocations and no update.
+    async fn assert_refused(
+        &self,
+        error: &anyhow::Error,
+        status: AgentStatus,
+        refusal: &str,
+        pending_invocations: u64,
+    ) -> anyhow::Result<()> {
+        assert!(
+            matches!(
+                error.downcast_ref::<WorkerExecutorError>(),
+                Some(WorkerExecutorError::InvalidRequest { details }) if details == refusal
+            ),
+            "expected the refusal {refusal:?}, found {error:?}"
+        );
+        let after = self.executor.get_worker_metadata(&self.worker_id).await?;
+        assert_eq!(after.status, status);
+        assert_eq!(
+            after.component_revision, self.component.revision,
+            "a refused update keeps the revision"
+        );
+        assert_eq!(
+            after.pending_invocation_count, pending_invocations,
+            "a refused update queues no invocation"
+        );
+        assert_eq!(
+            UpdateCounts::of(&after),
+            UpdateCounts::new(0, 0, 0),
+            "a refused update records no update"
+        );
+        Ok(())
+    }
+}
+
+/// Ends the agent, then requests a manual update with and without wakeup. No target can make an
+/// ended agent run a manual update, so each request is refused before it fetches the target's
+/// metadata, and leaves no pending work.
+async fn manual_updates_of_an_ended_agent_are_refused(
+    test: TerminalUpdateTest,
+    end: AgentEnd,
+    refusal: &str,
+) -> anyhow::Result<()> {
+    test.end_agent(&end).await?;
+    let before = test.executor.get_worker_metadata(&test.worker_id).await?;
+    // The gate is never released: a request that reaches it fails the test.
+    let FetchGate {
+        mut entered,
+        release: _release,
+    } = test.outage.gate_metadata(test.target.revision);
+
+    for disable_wakeup in [false, true] {
+        let error = tokio::select! {
+            biased;
+            _ = &mut entered => panic!("the manual update fetched target metadata before its refusal"),
+            result = within(
+                STATUS_TIMEOUT,
+                "the refused manual update",
+                test.executor.manual_update_worker(&test.worker_id, test.target.revision, disable_wakeup),
+            ) => result?.expect_err("an ended agent cannot run a manual update"),
+        };
+
+        test.assert_refused(&error, end.status, refusal, before.pending_invocation_count)
+            .await?;
+    }
+    Ok(())
+}
+
+/// A manual update request decides on the healthy status, and is held at its target metadata
+/// fetch while `end` ends the agent. The terminal append is held as well.
+///
+/// A status read queued behind the held append must report the end: the append and the
+/// publication of its status are one transaction of the state actor. The request is released
+/// after the end, so only the recheck of its admission in the state actor can refuse it.
+async fn a_manual_update_request_racing_the_end_is_refused_at_admission(
+    test: TerminalUpdateTest,
+    end: AgentEnd,
+    refusal: &str,
+) -> anyhow::Result<()> {
+    let FetchGate {
+        entered: deciding,
+        release: release_decision,
+    } = test.outage.gate_metadata(test.target.revision);
+    let update = test.spawn_manual_update(false);
+    within(GATE_TIMEOUT, "the update decision", deciding).await??;
+    let (ending, release_end) = test
+        .executor
+        .gate_next_invocation_outcome_append(&test.worker_id.agent_id)
+        .await;
+    let invocation = test.executor.spawn_invoke_and_await(
+        &test.component,
+        &test.agent_id,
+        end.method,
+        data_value!(),
+    );
+    within(GATE_TIMEOUT, "the terminal append", ending).await??;
+
+    let worker = test
+        .executor
+        .active_agent(&test.worker_id)
+        .await
+        .expect("the ending agent is resident")
+        .primary();
+    let mut status_read = pin!(worker.get_last_known_status());
+    // The first poll queues the read in the state actor, behind the held append.
+    let first_poll = futures::poll!(status_read.as_mut());
+    release_end.send(false).unwrap();
+    let published = match first_poll {
+        Poll::Ready(status) => status,
+        Poll::Pending => within(GATE_TIMEOUT, "the status read", status_read).await?,
+    };
+    let error = within(STATUS_TIMEOUT, "the ending invocation", invocation)
+        .await??
+        .expect_err("the method ends the agent");
+    end.assert_ended(&error);
+    release_decision.send(()).unwrap();
+    let error = within(STATUS_TIMEOUT, "the refused manual update", update)
+        .await??
+        .expect_err("the admission must refuse an update of an ended agent");
+
+    assert_eq!(
+        published.status, end.status,
+        "a status read queued behind the terminal append reports it"
+    );
+    test.assert_refused(&error, end.status, refusal, 0).await
+}
+
+#[test]
+#[timeout("120s")]
+async fn a_manual_update_of_a_failed_agent_is_rejected_without_pending_work(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_update_v2")] agent_update_v2: &PrecompiledComponent,
+    v1: &UpdateV1,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let test = TerminalUpdateTest::start(deps, last_unique_id, agent_update_v2, v1).await?;
+    let end = AgentEnd {
+        method: "suffix_trap",
+        status: AgentStatus::Failed,
+    };
+    manual_updates_of_an_ended_agent_are_refused(test, end, FAILED_REFUSAL).await
+}
+
+#[test]
+#[timeout("120s")]
+async fn a_manual_update_of_an_exited_agent_is_rejected_without_pending_work(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_update_v2")] agent_update_v2: &PrecompiledComponent,
+    v1: &UpdateV1,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let test = TerminalUpdateTest::start(deps, last_unique_id, agent_update_v2, v1).await?;
+    let end = AgentEnd {
+        method: "suffix_exit",
+        status: AgentStatus::Exited,
+    };
+    manual_updates_of_an_ended_agent_are_refused(test, end, EXITED_REFUSAL).await
+}
+
+#[test]
+#[timeout("120s")]
+async fn a_manual_update_request_racing_a_terminal_failure_is_refused_at_admission(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_update_v2")] agent_update_v2: &PrecompiledComponent,
+    v1: &UpdateV1,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let test = TerminalUpdateTest::start(deps, last_unique_id, agent_update_v2, v1).await?;
+    let end = AgentEnd {
+        method: "suffix_trap",
+        status: AgentStatus::Failed,
+    };
+    a_manual_update_request_racing_the_end_is_refused_at_admission(test, end, FAILED_REFUSAL).await
+}
+
+#[test]
+#[timeout("120s")]
+async fn a_manual_update_request_racing_an_exit_is_refused_at_admission(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_update_v2")] agent_update_v2: &PrecompiledComponent,
+    v1: &UpdateV1,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let test = TerminalUpdateTest::start(deps, last_unique_id, agent_update_v2, v1).await?;
+    let end = AgentEnd {
+        method: "suffix_exit",
+        status: AgentStatus::Exited,
+    };
+    a_manual_update_request_racing_the_end_is_refused_at_admission(test, end, EXITED_REFUSAL).await
+}
+
+#[test]
+#[timeout("120s")]
+async fn a_manual_update_racing_a_failed_reconstruction_returns_the_terminal_refusal(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_update_v2")] agent_update_v2: &PrecompiledComponent,
+    v1: &UpdateV1,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let test = TerminalUpdateTest::start(deps, last_unique_id, agent_update_v2, v1).await?;
+    test.executor
+        .stop_when_idle(&test.worker_id, STATUS_TIMEOUT)
+        .await?;
+    let FetchGate { entered, release } = test.outage.gate_metadata(test.target.revision);
+    let update = test.spawn_manual_update(true);
+    within(GATE_TIMEOUT, "the update's target metadata fetch", entered).await??;
+
+    test.outage.fail_next_get(
+        test.component.revision,
+        WorkerExecutorError::ComponentParseFailed {
+            component_id: test.component.id,
+            component_revision: test.component.revision,
+            reason: "injected source reconstruction failure".into(),
+        },
+    );
+    test.executor
+        .invoke_and_await_agent(
+            &test.component,
+            &test.agent_id,
+            "stable_value",
+            data_value!(),
+        )
+        .await
+        .expect_err("reconstruction must fail");
+    // The reconstructing invocation stays pending; the refused updates must add nothing to it.
+    let failed = test
+        .executor
+        .wait_for_status(&test.worker_id, AgentStatus::Failed, STATUS_TIMEOUT)
+        .await?;
+    within(
+        STATUS_TIMEOUT,
+        "the failed reconstruction to unload",
+        async {
+            while test.executor.worker_is_loaded(&test.worker_id).await {
+                tokio::task::yield_now().await;
+            }
+        },
+    )
+    .await?;
+    release.send(()).unwrap();
+    let original = within(STATUS_TIMEOUT, "the original manual update", update)
+        .await??
+        .expect_err("the original update must report the terminal refusal");
+    let repeated = test
+        .executor
+        .manual_update_worker(&test.worker_id, test.target.revision, true)
+        .await
+        .expect_err("the repeated update must report the same refusal");
+
+    for error in [original, repeated] {
+        test.assert_refused(
+            &error,
+            AgentStatus::Failed,
+            FAILED_REFUSAL,
+            failed.pending_invocation_count,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+#[test]
+#[timeout("120s")]
+async fn an_automatic_update_of_a_failed_agent_recovers_it(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_update_v2")] agent_update_v2: &PrecompiledComponent,
+    v1: &UpdateV1,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let test = TerminalUpdateTest::start(deps, last_unique_id, agent_update_v2, v1).await?;
+    test.end_agent(&AgentEnd {
+        method: "suffix_trap",
+        status: AgentStatus::Failed,
+    })
+    .await?;
+
+    test.executor
+        .auto_update_worker(&test.worker_id, test.target.revision, false)
+        .await?;
+    let recovered = test
+        .executor
+        .wait_for_update_counts(&test.worker_id, ONE_SUCCEEDED, SETTLE_TIMEOUT)
+        .await?;
+
+    assert_eq!(recovered.component_revision, test.target.revision);
+    assert_eq!(
+        test.executor
+            .invoke_and_await_typed::<u32>(
+                &test.target,
+                &test.agent_id,
+                "stable_value",
+                data_value!()
+            )
+            .await?,
+        7
+    );
+    test.executor
+        .wait_for_status(&test.worker_id, AgentStatus::Idle, STATUS_TIMEOUT)
+        .await?;
+    Ok(())
+}
+
 #[test]
 #[timeout("120s")]
 async fn queued_methods_validate_against_the_selected_update_revision(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_update_v1")] agent_update_v1: &PrecompiledComponent,
+    v2: &UpdateV2,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let ExecutorTest {
@@ -96,7 +516,7 @@ async fn queued_methods_validate_against_the_selected_update_revision(
             .await?,
         1
     );
-    let target = executor.update_component(&component.id, V2).await?;
+    let target = executor.update_component(&component.id, v2.0).await?;
     let mut control = http_server.f1_control(BLOCKING_STABLE_HOLD).await;
     let held = executor.spawn_invoke_and_await(
         &component,
@@ -115,6 +535,7 @@ async fn queued_methods_validate_against_the_selected_update_revision(
 
     // Raw invocations on the primary worker observe `Pending` and the revision each one ran on.
     let invocation = |method_name: &str| AgentInvocation::AgentMethod {
+        ancestors: Default::default(),
         idempotency_key: InvocationId(uuid::Uuid::new_v4()),
         method_name: method_name.to_string(),
         allow_streams: false,
@@ -208,6 +629,7 @@ async fn repeated_trigger_after_an_update_keeps_the_retained_invocation(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_update_v1")] agent_update_v1: &PrecompiledComponent,
+    v2: &UpdateV2,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let ExecutorTest {
@@ -245,7 +667,7 @@ async fn repeated_trigger_after_an_update_keeps_the_retained_invocation(
         .invoke_and_await_agent(&component, &agent_id, "accumulated_value", data_value!())
         .await?;
     // Revision two cannot replay the removed method, so the update restores a snapshot.
-    let target = executor.update_component(&component.id, V2).await?;
+    let target = executor.update_component(&component.id, v2.0).await?;
     executor
         .manual_update_worker(&worker_id, target.revision, false)
         .await?;
@@ -279,6 +701,7 @@ async fn a_handle_reads_a_completed_result_after_an_update_removed_its_method(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_update_v1")] agent_update_v1: &PrecompiledComponent,
+    v2: &UpdateV2,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     use golem_api_grpc::proto::golem::worker::invocation_session_result;
@@ -303,6 +726,7 @@ async fn a_handle_reads_a_completed_result_after_an_update_removed_its_method(
     worker
         .clone()
         .invoke(AgentInvocation::AgentMethod {
+            ancestors: Default::default(),
             idempotency_key: key,
             method_name: "revision_one_only".to_string(),
             input: data_value!().into_parts().1.try_into().unwrap(),
@@ -323,7 +747,7 @@ async fn a_handle_reads_a_completed_result_after_an_update_removed_its_method(
         .invoke_and_await_agent(&component, &agent_id, "accumulated_value", data_value!())
         .await?;
     // Revision two has no `revision_one_only`, so the update restores a snapshot.
-    let target = executor.update_component(&component.id, V2).await?;
+    let target = executor.update_component(&component.id, v2.0).await?;
     executor
         .manual_update_worker(&worker_id, target.revision, false)
         .await?;
@@ -385,6 +809,7 @@ async fn manual_update_on_idle(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_update_v2")] agent_update_v2: &PrecompiledComponent,
+    v3: &UpdateV3,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let ExecutorTest {
@@ -404,7 +829,7 @@ async fn manual_update_on_idle(
         .await?;
     let _logs = executor.log_output_scoped(&worker_id).await?;
 
-    let updated_component = executor.update_component(&component.id, V3).await?;
+    let updated_component = executor.update_component(&component.id, v3.0).await?;
 
     executor
         .invoke_and_await_agent(&component, &agent_id, "f1", data_value!(0u64))
@@ -465,6 +890,7 @@ async fn a_stop_racing_a_manual_update_never_deadlocks(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_update_v2")] agent_update_v2: &PrecompiledComponent,
+    v3: &UpdateV3,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let ExecutorTest {
@@ -484,7 +910,7 @@ async fn a_stop_racing_a_manual_update_never_deadlocks(
         .await?;
     let _logs = executor.log_output_scoped(&worker_id).await?;
 
-    let updated_component = executor.update_component(&component.id, V3).await?;
+    let updated_component = executor.update_component(&component.id, v3.0).await?;
 
     executor
         .invoke_and_await_agent(&component, &agent_id, "f1", data_value!(0u64))
@@ -567,6 +993,7 @@ async fn manual_update_on_idle_without_save_snapshot(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_update_v1")] agent_update_v1: &PrecompiledComponent,
+    v3: &UpdateV3,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let ExecutorTest {
@@ -586,7 +1013,7 @@ async fn manual_update_on_idle_without_save_snapshot(
         .await?;
     let _logs = executor.log_output_scoped(&worker_id).await?;
 
-    let updated_component = executor.update_component(&component.id, V3).await?;
+    let updated_component = executor.update_component(&component.id, v3.0).await?;
 
     executor
         .invoke_and_await_agent(&component, &agent_id, "f1", data_value!(0u64))
@@ -638,6 +1065,8 @@ async fn auto_update_on_running_followed_by_manual(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_update_v1")] agent_update_v1: &PrecompiledComponent,
+    v2: &UpdateV2,
+    v3: &UpdateV3,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let ExecutorTest {
@@ -657,8 +1086,8 @@ async fn auto_update_on_running_followed_by_manual(
         .await?;
     let _logs = executor.log_output_scoped(&worker_id).await?;
 
-    let updated_component_1 = executor.update_component(&component.id, V2).await?;
-    let updated_component_2 = executor.update_component(&component.id, V3).await?;
+    let updated_component_1 = executor.update_component(&component.id, v2.0).await?;
+    let updated_component_2 = executor.update_component(&component.id, v3.0).await?;
 
     // f1 is held at 100 while both updates are requested, and at 110 after the update restarted
     // it.
@@ -710,6 +1139,7 @@ async fn manual_update_on_idle_with_failing_load(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_update_v2")] agent_update_v2: &PrecompiledComponent,
+    v4: &UpdateV4,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let ExecutorTest {
@@ -729,7 +1159,7 @@ async fn manual_update_on_idle_with_failing_load(
         .await?;
     let _logs = executor.log_output_scoped(&worker_id).await?;
 
-    let updated_component = executor.update_component(&component.id, V4).await?;
+    let updated_component = executor.update_component(&component.id, v4.0).await?;
 
     executor
         .invoke_and_await_agent(&component, &agent_id, "f1", data_value!(0u64))
@@ -1048,10 +1478,12 @@ async fn a_manual_update_whose_save_hook_trapped_keeps_the_instance(
     Ok(())
 }
 
-/// A `SnapshotSaveProbe` agent of the read-only test: the call its save hook makes and the host
-/// function that the read-only check names when it refuses that call.
+/// A `SnapshotSaveProbe` agent of the read-only test: the call its save hook makes, the host
+/// function that the read-only check names when it refuses that call, and the lines of stderr
+/// the save hook writes before it.
 struct SaveHookSideEffect {
     mode: &'static str,
+    stderr_lines: u32,
     host_function: &'static str,
     agent_id: ParsedAgentKey,
     worker_id: OwnedAgentId,
@@ -1059,7 +1491,8 @@ struct SaveHookSideEffect {
 
 /// The save hook of a manual update runs read-only: a write, an HTTP request and an RPC call in
 /// it are refused before they reach their peer, so the update fails and the agent keeps its
-/// revision and its state.
+/// revision and its state. The save's stderr stays out of the failed update's details, also when
+/// the event history still holds the save's start.
 #[test]
 #[tracing::instrument]
 #[timeout("2m")]
@@ -1088,28 +1521,32 @@ async fn a_manual_update_whose_save_hook_makes_a_side_effect_fails_as_read_only(
     .await?;
 
     let mut agents = Vec::new();
-    for (mode, peer, host_function) in [
-        ("write", String::new(), "golem::api::create_promise"),
-        ("http", http_peer.url("/"), "http::client::send"),
-        (
-            "rpc",
-            "manual-update-save-rpc-peer".to_string(),
-            "golem::rpc::wasm-rpc::upsert",
-        ),
-    ] {
-        let agent_id = agent_key!("SnapshotSaveProbe", mode, peer);
-        let worker_id = executor
-            .start_agent(&component.id, agent_id.clone())
-            .await?;
-        executor
-            .invoke_and_await_agent(&component, &agent_id, "increment", data_value!())
-            .await?;
-        agents.push(SaveHookSideEffect {
-            mode,
-            host_function,
-            agent_id,
-            worker_id,
-        });
+    // Three lines keep the save's start in the event history; 256 lines evict it.
+    for stderr_lines in [3u32, 256] {
+        for (mode, peer, host_function) in [
+            ("write", String::new(), "golem::api::create_promise"),
+            ("http", http_peer.url("/"), "http::client::send"),
+            (
+                "rpc",
+                "manual-update-save-rpc-peer".to_string(),
+                "golem::rpc::wasm-rpc::upsert",
+            ),
+        ] {
+            let agent_id = agent_key!("SnapshotSaveProbe", mode, peer, stderr_lines);
+            let worker_id = executor
+                .start_agent(&component.id, agent_id.clone())
+                .await?;
+            executor
+                .invoke_and_await_agent(&component, &agent_id, "increment", data_value!())
+                .await?;
+            agents.push(SaveHookSideEffect {
+                mode,
+                stderr_lines,
+                host_function,
+                agent_id,
+                worker_id,
+            });
+        }
     }
     let target = executor
         .update_component(&component.id, &agent_sdk_rust.wasm_name)
@@ -1117,6 +1554,7 @@ async fn a_manual_update_whose_save_hook_makes_a_side_effect_fails_as_read_only(
 
     for SaveHookSideEffect {
         mode,
+        stderr_lines,
         host_function,
         agent_id,
         worker_id,
@@ -1136,11 +1574,15 @@ async fn a_manual_update_whose_save_hook_makes_a_side_effect_fails_as_read_only(
                 && details.contains(&format!(
                     "Read-only agent method 'save-snapshot' attempted side effect via '{host_function}'"
                 )),
-            "{mode}: {details}"
+            "{mode}, {stderr_lines} lines: {details}"
+        );
+        assert!(
+            !details.contains("periodic snapshot save stderr"),
+            "{mode}, {stderr_lines} lines: the failed update keeps the save's stderr out: {details}"
         );
         assert_ne!(
             failed.component_revision, target.revision,
-            "{mode}: the agent keeps its revision"
+            "{mode}, {stderr_lines} lines: the agent keeps its revision"
         );
         let value = executor
             .invoke_and_await_agent(&component, &agent_id, "get", data_value!())
@@ -1148,7 +1590,7 @@ async fn a_manual_update_whose_save_hook_makes_a_side_effect_fails_as_read_only(
         assert_eq!(
             value.into_typed::<u64>()?,
             1,
-            "{mode}: the agent keeps its state"
+            "{mode}, {stderr_lines} lines: the agent keeps its state"
         );
     }
 
@@ -1277,6 +1719,7 @@ async fn manual_update_agent_with_snapshot_env(
     executor: &TestWorkerExecutor,
     context: &TestContext,
     agent_update_v2: &PrecompiledComponent,
+    v3: &UpdateV3,
     http_server: &TestHttpServer,
     snapshot_env: (&str, &str),
 ) -> anyhow::Result<SnapshotEnvAgent> {
@@ -1290,7 +1733,7 @@ async fn manual_update_agent_with_snapshot_env(
     let worker_id = executor
         .start_agent_with(&component.id, agent_id.clone(), env, Vec::new())
         .await?;
-    let target = executor.update_component(&component.id, V3).await?;
+    let target = executor.update_component(&component.id, v3.0).await?;
     executor
         .invoke_and_await_agent(&component, &agent_id, "f1", data_value!(0u64))
         .await?;
@@ -1312,6 +1755,7 @@ async fn an_interrupted_snapshot_load_keeps_a_manual_update_pending_and_the_next
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_update_v2")] agent_update_v2: &PrecompiledComponent,
+    v3: &UpdateV3,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
@@ -1343,6 +1787,7 @@ async fn an_interrupted_snapshot_load_keeps_a_manual_update_pending_and_the_next
         &executor,
         &context,
         agent_update_v2,
+        v3,
         &http_server,
         ("LOAD_SNAPSHOT", "read-key"),
     )
@@ -1429,6 +1874,7 @@ async fn a_guest_exit_during_the_snapshot_load_fails_a_manual_update_and_keeps_t
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_update_v2")] agent_update_v2: &PrecompiledComponent,
+    v3: &UpdateV3,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
@@ -1443,6 +1889,7 @@ async fn a_guest_exit_during_the_snapshot_load_fails_a_manual_update_and_keeps_t
         &executor,
         &context,
         agent_update_v2,
+        v3,
         &http_server,
         ("LOAD_SNAPSHOT", "exit"),
     )
@@ -1493,6 +1940,7 @@ async fn a_guest_exit_during_the_snapshot_save_fails_a_manual_update_as_interrup
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_update_v2")] agent_update_v2: &PrecompiledComponent,
+    v3: &UpdateV3,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
@@ -1507,6 +1955,7 @@ async fn a_guest_exit_during_the_snapshot_save_fails_a_manual_update_as_interrup
         &executor,
         &context,
         agent_update_v2,
+        v3,
         &http_server,
         ("SAVE_SNAPSHOT", "exit"),
     )
@@ -1544,9 +1993,10 @@ async fn manual_update_on_idle_using_v11(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_update_v2")] agent_update_v2: &PrecompiledComponent,
+    v3: &UpdateV3,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    manual_update_on_idle_transfers_the_state(last_unique_id, deps, agent_update_v2).await
+    manual_update_on_idle_transfers_the_state(last_unique_id, deps, agent_update_v2, v3).await
 }
 
 #[test]
@@ -1555,9 +2005,10 @@ async fn manual_update_on_idle_using_golem_rust_sdk(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_update_v2")] agent_update_v2: &PrecompiledComponent,
+    v3: &UpdateV3,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    manual_update_on_idle_transfers_the_state(last_unique_id, deps, agent_update_v2).await
+    manual_update_on_idle_transfers_the_state(last_unique_id, deps, agent_update_v2, v3).await
 }
 
 /// Updates an idle `UpdateTest` agent manually from revision 2 to revision 3, and checks that
@@ -1566,6 +2017,7 @@ async fn manual_update_on_idle_transfers_the_state(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     agent_update_v2: &PrecompiledComponent,
+    v3: &UpdateV3,
 ) -> anyhow::Result<()> {
     let ExecutorTest {
         executor,
@@ -1584,7 +2036,7 @@ async fn manual_update_on_idle_transfers_the_state(
         .await?;
     let _logs = executor.log_output_scoped(&worker_id).await?;
 
-    let updated_component = executor.update_component(&component.id, V3).await?;
+    let updated_component = executor.update_component(&component.id, v3.0).await?;
 
     executor
         .invoke_and_await_agent(&component, &agent_id, "f1", data_value!(0u64))
@@ -1625,6 +2077,7 @@ async fn agent_can_be_invoked_after_manual_snapshot_update_and_restart(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_update_v2")] agent_update_v2: &PrecompiledComponent,
+    v3: &UpdateV3,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let ExecutorTest {
@@ -1638,7 +2091,7 @@ async fn agent_can_be_invoked_after_manual_snapshot_update_and_restart(
         .await?;
     let _logs = executor.log_output_scoped(&worker_id).await?;
 
-    let updated_component = executor.update_component(&component.id, V3).await?;
+    let updated_component = executor.update_component(&component.id, v3.0).await?;
 
     executor
         .manual_update_worker(&worker_id, updated_component.revision, false)
@@ -1688,6 +2141,7 @@ async fn manual_update_on_idle_twice(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_update_v1")] agent_update_v1: &PrecompiledComponent,
+    v2: &UpdateV2,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let ExecutorTest {
@@ -1711,7 +2165,7 @@ async fn manual_update_on_idle_twice(
         .await?;
 
     // Both revisions carry the same build, so nothing depends on a behaviour change.
-    let first = executor.update_component(&component.id, V2).await?;
+    let first = executor.update_component(&component.id, v2.0).await?;
     executor
         .manual_update_worker(&worker_id, first.revision, false)
         .await?;
@@ -1728,7 +2182,7 @@ async fn manual_update_on_idle_twice(
         )
         .await?;
 
-    let second = executor.update_component(&component.id, V2).await?;
+    let second = executor.update_component(&component.id, v2.0).await?;
     executor
         .manual_update_worker(&worker_id, second.revision, false)
         .await?;
@@ -1770,6 +2224,7 @@ async fn manual_update_on_idle_to_earlier_component(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_update_v1")] agent_update_v1: &PrecompiledComponent,
+    v2: &UpdateV2,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let ExecutorTest {
@@ -1791,7 +2246,7 @@ async fn manual_update_on_idle_to_earlier_component(
         )
         .await?;
 
-    let forward = executor.update_component(&component.id, V2).await?;
+    let forward = executor.update_component(&component.id, v2.0).await?;
     executor
         .manual_update_worker(&worker_id, forward.revision, false)
         .await?;
@@ -1809,7 +2264,9 @@ async fn manual_update_on_idle_to_earlier_component(
         .await?;
 
     // Re-uploading the original build as a new revision is what a rollback is.
-    let back = executor.update_component(&component.id, V1).await?;
+    let back = executor
+        .update_component(&component.id, &agent_update_v1.wasm_name)
+        .await?;
     executor
         .manual_update_worker(&worker_id, back.revision, false)
         .await?;
@@ -1856,6 +2313,7 @@ async fn auto_update_on_idle_after_manual_update(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
+    counters_v2: &CountersV2,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let ExecutorTest {
@@ -1877,7 +2335,7 @@ async fn auto_update_on_idle_after_manual_update(
         .await?;
 
     let migrated = executor
-        .update_component(&component.id, COUNTERS_V2)
+        .update_component(&component.id, counters_v2.0)
         .await?;
     executor
         .manual_update_worker(&worker_id, migrated.revision, false)
@@ -1888,7 +2346,7 @@ async fn auto_update_on_idle_after_manual_update(
 
     // Same build again, so nothing after the snapshot can diverge.
     let later = executor
-        .update_component(&component.id, COUNTERS_V2)
+        .update_component(&component.id, counters_v2.0)
         .await?;
     executor
         .auto_update_worker(&worker_id, later.revision, false)

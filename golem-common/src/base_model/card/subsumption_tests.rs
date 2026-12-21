@@ -16,8 +16,8 @@ use super::*;
 use crate::model::auth::TokenId;
 use crate::model::card::owner::{
     AccountOwnerPattern, AgentOwnerLeafPattern, AgentOwnerPattern, ApplicationOwnerPattern,
-    ComponentOwnerPattern, EmptyOwnerPattern, EnvironmentOwnerPattern, OwnerPattern,
-    ToolOwnerPattern,
+    ComponentOwnerPattern, EmptyOwnerPattern, EnvironmentOwnerPattern, FilesystemOwnerPattern,
+    OwnerPattern, ToolOwnerPattern,
 };
 use crate::model::card::recipient::RecipientPattern;
 use RecipientPattern as AccountRecipientPattern;
@@ -36,7 +36,7 @@ pub(super) fn fs(
 ) -> PermissionPattern {
     PermissionPattern::Filesystem(ClassPermissionPattern::<FilesystemClass> {
         verb: Some(FilesystemVerb::Read),
-        owner: AgentOwnerPattern::parse(owner).unwrap(),
+        owner: FilesystemOwnerPattern::parse(owner).unwrap(),
         recipient: AgentRecipientPattern::parse(recipient).unwrap(),
         resource,
     })
@@ -45,7 +45,7 @@ pub(super) fn fs(
 pub(super) fn fs_target(owner: &str, resource: FilesystemResourcePattern) -> PermissionTarget {
     PermissionTarget::Filesystem(ClassPermissionTarget::<FilesystemClass> {
         verb: Some(FilesystemVerb::Read),
-        owner: AgentOwnerPattern::parse(owner).unwrap(),
+        owner: FilesystemOwnerPattern::parse(owner).unwrap(),
         resource,
     })
 }
@@ -308,7 +308,7 @@ pub(super) fn with_agent_leaf(
     leaf: &AgentOwnerLeafPattern,
 ) -> PermissionTarget {
     let owner = match &mut target {
-        PermissionTarget::Filesystem(target) => &mut target.owner,
+        PermissionTarget::Filesystem(target) => target.owner.as_agent_mut().unwrap(),
         PermissionTarget::Env(target) => &mut target.owner,
         PermissionTarget::Oplog(target) => &mut target.owner,
         PermissionTarget::Config(target) => &mut target.owner,
@@ -709,6 +709,45 @@ pub(super) fn glob_resource_cases() -> Vec<(
     ]
 }
 
+#[test]
+fn filesystem_patterns_take_escaped_asterisks_as_literal_text() {
+    let parse = |text| FilesystemResourcePattern::parse_resource(text);
+    let segments = |text| {
+        let FilesystemResourcePattern::Path(path) = parse(text).unwrap();
+        path.segments
+    };
+    assert_eq!(
+        segments("/logs/a\\*b.log"),
+        vec![fs_lit("logs"), fs_lit("a\\*b.log")]
+    );
+    assert_eq!(segments("/logs/\\*"), vec![fs_lit("logs"), fs_lit("\\*")]);
+    assert_eq!(
+        segments("/logs/\\*\\*/a\\\\b"),
+        vec![fs_lit("logs"), fs_lit("\\*\\*"), fs_lit("a\\\\b")]
+    );
+    assert_eq!(
+        segments("/logs/*/**"),
+        vec![
+            fs_lit("logs"),
+            FilesystemPathSegmentPattern::Star,
+            FilesystemPathSegmentPattern::GlobStar
+        ]
+    );
+    for text in [
+        "/logs/a*b",
+        "/logs/a\\\\*b",
+        "/logs/\\**",
+        "/logs/*\\*",
+        "/logs/***",
+    ] {
+        assert!(parse(text).is_err(), "{text}");
+    }
+
+    let named_star = fs_path(vec![fs_lit("logs"), fs_lit("\\*")]);
+    assert!(!named_star.subsumes(&fs_path(vec![fs_lit("logs"), fs_lit("x")])));
+    assert!(parse("/logs/*").unwrap().subsumes(&named_star));
+}
+
 #[test_gen]
 fn generate_glob_resource_subsumption_tests(r: &mut DynamicTestRegistration) {
     for (name, left, right, expected) in glob_resource_cases() {
@@ -986,21 +1025,24 @@ fn verb_wildcard_subsumes_class_verbs_only() {
     let any_filesystem = fs_permission(ClassPermissionPattern::<FilesystemClass> {
         verb: None,
         owner: AgentOwnerPattern::parse("acme/shop/prod/cart/00000007-0000-8000-8000-000000000002")
-            .unwrap(),
+            .unwrap()
+            .into(),
         recipient: AgentRecipientPattern::parse("acme/*/*/*/*").unwrap(),
         resource: fs_path(vec![fs_lit("data"), FilesystemPathSegmentPattern::GlobStar]),
     });
     let read_file = fs_permission(ClassPermissionPattern::<FilesystemClass> {
         verb: Some(FilesystemVerb::Read),
         owner: AgentOwnerPattern::parse("acme/shop/prod/cart/00000007-0000-8000-8000-000000000002")
-            .unwrap(),
+            .unwrap()
+            .into(),
         recipient: AgentRecipientPattern::parse("acme/*/*/*/*").unwrap(),
         resource: fs_path(vec![fs_lit("data"), fs_lit("file.txt")]),
     });
     let write_file = fs_permission(ClassPermissionPattern::<FilesystemClass> {
         verb: Some(FilesystemVerb::Write),
         owner: AgentOwnerPattern::parse("acme/shop/prod/cart/00000007-0000-8000-8000-000000000002")
-            .unwrap(),
+            .unwrap()
+            .into(),
         recipient: AgentRecipientPattern::parse("acme/*/*/*/*").unwrap(),
         resource: fs_path(vec![fs_lit("data"), fs_lit("file.txt")]),
     });
@@ -1812,7 +1854,7 @@ fn attenuation_accepts_fully_denied_ceiling_against_implicit_and_explicit_top() 
     let universal = vec![
         grant!(
             Filesystem,
-            AgentOwnerPattern::AnyAgents,
+            FilesystemOwnerPattern::Agent(AgentOwnerPattern::AnyAgents),
             FilesystemResourcePattern::any()
         ),
         grant!(Network, EmptyOwnerPattern, NetworkResourcePattern::Any),
@@ -2570,10 +2612,92 @@ fn negative_grants_override_positive_grants() {
 }
 
 #[test]
+fn environment_tool_owner_containment_preserves_declaration_boundaries() {
+    let owners = [
+        "*/*/*/*",
+        "acme/*/*/*",
+        "acme/shop/*/*",
+        "acme/shop/prod/*",
+        "acme/shop/prod/git",
+    ]
+    .map(|text| ToolOwnerPattern::parse(text).unwrap());
+    for (i, broad) in owners.iter().enumerate() {
+        for (j, narrow) in owners.iter().enumerate() {
+            assert_eq!(broad.subsumes(narrow), i <= j, "{i} -> {j}");
+        }
+    }
+    for other in [
+        "other/shop/prod/git",
+        "acme/other/prod/git",
+        "acme/shop/dev/git",
+        "acme/shop/prod/grep",
+    ] {
+        assert!(!owners[4].subsumes(&ToolOwnerPattern::parse(other).unwrap()));
+    }
+}
+
+#[test]
+fn environment_tool_command_grants_do_not_admit_sibling_declarations_or_view() {
+    let grant =
+        parse_permission("tool(acme/shop/prod/git) @ acme : invoke : status --cwd=/workspace/**")
+            .unwrap();
+    let surface = EffectiveSurface::from_grants(
+        &[grant],
+        &[],
+        &[],
+        &[],
+        &RecipientPattern::parse("acme").unwrap(),
+    )
+    .unwrap();
+    for (owner, verb, resource, allowed) in [
+        (
+            "acme/shop/prod/git",
+            "invoke",
+            "status --cwd=/workspace/project",
+            true,
+        ),
+        (
+            "acme/shop/prod/git",
+            "invoke",
+            "status --cwd=/private",
+            false,
+        ),
+        (
+            "acme/shop/prod/git",
+            "invoke",
+            "commit --cwd=/workspace/project",
+            false,
+        ),
+        (
+            "acme/shop/prod/grep",
+            "invoke",
+            "status --cwd=/workspace/project",
+            false,
+        ),
+        (
+            "acme/shop/dev/git",
+            "invoke",
+            "status --cwd=/workspace/project",
+            false,
+        ),
+        ("acme/shop/prod/git", "view", "*", false),
+    ] {
+        let text = format!("tool({owner}) @ acme : {verb} : {resource}");
+        assert_eq!(
+            surface
+                .authorize(&parse_permission(&text).unwrap().to_target())
+                .unwrap(),
+            allowed,
+            "{text}"
+        );
+    }
+}
+
+#[test]
 fn tool_attenuation_checks_both_bounds_and_preserves_denial_direction() {
     let grant = |resource: &str| {
         parse_permission(&format!(
-            "tool(acme/shop/prod/cart/git) @ * : invoke : {resource}"
+            "tool(acme/shop/prod/git) @ * : invoke : {resource}"
         ))
         .unwrap()
     };
@@ -2640,7 +2764,7 @@ fn tool_attenuation_checks_both_bounds_and_preserves_denial_direction() {
 fn tool_effective_surface_uses_definite_allows_and_possible_denials() {
     let grant = |resource: &str| {
         parse_permission(&format!(
-            "tool(acme/shop/prod/cart/git) @ * : invoke : {resource}"
+            "tool(acme/shop/prod/git) @ * : invoke : {resource}"
         ))
         .unwrap()
     };

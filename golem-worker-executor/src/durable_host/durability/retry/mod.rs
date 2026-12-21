@@ -290,6 +290,9 @@ pub(crate) fn evaluate_named_policy_step_resetting_on_invalid_state(
 pub struct InFunctionRetryState {
     /// Number of in-function retries performed so far in this invocation.
     retry_count: u32,
+    /// The least delay of the next retry decision, which the failure itself asked for, such as
+    /// a target's `Retry-After`. It applies to one decision.
+    next_delay_floor: Duration,
 }
 
 impl Default for InFunctionRetryState {
@@ -300,7 +303,16 @@ impl Default for InFunctionRetryState {
 
 impl InFunctionRetryState {
     pub fn new() -> Self {
-        Self { retry_count: 0 }
+        Self {
+            retry_count: 0,
+            next_delay_floor: Duration::ZERO,
+        }
+    }
+
+    /// Raises the delay of the next retry decision to at least `floor`. The policy still
+    /// decides whether to retry; the floor only lengthens the wait it chooses.
+    pub fn raise_next_delay_to(&mut self, floor: Duration) {
+        self.next_delay_floor = floor;
     }
 
     /// Returns the number of in-function retries performed so far.
@@ -399,8 +411,9 @@ impl InFunctionRetryState {
         retry_point: OplogIndex,
     ) -> AsyncRetryDecision {
         let retry_policy_state: Option<RetryPolicyState>;
+        let floor = std::mem::take(&mut self.next_delay_floor);
 
-        let delay = match evaluate_named_policy_step_resetting_on_invalid_state(
+        let policy_delay = match evaluate_named_policy_step_resetting_on_invalid_state(
             named_policy,
             properties,
             current_state,
@@ -431,22 +444,22 @@ impl InFunctionRetryState {
                 return AsyncRetryDecision::Exhausted;
             }
         };
+        let delay = policy_delay.max(floor);
 
         let state = ctx.durable_execution_state();
         if delay > state.max_in_function_retry_delay
             && !(state.durable_wait && delay <= MAX_DURABLE_RETRY_WAIT)
         {
-            let semantic_override =
-                named_policy
-                    .policy
-                    .contains_time_box()
-                    .then(|| SemanticTrapRetryOverride {
-                        retry_from: retry_point,
-                        policy_name: named_policy.name.clone(),
-                        verdict: SemanticTrapRetryVerdict::Retry(delay),
-                        retry_policy_state: retry_policy_state
-                            .expect("retry verdict must produce retry policy state"),
-                    });
+            // A raised delay travels with the trap, as recovery would resolve the policy's own.
+            let semantic_override = (named_policy.policy.contains_time_box()
+                || delay > policy_delay)
+                .then(|| SemanticTrapRetryOverride {
+                    retry_from: retry_point,
+                    policy_name: named_policy.name.clone(),
+                    verdict: SemanticTrapRetryVerdict::Retry(delay),
+                    retry_policy_state: retry_policy_state
+                        .expect("retry verdict must produce retry policy state"),
+                });
             return AsyncRetryDecision::FallBackToTrap(semantic_override);
         }
 
@@ -687,6 +700,11 @@ impl InFunctionRetryController {
         self.durable_execution_state.is_live
     }
 
+    /// See [`InFunctionRetryState::raise_next_delay_to`].
+    pub fn raise_next_retry_delay_to(&mut self, floor: Duration) {
+        self.retry_state.raise_next_delay_to(floor);
+    }
+
     /// Checks if the current retry policy allows more retries, and if yes, then returns
     /// with `Err(failure)`. This error should be directly returned from host function
     /// implementations, triggering a retry.
@@ -735,7 +753,7 @@ impl InFunctionRetryController {
         }
     }
 
-    /// Like `try_trigger_retry`, but supports in-function retries for eligible host functions.
+    /// Like `try_trigger_retry`, but supports in-function retries for transient failures.
     ///
     /// Returns:
     /// - `Ok(InternalRetryResult::Persist)` — persist the result (success or permanent/exhausted failure)
@@ -812,13 +830,6 @@ impl InFunctionRetryController {
             return Ok(InternalRetryResult::Persist);
         }
 
-        if !self.is_eligible_for_internal_retry() {
-            let message = err.to_string();
-            let failure = Error::new(ClassifiedHostError { kind, message });
-            fallback(ctx, failure, properties).await?;
-            return Ok(InternalRetryResult::Persist);
-        }
-
         let decision = self
             .retry_state
             .decide_retry_with_properties(ctx, self.function_label, &properties)
@@ -843,16 +854,6 @@ impl InFunctionRetryController {
                 // If try_trigger_retry returned Ok, retries are exhausted — persist the failure
                 Ok(InternalRetryResult::Persist)
             }
-        }
-    }
-
-    /// Checks whether the current function type is eligible for in-function retry.
-    fn is_eligible_for_internal_retry(&self) -> bool {
-        match &self.function_type {
-            DurableFunctionType::ReadRemote
-            | DurableFunctionType::ReadLocal
-            | DurableFunctionType::WriteLocal
-            | DurableFunctionType::WriteRemote => true,
         }
     }
 
@@ -1111,6 +1112,8 @@ impl<Ctx: WorkerCtx> InFunctionRetryHost for TaskRetryContext<Ctx> {
 /// via a `TaskRetryContext`, ensuring delay calculation, metric emission, and oplog
 /// error writing are shared with the in-context host function retry path.
 ///
+/// `floor` is the least delay that a failure asks for, such as a target's `Retry-After`.
+///
 /// Returns:
 /// - `Ok(value)` on success
 /// - `Err(err)` when the error is permanent, retries are exhausted, or the
@@ -1121,6 +1124,8 @@ impl<Ctx: WorkerCtx> InFunctionRetryHost for TaskRetryContext<Ctx> {
 pub async fn in_task_retry_loop<Ctx, T, E, C, Op, Fut, ISF, ISFut>(
     mut task_ctx: TaskRetryContext<Ctx>,
     classify: C,
+    floor: impl Fn(&E) -> Duration,
+    describe: impl Fn(&E, &mut RetryProperties),
     mut operation: Op,
     interrupt_signal_factory: ISF,
 ) -> Result<T, E>
@@ -1146,7 +1151,9 @@ where
 
                 let mut retry_properties = task_ctx.retry_properties.clone();
                 retry_properties.set("error-type", PredicateValue::Text("transient".to_string()));
+                describe(&err, &mut retry_properties);
 
+                retry_state.raise_next_delay_to(floor(&err));
                 let decision = retry_state
                     .decide_retry_with_properties(&mut task_ctx, "in-task", &retry_properties)
                     .await;

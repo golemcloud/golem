@@ -22,9 +22,9 @@ use golem_common::model::{
     AgentFingerprint, AgentId, AgentMetadata, AgentStatusRecord, OwnedAgentId, ScanCursor,
     ShardEpoch,
 };
-use golem_common::read_only_lock;
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_worker_executor::model::ExecutionStatus;
+use golem_worker_executor::read_only_lock;
 use golem_worker_executor::services::oplog::retention::OplogRetention;
 use golem_worker_executor::services::oplog::{
     Oplog, OplogError, OplogLifecycleGuard, OplogReadError, OplogReadSource, OplogService,
@@ -258,6 +258,17 @@ impl OplogService for OplogFixtureService {
         count: u64,
     ) -> Result<BTreeMap<OplogIndex, OplogEntry>, UnreadableOplog> {
         self.deps.record_oplog_service_read(id, index, count);
+        let gate = self
+            .deps
+            .oplog_service_read_gates
+            .lock()
+            .unwrap()
+            .remove(&(id.agent_id, index));
+        if let Some(gate) = gate {
+            tracing::debug!(agent_id = %id, %index, count, "Waiting at oplog service read gate");
+            let _ = gate.entered_tx.send(());
+            let _ = gate.release_rx.await;
+        }
         self.inner.read_exact(id, mode, index, count).await
     }
 
@@ -269,6 +280,7 @@ impl OplogService for OplogFixtureService {
         count: u64,
     ) -> Result<BTreeMap<OplogIndex, OplogEntry>, UnreadableOplog> {
         let fault = if index == OplogIndex::INITIAL && count == 1 {
+            self.deps.record_oplog_call(id, "read_identity");
             let mut faults = self.deps.identity_read_faults.lock().unwrap();
             let key = (id.clone(), mode);
             match faults.get_mut(&key) {

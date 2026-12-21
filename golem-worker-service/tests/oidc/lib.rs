@@ -16,11 +16,11 @@ mod handler;
 mod session_store;
 mod sql_session_store;
 
-use golem_common::config::{DbPostgresConfig, DbSqliteConfig, RedisConfig};
-use golem_common::redis::RedisPool;
-use golem_common::tracing::{TracingConfig, init_tracing_with_default_debug_env_filter};
+use golem_redis::RedisPool;
 use golem_service_base::db::postgres::PostgresPool;
 use golem_service_base::db::sqlite::SqlitePool;
+use golem_service_support::config::{DbPostgresConfig, DbSqliteConfig, RedisConfig};
+use golem_service_support::tracing::{TracingConfig, init_tracing_with_default_debug_env_filter};
 use golem_test_framework::components::rdb::docker_postgres::DockerPostgresRdb;
 use golem_test_framework::components::rdb::{DbInfo, Rdb};
 use golem_test_framework::components::redis::Redis;
@@ -498,7 +498,7 @@ async fn redis_tls_pool(#[tagged_as("tls")] redis_tls: &Arc<dyn Redis>) -> Redis
         .with_no_client_auth();
     let tls_connector = fred::types::config::TlsConnector::from(tls_client_config).into();
 
-    let redis_config = golem_common::config::RedisConfig {
+    let redis_config = golem_service_support::config::RedisConfig {
         host: redis_tls.public_host(),
         port: redis_tls.public_port(),
         tls: true,

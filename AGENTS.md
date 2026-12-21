@@ -86,7 +86,7 @@ component again, causing a severe cold-start regression. When changing the Wasmt
 configuration, run:
 
 ```shell
-cargo test -p golem-common precompiled_components_are_compatible_across_engines -- --report-time
+cargo test -p golem-common --features engine precompiled_components_are_compatible_across_engines -- --report-time
 ```
 
 Minimal Wasmtime engines in unit tests may use a local configuration only when they exercise an
@@ -150,6 +150,8 @@ For broad CLI integration test reruns, use `cargo make cli-integration-tests`. F
 
 Load the `testing` skill for detailed guidance on test filtering, debugging failures, test components, and timeouts.
 
+- Load `writing-executor-tests` before adding, refactoring or reviewing worker-executor tests, their test-utils helpers, or runtime hooks and instrumentation added for tests. It routes to the authoring rules in `golem-worker-executor-tests/tests/AGENTS.md`; running unchanged tests does not need the authoring skill.
+
 - For process-free TypeScript and Effect guest smoke tests, run `cargo make js-guest-tests` after building the SDK templates. It bundles fresh SDK sources before the Rust tests; do not commit generated bundles or maps. See `golem-js-guest-tests/README.md` for prerequisites, Rust-only iteration, coverage limits and Main validation ownership.
 
 ## Running Locally
@@ -201,6 +203,8 @@ Load these skills for guided workflows on complex tasks:
 | `verifying-merged-branches` | Checking a merge or rebase for reverted changes and building every project it touched |
 
 ## Before Submitting a PR
+
+Use `bun --no-install .github/main-validation/affected.ts` for read-only suggestions from local changes. Add `--base <local-ref>` to include commits since the merge base. `cargo make affected` can update `Cargo.lock` before Bun starts. Review partial results manually. The report does not run checks or identify real caller tests.
 
 Validate the smallest dependency and behavior scope that fully covers the change. Use package-scoped, non-mutating format, lint, build, and test commands by default. Broaden checks when shared contracts, workspace configuration, generated artifacts, or multiple subsystems are affected.
 
@@ -297,6 +301,10 @@ not require compatibility parsing or migration support.
 
 ## Dependency Management
 
+- Keep shared model types in `golem-common`. Put component analysis in `golem-component-analysis` and conversions that need generated host bindings in `golem-component-host`. Keep the default model dependency graph free of Wasmtime.
+- Put shared service infrastructure such as tracing, configuration and retries in `golem-service-support`, and Redis client and pool code in `golem-redis`.
+- After changing these dependencies or features, run `node .github/scripts/check-model-boundaries.mjs`. It checks each consumer separately because a workspace build can hide which consumer enabled host features.
+
 Dependencies of root Cargo workspace members must be declared centrally in the root `Cargo.toml`
 under `[workspace.dependencies]`. Workspace members must reference them using
 `x = { workspace = true }` rather than declaring them directly. Independently built Cargo
@@ -308,6 +316,7 @@ their own workspace manifests.
 - `golem-worker-executor/` - Worker execution engine
 - `golem-worker-service/` - Worker management service
 - `golem-component-compilation-service/` - Component compiler
+- `golem-component-host/` - Component discovery, shared host bindings, and optional JavaScript initialization
 - `golem-shard-manager/` - Distributed shard management
 - `golem-registry-service/` - Component registry
 - `golem-common/` - Shared types and utilities

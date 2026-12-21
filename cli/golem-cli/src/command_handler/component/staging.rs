@@ -44,7 +44,6 @@ use golem_common::model::component::{
     ToolDeploymentConfigUpdate, ToolProvisionConfigCreation, ToolProvisionConfigUpdate,
 };
 use golem_common::model::diff::{self, AgentFileDiff, AgentTypeProvisionConfigDiff};
-use golem_common::model::optional_field_update::OptionalFieldUpdate;
 use golem_common::model::tool::ToolName;
 use golem_common::model::tool_middleware::{ToolMiddlewareDeploymentMetadata, ToolMiddlewareName};
 use golem_common::schema::agent::AgentTypeSchema;
@@ -61,11 +60,11 @@ pub(super) async fn extract_local_component(
     name: &ComponentName,
     package_bytes: Option<&[u8]>,
 ) -> anyhow::Result<(
-    golem_common::model::agent::extraction::ExtractedComponentMetadata,
+    golem_common::model::agent::ExtractedComponentMetadata,
     Agents,
 )> {
     let metadata = match package_bytes {
-        Some(bytes) if !app.installed_components.contains_key(name) => {
+        Some(bytes) if app.installed_component(name).is_none() => {
             let metadata =
                 crate::model::agent::extraction::extract_component_metadata_from_bytes(bytes)
                     .await?;
@@ -74,8 +73,15 @@ pub(super) async fn extract_local_component(
                 .await?
         }
         _ => {
-            extract_and_store_component_metadata(&BuildContext::new(app, &BuildConfig::new()), name)
-                .await?
+            extract_and_store_component_metadata(
+                &BuildContext::new(
+                    app,
+                    &BuildConfig::new(),
+                    &crate::app::build::BuildExecution::default(),
+                ),
+                name,
+            )
+            .await?
         }
     };
     let agent_components = metadata
@@ -397,11 +403,7 @@ pub fn resolve_plugin_installation(
         installation_name: plugin.installation_name.clone(),
         source,
         priority: PluginPriority(index as i32),
-        parameters: plugin
-            .parameters
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect(),
+        parameters: plugin.installation_parameters(),
     })
 }
 
@@ -445,7 +447,7 @@ pub fn plugin_installation_diff(
             name,
             version,
             grant_id,
-            parameters: plugin.parameters.clone().into_iter().collect(),
+            parameters: plugin.installation_parameters(),
         },
     ))
 }
@@ -499,9 +501,9 @@ impl<'a> ComponentStager<'a> {
     }
 
     pub async fn open_wasm_if_changed(&self) -> anyhow::Result<Option<File>> {
-        let package_metadata_changed =
-            matches!(&self.diff, ComponentDiff::Diff { diff } if diff.package_metadata_changed);
-        if self.diff.wasm_changed() || package_metadata_changed {
+        let upload_metadata_changed = matches!(&self.diff, ComponentDiff::Diff { diff }
+            if diff.package_metadata_changed || diff.oplog_processor_config_changed);
+        if self.diff.wasm_changed() || upload_metadata_changed {
             Ok(Some(self.open_wasm().await?))
         } else {
             Ok(None)
@@ -1178,6 +1180,7 @@ impl<'a> ComponentStager<'a> {
             result.insert(
                 tool_name.clone(),
                 ToolDeploymentConfigCreation {
+                    tool: manifest_config.tool.clone(),
                     provision: ToolProvisionConfigCreation {
                         config: manifest_config.provision.config.clone(),
                         env: manifest_config.provision.env.clone(),
@@ -1187,9 +1190,10 @@ impl<'a> ComponentStager<'a> {
                             .resolve_archive_files_for_tool(tool_name, &archive_paths_by_source)
                             .await?,
                     },
-                    environment_binding: manifest_config.environment_binding.clone(),
-                    component_bindings: manifest_config.component_bindings.clone(),
-                    agent_bindings: manifest_config.agent_bindings.clone(),
+                    binding: manifest_config.binding.clone(),
+                    initial_permissions: manifest_config.initial_permissions.clone(),
+                    components: manifest_config.components.clone(),
+                    agents: manifest_config.agents.clone(),
                 },
             );
         }
@@ -1208,93 +1212,80 @@ impl<'a> ComponentStager<'a> {
         }
 
         let mut result = BTreeMap::new();
-        for raw_tool_name in changed_tool_names {
-            let tool_name =
-                ToolName::try_from(raw_tool_name.as_str()).map_err(anyhow::Error::msg)?;
-            let Some(manifest_config) = self
-                .component_deploy_properties
-                .tool_deployment_configs
-                .get(&tool_name)
-            else {
-                continue;
-            };
-            let Some(change) = self.tool_change(&tool_name) else {
+        for (tool_name, manifest_config) in
+            &self.component_deploy_properties.tool_deployment_configs
+        {
+            let Some(change) = self.tool_change(tool_name) else {
+                result.insert(
+                    tool_name.clone(),
+                    ToolDeploymentConfigUpdate {
+                        tool: None,
+                        provision: None,
+                        binding: None,
+                        initial_permissions: None,
+                        components: None,
+                        agents: None,
+                    },
+                );
                 continue;
             };
             let resolved_plugins = self.resolve_plugins(&manifest_config.provision.plugins)?;
             let archive_files = self
-                .resolve_archive_files_for_tool(&tool_name, &changed_files.archive_paths_by_source)
+                .resolve_archive_files_for_tool(tool_name, &changed_files.archive_paths_by_source)
                 .await?;
 
-            let (plugin_updates, environment_binding, component_bindings, agent_bindings) =
-                match change {
-                    diff::BTreeMapDiffValue::Create => (
-                        resolved_plugins
-                            .iter()
-                            .cloned()
-                            .map(PluginInstallationAction::Install)
-                            .collect(),
-                        OptionalFieldUpdate::update_from_option(
-                            manifest_config.environment_binding.clone(),
-                        ),
-                        Some(manifest_config.component_bindings.clone()),
-                        Some(manifest_config.agent_bindings.clone()),
-                    ),
-                    diff::BTreeMapDiffValue::Delete => continue,
-                    diff::BTreeMapDiffValue::Update(diff::DiffForHashOf::HashDiff { .. }) => {
-                        return Err(anyhow!(
-                            "Cannot stage tool {} from a hash-only deployment config diff; component details were not loaded",
-                            tool_name.as_str().log_color_highlight()
-                        ));
-                    }
-                    diff::BTreeMapDiffValue::Update(diff::DiffForHashOf::ValueDiff { diff }) => (
-                        Self::plugin_updates_for_change(
-                            tool_name.as_str(),
-                            &diff.plugin_changes,
-                            &resolved_plugins,
-                        )?,
-                        if diff.environment_binding_changed {
-                            OptionalFieldUpdate::update_from_option(
-                                manifest_config.environment_binding.clone(),
-                            )
-                        } else {
-                            OptionalFieldUpdate::NoChange
-                        },
-                        (!diff.component_binding_changes.is_empty())
-                            .then(|| manifest_config.component_bindings.clone()),
-                        (!diff.agent_binding_changes.is_empty())
-                            .then(|| manifest_config.agent_bindings.clone()),
-                    ),
-                };
+            let plugin_updates = match change {
+                diff::BTreeMapDiffValue::Create => resolved_plugins
+                    .iter()
+                    .cloned()
+                    .map(PluginInstallationAction::Install)
+                    .collect(),
+                diff::BTreeMapDiffValue::Delete => continue,
+                diff::BTreeMapDiffValue::Update(diff::DiffForHashOf::HashDiff { .. }) => {
+                    return Err(anyhow!(
+                        "Cannot stage tool {} from a hash-only deployment config diff; component details were not loaded",
+                        tool_name.as_str().log_color_highlight()
+                    ));
+                }
+                diff::BTreeMapDiffValue::Update(diff::DiffForHashOf::ValueDiff { diff }) => {
+                    Self::plugin_updates_for_change(
+                        tool_name.as_str(),
+                        &diff.plugin_changes,
+                        &resolved_plugins,
+                    )?
+                }
+            };
 
             result.insert(
                 tool_name.clone(),
                 ToolDeploymentConfigUpdate {
+                    tool: Some(manifest_config.tool.clone()),
                     provision: Some(ToolProvisionConfigUpdate {
                         config: Some(manifest_config.provision.config.clone()),
                         env: Some(manifest_config.provision.env.clone()),
                         plugin_updates,
                         files_to_add_or_update: self
-                            .files_to_add_or_update_for_tool(&tool_name, archive_files)?,
+                            .files_to_add_or_update_for_tool(tool_name, archive_files)?,
                         files_to_remove: changed_files
                             .removed_per_tool
-                            .get(&tool_name)
+                            .get(tool_name)
                             .cloned()
                             .unwrap_or_default(),
                         file_permission_updates: changed_files
                             .file_permission_updates_per_tool
-                            .get(&tool_name)
+                            .get(tool_name)
                             .cloned()
                             .unwrap_or_default(),
                     }),
-                    environment_binding,
-                    component_bindings,
-                    agent_bindings,
+                    binding: Some(manifest_config.binding.clone()),
+                    initial_permissions: Some(manifest_config.initial_permissions.clone()),
+                    components: Some(manifest_config.components.clone()),
+                    agents: Some(manifest_config.agents.clone()),
                 },
             );
         }
 
-        Ok((!result.is_empty()).then_some(result))
+        Ok(Some(result))
     }
 
     fn resolve_plugins_for(
@@ -1837,6 +1828,100 @@ mod tests {
     use test_r::test;
 
     #[test]
+    async fn tool_update_map_preserves_unchanged_declarations_and_explicitly_clears_deleted_ones()
+    -> anyhow::Result<()> {
+        use crate::model::component::{ToolManifestDeploymentConfig, ToolManifestProvisionConfig};
+        let retained = ToolName::try_from("retained").unwrap();
+        let mut properties = ComponentDeployProperties {
+            wasm_path: "unused.wasm".into(),
+            package_metadata: None,
+            static_config: vec![],
+            oplog_processor_config: None,
+            component_initial_card: None,
+            component_env: BTreeMap::new(),
+            component_files: vec![],
+            component_plugins: vec![],
+            agent_types: vec![],
+            tools: vec![],
+            tool_middlewares: vec![],
+            agent_type_configs: BTreeMap::new(),
+            tool_middleware_provision_configs: BTreeMap::new(),
+            tool_deployment_configs: BTreeMap::from([(
+                retained.clone(),
+                ToolManifestDeploymentConfig {
+                    tool: ToolName::try_from("source").unwrap(),
+                    provision: ToolManifestProvisionConfig {
+                        config: golem_common::model::json::NormalizedJsonValue::new(
+                            serde_json::json!({}),
+                        ),
+                        env: BTreeMap::new(),
+                        files: vec![],
+                        plugins: vec![],
+                    },
+                    binding: Default::default(),
+                    initial_permissions: Default::default(),
+                    components: BTreeSet::new(),
+                    agents: BTreeSet::new(),
+                },
+            )]),
+        };
+        let mut change = diff::ComponentDiff {
+            wasm_changed: false,
+            package_metadata_changed: false,
+            component_config_changed: false,
+            oplog_processor_config_changed: false,
+            agent_type_changes: BTreeMap::new(),
+            agent_type_provision_config_changes: BTreeMap::new(),
+            tool_deployment_config_changes: BTreeMap::from([(
+                "deleted".into(),
+                diff::BTreeMapDiffValue::Delete,
+            )]),
+            tool_middleware_deployment_config_changes: BTreeMap::new(),
+        };
+        for clear in [false, true] {
+            if clear {
+                properties.tool_deployment_configs.clear();
+            }
+            let wrapped = diff::DiffForHashOf::ValueDiff {
+                diff: change.clone(),
+            };
+            let stager = ComponentStager::new(
+                reqwest::Client::new(),
+                &properties,
+                HashMap::new(),
+                Some(&wrapped),
+            )?;
+            let files = stager.changed_files(&BTreeMap::new()).await?;
+            let updates = stager
+                .tool_deployment_config_updates_if_changed(&files)
+                .await?
+                .unwrap();
+            assert_eq!(updates.is_empty(), clear);
+            if !clear {
+                assert_eq!(updates.keys().collect::<Vec<_>>(), vec![&retained]);
+                assert!(updates[&retained].provision.is_none());
+                assert!(updates[&retained].initial_permissions.is_none());
+            }
+        }
+        change.tool_deployment_config_changes.clear();
+        let wrapped = diff::DiffForHashOf::ValueDiff { diff: change };
+        let stager = ComponentStager::new(
+            reqwest::Client::new(),
+            &properties,
+            HashMap::new(),
+            Some(&wrapped),
+        )?;
+        let files = stager.changed_files(&BTreeMap::new()).await?;
+        assert!(
+            stager
+                .tool_deployment_config_updates_if_changed(&files)
+                .await?
+                .is_none()
+        );
+        Ok(())
+    }
+
+    #[test]
     async fn upload_sizes_count_selected_wasm_and_deduplicate_file_contents() -> anyhow::Result<()>
     {
         use crate::model::app::ProvisionFile;
@@ -1894,6 +1979,7 @@ mod tests {
         let mut properties = ComponentDeployProperties {
             wasm_path,
             package_metadata: None,
+            oplog_processor_config: None,
             static_config: vec![],
             component_initial_card: None,
             component_env: BTreeMap::new(),
@@ -1912,10 +1998,12 @@ mod tests {
             tool_deployment_configs: BTreeMap::from([(
                 tool_name.clone(),
                 ToolManifestDeploymentConfig {
+                    tool: tool_name.clone(),
                     provision: scope_provision(&[&tool_only, &component_only]),
-                    environment_binding: None,
-                    component_bindings: BTreeMap::new(),
-                    agent_bindings: BTreeMap::new(),
+                    binding: Default::default(),
+                    initial_permissions: Default::default(),
+                    components: BTreeSet::new(),
+                    agents: BTreeSet::new(),
                 },
             )]),
             tool_middleware_provision_configs: BTreeMap::from([(
@@ -1960,6 +2048,7 @@ mod tests {
         let mut change = diff::ComponentDiff {
             wasm_changed: false,
             package_metadata_changed: true,
+            oplog_processor_config_changed: false,
             agent_type_changes: BTreeMap::new(),
             component_config_changed: true,
             agent_type_provision_config_changes: BTreeMap::new(),
@@ -1988,6 +2077,24 @@ mod tests {
         change.wasm_changed = false;
         change.package_metadata_changed = false;
         change.component_config_changed = false;
+        change.oplog_processor_config_changed = true;
+        let wrapped = diff::DiffForHashOf::ValueDiff {
+            diff: change.clone(),
+        };
+        let size =
+            ComponentStager::new(client.clone(), &properties, HashMap::new(), Some(&wrapped))?
+                .upload_size(&file_sizes)
+                .await?
+                .unwrap();
+        assert_eq!(
+            size,
+            ComponentUploadSize {
+                wasm_bytes: 137,
+                file_bytes: 0
+            }
+        );
+
+        change.oplog_processor_config_changed = false;
         for (file_change, expected_bytes) in [
             (diff::BTreeMapDiffValue::Create, 19),
             (
@@ -2197,6 +2304,7 @@ mod tests {
         let properties = ComponentDeployProperties {
             wasm_path,
             package_metadata: None,
+            oplog_processor_config: None,
             static_config: vec![],
             component_initial_card: None,
             component_env: BTreeMap::new(),
@@ -2403,6 +2511,7 @@ mod tests {
             diff: diff::ComponentDiff {
                 wasm_changed: false,
                 package_metadata_changed: false,
+                oplog_processor_config_changed: false,
                 agent_type_changes: BTreeMap::new(),
                 component_config_changed: false,
                 agent_type_provision_config_changes: BTreeMap::new(),
@@ -2467,6 +2576,7 @@ mod tests {
                 component_config_changed: false,
                 wasm_changed: false,
                 package_metadata_changed: false,
+                oplog_processor_config_changed: false,
                 agent_type_changes: BTreeMap::new(),
                 agent_type_provision_config_changes: BTreeMap::new(),
                 tool_deployment_config_changes: BTreeMap::new(),
@@ -2487,6 +2597,7 @@ mod tests {
                 component_config_changed: false,
                 wasm_changed: false,
                 package_metadata_changed: false,
+                oplog_processor_config_changed: false,
                 agent_type_changes: BTreeMap::from([(
                     "Counter".to_string(),
                     diff::BTreeMapDiffValue::Update(diff::DiffForHashOf::HashDiff {
@@ -2513,6 +2624,7 @@ mod tests {
                 component_config_changed: true,
                 wasm_changed: false,
                 package_metadata_changed: false,
+                oplog_processor_config_changed: false,
                 agent_type_changes: BTreeMap::new(),
                 agent_type_provision_config_changes: BTreeMap::new(),
                 tool_deployment_config_changes: BTreeMap::new(),
@@ -2533,6 +2645,7 @@ mod tests {
                 component_config_changed: false,
                 wasm_changed: true,
                 package_metadata_changed: false,
+                oplog_processor_config_changed: false,
                 agent_type_changes: BTreeMap::new(),
                 agent_type_provision_config_changes: BTreeMap::new(),
                 tool_deployment_config_changes: BTreeMap::new(),
@@ -2552,6 +2665,7 @@ mod tests {
                 component_config_changed: false,
                 wasm_changed: false,
                 package_metadata_changed: false,
+                oplog_processor_config_changed: false,
                 agent_type_changes: BTreeMap::new(),
                 agent_type_provision_config_changes: BTreeMap::new(),
                 tool_deployment_config_changes: BTreeMap::from([(
@@ -2574,6 +2688,7 @@ mod tests {
                 component_config_changed: false,
                 wasm_changed: false,
                 package_metadata_changed: false,
+                oplog_processor_config_changed: false,
                 agent_type_changes: BTreeMap::new(),
                 agent_type_provision_config_changes: BTreeMap::new(),
                 tool_deployment_config_changes: BTreeMap::from([(
@@ -2581,13 +2696,15 @@ mod tests {
                     diff::BTreeMapDiffValue::Update(diff::DiffForHashOf::ValueDiff {
                         diff: diff::ToolDeploymentConfigDiff {
                             definition_changed: false,
+                            tool_changed: false,
+                            initial_permissions_changed: false,
                             config_changed: false,
                             env_changes: BTreeMap::new(),
                             file_changes: BTreeMap::new(),
                             plugin_changes: BTreeMap::new(),
-                            environment_binding_changed: true,
-                            component_binding_changes: BTreeMap::new(),
-                            agent_binding_changes: BTreeMap::new(),
+                            binding_changed: true,
+                            components_changed: false,
+                            agents_changed: false,
                         },
                     }),
                 )]),
@@ -2834,13 +2951,15 @@ mod tests {
     fn content_changed_tool_file_paths_ignores_permission_only_updates_and_deletes() {
         let mut tool_diff = diff::ToolDeploymentConfigDiff {
             definition_changed: false,
+            tool_changed: false,
+            initial_permissions_changed: false,
             config_changed: false,
             env_changes: BTreeMap::new(),
             file_changes: BTreeMap::new(),
             plugin_changes: BTreeMap::new(),
-            environment_binding_changed: false,
-            component_binding_changes: BTreeMap::new(),
-            agent_binding_changes: BTreeMap::new(),
+            binding_changed: false,
+            components_changed: false,
+            agents_changed: false,
         };
         tool_diff
             .file_changes

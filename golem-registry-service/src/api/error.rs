@@ -47,8 +47,8 @@ use crate::services::token::TokenError;
 use crate::services::tool_middleware_release::ToolMiddlewareReleaseError;
 use crate::services::tool_release::ToolReleaseError;
 use golem_common::base_model::api;
-use golem_common::metrics::api::ApiErrorDetails;
 use golem_common::model::authority::GrantText;
+use golem_common::model::error::ApiErrorDetails;
 use golem_common::model::error::{ErrorBody, ErrorsBody, ForbiddenErrorBody};
 use golem_common::model::security_scheme::SecuritySchemeId;
 use golem_common::{IntoAnyhow, SafeDisplay};
@@ -252,11 +252,9 @@ fn deployment_validation_subcode(error: &DeployValidationError) -> &'static str 
         DeployValidationError::ToolUnsupportedGuestExport { .. } => {
             api::error_code::deployment_validation::TOOL_UNSUPPORTED_GUEST_EXPORT
         }
-        DeployValidationError::ToolDefinitionNameMismatch { .. } => {
-            api::error_code::deployment_validation::TOOL_DEFINITION_NAME_MISMATCH
-        }
         DeployValidationError::InvalidTool { .. }
         | DeployValidationError::UuidToolName { .. }
+        | DeployValidationError::InvalidToolInitialPermissions { .. }
         | DeployValidationError::ToolMetadataSerialization { .. }
         | DeployValidationError::ToolFilesystemRequirement { .. } => {
             api::error_code::deployment_validation::INVALID_TOOL
@@ -270,8 +268,7 @@ fn deployment_validation_subcode(error: &DeployValidationError) -> &'static str 
         DeployValidationError::RemoteToolUnavailable { .. } => {
             api::error_code::deployment_validation::REMOTE_TOOL_UNAVAILABLE
         }
-        DeployValidationError::RemoteToolNameMismatch { .. }
-        | DeployValidationError::RemoteToolDefinitionNameMismatch { .. }
+        DeployValidationError::RemoteToolDefinitionNameMismatch { .. }
         | DeployValidationError::RemoteToolVersionMismatch { .. } => {
             api::error_code::deployment_validation::REMOTE_TOOL_IDENTITY_MISMATCH
         }
@@ -296,8 +293,7 @@ fn deployment_validation_subcode(error: &DeployValidationError) -> &'static str 
         DeployValidationError::ToolBindingAccountMismatch { .. } => {
             api::error_code::deployment_validation::TOOL_BINDING_ACCOUNT_MISMATCH
         }
-        DeployValidationError::ToolBindingParametersMustBeObject { .. }
-        | DeployValidationError::ToolBindingEnvironmentMiddlewareMergeMode { .. } => {
+        DeployValidationError::ToolBindingParametersMustBeObject { .. } => {
             api::error_code::deployment_validation::TOOL_BINDING_PARAMETERS_MUST_BE_OBJECT
         }
         DeployValidationError::ToolMiddleware { .. } => {
@@ -837,8 +833,7 @@ impl From<ComponentError> for ApiError {
             }
             ComponentError::MissingToolName
             | ComponentError::InvalidToolName { .. }
-            | ComponentError::InvalidTool { .. }
-            | ComponentError::ToolDefinitionNameMismatch { .. } => {
+            | ComponentError::InvalidTool { .. } => {
                 Self::bad_request(api::error_code::INVALID_TOOL_METADATA, error)
             }
             ComponentError::ToolsRequireSupportedGuestExport { .. } => {
@@ -1270,7 +1265,7 @@ impl From<DeploymentWriteError> for ApiError {
             DeploymentWriteError::DeploymentNotFound(_) => {
                 Self::not_found(api::error_code::DEPLOYMENT_NOT_FOUND, error)
             }
-            DeploymentWriteError::AmbientToolConflict(_)
+            DeploymentWriteError::InvalidNativeToolDeclaration { .. }
             | DeploymentWriteError::DuplicateRouterFileTarget
             | DeploymentWriteError::InvalidProcessorInstallations { .. }
             | DeploymentWriteError::DuplicateRemoteToolName(_) => {

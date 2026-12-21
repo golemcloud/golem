@@ -3,11 +3,13 @@
 // Licensed under the Golem Source License v1.1 (the "License");
 // you may not use this file except in compliance with the License.
 
+use golem_common::base_model::path::escape_file_path;
 use golem_common::model::card::network_target::NetworkTargetError;
 use golem_common::model::card::network_target::lookup_target;
 pub use golem_common::model::card::network_target::{http_target, websocket_target};
 use golem_common::model::card::owner::{
-    AgentOwnerLeafPattern, AgentOwnerPattern, EnvironmentOwnerPattern, ToolOwnerPattern,
+    AgentOwnerLeafPattern, AgentOwnerPattern, EnvironmentOwnerPattern, FilesystemOwnerPattern,
+    ToolOwnerPattern,
 };
 use golem_common::model::card::*;
 use sqlparser::ast::{
@@ -27,9 +29,11 @@ use std::ops::ControlFlow;
 use crate::durable_host::DurableWorkerCtx;
 use crate::workerctx::WorkerCtx;
 
-pub fn agent_owner<Ctx: WorkerCtx>(ctx: &DurableWorkerCtx<Ctx>) -> AgentOwnerPattern {
-    let component = ctx.owner_component_metadata();
-    AgentOwnerPattern::Agent {
+pub fn agent_owner<Ctx: WorkerCtx>(
+    ctx: &DurableWorkerCtx<Ctx>,
+) -> Result<AgentOwnerPattern, golem_service_base::error::worker_executor::WorkerExecutorError> {
+    let component = ctx.require_owner_component_metadata()?;
+    Ok(AgentOwnerPattern::Agent {
         account: component.account_email.clone(),
         application: component.application_name.clone(),
         environment: component.environment_name.clone(),
@@ -40,7 +44,7 @@ pub fn agent_owner<Ctx: WorkerCtx>(ctx: &DurableWorkerCtx<Ctx>) -> AgentOwnerPat
                 .agent()
                 .map(|agent| agent.agent_type.clone()),
         ),
-    }
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -135,15 +139,15 @@ impl CanonicalGuestPath {
 }
 
 pub fn filesystem_target(
-    owner: AgentOwnerPattern,
+    owner: impl Into<FilesystemOwnerPattern>,
     verb: FilesystemVerb,
     path: &CanonicalGuestPath,
 ) -> PermissionTarget {
     PermissionTarget::Filesystem(ClassPermissionTarget {
         verb: Some(verb),
-        owner,
-        resource: resource("filesystem", path.as_str())
-            .expect("canonical paths satisfy filesystem grammar"),
+        owner: owner.into(),
+        resource: resource("filesystem", &escape_file_path(path.as_str().as_bytes()))
+            .expect("escaped canonical paths satisfy filesystem grammar"),
     })
 }
 
@@ -1927,7 +1931,7 @@ mod tests {
     }
 
     fn tool(name: &str) -> ToolOwnerPattern {
-        ToolOwnerPattern::parse(&format!("a@b.com/app/env/component/{name}")).unwrap()
+        ToolOwnerPattern::parse(&format!("a@b.com/app/env/{name}")).unwrap()
     }
 
     #[test]
@@ -1972,7 +1976,7 @@ mod tests {
             ),
             agent_target(
                 owner.clone(),
-                AgentVerb::Interrupt,
+                AgentVerb::SimulateCrash,
                 AgentResourcePattern::Empty,
             ),
             agent_target(
@@ -2010,7 +2014,7 @@ mod tests {
         let expected = [
             (AgentVerb::View, AgentResourcePattern::Empty),
             (AgentVerb::Delete, AgentResourcePattern::Empty),
-            (AgentVerb::Interrupt, AgentResourcePattern::Empty),
+            (AgentVerb::SimulateCrash, AgentResourcePattern::Empty),
             (AgentVerb::Resume, AgentResourcePattern::Empty),
             (
                 AgentVerb::CancelInvocation,
@@ -2105,6 +2109,31 @@ mod tests {
         );
         assert!(root.resolve("../secret").is_err());
         assert!(root.resolve("/secret").is_err());
+    }
+    #[test]
+    fn a_guest_path_checks_the_grant_of_its_escaped_form() {
+        let target = |path: &str| {
+            filesystem_target(
+                agent("x"),
+                FilesystemVerb::Read,
+                &CanonicalGuestPath::new(path).unwrap(),
+            )
+        };
+        let covered_by = |grant: &str| {
+            PermissionTarget::Filesystem(ClassPermissionTarget {
+                verb: Some(FilesystemVerb::Read),
+                owner: agent("x").into(),
+                resource: resource("filesystem", grant).unwrap(),
+            })
+        };
+        // A management read names these files by the escaped form, so a guest checks the same
+        // grant: the grant on `a\nb` is the file a+LF+b, and never the file named `a\nb`.
+        assert_eq!(target("/logs/a\nb"), covered_by("/logs/a\\nb"));
+        assert_eq!(target("/logs/a\\nb"), covered_by("/logs/a\\\\nb"));
+        assert_ne!(target("/logs/a\\nb"), covered_by("/logs/a\\nb"));
+        assert_eq!(target("/logs/a\u{85}"), covered_by("/logs/a\\xc2\\x85"));
+        assert_eq!(target("/logs/plain.txt"), covered_by("/logs/plain.txt"));
+        assert!(CanonicalGuestPath::new("/logs/a*b").is_err());
     }
     #[test]
     fn key_and_object_scopes_are_distinct() {

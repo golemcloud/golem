@@ -48,7 +48,7 @@ When a native tool call fails and the domain has a different deployment from the
 
 ## Exporting native tools
 
-Native Golem tools can be exported without deploying an agent. A complete tools-only application declares the implementation, binds it to an owner component, and selects commands for the MCP deployment:
+Native Golem tools can be exported without deploying an agent. A tools-only application declares the tool and selects commands for the MCP deployment:
 
 ```yaml
 app: mcp-tools-demo
@@ -56,15 +56,12 @@ app: mcp-tools-demo
 environments:
   local:
     server: local
+    tools:
+      defaults: []
 
 components:
   my-app:file-tools:
     componentWasm: build/file-tools.wasm
-
-  my-app:tool-owner:
-    componentWasm: build/tool-owner.wasm
-    tools:
-      file-tools: {}
 
 tools:
   file-tools:
@@ -76,19 +73,18 @@ mcp:
       - subdomain: mcp-demo
         tools:
           file-tools:
-            ownerComponent: my-app:tool-owner
             include:
               - read-file
               - list **
 ```
 
-The top-level declaration provisions the `file-tools` implementation. The `components.my-app:tool-owner.tools` binding authorizes each fresh owner to invoke it; an agent-only binding is insufficient. Component bindings also become defaults for real agents exported by that component, where agent bindings and presets can narrow or remove them. Use a separate component with no agents as the owner when those defaults are not wanted. The implementation component and owner component may be different, as above.
+The top-level declaration selects and provisions the `file-tools` implementation. The MCP export resolves that declaration by its consumer-local name and uses its configuration and middleware. No component or agent needs to list the declaration merely to export it.
 
 Finally, `mcp.deployments.local[].tools.file-tools` exports the selected executable commands. The deployment must contain at least one agent or tool. All security scheme references in it must agree; that scheme protects the whole domain.
 
 For a remote release, put its exact `release` reference in the top-level declaration instead of `component`. The target environment must have a grant for that release. An application deployment plans and automatically reconciles grants derived from its remote declarations when the deploy actor has permission; separately managed grants are not removed.
 
-Each call creates a fresh **ephemeral owner** using that component's configuration, permissions, files, and tool bindings. It instantiates the deployed component, including its core initializers, but does not select an agent type or call an agent constructor. Tool and middleware bodies run through native invocation queueing and permission checks. Accepted execution is not restarted after owner loss, including interruption during core initialization. To invoke a tool on an existing real agent, use the native REST API or `golem tool invoke --agent`, not MCP.
+Each call starts a **standalone invocation** pinned to the accepted declaration revision and activation. The declaration supplies its configuration, permissions, files and middleware. A component-backed tool loads its pinned implementation without selecting an agent type or calling an agent constructor; a host-only tool needs no implementation component. Tool and middleware bodies use the standalone invocation queue and permission checks. MCP admission permits only the selected declaration and canonical command; it does not supply execution authority to the tool body. To invoke a tool on an existing real agent, use the native REST API or `golem tool invoke --agent`, not MCP.
 
 ### Commands and schemas
 
@@ -312,8 +308,9 @@ mcp:
 
 Upstream names are sanitized to kebab-case before filtering. The prefix is joined
 with `-`, so `microsoft_docs_fetch` becomes `learn-microsoft-docs-fetch`. Use either `include` or
-`exclude`, not both. Application tools and the selected environment's ambient native
-tools take precedence over imports; among imports, earlier entries win. Imports do
+`exclude`, not both. Application tool declarations, including explicitly selected native
+releases, take precedence over imports; among imports, earlier entries win. Native releases
+require an explicit environment grant and declaration. Imports do
 not need top-level `tools` declarations.
 The name of a [default tool](/next/app-manifest#default-tools), such as `bash`, is
 reserved: when the deployment has a tool with that name, a deployment is refused if an
@@ -336,8 +333,7 @@ components:
     # Keep the component's existing dir, templates and build settings.
     dependencies:
       tools: [learn-microsoft-docs-fetch]
-    tools:
-      learn-microsoft-docs-fetch: {}
+    tools: [learn-microsoft-docs-fetch]
 ```
 
 The dependency automatically selects client generation in the consumer's language;
@@ -608,7 +604,7 @@ of the changed configuration. Identical deployed configurations cannot be select
 unambiguously even with distinct CLI names; use distinct configurations.
 
 Omitting `--revision` selects the environment's current deployment. Inspection
-shows that import's projected definitions before native and earlier-import
+shows that import's projected definitions before application-declaration and earlier-import
 precedence, plus reasons for excluded definitions. Explicit refresh reports
 upstream failures; ordinary reads can retain usable last-successful metadata.
 Cache misses fetch on demand, so periodic refresh is only an optimization.

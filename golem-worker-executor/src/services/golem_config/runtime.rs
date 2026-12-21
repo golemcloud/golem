@@ -13,11 +13,13 @@
 // limitations under the License.
 
 use golem_common::SafeDisplay;
-use golem_common::config::byte_size;
+use golem_common::model::agent::FinishedTargets;
 use golem_common::model::{
     DEFAULT_INVOCATION_RESULT_BLOOM_BITS, DEFAULT_INVOCATION_RESULT_BLOOM_HASHES,
-    DEFAULT_RECENT_INVOCATION_RESULTS_CAPACITY, InvocationResultMembership,
+    DEFAULT_RECENT_FINISHED_TARGETS_CAPACITY, DEFAULT_RECENT_INVOCATION_RESULTS_CAPACITY,
+    InvocationResultMembership,
 };
+use golem_service_support::config::byte_size;
 use serde::{Deserialize, Serialize};
 use std::fmt::Write;
 use std::num::{NonZeroU64, NonZeroUsize};
@@ -74,6 +76,14 @@ pub struct Limits {
     /// from its start until it returns its result; further invocations wait as pending, in
     /// arrival order. A serial agent runs one at a time whatever the bound.
     pub max_running_invocations_per_agent: NonZeroUsize,
+    /// Maximum number of due pending invocations of one agent. A new invocation that finds this
+    /// many is refused with `429`; a scheduled invocation and a manual update are never refused,
+    /// and a call that its own call tree makes on the agent does not count against it.
+    pub max_pending_invocations_per_agent: NonZeroUsize,
+    /// The delay a caller refused by `max_pending_invocations_per_agent` is told to wait before
+    /// it retries (`Retry-After`), in whole seconds.
+    #[serde(with = "humantime_serde")]
+    pub pending_bound_retry_after: Duration,
     /// Maximum time a `golem:file-lock` acquire waits for another Store of the agent to release
     /// the lock. The acquire then fails with `timeout`, which an embedded database reports as
     /// busy.
@@ -179,6 +189,16 @@ impl SafeDisplay for Limits {
             &mut result,
             "max running invocations per agent: {}",
             self.max_running_invocations_per_agent
+        );
+        let _ = writeln!(
+            &mut result,
+            "max pending invocations per agent: {}",
+            self.max_pending_invocations_per_agent
+        );
+        let _ = writeln!(
+            &mut result,
+            "pending bound retry after: {:?}",
+            self.pending_bound_retry_after
         );
         let _ = writeln!(
             &mut result,
@@ -413,11 +433,14 @@ impl Default for AgentStatusFlushConfig {
     }
 }
 
-/// Controls the bounded in-memory and physical invocation-result lookup structures.
+/// Controls the bounded in-memory and physical invocation-result lookup structures, and the
+/// bounded set of finished webhooks and promises.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct InvocationResultsConfig {
     /// Maximum number of recent invocation results retained exactly in agent status.
     pub recent_capacity: usize,
+    /// Maximum number of finished webhooks and promises retained exactly in agent status.
+    pub finished_webhooks_and_promises_capacity: usize,
     /// Number of bits in the persistent invocation-result Bloom filter.
     pub bloom_bits: usize,
     /// Number of hash probes used by the persistent invocation-result Bloom filter.
@@ -448,12 +471,21 @@ impl InvocationResultsConfig {
     pub fn membership(&self) -> InvocationResultMembership {
         InvocationResultMembership::new(self.recent_capacity, self.bloom_bits, self.bloom_hashes)
     }
+
+    pub fn finished_targets(&self) -> FinishedTargets {
+        FinishedTargets::new(self.finished_webhooks_and_promises_capacity)
+    }
 }
 
 impl SafeDisplay for InvocationResultsConfig {
     fn to_safe_string(&self) -> String {
         let mut result = String::new();
         let _ = writeln!(&mut result, "recent capacity: {}", self.recent_capacity);
+        let _ = writeln!(
+            &mut result,
+            "finished webhooks and promises capacity: {}",
+            self.finished_webhooks_and_promises_capacity
+        );
         let _ = writeln!(&mut result, "bloom bits: {}", self.bloom_bits);
         let _ = writeln!(&mut result, "bloom hashes: {}", self.bloom_hashes);
         let _ = writeln!(
@@ -474,6 +506,7 @@ impl Default for InvocationResultsConfig {
     fn default() -> Self {
         Self {
             recent_capacity: DEFAULT_RECENT_INVOCATION_RESULTS_CAPACITY,
+            finished_webhooks_and_promises_capacity: DEFAULT_RECENT_FINISHED_TARGETS_CAPACITY,
             bloom_bits: DEFAULT_INVOCATION_RESULT_BLOOM_BITS,
             bloom_hashes: DEFAULT_INVOCATION_RESULT_BLOOM_HASHES,
             physical_index_catch_up_chunk_size: 1024,
@@ -624,6 +657,8 @@ impl Default for Limits {
             max_invocation_duration: None,
             tail_work_settle_timeout: Duration::from_secs(30),
             max_running_invocations_per_agent: NonZeroUsize::new(32).unwrap(),
+            max_pending_invocations_per_agent: NonZeroUsize::new(1024).unwrap(),
+            pending_bound_retry_after: Duration::from_secs(1),
             file_lock_wait_timeout: Duration::from_secs(5),
         }
     }

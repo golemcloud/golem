@@ -1,14 +1,14 @@
 # Recurring tasks via self-scheduling (Rust)
 
-A durable agent can schedule its own next invocation after completing each tick. Scheduled
-invocations survive recovery and execute sequentially with the agent's other invocations.
+A durable actor can schedule its own next invocation after completing each tick. Scheduled
+invocations survive recovery and execute sequentially with the actor's other invocations.
 
-Use the current `#[agent_definition]` and `#[agent_implementation]` macros, construct a
+Use the current `#[actor_definition]` and `#[actor_implementation]` macros, construct a
 `golem_rust::ScheduledTime`, pass method arguments before the scheduled time, and handle the
 generated scheduling result:
 
 ```rust
-use golem_rust::{ScheduledTime, agent_definition, agent_implementation};
+use golem_rust::{ScheduledTime, actor_definition, actor_implementation};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 fn after(delay: Duration) -> ScheduledTime {
@@ -22,7 +22,7 @@ fn after(delay: Duration) -> ScheduledTime {
     }
 }
 
-#[agent_definition]
+#[actor_definition]
 pub trait PollerAgent {
     fn new(name: String) -> Self;
     async fn poll(&mut self, endpoint: String);
@@ -33,7 +33,7 @@ struct PollerAgentImpl {
     stopped: bool,
 }
 
-#[agent_implementation]
+#[actor_implementation]
 impl PollerAgent for PollerAgentImpl {
     fn new(name: String) -> Self {
         Self { name, stopped: false }
@@ -53,14 +53,14 @@ impl PollerAgent for PollerAgentImpl {
 }
 ```
 
-Generated durable-agent scheduling methods return
+Generated durable actor scheduling methods return
 `Result<(), golem_rust::golem_agentic::golem::agent::host::RpcError>`. Never discard
 that result: a failed enqueue breaks the recurring chain. For a method with arguments, the
 signature is `schedule_<method>(arguments..., scheduled_time)`; `ScheduledTime` is always last.
 
 ## Backoff
 
-Store the consecutive failure count in agent state. Reset it after success; otherwise compute a
+Store the consecutive failure count in actor state. Reset it after success; otherwise compute a
 capped delay and schedule one next invocation. For example:
 
 ```rust
@@ -80,7 +80,7 @@ PollerAgentClient::get(self.name.clone())
 ## Cancel the pending tick
 
 `schedule_cancelable_<method>(arguments..., scheduled_time)` returns
-`Result<CancellationToken, RpcError>` for a durable agent. Store the token in agent state
+`Result<CancellationToken, RpcError>` for a durable actor. Store the token in actor state
 and call `cancel()` to prevent that scheduled invocation from starting:
 
 ```rust
@@ -98,4 +98,4 @@ A state flag is still useful because a tick may already have started when cancel
 delivery. Keep only one pending tick unless overlapping schedules are intentional.
 
 Recurring invocations grow the oplog. For long-lived or frequent loops, configure periodic
-snapshots; do not try to bypass durability. Load [`golem-custom-snapshot-rust`](/v1.6/how-to-guides/rust/golem-custom-snapshot-rust) for that workflow.
+snapshots; do not try to bypass durability. See [Custom Snapshots in Rust](/v1.6/how-to-guides/rust/golem-custom-snapshot-rust) for that workflow.

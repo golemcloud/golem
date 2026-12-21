@@ -1396,7 +1396,7 @@ async fn t10_read_only_oplog_markers_present_when_executed(
 // `AgentInvocationStarted/Finished` pair on the oplog.
 //
 // Coalescing is implemented via
-// `golem_common::cache::Cache::get_or_insert_simple` on the per-worker
+// `golem_service_support::cache::Cache::get_or_insert_simple` on the per-worker
 // `read_only_cache`: the first caller runs the underlying invocation and
 // every concurrent caller awaiting the same `ReadOnlyCacheKey` receives the
 // same result.
@@ -1828,7 +1828,7 @@ async fn r2_rpc_read_only_during_slow_target_invocation(
 // produce exactly one `AgentInvocationStarted/Finished` pair on the target
 // oplog. Each RPC invocation funnels through the target worker's
 // `Worker::invoke_and_await`, which coalesces via
-// `golem_common::cache::Cache::get_or_insert_simple`.
+// `golem_service_support::cache::Cache::get_or_insert_simple`.
 
 #[test]
 #[timeout("120s")]

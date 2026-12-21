@@ -122,6 +122,7 @@ multiplier = 3.0
 [advanced.worker_executor.invocation_results]
 bloom_bits = 1048576
 bloom_hashes = 4
+finished_webhooks_and_promises_capacity = 128
 hydrated_cache_capacity = 1024
 physical_index_catch_up_chunk_size = 1024
 recent_capacity = 1024
@@ -152,8 +153,10 @@ max_inline_oplog_entry_size = 1048576
 max_invocation_context_stack_depth = 1024
 max_oplog_query_page_bytes = 8388608
 max_oplog_query_pages_size = 100
+max_pending_invocations_per_agent = 1024
 max_running_invocations_per_agent = 32
 max_tool_attachment_bytes = 16777216
+pending_bound_retry_after = "1s"
 tail_work_settle_timeout = "30s"
 
 [advanced.worker_executor.limits.scan_budget]
@@ -580,6 +583,7 @@ username = "golem"
 # [advanced.worker_executor.invocation_results]
 # bloom_bits = 1048576
 # bloom_hashes = 4
+# finished_webhooks_and_promises_capacity = 128
 # hydrated_cache_capacity = 1024
 # physical_index_catch_up_chunk_size = 1024
 # recent_capacity = 1024
@@ -640,8 +644,10 @@ username = "golem"
 # max_invocation_context_stack_depth = 1024
 # max_oplog_query_page_bytes = 8388608
 # max_oplog_query_pages_size = 100
+# max_pending_invocations_per_agent = 1024
 # max_running_invocations_per_agent = 32
 # max_tool_attachment_bytes = 16777216
+# pending_bound_retry_after = "1s"
 # tail_work_settle_timeout = "30s"
 #
 # [advanced.worker_executor.limits.scan_budget]
@@ -1050,6 +1056,7 @@ username = "golem"
 # [advanced.worker_executor.invocation_results]
 # bloom_bits = 1048576
 # bloom_hashes = 4
+# finished_webhooks_and_promises_capacity = 128
 # hydrated_cache_capacity = 1024
 # physical_index_catch_up_chunk_size = 1024
 # recent_capacity = 1024
@@ -1110,8 +1117,10 @@ username = "golem"
 # max_invocation_context_stack_depth = 1024
 # max_oplog_query_page_bytes = 8388608
 # max_oplog_query_pages_size = 100
+# max_pending_invocations_per_agent = 1024
 # max_running_invocations_per_agent = 32
 # max_tool_attachment_bytes = 16777216
+# pending_bound_retry_after = "1s"
 # tail_work_settle_timeout = "30s"
 #
 # [advanced.worker_executor.limits.scan_budget]
@@ -1515,6 +1524,7 @@ username = "golem"
 # [advanced.worker_executor.invocation_results]
 # bloom_bits = 1048576
 # bloom_hashes = 4
+# finished_webhooks_and_promises_capacity = 128
 # hydrated_cache_capacity = 1024
 # physical_index_catch_up_chunk_size = 1024
 # recent_capacity = 1024
@@ -1550,8 +1560,10 @@ username = "golem"
 # max_invocation_context_stack_depth = 1024
 # max_oplog_query_page_bytes = 8388608
 # max_oplog_query_pages_size = 100
+# max_pending_invocations_per_agent = 1024
 # max_running_invocations_per_agent = 32
 # max_tool_attachment_bytes = 16777216
+# pending_bound_retry_after = "1s"
 # tail_work_settle_timeout = "30s"
 #
 # [advanced.worker_executor.limits.scan_budget]

@@ -19,14 +19,14 @@ pub(crate) mod stream_slots;
 pub(crate) use invocation::{CanStartWorker, from_proto_invocation_context};
 pub(crate) use invocation_session::{
     InvocationSessionSender, TransportStreamId, build_durable_streaming_request,
-    capture_method_input, capture_session_acceptance, resumed_input_schema, stream_element_schema,
+    capture_method_input, capture_session_acceptance, resumed_input_schema,
 };
 
 use crate::model::event::InternalWorkerEvent;
 use crate::model::public_oplog::{
-    PublicOplogPageLimits, check_oplog_cursor_query, get_public_oplog_entry, get_public_oplog_page,
-    get_public_oplog_range_page, oplog_page_cursor, oplog_page_start, oplog_range_allowance,
-    search_public_oplog_page,
+    LOG_PAGE_CURSOR_QUERY, PublicOplogPageLimits, check_oplog_cursor_query, get_public_log_page,
+    get_public_oplog_page, get_public_oplog_range_page, oplog_page_cursor, oplog_page_start,
+    oplog_range_allowance, read_public_oplog_entry_within, search_public_oplog_page,
 };
 use crate::model::{LastError, LookupResult};
 use crate::services::rpc::DurableStreamRemoteError;
@@ -61,13 +61,13 @@ use golem_api_grpc::proto::golem::workerexecutor::v1::{
     DeliverCardTransferRequest, DeliverCardTransferResponse, DurableStreamAttachmentControlRequest,
     DurableStreamAttachmentControlResponse, DurableStreamSegmentReadRequest,
     DurableStreamSegmentReadResponse, ForkStreamSlotRequest, ForkStreamSlotResponse,
-    ForkWorkerRequest, ForkWorkerResponse, GetAgentWalletRequest, GetAgentWalletResponse,
-    GetAgentWalletSuccess, GetFileContentsRequest, GetFileContentsResponse,
-    GetFileSystemNodeRequest, GetFileSystemNodeResponse, GetOplogEntryRequest,
-    GetOplogEntryResponse, GetOplogRequest, GetOplogResponse, GetRunningWorkersMetadataRequest,
-    GetRunningWorkersMetadataResponse, GetWorkersMetadataRequest, GetWorkersMetadataResponse,
-    ProcessOplogEntriesRequest, ProcessOplogEntriesResponse, ReadStreamSlotRequest,
-    ReadStreamSlotResponse, ResolveRevertLastInvocationsRequest,
+    ForkWorkerRequest, ForkWorkerResponse, GetAgentLogRequest, GetAgentLogResponse,
+    GetAgentWalletRequest, GetAgentWalletResponse, GetAgentWalletSuccess, GetFileContentsRequest,
+    GetFileContentsResponse, GetFileSystemNodeRequest, GetFileSystemNodeResponse,
+    GetOplogEntryRequest, GetOplogEntryResponse, GetOplogRequest, GetOplogResponse,
+    GetRunningWorkersMetadataRequest, GetRunningWorkersMetadataResponse, GetWorkersMetadataRequest,
+    GetWorkersMetadataResponse, ProcessOplogEntriesRequest, ProcessOplogEntriesResponse,
+    ReadStreamSlotRequest, ReadStreamSlotResponse, ResolveRevertLastInvocationsRequest,
     ResolveRevertLastInvocationsResponse, RevertWorkerRequest, RevertWorkerResponse,
     SearchOplogRequest, SearchOplogResponse, UpdateWorkerRequest, UpdateWorkerResponse,
     deliver_card_transfer_response, durable_stream_attachment_control_response,
@@ -77,9 +77,7 @@ use golem_api_grpc::proto::golem::workerexecutor::v1::{
 use golem_common::base_model::durable_stream::{
     DurableStreamReadRequest, StreamAttachmentControlRequest,
 };
-use golem_common::metrics::api::{
-    record_closed_grpc_api_active_stream, record_new_grpc_api_active_stream,
-};
+use golem_common::model as common_model;
 use golem_common::model::account::AccountId;
 use golem_common::model::agent::{
     AgentConfigEntryDto, AgentMetadataDto, ResolvedRevert, TypedAgentConfigEntry,
@@ -98,13 +96,16 @@ use golem_common::model::{
     AgentStatus, AgentStatusRecord, OwnedAgentId, ScanCursor, ShardDeliveryOutcome, ShardEpoch,
     ShardId, ShardLeaseRevision, Timestamp,
 };
-use golem_common::{model as common_model, recorded_grpc_api_request};
 use golem_service_base::clients::shard_manager::ExecutorEndpoint;
 use golem_service_base::error::worker_executor::*;
 use golem_service_base::grpc::{proto_agent_id_string, proto_promise_id_string};
 use golem_service_base::model::FileReadResponse;
 use golem_service_base::model::GetFileSystemNodeResult;
 use golem_service_base::model::auth::AuthCtx;
+use golem_service_support::metrics::api::{
+    record_closed_grpc_api_active_stream, record_new_grpc_api_active_stream,
+};
+use golem_service_support::recorded_grpc_api_request;
 use std::cmp::min;
 use std::collections::HashMap;
 use std::marker::PhantomData;
@@ -317,6 +318,18 @@ pub(crate) fn extract_caller(
         .ok_or_else(|| WorkerExecutorError::invalid_request("caller is missing"))?;
     Caller::try_from(proto_caller.clone()).map_err(|error| {
         WorkerExecutorError::invalid_request(format!("caller does not decode: {error}"))
+    })
+}
+
+/// The call-tree ancestry of a request. A request without one descends from no running call.
+pub(crate) fn extract_ancestors(
+    proto_ancestors: &Option<golem_api_grpc::proto::golem::worker::InvocationAncestors>,
+) -> Result<golem_common::base_model::InvocationAncestors, WorkerExecutorError> {
+    golem_common::base_model::InvocationAncestors::try_from(
+        proto_ancestors.clone().unwrap_or_default(),
+    )
+    .map_err(|error| {
+        WorkerExecutorError::invalid_request(format!("ancestors do not decode: {error}"))
     })
 }
 

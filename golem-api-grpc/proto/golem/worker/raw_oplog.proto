@@ -33,7 +33,7 @@ message RawOplogEntry {
     RawAgentInvocationReturnedParameters agent_invocation_returned = 73;
     RawTimestampOnly suspend = 6;
     RawErrorParameters error = 7;
-    RawInterruptedParameters interrupted = 10;
+    RawTimestampOnly interrupted = 10;
     RawTimestampOnly exited = 11;
     RawPendingAgentInvocationParameters pending_agent_invocation = 16;
     RawPendingUpdateParameters pending_update = 17;
@@ -91,12 +91,49 @@ message RawOplogEntry {
     RawPeriodicSnapshotRejectionsParameters periodic_snapshot_rejections = 78;
     RawSimulatedCrashParameters simulated_crash = 79;
     RawResumeRequestedParameters resume_requested = 80;
+    RawWebhookCreatedParameters webhook_created = 81;
+    RawPromiseCreatedParameters promise_created = 82;
+    RawWebhookNumberParameters webhook_closed = 83;
+    RawPromiseCompletedParameters promise_completed = 84;
+    RawWebhookGateParameters webhook_gate = 85;
   }
 }
 
 message RawSecretStandInCreatedParameters {
   google.protobuf.Timestamp timestamp = 1;
   bytes mapping = 2;
+}
+
+message RawWebhookCreatedParameters {
+  uint64 number = 1;
+  // The serialized `WebhookKind`.
+  bytes kind = 2;
+  // The serialized `WebhookOptions`.
+  bytes options = 3;
+  // The serialized creation card, if any.
+  optional bytes creation_card = 4;
+}
+
+message RawPromiseCreatedParameters {
+  uint64 number = 1;
+  RawOplogPayload schema = 2;
+  golem.common.UUID creating_invocation_id = 3;
+  // The serialized creation card, if any.
+  optional bytes creation_card = 4;
+}
+
+message RawWebhookNumberParameters {
+  uint64 number = 1;
+}
+
+message RawPromiseCompletedParameters {
+  uint64 number = 1;
+  RawOplogPayload value = 2;
+}
+
+message RawWebhookGateParameters {
+  uint64 number = 1;
+  bool open = 2;
 }
 
 // Empty message used for timestamp-only oplog variants.
@@ -216,6 +253,7 @@ message RawCreateRequest {
   string trace_id = 4;
   repeated string trace_states = 5;
   repeated RawSpanData invocation_context = 6;
+  InvocationAncestors ancestors = 8;
 }
 
 message RawStartParameters {
@@ -311,6 +349,7 @@ message RawAgentInvocationStartedParameters {
   repeated RawSpanData invocation_context = 5;
   RawInvocationWalletPin wallet_pin = 6;
   RawInvocationRequestOperation operation = 7;
+  InvocationAncestors ancestors = 8;
 }
 
 // What a request runs. The payload of its entry is stored without it.
@@ -323,7 +362,13 @@ message RawInvocationRequestOperation {
     google.protobuf.Empty load_snapshot = 5;
     google.protobuf.Empty save_snapshot = 6;
     google.protobuf.Empty process_oplog_entries = 7;
+    RawWebhookDeliveryOperation webhook_delivery = 8;
   }
+}
+
+message RawWebhookDeliveryOperation {
+  uint64 webhook_number = 1;
+  uint64 request_bytes = 2;
 }
 
 message RawExternalToolOperation {
@@ -393,6 +438,8 @@ message RawPendingAgentInvocationParameters {
   repeated RawSpanData invocation_context = 5;
   google.protobuf.Timestamp not_before = 6;
   RawInvocationRequestOperation operation = 7;
+  InvocationAncestors ancestors = 8;
+  bool caller_waits = 9;
 }
 
 message RawPendingUpdateParameters {
@@ -472,6 +519,7 @@ message RawLogParameters {
   string message = 3;
   optional uint64 parent_start_index = 4;
   optional LogTraceContext trace_context = 5;
+  optional uint64 invocation = 6;
 }
 
 message RawActivatePluginParameters {
@@ -491,11 +539,6 @@ message RawRevertParameters {
   uint64 restored_revision = 2;
   // Who requested the revert. Required.
   golem.component.Caller requester = 3;
-}
-
-message RawInterruptedParameters {
-  // Who asked for the interrupt. Absent for an internal interrupt.
-  optional golem.component.Caller requester = 1;
 }
 
 message RawResumedParameters {
@@ -519,6 +562,7 @@ message RawCancelPendingInvocationParameters {
   golem.common.UUID invocation_id = 1;
   // Who asked for the cancel. Absent for internal cleanup.
   optional golem.component.Caller requester = 2;
+  optional golem.worker.PendingInvocationRemovalReason removal_reason = 3;
 }
 
 message RawBeginRemoteTransactionParameters {

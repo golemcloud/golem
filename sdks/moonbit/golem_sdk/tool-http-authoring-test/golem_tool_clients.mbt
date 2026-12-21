@@ -423,3 +423,195 @@ pub async fn HttpOptionsClient::run(
     Ok(__golem_result) => @tool.decode_wire_result_value(__golem_result)
   }
 }
+
+///|
+///
+pub(all) struct EnvHintsClient {
+  client : @tool.ToolClient
+}
+
+///|
+///
+pub fn EnvHintsClient::new() -> EnvHintsClient {
+  { client: @tool.ToolClient::new("env-hints"), }
+}
+
+///|
+///
+pub fn EnvHintsClient::new_for(name : String) -> EnvHintsClient {
+  { client: @tool.ToolClient::new(name), }
+}
+
+///|
+///
+pub fn EnvHintsClient::drop(self : EnvHintsClient) -> Unit {
+  self.client.drop()
+}
+
+///|
+///
+pub async fn EnvHintsClient::env_hints(
+  self : EnvHintsClient,
+  global_option : String,
+  global_flag : Bool,
+) -> Result[Unit, @tool.ToolError[@tool.NoToolError]] {
+  let __golem_values : Array[&@schema.IntoWire] = []
+  __golem_values.push(global_option)
+  __golem_values.push(global_flag)
+  let __golem_schema = @schema.WireTypeEncoder::new()
+  let __golem_root = __golem_schema.push(
+    @types.RecordType([
+      {
+        name: "global-option",
+        body: @tool.wire_tool_type(
+          __golem_schema,
+          (@schema.TypeTag::{ } : @schema.TypeTag[String]),
+        ).index,
+        metadata: @schema.empty_wire_metadata(),
+      },
+      {
+        name: "global-flag",
+        body: @tool.wire_tool_type(
+          __golem_schema,
+          (@schema.TypeTag::{ } : @schema.TypeTag[Bool]),
+        ).index,
+        metadata: @schema.empty_wire_metadata(),
+      },
+    ]),
+  ) catch {
+    error => {
+      @schema.rollback_wire_fields(__golem_values)
+      return Err(@tool.tool_protocol_error(repr(error)))
+    }
+  }
+  let __golem_value = @schema.into_wire_record_async(__golem_values) catch {
+    error => return Err(@tool.tool_protocol_error(repr(error)))
+  }
+  let __golem_input : @types.TypedSchemaValue = {
+    graph: {
+      type_nodes: __golem_schema.nodes,
+      defs: __golem_schema.defs,
+      root: __golem_root,
+    },
+    value: __golem_value,
+  }
+  match
+    self.client.invoke_and_await_wire([], __golem_input, None, fn(_, _) { None }) {
+    Err(__golem_error) => Err(__golem_error)
+    Ok(__golem_result) => @tool.decode_wire_result_empty(__golem_result)
+  }
+}
+
+///|
+///
+pub async fn EnvHintsClient::run(
+  self : EnvHintsClient,
+  global_option : String,
+  global_flag : Bool,
+  scalar : String?,
+  repeated : Array[String],
+  mapping : Map[String, String],
+  flag : Bool,
+  count : UInt32,
+) -> Result[Unit, @tool.ToolError[@tool.NoToolError]] {
+  let __golem_values : Array[&@schema.IntoWire] = []
+  __golem_values.push(global_option)
+  __golem_values.push(global_flag)
+  __golem_values.push(scalar)
+  __golem_values.push(repeated)
+  __golem_values.push(mapping)
+  __golem_values.push(flag)
+  __golem_values.push(count)
+  let __golem_schema = @schema.WireTypeEncoder::new()
+  let __golem_root = __golem_schema.push(
+    @types.RecordType([
+      {
+        name: "global-option",
+        body: @tool.wire_tool_type(
+          __golem_schema,
+          (@schema.TypeTag::{ } : @schema.TypeTag[String]),
+        ).index,
+        metadata: @schema.empty_wire_metadata(),
+      },
+      {
+        name: "global-flag",
+        body: @tool.wire_tool_type(
+          __golem_schema,
+          (@schema.TypeTag::{ } : @schema.TypeTag[Bool]),
+        ).index,
+        metadata: @schema.empty_wire_metadata(),
+      },
+      {
+        name: "scalar",
+        body: __golem_schema.push(
+          @types.OptionType(
+            @tool.wire_tool_type(
+              __golem_schema,
+              (@schema.TypeTag::{ } : @schema.TypeTag[String]),
+            ).index,
+          ),
+        ),
+        metadata: @schema.empty_wire_metadata(),
+      },
+      {
+        name: "repeated",
+        body: __golem_schema.push(
+          @types.ListType(
+            @tool.wire_tool_type(
+              __golem_schema,
+              (@schema.TypeTag::{ } : @schema.TypeTag[String]),
+            ).index,
+          ),
+        ),
+        metadata: @schema.empty_wire_metadata(),
+      },
+      {
+        name: "mapping",
+        body: @tool.wire_tool_type(
+          __golem_schema,
+          (@schema.TypeTag::{ } : @schema.TypeTag[Map[String, String]]),
+        ).index,
+        metadata: @schema.empty_wire_metadata(),
+      },
+      {
+        name: "flag",
+        body: @tool.wire_tool_type(
+          __golem_schema,
+          (@schema.TypeTag::{ } : @schema.TypeTag[Bool]),
+        ).index,
+        metadata: @schema.empty_wire_metadata(),
+      },
+      {
+        name: "count",
+        body: @tool.wire_tool_type(
+          __golem_schema,
+          (@schema.TypeTag::{ } : @schema.TypeTag[UInt32]),
+        ).index,
+        metadata: @schema.empty_wire_metadata(),
+      },
+    ]),
+  ) catch {
+    error => {
+      @schema.rollback_wire_fields(__golem_values)
+      return Err(@tool.tool_protocol_error(repr(error)))
+    }
+  }
+  let __golem_value = @schema.into_wire_record_async(__golem_values) catch {
+    error => return Err(@tool.tool_protocol_error(repr(error)))
+  }
+  let __golem_input : @types.TypedSchemaValue = {
+    graph: {
+      type_nodes: __golem_schema.nodes,
+      defs: __golem_schema.defs,
+      root: __golem_root,
+    },
+    value: __golem_value,
+  }
+  match
+    self.client.invoke_and_await_wire(["run"], __golem_input, None, fn(_, _) {
+      None
+    }) {
+    Err(__golem_error) => Err(__golem_error)
+    Ok(__golem_result) => @tool.decode_wire_result_empty(__golem_result)
+  }
+}

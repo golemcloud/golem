@@ -37,7 +37,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         &self,
         invocation: &AgentInvocation,
         input: Option<&golem_common::schema::SchemaValue>,
-        component: &golem_service_base::model::component::Component,
+        component: Option<&golem_service_base::model::component::Component>,
     ) -> Result<Option<(DurableStreamingInvocationRequest, Option<String>)>, WorkerExecutorError>
     {
         let AgentInvocation::AgentMethod {
@@ -50,6 +50,9 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         else {
             return Ok(None);
         };
+        let component = component.ok_or_else(|| {
+            WorkerExecutorError::invalid_request("selected agent method has no component")
+        })?;
         if self
             .prepared_stream_session(idempotency_key)
             .await?
@@ -1053,7 +1056,12 @@ pub(in crate::worker) fn normalize_stream_join_authority(
         for grant in grants {
             let owner = match grant {
                 PermissionPattern::Agent(grant) => &mut grant.owner,
-                PermissionPattern::Filesystem(grant) => &mut grant.owner,
+                PermissionPattern::Filesystem(grant) => {
+                    let Some(owner) = grant.owner.as_agent_mut() else {
+                        continue;
+                    };
+                    owner
+                }
                 PermissionPattern::Env(grant) => &mut grant.owner,
                 PermissionPattern::Oplog(grant) => &mut grant.owner,
                 PermissionPattern::Config(grant) => &mut grant.owner,
@@ -1103,7 +1111,12 @@ pub(in crate::worker) fn normalize_stream_join_authority(
             for target in surface.positive.iter_mut().chain(&mut surface.negative) {
                 let owner = match target {
                     PermissionTarget::Agent(target) => &mut target.owner,
-                    PermissionTarget::Filesystem(target) => &mut target.owner,
+                    PermissionTarget::Filesystem(target) => {
+                        let Some(owner) = target.owner.as_agent_mut() else {
+                            continue;
+                        };
+                        owner
+                    }
                     PermissionTarget::Env(target) => &mut target.owner,
                     PermissionTarget::Oplog(target) => &mut target.owner,
                     PermissionTarget::Config(target) => &mut target.owner,

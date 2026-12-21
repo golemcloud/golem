@@ -222,7 +222,7 @@ fn shared_memory_target_is_refused_without_a_snapshot_fault() {
         "(component (core module $m (memory 1 1 shared)) (core instance (instantiate $m)))",
     )
     .unwrap();
-    let metadata = golem_common::model::component_metadata::ComponentMetadata::analyse_component(
+    let metadata = golem_component_analysis::analyse_component(
         &bytes,
         Vec::new(),
         Default::default(),
@@ -2720,6 +2720,7 @@ async fn an_unreadable_replayed_invocation_payload_keeps_an_automatic_update_pen
     };
     let invocation_id = InvocationId(uuid::Uuid::from_u128(0x5eed));
     let started = |payload| OplogEntry::AgentInvocationStarted {
+        ancestors: Default::default(),
         timestamp: Timestamp::from(2_000),
         invocation_id,
         operation: Box::new(InvocationRequestOperation::SaveSnapshot),

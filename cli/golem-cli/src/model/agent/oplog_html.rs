@@ -292,6 +292,7 @@ mod tests {
                 2,
                 PublicOplogEntry::Log(LogParams {
                     timestamp: Timestamp::from(0),
+                    invocation_id: None,
                     level: LogLevel::Stdout,
                     context: String::new(),
                     message: "hello".to_string(),
@@ -361,6 +362,7 @@ mod tests {
             1,
             PublicOplogEntry::Log(LogParams {
                 timestamp: Timestamp::from(0),
+                invocation_id: None,
                 level: LogLevel::Stderr,
                 context: String::new(),
                 message: "</script><!-- <script>alert(1)</script>".to_string(),

@@ -30,7 +30,6 @@ use test_r::test;
 #[derive(Debug, Clone, Copy)]
 enum Control {
     Delete,
-    Interrupt,
     SimulateCrash,
     RevertToIndex,
     RevertLastInvocations,
@@ -39,9 +38,8 @@ enum Control {
     RevertUnresolved,
 }
 
-const CONTROLS: [Control; 7] = [
+const CONTROLS: [Control; 6] = [
     Control::Delete,
-    Control::Interrupt,
     Control::SimulateCrash,
     Control::RevertToIndex,
     Control::RevertLastInvocations,
@@ -53,7 +51,6 @@ impl Control {
     fn operation(self) -> CatalogOperation {
         match self {
             Control::Delete => CatalogOperation::DeleteAgent,
-            Control::Interrupt => CatalogOperation::InterruptAgent,
             Control::SimulateCrash => CatalogOperation::SimulateCrash,
             _ => CatalogOperation::RevertAgent,
         }
@@ -63,7 +60,7 @@ impl Control {
     fn effect(self) -> &'static str {
         match self {
             Control::Delete => "delete",
-            Control::Interrupt | Control::SimulateCrash => "interrupt",
+            Control::SimulateCrash => "simulate-crash",
             _ => "revert",
         }
     }
@@ -156,11 +153,10 @@ async fn run(
                 )
                 .await
         }
-        Control::Interrupt | Control::SimulateCrash => {
+        Control::SimulateCrash => {
             service
-                .interrupt(
+                .simulate_crash(
                     &owned,
-                    matches!(control, Control::SimulateCrash),
                     expected_fingerprint,
                     auth,
                     Surface::Internal,
@@ -332,44 +328,40 @@ async fn the_first_read_refuses_a_self_target_instead_of_answering_not_found() {
     }
 }
 
-/// An interrupt made for an invocation gives the invocation's caller to its effect, also when it
-/// asks as `AuthCtx::System`, which names no caller of its own.
+/// A simulated crash made for an invocation gives the invocation's caller to its effect, also
+/// when it asks as `AuthCtx::System`, which names no caller of its own.
 #[test]
-async fn an_interrupt_for_an_invocation_gives_its_caller_as_the_requester() {
-    for control in [Control::Interrupt, Control::SimulateCrash] {
-        let (harness, _sink, agent_id) = harness();
-        let other = agent_owner(
-            &harness,
-            harness.environment_id,
-            AgentId::random(harness.type_id),
-            harness.worker_client.fingerprint,
-        );
-        let origin = through_golem_tool(&harness, other);
-        let RequestOrigin::Invocation { caller, .. } = &origin else {
-            unreachable!()
-        };
-        let caller = (**caller).clone();
-        take_control_requesters(&harness);
+async fn a_simulated_crash_for_an_invocation_gives_its_caller_as_the_requester() {
+    let (harness, _sink, agent_id) = harness();
+    let other = agent_owner(
+        &harness,
+        harness.environment_id,
+        AgentId::random(harness.type_id),
+        harness.worker_client.fingerprint,
+    );
+    let origin = through_golem_tool(&harness, other);
+    let RequestOrigin::Invocation { caller, .. } = &origin else {
+        unreachable!()
+    };
+    let caller = (**caller).clone();
+    take_control_requesters(&harness);
 
-        let result = harness
-            .worker_service
-            .interrupt(
-                &harness.owned(&agent_id),
-                matches!(control, Control::SimulateCrash),
-                None,
-                AuthCtx::System,
-                Surface::Internal,
-                origin,
-            )
-            .await;
+    let result = harness
+        .worker_service
+        .simulate_crash(
+            &harness.owned(&agent_id),
+            None,
+            AuthCtx::System,
+            Surface::Internal,
+            origin,
+        )
+        .await;
 
-        assert!(result.is_ok(), "{control:?}: {result:?}");
-        assert_eq!(
-            take_control_requesters(&harness),
-            vec![("interrupt", caller)],
-            "{control:?}"
-        );
-    }
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(
+        take_control_requesters(&harness),
+        vec![("simulate-crash", caller)]
+    );
 }
 
 #[test]

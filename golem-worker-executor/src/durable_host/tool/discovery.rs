@@ -18,9 +18,10 @@ use super::{
     GolemToolGetTool, HostFailureKind, HostRequestGolemToolGetTool, HostRequestNoInput,
     HostResponseGolemToolTool, HostResponseGolemToolTools, InternalRetryResult, NotCancellable,
     ResolvedOwnerContext, SerializableToolDiscoverySnapshot, ToolBindingOwner, ToolDeploymentState,
-    ToolDiscoveryError, ToolName, WitRegisteredTool, WitTool, WorkerCtx,
+    ToolDiscoveryError, ToolName, WitRegisteredTool, WitTool, WorkerCtx, WorkerExecutorError,
     get_accessible_tool_from_deployment, get_accessible_tools_from_deployment,
 };
+use crate::services::HasWorker;
 
 impl TryFrom<&DiscoveredTool> for WitRegisteredTool {
     type Error = anyhow::Error;
@@ -37,7 +38,7 @@ impl TryFrom<&DiscoveredTool> for WitRegisteredTool {
         Ok(Self {
             lookup_name: value.lookup_name.clone(),
             definition,
-            implemented_by: value.implemented_by.into(),
+            implemented_by: golem_component_host::agent::encode_component_id(value.implemented_by),
         })
     }
 }
@@ -66,6 +67,80 @@ pub(super) fn terminal_tool_discovery_error(message: String) -> anyhow::Error {
 }
 
 impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
+    pub(super) fn tool_binding_owner(&self) -> Result<ToolBindingOwner, WorkerExecutorError> {
+        match self.owner_context() {
+            ResolvedOwnerContext::Agent(agent) => Ok(ToolBindingOwner::AgentType {
+                agent_type_name: agent.agent_type.clone(),
+            }),
+            ResolvedOwnerContext::StandaloneTool(_) => Ok(ToolBindingOwner::Declaration),
+            ResolvedOwnerContext::OplogProcessor => Ok(ToolBindingOwner::ComponentBaseline {
+                component_id: self.require_owner_component_metadata()?.id,
+            }),
+        }
+    }
+
+    pub(super) fn standalone_tool_pin(
+        &self,
+    ) -> Option<Box<golem_common::model::oplog::StandaloneToolInvocation>> {
+        self.public_state
+            .worker()
+            .get_initial_worker_metadata()
+            .standalone_tool
+    }
+
+    pub(super) async fn tool_deployment_state(
+        &self,
+    ) -> Result<Option<Arc<ToolDeploymentState>>, ToolDiscoveryError> {
+        let service = &self.state.environment_state_service;
+        let environment_id = self.state.owned_agent_id.environment_id;
+        if self.standalone_tool_pin().is_some() {
+            service
+                .get_current_tool_deployment_state(environment_id)
+                .await
+        } else {
+            let component = self.require_owner_component_metadata()?;
+            service
+                .get_live_tool_deployment_state(environment_id, component.id, component.revision)
+                .await
+        }
+    }
+
+    fn discovered_tools(
+        &self,
+        deployment: Option<&ToolDeploymentState>,
+        owner: &ToolBindingOwner,
+        selected_name: Option<&ToolName>,
+        snapshot: SerializableToolDiscoverySnapshot,
+    ) -> Result<Vec<Arc<DiscoveredTool>>, ToolDiscoveryError> {
+        let Some(pin) = self.standalone_tool_pin() else {
+            return merge_discovered_tools(deployment, owner, selected_name, snapshot);
+        };
+        let Some(deployment) = deployment else {
+            return Err(ToolDiscoveryError::InconsistentSnapshot {
+                details: "standalone tool has no current consumer deployment".into(),
+            });
+        };
+        pin.activation
+            .registered_tool
+            .configuration
+            .tools
+            .iter()
+            .filter(|name| selected_name.is_none_or(|selected| *name == selected))
+            .map(|name| {
+                let activation = deployment
+                    .declaration_activation(name, owner)
+                    .map_err(|details| ToolDiscoveryError::InconsistentSnapshot { details })?
+                    .ok_or_else(|| ToolDiscoveryError::dangling_binding(owner, name))?;
+                let mut tool = DiscoveredTool::new(
+                    activation.effective_definition().clone(),
+                    activation.registered_tool.source.clone(),
+                );
+                tool.lookup_name = name.to_string();
+                Ok(Arc::new(tool))
+            })
+            .collect()
+    }
+
     pub(super) async fn observe_mcp_tools(
         &mut self,
         deployment: Option<&ToolDeploymentState>,
@@ -82,7 +157,8 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         let Some(deployment) = deployment else {
             return Ok(Vec::new());
         };
-        if deployment.mcp_imports.is_empty()
+        if self.standalone_tool_pin().is_some()
+            || deployment.mcp_imports.is_empty()
             || name.is_some_and(|name| deployment.registered_tools.contains_key(name))
         {
             return Ok(Vec::new());
@@ -176,17 +252,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
     pub(crate) async fn get_all_tools_model(&mut self) -> anyhow::Result<Vec<Arc<DiscoveredTool>>> {
         self.process_pending_replay_events().await?;
         let environment_id = self.state.owned_agent_id.environment_id;
-        let owner_component_metadata = self.owner_component_metadata();
-        let component_id = owner_component_metadata.id;
-        let component_revision = owner_component_metadata.revision;
-        let binding_owner = match self.owner_context() {
-            ResolvedOwnerContext::Agent(agent) => ToolBindingOwner::AgentType {
-                agent_type_name: agent.agent_type.clone(),
-            },
-            ResolvedOwnerContext::ComponentBaseline | ResolvedOwnerContext::OplogProcessor => {
-                ToolBindingOwner::ComponentBaseline { component_id }
-            }
-        };
+        let binding_owner = self.tool_binding_owner()?;
 
         let mut handle = DurableCallSession::<GolemToolGetAllTools, NotCancellable>::start(
             self,
@@ -206,20 +272,19 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
 
             let result = {
                 loop {
-                    let result = self
-                        .state
-                        .environment_state_service
-                        .get_live_tool_deployment_state(
-                            environment_id,
-                            component_id,
-                            component_revision,
-                        )
-                        .await;
+                    let result = self.tool_deployment_state().await;
                     let result = async {
                         let deployment = result?;
-                        get_accessible_tools_from_deployment(
+                        self.discovered_tools(
                             deployment.as_deref(),
                             &binding_owner,
+                            None,
+                            SerializableToolDiscoverySnapshot {
+                                deployment_revision: deployment
+                                    .as_ref()
+                                    .map(|state| state.deployment_revision.get()),
+                                dynamic_tools: Vec::new(),
+                            },
                         )?;
                         let dynamic_tools =
                             self.observe_mcp_tools(deployment.as_deref(), None).await?;
@@ -264,7 +329,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         let deployment = self
             .rehydrate_tool_discovery(snapshot.deployment_revision, live_deployment)
             .await?;
-        merge_discovered_tools(deployment.as_deref(), &binding_owner, None, snapshot)
+        self.discovered_tools(deployment.as_deref(), &binding_owner, None, snapshot)
             .map_err(|error| terminal_tool_discovery_error(error.to_string()))
     }
 
@@ -275,17 +340,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         self.process_pending_replay_events().await?;
         let valid_tool_name = ToolName::try_from(tool_name.as_str()).ok();
         let environment_id = self.state.owned_agent_id.environment_id;
-        let owner_component_metadata = self.owner_component_metadata();
-        let component_id = owner_component_metadata.id;
-        let component_revision = owner_component_metadata.revision;
-        let binding_owner = match self.owner_context() {
-            ResolvedOwnerContext::Agent(agent) => ToolBindingOwner::AgentType {
-                agent_type_name: agent.agent_type.clone(),
-            },
-            ResolvedOwnerContext::ComponentBaseline | ResolvedOwnerContext::OplogProcessor => {
-                ToolBindingOwner::ComponentBaseline { component_id }
-            }
-        };
+        let binding_owner = self.tool_binding_owner()?;
 
         let mut handle = DurableCallSession::<GolemToolGetTool, NotCancellable>::start(
             self,
@@ -313,22 +368,20 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                     })
                 } else {
                     loop {
-                        let result = self
-                            .state
-                            .environment_state_service
-                            .get_live_tool_deployment_state(
-                                environment_id,
-                                component_id,
-                                component_revision,
-                            )
-                            .await;
+                        let result = self.tool_deployment_state().await;
                         let result = async {
                             let deployment = result?;
                             if let Some(valid_tool_name) = &valid_tool_name {
-                                get_accessible_tool_from_deployment(
+                                self.discovered_tools(
                                     deployment.as_deref(),
                                     &binding_owner,
-                                    valid_tool_name,
+                                    Some(valid_tool_name),
+                                    SerializableToolDiscoverySnapshot {
+                                        deployment_revision: deployment
+                                            .as_ref()
+                                            .map(|state| state.deployment_revision.get()),
+                                        dynamic_tools: Vec::new(),
+                                    },
                                 )?;
                             }
                             let dynamic_tools = self
@@ -380,15 +433,16 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         let deployment = self
             .rehydrate_tool_discovery(snapshot.deployment_revision, live_deployment)
             .await?;
-        Ok(merge_discovered_tools(
-            deployment.as_deref(),
-            &binding_owner,
-            Some(&valid_tool_name),
-            snapshot,
-        )
-        .map_err(|error| terminal_tool_discovery_error(error.to_string()))?
-        .into_iter()
-        .find(|tool| tool.lookup_name == valid_tool_name.as_str()))
+        Ok(self
+            .discovered_tools(
+                deployment.as_deref(),
+                &binding_owner,
+                Some(&valid_tool_name),
+                snapshot,
+            )
+            .map_err(|error| terminal_tool_discovery_error(error.to_string()))?
+            .into_iter()
+            .find(|tool| tool.lookup_name == valid_tool_name.as_str()))
     }
 }
 
@@ -421,18 +475,8 @@ pub(super) fn merge_discovered_tools(
                 if let Some(deployment) = deployment {
                     let configuration = &deployment.tool_middleware_configuration;
                     let environment_binding = configuration.environment_bindings.get(&tool_name);
-                    let owner_binding = match owner {
-                        ToolBindingOwner::AgentType { agent_type_name } => configuration
-                            .agent_bindings
-                            .get(agent_type_name)
-                            .and_then(|bindings| bindings.get(&tool_name)),
-                        ToolBindingOwner::ComponentBaseline { .. } => None,
-                    };
                     let (config, readable, revealable) =
-                        crate::services::environment_state::mcp_binding_scopes(
-                            environment_binding,
-                            owner_binding,
-                        );
+                        crate::services::environment_state::mcp_binding_scopes(environment_binding);
                     let compiled = golem_common::model::tool_middleware::compile::compile_discovered_tool_middleware_chain(
                         deployment.deployment_revision,
                         &tool.definition,
@@ -444,7 +488,7 @@ pub(super) fn merge_discovered_tools(
                         &deployment.registered_tool_middlewares.values().cloned().collect::<Vec<_>>(),
                         &configuration.universal,
                         environment_binding,
-                        owner_binding,
+                        None,
                         configuration.compatibility_mode,
                     );
                     if !compiled.errors.is_empty() {
@@ -460,7 +504,7 @@ pub(super) fn merge_discovered_tools(
                             ),
                         });
                     }
-                    if let Some(chain) = compiled.chains.into_iter().next() {
+                    if let Some(chain) = compiled.chain {
                         tool.definition = chain.effective_definition;
                     }
                 }

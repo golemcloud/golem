@@ -49,7 +49,7 @@ use golem_common::model::{
 use golem_common::schema::{
     BinaryValuePayload, FromSchema, IntoSchema, IntoTypedSchemaValue, NamedFieldType, QuantitySpec,
     QuantityValue, SchemaGraph, SchemaType, SchemaValue, TextValuePayload, TypedSchemaValue,
-    VariantValuePayload,
+    UnionValuePayload, VariantValuePayload,
 };
 use golem_schema::Empty;
 use proptest::prelude::*;
@@ -119,14 +119,14 @@ fn own_agent() -> OwnAgent {
 /// Renders a schema-less value in the customer region.
 fn render(keep: KeepFlags, value: &SchemaValue) -> ReportNode {
     let key = key();
-    let ctx = ObfuscationContext::new(&key, keep, own_agent());
+    let ctx = ObfuscationContext::new(ExportMode::Tokens(&key), keep, own_agent());
     Walker::new(&ctx).schemaless(value, Region::Customer)
 }
 
 /// Renders a typed value in the customer region.
 fn render_typed(keep: KeepFlags, typed: &TypedSchemaValue) -> ReportNode {
     let key = key();
-    let ctx = ObfuscationContext::new(&key, keep, own_agent());
+    let ctx = ObfuscationContext::new(ExportMode::Tokens(&key), keep, own_agent());
     Walker::new(&ctx).customer(typed)
 }
 
@@ -208,7 +208,7 @@ fn rendered(
 ) -> RenderedEntry {
     let key = key();
     render_entry(
-        &ObfuscationContext::new(&key, keep, own_agent()),
+        &ObfuscationContext::new(ExportMode::Tokens(&key), keep, own_agent()),
         entry,
         start_function,
     )
@@ -309,9 +309,13 @@ fn process_key_is_drawn_once() {
 
 #[test]
 fn two_contexts_in_one_process_share_tokens() {
-    let a = ObfuscationContext::new(TokenKey::process(), KeepFlags::default(), own_agent());
+    let a = ObfuscationContext::new(
+        ExportMode::Tokens(TokenKey::process()),
+        KeepFlags::default(),
+        own_agent(),
+    );
     let b = ObfuscationContext::new(
-        TokenKey::process(),
+        ExportMode::Tokens(TokenKey::process()),
         KeepFlags {
             scalars: true,
             shape: false,
@@ -333,7 +337,7 @@ fn different_keys_give_different_tokens() {
     let k2 = TokenKey::from_bytes([2; 32]);
     let k1_again = TokenKey::from_bytes([1; 32]);
     let token = |key: &TokenKey| {
-        ObfuscationContext::new(key, KeepFlags::default(), own_agent())
+        ObfuscationContext::new(ExportMode::Tokens(key), KeepFlags::default(), own_agent())
             .token("str", &encode_str("value"))
     };
     assert_ne!(token(&k1), token(&k2));
@@ -344,7 +348,7 @@ fn different_keys_give_different_tokens() {
 fn key_never_in_output() {
     let bytes: [u8; 32] = *b"KEYBYTES-0123456789-abcdefghijkl";
     let key = TokenKey::from_bytes(bytes);
-    let ctx = ObfuscationContext::new(&key, KeepFlags::default(), own_agent());
+    let ctx = ObfuscationContext::new(ExportMode::Tokens(&key), KeepFlags::default(), own_agent());
     let mut outputs = vec![format!("{key:?}"), format!("{ctx:?}")];
     for entry in every_entry_kind() {
         outputs.push(json(&render_entry(&ctx, &entry, None).entry));
@@ -366,9 +370,10 @@ fn key_never_in_output() {
 fn token_golden_vector() {
     // Expected values computed independently with Python's hmac module.
     let key = key();
-    let ctx = ObfuscationContext::new(&key, KeepFlags::default(), own_agent());
+    let ctx = ObfuscationContext::new(ExportMode::Tokens(&key), KeepFlags::default(), own_agent());
     assert_eq!(
         ctx.token("str", &encode(&SchemaValue::String("abc".into())))
+            .unwrap()
             .0,
         "str:1928eb0d4d07a51ff0d6d87a39128264"
     );
@@ -382,6 +387,7 @@ fn token_golden_vector() {
                 ]
             })
         )
+        .unwrap()
         .0,
         "list:391e2f12efe648e26446b31021a9fd06"
     );
@@ -395,6 +401,7 @@ fn token_golden_vector() {
                 )]
             })
         )
+        .unwrap()
         .0,
         "map:863a964ddc59021402cab6036bbb088c"
     );
@@ -1321,7 +1328,7 @@ fn report_agent_ref_label() {
 #[test]
 fn agent_reference_has_no_token_form() {
     let key = key();
-    let ctx = ObfuscationContext::new(&key, KeepFlags::default(), own_agent());
+    let ctx = ObfuscationContext::new(ExportMode::Tokens(&key), KeepFlags::default(), own_agent());
     let own = own_agent();
     let other = agent_id("other");
     assert_eq!(
@@ -1357,7 +1364,7 @@ fn rendered_as(
 ) -> RenderedEntry {
     let key = key();
     render_entry(
-        &ObfuscationContext::new(&key, KeepFlags::default(), own),
+        &ObfuscationContext::new(ExportMode::Tokens(&key), KeepFlags::default(), own),
         entry,
         start_function,
     )
@@ -1649,7 +1656,7 @@ fn own_agent_without_type() {
         vec![agent_node(&root.agent_id, None)]
     );
     let key = key();
-    let ctx = ObfuscationContext::new(&key, KeepFlags::default(), root.clone());
+    let ctx = ObfuscationContext::new(ExportMode::Tokens(&key), KeepFlags::default(), root.clone());
     assert_eq!(own_agent_reference(&ctx).label(), root.agent_id.to_string());
 }
 
@@ -1717,6 +1724,7 @@ fn schema_types_in_customer_data_stay_data() {
 
 fn rpc_invoke(input: SchemaValue) -> HostRequest {
     HostRequest::GolemRpcInvoke(HostRequestGolemRpcInvoke {
+        ancestors: Default::default(),
         remote_agent_id: agent_id("callee(\"MARKERID\")"),
         request_key: InvocationRequestKey::Internal(IdempotencyKey::new("MARKERKEY".into())),
         method_name: "do-it".into(),
@@ -1747,6 +1755,7 @@ fn rpc_generic_values_reported() {
     assert_eq!(
         out.schema_less_rpc_values,
         vec![crate::oplog_export::model::SchemaLessRpcValueRef {
+            agent_id: own_agent().agent_id,
             index: 5,
             path: "request.input".into()
         }]
@@ -1944,7 +1953,7 @@ fn mcp_response_and_rejected_request_are_trusted() {
     let Some(ReportNode::List(bytes)) = result.payload.as_deref() else {
         panic!("ok payload is not a list: {result:?}");
     };
-    assert!(bytes.token.0.starts_with("list:"));
+    assert!(bytes.token.as_ref().unwrap().0.starts_with("list:"));
 
     let rejected = start(
         3,
@@ -2346,7 +2355,7 @@ fn allowlist_random_and_fork() {
         let ReportNode::List(list) = node else {
             panic!("not a list: {node:?}");
         };
-        assert!(list.token.0.starts_with("list:") && list.elements.is_none());
+        assert!(list.token.as_ref().unwrap().0.starts_with("list:") && list.elements.is_none());
         assert_no_marker(&json(&out.entry), "MARKER");
     }
 }
@@ -2474,6 +2483,7 @@ fn rpc_typed_and_generic_give_same_tokens() {
     let callee_start = with_entry(
         3,
         PublicOplogEntry::AgentInvocationStarted(AgentInvocationStartedParams {
+            ancestors: Default::default(),
             timestamp: Timestamp::from(0),
             invocation_id: InvocationId(Uuid::from_u128(1)),
             invocation: PublicAgentInvocation::AgentMethodInvocation(
@@ -2507,6 +2517,7 @@ fn rpc_typed_and_generic_give_same_tokens() {
             method_name: Some("do-it".into()),
             consumed_fuel: 0,
             component_revision: golem_common::model::component::ComponentRevision::new(1).unwrap(),
+            awaits_settlement: false,
         }),
     );
     for keep in all_keep() {
@@ -2753,8 +2764,9 @@ fn unlisted_entry_fields_are_tokens() {
 
 fn key_ctx_token(domain: &str, bytes: &[u8]) -> String {
     let key = key();
-    ObfuscationContext::new(&key, KeepFlags::default(), own_agent())
+    ObfuscationContext::new(ExportMode::Tokens(&key), KeepFlags::default(), own_agent())
         .token(domain, bytes)
+        .unwrap()
         .0
 }
 
@@ -3005,7 +3017,8 @@ fn rpc_method_and_config_names_kept() {
 fn allowlist_http() {
     let method = |m: SerializableHttpMethod| {
         let key = key();
-        let ctx = ObfuscationContext::new(&key, KeepFlags::default(), own_agent());
+        let ctx =
+            ObfuscationContext::new(ExportMode::Tokens(&key), KeepFlags::default(), own_agent());
         let typed = m.into_typed_schema_value().unwrap();
         json(&Walker::new(&ctx).typed(
             typed.graph(),
@@ -3470,6 +3483,7 @@ fn free_error_text_is_one_token() {
                 invocation_id: InvocationId(Uuid::from_u128(1)),
                 error: message.clone(),
                 start_index: OplogIndex::from_u64(3),
+                awaits_settlement: false,
             }),
         ),
     ] {
@@ -3657,7 +3671,7 @@ fn snapshot_data_removed() {
 #[test]
 fn render_omitted_shape() {
     let key = key();
-    let ctx = ObfuscationContext::new(&key, KeepFlags::default(), own_agent());
+    let ctx = ObfuscationContext::new(ExportMode::Tokens(&key), KeepFlags::default(), own_agent());
     let omitted = OmittedOplogEntry {
         oplog_index: OplogIndex::from_u64(42),
         attribution: PublicOplogEntryAttribution::agent(),
@@ -3741,6 +3755,7 @@ fn report_entry_json_shape() {
     let invocation = with_entry(
         4,
         PublicOplogEntry::AgentInvocationStarted(AgentInvocationStartedParams {
+            ancestors: Default::default(),
             timestamp: Timestamp::from(0),
             invocation_id: InvocationId(Uuid::from_u128(1)),
             invocation: golem_common::model::oplog::PublicAgentInvocation::AgentMethodInvocation(
@@ -3792,7 +3807,13 @@ fn scheduled_start_is_a_datetime_token() {
         panic!("notBefore is not a scalar");
     };
     assert!(node.value.is_none());
-    assert!(node.token.0.starts_with("scalar:datetime:"));
+    assert!(
+        node.token
+            .as_ref()
+            .unwrap()
+            .0
+            .starts_with("scalar:datetime:")
+    );
     assert!(!json(&hidden.entry).contains("2027-01-15"));
     let shown = rendered(
         KeepFlags {
@@ -3820,7 +3841,7 @@ fn scheduled_start_is_a_datetime_token() {
 #[test]
 fn golem_numbers_do_not_name_customer_tokens() {
     let scalar_token = |node: &ReportNode| match node {
-        ReportNode::Scalar(node) => node.token.0.clone(),
+        ReportNode::Scalar(node) => node.token.as_ref().unwrap().0.clone(),
         other => panic!("not a scalar: {other:?}"),
     };
     let keep = KeepFlags::default();
@@ -3881,7 +3902,7 @@ fn golem_numbers_do_not_name_customer_tokens() {
     );
 
     let key = key();
-    let ctx = ObfuscationContext::new(&key, keep, own_agent());
+    let ctx = ObfuscationContext::new(ExportMode::Tokens(&key), keep, own_agent());
     for value in [SchemaValue::U32(0), SchemaValue::Bool(false)] {
         let golem = scalar_token(&Walker::new(&ctx).schemaless(&value, Region::Golem));
         let error = scalar_token(&Walker::new(&ctx).schemaless(&value, Region::Error));
@@ -3911,6 +3932,7 @@ fn host_type_mismatch_is_listed() {
     assert_eq!(
         mismatched.host_type_mismatches,
         vec![HostTypeMismatchRef {
+            agent_id: own_agent().agent_id,
             index: 8,
             direction: HostPayloadDirection::Response,
         }]
@@ -4166,6 +4188,20 @@ fn every_entry_kind() -> Vec<PublicOplogEntryWithIndex> {
             target_revision: revision(5),
             requester: marker_account_caller(),
         }),
+        PublicAgentInvocation::WebhookDelivery(WebhookDeliveryParameters {
+            invocation_id: InvocationId(secret_uuid(30)),
+            webhook_number: 3,
+            accepted_at: ts(),
+            request: golem_common::base_model::webhook::WebhookRequest {
+                method: "MARKER".into(),
+                headers: vec![golem_common::base_model::webhook::WebhookHeader {
+                    name: "MARKER".into(),
+                    value: b"MARKER".to_vec(),
+                }],
+                body: b"MARKER".to_vec(),
+            },
+            caller: marker_account_caller(),
+        }),
     ];
     let results = vec![
         PublicAgentInvocationResult::AgentInitialization(AgentInvocationOutputParameters {
@@ -4278,6 +4314,7 @@ fn every_entry_kind() -> Vec<PublicOplogEntryWithIndex> {
             invocation_id: invocation_id(),
             error: "MARKER".into(),
             start_index: OplogIndex::from_u64(3),
+            awaits_settlement: false,
         }),
         PublicOplogEntry::AgentInvocationSettled(AgentInvocationSettledParams {
             timestamp: ts(),
@@ -4297,10 +4334,7 @@ fn every_entry_kind() -> Vec<PublicOplogEntryWithIndex> {
             invocation_id: Some(invocation_id()),
         }),
         PublicOplogEntry::RecoverySucceeded(RecoverySucceededParams { timestamp: ts() }),
-        PublicOplogEntry::Interrupted(InterruptedParams {
-            timestamp: ts(),
-            requester: Some(marker_user_caller()),
-        }),
+        PublicOplogEntry::Interrupted(InterruptedParams { timestamp: ts() }),
         PublicOplogEntry::Exited(ExitedParams { timestamp: ts() }),
         PublicOplogEntry::SuccessfulUpdate(SuccessfulUpdateParams {
             timestamp: ts(),
@@ -4373,6 +4407,7 @@ fn every_entry_kind() -> Vec<PublicOplogEntryWithIndex> {
         }),
         PublicOplogEntry::Log(LogParams {
             timestamp: ts(),
+            invocation_id: Some(invocation_id()),
             level: LogLevel::Warn,
             context: "MARKER".into(),
             message: "MARKER".into(),
@@ -4413,6 +4448,49 @@ fn every_entry_kind() -> Vec<PublicOplogEntryWithIndex> {
             timestamp: ts(),
             invocation_id: invocation_id(),
             requester: Some(marker_user_caller()),
+            removal_reason: Some(
+                golem_common::base_model::webhook::PendingInvocationRemovalReason::Age,
+            ),
+        }),
+        PublicOplogEntry::WebhookCreated(WebhookCreatedParams {
+            timestamp: ts(),
+            number: 3,
+            kind: golem_common::base_model::webhook::WebhookKind::Multishot,
+            options: golem_common::base_model::webhook::WebhookOptions {
+                methods: vec!["MARKER".into()],
+                max_body_bytes: 1024,
+                buffered_count: 8,
+            },
+            creation_card_id: Some(card(15)),
+        }),
+        PublicOplogEntry::PromiseCreated(PromiseCreatedParams {
+            timestamp: ts(),
+            number: 4,
+            schema: golem_common::schema::SchemaGraph::anonymous(
+                golem_common::schema::SchemaType::record(vec![
+                    golem_common::schema::schema_type::NamedFieldType {
+                        name: "MARKER".into(),
+                        body: golem_common::schema::SchemaType::string(),
+                        metadata: Default::default(),
+                    },
+                ]),
+            ),
+            creating_invocation_id: InvocationId(secret_uuid(31)),
+            creation_card_id: Some(card(16)),
+        }),
+        PublicOplogEntry::WebhookClosed(WebhookClosedParams {
+            timestamp: ts(),
+            number: 3,
+        }),
+        PublicOplogEntry::PromiseCompleted(PromiseCompletedParams {
+            timestamp: ts(),
+            number: 4,
+            value: marker_value(),
+        }),
+        PublicOplogEntry::WebhookGate(WebhookGateParams {
+            timestamp: ts(),
+            number: 3,
+            open: false,
         }),
         PublicOplogEntry::BeginRemoteTransaction(BeginRemoteTransactionParams {
             timestamp: ts(),
@@ -4573,6 +4651,7 @@ fn every_entry_kind() -> Vec<PublicOplogEntryWithIndex> {
     for invocation in invocations {
         entries.push(PublicOplogEntry::AgentInvocationStarted(
             AgentInvocationStartedParams {
+                ancestors: Default::default(),
                 timestamp: ts(),
                 invocation_id: invocation_id(),
                 invocation: invocation.clone(),
@@ -4587,6 +4666,7 @@ fn every_entry_kind() -> Vec<PublicOplogEntryWithIndex> {
         ));
         entries.push(PublicOplogEntry::PendingAgentInvocation(
             PendingAgentInvocationParams {
+                ancestors: Default::default(),
                 timestamp: ts(),
                 invocation,
                 not_before: Some(Timestamp::from(NOT_BEFORE)),
@@ -4602,6 +4682,7 @@ fn every_entry_kind() -> Vec<PublicOplogEntryWithIndex> {
                 method_name: Some("do-it".into()),
                 consumed_fuel: 0x5EC2E7,
                 component_revision: revision(4),
+                awaits_settlement: false,
             },
         ));
     }
@@ -4671,6 +4752,7 @@ fn every_entry_kind() -> Vec<PublicOplogEntryWithIndex> {
             method_name: Some("do-it".into()),
             consumed_fuel: 0x5EC2E7,
             component_revision: revision(4),
+            awaits_settlement: false,
         }),
     });
     // One entry attributed to an entity.
@@ -4736,7 +4818,7 @@ fn every_entry_kind_has_no_marker() {
         .iter()
         .map(|e| e.entry.entry_type().to_string())
         .collect();
-    assert_eq!(kinds.len(), 61, "{kinds:?}");
+    assert_eq!(kinds.len(), 66, "{kinds:?}");
     let secrets = every_entry_kind_secrets();
     // An agent ID is in clear only in an `agent` node.
     let agent_nodes =
@@ -4771,6 +4853,127 @@ fn every_entry_kind_has_no_marker() {
         json(field(&create.entry, "instanceId")),
         json(&text(Uuid::from_u128(0xF1F2).to_string()))
     );
+}
+
+/// Masks what tells a raw report from a token report: tokens, and the leaf values, byte-list
+/// elements, union tags and quantity units that only a raw report shows.
+fn mask_leaves(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::Object(object) => {
+            for key in ["token", "tagToken", "unitToken"] {
+                object.remove(key);
+            }
+            match object.get("kind").and_then(|kind| kind.as_str()) {
+                Some("str") | Some("scalar") => {
+                    object.insert("value".into(), "_".into());
+                }
+                Some("bytes") => {
+                    object.remove("elements");
+                }
+                Some("quantity") => {
+                    object.remove("unit");
+                }
+                Some("case") if object.get("caseKind") == Some(&"union".into()) => {
+                    object.remove("case");
+                }
+                Some("list")
+                    if object
+                        .get("elements")
+                        .and_then(|elements| elements.as_array())
+                        .is_some_and(|elements| {
+                            elements
+                                .iter()
+                                .all(|element| element["scalarKind"] == "int")
+                        }) =>
+                {
+                    object.remove("elements");
+                }
+                _ => {}
+            }
+            for child in object.values_mut() {
+                mask_leaves(child);
+            }
+        }
+        serde_json::Value::Array(items) => items.iter_mut().for_each(mask_leaves),
+        _ => {}
+    }
+}
+
+fn has_token_key(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::Object(object) => object.iter().any(|(key, child)| {
+            ["token", "tagToken", "unitToken"].contains(&key.as_str()) || has_token_key(child)
+        }),
+        serde_json::Value::Array(items) => items.iter().any(has_token_key),
+        _ => false,
+    }
+}
+
+#[test]
+fn raw_report_shows_what_no_keep_flag_shows() {
+    let raw = ObfuscationContext::new(ExportMode::Raw, KeepFlags::default(), own_agent());
+    let render = |value: &SchemaValue| {
+        serde_json::to_value(Walker::new(&raw).schemaless(value, Region::Customer)).unwrap()
+    };
+    // The bytes of a byte list and of a binary value.
+    let byte_list = render(&SchemaValue::List {
+        elements: vec![SchemaValue::U8(7), SchemaValue::U8(9)],
+    });
+    assert_eq!(byte_list["length"], 2, "{byte_list}");
+    assert_eq!(byte_list["elements"][1]["value"], 9, "{byte_list}");
+    let binary = render(&SchemaValue::Binary(BinaryValuePayload {
+        bytes: vec![1, 2, 3],
+        mime_type: None,
+    }));
+    assert_eq!(binary["elements"], serde_json::json!([1, 2, 3]), "{binary}");
+    // The free-text unit of a schema-less quantity and the tag of a union.
+    let quantity = render(&SchemaValue::Quantity(QuantityValue {
+        mantissa: 15,
+        scale: 1,
+        unit: "MARKER-UNIT".into(),
+    }));
+    assert_eq!(quantity["unit"], "MARKER-UNIT", "{quantity}");
+    let union = render(&SchemaValue::Union(UnionValuePayload {
+        tag: "MARKER-TAG".into(),
+        body: Box::new(SchemaValue::String("MARKER-BODY".into())),
+    }));
+    assert_eq!(union["case"], "MARKER-TAG", "{union}");
+    assert_eq!(union["payload"]["value"], "MARKER-BODY", "{union}");
+    for node in [byte_list, binary, quantity, union] {
+        assert!(!has_token_key(&node), "{node}");
+    }
+}
+
+#[test]
+fn raw_report_differs_from_the_token_report_only_in_leaf_values() {
+    let key = key();
+    let all = KeepFlags {
+        scalars: true,
+        shape: true,
+        error_text: true,
+    };
+    let tokens = ObfuscationContext::new(ExportMode::Tokens(&key), all, own_agent());
+    // The keep flags need `--obfuscate`, so a raw export has none; raw mode shows every part.
+    let raw = ObfuscationContext::new(ExportMode::Raw, KeepFlags::default(), own_agent());
+    let mut raw_texts = String::new();
+    for entry in every_entry_kind() {
+        let raw_out = render_entry(&raw, &entry, None);
+        let token_out = render_entry(&tokens, &entry, None);
+        let mut raw_json = serde_json::to_value(&raw_out.entry).unwrap();
+        let mut token_json = serde_json::to_value(&token_out.entry).unwrap();
+        assert!(!has_token_key(&raw_json), "{raw_json}");
+        assert_eq!(raw_out.provenance_unknown, token_out.provenance_unknown);
+        assert_eq!(
+            raw_out.schema_less_rpc_values,
+            token_out.schema_less_rpc_values
+        );
+        raw_texts.push_str(&raw_json.to_string());
+        mask_leaves(&mut raw_json);
+        mask_leaves(&mut token_json);
+        assert_eq!(raw_json, token_json, "{}", entry.entry.entry_type());
+    }
+    // The raw report shows the customer values that the token report hides.
+    assert!(raw_texts.contains("MARKER"), "{raw_texts}");
 }
 
 #[test]
@@ -4877,6 +5080,19 @@ fn every_entry_kind_keeps_metadata() {
         field(&finished.entry, "componentRevision"),
         &super::value::number(4)
     );
+    let cancel = render("CancelPendingInvocation");
+    assert_eq!(
+        field(&cancel.entry, "removalReason"),
+        &super::value::text("age")
+    );
+    let webhook = render("WebhookCreated");
+    assert_eq!(field(&webhook.entry, "number"), &super::value::number(3));
+    assert_eq!(
+        field(&webhook.entry, "kind"),
+        &super::value::text("multishot")
+    );
+    let gate = render("WebhookGate");
+    assert_eq!(field(&gate.entry, "open"), &super::value::flag(false));
     let attributed = rendered(KeepFlags::default(), entries.last().unwrap(), None);
     let attribution = as_case(attributed.entry.attribution.as_ref().unwrap());
     assert_eq!(attribution.case.as_deref(), Some("Entity"));
@@ -4917,6 +5133,7 @@ fn public_json_method_input_case(raw: &[u8], typed: bool) {
     let entry = with_entry(
         3,
         PublicOplogEntry::AgentInvocationStarted(AgentInvocationStartedParams {
+            ancestors: Default::default(),
             timestamp: Timestamp::from(0),
             invocation_id: InvocationId(Uuid::from_u128(1)),
             invocation: PublicAgentInvocation::AgentMethodInvocation(
@@ -5050,7 +5267,6 @@ fn update_requester_keeps_kinds_and_turns_pairs_into_tokens() {
 fn control_requester_keeps_kinds_and_turns_pairs_into_tokens() {
     let entries = every_entry_kind();
     for (entry_type, original_kind, immediate_kind) in [
-        ("Interrupted", "user", "agent"),
         ("Resumed", "account", "tool"),
         ("CancelPendingInvocation", "user", "agent"),
         ("SimulatedCrash", "user", "agent"),
@@ -5086,7 +5302,7 @@ fn control_requester_keeps_kinds_and_turns_pairs_into_tokens() {
 #[test]
 fn caller_keeps_kinds_and_turns_pairs_into_tokens() {
     let key = key();
-    let ctx = ObfuscationContext::new(&key, KeepFlags::default(), own_agent());
+    let ctx = ObfuscationContext::new(ExportMode::Tokens(&key), KeepFlags::default(), own_agent());
     for (caller, original_kind, immediate_kind) in [
         (marker_user_caller(), "user", "agent"),
         (marker_account_caller(), "account", "tool"),
@@ -5094,6 +5310,7 @@ fn caller_keeps_kinds_and_turns_pairs_into_tokens() {
         let entry = with_entry(
             2,
             PublicOplogEntry::AgentInvocationStarted(AgentInvocationStartedParams {
+                ancestors: Default::default(),
                 timestamp: Timestamp::from(TS),
                 invocation_id: InvocationId(Uuid::from_u128(1)),
                 invocation: golem_common::model::oplog::PublicAgentInvocation::SaveSnapshot(

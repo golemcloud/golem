@@ -43,7 +43,7 @@ use golem_common::model::oplog::{
     PublicSnapshotAssistedUpdateDetails, PublicSnapshotData, PublicSpanAttributes,
     PublicSpanFinished, PublicSpanStarted, PublicToolInvocationOperation,
     PublicTypedAgentConfigEntry, PublicUpdateDescription, ReplayDivergence, ReplayStart,
-    ReplayStep, SaveSnapshotParameters, SaveSnapshotResultParameters,
+    ReplayStep, SaveSnapshotParameters, SaveSnapshotResultParameters, WebhookDeliveryParameters,
 };
 use golem_common::model::regions::OplogRegion;
 use golem_common::model::{AgentId, OplogIndex, Timestamp};
@@ -94,6 +94,7 @@ pub fn render_entry(
             .rpc_values
             .into_iter()
             .map(|path| SchemaLessRpcValueRef {
+                agent_id: ctx.own_agent().agent_id,
                 index,
                 path: path.to_string(),
             })
@@ -101,7 +102,11 @@ pub fn render_entry(
         host_type_mismatches: walker
             .host_type_mismatches
             .into_iter()
-            .map(|direction| HostTypeMismatchRef { index, direction })
+            .map(|direction| HostTypeMismatchRef {
+                agent_id: ctx.own_agent().agent_id,
+                index,
+                direction,
+            })
             .collect(),
     }
 }
@@ -881,6 +886,21 @@ impl Walker<'_, '_> {
                     .add("requester", self.caller(requester))
                     .build(),
             ),
+            PublicAgentInvocation::WebhookDelivery(WebhookDeliveryParameters {
+                invocation_id,
+                webhook_number,
+                accepted_at,
+                request,
+                caller,
+            }) => Some(
+                Fields::new()
+                    .add("invocationId", self.tok(invocation_id))
+                    .add("webhookNumber", number(*webhook_number))
+                    .add("acceptedAt", self.tok(accepted_at))
+                    .add("request", self.tok(request))
+                    .add("caller", self.caller(caller))
+                    .build(),
+            ),
         };
         kept_case(
             CaseKind::Variant,
@@ -1296,6 +1316,7 @@ impl Walker<'_, '_> {
                     .build()
             }
             PublicOplogEntry::AgentInvocationStarted(AgentInvocationStartedParams {
+                ancestors,
                 timestamp: _,
                 invocation_id,
                 invocation,
@@ -1304,6 +1325,7 @@ impl Walker<'_, '_> {
                 .add("invocationId", self.tok(invocation_id))
                 .add("invocation", self.invocation(invocation))
                 .add("walletPin", self.tok(wallet_pin))
+                .add("ancestors", self.tok_list(ancestors))
                 .build(),
             PublicOplogEntry::AgentInvocationReturned(AgentInvocationReturnedParams {
                 timestamp: _,
@@ -1324,22 +1346,26 @@ impl Walker<'_, '_> {
                 method_name,
                 consumed_fuel,
                 component_revision,
+                awaits_settlement,
             }) => Fields::new()
                 .add("invocationId", self.tok(invocation_id))
                 .add("result", self.invocation_result(result))
                 .opt("methodName", method_name.as_ref().map(|m| text(m.clone())))
                 .add("consumedFuel", self.int(*consumed_fuel))
                 .add("componentRevision", number(component_revision.get()))
+                .add("awaitsSettlement", flag(*awaits_settlement))
                 .build(),
             PublicOplogEntry::AgentInvocationFailed(AgentInvocationFailedParams {
                 timestamp: _,
                 invocation_id,
                 error,
                 start_index,
+                awaits_settlement,
             }) => Fields::new()
                 .add("invocationId", self.tok(invocation_id))
                 .add("error", self.agent_error_message(error))
                 .add("startIndex", idx(start_index))
+                .add("awaitsSettlement", flag(*awaits_settlement))
                 .build(),
             PublicOplogEntry::AgentInvocationSettled(AgentInvocationSettledParams {
                 timestamp: _,
@@ -1351,13 +1377,10 @@ impl Walker<'_, '_> {
                 .build(),
             PublicOplogEntry::Suspend(SuspendParams { timestamp: _ })
             | PublicOplogEntry::RecoverySucceeded(RecoverySucceededParams { timestamp: _ })
+            | PublicOplogEntry::Interrupted(InterruptedParams { timestamp: _ })
             | PublicOplogEntry::Exited(ExitedParams { timestamp: _ })
             | PublicOplogEntry::Restart(RestartParams { timestamp: _ }) => Fields::new().build(),
-            PublicOplogEntry::Interrupted(InterruptedParams {
-                timestamp: _,
-                requester,
-            })
-            | PublicOplogEntry::Resumed(ResumedParams {
+            PublicOplogEntry::Resumed(ResumedParams {
                 timestamp: _,
                 requester,
             }) => {
@@ -1410,12 +1433,14 @@ impl Walker<'_, '_> {
                 .add("requester", self.caller(requester))
                 .build(),
             PublicOplogEntry::PendingAgentInvocation(PendingAgentInvocationParams {
+                ancestors,
                 timestamp: _,
                 invocation,
                 not_before,
             }) => Fields::new()
                 .add("invocation", self.invocation(invocation))
                 .opt("notBefore", not_before.as_ref().map(|t| self.datetime(t)))
+                .add("ancestors", self.tok_list(ancestors))
                 .build(),
             PublicOplogEntry::PendingUpdate(PendingUpdateParams {
                 timestamp: _,
@@ -1502,11 +1527,16 @@ impl Walker<'_, '_> {
                 .build(),
             PublicOplogEntry::Log(LogParams {
                 timestamp: _,
+                invocation_id,
                 level,
                 context,
                 message,
                 trace_context,
             }) => Fields::new()
+                .opt(
+                    "invocationId",
+                    invocation_id.as_ref().map(|id| self.tok(id)),
+                )
                 .add("level", name(level))
                 .add("context", self.str_leaf(context, Region::Customer))
                 .add("message", self.str_leaf(message, Region::Customer))
@@ -1532,11 +1562,13 @@ impl Walker<'_, '_> {
                 timestamp: _,
                 invocation_id,
                 requester,
+                removal_reason,
             }) => {
                 let requester = requester.as_ref().map(|requester| self.caller(requester));
                 Fields::new()
                     .add("invocationId", self.tok(invocation_id))
                     .opt("requester", requester)
+                    .opt("removalReason", removal_reason.as_ref().map(name))
                     .build()
             }
             PublicOplogEntry::BeginRemoteTransaction(BeginRemoteTransactionParams {
@@ -1849,6 +1881,58 @@ impl Walker<'_, '_> {
                 invocation_id,
             }) => Fields::new()
                 .add("invocationId", self.tok(invocation_id))
+                .build(),
+            PublicOplogEntry::WebhookCreated(WebhookCreatedParams {
+                timestamp: _,
+                number: webhook_number,
+                kind,
+                options,
+                creation_card_id,
+            }) => Fields::new()
+                .add("number", number(*webhook_number))
+                .add("kind", name(kind))
+                .add("methods", self.tok_list(&options.methods))
+                .add("maxBodyBytes", self.uint(options.max_body_bytes))
+                .add("bufferedCount", self.uint(options.buffered_count))
+                .opt(
+                    "creationCardId",
+                    creation_card_id.as_ref().map(|id| self.tok(id)),
+                )
+                .build(),
+            PublicOplogEntry::PromiseCreated(PromiseCreatedParams {
+                timestamp: _,
+                number: promise_number,
+                schema,
+                creating_invocation_id,
+                creation_card_id,
+            }) => Fields::new()
+                .add("number", number(*promise_number))
+                .add("schema", self.tok(schema))
+                .add("creatingInvocationId", self.tok(creating_invocation_id))
+                .opt(
+                    "creationCardId",
+                    creation_card_id.as_ref().map(|id| self.tok(id)),
+                )
+                .build(),
+            PublicOplogEntry::WebhookClosed(WebhookClosedParams {
+                timestamp: _,
+                number: webhook_number,
+            }) => Fields::new().add("number", number(*webhook_number)).build(),
+            PublicOplogEntry::PromiseCompleted(PromiseCompletedParams {
+                timestamp: _,
+                number: promise_number,
+                value,
+            }) => Fields::new()
+                .add("number", number(*promise_number))
+                .add("value", self.customer(value))
+                .build(),
+            PublicOplogEntry::WebhookGate(WebhookGateParams {
+                timestamp: _,
+                number: webhook_number,
+                open,
+            }) => Fields::new()
+                .add("number", number(*webhook_number))
+                .add("open", flag(*open))
                 .build(),
         };
         (body, provenance_unknown)

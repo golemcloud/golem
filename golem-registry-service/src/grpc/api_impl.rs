@@ -111,7 +111,6 @@ use golem_common::model::agent_secret::{
 };
 use golem_common::model::application::{ApplicationId, ApplicationName};
 use golem_common::model::auth::TokenSecret;
-use golem_common::model::card::owner::EnvironmentOwnerPattern;
 use golem_common::model::card::{CardId, CardManagedByRuntimeDerived, StoredCard};
 use golem_common::model::component::{ComponentId, ComponentRevision};
 use golem_common::model::deployment::DeploymentRevision;
@@ -122,10 +121,10 @@ use golem_common::model::golem_issuer::GolemIssuer;
 use golem_common::model::mcp_import::{McpImportCredential, McpImportSource};
 use golem_common::model::quota::{ResourceDefinitionId, ResourceName};
 use golem_common::model::type_id::{TypeId, TypeIdKind};
-use golem_common::recorded_grpc_api_request;
 use golem_schema::proto::golem::common::Empty as EmptySuccessResponse;
 use golem_service_base::model::auth::AuthCtx;
 use golem_service_base::model::auth::audit::{AuditRecord, AuditSink};
+use golem_service_support::recorded_grpc_api_request;
 use std::collections::HashMap;
 use std::sync::Arc;
 use tonic::{Request, Response, Status};
@@ -334,7 +333,9 @@ impl RegistryServiceGrpcApi {
     ) -> Result<golem_service_base::model::auth::tool_invocation::ToolTypeIdAllocation, GrpcApiError>
     {
         use golem_common::model::tool::{ToolBindingOwner, ToolName};
-        use golem_service_base::model::auth::tool_invocation::ImportedToolInvocation;
+        use golem_service_base::model::auth::tool_invocation::{
+            ImportedToolInvocation, tool_invocation,
+        };
         use golem_service_base::model::mcp_import::{
             McpImportObservation, tool_activation_from_mcp,
         };
@@ -343,18 +344,13 @@ impl RegistryServiceGrpcApi {
                 .environment_id
                 .ok_or("missing environment_id field")?
                 .try_into()?,
-            component_id: request
-                .component_id
-                .ok_or("missing component_id field")?
-                .try_into()?,
-            component_revision: request.component_revision.try_into()?,
             tool_name: ToolName::try_from(request.tool_name)
                 .map_err(McpImportResolverError::Projection)?,
             command_path: request.command_path,
             unique: golem_common::model::InvocationId(
                 request.unique.ok_or("missing unique field")?.into(),
             ),
-            method_name: request.method_name,
+            input: request.input.ok_or("missing input field")?.try_into()?,
         };
         if uuid::Uuid::parse_str(invocation.tool_name.as_str()).is_ok() {
             return Err(McpImportResolverError::Projection(
@@ -373,18 +369,18 @@ impl RegistryServiceGrpcApi {
             .deployment_service
             .imported_tool_allocation_epoch(invocation.environment_id)
             .await?;
-        let component = self
-            .component_service
-            .get_deployed_component(invocation.component_id, &AuthCtx::System)
+        let environment = self
+            .environment_service
+            .get_unchecked(invocation.environment_id)
             .await?;
-        if component.environment_id != invocation.environment_id
-            || component.revision != invocation.component_revision
-        {
-            return Err(McpImportResolverError::Projection(
-                "tool component revision is not deployed in the target environment".into(),
-            )
-            .into());
-        }
+        let identity = golem_common::model::environment::EnvironmentIdentity {
+            environment_id: environment.id,
+            account_id: environment.owner_account_id,
+            account_email: environment.owner_account_email,
+            application_id: environment.application_id,
+            application_name: environment.application_name,
+            environment_name: environment.name,
+        };
         let state = self
             .deployment_service
             .get_current_tool_deployment_state(invocation.environment_id)
@@ -436,10 +432,8 @@ impl RegistryServiceGrpcApi {
                 observation.protocol_version,
                 tool,
                 &state,
-                &component,
-                &ToolBindingOwner::ComponentBaseline {
-                    component_id: component.id,
-                },
+                &identity,
+                &ToolBindingOwner::Declaration,
             )
             .map_err(McpImportResolverError::Projection)?;
             let definition = activation
@@ -456,9 +450,11 @@ impl RegistryServiceGrpcApi {
                 )
                 .into());
             }
+            let actual = tool_invocation(&definition, &invocation.command_path, &invocation.input)
+                .map_err(McpImportResolverError::Projection)?;
             return Ok(self
                 .deployment_service
-                .allocate_imported_tool_type_id(&invocation, &component, &auth, epoch)
+                .allocate_imported_tool_type_id(&invocation, &identity, &actual, &auth, epoch)
                 .await?);
         }
         Err(DeploymentError::ToolNotFound(invocation.tool_name).into())
@@ -986,21 +982,16 @@ impl RegistryServiceGrpcApi {
             .environment_id
             .ok_or("missing environment_id field")?
             .try_into()?;
-        let EnvironmentOwnerPattern::Environment {
-            account,
-            application,
-            environment,
-        } = self
+        let environment = self
             .environment_service
-            .get_owner_unchecked(environment_id)
-            .await?
-        else {
-            return Err("expected concrete environment owner".into());
-        };
+            .get_unchecked(environment_id)
+            .await?;
         Ok(GetEnvironmentOwnerSuccessResponse {
-            account: account.to_string(),
-            application: application.to_string(),
-            environment: environment.to_string(),
+            account: environment.owner_account_email.to_string(),
+            application: environment.application_name.to_string(),
+            environment: environment.name.to_string(),
+            account_id: Some(environment.owner_account_id.into()),
+            application_id: Some(environment.application_id.into()),
         })
     }
 

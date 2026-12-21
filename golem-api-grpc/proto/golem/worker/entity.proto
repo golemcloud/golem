@@ -51,6 +51,7 @@ message ToolEntityActivationPolicy {
   golem.component.ToolProvisionConfig provision = 1;
   golem.registry.CompiledToolBinding binding = 2;
   McpImportActivation mcp_import = 3;
+  string implementation_name = 4;
 }
 
 message McpImportActivation {
@@ -60,6 +61,7 @@ message McpImportActivation {
   string upstream_tool_name = 4;
   string protocol_version = 5;
   bytes projected_tool = 6;
+  optional bytes issued_initial_card = 7;
 }
 
 message ToolMiddlewareEntityActivationPolicy {

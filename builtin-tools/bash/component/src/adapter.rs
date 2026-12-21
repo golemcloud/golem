@@ -2,7 +2,9 @@
 
 #[cfg(target_arch = "wasm32")]
 use bash_shell::commands::CommandDescriptor;
-use bash_shell::commands::{CommandFuture, CommandInvoker, CommandOutput, PreparedCommand};
+use bash_shell::commands::{
+    CommandFuture, CommandInvoker, CommandOutput, OutputWriter, PreparedCommand,
+};
 #[cfg(target_arch = "wasm32")]
 use bash_shell::session::Session;
 use golem_rust::bindings::golem::tool::streams::{
@@ -20,8 +22,9 @@ use std::collections::{BTreeMap, HashMap};
 #[cfg(target_arch = "wasm32")]
 use std::sync::Arc;
 
+/// The most stdin a bound command takes; its output has no limit and streams as it arrives.
 #[cfg(target_arch = "wasm32")]
-pub(crate) const MAX_ATTACHMENT_BYTES: usize = 16 * 1024 * 1024;
+pub(crate) const MAX_STDIN_ATTACHMENT_BYTES: usize = 16 * 1024 * 1024;
 
 pub(crate) struct Catalog {
     tools: BTreeMap<String, Tool>,
@@ -120,16 +123,21 @@ impl PreparedCommand for Invocation {
         self.stdin
     }
 
-    fn invoke(&self, stdin: Option<Vec<u8>>) -> CommandFuture<'_> {
+    fn invoke<'a>(
+        &'a self,
+        stdin: Option<Vec<u8>>,
+        stdout: OutputWriter<'a>,
+        stderr: OutputWriter<'a>,
+    ) -> CommandFuture<'a> {
         Box::pin(async move {
             #[cfg(target_arch = "wasm32")]
             {
-                transport::invoke(self, stdin).await
+                transport::invoke(self, stdin, stdout, stderr).await
             }
             #[cfg(not(target_arch = "wasm32"))]
             {
-                let _ = stdin;
-                failure(1, "bound tools require a Golem host")
+                let _ = (stdin, stdout, stderr);
+                Ok(failure(1, "bound tools require a Golem host"))
             }
         })
     }
@@ -170,32 +178,19 @@ fn command_label(name: &str, path: &[String]) -> String {
         .join(" ")
 }
 
-/// Why an output channel of a bound command ended before all of its bytes arrived.
-enum OutputFailure {
-    /// The stream ended with a failure item.
-    Stream(ByteStreamFailure),
-    /// The channel passed the 16 MiB limit, and the shell stopped reading it.
-    LimitExceeded,
-}
-
-/// The stderr line for an output channel that did not end cleanly. A crashed tool's streams and
-/// its call error carry the same text, and the call error follows on stderr, so the line leaves
-/// out a text that `call_error` repeats.
+/// The stderr line for an output channel that ended with a failure item. A crashed tool's
+/// streams and its call error carry the same text, and the call error follows on stderr, so the
+/// line leaves out a text that `call_error` repeats.
 fn output_failure_line(
     command: &str,
     channel: &str,
-    failure: &OutputFailure,
+    failure: &ByteStreamFailure,
     call_error: Option<&str>,
 ) -> String {
-    match failure {
-        OutputFailure::LimitExceeded => format!("{command}: {channel} attachment limit exceeded"),
-        OutputFailure::Stream(failure) => {
-            format!(
-                "{command}: {channel}: {}",
-                stream_failure_text(failure, call_error)
-            )
-        }
-    }
+    format!(
+        "{command}: {channel}: {}",
+        stream_failure_text(failure, call_error)
+    )
 }
 
 /// The stderr line for a write to a bound command's stdin that failed.

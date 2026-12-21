@@ -86,21 +86,26 @@ fn output_value_to_typed_schema_value(
 
 pub(super) async fn agent_invocation_to_public(
     components: Arc<dyn ComponentService>,
-    owner_component_id: ComponentId,
+    owner_component_id: impl Into<Option<ComponentId>>,
     agent_type_name: Option<&AgentTypeName>,
     component_revision: ComponentRevision,
     invocation: AgentInvocation,
     claims: ClaimVisibility,
 ) -> Result<PublicAgentInvocation, String> {
+    let owner_component_id = owner_component_id.into();
     match invocation {
         AgentInvocation::AgentInitialization {
             idempotency_key,
             input,
             invocation_context,
+            ancestors: _,
             caller,
         } => {
             let metadata = components
-                .get_metadata(owner_component_id, Some(component_revision))
+                .get_metadata(
+                    owner_component_id.ok_or("agent invocation has no component")?,
+                    Some(component_revision),
+                )
                 .await
                 .map_err(|err| err.to_string())?;
 
@@ -135,6 +140,7 @@ pub(super) async fn agent_invocation_to_public(
             method_name,
             input,
             invocation_context,
+            ancestors: _,
             caller,
             scope_card: _,
             allow_streams: _,
@@ -161,6 +167,7 @@ pub(super) async fn agent_invocation_to_public(
             command_path,
             input,
             invocation_context,
+            ancestors: _,
             caller,
             ..
         } => {
@@ -210,17 +217,33 @@ pub(super) async fn agent_invocation_to_public(
                 caller: PublicCaller::new(&caller, claims),
             },
         )),
+        AgentInvocation::WebhookDelivery {
+            idempotency_key,
+            webhook_number,
+            accepted_at,
+            request,
+            caller,
+        } => Ok(PublicAgentInvocation::WebhookDelivery(
+            golem_common::model::oplog::WebhookDeliveryParameters {
+                invocation_id: idempotency_key,
+                webhook_number,
+                accepted_at,
+                request: *request,
+                caller: PublicCaller::new(&caller, claims),
+            },
+        )),
     }
 }
 
 pub(super) async fn agent_invocation_result_to_public(
     components: Arc<dyn ComponentService>,
-    owner_component_id: ComponentId,
+    owner_component_id: impl Into<Option<ComponentId>>,
     agent_type_name: Option<&AgentTypeName>,
     component_revision: ComponentRevision,
     method_name: Option<String>,
     result: AgentInvocationResult,
 ) -> Result<PublicAgentInvocationResult, String> {
+    let owner_component_id = owner_component_id.into();
     match result {
         AgentInvocationResult::AgentInitialization => {
             let _ = components;
@@ -238,7 +261,10 @@ pub(super) async fn agent_invocation_result_to_public(
             let metadata = match &method_name {
                 Some(_) => Some(
                     components
-                        .get_metadata(owner_component_id, Some(component_revision))
+                        .get_metadata(
+                            owner_component_id.ok_or("agent result has no component")?,
+                            Some(component_revision),
+                        )
                         .await
                         .map_err(|err| err.to_string())?,
                 ),

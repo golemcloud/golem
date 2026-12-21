@@ -146,10 +146,7 @@ object OplogEntryRoundtripSpec extends ZIOSpecDefault {
     test("Interrupted from dynamic") {
       val raw    = wrapEntry("interrupted", js.Dynamic.literal(timestamp = ts()))
       val parsed = OplogEntry.fromJs(raw)
-      assertTrue(
-        parsed.isInstanceOf[OplogEntry.Interrupted],
-        parsed.asInstanceOf[OplogEntry.Interrupted].params.requester.isEmpty
-      )
+      assertTrue(parsed.isInstanceOf[OplogEntry.Interrupted])
     },
     test("Exited from dynamic") {
       val raw    = wrapEntry("exited", js.Dynamic.literal(timestamp = ts()))
@@ -212,14 +209,16 @@ object OplogEntryRoundtripSpec extends ZIOSpecDefault {
           timestamp = ts(),
           invocationId = invocationUuidJs,
           error = "method gave up",
-          startIndex = js.BigInt("17")
+          startIndex = js.BigInt("17"),
+          awaitsSettlement = true
         )
       )
       val parsed = OplogEntry.fromJs(raw).asInstanceOf[OplogEntry.AgentInvocationFailed]
       assertTrue(
         parsed.params.invocationId == invocationUuid,
         parsed.params.error == "method gave up",
-        parsed.params.startIndex == BigInt(17)
+        parsed.params.startIndex == BigInt(17),
+        parsed.params.awaitsSettlement
       )
     },
     test("AgentInvocationSettled with invocation ID and consumed fuel from dynamic") {
@@ -437,10 +436,28 @@ object OplogEntryRoundtripSpec extends ZIOSpecDefault {
       val l      = parsed.asInstanceOf[OplogEntry.Log]
       assertTrue(
         parsed.isInstanceOf[OplogEntry.Log],
+        l.params.invocationId.isEmpty,
         l.params.level == LogLevel.Info,
         l.params.context == "main",
         l.params.message == "Agent started",
         l.params.traceContext.contains(LogTraceContext("trace-1", "span-1"))
+      )
+    },
+    test("Log from dynamic keeps the invocation that wrote it") {
+      val raw = wrapEntry(
+        "log",
+        js.Dynamic.literal(
+          timestamp = ts(),
+          invocationId = invocationUuidJs,
+          level = "stdout",
+          context = "",
+          message = "hello"
+        )
+      )
+      val l = OplogEntry.fromJs(raw).asInstanceOf[OplogEntry.Log]
+      assertTrue(
+        l.params.invocationId.contains(invocationUuid),
+        l.params.message == "hello"
       )
     },
     test("AgentInvocationReturned retains the early result and its invocation metadata") {
@@ -473,7 +490,8 @@ object OplogEntryRoundtripSpec extends ZIOSpecDefault {
             `val` = js.Dynamic.literal(output = sampleTypedJs)
           ),
           consumedFuel = js.BigInt("1000"),
-          componentRevision = js.BigInt("1")
+          componentRevision = js.BigInt("1"),
+          awaitsSettlement = true
         )
       )
       val parsed = OplogEntry.fromJs(raw)
@@ -483,7 +501,8 @@ object OplogEntryRoundtripSpec extends ZIOSpecDefault {
         c.params.response.isDefined == true,
         c.params.response.map(_.value).contains(SchemaValue.S32Value(42)),
         c.params.consumedFuel == 1000L,
-        c.params.invocationId == invocationUuid
+        c.params.invocationId == invocationUuid,
+        c.params.awaitsSettlement
       )
     },
     test("AgentInvocationFinished without response from dynamic (manual-update result)") {
@@ -494,13 +513,15 @@ object OplogEntryRoundtripSpec extends ZIOSpecDefault {
           invocationId = invocationUuidJs,
           result = js.Dynamic.literal(tag = "manual-update"),
           consumedFuel = js.BigInt("0"),
-          componentRevision = js.BigInt("1")
+          componentRevision = js.BigInt("1"),
+          awaitsSettlement = false
         )
       )
       val parsed = OplogEntry.fromJs(raw)
       assertTrue(
         parsed.isInstanceOf[OplogEntry.AgentInvocationFinished],
-        parsed.asInstanceOf[OplogEntry.AgentInvocationFinished].params.response == None
+        parsed.asInstanceOf[OplogEntry.AgentInvocationFinished].params.response == None,
+        !parsed.asInstanceOf[OplogEntry.AgentInvocationFinished].params.awaitsSettlement
       )
     },
     test("HostCall from dynamic") {
@@ -825,14 +846,13 @@ object OplogEntryRoundtripSpec extends ZIOSpecDefault {
         )
       )
       val requesters = List(
-        withRequester("interrupted").asInstanceOf[OplogEntry.Interrupted].params.requester,
         withRequester("resumed").asInstanceOf[OplogEntry.Resumed].params.requester,
         cancel.asInstanceOf[OplogEntry.CancelPendingInvocation].params.requester,
         Some(withRequester("simulated-crash").asInstanceOf[OplogEntry.SimulatedCrash].params.requester),
         Some(withRequester("resume-requested").asInstanceOf[OplogEntry.ResumeRequested].params.requester)
       )
       assertTrue(
-        requesters == List.fill(5)(Some(expectedCaller)),
+        requesters == List.fill(4)(Some(expectedCaller)),
         cancel.asInstanceOf[OplogEntry.CancelPendingInvocation].params.invocationId == invocationUuid
       )
     },

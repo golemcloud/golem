@@ -9,10 +9,10 @@ use crate::services::mcp_oauth::{McpOAuthCallback, McpOAuthError, McpOAuthServic
 use golem_common::model::deployment::DeploymentRevision;
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::mcp_import::{McpImportDeployment, McpImportSource};
-use golem_common::recorded_http_api_request;
 use golem_mcp_import::transport::TransportError;
 use golem_service_base::api_tags::ApiTags;
 use golem_service_base::model::auth::GolemSecurityScheme;
+use golem_service_support::recorded_http_api_request;
 use poem_openapi::param::Path;
 use poem_openapi::payload::Json;
 use poem_openapi::{Object, OpenApi};
@@ -333,7 +333,7 @@ fn declared_target(
         .map_err(|error| McpOAuthError::Transport(TransportError::InvalidInput(error)))?;
     Ok(McpImportTarget::Declared {
         environment_id,
-        import,
+        import: Box::new(import),
     })
 }
 
