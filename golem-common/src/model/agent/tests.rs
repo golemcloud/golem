@@ -13,8 +13,8 @@
 // limitations under the License.
 
 use crate::base_model::agent::{
-    AgentMode, AgentTypeName, Snapshotting, SnapshottingConfig, SnapshottingEveryNInvocation,
-    SnapshottingPeriodic,
+    AgentMode, AgentTypeName, EnabledSnapshotting, SnapshotKind, Snapshotting, SnapshottingConfig,
+    SnapshottingEveryNInvocation, SnapshottingPeriodic,
 };
 use crate::base_model::{AgentId, RESERVED_TYPE_TAG};
 use crate::model::agent::{
@@ -375,23 +375,41 @@ fn snapshotting_disabled_serde_poem_roundtrip() {
 
 #[test]
 fn snapshotting_enabled_default_serde_poem_roundtrip() {
-    snapshotting_serde_poem_roundtrip(Snapshotting::Enabled(SnapshottingConfig::Default(Empty {})));
+    snapshotting_serde_poem_roundtrip(Snapshotting::Enabled(
+        EnabledSnapshotting::with_default_kind(SnapshottingConfig::Default(Empty {})),
+    ));
 }
 
 #[test]
 fn snapshotting_enabled_periodic_serde_poem_roundtrip() {
-    snapshotting_serde_poem_roundtrip(Snapshotting::Enabled(SnapshottingConfig::Periodic(
-        SnapshottingPeriodic {
-            duration_nanos: 2_000_000_000,
-        },
-    )));
+    snapshotting_serde_poem_roundtrip(Snapshotting::Enabled(
+        EnabledSnapshotting::with_default_kind(SnapshottingConfig::Periodic(
+            SnapshottingPeriodic {
+                duration_nanos: 2_000_000_000,
+            },
+        )),
+    ));
 }
 
 #[test]
 fn snapshotting_enabled_every_n_invocation_serde_poem_roundtrip() {
-    snapshotting_serde_poem_roundtrip(Snapshotting::Enabled(SnapshottingConfig::EveryNInvocation(
-        SnapshottingEveryNInvocation { count: 5 },
-    )));
+    snapshotting_serde_poem_roundtrip(Snapshotting::Enabled(
+        EnabledSnapshotting::with_default_kind(SnapshottingConfig::EveryNInvocation(
+            SnapshottingEveryNInvocation { count: 5 },
+        )),
+    ));
+}
+
+#[test]
+fn snapshotting_enabled_with_kind_serde_poem_roundtrip() {
+    for kind in [SnapshotKind::Application, SnapshotKind::RuntimeImage] {
+        snapshotting_serde_poem_roundtrip(Snapshotting::Enabled(EnabledSnapshotting {
+            trigger: SnapshottingConfig::EveryNInvocation(SnapshottingEveryNInvocation {
+                count: 3,
+            }),
+            kind: Some(kind),
+        }));
+    }
 }
 
 // Tests for ParsedAgentKey::normalize_text

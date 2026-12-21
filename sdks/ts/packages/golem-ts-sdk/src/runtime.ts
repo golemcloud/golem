@@ -371,13 +371,20 @@ function snapshotPolicyOf(spec: SnapshottingSpec | undefined): SnapshotPolicy | 
 function toWitSnapshotting(spec: SnapshottingSpec | undefined): Snapshotting {
   const policy = snapshotPolicyOf(spec);
   if (policy === undefined || policy === 'disabled') return { tag: 'disabled' };
-  if (policy === 'default') return { tag: 'enabled', val: { tag: 'default' } };
+  // No kind: the server default decides what a periodic snapshot holds.
+  if (policy === 'default') return { tag: 'enabled', val: { trigger: { tag: 'default' } } };
   if ('periodicSeconds' in policy) {
     // WIT `periodic` takes a `duration` (u64 nanoseconds).
     const seconds = policy.periodicSeconds < 0 ? 0 : policy.periodicSeconds;
-    return { tag: 'enabled', val: { tag: 'periodic', val: BigInt(Math.round(seconds * 1e9)) } };
+    return {
+      tag: 'enabled',
+      val: { trigger: { tag: 'periodic', val: BigInt(Math.round(seconds * 1e9)) } },
+    };
   }
-  return { tag: 'enabled', val: { tag: 'every-n-invocation', val: policy.everyNInvocations } };
+  return {
+    tag: 'enabled',
+    val: { trigger: { tag: 'every-n-invocation', val: policy.everyNInvocations } },
+  };
 }
 
 /**

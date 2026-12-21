@@ -30,9 +30,9 @@ use golem_common::base_model::agent::AgentTypeName;
 use golem_common::base_model::agent::{
     A2aDetails, A2aSkill, AgentConfigSource, AgentHttpAuthDetails, AgentIdBinding,
     AgentIdBindingDetails, AgentMode, CachePolicy, CachePolicyTtl, CorsOptions,
-    HttpEndpointDetails, HttpMethod, HttpMountDetails, PathSegment, ReadOnlyConfig, Snapshotting,
-    SnapshottingConfig, SnapshottingEveryNInvocation, SnapshottingPeriodic, SystemVariable,
-    SystemVariableSegment,
+    EnabledSnapshotting, HttpEndpointDetails, HttpMethod, HttpMountDetails, PathSegment,
+    ReadOnlyConfig, SnapshotKind, Snapshotting, SnapshottingConfig, SnapshottingEveryNInvocation,
+    SnapshottingPeriodic, SystemVariable, SystemVariableSegment,
 };
 use golem_common::base_model::caller::{
     AccountAuthentication, AccountPrincipal, AgentPrincipal, Caller, Claims, GolemSubject, Pair,
@@ -1045,7 +1045,10 @@ impl From<wire::Snapshotting> for Snapshotting {
     fn from(value: wire::Snapshotting) -> Self {
         match value {
             wire::Snapshotting::Disabled => Self::Disabled(Empty {}),
-            wire::Snapshotting::Enabled(config) => Self::Enabled(config.into()),
+            wire::Snapshotting::Enabled(enabled) => Self::Enabled(EnabledSnapshotting {
+                trigger: enabled.trigger.into(),
+                kind: enabled.kind.map(Into::into),
+            }),
         }
     }
 }
@@ -1054,7 +1057,28 @@ impl From<Snapshotting> for wire::Snapshotting {
     fn from(value: Snapshotting) -> Self {
         match value {
             Snapshotting::Disabled(_) => Self::Disabled,
-            Snapshotting::Enabled(config) => Self::Enabled(config.into()),
+            Snapshotting::Enabled(enabled) => Self::Enabled(wire::EnabledSnapshotting {
+                trigger: enabled.trigger.into(),
+                kind: enabled.kind.map(Into::into),
+            }),
+        }
+    }
+}
+
+impl From<wire::SnapshotKind> for SnapshotKind {
+    fn from(value: wire::SnapshotKind) -> Self {
+        match value {
+            wire::SnapshotKind::Application => Self::Application,
+            wire::SnapshotKind::RuntimeImage => Self::RuntimeImage,
+        }
+    }
+}
+
+impl From<SnapshotKind> for wire::SnapshotKind {
+    fn from(value: SnapshotKind) -> Self {
+        match value {
+            SnapshotKind::Application => Self::Application,
+            SnapshotKind::RuntimeImage => Self::RuntimeImage,
         }
     }
 }

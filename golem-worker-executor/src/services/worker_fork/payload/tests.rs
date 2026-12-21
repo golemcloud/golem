@@ -333,8 +333,10 @@ async fn visits_every_stream_payload_and_snapshot_update() {
         },
         OplogEntry::Snapshot {
             timestamp: golem_common::model::Timestamp::now_utc(),
-            data: external(),
-            mime_type: "application/octet-stream".to_string(),
+            state: golem_common::model::oplog::SnapshotState::Application {
+                data: external(),
+                mime_type: "application/octet-stream".to_string(),
+            },
             active_cards: Vec::new(),
             wallet_generation: 0,
             filesystem_snapshot: None,

@@ -913,7 +913,8 @@ export const registerAgent = <
         )
       }
       compiledSnapshot = cs
-      snapshotting = { tag: "enabled", val: cs.witConfig }
+      // No kind: the server default decides what a periodic snapshot holds.
+      snapshotting = { tag: "enabled", val: { trigger: cs.witConfig } }
     }
 
     let a2a: AgentCommon.A2aDetails | undefined

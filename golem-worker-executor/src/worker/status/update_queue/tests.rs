@@ -340,6 +340,7 @@ fn of_seeds_the_queue_and_the_manual_admissions_from_a_checkpoint_status() {
                 component_revision: revision(1),
                 filesystem_snapshot: None,
                 bootstrap: None,
+                kind: golem_common::model::RecordedSnapshotKind::Application,
             },
         })),
     };
@@ -401,6 +402,7 @@ fn only_an_unrefined_automatic_admission_is_an_unselected_automatic_update() {
                 component_revision: revision(2),
                 filesystem_snapshot,
                 bootstrap: None,
+                kind: golem_common::model::RecordedSnapshotKind::Application,
             },
         }))
     };

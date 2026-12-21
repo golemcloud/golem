@@ -58,16 +58,18 @@ use crate::model::oplog::{
     FilesystemSnapshotName, JsonSnapshotData, LogLevel, MultipartPartData, MultipartSnapshotData,
     MultipartSnapshotPart, OmittedOplogEntry, OplogEntry, OplogErrorKind, OplogPayload,
     PluginInstallationDescription, PublicAgentEntity, PublicAgentEntityKind, PublicAgentInvocation,
-    PublicAgentInvocationResult, PublicAttribute, PublicAttributeValue, PublicDurableFunctionType,
-    PublicEntityCallMode, PublicEntityInvocation, PublicEntityInvocationContext,
-    PublicEntityInvocationOperation, PublicFailedSnapshotAssistedUpdateDetails,
-    PublicLocalSpanData, PublicOplogEntry, PublicOplogEntryAttribution, PublicOplogEntryWithIndex,
-    PublicOplogPageEntry, PublicQueuedCardEvent, PublicSnapshotAssistedUpdateDetails,
-    PublicSnapshotData, PublicSpanAttributes, PublicSpanData, PublicSpanFinished, PublicSpanKind,
-    PublicSpanLink, PublicSpanOutcome, PublicSpanStarted, PublicToolInvocationOperation,
-    PublicTypedAgentConfigEntry, PublicUpdateDescription, QueuedCardEvent, RawSnapshotData,
-    SaveSnapshotParameters, SnapshotBasedUpdateParameters, StringAttributeValue, UpdateDescription,
-    UpdateFailureClass,
+    PublicAgentInvocationResult, PublicApplicationSnapshot, PublicAttribute, PublicAttributeValue,
+    PublicDurableFunctionType, PublicEntityCallMode, PublicEntityInvocation,
+    PublicEntityInvocationContext, PublicEntityInvocationOperation,
+    PublicFailedSnapshotAssistedUpdateDetails, PublicLocalSpanData, PublicOplogEntry,
+    PublicOplogEntryAttribution, PublicOplogEntryWithIndex, PublicOplogPageEntry,
+    PublicQueuedCardEvent, PublicRuntimeImage, PublicSnapshotAssistedUpdateDetails,
+    PublicSnapshotData, PublicSnapshotState, PublicSpanAttributes, PublicSpanData,
+    PublicSpanFinished, PublicSpanKind, PublicSpanLink, PublicSpanOutcome, PublicSpanStarted,
+    PublicToolInvocationOperation, PublicTypedAgentConfigEntry, PublicUpdateDescription,
+    QueuedCardEvent, RawSnapshotData, RuntimeImageBase, RuntimeImageBinding, RuntimeImageLink,
+    SaveSnapshotParameters, SnapshotBasedUpdateParameters, SnapshotState, StringAttributeValue,
+    UpdateDescription, UpdateFailureClass,
 };
 use crate::model::regions::OplogRegion;
 use crate::model::{
@@ -3103,9 +3105,11 @@ fn rolled_back_remote_transaction_serialization_poem_serde_equivalence() {
 fn oplog_page_entries_roundtrip_through_serde_and_protobuf() {
     let entry = PublicOplogEntry::Snapshot(SnapshotParams {
         timestamp: Timestamp::now_utc().rounded(),
-        data: PublicSnapshotData::Raw(RawSnapshotData {
-            data: vec![1, 2, 3, 4],
-            mime_type: "application/octet-stream".to_string(),
+        state: PublicSnapshotState::Application(PublicApplicationSnapshot {
+            data: PublicSnapshotData::Raw(RawSnapshotData {
+                data: vec![1, 2, 3, 4],
+                mime_type: "application/octet-stream".to_string(),
+            }),
         }),
         filesystem_snapshot: None,
         bootstrap: None,
@@ -3158,9 +3162,11 @@ fn public_oplog_entry_type_is_the_serialized_type_tag() {
 fn snapshot_raw_serialization_poem_serde_equivalence() {
     let entry = PublicOplogEntry::Snapshot(SnapshotParams {
         timestamp: Timestamp::now_utc().rounded(),
-        data: PublicSnapshotData::Raw(RawSnapshotData {
-            data: vec![1, 2, 3, 4],
-            mime_type: "application/octet-stream".to_string(),
+        state: PublicSnapshotState::Application(PublicApplicationSnapshot {
+            data: PublicSnapshotData::Raw(RawSnapshotData {
+                data: vec![1, 2, 3, 4],
+                mime_type: "application/octet-stream".to_string(),
+            }),
         }),
         filesystem_snapshot: None,
         bootstrap: None,
@@ -3176,8 +3182,10 @@ fn raw_snapshot_protobuf_roundtrip_preserves_active_cards() {
     let active_cards = vec![card.clone().into()];
     let entry = OplogEntry::Snapshot {
         timestamp: Timestamp::now_utc().rounded(),
-        data: OplogPayload::Inline(Box::new(vec![1, 2, 3, 4])),
-        mime_type: "application/octet-stream".to_string(),
+        state: SnapshotState::Application {
+            data: OplogPayload::Inline(Box::new(vec![1, 2, 3, 4])),
+            mime_type: "application/octet-stream".to_string(),
+        },
         active_cards,
         wallet_generation: 73,
         filesystem_snapshot: None,
@@ -3261,8 +3269,10 @@ fn raw_snapshot_with_filesystem_snapshot_roundtrips() {
     let name = FilesystemSnapshotName::periodic();
     let entry = OplogEntry::Snapshot {
         timestamp: Timestamp::now_utc().rounded(),
-        data: OplogPayload::Inline(Box::new(vec![1, 2, 3, 4])),
-        mime_type: "application/octet-stream".to_string(),
+        state: SnapshotState::Application {
+            data: OplogPayload::Inline(Box::new(vec![1, 2, 3, 4])),
+            mime_type: "application/octet-stream".to_string(),
+        },
         active_cards: Vec::new(),
         wallet_generation: 1,
         filesystem_snapshot: Some(name.clone()),
@@ -3300,6 +3310,89 @@ fn raw_snapshot_with_filesystem_snapshot_roundtrips() {
         entry.clone().try_into().unwrap();
     let decoded = OplogEntry::try_from(proto).unwrap();
     assert_eq!(snapshot_fields(&decoded), expected);
+}
+
+fn runtime_image_binding() -> RuntimeImageBinding {
+    RuntimeImageBinding {
+        component_revision: ComponentRevision::new(4).unwrap(),
+        wasm_hash: crate::base_model::diff::Hash::new(blake3::hash(b"component wasm")),
+        format_version: 3,
+    }
+}
+
+#[test]
+fn raw_runtime_image_snapshots_roundtrip_through_binary_and_protobuf() {
+    for base in [
+        RuntimeImageBase::Full(Empty {}),
+        RuntimeImageBase::Link(RuntimeImageLink {
+            base: OplogIndex::from_u64(11),
+        }),
+    ] {
+        let entry = OplogEntry::Snapshot {
+            timestamp: Timestamp::now_utc().rounded(),
+            state: SnapshotState::RuntimeImage {
+                payload: OplogPayload::SerializedInline {
+                    bytes: crate::serialization::serialize(&vec![9u8, 8, 7]).unwrap(),
+                    cached: None,
+                },
+                size: 3,
+                base,
+                binding: Box::new(runtime_image_binding()),
+                digest: Box::new(crate::base_model::diff::Hash::new(blake3::hash(&[9, 8, 7]))),
+            },
+            active_cards: Vec::new(),
+            wallet_generation: 2,
+            filesystem_snapshot: Some(FilesystemSnapshotName::periodic()),
+            bootstrap: None,
+        };
+        assert!(entry.is_hint());
+
+        let bytes = crate::serialization::serialize(&entry).unwrap();
+        assert_eq!(
+            crate::serialization::deserialize::<OplogEntry>(&bytes).unwrap(),
+            entry
+        );
+
+        let proto: golem_api_grpc::proto::golem::worker::RawOplogEntry =
+            entry.clone().try_into().unwrap();
+        assert_eq!(OplogEntry::try_from(proto).unwrap(), entry);
+    }
+}
+
+#[test]
+fn public_runtime_image_snapshot_roundtrips_and_has_no_raw_form() {
+    let entry = PublicOplogEntry::Snapshot(SnapshotParams {
+        timestamp: Timestamp::now_utc().rounded(),
+        state: PublicSnapshotState::RuntimeImage(PublicRuntimeImage {
+            binding: runtime_image_binding(),
+            base: RuntimeImageBase::Link(RuntimeImageLink {
+                base: OplogIndex::from_u64(11),
+            }),
+            size: 4096,
+            digest: crate::base_model::diff::Hash::new(blake3::hash(b"image bytes")),
+        }),
+        filesystem_snapshot: None,
+        bootstrap: None,
+    });
+
+    let json: serde_json::Value = serde_json::from_str(&entry.to_json_string()).unwrap();
+    assert_eq!(json["state"]["kind"], "RuntimeImage");
+    assert_eq!(json["state"]["base"]["type"], "Link");
+    assert_eq!(json["state"]["base"]["base"], 11);
+    assert_eq!(json["state"]["size"], 4096);
+    assert_eq!(
+        json["state"]["digest"],
+        blake3::hash(b"image bytes").to_hex().as_str()
+    );
+    assert_eq!(
+        serde_json::from_value::<PublicOplogEntry>(json).unwrap(),
+        entry
+    );
+
+    let proto: golem_api_grpc::proto::golem::worker::OplogEntry = entry.clone().try_into().unwrap();
+    assert_eq!(PublicOplogEntry::try_from(proto).unwrap(), entry);
+
+    assert!(super::OplogEnrichmentEntry::try_from(entry).is_err());
 }
 
 #[test]
@@ -3651,9 +3744,11 @@ fn invocation_cancel_entries_are_hints_and_roundtrip() {
 fn public_snapshot_with_filesystem_snapshot_roundtrips() {
     let entry = PublicOplogEntry::Snapshot(SnapshotParams {
         timestamp: Timestamp::now_utc().rounded(),
-        data: PublicSnapshotData::Raw(RawSnapshotData {
-            data: vec![1, 2, 3],
-            mime_type: "application/octet-stream".to_string(),
+        state: PublicSnapshotState::Application(PublicApplicationSnapshot {
+            data: PublicSnapshotData::Raw(RawSnapshotData {
+                data: vec![1, 2, 3],
+                mime_type: "application/octet-stream".to_string(),
+            }),
         }),
         filesystem_snapshot: Some(FilesystemSnapshotName::periodic().into()),
         bootstrap: Some(OplogRegion {
@@ -4148,8 +4243,10 @@ fn phase_five_public_card_oplog_entries_protobuf_roundtrip() {
 fn snapshot_json_serialization_poem_serde_equivalence() {
     let entry = PublicOplogEntry::Snapshot(SnapshotParams {
         timestamp: Timestamp::now_utc().rounded(),
-        data: PublicSnapshotData::Json(JsonSnapshotData {
-            data: serde_json::json!({"key": "value", "count": 42}),
+        state: PublicSnapshotState::Application(PublicApplicationSnapshot {
+            data: PublicSnapshotData::Json(JsonSnapshotData {
+                data: serde_json::json!({"key": "value", "count": 42}),
+            }),
         }),
         filesystem_snapshot: None,
         bootstrap: None,
@@ -4163,25 +4260,27 @@ fn snapshot_json_serialization_poem_serde_equivalence() {
 fn snapshot_multipart_serialization_poem_serde_equivalence() {
     let entry = PublicOplogEntry::Snapshot(SnapshotParams {
         timestamp: Timestamp::now_utc().rounded(),
-        data: PublicSnapshotData::Multipart(MultipartSnapshotData {
-            mime_type: "multipart/mixed; boundary=test-boundary".to_string(),
-            parts: vec![
-                MultipartSnapshotPart {
-                    name: "state".to_string(),
-                    content_type: "application/json".to_string(),
-                    data: MultipartPartData::Json(JsonSnapshotData {
-                        data: serde_json::json!({"version": 1, "properties": {"counter": 42}}),
-                    }),
-                },
-                MultipartSnapshotPart {
-                    name: "db:main".to_string(),
-                    content_type: "application/x-sqlite3".to_string(),
-                    data: MultipartPartData::Raw(RawSnapshotData {
-                        data: vec![0x53, 0x51, 0x4C, 0x69, 0x74, 0x65],
-                        mime_type: "application/x-sqlite3".to_string(),
-                    }),
-                },
-            ],
+        state: PublicSnapshotState::Application(PublicApplicationSnapshot {
+            data: PublicSnapshotData::Multipart(MultipartSnapshotData {
+                mime_type: "multipart/mixed; boundary=test-boundary".to_string(),
+                parts: vec![
+                    MultipartSnapshotPart {
+                        name: "state".to_string(),
+                        content_type: "application/json".to_string(),
+                        data: MultipartPartData::Json(JsonSnapshotData {
+                            data: serde_json::json!({"version": 1, "properties": {"counter": 42}}),
+                        }),
+                    },
+                    MultipartSnapshotPart {
+                        name: "db:main".to_string(),
+                        content_type: "application/x-sqlite3".to_string(),
+                        data: MultipartPartData::Raw(RawSnapshotData {
+                            data: vec![0x53, 0x51, 0x4C, 0x69, 0x74, 0x65],
+                            mime_type: "application/x-sqlite3".to_string(),
+                        }),
+                    },
+                ],
+            }),
         }),
         filesystem_snapshot: None,
         bootstrap: None,

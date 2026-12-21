@@ -319,26 +319,42 @@ before (value) { let mut value = value; value.redact_host_managed_values_for_ext
     } }
     Snapshot { override (PublicOplogEntry::Snapshot(SnapshotParams {
                     timestamp,
-                    data,
+                    state,
                     filesystem_snapshot,
                     bootstrap,
                 })) => Ok({
-                    let (snapshot_bytes, mime_type) = match data {
-                        PublicSnapshotData::Raw(RawSnapshotData { data, mime_type }) => {
-                            (data, mime_type)
+                    let state = match state {
+                        PublicSnapshotState::Application(PublicApplicationSnapshot { data }) => {
+                            let (snapshot_bytes, mime_type) = match data {
+                                PublicSnapshotData::Raw(RawSnapshotData { data, mime_type }) => {
+                                    (data, mime_type)
+                                }
+                                PublicSnapshotData::Json(JsonSnapshotData { data }) => (
+                                    serde_json::to_vec(&data).unwrap_or_default(),
+                                    "application/json".to_string(),
+                                ),
+                                PublicSnapshotData::Multipart(multipart) => multipart_to_raw(multipart),
+                            };
+                            oplog::SnapshotState::Application(oplog::SnapshotData {
+                                data: snapshot_bytes,
+                                mime_type,
+                            })
                         }
-                        PublicSnapshotData::Json(JsonSnapshotData { data }) => (
-                            serde_json::to_vec(&data).unwrap_or_default(),
-                            "application/json".to_string(),
-                        ),
-                        PublicSnapshotData::Multipart(multipart) => multipart_to_raw(multipart),
+                        PublicSnapshotState::RuntimeImage(PublicRuntimeImage {
+                            binding,
+                            base,
+                            size,
+                            digest,
+                        }) => oplog::SnapshotState::RuntimeImage(oplog::RuntimeImageDescription {
+                            binding: runtime_image_binding_to_wit(binding),
+                            base: runtime_image_base_to_wit(base),
+                            size,
+                            digest: hash_to_wit(digest),
+                        }),
                     };
                     Self::Snapshot(oplog::SnapshotParameters {
                         timestamp: timestamp_to_instant(timestamp),
-                        data: oplog::SnapshotData {
-                            data: snapshot_bytes,
-                            mime_type,
-                        },
+                        state,
                         filesystem_snapshot,
                         bootstrap: bootstrap.map(oplog_region_to_wit),
                     })

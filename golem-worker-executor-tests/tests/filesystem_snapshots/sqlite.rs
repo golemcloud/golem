@@ -102,7 +102,10 @@ async fn ts_sqlite_snapshot_keeps_in_memory_databases_and_restores_file_database
             .iter()
             .rev()
             .find_map(|entry| match &entry.entry {
-                PublicOplogEntry::Snapshot(snapshot) => Some(snapshot.data.clone()),
+                PublicOplogEntry::Snapshot(SnapshotParams {
+                    state: PublicSnapshotState::Application(application),
+                    ..
+                }) => Some(application.data.clone()),
                 _ => None,
             })
             .ok_or_else(|| anyhow!("no snapshot record before the restart"))?;
@@ -276,7 +279,10 @@ async fn effect_sqlite_snapshots_restore_files_and_replay_the_suffix_in_both_mod
                 .iter()
                 .rev()
                 .find_map(|entry| match &entry.entry {
-                    PublicOplogEntry::Snapshot(snapshot) => Some(&snapshot.data),
+                    PublicOplogEntry::Snapshot(SnapshotParams {
+                        state: PublicSnapshotState::Application(application),
+                        ..
+                    }) => Some(&application.data),
                     _ => None,
                 })
                 .ok_or_else(|| anyhow!("no Effect snapshot"))?;

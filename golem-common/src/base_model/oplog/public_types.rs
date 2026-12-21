@@ -1405,6 +1405,94 @@ pub enum PublicSnapshotData {
     Multipart(MultipartSnapshotData),
 }
 
+/// What a `Snapshot` entry holds, as oplog queries show it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "full", derive(poem_openapi::Union))]
+#[cfg_attr(feature = "full", oai(discriminator_name = "kind", one_of = true))]
+#[serde(tag = "kind")]
+pub enum PublicSnapshotState {
+    /// The state that the agent's `save-snapshot` hook returned.
+    Application(PublicApplicationSnapshot),
+    /// An image of the agent's Wasm runtime state. Queries show its description, never its
+    /// bytes.
+    RuntimeImage(PublicRuntimeImage),
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq, Deserialize)]
+#[cfg_attr(feature = "full", derive(poem_openapi::Object))]
+#[cfg_attr(feature = "full", oai(rename_all = "camelCase"))]
+#[serde(rename_all = "camelCase")]
+pub struct PublicApplicationSnapshot {
+    pub data: PublicSnapshotData,
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq, Deserialize)]
+#[cfg_attr(feature = "full", derive(poem_openapi::Object))]
+#[cfg_attr(feature = "full", oai(rename_all = "camelCase"))]
+#[serde(rename_all = "camelCase")]
+pub struct PublicRuntimeImage {
+    pub binding: RuntimeImageBinding,
+    pub base: RuntimeImageBase,
+    /// The size of the stored image payload, in bytes.
+    pub size: u64,
+    /// The BLAKE3 hash of the image bytes in the payload.
+    pub digest: crate::base_model::diff::Hash,
+}
+
+/// What a runtime image belongs to: an image restores only into the same component revision
+/// and Wasm, with a decoder of the same image format.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq, Deserialize)]
+#[cfg_attr(
+    feature = "full",
+    derive(poem_openapi::Object, desert_rust::BinaryCodec)
+)]
+#[cfg_attr(feature = "full", desert(evolution()))]
+#[cfg_attr(feature = "full", oai(rename_all = "camelCase"))]
+#[serde(rename_all = "camelCase")]
+pub struct RuntimeImageBinding {
+    pub component_revision: ComponentRevision,
+    pub wasm_hash: crate::base_model::diff::Hash,
+    pub format_version: u32,
+}
+
+/// What a runtime image is stored against: a full image stands alone, and a link holds the
+/// changes since the image of the `Snapshot` entry at `base`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(
+    feature = "full",
+    derive(poem_openapi::Union, desert_rust::BinaryCodec)
+)]
+#[cfg_attr(feature = "full", oai(discriminator_name = "type", one_of = true))]
+#[cfg_attr(feature = "full", desert(evolution()))]
+#[serde(tag = "type")]
+pub enum RuntimeImageBase {
+    Full(Empty),
+    Link(RuntimeImageLink),
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq, Eq, Deserialize)]
+#[cfg_attr(
+    feature = "full",
+    derive(poem_openapi::Object, desert_rust::BinaryCodec)
+)]
+#[cfg_attr(feature = "full", desert(evolution()))]
+#[cfg_attr(feature = "full", oai(rename_all = "camelCase"))]
+#[serde(rename_all = "camelCase")]
+pub struct RuntimeImageLink {
+    /// The index of the `Snapshot` entry that holds the base image.
+    pub base: OplogIndex,
+}
+
+impl RuntimeImageBase {
+    /// The index of the base image of a link; `None` for a full image.
+    pub fn link_base(&self) -> Option<OplogIndex> {
+        match self {
+            Self::Full(_) => None,
+            Self::Link(link) => Some(link.base),
+        }
+    }
+}
+
 /// API-facing counter state for a retry policy.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "full", derive(poem_openapi::Object))]

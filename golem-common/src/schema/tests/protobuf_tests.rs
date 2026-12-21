@@ -208,6 +208,32 @@ fn agent_type_schema_proto_round_trip() {
     }
 }
 
+#[test]
+fn agent_type_schema_proto_round_trip_keeps_snapshotting() {
+    use crate::base_model::agent::{
+        EnabledSnapshotting, SnapshotKind, SnapshottingConfig, SnapshottingPeriodic,
+    };
+    let trigger = SnapshottingConfig::Periodic(SnapshottingPeriodic {
+        duration_nanos: 5_000_000_000,
+    });
+    for kind in [
+        None,
+        Some(SnapshotKind::Application),
+        Some(SnapshotKind::RuntimeImage),
+    ] {
+        let schema = AgentTypeSchema {
+            snapshotting: Snapshotting::Enabled(EnabledSnapshotting {
+                trigger: trigger.clone(),
+                kind,
+            }),
+            ..sample_agent_type_schema()
+        };
+        let proto: golem_api_grpc::proto::golem::schema::AgentTypeSchema = schema.clone().into();
+        let back: AgentTypeSchema = proto.try_into().expect("decode");
+        assert_eq!(schema, back);
+    }
+}
+
 fn sample_registered_agent_type_schema() -> RegisteredAgentTypeSchema {
     RegisteredAgentTypeSchema {
         agent_type: sample_agent_type_schema(),

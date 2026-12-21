@@ -1290,8 +1290,10 @@ mod tests {
                 if (n + 1) % cadence == 0 {
                     entries.push(OplogEntry::Snapshot {
                         timestamp: Timestamp::now_utc(),
-                        data: OplogPayload::Inline(Box::new(vec![42])),
-                        mime_type: "application/octet-stream".into(),
+                        state: golem_common::model::oplog::SnapshotState::Application {
+                            data: OplogPayload::Inline(Box::new(vec![42])),
+                            mime_type: "application/octet-stream".into(),
+                        },
                         active_cards: vec![],
                         wallet_generation: 0,
                         filesystem_snapshot: None,

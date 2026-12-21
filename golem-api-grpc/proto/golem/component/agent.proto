@@ -112,8 +112,20 @@ enum SystemVariable {
 message Snapshotting {
   oneof value {
     golem.common.Empty disabled = 1;
-    SnapshottingConfig enabled = 2;
+    EnabledSnapshotting enabled = 2;
   }
+}
+
+message EnabledSnapshotting {
+  SnapshottingConfig trigger = 1;
+  // Absent means the server default.
+  optional SnapshotKind kind = 2;
+}
+
+enum SnapshotKind {
+  SNAPSHOT_KIND_UNSPECIFIED = 0;
+  SNAPSHOT_KIND_APPLICATION = 1;
+  SNAPSHOT_KIND_RUNTIME_IMAGE = 2;
 }
 
 message SnapshottingConfig {

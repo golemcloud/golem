@@ -283,6 +283,10 @@ where
                     reference_index: idx,
                 },
             )),
+            // A runtime image link references the earlier `Snapshot` that holds its base. A cut
+            // that keeps the link but not its base is allowed: the link's image becomes
+            // unusable, and a start treats it as a miss.
+            OplogEntry::Snapshot { .. } => None,
             // Keep this exhaustive: every new entry that can reference an earlier opening entry
             // must be considered before it is allowed across a fork/snapshot cut point.
             OplogEntry::AwaitedRpc { .. }
@@ -322,7 +326,6 @@ where
             | OplogEntry::SimulatedCrash { .. }
             | OplogEntry::ResumeRequested { .. }
             | OplogEntry::CancelPendingInvocation { .. }
-            | OplogEntry::Snapshot { .. }
             | OplogEntry::SnapshotConfirmed { .. }
             | OplogEntry::PeriodicSnapshotRejections { .. }
             | OplogEntry::SpanClosed { .. }

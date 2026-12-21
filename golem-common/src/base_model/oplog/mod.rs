@@ -703,8 +703,7 @@ oplog_entry! {
         wit_raw_type: "raw-snapshot-parameters"
         wit_public_type: "snapshot-parameters"
         raw {
-            data: payload::OplogPayload<Vec<u8>>,
-            mime_type: String,
+            state: SnapshotState,
             active_cards: Vec<StoredCard>,
             wallet_generation: u64,
             /// The filesystem snapshot that the executor captured with this application
@@ -718,7 +717,7 @@ oplog_entry! {
             bootstrap: Option<OplogRegion>,
         }
         public {
-            data: PublicSnapshotData,
+            state: PublicSnapshotState,
             filesystem_snapshot: Option<String>,
             bootstrap: Option<OplogRegion>,
         }

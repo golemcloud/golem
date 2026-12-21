@@ -2766,8 +2766,10 @@ async fn selected_snapshot_leaves_only_post_snapshot_invocation_pin_for_root() {
         invocation_started(pin.clone()),
         OplogEntry::Snapshot {
             timestamp: Timestamp::now_utc(),
-            data: OplogPayload::Inline(Box::new(Vec::new())),
-            mime_type: "application/octet-stream".to_string(),
+            state: golem_common::model::oplog::SnapshotState::Application {
+                data: OplogPayload::Inline(Box::new(Vec::new())),
+                mime_type: "application/octet-stream".to_string(),
+            },
             active_cards: Vec::new(),
             wallet_generation: 7,
             filesystem_snapshot: None,
@@ -15924,8 +15926,10 @@ async fn owner_wallet_selected_snapshot_excludes_earlier_effects_and_preserves_e
         OplogEntry::card_installed(None, None, Box::new(before.clone()), 1),
         OplogEntry::Snapshot {
             timestamp: Timestamp::now_utc(),
-            data: OplogPayload::Inline(Box::new(Vec::new())),
-            mime_type: "application/octet-stream".to_string(),
+            state: golem_common::model::oplog::SnapshotState::Application {
+                data: OplogPayload::Inline(Box::new(Vec::new())),
+                mime_type: "application/octet-stream".to_string(),
+            },
             active_cards: vec![selected.clone()],
             wallet_generation: 7,
             filesystem_snapshot: None,

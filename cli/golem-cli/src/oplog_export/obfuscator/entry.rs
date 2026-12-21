@@ -40,8 +40,8 @@ use golem_common::model::oplog::{
     PublicOplogEntryAttribution, PublicOplogEntryWithIndex, PublicQueuedCardEvent,
     PublicQueuedCardEventCard, PublicQueuedCardEventTransfer,
     PublicQueuedCardEventTransferReceived, PublicRetryPolicyState,
-    PublicSnapshotAssistedUpdateDetails, PublicSnapshotData, PublicSpanAttributes,
-    PublicSpanFinished, PublicSpanStarted, PublicToolInvocationOperation,
+    PublicSnapshotAssistedUpdateDetails, PublicSnapshotData, PublicSnapshotState,
+    PublicSpanAttributes, PublicSpanFinished, PublicSpanStarted, PublicToolInvocationOperation,
     PublicTypedAgentConfigEntry, PublicUpdateDescription, ReplayDivergence, ReplayStart,
     ReplayStep, SaveSnapshotParameters, SaveSnapshotResultParameters, WebhookDeliveryParameters,
 };
@@ -343,6 +343,38 @@ fn snapshot_size(data: &PublicSnapshotData) -> (u64, Option<String>) {
                 .map(|part| part_size(&part.data))
                 .sum(),
             Some(multipart.mime_type.clone()),
+        ),
+    }
+}
+
+/// The state of a snapshot entry. Application snapshot data is removed; its case, size and MIME
+/// type stay. A runtime image description holds no bytes and stays whole.
+fn snapshot_state(state: &PublicSnapshotState) -> ReportNode {
+    match state {
+        PublicSnapshotState::Application(application) => kept_case(
+            CaseKind::Variant,
+            None,
+            "Application",
+            None,
+            Some(
+                Fields::new()
+                    .add("data", removed_snapshot(&application.data))
+                    .build(),
+            ),
+        ),
+        PublicSnapshotState::RuntimeImage(image) => kept_case(
+            CaseKind::Variant,
+            None,
+            "RuntimeImage",
+            None,
+            Some(
+                Fields::new()
+                    .add("binding", kept(&image.binding))
+                    .add("base", kept(&image.base))
+                    .add("size", number(image.size))
+                    .add("digest", kept(&image.digest))
+                    .build(),
+            ),
         ),
     }
 }
@@ -1622,11 +1654,11 @@ impl Walker<'_, '_> {
             }) => Fields::new().add("beginIndex", idx(begin_index)).build(),
             PublicOplogEntry::Snapshot(SnapshotParams {
                 timestamp: _,
-                data,
+                state,
                 filesystem_snapshot,
                 bootstrap,
             }) => Fields::new()
-                .add("data", removed_snapshot(data))
+                .add("state", snapshot_state(state))
                 .opt(
                     "filesystemSnapshot",
                     filesystem_snapshot.as_ref().map(|s| self.tok(s)),

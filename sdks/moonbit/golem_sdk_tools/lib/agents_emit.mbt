@@ -61,16 +61,24 @@ fn mode_str(mode : AgentMode) -> String {
 }
 
 ///|
+/// Renders an enabled `@common.Snapshotting` value with the given trigger and
+/// the server's default snapshot kind.
+fn enabled_snapshotting_str(trigger : String) -> String {
+  "@common.Snapshotting::Enabled({ trigger: \{trigger}, kind: None })"
+}
+
+///|
 /// Renders the `@common.Snapshotting` value for an agent.
 fn snapshotting_str(s : AgentSnapshotting) -> String {
   match s {
     Disabled => "@common.Snapshotting::Disabled"
-    Default =>
-      "@common.Snapshotting::Enabled(@common.SnapshottingConfig::Default)"
+    Default => enabled_snapshotting_str("@common.SnapshottingConfig::Default")
     Periodic(n) =>
-      "@common.Snapshotting::Enabled(@common.SnapshottingConfig::Periodic(\{n}UL))"
+      enabled_snapshotting_str("@common.SnapshottingConfig::Periodic(\{n}UL)")
     EveryNInvocation(n) =>
-      "@common.Snapshotting::Enabled(@common.SnapshottingConfig::EveryNInvocation(\{n}U))"
+      enabled_snapshotting_str(
+        "@common.SnapshottingConfig::EveryNInvocation(\{n}U)",
+      )
   }
 }
 
