@@ -98,6 +98,14 @@ impl QuotaReplayState {
         self.tokens.retain(|_, token| token.strong_count() > 0);
     }
 
+    /// Prunes the dropped tokens when replay publishes live, and releases the table space that
+    /// the replayed history needed. Later registrations prune without shrinking.
+    pub fn publish_live(&mut self) {
+        self.prune_dropped();
+        self.tokens.shrink_to_fit();
+        self.pending.shrink_to_fit();
+    }
+
     pub fn apply(&mut self, credit: ReplayedQuotaCredit) -> Result<(), WorkerExecutorError> {
         let Some(id) = credit.token else {
             return Ok(());
@@ -343,6 +351,12 @@ mod tests {
                 .unwrap();
         }
         state.register(token_id(4), &kept, false).unwrap();
+        // A long replayed history of tokens that the guest dropped.
+        for created_at in 100..10_100 {
+            state
+                .register(token_id(created_at), &token(), false)
+                .unwrap();
+        }
 
         // During replay a dropped token stays registered, so its later credit is ignored.
         state
@@ -358,11 +372,16 @@ mod tests {
             "the credit of a dropped token does not wait for a registration"
         );
 
-        state.prune_dropped();
+        state.publish_live();
         assert_eq!(
             state.tokens.keys().copied().collect::<Vec<_>>(),
             vec![token_id(4)],
             "once live, the registry keeps only the tokens that are still held"
+        );
+        assert!(
+            state.tokens.capacity() < 100,
+            "publishing live releases the table that the replayed history needed, not {}",
+            state.tokens.capacity()
         );
     }
 }
