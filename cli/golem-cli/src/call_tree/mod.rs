@@ -175,7 +175,8 @@ pub struct CallTreeWalk<'a, C: WorkerClient> {
 
 /// What a step needs to read a node.
 enum Target {
-    Invocation(OwnedInvocationId),
+    /// The root of a walk down, with the fingerprint of its agent when the climb read it.
+    Invocation(OwnedInvocationId, Option<AgentFingerprint>),
     Awaited(AgentCall),
     /// A trigger or a schedule whose `End` records the callee's invocation ID.
     Accepted(OwnedInvocationId, AgentCall),
@@ -303,7 +304,7 @@ struct Link {
 
 impl<C: WorkerClient> CallTreeWalk<'_, C> {
     pub async fn walk(&self, root: &OwnedInvocationId) -> anyhow::Result<CallTree> {
-        Ok(self.walk_down(root, &mut Path::default()).await?.0)
+        Ok(self.walk_down(root, None, &mut Path::default()).await?.0)
     }
 
     /// The whole call tree of `traced`: the climb follows the parent of each invocation up to the
@@ -314,6 +315,8 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
         let mut path = vec![];
         let mut current = traced.clone();
         let mut at_limit = false;
+        // The fingerprint of the agent of `current` that the climb read.
+        let mut fingerprint = None;
         let stop = loop {
             let link = match self.climb_step(&current).await? {
                 Ok(link) => link,
@@ -324,12 +327,14 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
                         reason,
                     };
                     // `current` stays the root when the walk read none of its oplog.
-                    if let Some((child, _, _)) = path.pop() {
+                    if let Some((child, child_fingerprint, _)) = path.pop() {
                         current = child;
+                        fingerprint = Some(child_fingerprint);
                     }
                     break Some(stop);
                 }
             };
+            fingerprint = Some(link.fingerprint);
             let parent = match link.parent {
                 None => break None,
                 Some(ParentInvocation::AgentWork(agent_id)) => {
@@ -370,7 +375,9 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
             slots: vec![],
             traced: Some(traced.clone()),
         };
-        let (mut tree, edge_stop) = self.walk_down_through_path(current, &mut path).await?;
+        let (mut tree, edge_stop) = self
+            .walk_down_through_path(current, fingerprint, &mut path)
+            .await?;
         // A walk down again from below the climb's stop leaves the nodes of the climb out.
         if edge_stop.is_none() {
             tree.complete &= !at_limit;
@@ -386,15 +393,17 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
     async fn walk_down_through_path(
         &self,
         mut root: OwnedInvocationId,
+        mut fingerprint: Option<AgentFingerprint>,
         path: &mut Path,
     ) -> anyhow::Result<(CallTree, Option<CallTreeStop>)> {
         let mut stop = None;
         loop {
-            let (tree, next) = self.walk_down(&root, path).await?;
+            let (tree, next) = self.walk_down(&root, fingerprint, path).await?;
             let Some((step, edge_stop)) = next else {
                 return Ok((tree, stop));
             };
             root = path.steps[step].0.clone();
+            fingerprint = Some(path.steps[step].1);
             path.steps.truncate(step);
             stop = Some(edge_stop);
         }
@@ -405,6 +414,7 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
     async fn walk_down(
         &self,
         root: &OwnedInvocationId,
+        fingerprint: Option<AgentFingerprint>,
         path: &mut Path,
     ) -> anyhow::Result<(CallTree, Option<(usize, CallTreeStop)>)> {
         path.slots = vec![None; path.steps.len()];
@@ -414,7 +424,7 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
         root_node.traced = path.traced.as_ref() == Some(root);
         let mut slots = vec![Slot {
             node: root_node,
-            target: Target::Invocation(root.clone()),
+            target: Target::Invocation(root.clone(), fingerprint),
             parent: 0,
             children: vec![],
             truncated: false,
@@ -513,7 +523,12 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
         // trigger or a schedule is `not-started` only when its recorded ID derives from the
         // current fingerprint.
         let (invocation_id, derived, earlier_incarnation) = match &slots[index].target {
-            Target::Invocation(invocation_id) => (invocation_id.clone(), false, false),
+            // The climb read the root in the incarnation of this fingerprint.
+            Target::Invocation(invocation_id, climbed) => (
+                invocation_id.clone(),
+                false,
+                climbed.is_some_and(|climbed| climbed.0 != fingerprint.0),
+            ),
             Target::Awaited(call) => (call.awaited_invocation_id(fingerprint), true, false),
             Target::Accepted(invocation_id, call) => (
                 invocation_id.clone(),
