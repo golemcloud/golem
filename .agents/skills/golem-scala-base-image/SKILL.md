@@ -43,12 +43,13 @@ The current pipeline uses:
 
 - Rust stable with `wasm32-wasip2`
 - Preview 3 (`wasm-rquickjs --target wasi-p3`)
-- `wasm-rquickjs-cli` **0.5.7**, matching `wasm-rquickjs-version` in `.github/actions/setup-main-validation/action.yml`
+- `wasm-rquickjs-cli` built from the Git revision in `wasm-rquickjs-version` in `.github/actions/setup-main-validation/action.yml`
 - ordinary `cargo build --target wasm32-wasip2 --release` on generated wrapper crates; it does not use `cargo-component`
 
 ```bash
 rustup target add wasm32-wasip2
-cargo install --locked wasm-rquickjs-cli@0.5.7
+# <REVISION> is `wasm-rquickjs-version` in .github/actions/setup-main-validation/action.yml
+cargo install --locked --git https://github.com/golemcloud/wasm-rquickjs --rev <REVISION> wasm-rquickjs-cli
 
 # Repository root
 cargo make wit

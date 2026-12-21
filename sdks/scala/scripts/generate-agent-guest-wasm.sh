@@ -33,7 +33,7 @@ set -euo pipefail
 sdk_root="$(cd "$(dirname "$0")/.." && pwd)"
 
 if ! command -v wasm-rquickjs &>/dev/null; then
-  echo "[agent-guest] ERROR: wasm-rquickjs not found. Install it with: cargo install wasm-rquickjs-cli" >&2
+  echo "[agent-guest] ERROR: wasm-rquickjs not found. Install it with: cargo install --locked --git https://github.com/golemcloud/wasm-rquickjs --rev <REVISION> wasm-rquickjs-cli, where <REVISION> is wasm-rquickjs-version in .github/actions/setup-main-validation/action.yml" >&2
   exit 1
 fi
 
