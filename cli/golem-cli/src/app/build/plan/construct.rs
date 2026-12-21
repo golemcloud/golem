@@ -265,7 +265,7 @@ fn plan_stage(
                 let (directory, inputs, outputs) = match &preparation {
                     CommonDependencies::Npm(root) => (
                         root,
-                        vec!["package.json", "package-lock.json"],
+                        vec!["package.json", "package-lock.json", ".npmrc"],
                         vec!["node_modules", "package-lock.json"],
                     ),
                     CommonDependencies::Moon(root) => {

@@ -163,11 +163,53 @@ async fn install_url_pins_digest_and_cold_build_rejects_replacement() {
         fs::remove_dir_all(&cache).unwrap();
     }
     let manifest = fs::read(root.join("golem.yaml")).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        fs::create_dir_all(&cache).unwrap();
+        fs::set_permissions(&cache, fs::Permissions::from_mode(0o555)).unwrap();
+        let result = run_cli(root, &["build", "--step", "check"]).await;
+        fs::set_permissions(&cache, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(!result.status.success());
+        assert!(String::from_utf8_lossy(&result.stderr).contains("Can't open operation lock"));
+        assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(fs::read(root.join("golem.yaml")).unwrap(), manifest);
+        assert_eq!(fs::read(root.join("golem.lock")).unwrap(), lock);
+        assert!(!root.join("golem-temp/package-unpack").exists());
+    }
     cli(root, &["build", "--step", "check"]).await;
     assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 2);
     assert_eq!(fs::read(root.join("golem.yaml")).unwrap(), manifest);
     assert_eq!(fs::read(root.join("golem.lock")).unwrap(), lock);
     assert!(!root.join("golem-temp/package-unpack").exists());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let entries = fs::read_dir(&cache)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect::<Vec<_>>();
+        for entry in &entries {
+            fs::set_permissions(entry, fs::Permissions::from_mode(0o444)).unwrap();
+        }
+        fs::set_permissions(&cache, fs::Permissions::from_mode(0o555)).unwrap();
+        let result = run_cli(root, &["build", "--step", "check"]).await;
+        fs::set_permissions(&cache, fs::Permissions::from_mode(0o755)).unwrap();
+        for entry in &entries {
+            fs::set_permissions(entry, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(fs::read(root.join("golem.yaml")).unwrap(), manifest);
+        assert_eq!(fs::read(root.join("golem.lock")).unwrap(), lock);
+        assert!(!root.join("golem-temp/package-unpack").exists());
+    }
     assert_eq!(cli(root, &["build"]).await["built"], true);
     assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 2);
 
@@ -544,6 +586,25 @@ async fn install_file_package_builds_without_instantiating_and_keeps_lock_read_o
         } else {
             vec!["install", &source]
         };
+        if name == "traps" {
+            let without_environment = format!(
+                "manifestVersion: {}\napp: installer\n",
+                versions::sdk::MANIFEST
+            );
+            fs::write(root.join("golem.yaml"), &without_environment).unwrap();
+            assert_cli_error(
+                &invocation_dir,
+                &args,
+                "At least one environment has to be defined!",
+            )
+            .await;
+            assert_eq!(
+                fs::read_to_string(root.join("golem.yaml")).unwrap(),
+                without_environment
+            );
+            assert!(!root.join("golem.lock").exists());
+            fs::write(root.join("golem.yaml"), &manifest).unwrap();
+        }
         let result = run_cli(&invocation_dir, &args).await;
         assert!(
             result.status.success(),

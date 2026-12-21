@@ -766,9 +766,7 @@ fn bridge_only_build_rejects_missing_middleware_before_metadata_writes() {
     let mut manifest = serde_json::json!({
         "manifestVersion": "2.0.0", "app": "middleware-admission",
         "componentTemplates": {"local-rust": {"guestLanguage": "rust"}},
-        "environments": {"local": {"server": "local", "tools": {
-            "tool-x": {"middleware": [{"name": "layer-x"}]}
-        }}},
+        "environments": {"local": {"server": "local"}},
         "components": {
             "app:consumer": {
                 "templates": "local-rust", "componentWasm": "consumer.wasm",
@@ -778,7 +776,7 @@ fn bridge_only_build_rejects_missing_middleware_before_metadata_writes() {
             "app:middleware": {"componentWasm": "missing-middleware.wasm"}
         },
         "tools": {
-            "tool-x": {},
+            "tool-x": {"middleware": [{"name": "layer-x"}]},
             "middleware": {"layer-x": {"component": "app:middleware"}}
         }
     });
@@ -2113,6 +2111,95 @@ fs.appendFileSync('trace', 'X');
 }
 
 #[test]
+fn npm_configuration_changes_match_clean_dependency_preparation() {
+    let project = tempfile::tempdir().unwrap();
+    let config = tempfile::tempdir().unwrap();
+    let root = project.path();
+    std::fs::write(root.join("golem.yaml"),
+        "manifestVersion: 2.0.0\napp: npm-configuration\nenvironments:\n  local: {server: local}\ncomponents:\n  app:main:\n    componentWasm: component.wasm\n    build:\n      - command: node build.cjs\n        sources: [build.cjs, seed.wasm]\n        targets: [component.wasm, dependency.txt]\n"
+    ).unwrap();
+    std::fs::write(
+        root.join("package.json"),
+        r#"{"name":"npm-configuration","version":"1.0.0","private":true,"devDependencies":{"local-dev":"file:./local-dev"}}"#,
+    )
+    .unwrap();
+    std::fs::create_dir(root.join("local-dev")).unwrap();
+    std::fs::write(
+        root.join("local-dev/package.json"),
+        r#"{"name":"local-dev","version":"1.0.0"}"#,
+    )
+    .unwrap();
+    std::fs::write(root.join("build.cjs"),
+        "const fs = require('node:fs'); fs.copyFileSync('seed.wasm', 'component.wasm'); fs.writeFileSync('dependency.txt', String(fs.existsSync('node_modules/local-dev/package.json'))); fs.appendFileSync('trace', 'X');"
+    ).unwrap();
+    let seed = wat::parse_str(include_str!(
+        "../../../test-components/size-analysis/retention.wat"
+    ))
+    .unwrap();
+    std::fs::write(root.join("seed.wasm"), &seed).unwrap();
+    let build = || {
+        let result = cli_command()
+            .current_dir(root)
+            .arg("--config-dir")
+            .arg(config.path())
+            .args(["--yes", "build", "--step", "build"])
+            .env("NPM_CONFIG_OFFLINE", "true")
+            .env("NPM_CONFIG_AUDIT", "false")
+            .env("NPM_CONFIG_FUND", "false")
+            .env("NPM_CONFIG_USERCONFIG", root.join("no-user-npmrc"))
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    };
+    let mut expected_runs = 0;
+    for (npmrc, expected_dependency) in [
+        (None, "true"),
+        (Some(""), "true"),
+        (Some("omit=dev\n"), "false"),
+        (Some("include=dev\n"), "true"),
+        (Some("omit=dev\n"), "false"),
+        (None, "true"),
+    ] {
+        match npmrc {
+            Some(contents) => std::fs::write(root.join(".npmrc"), contents).unwrap(),
+            None if root.join(".npmrc").exists() => {
+                std::fs::remove_file(root.join(".npmrc")).unwrap();
+            }
+            None => {}
+        }
+        build();
+        expected_runs += 1;
+        let warm = std::fs::read_to_string(root.join("dependency.txt")).unwrap();
+        assert_eq!(warm, expected_dependency, "configuration {npmrc:?}");
+        assert_eq!(std::fs::read(root.join("component.wasm")).unwrap(), seed);
+        assert_eq!(
+            std::fs::read_to_string(root.join("trace")).unwrap(),
+            "X".repeat(expected_runs),
+            "configuration {npmrc:?} must invalidate the command"
+        );
+        build();
+        assert_eq!(
+            std::fs::read_to_string(root.join("trace")).unwrap(),
+            "X".repeat(expected_runs),
+            "unchanged configuration {npmrc:?} must keep the command up to date"
+        );
+        std::fs::remove_dir_all(root.join("node_modules")).unwrap();
+        std::fs::remove_file(root.join("component.wasm")).unwrap();
+        build();
+        expected_runs += 1;
+        assert_eq!(
+            std::fs::read_to_string(root.join("dependency.txt")).unwrap(),
+            warm,
+            "warm and clean dependency preparation must agree for {npmrc:?}"
+        );
+    }
+}
+
+#[test]
 async fn command_requirements_keep_preparations_scoped_to_each_command() {
     use clap::Parser;
     use golem_cli::app::build::plan::{BuildOperation, BuildRequirement, CommonDependencies};
@@ -2174,6 +2261,20 @@ components:
     let before = snapshot(root);
     let plan = inspect_build_requirements(&build).await.unwrap();
     let stage = plan.stage(&"app:main".parse().unwrap()).unwrap();
+    let npm = stage
+        .actions
+        .iter()
+        .find(|action| {
+            matches!(
+                &action.operation,
+                BuildOperation::Dependencies(CommonDependencies::Npm(_))
+            )
+        })
+        .unwrap();
+    assert_eq!(
+        npm.inputs,
+        ["package.json", "package-lock.json", ".npmrc"].map(|input| root.join(input))
+    );
     let commands = stage
         .actions
         .iter()

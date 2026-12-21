@@ -435,8 +435,8 @@ async fn remote_release_bridge_automatically_reconciles_its_environment_grant(
 
     let mut oversized: serde_json::Value = serde_yaml::from_str(&consumer_manifest)?;
     for index in 0..=golem_cli::app::build::plan::BuildPlanLimits::default().edges {
-        oversized["environments"][consumer_environment.name.0.as_str()]["tools"]
-            [format!("unused-{index}")] = serde_json::json!({"middleware": ["audit"]});
+        oversized["tools"][format!("unused-{index}")] =
+            serde_json::json!({"middleware": ["audit"]});
     }
     fs::write_str(
         ctx.cwd_path_join("golem.yaml"),

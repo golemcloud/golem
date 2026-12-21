@@ -13,7 +13,8 @@
 // limitations under the License.
 
 use super::{BuildEffect, BuildPlanLimits, BuildStage};
-use crate::app::context::{BuildContext, ResolvedEnvironmentTools};
+use crate::app::build::gen_bridge::component_tool_declarations;
+use crate::app::context::{ApplicationContext, BuildContext, ResolvedEnvironmentTools};
 use crate::model::app::{ComponentDependency, EnvironmentToolBridgeRequests, SubjectSource};
 use crate::model::cascade::property::tool_bindings::ToolBindingState;
 use anyhow::ensure;
@@ -215,6 +216,7 @@ impl BridgeDependencyPlan {
 
     pub fn selected(
         &self,
+        ctx: &ApplicationContext,
         components: &BTreeSet<ComponentName>,
         metadata: &BTreeMap<ComponentName, ExtractedComponentMetadata>,
         environment: Option<&ResolvedEnvironmentTools>,
@@ -255,23 +257,34 @@ impl BridgeDependencyPlan {
                     tools.insert(name.to_string());
                 }
             }
-            for component in &self.manifest_components {
-                if let Some(metadata) = metadata.get(component) {
-                    for tool in &metadata.tools {
-                        if let Some(name) = tool.name()
-                            && (matcher == "*" || matcher == component.as_str() || matcher == name)
-                        {
-                            tools.insert(name.to_string());
-                        }
-                    }
-                }
-            }
             if let Some(scope) = self.environment_requests()
                 && (matcher == "*" || scope.names.contains(matcher))
             {
                 selected.insert(BridgeDependencyId::EnvironmentTools);
                 if matcher != "*" {
                     tools.insert(matcher.clone());
+                }
+            }
+        }
+        if !self.manifest_tools.is_empty() {
+            for component in &self.manifest_components {
+                let Some(metadata) = metadata.get(component) else {
+                    continue;
+                };
+                for name in component_tool_declarations(
+                    ctx.application(),
+                    component,
+                    &metadata.tools,
+                    ctx.installed_component(component).is_some(),
+                )
+                .into_keys()
+                {
+                    if self.manifest_tools.contains("*")
+                        || self.manifest_tools.contains(component.as_str())
+                        || self.manifest_tools.contains(name.as_str())
+                    {
+                        tools.insert(name.to_string());
+                    }
                 }
             }
         }
@@ -421,7 +434,7 @@ mod tests {
     use crate::model::app_raw;
     use test_r::test;
 
-    fn inventory() -> (BridgeDependencyPlan, tempfile::TempDir) {
+    fn inventory() -> (BridgeDependencyPlan, ApplicationContext, tempfile::TempDir) {
         let directory = tempfile::tempdir().unwrap();
         let manifest = directory.path().join("golem.yaml");
         std::fs::write(
@@ -494,23 +507,21 @@ mcp:
                 actions: vec![],
             })
             .collect::<Vec<_>>();
-        (
-            BridgeDependencyPlan::plan(
-                &BuildContext::new(
-                    &ctx,
-                    &BuildConfig::default(),
-                    &crate::app::build::BuildExecution::default(),
-                ),
-                stages.iter(),
-            )
-            .unwrap(),
-            directory,
+        let plan = BridgeDependencyPlan::plan(
+            &BuildContext::new(
+                &ctx,
+                &BuildConfig::default(),
+                &crate::app::build::BuildExecution::default(),
+            ),
+            stages.iter(),
         )
+        .unwrap();
+        (plan, ctx, directory)
     }
 
     #[test]
     fn bridge_dependency_inputs_select_fixed_releases_and_late_environment_scope() {
-        let (mut plan, _directory) = inventory();
+        let (mut plan, ctx, _directory) = inventory();
         let limits = BuildPlanLimits::default();
         let early = ComponentName("app:early".into());
         let remote = BridgeDependencyId::Tool("search".try_into().unwrap());
@@ -524,6 +535,7 @@ mcp:
         ));
         assert_eq!(
             plan.selected(
+                &ctx,
                 &BTreeSet::from([early.clone()]),
                 &BTreeMap::new(),
                 None,
@@ -542,12 +554,19 @@ mcp:
             },
         )]);
         assert_eq!(
-            plan.selected(&BTreeSet::from([early.clone()]), &metadata, None, limits)
-                .unwrap(),
+            plan.selected(
+                &ctx,
+                &BTreeSet::from([early.clone()]),
+                &metadata,
+                None,
+                limits
+            )
+            .unwrap(),
             BTreeSet::from([remote.clone(), audit.clone(), owner_audit.clone()])
         );
         assert_eq!(
             plan.selected(
+                &ctx,
                 &BTreeSet::from([early, ComponentName("app:late".into())]),
                 &metadata,
                 None,
@@ -624,7 +643,7 @@ mcp:
         };
         let late = BTreeSet::from([ComponentName("app:late".into())]);
         assert_eq!(
-            plan.selected(&late, &metadata, Some(&result), limits)
+            plan.selected(&ctx, &late, &metadata, Some(&result), limits)
                 .unwrap(),
             BTreeSet::from([BridgeDependencyId::EnvironmentTools])
         );
@@ -653,7 +672,7 @@ mcp:
         );
         result.mcp_tools[0].import_index = 1;
         assert!(
-            plan.selected(&late, &metadata, Some(&result), limits)
+            plan.selected(&ctx, &late, &metadata, Some(&result), limits)
                 .unwrap_err()
                 .to_string()
                 .contains("Unchecked MCP import result")
@@ -661,7 +680,7 @@ mcp:
         result.mcp_tools[0].import_index = 0;
         result.mcp_tools[0].upstream_name = "Different Tool".into();
         assert!(
-            plan.selected(&late, &metadata, Some(&result), limits)
+            plan.selected(&ctx, &late, &metadata, Some(&result), limits)
                 .unwrap_err()
                 .to_string()
                 .contains("outside its checked import scope")
@@ -682,7 +701,7 @@ mcp:
         result.ambient_tools.clear();
         result.mcp_tools.clear();
         assert_eq!(
-            plan.selected(&late, &metadata, Some(&result), limits)
+            plan.selected(&ctx, &late, &metadata, Some(&result), limits)
                 .unwrap(),
             BTreeSet::from([BridgeDependencyId::EnvironmentTools])
         );
@@ -690,7 +709,7 @@ mcp:
 
     #[test]
     fn bridge_dependencies_refuse_unknown_inputs_and_check_both_sides_of_bounds() {
-        let (plan, _directory) = inventory();
+        let (plan, ctx, _directory) = inventory();
         let remote = BridgeDependencyId::Tool("search".try_into().unwrap());
         let selected = BTreeSet::from([remote]);
         let mut limits = BuildPlanLimits {
@@ -723,6 +742,7 @@ mcp:
         );
         assert!(
             plan.selected(
+                &ctx,
                 &BTreeSet::from([ComponentName("app:outside".into())]),
                 &BTreeMap::new(),
                 None,
@@ -758,6 +778,7 @@ mcp:
         );
         assert!(
             plan.selected(
+                &ctx,
                 &BTreeSet::from([ComponentName("app:late".into())]),
                 &BTreeMap::new(),
                 Some(&ResolvedEnvironmentTools {

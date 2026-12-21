@@ -216,6 +216,7 @@ fn pending_bridge_dependencies(
         return Ok(BTreeSet::new());
     }
     let selected = checked_plan.bridge_dependencies().selected(
+        ctx.application_context(),
         &checked_plan.selected_components(extracted),
         extracted,
         ctx.execution().environment_tools(),
@@ -241,6 +242,7 @@ pub async fn inspect_build_requirements(ctx: &BuildContext<'_>) -> anyhow::Resul
     check_middleware_artifacts(ctx, requirements.initial_middleware_components())?;
     let selected = requirements.selected_components(&BTreeMap::new());
     requirements.bridge_dependencies().selected(
+        ctx.application_context(),
         &selected,
         &BTreeMap::new(),
         None,

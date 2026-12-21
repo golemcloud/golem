@@ -18,8 +18,8 @@ use crate::app::build::plan::{BuildRequirement, CommonDependencies};
 use crate::app::build::task_result_marker::{
     GenerateQuickJSCrateCommandMarkerHash, GenerateQuickJSDTSCommandMarkerHash,
     GoModDepsMarkerHash, InjectToPrebuiltQuickJsCommandMarkerHash, MoonSyncDepsMarkerHash,
-    NpmInstallDepsMarkerHash, PreinitializeJsCommandMarkerHash, ResolvedExternalCommandMarkerHash,
-    TaskResultMarker,
+    NpmDependencyInputs, NpmInstallDepsMarkerHash, PreinitializeJsCommandMarkerHash,
+    ResolvedExternalCommandMarkerHash, TaskResultMarker,
 };
 use crate::app::context::BuildContext;
 use crate::app::error::CustomCommandError;
@@ -682,14 +682,11 @@ async fn ensure_npm_dependencies(
     app_root_dir: &Path,
 ) -> anyhow::Result<bool> {
     let node_modules_path = app_root_dir.join("node_modules");
-    let (package_json_hash, package_lock_hash) = npm_dependency_inputs(app_root_dir)?;
+    let inputs = npm_dependency_inputs(app_root_dir)?;
 
     let marker = TaskResultMarker::new(
         &app_root_dir.join(ctx.application().task_result_marker_dir()),
-        NpmInstallDepsMarkerHash {
-            package_json_hash: &package_json_hash,
-            package_lock_hash: package_lock_hash.as_deref(),
-        },
+        NpmInstallDepsMarkerHash { inputs: &inputs },
     )?;
 
     if marker.is_up_to_date() && std::fs::exists(&node_modules_path)? {
@@ -719,13 +716,10 @@ async fn ensure_npm_dependencies(
         .run_async_with_updated_inputs(
             async || run_npm_install(app_root_dir).await,
             || {
-                let (package_json_hash, package_lock_hash) = npm_dependency_inputs(app_root_dir)?;
+                let inputs = npm_dependency_inputs(app_root_dir)?;
                 TaskResultMarker::new(
                     &app_root_dir.join(ctx.application().task_result_marker_dir()),
-                    NpmInstallDepsMarkerHash {
-                        package_json_hash: &package_json_hash,
-                        package_lock_hash: package_lock_hash.as_deref(),
-                    },
+                    NpmInstallDepsMarkerHash { inputs: &inputs },
                 )
             },
         )
@@ -733,16 +727,25 @@ async fn ensure_npm_dependencies(
     Ok(true)
 }
 
-fn npm_dependency_inputs(root: &Path) -> anyhow::Result<(String, Option<String>)> {
-    let manifest = blake3::hash(&std::fs::read(root.join("package.json"))?)
+fn npm_dependency_inputs(root: &Path) -> anyhow::Result<NpmDependencyInputs> {
+    let package_json_hash = blake3::hash(&std::fs::read(root.join("package.json"))?)
         .to_hex()
         .to_string();
-    let lock = match std::fs::read(root.join("package-lock.json")) {
+    let package_lock_hash = match std::fs::read(root.join("package-lock.json")) {
         Ok(bytes) => Some(blake3::hash(&bytes).to_hex().to_string()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(error) => return Err(error.into()),
     };
-    Ok((manifest, lock))
+    let npmrc_hash = match std::fs::read(root.join(".npmrc")) {
+        Ok(bytes) => Some(blake3::hash(&bytes).to_hex().to_string()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error.into()),
+    };
+    Ok(NpmDependencyInputs {
+        package_json_hash,
+        package_lock_hash,
+        npmrc_hash,
+    })
 }
 
 async fn run_npm_install(app_root_dir: &Path) -> anyhow::Result<()> {

@@ -852,7 +852,7 @@ fn collect_local_tool_manifest_targets_for_component(
     Ok(())
 }
 
-fn component_tool_declarations(
+pub(super) fn component_tool_declarations(
     application: &crate::model::app::Application,
     component_name: &ComponentName,
     tools: &[Tool],
@@ -3113,6 +3113,82 @@ components:
             .collect::<BTreeSet<_>>();
         assert_eq!(names, BTreeSet::from(["audit", "report", "report-west"]));
         validate_dependency_tool_bridge_presentations(&ctx, &metadata, &manifest.targets).unwrap();
+    }
+
+    #[test]
+    fn manifest_aliases_select_remote_middleware_for_the_declared_component() {
+        use crate::app::build::plan::bridge_dependencies::BridgeDependencyId;
+
+        for (matcher, needs_middleware) in [
+            ("report-west", true),
+            ("*", true),
+            ("app:provider", true),
+            ("report", false),
+            ("app:other", false),
+        ] {
+            let (application, _dir) = application_from_manifest(&format!(
+                r#"
+app: alias-middleware
+environments:
+  local:
+    server: local
+    tools:
+      defaults: []
+components:
+  app:provider:
+    componentWasm: provider.wasm
+  app:other:
+    componentWasm: other.wasm
+tools:
+  report-west:
+    component: app:provider
+    tool: report
+    middleware: [audit]
+  middleware:
+    audit:
+      release:
+        releaseId: 00000000-0000-0000-0000-000000000001
+bridge:
+  rust:
+    internal:
+      tools: [{matcher:?}]
+"#
+            ));
+            let app_ctx = crate::app::context::ApplicationContext::for_test(application);
+            let config = crate::model::app::BuildConfig::default();
+            let execution = crate::app::build::BuildExecution::default();
+            let ctx = BuildContext::new(&app_ctx, &config, &execution);
+            let plan = crate::app::build::plan::plan_build(&ctx, true).unwrap();
+            let metadata = ["app:provider", "app:other"]
+                .into_iter()
+                .map(|name| {
+                    (
+                        ComponentName(name.into()),
+                        ExtractedComponentMetadata {
+                            oplog_processor_config: None,
+                            agent_types: vec![],
+                            tools: vec![tool("report")],
+                            tool_middlewares: vec![],
+                        },
+                    )
+                })
+                .collect();
+            let selected = plan
+                .bridge_dependencies()
+                .selected(
+                    &app_ctx,
+                    app_ctx.selected_component_names(),
+                    &metadata,
+                    None,
+                    plan.bridge_dependency_limits(),
+                )
+                .unwrap();
+            assert_eq!(
+                selected.contains(&BridgeDependencyId::Middleware("audit".try_into().unwrap())),
+                needs_middleware,
+                "matcher {matcher}"
+            );
+        }
     }
 
     fn bridge_sdk_target(

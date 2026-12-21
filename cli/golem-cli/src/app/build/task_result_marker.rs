@@ -77,17 +77,23 @@ pub struct TaskResult {
     pub success: bool,
 }
 
+#[derive(Clone, Serialize)]
+pub struct NpmDependencyInputs {
+    pub package_json_hash: String,
+    pub package_lock_hash: Option<String>,
+    pub npmrc_hash: Option<String>,
+}
+
 #[derive(Serialize)]
 pub struct ResolvedExternalCommandMarkerHash<'a> {
     pub build_dir: &'a Path,
     pub command: &'a app_raw::ExternalCommand,
-    pub npm_dependencies: Option<(String, Option<String>)>,
+    pub npm_dependencies: Option<NpmDependencyInputs>,
 }
 
 #[derive(Serialize)]
 pub struct NpmInstallDepsMarkerHash<'a> {
-    pub package_json_hash: &'a str,
-    pub package_lock_hash: Option<&'a str>,
+    pub inputs: &'a NpmDependencyInputs,
 }
 
 impl TaskResultMarkerHashSource for NpmInstallDepsMarkerHash<'_> {
@@ -733,12 +739,15 @@ mod tests {
     #[test]
     async fn updated_inputs_record_only_successful_input_rewrites() {
         let directory = tempfile::tempdir().unwrap();
-        let marker = |hash| {
+        let marker = |hash: &str| {
             TaskResultMarker::new(
                 directory.path(),
                 NpmInstallDepsMarkerHash {
-                    package_json_hash: hash,
-                    package_lock_hash: None,
+                    inputs: &NpmDependencyInputs {
+                        package_json_hash: hash.into(),
+                        package_lock_hash: None,
+                        npmrc_hash: None,
+                    },
                 },
             )
             .unwrap()
