@@ -12,8 +12,13 @@ synonyms below, **do not perform backward-compatibility work**.
 - On `1.6.x`, additive public CLI and SDK synonyms for Golem agents → actors and tools → functions
   are permitted. Keep existing names, behavior, type/value identity, and registration paths. Include
   the corresponding macros, annotations, module paths, and generated clients. Keep record fields,
-  enum cases, wire/ABI contracts, user-defined names, messages, docs, and skills unchanged. This
+  enum cases, wire/ABI contracts, user-defined names, messages, and versioned docs unchanged. This
   exception permits terminology synonyms only, not protocol fallbacks or other compatibility work.
+  In the CLI, the actor and function spellings are the canonical command and flag names, and the
+  agent and tool spellings remain hidden aliases that select the same commands. The TypeScript REPL
+  accepts the alias spellings of CLI-derived commands without listing them. The bundled skills use
+  the actor and function terminology in prose and CLI commands, and keep SDK identifiers, skill
+  names, and configuration keys unchanged.
 
 - Make breaking changes directly and update every in-tree producer, consumer, test, fixture,
   generated artifact, and document to the new contract in the same change.
