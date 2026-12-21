@@ -335,10 +335,6 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         store: &mut (impl AsContextMut<Data = Ctx> + Send),
         instance: &Instance,
     ) -> SnapshotRecoveryResult {
-        // The core initializer has just run and nothing else has: its memories are the base of
-        // full runtime images.
-        runtime_image::recovery::keep_initial_bases(store, instance);
-
         let snapshot_index = store
             .as_context()
             .data()
@@ -684,10 +680,44 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                 Self::emit_snapshot_recovery_event(store, snapshot_index, true, None);
                 SnapshotRecoveryResult::Success
             }
+            Err(runtime_image::recovery::RestoreFailure::Unavailable(reason)) => {
+                // As for an application snapshot whose payload store failed: the record is
+                // skipped for this start, and a later start reads it again.
+                crate::metrics::workers::record_runtime_image_restore("unavailable");
+                let error = format!(
+                    "The runtime image at oplog index {snapshot_index} is unavailable: {reason}"
+                );
+                warn!(%snapshot_index, %reason, "The runtime image is unavailable");
+                Self::emit_snapshot_recovery_event(
+                    store,
+                    snapshot_index,
+                    false,
+                    Some(error.clone()),
+                );
+                let result = payload_download_failure(
+                    store
+                        .as_context()
+                        .data()
+                        .durable_ctx()
+                        .state
+                        .snapshot_replay_purpose,
+                    false,
+                    error,
+                );
+                if matches!(result, SnapshotRecoveryResult::Retry(_)) {
+                    store
+                        .as_context()
+                        .data()
+                        .get_public_state()
+                        .worker()
+                        .mark_periodic_unavailable(snapshot_index);
+                }
+                result
+            }
             Err(failure) => {
                 crate::metrics::workers::record_runtime_image_restore(match failure {
                     runtime_image::recovery::RestoreFailure::Miss(_) => "miss",
-                    runtime_image::recovery::RestoreFailure::Broken(_) => "broken",
+                    _ => "broken",
                 });
                 let error = format!(
                     "The runtime image at oplog index {snapshot_index} does not restore: {failure}"

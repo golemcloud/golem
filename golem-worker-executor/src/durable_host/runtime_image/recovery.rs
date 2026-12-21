@@ -30,7 +30,7 @@ use super::codec::{
 };
 use super::recipes;
 use crate::durable_host::DurableWorkerCtx;
-use crate::services::oplog::OplogOps;
+use crate::services::oplog::{OplogOps, OplogPayloadDownloadError};
 use crate::services::{HasOplog, HasWorker};
 use crate::workerctx::WorkerCtx;
 use golem_common::base_model::oplog::{RuntimeImageBase, RuntimeImageBinding, RuntimeImageLink};
@@ -111,6 +111,9 @@ pub(crate) enum RestoreFailure {
     Miss(ImageMiss),
     /// The instance is broken.
     Broken(String),
+    /// The oplog or the payload store failed to give the image; the record itself may be
+    /// sound.
+    Unavailable(String),
 }
 
 impl std::fmt::Display for RestoreFailure {
@@ -120,6 +123,7 @@ impl std::fmt::Display for RestoreFailure {
             RestoreFailure::Broken(error) => {
                 write!(f, "the restore broke the instance: {error}")
             }
+            RestoreFailure::Unavailable(error) => write!(f, "the image is unavailable: {error}"),
         }
     }
 }
@@ -168,9 +172,7 @@ async fn restore_with<Ctx: WorkerCtx>(
             }
         }
     };
-    let chain = read_chain(store, index, &binding, &recorded)
-        .await
-        .map_err(RestoreFailure::Miss)?;
+    let chain = read_chain(store, index, &binding, &recorded).await?;
     let (_, last) = chain.last().expect("a chain holds at least one image");
 
     let recipes = recipes::recipes::<Ctx>();
@@ -229,18 +231,23 @@ async fn read_chain<Ctx: WorkerCtx>(
     index: OplogIndex,
     binding: &ImageBinding,
     recorded: &RuntimeImageBinding,
-) -> Result<Vec<(OplogIndex, RuntimeImage)>, ImageMiss> {
+) -> Result<Vec<(OplogIndex, RuntimeImage)>, RestoreFailure> {
     let oplog = store.as_context().data().get_public_state().oplog();
     let mut chain = Vec::new();
     let mut next = Some(index);
     while let Some(at) = next {
         if chain.len() == MAX_CHAIN_LEN {
-            return Err(ImageMiss::Shape(format!(
+            return Err(RestoreFailure::Miss(ImageMiss::Shape(format!(
                 "the image chain of the record at {index} holds more than {MAX_CHAIN_LEN} images"
-            )));
+            ))));
         }
         let entry = oplog.read(at).await.map_err(|error| {
-            ImageMiss::Shape(format!("the entry at {at} cannot be read: {error}"))
+            let reason = format!("the entry at {at} cannot be read: {error}");
+            if error.is_transient() {
+                RestoreFailure::Unavailable(reason)
+            } else {
+                RestoreFailure::Miss(ImageMiss::Shape(reason))
+            }
         })?;
         let OplogEntry::Snapshot {
             state:
@@ -254,32 +261,39 @@ async fn read_chain<Ctx: WorkerCtx>(
             ..
         } = entry
         else {
-            return Err(ImageMiss::Shape(format!(
+            return Err(RestoreFailure::Miss(ImageMiss::Shape(format!(
                 "the entry at {at} is not a runtime image"
-            )));
+            ))));
         };
         if *entry_binding != *recorded {
-            return Err(ImageMiss::Shape(format!(
+            return Err(RestoreFailure::Miss(ImageMiss::Shape(format!(
                 "the entry at {at} records the binding {entry_binding:?}, not {recorded:?}"
-            )));
+            ))));
         }
         let link_base = base.link_base();
         if link_base.is_some_and(|base| base >= at) {
-            return Err(ImageMiss::Shape(format!(
+            return Err(RestoreFailure::Miss(ImageMiss::Shape(format!(
                 "the image at {at} is based on a later entry"
-            )));
+            ))));
         }
         let bytes = oplog
             .download_payload_classified(payload)
             .await
             .map_err(|error| {
-                ImageMiss::Decode(format!("the payload of the image at {at}: {error}"))
+                let reason = format!("the payload of the image at {at}: {error}");
+                match error {
+                    OplogPayloadDownloadError::Backend(_) => RestoreFailure::Unavailable(reason),
+                    OplogPayloadDownloadError::Corrupt(_) => {
+                        RestoreFailure::Miss(ImageMiss::Decode(reason))
+                    }
+                }
             })?;
-        let image = RuntimeImage::from_bytes(&bytes, &digest, binding)?;
+        let image =
+            RuntimeImage::from_bytes(&bytes, &digest, binding).map_err(RestoreFailure::Miss)?;
         if image.base != image_base(&base) {
-            return Err(ImageMiss::Shape(format!(
+            return Err(RestoreFailure::Miss(ImageMiss::Shape(format!(
                 "the image at {at} has another base than its entry records"
-            )));
+            ))));
         }
         chain.push((at, image));
         next = link_base;

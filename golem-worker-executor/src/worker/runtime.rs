@@ -1267,7 +1267,16 @@ impl RunningWorker {
                     .finish_bootstrap_phase()
                     .await
                 {
-                    Ok(()) => Ok(store),
+                    Ok(()) => {
+                        // The core initializer has just run and nothing else has: its memories are
+                        // the base of full runtime images, whichever load the start runs next.
+                        if let instance::PrimaryRuntime::Wasm { store, instance } = &mut *store {
+                            crate::durable_host::runtime_image::recovery::keep_initial_bases(
+                                store, instance,
+                            );
+                        }
+                        Ok(store)
+                    }
                     Err(error) => Err(InstanceCreationFailure::host(
                         InstanceCreationStage::Initializer,
                         error,
