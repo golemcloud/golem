@@ -620,14 +620,7 @@ async fn builtin_tool_deployment(
         }
         let next = next.build();
         if let Some(current) = deployment.as_mut() {
-            current.registered_tools.extend(next.registered_tools);
-            for (owner, bindings) in next.tool_bindings {
-                current
-                    .tool_bindings
-                    .entry(owner)
-                    .or_default()
-                    .extend(bindings);
-            }
+            merge_deployment(current, next);
         } else {
             deployment = Some(next);
         }

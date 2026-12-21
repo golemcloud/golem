@@ -42,7 +42,8 @@ use golem_common::model::card::owner::{EmptyOwnerPattern, PolymorphicEmptyOwnerP
 use golem_common::model::card::recipient::RecipientPattern;
 use golem_common::model::card::{
     NetworkResourcePattern, PolymorphicClassPermissionPattern, PolymorphicPermissionPattern,
-    ResourcePattern, parse_polymorphic_permission,
+    ResourcePattern, ToolPermissionMonomorphizationContext, default_tool_initial_permission_grants,
+    parse_polymorphic_permission,
 };
 use golem_common::model::component::{
     AgentFilePermissions, AgentTypeInitialPermissions, AgentTypeProvisionConfigCreation,
@@ -322,6 +323,27 @@ pub fn default_test_agent_initial_permissions(
     recipient: RecipientPattern,
 ) -> AgentTypeInitialPermissions {
     let mut permissions = default_agent_initial_permissions_without_card_grants(recipient.clone());
+    add_loopback_network_permissions(&mut permissions, recipient);
+    permissions
+}
+
+pub(crate) fn default_test_tool_initial_permissions(
+    context: &ToolPermissionMonomorphizationContext,
+) -> AgentTypeInitialPermissions {
+    let grants = default_tool_initial_permission_grants(context)
+        .into_iter()
+        .filter(|grant| !matches!(grant, PolymorphicPermissionPattern::Card(_)))
+        .collect();
+    let mut permissions =
+        AgentTypeInitialPermissions::from_patterns(grants, Vec::new(), Vec::new(), Vec::new());
+    add_loopback_network_permissions(&mut permissions, context.recipient());
+    permissions
+}
+
+fn add_loopback_network_permissions(
+    permissions: &mut AgentTypeInitialPermissions,
+    recipient: RecipientPattern,
+) {
     for loopback in ["127.0.0.1", "[::1]"] {
         permissions
             .lower_bound
@@ -336,7 +358,6 @@ pub fn default_test_agent_initial_permissions(
                 },
             ));
     }
-    permissions
 }
 
 pub(crate) fn default_agent_type_provision_config_creation_for_account(

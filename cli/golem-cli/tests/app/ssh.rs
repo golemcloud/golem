@@ -342,9 +342,14 @@ async fn ssh_validates_the_tool_before_running() {
         assert_not_run(&missing, "not found");
     }
 
-    // An owner without the binding is refused as such.
-    let absent = ssh(&ctx, &[BASH_ONLY, "--tool", "fixture", "-c", "true"], "").await;
-    assert_not_run(&absent, "`fixture` is not bound to");
+    // A tool that the environment does not declare is refused as such.
+    let absent = ssh(&ctx, &[BASH_ONLY, "--tool", "absent", "-c", "true"], "").await;
+    assert_not_run(&absent, "`absent` is not bound to");
+
+    // An operator can select a declaration the guest cannot reach. Its contract still has to
+    // provide bash's run command.
+    let unreachable = ssh(&ctx, &[BASH_ONLY, "--tool", "fixture", "-c", "true"], "").await;
+    assert_not_run(&unreachable, "is not a compatible bash tool");
 
     // A bound tool that does not offer bash's `run` is refused before anything is submitted.
     let incompatible = ssh(
@@ -540,6 +545,9 @@ async fn ssh_is_plain_for_an_ai_agent() {
     // Colours are on, as for a person at this terminal, and an AI agent is driving it.
     ctx.env_mut().remove("NO_COLOR");
     ctx.add_env_var("GOLEM_CLI_AGENT_HINTS", "1");
+    let (address, mut arrived, stop, server) = builtin_bash::checkpoint_server().await;
+    let other = BlockingCli::new(&ctx);
+    let runtime = tokio::runtime::Handle::current();
 
     ctx.cli_interactive(["ssh", OWNER], move |session| {
         session.set_expect_timeout(Some(Duration::from_secs(60)));
@@ -556,10 +564,46 @@ async fn ssh_is_plain_for_an_ai_agent() {
         ))?;
         enter(session, "cd /nowhere")?;
         session.expect_regex(&format!("^[^\x1b]*\\[1\\] {MARKER} "))?;
+
+        // `tools` asks bash for its command names. While another call waits at its checkpoint,
+        // the agent is busy and that question gets no answer in time. Once that call has ended,
+        // the next `tools` asks again, with no command run in between.
+        let mut busy = runtime.spawn_blocking(move || {
+            let script = format!("fixture checkpoint /ssh-plain-tools {address}");
+            other.run(&[
+                "--yes", "tool", "invoke", "--agent", OWNER, "--stdout", "--stderr", "bash", "--",
+                "run", "--", &script,
+            ])
+        });
+        let checkpoint = runtime.block_on(async {
+            tokio::select! {
+                arrival = builtin_bash::next_arrival(&mut arrived) => Ok(arrival),
+                result = &mut busy => {
+                    let output = result??;
+                    anyhow::bail!("the competing call finished before reaching its checkpoint: {output}")
+                }
+            }
+        })?;
+        enter(session, "tools")?;
+        session.expect_str("the agent did not list its commands")?;
+        checkpoint
+            .release
+            .send(())
+            .expect("the competing call's checkpoint request was abandoned");
+        runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(120), busy)
+                .await
+                .expect("the competing call did not finish after its checkpoint was released")
+        })??;
+        enter(session, "tools")?;
+        session.expect_regex(r"  bash[^\r\n]*\r\n")?;
+        session.expect_str("Run `NAME --help`")?;
         enter(session, "exit")?;
         session.expect_eof()
     })
     .await;
+    stop.send(()).unwrap();
+    server.await.unwrap();
 }
 
 #[test]
@@ -1087,6 +1131,20 @@ async fn ssh_prompt_feels_like_a_shell() {
         session.expect_str(MARKER)?;
         enter(session, "tools")?;
         session.expect_regex(r"  bash[^\r\n]*\r\nRun `NAME --help`")?;
+        answer_cursor_query(session)?;
+        enter(session, "exit")?;
+        session.expect_eof()
+    })
+    .await;
+
+    // A declaration that names a tool with another root command is listed by the declaration
+    // name, which is the command bash runs.
+    ctx.cli_interactive(["ssh", DENIED_FILES], move |session| {
+        session.set_expect_timeout(Some(Duration::from_secs(120)));
+        answer_cursor_query(session)?;
+        session.expect_str(MARKER)?;
+        enter(session, "tools")?;
+        session.expect_regex(r"  bash[^\r\n]*\r\n  fixture-denied[^\r\n]*\r\nRun `NAME --help`")?;
         answer_cursor_query(session)?;
         enter(session, "exit")?;
         session.expect_eof()

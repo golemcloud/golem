@@ -1616,6 +1616,10 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             }
             worker.durable_stream_attachment_reconciler.stop().await;
             retirement.await?;
+            // Producers that outlive the stopped Store, such as a memory reconciliation whose
+            // caller was dropped with it, append through this fence. Join them before the
+            // lifecycle drain, so the revert reads a tip that none of them extends afterwards.
+            worker.runtime_append_tasks().seal_and_wait().await;
             worker.state_actor.drain_lifecycle().await?;
             if let Some(forwarding) = &forwarding {
                 forwarding.drain_forwarding().await;

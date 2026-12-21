@@ -16,11 +16,13 @@ use crate::WorkerExecutorTestDependencies;
 use crate::persistent_storage::{fresh_postgres_database, isolated_redis_kvs};
 use async_trait::async_trait;
 use bytes::Bytes;
+use fred::prelude::{ClientLike, Config, Pool as FredRedisPool, ServerConfig};
 use futures::FutureExt;
 use futures::future::BoxFuture;
 use golem_common::config::DbSqliteConfig;
 use golem_common::model::AgentFingerprint;
 use golem_common::model::environment::EnvironmentId;
+use golem_common::redis::RedisPool;
 use golem_test_framework::components::rdb::docker_postgres::DockerPostgresRdb;
 use golem_test_framework::components::redis::Redis;
 use golem_test_framework::dsl::{GATE_TIMEOUT, within};
@@ -38,7 +40,11 @@ use std::fmt::{Debug, Formatter};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tempfile::TempDir;
-use test_r::{define_matrix_dimension, inherit_test_dep, test, test_dep};
+use test_r::{define_matrix_dimension, inherit_test_dep, test, test_dep, timeout};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::oneshot;
+use tokio::task::JoinSet;
+use tokio_util::task::AbortOnDropHandle;
 use uuid::{Uuid, uuid};
 
 const SVC: &str = "test";
@@ -430,6 +436,88 @@ define_matrix_dimension!(kvs: Arc<dyn GetKeyValueStorage + Send + Sync> -> "in_m
 define_matrix_dimension!(nss: Namespaces -> "ns1", "ns2", "ns3", "ns4");
 
 #[test]
+#[timeout("30s")]
+async fn redis_pool_recovers_after_partial_initialization_failure(
+    deps: &WorkerExecutorTestDependencies,
+) -> anyhow::Result<()> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    let redis_address = (deps.redis.public_host(), deps.redis.public_port());
+    let (reject_connection, mut connection_may_fail) = oneshot::channel();
+    let _proxy = AbortOnDropHandle::new(tokio::spawn(async move {
+        let mut connections = JoinSet::new();
+        let mut accepted = 0;
+        loop {
+            let (mut downstream, _) = listener.accept().await.unwrap();
+            accepted += 1;
+            if accepted == 2 {
+                // Keep one client connected before failing the other client's handshake.
+                (&mut connection_may_fail).await.unwrap();
+                continue;
+            }
+            let mut upstream = TcpStream::connect(&redis_address).await.unwrap();
+            connections.spawn(async move {
+                tokio::io::copy_bidirectional(&mut downstream, &mut upstream).await
+            });
+        }
+    }));
+
+    let fred_pool = FredRedisPool::new(
+        Config {
+            server: ServerConfig::new_centralized("127.0.0.1", port),
+            ..Default::default()
+        },
+        None,
+        None,
+        None,
+        2,
+    )?;
+    let pool = RedisPool::new(fred_pool.clone(), format!("{}:", Uuid::new_v4()));
+    let first_pool = pool.clone();
+    let mut first_get = AbortOnDropHandle::new(tokio::spawn(async move {
+        first_pool
+            .with(SVC, API)
+            .get::<Option<String>, _>("key")
+            .await
+    }));
+
+    within(GATE_TIMEOUT, "one Redis pool client to connect", async {
+        while !fred_pool
+            .clients()
+            .iter()
+            .any(|client| client.is_connected())
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
+    reject_connection.send(()).unwrap();
+    let first_result = within(
+        GATE_TIMEOUT,
+        "the partial pool initialization to fail",
+        &mut first_get,
+    )
+    .await??;
+    assert!(
+        first_result.is_err(),
+        "the failed handshake must fail initialization"
+    );
+
+    within(GATE_TIMEOUT, "the same Redis pool to recover", async {
+        let api = pool.with(SVC, API);
+        api.set::<(), _, _>("key", "value-after-reconnect", None, None, false)
+            .await?;
+        let value: Option<String> = api.get("key").await?;
+        assert_eq!(value.as_deref(), Some("value-after-reconnect"));
+        api.del::<(), _>("key").await
+    })
+    .await??;
+    fred_pool.quit().await?;
+    Ok(())
+}
+
+#[test]
+#[timeout("30s")]
 #[tracing::instrument]
 async fn get_set_get(
     _deps: &WorkerExecutorTestDependencies,
