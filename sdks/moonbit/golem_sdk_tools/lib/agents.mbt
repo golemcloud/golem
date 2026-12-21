@@ -443,9 +443,13 @@ fn parse_snapshotting_value(
 /// `d`, `day`, `days`.
 pub fn parse_duration_seconds(s : String) -> UInt64 raise AgentParseError {
   let trimmed = s.trim().to_owned()
+  let too_long = AgentParseError(
+    "Invalid duration '\{trimmed}': it does not fit in a UInt64 number of seconds",
+  )
   // Try plain number first
   match parse_uint64(trimmed) {
-    Some(n) => return n
+    Some(Some(n)) => return n
+    Some(None) => raise too_long
     None => ()
   }
   // Parse as "<number> <unit> [<number> <unit> ...]"
@@ -464,7 +468,8 @@ pub fn parse_duration_seconds(s : String) -> UInt64 raise AgentParseError {
     let num_str = tokens[i]
     let unit_str = tokens[i + 1]
     let num = match parse_uint64(num_str) {
-      Some(n) => n
+      Some(Some(n)) => n
+      Some(None) => raise too_long
       None =>
         raise AgentParseError(
           "Invalid duration: '\{num_str}' is not a valid number",
@@ -472,6 +477,10 @@ pub fn parse_duration_seconds(s : String) -> UInt64 raise AgentParseError {
     }
     let multiplier = duration_unit_to_seconds(unit_str) catch {
       e => raise AgentParseError(@debug.to_string(e))
+    }
+    let max = 18_446_744_073_709_551_615UL
+    if num > max / multiplier || total > max - num * multiplier {
+      raise too_long
     }
     total = total + num * multiplier
     i = i + 2
@@ -531,15 +540,21 @@ fn split_whitespace(s : String) -> Array[String] {
 }
 
 ///|
-/// Parses a decimal string as a UInt64. Returns None if the string is empty or contains non-digits.
-fn parse_uint64(s : String) -> UInt64? {
+/// Parses a decimal string as a UInt64. Returns None if the string is empty or
+/// contains non-digits, and Some(None) if the number does not fit in a UInt64.
+fn parse_uint64(s : String) -> UInt64?? {
   if s.length() == 0 {
     return None
   }
-  let mut result : UInt64 = 0
+  let max = 18_446_744_073_709_551_615UL
+  let mut result : UInt64? = Some(0)
   for ch in s {
     if ch >= '0' && ch <= '9' {
-      result = result * 10 + (ch.to_int() - '0'.to_int()).to_uint64()
+      let digit = (ch.to_int() - '0'.to_int()).to_uint64()
+      result = match result {
+        Some(r) if r <= (max - digit) / 10 => Some(r * 10 + digit)
+        _ => None
+      }
     } else {
       return None
     }

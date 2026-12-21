@@ -1859,7 +1859,8 @@ test "generate_agent_registration with snapshotting periodic" {
   debug_inspect(
     output,
     content=(
-      #|"///|\n///\nfn init {\n  let schema_encoder = @schema.WireTypeEncoder::new()\n  let schema_root = schema_encoder.push(@types.RecordType([]))\n  let worker_type_def :@common.AgentType = {\n    type_name: \"Worker\",\n    kind: @common.AgentTypeKind::REGULAR,\n    description: \"A worker\",\n    source_language: \"moonbit\",\n    constructor_: {\n      name: Some(\"new\"),\n      description: \"Creates a worker\",\n      prompt_hint: None,\n      input_schema: @common.InputSchema::Parameters([]),\n    },\n    methods: [],\n    dependencies: [],\n    mode: @common.AgentMode::DURABLE,\n    serial: true,\n    http_mount: None,\n    snapshotting: @common.Snapshotting::Enabled(\n      { trigger: @common.SnapshottingConfig::Periodic(100000000000UL), kind: None }\n    ),\n    config: [],\n    a2a: None,\n    schema: {\n      type_nodes: schema_encoder.nodes,\n      defs: schema_encoder.defs,\n      root: schema_root,\n    },\n  }\n  @agents.register_agent(\n    {\n      name: \"Worker\",\n      agent_type: worker_type_def,\n      construct: async fn(input, context) {\n        let _ = context\n        try {\n          let params = @agents.decode_wire_input(input, 0, \"Worker::new\")\n          defer params.abort()\n          params.finish()\n          let agent = Worker::new()\n          let constructed = @agents.ConstructedAgent::{\n            raw: agent,\n            snapshottable: None,\n            snapshot_format: None,\n            multipart_snapshottable: None,\n          }\n          Ok(constructed)\n        } catch {\n          @types.AgentError::InvalidInput(value) => \n            Err(@types.AgentError::InvalidInput(value))\n          @types.AgentError::InvalidMethod(value) => \n            Err(@types.AgentError::InvalidMethod(value))\n          @types.AgentError::InvalidType(value) => \n            Err(@types.AgentError::InvalidType(value))\n          @types.AgentError::InvalidAgentId(value) => \n            Err(@types.AgentError::InvalidAgentId(value))\n          @types.AgentError::CustomError(value) => \n            Err(@types.AgentError::CustomError(value))\n          @types.AgentError::Cancelled => Err(@types.AgentError::Cancelled)\n          e => raise  e\n        }\n      },\n      load_snapshot: None,\n    },\n  )\n}\n\n///|\n///\n#warnings(\"-partial_match\")\nimpl @agents.RawAgent for Worker with fn invoke(\n  self,\n  method_name,\n  input,\n  context,\n) {\n  let _ = context\n  try (\n    match method_name {\n      other => {\n        @agents.discard_wire_value(input)\n        Err(@types.AgentError::InvalidMethod(other))\n      }\n    }\n  ) catch {\n    @types.AgentError::InvalidInput(message) => \n      Err(@types.AgentError::InvalidInput(message))\n    @types.AgentError::InvalidMethod(method_name) => \n      Err(@types.AgentError::InvalidMethod(method_name))\n    @types.AgentError::InvalidType(message) => \n      Err(@types.AgentError::InvalidType(message))\n    @types.AgentError::InvalidAgentId(message) => \n      Err(@types.AgentError::InvalidAgentId(message))\n    @types.AgentError::CustomError(value) => \n      Err(@types.AgentError::CustomError(value))\n    @types.AgentError::Cancelled => Err(@types.AgentError::Cancelled)\n    e => raise  e\n  }\n}\n\n"
+      #|"///|\n///\nfn init {\n  let schema_encoder = @schema.WireTypeEncoder::new()\n  let schema_root = schema_encoder.push(@types.RecordType([]))\n  let worker_type_def :@common.AgentType = {\n    type_name: \"Worker\",\n    kind: @common.AgentTypeKind::REGULAR,\n    description: \"A worker\",\n    source_language: \"moonbit\",\n    constructor_: {\n      name: Some(\"new\"),\n      description: \"Creates a worker\",\n      prompt_hint: None,\n      input_schema: @common.InputSchema::Parameters([]),\n    },\n    methods: [],\n    dependencies: [],\n    mode: @common.AgentMode::DURABLE,\n    serial: true,\n    http_mount: None,\n    snapshotting: @common.Snapshotting::Enabled(\n      {\n        trigger: @common.SnapshottingConfig::Periodic(100000000000UL),\n        kind: None,\n      },\n    ),\n    config: [],\n    a2a: None,\n    schema: {\n      type_nodes: schema_encoder.nodes,\n      defs: schema_encoder.defs,\n      root: schema_root,\n    },\n  }\n  @agents.register_agent(\n    {\n      name: \"Worker\",\n      agent_type: worker_type_def,\n      construct: async fn(input, context) {\n        let _ = context\n        try {\n          let params = @agents.decode_wire_input(input, 0, \"Worker::new\")\n          defer params.abort()\n          params.finish()\n          let agent = Worker::new()\n          let constructed = @agents.ConstructedAgent::{\n            raw: agent,\n            snapshottable: None,\n            snapshot_format: None,\n            multipart_snapshottable: None,\n          }\n          Ok(constructed)\n        } catch {\n          @types.AgentError::InvalidInput(value) => \n            Err(@types.AgentError::InvalidInput(value))\n          @types.AgentError::InvalidMethod(value) => \n            Err(@types.AgentError::InvalidMethod(value))\n          @types.AgentError::InvalidType(value) => \n            Err(@types.AgentError::InvalidType(value))\n          @types.AgentError::InvalidAgentId(value) => \n            Err(@types.AgentError::InvalidAgentId(value))\n          @types.AgentError::CustomError(value) => \n            Err(@types.AgentError::CustomError(value))\n          @types.AgentError::Cancelled => Err(@types.AgentError::Cancelled)\n          e => raise  e\n        }\n      },\n      load_snapshot: None,\n    },\n  )\n}\n\n///|\n///\n#warnings(\"-partial_match\")\nimpl @agents.RawAgent for Worker with fn invoke(\n  self,\n  method_name,\n  input,\n  context,\n) {\n  let _ = context\n  try (\n    match method_name {\n      other => {\n        @agents.discard_wire_value(input)\n        Err(@types.AgentError::InvalidMethod(other))\n      }\n    }\n  ) catch {\n    @types.AgentError::InvalidInput(message) => \n      Err(@types.AgentError::InvalidInput(message))\n    @types.AgentError::InvalidMethod(method_name) => \n      Err(@types.AgentError::InvalidMethod(method_name))\n    @types.AgentError::InvalidType(message) => \n      Err(@types.AgentError::InvalidType(message))\n    @types.AgentError::InvalidAgentId(message) => \n      Err(@types.AgentError::InvalidAgentId(message))\n    @types.AgentError::CustomError(value) => \n      Err(@types.AgentError::CustomError(value))\n    @types.AgentError::Cancelled => Err(@types.AgentError::Cancelled)\n    e => raise  e\n  }\n}\n\n"
+
 
 
     ),
@@ -2122,6 +2123,33 @@ test "parse_duration_seconds compound" {
     content="95415",
   )
   debug_inspect(parse_duration_seconds("2 hours 0 seconds"), content="7200")
+}
+
+///|
+test "parse_duration_seconds rejects a duration that does not fit in a UInt64" {
+  debug_inspect(
+    parse_duration_seconds("18446744073709551615"),
+    content="18446744073709551615",
+  )
+  debug_inspect(
+    parse_duration_seconds("18446744073709551613 seconds 2 seconds"),
+    content="18446744073709551615",
+  )
+  for
+    duration in [
+      "18446744073709551616", "18446744073709551617", "18446744073709551617 seconds",
+      "18446744073709551615 seconds 2 seconds", "213503982334602 days", "1 second 18446744073709551615 s",
+    ] {
+    try parse_duration_seconds(duration) catch {
+      AgentParseError(message) =>
+        assert_eq(
+          message,
+          "Invalid duration '\{duration}': it does not fit in a UInt64 number of seconds",
+        )
+    } noraise {
+      n => fail("expected '\{duration}' to be rejected, got \{n}")
+    }
+  }
 }
 
 ///|
