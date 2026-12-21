@@ -750,10 +750,12 @@ impl CursorTx<'_> {
                     claim.matches_recorded(recorded)
                 });
                 // A conflicting identity can be rejected at its Start. Waiting for a later
-                // delivery would deadlock if the changed guest can no longer produce it.
+                // delivery would deadlock if the changed guest can no longer produce it. A call
+                // without any recorded Start can only be legitimate while the replayed invocation
+                // has not finished, so only that invocation's deliveries can come first.
                 let bound = start
                     .or_else(|| self.unclaimed_start_ahead(invocation_id, |_| true))
-                    .unwrap_or_else(|| self.cursor.replay_target().next());
+                    .unwrap_or_else(|| self.replayed_invocation_end());
                 if self.delivery_boundary_before(bound) {
                     StartAhead::Blocked
                 } else if let Some(index) = start {
@@ -846,6 +848,23 @@ impl CursorTx<'_> {
                     && accepts(recorded)
             })
             .map(|(index, _)| *index)
+    }
+
+    /// The first `AgentInvocationFinished` at or after the cursor, outside any deleted region,
+    /// or the index after the replay target when the replayed invocation has not finished.
+    fn replayed_invocation_end(&self) -> OplogIndex {
+        let next = self.cursor.last_replayed_index().next();
+        let end = self.cursor.replay_target().next();
+        if next >= end {
+            return end;
+        }
+        self.cursor
+            .completion_markers
+            .lock()
+            .unwrap()
+            .invocations_finished_in(next..end)
+            .find(|index| !self.st.skipped_regions.is_in_deleted_region(*index))
+            .unwrap_or(end)
     }
 
     /// Whether a guest delivery boundary (a `CompletionDelivered` marker or a guest stream

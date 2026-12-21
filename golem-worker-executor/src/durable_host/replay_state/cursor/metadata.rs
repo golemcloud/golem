@@ -390,6 +390,10 @@ impl ReplayState {
                         }
                         None
                     }
+                    OplogEntry::AgentInvocationFinished { .. } => {
+                        markers.record_invocation_finished(marker_idx);
+                        None
+                    }
                     OplogEntry::CompletionDelivered { start_index, .. } => {
                         Some((start_index, CompletionMarker::Delivered(marker_idx)))
                     }
@@ -636,6 +640,12 @@ impl ReplayState {
                             markers.insert(start_index, marker);
                         }
                     }
+                    cursor
+                        .completion_markers
+                        .lock()
+                        .unwrap()
+                        .invocations_finished_at
+                        .extend(additions.invocations_finished_at);
                     cursor.stream_observations.lock().unwrap().extend(stream_observations);
                     {
                         let mut current = cursor.start_invocation_ids.lock().unwrap();
