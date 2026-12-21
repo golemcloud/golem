@@ -994,7 +994,7 @@ fn raw_create_conversions_flatten_parameters_without_swapping_fields() {
             timestamp: Timestamp::from(1_700_000_123_456),
             parameters: Box::new(CreateParameters {
                 standalone_tool: None,
-                component_id: ComponentId::new(),
+                component_id: Some(ComponentId::new()),
                 agent_type_name: None,
                 canonical_key: None,
                 agent_id,
@@ -1470,7 +1470,7 @@ fn create_agent_config_rejection_drops_owned_stream_and_handles() {
         timestamp: Timestamp::from(1_000),
         parameters: Box::new(CreateParameters {
             standalone_tool: None,
-            component_id: ComponentId::new(),
+            component_id: Some(ComponentId::new()),
             agent_type_name: None,
             canonical_key: None,
             agent_id: golem_common::model::AgentId::from_parts(7, 1),

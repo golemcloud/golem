@@ -76,6 +76,9 @@ message ExternalToolInvocation {
   optional uint64 expected_deployment_revision = 7;
   bool stderr = 8;
   map<string, string> env_overlay = 9;
+  // Internal admission proof: a serialized (EnvironmentIdentity, ToolActivationSnapshot).
+  // The worker service replaces client input with the exact target it authorized.
+  optional bytes admitted_activation = 10;
 }
 
 message ResumeAttach {

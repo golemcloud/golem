@@ -66,6 +66,7 @@ export interface ToolArgument {
   readonly optionalCarrier?: true
   readonly default?: SchemaValue
   readonly defaultJson?: JsonValue
+  readonly envVar?: string
 }
 
 /** A declared custom tool failure decoded from the discovered schema. @since 1.6.0 @category errors */
@@ -111,6 +112,7 @@ export class ToolCommand {
   readonly path: ReadonlyArray<string>
   readonly aliases: ReadonlyArray<string>
   readonly doc: Common.Doc
+  readonly promptHint?: string
   readonly children: ReadonlyArray<ToolCommand>
   readonly arguments: ReadonlyArray<ToolArgument>
   readonly constraints: ReadonlyArray<Common.Constraint>
@@ -142,6 +144,7 @@ export class ToolCommand {
       ...node.globals.flags.map((flag) => flagArgument(flag, graph)),
     ]
     const body = node.body
+    this.promptHint = body?.promptHint
     const local: ToolArgument[] = body
       ? [
           ...body.positionals.fixed.map((positional) => {
@@ -848,6 +851,7 @@ function optionArgument(
       return defaultValue === undefined ? undefined : cloneSchemaValue(defaultValue)
     },
     defaultJson: defaultValue === undefined ? undefined : canonicalDefault(schema, defaultValue),
+    envVar: option.envVar,
     schema,
   })
   if (
@@ -885,6 +889,7 @@ function flagArgument(flag: Common.FlagSpec, graph: SchemaGraph): ToolArgument {
     required: false,
     default: defaultValue,
     defaultJson: freezeJson(schema.unpackJson(schemaValueToWit(defaultValue))),
+    envVar: flag.envVar,
     schema,
   })
   omittedJsonDefaults.set(argument, defaultValue)

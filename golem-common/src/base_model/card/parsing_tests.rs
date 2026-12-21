@@ -173,7 +173,7 @@ fn parses_runtime_class_examples_from_spec(r: &mut DynamicTestRegistration) {
             "filesystem(acme/shop/prod/cart/00000007-0000-8000-8000-000000000001) @ acme/shop/prod/cart/agent : read : /data/**",
             PermissionPattern::Filesystem(ClassPermissionPattern::<FilesystemClass> {
                 verb: Some(FilesystemVerb::Read),
-                owner: agent_owner("acme", "shop", "prod", "cart", agent_leaf(1)),
+                owner: agent_owner("acme", "shop", "prod", "cart", agent_leaf(1)).into(),
                 recipient: agent_recipient("acme", "shop", "prod", "cart", "agent"),
                 resource: filesystem_path_data_glob(),
             }),
@@ -183,7 +183,7 @@ fn parses_runtime_class_examples_from_spec(r: &mut DynamicTestRegistration) {
             "filesystem(acme/shop/prod/cart-svc/00000007-0000-8000-8000-000000000002) @ alice@example.com/shop/prod/cart-svc/CartAgent(\"42\") : read : /data/**",
             PermissionPattern::Filesystem(ClassPermissionPattern::<FilesystemClass> {
                 verb: Some(FilesystemVerb::Read),
-                owner: agent_owner("acme", "shop", "prod", "cart-svc", agent_leaf(2)),
+                owner: agent_owner("acme", "shop", "prod", "cart-svc", agent_leaf(2)).into(),
                 recipient: agent_recipient(
                     "alice@example.com",
                     "shop",
@@ -199,7 +199,7 @@ fn parses_runtime_class_examples_from_spec(r: &mut DynamicTestRegistration) {
             "filesystem(acme/shop/prod/cart/00000007-0000-8000-8000-000000000001) @ acme/shop/prod/cart/agent : * : /data/**",
             PermissionPattern::Filesystem(ClassPermissionPattern::<FilesystemClass> {
                 verb: None,
-                owner: agent_owner("acme", "shop", "prod", "cart", agent_leaf(1)),
+                owner: agent_owner("acme", "shop", "prod", "cart", agent_leaf(1)).into(),
                 recipient: agent_recipient("acme", "shop", "prod", "cart", "agent"),
                 resource: filesystem_path_data_glob(),
             }),
@@ -209,7 +209,7 @@ fn parses_runtime_class_examples_from_spec(r: &mut DynamicTestRegistration) {
             "filesystem(acme/shop/prod/cart/00000007-0000-8000-8000-000000000001) @ acme/shop/prod/cart/agent : read : /",
             PermissionPattern::Filesystem(ClassPermissionPattern::<FilesystemClass> {
                 verb: Some(FilesystemVerb::Read),
-                owner: agent_owner("acme", "shop", "prod", "cart", agent_leaf(1)),
+                owner: agent_owner("acme", "shop", "prod", "cart", agent_leaf(1)).into(),
                 recipient: agent_recipient("acme", "shop", "prod", "cart", "agent"),
                 resource: FilesystemResourcePattern::Path(FilesystemPathPattern {
                     segments: vec![],
@@ -221,7 +221,7 @@ fn parses_runtime_class_examples_from_spec(r: &mut DynamicTestRegistration) {
             "filesystem(acme/shop/prod/cart/00000007-0000-8000-8000-000000000001) @ acme/shop/prod/cart/agent : read : /data/*/**",
             PermissionPattern::Filesystem(ClassPermissionPattern::<FilesystemClass> {
                 verb: Some(FilesystemVerb::Read),
-                owner: agent_owner("acme", "shop", "prod", "cart", agent_leaf(1)),
+                owner: agent_owner("acme", "shop", "prod", "cart", agent_leaf(1)).into(),
                 recipient: agent_recipient("acme", "shop", "prod", "cart", "agent"),
                 resource: FilesystemResourcePattern::Path(FilesystemPathPattern {
                     segments: vec![
@@ -469,14 +469,13 @@ fn parses_runtime_class_examples_from_spec(r: &mut DynamicTestRegistration) {
         ),
         (
             "tool",
-            "tool(acme/shop/prod/cli-tools/grep) @ acme/shop/prod/cart-svc/ShoppingCart : invoke : search",
+            "tool(acme/shop/prod/grep) @ acme/shop/prod/cart-svc/ShoppingCart : invoke : search",
             PermissionPattern::Tool(ClassPermissionPattern::<ToolClass> {
                 verb: Some(ToolVerb::Invoke),
                 owner: ToolOwnerPattern::Tool {
                     account: account_email("acme"),
                     application: application_name("shop"),
                     environment: environment_name("prod"),
-                    component: component_name("cli-tools"),
                     tool: "grep".to_string(),
                 },
                 recipient: agent_recipient("acme", "shop", "prod", "cart-svc", "ShoppingCart"),
@@ -489,14 +488,13 @@ fn parses_runtime_class_examples_from_spec(r: &mut DynamicTestRegistration) {
         ),
         (
             "tool_with_flags_and_args",
-            "tool(acme/shop/prod/cli-tools/grep) @ acme/shop/prod/cart-svc/ShoppingCart : invoke : search.files --pattern=* --path=src/** --ignore-case --line-number README.md",
+            "tool(acme/shop/prod/grep) @ acme/shop/prod/cart-svc/ShoppingCart : invoke : search.files --pattern=* --path=src/** --ignore-case --line-number README.md",
             PermissionPattern::Tool(ClassPermissionPattern::<ToolClass> {
                 verb: Some(ToolVerb::Invoke),
                 owner: ToolOwnerPattern::Tool {
                     account: account_email("acme"),
                     application: application_name("shop"),
                     environment: environment_name("prod"),
-                    component: component_name("cli-tools"),
                     tool: "grep".to_string(),
                 },
                 recipient: agent_recipient("acme", "shop", "prod", "cart-svc", "ShoppingCart"),
@@ -1146,10 +1144,10 @@ fn rejects_recipient_depths_without_holder_kind() {
     );
     assert_eq!(
         parse_permission(
-            "filesystem(acme/shop/prod/cart/00000007-0000-8000-8000-000000000001) @ acme/shop/prod/cart : read : /data/**"
+            "filesystem(acme/shop/prod/cart/00000007-0000-8000-8000-000000000001) @ acme/shop/prod/cart/Cart/extra : read : /data/**"
         ),
         Err(CardParseError::InvalidRecipientPath(
-            "acme/shop/prod/cart".to_string()
+            "acme/shop/prod/cart/Cart/extra".to_string()
         ))
     );
 }
@@ -1210,7 +1208,7 @@ fn rejects_empty_resource_ids_when_any_resource_is_available() {
             CardClass::NAME,
         ),
         (
-            "tool(acme/shop/prod/cli-tools/grep) @ acme/shop/prod/cart-svc/ShoppingCart : invoke :",
+            "tool(acme/shop/prod/grep) @ acme/shop/prod/cart-svc/ShoppingCart : invoke :",
             ToolClass::NAME,
         ),
     ];
@@ -1543,13 +1541,13 @@ fn parses_polymorphic_manifest_pattern_grant_examples_from_spec(r: &mut DynamicT
             ),
         ),
         (
-            "tool_env_component_tools_owner",
-            "tool(?env/cli-tools/*) @ ?agent : invoke : *",
+            "tool_env_tool_owner",
+            "tool(?env/grep) @ ?agent : invoke : *",
             PolymorphicManifestPermissionPattern::Tool(
                 PolymorphicManifestClassPermissionPattern::<ToolClass> {
                     verb: Some(ToolVerb::Invoke),
-                    owner: PolymorphicToolOwnerPattern::EnvComponentTools {
-                        component: component_name("cli-tools"),
+                    owner: PolymorphicToolOwnerPattern::EnvTool {
+                        tool: "grep".to_string(),
                     },
                     recipient: PolymorphicRecipientPattern::Agent(
                         PolymorphicAgentRecipientPattern::Agent,
@@ -1789,4 +1787,69 @@ fn scope_card_deserialization_expands_legacy_agent_debug_alias() {
     .unwrap();
 
     assert_eq!(scope_card.lower_positive.len(), 8);
+}
+
+#[test]
+fn environment_tool_permissions_roundtrip() {
+    for owner in [
+        "*/*/*/*",
+        "acme/*/*/*",
+        "acme/shop/*/*",
+        "acme/shop/prod/*",
+        "acme/shop/prod/grep",
+    ] {
+        for verb in ["invoke", "view"] {
+            let text = format!("tool({owner}) @ acme : {verb} : *");
+            let parsed = parse_permission(&text).unwrap();
+            assert_eq!(parsed.render().unwrap(), text);
+            assert_eq!(
+                serde_json::from_str::<PermissionPattern>(&serde_json::to_string(&parsed).unwrap())
+                    .unwrap(),
+                parsed
+            );
+        }
+    }
+    for owner in [
+        "?account/*/*/*",
+        "?account/shop/*/*",
+        "?account/shop/prod/*",
+        "?account/shop/prod/grep",
+        "?app/*/*",
+        "?app/prod/*",
+        "?app/prod/grep",
+        "?env/*",
+        "?env/grep",
+    ] {
+        let text = format!("tool({owner}) @ acme : view : *");
+        let parsed = parse_polymorphic_permission(&text).unwrap();
+        assert_eq!(parsed.render().unwrap(), text);
+    }
+}
+
+#[test]
+fn component_relative_tool_owners_are_rejected() {
+    for owner in [
+        "*/*/*/*/*",
+        "acme/*/*/*/*",
+        "acme/shop/*/*/*",
+        "acme/shop/prod/*/*",
+        "acme/shop/prod/cli-tools/*",
+        "acme/shop/prod/cli-tools/grep",
+        "?account/*/*/*/*",
+        "?account/shop/prod/cli-tools/grep",
+        "?app/*/*/*",
+        "?app/prod/cli-tools/grep",
+        "?env/*/*",
+        "?env/cli-tools/grep",
+        "?component/*",
+        "?component/grep",
+    ] {
+        let text = format!("tool({owner}) @ acme : invoke : *");
+        assert!(parse_permission(&text).is_err(), "{text}");
+        assert!(parse_polymorphic_permission(&text).is_err(), "{text}");
+        assert!(
+            parse_polymorphic_manifest_permission(&text).is_err(),
+            "{text}"
+        );
+    }
 }

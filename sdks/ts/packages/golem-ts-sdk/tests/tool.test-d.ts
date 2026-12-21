@@ -51,6 +51,20 @@ type Equal<Left, Right> =
     : false;
 type Expect<Value extends true> = Value;
 
+toolDefinition('positional-env-types').body((body) => {
+  // @ts-expect-error positional fields cannot read environment variables
+  body.positional('value', z.string(), { env: 'VALUE' });
+  // @ts-expect-error positional fields cannot read environment variables
+  body.positional('value', z.string(), { envVar: 'VALUE' });
+  // @ts-expect-error tails cannot read environment variables
+  body.tail('values', z.string(), { env: 'VALUES' });
+  // @ts-expect-error tails cannot read environment variables
+  body.tail('values', z.string(), { envVar: 'VALUES' });
+  return body.promptHint('Guidance');
+});
+// @ts-expect-error prompt hints belong to command bodies, not bodyless groups
+toolDefinition('group').promptHint('Guidance');
+
 const CommitResult = z.object({
   hash: z.string(),
   filesChanged: z.number().int(),

@@ -21,6 +21,7 @@ use golem_common::model::durable_stream::{
     StreamTerminalOrigin, StreamTerminalRecord,
 };
 use golem_common::model::oplog::PublicOplogEntry;
+use golem_common::model::tool::BUILTIN_BASH_TOOL_VERSION as BASH_VERSION;
 use golem_common::schema::FromSchema;
 use indoc::{formatdoc, indoc};
 use std::io::Write;
@@ -59,6 +60,11 @@ pub(super) async fn streaming_invocation_context() -> TestContext {
                 config:
                   count: 0
                   label: streaming-fixture
+
+            tools:
+              bash:
+                release: {{ account: builtin-tool-owner@golem.cloud, name: bash, version: "{BASH_VERSION}" }}
+                filesystemAccess: allowed
 
             environments:
               local:
@@ -3204,6 +3210,11 @@ async fn test_rust_code_first_with_rpc_and_all_types() {
               rust-code-first:rust-main:
                 templates: rust
 
+            tools:
+              bash:
+                release: {{ account: builtin-tool-owner@golem.cloud, name: bash, version: "{BASH_VERSION}" }}
+                filesystemAccess: allowed
+
             # We also test that we can generate the bridge SDKs during the build process
             bridge:
               ts:
@@ -3616,12 +3627,14 @@ async fn test_rust_tool_guest_bridge_e2e() {
                     - tool-bridge:provider/echo
 
             tools:
+              bash:
+                release: {{ account: builtin-tool-owner@golem.cloud, name: bash, version: "{BASH_VERSION}" }}
+                filesystemAccess: allowed
               echo: {{}}
 
             agents:
               EchoConsumerAgent:
-                tools:
-                  echo: {{}}
+                tools: [echo]
 
             bridge:
               rust:
@@ -3787,14 +3800,22 @@ async fn rust_ambient_native_client_executes_through_golem() {
                 dir: middleware
                 templates: rust
             tools:
+              bash:
+                release: {{ account: builtin-tool-owner@golem.cloud, name: bash, version: "{BASH_VERSION}" }}
+                filesystemAccess: allowed
+              native-conformance:
+                release:
+                  account: builtin-tool-owner@golem.cloud
+                  name: native-conformance
+                  version: "1.0.0"
               middleware:
                 native-conformance-audit:
                   component: native-client:middleware
             agents:
               NativeConsumer:
-                tools:
-                  native-conformance: {{}}
+                tools: [native-conformance]
               UnauthorizedNativeConsumer:
+                tools: [native-conformance]
                 initialCard:
                   lowerBound:
                     positive:
@@ -3812,7 +3833,7 @@ async fn rust_ambient_native_client_executes_through_golem() {
                       - 'rdbms(?env) @ ?agent : * : *.*.*'
                       - 'card(?account) @ ?agent : * : *'
                     negative:
-                      - 'tool(?env/*/*) @ ?agent : * : *'
+                      - 'tool(?env/*) @ ?agent : * : *'
                   upperBound: {{ positive: [], negative: [] }}
             bridge:
               rust:
@@ -4039,6 +4060,11 @@ async fn rust_ambient_native_client_executes_through_golem() {
         "2",
     );
     ctx.start_server().await;
+    let manifest_path = ctx.cwd_path_join("golem.yaml");
+    let mut manifest: serde_yaml::Value =
+        serde_yaml::from_str(&fs::read_to_string(&manifest_path).unwrap()).unwrap();
+    manifest["tools"]["native-conformance"]["release"]["version"] = "2.0.0".into();
+    fs::write_str(&manifest_path, serde_yaml::to_string(&manifest).unwrap()).unwrap();
     fs::write_str(
         ctx.cwd_path_join("consumer/src/counter_agent.rs"),
         indoc! {r#"
@@ -4138,6 +4164,9 @@ async fn test_mixed_agent_and_tool_component_deployment_e2e() {
               MixedAgent: {{}}
 
             tools:
+              bash:
+                release: {{ account: builtin-tool-owner@golem.cloud, name: bash, version: "{BASH_VERSION}" }}
+                filesystemAccess: allowed
               echo: {{}}
         "#, MANIFEST_VERSION = versions::sdk::MANIFEST },
     )
@@ -4233,8 +4262,7 @@ async fn deploy_raw_output_tool(ctx: &mut TestContext) {
               tool-raw-stdout:provider:
                 dir: .
                 templates: rust
-                tools:
-                  raw-output: {{}}
+                tools: [raw-output]
 
             tools:
               raw-output: {{}}
@@ -4310,8 +4338,6 @@ async fn tool_invoke_stdout_contains_only_raw_bytes() {
             [
                 cmd::TOOL,
                 cmd::INVOKE,
-                "--component",
-                "tool-raw-stdout:provider",
                 "raw-output",
                 "--stdout",
                 "--",
@@ -4334,8 +4360,6 @@ async fn tool_invoke_stdout_contains_only_raw_bytes() {
             [
                 cmd::TOOL,
                 cmd::INVOKE,
-                "--component",
-                "tool-raw-stdout:provider",
                 "raw-output",
                 "--",
                 "repeat",
@@ -4353,8 +4377,6 @@ async fn tool_invoke_stdout_contains_only_raw_bytes() {
                 "json",
                 cmd::TOOL,
                 cmd::INVOKE,
-                "--component",
-                "tool-raw-stdout:provider",
                 "--idempotency-key",
                 "structured-cli-repeat",
                 "raw-output",
@@ -4374,8 +4396,7 @@ async fn tool_invoke_stdout_contains_only_raw_bytes() {
     assert!(String::from_utf8_lossy(repeated.stdout()).contains("a ba ba b"));
     let document: serde_json::Value = serde_json::from_slice(repeated.stdout()).unwrap();
     let receipt = &document["response"];
-    let owner: golem_common::model::AgentId =
-        serde_json::from_value(receipt["agentId"].clone()).unwrap();
+    assert!(receipt["agentId"].is_null());
     let invocation_id = receipt["idempotencyKey"].as_str().unwrap();
     Uuid::parse_str(invocation_id).expect("the receipt contains the final invocation UUID");
     assert_ne!(invocation_id, "structured-cli-repeat");
@@ -4392,8 +4413,6 @@ async fn tool_invoke_stdout_contains_only_raw_bytes() {
             "json",
             cmd::TOOL,
             cmd::INVOKE,
-            "--component",
-            "tool-raw-stdout:provider",
             "--trigger",
             "raw-output",
             "--",
@@ -4450,14 +4469,11 @@ async fn tool_invoke_stdout_contains_only_raw_bytes() {
         found["summary"]["invocationId"],
         format!("raw-output.{invocation_id}")
     );
-    assert!(owner.type_id().is_some());
     let second = ctx
         .cli([
             flag::YES,
             cmd::TOOL,
             cmd::INVOKE,
-            "--component",
-            "tool-raw-stdout:provider",
             "--idempotency-key",
             "structured-cli-repeat",
             "raw-output",
@@ -4492,14 +4508,7 @@ async fn tool_invoke_stdout_contains_only_raw_bytes() {
         std::collections::HashSet::from(["tool:raw-output/repeat", "tool:raw-output/length"])
     );
     let removed = ctx
-        .cli([
-            cmd::TOOL,
-            cmd::INVOKE,
-            "--component",
-            "tool-raw-stdout:provider",
-            "raw-output",
-            "--lookup",
-        ])
+        .cli([cmd::TOOL, cmd::INVOKE, "raw-output", "--lookup"])
         .await;
     assert!(!removed.success());
     assert!(
@@ -4515,8 +4524,6 @@ async fn tool_invoke_stdout_contains_only_raw_bytes() {
             [
                 cmd::TOOL,
                 cmd::INVOKE,
-                "--component",
-                "tool-raw-stdout:provider",
                 "raw-output",
                 "--stdout",
                 "--",
@@ -4538,8 +4545,6 @@ async fn tool_invoke_stdout_contains_only_raw_bytes() {
             [
                 cmd::TOOL,
                 cmd::INVOKE,
-                "--component",
-                "tool-raw-stdout:provider",
                 "raw-output",
                 "--stdout",
                 "--output",
@@ -4585,8 +4590,6 @@ async fn a_reader_that_leaves_the_raw_output_of_tool_invoke_ends_the_command_wit
                 [
                     cmd::TOOL,
                     cmd::INVOKE,
-                    "--component",
-                    "tool-raw-stdout:provider",
                     "raw-output",
                     raw_stream,
                     "--",
@@ -4895,12 +4898,14 @@ async fn test_moonbit_tool_guest_bridge_e2e() {
                     - moonbit-tool-bridge:provider/echo
 
             tools:
+              bash:
+                release: {{ account: builtin-tool-owner@golem.cloud, name: bash, version: "{BASH_VERSION}" }}
+                filesystemAccess: allowed
               echo: {{}}
 
             agents:
               EchoConsumerAgent:
-                tools:
-                  echo: {{}}
+                tools: [echo]
 
             bridge:
               moonbit:
@@ -5400,6 +5405,10 @@ async fn test_long_agent_key_rejected_in_invoke_repl_and_rpc() {
             components:
               long-agent-key-rejected:ts-main:
                 templates: ts
+            tools:
+              bash:
+                release: {{ account: builtin-tool-owner@golem.cloud, name: bash, version: "{BASH_VERSION}" }}
+                filesystemAccess: allowed
         "#, MANIFEST_VERSION = versions::sdk::MANIFEST },
     )
     .unwrap();
@@ -5536,6 +5545,11 @@ async fn test_ts_code_first_with_rpc_and_all_types() {
             components:
               ts-code-first:ts-main:
                 templates: ts
+
+            tools:
+              bash:
+                release: {{ account: builtin-tool-owner@golem.cloud, name: bash, version: "{BASH_VERSION}" }}
+                filesystemAccess: allowed
 
             # We also test that we can generate the bridge SDKs during the build process
             bridge:
@@ -6172,6 +6186,10 @@ async fn setup_list_mode_filter_app(ctx: &mut TestContext, app_name: &str) {
             components:
               {app_name}:rust-main:
                 templates: rust
+            tools:
+              bash:
+                release: {{ account: builtin-tool-owner@golem.cloud, name: bash, version: "{BASH_VERSION}" }}
+                filesystemAccess: allowed
         "#, MANIFEST_VERSION = versions::sdk::MANIFEST },
     )
     .unwrap();
@@ -6683,6 +6701,10 @@ async fn test_agent_update_await_correlates_exact_admitted_attempts() {
             components:
               {app_name}:rust-main:
                 templates: rust
+            tools:
+              bash:
+                release: {{ account: builtin-tool-owner@golem.cloud, name: bash, version: "{BASH_VERSION}" }}
+                filesystemAccess: allowed
         "#, MANIFEST_VERSION = versions::sdk::MANIFEST },
     )
     .unwrap();

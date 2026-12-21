@@ -1,5 +1,6 @@
 ---
 title: "WINNER RECAP: Golem Hackathon at LambdaConf 2024"
+description: "Meet the winners of the May 2024 Golem Hackathon at LambdaConf and explore the projects that earned prizes and special mentions."
 date: "2024-05-08"
 author: "Golem Cloud"
 tags: ["Hackathon", "Golem", "LambdaConf", "WebAssembly", "Developer Events"]

@@ -1,6 +1,16 @@
 manifestVersion: 2.0.0
 app: benchmark-agent-moonbit
 
+tools:
+  bash:
+    release:
+      account: builtin-tool-owner@golem.cloud
+      name: bash
+      version: 0.4.0
+    filesystemAccess: allowed
+  streaming:
+    component: golem-it:tool-streaming-rust-provider
+
 components:
   benchmark:agent-moonbit:
     dir: component
@@ -18,10 +28,6 @@ components:
   golem-it:tool-streaming-rust-provider:
     dir: ../../tool-streaming/rust-provider
     templates: rust
-
-tools:
-  streaming:
-    component: golem-it:tool-streaming-rust-provider
 
 environments:
   local:

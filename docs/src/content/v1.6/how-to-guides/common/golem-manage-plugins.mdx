@@ -1,6 +1,6 @@
 # Managing Golem Plugins
 
-Plugins extend component and agent behavior without modifying application code. Currently, the only plugin type is **Oplog Processor** — a WASM component that receives and processes the operation log entries produced by agents (e.g., exporting traces, logs, or metrics).
+Plugins extend component and actor behavior without modifying application code. Currently, the only plugin type is **Oplog Processor** — a WASM component that receives and processes the operation log entries produced by actors (e.g., exporting traces, logs, or metrics).
 
 ## Built-in Plugins
 
@@ -8,7 +8,7 @@ Golem ships with the following built-in plugins, automatically registered and av
 
 | Plugin Name | Type | Description |
 |-------------|------|-------------|
-| `golem-otlp-exporter` | Oplog Processor | Exports agent telemetry (traces, logs, metrics) to any OTLP-compatible collector (Jaeger, Grafana, Datadog, etc.) |
+| `golem-otlp-exporter` | Oplog Processor | Exports actor telemetry (traces, logs, metrics) to any OTLP-compatible collector (Jaeger, Grafana, Datadog, etc.) |
 
 ### golem-otlp-exporter Parameters
 
@@ -21,7 +21,7 @@ Golem ships with the following built-in plugins, automatically registered and av
 
 ## Installing Plugins via golem.yaml
 
-Add plugins to a component or agent in `golem.yaml` using the `plugins` field:
+Add plugins to a component or actor in `golem.yaml` using the `plugins` field:
 
 ```yaml
 components:
@@ -67,7 +67,7 @@ plugins:
       headers: "x-api-key={{ OTLP_API_KEY }}"
 ```
 
-If a referenced variable is missing, deployment fails with the list of unresolved variables. See the [`golem-add-env-vars`](/v1.6/how-to-guides/common/golem-add-env-vars) skill for full details on the substitution syntax.
+If a referenced variable is missing, deployment fails with the list of unresolved variables. See [Defining Environment Variables for Golem Actors](/v1.6/how-to-guides/common/golem-add-env-vars) for full details on the substitution syntax.
 
 ### Using Templates
 
@@ -180,8 +180,8 @@ When multiple plugins are installed, the order in the manifest's `plugins` list 
 
 ## Documentation
 
-- App manifest reference: https://learn.golem.cloud/app-manifest
-- Full docs: https://learn.golem.cloud
+- [Application manifest](/v1.6/app-manifest)
+- [Golem documentation](/v1.6)
 
 ### Related Guides
-- For enabling the built-in `golem-otlp-exporter` plugin and exporting telemetry from agents, load the language-specific skill: [`golem-enable-otlp-rust`](/v1.6/how-to-guides/rust/golem-enable-otlp-rust), [`golem-enable-otlp-ts`](/v1.6/how-to-guides/ts/golem-enable-otlp-ts), [`golem-enable-otlp-scala`](/v1.6/how-to-guides/scala/golem-enable-otlp-scala), or [`golem-enable-otlp-moonbit`](/v1.6/how-to-guides/moonbit/golem-enable-otlp-moonbit)
+- For enabling the built-in `golem-otlp-exporter` plugin and exporting telemetry from actors, see the guide for your language in [Enabling OpenTelemetry for a Rust Actor](/v1.6/how-to-guides/rust/golem-enable-otlp-rust), [Enabling OpenTelemetry for a TypeScript Actor](/v1.6/how-to-guides/ts/golem-enable-otlp-ts), [Enabling OpenTelemetry for a Scala Actor](/v1.6/how-to-guides/scala/golem-enable-otlp-scala), or [Enabling OpenTelemetry for a MoonBit Actor](/v1.6/how-to-guides/moonbit/golem-enable-otlp-moonbit)

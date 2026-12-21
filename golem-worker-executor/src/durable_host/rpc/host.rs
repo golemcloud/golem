@@ -92,6 +92,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         agent_type_name: &str,
     ) -> anyhow::Result<Result<RemoteAgentType, RpcError>> {
         let name = AgentTypeName(agent_type_name.to_string());
+        let (component_id, revision) = self.agent_type_lookup_component()?;
         let mut handle = DurableCallSession::<GolemRpcResolveAgentType, NotCancellable>::start(
             self,
             HostRequestGolemAgentGetAgentType {
@@ -107,8 +108,6 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                     CallReplayOutcome::Incomplete(live) => handle = live,
                 }
             }
-            let owner = self.owner_component_metadata();
-            let (component_id, revision) = (owner.id, owner.revision);
             let result = loop {
                 let result = self
                     .agent_types_service()
@@ -148,7 +147,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         RemoteAgentType::from_reference(
             reference,
             &remote_component,
-            self.owner_component_metadata(),
+            self.owner_environment_identity(),
         )
         .map(Ok)
     }
@@ -279,7 +278,7 @@ impl RemoteAgentType {
     pub(super) fn from_reference(
         reference: RpcAgentTypeReference,
         remote_component: &Component,
-        owner_component: &Component,
+        owner_environment: &golem_common::model::environment::EnvironmentIdentity,
     ) -> anyhow::Result<Self> {
         let agent_type = remote_component
             .metadata
@@ -299,16 +298,16 @@ impl RemoteAgentType {
                 implemented_by: reference.implemented_by,
             },
             remote_component,
-            owner_component,
+            owner_environment,
         )
     }
 
     /// `remote_component` is the revision of the implementing component that the registered
-    /// type names; `owner_component` is the caller's component.
+    /// type names; `owner_environment` is the caller's authoritative environment.
     pub fn new(
         registered: RegisteredAgentType,
         remote_component: &Component,
-        owner_component: &Component,
+        owner_environment: &golem_common::model::environment::EnvironmentIdentity,
     ) -> anyhow::Result<Self> {
         let method_streams = Arc::new(
             registered
@@ -333,9 +332,9 @@ impl RemoteAgentType {
                 .collect::<anyhow::Result<BTreeMap<_, _>>>()?,
         );
         let owner = AgentOwnerPattern::Agent {
-            account: registered.implemented_by.account_email.clone(),
-            application: owner_component.application_name.clone(),
-            environment: owner_component.environment_name.clone(),
+            account: owner_environment.account_email.clone(),
+            application: owner_environment.application_name.clone(),
+            environment: owner_environment.environment_name.clone(),
             component: ComponentName(registered.implemented_by.component_name.clone()),
             agent: AgentOwnerLeafPattern::AgentTypeWildcard(
                 registered.agent_type.type_name.clone(),
@@ -561,7 +560,14 @@ impl<Ctx: WorkerCtx> HostWasmRpc for DurableWorkerCtx<Ctx> {
                         .component_revision;
                     let component = self
                         .component_service()
-                        .get_metadata(initial.component_id, Some(revision))
+                        .get_metadata(
+                            initial.component_id.ok_or_else(|| {
+                                WorkerExecutorError::invalid_request(
+                                    "agent binding requires a component",
+                                )
+                            })?,
+                            Some(revision),
+                        )
                         .await?;
                     let agent_type = component
                         .metadata
@@ -586,7 +592,7 @@ impl<Ctx: WorkerCtx> HostWasmRpc for DurableWorkerCtx<Ctx> {
                     let remote = RemoteAgentType::new(
                         registered.clone(),
                         &component,
-                        self.owner_component_metadata(),
+                        self.owner_environment_identity(),
                     )
                     .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?;
                     let mut owner = remote.owner;
@@ -664,7 +670,7 @@ impl<Ctx: WorkerCtx> HostWasmRpc for DurableWorkerCtx<Ctx> {
         let remote = RemoteAgentType::from_reference(
             reference,
             &component,
-            self.owner_component_metadata(),
+            self.owner_environment_identity(),
         )?;
         reconstruct_wasm_rpc_resource(
             self,
@@ -698,7 +704,7 @@ impl<Ctx: WorkerCtx> HostWasmRpc for DurableWorkerCtx<Ctx> {
                 agent.agent_type.0.clone(),
             ))));
         }
-        let component = self.owner_component_metadata();
+        let component = self.require_owner_component_metadata()?;
         let agent_type = Arc::new(
             component
                 .metadata
@@ -728,7 +734,7 @@ impl<Ctx: WorkerCtx> HostWasmRpc for DurableWorkerCtx<Ctx> {
             .worker()
             .get_initial_worker_metadata()
             .fingerprint;
-        let owner = crate::durable_host::authorization::targets::agent_owner(self);
+        let owner = crate::durable_host::authorization::targets::agent_owner(self)?;
         let (handle, span, binding) = start_rpc_binding_call::<_, GolemRpcWasmRpcBindSelf>(
             self,
             HostRequestGolemRpcBindSelf {
@@ -753,7 +759,7 @@ impl<Ctx: WorkerCtx> HostWasmRpc for DurableWorkerCtx<Ctx> {
             live.complete(self, HostResponseGolemRpcUnit {}).await?;
         }
         let bound_id = binding.remote_agent_id;
-        let own_component_id = self.owner_component_metadata().id;
+        let own_component_id = self.require_owner_component_metadata()?.id;
         let resource = reconstruct_wasm_rpc_resource(
             self,
             binding.remote_agent_id,

@@ -949,8 +949,6 @@ mod raw_tool_output_tests {
             "golem",
             "tool",
             "invoke",
-            "--component",
-            "example:component",
             "--stdout",
             "--output",
             "stdout.bin",
@@ -961,14 +959,7 @@ mod raw_tool_output_tests {
         assert_eq!(raw_tool_outputs(&command.subcommand), Some((false, true)));
 
         let command = GolemCliCommand::try_parse_from([
-            "golem",
-            "tool",
-            "invoke",
-            "--component",
-            "example:component",
-            "--stdout",
-            "--stderr",
-            "native",
+            "golem", "tool", "invoke", "--stdout", "--stderr", "native",
         ])
         .unwrap();
         assert_eq!(raw_tool_outputs(&command.subcommand), Some((true, true)));

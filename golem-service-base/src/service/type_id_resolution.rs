@@ -33,6 +33,10 @@ enum NameLookupError {
     Registry(RegistryServiceError),
 }
 
+/// The number of resources whose invalidation [`InvalidationGenerations`] records separately.
+/// Past it, a resource invalidation invalidates every resource.
+pub const MAX_INVALIDATED_RESOURCES: usize = 1024;
+
 /// Invalidation generations of cached values grouped by a resource key.
 ///
 /// A fetch records [`Self::current`] before its registry call. A fetched value is valid only
@@ -62,19 +66,34 @@ impl<K: Eq + Hash> InvalidationGenerations<K> {
 
     /// Invalidates the resource's values and returns the new generation. Cached values of
     /// the resource with an older generation are stale.
+    ///
+    /// When [`MAX_INVALIDATED_RESOURCES`] resources are recorded, this invalidates every
+    /// resource instead, so the records stay bounded.
     pub fn invalidate(&self, key: K) -> u64 {
         let mut invalidated_at = self.invalidated_at.lock().unwrap();
         let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
-        invalidated_at.insert(key, generation);
+        if invalidated_at.len() >= MAX_INVALIDATED_RESOURCES && !invalidated_at.contains_key(&key) {
+            self.reset(&mut invalidated_at, generation);
+        } else {
+            invalidated_at.insert(key, generation);
+        }
         generation
     }
 
     /// Invalidates the values of every resource and returns the new generation.
     pub fn invalidate_all(&self) -> u64 {
+        let mut invalidated_at = self.invalidated_at.lock().unwrap();
         let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        self.reset(&mut invalidated_at, generation);
+        generation
+    }
+
+    /// Raises the global watermark to `generation` and drops the per-resource records. The
+    /// watermark covers each dropped record, because every record is at most `generation`.
+    fn reset(&self, invalidated_at: &mut HashMap<K, u64>, generation: u64) {
         self.all_invalidated_at
             .fetch_max(generation, Ordering::SeqCst);
-        generation
+        invalidated_at.clear();
     }
 
     /// Whether a value of the resource fetched at `generation` is still valid.

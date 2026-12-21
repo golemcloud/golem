@@ -53,7 +53,6 @@ use golem_common::model::http_api_deployment::{
 };
 use golem_common::model::json::NormalizedJsonValue;
 use golem_common::model::oplog::{OplogIndex, PublicAgentEntityKind};
-use golem_common::model::optional_field_update::OptionalFieldUpdate;
 use golem_common::model::permission_share::{
     PermissionShareCreation, PermissionShareData, PermissionShareName,
 };
@@ -121,6 +120,7 @@ fn cross_account_tool(version: &str) -> Tool {
                 globals: Globals::default(),
                 subcommands: Vec::new(),
                 body: Some(CommandBody {
+                    prompt_hint: None,
                     positionals: Positionals::default(),
                     options: Vec::new(),
                     flags: Vec::new(),
@@ -140,15 +140,17 @@ fn cross_account_tool(version: &str) -> Tool {
 
 fn publisher_tool_config() -> ToolDeploymentConfigCreation {
     ToolDeploymentConfigCreation {
+        tool: search_tool(),
         provision: ToolProvisionConfigCreation {
             config: NormalizedJsonValue::new(json!({})),
             env: BTreeMap::new(),
             plugin_installations: Vec::new(),
             files: BTreeMap::new(),
         },
-        environment_binding: None,
-        component_bindings: BTreeMap::new(),
-        agent_bindings: BTreeMap::new(),
+        binding: Default::default(),
+        initial_permissions: Default::default(),
+        components: Default::default(),
+        agents: Default::default(),
     }
 }
 
@@ -174,35 +176,31 @@ fn search_request(
     release_id: ToolReleaseId,
     bind_to_host_api: BindToHostApi,
 ) -> RemoteToolDeployment {
-    let agent_bindings = match bind_to_host_api {
-        BindToHostApi::Yes => BTreeMap::from([(
-            AgentTypeName("GolemHostApi".to_string()),
-            ToolBindingInput {
-                version: None,
-                parameters: NormalizedJsonValue::new(json!({"index": "consumer-documents"})),
-                account: None,
-                config_keys_readable: Default::default(),
-                secret_keys_readable: consumer_secret_scope(),
-                secret_keys_revealable: consumer_secret_scope(),
-                filesystem_access: Default::default(),
-                middleware: None,
-                middleware_merge_mode: Default::default(),
-            },
-        )]),
-        BindToHostApi::No => BTreeMap::new(),
+    let agents = match bind_to_host_api {
+        BindToHostApi::Yes => [AgentTypeName("GolemHostApi".to_string())].into(),
+        BindToHostApi::No => BTreeSet::new(),
     };
     RemoteToolDeployment {
         name: search_tool(),
         release: ToolReleaseReference::ById(ToolReleaseById { release_id }),
-        provision: ToolProvisionConfig {
-            config: NormalizedJsonValue::new(json!({"tenant": "consumer"})),
-            env: BTreeMap::from([("LOG_LEVEL".to_string(), "debug".to_string())]),
-            plugins: Vec::new(),
-            files: Vec::new(),
+        configuration: golem_common::model::tool::ToolDeclarationConfig {
+            tools: Default::default(),
+            provision: ToolProvisionConfig {
+                config: NormalizedJsonValue::new(json!({"tenant": "consumer"})),
+                env: BTreeMap::from([("LOG_LEVEL".to_string(), "debug".to_string())]),
+                plugins: Vec::new(),
+                files: Vec::new(),
+            },
+            binding: ToolBindingInput {
+                parameters: NormalizedJsonValue::new(json!({"index": "consumer-documents"})),
+                secret_keys_readable: consumer_secret_scope(),
+                secret_keys_revealable: consumer_secret_scope(),
+                ..Default::default()
+            },
+            initial_permissions: Default::default(),
         },
-        environment_binding: None,
-        component_bindings: BTreeMap::new(),
-        agent_bindings,
+        components: Default::default(),
+        agents,
     }
 }
 
@@ -212,16 +210,17 @@ fn filesystem_tool_request(grant: &EnvironmentToolGrantWithDetails) -> RemoteToo
         release: ToolReleaseReference::ById(ToolReleaseById {
             release_id: grant.release.id,
         }),
-        provision: ToolProvisionConfig::default(),
-        environment_binding: None,
-        component_bindings: BTreeMap::new(),
-        agent_bindings: BTreeMap::from([(
-            AgentTypeName("ToolStreamingCaller".to_string()),
-            ToolBindingInput {
+        configuration: golem_common::model::tool::ToolDeclarationConfig {
+            tools: Default::default(),
+            provision: ToolProvisionConfig::default(),
+            binding: ToolBindingInput {
                 filesystem_access: ToolFilesystemAccess::Allowed,
                 ..Default::default()
             },
-        )]),
+            initial_permissions: Default::default(),
+        },
+        components: Default::default(),
+        agents: [AgentTypeName("ToolStreamingCaller".to_string())].into(),
     }
 }
 
@@ -242,15 +241,11 @@ fn selective_path_policy_bindings(
     remote_tools: &mut [RemoteToolDeployment],
     installation: ToolMiddlewareInstallation,
 ) {
-    let agent_type = AgentTypeName("ToolStreamingCaller".to_string());
     let index = remote_tools
         .iter()
         .position(|tool| tool.name.as_str() == "write-file")
         .unwrap();
-    let binding = remote_tools[index]
-        .agent_bindings
-        .get_mut(&agent_type)
-        .unwrap();
+    let binding = &mut remote_tools[index].configuration.binding;
     binding.middleware = Some(vec![installation]);
 }
 
@@ -1453,10 +1448,12 @@ async fn publish_v13(publisher: &Publisher) -> anyhow::Result<ToolRelease> {
                 tool_deployment_config_updates: Some(BTreeMap::from([(
                     search_tool(),
                     ToolDeploymentConfigUpdate {
+                        tool: None,
                         provision: None,
-                        environment_binding: OptionalFieldUpdate::NoChange,
-                        component_bindings: None,
-                        agent_bindings: None,
+                        binding: None,
+                        initial_permissions: None,
+                        components: None,
+                        agents: None,
                     },
                 )])),
                 ..component_update(publisher.component.revision)
@@ -1658,8 +1655,8 @@ impl RemoteToolProcessorFixture {
     fn request(&self, installer: AccountId, endpoint: &str) -> RemoteToolDeployment {
         let PluginSpecDto::OplogProcessor(processor) = &self.grant.plugin.spec;
         let mut request = filesystem_tool_request(&self.tool);
-        request.agent_bindings.clear();
-        request.provision.plugins = vec![InstalledPlugin {
+        request.agents.clear();
+        request.configuration.provision.plugins = vec![InstalledPlugin {
             installation_id: PluginInstallationId::new(),
             installation_name: "audit".into(),
             environment_plugin_grant_id: Some(self.grant.id),
@@ -1733,7 +1730,7 @@ async fn remote_tool_processor_installation_accepts_named_grant_view(
         ("missing", EnvironmentPluginGrantId::new()),
     ] {
         let mut request = fixture.request(denied_deployer.account_id, endpoint);
-        request.provision.plugins[0].environment_plugin_grant_id = Some(grant_id);
+        request.configuration.provision.plugins[0].environment_plugin_grant_id = Some(grant_id);
         let denied = denied_client
             .deploy_environment(
                 &env_id.0,
@@ -1775,6 +1772,7 @@ async fn remote_tool_processor_installation_accepts_named_grant_view(
         .expect("deployed tool state");
     let [installed] = state.registered_tools[&request.name]
         .registration
+        .configuration
         .provision
         .plugins
         .as_slice()
@@ -1844,8 +1842,8 @@ async fn remote_tool_processor_keeps_installer_across_two_account_deployments(
         (&redeployer_client, redeployer.account_id, "after-rollback"),
     ] {
         let request = fixture.request(deployer, &format!("https://collector.example/{version}"));
-        let request_id = request.provision.plugins[0].installation_id;
-        let parameters = &request.provision.plugins[0].parameters;
+        let request_id = request.configuration.provision.plugins[0].installation_id;
+        let parameters = &request.configuration.provision.plugins[0].parameters;
         let plan = deployer_client
             .get_environment_deployment_plan(&env.id.0)
             .await?;
@@ -1866,7 +1864,7 @@ async fn remote_tool_processor_keeps_installer_across_two_account_deployments(
         }
         if version != "after-rollback" {
             let mut invalid = request.clone();
-            invalid.provision.plugins[0]
+            invalid.configuration.provision.plugins[0]
                 .parameters
                 .insert("endpoint".into(), "12".into());
             let rejected = deployer_client
@@ -1893,7 +1891,7 @@ async fn remote_tool_processor_keeps_installer_across_two_account_deployments(
         }
         if version == "second" {
             let mut forged = request.clone();
-            forged.provision.plugins[0]
+            forged.configuration.provision.plugins[0]
                 .plugin_version
                 .push_str("-forged");
             let rejected = deployer_client
@@ -1931,6 +1929,7 @@ async fn remote_tool_processor_keeps_installer_across_two_account_deployments(
             .expect("deployed tool state");
         let [installed] = state.registered_tools[&request.name]
             .registration
+            .configuration
             .provision
             .plugins
             .as_slice()

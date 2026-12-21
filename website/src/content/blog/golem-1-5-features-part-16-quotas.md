@@ -1,5 +1,6 @@
 ---
 title: "Golem 1.5 features — Part 16: Quotas"
+description: "Define resources, set quotas and manage limits as demand for a Golem application changes."
 date: "2026-04-24T00:00:00Z"
 author: "Daniel Vigovszky"
 tags: ["Product Updates", "Engineering Articles"]

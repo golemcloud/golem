@@ -377,6 +377,7 @@ fn tool_doc(summary: &str) -> Doc {
 
 fn empty_tool_body() -> CommandBody {
     CommandBody {
+        prompt_hint: None,
         positionals: Positionals::default(),
         options: vec![],
         flags: vec![],

@@ -35,6 +35,43 @@ import {
 const stringCodec = compileSchema(z.string());
 const pathCodec = compileSchema(Path());
 
+it('emits command-local prompt hints and option and flag environment metadata', () => {
+  const definition = toolDefinition('hints')
+    .body((b) =>
+      b
+        .promptHint('Use this command for reports.')
+        .option('format', z.string(), { env: 'REPORT_FORMAT' })
+        .flag('verbose', { env: 'REPORT_VERBOSE' }),
+    )
+    .command('group', (c) =>
+      c
+        .command('plain', (c) => c.body((b) => b))
+        .command('empty', (c) => c.body((b) => b.promptHint('')))
+        .command('hinted', (c) => c.body((b) => b.promptHint('Nested guidance.'))),
+    );
+  const wire = encodeTool(getExtendedToolDefinition(definition));
+  const node = (name: string) => wire.commands.nodes.find((node) => node.name === name)!;
+  expect(node('hints').body).toMatchObject({
+    promptHint: 'Use this command for reports.',
+    options: [{ envVar: 'REPORT_FORMAT' }],
+    flags: [{ envVar: 'REPORT_VERBOSE' }],
+  });
+  expect(node('group').body).toBeUndefined();
+  expect(node('plain').body?.promptHint).toBeUndefined();
+  expect(node('empty').body?.promptHint).toBe('');
+  expect(node('hinted').body?.promptHint).toBe('Nested guidance.');
+});
+
+it.each(['env', 'envVar'])('rejects %s on positional and tail fields at runtime', (key) => {
+  for (const kind of ['positional', 'tail'] as const) {
+    expect(() =>
+      toolDefinition('invalid').body((b) =>
+        b[kind]('value', z.string(), { [key]: 'VALUE' } as never),
+      ),
+    ).toThrow(/cannot declare env or envVar/);
+  }
+});
+
 it('encodes the shared HTTP report declarations through the public builder', () => {
   const definition = toolDefinition('report')
     .http(http.mount('/reports'))

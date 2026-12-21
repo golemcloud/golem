@@ -28,24 +28,21 @@ use crate::model::app::{
     BridgeSdkTarget, BridgeSdkTargetKind, BridgeSdkTargetSource, BridgeSdkTargetSubject,
     ComponentDependency, CustomBridgeSdkTarget,
 };
-use crate::model::cascade::property::Property;
 use crate::model::cascade::property::tool_bindings::ToolBindingState;
 use crate::model::cli_output::StructuredOutput;
 use crate::model::language::GuestLanguage;
 use crate::model::repl::{ReplAgentMetadata, ReplMetadata};
 use crate::model::text_format::{NoTextOutput, TextOutput};
 use crate::model::tool_deployment::{
-    ToolEntityPath, ToolValidationCode, ToolValidationIssue, ToolValidationPhase,
+    DiscoveredToolImplementation, ToolImplementationSource, resolve_local_tool_declarations,
 };
 use anyhow::{Context, bail};
 use camino::Utf8PathBuf;
 use golem_common::model::agent::ExtractedComponentMetadata;
 use golem_common::model::component::ComponentName;
-use golem_common::model::tool::{ToolBindingInput, ToolName};
+use golem_common::model::tool::ToolName;
 use golem_common::model::tool_middleware::ToolMiddlewareInstallation;
-use golem_common::model::tool_middleware::compile::{
-    effective_installations, synthesize_effective_definition,
-};
+use golem_common::model::tool_middleware::compile::synthesize_effective_definition;
 use golem_common::schema::agent::AgentTypeKind;
 use golem_common::schema::tool::{Tool, ToolMiddleware, ToolMiddlewareScope};
 use itertools::Itertools;
@@ -482,7 +479,7 @@ async fn collect_manifest_targets_for_components_and_mode(
     {
         if let BridgeSdkTargetSubject::Tool { rpc_name, .. } = &target.subject {
             let metadata = ctx.extracted_metadata.lock().unwrap().clone();
-            let bindings = ctx.application().environment_tool_bindings();
+            let bindings = ctx.application().environment_tool_bindings()?;
             for provider in
                 local_tool_middleware_components(ctx, bindings.get(rpc_name.as_str()), &metadata)?
             {
@@ -725,7 +722,7 @@ async fn collect_tool_manifest_targets_for_entry(
             continue;
         }
 
-        let mut tools = extract_and_store_component_metadata(ctx, component_name)
+        let tools = extract_and_store_component_metadata(ctx, component_name)
             .await?
             .tools;
         validate_no_ambient_tool_collisions(ctx, component_name, &tools)?;
@@ -738,7 +735,10 @@ async fn collect_tool_manifest_targets_for_entry(
             &mut matchers,
             is_matching_all,
             is_matching_component,
-            &mut tools,
+            &tools,
+            ctx.application_context()
+                .installed_components
+                .contains_key(component_name),
             targets,
         )?;
     }
@@ -824,74 +824,18 @@ fn collect_local_tool_manifest_targets_for_component(
     matchers: &mut BTreeSet<String>,
     is_matching_all: bool,
     is_matching_component: bool,
-    tools: &mut Vec<golem_common::schema::tool::Tool>,
+    tools: &[Tool],
+    is_package: bool,
     targets: &mut Vec<BridgeSdkTarget>,
 ) -> anyhow::Result<()> {
-    tools.retain(|tool| {
-        let Some(name) = tool.name() else {
-            return true;
-        };
-        let Ok(name) = ToolName::try_from(name) else {
-            return true;
-        };
-        let Some(declaration) = application.tool_declarations().get(&name) else {
-            return true;
-        };
-
-        is_matching_component
-            || declaration
-                .value
-                .component
-                .as_ref()
-                .is_none_or(|selected| selected == component_name)
-    });
-
-    for tool in tools.iter() {
-        let Some(name) = tool.name() else {
+    for (name, tool) in component_tool_declarations(application, component_name, tools, is_package)
+    {
+        if !is_matching_all && !is_matching_component && !matchers.contains(name.as_str()) {
             continue;
-        };
-        let Ok(name) = ToolName::try_from(name) else {
-            continue;
-        };
-        let Some(declaration) = application.tool_declarations().get(&name) else {
-            continue;
-        };
-        let selected_as_remote = targets.iter().any(|target| {
-            matches!(&target.source, BridgeSdkTargetSource::RemoteRelease { .. })
-                && target.subject.display_name() == name.as_str()
-        });
-
-        if declaration.value.release.is_some()
-            && (is_matching_all
-                || is_matching_component
-                || matchers.contains(name.as_str())
-                || selected_as_remote)
-        {
-            let issue = ToolValidationIssue::error(
-                ToolValidationPhase::DeclarationDiscoveryIdentity,
-                ToolValidationCode::DuplicateImplementation,
-                ToolEntityPath::tool(&name, "definition.name"),
-                Some(declaration.source.clone()),
-                format!(
-                    "Tool '{name}' is provided both by the remote release declared in '{}' and component '{component_name}'",
-                    declaration.source.display()
-                ),
-            );
-            bail!(issue.render());
         }
-    }
+        matchers.remove(name.as_str());
 
-    if !is_matching_all && !is_matching_component {
-        tools.retain(|tool| tool.name().is_some_and(|name| matchers.contains(name)));
-    }
-
-    for tool in tools.drain(..) {
-        let Some(name) = tool.name() else {
-            continue;
-        };
-        matchers.remove(name);
-
-        let output_dir = application.tool_bridge_sdk_dir(name, target_language);
+        let output_dir = application.tool_bridge_sdk_dir(name.as_str(), target_language);
         targets.push(BridgeSdkTarget {
             source: BridgeSdkTargetSource::local(component_name.clone()),
             subject: BridgeSdkTargetSubject::Tool {
@@ -906,6 +850,45 @@ fn collect_local_tool_manifest_targets_for_component(
     }
 
     Ok(())
+}
+
+fn component_tool_declarations(
+    application: &crate::model::app::Application,
+    component_name: &ComponentName,
+    tools: &[Tool],
+    is_package: bool,
+) -> BTreeMap<ToolName, Tool> {
+    let implementations = tools
+        .iter()
+        .filter_map(|tool| {
+            let name = ToolName::try_from(tool.name()?).ok()?;
+            Some((
+                name,
+                vec![DiscoveredToolImplementation {
+                    definition: tool.clone(),
+                    implementation: ToolImplementationSource::Component {
+                        component_name: component_name.clone(),
+                    },
+                    diagnostic_source: Some(
+                        application.component(component_name).source().to_path_buf(),
+                    ),
+                }],
+            ))
+        })
+        .collect();
+    let package_components = if is_package {
+        BTreeSet::from([component_name.clone()])
+    } else {
+        BTreeSet::new()
+    };
+    resolve_local_tool_declarations(
+        &mut application.tool_declarations().clone(),
+        implementations,
+        &package_components,
+    )
+    .into_iter()
+    .map(|(name, mut sources)| (name, sources.remove(0).definition))
+    .collect()
 }
 
 async fn collect_dependency_guest_bridge_targets(
@@ -934,18 +917,19 @@ async fn collect_dependency_guest_bridge_targets(
             &mut targets,
         );
 
-        for tool in &metadata.tools {
-            let Some(tool_name) = tool.name() else {
-                continue;
-            };
-            let Ok(tool_dependency_name) = ToolName::try_from(tool_name) else {
-                continue;
-            };
+        for (tool_name, tool) in component_tool_declarations(
+            ctx.application(),
+            component_name,
+            &metadata.tools,
+            ctx.application_context()
+                .installed_components
+                .contains_key(component_name),
+        ) {
             let dependency = ComponentDependency::Tool {
                 source: crate::model::app::SubjectSource::Local {
                     component_name: component_name.clone(),
                 },
-                tool_name: tool_dependency_name,
+                tool_name: tool_name.clone(),
             };
             let target_languages = dependency_guest_bridge_target_languages(
                 ctx,
@@ -956,7 +940,7 @@ async fn collect_dependency_guest_bridge_targets(
             for target_language in target_languages {
                 let output_dir = ctx
                     .application()
-                    .dependency_tool_bridge_sdk_dir(tool_name, target_language);
+                    .dependency_tool_bridge_sdk_dir(tool_name.as_str(), target_language);
                 targets.push(BridgeSdkTarget {
                     source: BridgeSdkTargetSource::local(component_name.clone()),
                     subject: BridgeSdkTargetSubject::Tool {
@@ -1082,7 +1066,7 @@ fn present_guest_tool_targets(
     targets: Vec<BridgeSdkTarget>,
     extracted: &BTreeMap<ComponentName, ExtractedComponentMetadata>,
 ) -> anyhow::Result<Vec<BridgeSdkTarget>> {
-    let environment_bindings = ctx.application().environment_tool_bindings();
+    let environment_bindings = ctx.application().environment_tool_bindings()?;
     let mut ready_targets = Vec::new();
     for mut target in targets {
         let BridgeSdkTargetSubject::Tool {
@@ -1095,7 +1079,7 @@ fn present_guest_tool_targets(
         };
         let environment = environment_bindings.get(rpc_name.as_str());
         let Some(middleware_definitions) =
-            resolve_binding_middleware_definitions(ctx, extracted, environment, None, false)?
+            resolve_binding_middleware_definitions(ctx, extracted, environment, false)?
         else {
             continue;
         };
@@ -1109,23 +1093,17 @@ fn present_guest_tool_targets(
 fn resolve_binding_middleware_definitions(
     ctx: &BuildContext<'_>,
     extracted: &BTreeMap<ComponentName, ExtractedComponentMetadata>,
-    environment: Option<&ToolBindingState>,
-    owner: Option<&ToolBindingState>,
+    binding: Option<&ToolBindingState>,
     require_complete_discovery: bool,
 ) -> anyhow::Result<Option<Vec<ToolMiddleware>>> {
-    let input = |binding: &ToolBindingState| -> anyhow::Result<ToolBindingInput> {
-        Ok(ToolBindingInput {
-            middleware: binding
-                .middleware_installations()
-                .map_err(anyhow::Error::msg)?,
-            middleware_merge_mode: binding.middleware_merge_mode,
-            ..Default::default()
-        })
-    };
-    let environment = environment.map(input).transpose()?;
-    let owner = owner.map(input).transpose()?;
+    let installations = binding
+        .map(ToolBindingState::middleware_installations)
+        .transpose()
+        .map_err(anyhow::Error::msg)?
+        .flatten()
+        .unwrap_or_default();
     let mut definitions = Vec::new();
-    for installation in effective_installations(environment.as_ref(), owner.as_ref()) {
+    for installation in installations {
         let declaration = ctx
             .application()
             .tool_middleware_declarations()
@@ -1319,19 +1297,7 @@ pub(crate) fn validate_dependency_tool_bridge_presentations(
     {
         return Ok(());
     }
-    let owners = build_owner_components(ctx);
-    let agent_components = extracted
-        .iter()
-        .filter(|(component, _)| owners.contains(*component))
-        .flat_map(|(component, metadata)| {
-            metadata
-                .agent_types
-                .iter()
-                .map(move |agent| (agent.type_name.clone(), component.clone()))
-        })
-        .collect();
-    let agents = ctx.application().resolve_agents(&agent_components)?;
-    let environment_bindings = ctx.application().environment_tool_bindings();
+    let environment_bindings = ctx.application().environment_tool_bindings()?;
     for target in targets {
         let BridgeSdkTargetSubject::Tool {
             definition,
@@ -1341,104 +1307,50 @@ pub(crate) fn validate_dependency_tool_bridge_presentations(
             continue;
         };
         let tool_name = ToolName::try_from(rpc_name.as_str()).map_err(anyhow::Error::msg)?;
-        let (source, tool) = match &target.source {
-            BridgeSdkTargetSource::Local { component_name } => (
-                crate::model::app::SubjectSource::Local {
-                    component_name: component_name.clone(),
-                },
-                extracted
-                    .get(component_name)
-                    .and_then(|metadata| {
-                        metadata
-                            .tools
-                            .iter()
-                            .find(|tool| tool.name() == Some(rpc_name.as_str()))
-                    })
-                    .with_context(|| {
-                        format!(
-                            "Tool '{rpc_name}' was not discovered in component '{component_name}'"
-                        )
-                    })?
-                    .clone(),
-            ),
-            BridgeSdkTargetSource::RemoteRelease { .. } => (
-                crate::model::app::SubjectSource::RemoteRelease,
-                ctx.release_grant_by_name(&tool_name)
-                    .ok_or_else(|| {
-                        crate::app::context::BuildMetadataRequired::Tool(tool_name.clone())
-                    })?
-                    .release
-                    .definition
-                    .clone(),
-            ),
+        let selected_name = ctx
+            .application()
+            .tool_declarations()
+            .get(&tool_name)
+            .and_then(|declaration| declaration.value.tool.as_ref())
+            .unwrap_or(&tool_name);
+        let tool = match &target.source {
+            BridgeSdkTargetSource::Local { component_name } => extracted
+                .get(component_name)
+                .and_then(|metadata| {
+                    metadata
+                        .tools
+                        .iter()
+                        .find(|tool| tool.name() == Some(selected_name.as_str()))
+                })
+                .with_context(|| {
+                    format!("Tool '{rpc_name}' was not discovered in component '{component_name}'")
+                })?
+                .clone(),
+            BridgeSdkTargetSource::RemoteRelease { .. } => ctx
+                .release_grant_by_name(&tool_name)
+                .ok_or_else(|| crate::app::context::BuildMetadataRequired::Tool(tool_name.clone()))?
+                .release
+                .definition
+                .clone(),
             BridgeSdkTargetSource::AmbientNative { .. }
-            | BridgeSdkTargetSource::McpImport { .. } => (
-                crate::model::app::SubjectSource::EnvironmentTool,
-                match ctx.environment_tool(&tool_name)? {
-                    ResolvedEnvironmentTool::Ambient(tool) => tool.definition.clone(),
-                    ResolvedEnvironmentTool::Mcp(tool) => tool.definition.clone(),
-                },
-            ),
+            | BridgeSdkTargetSource::McpImport { .. } => match ctx.environment_tool(&tool_name)? {
+                ResolvedEnvironmentTool::Ambient(tool) => tool.definition.clone(),
+                ResolvedEnvironmentTool::Mcp(tool) => tool.definition.clone(),
+            },
         };
-        let dependency = ComponentDependency::Tool { source, tool_name };
-        resolve_binding_middleware_definitions(
+        let middleware_definitions = resolve_binding_middleware_definitions(
             ctx,
             extracted,
             environment_bindings.get(rpc_name.as_str()),
-            None,
             true,
-        )?;
-        for component_name in &owners {
-            let metadata = extracted.get(component_name);
-            let component = ctx.application().component(component_name);
-            let uses_bridge = component_tool_dependency_components(ctx, component_name)
-                .iter()
-                .any(|consumer| {
-                    let consumer = ctx.application().component(consumer);
-                    consumer.guest_language() == Some(target.target_language)
-                        && consumer.properties().dependencies.contains(&dependency)
-                });
-            if !uses_bridge {
-                continue;
-            }
-            let mut owners = metadata
-                .into_iter()
-                .flat_map(|metadata| &metadata.agent_types)
-                .map(|agent| {
-                    let resolved = agents
-                        .agent(&agent.type_name)
-                        .expect("extracted agent has resolved bindings");
-                    (
-                        format!("Agent '{}'", agent.type_name),
-                        resolved.tool_bindings().get(rpc_name.as_str()).cloned(),
-                    )
-                })
-                .collect::<Vec<_>>();
-            if metadata.is_none_or(|metadata| {
-                !metadata.tools.is_empty() || metadata.agent_types.is_empty()
-            }) {
-                owners.push((
-                    "Component baseline".into(),
-                    component
-                        .layer_properties()
-                        .tool_bindings
-                        .value()
-                        .get(rpc_name.as_str())
-                        .cloned(),
-                ));
-            }
-            for (owner, binding) in owners {
-                let middleware_definitions = resolve_binding_middleware_definitions(
-                    ctx, extracted, environment_bindings.get(rpc_name.as_str()), binding.as_ref(), true,
-                )?.with_context(|| format!("Tool middleware metadata for {owner} in component '{component_name}' is unavailable"))?;
-                let effective = apply_presented_tool_definitions(&tool, &middleware_definitions)?;
-                if &effective != definition {
-                    bail!(
-                        "{owner} in component '{component_name}' has a middleware-presented definition for tool '{rpc_name}' that differs from the environment-generated {} bridge. Dependency tool bridges use environment-level presentation; agent and component overrides must preserve that definition.",
-                        target.target_language
-                    );
-                }
-            }
+        )?
+        .with_context(|| format!("Tool middleware metadata for '{rpc_name}' is unavailable"))?;
+        let effective = apply_presented_tool_definitions(&tool, &middleware_definitions)?;
+        if &effective != definition {
+            bail!(
+                "Tool '{rpc_name}' has a declaration middleware-presented definition that differs from the generated {} bridge.",
+                target.target_language
+            );
         }
     }
     Ok(())
@@ -3064,7 +2976,8 @@ components:
                     &mut matchers,
                     is_matching_all,
                     false,
-                    &mut vec![tool("echo")],
+                    &[tool("echo")],
+                    false,
                     &mut targets,
                 )
                 .unwrap();
@@ -3088,18 +3001,16 @@ components:
             &mut BTreeSet::new(),
             false,
             true,
-            &mut vec![tool("echo")],
+            &[tool("echo")],
+            false,
             &mut explicit_component_targets,
         )
         .unwrap();
-        assert_eq!(
-            explicit_component_targets[0].source.component_name(),
-            Some(&first)
-        );
+        assert!(explicit_component_targets.is_empty());
     }
 
     #[test]
-    fn manifest_tool_matching_rejects_local_and_remote_release_collision() {
+    fn explicit_release_declaration_replaces_the_local_tool_in_bridge_selection() {
         let (application, _temp_dir) = application_from_manifest(indoc! {r#"
             app: bridge-test
 
@@ -3118,7 +3029,8 @@ components:
         "#});
         let component_name = ComponentName("app:provider".to_string());
 
-        let error = collect_local_tool_manifest_targets_for_component(
+        let mut targets = Vec::new();
+        collect_local_tool_manifest_targets_for_component(
             &application,
             &component_name,
             BridgeMode::Guest,
@@ -3126,14 +3038,101 @@ components:
             &mut BTreeSet::new(),
             true,
             false,
-            &mut vec![tool("echo")],
-            &mut Vec::new(),
+            &[tool("echo")],
+            false,
+            &mut targets,
         )
-        .unwrap_err();
+        .unwrap();
+        assert!(targets.is_empty());
+    }
 
-        let message = error.to_string();
-        assert!(message.contains("DuplicateImplementation"), "{message}");
-        assert!(message.contains("app:provider"), "{message}");
+    #[test]
+    async fn local_alias_bridge_plans_keep_the_declaration_and_selected_definition_names() {
+        let (application, _dir) = application_from_manifest(indoc! {r#"
+            app: alias-bridge
+            environments:
+              local:
+                server: local
+                tools:
+                  defaults: []
+            componentTemplates:
+              consumer:
+                guestLanguage: rust
+            components:
+              app:provider:
+                componentWasm: provider.wasm
+              app:consumer:
+                componentWasm: consumer.wasm
+                templates: consumer
+                dependencies:
+                  tools: [report-west]
+            tools:
+              report-west:
+                component: app:provider
+                tool: report
+            bridge:
+              rust:
+                internal:
+                  tools: ["*"]
+        "#});
+        let provider = ComponentName("app:provider".into());
+        let consumer = ComponentName("app:consumer".into());
+        crate::fs::write(application.component(&provider).wasm(), b"").unwrap();
+        let app_ctx = crate::app::context::ApplicationContext::for_test(application);
+        let config = crate::model::app::BuildConfig::default();
+        let ctx = BuildContext::new(&app_ctx, &config);
+        let metadata = BTreeMap::from([
+            (
+                provider.clone(),
+                ExtractedComponentMetadata {
+                    oplog_processor_config: None,
+                    agent_types: vec![],
+                    tools: vec![tool("report"), tool("audit")],
+                    tool_middlewares: vec![],
+                },
+            ),
+            (
+                consumer.clone(),
+                ExtractedComponentMetadata {
+                    oplog_processor_config: None,
+                    agent_types: vec![],
+                    tools: vec![],
+                    tool_middlewares: vec![],
+                },
+            ),
+        ]);
+        ctx.extracted_metadata
+            .lock()
+            .unwrap()
+            .extend(metadata.clone());
+        let dependency = plan_dependency_guest_bridge_generation_for_components_lenient(
+            &ctx,
+            std::slice::from_ref(&provider),
+            std::slice::from_ref(&consumer),
+        )
+        .await
+        .unwrap();
+        assert_eq!(dependency.targets.len(), 1);
+        assert!(matches!(&dependency.targets[0].subject,
+            BridgeSdkTargetSubject::Tool { definition, rpc_name }
+            if rpc_name == "report-west" && definition.name() == Some("report")));
+        validate_dependency_tool_bridge_presentations(&ctx, &metadata, &dependency.targets)
+            .unwrap();
+
+        let manifest = plan_explicit_manifest_guest_bridge_generation_for_components_lenient(
+            &ctx,
+            &[provider],
+        )
+        .await
+        .unwrap();
+        assert_eq!(manifest.targets.len(), 3);
+        let names = manifest
+            .targets
+            .iter()
+            .map(|target| target.subject.display_name())
+            .collect::<BTreeSet<_>>();
+        assert_eq!(names, BTreeSet::from(["audit", "report", "report-west"]));
+        validate_dependency_tool_bridge_presentations(&ctx, &metadata, &manifest.targets).unwrap();
     }
 
     fn bridge_sdk_target(
@@ -3230,9 +3229,9 @@ components:
             .flat_map(|language| [false, true].map(|remote| (language, remote)))
         {
             let declaration = if remote {
-                "  search:\n    release:\n      releaseId: 00000000-0000-0000-0000-000000000001\n"
+                "    release:\n      releaseId: 00000000-0000-0000-0000-000000000001\n"
             } else {
-                ""
+                "    component: app:provider\n"
             };
             let (application, _dir) = application_from_manifest(&format!(
                 r#"
@@ -3240,20 +3239,21 @@ app: installed-presentation
 environments:
   local:
     server: local
-    tools:
-      search:
-        middleware:
-          - name: adapter
 componentTemplates:
   consumer:
     guestLanguage: {language}
     componentWasm: consumer.wasm
 components:
+  app:provider:
+    componentWasm: provider.wasm
   app:consumer:
     templates: consumer
     dependencies:
       tools: [search]
 tools:
+  search:
+    middleware:
+      - name: adapter
 {declaration}  middleware:
     adapter:
       release:
@@ -3329,23 +3329,25 @@ tools:
             }
             let app_ctx = crate::app::context::ApplicationContext::for_test(application);
             let build_config = crate::model::app::BuildConfig::default();
-            let environment_tools = crate::app::context::ResolvedEnvironmentTools {
-                environment_id: golem_common::model::environment::EnvironmentId::new(),
-                ambient_tools: if remote {
-                    vec![]
-                } else {
-                    vec![ambient_tool("search")]
-                },
-                mcp_tools: vec![],
-                mcp_diagnostics: vec![],
-            };
             let ctx =
                 BuildContext::new_with_resolved_tool_grants(&app_ctx, &build_config, &tool_grants)
-                    .with_tool_middleware_grants(&middleware_grants)
-                    .with_environment_tools(&environment_tools);
+                    .with_tool_middleware_grants(&middleware_grants);
+            let provider = ComponentName("app:provider".into());
+            if !remote {
+                crate::fs::write(ctx.application().component(&provider).wasm(), b"").unwrap();
+                ctx.extracted_metadata.lock().unwrap().insert(
+                    ComponentName("app:provider".into()),
+                    ExtractedComponentMetadata {
+                        oplog_processor_config: None,
+                        agent_types: vec![],
+                        tools: vec![tool("search")],
+                        tool_middlewares: vec![],
+                    },
+                );
+            }
             let plan = plan_dependency_guest_bridge_generation_for_components_lenient(
                 &ctx,
-                &[],
+                std::slice::from_ref(&provider),
                 &[ComponentName("app:consumer".into())],
             )
             .await
@@ -3371,20 +3373,15 @@ app: partial-discovery
 environments:
   local:
     server: local
-    tools:
-      search:
-        middleware: [adapter]
 componentTemplates:
   consumer:
     guestLanguage: rust
     componentWasm: consumer.wasm
 components:
+  app:provider:
+    componentWasm: provider.wasm
   app:consumer:
     templates: consumer
-    tools:
-      search:
-        middleware: [qualified-adapter]
-        middlewareMergeMode: replace
     dependencies:
       tools: [search]
   app:first:
@@ -3392,6 +3389,9 @@ components:
   app:second:
     componentWasm: second.wasm
 tools:
+  search:
+    component: app:provider
+    middleware: [adapter]
   middleware:
     adapter: {}
     qualified-adapter:
@@ -3400,14 +3400,18 @@ tools:
         );
         let app_ctx = crate::app::context::ApplicationContext::for_test(application);
         let build_config = crate::model::app::BuildConfig::default();
-        let environment_tools = crate::app::context::ResolvedEnvironmentTools {
-            environment_id: golem_common::model::environment::EnvironmentId::new(),
-            ambient_tools: vec![ambient_tool("search")],
-            mcp_tools: vec![],
-            mcp_diagnostics: vec![],
-        };
-        let ctx =
-            BuildContext::new(&app_ctx, &build_config).with_environment_tools(&environment_tools);
+        let ctx = BuildContext::new(&app_ctx, &build_config);
+        let provider = ComponentName("app:provider".into());
+        crate::fs::write(ctx.application().component(&provider).wasm(), b"").unwrap();
+        ctx.extracted_metadata.lock().unwrap().insert(
+            ComponentName("app:provider".into()),
+            ExtractedComponentMetadata {
+                oplog_processor_config: None,
+                agent_types: vec![],
+                tools: vec![tool("search")],
+                tool_middlewares: vec![],
+            },
+        );
         let mut adapter = presenting_adapter();
         adapter.aliases.push("qualified-adapter".into());
         ctx.extracted_metadata.lock().unwrap().insert(
@@ -3421,7 +3425,7 @@ tools:
         );
         let plan = plan_dependency_guest_bridge_generation_for_components_lenient(
             &ctx,
-            &[],
+            std::slice::from_ref(&provider),
             &[ComponentName("app:consumer".into())],
         )
         .await
@@ -3458,7 +3462,7 @@ tools:
         assert!(
             plan_dependency_guest_bridge_generation_for_components_lenient(
                 &ctx,
-                &[],
+                std::slice::from_ref(&provider),
                 &[ComponentName("app:consumer".into())],
             )
             .await
@@ -3481,14 +3485,13 @@ app: local-middleware
 environments:
   local:
     server: local
-    tools:
-      search:
-        middleware: [adapter]
 componentTemplates:
   consumer:
     guestLanguage: {language}
     componentWasm: consumer.wasm
 components:
+  app:provider:
+    componentWasm: provider.wasm
   app:consumer:
     templates: consumer
     dependencies:
@@ -3496,6 +3499,9 @@ components:
   app:middleware:
     componentWasm: middleware.wasm
 tools:
+  search:
+    component: app:provider
+    middleware: [adapter]
   middleware:
     adapter: {declaration}
 bridge:
@@ -3506,17 +3512,21 @@ bridge:
                 ));
                 let app_ctx = crate::app::context::ApplicationContext::for_test(application);
                 let build_config = crate::model::app::BuildConfig::default();
-                let environment_tools = crate::app::context::ResolvedEnvironmentTools {
-                    environment_id: golem_common::model::environment::EnvironmentId::new(),
-                    ambient_tools: vec![ambient_tool("search")],
-                    mcp_tools: vec![],
-                    mcp_diagnostics: vec![],
-                };
-                let ctx = BuildContext::new(&app_ctx, &build_config)
-                    .with_environment_tools(&environment_tools);
+                let ctx = BuildContext::new(&app_ctx, &build_config);
+                let provider = ComponentName("app:provider".into());
+                crate::fs::write(ctx.application().component(&provider).wasm(), b"").unwrap();
+                ctx.extracted_metadata.lock().unwrap().insert(
+                    ComponentName("app:provider".into()),
+                    ExtractedComponentMetadata {
+                        oplog_processor_config: None,
+                        agent_types: vec![],
+                        tools: vec![tool("search")],
+                        tool_middlewares: vec![],
+                    },
+                );
                 let plan = plan_dependency_guest_bridge_generation_for_components_lenient(
                     &ctx,
-                    &[],
+                    std::slice::from_ref(&provider),
                     &[ComponentName("app:consumer".into())],
                 )
                 .await
@@ -3528,7 +3538,7 @@ bridge:
                 let missing =
                     plan_explicit_manifest_guest_bridge_generation_for_components_lenient(
                         &ctx,
-                        &[],
+                        std::slice::from_ref(&provider),
                     )
                     .await
                     .unwrap_err();
@@ -3554,6 +3564,11 @@ bridge:
                     })
                     .collect::<BTreeMap<_, _>>();
                 metadata
+                    .get_mut(&ComponentName("app:provider".into()))
+                    .unwrap()
+                    .tools
+                    .push(tool("search"));
+                metadata
                     .get_mut(&ComponentName("app:middleware".into()))
                     .unwrap()
                     .tool_middlewares
@@ -3564,7 +3579,7 @@ bridge:
                     .extend(metadata.clone());
                 let plan = plan_dependency_guest_bridge_generation_for_components_lenient(
                     &ctx,
-                    &[],
+                    std::slice::from_ref(&provider),
                     &[ComponentName("app:consumer".into())],
                 )
                 .await
@@ -3587,7 +3602,7 @@ bridge:
                 let manifest_plan =
                     plan_explicit_manifest_guest_bridge_generation_for_components_lenient(
                         &ctx,
-                        &[],
+                        std::slice::from_ref(&provider),
                     )
                     .await
                     .unwrap();
@@ -3599,7 +3614,7 @@ bridge:
                     manifest_plan.targets[0].output_dir,
                     plan.targets[0].output_dir
                 );
-                let bindings = ctx.application().environment_tool_bindings();
+                let bindings = ctx.application().environment_tool_bindings().unwrap();
                 let required =
                     local_tool_middleware_components(&ctx, bindings.get("search"), &metadata)
                         .unwrap();
@@ -3623,7 +3638,7 @@ bridge:
                 ctx.extracted_metadata.lock().unwrap().extend(metadata);
                 let selected = plan_dependency_guest_bridge_generation_for_components_lenient(
                     &ctx,
-                    &[],
+                    std::slice::from_ref(&provider),
                     &[ComponentName("app:consumer".into())],
                 )
                 .await;
@@ -3645,7 +3660,7 @@ bridge:
     }
 
     #[test]
-    fn dependency_tool_bridges_validate_baseline_and_nested_owners() {
+    fn dependency_tool_bridges_share_declaration_presentation_with_nested_callers() {
         for owner in ["baseline", "nested-agent", "nested-baseline", "agent-rpc"] {
             let nested = owner != "baseline";
             let dependency = if owner == "agent-rpc" {
@@ -3653,69 +3668,69 @@ bridge:
             } else {
                 "tools: [app:consumer/wrapper]"
             };
-            let owner_binding = "{ middleware: [], middlewareMergeMode: replace }";
             let (application, _dir) = application_from_manifest(&format!(
                 r#"
 app: inherited-owners
 environments:
   local:
     server: local
-    tools:
-      search:
-        middleware: [adapter]
 componentTemplates:
   consumer:
     guestLanguage: ts
   owner:
     guestLanguage: go
 components:
+  app:provider:
+    componentWasm: provider.wasm
   app:consumer:
     templates: consumer
     componentWasm: consumer.wasm
-    tools:
-      search: {}
+    tools: [search]
     dependencies:
       tools: [search]
   app:owner:
     templates: owner
     componentWasm: owner.wasm
-    tools:
-      search: {owner_binding}
+    tools: [search]
     dependencies:
       {dependency}
   app:middleware:
     componentWasm: middleware.wasm
 tools:
-  wrapper: {{}}
+  search:
+    component: app:provider
+    middleware: [adapter]
+  wrapper:
+    component: app:consumer
   middleware:
     adapter:
       component: app:middleware
 "#,
-                if nested { "{}" } else { owner_binding }
             ));
             let app_ctx = crate::app::context::ApplicationContext::for_test(application);
             let config = crate::model::app::BuildConfig::default();
-            let environment_tools = crate::app::context::ResolvedEnvironmentTools {
-                environment_id: golem_common::model::environment::EnvironmentId::new(),
-                ambient_tools: vec![ambient_tool("search")],
-                mcp_tools: vec![],
-                mcp_diagnostics: vec![],
-            };
-            let ctx =
-                BuildContext::new(&app_ctx, &config).with_environment_tools(&environment_tools);
-            let mut target = environment_tool_bridge_target(
-                &ctx,
-                &"search".try_into().unwrap(),
-                GuestLanguage::TypeScript,
-                BridgeMode::Guest,
-                "generated".into(),
-            )
-            .unwrap();
-            target.subject = BridgeSdkTargetSubject::Tool {
-                definition: tool("presented"),
-                rpc_name: "search".into(),
+            let ctx = BuildContext::new(&app_ctx, &config);
+            let target = BridgeSdkTarget {
+                source: BridgeSdkTargetSource::local(ComponentName("app:provider".into())),
+                subject: BridgeSdkTargetSubject::Tool {
+                    definition: tool("presented"),
+                    rpc_name: "search".into(),
+                },
+                target_language: GuestLanguage::TypeScript,
+                bridge_mode: BridgeMode::Guest,
+                output_dir: "generated".into(),
+                rust_config: Default::default(),
             };
             let mut extracted = BTreeMap::from([
+                (
+                    ComponentName("app:provider".into()),
+                    ExtractedComponentMetadata {
+                        oplog_processor_config: None,
+                        agent_types: vec![],
+                        tools: vec![tool("search")],
+                        tool_middlewares: vec![],
+                    },
+                ),
                 (
                     ComponentName("app:consumer".into()),
                     ExtractedComponentMetadata {
@@ -3759,60 +3774,51 @@ tools:
                 );
             }
             let result = validate_dependency_tool_bridge_presentations(&ctx, &extracted, &[target]);
-            assert_eq!(result.is_ok(), owner == "agent-rpc", "{owner}: {result:?}");
+            assert!(result.is_ok(), "{owner}: {result:?}");
         }
     }
 
     #[test]
-    fn dependency_tool_bridges_validate_agent_and_component_overrides_for_every_sdk() {
+    async fn dependency_tool_bridges_validate_declaration_presentation_for_every_sdk() {
         for language in ["rust", "ts", "effect", "scala", "moonbit", "go"] {
             for (binding, allowed) in [
-                ("{}", true),
-                (
-                    "{ middleware: [adapter], middlewareMergeMode: replace }",
-                    true,
-                ),
-                (
-                    "{ middleware: [transparent], middlewareMergeMode: prepend }",
-                    true,
-                ),
-                (
-                    "{ middleware: [transparent], middlewareMergeMode: append }",
-                    true,
-                ),
-                ("{ middleware: [], middlewareMergeMode: replace }", false),
+                ("[adapter]", true),
+                ("[transparent, adapter]", true),
+                ("[adapter, transparent]", true),
+                ("[]", false),
+                ("[transparent]", false),
             ] {
-                for component_override in [false, true] {
-                    let component_binding = if component_override { binding } else { "{}" };
-                    let agent_binding = if component_override { "{}" } else { binding };
+                for artifact_less in [false, true] {
                     let (application, _dir) = application_from_manifest(&format!(
                         r#"
 app: consumer-bindings
 environments:
   local:
     server: local
-    tools:
-      search:
-        middleware: [adapter]
 componentTemplates:
   consumer:
     guestLanguage: {language}
 components:
+  app:provider:
+    componentWasm: provider.wasm
   app:first:
     templates: consumer
     componentWasm: first.wasm
-    tools:
-      search: {component_binding}
+    tools: [search]
     dependencies:
       tools: [search]
   app:second:
     templates: consumer
     componentWasm: second.wasm
+    tools: [search]
     dependencies:
       tools: [search]
   app:middleware:
     componentWasm: middleware.wasm
 tools:
+  search:
+    component: app:provider
+    middleware: {binding}
   middleware:
     adapter:
       component: app:middleware
@@ -3820,34 +3826,28 @@ tools:
       component: app:middleware
 agents:
   First:
-    tools:
-      search: {agent_binding}
+    tools: [search]
 "#
                     ));
                     let app_ctx = crate::app::context::ApplicationContext::for_test(application);
                     let build_config = crate::model::app::BuildConfig::default();
-                    let environment_tools = crate::app::context::ResolvedEnvironmentTools {
-                        environment_id: golem_common::model::environment::EnvironmentId::new(),
-                        ambient_tools: vec![ambient_tool("search")],
-                        mcp_tools: vec![],
-                        mcp_diagnostics: vec![],
-                    };
-                    let ctx = BuildContext::new(&app_ctx, &build_config)
-                        .with_environment_tools(&environment_tools);
-                    let mut target = environment_tool_bridge_target(
-                        &ctx,
-                        &ToolName::try_from("search").unwrap(),
-                        ctx.application()
+                    let ctx = BuildContext::new(&app_ctx, &build_config);
+                    let provider = ComponentName("app:provider".into());
+                    crate::fs::write(ctx.application().component(&provider).wasm(), b"").unwrap();
+                    let target = BridgeSdkTarget {
+                        source: BridgeSdkTargetSource::local(ComponentName("app:provider".into())),
+                        subject: BridgeSdkTargetSubject::Tool {
+                            definition: tool("presented"),
+                            rpc_name: "search".into(),
+                        },
+                        target_language: ctx
+                            .application()
                             .component(&ComponentName("app:first".into()))
                             .guest_language()
                             .unwrap(),
-                        BridgeMode::Guest,
-                        "generated".into(),
-                    )
-                    .unwrap();
-                    target.subject = BridgeSdkTargetSubject::Tool {
-                        definition: tool("presented"),
-                        rpc_name: "search".into(),
+                        bridge_mode: BridgeMode::Guest,
+                        output_dir: "generated".into(),
+                        rust_config: Default::default(),
                     };
                     let mut transparent = presenting_adapter();
                     transparent.name = "transparent".into();
@@ -3859,6 +3859,15 @@ agents:
                         oplog_processor_config: None,
                     };
                     let mut extracted = BTreeMap::from([
+                        (
+                            ComponentName("app:provider".into()),
+                            ExtractedComponentMetadata {
+                                oplog_processor_config: None,
+                                agent_types: vec![],
+                                tools: vec![tool("search")],
+                                tool_middlewares: vec![],
+                            },
+                        ),
                         (ComponentName("app:first".into()), metadata("First")),
                         (ComponentName("app:second".into()), metadata("Second")),
                         (
@@ -3871,6 +3880,34 @@ agents:
                             },
                         ),
                     ]);
+                    if artifact_less {
+                        extracted.remove(&ComponentName("app:first".into()));
+                    }
+                    ctx.extracted_metadata
+                        .lock()
+                        .unwrap()
+                        .extend(extracted.clone());
+                    for caller in ["app:first", "app:second"] {
+                        let plan = plan_dependency_guest_bridge_generation_for_components_lenient(
+                            &ctx,
+                            std::slice::from_ref(&provider),
+                            &[ComponentName(caller.into())],
+                        )
+                        .await
+                        .unwrap();
+                        assert_eq!(plan.targets.len(), 1, "{language}: {caller}");
+                        let expected = tool(if allowed { "presented" } else { "search" });
+                        assert!(
+                            matches!(&plan.targets[0].subject, BridgeSdkTargetSubject::Tool { definition, rpc_name } if definition == &expected && rpc_name == "search"),
+                            "{language}: {caller} with {binding}"
+                        );
+                        validate_dependency_tool_bridge_presentations(
+                            &ctx,
+                            &extracted,
+                            &plan.targets,
+                        )
+                        .unwrap();
+                    }
                     let result = validate_dependency_tool_bridge_presentations(
                         &ctx,
                         &extracted,
@@ -3879,31 +3916,12 @@ agents:
                     assert_eq!(
                         result.is_ok(),
                         allowed,
-                        "language={language}, component_override={component_override}, binding={binding}: {result:?}"
+                        "language={language}, artifact_less={artifact_less}, binding={binding}: {result:?}"
                     );
                     if let Err(error) = result {
                         let diagnostic = error.to_string();
-                        for expected in ["First", "app:first", "search", "environment-generated"] {
+                        for expected in ["search", "declaration", "generated"] {
                             assert!(diagnostic.contains(expected), "{diagnostic}");
-                        }
-                    }
-                    if component_override {
-                        extracted.remove(&ComponentName("app:first".into()));
-                        let result = validate_dependency_tool_bridge_presentations(
-                            &ctx,
-                            &extracted,
-                            &[target],
-                        );
-                        assert_eq!(
-                            result.is_ok(),
-                            allowed,
-                            "artifact-less {language} consumer with {binding}: {result:?}"
-                        );
-                        if let Err(error) = result {
-                            assert!(
-                                error.to_string().contains("Component baseline"),
-                                "{error:#}"
-                            );
                         }
                     }
                 }

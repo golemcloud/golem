@@ -1047,6 +1047,7 @@ fn build_command_node(
     let (result_spec, errors) = build_result(cmd, repr)?;
     let annotations = build_annotations(cmd.annotations.as_ref());
     let positional_plan = build_positional_plan(cmd, &body_option_decls, repr)?;
+    let prompt_hint = opt_str(cmd.prompt_hint.as_ref());
 
     let tail_tokens = match tail {
         Some(t) => quote! { ::std::option::Option::Some(#t) },
@@ -1067,6 +1068,7 @@ fn build_command_node(
 
     let body = quote! {
         golem_rust::agentic::ExtendedCommandBody {
+            prompt_hint: #prompt_hint,
             positionals: golem_rust::agentic::ExtendedPositionals {
                 fixed: ::std::vec![ #(#fixed),* ],
                 tail: #tail_tokens,
@@ -3161,5 +3163,29 @@ mod tests {
         let error = synthesize_descriptor_fn(&ir).unwrap_err();
 
         assert!(error.to_string().contains("other than `mime`"));
+    }
+
+    #[test]
+    fn positional_and_tail_reject_env() {
+        for (placement, ty, surface) in [
+            ("positional", "String", "a positional"),
+            ("tail", "Vec<String>", "a tail positional"),
+        ] {
+            let item = syn::parse_str(&format!(
+                "trait T {{ #[arg(value = \"{placement}\", env = \"VALUE\")] fn run(&self, value: {ty}); }}"
+            )).unwrap();
+            let ir = build_tool_definition_ir(&item, None).unwrap();
+            for result in [
+                synthesize_descriptor_fn(&ir),
+                synthesize_wire_descriptor_fn(&ir),
+            ] {
+                assert!(
+                    result
+                        .unwrap_err()
+                        .to_string()
+                        .contains(&format!("`env` is not valid on {surface}"))
+                );
+            }
+        }
     }
 }

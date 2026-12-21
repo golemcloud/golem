@@ -284,7 +284,7 @@ pub enum PublicAgentTarget {
 )]
 pub enum PublicNativeToolTarget {
     Agent { agent_id: AgentId },
-    Component { component_id: Uuid },
+    Standalone {},
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -2395,9 +2395,7 @@ mod tests {
             idempotency_key: "key".to_string(),
             tool_name: "tool".to_string(),
             command_path: Vec::new(),
-            target: PublicNativeToolTarget::Component {
-                component_id: uuid::Uuid::new_v4(),
-            },
+            target: PublicNativeToolTarget::Standalone {},
             input: Box::new(PublicTypedValue {
                 graph: SchemaGraph::anonymous(SchemaType::u8()),
                 value: serde_json::json!({"kind":"u8","value":7}),
@@ -2410,7 +2408,8 @@ mod tests {
         };
         let encoded = encode_text(&message).unwrap();
         assert!(encoded.contains("\"commandPath\""));
-        assert!(encoded.contains("\"componentId\""));
+        assert!(encoded.contains("\"kind\":\"standalone\""));
+        assert!(!encoded.contains("\"componentId\""));
         assert!(encoded.contains("\"graph\""));
         assert!(!encoded.contains("\"schema\""));
         assert!(!encoded.contains("\"envOverlay\""));
@@ -2418,6 +2417,14 @@ mod tests {
             decode_client_text(encoded.as_bytes()).unwrap(),
             PublicClientMessage::ToolStart { command_path, .. } if command_path.is_empty()
         ));
+        for target in [
+            serde_json::json!({"kind": "component", "componentId": uuid::Uuid::new_v4()}),
+            serde_json::json!({"kind": "standalone", "componentId": uuid::Uuid::new_v4()}),
+        ] {
+            let mut invalid = serde_json::to_value(&message).unwrap();
+            invalid["target"] = target;
+            assert!(decode_client_text(&serde_json::to_vec(&invalid).unwrap()).is_err());
+        }
 
         let with_overlay = |name: &str| {
             let mut message = message.clone();

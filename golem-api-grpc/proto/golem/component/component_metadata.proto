@@ -64,10 +64,16 @@ message AgentMethodStreamMetadata {
 
 message ToolDeploymentMetadata {
   golem.tool.Tool definition = 1;
-  ToolProvisionConfig provision = 2;
-  optional ToolBindingInput environment_binding = 3;
-  map<string, ToolBindingInput> agent_bindings = 4;
-  map<string, ToolBindingInput> component_bindings = 5;
+  ToolDeclarationConfig configuration = 2;
+  repeated string agents = 3;
+  repeated string components = 4;
+}
+
+message ToolDeclarationConfig {
+  ToolProvisionConfig provision = 1;
+  ToolBindingInput binding = 2;
+  bytes initial_permissions = 3;
+  repeated string tools = 4;
 }
 
 message ToolProvisionConfig {

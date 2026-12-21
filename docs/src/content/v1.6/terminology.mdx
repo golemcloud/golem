@@ -1,0 +1,51 @@
+# Names in Golem 1.6.x
+
+An **actor** is the same Golem instance that earlier guides called an **agent**. A counter, a household budget and an AI assistant can each be an actor. An actor can run without a model.
+
+In Golem 1.6.5, `golem actor` and `golem agent` address the same instances. You can use the new commands with an existing deployment. Keep the actor’s declared type name and constructor arguments to address the same state.
+
+## CLI commands
+
+The guides use `actor` and `function`. CLI help, logs and generated projects can still use `agent` and `tool`.
+
+| In these guides | In CLI help |
+| --- | --- |
+| `golem actor invoke` | `golem agent invoke` |
+| `golem actor get` | `golem agent get` |
+| `golem actor-type list` | `golem agent-type list` |
+| `golem deploy --update-actors auto` | `golem deploy --update-agents auto` |
+| `golem function list` | `golem tool list` |
+| `golem function invoke` | `golem tool invoke` |
+
+A [function](/v1.6/concepts/tools) can handle an HTTP request or expose a command. Golem 1.6 calls the command-line form a **tool**. Use the HTTP route for a request handler, `golem actor invoke` for an actor method and [`golem function invoke`](/v1.6/invoke/cli#invoking-native-tools) for a native external tool.
+
+In AI applications, a [harness](/v1.6/concepts/harnesses) runs the model loop and dispatches tool calls. A **coding agent** is a separate program that can build and deploy an app on your behalf.
+
+## SDK names
+
+Run `golem --version` before creating a project. Golem 1.6.5 generates projects with these SDK versions. For an existing project, check its dependencies separately. Installing a new CLI leaves the project’s SDK version unchanged.
+
+| SDK | Version | Define an actor | Define a command-line function |
+| --- | --- | --- | --- |
+| TypeScript | 2.0.5 | `defineActor` | `functionDefinition` |
+| Effect | 2.0.5 | `defineActor` | `Function.functionDefinition` |
+| Rust | 3.0.5 | `#[actor_definition]` | `#[function_definition]` |
+| Scala | 2.0.5 | `@actorDefinition` | `@functionDefinition` |
+| MoonBit | 0.6.5 | `#derive.actor` | `#derive.function` |
+| Go | 0.1.5 | `golem.DefineActor` | `function.DefineFunction` |
+
+For example, TypeScript’s `defineActor` and `defineAgent` are the same export under two names. Likewise, `functionDefinition` and `toolDefinition` are interchangeable. See [actor definitions](/v1.6/develop/defining-components) and [function examples](/v1.6/concepts/tools).
+
+## Names to keep
+
+- Keep declared names such as `CounterAgent`. The quickstart calls `golem actor invoke 'CounterAgent("my-counter")' increment`.
+- Keep manifest keys such as `agents` and `tools`, environment variables such as `GOLEM_AGENT_ID`, and field names in API requests and responses.
+- The [Agent API](/v1.6/rest-api/agent) operates on actors. Keep paths such as `/v1/agents/invoke-agent` and request fields such as `agentTypeName`.
+- When parsing [structured CLI output](/v1.6/how-to-guides/common/golem-cli-structured-output), use the emitted keys and values. For example, `golem actor list` still emits `agent.list`.
+- Use the terms defined by external protocols, such as MCP tools.
+
+## When you see a different instance mode
+
+Use a regular actor for state that outlives a request. The SDK also supports [ephemeral instances](/v1.6/develop/defining-components#advanced-instance-modes) for fresh calls and [phantom actors](/v1.6/develop/rpc#phantom-actors) for separate copies with identical constructor arguments. For HTTP work start with [a router](/v1.6/invoke/making-custom-apis/http-routers). A request handler can fail after a durable method commits. Make retries safe at the method boundary.
+
+A [worker](/v1.6/operate/architecture) is an execution detail you may see in logs. Search by the actor ID to trace a specific instance.

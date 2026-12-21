@@ -182,11 +182,13 @@ impl ResourcePattern for ToolResourcePattern {
 #[cfg_attr(feature = "full", derive(desert_rust::BinaryCodec))]
 pub enum ToolVerb {
     Invoke,
+    View,
 }
 impl VerbPattern for ToolVerb {
     fn parse_verb(verb: &str) -> Option<Self> {
         match verb {
             "invoke" => Some(Self::Invoke),
+            "view" => Some(Self::View),
             _ => None,
         }
     }

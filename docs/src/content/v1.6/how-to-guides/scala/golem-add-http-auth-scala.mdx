@@ -2,14 +2,14 @@
 
 ## Overview
 
-Golem supports authentication on HTTP endpoints via OIDC providers. Authentication is enabled in the agent code and configured via security schemes in `golem.yaml`. See the [`golem-configure-api-domain`](/v1.6/how-to-guides/common/golem-configure-api-domain) skill for details on setting up security schemes and domain deployments, including when to use `subdomain` versus `domain`.
+Golem supports authentication on HTTP endpoints via OIDC providers. Authentication is enabled in the actor code and configured via security schemes in `golem.yaml`. See [Configuring HTTP API Domain Deployments](/v1.6/how-to-guides/common/golem-configure-api-domain) for details on setting up security schemes and domain deployments, including when to use `subdomain` versus `domain`.
 
 ## Enabling Auth on All Endpoints (Mount Level)
 
-Set `auth = true` on `@agentDefinition` to require authentication for all endpoints:
+Set `auth = true` on `@actorDefinition` to require authentication for all endpoints:
 
 ```scala
-@agentDefinition(mount = "/secure/{value}", auth = true)
+@actorDefinition(mount = "/secure/{value}", auth = true)
 trait SecureAgent extends BaseAgent {
   class Id(val value: String)
   // All endpoints require authentication
@@ -21,7 +21,7 @@ trait SecureAgent extends BaseAgent {
 Set `auth = true` on specific `@endpoint` annotations:
 
 ```scala
-@agentDefinition(mount = "/api/{value}")
+@actorDefinition(mount = "/api/{value}")
 trait ApiAgent extends BaseAgent {
   class Id(val value: String)
 
@@ -38,7 +38,7 @@ trait ApiAgent extends BaseAgent {
 Per-endpoint `auth` overrides the mount-level setting:
 
 ```scala
-@agentDefinition(mount = "/api/{value}", auth = true)
+@actorDefinition(mount = "/api/{value}", auth = true)
 trait MostlySecureAgent extends BaseAgent {
   class Id(val value: String)
 
@@ -52,7 +52,7 @@ trait MostlySecureAgent extends BaseAgent {
 
 ## Deployment Configuration
 
-After enabling `auth = true` in code, you must configure a security scheme in `golem.yaml`. See the [`golem-configure-api-domain`](/v1.6/how-to-guides/common/golem-configure-api-domain) skill for the full details, including when to use `subdomain` versus `domain`. Quick reference:
+After enabling `auth = true` in code, you must configure a security scheme in `golem.yaml`. See [Configuring HTTP API Domain Deployments](/v1.6/how-to-guides/common/golem-configure-api-domain) for the full details, including when to use `subdomain` versus `domain`. Quick reference:
 
 ```yaml
 httpApi:

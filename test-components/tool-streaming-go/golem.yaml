@@ -23,9 +23,7 @@ tools:
 
 agents:
   GoToolStreamingCaller:
-    tools:
-      matrix-core: {}
-      stdin-probe: {}
+    tools: [matrix-core, stdin-probe]
 
 bridge:
   go:

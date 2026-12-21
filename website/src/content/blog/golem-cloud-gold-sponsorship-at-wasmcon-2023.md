@@ -1,5 +1,6 @@
 ---
 title: "Announcing Golem Cloud Gold Sponsorship at WasmCon 2023"
+description: "Read about Golem Cloud’s WasmCon 2023 sponsorship and the role of WebAssembly in its approach to cloud computing."
 author: "Golem Cloud"
 tags:
   [

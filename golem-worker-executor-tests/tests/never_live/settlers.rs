@@ -197,6 +197,7 @@ async fn overlapping_incomplete_calls_of_a_never_live_fork_settle_with_one_outco
             data_value!(http_peer.port, peer_name.clone()),
         )
         .await?;
+    http_peer.wait_for_request("/").await?;
 
     let cut = tokio::time::timeout(Duration::from_secs(60), async {
         loop {
@@ -233,6 +234,16 @@ async fn overlapping_incomplete_calls_of_a_never_live_fork_settle_with_one_outco
         .map(|entry| entry.oplog_index)
         .collect();
     assert!(held.len() >= 3, "{held:?}");
+    // Only the fork may change the effect counts below. The source can otherwise resend
+    // its incomplete HTTP request during ordinary recovery.
+    executor.interrupt(&source_id).await?;
+    executor
+        .wait_for_status(
+            &source_id,
+            AgentStatus::Interrupted,
+            Duration::from_secs(30),
+        )
+        .await?;
     let connections = http_peer.connections().await?;
     let invocations = peer_invocations(&executor, &rpc_peer).await?;
 

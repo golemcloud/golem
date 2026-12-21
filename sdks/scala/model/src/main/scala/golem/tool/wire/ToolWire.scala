@@ -67,7 +67,8 @@ final case class WitCommandBody(
   stderr: Option[StreamSpec],
   result: Option[WitResultSpec],
   errors: List[WitErrorCase],
-  annotations: Option[CommandAnnotations]
+  annotations: Option[CommandAnnotations],
+  promptHint: Option[String] = None
 )
 
 final case class WitPositionals(

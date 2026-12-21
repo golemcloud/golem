@@ -13,9 +13,8 @@
 // limitations under the License.
 
 use self::standalone_fixture::{
-    ARCHIVE_LAST_INDEX, BaselineToolDeployment, EXTENDED_FAILURE_RETENTION, FAILURE_LOOKUP_TIMEOUT,
-    INITIAL_FAILURE_RETENTION, InvocationIdInput, REJECTED_OPERATION_CUT, StandaloneFixture,
-    StandaloneSetup, ToolModeInput, ToolValueInput, wait_for_retention_deletion,
+    ARCHIVE_LAST_INDEX, BaselineToolDeployment, InvocationIdInput, REJECTED_OPERATION_CUT,
+    StandaloneFixture, StandaloneSetup, ToolModeInput, ToolValueInput, wait_for_retention_deletion,
 };
 use crate::Tracing;
 use crate::execution_observations::WorkerObservations;

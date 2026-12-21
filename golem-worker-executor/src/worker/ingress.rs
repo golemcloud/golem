@@ -22,6 +22,7 @@ use golem_common::base_model::InvocationAncestors;
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::{IdempotencyKey, ScheduleId, ScheduledAction};
 
+use super::lifecycle::UpdateRefusal;
 use super::state_actor::{InvocationAppendOutcome, StoredAppend};
 
 fn invocation_wake_time(deadline: Timestamp) -> Result<jiff::Timestamp, WorkerExecutorError> {
@@ -173,7 +174,11 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                             }
                             LookupResult::New => {}
                         }
-                        if self.current_component.load().revision == ro.component_revision
+                        if self
+                            .current_component
+                            .load()
+                            .as_ref()
+                            .is_some_and(|component| component.revision == ro.component_revision)
                             && self.read_only_cache_epoch.load(Ordering::SeqCst) == cur_epoch
                             && !entry.is_expired(tokio::time::Instant::now())
                         {
@@ -419,17 +424,16 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             let component_revision = self.state_actor.status().await.component_revision;
             let component = self
                 .component_service()
-                .get_metadata(self.component_id(), Some(component_revision))
+                .get_metadata(self.require_component_id()?, Some(component_revision))
                 .await?;
             let owner = match &self.owner_context {
+                ResolvedOwnerContext::StandaloneTool(_) => ToolBindingOwner::Declaration,
                 ResolvedOwnerContext::Agent(agent) => ToolBindingOwner::AgentType {
                     agent_type_name: agent.agent_type.clone(),
                 },
-                ResolvedOwnerContext::ComponentBaseline | ResolvedOwnerContext::OplogProcessor => {
-                    ToolBindingOwner::ComponentBaseline {
-                        component_id: component.id,
-                    }
-                }
+                ResolvedOwnerContext::OplogProcessor => ToolBindingOwner::ComponentBaseline {
+                    component_id: component.id,
+                },
             };
             match self
                 .environment_state_service()
@@ -651,7 +655,11 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 if let Some(error) = observation_guard.startup_failure() {
                     return Err(error.clone());
                 }
-                if self.current_component.load().revision != ro.component_revision
+                if self
+                    .current_component
+                    .load()
+                    .as_ref()
+                    .is_none_or(|component| component.revision != ro.component_revision)
                     || self.read_only_cache_epoch.load(Ordering::SeqCst) != cur_epoch
                 {
                     break 'observation;
@@ -691,7 +699,11 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                             }
                             LookupResult::New => {}
                         }
-                        if self.current_component.load().revision != ro.component_revision
+                        if self
+                            .current_component
+                            .load()
+                            .as_ref()
+                            .is_none_or(|component| component.revision != ro.component_revision)
                             || self.read_only_cache_epoch.load(Ordering::SeqCst) != cur_epoch
                             || entry.is_expired(tokio::time::Instant::now())
                         {
@@ -807,8 +819,11 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 idempotency_key = %idempotency_key,
             ))
             .await;
-                let namespace_current = self.current_component.load().revision
-                    == ro.component_revision
+                let namespace_current = self
+                    .current_component
+                    .load()
+                    .as_ref()
+                    .is_some_and(|component| component.revision == ro.component_revision)
                     && self.read_only_cache_epoch.load(Ordering::SeqCst) == cur_epoch;
                 drop(observation_guard);
                 if !namespace_current {
@@ -1179,7 +1194,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         };
         let component = self
             .component_service()
-            .get_metadata(self.initial_worker_metadata.component_id, Some(revision))
+            .get_metadata(self.require_component_id()?, Some(revision))
             .await?;
         let Some(agent_type) = component.metadata.find_agent_type_by_name_ref(agent_type) else {
             return Ok(false);
@@ -1213,7 +1228,10 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         }
         let agent_type = &self.parsed_agent_id.as_ref()?.agent_type;
         let component = self.current_component.load();
-        let agent_type = component.metadata.find_agent_type_by_name_ref(agent_type)?;
+        let agent_type = component
+            .as_ref()?
+            .metadata
+            .find_agent_type_by_name_ref(agent_type)?;
         let method = agent_type
             .methods
             .iter()
@@ -1478,7 +1496,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
 
         async {
             self.accept_ephemeral_invocation(&invocation)?;
-            let instance_guard = self.lock_non_stopping_worker().await;
+            let instance_guard = self.lock_non_stopping_worker_owned().await;
 
             if instance_guard.ensure_not_deleting().is_err() {
                 return Err(WorkerExecutorError::invalid_request(
@@ -1489,11 +1507,19 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 return Err(self.retirement_error());
             }
 
-            if let Some(err) = instance_guard.startup_failure() {
+            if let Some(err) = instance_guard.startup_failure().cloned() {
+                drop(instance_guard);
+                if matches!(invocation, AgentInvocation::ManualUpdate { .. })
+                    && let Some(refusal) = UpdateRefusal::of_manual_update(
+                        self.try_get_repaired_status().await?.status,
+                    )
+                {
+                    return Err(refusal.error());
+                }
                 if self.agent_mode() == AgentMode::Ephemeral {
                     crate::metrics::ephemeral::record_inactive_invocation_failure();
                 }
-                return Err(err.clone());
+                return Err(err);
             }
 
             if let Some(idempotency_key) = invocation.idempotency_key()
@@ -1581,9 +1607,8 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 | read_only_cache::InvocationEffect::UnknownAssumeMutating => None,
             };
 
-            let mut caller_instance_guard = Some(instance_guard);
             let stored = if let Some(idempotency_key) = semantic_idempotency_key.as_ref() {
-                drop(caller_instance_guard.take());
+                drop(instance_guard);
                 loop {
                     let status = self.state_actor.try_status().await?;
                     let recorded = self.try_lookup_invocation_result(idempotency_key).await?;
@@ -1678,12 +1703,12 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             } else {
                 // A keyless update has no key to look up after a failed report, so the stored
                 // entry is reported as stored, and the loop is woken for it.
-                self.add_and_commit_stored(
-                    caller_instance_guard.as_ref().unwrap(),
-                    entry,
-                    Some(WorkerCommand::WorkAvailable),
-                )
-                .await?
+                self.state_actor
+                    .append_manual_update(entry, instance_guard)
+                    .await
+                    .inspect_err(|error| {
+                        self.retire_if_shard_lost(error);
+                    })?
             };
             if let StoredAppend::Unreported(_) = stored {
                 return Ok(EnqueueInvocationOutcome::Appended {
@@ -1707,8 +1732,6 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                     .await
                     .insert(idempotency_key, origin);
             }
-
-            drop(caller_instance_guard);
 
             Ok(EnqueueInvocationOutcome::Appended {
                 stored,
@@ -1792,12 +1815,14 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         &self,
         component_revision: ComponentRevision,
     ) -> Result<crate::durable_host::replay_state::InvocationOverlap, WorkerExecutorError> {
-        Ok(match &self.parsed_agent_id {
-            None => crate::durable_host::replay_state::InvocationOverlap::of_agent_type(None),
-            Some(agent_id) => {
+        Ok(match (&self.parsed_agent_id, self.component_id()) {
+            (None, _) | (_, None) => {
+                crate::durable_host::replay_state::InvocationOverlap::of_agent_type(None)
+            }
+            (Some(agent_id), Some(component_id)) => {
                 let component = self
                     .component_service()
-                    .get_metadata(self.component_id(), Some(component_revision))
+                    .get_metadata(component_id, Some(component_revision))
                     .await?;
                 crate::durable_host::replay_state::InvocationOverlap::of_agent_type(
                     component

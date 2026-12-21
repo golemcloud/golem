@@ -351,6 +351,16 @@ impl FencedIndexedStream {
 
     /// The id of the last entry, or `OplogIndex::NONE` when there is none.
     pub async fn last_id(&self) -> Result<OplogIndex, OplogArchiveError> {
+        self.read_last_id(false).await
+    }
+
+    /// The id of the last entry, as [`Self::last_id`], read for maintenance; see
+    /// [`IndexedStorage::inspect_last_id`].
+    pub async fn inspect_last_id(&self) -> Result<OplogIndex, OplogArchiveError> {
+        self.read_last_id(true).await
+    }
+
+    async fn read_last_id(&self, inspect: bool) -> Result<OplogIndex, OplogArchiveError> {
         let labels = self.labels;
         retry_storage_op(
             &self.retry_config,
@@ -361,9 +371,12 @@ impl FencedIndexedStream {
                 let ns = self.namespace.clone();
                 let key = self.key.clone();
                 async move {
-                    is.with_entity(labels.svc, "last_id", labels.entity)
-                        .last_id(ns, &key)
-                        .await
+                    let storage = is.with_entity(labels.svc, "last_id", labels.entity);
+                    if inspect {
+                        storage.inspect_last_id(ns, &key).await
+                    } else {
+                        storage.last_id(ns, &key).await
+                    }
                 }
             },
         )

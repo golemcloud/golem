@@ -1058,6 +1058,11 @@ async fn test_component_stage(#[dimension(postgres_variant)] deps: &Deps) {
 }
 
 #[test]
+async fn test_component_executable_revision(#[dimension(postgres_variant)] deps: &Deps) {
+    crate::repo::common::test_component_executable_revision(deps).await;
+}
+
+#[test]
 async fn test_http_agent_metadata_blob_roundtrip(#[dimension(postgres_variant)] deps: &Deps) {
     crate::repo::common::test_http_agent_metadata_blob_roundtrip(deps).await;
 }
@@ -1760,6 +1765,11 @@ async fn test_pg_notify_propagates_through_notifier(db: &PostgresDb) {
 #[test]
 async fn test_environment_discovered_tool_type_ids(#[dimension(postgres_variant)] deps: &Deps) {
     crate::repo::common::test_environment_discovered_tool_type_ids(deps).await;
+}
+
+#[test]
+async fn test_tool_declaration_revisions(#[dimension(postgres_variant)] deps: &Deps) {
+    crate::repo::common::test_tool_declaration_revisions(deps).await;
 }
 
 #[test]

@@ -144,10 +144,13 @@ for role_spec in "${roles[@]}"; do
   out_wasm="$target_dir/wasm32-wasip2/release/$artifact"
   rm -f "$out_wasm"
 
-  # The Golem diagnostics module imports the Preview 2 context ABI.
-  golem_features=websocket
+  # Only agents get the Golem bundle. Its diagnostics module imports the Preview 2 context ABI.
+  # Processors also omit the `websocket` feature: it adds only the JavaScript `WebSocket` global,
+  # which Scala code does not use, and its bundled `golem:websocket` types can differ from the
+  # host's, which makes the component fail to instantiate.
+  features=full-p3,typescript-transform-runtime,post-return-drain
   if [[ "$role" == agent-guest ]]; then
-    golem_features=golem
+    features="$features,golem"
   fi
   echo "[agent-guest] Building $role guest runtime..." >&2
   (
@@ -157,7 +160,7 @@ for role_spec in "${roles[@]}"; do
       --target-dir "$target_dir" \
       --release \
       --no-default-features \
-      --features "full-p3,$golem_features,typescript-transform-runtime,post-return-drain"
+      --features "$features"
   )
   if [[ ! -f "$out_wasm" ]]; then
     echo "[agent-guest] ERROR: build did not produce $out_wasm" >&2

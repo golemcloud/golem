@@ -466,7 +466,11 @@ async fn warm_get_or_create_does_not_wait_for_oplog_maintenance(
     let _maintenance = oplog_service.lock_lifecycle(&seed.agent_id()).await;
     let request = CreateWorkerRequest {
         idempotency_key: None,
-        ..system_create_request(&executor, &metadata.component_id, &seed_key())?
+        ..system_create_request(
+            &executor,
+            metadata.component_id.as_ref().unwrap(),
+            &seed_key(),
+        )?
     };
     let success = within(
         WARM_CREATE_TIMEOUT,
@@ -624,7 +628,10 @@ async fn grpc_ephemeral_streaming_preparation_validates_freshness_and_reuses_the
         invocation: Some(increment_invocation()),
         ..system_create_request(
             &executor,
-            &seed.get_initial_worker_metadata().component_id,
+            seed.get_initial_worker_metadata()
+                .component_id
+                .as_ref()
+                .unwrap(),
             &agent_key!("EphemeralCounter", "fresh-grpc-streaming-preparation"),
         )?
     };
@@ -756,7 +763,11 @@ async fn grpc_create_records_its_kind_key_and_caller(
                 ignore_already_existing,
                 caller: Some(caller.clone().into()),
                 idempotency_key: Some(key.clone().into()),
-                ..system_create_request(&executor, &metadata.component_id, &id.key)?
+                ..system_create_request(
+                    &executor,
+                    metadata.component_id.as_ref().unwrap(),
+                    &id.key,
+                )?
             })
             .await?;
         assert!(response.is_ok(), "{name}: {response:?}");
@@ -792,7 +803,7 @@ async fn grpc_create_waits_for_prepared_constructor(
     let name = agent_key!("ConstructorProbe", "grpc-constructor-gate", false, true);
     let metadata = seed.get_initial_worker_metadata();
     let id = crate::agent::keyed_agent_id(metadata.environment_id, &name);
-    let request = system_create_request(&executor, &metadata.component_id, &name)?;
+    let request = system_create_request(&executor, metadata.component_id.as_ref().unwrap(), &name)?;
     let fingerprint = create_waits_for_constructor_gate(&executor, &id, request.clone()).await?;
     drop(seed);
 
@@ -1022,7 +1033,7 @@ async fn grpc_create_reports_recorded_constructor_failure(
     let name = agent_key!("ConstructorProbe", "grpc-constructor-failure", true, false);
     let metadata = seed.get_initial_worker_metadata();
     let id = crate::agent::keyed_agent_id(metadata.environment_id, &name);
-    let request = system_create_request(&executor, &metadata.component_id, &name)?;
+    let request = system_create_request(&executor, metadata.component_id.as_ref().unwrap(), &name)?;
     drop(seed);
 
     // Two warm attempts and one after a restart report the same failure and change nothing.
@@ -1786,7 +1797,7 @@ async fn grpc_create_reports_typed_conflicts_and_keeps_the_winner(
     let request = CreateWorkerRequest {
         ignore_already_existing: false,
         env: [("OWNER".into(), "winner".into())].into(),
-        ..system_create_request(&executor, &metadata.component_id, &id.key)?
+        ..system_create_request(&executor, metadata.component_id.as_ref().unwrap(), &id.key)?
     };
     let fingerprint = executor
         .send_prepare_worker(request.clone())
@@ -2092,7 +2103,7 @@ fn ephemeral_target(
     ephemeral_invocation_target(
         metadata.environment_id,
         local_type_id(metadata.environment_id, &key.agent_type),
-        metadata.component_id,
+        metadata.component_id.unwrap(),
         key,
         owner_key,
     )
@@ -2144,7 +2155,7 @@ fn target(seed: &Worker<TestWorkerCtx>, name: &str) -> Target {
     let key = agent_key!("Counter", name.to_string());
     Target {
         id: crate::agent::keyed_agent_id(metadata.environment_id, &key),
-        owner: NewOwner::keyed(metadata.component_id, key.clone()),
+        owner: NewOwner::keyed(metadata.component_id.unwrap(), key.clone()),
         key,
     }
 }
@@ -2158,7 +2169,7 @@ fn unkeyed_target(seed: &Worker<TestWorkerCtx>, agent_type: &str, name: &str) ->
             metadata.environment_id,
             &AgentId::random(local_type_id(metadata.environment_id, &key.agent_type)),
         ),
-        owner: NewOwner::unkeyed(metadata.component_id, key.clone()),
+        owner: NewOwner::unkeyed(metadata.component_id.unwrap(), key.clone()),
         key,
     }
 }

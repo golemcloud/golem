@@ -80,6 +80,54 @@ mod openapi_dump_tests {
         let yaml = crate::openapi_yaml().await.expect("dump");
         assert!(yaml.contains("openapi"), "{yaml}");
     }
+
+    /// The server parses `revisionScan` from its string form `<index>-<revision>`, so the spec
+    /// publishes the query parameter as a string. A client that serializes an object parameter
+    /// by the form style would send its fields as separate parameters, and the scan would start
+    /// again instead of continuing.
+    #[test]
+    async fn the_revision_scan_of_a_single_entry_read_is_a_string_parameter() {
+        let yaml = crate::openapi_yaml().await.expect("dump");
+        let spec: serde_yaml::Value = serde_yaml::from_str(&yaml).expect("spec");
+        let parameters = &spec["paths"]["/v1/runtime/envs/{environment_id}/agents/{agent_id}/oplog/{oplog_index}"]
+            ["get"]["parameters"];
+        let revision_scan = parameters
+            .as_sequence()
+            .expect("the single-entry read has parameters")
+            .iter()
+            .find(|parameter| parameter["name"].as_str() == Some("revisionScan"))
+            .expect("the single-entry read has a revisionScan parameter");
+        assert_eq!(
+            revision_scan["schema"]["type"].as_str(),
+            Some("string"),
+            "{revision_scan:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod server_information_tests {
+    use super::*;
+    use golem_common::model::VersionInfo;
+    use golem_common::model::golem_issuer::GolemIssuer;
+    use poem::{Endpoint, Request};
+    use test_r::test;
+
+    #[test]
+    async fn server_id_is_the_worker_services_registry_issuer() {
+        let issuer: GolemIssuer = "https://id.example/golem".parse().unwrap();
+        let services = Services::new(&WorkerServiceConfig::default(), issuer.clone())
+            .await
+            .unwrap();
+        let api = with_json_auth_errors(api::make_open_api_service(&services));
+        let response = api
+            .get_response(Request::builder().uri("/version".parse().unwrap()).finish())
+            .await;
+
+        assert_eq!(response.status(), http::StatusCode::OK);
+        let version: VersionInfo = response.into_body().into_json().await.unwrap();
+        assert_eq!(version.server_id, issuer.as_str());
+    }
 }
 
 pub struct RunDetails {

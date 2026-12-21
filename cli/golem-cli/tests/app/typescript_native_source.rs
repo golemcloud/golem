@@ -1,5 +1,6 @@
 use crate::app::{TestContext, cmd, flag};
 use golem_cli::{fs, versions};
+use golem_common::model::tool::BUILTIN_BASH_TOOL_VERSION as BASH_VERSION;
 use indoc::{formatdoc, indoc};
 use serde_json::{Value, json};
 use test_r::{test, timeout};
@@ -47,14 +48,22 @@ async fn typescript_ambient_native_client_covers_contract_without_local_provider
             dir: middleware
             templates: ts
         tools:
+          bash:
+            release: {{ account: builtin-tool-owner@golem.cloud, name: bash, version: "{BASH_VERSION}" }}
+            filesystemAccess: allowed
+          native-conformance:
+            release:
+              account: builtin-tool-owner@golem.cloud
+              name: native-conformance
+              version: "1.0.0"
           middleware:
             typescript-native-rewrite:
               component: typescript-native-source:middleware
         agents:
           TypeScriptNativeConsumer:
-            tools:
-              native-conformance: {{}}
+            tools: [native-conformance]
           UnauthorizedTypeScriptNativeConsumer:
+            tools: [native-conformance]
             initialCard:
               lowerBound:
                 positive:
@@ -72,7 +81,7 @@ async fn typescript_ambient_native_client_covers_contract_without_local_provider
                   - 'rdbms(?env) @ ?agent : * : *.*.*'
                   - 'card(?account) @ ?agent : * : *'
                 negative:
-                  - 'tool(?env/*/*) @ ?agent : * : *'
+                  - 'tool(?env/*) @ ?agent : * : *'
               upperBound: {{ positive: [], negative: [] }}
         bridge:
           ts:
