@@ -416,8 +416,9 @@ impl ReplayState {
             .await
     }
 
-    /// [`Self::claim_start_or_replay_end`] issued on behalf of a Store whose own liveness is
-    /// `store_live`. Replay admission of a Store that already continued live locally still claims
+    /// Claims a recorded `Start` on behalf of a Store whose own liveness is `store_live`, and
+    /// reports that replay already ended or that a replay jump removed the matching `Start`.
+    /// Replay admission of a Store that already continued live locally still claims
     /// while unclaimed retained `Start`s exist, so that a late owner adopts its recorded `Start`
     /// instead of appending a duplicate; when no `Start` matches before the replay target, the
     /// call is reported as [`ReplayStartClaimOutcome::StoreAlreadyLive`] rather than divergence.
