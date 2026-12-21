@@ -15,9 +15,11 @@ use golem_service_base::model::component::Component;
 use golem_worker_executor::services::component::ComponentService;
 use golem_worker_executor::services::golem_config::GolemConfig;
 use golem_worker_executor::services::rpc::Rpc;
-use golem_worker_executor::storage::keyvalue::KeyValueStorageError;
 use golem_worker_executor::storage::keyvalue::fault_injecting::{
     FaultInjectingKeyValueStorage, KeyValueStorageFaults,
+};
+use golem_worker_executor::storage::keyvalue::{
+    KeyValueStorage, KeyValueStorageError, KeyValueStorageNamespace,
 };
 use golem_worker_executor::worker::{WorkerDeletionHook, WorkerDeletionStage};
 use pretty_assertions::assert_eq;
@@ -1459,6 +1461,17 @@ enum DeletionDuringRead {
     Removed,
     /// The removal of the durable state failed after the deletion stopped the oplog.
     Failed,
+    /// The deletion removed the durable state, and a new incarnation of the target was created.
+    Recreated,
+}
+
+/// How a kept client sends a call again.
+#[derive(Clone, Copy, Debug)]
+enum KeptDelivery {
+    /// It waits for the result.
+    Await,
+    /// It only triggers the call.
+    Trigger,
 }
 
 /// Which read of a lazily kept result a redelivered kept call is held at.
@@ -1468,6 +1481,10 @@ enum ResultRead {
     Entry,
     /// The download of the result's payload, which the executor keeps outside the oplog entry.
     Payload,
+    /// The lookup in the result index, for a result that the agent status no longer holds. The
+    /// lookup fails after the deletion stopped the oplog, so the call falls back to the index
+    /// catch-up and the oplog scan, which a stopped generation refuses before either runs.
+    IndexFallback,
 }
 
 /// Calls `increment` on `target` the way a kept client does: through the executor's RPC service,
@@ -1501,6 +1518,34 @@ async fn kept_increment(
     .map(|_| ())
 }
 
+/// Triggers `increment` on `target` the way a kept client does, as [`kept_increment`] calls it.
+async fn kept_increment_trigger(
+    rpc: &Arc<dyn Rpc>,
+    executor: &TestWorkerExecutor,
+    component: &ComponentDto,
+    target: &AgentId,
+    caller: &AgentId,
+    fingerprint: AgentFingerprint,
+    key: &IdempotencyKey,
+) -> Result<(), RpcError> {
+    let (_, input) = data_value!().into_parts();
+    rpc.invoke(
+        &OwnedAgentId::new(component.environment_id, target),
+        Some(key.clone()),
+        golem_common::model::agent::InvocationFreshnessDisposition::MayExist,
+        Some(fingerprint),
+        "increment".to_string(),
+        input,
+        component.account_id,
+        caller,
+        &[],
+        InvocationContextStack::fresh(),
+        Vec::new(),
+        &executor.auth_ctx(),
+    )
+    .await
+}
+
 /// Sends a completed kept call again to a target that a new executor loaded, so the target reads
 /// the result from its oplog, and holds `read` while `deletion` happens. Returns the answer to the
 /// call.
@@ -1511,10 +1556,12 @@ async fn redelivered_kept_call_during_deletion(
     name: &str,
     read: ResultRead,
     deletion: DeletionDuringRead,
+    delivery: KeptDelivery,
 ) -> anyhow::Result<Result<(), RpcError>> {
     let context = TestContext::new(last_unique_id);
     let faults = KeyValueStorageFaults::default();
     let rpc_slot: Arc<Mutex<Option<Arc<dyn Rpc>>>> = Arc::default();
+    let storage_slot: Arc<Mutex<Option<Arc<dyn KeyValueStorage + Send + Sync>>>> = Arc::default();
     let overrides = TestExecutorOverrides {
         wrap_rpc: Some(Arc::new({
             let rpc_slot = rpc_slot.clone();
@@ -1523,15 +1570,29 @@ async fn redelivered_kept_call_during_deletion(
                 rpc
             }
         })),
-        // Every payload, the result included, is kept outside its oplog entry.
-        configure: if matches!(read, ResultRead::Payload) {
-            Some(Arc::new(|config: &mut GolemConfig| {
+        wrap_key_value_storage: Some(Arc::new({
+            let faults = faults.clone();
+            let storage_slot = storage_slot.clone();
+            move |storage| {
+                *storage_slot.lock().unwrap() = Some(storage.clone());
+                Arc::new(FaultInjectingKeyValueStorage::new(storage, faults.clone()))
+            }
+        })),
+        configure: match read {
+            ResultRead::Entry => None,
+            // Every payload, the result included, is kept outside its oplog entry.
+            ResultRead::Payload => Some(Arc::new(|config: &mut GolemConfig| {
                 config.oplog.max_payload_size = 0
-            }))
-        } else {
-            None
+            })),
+            // The agent status keeps only a one-bit Bloom filter and no result, so the call looks
+            // its result up in the index.
+            ResultRead::IndexFallback => Some(Arc::new(|config: &mut GolemConfig| {
+                config.invocation_results.recent_capacity = 0;
+                config.invocation_results.bloom_bits = 1;
+                config.invocation_results.bloom_hashes = 1;
+            })),
         },
-        ..fault_injecting_key_value_storage(&faults)
+        ..TestExecutorOverrides::default()
     };
     let rpc = || {
         rpc_slot
@@ -1603,6 +1664,22 @@ async fn redelivered_kept_call_during_deletion(
                 .ok_or_else(|| anyhow::anyhow!("the result payload is not external"))?;
             executor.gate_next_oplog_payload_read(&target_worker, payload_id)
         }
+        // The index lookup is held, then fails, so the call reaches the fallback.
+        ResultRead::IndexFallback => {
+            let lookup = faults.gate_next(
+                "lookup_invocation_result_index",
+                KeyValueStorageError::Other("injected: index fails".to_string()),
+            );
+            let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+            let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+            tokio::spawn(async move {
+                lookup.entered().await;
+                let _ = entered_tx.send(());
+                let _ = release_rx.await;
+                lookup.release();
+            });
+            (entered_rx, release_tx)
+        }
     };
     let redelivery = tokio::spawn({
         let rpc = rpc();
@@ -1611,16 +1688,32 @@ async fn redelivered_kept_call_during_deletion(
         let target_worker = target_worker.clone();
         let key = key.clone();
         async move {
-            kept_increment(
-                &rpc,
-                &executor,
-                &component,
-                &target_worker,
-                &caller_worker,
-                fingerprint,
-                &key,
-            )
-            .await
+            match delivery {
+                KeptDelivery::Await => {
+                    kept_increment(
+                        &rpc,
+                        &executor,
+                        &component,
+                        &target_worker,
+                        &caller_worker,
+                        fingerprint,
+                        &key,
+                    )
+                    .await
+                }
+                KeptDelivery::Trigger => {
+                    kept_increment_trigger(
+                        &rpc,
+                        &executor,
+                        &component,
+                        &target_worker,
+                        &caller_worker,
+                        fingerprint,
+                        &key,
+                    )
+                    .await
+                }
+            }
         }
     });
     tokio::time::timeout(RACE_STEP_TIMEOUT, read_entered)
@@ -1657,6 +1750,14 @@ async fn redelivered_kept_call_during_deletion(
         DeletionDuringRead::Failed => {
             fail_deletion_at_durable_state(&executor, &faults, &owned_target).await?;
         }
+        DeletionDuringRead::Recreated => {
+            tokio::time::timeout(RACE_STEP_TIMEOUT, executor.delete_worker(&target_worker))
+                .await
+                .map_err(|_| anyhow::anyhow!("the deletion did not finish"))??;
+            executor
+                .invoke_and_await_agent(&component, &target, "count", data_value!())
+                .await?;
+        }
     }
 
     let _ = release_read.send(());
@@ -1665,16 +1766,54 @@ async fn redelivered_kept_call_during_deletion(
         removal.release();
         let _ = tokio::time::timeout(RACE_STEP_TIMEOUT, deleting).await;
     }
-    answer
+    let answer = answer
         .map_err(|_| anyhow::anyhow!("the redelivered call did not answer"))?
-        .map_err(|error| anyhow::anyhow!("the redelivered call did not finish: {error}"))
+        .map_err(|error| anyhow::anyhow!("the redelivered call did not finish: {error}"))?;
+    if matches!(
+        deletion,
+        DeletionDuringRead::Removed | DeletionDuringRead::Recreated
+    ) {
+        let storage = storage_slot
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("the executor has no key-value storage"))?;
+        let index = storage
+            .keys(
+                "test",
+                "invocation_result_index_of_the_deleted_incarnation",
+                KeyValueStorageNamespace::AgentInvocationResultIndex {
+                    agent_id: target_worker.clone(),
+                    fingerprint,
+                },
+            )
+            .await?;
+        anyhow::ensure!(
+            index.is_empty(),
+            "the deleted incarnation has an invocation-result index again: {index:?}"
+        );
+    }
+    if matches!(deletion, DeletionDuringRead::Recreated) {
+        let count = executor
+            .invoke_and_await_agent(&component, &target, "count", data_value!())
+            .await?
+            .into_typed::<u32>()?;
+        anyhow::ensure!(
+            count == 0,
+            "the call of the deleted incarnation ran on the new incarnation"
+        );
+    }
+    Ok(answer)
 }
 
 // A kept client sends a completed call again, as a caller does that lost the response. The target,
-// loaded again, reads the result from its oplog: the entry, and the payload when the result is
-// kept outside the entry. A deletion that stops the oplog while that read
-// waits answers the call as it answers a pinned status read: the deletion refusal while the
-// deletion runs, not found once the durable state is removed, and an error after a failed deletion.
+// loaded again, reads the result from its oplog: the entry, the payload when the result is kept
+// outside the entry, and the fallback to the index catch-up and the oplog scan when the result
+// index fails. A deletion that stops the oplog while that read waits answers the call as it answers
+// a pinned status read: the deletion refusal while the deletion runs, not found once the durable
+// state is removed, also when a new incarnation exists, and an error after a failed deletion. The
+// call does not write the invocation-result index that the deletion removed, and it never runs on
+// a new incarnation.
 // No answer panics on the stopped oplog, which aborts an executor built with panic = "abort".
 #[test]
 #[timeout("5m")]
@@ -1686,13 +1825,49 @@ async fn redelivered_kept_call_reading_its_result_during_a_deletion_does_not_pan
 ) -> anyhow::Result<()> {
     watch_race_panics();
     let mut failures = Vec::new();
-    for (read, deletion) in [
-        (ResultRead::Entry, DeletionDuringRead::Running),
-        (ResultRead::Entry, DeletionDuringRead::Removed),
-        (ResultRead::Entry, DeletionDuringRead::Failed),
-        (ResultRead::Payload, DeletionDuringRead::Removed),
+    for (read, deletion, delivery) in [
+        (
+            ResultRead::Entry,
+            DeletionDuringRead::Running,
+            KeptDelivery::Await,
+        ),
+        (
+            ResultRead::Entry,
+            DeletionDuringRead::Removed,
+            KeptDelivery::Await,
+        ),
+        (
+            ResultRead::Entry,
+            DeletionDuringRead::Failed,
+            KeptDelivery::Await,
+        ),
+        (
+            ResultRead::Payload,
+            DeletionDuringRead::Removed,
+            KeptDelivery::Await,
+        ),
+        (
+            ResultRead::IndexFallback,
+            DeletionDuringRead::Running,
+            KeptDelivery::Trigger,
+        ),
+        (
+            ResultRead::IndexFallback,
+            DeletionDuringRead::Removed,
+            KeptDelivery::Trigger,
+        ),
+        (
+            ResultRead::IndexFallback,
+            DeletionDuringRead::Failed,
+            KeptDelivery::Trigger,
+        ),
+        (
+            ResultRead::IndexFallback,
+            DeletionDuringRead::Recreated,
+            KeptDelivery::Trigger,
+        ),
     ] {
-        let name = format!("{RACE_TARGET_PREFIX}read-{read:?}-{deletion:?}");
+        let name = format!("{RACE_TARGET_PREFIX}read-{read:?}-{deletion:?}-{delivery:?}");
         let answer = redelivered_kept_call_during_deletion(
             last_unique_id,
             deps,
@@ -1700,6 +1875,7 @@ async fn redelivered_kept_call_reading_its_result_during_a_deletion_does_not_pan
             &name,
             read,
             deletion,
+            delivery,
         )
         .await?;
         let refused_as_being_deleted = matches!(
@@ -1710,13 +1886,15 @@ async fn redelivered_kept_call_reading_its_result_during_a_deletion_does_not_pan
         );
         let expected = match deletion {
             DeletionDuringRead::Running => refused_as_being_deleted,
-            DeletionDuringRead::Removed => matches!(answer, Err(RpcError::NotFound { .. })),
+            DeletionDuringRead::Removed | DeletionDuringRead::Recreated => {
+                matches!(answer, Err(RpcError::NotFound { .. }))
+            }
             DeletionDuringRead::Failed => {
                 matches!(answer, Err(RpcError::RemoteInternalError { .. }))
             }
         };
         if !expected {
-            failures.push(format!("{read:?} {deletion:?}: {answer:?}"));
+            failures.push(format!("{read:?} {deletion:?} {delivery:?}: {answer:?}"));
         }
         failures.extend(race_panics_naming(&name));
     }

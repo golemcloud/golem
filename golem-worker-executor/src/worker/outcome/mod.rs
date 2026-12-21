@@ -410,11 +410,11 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             None
         } else {
             // An oplog that does not read is not a miss: the key may well have a result there.
-            match self.resolve_old_invocation_result_index(&status, key).await {
-                Ok(oplog_idx) => oplog_idx
-                    .map(|oplog_idx| (Arc::new(InvocationResult::Lazy { oplog_idx }), oplog_idx)),
-                Err(error) => return Ok(LookupResult::Complete(Err(error.into()))),
-            }
+            // The failure is returned like a failed read of the result entry, so a pinned caller
+            // maps it the same way.
+            self.resolve_old_invocation_result_index(&status, key)
+                .await?
+                .map(|oplog_idx| (Arc::new(InvocationResult::Lazy { oplog_idx }), oplog_idx))
         };
         if let Some((mut result, result_oplog_idx)) = maybe_result {
             if matches!(result.as_ref(), InvocationResult::Lazy { .. })
@@ -481,6 +481,20 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             }
         }
 
+        // The catch-up reads the oplog under the agent ID and writes the index of this
+        // generation's fingerprint. Once a deletion has stopped this generation's oplog, that
+        // oplog may belong to another incarnation and the deletion removes that index, so a
+        // generation whose oplog is already retired fails here instead. The check is not a
+        // barrier: a deletion that retires the oplog after it still lets the catch-up run.
+        if self.oplog.is_retired() {
+            return Err(UnreadableOplog::new(
+                &self.owned_agent_id.agent_id,
+                OplogReadError::source_unavailable(
+                    OplogReadSource::Primary,
+                    "the oplog of this agent generation is retired",
+                ),
+            ));
+        }
         if worker_service
             .catch_up_invocation_result_index(
                 &self.owned_agent_id,
@@ -525,11 +539,9 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             .max(1);
         while first <= status.oplog_idx {
             let count = (status.oplog_idx.as_u64() - first.as_u64() + 1).min(chunk_size);
-            let entries = self
-                .deps
-                .oplog_service()
-                .read_exact(&self.owned_agent_id, self.agent_mode(), first, count)
-                .await?;
+            // This generation's own oplog: the oplog under its agent ID may belong to another
+            // incarnation after a deletion, while this one fails once the deletion stops it.
+            let entries = self.oplog.read_exact(first, count).await?;
             if entries.is_empty() {
                 break;
             }

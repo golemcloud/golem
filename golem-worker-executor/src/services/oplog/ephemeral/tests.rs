@@ -637,6 +637,24 @@ async fn failed_writer_is_joined_and_reported_by_close() {
     assert_eq!(fixture.archive.length().await.unwrap(), 0);
 }
 
+#[test]
+#[timeout("30s")]
+async fn read_after_retirement_is_unreadable_without_a_panic() {
+    let fixture = fixture(1).await;
+    fixture.archive.release(1);
+    fixture.oplog.add(entry(0)).await.unwrap();
+    fixture.oplog.commit(CommitLevel::Always).await.unwrap();
+    fixture.oplog.retire();
+    fixture.oplog.closed().await.unwrap();
+
+    let error = fixture
+        .oplog
+        .read_exact(OplogIndex::INITIAL, 1)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("stopped"), "{error}");
+}
+
 fn refusal(fixture: &Fixture) -> OplogFence {
     OplogFence {
         agent_id: fixture.oplog.owned_agent_id.agent_id.clone(),
