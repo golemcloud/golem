@@ -434,10 +434,12 @@ impl WorkerService {
                 &identity,
                 &ToolBindingOwner::Declaration,
                 &tool_name,
-                None,
                 &auth,
             )
-            .await?;
+            .await?
+            .ok_or_else(|| {
+                WorkerServiceError::TypeChecker(format!("tool '{tool_name}' is not registered"))
+            })?;
         let component_revision = match activation.binding.source {
             golem_common::model::tool::ToolSource::Component {
                 component_revision, ..
@@ -476,8 +478,11 @@ impl WorkerService {
         Ok(())
     }
 
-    /// The declaration's canonical definition, with the deployment revision that selected it.
-    /// The owner attributes the activation; it does not select the declaration's configuration.
+    /// The declaration's canonical definition, with the current deployment revision. The
+    /// definition comes from the deployment that `expected_deployment_revision` names, when it
+    /// names another one: the executor checks the command path against that deployment, and an
+    /// alias can name another command in the current one. The owner attributes the activation;
+    /// it does not select the declaration's configuration.
     async fn effective_tool_definition(
         &self,
         component: &Component,
@@ -486,7 +491,7 @@ impl WorkerService {
         expected_deployment_revision: Option<DeploymentRevision>,
         auth: &AuthCtx,
     ) -> WorkerResult<(golem_common::schema::tool::Tool, DeploymentRevision)> {
-        let state = self
+        let current = self
             .component_service
             .get_tool_deployment_state(component.environment_id, component.id, component.revision)
             .await?
@@ -495,22 +500,28 @@ impl WorkerService {
                     "no tool deployment is active for the target".to_string(),
                 )
             })?;
+        let actual = current.deployment_revision;
+        let state = match expected_deployment_revision {
+            Some(expected) if expected != actual => self
+                .component_service
+                .get_tool_deployment_state_at_revision(component.environment_id, expected)
+                .await?
+                .ok_or(WorkerExecutorError::DeploymentRevisionMismatch { expected, actual })?,
+            _ => current,
+        };
         let tool_name = ToolName::try_from(tool_name).map_err(WorkerServiceError::TypeChecker)?;
         let identity = EnvironmentIdentity::from(component);
         let activation = self
-            .resolve_tool_activation(
-                &state,
-                &identity,
-                owner,
-                &tool_name,
-                expected_deployment_revision,
-                auth,
-            )
-            .await?;
-        Ok((
-            Self::tool_definition(&activation).clone(),
-            state.deployment_revision,
-        ))
+            .resolve_tool_activation(&state, &identity, owner, &tool_name, auth)
+            .await?
+            .ok_or_else(|| {
+                missing_tool_error(
+                    expected_deployment_revision,
+                    actual,
+                    format!("tool '{tool_name}' is not registered"),
+                )
+            })?;
+        Ok((Self::tool_definition(&activation).clone(), actual))
     }
 
     pub(super) fn tool_definition(
@@ -529,14 +540,13 @@ impl WorkerService {
         identity: &EnvironmentIdentity,
         owner: &ToolBindingOwner,
         tool_name: &ToolName,
-        expected_deployment_revision: Option<DeploymentRevision>,
         auth: &AuthCtx,
-    ) -> WorkerResult<ToolActivationSnapshot> {
+    ) -> WorkerResult<Option<ToolActivationSnapshot>> {
         if let Some(activation) = state
             .declaration_activation(tool_name, &ToolBindingOwner::Declaration)
             .map_err(WorkerServiceError::TypeChecker)?
         {
-            return Ok(activation);
+            return Ok(Some(activation));
         }
         {
             if !state.mcp_imports.is_empty() {
@@ -572,14 +582,10 @@ impl WorkerService {
                             owner,
                         )
                         .map_err(WorkerServiceError::TypeChecker)?;
-                    return Ok(activation);
+                    return Ok(Some(activation));
                 }
             }
-            Err(missing_tool_error(
-                expected_deployment_revision,
-                state.deployment_revision,
-                format!("tool '{tool_name}' is not registered"),
-            ))
+            Ok(None)
         }
     }
 
@@ -636,32 +642,12 @@ impl WorkerService {
             .transpose()
             .map_err(WorkerServiceError::TypeChecker)?
             .flatten();
-        // The root has no aliases. Named retries use the current presentation, not the
-        // retained activation: an old canonical spelling may now name another command.
-        let retained_path = if command_path.is_empty() {
-            Some(Vec::new())
-        } else if let Some(activation) = &activation {
-            Self::tool_definition(activation).canonical_command_path(command_path)
-        } else if let Some(state) = &state {
-            let registrations = state
-                .registered_tool_middlewares
-                .values()
-                .cloned()
-                .collect::<Vec<_>>();
-            let configuration = &state.tool_middleware_configuration;
-            golem_common::model::tool_middleware::compile::tool_middleware_command_presentation(
-                &registrations,
-                &configuration.universal,
-                configuration.environment_bindings.get(&name),
-                None,
-            )
-            .map_err(WorkerServiceError::TypeChecker)?
-            .map_or_else(
-                || Some(command_path.to_vec()),
-                |definition| definition.canonical_command_path(command_path),
-            )
-        } else {
-            Some(command_path.to_vec())
+        // Named retries use the current presentation, not the retained activation: an old
+        // canonical spelling may now name another command.
+        let requested_path = command_path;
+        let retained_path = match &state {
+            Some(state) => presented_command_path(state, activation.as_ref(), &name, command_path)?,
+            None => Some(command_path.to_vec()),
         };
         if let Some(command_path) = retained_path
             && let Some(type_id) = self.agent_types.tool_type_id(environment_id, &name).await?
@@ -709,6 +695,19 @@ impl WorkerService {
                         surface,
                     )
                     .await?;
+                    // The owner holds the command that the path names in the current
+                    // deployment. A pinned request reaches it only when the path names that
+                    // command in the pinned deployment too; otherwise it would get the result of
+                    // another command.
+                    self.require_pinned_command_path(
+                        environment_id,
+                        &name,
+                        requested_path,
+                        &command_path,
+                        expected_deployment_revision,
+                        state.as_ref().map(|state| state.deployment_revision),
+                    )
+                    .await?;
                     let admitted_activation =
                         golem_common::serialization::serialize(&(&pin.consumer, &pin.activation))
                             .map_err(WorkerServiceError::Internal)?;
@@ -738,19 +737,20 @@ impl WorkerService {
         })?;
         let activation = match activation {
             Some(activation) => activation,
-            // The caller is not authorized yet, so this lookup does not compare the expected
-            // revision: its mismatch would show the current deployment revision.
-            None => {
-                self.resolve_tool_activation(
+            // The caller is not authorized yet, so a missing tool is not compared with the
+            // expected revision: its mismatch would show the current deployment revision.
+            None => self
+                .resolve_tool_activation(
                     &state,
                     &identity,
                     &ToolBindingOwner::Declaration,
                     &name,
-                    None,
                     auth,
                 )
                 .await?
-            }
+                .ok_or_else(|| {
+                    WorkerServiceError::TypeChecker(format!("tool '{name}' is not registered"))
+                })?,
         };
         let definition = Self::tool_definition(&activation);
         let command_path = definition
@@ -836,6 +836,15 @@ impl WorkerService {
             surface,
         )
         .await?;
+        self.require_pinned_command_path(
+            environment_id,
+            &name,
+            requested_path,
+            &command_path,
+            expected_deployment_revision,
+            Some(state.deployment_revision),
+        )
+        .await?;
         let admitted_activation = golem_common::serialization::serialize(&(&identity, &activation))
             .map_err(WorkerServiceError::Internal)?;
         Ok((
@@ -845,6 +854,48 @@ impl WorkerService {
             final_key,
             admitted_activation,
         ))
+    }
+
+    /// Requires that `requested_path` names the command `command_path` in the deployment that
+    /// `expected_deployment_revision` names. The owner of a standalone tool request takes its
+    /// identity from `command_path`, which the deployment with `selected_revision` gave before
+    /// authorization, and an alias can name another command in the pinned deployment. The check
+    /// reads the stored presentation of the pinned deployment, as the selection does, and no
+    /// upstream tool. The root has no aliases, so it needs no check.
+    async fn require_pinned_command_path(
+        &self,
+        environment_id: EnvironmentId,
+        name: &ToolName,
+        requested_path: &[String],
+        command_path: &[String],
+        expected_deployment_revision: Option<DeploymentRevision>,
+        selected_revision: Option<DeploymentRevision>,
+    ) -> WorkerResult<()> {
+        let (Some(expected), Some(actual)) = (expected_deployment_revision, selected_revision)
+        else {
+            return Ok(());
+        };
+        if expected == actual || requested_path.is_empty() {
+            return Ok(());
+        }
+        let pinned = self
+            .component_service
+            .get_tool_deployment_state_at_revision(environment_id, expected)
+            .await?;
+        let presented = pinned.as_ref().and_then(|state| {
+            let activation = state
+                .declaration_activation(name, &ToolBindingOwner::Declaration)
+                .ok()
+                .flatten();
+            presented_command_path(state, activation.as_ref(), name, requested_path)
+                .ok()
+                .flatten()
+        });
+        if presented.as_deref() == Some(command_path) {
+            Ok(())
+        } else {
+            Err(WorkerExecutorError::DeploymentRevisionMismatch { expected, actual }.into())
+        }
     }
 
     fn standalone_tool_identity(
@@ -911,4 +962,43 @@ fn missing_tool_error(
         }
         _ => WorkerServiceError::TypeChecker(details),
     }
+}
+
+/// The canonical form of `command_path` in the presentation that `state` has of the standalone
+/// tool `name`, where `activation` is the declaration activation of `name` in `state`: the
+/// effective definition of the declaration, or else the command presentation of the
+/// middlewares of an imported tool, which keeps the path when the middlewares present no
+/// commands. It reads only the deployment state and no upstream tool. `None` when the path names
+/// no command in the presentation. The root has no aliases.
+fn presented_command_path(
+    state: &ToolDeploymentState,
+    activation: Option<&ToolActivationSnapshot>,
+    name: &ToolName,
+    command_path: &[String],
+) -> WorkerResult<Option<Vec<String>>> {
+    if command_path.is_empty() {
+        return Ok(Some(Vec::new()));
+    }
+    if let Some(activation) = activation {
+        return Ok(WorkerService::tool_definition(activation).canonical_command_path(command_path));
+    }
+    let registrations = state
+        .registered_tool_middlewares
+        .values()
+        .cloned()
+        .collect::<Vec<_>>();
+    let configuration = &state.tool_middleware_configuration;
+    Ok(
+        golem_common::model::tool_middleware::compile::tool_middleware_command_presentation(
+            &registrations,
+            &configuration.universal,
+            configuration.environment_bindings.get(name),
+            None,
+        )
+        .map_err(WorkerServiceError::TypeChecker)?
+        .map_or_else(
+            || Some(command_path.to_vec()),
+            |definition| definition.canonical_command_path(command_path),
+        ),
+    )
 }
