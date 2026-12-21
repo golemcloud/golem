@@ -18,6 +18,7 @@ use golem_common::model::InvocationId;
 
 use super::*;
 use crate::model::ExecutionStatus;
+use crate::read_only_lock;
 use crate::services::component::ComponentService;
 use crate::services::oplog::{
     CommitLevel, CompressedOplogArchiveService, DurableStreamOplogRecord, MultiLayerOplog,
@@ -55,7 +56,6 @@ use golem_common::model::environment::EnvironmentId;
 use golem_common::model::invocation_context::TraceId;
 use golem_common::model::oplog::OplogPayload;
 use golem_common::model::{AgentFingerprint, AgentMetadata, DurableStreamSessionIndex};
-use golem_common::read_only_lock;
 use golem_service_base::error::worker_executor::OplogFailure;
 use golem_service_base::model::component::Component;
 use golem_service_base::storage::blob::memory::InMemoryBlobStorage;
@@ -1301,6 +1301,14 @@ impl WorkerService for ScriptedCoverage {
         _owned_agent_id: &OwnedAgentId,
         _fingerprint: AgentFingerprint,
         _status_value: &golem_common::model::AgentStatusRecord,
+    ) -> Result<(), String> {
+        unimplemented!()
+    }
+
+    async fn track_for_assignment_recovery(
+        &self,
+        _owned_agent_id: &OwnedAgentId,
+        _fingerprint: AgentFingerprint,
     ) -> Result<(), String> {
         unimplemented!()
     }

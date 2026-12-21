@@ -14,7 +14,7 @@
 
 //! Process-local observations of release facts. None of these handles owns cleanup work.
 
-use golem_common::metrics::catalog;
+use golem_service_support::metrics::catalog;
 use prometheus::core::{Collector, Desc};
 use prometheus::proto::MetricFamily;
 use prometheus::{CounterVec, GaugeVec, HistogramVec, Registry};

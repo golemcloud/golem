@@ -466,6 +466,15 @@ const CASES: &[Case] = &[
         "read-agent-oplog @agent",
         &[OPLOG_READ],
     ),
+    // The operation once on each of the two agents; a caller who may read
+    // only one of them gets no page.
+    case(
+        &["agent", "diff"],
+        "read",
+        ManagementRead,
+        "read-agent-oplog @agent",
+        &[OPLOG_READ],
+    ),
     recorded(
         Record::Requester("Revert"),
         case(
@@ -609,7 +618,22 @@ const CASES: &[Case] = &[
         "read-agent-oplog @agent",
         &[OPLOG_READ],
     ),
+    // The diff of the agents that the two invocation IDs name, once on each.
+    case(
+        &["invocation", "diff"],
+        "read",
+        ManagementRead,
+        "read-agent-oplog @agent",
+        &[OPLOG_READ],
+    ),
     case(&["ssh"], "session", ExecClass, HOSTED_START, SESSION_EXEC),
+    case(
+        &["tool", "invoke"],
+        "standalone-start",
+        InvocationGrant,
+        "invoke-tool @tool | if tool-reads-static-file-config: pending catalog operation",
+        &[TOOL_INVOKE_RUN],
+    ),
     selected(
         "agent",
         case(
@@ -621,13 +645,13 @@ const CASES: &[Case] = &[
         ),
     ),
     selected(
-        "component",
+        "tool_args=tool-help",
         case(
             &["tool", "invoke"],
-            "standalone-start",
-            InvocationGrant,
-            "invoke-tool @tool | if tool-reads-static-file-config: pending catalog operation",
-            &[TOOL_INVOKE_RUN],
+            "standalone-help",
+            ManagementRead,
+            "view-tool @tool",
+            &[TOOL_VIEW],
         ),
     ),
     selected(
@@ -638,16 +662,6 @@ const CASES: &[Case] = &[
             ManagementRead,
             "view-hosted-tool @agent @tool",
             VIEW_HOSTED_TOOL,
-        ),
-    ),
-    selected(
-        "component, tool_args=tool-help",
-        case(
-            &["tool", "invoke"],
-            "standalone-help",
-            ManagementRead,
-            "view-tool @tool",
-            &[TOOL_VIEW],
         ),
     ),
 ];

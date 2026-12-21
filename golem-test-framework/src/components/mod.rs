@@ -712,7 +712,7 @@ impl EnvVarBuilder {
             // The OTLP layer exports nothing unless its filter is set, and a test
             // that asked for OTLP wants the spans. An inherited value wins, so a
             // developer chasing one source can turn it up for the spawned services.
-            let filter = golem_common::tracing::otlp_filter_from_env()
+            let filter = golem_service_support::tracing::otlp_filter_from_env()
                 .map(|(value, _)| value)
                 .unwrap_or_else(|| "info".to_string());
             self.env_vars

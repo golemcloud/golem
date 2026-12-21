@@ -366,6 +366,16 @@ pub trait GolemHostApi {
 pub trait EphemeralPromise {
     fn new(name: String) -> Self;
     fn create_and_await_promise(&self) -> Vec<u8>;
+    /// Awaits its own promise in `turns` turns of `turn_millis` each, then completes it and
+    /// awaits it once more. A turn that times out drops its wait, which cancels the host call;
+    /// with `keep_waits` it leaves the wait running in a spawned task instead, as a guest
+    /// runtime does when it cannot cancel an import.
+    async fn await_promise_in_turns(
+        &self,
+        turns: u32,
+        turn_millis: u64,
+        keep_waits: bool,
+    ) -> Vec<u8>;
 }
 
 pub struct EphemeralPromiseImpl;
@@ -378,6 +388,43 @@ impl EphemeralPromise for EphemeralPromiseImpl {
 
     fn create_and_await_promise(&self) -> Vec<u8> {
         golem_rust::blocking_await_promise(&golem_rust::create_promise())
+    }
+
+    async fn await_promise_in_turns(
+        &self,
+        turns: u32,
+        turn_millis: u64,
+        keep_waits: bool,
+    ) -> Vec<u8> {
+        use futures_concurrency::future::Race;
+
+        let promise_id = golem_rust::create_promise();
+        for _ in 0..turns {
+            let timer = async {
+                golem_rust::wasip3::clocks::monotonic_clock::wait_for(
+                    turn_millis.saturating_mul(1_000_000),
+                )
+                .await;
+                None
+            };
+            if keep_waits {
+                let id = promise_id.clone();
+                wit_bindgen::spawn_local(async move {
+                    golem_rust::await_promise(&id).await;
+                });
+                timer.await;
+            } else if let Some(result) = (
+                async { Some(golem_rust::await_promise(&promise_id).await) },
+                timer,
+            )
+                .race()
+                .await
+            {
+                return result;
+            }
+        }
+        golem_rust::complete_promise(&promise_id, &[7, 7]);
+        golem_rust::await_promise(&promise_id).await
     }
 }
 

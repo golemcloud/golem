@@ -211,14 +211,14 @@ use golem_common::model::tool::{
 };
 use golem_common::schema::tool::DiscoveredTool;
 use golem_common::schema::tool::Tool;
-use golem_common::schema::tool::wit::wire::{Host as HostToolCommon, Tool as WitTool, ToolError};
 use golem_common::schema::validation::{is_equivalent_cross_graph, validate_graph, validate_value};
-use golem_common::schema::wit::{
-    decode_graph, decode_value_with, encode_graph, encode_value_with_streams,
-};
 use golem_common::schema::{FromSchema, SchemaType, TypedSchemaValue as ModelTypedSchemaValue};
 use golem_common::schema::{IntoTypedSchemaValue, SchemaGraph};
 use golem_schema::schema::SchemaValueStream;
+use golem_schema::schema::tool::wit::wire::{Host as HostToolCommon, Tool as WitTool, ToolError};
+use golem_schema::schema::wit::{
+    decode_graph, decode_value_with, encode_graph, encode_value_with_streams,
+};
 use golem_service_base::error::worker_executor::{GolemSpecificWasmTrap, WorkerExecutorError};
 use std::future::Future;
 use std::pin::Pin;
@@ -244,7 +244,7 @@ pub fn add_common_to_linker<Ctx: WorkerCtx>(
     linker: &mut Linker<Ctx>,
     get: fn(&mut Ctx) -> &mut DurableWorkerCtx<Ctx>,
 ) -> wasmtime::Result<()> {
-    golem_common::schema::tool::wit::wire::add_to_linker::<_, ToolCommonHost<Ctx>>(linker, get)?;
+    golem_schema::schema::tool::wit::wire::add_to_linker::<_, ToolCommonHost<Ctx>>(linker, get)?;
     crate::preview2::golem::tool::streams::add_to_linker::<_, HasSelf<DurableWorkerCtx<Ctx>>>(
         linker, get,
     )?;

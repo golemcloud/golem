@@ -34,13 +34,13 @@ use crate::mcp::{McpOnlyEndpoint, make_mcp_endpoint};
 use crate::public_endpoint::PublicEndpoint;
 use crate::service::registry_event_subscriber::WorkerServiceRegistryInvalidationHandler;
 use anyhow::{Context, anyhow};
-use golem_common::poem::{
-    CliClientInfoMiddleware, HttpMetrics, LazyEndpointExt, OpenTelemetryTracing, PrometheusExporter,
-};
 use golem_service_base::body_limit::RequestBodyLimit;
 use golem_service_base::clients::registry::{GrpcRegistryService, RegistryService};
 use golem_service_base::http_server;
 use golem_service_base::model::auth::with_json_auth_errors;
+use golem_service_support::poem::{
+    CliClientInfoMiddleware, HttpMetrics, LazyEndpointExt, OpenTelemetryTracing, PrometheusExporter,
+};
 use opentelemetry_sdk::trace::SdkTracer;
 use poem::endpoint::BoxEndpoint;
 use poem::listener::Acceptor;
@@ -105,6 +105,31 @@ mod openapi_dump_tests {
     }
 }
 
+#[cfg(test)]
+mod server_information_tests {
+    use super::*;
+    use golem_common::model::VersionInfo;
+    use golem_common::model::golem_issuer::GolemIssuer;
+    use poem::{Endpoint, Request};
+    use test_r::test;
+
+    #[test]
+    async fn server_id_is_the_worker_services_registry_issuer() {
+        let issuer: GolemIssuer = "https://id.example/golem".parse().unwrap();
+        let services = Services::new(&WorkerServiceConfig::default(), issuer.clone())
+            .await
+            .unwrap();
+        let api = with_json_auth_errors(api::make_open_api_service(&services));
+        let response = api
+            .get_response(Request::builder().uri("/version".parse().unwrap()).finish())
+            .await;
+
+        assert_eq!(response.status(), http::StatusCode::OK);
+        let version: VersionInfo = response.into_body().into_json().await.unwrap();
+        assert_eq!(version.server_id, issuer.as_str());
+    }
+}
+
 pub struct RunDetails {
     pub http_port: u16,
     pub grpc_port: u16,
@@ -153,11 +178,7 @@ impl WorkerService {
         })
     }
 
-    pub async fn run(
-        &self,
-        join_set: &mut JoinSet<anyhow::Result<()>>,
-        tracer: Option<SdkTracer>,
-    ) -> anyhow::Result<RunDetails> {
+    fn spawn_registry_invalidation(&self, join_set: &mut JoinSet<anyhow::Result<()>>) {
         let registry_service = self.services.registry_service.clone();
         let component_service = self.services.component_service.clone();
         let agent_resolution_cache = self.services.agent_resolution_cache.clone();
@@ -179,6 +200,14 @@ impl WorkerService {
             .await;
             Ok(())
         });
+    }
+
+    pub async fn run(
+        &self,
+        join_set: &mut JoinSet<anyhow::Result<()>>,
+        tracer: Option<SdkTracer>,
+    ) -> anyhow::Result<RunDetails> {
+        self.spawn_registry_invalidation(join_set);
 
         let grpc_port = self.start_grpc_server(join_set).await?;
         let http_port = self.start_http_server(join_set, tracer.clone()).await?;
@@ -206,27 +235,7 @@ impl WorkerService {
         join_set: &mut JoinSet<Result<(), anyhow::Error>>,
         tracer: Option<SdkTracer>,
     ) -> Result<TrafficReadyEndpoints, anyhow::Error> {
-        let registry_service = self.services.registry_service.clone();
-        let component_service = self.services.component_service.clone();
-        let agent_resolution_cache = self.services.agent_resolution_cache.clone();
-        let agent_types = self.services.agent_types.clone();
-        let route_resolver = self.services.route_resolver.clone();
-        let auth_service = self.services.auth_service.clone();
-        let mcp_capability_lookup = self.services.mcp_capability_lookup.clone();
-        join_set.spawn(async move {
-            WorkerServiceRegistryInvalidationHandler::run(
-                registry_service,
-                component_service,
-                agent_resolution_cache,
-                agent_types,
-                route_resolver,
-                auth_service,
-                mcp_capability_lookup,
-                None,
-            )
-            .await;
-            Ok(())
-        });
+        self.spawn_registry_invalidation(join_set);
 
         let grpc_port = self.start_grpc_server(join_set).await?;
         let (custom_request_port, public_endpoint) = self

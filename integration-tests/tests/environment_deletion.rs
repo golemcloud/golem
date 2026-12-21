@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use golem_common::tracing::{TracingConfig, init_tracing_with_default_debug_env_filter};
+use golem_service_support::tracing::{TracingConfig, init_tracing_with_default_debug_env_filter};
 use golem_test_framework::config::{
     DbType, EnvBasedTestDependencies, EnvBasedTestDependenciesConfig, TestDependencies,
 };

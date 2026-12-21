@@ -33,8 +33,7 @@ use golem_test_framework::oplog::{Boundary, Count, Forbid, OplogRules, Until};
 use golem_worker_executor::services::golem_config::{MemoryConfig, OplogConfig};
 use golem_worker_executor_test_utils::{
     LastUniqueId, PrecompiledComponent, Teardown, TestContext, TestExecutorOverrides,
-    TestWorkerExecutor, WorkerExecutorTestDependencies, start, start_customized,
-    start_with_overrides,
+    TestWorkerExecutor, WorkerExecutorTestDependencies, start, start_with_overrides,
 };
 use pretty_assertions::assert_eq;
 use std::future::Future;
@@ -191,7 +190,10 @@ async fn start_with_memory(
     context: &TestContext,
     bytes: u64,
 ) -> anyhow::Result<TestWorkerExecutor> {
-    start_customized(deps, context, Some(bytes), None, None, None, None).await
+    let overrides = TestExecutorOverrides::configured(move |config| {
+        config.memory.system_memory_override = Some(bytes);
+    });
+    start_with_overrides(deps, context, overrides).await
 }
 
 /// Starts `count` agents of `agent_type` concurrently, invokes `run` on each, and checks that
@@ -646,16 +648,7 @@ async fn interrupt_during_oom_backoff_is_durable_before_restart(
     );
 
     drop(executor);
-    let executor = start_customized(
-        deps,
-        &context,
-        Some(1024 * 1024 * 1024),
-        None,
-        None,
-        None,
-        None,
-    )
-    .await?;
+    let executor = start_with_memory(deps, &context, 1024 * 1024 * 1024).await?;
     executor
         .wait_for_status(&worker, AgentStatus::Interrupted, STATUS_TIMEOUT)
         .await?;

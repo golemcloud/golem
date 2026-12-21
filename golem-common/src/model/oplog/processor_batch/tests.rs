@@ -52,7 +52,7 @@ use crate::schema::IntoTypedSchemaValue;
 use crate::schema::graph::{SchemaGraph, TypedSchemaValue};
 use crate::schema::schema_type::SchemaType;
 use crate::schema::schema_value::SchemaValue;
-use crate::schema::tool::{CommandTree, Tool, ToolMiddleware, ToolMiddlewareScope};
+use crate::schema::tool::{CommandNode, CommandTree, Tool, ToolMiddleware, ToolMiddlewareScope};
 use prost::Message;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -139,7 +139,17 @@ fn tool_activation() -> ToolActivationSnapshot {
                 version: "1.0.0".to_string(),
                 requires_filesystem: false,
                 http_mount: None,
-                commands: CommandTree { nodes: Vec::new() },
+                commands: CommandTree {
+                    nodes: vec![CommandNode {
+                        name: tool_name.to_string(),
+                        aliases: Vec::new(),
+                        doc: Default::default(),
+                        http: None,
+                        globals: Default::default(),
+                        subcommands: Vec::new(),
+                        body: None,
+                    }],
+                },
                 schema: SchemaGraph::empty(),
             },
             configuration: ToolDeclarationConfig {
@@ -527,7 +537,8 @@ fn caller_of(payload: &StoredAgentInvocationPayload) -> &Caller {
         | StoredAgentInvocationPayload::ExternalTool { caller, .. }
         | StoredAgentInvocationPayload::LoadSnapshot { caller, .. }
         | StoredAgentInvocationPayload::SaveSnapshot { caller }
-        | StoredAgentInvocationPayload::ProcessOplogEntries { caller, .. } => caller,
+        | StoredAgentInvocationPayload::ProcessOplogEntries { caller, .. }
+        | StoredAgentInvocationPayload::WebhookDelivery { caller, .. } => caller,
     }
 }
 
@@ -613,6 +624,18 @@ fn every_kind_of_invocation_loses_the_users_claims() {
             metadata: guest_metadata(),
             first_entry_index: OplogIndex::INITIAL,
             entries: vec![started(serialized_inline(method_payload(sample_caller())))],
+            caller: sample_caller(),
+        },
+        StoredAgentInvocationPayload::WebhookDelivery {
+            accepted_at: Timestamp::now_utc().rounded(),
+            request: Box::new(crate::base_model::webhook::WebhookRequest {
+                method: "POST".to_string(),
+                headers: vec![crate::base_model::webhook::WebhookHeader {
+                    name: "content-type".to_string(),
+                    value: b"application/json".to_vec(),
+                }],
+                body: b"{}".to_vec(),
+            }),
             caller: sample_caller(),
         },
     ];
@@ -713,6 +736,7 @@ fn a_control_requester_reaches_a_processor_without_the_users_claims() {
             timestamp,
             invocation_id: InvocationId::new(),
             requester: Some(requester.clone()),
+            removal_reason: None,
         },
         OplogEntry::SimulatedCrash {
             timestamp,

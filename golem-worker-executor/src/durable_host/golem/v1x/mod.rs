@@ -233,7 +233,7 @@ impl<Ctx: WorkerCtx> Host for DurableWorkerCtx<Ctx> {
     ) -> anyhow::Result<Resource<GetPromiseResultEntry>> {
         let entry = GetPromiseResultEntry::new(
             self.owned_agent_id().environment_id,
-            promise_id.into(),
+            golem_component_host::agent::decode_promise_id(promise_id),
             self.state.promise_service.clone(),
         );
         Ok(self.table().push(entry)?)
@@ -244,7 +244,7 @@ impl<Ctx: WorkerCtx> Host for DurableWorkerCtx<Ctx> {
         promise_id: golem_api_1_x::host::PromiseId,
         data: Vec<u8>,
     ) -> anyhow::Result<bool> {
-        let promise_id: PromiseId = promise_id.into();
+        let promise_id: PromiseId = golem_component_host::agent::decode_promise_id(promise_id);
 
         let initial_is_local_worker = if self.state.is_live() {
             Some(
@@ -436,7 +436,7 @@ impl<Ctx: WorkerCtx> Host for DurableWorkerCtx<Ctx> {
         // `update_worker` handler. The error returned by `worker_proxy.update` below
         // propagates back to the caller agent as a regular update error, so no additional
         // local check is needed here.
-        let agent_id: AgentId = agent_id.into();
+        let agent_id: AgentId = golem_component_host::agent::decode_agent_id(agent_id);
         let owned_agent_id = OwnedAgentId::new(self.owned_agent_id.environment_id, &agent_id);
 
         let mode = match mode {
@@ -578,7 +578,7 @@ impl<Ctx: WorkerCtx> Host for DurableWorkerCtx<Ctx> {
         &mut self,
         agent_id: golem_api_1_x::host::AgentId,
     ) -> anyhow::Result<Option<golem_api_1_x::host::AgentMetadata>> {
-        let agent_id: AgentId = agent_id.into();
+        let agent_id: AgentId = golem_component_host::agent::decode_agent_id(agent_id);
 
         let begun = DurableCallSession::<GolemApiGetAgentMetadata, NotCancellable>::begin(
             self,
@@ -651,7 +651,8 @@ impl<Ctx: WorkerCtx> Host for DurableWorkerCtx<Ctx> {
     ) -> anyhow::Result<
         Result<golem_api_1_x::host::AgentId, golem_api_1_x::host::AgentOperationError>,
     > {
-        let source_agent_id: AgentId = source_agent_id.into();
+        let source_agent_id: AgentId =
+            golem_component_host::agent::decode_agent_id(source_agent_id);
         let oplog_index_cut_off: OplogIndex = OplogIndex::from_u64(oplog_idx_cut_off);
         let environment_id = self.owned_agent_id.environment_id;
         let caller = *self.agent_id();
@@ -758,7 +759,9 @@ impl<Ctx: WorkerCtx> Host for DurableWorkerCtx<Ctx> {
         };
 
         Ok(match (result.result, target_agent_id) {
-            (Ok(()), Some(target_agent_id)) => Ok(target_agent_id.into()),
+            (Ok(()), Some(target_agent_id)) => Ok(golem_component_host::agent::encode_agent_id(
+                target_agent_id,
+            )),
             (Ok(()), None) => {
                 return Err(anyhow!("a fork without a recorded target succeeded"));
             }
@@ -771,7 +774,7 @@ impl<Ctx: WorkerCtx> Host for DurableWorkerCtx<Ctx> {
         agent_id: golem_api_1_x::host::AgentId,
         revert_target: golem_api_1_x::host::RevertAgentTarget,
     ) -> anyhow::Result<Result<(), golem_api_1_x::host::AgentOperationError>> {
-        let agent_id: AgentId = agent_id.into();
+        let agent_id: AgentId = golem_component_host::agent::decode_agent_id(agent_id);
         let is_self = agent_id == self.owned_agent_id.agent_id;
         let target: golem_common::model::agent::RevertWorkerTarget = revert_target.into();
 
@@ -968,7 +971,7 @@ impl<Ctx: WorkerCtx> Host for DurableWorkerCtx<Ctx> {
 
         result
             .result
-            .map(|opt| opt.map(golem_api_1_x::host::ComponentId::from))
+            .map(|opt| opt.map(golem_component_host::agent::encode_component_id))
             .map_err(|err| anyhow!(err))
     }
 
@@ -1106,7 +1109,7 @@ impl<Ctx: WorkerCtx> Host for DurableWorkerCtx<Ctx> {
                     .forked_agent_id
                     .ok_or_else(|| anyhow!("a successful fork recorded no target"))?;
                 let details = ForkDetails {
-                    forked_agent_id: forked_agent_id.into(),
+                    forked_agent_id: golem_component_host::agent::encode_agent_id(forked_agent_id),
                 };
                 Ok(Ok(match fork_result {
                     golem_common::model::ForkResult::Original => ForkResult::Original(details),

@@ -25,7 +25,7 @@ use crate::services::mcp_import::McpImportResolverError;
 use crate::services::mcp_oauth::McpOAuthError;
 use crate::services::resource_definition::ResourceDefinitionError;
 use golem_common::base_model::api;
-use golem_common::metrics::api::ApiErrorDetails;
+use golem_common::model::error::ApiErrorDetails;
 use golem_common::model::error::{ErrorBody, ErrorsBody};
 use golem_common::{IntoAnyhow, SafeDisplay};
 use golem_service_base::model::auth::AuthorizationError;

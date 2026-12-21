@@ -681,6 +681,7 @@ fn started_invocation(
             )),
         )),
         PublicAgentInvocation::ProcessOplogEntries(params) => Some((params.invocation_id, None)),
+        PublicAgentInvocation::WebhookDelivery(params) => Some((params.invocation_id, None)),
         PublicAgentInvocation::SaveSnapshot(_)
         | PublicAgentInvocation::LoadSnapshot(_)
         | PublicAgentInvocation::ManualUpdate(_) => None,

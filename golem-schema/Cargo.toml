@@ -87,6 +87,7 @@ protox = { workspace = true, optional = true }
 criterion = { workspace = true }
 jsonschema = { workspace = true }
 proptest = { workspace = true }
+regex = { workspace = true }
 test-r = { workspace = true }
 
 [[bench]]

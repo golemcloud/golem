@@ -91,6 +91,7 @@ impl ConfigCommandHandler {
         component_name: Option<ComponentName>,
         agent_type_name: Option<AgentTypeName>,
     ) -> anyhow::Result<Vec<StaticConfigFieldView>> {
+        let _application_lock = self.ctx.lock_application_for_writes().await?;
         self.ctx
             .app_handler()
             .must_select_components(
@@ -107,12 +108,11 @@ impl ConfigCommandHandler {
             .collect::<Vec<_>>();
         let mut fields = Vec::new();
         let mut owner_found = agent_type_name.is_none();
+        let build_config = BuildConfig::new();
+        let build_execution = crate::app::build::BuildExecution::default();
+        let build_ctx = BuildContext::new(app_ctx, &build_config, &build_execution);
         for name in &components {
-            let agent_types = extract_and_store_agent_types(
-                &BuildContext::new(app_ctx, &BuildConfig::new()),
-                name,
-            )
-            .await?;
+            let agent_types = extract_and_store_agent_types(&build_ctx, name).await?;
             owner_found |= agent_types
                 .iter()
                 .any(|agent| Some(&agent.type_name) == agent_type_name.as_ref());

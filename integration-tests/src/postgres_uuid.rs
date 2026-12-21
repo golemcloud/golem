@@ -15,10 +15,10 @@
 use anyhow::ensure;
 use bytes::Bytes;
 use golem_common::base_model::type_id::TypeId;
-use golem_common::config::DbConfig;
 use golem_common::model::agent::{AgentMode, OwnedAgentId};
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::{AgentId, ShardEpoch};
+use golem_service_support::config::DbConfig;
 use golem_test_framework::components::rdb::{Rdb, docker_postgres::DockerPostgresRdb};
 use golem_worker_executor::services::golem_config::IndexedStoragePostgresConfig;
 use golem_worker_executor::storage::indexed::{

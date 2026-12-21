@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::wasi_oplog::sockets as wire;
 use std::marker::PhantomData;
 use std::pin::Pin;
 use std::sync::OnceLock;
@@ -81,11 +82,11 @@ fn tcp_entry<Ctx: WorkerCtx>(
             entry.local_address =
                 types::HostTcpSocket::get_local_address(&mut view, Resource::new_borrow(rep))
                     .ok()
-                    .map(Into::into);
+                    .map(wire::record_p3_address);
             entry.remote_address =
                 types::HostTcpSocket::get_remote_address(&mut view, Resource::new_borrow(rep))
                     .ok()
-                    .map(Into::into);
+                    .map(wire::record_p3_address);
             entry.phase = if entry.remote_address.is_some() {
                 SocketPhase::Connected
             } else if entry.local_address.is_some() {
@@ -110,7 +111,7 @@ fn tcp_options<Ctx: WorkerCtx>(
 ) -> SocketResult<&mut TcpSocketOptions> {
     let entry = tcp_entry(ctx, rep).map_err(SocketError::trap)?;
     match &entry.phase {
-        SocketPhase::Closed(error) => Err(types::ErrorCode::from(error.clone()).into()),
+        SocketPhase::Closed(error) => Err(wire::replay_p3_socket_code(error.clone()).into()),
         SocketPhase::Connecting => Err(types::ErrorCode::InvalidState.into()),
         _ => Ok(&mut entry.options),
     }
@@ -127,13 +128,13 @@ pub(super) fn socket_target<Ctx: WorkerCtx, U: 'static>(
 fn serialize_tcp_stream_result(
     result: Result<(), types::ErrorCode>,
 ) -> Result<(), SerializableP3SocketErrorCode> {
-    result.map_err(Into::into)
+    result.map_err(wire::record_p3_socket_code)
 }
 
 fn deserialize_tcp_stream_result(
     result: Result<(), SerializableP3SocketErrorCode>,
 ) -> Result<(), types::ErrorCode> {
-    result.map_err(Into::into)
+    result.map_err(wire::replay_p3_socket_code)
 }
 
 /// Bridges the upstream socket's transmission-result `FutureReader` into a
@@ -644,7 +645,7 @@ impl<Ctx: WorkerCtx> types::HostTcpSocket for DurableP3View<'_, Ctx> {
         let response = DurableCallSession::<P3SocketsTypesTcpSocketBind, NotCancellable>::invoke(
             self.0.durable_ctx_mut(),
             HostRequestP3SocketsBind {
-                local_address: local_address.into(),
+                local_address: wire::record_p3_address(local_address),
             },
             DurableFunctionType::WriteLocal,
             async |ctx| -> wasmtime::Result<_> {
@@ -666,7 +667,7 @@ impl<Ctx: WorkerCtx> types::HostTcpSocket for DurableP3View<'_, Ctx> {
                 };
                 Ok(HostResponseP3SocketsBind {
                     result: match result {
-                        Ok(address) => Ok(address.into()),
+                        Ok(address) => Ok(wire::record_p3_address(address)),
                         Err(error) => Err(serialize_socket_error(error)?),
                     },
                 })
@@ -688,7 +689,7 @@ impl<Ctx: WorkerCtx> types::HostTcpSocket for DurableP3View<'_, Ctx> {
                 entry.native_bound = bound_live;
                 Ok(())
             }
-            Err(error) => Err(types::ErrorCode::from(error).into()),
+            Err(error) => Err(wire::replay_p3_socket_code(error).into()),
         }
     }
 
@@ -714,14 +715,16 @@ impl<Ctx: WorkerCtx> types::HostTcpSocket for DurableP3View<'_, Ctx> {
         observe_function_call(&*self.0, "sockets::types::tcp-socket", "get-local-address");
         let entry = tcp_entry(self.0.durable_ctx_mut(), socket.rep()).map_err(SocketError::trap)?;
         match &entry.phase {
-            SocketPhase::Closed(error) => return Err(types::ErrorCode::from(error.clone()).into()),
+            SocketPhase::Closed(error) => {
+                return Err(wire::replay_p3_socket_code(error.clone()).into());
+            }
             SocketPhase::Connecting => return Err(types::ErrorCode::InvalidState.into()),
             _ => {}
         }
         entry
             .local_address
             .clone()
-            .map(Into::into)
+            .map(wire::replay_p3_address)
             .ok_or_else(|| types::ErrorCode::InvalidState.into())
     }
 
@@ -732,12 +735,12 @@ impl<Ctx: WorkerCtx> types::HostTcpSocket for DurableP3View<'_, Ctx> {
         observe_function_call(&*self.0, "sockets::types::tcp-socket", "get-remote-address");
         let entry = tcp_entry(self.0.durable_ctx_mut(), socket.rep()).map_err(SocketError::trap)?;
         if let SocketPhase::Closed(error) = &entry.phase {
-            return Err(types::ErrorCode::from(error.clone()).into());
+            return Err(wire::replay_p3_socket_code(error.clone()).into());
         }
         entry
             .remote_address
             .clone()
-            .map(Into::into)
+            .map(wire::replay_p3_address)
             .ok_or_else(|| types::ErrorCode::InvalidState.into())
     }
 
@@ -1354,7 +1357,7 @@ where
                         durable_worker_ctx::<Ctx, U>,
                         child,
                         HostResponseP3SocketsTcpSendChunk {
-                            result: result.clone().map_err(SerializableP3SocketErrorCode::from),
+                            result: result.clone().map_err(wire::record_p3_socket_code),
                         },
                     )
                     .await
@@ -1435,7 +1438,7 @@ where
 fn deserialize_tcp_send_chunk(
     result: Result<u64, SerializableP3SocketErrorCode>,
 ) -> Result<u64, types::ErrorCode> {
-    result.map_err(Into::into)
+    result.map_err(wire::replay_p3_socket_code)
 }
 
 /// The native socket's receive stream, owned by a receive that started live in this Store.
@@ -1980,13 +1983,11 @@ where
                     let ctx = durable_worker_ctx::<Ctx, U>(access.data_mut());
                     let phase = tcp_entry(ctx, socket_rep)?.phase.clone();
                     let result = if phase == SocketPhase::Lost {
-                        Err(SerializableP3SocketErrorCode::from(
+                        Err(wire::record_p3_socket_code(
                             types::ErrorCode::ConnectionBroken,
                         ))
                     } else if ctx.is_tcp_stream_taken(socket_rep, direction) {
-                        Err(SerializableP3SocketErrorCode::from(
-                            types::ErrorCode::InvalidState,
-                        ))
+                        Err(wire::record_p3_socket_code(types::ErrorCode::InvalidState))
                     } else {
                         match phase {
                             SocketPhase::Connected => {
@@ -1994,9 +1995,7 @@ where
                                 Ok(())
                             }
                             SocketPhase::Closed(error) => Err(error),
-                            _ => Err(SerializableP3SocketErrorCode::from(
-                                types::ErrorCode::InvalidState,
-                            )),
+                            _ => Err(wire::record_p3_socket_code(types::ErrorCode::InvalidState)),
                         }
                     };
                     Ok(HostResponseP3SocketsTcpAcquire { result })
@@ -2044,7 +2043,7 @@ impl<U: Send + 'static, Ctx: WorkerCtx> types::HostTcpSocketWithStore<U> for Dur
         let response = run_deniable_access::<_, _, Ctx, P3SocketsTypesTcpSocketConnect, _>(
             store,
             HostRequestP3SocketsConnect {
-                remote_address: request_address.into(),
+                remote_address: wire::record_p3_address(request_address),
             },
             DurableFunctionType::WriteRemote,
             targets,
@@ -2059,13 +2058,13 @@ impl<U: Send + 'static, Ctx: WorkerCtx> types::HostTcpSocketWithStore<U> for Dur
                 if binding_lost {
                     // The recorded endpoint is observational state, not a reserved native port.
                     return Ok(HostResponseP3SocketsTcpConnect {
-                        result: Err(types::ErrorCode::ConnectionBroken.into()),
+                        result: Err(SerializableP3SocketErrorCode::ConnectionBroken),
                         closed: false,
                     });
                 }
                 if !matches!(phase, SocketPhase::Created | SocketPhase::Bound) {
                     return Ok(HostResponseP3SocketsTcpConnect {
-                        result: Err(types::ErrorCode::InvalidState.into()),
+                        result: Err(SerializableP3SocketErrorCode::InvalidState),
                         closed: false,
                     });
                 }
@@ -2125,7 +2124,10 @@ impl<U: Send + 'static, Ctx: WorkerCtx> types::HostTcpSocketWithStore<U> for Dur
                                         Resource::new_borrow(rep),
                                     )
                                     .map_err(|error| wasmtime::Error::msg(error.to_string()))?;
-                                    Ok((local.into(), remote.into()))
+                                    Ok((
+                                        wire::record_p3_address(local),
+                                        wire::record_p3_address(remote),
+                                    ))
                                 })
                                 .map(Ok)?
                         }
@@ -2166,7 +2168,7 @@ impl<U: Send + 'static, Ctx: WorkerCtx> types::HostTcpSocketWithStore<U> for Dur
                             .phase = SocketPhase::Closed(error.clone());
                     });
                 }
-                Err(types::ErrorCode::from(error).into())
+                Err(wire::replay_p3_socket_code(error).into())
             }
         }
     }

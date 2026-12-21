@@ -271,9 +271,7 @@ async fn standalone_host_result_is_readable_by_tool_identity() {
     );
     let document: Value = serde_json::from_slice(output.stdout()).unwrap();
     let receipt = &document["response"];
-    let owner: golem_common::model::AgentId =
-        serde_json::from_value(receipt["agentId"].clone()).unwrap();
-    assert!(owner.type_id().is_some(), "{receipt}");
+    assert!(receipt["agentId"].is_null(), "{receipt}");
     let public_id = receipt["invocationId"].as_str().unwrap();
     let invocation: golem_common::model::OwnedInvocationId = public_id.parse().unwrap();
     assert!(matches!(
@@ -376,10 +374,10 @@ async fn standalone_host_result_is_readable_by_tool_identity() {
     assert_eq!(response.headers()["Golem-Environment-Id"], environment);
     let invoked: Value = response.json().await.unwrap();
     assert_eq!(invoked["invocationId"], invocation_id);
-    let rest_owner: golem_common::model::AgentId =
-        serde_json::from_value(invoked["agentId"].clone()).unwrap();
-    assert!(rest_owner.type_id().is_some());
-    assert_ne!(rest_owner, owner);
+    assert!(invoked["agentId"].is_null(), "{invoked}");
+    let rest_invocation: golem_common::model::OwnedInvocationId = invocation_id.parse().unwrap();
+    assert_eq!(rest_invocation.owner(), invocation.owner());
+    assert_ne!(rest_invocation, invocation);
 
     let get_path = format!("/v1/runtime/envs/{environment}/invocations/{invocation_id}");
     let before: Value = client
@@ -397,18 +395,6 @@ async fn standalone_host_result_is_readable_by_tool_identity() {
     assert_eq!(before["summary"]["state"], "completed");
     assert_eq!(before["result"]["result"], invoked["result"]);
     assert!(before.to_string().contains("rest-host-asymmetric"));
-    let agent_path = format!("/v1/runtime/envs/{environment}/agents/{rest_owner}");
-    let not_agent = client
-        .get(format!("{}{agent_path}", ctx.worker_service_url()))
-        .bearer_auth(golem_client::LOCAL_WELL_KNOWN_TOKEN)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(not_agent.status(), reqwest::StatusCode::NOT_FOUND);
-    assert_eq!(
-        not_agent.json::<Value>().await.unwrap()["code"],
-        "AGENT_NOT_FOUND"
-    );
 
     // The single server process contains the worker service and the executor. Retain its
     // databases, but destroy both services and all their resident routing/runtime state.
@@ -431,17 +417,6 @@ async fn standalone_host_result_is_readable_by_tool_identity() {
         .await
         .unwrap();
     assert_eq!(after, before);
-    let not_agent = client
-        .get(format!("{}{agent_path}", ctx.worker_service_url()))
-        .bearer_auth(golem_client::LOCAL_WELL_KNOWN_TOKEN)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(not_agent.status(), reqwest::StatusCode::NOT_FOUND);
-    assert_eq!(
-        not_agent.json::<Value>().await.unwrap()["code"],
-        "AGENT_NOT_FOUND"
-    );
     let keyed_after_restart = ctx
         .cli([
             "--format",
@@ -1122,14 +1097,22 @@ async fn mcp_upstream(first_lists: usize, later: LaterLists) -> (u16, tokio::tas
     (port, upstream)
 }
 
-// `environment_options` and `import_options` are further lines of the environment and of the
-// import.
 fn write_manifest_with_an_mcp_import(
     ctx: &TestContext,
     port: u16,
-    environment_options: &str,
+    declare_bash: bool,
     import_options: &str,
 ) {
+    let tools = if declare_bash {
+        formatdoc! {r#"
+            tools:
+              bash:
+                release: {{ account: builtin-tool-owner@golem.cloud, name: bash, version: "{}" }}
+                filesystemAccess: allowed
+        "#, golem_common::model::tool::BUILTIN_BASH_TOOL_VERSION}
+    } else {
+        String::new()
+    };
     fs::write_str(
         ctx.cwd_path_join("golem.yaml"),
         formatdoc! {r#"
@@ -1138,12 +1121,12 @@ fn write_manifest_with_an_mcp_import(
             environments:
               local:
                 server: local
-                {environment_options}
             mcp:
               imports:
                 local:
                   - url: http://127.0.0.1:{port}/mcp
                     {import_options}
+            {tools}
         "#, version = versions::sdk::MANIFEST},
     )
     .unwrap();
@@ -1165,20 +1148,20 @@ async fn an_mcp_import_cannot_supply_a_tool_with_the_name_of_a_default_tool() {
     let clash = MCP_TOOL_WITH_A_DEFAULT_TOOL_NAME;
 
     // The default tool and the imported tool want the same name: nothing is deployed or granted.
-    write_manifest_with_an_mcp_import(&ctx, port, "", "");
+    write_manifest_with_an_mcp_import(&ctx, port, true, "");
     let refused = ctx.cli([flag::YES, cmd::DEPLOY]).await;
     assert!(!refused.success());
     assert!(says(&refused, clash));
     assert!(!says(&refused, "environment tool grant"));
 
     // A prefix gives the imported tool another name, and the default tool gets its grant.
-    write_manifest_with_an_mcp_import(&ctx, port, "", "prefix: remote");
+    write_manifest_with_an_mcp_import(&ctx, port, true, "prefix: remote");
     let prefixed = ctx.cli([flag::YES, cmd::DEPLOY]).await;
     assert!(prefixed.success_or_dump());
     assert!(says(&prefixed, "environment tool grant setup"));
 
     // Without the default tool, the imported tool keeps the name.
-    write_manifest_with_an_mcp_import(&ctx, port, "tools:\n      defaults: []", "");
+    write_manifest_with_an_mcp_import(&ctx, port, false, "");
     let imported_only = ctx.cli([flag::YES, cmd::DEPLOY]).await;
     assert!(imported_only.success_or_dump());
     assert!(!says(&imported_only, clash));
@@ -1195,7 +1178,7 @@ async fn the_server_refuses_an_mcp_tool_with_the_name_of_a_default_tool_that_the
     ctx.start_server().await;
     let from_the_server = "which is the name of a default tool and of a tool of this deployment";
 
-    write_manifest_with_an_mcp_import(&ctx, port, "", "");
+    write_manifest_with_an_mcp_import(&ctx, port, true, "");
     let refused = ctx.cli([flag::YES, cmd::DEPLOY]).await;
     assert!(!refused.success());
     assert!(says(&refused, MCP_TOOL_WITH_A_DEFAULT_TOOL_NAME));
@@ -1208,7 +1191,7 @@ async fn the_server_refuses_an_mcp_tool_with_the_name_of_a_default_tool_that_the
     assert!(!says(&refused_early, from_the_server));
 
     // The server made no deployment: with a prefix on the import, this one is the first.
-    write_manifest_with_an_mcp_import(&ctx, port, "", "prefix: remote");
+    write_manifest_with_an_mcp_import(&ctx, port, true, "prefix: remote");
     let prefixed = ctx.cli([flag::YES, cmd::DEPLOY]).await;
     assert!(prefixed.success_or_dump());
     assert!(!says(&prefixed, from_the_server));
@@ -1231,25 +1214,25 @@ async fn an_mcp_import_that_cannot_be_read_must_not_be_able_to_supply_the_name_o
         "MCP import 0 can supply a tool named 'bash', which is the name of a default tool";
 
     // The CLI stops before any change: nothing is granted.
-    write_manifest_with_an_mcp_import(&ctx, port, "", "");
+    write_manifest_with_an_mcp_import(&ctx, port, true, "");
     let refused = ctx.cli([flag::YES, cmd::DEPLOY]).await;
     assert!(!refused.success());
     assert!(says(&refused, can_supply));
     assert!(!says(&refused, "environment tool grant"));
 
     // With a prefix, no tool of the import can have the name. The deployment goes on.
-    write_manifest_with_an_mcp_import(&ctx, port, "", "prefix: remote");
+    write_manifest_with_an_mcp_import(&ctx, port, true, "prefix: remote");
     let prefixed = ctx.cli([flag::YES, cmd::DEPLOY]).await;
     assert!(prefixed.success_or_dump());
     assert!(!says(&prefixed, can_supply));
 
     // The same holds for a filter that leaves the name out, and for a deployment that has no
     // tool with the name.
-    write_manifest_with_an_mcp_import(&ctx, port, "", "exclude: [bash]");
+    write_manifest_with_an_mcp_import(&ctx, port, true, "exclude: [bash]");
     let excluded = ctx.cli([flag::YES, cmd::DEPLOY]).await;
     assert!(excluded.success_or_dump());
     assert!(!says(&excluded, can_supply));
-    write_manifest_with_an_mcp_import(&ctx, port, "tools:\n      defaults: []", "");
+    write_manifest_with_an_mcp_import(&ctx, port, false, "");
     let without_default_tools = ctx.cli([flag::YES, cmd::DEPLOY]).await;
     assert!(without_default_tools.success_or_dump());
     assert!(!says(&without_default_tools, can_supply));
@@ -1266,7 +1249,7 @@ async fn the_server_refuses_an_mcp_import_that_it_cannot_read_and_that_can_suppl
     let mut ctx = TestContext::new();
     ctx.start_server().await;
 
-    write_manifest_with_an_mcp_import(&ctx, port, "", "");
+    write_manifest_with_an_mcp_import(&ctx, port, true, "");
     let refused = ctx.cli([flag::YES, cmd::DEPLOY]).await;
     assert!(!refused.success());
     assert!(says(

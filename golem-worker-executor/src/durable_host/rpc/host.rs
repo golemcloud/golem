@@ -226,7 +226,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         };
         Ok(response
             .result
-            .map(|agent_id| agent_id.map(Into::into))
+            .map(|agent_id| agent_id.map(golem_component_host::agent::encode_agent_id))
             .map_err(|error| InternalRpcError::from(error).into()))
     }
 
@@ -505,7 +505,7 @@ impl<Ctx: WorkerCtx> HostWasmRpc for DurableWorkerCtx<Ctx> {
         agent_id: core_wire::AgentId,
     ) -> anyhow::Result<Result<Resource<WasmRpcEntry>, RpcError>> {
         self.check_rpc_admission("golem::rpc::wasm-rpc::get-by-id")?;
-        let agent_id = AgentId::from(agent_id);
+        let agent_id = golem_component_host::agent::decode_agent_id(agent_id);
         let name = AgentTypeName(agent_type_name);
         let request = HostRequestGolemRpcGetById {
             remote_agent_id: agent_id,
@@ -775,7 +775,10 @@ impl<Ctx: WorkerCtx> HostWasmRpc for DurableWorkerCtx<Ctx> {
             creation_index,
         )
         .await?;
-        Ok(Ok((bound_id.into(), resource)))
+        Ok(Ok((
+            golem_component_host::agent::encode_agent_id(bound_id),
+            resource,
+        )))
     }
 
     async fn drop(&mut self, rep: Resource<WasmRpcEntry>) -> anyhow::Result<()> {

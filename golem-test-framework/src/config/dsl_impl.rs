@@ -19,7 +19,7 @@ use crate::dsl::{
     AgentResult, EnvironmentOptions, StoreComponentBuilder, TestDsl, TestDslExtended,
     WorkerLogEventStream, build_ifs_archive, default_agent_initial_permissions_without_card_grants,
     default_agent_type_provision_config_creation_for_account,
-    default_test_agent_initial_permissions, deployment_from_plan,
+    default_test_tool_initial_permissions, deployment_from_plan,
 };
 use crate::model::IFSEntry;
 use anyhow::{Context, anyhow};
@@ -39,10 +39,8 @@ use golem_client::model::{
     AgentFilesSourceKind, AgentKeyRequest, CompleteParameters, CreateAgentRequest,
     UpdateWorkerRequest, WorkersMetadataRequest,
 };
-use golem_common::cache::{BackgroundEvictionMode, Cache, FullCacheEvictionMode, SimpleCache};
 use golem_common::model::account::{AccountEmail, AccountId};
 use golem_common::model::agent::AgentTypeName;
-use golem_common::model::agent::extraction::extract_component_metadata;
 use golem_common::model::agent::{
     AgentConfigEntryDto, AgentFileSystemNode, AgentMetadataDto, AgentUpdateMode, RevertWorkerTarget,
 };
@@ -52,6 +50,7 @@ use golem_common::model::application::{
     Application, ApplicationCreation, ApplicationId, ApplicationName,
 };
 use golem_common::model::auth::TokenSecret;
+use golem_common::model::card::ToolPermissionMonomorphizationContext;
 use golem_common::model::card::recipient::RecipientPattern;
 use golem_common::model::component::{
     AgentTypeProvisionConfigCreation, AgentTypeProvisionConfigUpdate, ComponentCreation,
@@ -75,7 +74,11 @@ use golem_common::model::{
     AgentEvent, AgentFilter, AgentId, IdempotencyKey, OplogIndex, PromiseId, ScanCursor,
 };
 use golem_common::schema::{ExternalSchemaValue, TypedSchemaValue};
+use golem_component_host::extraction::extract_component_metadata;
 use golem_service_base::model::auth::AuthCtx;
+use golem_service_support::cache::{
+    BackgroundEvictionMode, Cache, FullCacheEvictionMode, SimpleCache,
+};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -121,6 +124,8 @@ pub fn fixture_agent_secret_defaults(wasm_name: &str) -> Vec<DeploymentAgentSecr
 fn default_tool_deployment_configs(
     tools: &[golem_common::schema::tool::Tool],
     account: &AccountEmail,
+    application: &ApplicationName,
+    environment: &EnvironmentName,
 ) -> anyhow::Result<BTreeMap<ToolName, ToolDeploymentConfigCreation>> {
     tools
         .iter()
@@ -139,9 +144,12 @@ fn default_tool_deployment_configs(
                         files: BTreeMap::new(),
                     },
                     binding: Default::default(),
-                    initial_permissions: default_test_agent_initial_permissions(
-                        RecipientPattern::Account {
+                    initial_permissions: default_test_tool_initial_permissions(
+                        &ToolPermissionMonomorphizationContext {
                             account: account.clone(),
+                            application: application.clone(),
+                            environment: environment.clone(),
+                            tool_name: ToolName::try_from(name).map_err(anyhow::Error::msg)?,
                         },
                     ),
                     components: BTreeSet::new(),
@@ -176,8 +184,10 @@ fn default_tool_deployment_config_updates(
     tools: &[golem_common::schema::tool::Tool],
     previous: &BTreeMap<ToolName, golem_common::model::component_metadata::ComponentToolDto>,
     account: &AccountEmail,
+    application: &ApplicationName,
+    environment: &EnvironmentName,
 ) -> anyhow::Result<BTreeMap<ToolName, ToolDeploymentConfigUpdate>> {
-    let defaults = default_tool_deployment_configs(tools, account)?;
+    let defaults = default_tool_deployment_configs(tools, account, application, environment)?;
     let mut selected_sources = BTreeSet::new();
     let mut updates = BTreeMap::new();
     for (name, metadata) in previous {
@@ -469,8 +479,21 @@ impl<Deps: TestDependencies> TestDsl for TestUserContext<Deps> {
             (None, None)
         };
 
-        let mut tool_deployment_configs =
-            default_tool_deployment_configs(&tools, &self.account_email)?;
+        let mut tool_deployment_configs = if tools.is_empty() {
+            BTreeMap::new()
+        } else {
+            let environment = client.get_environment(&environment_id.0).await?;
+            let application = self
+                .name_cache
+                .resolve_app_name(&environment.application_id, &client)
+                .await?;
+            default_tool_deployment_configs(
+                &tools,
+                &self.account_email,
+                &application,
+                &environment.name,
+            )?
+        };
         for (tool_name, agent_bindings) in tool_agent_bindings {
             let config = tool_deployment_configs
                 .get_mut(&tool_name)
@@ -568,11 +591,24 @@ impl<Deps: TestDependencies> TestDsl for TestUserContext<Deps> {
             let previous_component = client
                 .get_component_revision(&component_id.0, previous_revision.get())
                 .await?;
-            tool_deployment_config_updates = Some(default_tool_deployment_config_updates(
-                &metadata.tools,
-                &previous_component.metadata.tools,
-                &self.account_email,
-            )?);
+            tool_deployment_config_updates = Some(if metadata.tools.is_empty() {
+                BTreeMap::new()
+            } else {
+                let environment = client
+                    .get_environment(&previous_component.environment_id.0)
+                    .await?;
+                let application = self
+                    .name_cache
+                    .resolve_app_name(&environment.application_id, &client)
+                    .await?;
+                default_tool_deployment_config_updates(
+                    &metadata.tools,
+                    &previous_component.metadata.tools,
+                    &self.account_email,
+                    &application,
+                    &environment.name,
+                )?
+            });
             let mut updates = agent_type_provision_config_updates.unwrap_or_default();
 
             for agent_type in &metadata.agent_types {

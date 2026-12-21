@@ -25,6 +25,9 @@ use tokio_util::task::AbortOnDropHandle;
 
 inherit_test_dep!(WorkerExecutorTestDependencies);
 inherit_test_dep!(LastUniqueId);
+inherit_test_dep!(HttpTimeout);
+inherit_test_dep!(UpdateV2);
+inherit_test_dep!(UpdateV3);
 inherit_test_dep!(
     #[tagged_as("agent_update_v1")]
     PrecompiledComponent
@@ -70,6 +73,7 @@ async fn auto_update_on_running(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_update_v1")] agent_update_v1: &PrecompiledComponent,
+    v2: &UpdateV2,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let mut http_server = TestHttpServer::start().await;
@@ -88,7 +92,7 @@ async fn auto_update_on_running(
         )
         .await?;
     let _logs = executor.log_output_scoped(&worker_id).await?;
-    let updated_component = executor.update_component(&component.id, V2).await?;
+    let updated_component = executor.update_component(&component.id, v2.0).await?;
 
     // Update the agent while `f1` is held, then let the restarted `f1` run to its end.
     let mut control = http_server.f1_control(HELD_F1_VALUE).await;
@@ -127,6 +131,7 @@ async fn auto_update_on_idle(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_update_v1")] agent_update_v1: &PrecompiledComponent,
+    v2: &UpdateV2,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let ExecutorTest {
@@ -139,7 +144,7 @@ async fn auto_update_on_idle(
         .start_agent(&component.id, agent_id.clone())
         .await?;
     let _logs = executor.log_output_scoped(&worker_id).await?;
-    let updated_component = executor.update_component(&component.id, V2).await?;
+    let updated_component = executor.update_component(&component.id, v2.0).await?;
 
     // The invocation queues behind the update.
     executor
@@ -173,6 +178,7 @@ async fn request_update_of_unloaded_idle_agent(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     agent_update_v1: &PrecompiledComponent,
+    v2: &UpdateV2,
     disable_wakeup: bool,
 ) -> anyhow::Result<UnloadedIdleUpdate> {
     let ExecutorTest {
@@ -187,7 +193,7 @@ async fn request_update_of_unloaded_idle_agent(
     executor
         .invoke_and_await_agent(&component, &agent_id, "f3", data_value!())
         .await?;
-    let updated_component = executor.update_component(&component.id, V2).await?;
+    let updated_component = executor.update_component(&component.id, v2.0).await?;
 
     let executor = executor.restart(Teardown::Drop).await?;
     assert_eq!(
@@ -213,13 +219,15 @@ async fn auto_update_on_unloaded_idle_agent_completes_without_an_invocation(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_update_v1")] agent_update_v1: &PrecompiledComponent,
+    v2: &UpdateV2,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let UnloadedIdleUpdate {
         executor,
         worker_id,
         target_revision,
-    } = request_update_of_unloaded_idle_agent(last_unique_id, deps, agent_update_v1, false).await?;
+    } = request_update_of_unloaded_idle_agent(last_unique_id, deps, agent_update_v1, v2, false)
+        .await?;
 
     let metadata = executor
         .wait_for_update_counts(&worker_id, ONE_SUCCEEDED, SETTLE_TIMEOUT)
@@ -237,13 +245,15 @@ async fn auto_update_with_disable_wakeup_keeps_unloaded_idle_agent_pending(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_update_v1")] agent_update_v1: &PrecompiledComponent,
+    v2: &UpdateV2,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let UnloadedIdleUpdate {
         executor,
         worker_id,
         target_revision,
-    } = request_update_of_unloaded_idle_agent(last_unique_id, deps, agent_update_v1, true).await?;
+    } = request_update_of_unloaded_idle_agent(last_unique_id, deps, agent_update_v1, v2, true)
+        .await?;
 
     tokio::time::sleep(NO_WAKEUP_WINDOW).await;
     let metadata = executor.get_worker_metadata(&worker_id).await?;
@@ -327,6 +337,7 @@ async fn automatic_http_write_layout_updates_keep_indexed_divergence(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_update_v1")] agent_update_v1: &PrecompiledComponent,
+    v2: &UpdateV2,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     for layout in [
@@ -334,7 +345,7 @@ async fn automatic_http_write_layout_updates_keep_indexed_divergence(
         HttpWriteLayout::Split,
         HttpWriteLayout::Added,
     ] {
-        update_http_write_layout(deps, last_unique_id, agent_update_v1, layout).await?;
+        update_http_write_layout(deps, last_unique_id, agent_update_v1, v2, layout).await?;
     }
     Ok(())
 }
@@ -346,6 +357,7 @@ async fn update_http_write_layout(
     deps: &WorkerExecutorTestDependencies,
     last_unique_id: &LastUniqueId,
     agent_update_v1: &PrecompiledComponent,
+    v2: &UpdateV2,
     layout: HttpWriteLayout,
 ) -> anyhow::Result<()> {
     let server = WriteServer::start().await?;
@@ -382,7 +394,7 @@ async fn update_http_write_layout(
         .expect("the source must record its write")
         .oplog_index;
 
-    let target = executor.update_component(&component.id, V2).await?;
+    let target = executor.update_component(&component.id, v2.0).await?;
     executor
         .auto_update_worker(&worker_id, target.revision, false)
         .await?;
@@ -462,6 +474,7 @@ async fn incompatible_http_timeout_update_rejects_and_recovers_queued_work(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("http_update_effect")] baseline: &PrecompiledComponent,
+    http_timeout: &HttpTimeout,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let requests = Arc::new(AtomicUsize::new(0));
@@ -504,7 +517,7 @@ async fn incompatible_http_timeout_update_rejects_and_recovers_queued_work(
         .start_agent(&component.id, control_id.clone())
         .await?;
     let updated = executor
-        .update_component(&component.id, "golem_it_http_update_effect_timeout")
+        .update_component(&component.id, http_timeout.0)
         .await?;
     executor
         .auto_update_worker(&control, updated.revision, false)
@@ -622,6 +635,7 @@ async fn automatic_update_without_snapshot_falls_back_to_full_replay(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_update_v1")] agent_update_v1: &PrecompiledComponent,
+    v2: &UpdateV2,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let ExecutorTest {
@@ -638,7 +652,7 @@ async fn automatic_update_without_snapshot_falls_back_to_full_replay(
         .await?;
     assert_eq!(stable, 7);
 
-    let updated_component = executor.update_component(&component.id, V2).await?;
+    let updated_component = executor.update_component(&component.id, v2.0).await?;
     executor
         .auto_update_worker(&worker_id, updated_component.revision, false)
         .await?;
@@ -685,6 +699,7 @@ async fn an_interrupt_during_the_full_replay_of_a_pending_automatic_update_of_an
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_update_v1")] agent_update_v1: &PrecompiledComponent,
+    v2: &UpdateV2,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let http_server = TestHttpServer::start().await;
@@ -705,7 +720,7 @@ async fn an_interrupt_during_the_full_replay_of_a_pending_automatic_update_of_an
             data_value!(903u64),
         )
         .await?;
-    let target = executor.update_component(&component.id, V2).await?;
+    let target = executor.update_component(&component.id, v2.0).await?;
 
     // Interrupt the agent while the update's replay is held at the HTTP call.
     let mut replaying = executor.gate_next_replay_access_admission(
@@ -771,12 +786,14 @@ async fn automatic_full_replay_rejects_agent_mode_change(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_update_v1")] agent_update_v1: &PrecompiledComponent,
+    v3: &UpdateV3,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     assert_automatic_update_rejects_agent_mode_change(
         last_unique_id,
         deps,
         agent_update_v1,
+        v3,
         SnapshotPolicy::Disabled,
     )
     .await
@@ -788,6 +805,7 @@ async fn failing_auto_update_on_idle(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_update_v1")] agent_update_v1: &PrecompiledComponent,
+    v2: &UpdateV2,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let http_server = TestHttpServer::start().await;
@@ -806,7 +824,7 @@ async fn failing_auto_update_on_idle(
         )
         .await?;
     let _logs = executor.log_output_scoped(&worker_id).await?;
-    let updated_component = executor.update_component(&component.id, V2).await?;
+    let updated_component = executor.update_component(&component.id, v2.0).await?;
     executor
         .invoke_and_await_agent(&component, &agent_id, "f1", data_value!(0u64))
         .await?;
@@ -838,6 +856,7 @@ async fn auto_update_on_idle_with_non_diverging_history(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_update_v1")] agent_update_v1: &PrecompiledComponent,
+    v2: &UpdateV2,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let ExecutorTest {
@@ -850,7 +869,7 @@ async fn auto_update_on_idle_with_non_diverging_history(
         .start_agent(&component.id, agent_id.clone())
         .await?;
     let _logs = executor.log_output_scoped(&worker_id).await?;
-    let updated_component = executor.update_component(&component.id, V2).await?;
+    let updated_component = executor.update_component(&component.id, v2.0).await?;
     executor
         .invoke_and_await_agent(&component, &agent_id, "f3", data_value!())
         .await?;
@@ -882,6 +901,7 @@ async fn failing_auto_update_on_running(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_update_v1")] agent_update_v1: &PrecompiledComponent,
+    v2: &UpdateV2,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let mut http_server = TestHttpServer::start().await;
@@ -900,7 +920,7 @@ async fn failing_auto_update_on_running(
         )
         .await?;
     let _logs = executor.log_output_scoped(&worker_id).await?;
-    let updated_component = executor.update_component(&component.id, V2).await?;
+    let updated_component = executor.update_component(&component.id, v2.0).await?;
     let _ = executor
         .invoke_and_await_agent(&component, &agent_id, "f2", data_value!())
         .await?;
@@ -943,6 +963,7 @@ async fn auto_update_on_idle_to_non_existing(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_update_v1")] agent_update_v1: &PrecompiledComponent,
+    v2: &UpdateV2,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let ExecutorTest {
@@ -955,7 +976,7 @@ async fn auto_update_on_idle_to_non_existing(
         .start_agent(&component.id, agent_id.clone())
         .await?;
     let _logs = executor.log_output_scoped(&worker_id).await?;
-    let updated_component = executor.update_component(&component.id, V2).await?;
+    let updated_component = executor.update_component(&component.id, v2.0).await?;
 
     // The invocation queues behind the update.
     executor
@@ -1018,7 +1039,9 @@ async fn update_component_revision_environment_variable(
     assert_eq!(revision, "0");
 
     // After an automatic update, the agent still sees the revision of its creation.
-    let updated_component_1 = executor.update_component(&component.id, V1).await?;
+    let updated_component_1 = executor
+        .update_component(&component.id, &agent_update_v1.wasm_name)
+        .await?;
     executor
         .auto_update_worker(&worker_id, updated_component_1.revision, false)
         .await?;
@@ -1051,7 +1074,9 @@ async fn update_component_revision_environment_variable(
     assert_eq!(revision, "1");
 
     // After a manual update, the agent sees the new revision.
-    let updated_component_2 = executor.update_component(&component.id, V1).await?;
+    let updated_component_2 = executor
+        .update_component(&component.id, &agent_update_v1.wasm_name)
+        .await?;
     executor
         .manual_update_worker(&worker_id, updated_component_2.revision, false)
         .await?;
@@ -1075,6 +1100,7 @@ async fn auto_update_with_disable_wakeup_keeps_worker_interrupted(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_update_v1")] agent_update_v1: &PrecompiledComponent,
+    v2: &UpdateV2,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let mut http_server = TestHttpServer::start().await;
@@ -1101,7 +1127,7 @@ async fn auto_update_with_disable_wakeup_keeps_worker_interrupted(
 
     // Request an automatic update with disable_wakeup=true, and give an unintended wake-up time
     // to happen.
-    let updated_component = executor.update_component(&component.id, V2).await?;
+    let updated_component = executor.update_component(&component.id, v2.0).await?;
     executor
         .auto_update_worker(&worker_id, updated_component.revision, true)
         .await?;
@@ -1127,6 +1153,7 @@ async fn a_diverging_automatic_update_keeps_its_class_and_divergence_across_a_re
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_update_v1")] agent_update_v1: &PrecompiledComponent,
+    v2: &UpdateV2,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let ExecutorTest {
@@ -1142,7 +1169,7 @@ async fn a_diverging_automatic_update_keeps_its_class_and_divergence_across_a_re
         .invoke_and_await_typed::<u32>(&component, &agent_id, "suffix_host_value", data_value!())
         .await?;
     assert_eq!(source_result, 7);
-    let updated = executor.update_component(&component.id, V2).await?;
+    let updated = executor.update_component(&component.id, v2.0).await?;
     executor
         .auto_update_worker(&worker_id, updated.revision, false)
         .await?;

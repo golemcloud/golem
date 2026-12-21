@@ -12,22 +12,20 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#[cfg(feature = "full")]
+#[cfg(all(test, feature = "full"))]
 mod binary_codec_tests;
-#[cfg(feature = "full")]
+#[cfg(all(test, feature = "full"))]
 mod protobuf_tests;
-#[cfg(feature = "full")]
+#[cfg(all(test, feature = "full"))]
 mod schema_derive_tests;
-#[cfg(feature = "full")]
-mod wit_tests;
 
 /// Deterministic cross-SDK numeric-restriction vectors, shared by the protobuf,
 /// WIT, and binary codec round-trip tests. Every entry is already normalized
 /// (no `Some(empty)`), so each codec must preserve it exactly. Empty → `None`
 /// normalization is covered separately by the per-codec decode-boundary tests.
 #[cfg(feature = "full")]
-pub(crate) fn golden_numeric_schema_types()
--> Vec<(&'static str, crate::schema::schema_type::SchemaType)> {
+pub fn golden_numeric_schema_types() -> Vec<(&'static str, crate::schema::schema_type::SchemaType)>
+{
     use crate::schema::metadata::MetadataEnvelope;
     use crate::schema::schema_type::{NumericBound, NumericRestrictions, SchemaType};
 

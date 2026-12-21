@@ -13,10 +13,10 @@
 // limitations under the License.
 
 use golem_common::model::agent::AgentConfigSource;
-use golem_common::model::agent::extraction::extract_agent_type_schemas;
 use golem_common::schema::render::to_json_value;
 use golem_common::schema::validation::is_equivalent_cross_graph;
 use golem_common::schema::{SchemaGraph, SchemaType};
+use golem_component_host::extraction::extract_agent_type_schemas;
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::BTreeMap;

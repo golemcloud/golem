@@ -18,7 +18,7 @@ use futures::{Stream, StreamExt};
 use golem_api_grpc::proto::golem::worker::LogEvent;
 use golem_common::model::AgentId;
 use golem_common::model::account::AccountId;
-use golem_common::tracing::TraceOrigin;
+use golem_service_support::tracing::TraceOrigin;
 use std::sync::Arc;
 use tonic::Status;
 

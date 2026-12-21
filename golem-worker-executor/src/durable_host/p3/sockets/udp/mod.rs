@@ -24,6 +24,7 @@ use crate::durable_host::p3::{
 use crate::durable_host::sockets::{SocketEntry, SocketPhase};
 use crate::services::HasWorker;
 use crate::services::oplog::CommitLevel;
+use crate::wasi_oplog::sockets as wire;
 use crate::workerctx::WorkerCtx;
 use futures::FutureExt;
 use golem_common::model::InterruptKind;
@@ -32,8 +33,7 @@ use golem_common::model::oplog::host_functions::{
     P3SocketsTypesUdpSocketReceive, P3SocketsTypesUdpSocketSend,
 };
 use golem_common::model::oplog::types::{
-    SerializableP3IpSocketAddress, SerializableP3SocketErrorCode, SerializableP3UdpDatagram,
-    SerializableP3UdpEndpoint,
+    SerializableP3SocketErrorCode, SerializableP3UdpDatagram, SerializableP3UdpEndpoint,
 };
 use golem_common::model::oplog::{
     DeniablePair, DurableFunctionType, HostRequestNoInput, HostRequestP3SocketsBind,
@@ -129,9 +129,9 @@ fn ensure_native_endpoint<Ctx: WorkerCtx>(
                 .get_mut(&Resource::<UdpSocket>::new_borrow(rep))?;
             run_at_once(async {
                 Ok(socket
-                    .restore_released_bind(std::net::SocketAddr::from(
-                        types::IpSocketAddress::from(bind_address),
-                    ))
+                    .restore_released_bind(std::net::SocketAddr::from(wire::replay_p3_address(
+                        bind_address,
+                    )))
                     .await?)
             })
         }
@@ -142,13 +142,13 @@ fn ensure_native_endpoint<Ctx: WorkerCtx>(
             run_at_once(types::HostUdpSocket::bind(
                 &mut view,
                 Resource::new_borrow(rep),
-                bind_address.into(),
+                wire::replay_p3_address(bind_address),
             ))
             .and_then(|()| match remote_address {
                 Some(remote_address) => run_at_once(types::HostUdpSocket::connect(
                     &mut view,
                     Resource::new_borrow(rep),
-                    remote_address.into(),
+                    wire::replay_p3_address(remote_address),
                 )),
                 None => Ok(()),
             })
@@ -181,7 +181,7 @@ fn endpoint_change<Ctx: WorkerCtx>(
         let mut view = wasi.sockets();
         types::HostUdpSocket::get_local_address(&mut view, Resource::new_borrow(rep))
             .ok()
-            .map(SerializableP3IpSocketAddress::from)
+            .map(wire::record_p3_address)
     };
     let entry = udp_entry(ctx, rep)?;
     Ok(
@@ -205,11 +205,11 @@ fn apply_connect<Ctx: WorkerCtx>(
     }
     match response.result {
         Ok(()) => {
-            entry.remote_address = Some(remote_address.into());
+            entry.remote_address = Some(wire::record_p3_address(remote_address));
             entry.phase = SocketPhase::Connected;
             Ok(())
         }
-        Err(error) => Err(types::ErrorCode::from(error).into()),
+        Err(error) => Err(wire::replay_p3_socket_code(error).into()),
     }
 }
 
@@ -234,8 +234,8 @@ fn datagram_result(
         Ok(SerializableP3UdpDatagram {
             data,
             remote_address,
-        }) => Ok((data, remote_address.into())),
-        Err(error) => Err(types::ErrorCode::from(error).into()),
+        }) => Ok((data, wire::replay_p3_address(remote_address))),
+        Err(error) => Err(wire::replay_p3_socket_code(error).into()),
     }
 }
 
@@ -298,7 +298,7 @@ impl<Ctx: WorkerCtx> types::HostUdpSocket for DurableP3View<'_, Ctx> {
         let response = DurableCallSession::<P3SocketsTypesUdpSocketBind, NotCancellable>::invoke(
             self.0.durable_ctx_mut(),
             HostRequestP3SocketsBind {
-                local_address: local_address.into(),
+                local_address: wire::record_p3_address(local_address),
             },
             DurableFunctionType::WriteLocal,
             async |ctx| -> wasmtime::Result<_> {
@@ -319,7 +319,7 @@ impl<Ctx: WorkerCtx> types::HostUdpSocket for DurableP3View<'_, Ctx> {
                 };
                 Ok(HostResponseP3SocketsBind {
                     result: match result {
-                        Ok(address) => Ok(address.into()),
+                        Ok(address) => Ok(wire::record_p3_address(address)),
                         Err(error) => Err(serialize_socket_error(error)?),
                     },
                 })
@@ -331,11 +331,11 @@ impl<Ctx: WorkerCtx> types::HostUdpSocket for DurableP3View<'_, Ctx> {
             Ok(address) => {
                 let entry = udp_entry(self.0.durable_ctx_mut(), rep).map_err(SocketError::trap)?;
                 entry.local_address = Some(address);
-                entry.bind_request = Some(local_address.into());
+                entry.bind_request = Some(wire::record_p3_address(local_address));
                 entry.phase = SocketPhase::Bound;
                 Ok(())
             }
-            Err(error) => Err(types::ErrorCode::from(error).into()),
+            Err(error) => Err(wire::replay_p3_socket_code(error).into()),
         }
     }
 
@@ -353,7 +353,7 @@ impl<Ctx: WorkerCtx> types::HostUdpSocket for DurableP3View<'_, Ctx> {
         .await
         .map_err(SocketError::trap)?;
         let request = HostRequestP3SocketsConnect {
-            remote_address: remote_address.into(),
+            remote_address: wire::record_p3_address(remote_address),
         };
         let handle = match begun
             .resolve(self.0.durable_ctx_mut())
@@ -512,7 +512,7 @@ impl<Ctx: WorkerCtx> types::HostUdpSocket for DurableP3View<'_, Ctx> {
                             Resource::new_borrow(rep),
                         )
                         .ok()
-                        .map(SerializableP3IpSocketAddress::from);
+                        .map(wire::record_p3_address);
                         (result, native)
                     };
                     let expected = udp_entry(ctx, rep)?.udp_local_address_after_disconnect();
@@ -532,7 +532,7 @@ impl<Ctx: WorkerCtx> types::HostUdpSocket for DurableP3View<'_, Ctx> {
             .map_err(SocketError::trap)?;
         response
             .result
-            .map_err(|error| SocketError::from(types::ErrorCode::from(error)))?;
+            .map_err(|error| SocketError::from(wire::replay_p3_socket_code(error)))?;
         let entry = udp_entry(self.0.durable_ctx_mut(), rep).map_err(SocketError::trap)?;
         entry.udp_disconnect();
         if let Some(local_address) = response.local_address {
@@ -550,7 +550,7 @@ impl<Ctx: WorkerCtx> types::HostUdpSocket for DurableP3View<'_, Ctx> {
             .map_err(SocketError::trap)?
             .local_address
             .clone()
-            .map(Into::into)
+            .map(wire::replay_p3_address)
             .ok_or_else(|| types::ErrorCode::InvalidState.into())
     }
 
@@ -563,7 +563,7 @@ impl<Ctx: WorkerCtx> types::HostUdpSocket for DurableP3View<'_, Ctx> {
             .map_err(SocketError::trap)?
             .remote_address
             .clone()
-            .map(Into::into)
+            .map(wire::replay_p3_address)
             .ok_or_else(|| types::ErrorCode::InvalidState.into())
     }
 
@@ -685,7 +685,7 @@ impl<U: Send + 'static, Ctx: WorkerCtx> types::HostUdpSocketWithStore<U> for Dur
         };
         // The datagram is never stored: a completed or ambiguous send is never repeated.
         let request = HostRequestP3SocketsUdpSend {
-            remote_address: remote_address.map(Into::into),
+            remote_address: remote_address.map(wire::record_p3_address),
         };
         let (mut call, decision) =
             DurableCallSession::<P3SocketsTypesUdpSocketSend, Cancellable>::start_authorized_access(
@@ -716,7 +716,7 @@ impl<U: Send + 'static, Ctx: WorkerCtx> types::HostUdpSocketWithStore<U> for Dur
                     apply_recorded_endpoint(store, rep, &response.endpoint)?;
                     return response
                         .result
-                        .map_err(|error| types::ErrorCode::from(error).into());
+                        .map_err(|error| wire::replay_p3_socket_code(error).into());
                 }
                 CallReplayOutcome::Incomplete(incomplete) => call = incomplete,
             }
@@ -756,7 +756,7 @@ impl<U: Send + 'static, Ctx: WorkerCtx> types::HostUdpSocketWithStore<U> for Dur
         apply_recorded_endpoint(store, rep, &response.endpoint)?;
         response
             .result
-            .map_err(|error| types::ErrorCode::from(error).into())
+            .map_err(|error| wire::replay_p3_socket_code(error).into())
     }
 
     async fn receive(
@@ -814,7 +814,7 @@ impl<U: Send + 'static, Ctx: WorkerCtx> types::HostUdpSocketWithStore<U> for Dur
                     result: match result {
                         Ok((data, remote_address)) => Ok(SerializableP3UdpDatagram {
                             data,
-                            remote_address: remote_address.into(),
+                            remote_address: wire::record_p3_address(remote_address),
                         }),
                         Err(error) => Err(serialize_socket_error(error)?),
                     },

@@ -349,19 +349,20 @@ impl ByteAttachment {
         }
         let bytes = bytes.into_boxed_slice().into_vec();
         let allocation_bytes = bytes.capacity();
-        let charge = loop {
-            let notified = self.changed.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            let plan = {
-                let state = self.state.lock().unwrap();
-                if let Some(cause) = state.terminal.selected_cause() {
-                    return Err(StreamWriteError::Closed(cause));
-                }
-                if self.memory.tracking_pending() {
-                    WritePlan::Wait
-                } else {
-                    match state.mode {
+        let charge = 'reserve: loop {
+            let tracking_enabled = self.memory.tracking_enabled();
+            let mut reservation = Box::pin(self.memory.reserve(allocation_bytes));
+            let mut outcome = None;
+            loop {
+                let notified = self.changed.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                let plan = {
+                    let state = self.state.lock().unwrap();
+                    if let Some(cause) = state.terminal.selected_cause() {
+                        return Err(StreamWriteError::Closed(cause));
+                    }
+                    let plan = match state.mode {
                         AttachmentMode::Discard => WritePlan::Discard,
                         AttachmentMode::Pending | AttachmentMode::Live => WritePlan::Accept,
                         AttachmentMode::CompletionStaged | AttachmentMode::CompletionPublished => {
@@ -374,42 +375,57 @@ impl ByteAttachment {
                         AttachmentMode::TerminalOnly => {
                             unreachable!("terminal-only attachments always have a terminal")
                         }
+                    };
+                    if matches!(plan, WritePlan::Accept) && self.memory.tracking_pending() {
+                        WritePlan::Wait
+                    } else {
+                        plan
+                    }
+                };
+
+                match plan {
+                    WritePlan::Discard => return Ok(None),
+                    WritePlan::ResourceExhausted => {
+                        return Ok(Some(PreparedAttachmentWrite {
+                            operation: Some(operation),
+                            content: Some(PreparedWriteContent::ResourceExhausted),
+                        }));
+                    }
+                    WritePlan::Accept => {}
+                    WritePlan::Wait => {
+                        drop(outcome);
+                        drop(reservation);
+                        notified.as_mut().await;
+                        continue 'reserve;
                     }
                 }
-            };
-
-            match plan {
-                WritePlan::Discard => return Ok(None),
-                WritePlan::ResourceExhausted => {
-                    return Ok(Some(PreparedAttachmentWrite {
-                        operation: Some(operation),
-                        content: Some(PreparedWriteContent::ResourceExhausted),
-                    }));
+                if tracking_enabled != self.memory.tracking_enabled() {
+                    continue 'reserve;
                 }
-                WritePlan::Accept => {}
-                WritePlan::Wait => {
-                    notified.as_mut().await;
-                    continue;
+
+                if let Some(outcome) = outcome.take() {
+                    match outcome {
+                        AttachmentReservationOutcome::Reserved(reservation) => {
+                            break 'reserve AttachmentCharge::new(
+                                reservation,
+                                self.charged_bytes.clone(),
+                            );
+                        }
+                        AttachmentReservationOutcome::Pending => continue 'reserve,
+                        AttachmentReservationOutcome::Rejected => {
+                            return Ok(Some(PreparedAttachmentWrite {
+                                operation: Some(operation),
+                                content: Some(PreparedWriteContent::ResourceExhausted),
+                            }));
+                        }
+                    }
+                }
+
+                tokio::select! {
+                    charge = reservation.as_mut() => outcome = Some(charge),
+                    () = &mut notified => {}
                 }
             }
-
-            let reservation = self.memory.reserve(allocation_bytes);
-            tokio::pin!(reservation);
-            let charge = tokio::select! {
-                charge = &mut reservation => charge,
-                () = &mut notified => continue,
-            };
-            let reservation = match charge {
-                AttachmentReservationOutcome::Reserved(reservation) => reservation,
-                AttachmentReservationOutcome::Pending => continue,
-                AttachmentReservationOutcome::Rejected => {
-                    return Ok(Some(PreparedAttachmentWrite {
-                        operation: Some(operation),
-                        content: Some(PreparedWriteContent::ResourceExhausted),
-                    }));
-                }
-            };
-            break AttachmentCharge::new(reservation, self.charged_bytes.clone());
         };
 
         Ok(Some(PreparedAttachmentWrite {

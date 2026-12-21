@@ -52,6 +52,19 @@ beforeEach(() => {
 const ADDR = "ignite://localhost:10800"
 
 layer(IgniteStub)("IgniteClient (mocked golem:rdbms/ignite2@1.5.0)", (it) => {
+  it.effect("releases the permit when opening a stream fails", () =>
+    Effect.gen(function* () {
+      const sql = yield* IgniteClient.make({ connectionAddress: ADDR })
+      vi.spyOn(MockIg.DbConnection.prototype, "queryStream").mockRejectedValueOnce({
+        tag: "query-response-failure",
+        val: "stream failed",
+      })
+      const stream = sql`SELECT n FROM t`.stream
+      expect(failureValue(yield* Effect.exit(Stream.runCollect(stream)))).toBeInstanceOf(SqlError)
+      expect(yield* Stream.runCollect(stream)).toEqual([])
+    }),
+  )
+
   it.effect("opens a connection and runs DDL via execute", () =>
     Effect.gen(function* () {
       const sql = yield* IgniteClient.make({ connectionAddress: ADDR })

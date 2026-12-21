@@ -10,7 +10,7 @@ use golem_cli::fs;
 use golem_cli::model::language::GuestLanguage;
 use golem_cli::sdk_overrides::sdk_overrides;
 use golem_cli::versions;
-use golem_common::model::agent::extraction::ExtractedComponentMetadata;
+use golem_common::model::agent::ExtractedComponentMetadata;
 use golem_common::schema::SchemaType;
 use golem_common::schema::graph::SchemaGraph;
 use golem_common::schema::tool::{
@@ -1299,37 +1299,63 @@ async fn app_new_adds_template_to_component_of_included_manifest(_tracing: &Trac
         .await;
     assert!(outputs.success_or_dump());
 
-    // Move the component into `sub/`, declared by an included manifest without a `dir`.
+    // Keep source files and declarations in different directories, with no conventional manifest name.
     std::fs::create_dir_all(ctx.cwd_path_join("sub")).unwrap();
+    std::fs::create_dir_all(ctx.cwd_path_join("declarations")).unwrap();
+    std::fs::create_dir_all(ctx.cwd_path_join("api")).unwrap();
     std::fs::rename(ctx.cwd_path_join("src"), ctx.cwd_path_join("sub/src")).unwrap();
     std::fs::rename(
         ctx.cwd_path_join("tsconfig.json"),
         ctx.cwd_path_join("sub/tsconfig.json"),
     )
     .unwrap();
-    let component_entry = format!("  {app_name}:ts-main:\n    templates: ts\n");
+    let component_entry = format!("  {app_name}:ts-main:\n    dir: ../sub\n    templates: ts\n");
     fs::write_str(
-        ctx.cwd_path_join("sub/golem.yaml"),
+        ctx.cwd_path_join("declarations/component.yaml"),
         format!(
-            "manifestVersion: {}\ncomponents:\n{component_entry}",
+            "# component comment\nmanifestVersion: {}\ncomponents:\n{component_entry}",
             versions::sdk::MANIFEST
         ),
     )
     .unwrap();
-    let manifest_path = ctx.cwd_path_join("golem.yaml");
+    let manifest_path = ctx.cwd_path_join("application.yaml");
+    std::fs::rename(ctx.cwd_path_join("golem.yaml"), &manifest_path).unwrap();
     let root_component_entry =
         format!("components:\n  {app_name}:ts-main:\n    dir: \"\"\n    templates: ts\n");
     let manifest = fs::read_to_string(&manifest_path).unwrap();
     assert!(manifest.contains(&root_component_entry));
+    let manifest = manifest.replace(
+        &root_component_entry,
+        "includes:\n  - declarations/component.yaml\n  - api/exposure.yaml\n",
+    );
+    let mut root: serde_yaml::Value = serde_yaml::from_str(&manifest).unwrap();
+    let http_api = root.as_mapping_mut().unwrap().remove("httpApi").unwrap();
     fs::write_str(
         &manifest_path,
-        manifest.replace(&root_component_entry, "includes:\n  - sub/golem.yaml\n"),
+        format!("# root comment\n{}", serde_yaml::to_string(&root).unwrap()),
+    )
+    .unwrap();
+    fs::write_str(
+        ctx.cwd_path_join("api/exposure.yaml"),
+        format!(
+            "# deployment comment\nmanifestVersion: {}\n{}",
+            versions::sdk::MANIFEST,
+            serde_yaml::to_string(&serde_json::json!({"httpApi": http_api})).unwrap()
+        ),
     )
     .unwrap();
 
     for _ in 0..2 {
         let outputs = ctx
-            .cli([flag::YES, cmd::NEW, ".", flag::TEMPLATE, "ts/json"])
+            .cli([
+                "--app-manifest-path",
+                "application.yaml",
+                flag::YES,
+                cmd::NEW,
+                ".",
+                flag::TEMPLATE,
+                "ts/json",
+            ])
             .await;
         assert!(outputs.success_or_dump());
     }
@@ -1342,10 +1368,44 @@ async fn app_new_adds_template_to_component_of_included_manifest(_tracing: &Trac
             .contains(&format!("{app_name}:ts-main"))
     );
     assert!(
-        fs::read_to_string(ctx.cwd_path_join("sub/golem.yaml"))
+        fs::read_to_string(ctx.cwd_path_join("declarations/component.yaml"))
             .unwrap()
             .contains(&format!("{app_name}:ts-main"))
     );
+    let component = fs::read_to_string(ctx.cwd_path_join("declarations/component.yaml")).unwrap();
+    assert!(component.contains("# component comment"));
+    let component: serde_yaml::Value = serde_yaml::from_str(&component).unwrap();
+    assert_eq!(
+        component["components"][format!("{app_name}:ts-main")]["dir"],
+        "../sub"
+    );
+    let root = fs::read_to_string(&manifest_path).unwrap();
+    assert!(root.contains("# root comment"));
+    let root: serde_yaml::Value = serde_yaml::from_str(&root).unwrap();
+    assert!(
+        root["httpApi"]["deployments"]["local"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["agents"]["TaskAgent"].is_mapping())
+    );
+    let api = fs::read_to_string(ctx.cwd_path_join("api/exposure.yaml")).unwrap();
+    assert!(api.contains("# deployment comment"));
+    let api: serde_yaml::Value = serde_yaml::from_str(&api).unwrap();
+    let deployments = api["httpApi"]["deployments"]["local"]
+        .as_sequence()
+        .unwrap();
+    assert!(
+        !deployments
+            .iter()
+            .any(|entry| entry["agents"]["TaskAgent"].is_mapping())
+    );
+    assert!(
+        deployments
+            .iter()
+            .any(|entry| entry["agents"]["CounterAgent"].is_mapping())
+    );
+    assert!(!ctx.cwd_path_join("golem.yaml").exists());
 }
 
 #[test]
@@ -2193,6 +2253,8 @@ async fn tool_publication_only_plan_qualifies_stage_comparison(_tracing: &Tracin
         environments:
           local:
             server: local
+            tools:
+              defaults: []
 
         components:
           app:tools:
@@ -2682,9 +2744,8 @@ async fn explicit_guest_component_matcher_with_missing_wasm_is_not_silently_skip
 
     let outputs = ctx.cli([cmd::BUILD, flag::STEP, "gen-bridge"]).await;
     assert!(!outputs.success());
-    assert!(outputs.stdout_contains(
-        "The following agent matchers were not found during Rust guest bridge SDK generation: app:missing"
-    ));
+    assert!(outputs.stdout_contains("Build requires existing file"));
+    assert!(outputs.stdout_contains("missing-final.wasm"));
     assert!(
         !ctx.cwd_path_join("bridge/rust-guest/bar-agent-guest-client/Cargo.toml")
             .exists()
@@ -2723,9 +2784,9 @@ async fn explicit_guest_wildcard_matcher_with_missing_wasm_is_not_silently_skipp
 
     let outputs = ctx.cli([cmd::BUILD, flag::STEP, "gen-bridge"]).await;
     assert!(!outputs.success());
-    assert!(outputs.stdout_contains(
-        "The following selected components could not be inspected during Rust guest bridge SDK generation: app:missing"
-    ));
+    assert!(outputs.stdout_contains("Build requires existing file"));
+    assert!(outputs.stdout_contains("missing-final.wasm"));
+    assert!(!ctx.cwd_path_join("bridge").exists());
 }
 
 #[test]
@@ -2738,22 +2799,21 @@ async fn dependency_guest_bridge_enabled_for_rust_consumer(_tracing: &Tracing) {
 
     copy_placeholder_wasm(producer_wasm, &producer_final_wasm);
 
-    let extracted_component_metadata_dir =
-        ctx.cwd_path_join("golem-temp/extracted-component-metadata");
-    fs::create_dir_all(&extracted_component_metadata_dir).unwrap();
-    let extracted_agent_types = fs::read_to_string(
-        crate::crate_path()
-            .join("test-data/goldenfiles/extracted-agent-types/code_first_snippets_ts.json"),
-    )
-    .unwrap();
-    let producer_agent_types = serde_json::to_string(
-        &serde_json::from_str::<Vec<JsonValue>>(&extracted_agent_types)
-            .unwrap()
-            .into_iter()
-            .filter(|agent_type| agent_type["type_name"] == "BarAgent")
-            .collect::<Vec<_>>(),
-    )
-    .unwrap();
+    let producer_agent_types = serde_json::json!([{
+        "type_name": "BarAgent",
+        "kind": "regular",
+        "description": "",
+        "constructor": {
+            "description": "",
+            "input_schema": {"tag": "parameters", "value": []}
+        },
+        "methods": [],
+        "dependencies": [],
+        "mode": "Durable",
+        "serial": true,
+        "snapshotting": {"type": "Disabled"}
+    }])
+    .to_string();
     seed_extracted_metadata(
         &ctx,
         "app:producer",
@@ -2815,6 +2875,42 @@ async fn dependency_guest_bridge_enabled_for_rust_consumer(_tracing: &Tracing) {
         ctx.cwd_path_join("golem-temp/bridge-sdk/rust/internal/bar-agent-guest-client/Cargo.toml")
             .exists()
     );
+
+    let bridge = ctx.cwd_path_join("golem-temp/bridge-sdk/rust/internal/bar-agent-guest-client");
+    let source = bridge.join("src/lib.rs");
+    let expected = fs::read(&source).unwrap();
+    let manifest = bridge.join("Cargo.toml");
+    let unrelated = bridge.join("consumer-output");
+    for regenerate in [false, true, false] {
+        fs::write(&unrelated, b"not a generator output").unwrap();
+        super::backdate_mtime(&unrelated);
+        if regenerate {
+            for entry in walkdir::WalkDir::new(&bridge) {
+                let entry = entry.unwrap();
+                if entry.file_type().is_file() {
+                    std::fs::File::options()
+                        .write(true)
+                        .open(entry.path())
+                        .unwrap()
+                        .set_modified(std::time::SystemTime::UNIX_EPOCH)
+                        .unwrap();
+                }
+            }
+        }
+        let previous_modified = std::fs::metadata(&manifest).unwrap().modified().unwrap();
+        let outputs = ctx
+            .cli([cmd::BUILD, flag::STEP, "build", flag::STEP, "gen-bridge"])
+            .await;
+        assert!(outputs.success_or_dump());
+        assert_eq!(fs::read(&source).unwrap(), expected);
+        assert_eq!(unrelated.exists(), !regenerate);
+        if !regenerate {
+            assert_eq!(
+                std::fs::metadata(&manifest).unwrap().modified().unwrap(),
+                previous_modified
+            );
+        }
+    }
 }
 
 #[test]
@@ -3844,6 +3940,13 @@ async fn dependency_guest_bridge_gen_bridge_step_includes_selected_dependencies(
         ctx.cwd_path_join("golem-temp/bridge-sdk/rust/internal/bar-agent-guest-client/Cargo.toml")
             .exists()
     );
+    assert!(!ctx.cwd_path_join("consumer/consumer-final.wasm").exists());
+    std::fs::remove_file(&producer_final_wasm).unwrap();
+    let outputs = ctx
+        .cli([cmd::BUILD, "app:consumer", flag::STEP, "gen-bridge"])
+        .await;
+    assert!(!outputs.success());
+    assert!(outputs.stdout_contains("Build requires existing file"));
 }
 
 #[test]
@@ -7858,11 +7961,19 @@ async fn app_build_with_rust_component(_tracing: &Tracing) {
         ctx.cwd_path_join("target/wasm32-wasip2/debug/test_app_name_rust_main.wasm")
             .is_file()
     );
+    let wasm_path = ctx.cwd_path_join("target/wasm32-wasip2/debug/test_app_name_rust_main.wasm");
+    let wasm = fs::read(&wasm_path).unwrap();
+    let wasm_modified = std::fs::metadata(&wasm_path).unwrap().modified().unwrap();
 
     // Rebuild - 1
     let outputs = ctx.cli([cmd::BUILD]).await;
     assert!(outputs.success_or_dump());
     assert!(!outputs.stdout_contains("Compiling test_app_name_rust_main v0.0.1"));
+    assert_eq!(fs::read(&wasm_path).unwrap(), wasm);
+    assert_eq!(
+        std::fs::metadata(&wasm_path).unwrap().modified().unwrap(),
+        wasm_modified
+    );
 
     // Rebuild - 2
     let outputs = ctx.cli([cmd::BUILD]).await;
@@ -7947,13 +8058,16 @@ async fn build_check(_tracing: &Tracing) {
     cargo_toml["dependencies"]["golem-rust"] = value("999.0.0");
     fs::write_str(&cargo_toml_path, cargo_toml.to_string()).unwrap();
 
-    // Phase 2: intentionally break versions/settings and verify build check can auto-fix them.
+    // Check reports repairs without applying them, including with --yes.
+    let paths = [&package_json_path, &tsconfig_path, &cargo_toml_path];
+    let before = paths.map(|path| fs::read_to_string(path).unwrap());
     let outputs = ctx.cli([flag::YES, cmd::BUILD, flag::STEP, "check"]).await;
     assert!(outputs.success_or_dump());
     assert!(
         outputs.stdout_contains("Planned required changes for dependencies and configurations")
     );
-    assert!(outputs.stdout_contains("Applying dependency and configuration updates"));
+    assert!(!outputs.stdout_contains("Applying dependency and configuration updates"));
+    assert_eq!(paths.map(|path| fs::read_to_string(path).unwrap()), before);
 
     fs::write_str(
         &package_json_path,
@@ -7982,16 +8096,18 @@ async fn build_check(_tracing: &Tracing) {
         .unwrap();
     fs::write_str(&cargo_toml_path, cargo_toml.to_string()).unwrap();
 
-    // Phase 3: remove other dependencies and verify check restores everything needed.
+    // Missing dependencies also remain unchanged during check.
+    let before = paths.map(|path| fs::read_to_string(path).unwrap());
     let outputs = ctx.cli([flag::YES, cmd::BUILD, flag::STEP, "check"]).await;
     assert!(outputs.success_or_dump());
     assert!(
         outputs.stdout_contains("Planned required changes for dependencies and configurations")
     );
-    assert!(outputs.stdout_contains("Applying dependency and configuration updates"));
+    assert!(!outputs.stdout_contains("Applying dependency and configuration updates"));
+    assert_eq!(paths.map(|path| fs::read_to_string(path).unwrap()), before);
 
-    // Phase 4: full build should succeed after all auto-applied fixes.
-    let outputs = ctx.cli([cmd::BUILD]).await;
+    // An authorized build applies repairs and reloads them before executing.
+    let outputs = ctx.cli([flag::YES, cmd::BUILD]).await;
     assert!(outputs.success_or_dump());
 }
 
@@ -8556,6 +8672,11 @@ async fn basic_ifs_deploy(_tracing: &Tracing) {
 
             app: test-app-name
 
+            tools:
+              bash:
+                release: {{ account: builtin-tool-owner@golem.cloud, name: bash, version: '{bash_version}' }}
+                filesystemAccess: allowed
+
             environments:
               local:
                 server: local
@@ -8577,7 +8698,7 @@ async fn basic_ifs_deploy(_tracing: &Tracing) {
                       targetPath: /src/lib.rs
                       permissions: read-write
 
-        ", MANIFEST_VERSION = versions::sdk::MANIFEST},
+        ", MANIFEST_VERSION = versions::sdk::MANIFEST, bash_version = golem_common::model::tool::BUILTIN_BASH_TOOL_VERSION},
     )
     .unwrap();
 
@@ -8608,6 +8729,11 @@ async fn basic_ifs_deploy(_tracing: &Tracing) {
 
             app: test-app-name
 
+            tools:
+              bash:
+                release: {{ account: builtin-tool-owner@golem.cloud, name: bash, version: '{bash_version}' }}
+                filesystemAccess: allowed
+
             environments:
               local:
                 server: local
@@ -8629,7 +8755,7 @@ async fn basic_ifs_deploy(_tracing: &Tracing) {
                       targetPath: /src/lib.rs
                       permissions: read-only
 
-        ", MANIFEST_VERSION = versions::sdk::MANIFEST},
+        ", MANIFEST_VERSION = versions::sdk::MANIFEST, bash_version = golem_common::model::tool::BUILTIN_BASH_TOOL_VERSION},
     )
     .unwrap();
 
@@ -9074,6 +9200,11 @@ async fn component_level_ifs_with_multiple_agents_deploys(_tracing: &Tracing) {
 
             app: test-app-component-level-ifs
 
+            tools:
+              bash:
+                release: {{ account: builtin-tool-owner@golem.cloud, name: bash, version: '{bash_version}' }}
+                filesystemAccess: allowed
+
             environments:
               local:
                 server: local
@@ -9088,7 +9219,7 @@ async fn component_level_ifs_with_multiple_agents_deploys(_tracing: &Tracing) {
                     - sourcePath: src/main.ts
                       targetPath: /main.ts
                       permissions: read-only
-        ", MANIFEST_VERSION = versions::sdk::MANIFEST},
+        ", MANIFEST_VERSION = versions::sdk::MANIFEST, bash_version = golem_common::model::tool::BUILTIN_BASH_TOOL_VERSION},
     )
     .unwrap();
 
@@ -9136,6 +9267,11 @@ async fn component_level_ifs_with_multiple_agents_deploys(_tracing: &Tracing) {
 
             app: test-app-component-level-ifs
 
+            tools:
+              bash:
+                release: {{ account: builtin-tool-owner@golem.cloud, name: bash, version: '{bash_version}' }}
+                filesystemAccess: allowed
+
             environments:
               local:
                 server: local
@@ -9155,7 +9291,7 @@ async fn component_level_ifs_with_multiple_agents_deploys(_tracing: &Tracing) {
                 - sourcePath: src/main.ts
                   targetPath: /sample-main.ts
                   permissions: read-only
-        ", MANIFEST_VERSION = versions::sdk::MANIFEST},
+        ", MANIFEST_VERSION = versions::sdk::MANIFEST, bash_version = golem_common::model::tool::BUILTIN_BASH_TOOL_VERSION},
     )
     .unwrap();
 
@@ -9200,6 +9336,11 @@ async fn component_level_ifs_with_multiple_agents_deploys(_tracing: &Tracing) {
 
             app: test-app-component-level-ifs
 
+            tools:
+              bash:
+                release: {{ account: builtin-tool-owner@golem.cloud, name: bash, version: '{bash_version}' }}
+                filesystemAccess: allowed
+
             environments:
               local:
                 server: local
@@ -9219,7 +9360,7 @@ async fn component_level_ifs_with_multiple_agents_deploys(_tracing: &Tracing) {
                 - sourcePath: src/sample-agent.ts
                   targetPath: /shared.ts
                   permissions: read-only
-        ", MANIFEST_VERSION = versions::sdk::MANIFEST},
+        ", MANIFEST_VERSION = versions::sdk::MANIFEST, bash_version = golem_common::model::tool::BUILTIN_BASH_TOOL_VERSION},
     )
     .unwrap();
 

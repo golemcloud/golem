@@ -17,11 +17,11 @@
 use super::peers::TcpPeer;
 use super::{settled_update_outcomes, tip};
 use crate::Tracing;
-use golem_common::model::agent::extraction::extract_component_metadata;
 use golem_common::model::oplog::host_functions::HostFunctionName;
 use golem_common::model::oplog::{PublicOplogEntry, PublicOplogEntryWithIndex};
 use golem_common::model::{AgentEvent, AgentStatus, OplogIndex, OwnedAgentId};
 use golem_common::{agent_key, data_value};
+use golem_component_host::extraction::extract_component_metadata;
 use golem_test_framework::dsl::TestDsl;
 use golem_worker_executor::services::golem_config::SnapshotPolicy;
 use golem_worker_executor_test_utils::agent_deployments_service::TestEnvironmentStateService;
@@ -197,6 +197,7 @@ async fn overlapping_incomplete_calls_of_a_never_live_fork_settle_with_one_outco
             data_value!(http_peer.port, peer_name.clone()),
         )
         .await?;
+    http_peer.wait_for_request("/").await?;
 
     let cut = tokio::time::timeout(Duration::from_secs(60), async {
         loop {
@@ -233,6 +234,16 @@ async fn overlapping_incomplete_calls_of_a_never_live_fork_settle_with_one_outco
         .map(|entry| entry.oplog_index)
         .collect();
     assert!(held.len() >= 3, "{held:?}");
+    // Only the fork may change the effect counts below. The source can otherwise resend
+    // its incomplete HTTP request during ordinary recovery.
+    executor.interrupt(&source_id).await?;
+    executor
+        .wait_for_status(
+            &source_id,
+            AgentStatus::Interrupted,
+            Duration::from_secs(30),
+        )
+        .await?;
     let connections = http_peer.connections().await?;
     let invocations = peer_invocations(&executor, &rpc_peer).await?;
 

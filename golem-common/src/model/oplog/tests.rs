@@ -20,9 +20,12 @@ use crate::base_model::caller::{
     PublicUserPrincipal, UserPrincipal,
 };
 use crate::base_model::component::PluginInstallationId;
+use crate::base_model::webhook::{
+    PendingInvocationRemovalReason, WebhookHeader, WebhookKind, WebhookOptions, WebhookRequest,
+};
 use crate::model::card::{
     AccountCardHolder, AgentCardHolder, ApplicationCardHolder, Card, CardHolder, CardId,
-    InvocationWalletPin, PublicInvocationWalletPin, WalletVersionToken,
+    InvocationWalletPin, PublicInvocationWalletPin, StoredCard, WalletVersionToken,
 };
 use crate::model::component::ComponentRevision;
 use crate::model::component::PluginPriority;
@@ -41,11 +44,12 @@ use crate::model::oplog::public_oplog_entry::{
     CreateParams, CreateResourceParams, DeactivatePluginParams, DropResourceParams, EndParams,
     ErrorParams, ExitedParams, FailedUpdateParams, FilesystemOrderingPointParams, GrowMemoryParams,
     InterruptedParams, LogParams, PendingAgentInvocationParams, PendingUpdateParams,
-    PreCommitRemoteTransactionParams, PreRollbackRemoteTransactionParams, RemoveRetryPolicyParams,
-    RestartParams, ResumeRequestedParams, ResumedParams, RevertParams,
-    RolledBackRemoteTransactionParams, RpcWaiterRegisteredParams, RpcWaitersWokenParams,
-    SetRetryPolicyParams, SimulatedCrashParams, SnapshotConfirmedParams, SnapshotParams,
-    SpanClosedParams, StartParams, SuccessfulUpdateParams, SuspendParams,
+    PreCommitRemoteTransactionParams, PreRollbackRemoteTransactionParams, PromiseCompletedParams,
+    PromiseCreatedParams, RemoveRetryPolicyParams, RestartParams, ResumeRequestedParams,
+    ResumedParams, RevertParams, RolledBackRemoteTransactionParams, RpcWaiterRegisteredParams,
+    RpcWaitersWokenParams, SetRetryPolicyParams, SimulatedCrashParams, SnapshotConfirmedParams,
+    SnapshotParams, SpanClosedParams, StartParams, SuccessfulUpdateParams, SuspendParams,
+    WebhookClosedParams, WebhookCreatedParams, WebhookGateParams,
 };
 use crate::model::oplog::{
     AgentInitializationParameters, AgentInvocationOutputParameters,
@@ -471,101 +475,6 @@ fn durable_stream_summaries_binary_and_raw_protobuf_roundtrip_without_cached_pay
                 entry.clone().try_into().unwrap();
             assert_eq!(OplogEntry::try_from(proto).unwrap(), entry);
         }
-    }
-}
-
-#[test]
-fn session_failure_binary_schema_and_raw_public_protobuf_roundtrip() {
-    use crate::model::InterruptKind;
-    use crate::model::durable_stream::{
-        SessionFailure, StreamRegistrationInvocation, StreamSessionFinishedRecord,
-        StreamSessionRecord,
-    };
-    use crate::model::oplog::public_oplog_entry::StreamSessionParams;
-    use crate::model::oplog::raw_types::DurableStreamEventSummary;
-    use crate::schema::wit::{decode_typed, encode_typed};
-    use crate::schema::{FromSchema, IntoSchema};
-
-    let timestamp: Timestamp = "2026-11-26T19:23:41.123Z".parse().unwrap();
-    let causes = [
-        SessionFailure::Invocation,
-        SessionFailure::Interrupted(InterruptKind::Interrupt(timestamp)),
-        SessionFailure::Interrupted(InterruptKind::Restart),
-        SessionFailure::Interrupted(InterruptKind::Suspend(timestamp)),
-        SessionFailure::Interrupted(InterruptKind::Jump),
-        SessionFailure::Interrupted(InterruptKind::EntityCancellation),
-        SessionFailure::Interrupted(InterruptKind::ShardLost),
-        SessionFailure::Protocol("input 7 ended before item 19 — invalid frame".into()),
-    ];
-    // Invocation has no payload in the schema, unlike Protocol, whose text exists only here.
-    assert_eq!(
-        causes[0].to_value(),
-        SchemaValue::Variant(VariantValuePayload {
-            case: 0,
-            payload: None,
-        })
-    );
-    let precise_timestamp = "2026-11-26T19:23:41.123456789Z".parse().unwrap();
-    for kind in [
-        InterruptKind::Interrupt(precise_timestamp),
-        InterruptKind::Suspend(precise_timestamp),
-    ] {
-        let original = SessionFailure::Interrupted(kind);
-        assert_eq!(
-            SessionFailure::from_value(&original.to_value()).unwrap(),
-            original
-        );
-    }
-    for cause in causes {
-        let record = StreamSessionRecord::Finished(StreamSessionFinishedRecord {
-            format_version: 1,
-            session_key: StreamRegistrationInvocation::Local(crate::model::InvocationId::new()),
-            result: Err(cause),
-        });
-        let bytes = crate::serialization::serialize(&record).unwrap();
-        assert_eq!(
-            crate::serialization::deserialize::<StreamSessionRecord>(&bytes).unwrap(),
-            record
-        );
-        let typed = record.clone().into_typed_schema_value().unwrap();
-        let wire = encode_typed(&typed).unwrap();
-        let decoded = decode_typed(&wire).unwrap();
-        assert_eq!(
-            StreamSessionRecord::from_value(decoded.value()).unwrap(),
-            record
-        );
-
-        let public = PublicOplogEntry::StreamSession(StreamSessionParams {
-            timestamp,
-            record: typed,
-        });
-        let proto: golem_api_grpc::proto::golem::worker::OplogEntry =
-            public.clone().try_into().unwrap();
-        assert_eq!(PublicOplogEntry::try_from(proto).unwrap(), public);
-        let super::OplogEnrichmentEntry::Other(raw) =
-            super::OplogEnrichmentEntry::try_from(public).unwrap()
-        else {
-            panic!("expected a stream session record");
-        };
-        let expected = OplogEntry::StreamSession {
-            timestamp,
-            entity_parent_start_index: None,
-            record: OplogPayload::Inline(Box::new(record.clone())),
-            summary: DurableStreamEventSummary::session(&record),
-        };
-        assert_eq!(raw, expected);
-        let raw = OplogEntry::StreamSession {
-            timestamp,
-            entity_parent_start_index: None,
-            record: OplogPayload::SerializedInline {
-                bytes,
-                cached: None,
-            },
-            summary: DurableStreamEventSummary::session(&record),
-        };
-        let proto: golem_api_grpc::proto::golem::worker::RawOplogEntry =
-            raw.clone().try_into().unwrap();
-        assert_eq!(OplogEntry::try_from(proto).unwrap(), raw);
     }
 }
 
@@ -1210,11 +1119,14 @@ fn authoritative_create_roundtrips_independent_identity_and_optional_keys() {
             else {
                 unreachable!()
             };
+            // A standalone host tool has no component, so its `Create` names none.
             create.component_id = None;
-            assert_eq!(
-                OplogEntry::try_from(proto).unwrap_err(),
-                "Missing component_id"
-            );
+            let mut componentless = entry.clone();
+            let OplogEntry::Create { parameters, .. } = &mut componentless else {
+                unreachable!()
+            };
+            parameters.component_id = None;
+            assert_eq!(OplogEntry::try_from(proto).unwrap(), componentless);
             let projection = OplogEnrichmentEntry::from(entry);
             let bytes = crate::serialization::serialize(&projection).unwrap();
             assert_eq!(
@@ -2573,6 +2485,164 @@ fn pending_invocation_deadline_raw_and_public_roundtrips() {
     }
 }
 
+fn sample_webhook_request() -> WebhookRequest {
+    WebhookRequest {
+        method: "POST".to_string(),
+        headers: vec![WebhookHeader {
+            name: "x-signature".to_string(),
+            value: vec![0, 159, 255],
+        }],
+        body: b"{\"ok\":true}".to_vec(),
+    }
+}
+
+#[test]
+fn webhook_and_promise_entries_raw_and_public_roundtrips() {
+    let timestamp = Timestamp::from(1_000);
+    let card: StoredCard = test_card(CardId::new()).into();
+    let schema = SchemaGraph::anonymous(SchemaType::string());
+    let value = typed(
+        SchemaType::string(),
+        SchemaValue::String("done".to_string()),
+    );
+    let creator: crate::model::InvocationId = Uuid::from_u128(0x77).into();
+    let options = WebhookOptions {
+        methods: vec!["POST".to_string(), "PUT".to_string()],
+        max_body_bytes: 65_536,
+        buffered_count: 16,
+    };
+    let raw_entries = vec![
+        OplogEntry::WebhookCreated {
+            timestamp,
+            number: 0,
+            kind: WebhookKind::OneShot,
+            options: Box::new(options.clone()),
+            creation_card: Some(Box::new(card.clone())),
+        },
+        OplogEntry::WebhookCreated {
+            timestamp,
+            number: 1,
+            kind: WebhookKind::Multishot,
+            options: Box::new(options.clone()),
+            creation_card: None,
+        },
+        OplogEntry::PromiseCreated {
+            timestamp,
+            number: 2,
+            schema: OplogPayload::SerializedInline {
+                bytes: crate::serialization::serialize(&schema).unwrap(),
+                cached: None,
+            },
+            creating_invocation_id: creator,
+            creation_card: Some(Box::new(card)),
+        },
+        OplogEntry::WebhookClosed {
+            timestamp,
+            number: 1,
+        },
+        OplogEntry::PromiseCompleted {
+            timestamp,
+            number: 2,
+            value: OplogPayload::SerializedInline {
+                bytes: crate::serialization::serialize(&value).unwrap(),
+                cached: None,
+            },
+        },
+        OplogEntry::WebhookGate {
+            timestamp,
+            number: 1,
+            open: false,
+        },
+        OplogEntry::CancelPendingInvocation {
+            timestamp,
+            invocation_id: creator,
+            requester: None,
+            removal_reason: Some(PendingInvocationRemovalReason::Failed),
+        },
+        OplogEntry::CancelPendingInvocation {
+            timestamp,
+            invocation_id: creator,
+            requester: None,
+            removal_reason: None,
+        },
+    ];
+    for entry in raw_entries {
+        let proto: golem_api_grpc::proto::golem::worker::RawOplogEntry =
+            entry.clone().try_into().unwrap();
+        assert_eq!(OplogEntry::try_from(proto).unwrap(), entry);
+        let bytes = crate::serialization::serialize(&entry).unwrap();
+        assert_eq!(
+            crate::serialization::deserialize::<OplogEntry>(&bytes).unwrap(),
+            entry
+        );
+    }
+
+    let public_entries = vec![
+        PublicOplogEntry::WebhookCreated(WebhookCreatedParams {
+            timestamp,
+            number: 0,
+            kind: WebhookKind::OneShot,
+            options: options.clone(),
+            creation_card_id: Some(CardId::new()),
+        }),
+        PublicOplogEntry::WebhookCreated(WebhookCreatedParams {
+            timestamp,
+            number: 1,
+            kind: WebhookKind::Multishot,
+            options,
+            creation_card_id: None,
+        }),
+        PublicOplogEntry::PromiseCreated(PromiseCreatedParams {
+            timestamp,
+            number: 2,
+            schema,
+            creating_invocation_id: creator,
+            creation_card_id: None,
+        }),
+        PublicOplogEntry::WebhookClosed(WebhookClosedParams {
+            timestamp,
+            number: 1,
+        }),
+        PublicOplogEntry::PromiseCompleted(PromiseCompletedParams {
+            timestamp,
+            number: 2,
+            value,
+        }),
+        PublicOplogEntry::WebhookGate(WebhookGateParams {
+            timestamp,
+            number: 1,
+            open: true,
+        }),
+        PublicOplogEntry::CancelPendingInvocation(CancelPendingInvocationParams {
+            timestamp,
+            invocation_id: creator,
+            requester: None,
+            removal_reason: Some(PendingInvocationRemovalReason::Age),
+        }),
+        PublicOplogEntry::PendingAgentInvocation(PendingAgentInvocationParams {
+            timestamp,
+            not_before: None,
+            invocation: PublicAgentInvocation::WebhookDelivery(
+                crate::model::oplog::WebhookDeliveryParameters {
+                    invocation_id: Uuid::from_u128(0x78).into(),
+                    webhook_number: 1,
+                    accepted_at: Timestamp::from(900),
+                    request: sample_webhook_request(),
+                    caller: public_sample_caller(),
+                },
+            ),
+            ancestors: vec![],
+        }),
+    ];
+    for entry in public_entries {
+        let proto: golem_api_grpc::proto::golem::worker::OplogEntry =
+            entry.clone().try_into().unwrap();
+        assert_eq!(PublicOplogEntry::try_from(proto).unwrap(), entry);
+        let decoded: PublicOplogEntry = serde_json::from_str(&entry.to_json_string()).unwrap();
+        assert_eq!(decoded, entry);
+    }
+}
+
 #[test]
 fn request_entries_keep_their_operation_outside_the_payload() {
     use crate::model::InvocationRequestOperation as Op;
@@ -2603,6 +2673,12 @@ fn request_entries_keep_their_operation_outside_the_payload() {
             caller: caller.clone(),
         },
         AgentInvocationPayload::SaveSnapshot {
+            caller: caller.clone(),
+        },
+        AgentInvocationPayload::WebhookDelivery {
+            webhook_number: 3,
+            accepted_at: Timestamp::from(900),
+            request: Box::new(sample_webhook_request()),
             caller: caller.clone(),
         },
     ];
@@ -2958,6 +3034,7 @@ fn cancel_pending_invocation_serialization_poem_serde_equivalence() {
         timestamp: Timestamp::now_utc().rounded(),
         invocation_id: Uuid::from_u128(0x0123456789abcdef_fedcba9876543215).into(),
         requester: None,
+        removal_reason: Some(PendingInvocationRemovalReason::Age),
     });
     let serialized = entry.to_json_string();
     let deserialized: PublicOplogEntry = serde_json::from_str(&serialized).unwrap();
@@ -4623,6 +4700,46 @@ fn public_invocations_with_caller(caller: PublicCaller) -> Vec<PublicAgentInvoca
     ]
 }
 
+/// A search for the ID of an invocation finds the acceptance and the start of the invocation, for
+/// each kind of invocation that has an ID, and not those of an invocation with another ID.
+#[test]
+fn the_acceptance_and_the_start_of_an_invocation_match_its_id() {
+    let other = CompiledQuery::parse(&format!("\"{}\"", Uuid::from_u128(0x99))).unwrap();
+    for invocation in public_invocations_with_caller(public_sample_caller()) {
+        let id = match &invocation {
+            PublicAgentInvocation::AgentInitialization(params) => params.invocation_id,
+            PublicAgentInvocation::AgentMethodInvocation(params) => params.invocation_id,
+            PublicAgentInvocation::ExternalTool(params) => params.invocation_id,
+            PublicAgentInvocation::ProcessOplogEntries(params) => params.invocation_id,
+            _ => continue,
+        };
+        let query = CompiledQuery::parse(&format!("\"{}\"", id.0)).unwrap();
+        let accepted = PublicOplogEntry::PendingAgentInvocation(PendingAgentInvocationParams {
+            timestamp: Timestamp::from(1),
+            not_before: None,
+            invocation: invocation.clone(),
+            ancestors: vec![],
+        });
+        let started = PublicOplogEntry::AgentInvocationStarted(AgentInvocationStartedParams {
+            timestamp: Timestamp::from(2),
+            invocation_id: id,
+            invocation,
+            wallet_pin: PublicInvocationWalletPin {
+                wallet_token: WalletVersionToken {
+                    wallet_id_hash: [0; 32],
+                    generation: 0,
+                },
+                scope_card_id: None,
+            },
+            ancestors: vec![],
+        });
+        for entry in [accepted, started] {
+            assert!(entry.matches(&query), "{entry:?}");
+            assert!(!entry.matches(&other), "{entry:?}");
+        }
+    }
+}
+
 #[test]
 fn public_invocation_caller_round_trips_protobuf() {
     for caller in public_callers_of_every_kind() {
@@ -5172,6 +5289,7 @@ fn raw_control_records(requester: &Caller) -> Vec<OplogEntry> {
             timestamp,
             invocation_id: Uuid::from_u128(0xc1).into(),
             requester: Some(requester.clone()),
+            removal_reason: None,
         },
         OplogEntry::SimulatedCrash {
             timestamp,
@@ -5215,6 +5333,7 @@ fn public_control_records(requester: &PublicCaller) -> Vec<PublicOplogEntry> {
             timestamp,
             invocation_id: Uuid::from_u128(0xc1).into(),
             requester: Some(requester.clone()),
+            removal_reason: None,
         }),
         PublicOplogEntry::SimulatedCrash(SimulatedCrashParams {
             timestamp,
@@ -5258,6 +5377,7 @@ fn raw_internal_records() -> Vec<OplogEntry> {
             timestamp,
             invocation_id: Uuid::from_u128(0xc1).into(),
             requester: None,
+            removal_reason: None,
         },
     ]
 }
@@ -5274,6 +5394,7 @@ fn public_internal_records() -> Vec<PublicOplogEntry> {
             timestamp,
             invocation_id: Uuid::from_u128(0xc1).into(),
             requester: None,
+            removal_reason: None,
         }),
     ]
 }

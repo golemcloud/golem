@@ -170,7 +170,9 @@ pub(super) async fn run_session(
         };
         let decision = match decision {
             Ok(response) => response,
-            Err(status) if golem_common::retriable_error::is_grpc_message_size_limit(&status) => {
+            Err(status)
+                if golem_service_support::retriable_error::is_grpc_message_size_limit(&status) =>
+            {
                 send_error(
                     &events,
                     HttpSessionError::MessageTooLarge(status.to_string()),
