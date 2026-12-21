@@ -27,7 +27,7 @@ name, owner, optional request payload). *Observe* is the guest reading the resul
   parents retain their own identities, including `<scope:transaction>` for RDBMS; generic
   batched scopes do not exist. A claim never falls back to a differently named sibling. The
   only exception is the RPC agent type resolution, which also claims the
-  `golem::agent::get_agent_type` `Start` that 1.6.4 executors recorded for it.
+  full-schema `golem::agent::get_agent_type` `Start` that 1.6.4 and 1.6.5 executors record for it.
 - **Observe**: the guest's consumption of a completion is recorded by `CompletionDelivered` /
   `CompletionDiscarded` as the tail operation of the host function
   (`supersede_prior_completion_delivery` hard-errors otherwise). This applies to accessor

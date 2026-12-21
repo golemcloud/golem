@@ -528,6 +528,7 @@ pub struct ReplayCallHandle {
     start_idx: OplogIndex,
     receiver: ReplayableOneshotReceiver<ResolutionOutcome>,
     historical_reconstruction: Option<HistoricalReconstruction>,
+    claimed_function_name: Option<HostFunctionName>,
 }
 
 impl ReplayCallHandle {
@@ -539,11 +540,21 @@ impl ReplayCallHandle {
             start_idx,
             receiver,
             historical_reconstruction: None,
+            claimed_function_name: None,
         }
     }
 
     pub fn start_idx(&self) -> OplogIndex {
         self.start_idx
+    }
+
+    /// The function name of the claimed `Start`, when the claim recorded it.
+    pub(crate) fn claimed_function_name(&self) -> Option<&HostFunctionName> {
+        self.claimed_function_name.as_ref()
+    }
+
+    pub(crate) fn set_claimed_function_name(&mut self, function_name: HostFunctionName) {
+        self.claimed_function_name = Some(function_name);
     }
 
     #[cfg(test)]

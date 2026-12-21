@@ -182,9 +182,9 @@ impl StartClaim {
             || self.legacy_function_name().as_ref() == Some(actual)
     }
 
-    /// The function under which 1.6.4 executors recorded this call, so that the
-    /// histories they wrote keep replaying. Only the RPC agent type resolution has one: those
-    /// executors recorded it as the reflection call `golem::agent::get_agent_type`.
+    /// The function of the earlier full-schema record of this call, so that histories in that
+    /// format keep replaying. Only the RPC agent type resolution has one: 1.6.4 and 1.6.5
+    /// executors record it as the reflection call `golem::agent::get_agent_type`.
     fn legacy_function_name(&self) -> Option<HostFunctionName> {
         (self.function_name == HostFunctionName::GolemRpcWasmRpcResolveAgentType)
             .then_some(HostFunctionName::GolemAgentGetAgentType)

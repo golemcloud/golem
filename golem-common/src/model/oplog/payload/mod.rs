@@ -860,10 +860,11 @@ impl TryFrom<HostResponse> for HostResponseGolemRpcScheduledInvocationCompat {
     }
 }
 
-/// The recorded result of an RPC agent type resolution. 1.6.4 executors recorded
-/// the resolution as the reflection call `golem::agent::get_agent_type`, whose `End` holds the full
-/// agent type schema (`Legacy`). Compact resolutions record the selected implementer
-/// (`Implementer`), or that implementer and a constructor rejection (`InvalidConstructor`).
+/// The recorded result of an RPC agent type resolution. The full-schema format, which 1.6.4 and
+/// 1.6.5 executors write, records the resolution as the reflection call
+/// `golem::agent::get_agent_type`, whose `End` holds the full agent type schema (`Legacy`).
+/// Compact resolutions record the selected implementer (`Implementer`), or that implementer and a
+/// constructor rejection (`InvalidConstructor`).
 /// Replay accepts all three; the live completion of an incomplete legacy `Start` still records
 /// `Legacy`, so each `End` matches its `Start`.
 #[derive(Clone, Debug, PartialEq)]

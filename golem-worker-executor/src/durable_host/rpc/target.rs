@@ -861,10 +861,10 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
 /// records only the implementer, never the agent type schema. Live execution retains the discovered
 /// schema; replay loads it from the recorded component revision, without consulting discovery.
 ///
-/// 1.6.4 executors recorded this resolution as the reflection call
-/// `golem::agent::get_agent_type`, with the full schema in its `End`. Replay claims such a `Start`
-/// too and returns its recorded schema, and the live completion of an incomplete one records the
-/// full schema again, so the history stays in the shape its `Start` names.
+/// The full-schema format, which 1.6.4 and 1.6.5 executors write, records this resolution as the
+/// reflection call `golem::agent::get_agent_type`, with the full schema in its `End`. Replay claims
+/// such a `Start` too and returns its recorded schema, and the live completion of an incomplete one
+/// records the full schema again, so the history stays in the shape its `Start` names.
 pub(crate) async fn resolve_rpc_agent_type<Ctx: WorkerCtx>(
     ctx: &mut DurableWorkerCtx<Ctx>,
     agent_type_name: &AgentTypeName,
@@ -909,11 +909,8 @@ pub(crate) async fn resolve_and_validate_rpc_agent_type<Ctx: WorkerCtx, T>(
                 CallReplayOutcome::Incomplete(live) => {
                     handle = live;
                     legacy_start = matches!(
-                        ctx.state.oplog.read(handle.start_index()).await?,
-                        OplogEntry::Start {
-                            function_name: HostFunctionName::GolemAgentGetAgentType,
-                            ..
-                        }
+                        handle.claimed_function_name(),
+                        Some(HostFunctionName::GolemAgentGetAgentType)
                     );
                 }
             }

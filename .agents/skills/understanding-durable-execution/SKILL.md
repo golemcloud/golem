@@ -2090,35 +2090,6 @@ targets return `LiveOnly(PermissionTarget)`; their asynchronous permission check
 Denials use `persist_*_denial_from_begun` to record on the already-begun call, not begin another
 one. Recorded calls, including incomplete repairs, retain admission without re-authorizing.
 
-`WasmRpc.create` resolves its target in its own `ReadRemote` call before the
-`wasm-rpc::new` connection `Start`: `golem::rpc::wasm-rpc::resolve-agent-type`
-(`rpc/target.rs::resolve_and_validate_rpc_agent_type`). Live execution validates the constructor
-against the discovery schema before completing the resolution. Its `End` records the selected
-`RegisteredAgentTypeImplementer` (component id, exact revision, component name, account id and
-email), plus the validation error if the constructor is invalid, never the agent type schema.
-Replay of a recorded rejection decodes the owned input to release resources, including unreachable
-streams, then returns the recorded error without discovery or provider metadata. Successful
-resolutions load the schema from the pinned revision during replay; valid constructors still need
-that revision's method stream metadata. Deployment registers agent types unchanged from component
-metadata. A completed resolution never consults current discovery or the latest revision again;
-an incomplete one finishes live through ordinary read repair. The
-caller's own revision cannot pin the selection, because a later deployment can keep the caller
-revision and change the target revision. `make-agent-id` (which generated Rust and TS clients call
-before `create`) and `parse-agent-id` for a type the caller does not declare use the same
-resolution, since they need the schema only to type the constructor. Guest reflection
-(`get-agent-type`, `get-all-agent-types`, `get-agent-type-by-agent-id`) keeps recording full
-schemas.
-
-1.6.4 executors recorded this resolution as the reflection call
-`golem::agent::get_agent_type`, with the full schema in its `End`. The resolution claim also takes
-a `Start` with that name (`StartClaim::legacy_function_name`); a replayed legacy `End`
-returns its recorded schema without loading metadata, and the live completion of an incomplete
-legacy `Start` records the full schema again, so every `End` has the shape its `Start` names. This
-is the only claim with a legacy name. Existing compact implementer responses also keep their
-encoding and remain readable. They contain no validation outcome, so replay of an old compact
-invalid-constructor call still needs pinned metadata. The metadata-independent rejection guarantee
-applies to new rejection records. Compatibility supports upgrades, not rollback or mixed executors.
-
 1. The caller opens a durable call; its own `Start` index is the call identity. Live
    computes the request when it appends the `Start` (`start_live_at_index`), so the request
    can embed the index; replay reads the index from the claimed `Start`.
@@ -2140,6 +2111,37 @@ applies to new rejection records. Compatibility supports upgrades, not rollback 
    Every repair, retry, and replay dispatch uses `MayExist`. Ephemeral phantom
    identity is `ephemeral_invocation_phantom_id` = UUIDv5 of the idempotency key — deterministic,
    never random.
+
+### RPC target resolution
+`WasmRpc.create` resolves its target in its own `ReadRemote` call before the
+`wasm-rpc::new` connection `Start`: `golem::rpc::wasm-rpc::resolve-agent-type`
+(`rpc/target.rs::resolve_and_validate_rpc_agent_type`). Live execution validates the constructor
+against the discovery schema before completing the resolution. Its `End` records the selected
+`RegisteredAgentTypeImplementer` (component id, exact revision, component name, account id and
+email), plus a redacted validation error if the constructor is invalid (failing value paths and
+counts, never input values; `ConstructorInputError::redacted`), never the agent type schema.
+Replay of a recorded rejection decodes the owned input to release resources, including unreachable
+streams, then returns the recorded error without discovery or provider metadata. Successful
+resolutions load the schema from the pinned revision during replay; valid constructors still need
+that revision's method stream metadata. Deployment registers agent types unchanged from component
+metadata. A completed resolution never consults current discovery or the latest revision again;
+an incomplete one finishes live through ordinary read repair. The
+caller's own revision cannot pin the selection, because a later deployment can keep the caller
+revision and change the target revision. `make-agent-id` (which generated Rust and TS clients call
+before `create`) and `parse-agent-id` for a type the caller does not declare use the same
+resolution, since they need the schema only to type the constructor. Guest reflection
+(`get-agent-type`, `get-all-agent-types`, `get-agent-type-by-agent-id`) keeps recording full
+schemas.
+
+The full-schema format, which 1.6.4 and 1.6.5 executors write, records this resolution as the
+reflection call `golem::agent::get_agent_type`, with the full schema in its `End`. The resolution claim also takes
+a `Start` with that name (`StartClaim::legacy_function_name`); a replayed legacy `End`
+returns its recorded schema without loading metadata, and the live completion of an incomplete
+legacy `Start` records the full schema again, so every `End` has the shape its `Start` names. This
+is the only claim with a legacy name. Existing compact implementer responses also keep their
+encoding and remain readable. They contain no validation outcome, so replay of an old compact
+invalid-constructor call still needs pinned metadata. The metadata-independent rejection guarantee
+applies to new rejection records. Compatibility supports upgrades, not rollback or mixed executors.
 
 ### Pending RPC waits and proactive suspension
 `OwnerExecution` shares one `OwnerSuspension` authority across the primary, entity and native

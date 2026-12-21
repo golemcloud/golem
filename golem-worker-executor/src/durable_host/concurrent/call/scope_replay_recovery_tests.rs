@@ -74,6 +74,7 @@ fn replaying_call(
     > {
         start_idx: index,
         is_live: false,
+        claimed_function_name: None,
         persisted: false,
         request_upload: PendingUpload::already_durable(),
         replay: None,
