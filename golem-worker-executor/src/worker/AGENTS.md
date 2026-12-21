@@ -232,11 +232,14 @@ A revert stops and retires the generation, also when it then rejects the cut, an
 invocation loop runs durable pending work. So after the retirement the revert starts the
 generation that replaces it when the status after the revert leaves work for it
 (`AgentStatusRecord::needs_start`): a due pending invocation or a pending update, a promise
-value sent or a cancel request recorded after the `Suspend` of a suspended agent, or an invocation
-that is running or retrying at the cut. A failed or exited agent does not start for a webhook
-delivery alone (`has_pending_work_to_recover`). Assignment recovery uses the same rule and
-also restarts an `Idle` agent without due work. A revert does not start an ephemeral agent, an
-`Interrupted` agent, or a never-live agent without a pending update. A rejected cut starts the
+value sent or a cancel request recorded after the `Suspend` of a suspended agent, a
+durable-stream cancellation intent without its application, or an invocation that is running or
+retrying at the cut. A failed or exited agent does not start for a webhook delivery or a stream
+cancellation alone (`has_pending_work_to_recover`). The start builds the replacing generation, and
+its stream maintenance applies a pending intent; without the start the intent waits for the next
+request to the agent. Assignment recovery uses the same rule and also restarts an `Idle` agent
+without due work. A revert does not start an ephemeral agent, an `Interrupted` agent, or a
+never-live agent without a pending update. A rejected cut starts the
 agent only when the revert stopped execution that was active or starting, or when a cancel request
 was recorded after the agent's `Suspend` (`has_undelivered_cancel_request`), because the retiring
 generation can have refused the start that the request asked for. Any other unloaded agent stays
