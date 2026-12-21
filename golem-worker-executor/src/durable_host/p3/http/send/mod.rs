@@ -24,9 +24,8 @@ use crate::durable_host::concurrent::{
 };
 use crate::durable_host::durability::{
     AsyncRetryDecision, ClassifiedHostError, DurabilityHost, HostFailureKind, InFunctionRetryHost,
-    InFunctionRetryState, SemanticTrapRetryOverride, SemanticTrapRetryVerdict, TaskRetryContext,
-    evaluate_named_policy_step_resetting_on_invalid_state, semantic_trap_retry_override_error,
-    try_trigger_host_trap_retry,
+    InFunctionRetryState, TaskRetryContext, evaluate_host_trap_retry,
+    semantic_trap_retry_override_error, try_trigger_host_trap_retry,
 };
 use crate::durable_host::http::policy::{
     apply_managed_http_headers, classify_serializable_http_error_code, golem_managed_http_headers,
@@ -50,9 +49,7 @@ use golem_common::model::oplog::{
     HostResponseP3HttpClientSendResult, OplogEntry, OplogIndex, SpanFinished, SpanKind,
     SpanStarted,
 };
-use golem_common::model::{
-    NamedRetryPolicy, OwnedAgentId, RetryContext, RetryProperties, RetryVerdict,
-};
+use golem_common::model::{NamedRetryPolicy, OwnedAgentId, RetryContext, RetryProperties};
 use golem_service_base::error::worker_executor::{InterruptKind, WorkerExecutorError};
 use http::HeaderMap;
 use http_body_util::BodyExt as _;
@@ -65,7 +62,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 use tokio::sync::oneshot;
-use tracing::{debug, warn};
+use tracing::debug;
 use uuid::Uuid;
 use wasmtime::AsContextMut;
 use wasmtime::component::{Accessor, Resource, TerminalConsumption};
@@ -779,7 +776,7 @@ where
                     // The rejected response's connection may hold undrained bytes; keep the
                     // pool from reusing it (same as the inline-retry and p2 status paths).
                     poison_p3_pooled_connection(&pooled_connection);
-                    let mut properties = http_retry_properties(
+                    let properties = http_retry_properties(
                         store,
                         &retry_method,
                         &retry_uri,
@@ -787,75 +784,22 @@ where
                         "http-status",
                         &serialized_request.method,
                     );
-                    store.with(|mut access| {
-                        durable_worker_ctx::<Ctx, U>(access.data_mut())
-                            .state
-                            .enrich_retry_properties(&mut properties)
-                    });
-                    let total_attempts = retry_task_ctx
-                        .current_retry_policy_state
-                        .as_ref()
-                        .map(|state| state.retry_count())
-                        .unwrap_or(0);
-                    match evaluate_named_policy_step_resetting_on_invalid_state(
+                    if let Some(semantic_override) = evaluate_host_trap_retry(
                         &policy,
                         &properties,
                         retry_task_ctx.current_retry_policy_state.as_ref(),
+                        retry_task_ctx.retry_point,
                     ) {
-                        Ok((retry_policy_state, RetryVerdict::Retry(delay))) => {
-                            debug!(
-                                retry_policy = %policy.name,
-                                retry_path = "host-trap",
-                                retry_policy_source = "worker-local",
-                                retry_decision = "retry",
-                                attempt = total_attempts + 1,
-                                delay_ms = delay.as_millis() as u64,
-                                "Semantic host-trap retry: triggering retry"
-                            );
-                            let error = semantic_trap_retry_override_error(
-                                SemanticTrapRetryOverride {
-                                    retry_from: retry_task_ctx.retry_point,
-                                    policy_name: policy.name,
-                                    verdict: SemanticTrapRetryVerdict::Retry(delay),
-                                    retry_policy_state,
-                                },
-                                HostFailureKind::Transient,
-                                format!(
-                                    "HTTP status {status} matched a status-code retry policy in an observational call"
-                                ),
-                            );
-                            return Err(HttpError::trap(wasmtime::Error::from_anyhow(
-                                handle.trap(error),
-                            )));
-                        }
-                        Ok((_, RetryVerdict::GiveUp)) => {
-                            debug!(
-                                retry_policy = %policy.name,
-                                retry_path = "host-trap",
-                                retry_policy_source = "worker-local",
-                                retry_decision = "give-up",
-                                attempt = total_attempts + 1,
-                                "Semantic host-trap retry: exhausted"
-                            );
-                        }
-                        Ok((_, RetryVerdict::Error(error))) => {
-                            warn!(
-                                retry_policy = %policy.name,
-                                ?error,
-                                retry_path = "host-trap",
-                                fallback_reason = "eval-error",
-                                "Semantic host-trap retry evaluation returned an error verdict; giving up"
-                            );
-                        }
-                        Err(error) => {
-                            warn!(
-                                retry_policy = %policy.name,
-                                ?error,
-                                retry_path = "host-trap",
-                                fallback_reason = "eval-error",
-                                "Failed evaluating semantic host-trap retry policy; giving up"
-                            );
-                        }
+                        let error = semantic_trap_retry_override_error(
+                            semantic_override,
+                            HostFailureKind::Transient,
+                            format!(
+                                "HTTP status {status} matched a status-code retry policy in an observational call"
+                            ),
+                        );
+                        return Err(HttpError::trap(wasmtime::Error::from_anyhow(
+                            handle.trap(error),
+                        )));
                     }
                     // The policy gave up (retry budget exhausted): expose the rejected
                     // response to the guest as-is.
@@ -897,7 +841,13 @@ where
                             physical.body.abandon_active_live_view();
                             match physical.body.drain_to_terminal().await {
                                 DurableRequestBodyDrainOutcome::Replayable => {
-                                    tokio::time::sleep(delay).await;
+                                    if let Err(kind) = wait_retry_backoff(store, delay).await {
+                                        handle.abandon_for_trap();
+                                        let error: anyhow::Error = kind.into();
+                                        return Err(HttpError::trap(wasmtime::Error::from_anyhow(
+                                            error,
+                                        )));
+                                    }
                                     continue;
                                 }
                                 // Recording failures need recovery; guest body errors
@@ -1033,13 +983,7 @@ where
                                             == AgentMode::Durable
                                     }) =>
                                 {
-                                    let interrupt = store.with(|mut access| {
-                                        durable_worker_ctx::<Ctx, U>(access.data_mut())
-                                            .create_interrupt_signal()
-                                    });
-                                    if let Either::Right((kind, _)) =
-                                        select(Box::pin(tokio::time::sleep(delay)), interrupt).await
-                                    {
+                                    if let Err(kind) = wait_retry_backoff(store, delay).await {
                                         handle.abandon_for_trap();
                                         let error: anyhow::Error = kind.into();
                                         return Err(HttpError::trap(wasmtime::Error::from_anyhow(
@@ -1061,7 +1005,11 @@ where
                                 }
                             }
                         }
-                        tokio::time::sleep(delay).await;
+                        if let Err(kind) = wait_retry_backoff(store, delay).await {
+                            handle.abandon_for_trap();
+                            let error: anyhow::Error = kind.into();
+                            return Err(HttpError::trap(wasmtime::Error::from_anyhow(error)));
+                        }
                         continue;
                     }
                     AsyncRetryDecision::FallBackToTrap(semantic_override) => {

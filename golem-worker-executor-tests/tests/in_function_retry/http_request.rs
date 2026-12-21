@@ -51,9 +51,269 @@ inherit_test_dep!(Tracing);
 
 use super::count_oplog_errors_containing;
 use super::http_servers::{
-    start_predicate_http_server, start_status_code_retry_http_server,
-    start_withheld_status_retry_http_server,
+    start_gated_partial_response_http_server, start_predicate_http_server,
+    start_status_code_retry_http_server, start_withheld_status_retry_http_server,
 };
+
+#[test]
+#[timeout("2m")]
+#[tracing::instrument]
+async fn response_body_retry_keeps_agent_type(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("http_tests")] http_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let (port, mut requests, connections, ready, release) =
+        start_gated_partial_response_http_server(1, b"hi".to_vec(), 206).await;
+    let context = TestContext::new(last_unique_id);
+    let executor = start_with_overrides(
+        deps,
+        &context,
+        TestExecutorOverrides {
+            retry_policies: Some(vec![
+                NamedRetryPolicy {
+                    name: "agent-body-read".into(),
+                    priority: 20,
+                    predicate: Predicate::True,
+                    policy: RetryPolicy::FilteredOn {
+                        predicate: Predicate::PropEq {
+                            property: "agent-type".into(),
+                            value: PredicateValue::Text("HttpClient4".into()),
+                        },
+                        inner: Box::new(RetryPolicy::CountBox {
+                            max_retries: 1,
+                            inner: Box::new(RetryPolicy::Immediate),
+                        }),
+                    },
+                },
+                NamedRetryPolicy {
+                    name: "no-body-read-retry".into(),
+                    priority: 10,
+                    predicate: Predicate::True,
+                    policy: RetryPolicy::Never,
+                },
+            ]),
+            ..Default::default()
+        },
+    )
+    .await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, http_tests)
+        .store()
+        .await?;
+    let name = agent_id!("HttpClient4");
+    let worker = executor
+        .start_agent_with(
+            &component.id,
+            name.clone(),
+            HashMap::from([("PORT".into(), port.to_string())]),
+            Vec::new(),
+        )
+        .await?;
+    let invocation = executor.invoke_and_await_agent(
+        &component,
+        &name,
+        "get_and_read_body_chunked",
+        data_value!(),
+    );
+    tokio::pin!(invocation);
+    let gate = async {
+        assert_eq!(requests.recv().await, Some(None));
+        assert_eq!(requests.recv().await, Some(Some(1)));
+        ready.notified().await;
+        release.notify_one();
+    };
+    tokio::select! {
+        result = tokio::time::timeout(Duration::from_secs(10), gate) => result?,
+        result = &mut invocation => panic!("body read finished without its agent-type-filtered resume retry: {result:?}"),
+    }
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(10), invocation)
+            .await??
+            .into_typed::<String>()?,
+        "200 hi"
+    );
+    assert_eq!(connections.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        count_oplog_errors_containing(&executor, &worker, "in-function retry").await?,
+        1
+    );
+    executor.check_oplog_is_queryable(&worker).await?;
+    Ok(())
+}
+
+#[test]
+#[timeout("2m")]
+#[tracing::instrument]
+async fn response_body_retry_backoff_observes_interrupt(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("http_tests")] http_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    const BACKOFF: Duration = Duration::from_secs(30);
+    const INTERRUPT_TIMEOUT: Duration = Duration::from_secs(2);
+    let (port, _requests, connections, _ready, _release) =
+        start_gated_partial_response_http_server(1, b"hi".to_vec(), 206).await;
+    let context = TestContext::new(last_unique_id);
+    let executor = start_with_overrides(
+        deps,
+        &context,
+        TestExecutorOverrides {
+            configure: Some(Arc::new(|config| {
+                config.max_in_function_retry_delay = BACKOFF
+            })),
+            retry_policies: Some(vec![NamedRetryPolicy {
+                name: "body-read-backoff".into(),
+                priority: 20,
+                predicate: Predicate::True,
+                policy: RetryPolicy::CountBox {
+                    max_retries: 1,
+                    inner: Box::new(RetryPolicy::Periodic(BACKOFF)),
+                },
+            }]),
+            ..Default::default()
+        },
+    )
+    .await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, http_tests)
+        .store()
+        .await?;
+    let name = agent_id!("HttpClient4");
+    let worker = executor
+        .start_agent_with(
+            &component.id,
+            name.clone(),
+            HashMap::from([("PORT".into(), port.to_string())]),
+            Vec::new(),
+        )
+        .await?;
+    let invocation = executor.invoke_and_await_agent(
+        &component,
+        &name,
+        "get_and_read_body_chunked",
+        data_value!(),
+    );
+    tokio::pin!(invocation);
+    let retry = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if count_oplog_errors_containing(&executor, &worker, "in-function retry").await? == 1 {
+                break Ok::<(), anyhow::Error>(());
+            }
+            tokio::task::yield_now().await;
+        }
+    });
+    tokio::select! {
+        result = retry => result.context("waiting for the response-body backoff")??,
+        result = &mut invocation => panic!("body read finished before backoff: {result:?}"),
+    }
+    tokio::time::timeout(INTERRUPT_TIMEOUT, executor.interrupt(&worker)).await??;
+    assert!(
+        tokio::time::timeout(INTERRUPT_TIMEOUT, &mut invocation)
+            .await?
+            .is_err(),
+        "an interrupt must stop the response-body backoff"
+    );
+    executor
+        .wait_for_status(&worker, AgentStatus::Interrupted, INTERRUPT_TIMEOUT)
+        .await?;
+    assert_eq!(connections.load(Ordering::SeqCst), 1);
+    executor.check_oplog_is_queryable(&worker).await?;
+    Ok(())
+}
+
+#[test]
+#[timeout("2m")]
+#[tracing::instrument]
+async fn status_retry_selects_agent_type_before_stepping(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("http_tests")] http_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    for (body_filter, observational) in [(false, false), (true, false), (false, true), (true, true)]
+    {
+        let (port, requests, mut errors, _server) = start_predicate_http_server(Some(503)).await?;
+        let predicate = Predicate::And(
+            Box::new(Predicate::PropEq {
+                property: "status-code".into(),
+                value: PredicateValue::Integer(503),
+            }),
+            Box::new(Predicate::PropEq {
+                property: "agent-type".into(),
+                value: PredicateValue::Text("HttpClient4".into()),
+            }),
+        );
+        let budget = RetryPolicy::CountBox {
+            max_retries: 1,
+            inner: Box::new(RetryPolicy::Immediate),
+        };
+        let context = TestContext::new(last_unique_id);
+        let executor = start_with_overrides(
+            deps,
+            &context,
+            TestExecutorOverrides {
+                retry_policies: Some(vec![NamedRetryPolicy {
+                    name: "agent-status".into(),
+                    priority: 20,
+                    predicate: if body_filter {
+                        Predicate::True
+                    } else {
+                        predicate.clone()
+                    },
+                    policy: if body_filter {
+                        RetryPolicy::FilteredOn {
+                            predicate,
+                            inner: Box::new(budget),
+                        }
+                    } else {
+                        budget
+                    },
+                }]),
+                ..Default::default()
+            },
+        )
+        .await?;
+        let component = executor
+            .component_dep(&context.default_environment_id, http_tests)
+            .store()
+            .await?;
+        let name = agent_id!("HttpClient4");
+        let worker = executor
+            .start_agent_with(
+                &component.id,
+                name.clone(),
+                HashMap::from([("PORT".into(), port.to_string())]),
+                Vec::new(),
+            )
+            .await?;
+
+        let result = executor
+            .invoke_and_await_agent(
+                &component,
+                &name,
+                if observational {
+                    "p3_terminal_post_in_custom_operation"
+                } else {
+                    "p3_terminal_post"
+                },
+                data_value!(),
+            )
+            .await?;
+
+        assert_eq!(result.into_typed::<String>()?, "503 stop");
+        assert_eq!(
+            requests.load(Ordering::SeqCst),
+            2,
+            "agent-type must be present before selection: body_filter={body_filter}, observational={observational}"
+        );
+        assert!(errors.try_recv().is_err(), "the HTTP peer failed");
+        executor.check_oplog_is_queryable(&worker).await?;
+    }
+    Ok(())
+}
 
 #[test]
 #[timeout("2m")]
@@ -546,6 +806,110 @@ async fn transport_retry_body_drain_observes_interrupt(
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     stop_open_transport_retry_body(last_unique_id, deps, http_tests, DrainStop::Interrupt).await
+}
+
+#[test]
+#[timeout("2m")]
+#[tracing::instrument]
+async fn transport_retry_backoff_after_body_end_observes_interrupt(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("http_tests")] http_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    check_retry_backoff_interrupt(last_unique_id, deps, http_tests, None).await
+}
+
+#[test]
+#[timeout("2m")]
+#[tracing::instrument]
+async fn status_retry_backoff_after_body_end_observes_interrupt(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("http_tests")] http_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    check_retry_backoff_interrupt(last_unique_id, deps, http_tests, Some(503)).await
+}
+
+async fn check_retry_backoff_interrupt(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    http_tests: &PrecompiledComponent,
+    status: Option<u16>,
+) -> anyhow::Result<()> {
+    const BACKOFF: Duration = Duration::from_secs(30);
+    const INTERRUPT_TIMEOUT: Duration = Duration::from_secs(2);
+    let (port, attempts, mut errors, _server) = start_predicate_http_server(status).await?;
+    let context = TestContext::new(last_unique_id);
+    let executor = start_with_overrides(
+        deps,
+        &context,
+        TestExecutorOverrides {
+            configure: Some(Arc::new(|config| {
+                config.max_in_function_retry_delay = BACKOFF
+            })),
+            retry_policies: Some(vec![NamedRetryPolicy {
+                name: "http-backoff".into(),
+                priority: 20,
+                predicate: if status.is_some() {
+                    Predicate::PropExists("status-code".into())
+                } else {
+                    Predicate::True
+                },
+                policy: RetryPolicy::CountBox {
+                    max_retries: 1,
+                    inner: Box::new(RetryPolicy::Periodic(BACKOFF)),
+                },
+            }]),
+            ..Default::default()
+        },
+    )
+    .await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, http_tests)
+        .store()
+        .await?;
+    let name = agent_id!("HttpClient4");
+    let worker = executor
+        .start_agent_with(
+            &component.id,
+            name.clone(),
+            HashMap::from([("PORT".into(), port.to_string())]),
+            Vec::new(),
+        )
+        .await?;
+    let invocation =
+        executor.invoke_and_await_agent(&component, &name, "p3_terminal_post", data_value!());
+    tokio::pin!(invocation);
+    let retry = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if count_oplog_errors_containing(&executor, &worker, "in-function retry").await? == 1 {
+                break Ok::<(), anyhow::Error>(());
+            }
+            tokio::task::yield_now().await;
+        }
+    });
+    tokio::select! {
+        result = retry => result.context("waiting for the HTTP backoff")??,
+        result = &mut invocation => panic!("send finished before backoff: {result:?}"),
+    }
+
+    tokio::time::timeout(INTERRUPT_TIMEOUT, executor.interrupt(&worker)).await??;
+    assert!(
+        tokio::time::timeout(INTERRUPT_TIMEOUT, &mut invocation)
+            .await?
+            .is_err(),
+        "an interrupt must stop the selected backoff, not wait for its deadline"
+    );
+
+    executor
+        .wait_for_status(&worker, AgentStatus::Interrupted, INTERRUPT_TIMEOUT)
+        .await?;
+    assert_eq!(attempts.load(Ordering::SeqCst), 1);
+    assert!(errors.try_recv().is_err(), "the HTTP peer failed");
+    executor.check_oplog_is_queryable(&worker).await?;
+    Ok(())
 }
 
 #[test]

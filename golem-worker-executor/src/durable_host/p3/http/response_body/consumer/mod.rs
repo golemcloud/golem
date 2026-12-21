@@ -664,13 +664,17 @@ where
                         let retry_ctx = resume_retry_ctx
                             .as_mut()
                             .expect("resume retry context was just created");
-                        retry_ctx.retry_properties = properties.clone();
+                        let properties = retry_ctx.retry_properties.clone();
                         match resume_retry_state
                             .decide_retry_with_properties(retry_ctx, "http-zone2-read", &properties)
                             .await
                         {
                             AsyncRetryDecision::RetryAfterDelay(delay) => {
-                                tokio::time::sleep(delay).await;
+                                if let Err(kind) = wait_retry_backoff(accessor, delay).await {
+                                    child.abandon_for_trap();
+                                    stream.abandon_for_trap();
+                                    return Err(wasmtime::Error::from_anyhow(kind.into()));
+                                }
                             }
                             AsyncRetryDecision::FallBackToTrap(semantic_override) => {
                                 resume_semantic_override = semantic_override;
