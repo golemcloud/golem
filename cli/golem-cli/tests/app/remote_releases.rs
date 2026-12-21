@@ -814,9 +814,6 @@ async fn middleware_provider_prepares_native_and_mcp_bridges(
     late_manifest["mcp"] = serde_json::json!({"imports": {environment.name.0.as_str(): [{"url": format!("http://127.0.0.1:{port}/mcp"), "prefix": "acme"}]}});
     late_manifest["tools"]["middleware"]["layer-x"] = serde_json::json!({"component": "app:late"});
     late_manifest["tools"]["search"]["middleware"] = serde_json::json!(["audit", "layer-x"]);
-    late_manifest["tools"]["native-conformance"] = serde_json::json!({
-        "release": {"account": "builtin-tool-owner@golem.cloud", "name": "native-conformance", "version": "1.0.0"}
-    });
     late_manifest["components"] = serde_json::json!({
         "app:owner": {"dir": "owner", "templates": "seed", "componentWasm": "component.wasm", "dependencies": {"tools": ["search"]}, "build": [{"command": "node ../build.cjs owner"}]},
         "app:late": {"dir": "late", "templates": "seed", "componentWasm": "component.wasm", "dependencies": {"tools": ["native-conformance", "acme-lookup"]}, "build": [{"command": "node ../build.cjs late"}]}
