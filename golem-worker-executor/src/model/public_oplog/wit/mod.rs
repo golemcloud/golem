@@ -22,6 +22,7 @@ mod retry;
 mod snapshots;
 mod tracing;
 mod values;
+mod webhooks;
 
 use crate::wasi_oplog::time::timestamp_to_instant;
 use cards::{
@@ -73,16 +74,18 @@ use golem_common::model::oplog::public_oplog_entry::{
     HostStreamFrameParams, InterruptedParams, LogParams, ManualUpdateParameters,
     MemorySizeReconciledParams, OplogProcessorCheckpointParams, PendingAgentInvocationParams,
     PendingUpdateParams, PeriodicSnapshotRejectionsParams, PluginInstallationDescription,
-    PreCommitRemoteTransactionParams, PreRollbackRemoteTransactionParams, PublicAgentInvocation,
-    PublicAgentInvocationResult, PublicAttribute, PublicAttributeValue, PublicDurableFunctionType,
-    PublicExternalToolResult, PublicSpanAttributes, PublicSpanData, PublicSpanFinished,
-    PublicSpanKind, PublicSpanOutcome, PublicSpanStarted, RecoverySucceededParams,
-    RemoveRetryPolicyParams, RestartParams, ResumeRequestedParams, ResumedParams, RevertParams,
-    RolledBackRemoteTransactionParams, RpcWaiterRegisteredParams, RpcWaitersWokenParams,
-    SecretStandInCreatedParams, SetRetryPolicyParams, SimulatedCrashParams,
-    SnapshotConfirmedParams, SnapshotParams, SpanClosedParams, StartParams, StreamItemsParams,
-    StreamRegisteredParams, StreamSessionParams, StreamTerminalParams, StringAttributeValue,
-    SuccessfulUpdateParams, SuspendParams, ToolAttachmentControlParams, ToolAttachmentReadParams,
+    PreCommitRemoteTransactionParams, PreRollbackRemoteTransactionParams, PromiseCompletedParams,
+    PromiseCreatedParams, PublicAgentInvocation, PublicAgentInvocationResult, PublicAttribute,
+    PublicAttributeValue, PublicDurableFunctionType, PublicExternalToolResult,
+    PublicSpanAttributes, PublicSpanData, PublicSpanFinished, PublicSpanKind, PublicSpanOutcome,
+    PublicSpanStarted, RecoverySucceededParams, RemoveRetryPolicyParams, RestartParams,
+    ResumeRequestedParams, ResumedParams, RevertParams, RolledBackRemoteTransactionParams,
+    RpcWaiterRegisteredParams, RpcWaitersWokenParams, SecretStandInCreatedParams,
+    SetRetryPolicyParams, SimulatedCrashParams, SnapshotConfirmedParams, SnapshotParams,
+    SpanClosedParams, StartParams, StreamItemsParams, StreamRegisteredParams, StreamSessionParams,
+    StreamTerminalParams, StringAttributeValue, SuccessfulUpdateParams, SuspendParams,
+    ToolAttachmentControlParams, ToolAttachmentReadParams, WebhookClosedParams,
+    WebhookCreatedParams, WebhookGateParams,
 };
 
 use golem_common::model::Timestamp;
@@ -101,7 +104,7 @@ use golem_common::schema::{
 use golem_schema::Empty;
 use golem_schema::schema::wit::{
     PermissionCardHandleDropper, QuotaTokenHandleDropper, SchemaValueStreamResolver,
-    SecretHandleDropper, decode_value, encode_typed, encode_value,
+    SecretHandleDropper, decode_value, encode_graph, encode_typed, encode_value,
     reject_quota_handles_in_value_tree, wire,
 };
 
@@ -233,6 +236,13 @@ impl From<golem_common::model::InvocationRequestOperation>
             Op::LoadSnapshot => Self::LoadSnapshot,
             Op::SaveSnapshot => Self::SaveSnapshot,
             Op::ProcessOplogEntries => Self::ProcessOplogEntries,
+            Op::WebhookDelivery {
+                webhook_number,
+                request_bytes,
+            } => Self::WebhookDelivery(oplog::RawWebhookDeliveryOperation {
+                webhook_number,
+                request_bytes,
+            }),
         }
     }
 }
@@ -257,6 +267,10 @@ impl TryFrom<oplog::RawInvocationRequestOperation>
             Raw::LoadSnapshot => Self::LoadSnapshot,
             Raw::SaveSnapshot => Self::SaveSnapshot,
             Raw::ProcessOplogEntries => Self::ProcessOplogEntries,
+            Raw::WebhookDelivery(delivery) => Self::WebhookDelivery {
+                webhook_number: delivery.webhook_number,
+                request_bytes: delivery.request_bytes,
+            },
         })
     }
 }

@@ -196,6 +196,7 @@ impl PublicAgentInvocation {
             Self::SaveSnapshot(params) => Some(&params.caller),
             Self::LoadSnapshot(params) => Some(&params.caller),
             Self::ProcessOplogEntries(params) => Some(&params.caller),
+            Self::WebhookDelivery(params) => Some(&params.caller),
             Self::ManualUpdate(_) => None,
         }
     }
@@ -274,6 +275,7 @@ impl PublicOplogEntry {
             Self::StreamItems(params) => redact_typed_value(&mut params.record),
             Self::StreamTerminal(params) => redact_typed_value(&mut params.record),
             Self::StreamSession(params) => redact_typed_value(&mut params.record),
+            Self::PromiseCompleted(params) => redact_typed_value(&mut params.value),
             Self::FailedUpdate(params) => {
                 if let Some(divergence) = &mut params.divergence {
                     divergence.redact_host_managed_values_for_external();
@@ -1088,6 +1090,19 @@ pub struct ExternalToolInvocationParameters {
     pub caller: PublicCaller,
 }
 
+#[derive(Clone, Debug, Serialize, PartialEq, Deserialize)]
+#[cfg_attr(feature = "full", derive(poem_openapi::Object))]
+#[cfg_attr(feature = "full", oai(rename_all = "camelCase"))]
+#[serde(rename_all = "camelCase")]
+pub struct WebhookDeliveryParameters {
+    pub invocation_id: InvocationId,
+    pub webhook_number: u64,
+    pub accepted_at: Timestamp,
+    pub request: crate::base_model::webhook::WebhookRequest,
+    /// The provenance of the sender.
+    pub caller: PublicCaller,
+}
+
 /// The invocations on one agent that an invocation descends from: one agent of its call-tree
 /// ancestry.
 #[derive(Clone, Debug, Serialize, PartialEq, Deserialize)]
@@ -1156,6 +1171,7 @@ pub enum PublicAgentInvocation {
     LoadSnapshot(LoadSnapshotParameters),
     ProcessOplogEntries(ProcessOplogEntriesParameters),
     ManualUpdate(ManualUpdateParameters),
+    WebhookDelivery(WebhookDeliveryParameters),
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq, Deserialize)]
