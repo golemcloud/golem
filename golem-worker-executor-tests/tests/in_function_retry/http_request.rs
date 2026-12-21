@@ -1248,12 +1248,13 @@ async fn status_retry_still_selects_status_policy(
 
 #[test]
 #[timeout("2m")]
-async fn p3_transport_retry_body_drain_observes_interrupt(
+async fn p3_transport_retry_body_drain_or_repair_backoff_observes_interrupt(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("http_tests")] http_tests: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
+    // The interrupt may arrive during the drain or the recorded backoff after repair.
     stop_open_retry_body(last_unique_id, deps, http_tests, false, false).await
 }
 
@@ -1297,6 +1298,7 @@ async fn stop_open_retry_body(
     guest_cancel: bool,
     status_retry: bool,
 ) -> anyhow::Result<()> {
+    const INTERRUPT_BACKOFF: Duration = Duration::from_secs(30);
     let attempts = Arc::new(AtomicUsize::new(0));
     let (events, mut received) = tokio::sync::mpsc::unbounded_channel();
     let server = RawHttpServer::serve(events.clone(), {
@@ -1348,11 +1350,26 @@ async fn stop_open_retry_body(
                 policy: RetryPolicy::Never,
             },
         ]);
+    } else if !guest_cancel {
+        environment.set_retry_policies(vec![NamedRetryPolicy {
+            name: "open-upload".into(),
+            priority: 100,
+            predicate: Predicate::True,
+            policy: RetryPolicy::CountBox {
+                max_retries: 1,
+                inner: Box::new(RetryPolicy::Periodic(INTERRUPT_BACKOFF)),
+            },
+        }]);
     }
     let executor = start_with_overrides(
         deps,
         &context,
         TestExecutorOverrides {
+            configure: Some(Arc::new(move |config| {
+                if !guest_cancel && !status_retry {
+                    config.max_in_function_retry_delay = INTERRUPT_BACKOFF;
+                }
+            })),
             environment_state_service: Some(environment),
             ..Default::default()
         },
