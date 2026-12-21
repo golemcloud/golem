@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::durable_host::io::recipe::PollableOrigin;
 use crate::wasi_oplog::sockets as wire;
 use wasmtime::component::Resource;
 
@@ -54,7 +55,13 @@ impl<Ctx: WorkerCtx> HostResolveAddressStream for DurableWorkerCtx<Ctx> {
             "sockets::ip_name_lookup::resolve_address_stream",
             "subscribe",
         );
-        HostResolveAddressStream::subscribe(&mut self.as_wasi_view().sockets(), self_)
+        let stream = self_.rep();
+        let pollable =
+            HostResolveAddressStream::subscribe(&mut self.as_wasi_view().sockets(), self_)?;
+        self.state
+            .pollable_origins
+            .insert(pollable.rep(), PollableOrigin::ResolveAddressStream(stream));
+        Ok(pollable)
     }
 
     async fn drop(&mut self, rep: Resource<ResolveAddressStream>) -> wasmtime::Result<()> {

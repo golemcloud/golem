@@ -817,10 +817,9 @@ impl<Ctx: WorkerCtx> types::HostTcpSocket for DurableP3View<'_, Ctx> {
             socket,
             value,
         )?;
-        tcp_entry(self.0.durable_ctx_mut(), rep)
-            .map_err(SocketError::trap)?
-            .options
-            .keep_alive_enabled = Some(OnceLock::new());
+        let entry = tcp_entry(self.0.durable_ctx_mut(), rep).map_err(SocketError::trap)?;
+        entry.options.keep_alive_enabled = Some(OnceLock::new());
+        entry.requested.keep_alive_enabled = Some(value);
         Ok(())
     }
 
@@ -870,10 +869,9 @@ impl<Ctx: WorkerCtx> types::HostTcpSocket for DurableP3View<'_, Ctx> {
             socket,
             value,
         )?;
-        tcp_entry(self.0.durable_ctx_mut(), rep)
-            .map_err(SocketError::trap)?
-            .options
-            .keep_alive_idle_time = Some(OnceLock::new());
+        let entry = tcp_entry(self.0.durable_ctx_mut(), rep).map_err(SocketError::trap)?;
+        entry.options.keep_alive_idle_time = Some(OnceLock::new());
+        entry.requested.keep_alive_idle_time = Some(value);
         Ok(())
     }
 
@@ -923,10 +921,9 @@ impl<Ctx: WorkerCtx> types::HostTcpSocket for DurableP3View<'_, Ctx> {
             socket,
             value,
         )?;
-        tcp_entry(self.0.durable_ctx_mut(), rep)
-            .map_err(SocketError::trap)?
-            .options
-            .keep_alive_interval = Some(OnceLock::new());
+        let entry = tcp_entry(self.0.durable_ctx_mut(), rep).map_err(SocketError::trap)?;
+        entry.options.keep_alive_interval = Some(OnceLock::new());
+        entry.requested.keep_alive_interval = Some(value);
         Ok(())
     }
 
@@ -973,10 +970,9 @@ impl<Ctx: WorkerCtx> types::HostTcpSocket for DurableP3View<'_, Ctx> {
             socket,
             value,
         )?;
-        tcp_entry(self.0.durable_ctx_mut(), rep)
-            .map_err(SocketError::trap)?
-            .options
-            .keep_alive_count = Some(OnceLock::new());
+        let entry = tcp_entry(self.0.durable_ctx_mut(), rep).map_err(SocketError::trap)?;
+        entry.options.keep_alive_count = Some(OnceLock::new());
+        entry.requested.keep_alive_count = Some(value);
         Ok(())
     }
 
@@ -1005,10 +1001,9 @@ impl<Ctx: WorkerCtx> types::HostTcpSocket for DurableP3View<'_, Ctx> {
         let rep = socket.rep();
         tcp_options(self.0.durable_ctx_mut(), rep)?;
         types::HostTcpSocket::set_hop_limit(&mut WasiSocketsView::sockets(self.0), socket, value)?;
-        tcp_entry(self.0.durable_ctx_mut(), rep)
-            .map_err(SocketError::trap)?
-            .options
-            .hop_limit = Some(OnceLock::new());
+        let entry = tcp_entry(self.0.durable_ctx_mut(), rep).map_err(SocketError::trap)?;
+        entry.options.hop_limit = Some(OnceLock::new());
+        entry.requested.hop_limit = Some(value);
         Ok(())
     }
 
@@ -1055,10 +1050,9 @@ impl<Ctx: WorkerCtx> types::HostTcpSocket for DurableP3View<'_, Ctx> {
             socket,
             value,
         )?;
-        tcp_entry(self.0.durable_ctx_mut(), rep)
-            .map_err(SocketError::trap)?
-            .options
-            .receive_buffer_size = Some(OnceLock::new());
+        let entry = tcp_entry(self.0.durable_ctx_mut(), rep).map_err(SocketError::trap)?;
+        entry.options.receive_buffer_size = Some(OnceLock::new());
+        entry.requested.receive_buffer_size = Some(value);
         Ok(())
     }
 
@@ -1105,10 +1099,9 @@ impl<Ctx: WorkerCtx> types::HostTcpSocket for DurableP3View<'_, Ctx> {
             socket,
             value,
         )?;
-        tcp_entry(self.0.durable_ctx_mut(), rep)
-            .map_err(SocketError::trap)?
-            .options
-            .send_buffer_size = Some(OnceLock::new());
+        let entry = tcp_entry(self.0.durable_ctx_mut(), rep).map_err(SocketError::trap)?;
+        entry.options.send_buffer_size = Some(OnceLock::new());
+        entry.requested.send_buffer_size = Some(value);
         Ok(())
     }
 

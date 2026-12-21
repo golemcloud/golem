@@ -189,6 +189,7 @@ impl<Ctx: WorkerCtx> HostPollable for DurableWorkerCtx<Ctx> {
         // Only unclassify after the resource is really gone: reps are recycled by the
         // resource table, and a failed drop leaves the pollable live.
         self.state.p2_timer_deadlines.remove(&child_rep);
+        self.state.pollable_origins.remove(&child_rep);
 
         Ok(())
     }

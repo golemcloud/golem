@@ -22,6 +22,7 @@
 //! streams it again to the recorded remote address. When the address is not free, the socket
 //! becomes `Lost`, and every later operation fails with `connection-reset`.
 
+use crate::durable_host::io::recipe::PollableOrigin;
 use crate::wasi_oplog::sockets as wire;
 use wasmtime::component::Resource;
 
@@ -64,16 +65,16 @@ const P2_CONNECTION_LOST: ErrorCode = ErrorCode::ConnectionReset;
 /// The guest's incoming datagram stream. It has a native stream once the native socket holds the
 /// endpoint of the entry; a replayed `stream` returns it without one.
 pub(crate) struct DurableIncomingDatagramStream {
-    socket: u32,
-    native: Option<IncomingDatagramStream>,
+    pub(super) socket: u32,
+    pub(super) native: Option<IncomingDatagramStream>,
 }
 
 /// The guest's outgoing datagram stream; see [`DurableIncomingDatagramStream`].
 pub(crate) struct DurableOutgoingDatagramStream {
-    socket: u32,
-    native: Option<OutgoingDatagramStream>,
+    pub(super) socket: u32,
+    pub(super) native: Option<OutgoingDatagramStream>,
     /// The number of datagrams that the last `check-send`, live or replayed, permitted.
-    permit: u64,
+    pub(super) permit: u64,
 }
 
 /// Without a native stream the stream is ready at once: its next operation rebuilds the endpoint
@@ -602,7 +603,13 @@ impl<Ctx: WorkerCtx> HostUdpSocket for DurableWorkerCtx<Ctx> {
         value: u8,
     ) -> Result<(), SocketError> {
         self.observe_function_call("sockets::udp", "set_unicast_hop_limit");
-        HostUdpSocket::set_unicast_hop_limit(&mut self.as_wasi_view().sockets(), self_, value)
+        let rep = self_.rep();
+        HostUdpSocket::set_unicast_hop_limit(&mut self.as_wasi_view().sockets(), self_, value)?;
+        udp_entry(self, rep)
+            .map_err(SocketError::trap)?
+            .requested
+            .hop_limit = Some(value);
+        Ok(())
     }
 
     async fn receive_buffer_size(
@@ -619,7 +626,13 @@ impl<Ctx: WorkerCtx> HostUdpSocket for DurableWorkerCtx<Ctx> {
         value: u64,
     ) -> Result<(), SocketError> {
         self.observe_function_call("sockets::udp", "set_receive_buffer_size");
-        HostUdpSocket::set_receive_buffer_size(&mut self.as_wasi_view().sockets(), self_, value)
+        let rep = self_.rep();
+        HostUdpSocket::set_receive_buffer_size(&mut self.as_wasi_view().sockets(), self_, value)?;
+        udp_entry(self, rep)
+            .map_err(SocketError::trap)?
+            .requested
+            .receive_buffer_size = Some(value);
+        Ok(())
     }
 
     async fn send_buffer_size(&mut self, self_: Resource<UdpSocket>) -> Result<u64, SocketError> {
@@ -633,12 +646,23 @@ impl<Ctx: WorkerCtx> HostUdpSocket for DurableWorkerCtx<Ctx> {
         value: u64,
     ) -> Result<(), SocketError> {
         self.observe_function_call("sockets::udp", "set_send_buffer_size");
-        HostUdpSocket::set_send_buffer_size(&mut self.as_wasi_view().sockets(), self_, value)
+        let rep = self_.rep();
+        HostUdpSocket::set_send_buffer_size(&mut self.as_wasi_view().sockets(), self_, value)?;
+        udp_entry(self, rep)
+            .map_err(SocketError::trap)?
+            .requested
+            .send_buffer_size = Some(value);
+        Ok(())
     }
 
     fn subscribe(&mut self, self_: Resource<UdpSocket>) -> wasmtime::Result<Resource<Pollable>> {
         self.observe_function_call("sockets::udp", "subscribe");
-        HostUdpSocket::subscribe(&mut self.as_wasi_view().sockets(), self_)
+        let socket = self_.rep();
+        let pollable = HostUdpSocket::subscribe(&mut self.as_wasi_view().sockets(), self_)?;
+        self.state
+            .pollable_origins
+            .insert(pollable.rep(), PollableOrigin::UdpSocket(socket));
+        Ok(pollable)
     }
 
     fn drop(&mut self, rep: Resource<UdpSocket>) -> wasmtime::Result<()> {
@@ -729,11 +753,17 @@ impl<Ctx: WorkerCtx> HostIncomingDatagramStream for DurableWorkerCtx<Ctx> {
         self_: Resource<IncomingDatagramStream>,
     ) -> wasmtime::Result<Resource<Pollable>> {
         self.observe_function_call("sockets::udp", "subscribe");
-        wasmtime_wasi::p2::subscribe(
+        let stream = self_.rep();
+        let pollable = wasmtime_wasi::p2::subscribe(
             self.table(),
-            Resource::<DurableIncomingDatagramStream>::new_borrow(self_.rep()),
+            Resource::<DurableIncomingDatagramStream>::new_borrow(stream),
             None,
-        )
+        )?;
+        self.state.pollable_origins.insert(
+            pollable.rep(),
+            PollableOrigin::IncomingDatagramStream(stream),
+        );
+        Ok(pollable)
     }
 
     async fn drop(&mut self, rep: Resource<IncomingDatagramStream>) -> wasmtime::Result<()> {
@@ -887,11 +917,17 @@ impl<Ctx: WorkerCtx> HostOutgoingDatagramStream for DurableWorkerCtx<Ctx> {
         self_: Resource<OutgoingDatagramStream>,
     ) -> wasmtime::Result<Resource<Pollable>> {
         self.observe_function_call("sockets::udp", "subscribe");
-        wasmtime_wasi::p2::subscribe(
+        let stream = self_.rep();
+        let pollable = wasmtime_wasi::p2::subscribe(
             self.table(),
-            Resource::<DurableOutgoingDatagramStream>::new_borrow(self_.rep()),
+            Resource::<DurableOutgoingDatagramStream>::new_borrow(stream),
             None,
-        )
+        )?;
+        self.state.pollable_origins.insert(
+            pollable.rep(),
+            PollableOrigin::OutgoingDatagramStream(stream),
+        );
+        Ok(pollable)
     }
 
     async fn drop(&mut self, rep: Resource<OutgoingDatagramStream>) -> wasmtime::Result<()> {

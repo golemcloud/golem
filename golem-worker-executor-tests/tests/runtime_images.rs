@@ -16,10 +16,12 @@
 //! and the restore at a start in place of the guest's `load-snapshot`.
 
 use crate::Tracing;
+use crate::runtime_image_recipes::wasi::TcpPeer;
 use axum::Router;
 use axum::routing::post;
 use golem_api_grpc::proto::golem::worker::LogEvent;
 use golem_common::model::account::AccountId;
+use golem_common::model::agent::ParsedAgentKey;
 use golem_common::model::agent::{AgentConfigEntryDto, SnapshotKind};
 use golem_common::model::component::ComponentDto;
 use golem_common::model::oplog::{
@@ -27,11 +29,17 @@ use golem_common::model::oplog::{
     PublicSnapshotState, RuntimeImageBase, SnapshotState,
 };
 use golem_common::model::{AgentEvent, AgentStatus, OwnedAgentId};
+use golem_common::schema::{FromSchema, TypedSchemaValue};
 use golem_common::{agent_key, data_value};
 use golem_test_framework::dsl::{TestDsl, within};
 use golem_test_framework::local_http::LocalHttpServer;
 use golem_test_framework::oplog::OplogShape;
-use golem_worker_executor::services::golem_config::SnapshotPolicy;
+use golem_worker_executor::filesystem_snapshot_testing::{
+    TestFilesystemSnapshotStore, with_snapshot_store,
+};
+use golem_worker_executor::services::golem_config::{
+    FilesystemSnapshotUploadConfig, SnapshotPolicy,
+};
 use golem_worker_executor_test_utils::callers;
 use golem_worker_executor_test_utils::{
     LastUniqueId, PrecompiledComponent, Teardown, TestContext, TestExecutorOverrides,
@@ -59,6 +67,10 @@ inherit_test_dep!(
     #[tagged_as("gc_heap")]
     PrecompiledComponent
 );
+inherit_test_dep!(
+    #[tagged_as("host_api_tests")]
+    PrecompiledComponent
+);
 inherit_test_dep!(Tracing);
 
 /// How long a test waits for automatic snapshots and for snapshot recovery events.
@@ -70,6 +82,8 @@ const STATUS_TIMEOUT: Duration = Duration::from_secs(10);
 const EVERY_SECOND_INVOCATION: SnapshotPolicy = SnapshotPolicy::EveryNInvocation { count: 2 };
 /// The retry policy that the guest sets before an image.
 const IMAGE_POLICY: &str = "set-before-the-image";
+/// A snapshot after every invocation, so the last image holds every resource the agent keeps.
+const EVERY_INVOCATION: SnapshotPolicy = SnapshotPolicy::EveryNInvocation { count: 1 };
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -921,4 +935,215 @@ fn prepared_gc_heap_capacity(
         },
     );
     capacity_rx
+}
+
+/// A `HeldResources` agent of `host-api-tests` on an executor whose server default snapshot kind
+/// is the runtime image, with a snapshot after every invocation. The agent writes files, so its
+/// images need the filesystem snapshots in `store`.
+struct HeldResourcesFixture {
+    executor: TestWorkerExecutor,
+    component: ComponentDto,
+    agent_id: ParsedAgentKey,
+    worker_id: OwnedAgentId,
+    /// After a restart, the events of the agent and the image that the start must restore and
+    /// keep. The first invocation after the restart checks them.
+    recovery: Option<(UnboundedReceiver<LogEvent>, OplogIndex)>,
+}
+
+impl HeldResourcesFixture {
+    async fn start(
+        deps: &WorkerExecutorTestDependencies,
+        last_unique_id: &LastUniqueId,
+        host_api_tests: &PrecompiledComponent,
+        store: &TestFilesystemSnapshotStore,
+        name: &str,
+    ) -> anyhow::Result<Self> {
+        let context = TestContext::new(last_unique_id);
+        let executor = start_with_overrides(
+            deps,
+            &context,
+            TestExecutorOverrides {
+                filesystem_snapshot_store: Some((
+                    store.clone(),
+                    FilesystemSnapshotUploadConfig::default(),
+                )),
+                ..TestExecutorOverrides::configured(|config| {
+                    config.oplog.default_snapshotting = EVERY_INVOCATION;
+                    config.oplog.default_snapshot_kind = SnapshotKind::RuntimeImage;
+                })
+                .with_agent_sockets()
+            },
+        )
+        .await?;
+        let component = executor
+            .component_dep(&context.default_environment_id, host_api_tests)
+            .store()
+            .await?;
+        let agent_id = agent_key!("HeldResources", name);
+        let worker_id = executor
+            .start_agent(&component.id, agent_id.clone())
+            .await?;
+        Ok(Self {
+            executor,
+            component,
+            agent_id,
+            worker_id,
+            recovery: None,
+        })
+    }
+
+    /// Invokes `method`. The first invocation after a restart also checks that the start
+    /// restored the expected image and kept it.
+    async fn call<T: FromSchema>(
+        &mut self,
+        method: &str,
+        params: TypedSchemaValue,
+    ) -> anyhow::Result<T> {
+        let result = self
+            .executor
+            .invoke_and_await_agent(&self.component, &self.agent_id, method, params)
+            .await?;
+        if let Some((mut events, image)) = self.recovery.take() {
+            assert_eq!(
+                kept_recovery(&mut events).await,
+                image,
+                "the start restores the last image and keeps it"
+            );
+        }
+        result.into_typed::<T>()
+    }
+
+    /// Waits until the runtime image after the last finished invocation is confirmed, and gives
+    /// its index. A start restores only a confirmed image.
+    async fn image_after_last_invocation(&self) -> anyhow::Result<OplogIndex> {
+        let oplog = self
+            .executor
+            .wait_for_oplog(
+                &self.worker_id,
+                SNAPSHOT_TIMEOUT,
+                "the runtime image after the last invocation",
+                |oplog| {
+                    let finished = oplog.iter().rev().find_map(|entry| {
+                        matches!(entry.entry, PublicOplogEntry::AgentInvocationFinished(_))
+                            .then_some(entry.oplog_index)
+                    });
+                    let image = image_records(oplog).last().map(|(index, _)| *index);
+                    let confirmed = oplog.iter().rev().find_map(|entry| {
+                        matches!(entry.entry, PublicOplogEntry::SnapshotConfirmed(_))
+                            .then_some(entry.oplog_index)
+                    });
+                    matches!(
+                        (finished, image, confirmed),
+                        (Some(finished), Some(image), Some(confirmed))
+                            if image > finished && confirmed > image
+                    )
+                },
+            )
+            .await?;
+        Ok(image_records(&oplog).last().expect("an image exists").0)
+    }
+
+    /// Restarts the executor over the same storage and waits until the agent is idle. The next
+    /// invocation checks that the start restored the image at `image` and kept it.
+    async fn restart_from(self, image: OplogIndex) -> anyhow::Result<Self> {
+        let executor = self.executor.restart(Teardown::Drop).await?;
+        let events = executor.capture_output(&self.worker_id).await?;
+        executor.resume(&self.worker_id, false).await?;
+        executor
+            .wait_for_status(&self.worker_id, AgentStatus::Idle, STATUS_TIMEOUT)
+            .await?;
+        Ok(Self {
+            executor,
+            recovery: Some((events, image)),
+            ..self
+        })
+    }
+}
+
+/// An agent that keeps WASI resources restarts from its runtime image, and the restored resources
+/// behave as replay leaves them: the file stream reads on from its offset, the directory listing
+/// gives only its unread entry, the clock pollable is not due yet, and the TCP connection is lost,
+/// so its first write fails with `connection-reset`.
+#[test]
+#[timeout("120s")]
+#[tracing::instrument]
+async fn a_restart_restores_the_wasi_resources_an_agent_keeps_from_its_runtime_image(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    with_snapshot_store(|store| async move {
+        restores_the_wasi_resources(last_unique_id, deps, host_api_tests, &store).await
+    })
+    .await
+}
+
+async fn restores_the_wasi_resources(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    host_api_tests: &PrecompiledComponent,
+    store: &TestFilesystemSnapshotStore,
+) -> anyhow::Result<()> {
+    let tcp_peer = TcpPeer::start(false).await?;
+    let resetting_peer = TcpPeer::start(true).await?;
+    let mut fixture =
+        HeldResourcesFixture::start(deps, last_unique_id, host_api_tests, store, "wasi-restart")
+            .await?;
+    for (method, params) in [
+        (
+            "hold_files",
+            data_value!("held".to_string(), "0123456789".to_string(), 3u64),
+        ),
+        ("hold_tcp", data_value!(tcp_peer.port, resetting_peer.port)),
+        ("hold_timer", data_value!(600_000u64)),
+    ] {
+        let held: Result<(), String> = fixture.call(method, params).await?;
+        assert_eq!(held, Ok(()), "{method}");
+    }
+    let image = fixture.image_after_last_invocation().await?;
+
+    let mut fixture = fixture.restart_from(image).await?;
+
+    let read: Result<String, String> = fixture.call("read_held_input", data_value!(4u64)).await?;
+    assert_eq!(
+        read,
+        Ok("3456".to_string()),
+        "the file stream reads on from offset 3"
+    );
+    let entries: Result<Vec<String>, String> =
+        fixture.call("read_held_entries", data_value!()).await?;
+    let entries = entries.map_err(anyhow::Error::msg)?;
+    assert_eq!(
+        entries.len(),
+        1,
+        "the listing gives only its unread entry: {entries:?}"
+    );
+    assert!(
+        ["data.txt", "other.txt"].contains(&entries[0].as_str()),
+        "the unread entry is one of the directory's files: {entries:?}"
+    );
+    let ready: Vec<bool> = fixture.call("held_pollables_ready", data_value!()).await?;
+    assert_eq!(
+        ready.first(),
+        Some(&true),
+        "the pollable of the file stream is ready"
+    );
+    assert_eq!(
+        ready.last(),
+        Some(&false),
+        "the clock pollable is due in ten minutes, not now"
+    );
+    let written: Result<(), String> = fixture
+        .call("write_held_output", data_value!("x".to_string()))
+        .await?;
+    let error = written.expect_err("the restored TCP connection is lost");
+    assert_eq!(
+        error, "connection reset",
+        "the first write of a lost connection fails with connection-reset"
+    );
+    fixture
+        .executor
+        .check_oplog_is_queryable(&fixture.worker_id)
+        .await
 }
