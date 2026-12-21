@@ -22,9 +22,9 @@ use golem_common::model::{
     AgentFingerprint, AgentId, AgentMetadata, AgentStatusRecord, OwnedAgentId, ScanCursor,
     ShardEpoch,
 };
-use golem_common::read_only_lock;
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_worker_executor::model::ExecutionStatus;
+use golem_worker_executor::read_only_lock;
 use golem_worker_executor::services::oplog::retention::OplogRetention;
 use golem_worker_executor::services::oplog::{
     Oplog, OplogError, OplogLifecycleGuard, OplogReadError, OplogReadSource, OplogService,
@@ -265,6 +265,7 @@ impl OplogService for OplogFixtureService {
             .unwrap()
             .remove(&(id.agent_id, index));
         if let Some(gate) = gate {
+            tracing::debug!(agent_id = %id, %index, count, "Waiting at oplog service read gate");
             let _ = gate.entered_tx.send(());
             let _ = gate.release_rx.await;
         }

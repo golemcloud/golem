@@ -17,7 +17,6 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use futures::future::BoxFuture;
 use futures::{StreamExt, TryStreamExt};
-use golem_common::config::DbSqliteConfig;
 use golem_common::model::account::{AccountEmail, AccountId};
 use golem_common::model::agent::{AgentMode, OwnerKind};
 use golem_common::model::component::ComponentId;
@@ -31,6 +30,7 @@ use golem_common::model::{
 use golem_common::serialization::{DecodeError, serialize};
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_service_base::storage::blob::memory::InMemoryBlobStorage;
+use golem_service_support::config::DbSqliteConfig;
 use golem_test_framework::components::rdb::docker_postgres::DockerPostgresRdb;
 use golem_test_framework::dsl::within;
 use golem_worker_executor::services::golem_config::IndexedStoragePostgresConfig;

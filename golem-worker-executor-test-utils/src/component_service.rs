@@ -15,8 +15,6 @@
 use super::component_writer::LocalFileSystemComponentMetadata;
 use async_lock::{RwLock, Semaphore};
 use async_trait::async_trait;
-use golem_common::cache::SimpleCache;
-use golem_common::cache::{BackgroundEvictionMode, Cache, FullCacheEvictionMode};
 use golem_common::model::account::AccountId;
 use golem_common::model::application::ApplicationId;
 use golem_common::model::component::{ComponentId, ComponentRevision};
@@ -24,6 +22,8 @@ use golem_common::model::environment::EnvironmentId;
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_service_base::model::component::Component;
 use golem_service_base::service::compiled_component::CompiledComponentService;
+use golem_service_support::cache::SimpleCache;
+use golem_service_support::cache::{BackgroundEvictionMode, Cache, FullCacheEvictionMode};
 use golem_worker_executor::services::component::ComponentService;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};

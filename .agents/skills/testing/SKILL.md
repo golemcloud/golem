@@ -148,13 +148,10 @@ rg -n "pattern" tmp/test_output.txt
 
 Worker executor tests, integration tests, and CLI integration tests can depend on built WASM artifacts in `test-components/`. Generated `.wasm` files are generally not checked into the repository, so compiling the test components used by the selected tests is a separate prerequisite step before running the tests. The checked-in `concurrent-delivery-order` and `concurrent-runtime-events` WASMs are intentional minimal-fixture exceptions.
 
-Use this workflow:
-
-1. Identify which tagged `PrecompiledComponent` or test component files the selected tests require.
-2. Build only those components first by following their `AGENTS.md` and the targeted fixture build workflow.
-3. Only then run the Rust test command.
-
-Load the `modifying-test-components` skill for targeted rebuilds, or `rebuild-all-test-components` for a full rebuild.
+1. For a trusted test-r binary, use the [discovery example in CONTRIBUTING.md](../../../CONTRIBUTING.md#preparing-the-pull-request). Match the intended target, features, environment and filters. Discovery runs registration and generators, not fixture constructors or test bodies.
+2. If starting from a changed fixture, SDK or CLI template, first omit the test filter and pass the changed files to the planner via Git (`--base <local-ref>` for committed changes). Use the reverse candidates to choose tests, then generate a fresh filtered report per binary.
+3. Check that the intended cases appear. The report covers only declared dependencies. For missing declarations, ambiguous producers or a harness without discovery, inspect the test and its helpers before concluding that no build is needed.
+4. Use `modifying-test-components` for missing or stale fixtures. Then run the same selection without `--discover-to`. Reserve `rebuild-all-test-components` for a full rebuild.
 
 ## Timeouts
 

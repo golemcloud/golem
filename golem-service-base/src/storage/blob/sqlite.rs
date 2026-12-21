@@ -931,7 +931,7 @@ mod tests {
     use super::{LIST_DIR, LIST_ROOT_DIR, SqliteBlobStorage, list_page_sql};
     use crate::db::PoolApi;
     use crate::db::sqlite::SqlitePool;
-    use golem_common::config::DbSqliteConfig;
+    use golem_service_support::config::DbSqliteConfig;
     use test_r::test;
 
     /// Gives the plan of `sql` with the arguments of a listing, one detail per step.

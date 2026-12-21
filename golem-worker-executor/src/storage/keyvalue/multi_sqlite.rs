@@ -16,10 +16,13 @@ use crate::storage::keyvalue::sqlite::SqliteKeyValueStorage;
 use crate::storage::keyvalue::{
     KeyValueStorage, KeyValueStorageError, KeyValueStorageNamespace, run_expiry_sweep_loop,
 };
+use crate::storage::{MULTI_SQLITE_CACHED_DATABASES, MULTI_SQLITE_IDLE_DATABASE_TTL};
 use async_trait::async_trait;
 use bytes::Bytes;
-use golem_common::cache::{BackgroundEvictionMode, Cache, FullCacheEvictionMode, SimpleCache};
-use golem_common::config::DbSqliteConfig;
+use golem_service_support::cache::{
+    BackgroundEvictionMode, Cache, FullCacheEvictionMode, SimpleCache,
+};
+use golem_service_support::config::DbSqliteConfig;
 use std::fmt::{Debug, Formatter};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -45,10 +48,10 @@ impl MultiSqliteKeyValueStorage {
         }
         Self {
             cache: Cache::new(
-                Some(1024),
+                Some(MULTI_SQLITE_CACHED_DATABASES),
                 FullCacheEvictionMode::LeastRecentlyUsed(1),
                 BackgroundEvictionMode::OlderThan {
-                    ttl: Duration::from_secs(21600),
+                    ttl: MULTI_SQLITE_IDLE_DATABASE_TTL,
                     period: Duration::from_secs(60),
                 },
                 "multi-sqlite-kvs",
@@ -153,6 +156,7 @@ impl MultiSqliteKeyValueStorage {
             KeyValueStorageNamespace::Worker { owned_agent_id }
             | KeyValueStorageNamespace::AgentStatus { owned_agent_id, .. }
             | KeyValueStorageNamespace::AgentInvocationResultIndex { owned_agent_id, .. }
+            | KeyValueStorageNamespace::AgentWebhookAndPromiseIndex { owned_agent_id, .. }
             | KeyValueStorageNamespace::AgentStatusCheckpoint { owned_agent_id, .. }
             | KeyValueStorageNamespace::AgentDurableStreamSessionIndex { owned_agent_id, .. }
             | KeyValueStorageNamespace::AgentOplogRetention { owned_agent_id }

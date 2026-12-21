@@ -111,7 +111,7 @@ withScopeCard(scopeCard: base.ScopeCard | undefined): {class} {{ return new {cla
             "scopeCard",
             "withScopeCard",
         ]);
-        for method in &inner.agent_type.methods {
+        for (method, plan) in inner.agent_type.methods.iter().zip(&inner.plan.methods) {
             let member = naming.fresh(inner.to_js_ident(&method.name));
             let stream_alias = effect_stream_alias(&inner.agent_type.type_name.0);
             let args =
@@ -135,7 +135,7 @@ readonly {member} = (() => {{
   const withScopeCard = (scopeCard: base.ScopeCard | undefined) => (...args: [{args}]) => __await(scopeCard, ...args);
 "#
             ));
-            if method.uses_streams(&inner.agent_type.schema) {
+            if plan.uses_streams {
                 writer.write_line("return Object.assign(__call, { withScopeCard }); })();");
                 continue;
             }

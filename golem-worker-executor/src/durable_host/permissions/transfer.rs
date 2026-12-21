@@ -79,7 +79,9 @@ pub(super) fn require_agent_install_target(
     target: permissions_types::Holder,
 ) -> Result<AgentId, permissions_types::PermissionError> {
     match target {
-        permissions_types::Holder::Agent(target) => Ok(target.into()),
+        permissions_types::Holder::Agent(target) => {
+            Ok(golem_component_host::agent::decode_agent_id(target))
+        }
         permissions_types::Holder::Account(_) | permissions_types::Holder::App(_) => {
             Err(permissions_types::PermissionError::NotPermitted(
                 UNSUPPORTED_INSTALL_TARGET_ERROR.to_string(),

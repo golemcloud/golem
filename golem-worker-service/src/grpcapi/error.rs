@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use golem_api_grpc::proto::golem::worker::v1::AgentError;
-use golem_common::metrics::api::ApiErrorDetails;
+use golem_common::model::error::ApiErrorDetails;
 use std::fmt::{Debug, Formatter};
 
 pub struct WorkerTraceErrorKind<'a>(pub &'a AgentError);

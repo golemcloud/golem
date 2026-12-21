@@ -15,11 +15,10 @@
 use crate::mcp::agent_mcp_resource::{AgentMcpResource, ConstructorParam};
 use crate::mcp::invoke::build_constructor_parameters;
 use crate::mcp::invoke::constructor_param_extraction::extract_constructor_input_values;
-use crate::service::worker::{AgentBinding, WorkerService};
+use crate::service::worker::WorkerService;
 use base64::Engine;
 use golem_common::model::IdempotencyKey;
 use golem_common::model::agent::ParsedAgentKey;
-use golem_common::model::caller::Caller;
 use golem_common::schema::agent::OutputSchema;
 use golem_common::schema::graph::SchemaGraph;
 use golem_common::schema::multimodal::{
@@ -32,7 +31,6 @@ use golem_common::schema::schema_value::{
 };
 use golem_common::schema::unstructured::{UnstructuredOutput, decode_unstructured_output};
 use golem_schema::schema::render::json_value::to_json_value_redacted;
-use golem_service_base::model::auth::surface::Surface;
 use rmcp::ErrorData;
 use rmcp::model::{JsonObject, ReadResourceResult, ResourceContents};
 use std::sync::Arc;
@@ -90,57 +88,14 @@ pub async fn invoke_resource(
             ErrorData::internal_error(format!("Failed to encode method parameters: {error}"), None)
         })?;
 
-    let caller = Caller::anonymous();
-    let proto_caller: golem_api_grpc::proto::golem::component::Caller = caller.into();
-
-    let auth_ctx = golem_service_base::model::auth::AuthCtx::System;
-    let request_key =
-        golem_common::model::InvocationRequestKey::external(None, idempotency_key.as_ref());
-
-    let agent_output = async {
-        let (target, component, freshness_disposition) = worker_service
-            .bound_invocation_target(
-                mcp_resource.component_id,
-                &mcp_resource.agent_type_name,
-                Some(&constructor),
-                AgentBinding::Constructor,
-                &request_key,
-                &mcp_resource.method.name,
-                &auth_ctx,
-                Surface::Mcp,
-            )
-            .await?;
-        worker_service
-            .dispatch_agent_invocation(
-                &component,
-                &target,
-                Some(mcp_resource.method.name.clone()),
-                Some(golem_common::model::agent::AgentMethodInput::Native(
-                    golem_common::model::agent::NativeMethodInput::capture(
-                        proto_method_parameters,
-                        Vec::new(),
-                    )
-                    .map_err(crate::service::worker::WorkerServiceError::TypeChecker)?
-                    .0,
-                )),
-                golem_api_grpc::proto::golem::worker::AgentInvocationMode::Await as i32,
-                None,
-                request_key,
-                None,
-                None,
-                freshness_disposition,
-                Vec::new(),
-                component.environment_id,
-                component.account_id,
-                auth_ctx,
-                proto_caller,
-                None,
-                None,
-                None,
-                false,
-            )
-            .await
-    }
+    let agent_output = super::invoke_agent_method(
+        worker_service,
+        mcp_resource.component_id,
+        &constructor,
+        &mcp_resource.method.name,
+        proto_method_parameters,
+        idempotency_key.as_ref(),
+    )
     .await
     .map_err(|e| super::invocation_error("Failed to invoke worker for resource", e))?;
 

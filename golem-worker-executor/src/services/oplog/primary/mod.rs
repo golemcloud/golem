@@ -21,6 +21,7 @@ use crate::metrics::storage::{
     record_storage_objects_written,
 };
 use crate::model::ExecutionStatus;
+use crate::read_only_lock;
 use crate::services::oplog::reader::{
     OplogReadError, OplogReadSource, UnreadableOplog, checked_range_end, exact_from_source,
 };
@@ -50,7 +51,6 @@ use golem_common::model::{
     AgentFingerprint, AgentId, AgentMetadata, AgentStatusRecord, DurableStreamSessionStatus,
     OwnedAgentId, ScanCursor,
 };
-use golem_common::read_only_lock;
 use golem_common::retries::get_delay;
 use golem_common::serialization::{DecodeError, decode, serialize};
 use golem_service_base::error::worker_executor::WorkerExecutorError;

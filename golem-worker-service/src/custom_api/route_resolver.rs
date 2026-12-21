@@ -22,8 +22,6 @@ use crate::custom_api::{
 };
 use crate::ingress::TrustedIngress;
 use golem_common::SafeDisplay;
-use golem_common::cache::SimpleCache;
-use golem_common::cache::{BackgroundEvictionMode, Cache, FullCacheEvictionMode};
 use golem_common::model::domain_registration::Domain;
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::security_scheme::{SecuritySchemeId, SecuritySchemeLogin};
@@ -33,6 +31,8 @@ use golem_service_base::custom_api::{
     CompiledRoutes, CorsOptions, MountFileSource, OriginPattern, PathSegment, RouteMatch,
     RouteSecurity, SecuritySchemeDetails, pkce_authorization_path, pkce_token_path,
 };
+use golem_service_support::cache::SimpleCache;
+use golem_service_support::cache::{BackgroundEvictionMode, Cache, FullCacheEvictionMode};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};

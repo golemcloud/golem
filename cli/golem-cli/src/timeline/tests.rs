@@ -208,6 +208,7 @@ fn cancelled(index: u64, id: u128, actor: Option<u128>) -> (OplogIndex, PublicOp
         timestamp: timestamp(index),
         invocation_id: invocation(id),
         requester: actor.map(account),
+        removal_reason: None,
     });
     (at(index), entry)
 }
@@ -1435,7 +1436,7 @@ fn the_timeline_shows_the_recorded_waits_and_calls() {
         if let PublicOplogEntry::Start(params) = &mut entry {
             params.denial = denial.map(str::to_string);
         }
-        classify(&PublicOplogEntryAttribution::agent(), &entry).map(|(event, _)| event)
+        classify(&entry)
     };
     let wait = |function: &str| TimelineEvent::Wait {
         function: function.to_string(),

@@ -19,7 +19,7 @@ use golem_client::api::{
 use golem_common::model::account::AccountEmail;
 use golem_common::model::agent::{
     AgentMode, AgentTypeName, DeployedRegisteredAgentType, RegisteredAgentTypeImplementer,
-    Snapshotting, extraction::extract_component_metadata,
+    Snapshotting,
 };
 use golem_common::model::api::error_code;
 use golem_common::model::base64::Base64;
@@ -43,6 +43,7 @@ use golem_common::schema::{
     MetadataEnvelope, NamedField, OutputSchema, SchemaGraph, SchemaType, SchemaValue, SecretSpec,
 };
 use golem_common::{agent_key, data_value};
+use golem_component_host::extraction::extract_component_metadata;
 use golem_schema::Empty;
 use golem_service_base::clients::registry::RegistryService as _;
 use golem_service_base::storage::blob::fs::FileSystemBlobStorage;

@@ -54,11 +54,11 @@ use clap::{Parser, Subcommand};
 use golem_common::model::account::{AccountEmail, AccountId};
 use golem_common::model::auth::TokenSecret;
 use golem_common::model::plan::PlanId;
-use golem_common::tracing::directive::warn;
-use golem_common::tracing::{TracingConfig, init_tracing_returning_provider};
 use golem_service_base::service::initial_agent_files::InitialAgentFilesService;
 use golem_service_base::storage::blob::BlobStorage;
 use golem_service_base::storage::blob::fs::FileSystemBlobStorage;
+use golem_service_support::tracing::directive::warn;
+use golem_service_support::tracing::{TracingConfig, init_tracing_returning_provider};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
@@ -339,16 +339,16 @@ impl BenchmarkTestDependencies {
             |output| match output {
                 // `--otlp` is the deliberate act here, so exporting nothing unless a
                 // second variable is also set would just be surprising.
-                golem_common::tracing::Output::Otlp => {
-                    golem_common::tracing::filter::boxed::otlp_env_or("info")
+                golem_service_support::tracing::Output::Otlp => {
+                    golem_service_support::tracing::filter::boxed::otlp_env_or("info")
                 }
-                _ => golem_common::tracing::filter::boxed::env_with_directives(
+                _ => golem_service_support::tracing::filter::boxed::env_with_directives(
                     params
                         .default_log_level()
                         .parse()
                         .expect("Failed to parse log cli test log level"),
                     [
-                        golem_common::tracing::directive::default_deps(),
+                        golem_service_support::tracing::directive::default_deps(),
                         vec![warn("golem_client")],
                     ]
                     .concat(),

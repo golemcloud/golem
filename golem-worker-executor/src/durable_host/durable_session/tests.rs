@@ -5349,6 +5349,62 @@ async fn foreign_preparation_releases_local_owner_when_rpc_requests_retirement()
     retirement_from_foreign_rpc(true).await;
 }
 
+struct AttachedInput {
+    oplog: Arc<TestOplog>,
+    producer: Arc<DurableStreamStore>,
+    attempt_id: AttemptId,
+}
+
+async fn attach_local_input(local: &TestIdentity, handle: &DurableStreamHandle) -> AttachedInput {
+    let oplog = Arc::new(TestOplog::default());
+    let producer = DurableStreamStore::load(
+        oplog.clone(),
+        local.environment_id,
+        local.agent_id,
+        local.fingerprint,
+        None,
+    )
+    .await
+    .unwrap();
+    let attachment_id = AttachmentId::primary(
+        local.environment_id,
+        &local.agent_id,
+        &local.invocation.idempotency_key,
+    )
+    .unwrap();
+    let attempt_id = AttemptId::fresh();
+    let pending_invocation_oplog_index = append_prepared_pending(
+        &producer,
+        &oplog,
+        local,
+        attachment_id,
+        attempt_id,
+        handle,
+        SessionStreamRole::Input,
+    )
+    .await;
+    producer
+        .append_session_record(
+            None,
+            StreamSessionRecord::Attached(StreamSessionAttachedRecord {
+                format_version: DURABLE_STREAM_FORMAT_VERSION,
+                session_key: local.invocation.idempotency_key,
+                acceptance: oplog.session_acceptance(&local.invocation.idempotency_key),
+                attachment_id,
+                attempt_id,
+                epoch: 1,
+                pending_invocation_oplog_index,
+            }),
+        )
+        .await
+        .unwrap();
+    AttachedInput {
+        oplog,
+        producer,
+        attempt_id,
+    }
+}
+
 /// A foreign mapping prepared while this agent's oplog is already fenced must fail as a fence and
 /// leave the session unlocked.
 ///
@@ -5390,48 +5446,11 @@ async fn a_fenced_oplog_refuses_a_foreign_mapping_and_releases_the_session() {
         .unwrap()
         .value;
 
-    let oplog = Arc::new(TestOplog::default());
-    let producer = DurableStreamStore::load(
-        oplog.clone(),
-        local.environment_id,
-        local.agent_id,
-        local.fingerprint,
-        None,
-    )
-    .await
-    .unwrap();
-    let attachment_id = AttachmentId::primary(
-        local.environment_id,
-        &local.agent_id,
-        &local.invocation.idempotency_key,
-    )
-    .unwrap();
-    let attempt_id = AttemptId::fresh();
-    let pending_invocation_oplog_index = append_prepared_pending(
-        &producer,
-        &oplog,
-        &local,
-        attachment_id,
+    let AttachedInput {
+        oplog,
+        producer,
         attempt_id,
-        &handle,
-        SessionStreamRole::Input,
-    )
-    .await;
-    producer
-        .append_session_record(
-            None,
-            StreamSessionRecord::Attached(StreamSessionAttachedRecord {
-                format_version: DURABLE_STREAM_FORMAT_VERSION,
-                session_key: local.invocation.idempotency_key,
-                acceptance: oplog.session_acceptance(&local.invocation.idempotency_key),
-                attachment_id,
-                attempt_id,
-                epoch: 1,
-                pending_invocation_oplog_index,
-            }),
-        )
-        .await
-        .unwrap();
+    } = attach_local_input(&local, &handle).await;
     let streams = StreamSession::new(
         producer.clone(),
         oplog.clone(),
@@ -5521,48 +5540,11 @@ async fn retirement_from_foreign_rpc(prepare: bool) {
         .await
         .unwrap()
         .value;
-    let oplog = Arc::new(TestOplog::default());
-    let producer = DurableStreamStore::load(
-        oplog.clone(),
-        local.environment_id,
-        local.agent_id,
-        local.fingerprint,
-        None,
-    )
-    .await
-    .unwrap();
-    let attachment_id = AttachmentId::primary(
-        local.environment_id,
-        &local.agent_id,
-        &local.invocation.idempotency_key,
-    )
-    .unwrap();
-    let attempt_id = AttemptId::fresh();
-    let pending_invocation_oplog_index = append_prepared_pending(
-        &producer,
-        &oplog,
-        &local,
-        attachment_id,
+    let AttachedInput {
+        oplog,
+        producer,
         attempt_id,
-        &handle,
-        SessionStreamRole::Input,
-    )
-    .await;
-    producer
-        .append_session_record(
-            None,
-            StreamSessionRecord::Attached(StreamSessionAttachedRecord {
-                format_version: DURABLE_STREAM_FORMAT_VERSION,
-                session_key: local.invocation.idempotency_key,
-                acceptance: oplog.session_acceptance(&local.invocation.idempotency_key),
-                attachment_id,
-                attempt_id,
-                epoch: 1,
-                pending_invocation_oplog_index,
-            }),
-        )
-        .await
-        .unwrap();
+    } = attach_local_input(&local, &handle).await;
     let streams = StreamSession::new(
         producer.clone(),
         oplog.clone(),
