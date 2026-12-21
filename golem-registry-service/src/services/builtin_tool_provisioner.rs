@@ -422,13 +422,19 @@ pub async fn provision_descriptors(
             &auth,
         )
         .await?;
-        match components.get_deployed_component(component.id, &auth).await {
+        match components
+            .get_deployed_component(component.id, &AuthCtx::System)
+            .await
+        {
             Ok(deployed) if deployed.revision == component.revision => {}
             _ => {
                 if let Err(error) =
                     deploy(deployments, deployment_writes, environment.id, &auth).await
                 {
-                    match components.get_deployed_component(component.id, &auth).await {
+                    match components
+                        .get_deployed_component(component.id, &AuthCtx::System)
+                        .await
+                    {
                         Ok(deployed) if deployed.revision == component.revision => {}
                         _ => return Err(error),
                     }
@@ -444,7 +450,7 @@ pub async fn provision_descriptors(
         }
         let staged_component = &staged[descriptor.component_name];
         let component = components
-            .get_deployed_component(staged_component.id, &auth)
+            .get_deployed_component(staged_component.id, &AuthCtx::System)
             .await?;
         if component.revision != staged_component.revision {
             anyhow::bail!(
@@ -524,16 +530,16 @@ async fn get_or_create_application(
     auth: &AuthCtx,
 ) -> anyhow::Result<Application> {
     let name = ApplicationName(SYSTEM_APP_NAME.into());
-    match service.get_in_account(owner, &name, auth).await {
+    match service.get_in_account(owner, &name, &AuthCtx::System).await {
         Ok(value) => Ok(value),
         Err(ApplicationError::ApplicationByNameNotFound(_)) => match service
             .create(owner, ApplicationCreation { name: name.clone() }, auth)
             .await
         {
             Ok(value) => Ok(value),
-            Err(ApplicationError::ApplicationWithNameAlreadyExists) => {
-                Ok(service.get_in_account(owner, &name, auth).await?)
-            }
+            Err(ApplicationError::ApplicationWithNameAlreadyExists) => Ok(service
+                .get_in_account(owner, &name, &AuthCtx::System)
+                .await?),
             Err(error) => Err(error.into()),
         },
         Err(error) => Err(error.into()),
@@ -546,7 +552,10 @@ async fn get_or_create_environment(
     auth: &AuthCtx,
 ) -> anyhow::Result<Environment> {
     let name = EnvironmentName(SYSTEM_ENV_NAME.into());
-    match service.get_in_application(app, &name, auth).await {
+    match service
+        .get_in_application(app, &name, &AuthCtx::System)
+        .await
+    {
         Ok(value) => Ok(value),
         Err(EnvironmentError::EnvironmentByNameNotFound(_)) => match service
             .create(
@@ -563,9 +572,9 @@ async fn get_or_create_environment(
             .await
         {
             Ok(value) => Ok(value),
-            Err(EnvironmentError::EnvironmentWithNameAlreadyExists) => {
-                Ok(service.get_in_application(app, &name, auth).await?)
-            }
+            Err(EnvironmentError::EnvironmentWithNameAlreadyExists) => Ok(service
+                .get_in_application(app, &name, &AuthCtx::System)
+                .await?),
             Err(error) => Err(error.into()),
         },
         Err(error) => Err(error.into()),
@@ -646,7 +655,9 @@ async fn upload_component(
     {
         Ok(value) => Ok(value),
         Err(ComponentError::ComponentWithNameAlreadyExists(_)) => loop {
-            let existing = reads.get_staged_component_by_name(env, &name, auth).await?;
+            let existing = reads
+                .get_staged_component_by_name(env, &name, &AuthCtx::System)
+                .await?;
             let expected = golem_common::model::diff::Hash::new(blake3::hash(wasm_bytes));
             if existing.wasm_hash == expected
                 && component_has_intended_exports(&existing, &tools, &middlewares)
@@ -759,7 +770,9 @@ async fn deploy(
     env: EnvironmentId,
     auth: &AuthCtx,
 ) -> anyhow::Result<()> {
-    let plan = reads.get_current_deployment_plan(env, auth).await?;
+    let plan = reads
+        .get_current_deployment_plan(env, &AuthCtx::System)
+        .await?;
     writes
         .create_deployment(
             env,

@@ -10,16 +10,20 @@ use golem_common::model::tool_middleware_release::ToolMiddlewareRelease;
 use golem_common::model::tool_release::ToolRelease;
 use golem_registry_service::bootstrap::Services;
 use golem_registry_service::config::{
-    BuiltinArtifactsConfig, ComponentCompilationConfig, LoginConfig, RegistryServiceConfig,
+    BuiltinArtifactsConfig, BuiltinPluginsConfig, ComponentCompilationConfig, LoginConfig,
+    RegistryServiceConfig,
 };
+use golem_registry_service::repo::plugin::{DbPluginRepo, PluginRepo};
 use golem_registry_service::services::builtin_artifact::BuiltinArtifactResolver;
 use golem_registry_service::services::builtin_artifact::BuiltinArtifactShutdown;
+use golem_registry_service::services::builtin_plugin_provisioner::provision_builtin_plugins;
 use golem_registry_service::services::builtin_tool_provisioner::{
     BuiltinExportDescriptor, BuiltinExportKind, provision_descriptors,
 };
 use golem_registry_service::startup::{StartupPhase, StartupProgress};
 use golem_schema::Empty;
 use golem_service_base::config::BlobStorageConfig;
+use golem_service_base::db::sqlite::SqlitePool;
 use golem_service_base::model::auth::AuthCtx;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -477,6 +481,161 @@ async fn changed_component_creates_a_revision_without_repointing_the_old_release
         release_coordinate(&services, owner, second.export_name, second.release_version).await;
     assert_eq!(replayed.id, new_release.id);
     assert_eq!(component_source(&replayed), (component_id, new_revision));
+}
+
+/// The provisioner reads the application, the environment, the components and the deployment
+/// plan of the built-in owner with the system context, which writes no audit record. Its
+/// creates and deploys act as the built-in owner and write their records.
+#[test]
+#[timeout("120s")]
+async fn provisioning_writes_audit_records_for_its_changes_only() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let database = temp_dir.path().join("registry.db");
+    let config = RegistryServiceConfig {
+        db: DbConfig::Sqlite(DbSqliteConfig {
+            database: database.to_string_lossy().into_owned(),
+            max_connections: 4,
+            foreign_keys: true,
+        }),
+        login: LoginConfig::Disabled(Empty {}),
+        blob_storage: BlobStorageConfig::default_in_memory(),
+        component_compilation: ComponentCompilationConfig::Disabled(Empty {}),
+        ..Default::default()
+    };
+    let owner = config.initial_accounts["builtin_tool_owner"].id;
+    let mut join_set = JoinSet::new();
+    let services = Services::new_without_component_builtins(&config, &mut join_set)
+        .await
+        .unwrap();
+    let wasm = std::fs::read(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../test-components/",
+        "golem_it_tool_streaming_rust_provider_release.wasm"
+    ))
+    .expect("build the tool-streaming test component before running this test");
+    let artifacts = BTreeMap::from([("streaming", Arc::new(wasm))]);
+    let descriptor = BuiltinExportDescriptor {
+        component_name: "builtin-tool-streaming-test",
+        artifact_id: "streaming",
+        export_name: "streaming",
+        release_version: "1.0.0",
+        kind: BuiltinExportKind::Tool,
+    };
+
+    provision(
+        &services,
+        owner,
+        std::slice::from_ref(&descriptor),
+        &artifacts,
+    )
+    .await;
+
+    let database = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect(&format!("sqlite://{}", database.display()))
+        .await
+        .unwrap();
+    let operations: Vec<String> = sqlx::query_scalar("SELECT operation FROM audit_staging")
+        .fetch_all(&database)
+        .await
+        .unwrap();
+    for change in ["create-component", "deploy-environment"] {
+        assert!(
+            operations.iter().any(|operation| operation == change),
+            "{operations:?}"
+        );
+    }
+    assert!(
+        operations
+            .iter()
+            .all(|operation| !operation.starts_with("view-")),
+        "{operations:?}"
+    );
+}
+
+/// Each start provisions the built-in plugins again. When no plugin changed, the start reads
+/// what exists with the system context and creates nothing. It writes only the record of its
+/// deploy, which it attempts at every start.
+#[test]
+#[timeout("120s")]
+async fn a_start_with_no_changed_builtin_plugin_writes_only_its_deploy_record() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let database = temp_dir.path().join("registry.db");
+    let db = DbSqliteConfig {
+        database: database.to_string_lossy().into_owned(),
+        max_connections: 4,
+        foreign_keys: true,
+    };
+    let config = RegistryServiceConfig {
+        db: DbConfig::Sqlite(db.clone()),
+        login: LoginConfig::Disabled(Empty {}),
+        blob_storage: BlobStorageConfig::default_in_memory(),
+        component_compilation: ComponentCompilationConfig::Disabled(Empty {}),
+        ..Default::default()
+    };
+    let owner = config.initial_accounts["builtin_plugin_owner"].id;
+    let mut join_set = JoinSet::new();
+    let services = Services::new_without_component_builtins(&config, &mut join_set)
+        .await
+        .unwrap();
+    let plugin_repo: Arc<dyn PluginRepo> = Arc::new(DbPluginRepo::new(
+        SqlitePool::configured(&db).await.unwrap(),
+    ));
+    let cache = tempfile::tempdir().unwrap();
+    let artifact_resolver = BuiltinArtifactResolver::new(
+        &BuiltinArtifactsConfig {
+            cache_dir: Some(cache.path().to_path_buf()),
+            ..Default::default()
+        },
+        StartupProgress::default(),
+        BuiltinArtifactShutdown::never(),
+    )
+    .unwrap();
+    let start = async || {
+        provision_builtin_plugins(
+            &BuiltinPluginsConfig::Enabled(Empty {}),
+            &artifact_resolver,
+            &StartupProgress::default(),
+            owner,
+            &plugin_repo,
+            &services.auth_service,
+            &services.application_service,
+            &services.environment_service,
+            &services.component_service,
+            &services.component_write_service,
+            &services.deployment_service,
+            &services.deployment_write_service,
+            &services.plugin_registration_service,
+        )
+        .await
+        .unwrap();
+    };
+    let database = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect(&format!("sqlite://{}", database.display()))
+        .await
+        .unwrap();
+    let take_audit_operations = async || {
+        let operations: Vec<String> = sqlx::query_scalar("SELECT operation FROM audit_staging")
+            .fetch_all(&database)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM audit_staging")
+            .execute(&database)
+            .await
+            .unwrap();
+        operations
+    };
+
+    start().await;
+    assert!(
+        take_audit_operations()
+            .await
+            .contains(&"create-component".to_string())
+    );
+    start().await;
+
+    assert_eq!(take_audit_operations().await, ["deploy-environment"]);
 }
 
 #[test]
