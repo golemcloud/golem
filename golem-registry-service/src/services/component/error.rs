@@ -117,13 +117,6 @@ pub enum ComponentError {
     #[error("Tool '{0}' has no deployment config")]
     MissingToolDeploymentConfig(ToolName),
     #[error(
-        "Tool deployment metadata key '{key}' does not match definition root name '{definition_name}'"
-    )]
-    ToolDefinitionNameMismatch {
-        key: ToolName,
-        definition_name: String,
-    },
-    #[error(
         "Tool file with archive path '{archive_path}' not found in the uploaded archive (tool: {tool})"
     )]
     ToolFileNotFoundInArchive {
@@ -248,7 +241,6 @@ impl SafeDisplay for ComponentError {
             Self::ToolsRequireSupportedGuestExport { .. } => self.to_string(),
             Self::UndeclaredToolInDeploymentConfig(_) => self.to_string(),
             Self::MissingToolDeploymentConfig(_) => self.to_string(),
-            Self::ToolDefinitionNameMismatch { .. } => self.to_string(),
             Self::ToolFileNotFoundInArchive { .. } => self.to_string(),
             Self::ConflictingToolFileTarget { .. } => self.to_string(),
             Self::InvalidToolMiddlewareName { .. } => self.to_string(),

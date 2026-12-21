@@ -34,7 +34,7 @@ The services also bind gRPC and metrics listeners on ports that the operating sy
 | `[registry_service]` | Registry service: database, login, initial accounts and plans, domain registration, blob storage |
 | `[shard_manager]` | Shard manager: persistence |
 | `[worker_service]` | Worker service: listeners, session storage, ingress, blob storage |
-| `[worker_executor]` | Worker executor: key-value, indexed and scheduler storage, blob storage, memory, agent filesystems |
+| `[worker_executor]` | Worker executor: key-value, indexed and scheduler storage, blob storage, memory, actor filesystems |
 | `[component_compilation_service]` | Component compilation service: blob storage |
 
 `golem --dump-config-default-toml` prints the complete default configuration, followed by a commented example that keeps all state in Postgres and the blobs in S3. `golem --dump-config-default-env-var` prints the same as environment variables. The server sets the internal ports and hosts itself, and refuses a file that sets them. See [Configuration File](/v1.6/how-to-guides/common/golem-local-dev-server#configuration-file) for all rules.
@@ -199,7 +199,7 @@ cleanup_interval = "5m"
 The services create their schemas and tables at startup, so the database user must be able to create schemas in the database. To keep the password out of the file, set it with environment variables such as `GOLEM__REGISTRY_SERVICE__DB__CONFIG__PASSWORD`. The `data_dir` then holds only caches. The server runs without a volume, but then every start downloads the [built-in plugins and tools](#built-in-plugins-and-tools) again.
 
 <Callout type="warning">
-  Run exactly one server on one database, and deploy it stop-then-start. Two servers on the same database each run a shard manager in SQL mode, and the same agent can run twice. See [One shard manager](/v1.6/deploy/modes#one-shard-manager).
+  Run exactly one server on one database, and deploy it stop-then-start. Two servers on the same database each run a shard manager in SQL mode, and the same actor can run twice. See [One shard manager](/v1.6/deploy/modes#one-shard-manager).
 </Callout>
 
 ## Built-in plugins and tools
@@ -270,17 +270,17 @@ In the single node mode, the state is only as durable as the volume. With `GOLEM
 | `GOLEM_LITESTREAM_REPLICA_URL` | Where the replica is: `s3://<bucket>/<path>`, or `file:///<path>`. For an S3-compatible service, give the endpoint and the region in the query, for example `s3://my-bucket/litestream?endpoint=https://fly.storage.tigris.dev&region=auto`. The query applies to every database, and percent-encoded values work |
 | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` | The credentials of the replica's bucket. `LITESTREAM_ACCESS_KEY_ID` and `LITESTREAM_SECRET_ACCESS_KEY` work too |
 
-With Litestream, the worker executor keeps its key-value storage and its indexed storage in one SQLite database each, instead of one database per agent. The server then has a fixed set of six databases in the data directory: `registry.db`, `shard_manager.db`, `scheduler.db`, `gateway-sessions.db`, `key-value-storage.db` and `indexed-storage.db`. The replica of `<data_dir>/<name>.db` is `<replica_url>/<name>.db`. Deleting an agent deletes rows, which Litestream replicates like any other write. Before the server starts, the image restores each of the six databases that the data directory does not have from the replica. So after the loss of a volume, attach an empty volume and start the container again: it restores the state that Litestream had copied.
+With Litestream, the worker executor keeps its key-value storage and its indexed storage in one SQLite database each, instead of one database per actor. The server then has a fixed set of six databases in the data directory: `registry.db`, `shard_manager.db`, `scheduler.db`, `gateway-sessions.db`, `key-value-storage.db` and `indexed-storage.db`. The replica of `<data_dir>/<name>.db` is `<replica_url>/<name>.db`. Deleting an actor deletes rows, which Litestream replicates like any other write. Before the server starts, the image restores each of the six databases that the data directory does not have from the replica. So after the loss of a volume, attach an empty volume and start the container again: it restores the state that Litestream had copied.
 
-- **Turn Litestream on only for a new data directory.** With Litestream, the server does not read the databases per agent in `kv-store` that it writes without Litestream, so the agents of a data directory that started without Litestream are not visible after the switch.
+- **Turn Litestream on only for a new data directory.** With Litestream, the server does not read the databases per actor in `kv-store` that it writes without Litestream, so the actors of a data directory that started without Litestream are not visible after the switch.
 - **Do not set the worker executor's storage.** The image sets `worker_executor.key_value_storage` and `worker_executor.indexed_storage` itself, and takes the data directory from `GOLEM__DATA_DIR`: do not set them, or `data_dir`, in a `--config` file or in `GOLEM__` variables.
-- **One writer for all oplogs.** One SQLite database holds the oplogs of all agents, and SQLite writes one transaction at a time. That fits a single node; for heavier load, use [managed Postgres](#managed-postgres).
+- **One writer for all oplogs.** One SQLite database holds the oplogs of all actors, and SQLite writes one transaction at a time. That fits a single node; for heavier load, use [managed Postgres](#managed-postgres).
 - The replica can be in the bucket of the blobs, under its own path, such as `litestream`. Do not give it the path of a blob kind, such as `component_store`.
 
 #### Litestream limits
 
 - **One server only.** Exactly one container may write to a `GOLEM_LITESTREAM_REPLICA_URL`. Two containers that replicate to the same replica corrupt it. Litestream is backup and restore: it gives no high availability and no failover to a second server.
-- **Asynchronous replication.** Litestream copies the changes about once a second by default. When the container stops abruptly and its volume is lost, the newest writes, including oplog entries, can be lost. Agents then replay from a slightly earlier point of their oplog and can run side effects again. This is weaker than the durability of Postgres in the [managed Postgres](#managed-postgres) mode or in a [fixed cluster](/v1.6/deploy/cluster); use those for production durability.
+- **Asynchronous replication.** Litestream copies the changes about once a second by default. When the container stops abruptly and its volume is lost, the newest writes, including oplog entries, can be lost. Actors then replay from a slightly earlier point of their oplog and can run side effects again. This is weaker than the durability of Postgres in the [managed Postgres](#managed-postgres) mode or in a [fixed cluster](/v1.6/deploy/cluster); use those for production durability.
 - **Only the SQLite databases.** Litestream does not replicate blobs. Keep the blobs in S3, for example in [one bucket](/v1.6/operate/persistence#one-bucket-for-all-blobs), not in the local `blobs` directory of the data directory.
 - **Not the cache of the built-in plugins and tools.** Litestream does not replicate `builtin-artifacts`, so a restore onto a new volume downloads the [built-in plugins and tools](#built-in-plugins-and-tools) again, and that start needs HTTPS connections to GitHub.
 - **Restore fills in missing databases only.** At startup, the image restores only the databases that are missing from the data directory. A restart on a volume that still has its data restores nothing, and an older replica never overwrites newer local data.

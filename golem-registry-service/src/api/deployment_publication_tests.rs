@@ -26,7 +26,9 @@ use golem_common::model::deployment::DeploymentPlan;
 use golem_common::model::diff::Hashable;
 use golem_common::model::environment::{EnvironmentCreation, EnvironmentId, EnvironmentName};
 use golem_common::model::environment_tool_grant::EnvironmentToolGrantCreation;
-use golem_common::model::tool::{ToolDeploymentMetadata, ToolName, ToolProvisionConfig};
+use golem_common::model::tool::{
+    ToolDeclarationConfig, ToolDeploymentMetadata, ToolName, ToolProvisionConfig,
+};
 use golem_common::model::tool_release::{
     ToolReleaseByCoordinates, ToolReleaseLifecycle, ToolReleaseReference,
 };
@@ -96,10 +98,14 @@ async fn store_zeta_component(
         ToolName::try_from("zeta".to_string()).unwrap(),
         ToolDeploymentMetadata {
             definition: tool,
-            provision: ToolProvisionConfig::default(),
-            environment_binding: None,
-            component_bindings: BTreeMap::new(),
-            agent_bindings: BTreeMap::new(),
+            configuration: ToolDeclarationConfig {
+                tools: Default::default(),
+                provision: ToolProvisionConfig::default(),
+                binding: Default::default(),
+                initial_permissions: Default::default(),
+            },
+            components: Default::default(),
+            agents: Default::default(),
         },
     )]);
     let metadata = ComponentMetadata::from_parts_with_tools(

@@ -9,8 +9,6 @@ impl From<CompiledMcpToolExport> for golem_api_grpc::proto::golem::mcp::Compiled
         Self {
             mcp_name: value.mcp_name,
             description: value.description,
-            owner_component_id: value.owner_component_id.to_string(),
-            owner_component_name: value.owner_component_name.0,
             tool_name: value.tool_name.to_string(),
             command_path: value.command_path,
             mcp_root_name: value.mcp_root_name,
@@ -32,13 +30,6 @@ impl TryFrom<golem_api_grpc::proto::golem::mcp::CompiledMcpToolExport> for Compi
         Ok(Self {
             mcp_name: value.mcp_name,
             description: value.description,
-            owner_component_id: value
-                .owner_component_id
-                .parse()
-                .map_err(|e| format!("Invalid owner_component_id: {e}"))?,
-            owner_component_name: golem_common::model::component::ComponentName(
-                value.owner_component_name,
-            ),
             tool_name: value.tool_name.parse()?,
             command_path: value.command_path,
             mcp_root_name: value.mcp_root_name,

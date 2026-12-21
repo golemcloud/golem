@@ -6,13 +6,13 @@
 
 export const meta = {
   description:
-    "Founded in 2023, Golem Cloud builds the durable runtime for agents, their tools, and their artifacts — open source (BUSL‑1.1 → Apache‑2.0), for stateful, fault-tolerant AI agents and workflows.",
+    "Meet the team behind Golem, a cloud for reliable applications written by people and AI.",
 };
 
 export const hero = {
   eyebrow: "About",
   title: "Golem Cloud",
-  lead: "Golem makes durable agents the default — with the tools and artifacts they need. State survives crashes. Tools execute exactly once. Policies are runtime guarantees, not application code.",
+  lead: "We’re building a cloud for apps written by people and AI. Golem picks up interrupted work and enforces the limits you set on what each app can do.",
 };
 
 export interface Founder {

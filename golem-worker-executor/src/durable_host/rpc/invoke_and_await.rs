@@ -529,9 +529,8 @@ async fn materialize_input<U: Send + 'static, Ctx: WorkerCtx>(
     streams: &StreamSession,
     prepared: &PreparedRpcInvocation,
 ) -> anyhow::Result<crate::durable_host::durable_session::SessionValue> {
-    let caller_revision = with_import_access(accessor, |mut access| {
-        access.get().owner_component_metadata().revision
-    });
+    let caller_revision =
+        with_import_access(accessor, |mut access| access.get().component_revision());
     streams
         .materialize_agent_input(
             &prepared.input_value,

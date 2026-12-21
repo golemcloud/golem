@@ -199,7 +199,7 @@ mod retained_admission {
         parameters.agent_type_name = Some(AgentTypeName("test-agent".into()));
         parameters.constructor_parameters = Some(String::new());
         let metadata = AgentMetadata {
-            component_id: component.id,
+            component_id: Some(component.id),
             agent_type_name: parameters.agent_type_name.clone(),
             canonical_key: None,
             constructor_parameters: parameters.constructor_parameters.clone(),

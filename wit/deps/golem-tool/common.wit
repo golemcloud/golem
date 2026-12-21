@@ -181,6 +181,7 @@ interface common {
     %result:     option<result-spec>,
     errors:      list<error-case>,
     annotations: option<command-annotations>,
+    prompt-hint: option<string>,
   }
 
   /// Behavioral hints surfaced to MCP and other LLM-facing

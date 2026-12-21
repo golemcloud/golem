@@ -17,6 +17,7 @@ use super::{
     IndexedStorageNamespace, ScanResume,
 };
 use crate::storage::indexed::sqlite::SqliteIndexedStorage;
+use crate::storage::{MULTI_SQLITE_CACHED_DATABASES, MULTI_SQLITE_IDLE_DATABASE_TTL};
 use async_trait::async_trait;
 use bytes::Bytes;
 use golem_common::model::{OwnedAgentId, ShardEpoch};
@@ -216,6 +217,12 @@ type Epochs = Vec<(String, String, i64)>;
 enum Access {
     Create,
     Read,
+    /// A read that visits many databases once: the enumeration of `scan_stable`, which both the
+    /// oplog sweep and agent listing use, and `inspect_last_id`, which the sweep uses to inspect
+    /// each agent. A cached pool is used as for `Read`, but a pool that this read opens is closed
+    /// after it and is not cached, so that visiting many cold files does not evict the pools of
+    /// active agents. The cost is that each visit of a cold file opens it again.
+    Scan,
     Move,
     PlainDelete,
     ArchiveClaim {
@@ -249,7 +256,7 @@ enum Access {
 
 impl Access {
     fn exclusive(&self) -> bool {
-        !matches!(self, Self::Create | Self::Read | Self::Move)
+        !matches!(self, Self::Create | Self::Read | Self::Scan | Self::Move)
     }
 
     fn reclaims(&self) -> bool {
@@ -316,7 +323,7 @@ impl Access {
                     "source index is missing, empty, gapped, or has an unexpected tip".into(),
                 ));
             }
-            Self::Read | Self::Create | Self::PlainDelete => {
+            Self::Read | Self::Scan | Self::Create | Self::PlainDelete => {
                 return Ok(());
             }
         };
@@ -380,10 +387,10 @@ impl MultiSqliteIndexedStorage {
         let root = Arc::new(DatabaseRoot {
             epochs: OnceCell::new(),
             cache: Cache::new(
-                Some(1024),
+                Some(MULTI_SQLITE_CACHED_DATABASES),
                 FullCacheEvictionMode::LeastRecentlyUsed(1),
                 BackgroundEvictionMode::OlderThan {
-                    ttl: Duration::from_secs(21600),
+                    ttl: MULTI_SQLITE_IDLE_DATABASE_TTL,
                     period: Duration::from_secs(60),
                 },
                 "multi-sqlite-indexed",
@@ -621,6 +628,22 @@ impl MultiSqliteIndexedStorage {
         F: FnOnce(Arc<ManagedStorage>) -> Fut + Send + 'static,
         Fut: Future<Output = Result<T, IndexedStorageError>> + Send + 'static,
     {
+        self.with_existing_as(db, Access::Read, operation).await
+    }
+
+    /// Uses the cached pool of an existing database, or opens one with `access`, which is
+    /// `Read` or `Scan`.
+    async fn with_existing_as<T, F, Fut>(
+        &self,
+        db: String,
+        access: Access,
+        operation: F,
+    ) -> Result<Option<T>, IndexedStorageError>
+    where
+        T: Send + 'static,
+        F: FnOnce(Arc<ManagedStorage>) -> Fut + Send + 'static,
+        Fut: Future<Output = Result<T, IndexedStorageError>> + Send + 'static,
+    {
         let file = FileLifetime::get(self.root.root_dir.join(&db));
         let lease = file.gate.clone().read_owned().await;
         // Cancellation after admission can abandon pooled I/O. Publish uncertainty before
@@ -642,7 +665,7 @@ impl MultiSqliteIndexedStorage {
         completion.complete = true;
         drop(completion);
         drop(lease);
-        self.with_access(db, Access::Read, operation).await
+        self.with_access(db, access, operation).await
     }
 
     async fn with_access<T, F, Fut>(
@@ -761,10 +784,13 @@ impl MultiSqliteIndexedStorage {
                         if created {
                             root.invalidate_creation(&db).await;
                         }
-                        let storage = root
-                            .cache
-                            .get_or_insert_simple(&db, async || Ok(storage))
-                            .await?;
+                        let storage = if matches!(access, Access::Scan) {
+                            storage
+                        } else {
+                            root.cache
+                                .get_or_insert_simple(&db, async || Ok(storage))
+                                .await?
+                        };
                         authority_transfer = false;
                         storage
                     }
@@ -1111,7 +1137,7 @@ impl IndexedStorage for MultiSqliteIndexedStorage {
             let ns = namespace.clone();
             let prefix = prefix.map(str::to_string);
             let chunk = self
-                .with_existing(file.clone(), move |s| async move {
+                .with_existing_as(file.clone(), Access::Scan, move |s| async move {
                     let mut keys = Vec::new();
                     let mut within = None;
                     loop {
@@ -1358,6 +1384,24 @@ impl IndexedStorage for MultiSqliteIndexedStorage {
         .map(Option::flatten)
     }
 
+    async fn inspect_last_id(
+        &self,
+        svc_name: &'static str,
+        api_name: &'static str,
+        entity_name: &'static str,
+        namespace: IndexedStorageNamespace,
+        key: &str,
+    ) -> Result<Option<u64>, IndexedStorageError> {
+        let db = Self::namespace_to_db(&namespace);
+        let key = key.to_string();
+        self.with_existing_as(db, Access::Scan, move |s| async move {
+            s.last_id(svc_name, api_name, entity_name, namespace, &key)
+                .await
+        })
+        .await
+        .map(Option::flatten)
+    }
+
     async fn closest(
         &self,
         svc_name: &'static str,
@@ -1429,6 +1473,26 @@ impl IndexedStorage for MultiSqliteIndexedStorage {
         })
         .await
         .map(|value| value.unwrap_or(true))
+    }
+}
+
+#[cfg(test)]
+impl MultiSqliteIndexedStorage {
+    /// Whether the cache holds the pool of the database of `namespace`.
+    pub(crate) async fn is_cached(&self, namespace: &IndexedStorageNamespace) -> bool {
+        self.root
+            .cache
+            .get(&Self::namespace_to_db(namespace))
+            .await
+            .is_some()
+    }
+
+    /// Removes the pool of the database of `namespace` from the cache, as an idle eviction does.
+    pub(crate) async fn evict_cached(&self, namespace: &IndexedStorageNamespace) {
+        self.root
+            .cache
+            .remove(&Self::namespace_to_db(namespace))
+            .await;
     }
 }
 

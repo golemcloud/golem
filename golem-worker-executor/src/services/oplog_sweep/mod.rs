@@ -736,7 +736,7 @@ impl OplogSweeper {
 
         let current = match route
             .source
-            .get_last_index(&owned_agent_id, AgentMode::Ephemeral)
+            .inspect_last_index(&owned_agent_id, AgentMode::Ephemeral)
             .await
         {
             Ok(current) => current,

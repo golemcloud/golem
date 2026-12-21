@@ -39,6 +39,54 @@ impl MemoryAccounting {
             .await
     }
 
+    /// Runs [`Self::reconcile`] on an owned task that the runtime append fence of the calling
+    /// Store tracks.
+    ///
+    /// Replaying accessor futures reconcile when they publish the replay tail, and recovery
+    /// reconciles while it holds the Store. The commit mutex of a tracker generation is fair:
+    /// queued on it directly, an accessor future can be granted the mutex while the Store
+    /// holder that blocks its event loop waits for the same mutex. The owned task always runs
+    /// to completion, also when the caller is cancelled. It can therefore outlive its Store,
+    /// so it holds a registration of `append_tasks`: the next Store and a revert seal that
+    /// fence and wait for the task before they read the oplog tip, and a late absolute
+    /// baseline cannot replace the baseline of the history after it. The task runs on the
+    /// metadata tracker of `owner_tasks`, which the owner joins before it stops its state actors.
+    pub(super) async fn reconcile_on_owned_task(
+        self: &Arc<Self>,
+        owner_tasks: &tasks::WorkerTasks,
+        append_tasks: &tasks::RuntimeAppendTasks,
+        tracker: &LinearMemoryTracker,
+        reset: bool,
+        enqueue: impl FnOnce(u64) -> tokio::sync::oneshot::Receiver<Result<(), WorkerExecutorError>>
+        + Send
+        + 'static,
+    ) -> Result<(), WorkerExecutorError> {
+        let recording = append_tasks
+            .register()
+            .ok_or(WorkerExecutorError::Interrupted {
+                kind: InterruptKind::Restart,
+            })?;
+        let accounting = self.clone();
+        let tracker = tracker.clone();
+        let reconcile = owner_tasks
+            .spawn_metadata(async move {
+                let _recording = recording;
+                accounting.reconcile(&tracker, reset, enqueue).await
+            })
+            .map_err(|_| WorkerExecutorError::Interrupted {
+                kind: InterruptKind::Restart,
+            })?;
+        match reconcile.await {
+            Ok(result) => result,
+            Err(join_error) => match join_error.try_into_panic() {
+                Ok(panic_payload) => std::panic::resume_unwind(panic_payload),
+                Err(join_error) => Err(WorkerExecutorError::runtime(format!(
+                    "memory reconciliation task was cancelled: {join_error}"
+                ))),
+            },
+        }
+    }
+
     pub(super) async fn finalize_instantiation(
         &self,
         tracker: &LinearMemoryTracker,
@@ -240,6 +288,9 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         if self.is_host_primary() {
             return startup_component_requirement(component_id, current_revision, 0, 0, 0);
         }
+        let Some(component_id) = component_id else {
+            return startup_component_requirement(None, current_revision, 0, 0, 0);
+        };
         let current_size = metadata.last_known_status.component_size;
 
         // Mirror create_instance. Deterministically rejected assisted heads are failed without
@@ -257,7 +308,10 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 component_id,
                 current_revision,
                 current_size,
-                current.metadata.initial_linear_memory_bytes(),
+                current
+                    .as_ref()
+                    .map(|component| component.metadata.initial_linear_memory_bytes())
+                    .unwrap_or(0),
                 canonical_bytes,
             );
         }
@@ -280,7 +334,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             match classify_target_charge(&result) {
                 TargetChargeAction::ChargeTarget(charge) => {
                     return StartupComponentChargeRequirement {
-                        component_id,
+                        component_id: Some(component_id),
                         component_revision,
                         module_bytes: charge.module_bytes,
                         startup_linear_memory_bytes: charge.initial_linear_memory_bytes,
@@ -299,7 +353,10 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                         component_id,
                         current_revision,
                         current_size,
-                        current.metadata.initial_linear_memory_bytes(),
+                        current
+                            .as_ref()
+                            .map(|component| component.metadata.initial_linear_memory_bytes())
+                            .unwrap_or(0),
                         canonical_bytes,
                     );
                 }
@@ -335,7 +392,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         }
         let metadata = self.get_latest_worker_metadata().await;
         Some((
-            metadata.component_id,
+            metadata.component_id?,
             metadata.last_known_status.component_revision,
             metadata.last_known_status.component_size,
         ))
@@ -544,13 +601,41 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     /// Re-checks the eviction classification under the worker lifecycle lock to avoid
     /// races. Returns `true` if the worker was actually stopped.
     pub async fn stop_if_evictable(self: &Arc<Self>, target_class: EvictionClass) -> bool {
-        self.stop_if_evictable_with_outcome(
-            target_class,
-            None,
-            UnloadRequest::ordinary(UnloadReason::MemoryPressure),
-        )
-        .await
-            != EvictionStopOutcome::Ineligible
+        let worker = self.clone();
+        // Admission can be cancelled while the victim is fenced or stopping. Keep the
+        // transaction outside the victim's tasks, but join it before executor shutdown finishes.
+        let Some(eviction) =
+            self.active_agents()
+                .invocation_loops()
+                .spawn_transaction(async move {
+                    let outcome = worker
+                        .stop_if_evictable_with_outcome(
+                            target_class,
+                            None,
+                            UnloadRequest::ordinary(UnloadReason::MemoryPressure),
+                        )
+                        .await;
+                    if outcome != EvictionStopOutcome::Ineligible {
+                        debug!(
+                            agent_id = %worker.owned_agent_id,
+                            ?target_class,
+                            "Stopped worker to free up memory"
+                        );
+                        crate::metrics::workers::record_worker_eviction(match target_class {
+                            EvictionClass::LoadedIdle => "LoadedIdle",
+                            EvictionClass::WarmRunnable => "WarmRunnable",
+                        });
+                    }
+                    outcome
+                })
+        else {
+            return false;
+        };
+        match eviction.await {
+            Ok(outcome) => outcome != EvictionStopOutcome::Ineligible,
+            Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+            Err(error) => panic!("Memory eviction task was cancelled: {error}"),
+        }
     }
     pub(crate) async fn stop_if_evictable_with_outcome(
         self: &Arc<Self>,
@@ -697,17 +782,25 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         }
     }
     /// Orders the baseline before subsequent growth and joins its generation's storage barrier.
+    /// See [`MemoryAccounting::reconcile_on_owned_task`] for why it runs on an owned task.
     pub(crate) async fn reconcile_memory_accounting(
         self: &Arc<Self>,
         tracker: &LinearMemoryTracker,
         reset: bool,
     ) -> Result<(), WorkerExecutorError> {
+        let worker = self.clone();
         self.memory_accounting
-            .reconcile(tracker, reset, |bytes| {
-                let mut growth = self.memory_growth.lock().unwrap();
-                *growth = Arc::new(PendingMemoryGrowth::default());
-                self.state_actor.reconcile_memory(self.clone(), bytes)
-            })
+            .reconcile_on_owned_task(
+                &self.tasks,
+                &self.runtime_append_tasks(),
+                tracker,
+                reset,
+                move |bytes| {
+                    let mut growth = worker.memory_growth.lock().unwrap();
+                    *growth = Arc::new(PendingMemoryGrowth::default());
+                    worker.state_actor.reconcile_memory(worker.clone(), bytes)
+                },
+            )
             .await
     }
 
@@ -853,14 +946,14 @@ pub(in crate::worker) fn classify_target_charge(
 }
 
 pub(in crate::worker) fn startup_component_requirement(
-    component_id: ComponentId,
+    component_id: impl Into<Option<ComponentId>>,
     component_revision: ComponentRevision,
     module_bytes: u64,
     initial_linear_memory_bytes: u64,
     canonical_linear_memory_bytes: u64,
 ) -> StartupComponentChargeRequirement {
     StartupComponentChargeRequirement {
-        component_id,
+        component_id: component_id.into(),
         component_revision,
         module_bytes,
         startup_linear_memory_bytes: canonical_linear_memory_bytes,

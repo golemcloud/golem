@@ -503,6 +503,7 @@ sealed trait JsCommandBody extends js.Object {
   def result: js.UndefOr[JsResultSpec]              = js.native
   def errors: js.Array[JsErrorCase]                 = js.native
   def annotations: js.UndefOr[JsCommandAnnotations] = js.native
+  def promptHint: js.UndefOr[String]                = js.native
 }
 object JsCommandBody {
   def apply(
@@ -515,7 +516,8 @@ object JsCommandBody {
     stderr: js.UndefOr[JsStreamSpec],
     result: js.UndefOr[JsResultSpec],
     errors: js.Array[JsErrorCase],
-    annotations: js.UndefOr[JsCommandAnnotations]
+    annotations: js.UndefOr[JsCommandAnnotations],
+    promptHint: js.UndefOr[String] = js.undefined
   ): JsCommandBody = {
     val o = js.Dynamic.literal(
       "positionals" -> positionals,
@@ -529,6 +531,7 @@ object JsCommandBody {
     stderr.foreach(v => o.updateDynamic("stderr")(v))
     result.foreach(v => o.updateDynamic("result")(v))
     annotations.foreach(v => o.updateDynamic("annotations")(v))
+    promptHint.foreach(v => o.updateDynamic("promptHint")(v))
     o.asInstanceOf[JsCommandBody]
   }
 }

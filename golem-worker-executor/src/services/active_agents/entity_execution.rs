@@ -286,7 +286,7 @@ impl<Ctx: WorkerCtx> ActiveAgent<Ctx> {
     pub fn entity_instance_host(
         &self,
         activation: &EntityActivation,
-        owner_component_metadata: Arc<golem_service_base::model::component::Component>,
+        owner_component_metadata: Option<Arc<golem_service_base::model::component::Component>>,
     ) -> Result<InstanceHost<Ctx>, WorkerExecutorError> {
         let entity = activation.entity();
         let slot = self.entity_slot(&entity);
@@ -304,7 +304,7 @@ impl<Ctx: WorkerCtx> ActiveAgent<Ctx> {
         parent: OwnerInvocationId,
         caller: Caller,
         scope: EntityInvocationScope,
-        owner_component_metadata: Arc<golem_service_base::model::component::Component>,
+        owner_component_metadata: Option<Arc<golem_service_base::model::component::Component>>,
         mode: EntityCallMode,
         invoke: F,
         finalize: Finalize,
@@ -358,7 +358,7 @@ impl<Ctx: WorkerCtx> ActiveAgent<Ctx> {
     pub(crate) fn start_registered_entity_invocation<R, F, Finalize, Finalized>(
         &self,
         scope: EntityInvocationScope,
-        owner_component_metadata: Arc<golem_service_base::model::component::Component>,
+        owner_component_metadata: Option<Arc<golem_service_base::model::component::Component>>,
         mode: EntityCallMode,
         graph_registration: OwnerInvocationRegistration,
         invoke: F,

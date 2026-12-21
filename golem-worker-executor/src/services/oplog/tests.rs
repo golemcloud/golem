@@ -72,7 +72,7 @@ macro_rules! create_oplog_entry {
      $memory_size:expr, $plugins:expr, $config:expr, $instance_id:expr $(,)?) => {
         OplogEntry::create(Box::new(golem_common::model::oplog::CreateParameters {
             standalone_tool: None,
-            component_id: ComponentId(Uuid::from_u128(1)),
+            component_id: Some(ComponentId(Uuid::from_u128(1))),
             agent_type_name: None,
             canonical_key: None,
             agent_id: $agent_id,
@@ -318,7 +318,7 @@ pub(crate) fn make_agent_metadata(
 ) -> AgentMetadata {
     AgentMetadata {
         standalone_tool: None,
-        component_id: ComponentId(Uuid::from_u128(1)),
+        component_id: Some(ComponentId(Uuid::from_u128(1))),
         agent_type_name: None,
         canonical_key: None,
         agent_id,
@@ -9363,7 +9363,7 @@ async fn read_initial_from_archive_impl(use_blob: bool) {
             standalone_tool: None,
             owner_kind: OwnerKind::ComponentAgent,
             agent_id: AgentId::from_parts(7, 41),
-            component_id: create_component_id,
+            component_id: Some(create_component_id),
             agent_type_name: None,
             canonical_key: None,
             agent_mode: AgentMode::Durable,
@@ -9531,7 +9531,7 @@ async fn ephemeral_read_initial_from_archive_impl(use_blob: bool) {
             standalone_tool: None,
             owner_kind: OwnerKind::ComponentAgent,
             agent_id: AgentId::from_parts(7, 41),
-            component_id: create_component_id,
+            component_id: Some(create_component_id),
             agent_type_name: None,
             canonical_key: None,
             agent_mode: AgentMode::Ephemeral,
@@ -16388,7 +16388,7 @@ async fn a_fork_target_handle_is_not_reused_by_the_owners_first_open(_tracing: &
     let create_entry = OplogEntry::create(Box::new(golem_common::model::oplog::CreateParameters {
         standalone_tool: None,
         agent_id,
-        component_id: ComponentId(Uuid::from_u128(1)),
+        component_id: Some(ComponentId(Uuid::from_u128(1))),
         agent_type_name: None,
         canonical_key: None,
         owner_kind: golem_common::model::agent::OwnerKind::ComponentAgent,
@@ -16584,7 +16584,7 @@ async fn a_stale_create_of_an_oplog_the_owner_already_created_is_fenced_not_fata
         OplogEntry::create(Box::new(golem_common::model::oplog::CreateParameters {
             standalone_tool: None,
             agent_id,
-            component_id: ComponentId(Uuid::from_u128(1)),
+            component_id: Some(ComponentId(Uuid::from_u128(1))),
             agent_type_name: None,
             canonical_key: None,
             owner_kind: golem_common::model::agent::OwnerKind::ComponentAgent,

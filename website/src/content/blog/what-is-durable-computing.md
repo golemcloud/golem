@@ -1,5 +1,6 @@
 ---
 title: "What Is Durable Computing?"
+description: "Learn how durable programs recover from failure, how long recovery takes and what happens when an operation runs more than once."
 date: "2023-08-08"
 # date sourced from site-deploy timestamp "Tue Aug 08 2023" embedded in first wayback snapshot of post (web.archive.org/web/20230811123355/https://www.golem.cloud/post/what-is-durable-computing); post present in earliest blog index snapshot 20230811 (deploy Aug 8 2023)
 author: "John A. De Goes"

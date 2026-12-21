@@ -1,5 +1,6 @@
 ---
 title: "Golem 1.5 features — Part 2: Webhooks"
+description: "Create a webhook in Golem 1.5 and see how an external service calls it to deliver a result back to an application."
 date: "2026-04-10T00:00:00Z"
 author: "Daniel Vigovszky"
 tags: ["Product Updates", "Engineering Articles"]

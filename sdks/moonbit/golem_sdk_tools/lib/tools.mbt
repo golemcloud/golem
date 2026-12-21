@@ -127,6 +127,7 @@ pub(all) struct ToolCommandInfo {
   constraints : Array[ToolConstraintInfo]
   examples : Array[ToolExample]
   description : String
+  prompt_hint : String?
   is_root : Bool
   http : ToolHttpInfo?
 }
@@ -1344,9 +1345,7 @@ fn parse_command(
         })
       }
       Some((Some("derive"), "example")) | None => ()
-      Some((Some("derive"), n)) if n == "prompt_hint" ||
-        n == "endpoint" ||
-        n == "read_only" => ()
+      Some((Some("derive"), n)) if n == "endpoint" || n == "read_only" => ()
       _ => ()
     }
   }
@@ -1489,6 +1488,7 @@ fn parse_command(
     constraints,
     examples,
     description: tool_doc(decl.doc),
+    prompt_hint: extract_prompt_hint(decl.attrs),
     is_root: name == tool_name,
     http: parse_tool_http(decl.attrs),
   }
@@ -1537,6 +1537,12 @@ pub fn parse_tools(
               )
             Some((Some("derive"), "error")) =>
               tool_fail("#derive.error must annotate an error case")
+            Some((Some("derive"), "prompt_hint")) =>
+              if decl.attrs.any(attr => tool_props(attr) is Some(_)) {
+                tool_fail(
+                  "#derive.prompt_hint must annotate a tool command body, not a tool struct",
+                )
+              }
             Some((Some("derive"), "example")) =>
               if !decl.attrs.any(attr => tool_props(attr) is Some(_)) {
                 tool_fail(

@@ -3,9 +3,9 @@ import { Tabs } from "@/components/tabs"
 
 # External Durable Streams
 
-The guest SDKs can read and write services implementing the [Durable Streams protocol](https://github.com/durable-streams/durable-streams). Golem owns HTTP transport, authentication, and durable host-call recording; your agent owns checkpoints, producer identity, sequence progress, buffering, and retry policy.
+The guest SDKs can read and write services implementing the [Durable Streams protocol](https://github.com/durable-streams/durable-streams). Golem owns HTTP transport, authentication, and durable host-call recording; your actor owns checkpoints, producer identity, sequence progress, buffering, and retry policy.
 
-This page covers streams hosted outside the agent invocation protocol. For operating method input/output stream sessions exposed by Golem, see [Operating Durable Stream Sessions](/v1.6/operate/durable_streams).
+This page covers streams hosted outside the actor invocation protocol. For operating method input/output stream sessions exposed by Golem, see [Operating Durable Stream Sessions](/v1.6/operate/durable_streams).
 
 ## Read and write
 
@@ -49,7 +49,7 @@ const program = Effect.gen(function* () {
 }).pipe(Effect.scoped);
 ```
 
-This effect runs inside a Golem agent handler, where the dispatcher supplies the host service; `Effect.scoped` supplies resource scope, not that service. Writers are scoped resources. Use `makeByteWriter` and `readBytes` for bytes. Host and protocol failures use `DurableStreams.DurableStreamError`; schema compilation and conversion can fail with separate typed errors.
+This effect runs inside a Golem actor handler, where the dispatcher supplies the host service; `Effect.scoped` supplies resource scope, not that service. Writers are scoped resources. Use `makeByteWriter` and `readBytes` for bytes. Host and protocol failures use `DurableStreams.DurableStreamError`; schema compilation and conversion can fail with separate typed errors.
   </Tabs.Tab>
   <Tabs.Tab>
 ```rust
@@ -147,7 +147,7 @@ A checkpoint contains a server-generated `offset` and optional transport `cursor
 - The SDK starts in catch-up mode, advances to the returned checkpoint only after the entire batch is consumed, then switches to long polling or SSE at the tail.
 - A pending or partially consumed batch does not promote its checkpoint. A still-live reader may retain the batch, but cancellation or close can discard it, and cancellation need not immediately abort the underlying HTTP request.
 
-Rust, MoonBit, and Go expose the last fully drained checkpoint. TypeScript, Effect, and Scala high-level readers do not expose it; restart those readers from an application-supplied offset. An Effect stream is a reusable description, and each execution creates a new reader from its options. During ordinary durable-agent recovery, Golem reconstructs progress by replay; do not snapshot native resource handles.
+Rust, MoonBit, and Go expose the last fully drained checkpoint. TypeScript, Effect, and Scala high-level readers do not expose it; restart those readers from an application-supplied offset. An Effect stream is a reusable description, and each execution creates a new reader from its options. When a durable actor recovers, Golem replays its recorded operations to restore progress. Keep native resource handles out of snapshots.
 
 ## Producer identity and idempotency
 
@@ -238,7 +238,7 @@ A provider-accepted higher epoch at sequence zero fences older epochs for the sa
 
 Each SDK writer serializes appends and permits only one uncertain request. Do not pipeline one writer or operate it concurrently. Independent readers can use independent checkpoints, but each reader object is affine/single-reader.
 
-Forking a Golem agent copies producer identity and pending state; it does not fork the external stream or allocate another producer. Assign a distinct producer ID in each intended branch. A producer ID generated before the fork is inherited by both branches. Reconcile any inherited uncertain request before moving either branch to a different identity, because the original request may already have been published.
+Forking a Golem actor copies producer identity and pending state; it does not fork the external stream or allocate another producer. Assign a distinct producer ID in each intended branch. A producer ID generated before the fork is inherited by both branches. Reconcile any inherited uncertain request before moving either branch to a different identity, because the original request may already have been published.
 
 ## Errors and retries
 
@@ -257,21 +257,21 @@ Stream retention and expiry are controlled by the external service, not Golem. A
 
 ## Authentication
 
-Every SDK accepts an optional string-valued Golem secret handle for bearer authentication. The host borrows the capability and sends the credential without revealing plaintext to guest code. The descriptor records pinned secret identity, not the borrowed handle or plaintext. The agent still needs network permission, secret `Reveal` authority, and the applicable binding scope.
+Every SDK accepts an optional string-valued Golem secret handle for bearer authentication. The host borrows the capability and sends the credential without revealing plaintext to guest code. The descriptor records pinned secret identity, not the borrowed handle or plaintext. The actor still needs network permission, secret `Reveal` authority, and the applicable binding scope.
 
 ## External streams or method streams?
 
-| Use | External Durable Streams | Agent method streams |
+| Use | External Durable Streams | Actor method streams |
 | --- | --- | --- |
-| Stream owner | External protocol service | A Golem agent invocation |
+| Stream owner | External protocol service | A Golem actor invocation |
 | Address | Provider URL | Typed SDK stream values; session and slot URLs for external HTTP clients |
 | Progress | Provider offsets/cursors managed by the guest client | Golem session checkpoints and attachment journals |
-| Producer identity | Explicit ID, epoch, and sequence | Managed for agent-to-agent SDK streams; external session writers supply producer tuples |
-| Best for | Shared logs and ingress/egress services whose lifecycle belongs to another service | Typed agent input/output and streams owned by one invocation, including output after method return |
+| Producer identity | Explicit ID, epoch, and sequence | Managed for actor-to-actor SDK streams; external session writers supply producer tuples |
+| Best for | Shared logs and ingress/egress services whose lifecycle belongs to another service | Typed actor input/output and streams owned by one invocation, including output after method return |
 | Operations | Guest SDK plus provider lifecycle | [HTTP session API](/v1.6/invoke/making-custom-apis/durable-streams) and method stream SDK types |
 
 Use an external stream when the URL and retention lifecycle belong to another service. Use a method stream when the producer or consumer is part of a typed Golem invocation. Bridging between them is valid, but preserve backpressure and cancellation and do not assume their offsets are interchangeable.
 
 <Callout type="warning">
-  A stream resource is not a snapshot-safe data structure. Construct it through deterministic agent execution and let replay rebuild it. A checkpoint does not capture a partially consumed batch, and producer ID and epoch alone do not restore a writer: recovery must also account for buffered progress, sequence progress, and any uncertain request. The SDKs do not expose a universal snapshot/restore API for these objects.
+  A stream resource is not a snapshot-safe data structure. Construct it through deterministic actor execution and let replay rebuild it. A checkpoint does not capture a partially consumed batch, and producer ID and epoch alone do not restore a writer: recovery must also account for buffered progress, sequence progress, and any uncertain request. The SDKs do not expose a universal snapshot/restore API for these objects.
 </Callout>

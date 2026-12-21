@@ -214,10 +214,13 @@ pub struct QuotaServiceConfig {
     /// Leases will be renewed if now >= lease_expires_at - renewal_threshold
     #[serde(with = "humantime_serde")]
     pub renewal_threshold: Duration,
-    /// Maximum wait time for inline throttling before returning
-    /// `InsufficientAllocation` to the caller (which may then suspend).
-    /// Reservations whose estimated wait exceeds this threshold are not
-    /// held in the waiter queue.
+    /// The `inline_wait_threshold` timer starts at the first `Pending` arbitration
+    /// on a live `Bounded` lease. Initial lease acquisition, refresh of an expired
+    /// lease, and claim-lock waits before the deadline starts are excluded.
+    ///
+    /// Immediately available reservations are granted even with a zero threshold.
+    /// Once started, the deadline survives notifications and lease changes.
+    /// A renewal RPC that has already started runs to completion.
     #[serde(with = "humantime_serde")]
     pub inline_wait_threshold: Duration,
 }

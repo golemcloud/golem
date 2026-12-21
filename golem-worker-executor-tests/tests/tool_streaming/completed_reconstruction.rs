@@ -1971,10 +1971,8 @@ async fn start_suspending_filesystem_fixture(
     )
     .await?;
     let mut deployment = fixture.provider_deployment();
-    for bindings in deployment.tool_bindings.values_mut() {
-        for binding in bindings.values_mut() {
-            binding.filesystem_access = ToolFilesystemAccess::Allowed;
-        }
+    for tool in deployment.registered_tools.values_mut() {
+        tool.registration.configuration.binding.filesystem_access = ToolFilesystemAccess::Allowed;
     }
     fixture.deploy(deployment);
     Ok(fixture)

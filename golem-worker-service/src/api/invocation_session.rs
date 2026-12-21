@@ -558,12 +558,15 @@ impl AdapterState {
         self.application = Some(started.application.0.clone());
         self.environment = Some(started.environment.0.clone());
         self.identity = Some(SessionAgentIdentity {
-            component_id: started.component_id.0,
-            component_revision: matches!(
+            component_id: started.component_id.map(|id| id.0),
+            component_revision: if matches!(
                 started.target,
                 SessionInvocationTarget::ExternalTool { .. }
-            )
-            .then_some(started.component_revision.get()),
+            ) {
+                started.component_revision.map(|revision| revision.get())
+            } else {
+                None
+            },
             agent_id: started.agent_id,
             target: started.target.clone(),
         });
@@ -4974,7 +4977,7 @@ mod tests {
             state.standalone_tool = standalone;
             state.graph = Some(SchemaGraph::empty());
             state.identity = Some(SessionAgentIdentity {
-                component_id: Uuid::from_u128(20),
+                component_id: (!standalone).then_some(Uuid::from_u128(20)),
                 component_revision: Some(12),
                 agent_id: session_agent_id(),
                 target: if native {
@@ -5124,7 +5127,7 @@ mod tests {
         for terminal in [true, false] {
             let mut state = AdapterState::new();
             state.identity = Some(SessionAgentIdentity {
-                component_id: Uuid::from_u128(20),
+                component_id: None,
                 component_revision: Some(12),
                 agent_id: session_agent_id(),
                 target: SessionInvocationTarget::ExternalTool {
@@ -5229,7 +5232,7 @@ mod tests {
         let bindings = token_bindings(&AuthCtx::system());
         let mut state = AdapterState::new();
         state.identity = Some(SessionAgentIdentity {
-            component_id: Uuid::from_u128(20),
+            component_id: Some(Uuid::from_u128(20)),
             component_revision: Some(12),
             agent_id: session_agent_id(),
             target: SessionInvocationTarget::Method {
@@ -5532,7 +5535,7 @@ mod tests {
         });
         state.output_schema = Some(SchemaType::stream(Some(SchemaType::f64())));
         state.identity = Some(SessionAgentIdentity {
-            component_id: Uuid::from_u128(20),
+            component_id: Some(Uuid::from_u128(20)),
             component_revision: None,
             agent_id: session_agent_id(),
             target: SessionInvocationTarget::Method {
@@ -6105,7 +6108,7 @@ mod tests {
         state.graph = Some(graph);
         state.output_schema = Some(SchemaType::stream(Some(SchemaType::u8())));
         state.identity = Some(SessionAgentIdentity {
-            component_id: Uuid::from_u128(20),
+            component_id: Some(Uuid::from_u128(20)),
             component_revision: Some(12),
             agent_id: session_agent_id(),
             target: SessionInvocationTarget::Method {
@@ -6407,7 +6410,7 @@ mod tests {
         let bindings = token_bindings(&AuthCtx::system());
         let logical_invocation_id = Uuid::from_u128(10);
         let identity = SessionAgentIdentity {
-            component_id: Uuid::from_u128(20),
+            component_id: Some(Uuid::from_u128(20)),
             component_revision: Some(12),
             agent_id: session_agent_id(),
             target: SessionInvocationTarget::Method {
@@ -6495,7 +6498,7 @@ mod tests {
         let bindings = token_bindings(&AuthCtx::system());
         let logical_invocation_id = Uuid::from_u128(10);
         let identity = SessionAgentIdentity {
-            component_id: Uuid::from_u128(20),
+            component_id: Some(Uuid::from_u128(20)),
             component_revision: Some(12),
             agent_id: session_agent_id(),
             target: SessionInvocationTarget::Method {

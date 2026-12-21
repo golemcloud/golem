@@ -91,9 +91,14 @@ pub async fn oplog_page_entry_view(
             Some(omitted.component_revision.into()),
             oplog_include(show_claims).as_ref(),
             None,
+            None,
+            None,
+            None,
         )
         .await
         .map_service_error()
+        .map_err(anyhow::Error::from)
+        .and_then(|read| read.into_entry().map_err(anyhow::Error::msg))
     {
         Ok(entry) => Ok(entry.into()),
         Err(error) => {

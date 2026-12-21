@@ -712,7 +712,8 @@ async fn start_live_invocation<Ctx: WorkerCtx>(
                 let execution_input = worker.rehydrate_durable_streaming_input(&original).await?;
                 lowered = lower_invocation(
                     original,
-                    &ctx.component_metadata().metadata,
+                    ctx.component_metadata()
+                        .map(|component| &component.metadata),
                     &worker.owner_context,
                     execution_input,
                 )
@@ -2478,7 +2479,7 @@ fn streaming_result_schema<Ctx: WorkerCtx>(
     ),
     WorkerExecutorError,
 > {
-    let component = store.data().component_metadata();
+    let component = store.data().require_component_metadata()?;
     let agent_id = store.data().parsed_agent_id();
     let agent_type = agent_id
         .as_ref()
@@ -3105,7 +3106,7 @@ pub(crate) async fn record_result_at_return<Ctx: WorkerCtx>(
                 result: *result,
                 consumed_fuel: Some(consumed_fuel),
                 invocation_status: None,
-                component_revision: Some(store.data().component_metadata().revision),
+                component_revision: Some(store.data().component_revision()),
                 agent_id: None,
                 idempotency_key: None,
                 oplog_index: None,
@@ -4914,16 +4915,20 @@ pub(crate) fn validate_fresh_invocation(
     lower_invocation(invocation, component_metadata, owner_context, None).map(|_| ())
 }
 
-pub fn lower_invocation(
+pub fn lower_invocation<'a>(
     invocation: AgentInvocation,
-    component_metadata: &ComponentMetadata,
+    component_metadata: impl Into<Option<&'a ComponentMetadata>>,
     owner_context: &ResolvedOwnerContext,
     execution_input: Option<TypedSchemaValue>,
 ) -> Result<LoweredInvocation, WorkerExecutorError> {
+    let component_metadata = component_metadata.into();
     let agent_id = owner_context.agent();
     let ancestors = invocation.ancestors();
     match invocation {
         AgentInvocation::AgentInitialization { input, caller, .. } => {
+            let component_metadata = component_metadata.ok_or_else(|| {
+                WorkerExecutorError::invalid_request("agent initialization requires a component")
+            })?;
             let agent_type = resolve_agent_type(component_metadata, agent_id)?;
             // The input carrier is already the schema-native parameter-record
             // value the guest export expects. Encoding to the wire tree (which
@@ -4947,6 +4952,9 @@ pub fn lower_invocation(
             caller,
             ..
         } => {
+            let component_metadata = component_metadata.ok_or_else(|| {
+                WorkerExecutorError::invalid_request("agent methods require a component")
+            })?;
             let agent_type = resolve_agent_type(component_metadata, agent_id)?;
             let method = agent_type
                 .methods
@@ -5052,7 +5060,7 @@ pub fn lower_invocation(
             let input = match owner_context {
                 ResolvedOwnerContext::Agent(agent) => agent.parameters.value().clone(),
                 ResolvedOwnerContext::OplogProcessor => SchemaValue::Record { fields: Vec::new() },
-                ResolvedOwnerContext::ComponentBaseline => {
+                ResolvedOwnerContext::StandaloneTool(_) => {
                     return Err(WorkerExecutorError::invalid_request(
                         "load-snapshot needs an agent with constructor parameters".to_string(),
                     ));
@@ -5259,9 +5267,9 @@ pub fn validate_agent_method_invocation(
 
 /// Classifies session work using the executing component's input and output schemas, including
 /// input-only streams and optional streams that are absent from this invocation's values.
-pub(crate) fn invocation_uses_streams(
+pub(crate) fn invocation_uses_streams<'a>(
     invocation: &AgentInvocation,
-    component_metadata: &ComponentMetadata,
+    component_metadata: impl Into<Option<&'a ComponentMetadata>>,
     agent_id: Option<&ParsedAgentKey>,
 ) -> bool {
     if matches!(invocation, AgentInvocation::ExternalTool { .. }) {
@@ -5269,6 +5277,9 @@ pub(crate) fn invocation_uses_streams(
     }
     let AgentInvocation::AgentMethod { method_name, .. } = invocation else {
         return false;
+    };
+    let Some(component_metadata) = component_metadata.into() else {
+        return true;
     };
     let method = resolve_agent_type(component_metadata, agent_id)
         .ok()
@@ -6168,7 +6179,7 @@ mod tests {
         let Err(err) = lower_invocation(
             load_snapshot_invocation(),
             &metadata(),
-            &ResolvedOwnerContext::ComponentBaseline,
+            &crate::test_tools::standalone_owner(),
             None,
         ) else {
             panic!("an owner without constructor parameters cannot load a snapshot");
@@ -6482,6 +6493,46 @@ mod tests {
             &metadata(),
             Some(&agent_id())
         ));
+    }
+
+    #[test]
+    fn host_standalone_invocation_lowers_without_component_metadata() {
+        let owner = crate::test_tools::standalone_owner();
+        let ResolvedOwnerContext::StandaloneTool(accepted) = &owner else {
+            panic!("expected a standalone owner");
+        };
+        let input = TypedSchemaValue::new(
+            SchemaGraph::anonymous(SchemaType::record(Vec::new())),
+            SchemaValue::Record { fields: Vec::new() },
+        );
+        let invocation = AgentInvocation::ExternalTool {
+            idempotency_key: accepted.invocation_id,
+            tool_name: accepted.tool_name.clone(),
+            command_path: accepted.command_path.clone(),
+            input: Box::new(input.clone()),
+            stdin: false,
+            stdout: true,
+            stderr: true,
+            activation: Box::new(accepted.activation.clone()),
+            invocation_context: InvocationContextStack::fresh(),
+            caller: accepted.caller.clone(),
+            scope_card: None,
+            env_overlay: Default::default(),
+            ancestors: Default::default(),
+        };
+        assert!(invocation_uses_streams(&invocation, None, None));
+        let lowered = lower_invocation(invocation, None, &owner, None).unwrap();
+        let LoweredCall::ExternalTool {
+            activation,
+            input: lowered_input,
+            ..
+        } = lowered.call
+        else {
+            panic!("expected an external tool call");
+        };
+        assert_eq!(*activation, accepted.activation);
+        assert_eq!(*lowered_input, input);
+        assert!(accepted.executable_component().is_none());
     }
 
     #[test]

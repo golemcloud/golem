@@ -1,5 +1,6 @@
 ---
 title: "The Bounty-to-Hire Challenge: Everything You Need To Know"
+description: "Read how the Golem team designed a Rust programming challenge that gave candidates a chance to work on real issues in the project."
 date: "2024-10-04"
 # date sourced from site-deploy timestamp "Fri Oct 04 2024" embedded in first wayback snapshot of post (web.archive.org/web/20241007*/https://www.golem.cloud/post/the-bounty-to-hire-challenge-everything-you-need-to-know)
 author: "Golem Cloud"

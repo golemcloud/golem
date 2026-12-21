@@ -1,36 +1,27 @@
 # Worker executor tests
 
-Test-running mechanics are in the `testing` skill; test patterns, tooling and exemplar tests for
-durable execution are in `understanding-durable-execution` (`reference/testing-patterns.md`).
-Tests here must never spawn external processes (see the repository `AGENTS.md`).
+- Load `writing-executor-tests` before writing, refactoring or reviewing these tests. It also applies to their test-utils helpers and runtime test coordination; the authoring rules live here.
+- Test-running mechanics are in `testing`; durable-execution examples are in `understanding-durable-execution` (`reference/testing-patterns.md`). Tests here must never spawn external processes (see the repository `AGENTS.md`).
 
 ## Human-readable tests
 
-- Write each test as setup, action, then checks. Split independent scenarios into separate tests. Give phases that must share state across a restart their own named functions.
-- Use `golem-worker-executor-test-utils` and `golem-test-framework::dsl::TestDsl` as the main test interface. Extract repeated setup and protocol handling there; each new DSL helper must serve at least two tests.
+- Write each test as setup, action, then checks. Split independent scenarios into separate tests. Give phases that must share state across a restart their own named functions. Do not drive different lifecycle scenarios through one function that branches on scenario strings or flags, even behind macros that generate separate test names. Replacing the strings with an enum does not fix that structure.
+- Parameterize data only when setup, action and checks stay the same. For example, pending-call recovery and completed-call replay need separate scenario bodies; they may share a fixture and invocation helpers.
+- Derive expected results and effect counts independently of the implementation under test. For a data matrix, pass explicit expectations at each test call site; do not compute the oracle through scenario dispatch or by copying the algorithm under test.
+- Use `golem-worker-executor-test-utils` and `golem-test-framework::dsl::TestDsl` as the main test interface. Move repeated setup and protocol handling there only with at least two test callers in the change. Keep helpers for one test in its module. A named phase of one long test belongs there, not in the shared DSL.
 - Return fixtures as structs with named fields, not positional tuples. Keep server handles with the fixture so their lifetime is visible.
 - Build schema types and values with `IntoSchema`-derived structs, `data_value!`, or `IntoTypedSchemaValue`, rather than hand-built schema/value ADTs.
-- Group checks by the guarantee they prove, using the testing-plan wording when available. Explain non-obvious assertions with messages. Match error codes or typed error variants, not substrings of formatted errors.
-- Put imports at module scope and use short imported paths. Name timeouts and oplog positions instead of repeating literals.
+- Group checks by the guarantee they prove, using the testing-plan wording when available. Explain non-obvious assertions with messages. Match error codes or typed error variants with `assert_worker_error!` for invocation failures. If the contract exposes only text, match the typed outer error first and explain at the assertion why the text check is necessary.
+- Put imports at module scope and use short imported paths; gate platform-specific imports with `#[cfg]`. Name repeated durations and oplog positions instead of repeating literals.
 - Use a shared oplog-shape assertion for the invariants below. Make any permitted incomplete call or retained terminal explicit at the call site; do not weaken the common assertion for one scenario.
 - A readability refactor must preserve every scenario, crash window, effect counter and assertion. Run the same affected tests before and after it.
 
 ## Prefer production behavior over test-only runtime plumbing
 
-Exercise lifecycle and concurrency behavior through production APIs, existing dependency
-boundaries, controllable I/O or resource contention, or colocated unit tests of the actual
-production primitive. Avoid adding feature-gated runtime fields or branches, test-only setters or
-private-state mutation, and always-on no-op hooks solely to pause a test. Existing hooks are not a
-precedent for adding more.
-
-This is a preference, not an absolute ban. An unavoidable hook needs a concrete explanation of the
-otherwise untestable guarantee and must have the smallest practical scope. Do not replace causal
-synchronization with sleeps, retries, weaker assertions, reduced concurrency, or a copied state
-machine. Timeouts bound failures; they do not establish ordering. Bound a wait with
-`within(timeout, what, future)` from `golem_test_framework::dsl`, so that a timeout names what
-the test waited for, and use `GATE_TIMEOUT`, `SETTLE_TIMEOUT` or a named constant of the file.
-Wait for a stdout line with `WorkerLogEventStream::wait_for_stdout`. Check a rejected or failed
-invocation by its worker error with `assert_worker_error!`, not by the text of the error.
+- Exercise lifecycle and concurrency behavior through production APIs, existing dependency boundaries, controllable I/O or resource contention, or colocated unit tests of the actual production primitive. Avoid feature-gated runtime fields or branches, test-only setters or private-state mutation, and always-on no-op hooks solely to pause a test.
+- An unavoidable hook is an exception. Record beside its declaration the otherwise untestable guarantee, why production APIs, dependency gates and colocated tests cannot prove it, and what the hook observes or pauses. Include that rationale in the PR description. Keep the hook scoped to that guarantee; an existing hook is not permission to add another method without this rationale.
+- Establish ordering with an entered dependency gate, controlled peer, held resource or direct polling of the actual primitive. Bound waits with `within(timeout, what, future)` from `golem_test_framework::dsl` and `GATE_TIMEOUT`, `SETTLE_TIMEOUT` or a named file constant. Wait for stdout with `WorkerLogEventStream::wait_for_stdout`.
+- A timeout expiring, including `assert_pending` or `assert_pending_for`, proves only that a future did not finish during that interval. It does not prove the future reached a lock, polled Pending at a particular dependency or ran before another operation. Keep timing-contract checks separate from ordering proofs. Do not substitute sleeps, retries, reduced concurrency, weaker assertions or a copied state machine for causal synchronization.
 
 Put a test double at the boundary where the executor leaves its process, and keep the
 production code on the executor's side. To change some blob-storage operations, implement

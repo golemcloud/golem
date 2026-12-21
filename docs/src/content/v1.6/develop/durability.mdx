@@ -2,7 +2,7 @@ import { Tabs } from "@/components/tabs"
 
 # Control durability guarantees
 
-Durable agents record host interactions in the oplog. Recovery replays completed calls from their
+Durable actors record host interactions in the oplog. Recovery replays completed calls from their
 recorded outcomes and repairs an eligible incomplete call at its own `Start`. It does not rerun a
 group of completed effects. Guests cannot disable recording or change the execution cursor.
 

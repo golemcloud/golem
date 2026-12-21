@@ -556,7 +556,10 @@ impl<Ctx: WorkerCtx> permissions_derive::Host for DurableWorkerCtx<Ctx> {
                 Err(error) => return Ok(Err(error)),
             };
             let wallet = Vec::from_iter(wallet_parent);
-            let context = caller_monomorphization_context(self);
+            let context = match caller_monomorphization_context(self) {
+                Ok(context) => context,
+                Err(error) => return Ok(Err(error)),
+            };
             let parent = match resolve_permission_card_handle(self, &parent)
                 .await?
                 .and_then(|parent| parent.into_persistent("derive"))
@@ -637,7 +640,7 @@ impl<Ctx: WorkerCtx> permissions_derive::Host for DurableWorkerCtx<Ctx> {
                         ensure_card_permission(ctx, CardVerb::Derive, CardResourcePattern::Any)?;
                         select_wallet_derivation_parent(
                             &ctx.agent_wallet_cards_snapshot(),
-                            &caller_monomorphization_context(ctx),
+                            &caller_monomorphization_context(ctx)?,
                             &grants,
                         )
                     })
@@ -729,7 +732,10 @@ impl<Ctx: WorkerCtx> permissions_derive::Host for DurableWorkerCtx<Ctx> {
             .state
             .get_current_idempotency_key()
             .ok_or_else(|| anyhow!("derive-scope requires an active invocation"))?;
-        let context = caller_monomorphization_context(self);
+        let context = match caller_monomorphization_context(self) {
+            Ok(context) => context,
+            Err(error) => return Ok(Err(error)),
+        };
         let parents =
             match resolve_scope_derivation_parents(self, &context, &parents, decided).await? {
                 Ok(parents) => parents,

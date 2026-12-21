@@ -1,5 +1,6 @@
 ---
 title: "Golem 1.0 Hackathon 3rd Place Winner: Seeta Ramayya"
+description: "Seeta Ramayya brings a Scala developer’s perspective to the Golem hackathon and compares Golem workers with Akka actors."
 author: "Golem Cloud"
 slug: "golem-1-0-hackathon-3rd-place-winner-seeta-ramayya"
 originalUrl: "https://golem.cloud/post/golem-1-0-hackathon-3rd-place-winner-seeta-ramayya"

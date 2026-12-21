@@ -19,13 +19,13 @@ export const Builder = defineAgent({
   methods: () => ({
     build: () => Effect.gen(function* () {
       // bash calls the bound git, npm, tsc and node tools:
-      const run = yield* BashClient.newClient().run( //@
+      const { result } = yield* (yield* BashClient.newClient().run( //@
         "git pull && npm install && tsc && node dist/build.js", //@
-        "/workspace/site", 600)
-      if (run.exitCode !== 0) return yield* Effect.die(run.stderr)
+        "/workspace/site", 600)).collect
+      if (Result.getOrThrow(result).exitCode) throw Error("failed")
       const file = "/workspace/site/dist/report.md"
       const headings: unknown = yield* outline.client()({ file })
       return yield* Schema.decodeUnknownEffect(Headings)(headings)
-    }).pipe(Effect.orDie),
+    }).pipe(Effect.scoped, Effect.orDie),
   }),
 })

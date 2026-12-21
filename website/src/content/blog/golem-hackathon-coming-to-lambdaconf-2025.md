@@ -1,5 +1,6 @@
 ---
 title: "Golem Hackathon coming to LambdaConf 2025!"
+description: "Explore the challenge, judging criteria and prizes for the May 2025 Golem Hackathon at LambdaConf in Estes Park."
 date: "2025-05-14"
 author: "Golem Cloud"
 tags: ["Events"]

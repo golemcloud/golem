@@ -1,77 +1,77 @@
-# Creating a Golem Agent Instance with `golem agent new`
+# Creating a Golem Actor Instance with `golem actor new`
 
 Both `golem` and `golem-cli` can be used — all commands below work with either binary.
 
 ## Usage
 
 ```shell
-golem agent new <AGENT_ID> [OPTIONS]
+golem actor new <ACTOR_ID> [OPTIONS]
 ```
 
-This **creates a new agent instance** without invoking any method on it. The agent is initialized with its constructor parameters and starts in an idle state, ready to receive invocations. If the agent's component has not been deployed yet and the CLI is run from an application directory, it will automatically build and deploy the component first.
+This **creates a new actor instance** without invoking any method on it. The actor is initialized with its constructor parameters and starts in an idle state, ready to receive invocations. If the actor's component has not been deployed yet and the CLI is run from an application directory, it will automatically build and deploy the component first.
 
-Unlike `golem agent invoke`, which implicitly creates the agent on first call, `golem agent new` explicitly pre-creates the agent — useful when you need to set environment variables or configuration at creation time.
+Unlike `golem actor invoke`, which implicitly creates the actor on first call, `golem actor new` explicitly pre-creates the actor — useful when you need to set environment variables or configuration at creation time.
 
-## Agent ID Format
+## Actor ID Format
 
-The agent ID identifies the agent type and its constructor parameters:
+An actor ID combines the declared type name with its constructor arguments.
 
 ```
-AgentTypeName(param1, param2, ...)
+ActorTypeName(param1, param2, ...)
 ```
 
-The agent ID can optionally be prefixed with environment or application paths:
+The actor ID can optionally be prefixed with environment or application paths:
 
 | Format | Description |
 |--------|-------------|
-| `AgentTypeName(params)` | Standalone agent name |
-| `env/AgentTypeName(params)` | Environment-specific |
-| `app/env/AgentTypeName(params)` | Application and environment-specific |
-| `account/app/env/AgentTypeName(params)` | Account, application, and environment-specific |
+| `ActorTypeName(params)` | Standalone actor name |
+| `env/ActorTypeName(params)` | Environment-specific |
+| `app/env/ActorTypeName(params)` | Application and environment-specific |
+| `account/app/env/ActorTypeName(params)` | Account, application, and environment-specific |
 
-For agents with no constructor parameters, use empty parentheses: `AgentTypeName()`.
+For actors with no constructor parameters, use empty parentheses: `ActorTypeName()`.
 
 ## MoonBit-Specific Notes
 
-- Agent type names use `PascalCase` — the struct name from the MoonBit source
+- Actor type names use `PascalCase` — the struct name from the MoonBit source
 - Constructor parameters match the `fn AgentName::new(...)` signature
 
 ## Examples
 
-### Create an agent with no constructor parameters
+### Create an actor with no constructor parameters
 
 ```shell
-golem agent new 'MyAgent()'
+golem actor new 'MyAgent()'
 ```
 
-### Create an agent with constructor parameters
+### Create an actor with constructor parameters
 
 ```shell
-golem agent new 'ChatRoom("general")'
+golem actor new 'ChatRoom("general")'
 ```
 
-### Create an agent with environment variables
+### Create an actor with environment variables
 
 ```shell
-golem agent new 'MyAgent("user-123")' --env API_KEY=sk-abc123 --env LOG_LEVEL=debug
+golem actor new 'MyAgent("user-123")' --env API_KEY=sk-abc123 --env LOG_LEVEL=debug
 ```
 
-### Create an agent with configuration
+### Create an actor with configuration
 
 ```shell
-golem agent new 'MyAgent()' --config max_retries=5 --config timeout_seconds=30
+golem actor new 'MyAgent()' --config max_retries=5 --config timeout_seconds=30
 ```
 
-### Create an agent in a specific environment
+### Create an actor in a specific environment
 
 ```shell
-golem agent new 'staging/MyAgent("user-123")'
+golem actor new 'staging/MyAgent("user-123")'
 ```
 
 ### Combine environment variables and configuration
 
 ```shell
-golem agent new 'OrderProcessor("us-east")' \
+golem actor new 'OrderProcessor("us-east")' \
   --env DATABASE_URL=postgres://... \
   --config batch_size=100 \
   --config retry_policy.max_attempts=3
@@ -81,16 +81,16 @@ golem agent new 'OrderProcessor("us-east")' \
 
 | Option | Description |
 |--------|-------------|
-| `-e, --env <ENV=VAL>` | Environment variables visible to the agent (can be repeated) |
-| `-c, --config <PATH=VALUE>` | Configuration entries for the agent, using dot-separated paths (can be repeated). Only configuration declared by the agent can be provided. If not provided, the default from the manifest (`agents.*.config`) is used. |
+| `-e, --env <ENV=VAL>` | Environment variables visible to the actor (can be repeated) |
+| `-c, --config <PATH=VALUE>` | Configuration entries for the actor, using dot-separated paths (can be repeated). Only configuration declared by the actor can be provided. If not provided, the default from the manifest (`agents.*.config`) is used. |
 
 ## Auto-Deploy
 
-If the agent's component has not been deployed yet and the CLI is run from an application directory, `golem agent new` will automatically build and deploy the component before creating the agent.
+If the actor's component has not been deployed yet and the CLI is run from an application directory, `golem actor new` will automatically build and deploy the component before creating the actor.
 
 ## Value Syntax
 
-The agent ID parameters use **MoonBit syntax**:
+The actor ID parameters use **MoonBit syntax**:
 
 - Field names use `snake_case`
 - Options: `Some(value)` / `None`
@@ -100,11 +100,11 @@ The agent ID parameters use **MoonBit syntax**:
 - Results: `Ok(value)` / `Err(value)`
 
 ```shell
-golem agent new 'UserManager(MyConfig::{ region: "us-east", max_connections: Some(10) })'
+golem actor new 'UserManager(MyConfig::{ region: "us-east", max_connections: Some(10) })'
 ```
 
-## When to Use `golem agent new` vs `golem agent invoke`
+## When to Use `golem actor new` vs `golem actor invoke`
 
-- Use `golem agent new` when you need to **pre-create** an agent with specific environment variables or configuration before any invocation.
-- Use `golem agent invoke` when you want to call a method — the agent is created automatically on first invocation if it doesn't exist.
-- An agent created with `golem agent new` can be invoked later with `golem agent invoke` using the same agent ID.
+- Use `golem actor new` when you need to **pre-create** an actor with specific environment variables or configuration before any invocation.
+- Use `golem actor invoke` when you want to call a method — the actor is created automatically on first invocation if it doesn't exist.
+- An actor created with `golem actor new` can be invoked later with `golem actor invoke` using the same actor ID.

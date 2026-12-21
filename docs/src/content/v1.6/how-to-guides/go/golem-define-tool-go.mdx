@@ -1,6 +1,8 @@
-# Define a Golem Tool in Go
+# Define a command-line function in Go
 
-A **tool** is a CLI-shaped callable unit: a command tree whose commands take arguments and return a result. It is declared from package-level vars, like an agent: the tool, its error cases and its commands. A command's arguments are an ordinary Go struct, and its spec binds each field to the command line once.
+In Golem 1.6, a [command-line function](/v1.6/concepts/tools) appears as a **tool** in the manifest and parts of the SDK. Use the `tools` key in `golem.yaml`.
+
+A **tool** is a CLI-shaped callable unit: a command tree whose commands take arguments and return a result. It is declared from package-level vars, like an actor: the tool, its error cases and its commands. A command's arguments are an ordinary Go struct, and its spec binds each field to the command line once.
 
 ## Definition
 
@@ -16,7 +18,7 @@ import (
 // carry it, so one tool's command cannot be used where another's is expected.
 type Greeter struct{}
 
-var Tool = tool.DefineTool[Greeter]("greeter", tool.Spec{
+var Tool = tool.DefineFunction[Greeter]("greeter", tool.Spec{
 	Version: "1.0.0",
 	Summary: "Greets people",
 })
@@ -24,7 +26,7 @@ var Tool = tool.DefineTool[Greeter]("greeter", tool.Spec{
 // A declared failure: part of the command's contract, with a typed payload.
 type NotFound struct{ Name string }
 
-var ErrNotFound = tool.DefineToolError[NotFound](Tool, "not-found", tool.ErrorSpec{
+var ErrNotFound = tool.DefineFunctionError[NotFound](Tool, "not-found", tool.ErrorSpec{
 	Kind: tool.UsageError, ExitCode: 2, Summary: "no such person",
 })
 
@@ -80,7 +82,7 @@ var _ = Greet.Handle(func(ctx *tool.Context, a GreetArgs) (string, error) {
 })
 ```
 
-Handlers can live in an `impl` package; blank-import it from `main.go`, the same as an agent's. A component can export tools without defining any agent.
+Handlers can live in an `impl` package; blank-import it from `main.go`, the same as an actor's. A component can export tools without defining any actor.
 
 - Return a declared case with `ErrX.New(payload)` (`golem.Unit` for none). Returning a case the command did not list in `s.Raises`, or a malformed result, fails as an invalid result. An unclassified returned error, such as `errors.New("disk full")`, or an ordinary panic traps the component. Use declared errors or SDK rejections for expected failures.
 - Reject the call itself with `tool.InvalidInput(format, args...)` or `tool.ConstraintViolation(format, args...)`; the caller sees a `*tool.CallError` of that kind.
@@ -120,7 +122,7 @@ Constraints refer to bindings, `binding.ValueIs(v)` or, for any field including 
 
 ### Restricting Arguments
 
-An argument takes the same `golem` struct tag as an agent parameter (see [`golem-add-agent-go`](/v1.6/how-to-guides/go/golem-add-agent-go)), or setters on its binding. The host checks the restrictions before the command runs:
+An argument takes the same `golem` struct tag as an actor parameter (see [defining actors](/v1.6/how-to-guides/go/golem-add-agent-go)), or setters on its binding. The host checks the restrictions before the command runs:
 
 ```go
 type ResizeArgs struct {
@@ -172,7 +174,7 @@ var _ = Upper.Handle(func(ctx *tool.OutputContext, a UpperArgs) (golem.Unit, err
 
 ## Deploy
 
-Declare the tool in `golem.yaml`; agents that call it are bound to it there too (see [`golem-call-tool-go`](/v1.6/how-to-guides/go/golem-call-tool-go)):
+Declare the tool in `golem.yaml`; actors that call it are bound to it there too (see [calling a command-line function](/v1.6/how-to-guides/go/golem-call-tool-go)):
 
 ```yaml
 tools:
@@ -187,6 +189,6 @@ golem deploy --yes
 ### Related Guides
 | Guide | Description |
 |-------|--------------|
-| [`golem-call-tool-go`](/v1.6/how-to-guides/go/golem-call-tool-go) | Calling a tool from a Go agent |
-| [`golem-tools-middleware-go`](/v1.6/how-to-guides/go/golem-tools-middleware-go) | Wrapping tool invocations with middleware |
+| [Calling a command-line function](/v1.6/how-to-guides/go/golem-call-tool-go) | Calling a tool from a Go actor |
+| [Tool middleware](/v1.6/how-to-guides/go/golem-tools-middleware-go) | Wrapping tool invocations with middleware |
 | [`golem-edit-manifest`](/v1.6/how-to-guides/common/golem-edit-manifest) | Tool declarations and bindings in `golem.yaml` |

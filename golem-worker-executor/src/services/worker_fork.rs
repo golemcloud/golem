@@ -1760,7 +1760,7 @@ mod tests {
         let entry = OplogEntry::create(Box::new(CreateParameters {
             standalone_tool: None,
             agent_id: source,
-            component_id: ComponentId(Uuid::from_u128(2)),
+            component_id: Some(ComponentId(Uuid::from_u128(2))),
             agent_type_name: None,
             canonical_key: None,
             owner_kind: OwnerKind::ComponentAgent,

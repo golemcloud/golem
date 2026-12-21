@@ -1,5 +1,6 @@
 ---
 title: "Golem 1.5 features — Part 3: MCP"
+description: "Expose a Golem application through the Model Context Protocol and explore security settings and metadata mapping."
 date: "2026-04-11T00:00:00Z"
 author: "Daniel Vigovszky"
 tags: ["Product Updates", "Engineering Articles"]

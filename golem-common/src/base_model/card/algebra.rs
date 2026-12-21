@@ -262,7 +262,7 @@ fn typed_like_denial(
 
 fn agent_owner(target: &PermissionTarget) -> Option<&AgentOwnerPattern> {
     match target {
-        PermissionTarget::Filesystem(target) => Some(&target.owner),
+        PermissionTarget::Filesystem(target) => target.owner.as_agent(),
         PermissionTarget::Env(target) => Some(&target.owner),
         PermissionTarget::Oplog(target) => Some(&target.owner),
         PermissionTarget::Config(target) => Some(&target.owner),
@@ -273,7 +273,7 @@ fn agent_owner(target: &PermissionTarget) -> Option<&AgentOwnerPattern> {
 
 fn agent_owner_mut(target: &mut PermissionTarget) -> Option<&mut AgentOwnerPattern> {
     match target {
-        PermissionTarget::Filesystem(target) => Some(&mut target.owner),
+        PermissionTarget::Filesystem(target) => target.owner.as_agent_mut(),
         PermissionTarget::Env(target) => Some(&mut target.owner),
         PermissionTarget::Oplog(target) => Some(&mut target.owner),
         PermissionTarget::Config(target) => Some(&mut target.owner),

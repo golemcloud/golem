@@ -1,5 +1,6 @@
 ---
 title: "Golem 1.5 features — Part 15: MoonBit"
+description: "Write a Golem application in MoonBit with examples from the SDK and a look at how the language integration works."
 date: "2026-04-23T00:00:00Z"
 author: "Daniel Vigovszky"
 tags: ["Product Updates", "Engineering Articles"]

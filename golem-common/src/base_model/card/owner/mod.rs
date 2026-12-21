@@ -21,6 +21,7 @@ mod application;
 mod component;
 mod empty;
 mod environment;
+mod filesystem;
 mod tool;
 
 pub use account::*;
@@ -29,6 +30,7 @@ pub use application::*;
 pub use component::*;
 pub use empty::*;
 pub use environment::*;
+pub use filesystem::*;
 pub use tool::*;
 
 macro_rules! concrete_owner_conversion {
@@ -109,17 +111,12 @@ concrete_owner_conversion!(
     Self::AccountTools,
     Self::AccountApplicationTools { .. },
     Self::AccountEnvironmentTools { .. },
-    Self::AccountComponentTools { .. },
     Self::AccountTool { .. },
     Self::ApplicationTools,
     Self::ApplicationEnvironmentTools { .. },
-    Self::ApplicationComponentTools { .. },
     Self::ApplicationTool { .. },
     Self::EnvTools,
-    Self::EnvComponentTools { .. },
-    Self::EnvTool { .. },
-    Self::ComponentTools,
-    Self::ComponentTool { .. }
+    Self::EnvTool { .. }
 );
 
 #[cfg(feature = "full")]

@@ -107,11 +107,14 @@ var _ = Audit.Handle(func(ctx *tool.UniversalMiddlewareContext[AuditParams]) (go
 
 ## Install
 
-Declare the middleware, then install it on a tool binding or for a whole environment:
+Declare the middleware, then install it on a tool declaration or for a whole environment. Caller lists select names and cannot change middleware:
 
 ```yaml
 tools:
-  inventory: {}
+  inventory:
+    middleware:
+      - name: inventory-policy
+        parameters: { maxAdjust: 100 }
   middleware:
     inventory-policy:
       component: my-app:policy
@@ -120,11 +123,7 @@ tools:
 
 agents:
   AssistantAgent:
-    tools:
-      inventory:
-        middleware:
-          - name: inventory-policy
-            parameters: { maxAdjust: 100 }
+    tools: [inventory]
 
 environments:
   local:

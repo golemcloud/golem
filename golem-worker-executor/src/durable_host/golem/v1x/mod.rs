@@ -143,7 +143,7 @@ pub(crate) async fn resolve_agent_owner<Ctx: WorkerCtx>(
     let environment_id = ctx.owned_agent_id.environment_id;
     let (component_id, agent_type) = if agent_id == ctx.agent_id() {
         (
-            ctx.owner_component_metadata().id,
+            ctx.owner_component_metadata().map(|component| component.id),
             ctx.public_state
                 .worker()
                 .get_initial_worker_metadata()
@@ -170,11 +170,14 @@ pub(crate) async fn resolve_agent_owner<Ctx: WorkerCtx>(
                     return Ok(None);
                 };
                 (
-                    registered.implemented_by.component_id,
+                    Some(registered.implemented_by.component_id),
                     Some(registered.agent_type.type_name),
                 )
             }
         }
+    };
+    let Some(component_id) = component_id else {
+        return Ok(None);
     };
     let component = component_owner(ctx, component_id).await?;
     Ok(Some(AgentOwnerPattern::Agent {
@@ -191,8 +194,11 @@ pub(super) async fn component_owner<Ctx: WorkerCtx>(
     ctx: &DurableWorkerCtx<Ctx>,
     component_id: ComponentId,
 ) -> Result<golem_service_base::model::component::Component, WorkerExecutorError> {
-    let component = if component_id == ctx.owner_component_metadata().id {
-        ctx.owner_component_metadata().clone()
+    let component = if let Some(component) = ctx
+        .owner_component_metadata()
+        .filter(|component| component.id == component_id)
+    {
+        component.clone()
     } else {
         ctx.state
             .component_service
@@ -939,9 +945,9 @@ impl<Ctx: WorkerCtx> Host for DurableWorkerCtx<Ctx> {
                     .component_service
                     .resolve_component(
                         component_slug.clone(),
-                        self.owner_component_metadata().environment_id,
-                        self.owner_component_metadata().application_id,
-                        self.owner_component_metadata().account_id,
+                        self.owner_environment_identity().environment_id,
+                        self.owner_environment_identity().application_id,
+                        self.owner_environment_identity().account_id,
                     )
                     .await;
                 match handle

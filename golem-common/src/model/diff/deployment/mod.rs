@@ -144,6 +144,7 @@ impl From<&ToolProvisionConfig> for ToolProvision {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RemoteToolDeployment {
+    pub tool: ToolName,
     pub release_id: ToolReleaseId,
     pub version: String,
     pub source_digest: Hash,
@@ -152,14 +153,10 @@ pub struct RemoteToolDeployment {
     pub metadata_version: String,
     pub metadata_digest: Hash,
     pub provision: ToolProvision,
-    pub component_bindings: BTreeMap<String, EffectiveToolBinding>,
-    pub bindings: BTreeMap<AgentTypeName, EffectiveToolBinding>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub environment_middleware_binding: Option<ToolMiddlewareBindingInput>,
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    pub component_middleware_bindings: BTreeMap<String, ToolMiddlewareBindingInput>,
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    pub agent_middleware_bindings: BTreeMap<AgentTypeName, ToolMiddlewareBindingInput>,
+    pub initial_permissions: crate::model::component::AgentTypeInitialPermissions,
+    pub binding: ToolBindingInput,
+    pub components: BTreeSet<ComponentName>,
+    pub agents: BTreeSet<AgentTypeName>,
 }
 
 impl Hashable for RemoteToolDeployment {
@@ -178,7 +175,7 @@ impl Diffable for RemoteToolDeployment {
 
 impl Hashable for McpImport {
     fn hash(&self) -> Result<Hash, DiffError> {
-        hash_from_serialized_value(self)
+        hash_from_serialized_value(&self.authored())
     }
 }
 
@@ -186,52 +183,45 @@ impl Diffable for McpImport {
     type DiffResult = McpImport;
 
     fn diff(new: &Self, current: &Self) -> Result<Option<Self::DiffResult>, DiffError> {
-        Ok((new != current).then(|| new.clone()))
+        let new = new.authored();
+        Ok((new != current.authored()).then_some(new))
     }
 }
 
 pub fn remote_tool_deployments(
     registered_tools: impl IntoIterator<Item = ToolRegistration>,
     bindings: impl IntoIterator<Item = CompiledToolBinding>,
-    environment_tool_bindings: &BTreeMap<ToolName, ToolBindingInput>,
-    agent_tool_bindings: &BTreeMap<AgentTypeName, BTreeMap<ToolName, ToolBindingInput>>,
+    _environment_tool_bindings: &BTreeMap<ToolName, ToolBindingInput>,
+    _agent_tool_bindings: &BTreeMap<AgentTypeName, BTreeMap<ToolName, ToolBindingInput>>,
     component_names: &BTreeMap<ComponentId, ComponentName>,
     published_tools: &BTreeSet<String>,
 ) -> Result<BTreeMap<String, HashOf<RemoteToolDeployment>>, DiffError> {
-    let mut bindings_by_tool =
-        BTreeMap::<ToolName, BTreeMap<AgentTypeName, EffectiveToolBinding>>::new();
-    let mut component_bindings_by_tool =
-        BTreeMap::<ToolName, BTreeMap<String, EffectiveToolBinding>>::new();
+    let mut bindings_by_tool = BTreeMap::<ToolName, BTreeSet<AgentTypeName>>::new();
+    let mut component_bindings_by_tool = BTreeMap::<ToolName, BTreeSet<ComponentName>>::new();
     for binding in bindings {
-        let effective = EffectiveToolBinding {
-            parameters: binding.parameters,
-            config_keys_readable: binding.config_keys_readable,
-            secret_keys_readable: binding.secret_keys_readable,
-            secret_keys_revealable: binding.secret_keys_revealable,
-            filesystem_access: binding.filesystem_access,
-        };
         match binding.owner {
             crate::model::tool::ToolBindingOwner::AgentType { agent_type_name } => {
                 bindings_by_tool
                     .entry(binding.tool_name)
                     .or_default()
-                    .insert(agent_type_name, effective);
+                    .insert(agent_type_name);
             }
             crate::model::tool::ToolBindingOwner::ComponentBaseline { component_id } => {
                 if let Some(component_name) = component_names.get(&component_id) {
                     component_bindings_by_tool
                         .entry(binding.tool_name)
                         .or_default()
-                        .insert(component_name.0.clone(), effective);
+                        .insert(component_name.clone());
                 }
             }
+            crate::model::tool::ToolBindingOwner::Declaration => {}
         }
     }
 
     registered_tools
         .into_iter()
         .filter_map(|tool| {
-            let name = match tool.definition.name() {
+            let selected_tool = match tool.definition.name() {
                 Some(name) => match ToolName::try_from(name) {
                     Ok(name) => name,
                     Err(reason) => {
@@ -246,6 +236,7 @@ pub fn remote_tool_deployments(
                     }));
                 }
             };
+            let name = tool.name;
             if published_tools.contains(name.as_str()) {
                 return tool.release_id.is_none().then(|| {
                     Err(DiffError::RemoteToolIdentityInvariantViolation {
@@ -260,32 +251,12 @@ pub fn remote_tool_deployments(
                     })
                 });
             };
-            let bindings = bindings_by_tool.remove(&name).unwrap_or_default();
-            let component_bindings = component_bindings_by_tool.remove(&name).unwrap_or_default();
-            let environment_middleware_binding = environment_tool_bindings
-                .get(&name)
-                .map(ToolMiddlewareBindingInput::from);
-            let component_middleware_bindings = tool
-                .component_bindings
-                .iter()
-                .map(|(component, binding)| {
-                    (
-                        component.0.clone(),
-                        ToolMiddlewareBindingInput::from(binding),
-                    )
-                })
-                .collect();
-            let agent_middleware_bindings = agent_tool_bindings
-                .iter()
-                .filter_map(|(agent, bindings)| {
-                    bindings
-                        .get(&name)
-                        .map(|binding| (agent.clone(), ToolMiddlewareBindingInput::from(binding)))
-                })
-                .collect();
+            let agents = bindings_by_tool.remove(&name).unwrap_or_default();
+            let components = component_bindings_by_tool.remove(&name).unwrap_or_default();
             Some(Ok((
                 name.to_string(),
                 RemoteToolDeployment {
+                    tool: selected_tool,
                     release_id,
                     version: tool.definition.version,
                     source_digest: crate::model::tool_release::tool_source_digest(&tool.source),
@@ -293,12 +264,11 @@ pub fn remote_tool_deployments(
                     owner_account_email: tool.owner_account_email,
                     metadata_version: tool.metadata_version,
                     metadata_digest: tool.metadata_digest,
-                    provision: (&tool.provision).into(),
-                    component_bindings,
-                    bindings,
-                    environment_middleware_binding,
-                    component_middleware_bindings,
-                    agent_middleware_bindings,
+                    provision: (&tool.configuration.provision).into(),
+                    binding: tool.configuration.binding,
+                    initial_permissions: tool.configuration.initial_permissions,
+                    components,
+                    agents,
                 }
                 .into(),
             )))
