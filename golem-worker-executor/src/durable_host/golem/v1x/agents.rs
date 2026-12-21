@@ -186,7 +186,13 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostGetAgentsWithStore<U>
                         Some(resolved) => resolved,
                         None => {
                             // A repaired call resolves the type only now, so the check that a
-                            // live call runs before its Start runs here.
+                            // live call runs before its Start runs here. In snapshotting mode
+                            // the call resolves as live and records nothing while the Store
+                            // still replays; replay must not decide a check for it.
+                            let unchecked = with_import_access(accessor, |mut access| {
+                                let ctx = access.get();
+                                ctx.state.durability_is_suppressed() && !ctx.state.is_live()
+                            });
                             let resolved = tokio::select! {
                                 kind = &mut interrupt => {
                                     return Err(handle.trap(anyhow::Error::from(kind)));
@@ -194,6 +200,7 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostGetAgentsWithStore<U>
                                 resolved = resolver.agent_type_view(&agent_type_name) => resolved,
                             };
                             match resolved.map_err(|error| handle.trap(error))? {
+                                Some((registered, _)) if unchecked => Some(registered),
                                 Some((registered, target)) => {
                                     let authorized = authorize_live_permissions_at_serialized_initiation(
                                         &mut InlineInitiationAccess::new(&mut AccessorContext::new(
