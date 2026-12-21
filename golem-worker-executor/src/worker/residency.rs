@@ -553,13 +553,41 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     /// Re-checks the eviction classification under the worker lifecycle lock to avoid
     /// races. Returns `true` if the worker was actually stopped.
     pub async fn stop_if_evictable(self: &Arc<Self>, target_class: EvictionClass) -> bool {
-        self.stop_if_evictable_with_outcome(
-            target_class,
-            None,
-            UnloadRequest::ordinary(UnloadReason::MemoryPressure),
-        )
-        .await
-            != EvictionStopOutcome::Ineligible
+        let worker = self.clone();
+        // Admission can be cancelled while the victim is fenced or stopping. Keep the
+        // transaction outside the victim's tasks, but join it before executor shutdown finishes.
+        let Some(eviction) =
+            self.active_agents()
+                .invocation_loops()
+                .spawn_transaction(async move {
+                    let outcome = worker
+                        .stop_if_evictable_with_outcome(
+                            target_class,
+                            None,
+                            UnloadRequest::ordinary(UnloadReason::MemoryPressure),
+                        )
+                        .await;
+                    if outcome != EvictionStopOutcome::Ineligible {
+                        debug!(
+                            agent_id = %worker.owned_agent_id,
+                            ?target_class,
+                            "Stopped worker to free up memory"
+                        );
+                        crate::metrics::workers::record_worker_eviction(match target_class {
+                            EvictionClass::LoadedIdle => "LoadedIdle",
+                            EvictionClass::WarmRunnable => "WarmRunnable",
+                        });
+                    }
+                    outcome
+                })
+        else {
+            return false;
+        };
+        match eviction.await {
+            Ok(outcome) => outcome != EvictionStopOutcome::Ineligible,
+            Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+            Err(error) => panic!("Memory eviction task was cancelled: {error}"),
+        }
     }
     pub(crate) async fn stop_if_evictable_with_outcome(
         self: &Arc<Self>,
