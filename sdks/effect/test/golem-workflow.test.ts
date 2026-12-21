@@ -1,9 +1,10 @@
 import { describe, expect, it, beforeEach } from "@effect/vitest"
 import { vi } from "vitest"
-import { Deferred, Effect, Exit, Schedule, Schema, SchemaGetter } from "effect"
+import { Deferred, Effect, Exit, Fiber, Schedule, Schema, SchemaGetter } from "effect"
 import { Activity, DurableDeferred, DurableQueue, Workflow } from "effect/workflow"
 import { __resetAgents } from "../src/Agent.js"
 import * as GolemWorkflow from "../src/GolemWorkflow.js"
+import { HostLive } from "../src/host/HostLive.js"
 import { guest } from "../src/internal/guest.js"
 import { schemaValueFromWit, schemaValueToWit } from "../src/internal/schema-model/wit.js"
 import { v, type SchemaValue } from "../src/internal/schema-model/model.js"
@@ -13,7 +14,9 @@ import {
   __getRecordedRpcCalls,
   __getRecordedRpcOpens,
   __resetRpc,
+  __setLookupAgentIdImpl,
   __setRpcResponder,
+  type RpcResponse,
 } from "./mocks/golem-agent-host.js"
 import { __getBeginCalls } from "./mocks/golem-durability.js"
 import { withCaller } from "./mocks/golem-agent-invocation-context.js"
@@ -233,4 +236,71 @@ describe("GolemWorkflow", () => {
     expect((await Promise.all(waiting)).map(outcome)).toEqual(Array(4).fill("complete"))
     expect(outcome(await invoke("awaitComplete"))).toBe("complete")
   })
+
+  it("gives the slot of a waiting caller back when its window ends", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] })
+    try {
+      const Gate = DurableDeferred.make("WindowGate")
+      const Gated = Workflow.make("WindowEnd", {
+        payload: { id: Schema.String },
+        success: Schema.String,
+        idempotencyKey: ({ id }) => id,
+      })
+      GolemWorkflow.implement(Gated, () => Effect.as(DurableDeferred.await(Gate), "done"))
+      await initialize("WindowEndWorkflow")
+      const first = run()
+      const waiting = Array.from({ length: 4 }, () => invoke("awaitComplete"))
+      expect(outcome(await invoke("awaitComplete"))).toBe("busy")
+
+      await vi.advanceTimersByTimeAsync(30_000)
+      expect((await Promise.all(waiting)).map(outcome)).toEqual(Array(4).fill("timeout"))
+      // With the slots back, a new caller waits for the completion and does not get `busy`.
+      const next = invoke("awaitComplete")
+      await invoke("deferredDone", v.string("WindowGate"), v.string(encodedVoidExit(Gate)))
+      expect(outcome(await next)).toBe("complete")
+      expect(completedWith(await first)).toBe("done")
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it.effect("shares one remote wait between callers and ends their waits while it is queued", () =>
+    Effect.gen(function* () {
+      const Remote = Workflow.make("RemoteWait", {
+        payload: { id: Schema.String },
+        success: Schema.String,
+        idempotencyKey: ({ id }) => id,
+      })
+      GolemWorkflow.implement(Remote, () => Effect.never)
+      __setLookupAgentIdImpl(() => ({ uuid: { highBits: 0x2n, lowBits: 0x2n } }))
+      let release: (response: RpcResponse) => void = () => {}
+      const queued = new Promise<RpcResponse>((resolve) => (release = resolve))
+      __setRpcResponder(({ methodName }) =>
+        methodName === "run"
+          ? { tag: "ok", val: schemaValueToWit(v.string(JSON.stringify({ _tag: "Suspended" }))) }
+          : queued,
+      )
+      const remoteWaits = () =>
+        __getRecordedRpcCalls().filter(({ methodName }) => methodName === "awaitComplete")
+
+      const callers = yield* Effect.forEach([1, 2, 3], () =>
+        Effect.forkChild(Remote.execute({ id: "a" })),
+      )
+      yield* Effect.promise(() =>
+        vi.waitFor(() => {
+          expect(
+            __getRecordedRpcCalls().filter(({ methodName }) => methodName === "run"),
+          ).toHaveLength(3)
+          expect(remoteWaits()).toHaveLength(1)
+        }),
+      )
+      // The remote call is still queued in the workflow agent, and the callers end at once.
+      yield* Fiber.interruptAll(callers)
+
+      release({ tag: "ok", val: schemaValueToWit(v.enum(1)) })
+      yield* Effect.promise(() => new Promise((resolve) => setTimeout(resolve, 50)))
+      // No caller waits any more, so the remote wait does not call again.
+      expect(remoteWaits()).toHaveLength(1)
+    }).pipe(Effect.provide(GolemWorkflow.layer), Effect.provide(HostLive)),
+  )
 })

@@ -100,7 +100,8 @@ export interface RecordedRpcCall {
 /**
  * A response handler decides what each call returns. Tests register one with
  * `__setRpcResponder`. For `trigger` and `schedule`, the response is the result that the
- * returned invocation handle awaits.
+ * returned invocation handle awaits. A promise of a response keeps the call pending until it
+ * settles.
  */
 export type RpcResponse =
   | { tag: "ok"; val: any }
@@ -109,7 +110,7 @@ export type RpcResponse =
 
 export type RpcResponder = (
   call: Pick<RecordedRpcCall, "agentTypeName" | "methodName" | "input">,
-) => RpcResponse
+) => RpcResponse | Promise<RpcResponse>
 
 const recordedCalls: Array<RecordedRpcCall> = []
 const recordedOpens: Array<RecordedRpcOpen> = []
@@ -246,23 +247,30 @@ export class WasmRpc {
 
   async invokeAndAwait(methodName: string, input: any): Promise<any> {
     const call = this.record("invokeAndAwait", methodName, input)
-    const result = settle(responder({ agentTypeName: call.agentTypeName, methodName, input }))
+    const invocationId = invocationIdOf(recordedCalls.length)
+    const result = settle(await responder({ agentTypeName: call.agentTypeName, methodName, input }))
     return {
-      metadata: { agentId: nextAgentId, invocationId: invocationIdOf(recordedCalls.length) },
+      metadata: { agentId: nextAgentId, invocationId },
       result,
     }
   }
 
   async trigger(methodName: string, input: any): Promise<Invocation> {
     const call = this.record("trigger", methodName, input)
-    const response = responder({ agentTypeName: call.agentTypeName, methodName, input })
-    return new Invocation(invocationIdOf(recordedCalls.length), response)
+    const id = invocationIdOf(recordedCalls.length)
+    return new Invocation(
+      id,
+      await responder({ agentTypeName: call.agentTypeName, methodName, input }),
+    )
   }
 
   async schedule(scheduledTime: any, methodName: string, input: any): Promise<Invocation> {
     const call = this.record("schedule", methodName, input, scheduledTime)
-    const response = responder({ agentTypeName: call.agentTypeName, methodName, input })
-    return new Invocation(invocationIdOf(recordedCalls.length), response)
+    const id = invocationIdOf(recordedCalls.length)
+    return new Invocation(
+      id,
+      await responder({ agentTypeName: call.agentTypeName, methodName, input }),
+    )
   }
 }
 
