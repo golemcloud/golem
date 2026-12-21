@@ -1276,7 +1276,10 @@ mod tests {
                     .await;
             }
             let mut second = service.get_metadata(component_id, None);
-            assert!(futures::poll!(&mut second).is_pending());
+            // After a global invalidation, the second caller starts its own lookup.
+            if !global {
+                assert!(futures::poll!(&mut second).is_pending());
+            }
             gate.release.notify_one();
 
             assert_eq!(first.await.unwrap().unwrap().revision.get(), 2);
