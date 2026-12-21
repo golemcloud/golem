@@ -377,7 +377,8 @@ async fn verify_invocation_history_after_tool_removal(
     agent_id: Uuid,
 ) -> anyhow::Result<()> {
     service.restart().await;
-    // Tool removed after acceptance → get/cancel/full-key lookup work; partial lookup stays invalid.
+    // Full-key history survives removal. Partial standalone lookup hides removed declarations;
+    // an authorized agent lookup can explain that the command is required.
     assert_eq!(
         client
             .get_invocation(&environment_id, id, None)

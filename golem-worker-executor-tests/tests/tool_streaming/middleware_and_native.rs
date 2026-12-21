@@ -21,7 +21,7 @@ use super::support::{
     RustProviderFixture, SUSPEND_CHECK_INTERVAL, StreamEvidence, TOOL_OUTPUT_WRITE_FN,
     assert_cancelled_open_call_history, assert_evidence, describe_public_entry,
     empty_middleware_parameters, extracted_metadata, install_middleware_chain, is_start_of,
-    native_deployment_state, native_streaming_definition, nearest_entity_body,
+    merge_deployment, native_deployment_state, native_streaming_definition, nearest_entity_body,
     parameterized_middleware_parameters, rust_provider_deployment, start_held_websocket_peer,
     start_with_agent_sockets, wait_for_active_tool_operations,
     wait_for_promise_checkpoint_to_await,
@@ -3061,14 +3061,7 @@ async fn native_entity_vetoes_owner_suspension_until_cancelled(
         streaming,
         native_test_tool_metadata(),
     );
-    state.registered_tools.extend(native.registered_tools);
-    for (owner, bindings) in native.tool_bindings {
-        state
-            .tool_bindings
-            .entry(owner)
-            .or_default()
-            .extend(bindings);
-    }
+    merge_deployment(&mut state, native);
     fixture.deploy(state);
     let agent = agent_key!(CALLER_AGENT_TYPE, "native-veto-long-clock");
     let worker = executor

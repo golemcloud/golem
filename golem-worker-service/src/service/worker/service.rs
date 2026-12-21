@@ -5567,6 +5567,7 @@ impl WorkerService {
             }
         };
         Ok(NativeToolInvocationResponse {
+            agent_id: public_tool.is_none().then_some(response_agent_id),
             invocation_id: match public_tool {
                 Some(tool) => OwnedInvocationId::new(
                     golem_common::model::InvocationOwner::Tool(tool),
@@ -5578,7 +5579,6 @@ impl WorkerService {
                         .to_string()
                 }
             },
-            agent_id: response_agent_id,
             idempotency_key: response_key,
             result,
             status: output.invocation_status,
@@ -17819,11 +17819,15 @@ mod tests {
                     .unwrap();
                 let id: OwnedInvocationId = response.invocation_id.parse().unwrap();
                 assert_eq!(id.id(), response.idempotency_key);
+                assert_eq!(
+                    response.agent_id,
+                    (owner_kind == "hosted").then(|| harness.keyed_agent_id())
+                );
                 let expected = OwnedInvocationId::new(
                     // A standalone owner, native or component, is addressed by its tool; only a
                     // call hosted by an existing agent is addressed by that agent.
                     if owner_kind == "hosted" {
-                        InvocationOwner::Agent(response.agent_id)
+                        InvocationOwner::Agent(response.agent_id.unwrap())
                     } else {
                         InvocationOwner::Tool(ToolName::try_from("weather").unwrap())
                     },
@@ -17848,7 +17852,18 @@ mod tests {
                     .await
                     .unwrap();
                 assert_eq!(got.summary.invocation_id, response.invocation_id);
-                assert_eq!(got.summary.agent_id, response.agent_id);
+                assert_eq!(
+                    got.summary.agent_id,
+                    if owner_kind == "hosted" {
+                        harness.keyed_agent_id()
+                    } else {
+                        AgentId::standalone_tool_invocation(
+                            harness.environment_id,
+                            TypeId::try_from(1u32).unwrap(),
+                            response.idempotency_key,
+                        )
+                    }
+                );
             }
         }
     }

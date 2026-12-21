@@ -16,8 +16,10 @@
 //! and one on the calling component as the baseline that must receive nothing.
 
 use crate::registry::OplogProcessorPlugin;
+use golem_api_grpc::proto::golem::workerexecutor::v1::{
+    GetOplogRequest, get_oplog_response, worker_executor_client::WorkerExecutorClient,
+};
 use golem_client::api::RegistryServiceClient;
-use golem_common::model::OwnedInvocationId;
 use golem_common::model::component::{
     ComponentDto, ComponentProvisionConfigCreation, ComponentUpdate, PluginGrantSource,
     PluginInstallation, PluginInstallationAction, PluginInstallationSource, PluginPriority,
@@ -25,10 +27,14 @@ use golem_common::model::component::{
 };
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::json::NormalizedJsonValue;
-use golem_common::model::oplog::{PublicOplogEntry, PublicOplogEntryWithIndex};
+use golem_common::model::oplog::{
+    PublicOplogEntry, PublicOplogEntryWithIndex, PublicOplogPageEntry,
+};
 use golem_common::model::tool::{ToolBindingInput, ToolFilesystemAccess};
 use golem_common::model::tool_middleware::ToolMiddlewareInstallation;
+use golem_common::model::{OplogIndex, OwnedAgentId, OwnedInvocationId};
 use golem_common::schema::{ExternalTypedSchemaValue, IntoSchema, IntoTypedSchemaValue};
+use golem_service_base::model::auth::AuthCtx;
 use golem_test_framework::config::dsl_impl::TestUserContext;
 use golem_test_framework::config::{EnvBasedTestDependencies, TestDependencies};
 use golem_test_framework::dsl::{
@@ -51,8 +57,8 @@ struct StandaloneProcessorInput {
 /// What differs between the deployments of [`StandaloneToolProcessors`].
 #[derive(Default)]
 pub struct StandaloneToolOptions {
-    /// The environment of the caller component.
-    pub caller_env: BTreeMap<String, String>,
+    /// The environment of the tool declaration.
+    pub tool_env: BTreeMap<String, String>,
     /// The filesystem access of the tool binding and of its middleware.
     pub filesystem_access: ToolFilesystemAccess,
     /// Appended to each plugin name, for an account that registers the plugins more than once.
@@ -169,7 +175,6 @@ impl StandaloneToolProcessors {
                         initial_permissions: default_test_agent_initial_permissions_for_account(
                             user.account_email.clone(),
                         ),
-                        env: options.caller_env,
                         plugin_installations: vec![baseline_installation],
                         ..Default::default()
                     }),
@@ -187,9 +192,12 @@ impl StandaloneToolProcessors {
                         TOOL_NAME.try_into().unwrap(),
                         ToolDeploymentConfigUpdate {
                             tool: None,
-                            provision: Some(tool_provision(PluginInstallationAction::Install(
-                                tool_installation.clone(),
-                            ))),
+                            provision: Some(ToolProvisionConfigUpdate {
+                                env: Some(options.tool_env),
+                                ..tool_provision(PluginInstallationAction::Install(
+                                    tool_installation.clone(),
+                                ))
+                            }),
                             binding: Some(ToolBindingInput {
                                 middleware: Some(vec![ToolMiddlewareInstallation {
                                     name: MIDDLEWARE_NAME.try_into().unwrap(),
@@ -229,8 +237,53 @@ impl StandaloneToolProcessors {
         })
     }
 
-    /// Invokes the `no-stream` command of the tool from the caller component, with the
-    /// idempotency key `standalone-processors` and the invocation `mode` (`await` or `schedule`).
+    /// Reads the internal standalone owner's oplog independently of the processor callbacks.
+    /// Standalone owners are not exposed through the public component-agent management API.
+    pub async fn source_oplog(
+        deps: &EnvBasedTestDependencies,
+        source: &OwnedAgentId,
+    ) -> anyhow::Result<Vec<PublicOplogEntryWithIndex>> {
+        let routing = deps.shard_manager().get_routing_table().await?;
+        let pod = routing
+            .lookup(&source.agent_id)
+            .ok_or_else(|| anyhow::anyhow!("standalone source has no executor assignment"))?;
+        let mut executor =
+            WorkerExecutorClient::connect(format!("http://{}:{}", pod.ip, pod.port)).await?;
+        let mut cursor = None;
+        let mut entries = Vec::new();
+        loop {
+            let response = executor
+                .get_oplog(GetOplogRequest {
+                    agent_id: Some(source.agent_id.into()),
+                    environment_id: Some(source.environment_id.into()),
+                    auth_ctx: Some(AuthCtx::System.into()),
+                    from_oplog_index: Some(OplogIndex::INITIAL.into()),
+                    cursor,
+                    count: 100,
+                    ..Default::default()
+                })
+                .await?
+                .into_inner();
+            let Some(get_oplog_response::Result::Success(page)) = response.result else {
+                anyhow::bail!("standalone source oplog read failed: {response:?}");
+            };
+            for entry in page.entries {
+                match PublicOplogPageEntry::try_from(entry).map_err(anyhow::Error::msg)? {
+                    PublicOplogPageEntry::Included(entry) => entries.push(entry),
+                    PublicOplogPageEntry::Omitted(entry) => {
+                        anyhow::bail!("standalone source oplog entry was omitted: {entry:?}");
+                    }
+                }
+            }
+            match page.next {
+                Some(next) => cursor = Some(next),
+                None => return Ok(entries),
+            }
+        }
+    }
+
+    /// Invokes the tool declaration's `no-stream` command with the idempotency key
+    /// `standalone-processors` and the invocation `mode` (`await` or `schedule`).
     pub async fn invoke_no_stream(
         &self,
         deps: &EnvBasedTestDependencies,
@@ -257,7 +310,6 @@ impl StandaloneToolProcessors {
             .bearer_auth(user.token.secret())
             .header("Idempotency-Key", "standalone-processors")
             .json(&serde_json::json!({
-                "componentId": self.caller.id,
                 "toolName": TOOL_NAME, "commandPath": ["no-stream"],
                 "input": input, "mode": mode,
             }))

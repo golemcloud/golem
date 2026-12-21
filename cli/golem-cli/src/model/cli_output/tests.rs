@@ -141,6 +141,11 @@ static STRUCTURED_OUTPUT_TEST_REGISTRY: &[StructuredOutputTestEntry] = &[
         "invocation.timeline",
         arb_invocation_timeline_result
     ),
+    registry_entry!(
+        "InvocationDiffView",
+        "invocation.diff",
+        arb_invocation_diff_result
+    ),
     registry_entry!("AgentDeleteView", "agent.delete", arb_agent_delete_result),
     registry_entry!(
         "AgentDeleteAllView",
@@ -220,6 +225,7 @@ static STRUCTURED_OUTPUT_TEST_REGISTRY: &[StructuredOutputTestEntry] = &[
         "agent.timeline",
         arb_agent_timeline_result
     ),
+    registry_entry!("AgentDiffView", "agent.diff", arb_agent_diff_result),
     registry_entry!(
         "AgentProcessorToggleResult",
         "agent.processor-toggle",
@@ -5332,12 +5338,12 @@ fn arb_tool_invoke_result() -> OutputDocumentStrategy {
     use golem_client::model::NativeToolInvocationResponse;
     use golem_common::model::AgentId;
 
-    any::<u128>()
-        .prop_map(|key| {
+    (any::<u128>(), any::<bool>())
+        .prop_map(|(key, hosted)| {
             to_structured_output_value(crate::model::tool_invoke::ToolInvokeView {
                 response: NativeToolInvocationResponse {
                     invocation_id: format!("weather.{}", uuid::Uuid::from_u128(key)),
-                    agent_id: AgentId::from_parts(7, 1).0,
+                    agent_id: hosted.then_some(AgentId::from_parts(7, 1).0),
                     idempotency_key: uuid::Uuid::from_u128(key),
                     result: None,
                     status: None,
@@ -7461,6 +7467,109 @@ fn arb_agent_timeline_result() -> OutputDocumentStrategy {
 
 fn arb_invocation_timeline_result() -> OutputDocumentStrategy {
     serialized_output(arb_timeline_page().prop_map(crate::model::timeline::InvocationTimelineView))
+}
+
+fn arb_diff_entry() -> BoxedStrategy<crate::oplog_diff::DiffEntry> {
+    use crate::oplog_diff::{DiffEntry, DiffResult};
+    use golem_common::model::oplog::{
+        AgentInvocationOutputParameters, FallibleResultParameters, PublicAgentInvocationResult,
+    };
+    use golem_common::schema::proptest_strategies::typed_schema_value_strategy;
+    let result = prop_oneof![
+        typed_schema_value_strategy().prop_map(DiffResult::Value),
+        typed_schema_value_strategy().prop_map(|output| {
+            DiffResult::Invocation(PublicAgentInvocationResult::AgentMethod(
+                AgentInvocationOutputParameters { output },
+            ))
+        }),
+        proptest::option::of(arb_small_string()).prop_map(|error| {
+            DiffResult::Invocation(PublicAgentInvocationResult::LoadSnapshot(
+                FallibleResultParameters { error },
+            ))
+        }),
+        arb_small_string().prop_map(DiffResult::Text),
+    ];
+    (
+        arb_small_u64(),
+        proptest::option::of(arb_small_u64()),
+        arb_small_string(),
+        proptest::option::of(arb_small_string()),
+        proptest::option::of(typed_schema_value_strategy()),
+        proptest::option::of(result),
+        proptest::option::of((
+            proptest::collection::vec(any::<u8>(), 0..100),
+            any::<bool>(),
+        )),
+        proptest::option::of(arb_small_u64()),
+        any::<bool>(),
+    )
+        .prop_map(
+            |(index, end, kind, function, request, result, body, start_offset, call_compared)| {
+                DiffEntry {
+                    oplog_index: golem_common::model::oplog::OplogIndex::from_u64(index),
+                    end_index: end.map(golem_common::model::oplog::OplogIndex::from_u64),
+                    kind,
+                    function,
+                    request,
+                    result,
+                    request_body: body.map(|(bytes, complete)| {
+                        crate::oplog_diff::RequestBody::of(&bytes, complete)
+                    }),
+                    start_offset: start_offset.filter(|_| call_compared),
+                    call_compared,
+                }
+            },
+        )
+        .boxed()
+}
+
+fn arb_diff_page() -> BoxedStrategy<crate::model::oplog_diff::DiffPageView> {
+    let pair = (
+        1..1000u64,
+        proptest::option::of(arb_diff_entry()),
+        proptest::option::of(arb_diff_entry()),
+    )
+        .prop_map(|(position, a, b)| crate::oplog_diff::DiffPair { position, a, b });
+    let alignment = prop_oneof![
+        Just(crate::oplog_diff::DiffAlignment::Entry),
+        Just(crate::oplog_diff::DiffAlignment::Call),
+    ];
+    let not_compared = (1..1000u64, 0..1000u64, 0..1000u64).prop_map(|(position, a, b)| {
+        crate::oplog_diff::NotCompared {
+            position,
+            a: golem_common::model::oplog::OplogIndex::from_u64(a),
+            b: golem_common::model::oplog::OplogIndex::from_u64(b),
+        }
+    });
+    (
+        alignment,
+        arb_small_u64(),
+        proptest::collection::vec(pair, 0..4),
+        proptest::collection::vec(not_compared, 0..3),
+        proptest::option::of(arb_small_string()),
+        any::<bool>(),
+    )
+        .prop_map(
+            |(alignment, common, pairs, not_compared, cursor, incomplete)| {
+                crate::model::oplog_diff::DiffPageView {
+                    alignment,
+                    common,
+                    pairs,
+                    not_compared,
+                    cursor,
+                    incomplete,
+                }
+            },
+        )
+        .boxed()
+}
+
+fn arb_agent_diff_result() -> OutputDocumentStrategy {
+    serialized_output(arb_diff_page().prop_map(crate::model::oplog_diff::AgentDiffView))
+}
+
+fn arb_invocation_diff_result() -> OutputDocumentStrategy {
+    serialized_output(arb_diff_page().prop_map(crate::model::oplog_diff::InvocationDiffView))
 }
 
 fn arb_invocation_cancel_result() -> OutputDocumentStrategy {

@@ -1699,7 +1699,8 @@ pub mod worker {
         AgentFunctionArgument, AgentFunctionName, AgentIdArgs, OplogExportArgs, OplogViewerArgs,
         PostDeployArgs, StreamArgs,
     };
-    use crate::model::agent::{AgentListCursor, AgentListMode, AgentUpdateMode};
+    use crate::model::agent::{AgentListCursor, AgentListMode, AgentUpdateMode, RawAgentId};
+    use crate::oplog_diff::{DiffAlignment, DiffCursor};
     use clap::{Subcommand, ValueEnum};
     use golem_common::model::IdempotencyKey;
     use golem_common::model::agent::AgentConfigEntryDto;
@@ -2068,6 +2069,36 @@ pub mod worker {
             /// is expired (`OPLOG_EXPIRED`).
             #[arg(long)]
             cursor: Option<crate::timeline::TimelineCursor>,
+        },
+        /// Shows one page of the diff of two agents: their oplogs aligned item by item from the
+        /// start, the length of their common part, and the items from the first position at
+        /// which they part, as pairs. Positions count items. Aligned by call (the default), an
+        /// item is a host call, from its `Start` to its `End`, or one other oplog entry. Aligned
+        /// by entry, each oplog entry is an item. Two items are the same when their kind, host
+        /// function, request and result are the same; their indexes, timestamps and IDs do not
+        /// count. A page reads one oplog page of each agent, and, aligned by call, at most one
+        /// more to find the end of an open call, and up to 32 single entries again for the
+        /// request body of an open HTTP `send`, each after one more read by its index when the
+        /// page has no cursor there, so a page with a cursor can have no pairs while
+        /// the common part goes on or a call stays open. The first page also reads the `Create`
+        /// entry of each agent. A page reads the start of an item by its index when it has no
+        /// cursor there, and the server scans the oplog for its component revision within one
+        /// scan budget for each operand on each page. When the budget ends first, the page is
+        /// `incomplete`, and its cursor continues the scan.
+        #[command(after_help = crate::command_examples::AGENT_DIFF)]
+        Diff {
+            #[arg(help = crate::command_glossary::AGENT_ID_SHORT)]
+            a: RawAgentId,
+            #[arg(help = crate::command_glossary::AGENT_ID_SHORT)]
+            b: RawAgentId,
+            #[arg(long, value_enum, default_value_t, help = crate::command_glossary::DIFF_ALIGN)]
+            align: DiffAlignment,
+            /// The `cursor` of the previous page: reads the page after it. Pass it back
+            /// unchanged, with the same agents and the same `--align`. A cursor holds the
+            /// incarnation of each agent that the first page read, so it fails as not found
+            /// (`AGENT_NOT_FOUND`) after either agent was deleted and created again.
+            #[arg(long, value_parser = crate::oplog_diff::DiffCursorParser)]
+            cursor: Option<Box<DiffCursor>>,
         },
         /// DESTRUCTIVE: Rewrites the agent's oplog by undoing recent operations. Reverted entries are lost. This action is irreversible. Use `-Y/--yes` to skip the interactive confirmation.
         #[command(after_help = crate::command_examples::AGENT_REVERT)]
@@ -2850,6 +2881,7 @@ pub mod config {
 
 pub mod invocation {
     use crate::model::agent::RawAgentId;
+    use crate::oplog_diff::{DiffAlignment, DiffCursor};
     use clap::{Args, Subcommand, ValueEnum};
     use jiff::Timestamp;
 
@@ -2940,6 +2972,44 @@ pub mod invocation {
             /// unchanged. A cursor of an earlier incarnation of the agent fails as not found.
             #[arg(long)]
             cursor: Option<crate::timeline::TimelineCursor>,
+        },
+        /// Shows one page of the diff of two invocations: the items of each invocation, as
+        /// `invocation timeline` attributes them, aligned item by item from the first, with the
+        /// length of their common part and the items from the first position at which they
+        /// part, as pairs. Positions count items. Aligned by call (the default), an item is a
+        /// host call, from its `Start` to its `End`, or one other oplog entry. Aligned by entry,
+        /// each oplog entry is an item. Two items are the same when their kind, host function,
+        /// request and result are the same. A page reads one oplog page of each invocation's
+        /// agent, and, aligned by call, at most one more to find the end of an open call, and up
+        /// to 32 single entries again for the request body of an open HTTP `send`, each after one
+        /// more read by its index when the page has no cursor there, so a page
+        /// with a cursor can have no pairs while the common part goes on or a call stays open.
+        /// Until it finds the first entry of an invocation, a page also searches the oplog of its
+        /// agent for the invocation ID: at most twice on the first page, and once on a later page.
+        /// A page also reads, one entry at a time, each owner of a call that is not on its oplog
+        /// page, up to the start of the invocation, and the start of an invocation that the
+        /// search finds at the end of the oplog. The server scans the oplog for the component
+        /// revision of each such entry within one scan budget for each operand on each page. When
+        /// the budget ends first, the page is `incomplete`: it ends before the first item whose
+        /// owner it did not find, and its cursor continues the scan. The first page also reads
+        /// the `Create` entry of each agent.
+        #[command(after_help = crate::command_examples::INVOCATION_DIFF)]
+        Diff {
+            /// The first invocation ID, `<agent ID>.<UUID>`. Both are resolved in the current
+            /// environment; select another one with `--environment`. The diff of a standalone
+            /// tool invocation is not available yet.
+            a: String,
+            /// The second invocation ID, `<agent ID>.<UUID>`.
+            b: String,
+            #[arg(long, value_enum, default_value_t, help = crate::command_glossary::DIFF_ALIGN)]
+            align: DiffAlignment,
+            /// The `cursor` of the previous page: reads the page after it. Pass it back
+            /// unchanged, with the same invocations and the same `--align`; a cursor of other
+            /// invocations is refused. A cursor holds the incarnation of each agent that the
+            /// first page read, so it fails as not found (`AGENT_NOT_FOUND`) after either agent
+            /// was deleted and created again.
+            #[arg(long, value_parser = crate::oplog_diff::DiffCursorParser)]
+            cursor: Option<Box<DiffCursor>>,
         },
     }
 
@@ -3780,6 +3850,57 @@ mod test {
         };
         assert_eq!(derive_rule.len(), 2);
         assert_eq!(rust_dependency.len(), 2);
+    }
+
+    /// A cursor that is not valid is refused without its text: a cursor is long and names where
+    /// the frames of a request body lie.
+    #[test]
+    fn a_diff_cursor_that_is_not_valid_is_refused_without_its_text() {
+        let given = "NOT_A_DIFF_CURSOR_GIVEN";
+        for command in ["agent", "invocation"] {
+            let error = GolemCliCommand::try_parse_from([
+                "golem", command, "diff", "a", "b", "--cursor", given,
+            ])
+            .expect_err("the cursor is not valid");
+            let text = error.to_string();
+            assert!(text.contains("Invalid diff cursor"), "{command}: {text}");
+            assert!(!text.contains(given), "{command}: {text}");
+        }
+    }
+
+    /// A valid cursor goes through `--cursor` of both diff commands with all its state.
+    #[test]
+    fn a_diff_cursor_that_is_valid_is_parsed_with_its_state() {
+        use crate::command::invocation::InvocationSubcommand;
+        use crate::oplog_diff::DiffCursor;
+        use std::str::FromStr;
+        let given = "entry.00000000-0000-0000-0000-0000000000f1.00000000-0000-0000-0000-0000000000f2.00000000-0000-0000-0000-00000000000a.n.5.4.f8.n.20.r.n.n.2:1,6:4.n.9-0.27=^21.n.n";
+        let expected = DiffCursor::from_str(given).unwrap();
+
+        let AgentSubcommand::Diff { cursor, .. } =
+            agent_subcommand(["diff", "a", "b", "--cursor", given])
+        else {
+            panic!("expected agent diff");
+        };
+        assert_eq!(cursor.as_deref(), Some(&expected));
+
+        let command = GolemCliCommand::try_parse_from([
+            "golem",
+            "invocation",
+            "diff",
+            "a",
+            "b",
+            "--cursor",
+            given,
+        ])
+        .unwrap_or_else(|error| panic!("{error}"));
+        let GolemCliSubcommand::Invocation {
+            subcommand: InvocationSubcommand::Diff { cursor, .. },
+        } = command.subcommand
+        else {
+            panic!("expected invocation diff");
+        };
+        assert_eq!(cursor.as_deref(), Some(&expected));
     }
 
     #[test]

@@ -1517,7 +1517,7 @@ fn concrete_pattern_grant_preserves_valid_structured_fields_with_delimiters() {
 fn concrete_pattern_grant_preserves_multi_segment_tool_command() {
     let grant = permissions_types::PatternGrant {
         class: "tool".to_string(),
-        owner: "alice@example.com/shop/prod/cli-tools/grep".to_string(),
+        owner: "alice@example.com/shop/prod/grep".to_string(),
         recipient: "alice@example.com/shop/prod/cart-svc/CartAgent".to_string(),
         verb: "invoke".to_string(),
         resource_id:
