@@ -22,6 +22,7 @@ use golem_common::base_model::InvocationAncestors;
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::{IdempotencyKey, ScheduleId, ScheduledAction};
 
+use super::lifecycle::UpdateRefusal;
 use super::state_actor::{
     DeliveryAppendOutcome, InvocationAppendOutcome, ResultGenerations, SendAppendError,
     SendOutcome, SendRefusal, SendTarget, StoredAppend, send_decision,
@@ -1517,7 +1518,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
 
         async {
             self.accept_ephemeral_invocation(&invocation)?;
-            let instance_guard = self.lock_non_stopping_worker().await;
+            let instance_guard = self.lock_non_stopping_worker_owned().await;
 
             if instance_guard.ensure_not_deleting().is_err() {
                 return Err(WorkerExecutorError::invalid_request(
@@ -1528,11 +1529,19 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 return Err(self.retirement_error());
             }
 
-            if let Some(err) = instance_guard.startup_failure() {
+            if let Some(err) = instance_guard.startup_failure().cloned() {
+                drop(instance_guard);
+                if matches!(invocation, AgentInvocation::ManualUpdate { .. })
+                    && let Some(refusal) = UpdateRefusal::of_manual_update(
+                        self.try_get_repaired_status().await?.status,
+                    )
+                {
+                    return Err(refusal.error());
+                }
                 if self.agent_mode() == AgentMode::Ephemeral {
                     crate::metrics::ephemeral::record_inactive_invocation_failure();
                 }
-                return Err(err.clone());
+                return Err(err);
             }
 
             if let Some(idempotency_key) = invocation.idempotency_key()
@@ -1620,9 +1629,8 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 | read_only_cache::InvocationEffect::UnknownAssumeMutating => None,
             };
 
-            let mut caller_instance_guard = Some(instance_guard);
             let stored = if let Some(idempotency_key) = semantic_idempotency_key.as_ref() {
-                drop(caller_instance_guard.take());
+                drop(instance_guard);
                 loop {
                     let status = self.state_actor.try_status().await?;
                     let recorded = self.try_lookup_invocation_result(idempotency_key).await?;
@@ -1717,12 +1725,12 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             } else {
                 // A keyless update has no key to look up after a failed report, so the stored
                 // entry is reported as stored, and the loop is woken for it.
-                self.add_and_commit_stored(
-                    caller_instance_guard.as_ref().unwrap(),
-                    entry,
-                    Some(WorkerCommand::WorkAvailable),
-                )
-                .await?
+                self.state_actor
+                    .append_manual_update(entry, instance_guard)
+                    .await
+                    .inspect_err(|error| {
+                        self.retire_if_shard_lost(error);
+                    })?
             };
             if let StoredAppend::Unreported(_) = stored {
                 return Ok(EnqueueInvocationOutcome::Appended {
@@ -1746,8 +1754,6 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                     .await
                     .insert(idempotency_key, origin);
             }
-
-            drop(caller_instance_guard);
 
             Ok(EnqueueInvocationOutcome::Appended {
                 stored,
