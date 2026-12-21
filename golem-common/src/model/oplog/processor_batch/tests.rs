@@ -52,7 +52,7 @@ use crate::schema::IntoTypedSchemaValue;
 use crate::schema::graph::{SchemaGraph, TypedSchemaValue};
 use crate::schema::schema_type::SchemaType;
 use crate::schema::schema_value::SchemaValue;
-use crate::schema::tool::{CommandTree, Tool, ToolMiddleware, ToolMiddlewareScope};
+use crate::schema::tool::{CommandNode, CommandTree, Tool, ToolMiddleware, ToolMiddlewareScope};
 use prost::Message;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -139,7 +139,17 @@ fn tool_activation() -> ToolActivationSnapshot {
                 version: "1.0.0".to_string(),
                 requires_filesystem: false,
                 http_mount: None,
-                commands: CommandTree { nodes: Vec::new() },
+                commands: CommandTree {
+                    nodes: vec![CommandNode {
+                        name: tool_name.to_string(),
+                        aliases: Vec::new(),
+                        doc: Default::default(),
+                        http: None,
+                        globals: Default::default(),
+                        subcommands: Vec::new(),
+                        body: None,
+                    }],
+                },
                 schema: SchemaGraph::empty(),
             },
             configuration: ToolDeclarationConfig {

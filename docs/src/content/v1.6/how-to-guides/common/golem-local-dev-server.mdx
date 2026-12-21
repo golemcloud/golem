@@ -27,13 +27,13 @@ golem server run
 | `--data-dir <PATH>` | Directory to store data in | Platform-specific (see below) |
 | `--system-memory-override <SIZE>` | Override detected system memory, e.g. `2GiB`; not a hard RSS limit | Environment variable, config file, manifest, then host/cgroup detection |
 | `--clean` | Clean the data directory before starting | `false` |
-| `--agent-filesystem-root <PATH>` | Override the default root of the actor filesystems. Layout: `<root>/<environment_id>/<component_id>/<agent_segment>/`; the actor segment is the actor name with each character that is not an ASCII letter, a digit, `-` or `_` replaced by `_`, cut to 32 characters, then `-` and the BLAKE3 hash of the actor id | `<data_dir>/agents` on macOS; temporary directories on other platforms |
+| `--actor-filesystem-root <PATH>` | Override the default root of the actor filesystems. Layout: `<root>/<environment_id>/<component_id>/<agent_segment>/`; the actor segment is the actor name with each character that is not an ASCII letter, a digit, `-` or `_` replaced by `_`, cut to 32 characters, then `-` and the BLAKE3 hash of the actor id | `<data_dir>/agents` on macOS; temporary directories on other platforms |
 
 On macOS, the local server defaults to `Apfs` storage at `<data_dir>/agents` and enables filesystem snapshots. APFS is for local development and tests only. It provides no per-actor disk limits or filesystem usage metering. Snapshots use blob storage at `<data_dir>/blobs`. The server generates and retains a repository key in `<data_dir>/filesystem-snapshots.repository-key` when no key is configured.
 
-On other platforms, the default storage is `Temporary` and filesystem snapshots are disabled. Supplying `--agent-filesystem-root` selects `Directory` storage there, with filesystem snapshots still disabled.
+On other platforms, the default storage is `Temporary` and filesystem snapshots are disabled. Supplying `--actor-filesystem-root` selects `Directory` storage there, with filesystem snapshots still disabled.
 
-The filesystem settings are part of the server configuration: `[worker_executor.filesystem_storage]` and `[worker_executor.filesystem_snapshots]` in the `--config` file, or the `GOLEM__WORKER_EXECUTOR__FILESYSTEM_STORAGE__*` and `GOLEM__WORKER_EXECUTOR__FILESYSTEM_SNAPSHOTS__*` environment variables; see [Configuration File](#configuration-file). They override the platform defaults and `localServer.agentFilesystemRoot`, and `--agent-filesystem-root` overrides them. A storage mode that another layer selects does not keep the root of the replaced mode, so give `root` together with `type`. To use `Directory` or `Temporary` on macOS, also set `filesystem_snapshots.type = "Disabled"`.
+The filesystem settings are part of the server configuration: `[worker_executor.filesystem_storage]` and `[worker_executor.filesystem_snapshots]` in the `--config` file, or the `GOLEM__WORKER_EXECUTOR__FILESYSTEM_STORAGE__*` and `GOLEM__WORKER_EXECUTOR__FILESYSTEM_SNAPSHOTS__*` environment variables; see [Configuration File](#configuration-file). They override the platform defaults and `localServer.agentFilesystemRoot`, and `--actor-filesystem-root` overrides them. A storage mode that another layer selects does not keep the root of the replaced mode, so give `root` together with `type`. To use `Directory` or `Temporary` on macOS, also set `filesystem_snapshots.type = "Disabled"`.
 
 #### Examples
 
@@ -58,7 +58,7 @@ golem server run --clean
 Start with a custom data directory and deterministic actor filesystems:
 
 ```shell
-golem server run --data-dir ./my-data --agent-filesystem-root ./agent-fs
+golem server run --data-dir ./my-data --actor-filesystem-root ./agent-fs
 ```
 
 Write port information to a file (useful for scripting and CI):
@@ -231,9 +231,9 @@ Set `blob_storage` in the `registry_service`, `worker_service`, `worker_executor
 
 In the default SQLite setup, all state is in the data directory: `registry.db`, `shard_manager.db`, `scheduler.db` and `gateway-sessions.db`, one database per actor in `kv-store/*.db`, and the blobs in `blobs/`.
 
-#### Warning: `--agent-filesystem-root`
+#### Warning: `--actor-filesystem-root`
 
-**Do not use `--agent-filesystem-root` unless you have a specific reason.** On macOS, the local server already keeps actor files on `Apfs` storage at `<data_dir>/agents`, and this option moves that root. The new root must be on a volume that can clone files, or the server fails to start. On other platforms, this option replaces the default random temporary directories with deterministic paths. Manually modifying files under this root while actors are running can break durable execution guarantees — Golem relies on controlling the actor filesystem to ensure consistency across restarts and replays. This flag is intended for advanced debugging and inspection scenarios only.
+**Do not use `--actor-filesystem-root` unless you have a specific reason.** On macOS, the local server already keeps actor files on `Apfs` storage at `<data_dir>/agents`, and this option moves that root. The new root must be on a volume that can clone files, or the server fails to start. On other platforms, this option replaces the default random temporary directories with deterministic paths. Manually modifying files under this root while actors are running can break durable execution guarantees — Golem relies on controlling the actor filesystem to ensure consistency across restarts and replays. This flag is intended for advanced debugging and inspection scenarios only.
 
 ### `golem server clean`
 

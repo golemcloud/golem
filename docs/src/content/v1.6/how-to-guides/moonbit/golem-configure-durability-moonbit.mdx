@@ -14,7 +14,7 @@ By default, all Golem actors are **durable**:
 A standard durable actor:
 
 ```moonbit
-#derive.agent
+#derive.actor
 struct CounterAgent {
   name: String
   mut count: UInt
@@ -39,7 +39,7 @@ pub fn CounterAgent::get_count(self: Self) -> UInt {
 Same durability guarantees as the default durable mode, but recovery starts from the **latest snapshot** instead of replaying the full oplog from the beginning. Use this whenever the oplog grows unboundedly — long-running actors, high-frequency state changes, **heartbeats, polling loops, recurring tasks**.
 
 ```moonbit
-#derive.agent(snapshotting="every_n(10)")    // snapshot every 10 successful calls
+#derive.actor(snapshotting="every_n(10)")    // snapshot every 10 successful calls
 struct CounterAgent { ... }
 ```
 
@@ -50,12 +50,12 @@ See [`golem-custom-snapshot-moonbit`](/v1.6/how-to-guides/moonbit/golem-custom-s
 Use **ephemeral** mode for stateless, per-invocation actors where persistence is not needed:
 
 - State is discarded after each invocation completes
-- No oplog replay — lower overhead (an oplog is still recorded lazily for debugging via `golem agent oplog`, but never replayed)
+- No oplog replay — lower overhead (an oplog is still recorded lazily for debugging via `golem actor oplog`, but never replayed)
 - Each invocation calls `new()` to create a fresh instance, executes the method, then discards the instance
 - Useful for pure functions, request handlers, or adapters
 
 ```moonbit
-#derive.agent("ephemeral")
+#derive.actor("ephemeral")
 struct StatelessHandler {
 }
 
@@ -87,17 +87,17 @@ When in doubt, use the default (durable). Ephemeral mode is an optimization for 
 To make a durable actor ephemeral, change:
 
 ```moonbit
-#derive.agent
+#derive.actor
 struct MyAgent {
 ```
 
 to:
 
 ```moonbit
-#derive.agent("ephemeral")
+#derive.actor("ephemeral")
 struct MyAgent {
 ```
 
-To make an ephemeral actor durable, change `#derive.agent("ephemeral")` back to `#derive.agent`.
+To make an ephemeral actor durable, change `#derive.actor("ephemeral")` back to `#derive.actor`.
 
 After changing the annotation, rebuild with `golem build` to regenerate derived files. **Never edit generated files** — `golem_reexports.mbt`, `golem_agents.mbt`, and `golem_derive.mbt` are auto-generated.

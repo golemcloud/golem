@@ -10,11 +10,11 @@ Define the actor trait. The SDK auto-generates a `CounterAgentClient` companion 
 
 ```scala
 import golem.BaseAgent
-import golem.runtime.annotations.agentDefinition
+import golem.runtime.annotations.actorDefinition
 
 import scala.concurrent.Future
 
-@agentDefinition()
+@actorDefinition()
 trait CounterAgent extends BaseAgent {
   class Id(val name: String)
   def increment(): Future[Int]
@@ -66,7 +66,7 @@ See [Fire-and-Forget Actor Invocation (Scala)](/v1.6/how-to-guides/scala/golem-f
 
 ## Phantom Actors
 
-To create multiple distinct instances with the same constructor parameters, use phantom actors. See the [`golem-multi-instance-agent-scala`](/v1.6/how-to-guides/scala/golem-multi-instance-agent-scala) guide.
+To create multiple distinct instances with the same constructor parameters, use phantom actors. See the guide to [phantom actors](/v1.6/how-to-guides/scala/golem-multi-instance-agent-scala).
 
 ## Cross-Component RPC
 

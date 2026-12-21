@@ -13,10 +13,10 @@ Snapshotting solves two distinct problems:
 
 ## Automatic JSON Snapshotting (Default)
 
-When the actor struct derives `ToJson` and `@json.FromJson`, the SDK's code generation automatically provides JSON-based snapshotting. Enable it via the `snapshotting` attribute on `#derive.agent`:
+When the actor struct derives `ToJson` and `@json.FromJson`, the SDK's code generation automatically provides JSON-based snapshotting. Enable it via the `snapshotting` attribute on `#derive.actor`:
 
 ```moonbit
-#derive.agent(snapshotting="every_n(1)")
+#derive.actor(snapshotting="every_n(1)")
 struct Counter {
   name : String
   mut value : UInt64
@@ -43,8 +43,8 @@ The `snapshotting` attribute accepts these values:
 
 | Mode | Example | Description |
 |------|---------|-------------|
-| (omitted) | `#derive.agent` | Snapshotting disabled |
-| Every N | `#derive.agent(snapshotting="every_n(1)")` | Snapshot every N successful invocations |
+| (omitted) | `#derive.actor` | Snapshotting disabled |
+| Every N | `#derive.actor(snapshotting="every_n(1)")` | Snapshot every N successful invocations |
 
 Snapshots are for durable actors only. An ephemeral actor takes no snapshots, and the SDK refuses an ephemeral actor definition whose `snapshotting` value is not disabled, with an error that names the actor.
 
@@ -66,7 +66,7 @@ pub fn Agent::load_snapshot(
 ### Example
 
 ```moonbit
-#derive.agent(snapshotting="every_n(1)")
+#derive.actor(snapshotting="every_n(1)")
 struct Counter {
   name : String
   mut value : UInt64
@@ -116,10 +116,10 @@ pub fn Counter::load_snapshot(
 ### Method Signatures
 
 ```moonbit
-// Save: serialize the agent's current state to bytes
+// Save: serialize the actor's current state to bytes
 save_snapshot(Self) -> Bytes
 
-// Load: static factory returning a complete agent from bytes and restore context
+// Load: static factory returning a complete actor from bytes and restore context
 // Return Err to reject the snapshot
 Agent::load_snapshot(Bytes, SnapshotRestoreContext) -> Result[Agent, String]
 ```

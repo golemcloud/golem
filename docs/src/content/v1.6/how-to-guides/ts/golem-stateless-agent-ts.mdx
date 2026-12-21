@@ -7,7 +7,7 @@ For a new HTTP endpoint, start with [a router](/v1.6/invoke/making-custom-apis/h
 A **stateless handler** is a callable that gets a **fresh instance for every invocation**. Unlike the default durable actors, stateless handlers:
 
 - **No shared state**: Each invocation starts from a fresh `init()` call — state set in one call is gone by the next
-- **No replay**: An oplog is still recorded lazily (useful for debugging via `golem agent oplog`), but it is never used for replay — no automatic recovery on failure
+- **No replay**: An oplog is still recorded lazily (useful for debugging via `golem actor oplog`), but it is never used for replay — no automatic recovery on failure
 - **No persistence**: The actor's memory is discarded after each invocation completes
 - **Same identity model**: The actor is still addressed by its `id` record, but every call behaves as if the actor was just created
 
@@ -15,13 +15,13 @@ This makes stateless handlers ideal for **pure request handlers**, **stateless t
 
 ## How to Create a Stateless Handler
 
-Set `mode: 'ephemeral'` on the `defineAgent(...)` spec:
+Set `mode: 'ephemeral'` on the `defineActor(...)` spec:
 
 ```typescript
 import { z } from 'zod';
-import { defineAgent, method } from '@golemcloud/golem-ts-sdk';
+import { defineActor, method } from '@golemcloud/golem-ts-sdk';
 
-export const RequestHandler = defineAgent({
+export const RequestHandler = defineActor({
     name: 'RequestHandler',
     mode: 'ephemeral',
     id: { name: z.string() },
@@ -46,7 +46,7 @@ Consider a durable actor vs an ephemeral one:
 
 ```typescript
 // DURABLE (default) — state accumulates across calls
-export const DurableCounter = defineAgent({
+export const DurableCounter = defineActor({
     name: 'DurableCounter',
     id: { name: z.string() },
     methods: { increment: method({ input: {}, returns: z.number() }) },
@@ -63,7 +63,7 @@ DurableCounter.implement({
 // Call increment() three times → returns 1, 2, 3
 
 // EPHEMERAL — state resets every call
-export const EphemeralCounter = defineAgent({
+export const EphemeralCounter = defineActor({
     name: 'EphemeralCounter',
     mode: 'ephemeral',
     id: { name: z.string() },
@@ -92,9 +92,9 @@ Stateless handlers are a natural fit for HTTP request handlers. Declare an `http
 
 ```typescript
 import { z } from 'zod';
-import { defineAgent, method, http } from '@golemcloud/golem-ts-sdk';
+import { defineActor, method, http } from '@golemcloud/golem-ts-sdk';
 
-export const ConverterAgent = defineAgent({
+export const ConverterAgent = defineActor({
     name: 'ConverterAgent',
     mode: 'ephemeral',
     id: { name: z.string() },
@@ -140,4 +140,4 @@ export const ConverterAgentImpl = ConverterAgent.implement({
 - Ephemeral mode is set at the **actor type level** via `mode: 'ephemeral'` — all instances of the type are ephemeral
 - The `id` record still defines identity — you can have multiple stateless handlers with different id values
 - Stateless handlers can still call other actors via RPC, make HTTP requests, and use all Golem APIs
-- The oplog is still recorded lazily, so you can inspect what a stateless handler did via `golem agent oplog` — but it is never replayed
+- The oplog is still recorded lazily, so you can inspect what a stateless handler did via `golem actor oplog` — but it is never replayed

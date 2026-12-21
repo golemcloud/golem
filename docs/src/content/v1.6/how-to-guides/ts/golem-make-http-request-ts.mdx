@@ -158,11 +158,11 @@ retries remain enabled independently of application-level decisions.
 
 ```typescript
 import { z } from 'zod';
-import { defineAgent, method, http } from '@golemcloud/golem-ts-sdk';
+import { defineActor, method, http } from '@golemcloud/golem-ts-sdk';
 
 const WeatherReport = z.object({ temperature: z.number(), description: z.string() });
 
-export const WeatherAgent = defineAgent({
+export const WeatherAgent = defineActor({
   name: 'WeatherAgent',
   id: { city: z.string() },
   http: http.mount('/weather/{city}'),

@@ -36,7 +36,7 @@ if err != nil {
 view := card.MustInspect() // view.LowerPositive, LowerNegative, UpperPositive, UpperNegative
 child := card.MustDerive(golem.Bounds{LowerPositive: view.LowerPositive}, golem.Some(golem.LifespanOf(time.Hour)))
 
-// Install the child on another agent, then revoke the card and everything derived from it.
+// Install the child on another actor, then revoke the card and everything derived from it.
 err = child.Install(golem.AgentHolder(golem.AgentID{ComponentID: componentID, AgentID: client.AgentID()}))
 n, err := card.Revoke() // n counts the revoked cards
 ```
@@ -101,5 +101,5 @@ A card is affine. Sending it as an argument or result, `Revoke` and `Install` mo
 ### Related Guides
 | Guide | Description |
 |-------|--------------|
-| [`golem-call-another-agent-go`](/v1.6/how-to-guides/go/golem-call-another-agent-go) | Passing a card to another actor, or lending a scope card |
-| [`golem-define-tool-go`](/v1.6/how-to-guides/go/golem-define-tool-go) | Taking or returning a card in a tool command |
+| [Calling another actor](/v1.6/how-to-guides/go/golem-call-another-agent-go) | Passing a card to another actor, or lending a scope card |
+| [Defining a command-line function](/v1.6/how-to-guides/go/golem-define-tool-go) | Taking or returning a card in a tool command |

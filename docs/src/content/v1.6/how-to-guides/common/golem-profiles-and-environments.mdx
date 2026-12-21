@@ -4,7 +4,7 @@ Golem uses three related but distinct concepts for targeting deployments:
 
 - **CLI Profiles** — stored in `~/.golem/config.json`, define how the CLI connects to a Golem server (URL, authentication)
 - **App Environments** — defined in `golem.yaml` under `environments:`, describe deployment targets with server, account, presets, and CLI/deployment options
-- **Component/Agent Presets** — defined in `golem.yaml` under `presets:` within components, actors, or component templates, provide named configuration overrides (env vars, plugins, files, config) that environments can activate
+- **Component and Actor Presets** — defined in `golem.yaml` under `presets:` within components, actors, or component templates, provide named configuration overrides (env vars, plugins, files, config) that environments can activate
 
 ## How They Relate
 
@@ -13,7 +13,7 @@ CLI Profile (connection settings)
     ↑ resolved from
 App Environment (deployment target)
     ↓ activates
-Component/Agent Presets (config overrides)
+Component and Actor Presets (config overrides)
 ```
 
 When you run `golem deploy`, the CLI:
@@ -133,7 +133,7 @@ environments:
     cli:
       format: json                   # Default output format
       autoConfirm: true              # Auto-answer "yes" to prompts
-      redeployAgents: true           # Delete/recreate agents; agent state is lost
+      redeployAgents: true           # Delete/recreate actors; actor state is lost
 ```
 
 `reset: true` is equivalent to `--reset`: it deletes existing actors for the deployed components
@@ -337,7 +337,7 @@ componentTemplates → components → agents → presets
 
 Preset properties merge with or override the base properties using the same merge modes (`envMergeMode`, `pluginsMergeMode`, etc.).
 
-## Per-Agent Configuration
+## Per-Actor Configuration
 
 Configuration in the manifest is **per actor**. Each actor type can have its own:
 

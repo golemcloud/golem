@@ -2,7 +2,7 @@
 
 Both `golem` and `golem-cli` can be used — all commands below work with either binary.
 
-## `agent list` — List All Actors
+## `actor list` — List All Actors
 
 ```shell
 golem actor list
@@ -111,8 +111,8 @@ The cursor is an opaque value returned in the output when there are more results
 Use `--page` to read one page across all selected components and their actor types, in name order. A page has at most `--max-count` actors (default 50). The output has a `cursor` when there can be more actors; pass it back unchanged as `--scan-cursor` with `--page`, and stop when `cursor` is null. One page shares one scan budget of the server across its actor types: it makes at most the server's configured number of page calls, each with a share of the budget, within the server's scan time. So a page can have fewer actors, or none, and still have a cursor. A page is not retried: if a page fails, read it again with the same cursor.
 
 ```shell
-golem --format json agent list --page --max-count 10
-golem --format json agent list --page --max-count 10 --scan-cursor '<cursor-of-previous-page>'
+golem --format json actor list --page --max-count 10
+golem --format json actor list --page --max-count 10 --scan-cursor '<cursor-of-previous-page>'
 ```
 
 ### Precise Mode

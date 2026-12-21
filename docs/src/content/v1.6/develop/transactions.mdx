@@ -321,7 +321,7 @@ The defined operations can be executed in _fallible_ or _infallible_ mode:
         Effect.log(`reverting ${id}, ${idx}`),
     })
 
-    // Construct an Effect program to yield from an agent method.
+    // Construct an Effect program to yield from an actor method.
     const resultFallible = Saga.fallibleTransaction(
       Effect.gen(function* () {
         const firstId = yield* op(1)

@@ -1,4 +1,6 @@
-# Call a Golem tool from Scala
+# Call a command-line function from Scala
+
+In Golem 1.6, a [command-line function](/v1.6/concepts/tools) appears as a **tool** in the manifest and parts of the SDK. Use the `tools` key in `golem.yaml`.
 
 ## Call an existing tool through a generated client
 
@@ -30,7 +32,7 @@ drain both channels concurrently and check each outcome.
 
 ## Call from a definition owned by the application
 
-`@toolDefinition` generates `<Tool>Client`. Construct it with the generated factory and call the
+`@functionDefinition` generates `<Tool>Client`. Construct it with the generated factory and call the
 typed asynchronous methods:
 
 ```scala

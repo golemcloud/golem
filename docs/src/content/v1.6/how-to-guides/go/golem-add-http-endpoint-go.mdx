@@ -6,7 +6,7 @@ HTTP mounting is **metadata only**: you declare, on the actor's definition, a UR
 
 Two pieces, both on the **definition**:
 
-1. `Spec.HTTP = &golem.Mount{Path: "…"}` — the agent-level prefix. Its `{var}` segments bind the actor's constructor (`ID`) fields, so a request URL selects the instance. **Every `ID` field must appear as a `{var}`.**
+1. `Spec.HTTP = &golem.Mount{Path: "…"}` — the actor-level prefix. Its `{var}` segments bind the actor's constructor (`ID`) fields, so a request URL selects the instance. **Every `ID` field must appear as a `{var}`.**
 2. `golem.HTTP(golem.GET("/suffix"), …)` as a method option — one or more routes per method, with request data bound to the method's input fields.
 
 ## Steps
@@ -27,7 +27,7 @@ type ID struct{ Name string } // bound by {name} in the mount path
 
 type AddIn struct{ By int64 }
 
-var Agent = golem.DefineAgent[ID](golem.Spec{
+var Agent = golem.DefineActor[ID](golem.Spec{
 	Name:        "CounterAgent",
 	Description: "A counter exposed over HTTP",
 	// {name} binds ID.Name; CORS/Auth optional.
@@ -43,7 +43,7 @@ var (
 )
 ```
 
-The handlers are ordinary handlers (see [`golem-add-agent-go`](/v1.6/how-to-guides/go/golem-add-agent-go)) — nothing HTTP-specific in the impl.
+The handlers are ordinary handlers (see [defining actors](/v1.6/how-to-guides/go/golem-add-agent-go)) — nothing HTTP-specific in the impl.
 
 ## Binding request data to input fields
 
@@ -101,7 +101,7 @@ Upload = Agent.Method[UploadIn, int64]("upload",
 `Mount.ExposeFiles` serves files from the actor's filesystem under its mount, without calling a method:
 
 ```go
-var Agent = golem.DefineAgent[ID](golem.Spec{
+var Agent = golem.DefineActor[ID](golem.Spec{
     Name: "MediaAgent",
     HTTP: &golem.Mount{
         Path: "/media/{name}",
@@ -122,12 +122,12 @@ var Agent = golem.DefineAgent[ID](golem.Spec{
 ## Key Constraints
 
 - Every `ID` field must appear as a `{var}` in `Mount.Path` (else the platform can't identify the instance); path vars may also be literals or the trailing catch-all `{*rest}`.
-- A method with an HTTP endpoint but no agent-level `Spec.HTTP` mount is a definition error — set the mount.
+- A method with an HTTP endpoint but no actor-level `Spec.HTTP` mount is a definition error — set the mount.
 - Serving the routes requires an HTTP API deployment (see the manifest `httpApi` configuration); mounting alone only advertises the routes.
 
 ### Related Guides
 | Guide | Description |
 |-------|--------------|
-| [`golem-add-agent-go`](/v1.6/how-to-guides/go/golem-add-agent-go) | Define the actor whose methods you're exposing |
+| [Defining actors](/v1.6/how-to-guides/go/golem-add-agent-go) | Define the actor whose methods you're exposing |
 | [`golem-make-http-request-go`](/v1.6/how-to-guides/go/golem-make-http-request-go) | Make an *outgoing* HTTP request from actor code |
-| [`golem-multi-instance-agent-go`](/v1.6/how-to-guides/go/golem-multi-instance-agent-go) | The `{var}` path segments select an instance by ID |
+| [Phantom actors](/v1.6/how-to-guides/go/golem-multi-instance-agent-go) | The `{var}` path segments select an instance by ID |

@@ -79,11 +79,11 @@ for entry in entries {
 ## Complete Actor Example
 
 ```rust
-use golem_rust::{agent_definition, agent_implementation};
+use golem_rust::{actor_definition, actor_implementation};
 use std::fs;
 use std::io::Write;
 
-#[agent_definition]
+#[actor_definition]
 pub trait FileReaderAgent {
     fn new(name: String) -> Self;
     fn read_greeting(&self) -> String;
@@ -94,7 +94,7 @@ struct FileReaderAgentImpl {
     name: String,
 }
 
-#[agent_implementation]
+#[actor_implementation]
 impl FileReaderAgent for FileReaderAgentImpl {
     fn new(name: String) -> Self {
         Self { name }
@@ -123,6 +123,6 @@ impl FileReaderAgent for FileReaderAgentImpl {
 
 - Use standard `std::fs` — it works with WASI out of the box
 - Files provisioned via [`golem-add-initial-files`](/v1.6/how-to-guides/common/golem-add-initial-files) with `read-only` permission cannot be written to
-- The filesystem is per-agent-instance — each actor has its own isolated filesystem
+- The filesystem is private to each actor instance
 - File changes within an actor are persistent across invocations (durable state)
 - Third-party crates that use `std::fs` (e.g., `serde_json`'s file reading) also work

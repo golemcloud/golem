@@ -422,7 +422,7 @@ echo: method({
 </Tabs.Tab>
 <Tabs.Tab>
 ```rust
-// In the agent definition trait; import golem_rust::actor::UnstructuredBinary.
+// In the actor definition trait; import golem_rust::actor::UnstructuredBinary.
 #[endpoint(post = "/echo")]
 fn echo(&mut self, file: UnstructuredBinary<String>) -> UnstructuredBinary<String>;
 ```

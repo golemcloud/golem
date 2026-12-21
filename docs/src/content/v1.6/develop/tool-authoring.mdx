@@ -1,9 +1,9 @@
 import { Callout } from "nextra/components"
 import { Tabs } from "@/components/tabs"
 
-# Tool Authoring and Lifecycle
+# Write a command-line function
 
-This page shows how to define, test, bind, publish, and consume a [Golem tool](/v1.6/concepts/tools). A tool is stateless metadata plus handlers. Its identity is scoped to the owning actor and tool name, and each component-tool invocation runs in a fresh isolated instance under the owner's execution.
+Golem 1.6 calls a [command-line function](/v1.6/concepts/tools) a **tool** in the manifest and registry. This guide shows how to define, test, bind, publish and call one. A tool is stateless metadata plus handlers. Its identity is scoped to the owning actor and tool name, and each component-tool invocation runs in a fresh isolated instance under the owner's execution.
 
 ## Define a tool
 

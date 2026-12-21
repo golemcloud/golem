@@ -66,24 +66,24 @@ It is possible to query **metadata** for Golem actors. This metadata is defined 
     <Tabs.Tab>
     ```typescript
     /**
-     * Metadata about an agent
+     * Metadata about an actor
      */
     export type AgentMetadata = {
-      /** The agent ID, consists of the component ID, agent type and agent parameters */
+      /** The actor ID, consists of the component ID, actor type and actor parameters */
       agentId: AgentId;
-      /** Command line arguments seen by the agent */
+      /** Command line arguments seen by the actor */
       args: string[];
-      /** Environment variables seen by the agent */
+      /** Environment variables seen by the actor */
       env: [string, string][];
-      /** Configuration variables seen by the agent */
+      /** Configuration variables seen by the actor */
       config: [string, string][];
-      /** The current agent status */
+      /** The current actor status */
       status: AgentStatus;
-      /** The component revision the agent is running with */
+      /** The component revision the actor is running with */
       componentRevision: bigint;
-      /** The agent's current retry count */
+      /** The actor's current retry count */
       retryCount: bigint;
-      /** The environment the agent belongs to */
+      /** The environment the actor belongs to */
       environmentId: EnvironmentId;
     };
     ```
@@ -100,23 +100,23 @@ It is possible to query **metadata** for Golem actors. This metadata is defined 
     ```typescript
     import type { Agents } from "@golemcloud/effect-golem"
 
-    /** Metadata about an agent */
+    /** Metadata about an actor */
     export type AgentMetadata = {
-      /** The agent ID, consists of the component ID, agent type and agent parameters */
+      /** The actor ID, consists of the component ID, actor type and actor parameters */
       agentId: Agents.AgentId;
-      /** Command line arguments seen by the agent */
+      /** Command line arguments seen by the actor */
       args: string[];
-      /** Environment variables seen by the agent */
+      /** Environment variables seen by the actor */
       env: [string, string][];
-      /** Configuration variables seen by the agent */
+      /** Configuration variables seen by the actor */
       config: [string, string][];
-      /** The current agent status */
+      /** The current actor status */
       status: Agents.AgentStatus;
-      /** The component revision the agent is running with */
+      /** The component revision the actor is running with */
       componentRevision: bigint;
-      /** The agent's current retry count */
+      /** The actor's current retry count */
       retryCount: bigint;
-      /** The environment the agent belongs to */
+      /** The environment the actor belongs to */
       environmentId: Agents.EnvironmentId;
     };
     ```
@@ -129,23 +129,23 @@ It is possible to query **metadata** for Golem actors. This metadata is defined 
     </Tabs.Tab>
     <Tabs.Tab>
     ```rust
-    /// Metadata about an agent
+    /// Metadata about an actor
     pub struct AgentMetadata {
-      /// The agent ID, consists of the component ID, agent type and agent parameters
+      /// The actor ID, consists of the component ID, actor type and actor parameters
       pub agent_id: AgentId,
-      /// Command line arguments seen by the agent
+      /// Command line arguments seen by the actor
       pub args: Vec<String>,
-      /// Environment variables seen by the agent
+      /// Environment variables seen by the actor
       pub env: Vec<(String, String)>,
-      /// Configuration variables seen by the agent
+      /// Configuration variables seen by the actor
       pub config: Vec<(String, String)>,
-      /// The current agent status
+      /// The current actor status
       pub status: AgentStatus,
-      /// The component revision the agent is running with
+      /// The component revision the actor is running with
       pub component_revision: u64,
-      /// The agent's current retry count
+      /// The actor's current retry count
       pub retry_count: u64,
-      /// The environment the agent belongs to
+      /// The environment the actor belongs to
       pub environment_id: EnvironmentId,
     }
     ```
@@ -186,7 +186,7 @@ It is possible to query **metadata** for Golem actors. This metadata is defined 
     Assuming the `golemcloud/golem_sdk/api` package is imported as `@api` and `golemcloud/golem_sdk/interface/golem/core/types` is imported as `@rpcTypes`:
 
     ```moonbit
-    /// Metadata about an agent
+    /// Metadata about an actor
     pub(all) struct AgentMetadata {
       agent_id : @rpcTypes.AgentId
       args : Array[String]
@@ -209,23 +209,23 @@ It is possible to query **metadata** for Golem actors. This metadata is defined 
 
     <Tabs.Tab>
     ```go
-    // AgentMetadata describes an agent as the host sees it.
+    // AgentMetadata describes an actor as the host sees it.
     type AgentMetadata struct {
-      // The agent ID, consists of the component ID and the agent id string (agent type and agent parameters)
+      // The actor ID, consists of the component ID and the actor id string (actor type and actor parameters)
       AgentID           AgentID
-      // Command line arguments seen by the agent
+      // Command line arguments seen by the actor
       Args              []string
-      // Environment variables seen by the agent
+      // Environment variables seen by the actor
       Env               map[string]string
-      // Configuration variables seen by the agent
+      // Configuration variables seen by the actor
       Config            map[string]string
-      // The current agent status
+      // The current actor status
       Status            AgentStatus
-      // The component revision the agent is running with
+      // The component revision the actor is running with
       ComponentRevision uint64
-      // The agent's current retry count
+      // The actor's current retry count
       RetryCount        uint64
-      // The environment the agent belongs to
+      // The environment the actor belongs to
       EnvironmentID     UUID
     }
     ```

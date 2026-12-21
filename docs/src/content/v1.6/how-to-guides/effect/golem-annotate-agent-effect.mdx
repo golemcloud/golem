@@ -1,6 +1,6 @@
 # Annotating Effect Actors and Methods
 
-Effect Golem actors declare AI/LLM discovery metadata as fields in their `defineAgent(...)` and
+Effect Golem actors declare AI/LLM discovery metadata as fields in their `defineActor(...)` and
 `method(...)` specs. Do not translate decorator syntax from another SDK: Effect actors do not use
 annotation decorators.
 
@@ -16,16 +16,16 @@ there. A request for a method's “prompt” annotation maps to the Effect SDK's
 
 ## Actor and Method Metadata
 
-Set actor metadata directly on the `defineAgent` spec and method metadata directly inside
+Set actor metadata directly on the `defineActor` spec and method metadata directly inside
 `method(...)`:
 
 ```typescript
 import { Effect, Schema } from "effect";
-import { defineAgent, method } from "@golemcloud/effect-golem";
+import { defineActor, method } from "@golemcloud/effect-golem";
 
-export const CounterAgent = defineAgent({
+export const CounterAgent = defineActor({
   name: "CounterAgent",
-  description: "A test counter agent for tracking numeric values",
+  description: "A test counter actor for tracking numeric values",
   mode: "durable",
   id: {
     count: Schema.Number,
@@ -53,7 +53,7 @@ by `methods`. Metadata belongs only on the specs; it does not change handler beh
 
 ## Key Constraints
 
-- Import `defineAgent` and `method` from `@golemcloud/effect-golem`, and `Effect` and `Schema` from
+- Import `defineActor` and `method` from `@golemcloud/effect-golem`, and `Effect` and `Schema` from
   `effect`.
 - Use `description` and `promptHint`, not `prompt`, decorator syntax, or helpers from
   `@golemcloud/golem-ts-sdk`.

@@ -40,7 +40,7 @@ The actor type **must** have an HTTP mount (`Spec.HTTP = &golem.Mount{Path: "/..
 ### Definition (`agents/webhookdemo/webhookdemo.go`)
 
 ```go
-// Package webhookdemo is the DEFINITION of a webhook agent. It needs the HTTP
+// Package webhookdemo is the DEFINITION of a webhook actor. It needs the HTTP
 // mount below (plus an httpApi deployment) or NewWebhook traps.
 package webhookdemo
 
@@ -54,10 +54,10 @@ type Event struct {
 	Amount  int64  `json:"amount"`
 }
 
-var Agent = golem.DefineAgent[ID](golem.Spec{
+var Agent = golem.DefineActor[ID](golem.Spec{
 	Name:        "WebhookDemoAgent",
 	Description: "Completes a promise from an external webhook POST",
-	HTTP:        &golem.Mount{Path: "/hooks/{queue}"}, // makes the agent HTTP-API-deployable
+	HTTP:        &golem.Mount{Path: "/hooks/{queue}"}, // makes the actor HTTP-API-deployable
 })
 
 var (
@@ -132,5 +132,5 @@ HTTP: &golem.Mount{Path: "/api/orders/{id}", WebhookSuffix: "/workflow-hooks"},
 | Guide | Description |
 |---|---|
 | [`golem-add-http-endpoint-go`](/v1.6/how-to-guides/go/golem-add-http-endpoint-go) | Set up the HTTP mount + `httpApi` deployment webhooks require |
-| [`golem-add-agent-go`](/v1.6/how-to-guides/go/golem-add-agent-go) | Define the actor and its payload types |
+| [Defining actors](/v1.6/how-to-guides/go/golem-add-agent-go) | Define the actor and its payload types |
 | [`golem-add-http-auth-go`](/v1.6/how-to-guides/go/golem-add-http-auth-go) | Require authentication on the actor's other endpoints |

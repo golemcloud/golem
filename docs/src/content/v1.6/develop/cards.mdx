@@ -32,7 +32,7 @@ A **wallet** is the set of cards currently held by an account, application, or a
 
 The **holder** identifies a wallet: supported holder kinds are accounts, applications, and actors. Wallet membership is separate from ownership of a guest handle; deriving a card returns a handle without installing the card in a wallet. The holder and the permission owner are also different concepts: an actor can hold a card granting access to a resource owned by another account.
 
-An actor owner names one actor, or every actor of a type with `Type(*)`, for example `agent(?env/payment-svc/PaymentAgent(*)) @ ?agent : invoke : charge`. `Type(*)` covers every actor of the type: the actors with constructor parameters, such as `PaymentAgent("a")`, and the phantom, ephemeral and forked actors, whose names also end with a phantom ID, such as `PaymentAgent("a")[<uuid>]`. Grants and denials use the same match, so a `Type(*)` denial denies all these actors too. `Type(*)` does not cover another type whose name starts with the same text, such as `PaymentAgentV2`. The same owner form works in every agent-owned class: `agent`, `env`, `filesystem`, `oplog` and `config`.
+An actor owner names one actor, or every actor of a type with `Type(*)`, for example `agent(?env/payment-svc/PaymentAgent(*)) @ ?agent : invoke : charge`. `Type(*)` covers every actor of the type: the actors with constructor parameters, such as `PaymentAgent("a")`, and the phantom, ephemeral and forked actors, whose names also end with a phantom ID, such as `PaymentAgent("a")[<uuid>]`. Grants and denials use the same match, so a `Type(*)` denial denies all these actors too. `Type(*)` does not cover another type whose name starts with the same text, such as `PaymentAgentV2`. The same owner syntax applies to all resource classes owned by actors: `agent`, `env`, `filesystem`, `oplog` and `config`.
 
 Recipient patterns restrict where authority can flow. They can identify:
 
@@ -85,7 +85,7 @@ Golem manages several kinds of cards:
 - **account root cards** establish an account's root authority
 - **permission-share cards** represent authority shared with another account
 - **environment-default cards** supply default authority for an environment
-- **component or agent-initial cards** are produced from deployment and agent-type configuration
+- **initial cards for components and actors** come from the deployment and actor type configuration
 - **runtime-derived cards** are created durably by an actor from authority already available to it
 
 The CLI can filter account root, permission-share, environment-default, and initial cards when listing an account. Runtime-derived cards retain their parent IDs, so their authority and revocation lineage remain auditable, but account card listing does not enumerate them.

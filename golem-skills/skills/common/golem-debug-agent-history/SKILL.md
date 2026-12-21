@@ -1,6 +1,6 @@
 ---
 name: golem-debug-agent-history
-description: "Querying the operation log. Use when dumping or searching the oplog, reading the timeline of an actor (agent) or of an invocation, debugging actor behavior from its recorded history, or exporting an obfuscated oplog for a bug report."
+description: "Querying the operation log. Use when dumping or searching the oplog, reading the timeline of an actor (agent) or of an invocation, comparing two actors or two invocations, debugging actor behavior from its recorded history, or exporting an obfuscated oplog for a bug report."
 ---
 
 # Debugging Actor History
@@ -11,7 +11,7 @@ The `<AGENT_ID>` format depends on the actor's language — refer to the languag
 
 To check actor metadata and status, load the `golem-get-agent-metadata` skill. To revert actor state, load the `golem-undo-agent-state` skill.
 
-## `agent oplog` — Query the Operation Log
+## `actor oplog` — Query the Operation Log
 
 Stream or search an actor's operation log (oplog). The oplog records every operation the actor has performed — invocations, side effects, persistence boundaries, etc.
 
@@ -64,7 +64,7 @@ Rules:
 
 ### Output
 
-Each text entry is printed with its index (e.g. `#00042:`) followed by a labeled header and fields. In structured formats (`json`, `yaml`, `toon`), `agent oplog` emits one output document per entry with `$type: "agent.oplog"`, `index`, `attribution`, and `entry`; parse stdout as a sequence of documents, not as one array or object. With `--page`, it emits one `agent.oplog-page` document: `entries` holds the page's `agent.oplog` documents, and `cursor`, when present, continues the read. The entry types rendered are:
+Each text entry is printed with its index (e.g. `#00042:`) followed by a labeled header and fields. In structured formats (`json`, `yaml`, `toon`), `actor oplog` emits one output document per entry with `$type: "agent.oplog"`, `index`, `attribution`, and `entry`; parse stdout as a sequence of documents, not as one array or object. With `--page`, it emits one `agent.oplog-page` document: `entries` holds the page's `agent.oplog` documents, and `cursor`, when present, continues the read. The entry types rendered are:
 
 | Entry | Description |
 |-------|-------------|
@@ -131,8 +131,8 @@ golem actor oplog <AGENT_ID> --query 'function-name:/^http::client::send$/'
 
 Read a search page by page, passing back the `cursor` of each page until a page has none:
 ```shell
-golem --format json agent oplog <AGENT_ID> --query "error" --page
-golem --format json agent oplog <AGENT_ID> --query "error" --page --cursor '<cursor-of-previous-page>'
+golem --format json actor oplog <AGENT_ID> --query "error" --page
+golem --format json actor oplog <AGENT_ID> --query "error" --page --cursor '<cursor-of-previous-page>'
 ```
 
 Explore the oplog in an interactive viewer (grouped by invocation, with foldable host calls, filters, server-side queries, decoded payloads and a follow mode) served locally and opened in the browser:
@@ -155,7 +155,7 @@ Serve the viewer with each page obfuscated:
 golem actor oplog <AGENT_ID> --obfuscate --serve
 ```
 
-## `agent timeline` and `invocation timeline` — What Happened, in Order
+## `actor timeline` and `invocation timeline` — What Happened, in Order
 
 Read what happened in an actor, or in one of its invocations, in oplog order: invocation steps (scheduled or pending, started, returned, finished, failed, settled, cancelled) with their operation and caller, waits, outgoing calls (actor calls, function calls and HTTP requests), function calls that the host rejected, controls with the principal that asked for them (`actor`), and errors. A control is the entry of its effect: a resume (`Resumed` when it continues an interrupted invocation, `ResumeRequested` otherwise), a simulated crash, the cancel of a pending invocation, an update, a revert, or the activation or deactivation of a processor. Interrupts are Golem's own and are not on the timeline, nor are the executor's own resumes, and its own cancel of a pending invocation is the `cancelled` step of that invocation. A wait or a call that the host denied before it ran has its `denial`. Each entry has its oplog index, its timestamp and its invocation ID (`<agent ID>.<UUID>`), or none for an entry of the actor itself. Invocations can overlap; each call belongs to the invocation that made it, also when other invocations started after it.
 
@@ -167,6 +167,26 @@ golem invocation timeline <INVOCATION_ID> [--cursor <CURSOR>]
 Each call reads one page of the oplog and prints its timeline entries. Pass the `cursor` of the output back with `--cursor` to read the next page, until the output has no cursor. A page can have no entries and still have a cursor. To find the invocation of a call whose invocation started on an earlier page, the page reads that start by its index, and all these reads of one page share one scan budget of the server. When the budget ends first, the page is `incomplete`: it ends before the first entry whose invocation it did not find, and its cursor continues from that entry, so keep passing the cursor back. The cursor names the incarnation of the actor that the earlier pages read: when the actor was deleted and created again since, the next page fails as not found, so start again without `--cursor`. In structured formats the output is one `agent.timeline` or `invocation.timeline` document with `entries`, an optional `cursor` and `incomplete: true` on an incomplete page; branch on each entry's `kind` (`invocation`, `wait`, `call`, `rejectedCall`, `control` or `error`).
 
 ```shell
-golem --format json agent timeline <AGENT_ID>
-golem --format json agent timeline <AGENT_ID> --cursor '<cursor-of-previous-page>'
+golem --format json actor timeline <AGENT_ID>
+golem --format json actor timeline <AGENT_ID> --cursor '<cursor-of-previous-page>'
+```
+
+## `actor diff` and `invocation diff` — Where Two Runs Part
+
+Compare two actors, or two invocations, to find where they part, for example two runs of one method, or an actor and its fork after both ran on. The diff aligns the two oplogs item by item from the start; for invocations, it takes only the items of each invocation, as `invocation timeline` attributes them. `--align` chooses what an item is, and the output names it in `alignment`; `common` and `position` count those items.
+
+- `--align call` (the default) answers which operation first had another request or result. An item is a host call, from its `Start` with the request to the `End` or `Cancelled` with the result, or one other oplog entry, such as an invocation step. The worker records the delivery of a completion and the ends of concurrent calls in an order that the code does not decide, so two runs that did the same can have their entries in another order; this alignment does not report that. Items are in the order of their first entry. **It does not show that the code saw the same execution**: two runs whose call results were delivered in another order have no pair, but replay keeps the delivery order, and code that waits for the first result can take another branch.
+- `--align entry` answers where the recorded histories first differ. Every oplog entry is an item, in oplog order, also an `End` or `Cancelled` with the result of its call, the delivery of a completion, and a frame of a request body with its payload. Such an entry names its call by `startOffset`, the distance in items back to the call's `Start`, so the deliveries of two calls in another order differ. In `invocation diff` the distance counts only the items of the invocation, so the entries of other invocations and of the actor between the `Start` and the entry do not count. In `actor diff` every entry is an item, so the distance is the one in oplog indexes. In `invocation diff`, the diff keeps the positions of at most 64 calls of each operand whose entries can still come (a call leaves at the delivery or discard of its completion). An entry of a call past them shows `"callCompared": false` and no `startOffset`: its call differs from no other call, and when it lies in the common part the page lists it in `notCompared`. It also reports orders that differ only in recording, such as an `End` before or after the delivery of another call's completion, so two runs that did the same can part.
+ It reports the length of the common part (`common`), then the items from the first position at which they differ, as pairs. Each item of a pair has its `oplogIndex` (the `Start` of a call), the `endIndex` of a call that ended, its `kind` (aligned by call, for a call, `End`, `Cancelled`, or `Start` while it is open), and its host function (`function`), `request` and `result` where it has them. Aligned by call, the item of an HTTP `send` also has `requestBody`: the body from the frames under the call before its `End`, with its `length`, the `sha256` of its bytes and a `trailersSha256` over its trailers and terminal frame. The diff compares every byte of the body, but shows only these; two bodies of the same length with other bytes differ, and the order in which the worker recorded the frames does not count. The diff compares a body only when the result of the send says that its recording was complete at its `End`, and the frames before the `End` hold its terminal frame and every byte. A body whose recording finished after the `End`, and the body of a send that failed, show `"compared": false`: it differs from no other body, and the diff still compares the rest of the send. When such a send lies in the common part, the page lists its position and the oplog index of each operand's item in `notCompared`, and the text output prints a `Not compared:` line, so a common part does not hide what the diff did not compare. In the table of pairs, the text output also names a request body or a call that the diff did not compare, next to the parts that differ. Open the entries with `actor oplog --from <INDEX>`. Two items are the same when these are the same; oplog indexes, timestamps and IDs do not count, and, aligned by call, neither do the completion hints of a call, nor how the worker cut its request body into frames, nor the `recording_complete_at_end` flag in the result of an HTTP `send`, which the worker sets by timing. The diff shows and compares the entries of each map in a `request` or `result` in the order of their keys, because the worker records them in the order of a hash map; the values of one key keep their order. A pair has `null` on the side that has no item at the position.
+
+```shell
+golem actor diff <AGENT_A> <AGENT_B> [--align call|entry] [--cursor <CURSOR>]
+golem invocation diff <INVOCATION_A> <INVOCATION_B> [--align call|entry] [--cursor <CURSOR>]
+```
+
+Each call reads one page of the oplog of each operand, and, aligned by call, at most one more page of each to find the end of an open call, and up to 32 single entries of each again for the request body of an open HTTP `send`: its data frames that wait for the bytes before them, and those that hold its bytes after its last full SHA-256 block. Before it reads such a frame again, a page reads it once by its index when it has no cursor there, to find its component revision. The first call also reads the `Create` entry of each actor. Until `invocation diff` finds the first entry of an invocation, a call also searches the oplog of its actor for the invocation ID: at most twice on the first page, and once on a later page. `invocation diff` also reads, one entry at a time, each owner of a call that is not on its oplog page, up to the start of the invocation, and the start of an invocation that the search finds at the end of the oplog; these reads grow with the depth of the chain, not with the page size. A page of either diff reads the start of an item by its index when it has no cursor there. The server scans the oplog for the component revision of each entry that a page reads by its index, and all these scans of one operand on one page share one scan budget of the server, also when both operands are of the same actor. When the budget ends first, the page is `incomplete`: it ends before the start of the operand, or before the first item whose owner it did not find, so it can have no pairs. Its cursor keeps where the scan of each actor goes on and what the page found about the owners of the items that the next page reads again, so keep passing the cursor back. While a call stays open, the page stops at it and the next page goes on looking for its end. A cursor keeps where each operand goes on, so the next page can have another page size, and an operand whose oplog ended stays ended when its actor runs on. While a `send` stays open, the cursor also keeps the progress of its request body, so it is longer; it holds no byte of the body, only the state of its SHA-256 and where its frames lie, and the next page reads those frames again. A body whose bytes after its last full SHA-256 block come from more than 16 frames is not compared. Pass the `cursor` of the output back with `--cursor`, with the same operands and the same `--align`, to read the next page; a cursor of the other alignment, or of other invocations, is refused before any read. A cursor holds the incarnation of each actor that the first page read, so after either actor was deleted and created again it fails as not found (`AGENT_NOT_FOUND`); start again without `--cursor`. The text output prints the next page's `--align` and `--cursor`. Read pages until the output has no cursor. A page can have no pairs and still have a cursor while the common part goes on, a call stays open, or the page is `incomplete`; the first page with pairs shows where the operands part. The diff needs `oplog : read` on both operands; without it on one of them, it shows nothing. In structured formats the output is one `agent.diff` or `invocation.diff` document with `alignment`, `common`, `pairs`, an optional `notCompared`, an optional `cursor` and `incomplete: true` on an incomplete page.
+
+```shell
+golem --format json invocation diff <INVOCATION_A> <INVOCATION_B> --align entry
+golem --format json invocation diff <INVOCATION_A> <INVOCATION_B> --align entry --cursor '<cursor-of-previous-page>'
 ```

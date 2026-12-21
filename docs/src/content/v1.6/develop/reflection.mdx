@@ -4,7 +4,7 @@ import { Tabs } from "@/components/tabs"
 
 Use reflection when your application selects an actor type or method at runtime. You can discover deployed types, inspect and validate their schemas, construct actor IDs, address phantom actors, and invoke methods without importing the target's definition.
 
-For ordinary application code, prefer [Agent-to-Agent communication](/v1.6/develop/rpc), including generated guest bridges between components. Reflection is useful for gateways and adapters whose target is not known at build time.
+For ordinary application code, prefer [actor-to-actor communication](/v1.6/develop/rpc), including generated guest bridges between components. Reflection is useful for gateways and adapters whose target is not known at build time.
 
 | Client approach | Use it when | What validates the call |
 | --- | --- | --- |
@@ -197,7 +197,7 @@ import (
     "github.com/golemcloud/golem/sdks/go/golem/reflection"
 )
 
-// Inside an agent handler:
+// Inside an actor handler:
 available := reflection.DiscoverAgentTypes()
 counterType, found := reflection.DiscoverAgentType("CounterAgent")
 if !found {
@@ -374,7 +374,7 @@ var (
     MethodAdd = Methods.Method[AddInput, int32]("add")
 )
 
-// Inside an agent handler:
+// Inside an actor handler:
 full := golem.Must(Counter.Get(CounterID{Name: "main"}))
 total := golem.Must(Add.Call(full, AddInput{By: 5}))
 id := golem.Must(Counter.AgentID(CounterID{Name: "main"}, golem.None[golem.UUID]()))
@@ -402,7 +402,7 @@ const id = counterType.agentId({ name: "main" })
 const parsed = new ParsedAgentId(id.value)
 const { typeName, constructorValue, phantomId } = parsed.parts()
 const currentType = getAgentTypeByAgentId(parsed)
-if (!currentType) throw new Error("Agent or type unavailable")
+if (!currentType) throw new Error("Actor or type unavailable")
 const rebound = parsed.client(currentType)
 ```
 
@@ -416,7 +416,7 @@ Inside `Effect.gen`, with `AgentIdentity` imported from the SDK:
 const id = yield* counterType.agentId({ name: "main" })
 const parsed = yield* AgentIdentity.parse(id.encoded)
 const currentType = yield* Reflection.getAgentTypeByAgentId(parsed)
-if (!currentType) return yield* Effect.fail("Agent or type unavailable")
+if (!currentType) return yield* Effect.fail("Actor or type unavailable")
 const rebound = yield* parsed.client(currentType)
 yield* Effect.log(parsed.typeName, parsed.phantomId)
 ```
@@ -446,7 +446,7 @@ val rebound = for {
   parsed = ParsedAgentId(id.value)
   parts <- parsed.parts
   currentType <- Reflection.getAgentTypeFor(parsed).flatMap(
-    _.toRight(GolemReflectError.Discovery("Agent or type unavailable"))
+    _.toRight(GolemReflectError.Discovery("Actor or type unavailable"))
   )
   client <- currentType.bind(parsed)
 } yield (parts, client)
@@ -461,7 +461,7 @@ let id = counter_type.agent_id_json(constructor)
 let parsed : @reflection.ParsedAgentId = { value: id.value }
 let parts = parsed.parts()
 guard @reflection.get_agent_type_by_agent_id(parsed) is Some(target) else {
-  raise @reflection.ReflectError::Discovery("Agent or type unavailable")
+  raise @reflection.ReflectError::Discovery("Actor or type unavailable")
 }
 let rebound = match parts.phantom_id {
   None => target.get_value(parts.constructor_value)
@@ -480,7 +480,7 @@ raw := golem.Must(reflection.ParseRawAgentID(id))
 fmt.Println(raw.TypeName, golem.Must(raw.ConstructorJSON()))
 currentType, found := reflection.DiscoverAgentTypeByID(id)
 if !found {
-    panic("Agent or type unavailable")
+    panic("Actor or type unavailable")
 }
 rebound := golem.Must(currentType.Bind(id))
 ```

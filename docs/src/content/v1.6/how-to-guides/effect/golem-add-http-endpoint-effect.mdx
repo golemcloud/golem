@@ -7,7 +7,7 @@ response.
 
 ## Steps
 
-1. Define the actor and its methods with `defineAgent`, `method`, and Effect Schema.
+1. Define the actor and its methods with `defineActor`, `method`, and Effect Schema.
 2. Add `http: Http.mount(...)` to the actor definition.
 3. Add an `http: [Http.get(...) | Http.post(...) | ...]` array to every exposed method.
 4. Implement every handler as an `Effect` and import its module from `src/main.ts`.
@@ -17,7 +17,7 @@ response.
 ### Related Guides
 | Guide | Description |
 | -------------------------------- | ------------------------------------------------------------ |
-| [`golem-add-agent-effect`](/v1.6/how-to-guides/effect/golem-add-agent-effect)         | Defining the Effect actor, method schemas, and durable state |
+| [Defining actors](/v1.6/how-to-guides/effect/golem-add-agent-effect)         | Defining the Effect actor, method schemas, and durable state |
 | [`golem-http-params-effect`](/v1.6/how-to-guides/effect/golem-http-params-effect)       | Detailed path, query, header, body, and response mapping     |
 | [`golem-make-http-request-effect`](/v1.6/how-to-guides/effect/golem-make-http-request-effect) | Making outgoing HTTP requests from an Effect handler         |
 | [`golem-add-http-auth-effect`](/v1.6/how-to-guides/effect/golem-add-http-auth-effect)     | Enabling authentication and reading the caller principal     |
@@ -30,9 +30,9 @@ Import `Http` from the Effect Golem SDK and put one mount on the actor definitio
 
 ```typescript
 import { Effect, Schema } from "effect";
-import { defineAgent, Http, method } from "@golemcloud/effect-golem";
+import { defineActor, Http, method } from "@golemcloud/effect-golem";
 
-export const TaskAgent = defineAgent({
+export const TaskAgent = defineActor({
   name: "TaskAgent",
   mode: "durable",
   id: {
@@ -284,7 +284,7 @@ are fixed host mappings, not an arbitrary response builder.
 
 ```typescript
 import { Effect, Ref, Schema } from "effect";
-import { defineAgent, Http, method, Snapshot } from "@golemcloud/effect-golem";
+import { defineActor, Http, method, Snapshot } from "@golemcloud/effect-golem";
 
 const TodoItem = Schema.Struct({
   id: Schema.String,
@@ -296,7 +296,7 @@ const TodoState = Schema.Struct({
   items: Schema.Array(TodoItem),
 });
 
-export const TodoAgent = defineAgent({
+export const TodoAgent = defineActor({
   name: "TodoAgent",
   mode: "durable",
   id: {
@@ -386,7 +386,7 @@ generated OpenAPI document at `/openapi.yaml` after deployment.
 
 ## Key Constraints
 
-- Import Effect APIs from `effect` and `defineAgent`, `Http`, `method`, and `Snapshot` from
+- Import Effect APIs from `effect` and `defineActor`, `Http`, `method`, and `Snapshot` from
   `@golemcloud/effect-golem`.
 - Do not use decorators or classes from `@golemcloud/golem-ts-sdk` in an Effect component.
 - Every actor id field must appear in the mount path with exact TypeScript casing.

@@ -21,11 +21,11 @@ different `id` values address different worker instances.
 
 ```typescript
 import { Effect, Schema } from "effect";
-import { defineAgent, method } from "@golemcloud/effect-golem";
+import { defineActor, method } from "@golemcloud/effect-golem";
 
 const Numbers = Schema.Array(Schema.Number);
 
-export const Worker = defineAgent({
+export const Worker = defineActor({
   name: "Worker",
   mode: "durable",
   id: {
@@ -44,7 +44,7 @@ export const Worker = defineAgent({
   }),
 });
 
-export const Coordinator = defineAgent({
+export const Coordinator = defineActor({
   name: "Coordinator",
   mode: "durable",
   id: {

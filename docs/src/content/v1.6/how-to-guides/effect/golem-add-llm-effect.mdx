@@ -42,7 +42,7 @@ import { OpenAiClient, OpenAiLanguageModel } from "@effect/ai-openai";
 import { Effect, Layer, Schema } from "effect";
 import { LanguageModel } from "effect/ai";
 import { FetchHttpClient } from "effect/http";
-import { defineAgent, defineConfig, method } from "@golemcloud/effect-golem";
+import { defineActor, defineConfig, method } from "@golemcloud/effect-golem";
 ```
 
 Application methods depend on `LanguageModel.LanguageModel`, not provider-specific response types.
@@ -121,7 +121,7 @@ toolkit to `LanguageModel.generateText`:
 import { Tool } from "@golemcloud/effect-golem";
 import { command, typedToolkit } from "@golemcloud/effect-golem/ai";
 
-const Files = Tool.toolDefinition("files")
+const Files = Tool.functionDefinition("files")
   .body((body) => body)
   .command("count-lines", (child) =>
     child.body((body) =>
@@ -224,7 +224,7 @@ import { OpenAiClient, OpenAiLanguageModel } from "@effect/ai-openai";
 import { Effect, Layer, Schema } from "effect";
 import { LanguageModel } from "effect/ai";
 import { FetchHttpClient } from "effect/http";
-import { defineAgent, defineConfig, method } from "@golemcloud/effect-golem";
+import { defineActor, defineConfig, method } from "@golemcloud/effect-golem";
 
 export class LlmConfig extends defineConfig("Llm.Config", {
   apiKey: Schema.Redacted(Schema.String),
@@ -232,7 +232,7 @@ export class LlmConfig extends defineConfig("Llm.Config", {
   model: Schema.String,
 }) {}
 
-export const LlmAgent = defineAgent({
+export const LlmAgent = defineActor({
   name: "LlmAgent",
   mode: "durable",
   id: { name: Schema.String },

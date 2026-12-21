@@ -76,9 +76,9 @@ const result = await infallibleSaga(async (saga) => {
 
 ```typescript
 import { z } from 'zod';
-import { defineAgent, method, compensable, fallibleSaga, Result } from '@golemcloud/golem-ts-sdk';
+import { defineActor, method, compensable, fallibleSaga, Result } from '@golemcloud/golem-ts-sdk';
 
-export const OrderAgent = defineAgent({
+export const OrderAgent = defineActor({
     name: 'OrderAgent',
     id: { name: z.string() },
     methods: {

@@ -2,16 +2,16 @@
 
 Both `golem` and `golem-cli` can be used — all commands below work with either binary.
 
-Replace `<AGENT_ID>` with the [actor ID](/v1.6/invoke/cli#specifying-what-to-invoke) in your SDK’s syntax.
+Replace `<ACTOR_ID>` with the [actor ID](/v1.6/invoke/cli#specifying-what-to-invoke) in your SDK’s syntax.
 
-To check actor metadata and status, see the [`golem-get-agent-metadata`](/v1.6/how-to-guides/common/golem-get-agent-metadata) guide. To revert actor state, see the [`golem-undo-agent-state`](/v1.6/how-to-guides/common/golem-undo-agent-state) guide.
+To check actor metadata and status, see the guide to [actor metadata](/v1.6/how-to-guides/common/golem-get-agent-metadata). To revert actor state, see the guide to [reverting actor state](/v1.6/how-to-guides/common/golem-undo-agent-state).
 
-## `agent oplog` — Query the Operation Log
+## `actor oplog` — Query the Operation Log
 
 Stream or search an actor's operation log (oplog). The oplog records every operation the actor has performed — invocations, side effects, persistence boundaries, etc.
 
 ```shell
-golem agent oplog <AGENT_ID> [OPTIONS]
+golem actor oplog <ACTOR_ID> [OPTIONS]
 ```
 
 ### Flags
@@ -31,7 +31,7 @@ If neither `--from` nor `--query` is provided, the entire oplog is streamed.
 
 ### Output
 
-Each text entry is printed with its index (e.g. `#00042:`) followed by a labeled header and fields. In structured formats (`json`, `yaml`, `toon`), `agent oplog` emits one output document per entry with `$type: "agent.oplog"`, `index`, `attribution`, and `entry`; parse stdout as a sequence of documents, not as one array or object. The entry types rendered are:
+Each text entry is printed with its index (e.g. `#00042:`) followed by a labeled header and fields. In structured formats (`json`, `yaml`, `toon`), `actor oplog` emits one output document per entry with `$type: "agent.oplog"`, `index`, `attribution`, and `entry`; parse stdout as a sequence of documents, not as one array or object. The entry types rendered are:
 
 | Entry | Description |
 |-------|-------------|
@@ -70,25 +70,25 @@ Each text entry is printed with its index (e.g. `#00042:`) followed by a labeled
 
 Stream the full oplog:
 ```shell
-golem agent oplog <AGENT_ID>
+golem actor oplog <ACTOR_ID>
 ```
 
 Dump starting from entry 100:
 ```shell
-golem agent oplog <AGENT_ID> --from 100
+golem actor oplog <ACTOR_ID> --from 100
 ```
 
 Search for specific entries:
 ```shell
-golem agent oplog <AGENT_ID> --query "error"
+golem actor oplog <ACTOR_ID> --query "error"
 ```
 
 Explore the oplog in an interactive viewer (grouped by invocation, with foldable host calls, filters, server-side queries, decoded payloads and a follow mode) served locally and opened in the browser:
 ```shell
-golem agent oplog <AGENT_ID> --serve
+golem actor oplog <ACTOR_ID> --serve
 ```
 
 Write the viewer into a self-contained HTML file with the entries embedded, and open it:
 ```shell
-golem agent oplog <AGENT_ID> --html oplog.html --open
+golem actor oplog <ACTOR_ID> --html oplog.html --open
 ```

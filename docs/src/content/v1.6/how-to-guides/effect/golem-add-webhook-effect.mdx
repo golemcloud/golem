@@ -22,7 +22,7 @@ The error type is exported from `@golemcloud/effect-golem`.
 | Guide | Description |
 | -------------------------------- | --------------------------------------------------------------------------- |
 | [`golem-add-http-endpoint-effect`](/v1.6/how-to-guides/effect/golem-add-http-endpoint-effect) | Declaring `Http.mount(...)`, endpoint metadata, and the HTTP API deployment |
-| [`golem-add-agent-effect`](/v1.6/how-to-guides/effect/golem-add-agent-effect)         | Defining Effect schemas, methods, state, and implementation registration    |
+| [Defining actors](/v1.6/how-to-guides/effect/golem-add-agent-effect)         | Defining Effect schemas, methods, state, and implementation registration    |
 | [`golem-configure-api-domain`](/v1.6/how-to-guides/common/golem-configure-api-domain)     | Configuring the deployment domain and optional `webhookUrl` prefix          |
 
 ## API
@@ -37,7 +37,7 @@ import {
   HttpClientRequest,
   HttpClientResponse,
 } from "effect/http";
-import { defineAgent, Http, method, Webhook } from "@golemcloud/effect-golem";
+import { defineActor, Http, method, Webhook } from "@golemcloud/effect-golem";
 ```
 
 | API                      | Behavior                                                        |
@@ -96,7 +96,7 @@ const registerWebhook = (callbackUrl: string) =>
 Declare the ordinary actor mount and, optionally, a custom webhook suffix together:
 
 ```typescript
-export const PaymentWatcher = defineAgent({
+export const PaymentWatcher = defineActor({
   name: "PaymentWatcher",
   mode: "durable",
   id: {

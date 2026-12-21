@@ -1,4 +1,6 @@
-# Call a Golem Tool from Go
+# Call a command-line function from Go
+
+In Golem 1.6, a [command-line function](/v1.6/concepts/tools) appears as a **tool** in the manifest and parts of the SDK. Use the `tools` key in `golem.yaml`.
 
 A Go actor calls a tool's command with the command's own argument struct: `Call` starts from the declared defaults, lets you set the rest, and returns the typed result.
 
@@ -20,7 +22,7 @@ A binding on a component applies to all of its actors (see [`golem-edit-manifest
 
 ## A Tool of the Same Component
 
-Call the command declared with `tool.DefineTool` (see [`golem-define-tool-go`](/v1.6/how-to-guides/go/golem-define-tool-go)):
+Call the command declared with `tool.DefineFunction` (see [defining a command-line function](/v1.6/how-to-guides/go/golem-define-tool-go)):
 
 ```go
 greeting, err := greeter.Greet.Call(func(a *greeter.GreetArgs) {
@@ -59,7 +61,7 @@ require golem.local/bridge/greeter-tool-guest-client v0.0.0
 replace golem.local/bridge/greeter-tool-guest-client => ../golem-temp/bridge-sdk/go/internal/greeter-tool-guest-client
 ```
 
-It declares the tool with `tool.DefineToolClient` and each command the same way, so calls look identical:
+It declares the tool with `tool.DefineFunctionClient` and each command the same way, so calls look identical:
 
 ```go
 import greeter "golem.local/bridge/greeter-tool-guest-client"
@@ -71,7 +73,7 @@ Names follow the command path: `Tool` (with its identity type, e.g. `GreeterTool
 
 ### An existing built-in tool or MCP import
 
-See [Generate typed clients for existing tools](/v1.6/how-to-guides/common/golem-generating-tool-clients) to select a built-in release or an MCP import. Declare it, add it to the Go component's `dependencies.tools`, and bind it separately; `golem build` generates the Go client without an explicit bridge selection. Do not copy the tool's schema into a `tool.DefineTool` of your own. For the built-in `bash` release `0.2.1`:
+See [Generate typed clients for existing tools](/v1.6/how-to-guides/common/golem-generating-tool-clients) to select a built-in release or an MCP import. Declare it, add it to the Go component's `dependencies.tools`, and bind it separately; `golem build` generates the Go client without an explicit bridge selection. Do not copy the tool's schema into a `tool.DefineFunction` of your own. For the built-in `bash` release `0.2.1`:
 
 ```yaml
 tools:
@@ -111,13 +113,13 @@ return golem.Ok[string, string](result.Stdout)
 
 ## A Tool Without Its Definition
 
-`tool.DefineToolClient[T](name)` declares a tool's shape for calling only, with the same commands, specs and error cases a definition has, but no handlers — what a generated client contains, and what to write by hand for a subset of a tool:
+`tool.DefineFunctionClient[T](name)` declares a tool's shape for calling only, with the same commands, specs and error cases a definition has, but no handlers — what a generated client contains, and what to write by hand for a subset of a tool:
 
 ```go
 type Search struct{}
 
 var (
-	Tool  = tool.DefineToolClient[Search]("document-search")
+	Tool  = tool.DefineFunctionClient[Search]("document-search")
 	Query = Tool.Command[QueryArgs, QueryResult]("query", func(a *QueryArgs, s *tool.CommandSpec) {
 		s.Positional(&a.Text)
 	})
@@ -159,7 +161,7 @@ A tool with no Go declaration is called through **discovery**: `reflection.Disco
 ```go
 greeter, found := reflection.DiscoverTool("greeter")
 if !found {
-	return fmt.Errorf("the greeter tool is not available to this agent")
+	return fmt.Errorf("the greeter tool is not available to this actor")
 }
 client := greeter.Bind()
 if cmd, known := greeter.Command([]string{"greet"}); known && cmd.Callable() {
@@ -185,6 +187,6 @@ if errors.As(err, &ce) && ce.Kind == tool.CallDeclaredError {
 ### Related Guides
 | Guide | Description |
 |-------|--------------|
-| [`golem-define-tool-go`](/v1.6/how-to-guides/go/golem-define-tool-go) | Defining the tool being called |
-| [`golem-agent-reflection-go`](/v1.6/how-to-guides/go/golem-agent-reflection-go) | Discovering and calling actors the same way |
-| [`golem-tools-middleware-go`](/v1.6/how-to-guides/go/golem-tools-middleware-go) | Intercepting tool calls |
+| [Defining a command-line function](/v1.6/how-to-guides/go/golem-define-tool-go) | Defining the tool being called |
+| [Actor reflection](/v1.6/how-to-guides/go/golem-agent-reflection-go) | Discovering and calling actors the same way |
+| [Tool middleware](/v1.6/how-to-guides/go/golem-tools-middleware-go) | Intercepting tool calls |

@@ -14,9 +14,9 @@ By default, all Golem actors are **durable**:
 A standard durable actor:
 
 ```rust
-use golem_rust::{agent_definition, agent_implementation};
+use golem_rust::{actor_definition, actor_implementation};
 
-#[agent_definition]
+#[actor_definition]
 pub trait CounterAgent {
     fn new(name: String) -> Self;
     fn increment(&mut self) -> u32;
@@ -28,7 +28,7 @@ struct CounterAgentImpl {
     count: u32,
 }
 
-#[agent_implementation]
+#[actor_implementation]
 impl CounterAgent for CounterAgentImpl {
     fn new(name: String) -> Self {
         Self { name, count: 0 }
@@ -50,10 +50,10 @@ impl CounterAgent for CounterAgentImpl {
 Same durability guarantees as the default durable mode, but recovery starts from the **latest snapshot** instead of replaying the full oplog from the beginning. Use this whenever the oplog grows unboundedly — long-running actors, high-frequency state changes, **heartbeats, polling loops, recurring tasks**.
 
 ```rust
-#[agent_definition(snapshotting = "every(10)")]   // snapshot every 10 successful calls
+#[actor_definition(snapshotting = "every(10)")]   // snapshot every 10 successful calls
 pub trait CounterAgent { ... }
 
-#[agent_definition(snapshotting = "periodic(30s)")]  // or at most once per interval
+#[actor_definition(snapshotting = "periodic(30s)")]  // or at most once per interval
 pub trait HeartbeatAgent { ... }
 ```
 
@@ -68,7 +68,7 @@ Use **ephemeral** mode for stateless, per-invocation actors where persistence is
 - Useful for pure functions, request handlers, or adapters
 
 ```rust
-#[agent_definition(ephemeral)]
+#[actor_definition(ephemeral)]
 pub trait StatelessHandler {
     fn new() -> Self;
     fn handle(&self, input: String) -> String;

@@ -2,12 +2,12 @@
 
 Both `golem` and `golem-cli` can be used — all commands below work with either binary.
 
-## `agent invoke` — Log Streaming During Invocation
+## `actor invoke` — Log Streaming During Invocation
 
-By default, `agent invoke` streams the actor's stdout, stderr, and log channels live while the invocation runs:
+By default, `actor invoke` streams the actor's stdout, stderr, and log channels live while the invocation runs:
 
 ```shell
-golem agent invoke <AGENT_ID> <FUNCTION_NAME> [ARGUMENTS...]
+golem actor invoke <ACTOR_ID> <METHOD_NAME> [ARGUMENTS...]
 ```
 
 ### Streaming flags
@@ -19,7 +19,7 @@ golem agent invoke <AGENT_ID> <FUNCTION_NAME> [ARGUMENTS...]
 | `--stream-no-timestamp` | Hide timestamps from text streamed output. Structured formats still include `timestamp`. |
 | `--logs-only` | Only show entries coming from the actor — suppress invocation markers and stream status messages/events. |
 
-These flags can be appended to any `agent invoke` command. For the invocation syntax itself (actor ID, method name, arguments), refer to [CLI invocation](/v1.6/invoke/cli).
+These flags can be appended to any `actor invoke` command. For the invocation syntax itself (actor ID, method name, arguments), refer to [CLI invocation](/v1.6/invoke/cli).
 
 ### Structured Streaming Output
 
@@ -35,7 +35,7 @@ When `golem` or `golem-cli` is run with `--format toon`, structured stdout is em
 
 Parse stdout by splitting on exact `@toon` and `@end` marker lines. The content between them is one TOON document. In non-text formats, stderr may contain progress or diagnostic text and should not be parsed as the structured payload.
 
-Stream events use `$type: "agent.stream"` and a rich event shape with common fields such as `timestamp`, `kind`, `level`, `context`, and `message`. Agent-facing code should branch on `kind` rather than parsing the message text. Typical `kind` values include `log`, `stdout`, `stderr`, `stream-closed`, `stream-error`, `invocation-started`, `invocation-finished`, and `missed-messages`.
+Stream events use `$type: "agent.stream"` and a rich event shape with common fields such as `timestamp`, `kind`, `level`, `context`, and `message`. Use `kind` to identify the event. Typical `kind` values include `log`, `stdout`, `stderr`, `stream-closed`, `stream-error`, `invocation-started`, `invocation-finished`, and `missed-messages`.
 
 `--stream-no-log-level` and `--stream-no-timestamp` affect only text output. In structured formats (`json`, `yaml`, `toon`), `level` and `timestamp` fields are always present for reliable parsing.
 
@@ -43,25 +43,25 @@ Stream events use `$type: "agent.stream"` and a rich event shape with common fie
 
 Disable streaming and only get the result:
 ```shell
-golem agent invoke ... --no-stream
+golem actor invoke ... --no-stream
 ```
 
 Clean log output without timestamps or levels:
 ```shell
-golem agent invoke ... --stream-no-timestamp --stream-no-log-level
+golem actor invoke ... --stream-no-timestamp --stream-no-log-level
 ```
 
-Show only agent-emitted output:
+Show only output from the actor:
 ```shell
-golem agent invoke ... --logs-only
+golem actor invoke ... --logs-only
 ```
 
-## `agent stream` — Live Stream an Actor's Output
+## `actor stream` — Live Stream an Actor's Output
 
 Connect to a running actor and live stream its stdout, stderr, and log channels via WebSocket. The stream reconnects automatically if the connection drops.
 
 ```shell
-golem agent stream <AGENT_ID>
+golem actor stream <ACTOR_ID>
 ```
 
 This is useful for observing an actor that is already running or will be invoked separately.
@@ -72,18 +72,18 @@ This is useful for observing an actor that is already running or will be invoked
 |------|-------------|
 | `--stream-no-log-level` | Hide log levels from text output. Structured formats still include `level`. |
 | `--stream-no-timestamp` | Hide timestamps from text output. Structured formats still include `timestamp`. |
-| `--logs-only` | Only show agent-emitted entries, suppress invocation markers and stream status messages/events. |
+| `--logs-only` | Only show entries from the actor, suppress invocation markers and stream status messages/events. |
 
-Replace `<AGENT_ID>` with the [actor ID](/v1.6/invoke/cli#specifying-what-to-invoke) in your SDK’s syntax.
+Replace `<ACTOR_ID>` with the [actor ID](/v1.6/invoke/cli#specifying-what-to-invoke) in your SDK’s syntax.
 
 ### Examples
 
 Stream all output from an actor:
 ```shell
-golem agent stream <AGENT_ID>
+golem actor stream <ACTOR_ID>
 ```
 
 Stream only actor logs without decorations:
 ```shell
-golem agent stream <AGENT_ID> --stream-no-timestamp --stream-no-log-level --logs-only
+golem actor stream <ACTOR_ID> --stream-no-timestamp --stream-no-log-level --logs-only
 ```

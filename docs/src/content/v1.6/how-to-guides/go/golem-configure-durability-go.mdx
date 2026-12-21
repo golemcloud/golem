@@ -3,7 +3,7 @@
 ## Overview
 
 Durability is a property of the **actor definition** — it lives on the `golem.Spec`
-you pass to `golem.DefineAgent`. There is no attribute or macro; you set two
+you pass to `golem.DefineActor`. There is no attribute or macro; you set two
 struct fields:
 
 - `Mode` — `golem.Durable` (the default) or `golem.Ephemeral`.
@@ -35,7 +35,7 @@ actors, heartbeats, polling, recurring tasks), do not try to skip persistence;
 add **periodic snapshots** instead (below).
 
 ```go
-// Package counter is the DEFINITION of a standard durable agent.
+// Package counter is the DEFINITION of a standard durable actor.
 package counter
 
 import "github.com/golemcloud/golem/sdks/go/golem"
@@ -43,7 +43,7 @@ import "github.com/golemcloud/golem/sdks/go/golem"
 type ID struct{ Name string }
 
 // Mode is omitted, so it defaults to golem.Durable.
-var Agent = golem.DefineAgent[ID](golem.Spec{
+var Agent = golem.DefineActor[ID](golem.Spec{
 	Name:        "CounterAgent",
 	Description: "A simple durable counter",
 })
@@ -94,19 +94,19 @@ Set the `Snapshot` field on the `golem.Spec`:
 import "time"
 
 // Snapshot every 10 invocations.
-var Agent = golem.DefineAgent[ID](golem.Spec{
+var Agent = golem.DefineActor[ID](golem.Spec{
 	Name:     "CounterAgent",
 	Snapshot: golem.SnapshotEveryN(10),
 })
 
 // Or at most once per interval.
-var HeartbeatAgent = golem.DefineAgent[ID](golem.Spec{
+var HeartbeatAgent = golem.DefineActor[ID](golem.Spec{
 	Name:     "HeartbeatAgent",
 	Snapshot: golem.SnapshotPeriodic(30 * time.Second),
 })
 
 // Or let the platform pick the cadence.
-var PipelineAgent = golem.DefineAgent[ID](golem.Spec{
+var PipelineAgent = golem.DefineActor[ID](golem.Spec{
 	Name:     "PipelineAgent",
 	Snapshot: golem.SnapshotDefault,
 })
@@ -148,7 +148,7 @@ not needed:
 - Useful for pure functions, request handlers, or adapters.
 
 ```go
-var Agent = golem.DefineAgent[ID](golem.Spec{
+var Agent = golem.DefineActor[ID](golem.Spec{
 	Name: "StatelessHandler",
 	Mode: golem.Ephemeral,
 })
@@ -185,6 +185,6 @@ time matters.
 ### Related Guides
 | Guide | Description |
 |-------|--------------|
-| [`golem-add-agent-go`](/v1.6/how-to-guides/go/golem-add-agent-go) | Define the actor and its methods in the first place |
+| [Defining actors](/v1.6/how-to-guides/go/golem-add-agent-go) | Define the actor and its methods in the first place |
 | [`golem-mark-read-only-go`](/v1.6/how-to-guides/go/golem-mark-read-only-go) | Add cacheable, side-effect-free query methods (durable only) |
 | [`golem-recurring-task-go`](/v1.6/how-to-guides/go/golem-recurring-task-go) | Long-running actors that heartbeat or schedule future work |

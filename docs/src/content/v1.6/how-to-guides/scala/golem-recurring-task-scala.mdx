@@ -11,14 +11,14 @@ The actor schedules its own method to run again after a delay:
 ```scala
 import golem.Datetime
 
-@agentDefinition
+@actorDefinition
 trait PollerAgent extends BaseAgent {
   class Id(name: String) derives Schema
   def start(): Unit
   def poll(): Unit
 }
 
-@agentImplementation()
+@actorImplementation()
 class PollerAgentImpl(id: PollerAgent.Id) extends PollerAgent {
 
   def start(): Unit = poll()
@@ -39,7 +39,7 @@ class PollerAgentImpl(id: PollerAgent.Id) extends PollerAgent {
 Increase the delay on repeated failures, reset on success:
 
 ```scala
-@agentImplementation()
+@actorImplementation()
 class PollerAgentImpl(id: PollerAgent.Id) extends PollerAgent {
   private var consecutiveFailures: Int = 0
   private val baseIntervalSecs: Int = 60
@@ -73,7 +73,7 @@ Every generated remote method has a `scheduleCancelableAt` variant that returns 
 ```scala
 import golem.runtime.rpc.CancellationToken
 
-@agentImplementation()
+@actorImplementation()
 class PollerAgentImpl(id: PollerAgent.Id) extends PollerAgent {
   private var cancelled: Boolean = false
   private var pendingToken: Option[CancellationToken] = None
@@ -120,10 +120,10 @@ Schedule with an explicit idempotency key and cancel the pending invocation:
 
 ```shell
 # Schedule with a known idempotency key
-golem agent invoke --trigger --schedule-at 2026-03-15T10:30:00Z -i 'poll-next' 'PollerAgent("my-poller")' poll
+golem actor invoke --trigger --schedule-at 2026-03-15T10:30:00Z -i 'poll-next' 'PollerAgent("my-poller")' poll
 
 # Cancel the pending invocation
-golem agent cancel-invocation 'PollerAgent("my-poller")' 'poll-next'
+golem actor cancel-invocation 'PollerAgent("my-poller")' 'poll-next'
 ```
 
 ## Common Use Cases
@@ -185,4 +185,4 @@ private def scheduleNext(delaySecs: Int): Unit = {
 
 Each scheduled tick (heartbeat, poll, cleanup) appends entries to the actor's oplog. For long-running or high-frequency recurring tasks, the oplog grows unboundedly, and recovery on crash will replay the full history — which becomes slow over time.
 
-**You cannot opt out of oplog writes for a durable actor.** The fix is **snapshot-based recovery**: enable periodic snapshotting so recovery starts from the latest snapshot instead of replaying every prior tick. See [`golem-custom-snapshot-scala`](/v1.6/how-to-guides/scala/golem-custom-snapshot-scala) for the `@agentDefinition(snapshotting = "every(N)")` / `"periodic(...)"` annotation and `Snapshotted[S]` / custom binary save/load hooks.
+**You cannot opt out of oplog writes for a durable actor.** The fix is **snapshot-based recovery**: enable periodic snapshotting so recovery starts from the latest snapshot instead of replaying every prior tick. See [`golem-custom-snapshot-scala`](/v1.6/how-to-guides/scala/golem-custom-snapshot-scala) for the `@actorDefinition(snapshotting = "every(N)")` / `"periodic(...)"` annotation and `Snapshotted[S]` / custom binary save/load hooks.

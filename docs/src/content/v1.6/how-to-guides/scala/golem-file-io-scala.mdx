@@ -77,7 +77,7 @@ files.foreach(println)
 ## Complete Actor Example
 
 ```scala
-import golem.runtime.annotations.{agentDefinition, agentImplementation}
+import golem.runtime.annotations.{actorDefinition, actorImplementation}
 import golem.BaseAgent
 import scala.scalajs.js
 import scala.scalajs.js.annotation.JSImport
@@ -90,14 +90,14 @@ private object Fs extends js.Object {
   def appendFileSync(path: String, data: String): Unit = js.native
 }
 
-@agentDefinition()
+@actorDefinition()
 trait FileReaderAgent extends BaseAgent {
   class Id(val name: String)
   def readGreeting(): Future[String]
   def writeLog(message: String): Future[Unit]
 }
 
-@agentImplementation()
+@actorImplementation()
 final class FileReaderAgentImpl(private val name: String) extends FileReaderAgent {
 
   override def readGreeting(): Future[String] = Future.successful {
@@ -115,5 +115,5 @@ final class FileReaderAgentImpl(private val name: String) extends FileReaderAgen
 - Use `node:fs` via `@JSImport` — standard JVM file I/O (`java.io.File`, `java.nio.file.*`) does **not** work in Scala.js
 - Use **lazy val** or defer `node:fs` access to method bodies to avoid pre-initialization failures
 - Files provisioned via [`golem-add-initial-files`](/v1.6/how-to-guides/common/golem-add-initial-files) with `read-only` permission cannot be written to
-- The filesystem is per-agent-instance — each actor has its own isolated filesystem
+- The filesystem is private to each actor instance
 - File changes within an actor are persistent across invocations (durable state)

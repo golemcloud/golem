@@ -174,14 +174,14 @@ retries remain host responsibilities.
 ## Complete Example in an Actor
 
 ```scala
-import golem.runtime.annotations.{agentDefinition, agentImplementation, endpoint}
+import golem.runtime.annotations.{actorDefinition, actorImplementation, endpoint}
 import golem.BaseAgent
 import scala.scalajs.js
 import scala.scalajs.js.Thenable.Implicits._
 import scala.concurrent.Future
 import scala.concurrent.ExecutionContext.Implicits.global
 
-@agentDefinition(mount = "/weather/{value}")
+@actorDefinition(mount = "/weather/{value}")
 trait WeatherAgent extends BaseAgent {
   class Id(val value: String)
 
@@ -189,7 +189,7 @@ trait WeatherAgent extends BaseAgent {
   def getCurrent(): Future[String]
 }
 
-@agentImplementation()
+@actorImplementation()
 final class WeatherAgentImpl(private val city: String) extends WeatherAgent {
 
   override def getCurrent(): Future[String] = {

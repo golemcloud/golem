@@ -17,7 +17,7 @@ Set `Auth: true` on the `Mount` to require authentication for every endpoint of 
 ```go
 type ID struct{ Name string }
 
-var Agent = golem.DefineAgent[ID](golem.Spec{
+var Agent = golem.DefineActor[ID](golem.Spec{
 	Name: "SecureAgent",
 	HTTP: &golem.Mount{Path: "/secure/{name}", Auth: true}, // all endpoints require auth
 })
@@ -28,7 +28,7 @@ var Agent = golem.DefineAgent[ID](golem.Spec{
 With no mount-level default, require auth on a specific route with `golem.EndpointAuth(true)`:
 
 ```go
-var Agent = golem.DefineAgent[ID](golem.Spec{
+var Agent = golem.DefineActor[ID](golem.Spec{
 	Name: "ApiAgent",
 	HTTP: &golem.Mount{Path: "/api/{name}"},
 })
@@ -47,7 +47,7 @@ var (
 A per-endpoint `golem.EndpointAuth` overrides the mount's `Auth`. Use `false` to open a single route on an otherwise-protected actor:
 
 ```go
-var Agent = golem.DefineAgent[ID](golem.Spec{
+var Agent = golem.DefineActor[ID](golem.Spec{
 	Name: "MostlySecureAgent",
 	HTTP: &golem.Mount{Path: "/api/{name}", Auth: true}, // default: auth required
 })

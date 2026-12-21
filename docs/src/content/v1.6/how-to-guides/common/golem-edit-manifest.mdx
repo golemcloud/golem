@@ -22,7 +22,7 @@ components:                        # Component definitions by name (namespace:na
 tools:                             # Canonical tool implementation declarations
   <tool-name>: { ... }
 
-agents:                            # Agent type definitions by PascalCase name
+agents:                            # Actor type definitions by PascalCase name
   <AgentName>: { ... }
 
 environments:                      # Deployment environments (local, cloud, custom)
@@ -73,7 +73,7 @@ components:
       - command: cargo build --target wasm32-wasip2
     env:                           # Environment variables
       LOG_LEVEL: info
-    tools:                         # Owner authorization; inherited by the component's agents
+    tools:                         # Owner authorization; inherited by the component's actors
       search: {}
     plugins:                       # Plugin installations
       - name: otlp-exporter
@@ -239,7 +239,7 @@ Each level can override or merge with its parent using merge modes:
 | `build` | `buildMergeMode` | vec | `append` | `append`, `prepend`, `replace` |
 | `tools` | `toolsMergeMode` | map | `upsert` | `upsert`, `replace`, `remove` |
 
-Component tool bindings authorize fresh component owners (including tools-only MCP calls) and default into real actors exported by that component. An agent-only binding does not authorize a fresh component owner. To opt an actor out of an inherited tool, remove it explicitly:
+Component tool bindings authorize fresh component owners (including tools-only MCP calls) and default into actors exported by that component. An actor binding alone does not authorize a fresh component owner. To opt an actor out of an inherited tool, remove it explicitly:
 
 ```yaml
 components:
@@ -258,7 +258,7 @@ When actors should not receive the defaults, prefer a separate component with no
 
 ## Presets
 
-Both components and actors support `presets` — named configurations that can override the properties allowed at that level. Component presets can override component-layer fields (build, env, plugins, files, config, wasiConfig, clean, customCommands); actor presets can override agent-layer fields (env, plugins, files, config, wasiConfig). Presets cannot override structural fields like `dir` or `templates`. Mark one preset as default with `default: true`.
+Both components and actors support `presets` — named configurations that can override the properties allowed at that level. Component presets can override component-layer fields (build, env, plugins, files, config, wasiConfig, clean, customCommands); actor presets can override actor settings (env, plugins, files, config, wasiConfig). Presets cannot override structural fields like `dir` or `templates`. Mark one preset as default with `default: true`.
 
 ```yaml
 components:
@@ -352,7 +352,7 @@ environments:
     componentPresets: [release]    # Preset names to activate
     cli:
       format: json
-      redeployAgents: true         # Delete and recreate agents; agent state is lost
+      redeployAgents: true         # Delete and recreate actors; actor state is lost
     deployment:
       compatibilityCheck: true
       versionCheck: true
@@ -385,7 +385,7 @@ auth:
 |-------|-------------|
 | `format` | Default output: `text`, `json`, `yaml`, `pretty`, `pretty-json`, `pretty-yaml`, `toon` |
 | `autoConfirm` | Auto-confirm prompts (`true`) |
-| `redeployAgents` | Equivalent to `--redeploy-agents`: delete and recreate actors; actor state is lost |
+| `redeployAgents` | Equivalent to `--redeploy-actors`: delete and recreate actors; actor state is lost |
 | `reset` | Equivalent to `--reset`: delete existing actors for the deployed components after deployment, losing their state, and enable incompatibility-replacement fallbacks; the environment itself is retained |
 
 Configure at most one destructive default. If both are enabled, `reset` takes precedence.
@@ -530,13 +530,13 @@ Generate typed client SDKs for calling actors from external code. The `agents` f
 bridge:
   ts:
     external:
-      agents: "*"                    # Generate for all agents
+      agents: "*"                    # Generate for all actors
       outputDir: ./bridge-sdk/ts     # Optional custom output directory
   rust:
     external:
       agents:
-        - MyAgent                    # Agent type name
-        - my-app:billing             # Component name (all agents in that component)
+        - MyAgent                    # Actor type name
+        - my-app:billing             # Component name (all actors in that component)
       outputDir: ./bridge-sdk/rust
       additionalDerives:
         - '^Order.*=PartialEq,Eq'
@@ -553,7 +553,7 @@ bridge:
           tag: v1.2.3                    # Use at most one of branch/tag/rev
   go:
     external:
-      agents: "*"                    # One Go module per agent type
+      agents: "*"                    # One Go module per actor type
 ```
 
 The languages are `ts`, `effect`, `rust`, `scala`, `moonbit` and `go`.
@@ -591,7 +591,7 @@ Mount files into the actor's virtual filesystem.
 ```yaml
 files:
   - sourcePath: ./data/config.json       # Local path or URL
-    targetPath: /etc/app/config.json      # Absolute path in agent filesystem
+    targetPath: /etc/app/config.json      # Absolute path in actor filesystem
     permissions: read-only                # read-only (default) or read-write
   - sourcePath: ./static-assets/          # Directory — recursively included
     targetPath: /var/www/static/

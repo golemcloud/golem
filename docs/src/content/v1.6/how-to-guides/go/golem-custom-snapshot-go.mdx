@@ -27,7 +27,7 @@ Snapshotting serializes a running Go actor's state so the host can save it and l
 Set `Snapshot` on the actor definition's `Spec`. The zero value is `golem.SnapshotDisabled`.
 
 ```go
-var Agent = golem.DefineAgent[ID](golem.Spec{
+var Agent = golem.DefineActor[ID](golem.Spec{
     Name:     "SessionAgent",
     Snapshot: golem.SnapshotEveryN(5), // snapshot every 5 invocations
 })
@@ -128,7 +128,7 @@ Filesystem snapshots are off by default on standalone executors and on local ser
 ### Definition (`agents/session/session.go`)
 
 ```go
-// Package session is the DEFINITION of the session agent. Its behaviour, private
+// Package session is the DEFINITION of the session actor. Its behaviour, private
 // state, and custom snapshot serialization live in the impl subpackage.
 package session
 
@@ -139,7 +139,7 @@ type ID struct{ User string }
 type SpendIn struct{ Amount int64 }
 
 // Snapshot every 5 invocations instead of the default cadence. Mode defaults to Durable.
-var Agent = golem.DefineAgent[ID](golem.Spec{
+var Agent = golem.DefineActor[ID](golem.Spec{
     Name:        "SessionAgent",
     Description: "A session that snapshots its running total every few invocations",
     Snapshot:    golem.SnapshotEveryN(5),
@@ -154,8 +154,8 @@ var (
 ### Implementation (`agents/session/impl/impl.go`)
 
 ```go
-// Package impl holds the session agent's private state, method handlers, and
-// custom snapshot serialization. Importing it registers the agent.
+// Package impl holds the session actor's private state, method handlers, and
+// custom snapshot serialization. Importing it registers the actor.
 package impl
 
 import (
@@ -218,6 +218,6 @@ func init() {
 ### Related Guides
 | Guide | Description |
 |-------|--------------|
-| [`golem-add-agent-go`](/v1.6/how-to-guides/go/golem-add-agent-go) | Define the actor whose state is snapshotted |
+| [Defining actors](/v1.6/how-to-guides/go/golem-add-agent-go) | Define the actor whose state is snapshotted |
 | [`golem-configure-durability-go`](/v1.6/how-to-guides/go/golem-configure-durability-go) | Other durability controls on an actor |
 | [`golem-recurring-task-go`](/v1.6/how-to-guides/go/golem-recurring-task-go) | Long-running actors that benefit most from snapshotting |

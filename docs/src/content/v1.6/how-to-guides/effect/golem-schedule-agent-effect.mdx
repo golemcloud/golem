@@ -1,13 +1,12 @@
 # Scheduling a Future Effect Actor Invocation
 
 Both `golem` and `golem-cli` can be used — all commands below work with either binary. Effect
-actors use the ordinary Golem CLI; do not replace this CLI operation with an in-agent typed-client
-call.
+actors use the ordinary Golem CLI; do not replace this CLI operation with a typed client call from inside an actor.
 
 ## Usage
 
 ```shell
-golem agent invoke --trigger --schedule-at <DATETIME> <AGENT_ID> <FUNCTION_NAME> [ARGUMENTS...]
+golem actor invoke --trigger --schedule-at <DATETIME> <ACTOR_ID> <METHOD_NAME> [ARGUMENTS...]
 ```
 
 The `--schedule-at` flag schedules the invocation to execute at a specific future time. It
@@ -20,9 +19,9 @@ actor state the caller expects to observe before execution.
 
 ## Effect Actor Names and Arguments
 
-For an actor declared with `defineAgent`:
+For an actor declared with `defineActor`:
 
-- The actor type name is exactly the `name` passed to `defineAgent`.
+- The actor type name is exactly the `name` passed to `defineActor`.
 - Constructor arguments follow the declaration order in `id`.
 - The function name is exactly the key declared in `methods`, including its TypeScript casing.
 - Method arguments follow the declaration order in that method's `input`.
@@ -32,7 +31,7 @@ snake_case. The generated Effect starter currently declares its counter with the
 name `CounterAgent`:
 
 ```typescript
-export const CounterAgent = defineAgent({
+export const CounterAgent = defineActor({
   name: "CounterAgent",
   id: { name: Schema.String },
   methods: {
@@ -47,7 +46,7 @@ export const CounterAgent = defineAgent({
 Schedule that starter actor as `CounterAgent("c1")`:
 
 ```shell
-golem agent invoke --trigger --schedule-at 2026-03-15T10:30:00Z \
+golem actor invoke --trigger --schedule-at 2026-03-15T10:30:00Z \
   'CounterAgent("c1")' increment
 ```
 
@@ -60,7 +59,7 @@ lists.
 
 No-input methods take no arguments, not `'{}'`. `--format json` selects output formatting,
 not input encoding. Awaited, triggered, and scheduled invocations share the same CLI argument parser.
-See [Invoking an Effect Golem Actor with `golem agent invoke`](/v1.6/how-to-guides/effect/golem-invoke-agent-effect) for the string fallback and the different HTTP named-body rules.
+See [Invoking an Effect Golem Actor with `golem actor invoke`](/v1.6/how-to-guides/effect/golem-invoke-agent-effect) for the string fallback and the different HTTP named-body rules.
 
 ## DateTime Format
 
@@ -79,28 +78,28 @@ time the command runs and pass the resulting RFC 3339 value to `--schedule-at`.
 ### Schedule a method with no parameters
 
 ```shell
-golem agent invoke --trigger --schedule-at 2026-03-15T10:30:00Z \
+golem actor invoke --trigger --schedule-at 2026-03-15T10:30:00Z \
   'MyAgent()' runDailyReport
 ```
 
 ### Schedule with constructor and method parameters
 
 ```shell
-golem agent invoke --trigger --schedule-at 2026-04-01T00:00:00Z \
+golem actor invoke --trigger --schedule-at 2026-04-01T00:00:00Z \
   'BatchProcessor("daily")' generateReport '"Q1-2026"'
 ```
 
 ### Schedule in a specific environment
 
 ```shell
-golem agent invoke --trigger --schedule-at 2026-03-15T08:00:00Z \
+golem actor invoke --trigger --schedule-at 2026-03-15T08:00:00Z \
   'production/NotificationAgent()' sendReminders
 ```
 
 ### Schedule with an idempotency key
 
 ```shell
-golem agent invoke --trigger --schedule-at 2026-03-15T10:30:00Z \
+golem actor invoke --trigger --schedule-at 2026-03-15T10:30:00Z \
   -i 'report-2026-03-15' 'ReportAgent()' generateDaily
 ```
 
@@ -144,7 +143,7 @@ This example assumes `input: { config: Schema.Struct({ priority: Schema.Number, 
 The unquoted fields belong to the single `config` value, not to the input map:
 
 ```shell
-golem agent invoke --trigger --schedule-at 2026-03-15T10:30:00Z \
+golem actor invoke --trigger --schedule-at 2026-03-15T10:30:00Z \
   'MyAgent("user-123")' runTask '{ priority: 1, retry: true }'
 ```
 
@@ -153,4 +152,4 @@ golem agent invoke --trigger --schedule-at 2026-03-15T10:30:00Z \
 This guide covers scheduling from a shell. The Effect SDK separately exposes
 `remote.method.schedule(scheduledAt, input)` for calls made from inside Effect actor code. That API
 uses an SDK datetime value and a named input object and returns a cancellation handle; it is not a
-replacement syntax for `golem agent invoke --trigger --schedule-at`.
+replacement syntax for `golem actor invoke --trigger --schedule-at`.

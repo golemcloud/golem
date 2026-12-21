@@ -155,7 +155,7 @@ change to its oplog:
 ```typescript
 const installPolicy = Retry.setPolicy(httpTransient);
 
-// In an agent init Effect.gen block:
+// In an actor init Effect.gen block:
 yield* Retry.setPolicy(httpTransient);
 ```
 

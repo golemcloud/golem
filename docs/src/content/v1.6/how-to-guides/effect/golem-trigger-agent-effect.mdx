@@ -1,13 +1,12 @@
 # Triggering a Fire-and-Forget Effect Actor Invocation
 
 Both `golem` and `golem-cli` can be used — all commands below work with either binary. Effect
-actors use the ordinary Golem CLI; do not replace a requested shell operation with an in-agent
-typed-client call.
+actors use the ordinary Golem CLI; do not replace a requested shell operation with a typed client call from inside an actor.
 
 ## Usage
 
 ```shell
-golem agent invoke --trigger <AGENT_ID> <FUNCTION_NAME> [ARGUMENTS...]
+golem actor invoke --trigger <ACTOR_ID> <METHOD_NAME> [ARGUMENTS...]
 ```
 
 The `--trigger` (or `-t`) flag submits the invocation and returns after Golem accepts it. The
@@ -15,14 +14,14 @@ target method executes asynchronously; the command does not wait for its result 
 side effects are already visible.
 
 Use trigger mode when the caller does not need the return value, such as for background work,
-long-running operations, fan-out, or notifications. Use regular `golem agent invoke` when the
+long-running operations, fan-out, or notifications. Use regular `golem actor invoke` when the
 caller needs the method result or must know that the invocation finished.
 
 ## Effect Actor Names and Arguments
 
-For an actor declared with `defineAgent` and `method`:
+For an actor declared with `defineActor` and `method`:
 
-- The actor type name is exactly the `name` passed to `defineAgent`.
+- The actor type name is exactly the `name` passed to `defineActor`.
 - Constructor arguments follow the declaration order in `id`.
 - The function name is exactly the key declared in `methods`, including TypeScript casing.
 - Method arguments follow the declaration order in that method's `input`.
@@ -32,7 +31,7 @@ snake_case. The generated Effect starter declares its counter with the exact run
 `CounterAgent`:
 
 ```typescript
-export const CounterAgent = defineAgent({
+export const CounterAgent = defineActor({
   name: "CounterAgent",
   id: { name: Schema.String },
   methods: {
@@ -47,7 +46,7 @@ export const CounterAgent = defineAgent({
 Trigger that starter actor as `CounterAgent("c1")`:
 
 ```shell
-golem agent invoke --trigger 'CounterAgent("c1")' increment
+golem actor invoke --trigger 'CounterAgent("c1")' increment
 ```
 
 Pass one native TypeScript literal per user-supplied `input` field in declaration order. Skip host-injected `Principal` fields; do not supply a principal value or placeholder. Do not wrap them in the named input
@@ -57,27 +56,27 @@ parameter is itself a record, pass that record value as one shell argument.
 
 No-input methods take no arguments, not `'{}'`. `--format json` selects output formatting,
 not input encoding. Awaited, triggered, and scheduled invocations share the same CLI argument parser.
-See [Invoking an Effect Golem Actor with `golem agent invoke`](/v1.6/how-to-guides/effect/golem-invoke-agent-effect) for the string fallback and the different HTTP named-body rules.
+See [Invoking an Effect Golem Actor with `golem actor invoke`](/v1.6/how-to-guides/effect/golem-invoke-agent-effect) for the string fallback and the different HTTP named-body rules.
 
 ## Examples
 
 ### Trigger a method with an argument
 
 ```shell
-golem agent invoke --trigger 'MyAgent()' startBackgroundJob '"job-123"'
+golem actor invoke --trigger 'MyAgent()' startBackgroundJob '"job-123"'
 ```
 
 ### Trigger in a specific environment
 
 ```shell
-golem agent invoke --trigger \
+golem actor invoke --trigger \
   'staging/MyAgent("user-123")' sendNotification '"Your order is ready"'
 ```
 
 ### Trigger with an explicit idempotency key
 
 ```shell
-golem agent invoke --trigger -i 'job-run-2026-07-19' \
+golem actor invoke --trigger -i 'job-run-2026-07-19' \
   'BatchProcessor()' runDailyReport
 ```
 
@@ -123,7 +122,7 @@ This example assumes `input: { request: Schema.Struct({ to: Schema.String, subje
 The unquoted fields belong to the single `request` value, not to the input map:
 
 ```shell
-golem agent invoke --trigger 'MyAgent("user-123")' sendEmail \
+golem actor invoke --trigger 'MyAgent("user-123")' sendEmail \
   '{ to: "alice@example.com", subject: "Hello", body: "World" }'
 ```
 
@@ -132,4 +131,4 @@ golem agent invoke --trigger 'MyAgent("user-123")' sendEmail \
 This guide covers invocation from a shell. Inside Effect actor code, a typed remote method instead
 provides `remote.method.trigger(input)`, for example `remote.increment.trigger({})`. That returns a
 lazy `Effect` and must be executed by composing or yielding it. It is not an alternative CLI
-syntax for `golem agent invoke --trigger`.
+syntax for `golem actor invoke --trigger`.

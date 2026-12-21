@@ -12,9 +12,9 @@ Mark a method read-only by setting `readOnly: true` on the `method(...)` spec.
 
 ```typescript
 import { z } from 'zod';
-import { defineAgent, method } from '@golemcloud/golem-ts-sdk';
+import { defineActor, method } from '@golemcloud/golem-ts-sdk';
 
-export const CounterAgent = defineAgent({
+export const CounterAgent = defineActor({
     name: 'CounterAgent',
     id: { name: z.string() },
     methods: {
@@ -64,4 +64,4 @@ A read-only method must be a **pure function of the actor's already-loaded state
 
 - `readOnly` is per-method; an actor can mix read-only and regular methods freely.
 - Read-only methods are the natural fit for HTTP `GET`/`HEAD` endpoints (see [Adding HTTP Endpoints to a TypeScript Golem Actor](/v1.6/how-to-guides/ts/golem-add-http-endpoint-ts)).
-- A read-only method cannot call another actor via RPC; do read-only RPC fan-out from a regular method instead (see [`golem-call-another-agent-ts`](/v1.6/how-to-guides/ts/golem-call-another-agent-ts)).
+- A read-only method cannot call another actor via RPC; do read-only RPC fan-out from a regular method instead (see [calling another actor](/v1.6/how-to-guides/ts/golem-call-another-agent-ts)).

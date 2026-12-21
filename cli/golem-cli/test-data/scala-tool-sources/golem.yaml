@@ -30,7 +30,7 @@ mcp:
 
 tools:
   bash:
-    release: { account: builtin-tool-owner@golem.cloud, name: bash, version: "0.3.2" }
+    release: { account: builtin-tool-owner@golem.cloud, name: bash, version: "0.4.0" }
     filesystemAccess: allowed
   middleware:
     scala-source-middleware:

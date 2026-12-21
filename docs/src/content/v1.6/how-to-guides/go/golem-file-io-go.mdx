@@ -20,7 +20,7 @@ import "os"
 // Text (or any) file → []byte
 data, err := os.ReadFile("/data/config.json")
 if err != nil {
-	// handle: with golem.Must this would trap the component and fail the agent
+	// handle: with golem.Must this would trap the component and fail the actor
 }
 text := string(data)
 ```
@@ -69,7 +69,7 @@ for _, e := range entries {
 Definition (`agents/reader/reader.go`):
 
 ```go
-// Package reader is the DEFINITION of a file-reading agent.
+// Package reader is the DEFINITION of a file-reading actor.
 package reader
 
 import "github.com/golemcloud/golem/sdks/go/golem"
@@ -78,7 +78,7 @@ type ID struct{ Name string }
 
 type LogIn struct{ Message string }
 
-var Agent = golem.DefineAgent[ID](golem.Spec{
+var Agent = golem.DefineActor[ID](golem.Spec{
 	Name: "ReaderAgent", Description: "Reads a provisioned file and appends to a log",
 })
 
@@ -91,7 +91,7 @@ var (
 Implementation (`agents/reader/impl/impl.go`):
 
 ```go
-// Package impl is the IMPLEMENTATION of the file-reading agent.
+// Package impl is the IMPLEMENTATION of the file-reading actor.
 package impl
 
 import (
@@ -148,12 +148,12 @@ See [`golem-add-initial-files`](/v1.6/how-to-guides/common/golem-add-initial-fil
 - Use the **standard library** (`os`, `io`, `bufio`) — there is no SDK file API, and none is needed. The WASI filesystem backs it.
 - Files provisioned with `read-only` (the default) **cannot be written**; write to `read-write` paths or unprovisioned paths like `/tmp`.
 - `targetPath` values are **absolute** and unique across file entries.
-- The filesystem is **per-agent-instance** and isolated; each instance has its own view.
+- Each actor instance has its own isolated filesystem.
 - Initial files are declared at the **actor type** level in `golem.yaml`, not passed per instance at creation time.
 
 ### Related Guides
 | Guide | Description |
 |-------|--------------|
 | [`golem-add-initial-files`](/v1.6/how-to-guides/common/golem-add-initial-files) | Provision files into the actor filesystem via `golem.yaml` |
-| [`golem-add-agent-go`](/v1.6/how-to-guides/go/golem-add-agent-go) | Define the actor that does the file I/O |
+| [Defining actors](/v1.6/how-to-guides/go/golem-add-agent-go) | Define the actor that does the file I/O |
 | [`golem-add-config-go`](/v1.6/how-to-guides/go/golem-add-config-go) | Prefer typed config over files for structured settings |

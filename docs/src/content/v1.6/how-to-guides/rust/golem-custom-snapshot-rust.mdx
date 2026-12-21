@@ -13,10 +13,10 @@ Snapshotting solves two distinct problems:
 
 ## Enabling Snapshotting
 
-Snapshotting must be enabled via the `snapshotting` attribute on `#[agent_definition]`. Without it, snapshotting is disabled:
+Snapshotting must be enabled via the `snapshotting` attribute on `#[actor_definition]`. Without it, snapshotting is disabled:
 
 ```rust
-#[agent_definition(mount = "/counters/{name}", snapshotting = "every(1)")]
+#[actor_definition(mount = "/counters/{name}", snapshotting = "every(1)")]
 pub trait CounterAgent {
     fn new(name: String) -> Self;
 
@@ -39,10 +39,10 @@ The `snapshotting` attribute accepts these values:
 Snapshots are for durable actors only. An ephemeral actor takes no snapshots, and the SDK refuses an ephemeral actor definition whose `snapshotting` value is not disabled, with an error that names the actor.
 
 ```rust
-#[agent_definition(mount = "/periodic/{name}", snapshotting = "periodic(30s)")]
+#[actor_definition(mount = "/periodic/{name}", snapshotting = "periodic(30s)")]
 pub trait PeriodicAgent { ... }
 
-#[agent_definition(mount = "/batch/{name}", snapshotting = "every(10)")]
+#[actor_definition(mount = "/batch/{name}", snapshotting = "every(10)")]
 pub trait BatchAgent { ... }
 ```
 
@@ -52,9 +52,9 @@ When snapshotting is enabled and the implementation has no custom `save_snapshot
 
 ```rust
 use serde::{Serialize, Deserialize};
-use golem_rust::{agent_definition, agent_implementation, endpoint};
+use golem_rust::{actor_definition, actor_implementation, endpoint};
 
-#[agent_definition(mount = "/counters/{name}", snapshotting = "every(1)")]
+#[actor_definition(mount = "/counters/{name}", snapshotting = "every(1)")]
 pub trait CounterAgent {
     fn new(name: String) -> Self;
 
@@ -68,7 +68,7 @@ struct CounterImpl {
     count: u32,
 }
 
-#[agent_implementation(mount = "/counters/{name}")]
+#[actor_implementation(mount = "/counters/{name}")]
 impl CounterAgent for CounterImpl {
     fn new(name: String) -> Self {
         Self { name, count: 0 }
@@ -88,9 +88,9 @@ impl CounterAgent for CounterImpl {
 For custom binary formats, compatibility with non-Rust components, or migration between different state schemas, implement both `save_snapshot` and `load_snapshot` on the actor implementation:
 
 ```rust
-use golem_rust::{agent_definition, agent_implementation, endpoint};
+use golem_rust::{actor_definition, actor_implementation, endpoint};
 
-#[agent_definition(mount = "/snapshot-counters/{name}", snapshotting = "every(1)")]
+#[actor_definition(mount = "/snapshot-counters/{name}", snapshotting = "every(1)")]
 pub trait CounterWithSnapshotAgent {
     fn new(name: String) -> Self;
 
@@ -103,7 +103,7 @@ struct CounterImpl {
     count: u32,
 }
 
-#[agent_implementation(mount = "/snapshot-counters/{name}")]
+#[actor_implementation(mount = "/snapshot-counters/{name}")]
 impl CounterWithSnapshotAgent for CounterImpl {
     fn new(name: String) -> Self {
         Self {
@@ -159,10 +159,10 @@ impl CounterWithSnapshotAgent for CounterImpl {
 ## Method Signatures
 
 ```rust
-// Save: serialize the agent's current state to bytes
+// Save: serialize the actor's current state to bytes
 async fn save_snapshot(&self) -> Result<Vec<u8>, String>
 
-// Load: construct a complete agent from previously saved bytes and restore context
+// Load: construct a complete actor from previously saved bytes and restore context
 async fn load_snapshot(
     bytes: Vec<u8>,
     context: SnapshotRestoreContext,

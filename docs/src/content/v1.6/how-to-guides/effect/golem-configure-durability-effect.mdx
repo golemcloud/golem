@@ -2,7 +2,7 @@
 
 Effect Golem has two related but different controls:
 
-1. `defineAgent({ mode: ... })` declares the actor type as durable or ephemeral.
+1. `defineActor({ mode: ... })` declares the actor type as durable or ephemeral.
 2. The `Durability` namespace lets specialized library code record its own durable function calls
    while an actor is running.
 
@@ -18,9 +18,9 @@ explicit value is often clearest:
 
 ```typescript
 import { Effect, Schema } from "effect";
-import { defineAgent } from "@golemcloud/effect-golem";
+import { defineActor } from "@golemcloud/effect-golem";
 
-export const Counter = defineAgent({
+export const Counter = defineActor({
   name: "Counter",
   mode: "durable",
   id: { name: Schema.String },
@@ -58,7 +58,7 @@ Set the chosen definition as the actor's top-level `snapshotting` field and use 
 when the runtime state is a `Ref` of that schema:
 
 ```typescript
-defineAgent({
+defineActor({
   name: "Counter",
   mode: "durable",
   id: { name: Schema.String },
@@ -83,7 +83,7 @@ An ephemeral actor has no persistent oplog. Use it only when the work does not r
 recovery, such as stateless transformations or request adapters:
 
 ```typescript
-export const StatelessHandler = defineAgent({
+export const StatelessHandler = defineActor({
   name: "StatelessHandler",
   mode: "ephemeral",
   id: { name: Schema.String },
@@ -91,13 +91,13 @@ export const StatelessHandler = defineAgent({
 }).implement({ init: () => Effect.void, methods: () => ({}) });
 ```
 
-Ephemeral actors are not addressable by actor id fields alone through the Effect SDK's
+Ephemeral actors are not addressable by actor ID fields alone through the Effect SDK's
 generated client: their client exposes `getPhantom` and `newPhantom`, but not `get`. Do not depend
 on in-memory state surviving failures or restarts.
 
 ## Switching an Existing Actor
 
-Change only the top-level `mode` field in the existing `defineAgent` metadata unless the request
+Change only the top-level `mode` field in the existing `defineActor` metadata unless the request
 also requires a state redesign.
 
 To switch to ephemeral:

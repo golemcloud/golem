@@ -93,7 +93,11 @@ fn mcp_binding_scopes_use_environment_authority_and_bound_reveal_to_readable() {
     };
     assert_eq!(
         super::mcp_binding_scopes(Some(&middleware_only)),
-        (config(&[]), secrets(&[]), secrets(&[]))
+        (
+            ConfigKeyScope::All,
+            SecretKeyScope::All,
+            SecretKeyScope::All
+        )
     );
     assert_eq!(
         super::mcp_binding_scopes(None),

@@ -23,7 +23,7 @@ import "github.com/golemcloud/golem/sdks/go/golem"
 
 type ID struct{ Name string }
 
-var Agent = golem.DefineAgent[ID](golem.Spec{Name: "PollerAgent", Description: "Periodic poller"})
+var Agent = golem.DefineActor[ID](golem.Spec{Name: "PollerAgent", Description: "Periodic poller"})
 
 var (
 	Start = Agent.Method[golem.Unit, golem.Unit]("start", golem.Description("Begin the recurring loop"))
@@ -86,5 +86,5 @@ Kick off the loop by invoking `start` once (from the CLI, an HTTP endpoint, or a
 | Guide | Description |
 |-------|--------------|
 | [`golem-fire-and-forget-go`](/v1.6/how-to-guides/go/golem-fire-and-forget-go) | Enqueue an immediate invocation (`Trigger`) |
-| [`golem-call-another-agent-go`](/v1.6/how-to-guides/go/golem-call-another-agent-go) | Await a result from another actor |
-| [`golem-add-agent-go`](/v1.6/how-to-guides/go/golem-add-agent-go) | Define the actor |
+| [Calling another actor](/v1.6/how-to-guides/go/golem-call-another-agent-go) | Await a result from another actor |
+| [Defining actors](/v1.6/how-to-guides/go/golem-add-agent-go) | Define the actor |

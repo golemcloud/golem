@@ -12,9 +12,9 @@ in-memory connection. Only ordinary fields belong in the state schema.
 ```typescript
 import { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
-import { defineAgent, method } from '@golemcloud/golem-ts-sdk';
+import { defineActor, method } from '@golemcloud/golem-ts-sdk';
 
-export const NotesAgent = defineAgent({
+export const NotesAgent = defineActor({
   name: 'NotesAgent',
   id: { name: z.string() },
   snapshotting: {

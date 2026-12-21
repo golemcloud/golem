@@ -156,7 +156,7 @@ Programmatic method-only definitions accept raw typed entries through
 A fully defined client declares exactly one static constructor returning `Self`
 and must also declare `type_name`. Either half without the other is a compile
 error. Constructor parameters use the same encoding and `#[agent_config]`
-rules as `#[agent_definition]`:
+rules as `#[actor_definition]`:
 
 ```rust
 #[agent_client(type_name = "CounterAgent")]

@@ -89,7 +89,7 @@ completes the promise and resumes the approval invocation.
 import { Effect, Ref, Schema } from "effect";
 import {
   Agents,
-  defineAgent,
+  defineActor,
   Http,
   method,
   WitTypes,
@@ -108,7 +108,7 @@ const PromiseIdSchema = Schema.Struct({
   oplogIdx: WitTypes.Uint64,
 });
 
-export const DeciderAgent = defineAgent({
+export const DeciderAgent = defineActor({
   name: "DeciderAgent",
   mode: "durable",
   id: {
@@ -152,7 +152,7 @@ export const DeciderAgent = defineAgent({
   }),
 });
 
-export const ApprovalAgent = defineAgent({
+export const ApprovalAgent = defineActor({
   name: "ApprovalAgent",
   mode: "durable",
   id: {

@@ -20,7 +20,7 @@ For an Effect application, Golem automatically selects the TypeScript REPL. To s
 explicitly, use `--language ts` or `--language typescript`, not `--language effect`.
 
 The REPL puts the generated actor client classes in the global scope. A client's class name is the
-actor's exact `defineAgent` `name`. For example, the default Effect project defines an actor named
+actor's exact `defineActor` `name`. For example, the default Effect project defines an actor named
 `Counter`, so its client is `Counter`, not `CounterAgent`:
 
 ```typescript
@@ -37,7 +37,7 @@ return promises, so await both client creation and method calls.
 
 Use the generated TypeScript client signatures as the source of truth:
 
-- Use the exact `defineAgent` name for the client class.
+- Use the exact `defineActor` name for the client class.
 - Effect method names remain TypeScript-cased, such as `createItem` or `increment`.
 - Pass constructor and method parameters positionally in their declared order.
 - Use TypeScript values: quoted strings, object literals for records, arrays for lists and tuples,

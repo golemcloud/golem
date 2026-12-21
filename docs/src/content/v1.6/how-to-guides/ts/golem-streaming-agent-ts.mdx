@@ -6,7 +6,7 @@ tuples, options, results, variants, or lists, and even occur inside streamed ite
 them as static or preorder stream slots.
 
 ```typescript
-import { AgentStream, defineAgent, method, s } from '@golemcloud/golem-ts-sdk';
+import { AgentStream, defineActor, method, s } from '@golemcloud/golem-ts-sdk';
 import { z } from 'zod';
 
 const U32Stream = s.stream(s.u32()) as unknown as z.ZodType<
@@ -26,7 +26,7 @@ const BatchStream = s.stream(Batch) as unknown as z.ZodType<
   AgentStream<z.infer<typeof Batch>>
 >;
 
-const StreamingAgent = defineAgent({
+const StreamingAgent = defineActor({
   name: 'StreamingAgent',
   id: { name: z.string() },
   methods: {
@@ -100,8 +100,8 @@ for await (const value of output) {
 }
 ```
 
-For cross-component calls, declare `dependencies.agents` and follow the
-[`golem-call-another-agent-ts`](/v1.6/how-to-guides/ts/golem-call-another-agent-ts) guide. Generated guest clients preserve nested stream locations.
+For cross-component calls, declare `dependencies.agents` and follow the guide to
+[calling another actor](/v1.6/how-to-guides/ts/golem-call-another-agent-ts). Generated guest clients preserve nested stream locations.
 Stream-bearing methods only support awaited calls: `.trigger`, `.schedule`, and
 `.scheduleCancelable` are omitted. Stream-bearing constructors are not supported.
 
@@ -113,7 +113,7 @@ the transport is cancellation, not normal EOF, and remote side effects may alrea
 
 ## CLI and MCP
 
-The [`golem-invoke-agent-ts`](/v1.6/how-to-guides/ts/golem-invoke-agent-ts) guide covers CLI streams. `-` binds stdin to exactly one direct stream
+The guide to [invoking an actor](/v1.6/how-to-guides/ts/golem-invoke-agent-ts) covers CLI streams. `-` binds stdin to exactly one direct stream
 parameter. Value mode reads one item per line; raw mode is only for one direct `stream<binary>` or
 `stream<u8>`. Nested and multiple inputs require an SDK client. Structured results are lifecycle
 documents. Ctrl-C or disconnect detaches without cancelling the durable invocation; save and

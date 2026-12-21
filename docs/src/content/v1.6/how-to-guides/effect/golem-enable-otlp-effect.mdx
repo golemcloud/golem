@@ -39,8 +39,8 @@ golem deploy --yes
 ```
 
 New actors created from that component use the configured exporter. Existing plugin activation
-can also be managed per actor with `golem agent activate-plugin` and
-`golem agent deactivate-plugin`.
+can also be managed per actor with `golem actor activate-plugin` and
+`golem actor deactivate-plugin`.
 
 ## Add Effect Spans and Logs
 
@@ -51,9 +51,9 @@ options; add attributes discovered during execution with `Effect.annotateCurrent
 
 ```typescript
 import { Effect, Schema } from "effect";
-import { defineAgent, method } from "@golemcloud/effect-golem";
+import { defineActor, method } from "@golemcloud/effect-golem";
 
-export const TracedAgent = defineAgent({
+export const TracedAgent = defineActor({
   name: "TracedAgent",
   mode: "durable",
   id: {

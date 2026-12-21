@@ -2,7 +2,7 @@
 
 For typed middleware, annotate an empty struct and implement async methods whose first parameter is
 the generated underlying. `Echo` must be a same-package `#derive.tool` declaration; see
-[`golem-define-tool-moonbit`](/v1.6/how-to-guides/moonbit/golem-define-tool-moonbit).
+[defining a command-line function](/v1.6/how-to-guides/moonbit/golem-define-tool-moonbit).
 
 ```moonbit
 #derive.tool_middleware("echo-policy", presented="Echo")

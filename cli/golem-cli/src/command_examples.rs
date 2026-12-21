@@ -300,8 +300,8 @@ pub const AGENT_LIST: &str = "Examples:
   golem-cli actor list CounterAgent --max-count 10 --scan-cursor '<cursor-from-previous-output>'
 
   # One page across all selected components; pass the page's `cursor` back for the next one
-  golem-cli --format json agent list --page --max-count 10
-  golem-cli --format json agent list --page --max-count 10 --scan-cursor '<cursor-of-previous-page>'
+  golem-cli --format json actor list --page --max-count 10
+  golem-cli --format json actor list --page --max-count 10 --scan-cursor '<cursor-of-previous-page>'
 
   # Force fresh status for each agent
   golem-cli actor list --precise
@@ -318,18 +318,18 @@ pub const AGENT_STREAM: &str = "Examples:
   golem-cli actor stream 'CounterAgent(\"my-counter\")' --stream-no-timestamp --stream-no-log-level --logs-only
 
   # In structured formats, each stream event is emitted as a separate document
-  golem-cli --format json agent stream 'CounterAgent(\"my-counter\")'";
+  golem-cli --format json actor stream 'CounterAgent(\"my-counter\")'";
 
 pub const AGENT_LOG: &str = "Examples:
   # Print the recorded stdout / stderr / log output of an agent, also of a failed one
   golem-cli actor log 'CounterAgent(\"my-counter\")'
 
   # In structured formats, each recorded entry is emitted as a separate document
-  golem-cli --format json agent log 'CounterAgent(\"my-counter\")'
+  golem-cli --format json actor log 'CounterAgent(\"my-counter\")'
 
   # Read one page as one `agent.log-page` document; pass its `cursor` back for the next one
-  golem-cli --format json agent log 'CounterAgent(\"my-counter\")' --page
-  golem-cli --format json agent log 'CounterAgent(\"my-counter\")' --page --cursor '<cursor-of-previous-page>'";
+  golem-cli --format json actor log 'CounterAgent(\"my-counter\")' --page
+  golem-cli --format json actor log 'CounterAgent(\"my-counter\")' --page --cursor '<cursor-of-previous-page>'";
 
 pub const AGENT_UPDATE: &str = "Examples:
   # Update one agent in automatic mode (default), to the current deployed revision
@@ -375,11 +375,11 @@ pub const AGENT_OPLOG: &str = "Examples:
   golem-cli actor oplog 'CounterAgent(\"my-counter\")' --query 'function_name:increment'
 
   # In structured formats, each oplog entry is emitted as a separate document
-  golem-cli --format json agent oplog 'CounterAgent(\"my-counter\")'
+  golem-cli --format json actor oplog 'CounterAgent(\"my-counter\")'
 
   # Read one page as one `agent.oplog-page` document; pass its `cursor` back for the next one
-  golem-cli --format json agent oplog 'CounterAgent(\"my-counter\")' --query 'error' --page
-  golem-cli --format json agent oplog 'CounterAgent(\"my-counter\")' --query 'error' --page --cursor '<cursor-of-previous-page>'
+  golem-cli --format json actor oplog 'CounterAgent(\"my-counter\")' --query 'error' --page
+  golem-cli --format json actor oplog 'CounterAgent(\"my-counter\")' --query 'error' --page --cursor '<cursor-of-previous-page>'
 
   # Explore the oplog in an interactive viewer served locally (loads pages on demand, opens the browser)
   golem-cli actor oplog 'CounterAgent(\"my-counter\")' --serve
@@ -388,7 +388,7 @@ pub const AGENT_OPLOG: &str = "Examples:
   golem-cli actor oplog 'CounterAgent(\"my-counter\")' --html oplog.html --open
 
   # Export an obfuscated report for a bug report: a header, one document per entry and a coverage document
-  golem-cli --format json agent oplog 'CounterAgent(\"my-counter\")' --obfuscate
+  golem-cli --format json actor oplog 'CounterAgent(\"my-counter\")' --obfuscate
 
   # Write the obfuscated report into an HTML viewer and open it
   golem-cli actor oplog 'CounterAgent(\"my-counter\")' --obfuscate --html report.html --open";
@@ -401,7 +401,20 @@ pub const AGENT_TIMELINE: &str = "Examples:
   golem-cli actor timeline 'CounterAgent(\"my-counter\")' --cursor '<cursor-of-previous-page>'
 
   # Read one page as one `agent.timeline` document
-  golem-cli --format json agent timeline 'CounterAgent(\"my-counter\")'";
+  golem-cli --format json actor timeline 'CounterAgent(\"my-counter\")'";
+
+pub const AGENT_DIFF: &str = "Examples:
+  # Compare two agents from the start, and show where they part
+  golem-cli actor diff 'CounterAgent(\"c1\")' 'CounterAgent(\"c2\")'
+
+  # Find where the recorded histories first differ, entry by entry
+  golem-cli actor diff 'CounterAgent(\"c1\")' 'CounterAgent(\"c2\")' --align entry
+
+  # Show the next page, with the cursor and the alignment of the previous one
+  golem-cli actor diff 'CounterAgent(\"c1\")' 'CounterAgent(\"c2\")' --align entry --cursor '<cursor-of-previous-page>'
+
+  # Read one page as one `agent.diff` document
+  golem-cli --format json actor diff 'CounterAgent(\"c1\")' 'CounterAgent(\"c2\")'";
 
 pub const AGENT_REVERT: &str = "Examples:
   # Undo the agent's last N invocations
@@ -441,6 +454,16 @@ pub const INVOCATION_TIMELINE: &str = "Examples:
 
   # Show the next page, with the cursor of the previous one
   golem-cli invocation timeline '<AGENT ID>.<UUID>' --cursor '<cursor-of-previous-page>'";
+
+pub const INVOCATION_DIFF: &str = "Examples:
+  # Compare two runs of one method, by their IDs as `invocation list` prints them
+  golem-cli invocation diff '<AGENT ID>.<UUID>' '<AGENT ID>.<UUID>'
+
+  # Find where the recorded histories first differ, entry by entry
+  golem-cli invocation diff '<AGENT ID>.<UUID>' '<AGENT ID>.<UUID>' --align entry
+
+  # Show the next page, with the cursor and the alignment of the previous one
+  golem-cli invocation diff '<AGENT ID>.<UUID>' '<AGENT ID>.<UUID>' --align entry --cursor '<cursor-of-previous-page>'";
 
 pub const INVOCATION_CANCEL: &str = "Examples:
   # Cancel a still-pending invocation by its idempotency key
@@ -489,7 +512,7 @@ pub const AGENT_FILE_CONTENTS: &str = "Examples:
   golem-cli actor file-contents 'CounterAgent(\"c1\")' '/data/a\\*b.log'
 
   # Machine-readable metadata about the saved file
-  golem-cli --format json agent file-contents 'CounterAgent(\"c1\")' /data/log.txt --output ./log.txt";
+  golem-cli --format json actor file-contents 'CounterAgent(\"c1\")' /data/log.txt --output ./log.txt";
 
 pub const AGENT_ACTIVATE_PROCESSOR: &str = "Examples:
   # First list the processor installations of the agent's component:

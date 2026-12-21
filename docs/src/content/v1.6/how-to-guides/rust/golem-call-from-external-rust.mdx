@@ -12,8 +12,8 @@ Add a `bridge` section to `golem.yaml`:
 bridge:
   rust:
     external:
-      agents: "*"                    # Generate for all agents
-      # Or list specific agents:
+      agents: "*"                    # Generate for all actors
+      # Or list specific actor types:
       # agents:
       #   - MyAgent
       #   - my-app:billing
@@ -107,7 +107,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Configure the Golem server connection
     my_agent_client::configure(GolemServer::Local, "my-app", "local");
 
-    // Get or create an agent instance
+    // Get or create an actor instance
     let agent = MyAgent::get("my-instance".to_string()).await?;
 
     // Call methods — fully typed parameters and return values

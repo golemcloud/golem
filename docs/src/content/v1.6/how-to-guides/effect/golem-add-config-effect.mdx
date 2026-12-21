@@ -9,7 +9,7 @@ handler.
 
 1. Define nested configuration records with `Schema.Struct`.
 2. Create a config service class with `defineConfig(name, fields)`.
-3. Attach the class to `defineAgent` as `config: MyAgentConfig`.
+3. Attach the class to `defineActor` as `config: MyAgentConfig`.
 4. Keep durable identity in `id`; config is not an actor id field.
 5. Yield the config service and its field Effects inside method handlers.
 6. Set values in `golem.yaml`, at actor creation, or through typed RPC overrides.
@@ -19,7 +19,7 @@ handler.
 ```typescript
 import { Effect, Schema } from "effect";
 import {
-  defineAgent,
+  defineActor,
   defineConfig,
   method,
   WitTypes,
@@ -43,7 +43,7 @@ const Settings = Schema.Struct({
   serverPort: WitTypes.Int32,
 });
 
-export const MyAgent = defineAgent({
+export const MyAgent = defineActor({
   name: "MyAgent",
   mode: "durable",
   config: MyAgentConfig,
@@ -109,7 +109,7 @@ agents:
 Override values when creating an individual actor. Dot-separated keys address nested fields:
 
 ```shell
-golem agent new 'MyAgent("agent-1")' \
+golem actor new 'MyAgent("agent-1")' \
   --config appName="CLI Application" \
   --config maxRetries=5 \
   --config server.host=example.com \
@@ -145,7 +145,7 @@ const program = Effect.gen(function* () {
   `Option.Option<T>` rather than trapping when the key is absent.
 - Config keys retain TypeScript camelCase in `golem.yaml` and CLI paths.
 - Config source precedence is `componentTemplates` → `components` → `agents` → `presets`, with
-  agent-creation or RPC overrides taking precedence over manifest defaults.
+  values supplied at actor creation or through RPC taking precedence over manifest defaults.
 - Do not use `Config<T>` from `@golemcloud/golem-ts-sdk`, manually provide a config Layer, or
   implement handlers as plain `async` functions.
 - Run `golem build` after changing the schemas or actor definition.

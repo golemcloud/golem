@@ -14,19 +14,19 @@ By default, all Golem actors are **durable**:
 A standard durable actor:
 
 ```scala
-import golem.runtime.annotations.{agentDefinition, agentImplementation}
+import golem.runtime.annotations.{actorDefinition, actorImplementation}
 import golem.BaseAgent
 
 import scala.concurrent.Future
 
-@agentDefinition(mount = "/counters/{name}")
+@actorDefinition(mount = "/counters/{name}")
 trait CounterAgent extends BaseAgent {
   class Id(val name: String)
   def increment(): Future[Int]
   def getCount(): Future[Int]
 }
 
-@agentImplementation()
+@actorImplementation()
 final class CounterAgentImpl(private val name: String) extends CounterAgent {
   private var count: Int = 0
 
@@ -44,10 +44,10 @@ final class CounterAgentImpl(private val name: String) extends CounterAgent {
 Same durability guarantees as the default durable mode, but recovery starts from the **latest snapshot** instead of replaying the full oplog from the beginning. Use this whenever the oplog grows unboundedly — long-running actors, high-frequency state changes, **heartbeats, polling loops, recurring tasks**.
 
 ```scala
-@agentDefinition(snapshotting = "every(10)")     // snapshot every 10 successful calls
+@actorDefinition(snapshotting = "every(10)")     // snapshot every 10 successful calls
 trait CounterAgent extends BaseAgent { ... }
 
-@agentDefinition(snapshotting = "periodic(30s)") // or at most once per interval
+@actorDefinition(snapshotting = "periodic(30s)") // or at most once per interval
 trait HeartbeatAgent extends BaseAgent { ... }
 ```
 
@@ -62,9 +62,9 @@ Use **ephemeral** mode for stateless, per-invocation actors where persistence is
 - Useful for pure functions, request handlers, or adapters
 
 ```scala
-import golem.runtime.annotations.{agentDefinition, DurabilityMode}
+import golem.runtime.annotations.{actorDefinition, DurabilityMode}
 
-@agentDefinition(mode = DurabilityMode.Ephemeral)
+@actorDefinition(mode = DurabilityMode.Ephemeral)
 trait StatelessHandler extends BaseAgent {
   def handle(input: String): Future[String]
 }

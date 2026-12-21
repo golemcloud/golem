@@ -29,7 +29,7 @@ Creation-time configuration overrides are optional because component defaults ma
 - Normal RPC and caller-defined static clients encode through their local schemas before opening RPC. Full-client binding also checks the declared type name and constructor value. Method-only binding cannot make either claim.
 - Reflected clients validate all discovered numeric, text, binary, path, URL, quantity, collection, discriminator, optional, default, and command-constraint rules before opening RPC. Namespace tool nodes stay discoverable but have no callable body.
 - The host remains authoritative for visibility, authorization, effective configuration, durable identity resolution, and the deployed target schema.
-- Awaited calls validate output cardinality and shape. Structured remote agent/tool errors and custom payloads stay structured rather than being reduced to messages.
+- Awaited calls validate output cardinality and shape. Structured remote actor and tool errors and custom payloads stay structured rather than being reduced to messages.
 
 ## Optional values and canonical JSON
 

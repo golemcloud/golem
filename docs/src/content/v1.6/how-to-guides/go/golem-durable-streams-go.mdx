@@ -1,6 +1,6 @@
 # Durable Streams in Go
 
-Durable Streams is the resumable HTTP protocol for the streams of one invocation. `golem.AgentStream[T]` declares the stream values of a method (see [`golem-streaming-agent-go`](/v1.6/how-to-guides/go/golem-streaming-agent-go)); when that method is an HTTP endpoint, the platform gives each stream a stable URL that external clients append to, read, resume, cancel and fork.
+Durable Streams is the resumable HTTP protocol for the streams of one invocation. `golem.AgentStream[T]` declares the stream values of a method (see [streaming actor methods](/v1.6/how-to-guides/go/golem-streaming-agent-go)); when that method is an HTTP endpoint, the platform gives each stream a stable URL that external clients append to, read, resume, cancel and fork.
 
 ## Expose a Stream-Bearing Method
 
@@ -17,7 +17,7 @@ type UppercaseIn struct {
 	Input golem.AgentStream[string]
 }
 
-var Agent = golem.DefineAgent[ID](golem.Spec{
+var Agent = golem.DefineActor[ID](golem.Spec{
 	Name: "Pipe",
 	HTTP: &golem.Mount{Path: "/pipes/{name}"},
 })
@@ -89,7 +89,7 @@ External programs speak the protocol over plain HTTP. To call a streaming method
 From inside a Go actor, read and write any Durable Streams URL — this deployment's or an external one — with `github.com/golemcloud/golem/sdks/go/golem/durablestreams`. The host does the HTTP and authentication, and the reader's checkpoint and the writer's producer progress survive replay:
 
 ```go
-type Config struct{ ExternalAuth golem.Secret[string] } // bearer token, never revealed to the agent
+type Config struct{ ExternalAuth golem.Secret[string] } // bearer token, never revealed to the actor
 
 r := durablestreams.ReadJSON[Event](url, durablestreams.ReadOptions{
 	Auth: golem.Some(ctx.Config(Agent).ExternalAuth),
@@ -116,6 +116,6 @@ golem deploy --yes
 ### Related Guides
 | Guide | Description |
 |-------|--------------|
-| [`golem-streaming-agent-go`](/v1.6/how-to-guides/go/golem-streaming-agent-go) | Declaring, producing and consuming `AgentStream` values |
+| [Streaming actor methods](/v1.6/how-to-guides/go/golem-streaming-agent-go) | Declaring, producing and consuming `AgentStream` values |
 | [`golem-add-http-endpoint-go`](/v1.6/how-to-guides/go/golem-add-http-endpoint-go) | Mounts, endpoints and the `httpApi` deployment |
 | [`golem-configure-api-domain`](/v1.6/how-to-guides/common/golem-configure-api-domain) | Deploying the HTTP API |

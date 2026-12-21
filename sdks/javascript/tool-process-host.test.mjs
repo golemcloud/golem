@@ -17,8 +17,8 @@ function fixture() {
     stderr: { bytes: [128] },
   };
   const native = {
-    prepareCommand(name, args, variables) {
-      calls.push(["prepare", name, args, variables]);
+    prepareCommand(name, args, variables, shell) {
+      calls.push(["prepare", name, args, variables, shell]);
       return {
         tag: "invoke",
         val: {
@@ -105,6 +105,8 @@ test("native facade registration is lazy and forwards canonical preparation", ()
   assert.equal(result.status, 7);
   assert.deepEqual([...result.stdout], [0, 255]);
   assert.deepEqual([...result.stderr], [128]);
+  // A tool call is not the shell call, whose result the bridge renders.
+  assert.equal(f.calls.find(([name]) => name === "prepare")[4], false);
   assert.equal(f.calls.find(([name]) => name === "invoke")[1], f.prepared);
   assert.deepEqual(
     [...f.calls.find(([name]) => name === "input")[1]],

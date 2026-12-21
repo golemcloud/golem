@@ -14,14 +14,14 @@ Spawn child actors, dispatch work via fire-and-forget triggers, and collect resu
 ### Basic Pattern with Promises
 
 ```moonbit
-#derive.agent
+#derive.actor
 struct Coordinator {
   // no state needed
 }
 
 fn Coordinator::new() -> Coordinator { {  } }
 
-/// Fan out work to child agents and collect results
+/// Fan out work to child actors and collect results
 pub fn Coordinator::fan_out(self : Self, items : Array[String]) -> Array[String] {
   // Create one promise per child
   let promise_ids : Array[@types.PromiseId] = []
@@ -36,7 +36,7 @@ pub fn Coordinator::fan_out(self : Self, items : Array[String]) -> Array[String]
     })
   }
 
-  // Collect all results (agent suspends on each until completed)
+  // Collect all results (actor suspends on each until completed)
   let results : Array[String] = []
   for pid in promise_ids {
     let bytes = @api.await_promise(pid)
@@ -47,7 +47,7 @@ pub fn Coordinator::fan_out(self : Self, items : Array[String]) -> Array[String]
 ```
 
 ```moonbit
-#derive.agent
+#derive.actor
 struct Worker {
   id : UInt64
 }
@@ -106,20 +106,20 @@ pub fn Coordinator::fan_out_chunked(
 ### Basic Fork Pattern
 
 ```moonbit
-#derive.agent
+#derive.actor
 struct ForkAgent {
   mut result : String
 }
 
 fn ForkAgent::new() -> ForkAgent { { result: "" } }
 
-/// Fork the agent and collect result via a promise
+/// Fork the actor and collect result via a promise
 pub fn ForkAgent::parallel_compute(self : Self) -> String {
   let promise_id = @api.create_promise()
 
   match @api.fork() {
     Original(_details) => {
-      // Wait for the forked agent to complete the promise
+      // Wait for the forked actor to complete the promise
       let bytes = @api.await_promise(promise_id)
       let forked_result = String::from_array(
         bytes.to_array().map(fn(b) { Char::from_int(b.to_int()) }),
@@ -133,7 +133,7 @@ pub fn ForkAgent::parallel_compute(self : Self) -> String {
         computed.to_array().map(fn(c) { c.to_int().to_byte() }),
       )
       let _ = @api.complete_promise(promise_id, payload)
-      "forked done" // Only seen by the forked agent
+      "forked done" // Only seen by the forked actor
     }
   }
 }
@@ -156,18 +156,18 @@ pub fn ForkAgent::multi_fork(self : Self, n : UInt64) -> Array[String] {
         // Continue to next fork
       }
       Forked(_) => {
-        // Each forked agent does its slice of work
+        // Each forked actor does its slice of work
         let output = "result-from-fork-\{i}"
         let payload = Bytes::from_array(
           output.to_array().map(fn(c) { c.to_int().to_byte() }),
         )
         let _ = @api.complete_promise(promise_ids[i], payload)
-        return [] // Forked agent exits here
+        return [] // Forked actor exits here
       }
     }
   }
 
-  // Original agent collects all results
+  // Original actor collects all results
   let results : Array[String] = []
   for pid in promise_ids {
     let bytes = @api.await_promise(pid)
