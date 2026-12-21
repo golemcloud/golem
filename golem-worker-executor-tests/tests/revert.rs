@@ -50,7 +50,9 @@ use golem_worker_executor_test_utils::{
     ComponentServiceOutage, LastUniqueId, PrecompiledComponent, TestContext, TestExecutorOverrides,
     WorkerExecutorTestDependencies, start, start_with_overrides,
 };
-use golem_worker_executor_test_utils::{sqlite_storage_config, start_with_oplog_config};
+use golem_worker_executor_test_utils::{
+    sqlite_storage_config, start_with_fuel_tracking, start_with_oplog_config,
+};
 use log::info;
 use pretty_assertions::{assert_eq, assert_ne};
 use std::sync::Arc;
@@ -1496,6 +1498,67 @@ async fn a_dropped_revert_request_still_runs_the_cut_invocation_again(
             },
         )
         .await?;
+    Ok(())
+}
+
+/// A revert to the end of a finished invocation leaves the agent `Idle` with nothing pending.
+/// Shard recovery does not track such an agent, so the revert does not start it either.
+#[test]
+#[tracing::instrument]
+#[timeout("4m")]
+async fn a_revert_that_leaves_the_agent_idle_starts_nothing(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    // The production `ActiveAgents` exposes a start that still waits for its permit.
+    let executor = start_with_fuel_tracking(deps, &context).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_counters)
+        .store()
+        .await?;
+    let agent = agent_key!("Counter", "idle-after-revert");
+    let agent_id = executor.start_agent(&component.id, agent.clone()).await?;
+    executor
+        .invoke_and_await_agent(&component, &agent, "increment", data_value!())
+        .await?;
+    let retained_index = executor.oplog_max_index(&agent_id).await?;
+    executor
+        .invoke_and_await_agent(&component, &agent, "increment", data_value!())
+        .await?;
+
+    executor
+        .revert(
+            &agent_id,
+            RevertWorkerTarget::RevertToOplogIndex(RevertToOplogIndex {
+                last_oplog_index: retained_index,
+            }),
+        )
+        .await?;
+
+    // The revert returns after its start decided, so a start it made is pending or loaded now.
+    assert!(
+        !executor.worker_has_pending_startup(&agent_id).await,
+        "the revert must not start an idle agent"
+    );
+    assert!(
+        !executor.worker_is_loaded(&agent_id).await,
+        "the revert must not load an idle agent"
+    );
+    let oplog = executor.get_oplog(&agent_id, OplogIndex::INITIAL).await?;
+    assert!(
+        matches!(
+            oplog.last().map(|entry| &entry.entry),
+            Some(PublicOplogEntry::Revert(_))
+        ),
+        "the revert must be the last entry"
+    );
+    assert_eq!(
+        executor.get_worker_metadata(&agent_id).await?.status,
+        AgentStatus::Idle
+    );
     Ok(())
 }
 
