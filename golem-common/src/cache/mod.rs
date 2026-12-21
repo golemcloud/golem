@@ -862,22 +862,21 @@ impl<
             |item: &Item<V, PV, E>| matches!(item, Item::Pending { id, .. } if *id == own_id);
         match value {
             Ok(success_value) => {
-                let stored = self
+                // Clone before taking the bucket lock, and drop the replaced pending entry
+                // after it is released, so lookups of the key do not wait for either.
+                let cached = Item::Cached {
+                    value: success_value.clone(),
+                    last_access: Instant::now(),
+                };
+                let replaced = self
                     .state
                     .items
                     .update_async(key, |_, item| {
-                        let owned = owns(item);
-                        if owned {
-                            *item = Item::Cached {
-                                value: success_value.clone(),
-                                last_access: Instant::now(),
-                            };
-                        }
-                        owned
+                        owns(item).then(|| std::mem::replace(item, cached))
                     })
                     .await
-                    .unwrap_or(false);
-                if !stored {
+                    .flatten();
+                if replaced.is_none() {
                     return false;
                 }
                 let new_count = self
