@@ -119,6 +119,7 @@ impl TestEntityBoundaryClaim {
 #[cfg(any(test, feature = "test-utils"))]
 pub use replay_state::ReplayEvent as TestReplayEvent;
 pub(crate) mod revision_update;
+pub(crate) mod runtime_image;
 pub mod schema_value_stream;
 mod secrets;
 pub use schema_value_stream::CoreTypesHost;
