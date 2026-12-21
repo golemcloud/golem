@@ -90,6 +90,8 @@ pub(crate) async fn wait_for_ready<R: Future<Output = ()>>(
     }
 }
 
+const MAX_TIMER_DURATION: Duration = Duration::from_secs(86400 * 365 * 30);
+
 async fn max_sleep_after_latest_wait(promise: &PromiseHandle, max_sleep: Duration) {
     loop {
         // Sample now first so a refresh before the expiry check cannot be missed.
@@ -99,9 +101,11 @@ async fn max_sleep_after_latest_wait(promise: &PromiseHandle, max_sleep: Duratio
         if remaining.is_zero() {
             return;
         }
-        // A new wait can only extend this deadline. Recheck when the timer fires. `sleep` clamps
-        // a duration beyond any representable instant, which `sleep_until` cannot do.
-        tokio::time::sleep(remaining).await;
+        // A new wait can only extend this deadline. Recheck when the timer fires. The timer is
+        // armed from `now`, so a delay before arming it does not extend the cap. The timer driver
+        // rounds a deadline up, so a deadline near the last representable instant overflows;
+        // sleep at most about 30 years per turn.
+        tokio::time::sleep_until(now + remaining.min(MAX_TIMER_DURATION)).await;
     }
 }
 

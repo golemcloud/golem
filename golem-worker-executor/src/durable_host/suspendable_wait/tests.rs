@@ -263,6 +263,37 @@ fn ephemeral_promise_cap_counts_from_the_latest_wait() {
         });
 }
 
+/// Each timer sleeps at most 30 years, so a longer cap must outlast the first timer.
+#[test]
+fn ephemeral_promise_cap_longer_than_one_timer_expires_in_full() {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        .build()
+        .unwrap()
+        .block_on(async {
+            let max = Duration::from_secs(86400 * 365 * 31);
+            let promise = PromiseHandle::new();
+            let started = Instant::now();
+            let outcome = wait_for_ready(
+                AgentMode::Ephemeral,
+                max,
+                WaitBound::Promise(&promise),
+                Box::pin(pending()),
+                promise.await_ready(),
+            )
+            .await;
+            assert_eq!(
+                outcome,
+                ParkOutcome::EphemeralTooLong {
+                    requested_nanos: max.as_nanos() as u64,
+                    max_nanos: max.as_nanos() as u64,
+                }
+            );
+            assert_eq!(started.elapsed(), max);
+        });
+}
+
 #[test]
 async fn ephemeral_promise_at_zero_cap_reads_a_completed_promise() {
     let completed = PromiseHandle::new();
