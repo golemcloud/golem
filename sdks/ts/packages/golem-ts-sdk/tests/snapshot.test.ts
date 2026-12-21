@@ -966,6 +966,39 @@ describe('snapshot — typed state', () => {
     expect(jsonOf(snap.data)).toEqual({ count: 7 });
   });
 
+  it('omits optional undefined object fields when saving and restoring typed state', async () => {
+    const state = z.object({
+      items: z.array(z.object({ text: z.string(), tag: z.string().optional() })),
+    });
+    const name = 'OptionalUndefinedSnapshot';
+    let seen: unknown;
+    defineAgent({
+      name,
+      id: { name: z.string() },
+      snapshotting: { state },
+      methods: { check: method({ input: {}, returns: z.void() }) },
+    }).implement({
+      init: () => ({
+        items: [
+          { text: 'untagged', tag: undefined },
+          { text: 'tagged', tag: 'x' },
+        ],
+      }),
+      methods: {
+        check() {
+          seen = this.items;
+        },
+      },
+    });
+    const snapshot = simpleSnapshot(await (await initiate(name)).saveSnapshot());
+    const expected = [{ text: 'untagged' }, { text: 'tagged', tag: 'x' }];
+    expect(jsonOf(snapshot.data)).toStrictEqual({ items: expected });
+    const restored = await restore(name, snapshot.data);
+    await restored.invoke('check', schemaValueToWit(v.record([])), anonymousContext);
+    expect(seen).toStrictEqual(expected);
+    expect(state.safeParse({ items: seen }).success).toBe(true);
+  });
+
   it('rejects ordinary state fields missing from the declared snapshot schema', async () => {
     const agent = await initiate('SnapUndeclaredState');
     await expect(agent.saveSnapshot()).rejects.toContain('undeclared fields: scratch');

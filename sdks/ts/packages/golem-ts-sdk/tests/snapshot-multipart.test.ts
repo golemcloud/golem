@@ -441,7 +441,7 @@ describe('explicit multipart snapshots', () => {
       });
     selectSelfAgent('SaveValidationParts');
     await sdk.loadSnapshot.load(wireSnapshot(null), input);
-    for (const invalid of [undefined, NaN, Infinity, new Uint8Array(), { x: undefined }]) {
+    for (const invalid of [undefined, NaN, Infinity, new Uint8Array(), [undefined]]) {
       state = invalid;
       await expect(sdk.saveSnapshot.save()).rejects.toBeDefined();
     }

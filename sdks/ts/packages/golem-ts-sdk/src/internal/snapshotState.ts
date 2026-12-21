@@ -30,10 +30,9 @@ export function encodeSnapshotState(
   if (Array.isArray(value)) {
     encoded = value.map((item, index) => encodeSnapshotState(item, `${path}.${index}`, ancestors));
   } else {
-    const entries = Object.entries(value).map(([key, item]) => [
-      key,
-      encodeSnapshotState(item, `${path}.${key}`, ancestors),
-    ]);
+    const entries = Object.entries(value)
+      .filter(([, item]) => item !== undefined)
+      .map(([key, item]) => [key, encodeSnapshotState(item, `${path}.${key}`, ancestors)]);
     encoded = Object.hasOwn(value, marker)
       ? { [marker]: ['object', entries] }
       : Object.fromEntries(entries);
