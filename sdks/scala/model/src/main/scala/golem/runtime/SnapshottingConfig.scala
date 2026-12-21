@@ -20,8 +20,13 @@ import scala.concurrent.duration.{Duration, FiniteDuration}
 
 sealed trait Snapshotting
 object Snapshotting {
-  case object Disabled                                 extends Snapshotting
-  final case class Enabled(config: SnapshottingConfig) extends Snapshotting
+  case object Disabled extends Snapshotting
+
+  /**
+   * Enabled snapshotting: its trigger, and what a periodic snapshot holds.
+   * `kind = None` leaves the snapshot kind to the server default.
+   */
+  final case class Enabled(config: SnapshottingConfig, kind: Option[SnapshotKind] = None) extends Snapshotting
 
   // String constants for use in @agentDefinition(snapshotting = ...) annotations.
   // These provide IDE completion and avoid typos in stringly-typed annotation parameters.
@@ -29,6 +34,24 @@ object Snapshotting {
   final val enabled: String              = "enabled"
   def periodic(duration: String): String = s"periodic($duration)"
   def everyN(count: Int): String         = s"every($count)"
+
+  /**
+   * Parses the `snapshotting` and `snapshotKind` values of `@agentDefinition`.
+   * An empty kind leaves the kind to the server default; a kind needs enabled
+   * snapshotting.
+   */
+  def parse(value: String, kind: String): Either[String, Snapshotting] =
+    if (kind.trim.isEmpty) parse(value)
+    else
+      for {
+        snapshotting <- parse(value)
+        parsedKind   <- SnapshotKind.parse(kind)
+        enabled      <- snapshotting match {
+                     case Disabled =>
+                       Left("snapshotKind needs enabled snapshotting; declare a snapshotting trigger too")
+                     case e: Enabled => Right(e.copy(kind = Some(parsedKind)))
+                   }
+      } yield enabled
 
   def parse(value: String): Either[String, Snapshotting] = {
     val trimmed = value.trim.toLowerCase
@@ -64,6 +87,33 @@ object Snapshotting {
         )
     }
   }
+}
+
+/** What a periodic snapshot of an agent holds. */
+sealed trait SnapshotKind
+object SnapshotKind {
+
+  /** The state that the agent's snapshot hooks save. */
+  case object Application extends SnapshotKind
+
+  /**
+   * An image of the agent's Wasm state. Periodic snapshots call no snapshot
+   * hook; snapshot-based manual updates still do.
+   */
+  case object RuntimeImage extends SnapshotKind
+
+  // String constants for use in @agentDefinition(snapshotKind = ...) annotations.
+  // Without a type annotation they are constants, which annotation macros read as literals.
+  final val application  = "application"
+  final val runtimeImage = "runtime-image"
+
+  def parse(value: String): Either[String, SnapshotKind] =
+    value.trim.toLowerCase match {
+      case "application"   => Right(Application)
+      case "runtime-image" => Right(RuntimeImage)
+      case other           =>
+        Left(s"invalid snapshotKind value '$other'. Valid values: application, runtime-image")
+    }
 }
 
 sealed trait SnapshottingConfig

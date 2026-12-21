@@ -264,6 +264,47 @@ object SnapshottingSpec extends ZIOSpecDefault {
     AgentImplementation.registerClass[NoSnapshotAgent, NoSnapshotAgentImpl]
 
   // ---------------------------------------------------------------------------
+  // 4. Declared snapshot kinds
+  // ---------------------------------------------------------------------------
+
+  // No snapshot hooks: runtime image snapshots call none.
+  @agentDefinition(
+    "runtime-image-snapshot-agent",
+    snapshotting = "periodic(2 seconds)",
+    snapshotKind = SnapshotKind.runtimeImage
+  )
+  trait RuntimeImageSnapshotAgent extends BaseAgent {
+    class Id()
+    def ping(): Future[String]
+  }
+
+  @agentImplementation()
+  final class RuntimeImageSnapshotAgentImpl() extends RuntimeImageSnapshotAgent {
+    override def ping(): Future[String] = Future.successful("pong")
+  }
+
+  private lazy val runtimeImageDefn: AgentDefinition[RuntimeImageSnapshotAgent] =
+    AgentImplementation.registerClass[RuntimeImageSnapshotAgent, RuntimeImageSnapshotAgentImpl]
+
+  @agentDefinition("application-snapshot-agent", snapshotting = "every(3)", snapshotKind = "application")
+  trait ApplicationSnapshotAgent extends BaseAgent {
+    class Id()
+  }
+
+  @agentImplementation()
+  final class ApplicationSnapshotAgentImpl() extends ApplicationSnapshotAgent {
+    def saveSnapshot(): Future[Array[Byte]] = Future.successful(Array.emptyByteArray)
+  }
+
+  object ApplicationSnapshotAgentImpl {
+    def loadSnapshot(bytes: Array[Byte], context: SnapshotRestoreContext): Future[ApplicationSnapshotAgentImpl] =
+      Future.successful(new ApplicationSnapshotAgentImpl())
+  }
+
+  private lazy val applicationDefn: AgentDefinition[ApplicationSnapshotAgent] =
+    AgentImplementation.registerClass[ApplicationSnapshotAgent, ApplicationSnapshotAgentImpl]
+
+  // ---------------------------------------------------------------------------
   // Tests
   // ---------------------------------------------------------------------------
 
@@ -292,6 +333,22 @@ object SnapshottingSpec extends ZIOSpecDefault {
       test("disabled snapshotting agent has tag 'disabled' in agentType") {
         val tag = noSnapDefn.agentType.snapshotting.tag
         assertTrue(tag == "disabled")
+      },
+      test("a declared snapshot kind reaches the agentType") {
+        val runtimeImage      = runtimeImageDefn.agentType.snapshotting.asInstanceOf[JsSnapshottingEnabled].value
+        val application       = applicationDefn.agentType.snapshotting.asInstanceOf[JsSnapshottingEnabled].value
+        val runtimeImageKind  = runtimeImage.kind.getOrElse("<none>")
+        val applicationKind   = application.kind.getOrElse("<none>")
+        val runtimeImageNanos = runtimeImage.trigger.asInstanceOf[js.Dynamic].selectDynamic("val").toString
+        assertTrue(
+          runtimeImage.trigger.tag == "periodic",
+          runtimeImageNanos == "2000000000",
+          runtimeImageKind == "runtime-image",
+          application.trigger.tag == "every-n-invocation",
+          applicationKind == "application",
+          runtimeImageDefn.snapshotHandlers.isEmpty,
+          applicationDefn.snapshotHandlers.isDefined
+        )
       }
     ),
     suite("custom snapshot roundtrip")(

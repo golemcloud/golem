@@ -209,6 +209,7 @@ pub(all) struct AgentInfo {
   mode : AgentMode
   serial : Bool
   snapshotting : AgentSnapshotting
+  snapshot_kind : AgentSnapshotKind?
   constructor_params : Array[(String, ParamType)]
   constructor_description : String
   constructor_prompt_hint : String?
@@ -232,6 +233,12 @@ pub(all) enum AgentMode {
 }
 
 #alias(ActorSnapshotting)
+#derive(Eq, @debug.Debug)
+pub(all) enum AgentSnapshotKind {
+  Application
+  RuntimeImage
+}
+
 #derive(Eq, @debug.Debug)
 pub(all) enum AgentSnapshotting {
   Disabled

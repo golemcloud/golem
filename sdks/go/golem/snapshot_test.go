@@ -142,11 +142,16 @@ func TestSnapshotPolicyMapsToWit(t *testing.T) {
 		enabled bool
 		cfgTag  uint8
 		amount  uint64
+		// kind is the declared snapshot kind; nil means none.
+		kind *common.SnapshotKind
 	}{
-		{"disabled", SnapshotDisabled, false, 0, 0},
-		{"default", SnapshotDefault, true, common.SnapshottingConfigDefault, 0},
-		{"periodic", SnapshotPeriodic(2 * time.Second), true, common.SnapshottingConfigPeriodic, uint64(2 * time.Second)},
-		{"everyN", SnapshotEveryN(5), true, common.SnapshottingConfigEveryNInvocation, 5},
+		{"disabled", SnapshotDisabled, false, 0, 0, nil},
+		{"default", SnapshotDefault, true, common.SnapshottingConfigDefault, 0, nil},
+		{"periodic", SnapshotPeriodic(2 * time.Second), true, common.SnapshottingConfigPeriodic, uint64(2 * time.Second), nil},
+		{"everyN", SnapshotEveryN(5), true, common.SnapshottingConfigEveryNInvocation, 5, nil},
+		{"periodic runtime image", SnapshotPeriodic(3 * time.Second).WithKind(SnapshotRuntimeImage), true, common.SnapshottingConfigPeriodic, uint64(3 * time.Second), ptr(common.SnapshotKindRuntimeImage)},
+		{"everyN application", SnapshotEveryN(7).WithKind(SnapshotApplication), true, common.SnapshottingConfigEveryNInvocation, 7, ptr(common.SnapshotKindApplication)},
+		{"default kind reset", SnapshotDefault.WithKind(SnapshotRuntimeImage).WithKind(SnapshotServerDefault), true, common.SnapshottingConfigDefault, 0, nil},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -171,8 +176,13 @@ func TestSnapshotPolicyMapsToWit(t *testing.T) {
 					t.Fatalf("want enabled, got tag %d", s.Tag())
 				}
 				enabled := s.Enabled()
-				if enabled.Kind.IsSome() {
+				switch {
+				case c.kind == nil && enabled.Kind.IsSome():
 					t.Errorf("kind = %v, want none", enabled.Kind.Some())
+				case c.kind != nil && enabled.Kind.IsNone():
+					t.Errorf("kind = none, want %v", *c.kind)
+				case c.kind != nil && enabled.Kind.Some() != *c.kind:
+					t.Errorf("kind = %v, want %v", enabled.Kind.Some(), *c.kind)
 				}
 				cfg := enabled.Trigger
 				if cfg.Tag() != c.cfgTag {
@@ -386,3 +396,5 @@ func TestSnapshotEnvelopeHasNoPrincipalAndEveryLegacyVersionStillLoads(t *testin
 		t.Error("a malformed 1.6 principal was accepted")
 	}
 }
+
+func ptr[T any](v T) *T { return &v }

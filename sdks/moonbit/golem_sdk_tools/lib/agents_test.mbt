@@ -289,6 +289,7 @@ test "generate_agent_registration for simple agent" {
       has_multipart_snapshottable: false,
       has_json_derives: false,
       snapshotting: Disabled,
+      snapshot_kind: None,
       fields: [],
       http_mount: None,
       config_type: None,
@@ -348,6 +349,7 @@ test "generate_agent_registration with methods" {
       has_multipart_snapshottable: false,
       has_json_derives: false,
       snapshotting: Disabled,
+      snapshot_kind: None,
       fields: [],
       http_mount: None,
       config_type: None,
@@ -605,6 +607,7 @@ test "generate_agent_registration with prompt_hints" {
       has_multipart_snapshottable: false,
       has_json_derives: false,
       snapshotting: Disabled,
+      snapshot_kind: None,
       fields: [],
       http_mount: None,
       config_type: None,
@@ -846,6 +849,7 @@ test "build_raw_agent_impl for counter-like agent" {
     has_multipart_snapshottable: false,
     has_json_derives: false,
     snapshotting: Disabled,
+    snapshot_kind: None,
     fields: [],
     http_mount: None,
     config_type: None,
@@ -1073,6 +1077,7 @@ test "generate_agent_registration with cross-package types" {
       has_multipart_snapshottable: false,
       has_json_derives: false,
       snapshotting: Disabled,
+      snapshot_kind: None,
       fields: [],
       http_mount: None,
       config_type: None,
@@ -1235,6 +1240,7 @@ test "generate_agent_registration with ephemeral mode" {
       has_multipart_snapshottable: false,
       has_json_derives: false,
       snapshotting: Disabled,
+      snapshot_kind: None,
       fields: [],
       http_mount: None,
       config_type: None,
@@ -1596,6 +1602,76 @@ test "parse_agents with snapshotting disabled" {
 }
 
 ///|
+test "parse_agents passes a declared snapshot kind to the agent type" {
+  let content =
+    #|#derive.agent(snapshotting="every_n(4)", snapshot_kind="runtime-image")
+    #|pub(all) struct ImageAgent { value : Int }
+    #|pub fn ImageAgent::new() -> ImageAgent { { value: 0 } }
+    #|
+    #|#derive.agent(snapshot_kind="application", snapshotting="default")
+    #|pub(all) struct AppAgent { value : Int } derive(ToJson, FromJson)
+    #|pub fn AppAgent::new() -> AppAgent { { value: 0 } }
+    #|
+    #|#derive.agent(snapshotting="default")
+    #|pub(all) struct UnsetAgent { value : Int } derive(ToJson, FromJson)
+    #|pub fn UnsetAgent::new() -> UnsetAgent { { value: 0 } }
+  let agents = parse_agents([("agents.mbt", content)])
+  let by_name = name => {
+    agents.search_by(a => a.name == name).map(i => agents[i]).unwrap()
+  }
+  // The runtime image agent derives nothing and defines no snapshot hooks.
+  debug_inspect(
+    by_name("ImageAgent").snapshot_kind,
+    content="Some(RuntimeImage)",
+  )
+  debug_inspect(by_name("AppAgent").snapshot_kind, content="Some(Application)")
+  debug_inspect(by_name("UnsetAgent").snapshot_kind, content="None")
+  let image = @formatter.impls_to_string(
+    generate_agent_registration([by_name("ImageAgent")]),
+  )
+  assert_true(image.contains("kind: Some(@common.SnapshotKind::RUNTIME_IMAGE)"))
+  let app = @formatter.impls_to_string(
+    generate_agent_registration([by_name("AppAgent")]),
+  )
+  assert_true(app.contains("kind: Some(@common.SnapshotKind::APPLICATION)"))
+  let unset = @formatter.impls_to_string(
+    generate_agent_registration([by_name("UnsetAgent")]),
+  )
+  assert_true(
+    unset.contains(
+      "{ trigger: @common.SnapshottingConfig::Default, kind: None }",
+    ),
+  )
+}
+
+///|
+test "parse_agents rejects a snapshot kind without a trigger or with an unknown value" {
+  for
+    case in [
+      (
+        "snapshot_kind=\"runtime-image\"", "Agent 'Counter' declares snapshot_kind, which needs enabled snapshotting; declare a snapshotting trigger too",
+      ),
+      (
+        "snapshotting=\"disabled\", snapshot_kind=\"application\"", "Agent 'Counter' declares snapshot_kind, which needs enabled snapshotting; declare a snapshotting trigger too",
+      ),
+      (
+        "snapshotting=\"default\", snapshot_kind=\"runtime_image\"", "Unknown snapshot_kind value 'runtime_image'. Expected: application or runtime-image",
+      ),
+    ] {
+    let (props, expected) = case
+    let content =
+      $|#derive.agent(\{props})
+      $|pub(all) struct Counter { value : Int } derive(ToJson, FromJson)
+      $|pub fn Counter::new() -> Counter { { value: 0 } }
+    try parse_agents([("counter.mbt", content)]) catch {
+      AgentParseError(message) => assert_eq(message, expected)
+    } noraise {
+      _ => fail("expected \{props} to fail")
+    }
+  }
+}
+
+///|
 test "parse_agents rejects enabled snapshotting without restoration support" {
   for policy in ["default", "periodic(100)", "every_n(5)"] {
     for derives in ["", " derive(ToJson)", " derive(FromJson)"] {
@@ -1815,6 +1891,7 @@ test "generate_agent_registration with snapshotting periodic" {
       mode: Durable,
       serial: false,
       snapshotting: Periodic(100),
+      snapshot_kind: None,
       constructor_params: [],
       constructor_description: "Creates a worker",
       constructor_prompt_hint: None,
@@ -1849,6 +1926,7 @@ test "generate_agent_registration with snapshotting default" {
       mode: Durable,
       serial: false,
       snapshotting: Default,
+      snapshot_kind: None,
       constructor_params: [],
       constructor_description: "Creates a worker",
       constructor_prompt_hint: None,
@@ -1882,6 +1960,7 @@ test "generate_agent_registration with snapshotting every_n" {
       mode: Durable,
       serial: false,
       snapshotting: EveryNInvocation(5),
+      snapshot_kind: None,
       constructor_params: [],
       constructor_description: "Creates a worker",
       constructor_prompt_hint: None,
@@ -2020,6 +2099,7 @@ test "generate_agent_registration restores complete JSON-deserialized agent" {
       has_multipart_snapshottable: false,
       has_json_derives: true,
       snapshotting: Disabled,
+      snapshot_kind: None,
       fields: [("name", false), ("value", true)],
       http_mount: None,
       config_type: None,
@@ -2061,6 +2141,7 @@ test "generate_agent_registration delegates custom loading to static factory" {
       has_multipart_snapshottable: false,
       has_json_derives: false,
       snapshotting: Disabled,
+      snapshot_kind: None,
       fields: [("name", false), ("value", true)],
       http_mount: None,
       config_type: None,
@@ -2149,6 +2230,7 @@ test "generate_agent_registration emits HTTP endpoint + mount metadata" {
       has_multipart_snapshottable: false,
       has_json_derives: false,
       snapshotting: Disabled,
+      snapshot_kind: None,
       fields: [],
       http_mount: Some({
         path: "/api/{city}/weather",
@@ -2246,6 +2328,7 @@ test "generate_agent_registration emits remaining/system path vars, required aut
       has_multipart_snapshottable: false,
       has_json_derives: false,
       snapshotting: Disabled,
+      snapshot_kind: None,
       fields: [],
       http_mount: Some({
         path: "/files",

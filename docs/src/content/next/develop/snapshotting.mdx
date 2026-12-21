@@ -927,6 +927,80 @@ Choose when Golem takes automatic snapshots in the actor definition. Disabling a
 
 A periodic policy takes a snapshot only when the state of the actor can have changed since the last snapshot, that is, when at least one invocation that is not a read-only method completed after it. Once the period has passed since the last snapshot, Golem takes the snapshot at the next safe invocation boundary, also when the actor is idle. An actor that stays idle, or that serves only read-only invocations, takes no more periodic snapshots. A snapshot that a restart cannot use does not count: when the upload of its filesystem snapshot fails, or when a start cannot load it, Golem takes the snapshot again after the next period. The entries of read-only invocations stay in the replay tail until the next state-changing invocation and its snapshot. When the actor starts again after a restart, the state-changing invocations that it replays after its last snapshot count as changes, so the snapshot that was pending before the restart is still taken.
 
+### Choosing what a periodic snapshot holds
+
+Next to its trigger, an agent type can declare the **snapshot kind** of its automatic snapshots:
+
+| Kind | What an automatic snapshot holds |
+|---|---|
+| `application` | The state that the agent's save hook returns, as described on this page. A restart calls the load hook. |
+| `runtime-image` | An image of the agent's WebAssembly state: its memories, globals and tables, and the host resources it holds. A restart restores the image and does not call the load hook. |
+
+When the agent type declares no kind, the server default applies. The executor setting `default_snapshot_kind` sets it, and it is `application` by default.
+
+With `runtime-image`, Golem takes the image at the same safe invocation boundaries as an application snapshot and does not call the agent's save hook. **The agent therefore needs no save and load hooks for its automatic snapshots.** The SDKs accept a `runtime-image` agent type without hooks or JSON-serializable state.
+
+**Manual snapshot-based updates still use the save and load hooks**, because an image is bound to one component revision and cannot restore into another revision. A `runtime-image` agent that you update with a manual snapshot-based update still needs the same save and load support as an `application` agent, generated or custom. Without it, the save or the load fails and the update fails. For the same reason, a snapshot-assisted automatic update cannot use an image, and the agent replays its full oplog into the new revision instead.
+
+If an image cannot be restored, Golem rejects that snapshot record and recovers from the previous usable record, as it does after a failed load. Declare `application` explicitly to keep application snapshots when the server default changes.
+
+<Tabs items={["TypeScript", "Effect TypeScript", "Rust", "Scala", "MoonBit", "Go"]} storageKey="nextra-tabs-language-sdk">
+    <Tabs.Tab>
+        Use the object form of `snapshotting` and set `kind`:
+
+        ```typescript
+        snapshotting: { policy: { periodicSeconds: 5 }, kind: 'runtime-image' },
+        ```
+
+        `kind` is also accepted next to `state` or `multipart`. With `kind: 'runtime-image'` and no state schema, `implement(...)` needs no `snapshot: { save, load }` block. A kind needs an enabled policy: `{ policy: 'disabled', kind }` is a definition error.
+    </Tabs.Tab>
+    <Tabs.Tab>
+        Use `Snapshot.runtimeImage(...)` for an agent with no snapshot strategy, or pass `kind` to `Snapshot.define(...)`, `Snapshot.custom(...)` or `Snapshot.multipart(...)`:
+
+        ```typescript
+        snapshotting: Snapshot.runtimeImage({ policy: Snapshot.policy.periodic("5 seconds") })
+        ```
+
+        An agent defined with `Snapshot.runtimeImage(...)` implements no `snapshot` strategy, so it cannot take a manual snapshot-based update. To support those updates as well, use `Snapshot.define({ schema, policy, kind: "runtime-image" })` or another definition with a strategy.
+    </Tabs.Tab>
+    <Tabs.Tab>
+        Set `snapshot_kind` next to `snapshotting` on `#[agent_definition]`:
+
+        ```rust
+        #[agent_definition(snapshotting = "periodic(5s)", snapshot_kind = "runtime-image")]
+        ```
+
+        The values are `"application"` and `"runtime-image"`. A `snapshot_kind` without an enabled `snapshotting` value is a compile error. With `"runtime-image"`, the agent struct does not have to implement `serde::Serialize` and `serde::Deserialize`, and the generated loader is not used. Implement `save_snapshot` and `load_snapshot` if the agent takes manual snapshot-based updates.
+    </Tabs.Tab>
+    <Tabs.Tab>
+        Set `snapshotKind` next to `snapshotting` on `@agentDefinition`:
+
+        ```scala
+        @agentDefinition(snapshotting = "periodic(5 seconds)", snapshotKind = SnapshotKind.runtimeImage)
+        ```
+
+        The values are `"application"` and `"runtime-image"`, also available as `SnapshotKind.application` and `SnapshotKind.runtimeImage` in `golem.runtime`. A `snapshotKind` without enabled `snapshotting` is a compile error. With `"runtime-image"`, the implementation needs neither `Snapshotted[S]` nor `saveSnapshot`/`loadSnapshot`.
+    </Tabs.Tab>
+    <Tabs.Tab>
+        Set `snapshot_kind` next to `snapshotting` on `#derive.agent`:
+
+        ```moonbit
+        #derive.agent(snapshotting="every_n(5)", snapshot_kind="runtime-image")
+        ```
+
+        The values are `"application"` and `"runtime-image"`. A `snapshot_kind` without enabled `snapshotting` is a code generation error. With `"runtime-image"`, the agent needs neither `derive(ToJson, FromJson)` nor a `Snapshottable` implementation.
+    </Tabs.Tab>
+    <Tabs.Tab>
+        Call `WithKind` on the policy:
+
+        ```go
+        Snapshot: golem.SnapshotPeriodic(5 * time.Second).WithKind(golem.SnapshotRuntimeImage),
+        ```
+
+        The kinds are `golem.SnapshotApplication` and `golem.SnapshotRuntimeImage`; `golem.SnapshotServerDefault`, the zero value, leaves the kind to the server. A kind on `golem.SnapshotDisabled` is a definition error. The default JSON snapshot of the state, or its `Snapshotter`, still serves manual snapshot-based updates.
+    </Tabs.Tab>
+</Tabs>
+
 ### Declined saves
 
 The guest contract `golem:api/save-snapshot.save` returns `result<snapshot, string>`.
@@ -960,7 +1034,7 @@ Without filesystem snapshots, automatic snapshots work only while the files are 
 
 ## Observability
 
-When using the default (JSON-based) snapshotting implementation, snapshot entries recorded in the oplog contain the serialized JSON state of the actor. This makes it easy to inspect actor state at any snapshot point for debugging purposes.
+When using the default (JSON-based) snapshotting implementation, snapshot entries recorded in the oplog contain the serialized JSON state of the actor. This makes it easy to inspect actor state at any snapshot point for debugging purposes. A runtime image entry shows its kind, the component revision it belongs to, its base and its size, but not the image bytes.
 
 <Callout type="info">
     Snapshotting is also used when [updating actors](/next/develop/updating) across incompatible versions, allowing Golem to capture the actor's state before applying the update.

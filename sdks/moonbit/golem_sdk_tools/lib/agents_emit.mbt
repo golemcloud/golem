@@ -62,17 +62,29 @@ fn mode_str(mode : AgentMode) -> String {
 
 ///|
 /// Renders an enabled `@common.Snapshotting` value with the given trigger and
-/// the server's default snapshot kind.
-fn enabled_snapshotting_str(trigger : String) -> String {
-  "@common.Snapshotting::Enabled({ trigger: \{trigger}, kind: None })"
+/// snapshot kind; no kind means the server default.
+fn enabled_snapshotting_str(
+  trigger : String,
+  kind : AgentSnapshotKind?,
+) -> String {
+  let kind = match kind {
+    None => "None"
+    Some(Application) => "Some(@common.SnapshotKind::APPLICATION)"
+    Some(RuntimeImage) => "Some(@common.SnapshotKind::RUNTIME_IMAGE)"
+  }
+  "@common.Snapshotting::Enabled({ trigger: \{trigger}, kind: \{kind} })"
 }
 
 ///|
 /// Renders the `@common.Snapshotting` value for an agent.
-fn snapshotting_str(s : AgentSnapshotting) -> String raise AgentParseError {
+fn snapshotting_str(
+  s : AgentSnapshotting,
+  kind : AgentSnapshotKind?,
+) -> String raise AgentParseError {
   match s {
     Disabled => "@common.Snapshotting::Disabled"
-    Default => enabled_snapshotting_str("@common.SnapshottingConfig::Default")
+    Default =>
+      enabled_snapshotting_str("@common.SnapshottingConfig::Default", kind)
     Periodic(n) => {
       if n > max_uint64 / 1_000_000_000 {
         raise AgentParseError(
@@ -81,11 +93,13 @@ fn snapshotting_str(s : AgentSnapshotting) -> String raise AgentParseError {
       }
       enabled_snapshotting_str(
         "@common.SnapshottingConfig::Periodic(\{n * 1000000000UL}UL)",
+        kind,
       )
     }
     EveryNInvocation(n) =>
       enabled_snapshotting_str(
         "@common.SnapshottingConfig::EveryNInvocation(\{n}U)",
+        kind,
       )
   }
 }
@@ -218,7 +232,7 @@ fn emit_agent_type_def(
   buf.write_string("      serial: \{agent.serial},\n")
   buf.write_string("      http_mount: \{http_mount_str(agent.http_mount)},\n")
   buf.write_string(
-    "      snapshotting: \{snapshotting_str(agent.snapshotting)},\n",
+    "      snapshotting: \{snapshotting_str(agent.snapshotting, agent.snapshot_kind)},\n",
   )
   buf.write_string("      config: \{config_entries_str(agent)},\n")
   buf.write_string("      a2a: \{a2a_str(agent.a2a)},\n")

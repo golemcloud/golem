@@ -146,6 +146,7 @@ pub fn MyAgent::who_am_i(
 `ctx.signal()` gives the invocation's cancellation signal. A request does not interrupt a task. Call `signal.check()` to raise `@agents.Cancelled` when a request is recorded, or race `signal.cancelled()` with the work to stop. The latter waits for delivery at a guest quiescence boundary and returns `Cancelled`, which the method can raise. Returning normally after a request still completes normally. Raising `Cancelled` without a recorded request fails the invocation.
 
 ```moonbit nocheck
+///|
 pub async fn MyAgent::wait_for_cancel(
   self : Self,
   ctx : @agents.InvocationContext,
