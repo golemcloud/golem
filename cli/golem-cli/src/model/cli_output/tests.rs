@@ -820,6 +820,89 @@ fn agent_get_structured_output_masks_secret_config_paths() {
 }
 
 #[test]
+fn agent_get_text_output_shows_update_history() {
+    use crate::model::text_format::MessageWithFields;
+    use golem_common::model::OplogIndex;
+    use golem_common::model::agent::{
+        AgentUpdateMode, FailedUpdate, PendingUpdate, SnapshotAssistedUpdateMetadata,
+        SuccessfulUpdate, UpdateRecord,
+    };
+    use golem_common::model::component::ComponentRevision;
+
+    let mut metadata = sample_agent_metadata_view();
+    metadata.pending_invocation_count = 1;
+    metadata.updates = vec![
+        UpdateRecord::SuccessfulUpdate(SuccessfulUpdate {
+            timestamp: "2024-01-01T00:00:00Z".parse().unwrap(),
+            target_revision: ComponentRevision::new(2).unwrap(),
+            pending_update_index: Some(OplogIndex::from_u64(5)),
+            mode: AgentUpdateMode::Automatic,
+            snapshot_assisted_details: Some(SnapshotAssistedUpdateMetadata {
+                source_component_revision: ComponentRevision::new(1).unwrap(),
+                source_revision_start_index: OplogIndex::from_u64(2),
+                snapshot_index: OplogIndex::from_u64(3),
+                snapshot_revision: ComponentRevision::new(1).unwrap(),
+                filesystem_snapshot: Some("fs\x1b]0;title\x07".to_string()),
+            }),
+        }),
+        UpdateRecord::FailedUpdate(FailedUpdate {
+            timestamp: "2024-01-02T00:00:00Z".parse().unwrap(),
+            target_revision: ComponentRevision::new(3).unwrap(),
+            details: Some("replay\x1b[2J\ndiverged".to_string()),
+            pending_update_index: Some(OplogIndex::from_u64(9)),
+            mode: AgentUpdateMode::Manual,
+            snapshot_assisted_details: None,
+        }),
+        UpdateRecord::PendingUpdate(PendingUpdate {
+            timestamp: "2024-01-03T00:00:00Z".parse().unwrap(),
+            target_revision: ComponentRevision::new(4).unwrap(),
+            pending_update_index: None,
+            mode: AgentUpdateMode::Automatic,
+            snapshot_assisted_details: None,
+        }),
+    ];
+
+    let fields = crate::model::agent::AgentGetView {
+        metadata,
+        precise: true,
+    }
+    .fields();
+    let names = fields
+        .iter()
+        .map(|(name, _)| name.as_str())
+        .collect::<Vec<_>>();
+    let history_position = names
+        .iter()
+        .position(|name| *name == "Update history")
+        .expect("agent get text output has no Update history field");
+    assert_eq!(names[history_position - 1], "Pending invocation count");
+
+    let history = &fields[history_position].1;
+    assert!(!history.ends_with('\n'), "{history:?}");
+    let lines = history.lines().collect::<Vec<_>>();
+    let expected = [
+        "Successful update to 2 [Automatic, request oplog index 5, source revision 1, source revision start index 2, snapshot 3 (revision 1), filesystem snapshot fs^[]0;title^G]",
+        "Failed update to 3: replay^[[2J^Jdiverged [Manual, request oplog index 9]",
+        "Pending update to 4 [Automatic]",
+    ];
+    assert_eq!(lines.len(), expected.len(), "{history}");
+    for (line, expected) in lines.iter().zip(expected) {
+        assert!(line.contains(expected), "missing {expected:?} in {line:?}");
+    }
+
+    let without_updates = crate::model::agent::AgentGetView {
+        metadata: sample_agent_metadata_view(),
+        precise: true,
+    }
+    .fields();
+    assert!(
+        !without_updates
+            .iter()
+            .any(|(name, _)| name == "Update history")
+    );
+}
+
+#[test]
 fn component_get_and_list_structured_outputs_mask_secret_payloads() {
     let component = sample_component_view();
 

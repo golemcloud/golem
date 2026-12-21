@@ -2138,6 +2138,116 @@ async fn host_cancellation_interrupts_a_pending_memory_reservation() {
 }
 
 #[test]
+#[test_r::timeout("30s")]
+async fn consumed_chunk_keeps_a_pending_memory_reservation() {
+    // The first reservation is granted at once; every later one waits for `release`, as an
+    // admission that waits for evicted memory does.
+    let reservations = Arc::new(AtomicU64::new(0));
+    let release = Arc::new(tokio::sync::Notify::new());
+    let memory = AttachmentMemory::with_test_reservation(true, {
+        let reservations = reservations.clone();
+        let release = release.clone();
+        move |bytes| {
+            let earlier = reservations.fetch_add(1, Ordering::AcqRel);
+            let release = release.clone();
+            async move {
+                if earlier > 0 {
+                    release.notified().await;
+                }
+                Some(MemoryGrant::inert(bytes))
+            }
+        }
+    });
+    let (producer, consumer, _observer) = attachment_pair(8, memory);
+    assert!(producer.configure_live());
+    producer.write(vec![1, 2]).await.unwrap();
+
+    let writer = producer.writer();
+    let blocked = tokio::spawn(async move { writer.write(vec![3]).await });
+    tokio::time::timeout(std::time::Duration::from_secs(1), async {
+        while reservations.load(Ordering::Acquire) < 2 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+
+    // Taking the first chunk notifies the waiting write; its reservation must stay pending.
+    assert!(matches!(
+        consumer.read_next().await,
+        AttachmentRead::Item(Ok(bytes)) if bytes == vec![1, 2]
+    ));
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+    assert!(!blocked.is_finished());
+    assert_eq!(
+        reservations.load(Ordering::Acquire),
+        2,
+        "a consumed chunk must not start the pending reservation again"
+    );
+
+    release.notify_one();
+    blocked.await.unwrap().unwrap();
+    assert_eq!(reservations.load(Ordering::Acquire), 2);
+    assert!(matches!(
+        consumer.read_next().await,
+        AttachmentRead::Item(Ok(bytes)) if bytes == vec![3]
+    ));
+}
+
+#[test]
+#[test_r::timeout("30s")]
+async fn configuring_live_keeps_a_pending_memory_reservation() {
+    let reservations = Arc::new(AtomicU64::new(0));
+    let release = Arc::new(tokio::sync::Notify::new());
+    let memory = AttachmentMemory::with_test_reservation(true, {
+        let reservations = reservations.clone();
+        let release = release.clone();
+        move |bytes| {
+            reservations.fetch_add(1, Ordering::AcqRel);
+            let release = release.clone();
+            async move {
+                release.notified().await;
+                Some(MemoryGrant::inert(bytes))
+            }
+        }
+    });
+    let (producer, consumer, _observer) = attachment_pair(8, memory);
+
+    // The write starts while the attachment is still pending, and its reservation waits.
+    let writer = producer.writer();
+    let blocked = tokio::spawn(async move { writer.write(vec![1]).await });
+    tokio::time::timeout(std::time::Duration::from_secs(1), async {
+        while reservations.load(Ordering::Acquire) < 1 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+
+    // Pending to live keeps the write accepted, so the same reservation stays pending.
+    assert!(producer.configure_live());
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+    assert!(!blocked.is_finished());
+    assert_eq!(
+        reservations.load(Ordering::Acquire),
+        1,
+        "configuring the attachment live must not start the pending reservation again"
+    );
+
+    release.notify_one();
+    blocked.await.unwrap().unwrap();
+    assert_eq!(reservations.load(Ordering::Acquire), 1);
+    assert!(matches!(
+        consumer.read_next().await,
+        AttachmentRead::Item(Ok(bytes)) if bytes == vec![1]
+    ));
+}
+
+#[test]
 async fn rejected_memory_reservation_selects_resource_exhaustion_without_buffering() {
     let (producer, consumer, observer) = attachment_pair(4, rejecting_memory());
     assert!(consumer.configure_completion());

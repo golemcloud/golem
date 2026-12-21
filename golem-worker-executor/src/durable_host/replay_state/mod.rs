@@ -232,11 +232,13 @@ enum ReplayTransitionPhase {
 
 /// The completion-delivery markers, keyed by the `Start` they refer to, with the positions of the
 /// `CompletionDelivered` markers in oplog order, so a claim can ask whether a delivery boundary
-/// lies in a range without visiting every marker.
+/// lies in a range without visiting every marker. The positions of the `AgentInvocationFinished`
+/// entries tell a claim which of those boundaries belong to the invocation it replays.
 #[derive(Debug, Default)]
 struct CompletionMarkers {
     by_start: HashMap<OplogIndex, CompletionMarker>,
     delivered_at: std::collections::BTreeSet<OplogIndex>,
+    invocations_finished_at: std::collections::BTreeSet<OplogIndex>,
 }
 
 impl CompletionMarkers {
@@ -272,6 +274,8 @@ impl CompletionMarkers {
     fn truncate_after(&mut self, target: OplogIndex) {
         self.by_start.retain(|_, marker| marker.index() <= target);
         self.delivered_at.retain(|index| *index <= target);
+        self.invocations_finished_at
+            .retain(|index| *index <= target);
     }
 
     /// The `CompletionDelivered` positions in `range`, in oplog order.
@@ -280,6 +284,18 @@ impl CompletionMarkers {
         range: impl std::ops::RangeBounds<OplogIndex>,
     ) -> impl Iterator<Item = OplogIndex> + '_ {
         self.delivered_at.range(range).copied()
+    }
+
+    fn record_invocation_finished(&mut self, index: OplogIndex) {
+        self.invocations_finished_at.insert(index);
+    }
+
+    /// The `AgentInvocationFinished` positions in `range`, in oplog order.
+    fn invocations_finished_in(
+        &self,
+        range: impl std::ops::RangeBounds<OplogIndex>,
+    ) -> impl Iterator<Item = OplogIndex> + '_ {
+        self.invocations_finished_at.range(range).copied()
     }
 }
 type TransactionMarkers = HashMap<OplogIndex, std::collections::BTreeMap<OplogIndex, OplogEntry>>;
