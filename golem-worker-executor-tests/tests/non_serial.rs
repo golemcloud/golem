@@ -1512,9 +1512,11 @@ rust_guest_test!(
     an_oplog_reader_moves_only_past_batches_the_guest_receives()
 );
 
-/// A guest that drops a `get-oplog` read whose batch the executor already produced does not lose
-/// that batch: the next read of the same reader returns it again. Replay moves the reader past
-/// the batches that the guest received, so a read after a restart continues after them.
+/// A guest that drops a `get-oplog` read while the executor persists the batch does not lose that
+/// batch: the next read of the same reader returns it again. Replay moves the reader past the
+/// batches that the guest received, so a read after a restart continues after them. The guest
+/// drops the read before the host import returns; a guest cannot causally drop a returned read
+/// before it receives the return, so this does not cover that case.
 async fn an_oplog_reader_moves_only_past_batches_the_guest_receives(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
