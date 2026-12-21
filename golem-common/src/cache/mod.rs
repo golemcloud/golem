@@ -871,21 +871,27 @@ impl<
             |item: &Item<V, PV, E>| matches!(item, Item::Pending { id, .. } if *id == own_id);
         match value {
             Ok(success_value) => {
-                // Clone before taking the bucket lock, and drop the replaced pending entry
-                // after it is released, so lookups of the key do not wait for either.
-                let cached = Item::Cached {
+                // Clone before taking the bucket lock. The swap leaves either the replaced
+                // pending entry or the unused value in `cached`, and it drops after the lock
+                // is released, so lookups of the key wait for no clone or destructor.
+                let mut cached = Item::Cached {
                     value: success_value.clone(),
                     last_access: Instant::now(),
                 };
-                let replaced = self
+                let stored = self
                     .state
                     .items
                     .update_async(key, |_, item| {
-                        owns(item).then(|| std::mem::replace(item, cached))
+                        let owned = owns(item);
+                        if owned {
+                            std::mem::swap(item, &mut cached);
+                        }
+                        owned
                     })
                     .await
-                    .flatten();
-                if replaced.is_none() {
+                    .unwrap_or(false);
+                drop(cached);
+                if !stored {
                     return false;
                 }
                 let new_count = self
