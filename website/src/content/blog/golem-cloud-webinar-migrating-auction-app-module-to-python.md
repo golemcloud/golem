@@ -1,5 +1,6 @@
 ---
 title: "Golem Cloud Webinar: Migrating Auction App Module to Python"
+description: "Move a module of the auction app to Python and see how Golem lets components written in different languages work together."
 date: "2023-12-04"
 # date sourced from site-deploy timestamp "Mon Dec 04 2023" embedded in first wayback snapshot of post (web.archive.org/web/20231207210938/https://www.golem.cloud/post/golem-cloud-webinar-migrating-auction-app-module-to-python)
 author: "Golem Cloud"

@@ -1,3 +1,5 @@
+import { urls } from "./site";
+
 // Homepage copy — single source of truth for all visitor-facing prose on /
 //
 // Source copy: research/golem-homepage-copy-draft.md.
@@ -28,7 +30,7 @@ export const hero = {
   subhead:
     "Run your agents and their tools on Golem, and serve their artifacts—files, pages, and simple apps—to users. Each agent runs in a lightweight WebAssembly VM. After a crash, node restart, rescaling or long wait, the whole VM resumes mid\u2011function with its memory and files. Tools running entirely on Golem execute exactly once, under permissions agents can't bypass.",
   ctas: {
-    primary: { label: "Get started →", href: "https://learn.golem.cloud/quickstart" },
+    primary: { label: "Get started →", href: urls.quickstart },
     secondary: { label: "View on GitHub", href: "https://github.com/golemcloud/golem" },
   },
   artAlt: "",
@@ -472,7 +474,7 @@ export const finalCta = {
   heading: "Run your agent durably for the first time",
   body: "Install one binary and run the platform locally.",
   ctas: {
-    primary: { label: "Get started →", href: "https://learn.golem.cloud/quickstart" },
+    primary: { label: "Get started →", href: urls.quickstart },
     secondary: { label: "View on GitHub", href: "https://github.com/golemcloud/golem" },
   },
 };
@@ -493,10 +495,10 @@ golem repl`,
   primaryCtas: [
     {
       label: "Get started →",
-      href: "https://learn.golem.cloud/quickstart",
+      href: urls.quickstart,
       variant: "primary" as const,
     },
-    { label: "Read the docs", href: "https://learn.golem.cloud", variant: "secondary" as const },
+    { label: "Read the docs", href: urls.docs, variant: "secondary" as const },
     {
       label: "View on GitHub",
       href: "https://github.com/golemcloud/golem",

@@ -1,15 +1,15 @@
 # Golem CLI Structured Output
 
-Both `golem` and `golem-cli` can emit machine-readable structured output. Use this skill when building scripts, coding agents, test harnesses, or tools that parse CLI output.
+Both `golem` and `golem-cli` can emit machine-readable structured output. Use structured output for scripts, coding agents, test harnesses, or tools that parse CLI output.
 
 ## Formats
 
 Use the global `--format` flag before the command:
 
 ```shell
-golem --format json agent list
+golem --format json actor list
 golem --format yaml component list
-golem --format toon agent stream <AGENT_ID>
+golem --format toon actor stream <ACTOR_ID>
 ```
 
 For automation, prefer `--format json` unless you specifically need YAML or TOON.
@@ -25,6 +25,8 @@ Most secret-bearing structured outputs are masked by default. Pass the global `-
 Plugin parameter values are masked by sensitive-looking parameter names. When a plugin parameter carries a secret, use a parameter name containing words such as `secret`, `token`, `password`, or `key` so CLI outputs mask it by default.
 
 ## `$type` Discriminator
+
+The `golem actor` command keeps the original output names. For example, `golem actor list` emits `agent.list` and an `agents` array.
 
 Every structured output document has a top-level `$type` field. Branch on `$type` before reading command-specific fields.
 
@@ -88,8 +90,8 @@ Some commands emit a stream of documents:
 
 | Command | `$type` | Shape |
 |---------|---------|-------|
-| `agent stream` | `agent.stream` | One document per stream event |
-| `agent oplog` | `agent.oplog` | One document per oplog entry |
+| `actor stream` | `agent.stream` | One document per stream event |
+| `actor oplog` | `agent.oplog` | One document per oplog entry |
 
 For compact `--format json`, each streamed document is emitted as one JSON line. Parse stdout line by line. For `pretty-json`, YAML, and TOON, parse stdout as a sequence or framed stream, not as one JSON object or array.
 
@@ -117,7 +119,7 @@ Parse stdout by splitting on exact `@toon` and `@end` marker lines.
 
 ## Text-Only Interactive Output
 
-Some interactive terminal modes are text-only. For example, `agent list --refresh` continuously redraws the terminal and cannot be combined with structured formats such as `--format json`, `--format yaml`, or `--format toon`.
+Some interactive terminal modes are text-only. For example, `actor list --refresh` continuously redraws the terminal and cannot be combined with structured formats such as `--format json`, `--format yaml`, or `--format toon`.
 
 ## Practical Parsing Guidance
 

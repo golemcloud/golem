@@ -1,74 +1,74 @@
-# Debugging agents
+# Debugging actors
 
-There are many scenarios where looking into an agent's state can be useful. It is possible that an agent ran into a **failed state**, for example. Although transient errors are automatically retried, it is possible that an agent gets permanently failed due to a programming error. It is also possible that the agent is running, but not behaving as expected.
+There are many scenarios where looking into an actor's state can be useful. It is possible that an actor ran into a **failed state**, for example. Although transient errors are automatically retried, it is possible that an actor gets permanently failed due to a programming error. It is also possible that the actor is running, but not behaving as expected.
 
 There are several tools available in Golem to help in these situations.
 
-### Querying the agent state
+### Querying the actor state
 
-By querying the agent state you can get some basic information about whether the agent is running, is suspended or failed, how many pending invocations it has, and what was the error message if it failed.
+By querying the actor state you can get some basic information about whether the actor is running, is suspended or failed, how many pending invocations it has, and what was the error message if it failed.
 
-To query the agent state using the `golem` command line tool, you can use the following command:
+To query the actor state using the `golem` command line tool, you can use the following command:
 
 ```shell copy
-golem agent get <agent_id>
+golem actor get <agent_id>
 ```
 
-### Getting the agent's logs
+### Getting the actor's logs
 
-An agent can log messages in various ways:
+An actor can log messages in various ways:
 
 - Writing to the standard output (stdout)
 - Writing to the standard error (stderr)
 - Using logging APIs
 
-All of these log sources are preserved and can be streamed live by **connecting** to the agent:
+All of these log sources are preserved and can be streamed live by **connecting** to the actor:
 
 ```shell copy
-golem agent stream <agent_id>
+golem actor stream <agent_id>
 ```
 
-There are also parameters for *invocation* that capture logs of the agent while an invocation is running. For more information see the [CLI agent reference](/v1.6/cli/agents).
+There are also parameters for *invocation* that capture logs of the actor while an invocation is running. For more information see the [CLI actor reference](/v1.6/cli/agents).
 
-### Getting an agent's oplog
+### Getting an actor's oplog
 
-The oplog of an agent is a journal of all the operations and events happened during the agent's lifetime. It is possible to retrieve an agent's oplog, as well as to filter it with search expressions.
+The oplog of an actor is a journal of all the operations and events happened during the actor's lifetime. It is possible to retrieve an actor's oplog, as well as to filter it with search expressions.
 
-To get the whole oplog of an agent, you can use the following command:
+To get the whole oplog of an actor, you can use the following command:
 
 ```shell copy
-golem agent oplog <agent_id>
+golem actor oplog <agent_id>
 ```
 
 For longer oplogs it is easier to explore the journal in a browser. The `--serve` parameter starts a local interactive viewer that groups the entries by invocation, folds host calls, decodes payloads, supports filtering and searching, and loads the oplog page by page:
 
 ```shell copy
-golem agent oplog <agent_id> --serve
+golem actor oplog <agent_id> --serve
 ```
 
 The `--html` parameter writes the same viewer into a self-contained HTML file with the entries embedded, which is useful for sharing a moderately sized oplog.
 
-See the [CLI agent reference](/v1.6/cli/agents) for more information about how to search the oplog. One debugging scenario can be to look for all oplog entries belonging to a given **idempotency key** that was provided with an invocation that did not behave as expected. Another can be looking for occurrences of external HTTP requests or log entries.
+See the [CLI actor reference](/v1.6/cli/agents) for more information about how to search the oplog. One debugging scenario can be to look for all oplog entries belonging to a given **idempotency key** that was provided with an invocation that did not behave as expected. Another can be looking for occurrences of external HTTP requests or log entries.
 
-### Applying changes to an agent
+### Applying changes to an actor
 
-If the available information is not enough, it often helps to add more log lines to the agent. Recompiling the agent, updating the component and then updating the faulty agent will always succeed, if the only change was adding or removing log lines.
+If the available information is not enough, it often helps to add more log lines to the actor. Recompiling the actor, updating the component and then updating the faulty actor will always succeed, if the only change was adding or removing log lines.
 
-### Reverting changes to an agent
+### Reverting changes to an actor
 
-The final tool available is **reverting** the agent. This can be done in two different ways:
+The final tool available is **reverting** the actor. This can be done in two different ways:
 
-1. **Undoing a given number of invocations**. In this case we specify a number (N), and the last N invocations will be treated as if they never happened. The agent's state will be restored to the point before these last N invocations.
-2. **Reverting to a specific oplog index**. A more advanced use case is to revert the agent to a specific point in the oplog. This can be used to force rerunning some side effects such as external HTTP requests or database operations.
+1. **Undoing a given number of invocations**. In this case we specify a number (N), and the last N invocations will be treated as if they never happened. The actor's state will be restored to the point before these last N invocations.
+2. **Reverting to a specific oplog index**. A more advanced use case is to revert the actor to a specific point in the oplog. This can be used to force rerunning some side effects such as external HTTP requests or database operations.
 
-To revert an agent using the `golem` command line interface, you can use the following command:
+To revert an actor using the `golem` command line interface, you can use the following command:
 
 ```shell copy
-golem agent revert <agent_id> --number-of-invocations 3
+golem actor revert <agent_id> --number-of-invocations 3
 ```
 
 or
 
 ```shell copy
-golem agent revert <agent_id> --last-oplog-index 12345
+golem actor revert <agent_id> --last-oplog-index 12345
 ```

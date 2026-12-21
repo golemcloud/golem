@@ -63,7 +63,8 @@ use crate::base_model::component::{ComponentId, ComponentRevision};
 use crate::base_model::environment::EnvironmentId;
 use crate::base_model::{AgentId, InvocationId, OplogIndex};
 use crate::model::card::owner::{
-    AgentOwnerLeafPattern, AgentOwnerPattern, EnvironmentOwnerPattern,
+    AgentOwnerLeafPattern, AgentOwnerPattern, EnvironmentOwnerPattern, FilesystemOwnerPattern,
+    OwnerPattern,
 };
 use crate::model::card::recipient::RecipientPattern;
 use RecipientPattern as AccountRecipientPattern;
@@ -226,7 +227,7 @@ fn card_holder_wallet_id_hash_has_golden_vectors() {
 fn fs(owner: &str, recipient: &str, resource: FilesystemResourcePattern) -> PermissionPattern {
     PermissionPattern::Filesystem(ClassPermissionPattern::<FilesystemClass> {
         verb: Some(FilesystemVerb::Read),
-        owner: AgentOwnerPattern::parse(owner).unwrap(),
+        owner: FilesystemOwnerPattern::parse(owner).unwrap(),
         recipient: AgentRecipientPattern::parse(recipient).unwrap(),
         resource,
     })
@@ -235,7 +236,7 @@ fn fs(owner: &str, recipient: &str, resource: FilesystemResourcePattern) -> Perm
 fn fs_target(owner: &str, resource: FilesystemResourcePattern) -> PermissionTarget {
     PermissionTarget::Filesystem(ClassPermissionTarget::<FilesystemClass> {
         verb: Some(FilesystemVerb::Read),
-        owner: AgentOwnerPattern::parse(owner).unwrap(),
+        owner: FilesystemOwnerPattern::parse(owner).unwrap(),
         resource,
     })
 }
@@ -283,6 +284,231 @@ fn card_with_bounds(
         system_card: false,
         managed_by: None,
     }
+}
+
+fn declaration_context(name: &str) -> ToolPermissionMonomorphizationContext {
+    ToolPermissionMonomorphizationContext {
+        account: crate::model::account::AccountEmail::new("consumer@example.com"),
+        application: crate::model::application::ApplicationName("shop".to_string()),
+        environment: crate::model::environment::EnvironmentName("prod".to_string()),
+        tool_name: crate::model::tool::ToolName::try_from(name.to_string()).unwrap(),
+    }
+}
+
+fn declaration_card(
+    positive: Vec<PolymorphicPermissionPattern>,
+    negative: Vec<PolymorphicPermissionPattern>,
+) -> StoredCard {
+    StoredCard::Polymorphic(PolymorphicCard {
+        card_id: CardId::new(),
+        parent_ids: Vec::new(),
+        lower_positive: positive,
+        lower_negative: negative,
+        upper_positive: Vec::new(),
+        upper_negative: Vec::new(),
+        created_at: JiffTimestamp::now(),
+        expires_at: None,
+        system_card: false,
+    })
+}
+
+#[test]
+fn declaration_recipient_roundtrip_and_agent_recipient_domains_are_disjoint() {
+    let holder = declaration_context("search").recipient();
+    assert_eq!(holder.render(), "consumer@example.com/shop/prod/search");
+    assert_eq!(RecipientPattern::parse(&holder.render()).unwrap(), holder);
+    assert!(!holder.subsumes(&declaration_context("other").recipient()));
+    for ancestor in [
+        "consumer@example.com",
+        "consumer@example.com/shop/*",
+        "consumer@example.com/shop/prod",
+    ] {
+        assert!(RecipientPattern::parse(ancestor).unwrap().subsumes(&holder));
+    }
+    let agents = RecipientPattern::parse("consumer@example.com/shop/prod/*/*").unwrap();
+    assert!(!agents.subsumes(&holder));
+    assert!(!holder.subsumes(&agents));
+}
+
+#[test]
+fn declaration_slots_use_consumer_identity_and_preserve_concrete_publisher_grants() {
+    let context = declaration_context("search");
+    let recipient = context.recipient().render();
+    let slots = [
+        ("secret(?env)", "secret(consumer@example.com/shop/prod)"),
+        (
+            "secret(?app/staging)",
+            "secret(consumer@example.com/shop/staging)",
+        ),
+        (
+            "secret(?account/shared/prod)",
+            "secret(consumer@example.com/shared/prod)",
+        ),
+        (
+            "secret(publisher@example.com/library/live)",
+            "secret(publisher@example.com/library/live)",
+        ),
+    ];
+    for (slot, concrete) in slots {
+        let permission =
+            parse_polymorphic_permission(&format!("{slot} @ {recipient} : reveal : *")).unwrap();
+        let card = declaration_card(vec![permission.clone()], vec![]);
+        assert_eq!(
+            serde_json::from_value::<StoredCard>(serde_json::to_value(&card).unwrap()).unwrap(),
+            card
+        );
+        let resolved = monomorphize_card_for_tool(&card, &context).unwrap();
+        let expected = parse_permission(&format!("{concrete} @ {recipient} : reveal : *")).unwrap();
+        assert_eq!(resolved.lower_positive, vec![expected.clone()]);
+        let envelope = permission_card_envelope(&[permission], &[], &[], &[]).unwrap();
+        assert_eq!(envelope.lower_positive, vec![expected]);
+    }
+}
+
+#[test]
+fn declaration_filesystem_and_tool_slots_resolve_without_an_agent_context() {
+    let context = declaration_context("search");
+    let recipient = context.recipient().render();
+    for owner in [
+        "?env/search",
+        "?app/prod/search",
+        "?account/shop/prod/search",
+    ] {
+        for (class, verb, resource) in [
+            ("filesystem", "read", "/data/**"),
+            ("tool", "invoke", "query --limit=10"),
+        ] {
+            let permission = parse_polymorphic_permission(&format!(
+                "{class}({owner}) @ {recipient} : {verb} : {resource}"
+            ))
+            .unwrap();
+            let card = declaration_card(vec![permission], vec![]);
+            let resolved = monomorphize_card_for_tool(&card, &context).unwrap();
+            assert_eq!(
+                resolved.lower_positive,
+                vec![parse_permission(&format!(
+                    "{class}(consumer@example.com/shop/prod/search) @ {recipient} : {verb} : {resource}"
+                ))
+                .unwrap()]
+            );
+        }
+    }
+}
+
+#[test]
+fn declaration_surface_respects_explicit_denials_and_recipient_identity() {
+    let context = declaration_context("search");
+    let recipient = context.recipient().render();
+    let grant =
+        parse_polymorphic_permission(&format!("secret(?env) @ {recipient} : reveal : *")).unwrap();
+    let deny =
+        parse_polymorphic_permission(&format!("secret(?env) @ {recipient} : reveal : private"))
+            .unwrap();
+    let card = declaration_card(vec![grant], vec![deny]);
+    let surface = tool_effective_surface_from_wallet(&context, [&card]).unwrap();
+    let target = |environment: &str, name: &str| {
+        secret_reveal_target(
+            environment,
+            SecretResourcePattern::Key(SecretKeyPathPattern::parse(name).unwrap()),
+        )
+    };
+    assert!(
+        surface
+            .authorize(&target("consumer@example.com/shop/prod", "public"))
+            .unwrap()
+    );
+    assert!(
+        !surface
+            .authorize(&target("consumer@example.com/shop/prod", "private"))
+            .unwrap()
+    );
+    assert!(
+        !surface
+            .authorize(&target("publisher@example.com/shop/prod", "public"))
+            .unwrap()
+    );
+    assert!(
+        !surface
+            .authorize(&target("consumer@example.com/shop/staging", "public"))
+            .unwrap()
+    );
+    let other = tool_effective_surface_from_wallet(&declaration_context("other"), [&card]).unwrap();
+    assert!(
+        !other
+            .authorize(&target("consumer@example.com/shop/prod", "public"))
+            .unwrap()
+    );
+}
+
+#[test]
+fn declaration_rejects_agent_and_component_relative_slots() {
+    let context = declaration_context("search");
+    for slot in [
+        "filesystem(?agent)",
+        "filesystem(?component/*)",
+        "component(?component)",
+    ] {
+        let resource = if slot.starts_with("filesystem") {
+            "/**"
+        } else {
+            "*"
+        };
+        let permission = parse_polymorphic_permission(&format!(
+            "{slot} @ {} : * : {resource}",
+            context.recipient().render()
+        ))
+        .unwrap();
+        let error = monomorphize_card_for_tool(
+            &declaration_card(vec![permission.clone()], vec![]),
+            &context,
+        )
+        .unwrap_err();
+        assert!(
+            error.contains("cannot resolve agent/component-relative"),
+            "{error}"
+        );
+        assert!(permission_card_envelope(&[permission], &[], &[], &[]).is_err());
+    }
+}
+
+#[test]
+fn declaration_defaults_keep_filesystems_disjoint_from_agents_and_other_declarations() {
+    let context = declaration_context("search");
+    let defaults = declaration_card(default_tool_initial_permission_grants(&context), vec![]);
+    let surface = tool_effective_surface_from_wallet(&context, [&defaults]).unwrap();
+    let path =
+        FilesystemResourcePattern::Path(FilesystemPathPattern::parse("/data/value").unwrap());
+    assert!(
+        surface
+            .authorize(&fs_target(
+                "consumer@example.com/shop/prod/search",
+                path.clone()
+            ))
+            .unwrap()
+    );
+    for owner in [
+        "consumer@example.com/shop/prod/other",
+        "publisher@example.com/shop/prod/search",
+        "consumer@example.com/shop/prod/search/00000007-0000-8000-8000-000000000001",
+    ] {
+        assert!(
+            !surface.authorize(&fs_target(owner, path.clone())).unwrap(),
+            "{owner}"
+        );
+    }
+    let agent = FilesystemOwnerPattern::parse("consumer@example.com/shop/prod/*/*").unwrap();
+    let declaration = FilesystemOwnerPattern::parse("consumer@example.com/shop/prod/*").unwrap();
+    assert!(!agent.subsumes(&declaration));
+    assert!(!declaration.subsumes(&agent));
+    let permission = fs(
+        "consumer@example.com/shop/prod/search",
+        &context.recipient().render(),
+        path,
+    );
+    assert_eq!(
+        parse_permission(&permission.render().unwrap()).unwrap(),
+        permission
+    );
 }
 
 #[test]
@@ -599,7 +825,7 @@ fn a_type_wildcard_denial_applies_to_an_agent_without_its_type_name() {
             && let AgentOwnerPattern::Agent {
                 agent: AgentOwnerLeafPattern::Agent(leaf),
                 ..
-            } = &mut target.owner
+            } = target.owner.as_agent_mut().unwrap()
         {
             leaf.agent_type = agent_type.map(|name| AgentTypeName(name.to_string()));
         }

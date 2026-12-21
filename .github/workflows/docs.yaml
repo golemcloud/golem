@@ -13,6 +13,8 @@ on:
       - ".github/workflows/docs.yaml"
   pull_request:
     paths:
+      # Netlify deploy previews link to the Learn preview for the same PR.
+      - "website/**"
       - "docs/**"
       - "sdks/ts/**"
       - "sdks/effect/**"
@@ -27,6 +29,9 @@ concurrency:
 permissions:
   contents: read
   pull-requests: write
+
+env:
+  GOLEM_PREVIEW_PR: ${{ github.event.pull_request.number }}
 
 defaults:
   run:
@@ -145,6 +150,12 @@ jobs:
           fi
           echo "url=$URL" >> "$GITHUB_OUTPUT"
           echo "Deployed: $URL"
+
+      - name: Point the PR's Learn address at this preview
+        if: github.event_name == 'pull_request'
+        env:
+          PREVIEW_URL: ${{ steps.deploy.outputs.url }}
+        run: vercel alias set "$PREVIEW_URL" "golem-learn-pr-$GOLEM_PREVIEW_PR.vercel.app" --scope golem-cloud --token="$VERCEL_TOKEN"
 
       - name: Comment preview URL on PR
         if: github.event_name == 'pull_request'

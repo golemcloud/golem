@@ -186,6 +186,16 @@ impl OplogArchiveService for CompressedOplogArchiveService {
         self.stream(owned_agent_id, agent_mode).last_id().await
     }
 
+    async fn inspect_last_index(
+        &self,
+        owned_agent_id: &OwnedAgentId,
+        agent_mode: AgentMode,
+    ) -> OplogArchiveResult<OplogIndex> {
+        self.stream(owned_agent_id, agent_mode)
+            .inspect_last_id()
+            .await
+    }
+
     fn scan_namespace(&self, agent_mode: AgentMode) -> Option<IndexedStorageMetaNamespace> {
         Some(IndexedStorageMetaNamespace::CompressedOplog {
             agent_mode,

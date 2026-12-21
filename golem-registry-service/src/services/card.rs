@@ -42,6 +42,30 @@ use golem_service_base::model::auth::{AuthCtx, AuthorizationError};
 use golem_service_base::repo::RepoError;
 use std::sync::Arc;
 
+pub(crate) fn prepare_initial_card_for_minting(
+    initial_permissions: &golem_common::model::component::AgentTypeInitialPermissions,
+    delegation_surface: &golem_common::model::card::DelegationSurface,
+) -> Result<PolymorphicCard, String> {
+    let mut card = initial_permissions.to_polymorphic_card();
+    let envelope = golem_common::model::card::permission_card_envelope(
+        &card.lower_positive,
+        &card.lower_negative,
+        &card.upper_positive,
+        &card.upper_negative,
+    )?;
+    card.parent_ids = delegation_surface
+        .validate_attenuation(
+            &envelope.lower_positive,
+            &envelope.lower_negative,
+            &envelope.upper_positive,
+            &envelope.upper_negative,
+        )
+        .map_err(|error| {
+            format!("card derivation is not allowed by the creator's cards: {error:?}")
+        })?;
+    Ok(card)
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum CardError {
     #[error("Card {0} not found")]

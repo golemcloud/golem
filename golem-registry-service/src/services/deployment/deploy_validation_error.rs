@@ -217,14 +217,6 @@ pub enum DeployValidationError {
         found: Option<String>,
     },
     #[error(
-        "Tool {tool_name} in component {component_name} has definition name {definition_name:?}"
-    )]
-    ToolDefinitionNameMismatch {
-        component_name: ComponentName,
-        tool_name: ToolName,
-        definition_name: Option<String>,
-    },
-    #[error(
         "Tool {tool_name} in component {component_name} is invalid: {errors}",
         errors = errors.join(", ")
     )]
@@ -237,6 +229,8 @@ pub enum DeployValidationError {
         "Tool name {tool_name} is a UUID and cannot be distinguished from an agent invocation owner; choose a name that is not a UUID"
     )]
     UuidToolName { tool_name: ToolName },
+    #[error("Tool {tool_name} has invalid initial permissions: {reason}")]
+    InvalidToolInitialPermissions { tool_name: ToolName, reason: String },
     #[error("Tool {tool_name} filesystem configuration is invalid: {error}")]
     ToolFilesystemRequirement { tool_name: ToolName, error: String },
     #[error("Tool {tool_name} in component {component_name} could not be serialized: {error}")]
@@ -263,11 +257,6 @@ pub enum DeployValidationError {
     },
     #[error("Remote tool {tool_name} is unavailable in this environment")]
     RemoteToolUnavailable { tool_name: ToolName },
-    #[error("Remote tool declaration {tool_name} selected a release for tool {release_name}")]
-    RemoteToolNameMismatch {
-        tool_name: ToolName,
-        release_name: ToolName,
-    },
     #[error("Remote tool {tool_name} release definition has root name {definition_name:?}")]
     RemoteToolDefinitionNameMismatch {
         tool_name: ToolName,
@@ -337,8 +326,6 @@ pub enum DeployValidationError {
         tool_name: ToolName,
         agent_type: Option<AgentTypeName>,
     },
-    #[error("middleware merge mode is only valid on agent binding for tool {tool_name}")]
-    ToolBindingEnvironmentMiddlewareMergeMode { tool_name: ToolName },
     #[error("Tool middleware{middleware}{tool}{agent} is invalid: {message}", middleware = middleware_name.as_ref().map(|name| format!(" {name}")).unwrap_or_default(), tool = tool_name.as_ref().map(|name| format!(" for tool {name}")).unwrap_or_default(), agent = agent_type_name.as_ref().map(|name| format!(" owned by agent {name}")).unwrap_or_default())]
     ToolMiddleware {
         middleware_name: Option<ToolMiddlewareName>,

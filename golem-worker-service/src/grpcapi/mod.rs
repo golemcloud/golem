@@ -182,6 +182,10 @@ pub fn error_to_status(error: AgentError) -> Status {
         Some(agent_error::Error::InternalError(WorkerExecutionError {
             error: Some(worker_execution_error),
         })) => {
+            let pending_bound_full = matches!(
+                worker_execution_error,
+                worker_execution_error::Error::PendingBoundFull(_)
+            );
             let message = match worker_execution_error {
                 worker_execution_error::Error::InvalidRequest(err) => {
                     format!("Invalid Request: {}", err.details)
@@ -318,12 +322,23 @@ pub fn error_to_status(error: AgentError) -> Status {
                     "Oplog Expired: Worker ID = {:?}, Retained Start = {}",
                     err.agent_id, err.retained_start
                 ),
+                worker_execution_error::Error::PendingBoundFull(err) => format!(
+                    "Pending Bound Full: Agent ID = {:?}, Retry After = {}s",
+                    err.agent_id, err.retry_after_seconds
+                ),
+                worker_execution_error::Error::ReentrantCall(err) => {
+                    format!("Reentrant Call: {}", err.details)
+                }
                 worker_execution_error::Error::StaleCursor(err) => format!(
                     "Stale Oplog Cursor: Worker ID = {:?}, Next Index = {}, Reason = {:?}",
                     err.agent_id, err.next_oplog_index, err.reason
                 ),
             };
-            Status::internal(message)
+            if pending_bound_full {
+                Status::resource_exhausted(message)
+            } else {
+                Status::internal(message)
+            }
         }
         None => Status::unknown("Unknown error"),
     }

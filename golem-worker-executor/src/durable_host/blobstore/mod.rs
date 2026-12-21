@@ -46,7 +46,7 @@ use golem_service_base::error::worker_executor::WorkerExecutorError;
 pub(crate) fn environment_owner<Ctx: WorkerCtx>(
     ctx: &DurableWorkerCtx<Ctx>,
 ) -> EnvironmentOwnerPattern {
-    let component = ctx.owner_component_metadata();
+    let component = ctx.owner_environment_identity();
     EnvironmentOwnerPattern::Environment {
         account: component.account_email.clone(),
         application: component.application_name.clone(),

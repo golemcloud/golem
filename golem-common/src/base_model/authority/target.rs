@@ -45,6 +45,7 @@ pub enum Target {
     Account(AccountTarget),
     Application(ApplicationTarget),
     Environment(EnvironmentTarget),
+    AgentType(AgentTypeTarget),
     Component(ComponentTarget),
 }
 
@@ -63,6 +64,7 @@ pub enum TargetKind {
     Account,
     Application,
     Environment,
+    AgentType,
     Component,
 }
 
@@ -81,6 +83,7 @@ impl Target {
             Target::Account(_) => TargetKind::Account,
             Target::Application(_) => TargetKind::Application,
             Target::Environment(_) => TargetKind::Environment,
+            Target::AgentType(_) => TargetKind::AgentType,
             Target::Component(_) => TargetKind::Component,
         }
     }
@@ -100,6 +103,7 @@ impl Target {
             | Target::Account(_)
             | Target::Application(_)
             | Target::Environment(_)
+            | Target::AgentType(_)
             | Target::Component(_) => None,
         }
     }
@@ -162,6 +166,7 @@ impl TargetKind {
             | TargetKind::Account
             | TargetKind::Application
             | TargetKind::Environment
+            | TargetKind::AgentType
             | TargetKind::Component => None,
         }
     }
@@ -301,6 +306,15 @@ pub struct EnvironmentTarget {
     pub account_id: AccountId,
     pub application_id: ApplicationId,
     pub environment_id: EnvironmentId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "full", derive(desert_rust::BinaryCodec))]
+#[cfg_attr(feature = "full", desert(evolution()))]
+#[serde(rename_all = "camelCase")]
+pub struct AgentTypeTarget {
+    pub environment_id: EnvironmentId,
+    pub agent_type: AgentTypeName,
 }
 
 /// A component of an environment, by name. A part on one revision of the component names the

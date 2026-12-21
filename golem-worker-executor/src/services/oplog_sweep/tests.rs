@@ -79,7 +79,7 @@ fn create_entry(agent_id: &AgentId, environment_id: EnvironmentId) -> OplogEntry
     OplogEntry::create(Box::new(golem_common::model::oplog::CreateParameters {
         standalone_tool: None,
         agent_id: *agent_id,
-        component_id: component_id(),
+        component_id: Some(component_id()),
         agent_type_name: None,
         canonical_key: None,
         constructor_parameters: None,
@@ -885,7 +885,7 @@ fn metadata(agent_id: &AgentId, environment_id: EnvironmentId) -> AgentMetadata 
     AgentMetadata {
         standalone_tool: None,
         agent_id: *agent_id,
-        component_id: component_id(),
+        component_id: Some(component_id()),
         agent_type_name: None,
         canonical_key: None,
         constructor_parameters: None,
@@ -2679,5 +2679,105 @@ async fn cancelling_the_token_stops_the_loop() {
             .unwrap(),
         OplogIndex::from_u64(3),
         "the loop should have archived before it was asked to stop"
+    );
+}
+
+/// A sweep tick over more cold, nonresident agents than the multi-SQLite pool cache holds reads
+/// the last index of each of them, and must not evict the pool of an active agent doing it.
+#[test]
+#[timeout("2m")]
+async fn a_sweep_over_cold_multi_sqlite_files_keeps_warm_pools_cached() {
+    use crate::storage::MULTI_SQLITE_CACHED_DATABASES;
+    use crate::storage::indexed::multi_sqlite::MultiSqliteIndexedStorage;
+
+    let dir = tempfile::tempdir().unwrap();
+    let indexed_storage = Arc::new(MultiSqliteIndexedStorage::new(dir.path(), 1, false));
+    let blob_storage = Arc::new(InMemoryBlobStorage::new());
+    let compressed: Arc<dyn OplogArchiveService> = Arc::new(CompressedOplogArchiveService::new(
+        indexed_storage.clone(),
+        1,
+        RetryConfig::default(),
+    ));
+    let blob: Arc<dyn OplogArchiveService> = Arc::new(BlobOplogArchiveService::new(
+        blob_storage.clone(),
+        indexed_storage.clone(),
+        0,
+        RetryConfig::default(),
+    ));
+    let oplog_service: Arc<dyn OplogService> = Arc::new(MultiLayerOplogService::new(
+        Arc::new(
+            PrimaryOplogService::new(
+                indexed_storage.clone(),
+                blob_storage.clone(),
+                100,
+                100,
+                1024,
+                32,
+                RetryConfig::default(),
+            )
+            .await,
+        ),
+        nev![compressed.clone(), blob.clone()],
+        1000,
+        1000,
+    ));
+    let layers = Layers {
+        oplog_service,
+        archives: vec![compressed, blob],
+        indexed_storage: Arc::new(InMemoryIndexedStorage::new()),
+    };
+
+    let environment_id = EnvironmentId::new();
+    let cold_count = MULTI_SQLITE_CACHED_DATABASES + 6;
+    for h in 0..cold_count as u128 {
+        let agent_id = agent(h + 1);
+        stranded_ephemeral_oplog(&layers, &agent_id, environment_id).await;
+        indexed_storage
+            .evict_cached(&IndexedStorageNamespace::CompressedOpLog {
+                owned_agent_id: OwnedAgentId::new(environment_id, &agent_id),
+                agent_mode: AgentMode::Ephemeral,
+                level: 1,
+            })
+            .await;
+    }
+
+    let warm_agent = agent(10_000);
+    let warm = IndexedStorageNamespace::OpLog {
+        owned_agent_id: OwnedAgentId::new(environment_id, &warm_agent),
+        agent_mode: AgentMode::Durable,
+    };
+    indexed_storage
+        .append(
+            "test",
+            "append",
+            "entry",
+            warm.clone(),
+            "key",
+            1,
+            vec![1],
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(indexed_storage.is_cached(&warm).await);
+
+    let sweeper = build_over(
+        indexed_storage.clone(),
+        &layers,
+        manual(),
+        all_shards(),
+        HashSet::from([warm_agent]),
+    );
+    let first = sweeper.sweep_once(&CancellationToken::new()).await;
+
+    // The first tick only inspects: every cold agent is read and recorded, none is archived.
+    assert_eq!(first.scanned(), cold_count as u64);
+    assert_eq!(
+        first.route(EPHEMERAL_L1).count(Outcome::Waiting),
+        cold_count as u64
+    );
+    assert!(
+        indexed_storage.is_cached(&warm).await,
+        "the sweep evicted the pool of the active agent"
     );
 }

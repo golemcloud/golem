@@ -127,6 +127,19 @@ async fn build_and_deploy_template(ctx: &mut TestContext, template: &str) {
                 assert!(outputs.stdout_contains_ordered(["Invocation result", expected]));
             }
         }
+        let output = ctx
+            .cli_with_input(
+                [
+                    "ssh",
+                    counter,
+                    "-c",
+                    "printf template-bash > template-check.txt; cat template-check.txt",
+                ],
+                b"",
+            )
+            .await;
+        assert_eq!(output.exit_code(), Some(0), "{}", output.stderr_text());
+        assert_eq!(output.stdout_text(), "template-bash");
     }
 
     if example == "human-in-the-loop" {
@@ -286,6 +299,10 @@ async fn moonbit_root_and_nested_components_run_their_own_implementations() {
             r#"
             manifestVersion: {version}
             app: moonbit-package-selection
+            tools:
+              bash:
+                release: {{ account: builtin-tool-owner@golem.cloud, name: bash, version: "{bash_version}" }}
+                filesystemAccess: allowed
             environments:
               local:
                 server: local
@@ -298,7 +315,8 @@ async fn moonbit_root_and_nested_components_run_their_own_implementations() {
                 dir: nested/second
                 templates: moonbit
             "#,
-            version = golem_cli::versions::sdk::MANIFEST
+            version = golem_cli::versions::sdk::MANIFEST,
+            bash_version = golem_common::model::tool::BUILTIN_BASH_TOOL_VERSION
         ),
     )
     .unwrap();

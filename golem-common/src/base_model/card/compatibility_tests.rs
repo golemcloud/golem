@@ -425,7 +425,7 @@ fn agent_exec_is_allowed_exactly_where_invoke_star_is() {
 
 #[test]
 fn a_hosted_exec_needs_both_parts() {
-    let tool_check = grant("tool(acme/shop/prod/*/*) @ acme : invoke : *").to_target();
+    let tool_check = grant("tool(acme/shop/prod/*) @ acme : invoke : *").to_target();
     let agent_only = surface(
         &["agent(acme/shop/prod/cart/*) @ acme : invoke : *"],
         &[],
@@ -445,7 +445,7 @@ fn a_hosted_exec_needs_both_parts() {
         })
     );
 
-    let tool_only = surface(&["tool(acme/shop/prod/*/*) @ acme : invoke : *"], &[], &[]);
+    let tool_only = surface(&["tool(acme/shop/prod/*) @ acme : invoke : *"], &[], &[]);
     assert_eq!(
         decide_with_checks(
             &tool_only,
@@ -690,6 +690,49 @@ fn a_tool_view_is_answered_by_todays_agent_view() {
         view,
         &check("agent", "invoke", "*")
     ));
+}
+
+#[test]
+fn a_tool_view_requires_explicit_view_on_the_declaration() {
+    let view = Operation::single(
+        CatalogOperation::ViewTool,
+        Resource::None,
+        Target::Tool(tool_target()),
+    )
+    .unwrap();
+    let view_check = grant("tool(acme/shop/prod/bash) @ acme : view : *").to_target();
+    let invoke_check = grant("tool(acme/shop/prod/bash) @ acme : invoke : *").to_target();
+    assert!(check_belongs_to_part(
+        CatalogOperation::ViewTool,
+        v2::Verb::Tool(v2::ToolVerb::View),
+        &view_check
+    ));
+    assert!(!check_belongs_to_part(
+        CatalogOperation::ViewTool,
+        v2::Verb::Tool(v2::ToolVerb::View),
+        &invoke_check
+    ));
+    assert!(!check_belongs_to_part(
+        CatalogOperation::InvokeTool,
+        v2::Verb::Tool(v2::ToolVerb::Invoke),
+        &view_check
+    ));
+    for (permission, allowed) in [
+        ("tool(acme/shop/prod/bash) @ acme : view : *", true),
+        ("tool(acme/shop/prod/bash) @ acme : invoke : *", false),
+        ("tool(acme/shop/prod/grep) @ acme : view : *", false),
+        ("tool(acme/shop/dev/bash) @ acme : view : *", false),
+    ] {
+        assert_eq!(
+            is_allowed(&decide_with_checks(
+                &surface(&[permission], &[], &[]),
+                &view,
+                &[vec![view_check.clone()].into()]
+            )),
+            allowed,
+            "{permission}"
+        );
+    }
 }
 
 #[test]

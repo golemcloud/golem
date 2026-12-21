@@ -28,13 +28,14 @@ use golem_common::model::authority::{CatalogOperation, Operation, OperationShape
 use golem_common::model::card::owner::{AgentOwnerLeafPattern, AgentOwnerPattern};
 use golem_common::model::card::{
     AgentResourcePattern, AgentVerb, ClassPermissionTarget, EnvironmentVerb, PermissionTarget,
+    ToolInvocation,
 };
 use golem_common::model::component::{ComponentId, ComponentRevision};
 use golem_common::model::deployment::{
     CurrentDeploymentRevision, DeploymentPlan, DeploymentRevision, DeploymentSummary,
     DeploymentVersion,
 };
-use golem_common::model::environment::{Environment, EnvironmentName};
+use golem_common::model::environment::{Environment, EnvironmentIdentity, EnvironmentName};
 use golem_common::model::tool::{
     DeployedRegisteredTool, RegisteredTool, ToolDeploymentState, ToolName,
 };
@@ -48,7 +49,6 @@ use golem_service_base::model::auth::tool_invocation::{
     ImportedToolInvocation, ToolTypeIdAllocation,
 };
 use golem_service_base::model::auth::{AuthCtx, AuthorizationError};
-use golem_service_base::model::component::Component;
 use golem_service_base::repo::RepoError;
 use std::sync::Arc;
 
@@ -296,13 +296,14 @@ impl DeploymentService {
     pub async fn allocate_imported_tool_type_id(
         &self,
         invocation: &ImportedToolInvocation,
-        component: &Component,
+        identity: &EnvironmentIdentity,
+        actual: &ToolInvocation,
         auth: &AuthCtx,
         expected_epoch: i64,
     ) -> Result<ToolTypeIdAllocation, DeploymentError> {
         Ok(self
             .deployment_repo
-            .allocate_imported_tool_type_id(invocation, component, auth, expected_epoch)
+            .allocate_imported_tool_type_id(invocation, identity, actual, auth, expected_epoch)
             .await?)
     }
 

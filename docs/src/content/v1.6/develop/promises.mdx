@@ -3,11 +3,11 @@ import { Tabs } from "@/components/tabs"
 
 # Working with Golem Promises
 
-Golem **promises** provide a way for Golem agents to wait for an external condition. The agent creates the promise and somehow sends its identifier to the external system responsible for **completing** the promise. Then the agent can **await** the promise, being suspended until the external system completes the promise using Golem's REST API.
+Golem **promises** provide a way for Golem actors to wait for an external condition. The actor creates the promise and somehow sends its identifier to the external system responsible for **completing** the promise. Then the actor can **await** the promise, being suspended until the external system completes the promise using Golem's REST API.
 
-It is also possible to complete a promise from within a Golem agent using the Golem SDK, which is especially useful when used together with [forking](/v1.6/develop/forking).
+It is also possible to complete a promise from within a Golem actor using the Golem SDK, which is especially useful when used together with [forking](/v1.6/develop/forking).
 
-When a promise is completed, an arbitrary byte array can be attached to it as a payload; this data is returned to the awaiting agent when it continues execution.
+When a promise is completed, an arbitrary byte array can be attached to it as a payload; this data is returned to the awaiting actor when it continues execution.
 
 ### Creating a promise
 
@@ -198,17 +198,17 @@ When a promise is completed, an arbitrary byte array can be attached to it as a 
     }
     ```
 
-    Only the agent that created the promise can await it. A payload that does not decode as `T` is returned as an error by `Await` and `AwaitContext`; `MustAwait` panics with it.
+    Only the actor that created the promise can await it. A payload that does not decode as `T` is returned as an error by `Await` and `AwaitContext`; `MustAwait` panics with it.
     </Tabs.Tab>
 </Tabs>
 
-Note that if an agent is only **awaiting** Golem promises (one or more), the agent gets suspended and is not going to consume any resources while waiting.
+Note that if an actor is only **awaiting** Golem promises (one or more), the actor gets suspended and is not going to consume any resources while waiting.
 
-### Completing a promise from within an agent
+### Completing a promise from within an actor
 
 <Tabs items={["TypeScript", "Effect TypeScript", "Rust", "Scala", "MoonBit", "Go"]} storageKey="nextra-tabs-language-sdk">
     <Tabs.Tab>
-    To complete a promise from within an agent, use the `completePromise` function.
+    To complete a promise from within an actor, use the `completePromise` function.
     The following example completes a promise with a value encoded as JSON:
 
     ```typescript
@@ -239,7 +239,7 @@ Note that if an agent is only **awaiting** Golem promises (one or more), the age
     ```
     </Tabs.Tab>
     <Tabs.Tab>
-    To complete a promise from within an agent, use the `complete_promise` (payload is a byte array) or the `complete_promise_json` function.
+    To complete a promise from within an actor, use the `complete_promise` (payload is a byte array) or the `complete_promise_json` function.
 
     ```rust
     use golem_rust::{complete_promise_json, PromiseId};
@@ -262,7 +262,7 @@ Note that if an agent is only **awaiting** Golem promises (one or more), the age
     ```
     </Tabs.Tab>
     <Tabs.Tab>
-    To complete a promise from within an agent, use `HostApi.completePromise` for a raw byte payload, or `HostApi.completePromiseJson` for JSON.
+    To complete a promise from within an actor, use `HostApi.completePromise` for a raw byte payload, or `HostApi.completePromiseJson` for JSON.
 
     ```scala
     import golem.HostApi
@@ -298,7 +298,7 @@ Note that if an agent is only **awaiting** Golem promises (one or more), the age
     ```
     </Tabs.Tab>
     <Tabs.Tab>
-    To complete a promise from within an agent, use the `golem.CompletePromise` function. The value is encoded as
+    To complete a promise from within an actor, use the `golem.CompletePromise` function. The value is encoded as
     JSON, or sent unchanged when it is a `[]byte`. It returns `false` if the promise was already completed.
 
     ```go

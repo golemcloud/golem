@@ -236,7 +236,7 @@ impl McpOAuthService {
         self.context(
             &McpImportTarget::Declared {
                 environment_id,
-                import,
+                import: Box::new(import),
             },
             policy,
             inline,
@@ -446,7 +446,7 @@ impl McpOAuthService {
         match target {
             McpImportTarget::Deployed(source) => self.resolve_import(source, environment).await,
             McpImportTarget::Declared { import, .. } => {
-                self.resolve_declaration(environment, import.clone()).await
+                self.resolve_declaration(environment, *import.clone()).await
             }
         }
     }

@@ -1,5 +1,6 @@
 ---
 title: "Golem Cloud Hackathon"
+description: "Explore the Golem Cloud Hackathon challenge, schedule, judging criteria and prizes for developers building WebAssembly apps."
 author: "Golem Cloud"
 slug: "golem-cloud-hackathon"
 originalUrl: "https://golem.cloud/post/golem-cloud-hackathon"

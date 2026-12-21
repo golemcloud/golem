@@ -17,11 +17,10 @@ tools:
 
 agents:
   AssistantAgent:
-    tools:
-      greeter: {}
+    tools: [greeter]
 ```
 
-A binding on a component applies to all of its agents (see `golem-edit-manifest`).
+A component's name list is inherited by its agents. Omission inherits; an explicit list replaces inherited reachability, including defaults. Use `[]` to select no tools. Declaration-owned parameters, middleware, cards, filesystem policy, and key scopes cannot be overridden by a caller list (see `golem-edit-manifest`).
 
 ## A Tool of the Same Component
 
@@ -76,7 +75,7 @@ Names follow the command path: `Tool` (with its identity type, e.g. `GreeterTool
 
 ### An existing built-in tool or MCP import
 
-Load `golem-generating-tool-clients` to select a built-in release or an MCP import. Declare it, add it to the Go component's `dependencies.tools`, and bind it separately; `golem build` generates the Go client without an explicit bridge selection. Do not copy the tool's schema into a `tool.DefineTool` of your own. For the built-in `bash` release `0.2.1`:
+Load `golem-generating-tool-clients` to select a built-in release or an MCP import. Declare it, add it to the Go component's `dependencies.tools`, and select it in the caller's name list; `golem build` generates the Go client without an explicit bridge selection. Do not copy the tool's schema into a `tool.DefineTool` of your own. For the built-in `bash` release `0.4.0`:
 
 ```yaml
 tools:
@@ -84,7 +83,8 @@ tools:
     release:
       account: builtin-tool-owner@golem.cloud
       name: bash
-      version: "0.2.1"
+      version: "0.4.0"
+    filesystemAccess: allowed
 
 components:
   example:caller:
@@ -92,9 +92,7 @@ components:
     templates: go
     dependencies:
       tools: [bash]
-    tools:
-      bash:
-        filesystemAccess: allowed
+    tools: [bash]
 ```
 
 Point `go.mod` at `golem.local/bridge/bash-tool-guest-client` as above, then:
@@ -102,17 +100,21 @@ Point `go.mod` at `golem.local/bridge/bash-tool-guest-client` as above, then:
 ```go
 import bash "golem.local/bridge/bash-tool-guest-client"
 
-result, err := bash.Run.Call(func(a *bash.RunArgs) { a.Script = "printf 'hello\\n'" })
+inv, err := bash.Run.Call(func(a *bash.RunArgs) { a.Script = "printf 'hello\\n'" })
 if err != nil {
 	return golem.Err[string, string](err.Error())
 }
-if result.ExitCode != 0 {
-	return golem.Err[string, string](result.Stderr)
+out := inv.Collect()
+if out.Err != nil {
+	return golem.Err[string, string](out.Err.Error())
 }
-return golem.Ok[string, string](result.Stdout)
+if out.Result.ExitCode != 0 {
+	return golem.Err[string, string](string(out.Stderr))
+}
+return golem.Ok[string, string](string(out.Stdout))
 ```
 
-`cwd` and `timeout` keep their declared defaults (`""` and `600`) unless the call sets `a.Cwd` or `a.Timeout`. The script's exit code is part of the result, not an error: check `ExitCode` when a nonzero exit should fail the method. For an MCP import, use the generated result type rather than assuming the call returns a string.
+`cwd` and `timeout` keep their declared defaults (`""` and `600`) unless the call sets `a.Cwd` or `a.Timeout`. Bash streams the script's stdout and stderr while it runs, so `Call` returns an invocation; its result holds only `ExitCode` and `Cwd` (see Stdin, Stdout and Stderr below to read the outputs as they arrive). The script's exit code is part of the result, not an error: check `ExitCode` when a nonzero exit should fail the method. For an MCP import, use the generated result type rather than assuming the call returns a string.
 
 ## A Tool Without Its Definition
 

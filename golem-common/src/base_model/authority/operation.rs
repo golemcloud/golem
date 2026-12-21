@@ -555,6 +555,7 @@ catalog! {
     ReadAgentOutput("read-agent-output") => [
         (Verb::Invocation(InvocationVerb::Read), None, [Agent]),
     ],
+    LimitAgentType("limit-agent-type") => [(Verb::Agent(AgentVerb::Limit), None, [AgentType])],
 
     // Registry management, appended (the binary encoding is the position).
 

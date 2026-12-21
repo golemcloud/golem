@@ -354,6 +354,7 @@ pub fn audited_when_allowed(operation: CatalogOperation) -> bool {
         | LimitAgent
         | LimitTool
         | LimitAccount
+        | LimitAgentType
         | AddVolume
         | RemoveVolume
         | ListFiles
@@ -858,7 +859,7 @@ impl From<&Resource> for AuditResource {
 pub struct AuditTarget {
     pub kind: String,
     pub id: String,
-    /// The agent type of an agent.
+    /// The agent type of an agent or an agent-type target.
     pub name: Option<String>,
     /// `None` for an agent that the request creates.
     pub fingerprint: Option<AgentFingerprint>,
@@ -937,6 +938,11 @@ impl From<&Target> for AuditTarget {
                 environment_id: Some(tool.environment_id),
                 ..AuditTarget::new(TargetKind::Tool, tool.tool_name.to_string())
             },
+            Target::AgentType(agent) => Self {
+                name: Some(agent.agent_type.to_string()),
+                environment_id: Some(agent.environment_id),
+                ..AuditTarget::new(TargetKind::AgentType, agent.agent_type.to_string())
+            },
             Target::Invocation(invocation) => AuditTarget::of_invocation(invocation),
             Target::Stream(stream) => {
                 AuditTarget::new(TargetKind::Stream, stream.stream_id.to_string())
@@ -995,6 +1001,7 @@ fn target_kind_label(kind: TargetKind) -> &'static str {
         TargetKind::Account => "account",
         TargetKind::Application => "application",
         TargetKind::Environment => "environment",
+        TargetKind::AgentType => "agent-type",
         TargetKind::Component => "component",
     }
 }

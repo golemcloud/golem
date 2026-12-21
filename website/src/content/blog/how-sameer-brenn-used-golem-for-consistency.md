@@ -1,5 +1,6 @@
 ---
 title: "How Sameer Brenn Used Golem for Consistency"
+description: "Sameer Brenn discusses experimenting with Golem after working on the consistency and reliability challenges of centralized exchanges."
 date: "2024-08-15"
 # date sourced from site-deploy timestamp "Thu Aug 15 2024" embedded in first wayback snapshot of post (web.archive.org/web/20240815*/https://www.golem.cloud/post/how-sameer-brenn-used-golem-for-consistency)
 author: "Golem Cloud"

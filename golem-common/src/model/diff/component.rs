@@ -25,7 +25,7 @@ use crate::model::tool::ToolBindingInput;
 use crate::schema::AgentTypeSchema;
 use crate::schema::tool::{Tool, ToolMiddleware};
 use serde::Serialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Top-level diffable component state.
 #[derive(Debug, Clone, Serialize)]
@@ -186,6 +186,8 @@ impl Diffable for ToolMiddlewareDeploymentConfig {
 #[serde(rename_all = "camelCase")]
 pub struct ToolDeploymentConfig {
     pub definition: Tool,
+    pub tool: crate::model::tool::ToolName,
+    pub initial_permissions: crate::model::component::AgentTypeInitialPermissions,
     pub config: NormalizedJsonValue,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, String>,
@@ -194,12 +196,9 @@ pub struct ToolDeploymentConfig {
     pub files_by_path: BTreeMap<String, HashOf<crate::model::diff::AgentFile>>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub plugins_by_installation_name: BTreeMap<String, PluginInstallation>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub environment_binding: Option<ToolBindingInput>,
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    pub component_bindings: BTreeMap<String, ToolBindingInput>,
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    pub agent_bindings: BTreeMap<String, ToolBindingInput>,
+    pub binding: ToolBindingInput,
+    pub components: BTreeSet<crate::model::component::ComponentName>,
+    pub agents: BTreeSet<crate::model::agent::AgentTypeName>,
 }
 
 impl Hashable for ToolDeploymentConfig {
@@ -212,6 +211,8 @@ impl Hashable for ToolDeploymentConfig {
 #[serde(rename_all = "camelCase")]
 pub struct ToolDeploymentConfigDiff {
     pub definition_changed: bool,
+    pub tool_changed: bool,
+    pub initial_permissions_changed: bool,
     pub config_changed: bool,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub env_changes: BTreeMapDiff<String, String>,
@@ -219,11 +220,9 @@ pub struct ToolDeploymentConfigDiff {
     pub file_changes: BTreeMapDiff<String, HashOf<crate::model::diff::AgentFile>>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub plugin_changes: BTreeMapDiff<String, PluginInstallation>,
-    pub environment_binding_changed: bool,
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    pub component_binding_changes: BTreeMapDiff<String, ToolBindingInput>,
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    pub agent_binding_changes: BTreeMapDiff<String, ToolBindingInput>,
+    pub binding_changed: bool,
+    pub components_changed: bool,
+    pub agents_changed: bool,
 }
 
 impl Diffable for ToolDeploymentConfig {
@@ -231,6 +230,8 @@ impl Diffable for ToolDeploymentConfig {
 
     fn diff(new: &Self, current: &Self) -> Result<Option<Self::DiffResult>, DiffError> {
         let definition_changed = new.definition != current.definition;
+        let tool_changed = new.tool != current.tool;
+        let initial_permissions_changed = new.initial_permissions != current.initial_permissions;
         let config_changed = new.config != current.config;
         let env_changes = new.env.diff_with_current(&current.env)?.unwrap_or_default();
         let file_changes = new
@@ -241,35 +242,33 @@ impl Diffable for ToolDeploymentConfig {
             .plugins_by_installation_name
             .diff_with_current(&current.plugins_by_installation_name)?
             .unwrap_or_default();
-        let environment_binding_changed = new.environment_binding != current.environment_binding;
-        let component_binding_changes = new
-            .component_bindings
-            .diff_with_current(&current.component_bindings)?
-            .unwrap_or_default();
-        let agent_binding_changes = new
-            .agent_bindings
-            .diff_with_current(&current.agent_bindings)?
-            .unwrap_or_default();
+        let binding_changed = new.binding != current.binding;
+        let components_changed = new.components != current.components;
+        let agents_changed = new.agents != current.agents;
 
         Ok(
             if definition_changed
+                || tool_changed
+                || initial_permissions_changed
                 || config_changed
                 || !env_changes.is_empty()
                 || !file_changes.is_empty()
                 || !plugin_changes.is_empty()
-                || environment_binding_changed
-                || !component_binding_changes.is_empty()
-                || !agent_binding_changes.is_empty()
+                || binding_changed
+                || components_changed
+                || agents_changed
             {
                 Some(ToolDeploymentConfigDiff {
                     definition_changed,
+                    tool_changed,
+                    initial_permissions_changed,
                     config_changed,
                     env_changes,
                     file_changes,
                     plugin_changes,
-                    environment_binding_changed,
-                    component_binding_changes,
-                    agent_binding_changes,
+                    binding_changed,
+                    components_changed,
+                    agents_changed,
                 })
             } else {
                 None
@@ -306,6 +305,8 @@ mod tests {
 
     fn tool_config(environment_binding: Option<ToolBindingInput>) -> ToolDeploymentConfig {
         ToolDeploymentConfig {
+            tool: "grep".try_into().unwrap(),
+            initial_permissions: Default::default(),
             definition: Tool {
                 requires_filesystem: false,
                 http_mount: None,
@@ -317,9 +318,9 @@ mod tests {
             env: BTreeMap::new(),
             files_by_path: BTreeMap::new(),
             plugins_by_installation_name: BTreeMap::new(),
-            environment_binding,
-            component_bindings: BTreeMap::new(),
-            agent_bindings: BTreeMap::new(),
+            binding: environment_binding.unwrap_or_default(),
+            components: Default::default(),
+            agents: Default::default(),
         }
     }
 
@@ -514,7 +515,10 @@ mod tests {
     #[test]
     fn binding_only_tool_change_changes_component_hash_and_produces_value_diff() {
         let current = component(tool_config(None));
-        let new = component(tool_config(Some(ToolBindingInput::default())));
+        let new = component(tool_config(Some(ToolBindingInput {
+            parameters: NormalizedJsonValue::new(serde_json::json!({"scope": "changed"})),
+            ..Default::default()
+        })));
 
         assert_ne!(current.hash().unwrap(), new.hash().unwrap());
         let diff = new.diff_with_current(&current).unwrap().unwrap();
@@ -522,28 +526,22 @@ mod tests {
         assert!(matches!(
             diff.tool_deployment_config_changes.get("grep"),
             Some(BTreeMapDiffValue::Update(DiffForHashOf::ValueDiff { diff }))
-                if diff.environment_binding_changed && !diff.definition_changed
+                if diff.binding_changed && !diff.definition_changed
         ));
     }
 
     #[test]
     fn component_binding_only_tool_change_changes_component_hash_and_produces_value_diff() {
-        let agent_binding = ToolBindingInput {
-            parameters: NormalizedJsonValue::new(serde_json::json!({ "scope": "agent" })),
-            ..ToolBindingInput::default()
-        };
         let mut current_config = tool_config(None);
         current_config
-            .agent_bindings
-            .insert("CoderAgent".to_string(), agent_binding.clone());
+            .agents
+            .insert(crate::model::agent::AgentTypeName("CoderAgent".to_string()));
         let mut new_config = current_config.clone();
-        new_config.component_bindings.insert(
-            "CallerComponent".to_string(),
-            ToolBindingInput {
-                parameters: NormalizedJsonValue::new(serde_json::json!({ "scope": "component" })),
-                ..agent_binding
-            },
-        );
+        new_config
+            .components
+            .insert(crate::model::component::ComponentName(
+                "CallerComponent".to_string(),
+            ));
         let current = component(current_config);
         let new = component(new_config);
 
@@ -553,11 +551,34 @@ mod tests {
         assert!(matches!(
             diff.tool_deployment_config_changes.get("grep"),
             Some(BTreeMapDiffValue::Update(DiffForHashOf::ValueDiff { diff }))
-                if !diff.component_binding_changes.is_empty()
-                    && diff.agent_binding_changes.is_empty()
-                    && !diff.environment_binding_changed
+                if diff.components_changed
+                    && !diff.agents_changed
+                    && !diff.binding_changed
                     && !diff.definition_changed
         ));
+    }
+
+    #[test]
+    fn selected_source_and_initial_card_each_change_the_component_hash() {
+        let original = tool_config(None);
+        let mut selected = original.clone();
+        selected.tool = "other-source".try_into().unwrap();
+        let diff = selected.diff_with_current(&original).unwrap().unwrap();
+        assert!(diff.tool_changed);
+        assert!(!diff.definition_changed);
+        assert_ne!(selected.hash().unwrap(), original.hash().unwrap());
+
+        let mut card = original.clone();
+        card.initial_permissions.lower_bound.positive.push(
+            crate::model::card::parse_polymorphic_permission(
+                "filesystem(?agent) @ * : read : /data/**",
+            )
+            .unwrap(),
+        );
+        let diff = card.diff_with_current(&original).unwrap().unwrap();
+        assert!(diff.initial_permissions_changed);
+        assert!(!diff.binding_changed);
+        assert_ne!(card.hash().unwrap(), original.hash().unwrap());
     }
 
     #[test]

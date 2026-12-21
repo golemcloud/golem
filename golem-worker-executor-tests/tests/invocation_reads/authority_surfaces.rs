@@ -473,6 +473,7 @@ async fn a_tool_starter_is_the_tool_and_its_original_user(
         worker
             .schedule_invocation(
                 AgentInvocation::AgentMethod {
+                    ancestors: Default::default(),
                     idempotency_key: key,
                     method_name: "inc_global_by".to_string(),
                     input: data_value!(4242u64).into_parts().1.try_into().unwrap(),

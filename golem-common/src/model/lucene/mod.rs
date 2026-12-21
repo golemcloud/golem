@@ -42,8 +42,68 @@ impl Query {
             .map_err(|err| err.to_string())
             .map(|(query, _)| query)
     }
+
+    /// The query ready to match. Fails when a regular expression of the query is invalid.
+    pub fn compile(&self) -> Result<CompiledQuery, String> {
+        self.compile_under(&[])
+    }
+
+    fn compile_under(&self, field: &[String]) -> Result<CompiledQuery, String> {
+        let all = |queries: &[Query]| {
+            queries
+                .iter()
+                .map(|query| query.compile_under(field))
+                .collect::<Result<Vec<_>, _>>()
+        };
+        let leaf = |query| CompiledQuery::Leaf {
+            field: field.to_vec(),
+            query,
+        };
+        Ok(match self {
+            Query::Or { queries } => CompiledQuery::Or(all(queries)?),
+            Query::And { queries } => CompiledQuery::And(all(queries)?),
+            Query::Not { query } => CompiledQuery::Not(Box::new(query.compile_under(field)?)),
+            Query::Field { field: name, query } => {
+                let mut path = field.to_vec();
+                path.extend(name.split('.').map(str::to_lowercase));
+                query.compile_under(&path)?
+            }
+            Query::Regex { pattern } => leaf(LeafQuery::Regex {
+                pattern: Regex::new(pattern)
+                    .map_err(|err| format!("Invalid regular expression: {err}"))?,
+            }),
+            Query::Term { value } => leaf(LeafQuery::Term {
+                value: value.to_lowercase(),
+            }),
+            Query::Phrase { value } => leaf(LeafQuery::Phrase {
+                value: value.clone(),
+            }),
+        })
+    }
 }
 
+/// A [`Query`] ready to match: each regular expression is compiled once, and the field path of
+/// each leaf is in the leaf, in lowercase.
+#[derive(Debug, Clone)]
+pub enum CompiledQuery {
+    Or(Vec<CompiledQuery>),
+    And(Vec<CompiledQuery>),
+    Not(Box<CompiledQuery>),
+    /// `field` is empty when no field names the leaf.
+    Leaf {
+        field: Vec<String>,
+        query: LeafQuery,
+    },
+}
+
+impl CompiledQuery {
+    /// Parses and compiles a query. Fails on a syntax error and on an invalid regular expression.
+    pub fn parse(s: &str) -> Result<CompiledQuery, String> {
+        Query::parse(s)?.compile()
+    }
+}
+
+/// A leaf of a [`CompiledQuery`]. The value of a `Term` is in lowercase.
 #[derive(Debug, Clone)]
 pub enum LeafQuery {
     Term { value: String },
@@ -54,26 +114,9 @@ pub enum LeafQuery {
 impl LeafQuery {
     pub fn matches(&self, s: &str) -> bool {
         match self {
-            LeafQuery::Term { value } => s.to_lowercase().contains(&value.to_lowercase()),
+            LeafQuery::Term { value } => s.to_lowercase().contains(value),
             LeafQuery::Phrase { value } => s.contains(value),
             LeafQuery::Regex { pattern } => pattern.is_match(s),
-        }
-    }
-}
-
-impl TryFrom<Query> for LeafQuery {
-    type Error = String;
-
-    fn try_from(value: Query) -> Result<Self, Self::Error> {
-        match value {
-            Query::Regex { pattern } => {
-                let pattern = Regex::new(&pattern)
-                    .map_err(|err| format!("Invalid regular expression: {err}"))?;
-                Ok(Self::Regex { pattern })
-            }
-            Query::Term { value } => Ok(Self::Term { value }),
-            Query::Phrase { value } => Ok(Self::Phrase { value }),
-            _ => Err("Not a leaf query".to_string()),
         }
     }
 }

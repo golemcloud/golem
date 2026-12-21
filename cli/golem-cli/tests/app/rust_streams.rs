@@ -30,6 +30,10 @@ async fn rust_generated_native_stream_bridge_e2e() {
         formatdoc! {r#"
         manifestVersion: {version}
         app: native-streams
+        tools:
+          bash:
+            release: {{ account: builtin-tool-owner@golem.cloud, name: bash, version: "{bash_version}" }}
+            filesystemAccess: allowed
         environments:
           local:
             server: local
@@ -44,7 +48,7 @@ async fn rust_generated_native_stream_bridge_e2e() {
             dependencies:
               agents:
                 - native-streams:provider/StreamProvider
-    "#, version = versions::sdk::MANIFEST},
+    "#, version = versions::sdk::MANIFEST, bash_version = golem_common::model::tool::BUILTIN_BASH_TOOL_VERSION},
     )
     .unwrap();
     fs::write_str(ctx.cwd_path_join("provider/src/counter_agent.rs"), indoc! {r#"

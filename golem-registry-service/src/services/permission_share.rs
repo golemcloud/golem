@@ -857,7 +857,7 @@ mod tests {
     fn tool_share_grants_use_primary_names_before_attenuation() {
         let parse = |resource: &str| {
             parse_and_validate_grants(
-                &[format!("tool(*/*/*/*/*) @ * : invoke : {resource}")],
+                &[format!("tool(*/*/*/*) @ * : invoke : {resource}")],
                 "recipient@example.com",
             )
         };

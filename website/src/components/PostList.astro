@@ -1,0 +1,114 @@
+---
+import type { CollectionEntry } from "astro:content";
+
+interface Props {
+  posts: CollectionEntry<"blog">[];
+  showTags?: boolean;
+}
+
+const { posts, showTags = false } = Astro.props;
+// Sort: posts with dates first, newest first; undated posts last in title order.
+const sortedPosts = posts.toSorted((a, b) => {
+  const da = a.data.date?.valueOf() ?? -Infinity;
+  const db = b.data.date?.valueOf() ?? -Infinity;
+  if (da !== db) return db - da;
+  return a.data.title.localeCompare(b.data.title);
+});
+
+const fmt = (d?: Date) =>
+  d
+    ? new Intl.DateTimeFormat("en-US", { year: "numeric", month: "short", day: "numeric" }).format(
+        d
+      )
+    : "";
+---
+
+<ul class="post-list">
+  {
+    sortedPosts.map((p) => (
+      <li class="post-row">
+        <a href={`/blog/${p.data.slug ?? p.id}`} class="post-link">
+          <div class="post-row-meta mono">
+            {p.data.date && <span>{fmt(p.data.date)}</span>}
+            {p.data.author && (
+              <>
+                {p.data.date && <span class="dot">·</span>}
+                <span>{p.data.author}</span>
+              </>
+            )}
+          </div>
+          <div class="post-row-title">{p.data.title}</div>
+          {showTags && p.data.tags.length > 0 && (
+            <div class="post-row-tags">
+              {p.data.tags.map((t) => (
+                <span class="row-tag">{t}</span>
+              ))}
+            </div>
+          )}
+        </a>
+      </li>
+    ))
+  }
+</ul>
+
+<style>
+  .post-list {
+    list-style: none;
+    padding: 0;
+    margin: 0;
+    border-top: 1px solid var(--border);
+  }
+  .post-row {
+    border-bottom: 1px solid var(--border);
+  }
+  .post-link {
+    display: block;
+    padding: 1.5rem 0;
+    color: var(--text);
+    text-decoration: none;
+    transition: background 150ms;
+  }
+  .post-link:hover {
+    background: var(--bg-card);
+  }
+  .post-row-meta {
+    font-size: 0.74rem;
+    color: var(--text-muted);
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+    margin-bottom: 0.35rem;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.5rem;
+  }
+  .dot {
+    opacity: 0.6;
+  }
+  .post-row-title {
+    font-size: clamp(1.25rem, 2.1vw, 1.65rem);
+    letter-spacing: -0.035em;
+    font-weight: 500;
+    color: var(--text);
+    line-height: 1.35;
+    margin-bottom: 0.45rem;
+  }
+  .post-link:hover .post-row-title {
+    color: var(--accent);
+  }
+  .post-row-tags {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.4rem;
+    margin-top: 0.35rem;
+  }
+  .row-tag {
+    font-family: var(--font-mono);
+    font-size: 0.68rem;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--text-muted);
+    background: var(--bg-card);
+    padding: 0.15rem 0.5rem;
+    border-radius: 4px;
+  }
+</style>

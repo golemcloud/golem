@@ -16,3 +16,8 @@
   to = "/blog/:splat"
   status = 301
   force = true
+
+[[redirects]]
+  from = "/next"
+  to = "/"
+  status = 301

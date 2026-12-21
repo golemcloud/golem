@@ -1,5 +1,6 @@
 ---
 title: "Golem As The Sponsor Of WASMIO 2024 And Featuring John De Goes Durable Computing Talk"
+description: "Read about Golem’s sponsorship of Wasm I/O 2024 in Barcelona and John A. De Goes’s talk on durable microservices with WebAssembly."
 author: "Sandra Wolf"
 slug: "golem-as-the-sponsor-of-wasmio-2024-and-featuring-john-de-goes-durable-computing-talk"
 originalUrl: "https://golem.cloud/post/golem-as-the-sponsor-of-wasmio-2024-and-featuring-john-de-goes-durable-computing-talk"

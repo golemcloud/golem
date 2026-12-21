@@ -939,7 +939,7 @@ async fn standalone_tool_oplog_processors_exclude_component_baseline(
         environment_id: env.id,
         agent_id: tool[0].source_worker_id.parse()?,
     };
-    let oplog = user.get_oplog(&source, OplogIndex::INITIAL).await?;
+    let oplog = StandaloneToolProcessors::source_oplog(deps, &source).await?;
     let PublicOplogEntry::Create(create) = &oplog[0].entry else {
         panic!("standalone source has no Create entry")
     };

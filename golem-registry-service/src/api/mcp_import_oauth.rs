@@ -333,7 +333,7 @@ fn declared_target(
         .map_err(|error| McpOAuthError::Transport(TransportError::InvalidInput(error)))?;
     Ok(McpImportTarget::Declared {
         environment_id,
-        import,
+        import: Box::new(import),
     })
 }
 

@@ -33,7 +33,6 @@ pub struct McpDeploymentAgentOptionsDiff {
 #[derive(Debug, Clone, PartialEq, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct McpDeploymentToolOptions {
-    pub owner_component: String,
     pub security_scheme: Option<String>,
     pub include: Option<Vec<String>>,
     pub exclude: Option<Vec<String>>,
@@ -42,7 +41,6 @@ pub struct McpDeploymentToolOptions {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct McpDeploymentToolOptionsDiff {
-    pub owner_component_changed: bool,
     pub security_scheme_changed: bool,
     pub include_changed: bool,
     pub exclude_changed: bool,
@@ -53,16 +51,14 @@ impl Diffable for McpDeploymentToolOptions {
 
     fn diff(new: &Self, current: &Self) -> Result<Option<Self::DiffResult>, DiffError> {
         let diff = McpDeploymentToolOptionsDiff {
-            owner_component_changed: new.owner_component != current.owner_component,
             security_scheme_changed: new.security_scheme != current.security_scheme,
             include_changed: new.include != current.include,
             exclude_changed: new.exclude != current.exclude,
         };
-        Ok((diff.owner_component_changed
-            || diff.security_scheme_changed
-            || diff.include_changed
-            || diff.exclude_changed)
-            .then_some(diff))
+        Ok(
+            (diff.security_scheme_changed || diff.include_changed || diff.exclude_changed)
+                .then_some(diff),
+        )
     }
 }
 

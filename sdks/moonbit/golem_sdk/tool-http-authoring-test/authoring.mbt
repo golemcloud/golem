@@ -6,6 +6,7 @@ struct Report {}
 
 ///|
 #derive.endpoint(post="/generate")
+#derive.prompt_hint("Generate a \"report\".\nUse a narrow scope. ")
 pub fn Report::generate() -> Unit {
   ()
 }
@@ -31,12 +32,14 @@ struct Administration {}
 
 ///|
 #derive.endpoint(prefix="/own")
+#derive.prompt_hint("")
 pub fn Administration::administration() -> Unit {
   ()
 }
 
 ///|
 #derive.endpoint(delete="/purge/{id}")
+#derive.prompt_hint("Purge only the selected record.")
 pub fn Administration::purge(id : String) -> String {
   id
 }
@@ -68,4 +71,38 @@ struct HttpOptions {}
 #derive.durable_streams(max_concurrent_readers_per_stream="7", max_append_requests_per_second_per_stream="11")
 pub fn HttpOptions::run(format : String, token : String) -> String {
   format + token
+}
+
+///|
+#derive.tool("env-hints")
+#warnings("-struct_never_constructed")
+struct EnvHints {}
+
+///|
+#derive.prompt_hint("Root hint")
+#derive.arg("global_option", scope="global", env="GLOBAL_OPTION")
+#derive.arg("global_flag", scope="global", env="GLOBAL_FLAG")
+pub fn EnvHints::env_hints(global_option : String, global_flag : Bool) -> Unit {
+  ignore(global_option)
+  ignore(global_flag)
+}
+
+///|
+#derive.arg("scalar", scope="option", env="SCALAR")
+#derive.arg("repeated", scope="option", env="REPEATED")
+#derive.arg("mapping", scope="option", env="MAPPING")
+#derive.arg("flag", env="FLAG")
+#derive.arg("count", kind="count-flag", env="COUNT")
+pub fn EnvHints::run(
+  scalar : String?,
+  repeated : Array[String],
+  mapping : Map[String, String],
+  flag : Bool,
+  count : UInt32,
+) -> Unit {
+  ignore(scalar)
+  ignore(repeated)
+  ignore(mapping)
+  ignore(flag)
+  ignore(count)
 }

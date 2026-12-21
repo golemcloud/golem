@@ -295,6 +295,18 @@ impl ComponentService {
         self.component_from_revision_record(record.record).await
     }
 
+    pub(crate) async fn executable_revision(
+        &self,
+        component: &Component,
+    ) -> Result<ComponentRevision, ComponentError> {
+        let revision = self
+            .component_repo
+            .find_executable_revision(component.id.0, component.revision.into())
+            .await?
+            .ok_or(ComponentError::ComponentNotFound(component.id))?;
+        Ok(revision.try_into()?)
+    }
+
     pub(crate) async fn get_source_component_revision(
         &self,
         component_id: ComponentId,

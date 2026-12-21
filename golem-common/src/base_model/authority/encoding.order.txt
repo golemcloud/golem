@@ -155,6 +155,7 @@ inspect-tool-env-vars
 view-tool
 view-hosted-tool
 read-agent-output
+limit-agent-type
 view-account
 delete-account
 set-account-plan

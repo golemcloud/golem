@@ -157,6 +157,12 @@ components:
         - effect-golem:tool-provider/effect-streaming
 
 tools:
+  bash:
+    release:
+      account: builtin-tool-owner@golem.cloud
+      name: bash
+      version: 0.4.0
+    filesystemAccess: allowed
   effect-streaming: {}
   middleware:
     effect-combined-prefix:
@@ -192,8 +198,7 @@ agents:
   BlobAgent:
     config: {}
   EffectToolCaller:
-    tools:
-      effect-streaming: {}
+    tools: [effect-streaming]
 
 # Secret defaults applied automatically to the local environment at
 # deploy time. Production deployments would use

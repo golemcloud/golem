@@ -791,6 +791,7 @@ fn lower_body(body: ExtendedCommandBody<WireTypeRef>) -> Result<tool::CommandBod
             })
             .collect(),
         annotations: body.annotations.as_ref().map(Into::into),
+        prompt_hint: body.prompt_hint,
     })
 }
 

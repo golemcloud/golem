@@ -50,6 +50,8 @@ pub struct CommandIr {
     pub method_ident: Ident,
     /// Doc comment on the method.
     pub doc: DocIr,
+    /// Optional `#[prompt("...")]` hint for this command body only.
+    pub prompt_hint: Option<String>,
     /// `#[command(aliases = [...])]`.
     pub aliases: Vec<String>,
     /// `#[command(name = "...")]` override for the command name.

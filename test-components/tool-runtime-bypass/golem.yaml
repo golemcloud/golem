@@ -32,9 +32,9 @@ tools:
 agents:
   ToolRuntimeBypassOwner:
     tools:
-      chain-probe: {}
-      permission-probe: {}
-      validation-probe: {}
+    - chain-probe
+    - permission-probe
+    - validation-probe
 
 bridge:
   rust:
