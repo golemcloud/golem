@@ -53,3 +53,32 @@ impl GcHeapAgent for GcHeapAgentImpl {
         heap::throw_uncaught()
     }
 }
+
+/// The GC heap of `GcHeapAgent` with periodic snapshots, for the runtime image tests. Its kind
+/// is left to the server.
+#[agent_definition(snapshotting = "enabled")]
+pub trait GcHeapImageAgent {
+    fn new(name: String) -> Self;
+    fn retain(&mut self, kib: u32) -> u32;
+    fn retained_kib(&self) -> u32;
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct GcHeapImageAgentImpl {
+    _name: String,
+}
+
+#[agent_implementation]
+impl GcHeapImageAgent for GcHeapImageAgentImpl {
+    fn new(name: String) -> Self {
+        Self { _name: name }
+    }
+
+    fn retain(&mut self, kib: u32) -> u32 {
+        heap::retain(kib)
+    }
+
+    fn retained_kib(&self) -> u32 {
+        heap::retained_kib()
+    }
+}

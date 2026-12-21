@@ -3914,16 +3914,22 @@ public oplog shows an image without its bytes. An agent type declares the kind o
 snapshots in `enabled-snapshotting.kind`; `None` takes the executor's `default_snapshot_kind`
 (`Application`), resolved per agent by `acquisition.rs::resolve_snapshot_kind`. The
 `AutomaticSnapshot` of the status records the kind, and the base of a link. For an agent of the
-`RuntimeImage` kind (`durable_host/runtime_image`), `try_load_snapshot` first keeps the memories
-right after the core initializer as the base of full images (`recovery::keep_initial_bases`).
+`RuntimeImage` kind (`durable_host/runtime_image`), instance creation keeps the memories right
+after the core initializer as the base of full images (`recovery::keep_initial_bases`, right after
+`finish_bootstrap_phase` in `worker/runtime.rs`), before any load, so an agent that starts on a
+snapshot-based update captures images too.
 `take_guest_snapshot` captures the idle instance in place of the save hook: XORed page deltas of
 each memory against the initial bases (full) or the previous image (a link, at most
-`runtime_image_links_per_full` in a row, comparing only pages that pagemap shows written), plus
-globals, tables, dropped segments, the GC heap, the handle tables and host-resource records. A
+`runtime_image_links_per_full` in a row and never more than 255, comparing only pages that pagemap
+shows written), plus globals, tables, dropped segments, the GC heap as it is (the capture runs no
+collection: one that the oplog does not record would change how the live heap grows afterwards
+compared with a restore or a replay), the handle tables and host-resource records. A
 declined capture takes no snapshot this interval. The image becomes the base of the next link only
 after its record commits. A start that selects an image record reads the chain back to its full
 image (at most 256 entries), checks each payload against its own entry's digest and the binding,
-and restores it in place of `load-snapshot`. Any miss, and a restore that broke the instance, is a
+and restores it in place of `load-snapshot`. A transient oplog read or a payload store failure
+makes the image unavailable: as for an application snapshot whose payload store failed, the start
+skips the record (`mark_periodic_unavailable`) without rejecting it. Any miss, and a restore that broke the instance, is a
 failed load: the start rejects the record (`PeriodicSnapshotRejections`) and falls back, on a new
 instance, to the previous usable record, the authoritative baseline or a full replay. A snapshot-assisted update selects only `Application`
 records, because it hands the record to the target's load hook. Both kinds are hints; a cut that

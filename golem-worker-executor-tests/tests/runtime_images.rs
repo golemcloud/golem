@@ -24,9 +24,10 @@ use golem_common::model::oplog::{
     OplogEntry, OplogIndex, PublicAgentInvocation, PublicOplogEntry, PublicOplogEntryWithIndex,
     PublicSnapshotState, RuntimeImageBase, SnapshotState,
 };
-use golem_common::model::{AgentEvent, AgentStatus};
+use golem_common::model::{AgentEvent, AgentStatus, OwnedAgentId};
 use golem_common::{agent_key, data_value};
 use golem_test_framework::dsl::{TestDsl, within};
+use golem_test_framework::oplog::OplogShape;
 use golem_worker_executor::services::golem_config::SnapshotPolicy;
 use golem_worker_executor_test_utils::callers;
 use golem_worker_executor_test_utils::{
@@ -47,6 +48,10 @@ inherit_test_dep!(
 );
 inherit_test_dep!(
     #[tagged_as("snapshot_decline")]
+    PrecompiledComponent
+);
+inherit_test_dep!(
+    #[tagged_as("gc_heap")]
     PrecompiledComponent
 );
 inherit_test_dep!(Tracing);
@@ -126,14 +131,20 @@ fn image_records(oplog: &[PublicOplogEntryWithIndex]) -> Vec<(OplogIndex, bool)>
         .collect()
 }
 
-/// Waits for the recovery to succeed, and gives the index of the record it restored. A failed
-/// recovery fails the test.
-async fn snapshot_recovery_succeeded(events: &mut UnboundedReceiver<LogEvent>) -> OplogIndex {
+/// The record that the recovery restored and kept. Reads the events up to the first finished
+/// invocation, so it must be called after the first invocation on the recovered agent: a record
+/// that restored but was rejected later, when its replayed tail diverged, fails the test, as
+/// does any failed recovery.
+async fn kept_recovery(events: &mut UnboundedReceiver<LogEvent>) -> OplogIndex {
     within(SNAPSHOT_TIMEOUT, "the snapshot recovery event", async {
+        let mut restored = None;
         while let Some(event) = events.recv().await {
             match AgentEvent::try_from(event) {
                 Ok(AgentEvent::SnapshotRecoverySucceeded { snapshot_index, .. }) => {
-                    return snapshot_index;
+                    restored = Some(snapshot_index);
+                }
+                Ok(AgentEvent::InvocationFinished { .. }) => {
+                    return restored.expect("an invocation finished before the recovery event");
                 }
                 Ok(AgentEvent::SnapshotRecoveryFailed {
                     snapshot_index,
@@ -147,6 +158,16 @@ async fn snapshot_recovery_succeeded(events: &mut UnboundedReceiver<LogEvent>) -
     })
     .await
     .expect("Timed out waiting for the snapshot recovery event")
+}
+
+/// The oplog of the agent is a settled history.
+async fn assert_settled(
+    executor: &TestWorkerExecutor,
+    worker_id: &OwnedAgentId,
+) -> anyhow::Result<()> {
+    let oplog = executor.get_oplog(worker_id, OplogIndex::INITIAL).await?;
+    OplogShape::of(&oplog).assert_settled();
+    Ok(())
 }
 
 /// Increments the probe from `from` to `to`, and checks each result.
@@ -232,16 +253,16 @@ async fn a_restart_restores_the_last_runtime_image_and_replays_only_the_tail(
     let executor = fixture.executor.restart(Teardown::Drop).await?;
     let mut events = executor.capture_output(&worker_id).await?;
     executor.resume(&worker_id, false).await?;
-    assert_eq!(
-        snapshot_recovery_succeeded(&mut events).await,
-        last_image,
-        "the start restores the last image"
-    );
     executor
         .wait_for_status(&worker_id, AgentStatus::Idle, STATUS_TIMEOUT)
         .await?;
 
     let status = status(&executor, &fixture.component, &agent_id).await?;
+    assert_eq!(
+        kept_recovery(&mut events).await,
+        last_image,
+        "the start restores the last image and keeps it through the replayed tail"
+    );
     assert_eq!(
         status.value, 5,
         "the image holds 4 and the replayed tail adds 1"
@@ -254,7 +275,7 @@ async fn a_restart_restores_the_last_runtime_image_and_replays_only_the_tail(
         status.constructor_calls_now, 1,
         "the constructor ran once, before the image, and the restore does not run it again"
     );
-    Ok(())
+    assert_settled(&executor, &worker_id).await
 }
 
 /// An image whose bytes do not match the digest its record holds is a miss: the start rejects
@@ -350,18 +371,18 @@ async fn an_image_whose_bytes_do_not_match_its_digest_falls_back_to_the_image_be
         "the digest check rejects it: {}",
         failed.1
     );
-    assert_eq!(
-        snapshot_recovery_succeeded(&mut events).await,
-        good_image,
-        "the start then restores the image before it"
-    );
     executor
         .wait_for_status(&worker_id, AgentStatus::Idle, STATUS_TIMEOUT)
         .await?;
     let status = status(&executor, &fixture.component, &agent_id).await?;
+    assert_eq!(
+        kept_recovery(&mut events).await,
+        good_image,
+        "the start then restores the image before it and keeps it"
+    );
     assert_eq!(status.value, 2);
     assert_eq!(status.load_calls_now, 0);
-    Ok(())
+    assert_settled(&executor, &worker_id).await
 }
 
 /// An agent that holds both ends of a Component Model stream at idle cannot be imaged: the
@@ -452,15 +473,91 @@ async fn an_agent_holding_a_stream_at_idle_declines_the_capture_until_it_drops_i
     let mut events = executor.capture_output(&worker_id).await?;
     executor.resume(&worker_id, false).await?;
     assert_eq!(
-        snapshot_recovery_succeeded(&mut events).await,
-        images[1].0,
-        "the start restores the image after the release"
-    );
-    assert_eq!(
         executor
             .invoke_and_await_typed::<u32>(&component, &agent_id, "get", data_value!())
             .await?,
         4
     );
-    Ok(())
+    assert_eq!(
+        kept_recovery(&mut events).await,
+        images[1].0,
+        "the start restores the image after the release"
+    );
+    assert_settled(&executor, &worker_id).await
+}
+
+/// The image of an agent with a wasm GC heap holds the heap: the GC arrays that the agent keeps
+/// reachable before the image are back after a restart, which replays only the invocation after
+/// the image.
+#[test]
+#[timeout("120s")]
+#[tracing::instrument]
+async fn a_restart_restores_the_gc_heap_from_the_runtime_image(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("gc_heap")] gc_heap: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let executor = start_with_overrides(
+        deps,
+        &context,
+        TestExecutorOverrides::configured(|config| {
+            config.oplog.default_snapshotting = EVERY_SECOND_INVOCATION;
+            config.oplog.default_snapshot_kind = SnapshotKind::RuntimeImage;
+        }),
+    )
+    .await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, gc_heap)
+        .store()
+        .await?;
+    let agent_id = agent_key!("GcHeapImageAgent", "image");
+    let worker_id = executor.keyed_agent_id(component.environment_id, &agent_id)?;
+    let retain = async |executor: &TestWorkerExecutor, kib: u32| -> anyhow::Result<u32> {
+        executor
+            .invoke_and_await_typed::<u32>(&component, &agent_id, "retain", data_value!(kib))
+            .await
+    };
+
+    assert_eq!(retain(&executor, 64).await?, 64);
+    assert_eq!(retain(&executor, 32).await?, 96);
+    let oplog = executor
+        .wait_for_oplog(
+            &worker_id,
+            SNAPSHOT_TIMEOUT,
+            "the runtime image after the second invocation",
+            |oplog| image_records(oplog).len() == 1,
+        )
+        .await?;
+    let image = image_records(&oplog)[0].0;
+    // The tail, which the restart replays on top of the restored heap.
+    assert_eq!(retain(&executor, 16).await?, 112);
+    let live_memory = executor
+        .get_worker_metadata(&worker_id)
+        .await?
+        .total_linear_memory_size;
+
+    let executor = executor.restart(Teardown::Drop).await?;
+    let mut events = executor.capture_output(&worker_id).await?;
+    executor.resume(&worker_id, false).await?;
+    assert_eq!(
+        executor
+            .invoke_and_await_typed::<u32>(&component, &agent_id, "retained_kib", data_value!())
+            .await?,
+        112,
+        "the image holds 96 KiB of GC arrays and the replayed tail adds 16"
+    );
+    assert_eq!(kept_recovery(&mut events).await, image);
+    assert_eq!(
+        executor
+            .get_worker_metadata(&worker_id)
+            .await?
+            .total_linear_memory_size,
+        live_memory,
+        "the restore and the replayed tail leave the GC heap as large as the live agent had it"
+    );
+    // The restored arrays are live GC objects: the agent keeps allocating on top of them.
+    assert_eq!(retain(&executor, 8).await?, 120);
+    assert_settled(&executor, &worker_id).await
 }

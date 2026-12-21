@@ -21,7 +21,9 @@
 //! mapped onto, so that only pages written since are compared.
 
 use super::codec::Decline;
-use super::codec::{ImageBase, ImageBinding, ImageMiss, MemoryDelta, RuntimeImage, apply_chain};
+use super::codec::{
+    ImageBase, ImageBinding, ImageMiss, MAX_CHAIN_LEN, MemoryDelta, RuntimeImage, apply_chain,
+};
 use super::memory::{MemoryBase, MemoryBases};
 use super::state::{self, StateImage};
 use golem_common::model::oplog::OplogIndex;
@@ -88,6 +90,8 @@ impl AgentImages {
         links_per_full: u32,
     ) -> Result<PendingImage, Decline> {
         let captured = state::capture(store, instance).await?;
+        // A restore reads at most `MAX_CHAIN_LEN` images: the full image and its links.
+        let links_per_full = links_per_full.min(MAX_CHAIN_LEN as u32 - 1);
         let link = self
             .last
             .as_ref()

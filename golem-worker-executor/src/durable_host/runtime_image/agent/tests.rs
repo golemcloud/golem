@@ -105,12 +105,21 @@ impl Agent {
     }
 
     async fn capture(&mut self, images: &mut AgentImages, index: u64) -> RuntimeImage {
+        self.capture_with(images, index, 2).await
+    }
+
+    async fn capture_with(
+        &mut self,
+        images: &mut AgentImages,
+        index: u64,
+        links_per_full: u32,
+    ) -> RuntimeImage {
         let pending = images
             .capture(
                 &mut self.store.as_context_mut(),
                 &self.instance,
                 binding(),
-                2,
+                links_per_full,
             )
             .await
             .unwrap();
@@ -216,4 +225,33 @@ async fn a_chain_of_a_full_image_and_links_restores_after_the_initializer() {
         }
     );
     assert_eq!(link.memories[0].pages, vec![9]);
+}
+
+#[test]
+async fn a_chain_never_grows_past_what_a_restore_reads() {
+    let engine =
+        Engine::new(&golem_common::wasmtime_config::create_wasmtime_config_without_fs_cache())
+            .unwrap();
+    let component = Component::new(&engine, GUEST).unwrap();
+    let mut live = Agent::start(&engine, &component).await;
+    let mut images = live.images();
+
+    let mut bases = Vec::new();
+    for index in 1..=(MAX_CHAIN_LEN as u64 + 1) {
+        live.store_word(PAGE, index as u32).await;
+        bases.push(live.capture_with(&mut images, index, u32::MAX).await.base);
+    }
+    assert_eq!(bases[0], ImageBase::Full);
+    assert!(
+        bases[1..MAX_CHAIN_LEN]
+            .iter()
+            .all(|base| matches!(base, ImageBase::Link { .. })),
+        "the full image takes {} links",
+        MAX_CHAIN_LEN - 1
+    );
+    assert_eq!(
+        bases[MAX_CHAIN_LEN],
+        ImageBase::Full,
+        "the image after the longest chain that a restore reads is full"
+    );
 }
