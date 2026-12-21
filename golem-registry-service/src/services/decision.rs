@@ -64,7 +64,7 @@ impl Decisions {
                 decide_with_todays_checks(auth, request, checks, &self.audit, Surface::Rest).await
             }
             Err(shape) => {
-                error!("Registry operation has no valid decision request: {shape}");
+                refused_shape(&shape);
                 Ok(Grantors::default())
             }
         }
@@ -81,7 +81,8 @@ impl Decisions {
 
     /// Decides `operation` for the caller of `auth` from today's `check`. A denial is the error
     /// that today's check gives. An operation that the catalog refuses is a defect of its call
-    /// site: it is logged, and today's check answers, without an audit record.
+    /// site: a debug build stops on it, and a release build logs it and lets today's check answer,
+    /// without an audit record.
     pub async fn decide(
         &self,
         auth: &AuthCtx,
@@ -144,8 +145,9 @@ impl Decisions {
 
     /// Decides `operation`, whose part `i` today's code checks with `checks[i]`, in one decision
     /// with one audit record. A denial is the error that today's checks give, in the order of the
-    /// parts. An operation that the catalog refuses is a defect of its call site: it is logged,
-    /// and today's checks answer, without an audit record.
+    /// parts. An operation that the catalog refuses is a defect of its call site: a debug build
+    /// stops on it, and a release build logs it and lets today's checks answer, without an audit
+    /// record.
     pub async fn decide_parts(
         &self,
         auth: &AuthCtx,
@@ -158,7 +160,7 @@ impl Decisions {
                 decide_with_todays_checks(auth, request, checks, &self.audit, Surface::Rest).await
             }
             Err(shape) => {
-                error!("Registry operation has no valid decision request: {shape}");
+                refused_shape(&shape);
                 for part in &checks {
                     todays_answer(auth, part)?;
                 }
@@ -166,6 +168,15 @@ impl Decisions {
             }
         }
     }
+}
+
+/// Reports an operation that the catalog refuses, which is a defect of its call site. A debug
+/// build stops on it, so that a test of the call site fails; a release build logs it.
+fn refused_shape(shape: &OperationShapeError) {
+    if cfg!(debug_assertions) {
+        panic!("Registry operation has no valid decision request: {shape}");
+    }
+    error!("Registry operation has no valid decision request: {shape}");
 }
 
 /// Today's answer for one part, from its checks alone.
@@ -1219,5 +1230,25 @@ mod tests {
             assert_eq!(answer, expected, "{grants:?}");
             assert_eq!(answer, today(&auth), "{grants:?}");
         }
+    }
+
+    /// An operation that the catalog refuses is a defect of its call site. A debug build stops on
+    /// it, so that a test of the call site fails.
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "no valid decision request")]
+    async fn a_debug_build_stops_on_an_operation_that_the_catalog_refuses() {
+        use golem_service_base::model::auth::AuthCtx;
+
+        let environment = test_environment();
+        let operation = Operation::single(
+            CatalogOperation::InspectMcpImport,
+            Resource::None,
+            environment_target_of(&environment),
+        );
+        assert!(operation.is_err());
+        let _ = super::test_decisions()
+            .decide_parts(&AuthCtx::System, operation, vec![])
+            .await;
     }
 }
