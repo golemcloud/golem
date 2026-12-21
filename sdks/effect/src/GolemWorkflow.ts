@@ -8,8 +8,10 @@
  * memory, and Golem's oplog makes it durable: after a crash, Golem replays the agent's
  * invocations in their recorded order, which rebuilds the state.
  *
- * - A waiting body waits on an in-memory Effect `Deferred`, so a waiting execution costs no
- *   resources and the body runs once.
+ * - A waiting body waits on an in-memory Effect `Deferred`, so the body runs once. While it
+ *   waits, its `run` invocation is still running, and Golem does not suspend an agent that waits
+ *   only on its own in-memory work. So a waiting execution stays resident: it keeps its memory and
+ *   holds one of the executor's concurrent-agent permits until it completes or is interrupted.
  * - An activity runs as part of the run. Golem records the host calls of its body, and a replay
  *   runs the body again with the recorded results, so each of its host calls happens once.
  * - A long durable clock is an invocation of the agent's own `deferredDone` method, scheduled for
@@ -26,6 +28,14 @@
  * router must authorize its callers, for example with middleware. Polling, interrupting and
  * resuming an execution do not create its agent; starting it and completing its deferreds do,
  * because a deferred can complete before the execution starts.
+ *
+ * A `Workflow.execute` caller on another agent waits for the result in windows of at most 30
+ * seconds. The fibers of one agent that wait for the same execution share one remote wait. Each
+ * window costs one `awaitComplete` call, and each step of the caller's `suspendedRetrySchedule`
+ * costs one `run` call. Golem records each call in the oplogs of both agents. With Effect's
+ * default schedule, which grows to one step every 30 seconds, a caller that stays attached makes
+ * about 2,880 calls of each method per day. For waits of hours or more, start the execution with
+ * `discard: true`, and read its result later with the workflow's `poll`.
  *
  * `DurableQueue.process` works unchanged in a workflow. {@link queueWorker} registers the
  * queue's worker agents in place of `DurableQueue.worker`.
@@ -83,6 +93,19 @@ const AwaitWindow = Duration.seconds(30)
 const MaxAwaitingCallers = 4
 
 const AwaitOutcome = Schema.Literals(["complete", "timeout", "busy"])
+
+/**
+ * One remote wait of this agent for an execution that runs on another agent, shared by the
+ * fibers of this agent that wait for that execution.
+ */
+interface Watch {
+  /** The fibers that wait for the execution now. */
+  waiting: number
+  readonly complete: Deferred.Deferred<void>
+}
+
+/** The remote waits of this agent, by `<tag>/<executionId>`. */
+const watches = new Map<string, Watch>()
 
 /** What a waiting body receives when an interrupt wakes it instead of a completion. */
 const InterruptSignal = "interrupt"
@@ -482,30 +505,65 @@ const makeEngine = (
         )
       },
 
-      // An external caller waits in windows of the workflow agent's `awaitComplete`. Each call
-      // is uninterruptible, so a caller has at most one call in flight: Effect races this hook
-      // with its `suspendedRetrySchedule`, and the race waits for the call to return.
+      // An external caller waits in windows of the workflow agent's `awaitComplete`. One watch
+      // fiber per execution makes these calls, one at a time, and the waiting fibers of this
+      // agent share it. A waiting fiber only awaits the watch, so an interrupt, a timeout or the
+      // `suspendedRetrySchedule` step that Effect races with this hook ends its wait at once,
+      // also while a call is still queued in the workflow agent. The call in flight ends within
+      // one window; then the watch stops when no fiber waits any more, so no calls pile up in
+      // the workflow agent across retry steps.
       awaitComplete: (workflow, executionId) => {
         const state = localOf(workflow._tag, executionId)
         if (state !== undefined) return operations(state).awaitComplete
-        const awaitWindow = Effect.uninterruptible(
-          remote(
-            withExistingAgent(
-              workflow._tag,
-              executionId,
-              (a) => a.awaitComplete({}),
-              // An execution without an agent was never started, so it does not complete.
-              Effect.succeed("busy" as const),
-            ),
+        const key = `${workflow._tag}/${executionId}`
+        const awaitWindow = remote(
+          withExistingAgent(
+            workflow._tag,
+            executionId,
+            (a) => a.awaitComplete({}),
+            // An execution without an agent was never started, so it does not complete.
+            Effect.succeed("busy" as const),
           ),
         )
-        return Effect.gen(function* () {
-          while (true) {
-            const outcome = yield* awaitWindow
-            if (outcome === "complete") return
-            if (outcome === "busy") yield* Effect.sleep(AwaitWindow)
-          }
-        })
+        // Returns `false` when the watch stopped because no fiber waits any more. The check and
+        // the removal run in one step, so no fiber joins a watch that stopped.
+        const watchWindows = (watch: Watch) =>
+          Effect.gen(function* () {
+            while (true) {
+              const idle = yield* Effect.sync(() => {
+                if (watch.waiting > 0) return false
+                watches.delete(key)
+                return true
+              })
+              if (idle) return false
+              const outcome = yield* awaitWindow
+              if (outcome === "complete") return true
+              if (outcome === "busy") yield* Effect.sleep(AwaitWindow)
+            }
+          })
+        // A completion or a failure of the watch ends the wait of every fiber that waits on it.
+        const watchLoop = (watch: Watch) =>
+          Effect.flatMap(Effect.exit(watchWindows(watch)), (exit) =>
+            Effect.suspend(() => {
+              if (Exit.isSuccess(exit) && !exit.value) return Effect.void
+              if (watches.get(key) === watch) watches.delete(key)
+              return Deferred.done(watch.complete, Exit.asVoid(exit))
+            }),
+          )
+        return Effect.uninterruptibleMask((restore) =>
+          Effect.gen(function* () {
+            const existing = watches.get(key)
+            const watch = existing ?? { waiting: 0, complete: Deferred.makeUnsafe<void>() }
+            watch.waiting++
+            if (existing === undefined) {
+              watches.set(key, watch)
+              yield* Effect.forkDetach(watchLoop(watch))
+            }
+            yield* restore(Deferred.await(watch.complete)).pipe(
+              Effect.ensuring(Effect.sync(() => watch.waiting--)),
+            )
+          }),
+        )
       },
 
       // An activity body runs as part of the run, as in `layerMemory`. Golem records its host
