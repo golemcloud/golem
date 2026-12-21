@@ -584,16 +584,23 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
             (_, None) => Err(Decline("the agent has no component".to_string())),
         };
         store.data_mut().durable_ctx_mut().runtime_images = images;
-        let result = result.and_then(|mut pending| {
-            let recipes = recipes::recipes::<Ctx>();
-            pending.image.host_resources = recipes::record(
-                store.data_mut().durable_ctx_mut(),
-                &recipes,
-                &pending.host_handles,
-            )?;
-            pending.image.host_state = recovery::host_state(store.data().durable_ctx());
-            Ok(pending)
-        });
+        let result = match result {
+            Ok(mut pending) => {
+                let recipes = recipes::recipes::<Ctx>();
+                recipes::record(
+                    store.data_mut().durable_ctx_mut(),
+                    &recipes,
+                    &pending.host_handles,
+                )
+                .await
+                .map(|records| {
+                    pending.image.host_resources = records;
+                    pending.image.host_state = recovery::host_state(store.data().durable_ctx());
+                    pending
+                })
+            }
+            Err(decline) => Err(decline),
+        };
         match result {
             Ok(pending) => {
                 crate::metrics::workers::record_runtime_image_capture(match pending.image.base {

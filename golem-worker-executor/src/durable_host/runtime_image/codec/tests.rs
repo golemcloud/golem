@@ -178,6 +178,7 @@ fn populated() -> RuntimeImage {
             rep: 5,
             recipe: "wasi:clocks/monotonic-clock".to_string(),
             payload: vec![1, 2, 3],
+            depends: vec![4],
         }],
         host_state: changed_host_state(),
         ..image(ImageBase::Full, vec![encode(0, 0, &fresh, &current)])

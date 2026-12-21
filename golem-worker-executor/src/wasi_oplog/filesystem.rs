@@ -148,7 +148,7 @@ pub(crate) fn replay_p3_fs_code(
     }
 }
 
-fn record_fs_code(code: filesystem::types::ErrorCode) -> SerializableFsErrorCode {
+pub(crate) fn record_fs_code(code: filesystem::types::ErrorCode) -> SerializableFsErrorCode {
     match code {
         filesystem::types::ErrorCode::Access => SerializableFsErrorCode::Access,
         filesystem::types::ErrorCode::WouldBlock => SerializableFsErrorCode::WouldBlock,
@@ -195,7 +195,7 @@ fn record_fs_code(code: filesystem::types::ErrorCode) -> SerializableFsErrorCode
         filesystem::types::ErrorCode::CrossDevice => SerializableFsErrorCode::CrossDevice,
     }
 }
-fn replay_fs_code(code: SerializableFsErrorCode) -> filesystem::types::ErrorCode {
+pub(crate) fn replay_fs_code(code: SerializableFsErrorCode) -> filesystem::types::ErrorCode {
     match code {
         SerializableFsErrorCode::Access => filesystem::types::ErrorCode::Access,
         SerializableFsErrorCode::WouldBlock => filesystem::types::ErrorCode::WouldBlock,
