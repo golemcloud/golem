@@ -483,7 +483,9 @@ generation when that work is due (`AgentStatusRecord::needs_start`, shared with 
 recovery: a due pending invocation, a pending update, or a retained running or retrying
 invocation; never an ephemeral or `Interrupted` agent, and a never-live agent only for a pending
 update). A rejected cut starts it only when the revert stopped active execution. The start runs in
-the background behind a scheduled `Resume` that retries a failed start request. A revert refused before it
+the background behind a scheduled `StartPendingWork` that retries a failed start request. Both
+starts check `needs_start` again under the startup instance lock (`Worker::start_for_pending_work`),
+so they never resume an agent that was interrupted after the revert. A revert refused before it
 stops the agent starts nothing. Test: `revert_runs_the_invocations_it_leaves_pending`.
 Ephemeral agents are fail-stop:
 `reconstructed_ephemeral` rebuilds only for observation and result lookup, "but the instance must
@@ -2046,8 +2048,8 @@ owner leaves by:
   of the key-value, indexed and scheduler schemas. An agent with a wake that is still due is not
   fully archived: a scheduled invocation is in the oplog, but its `WakeInvocation` row stays in
   the scheduler storage until its deadline, because nothing else loads an unloaded agent then.
-  The same holds for the other timers of an agent (`Resume`, `ExpireDurableStreamSession`,
-  `DeleteFinishedInvocation`).
+  The same holds for the other timers of an agent (`Resume`, `StartPendingWork`,
+  `ExpireDurableStreamSession`, `DeleteFinishedInvocation`).
 
 Recording a `ShardLost` retirement cancels `owner_retirement_requested`, so every owner write gate
 refuses at once, fences the durable stream producer, and stops the `AgentStatusFlusher` and

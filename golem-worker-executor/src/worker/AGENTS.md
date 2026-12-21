@@ -200,11 +200,15 @@ also restarts an `Idle` agent without due work. A revert does not start an ephem
 agent only when the revert stopped execution that was active or starting, so an unloaded agent
 stays unloaded. A revert refused before it stops the agent starts nothing.
 
-The revert does not wait for the start. It first schedules a `ScheduledAction::Resume` of the
-incarnation, then starts the successor in a background task and cancels the scheduled resume
-once the start request is decided. When that request fails, for example because the
-successor's component metadata cannot be loaded, the scheduled resume retries the start. A deletion, a lost shard or a later revert decides the start instead, and the task logs
-that at debug level.
+The revert does not wait for the start. It first schedules a `ScheduledAction::StartPendingWork`
+of the incarnation, then starts the successor in a background task and cancels the scheduled
+start once the start request is decided. When that request fails, for example because the
+successor's component metadata cannot be loaded or a later revert retired the successor first,
+the scheduled start retries it. A deletion or a lost shard decides the start instead, and the
+task logs that at debug level. Both starts use `Worker::start_for_pending_work`, which checks
+`needs_start` under the startup instance lock with the status that the start reads. So neither
+start resumes an agent that an interrupt stopped after the revert; do not schedule a plain
+`ScheduledAction::Resume` for this, because its delivery resumes an `Interrupted` agent.
 
 ## Never-live agents
 

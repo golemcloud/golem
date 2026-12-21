@@ -660,18 +660,19 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     /// leaves work that only a start runs (`AgentStatusRecord::needs_start`). Only the invocation
     /// loop runs durable pending work, so the generation that replaces this one must start.
     ///
-    /// A scheduled resume of this incarnation is committed first. It retries the start when the
-    /// start request fails, for example when the successor cannot be loaded, or when the executor
-    /// stops before the start. The start itself runs
-    /// in the background, so the revert does not wait for a cold load, and it cancels the
-    /// scheduled resume once the start is decided.
+    /// A `ScheduledAction::StartPendingWork` of this incarnation is committed first. It retries
+    /// the start when the start request fails, for example when the successor cannot be loaded,
+    /// when a later revert retires the successor before it starts, or when the executor stops
+    /// before the start. The start itself runs in the background, so the revert does not wait for
+    /// a cold load. Both starts check `needs_start` again under the startup instance lock
+    /// (`Worker::start_for_pending_work`), so neither resumes an agent that was interrupted
+    /// meanwhile. The task cancels the scheduled start once its start request is decided.
     async fn start_after_revert(self: &Arc<Self>) {
         let scheduler = self.deps.scheduler_service();
         let retry = scheduler
             .schedule(
                 jiff::Timestamp::now() + REVERT_START_RETRY_DELAY,
-                golem_common::model::ScheduledAction::Resume {
-                    agent_created_by: self.initial_worker_metadata.created_by,
+                golem_common::model::ScheduledAction::StartPendingWork {
                     owned_agent_id: self.owned_agent_id.clone(),
                     target_worker_fingerprint: self.initial_worker_metadata.fingerprint,
                 },
@@ -683,35 +684,33 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             let started = async {
                 let worker = retired.clone().unretired_generation().await?;
                 successor = Some(worker.clone());
-                if worker
-                    .try_get_last_known_status()
-                    .await?
-                    .needs_start(Timestamp::now_utc())
-                {
-                    Self::start_if_needed(worker).await?;
-                }
-                Ok::<_, WorkerExecutorError>(())
+                Self::start_for_pending_work(worker).await
             }
             .await;
             let Err(error) = started else {
                 scheduler.cancel(retry).await;
                 return;
             };
-            // A deletion, a lost shard or a later revert of the successor decides the start
-            // instead; only another failure leaves the scheduled resume to retry it.
+            // A deletion or a lost shard decides the start instead. A later revert that retired
+            // the successor may have rejected its cut without a start of its own, so the
+            // scheduled start stays to start the generation after it.
             let decided_elsewhere = match &successor {
                 _ if matches!(error, WorkerExecutorError::AgentNotFound { .. }) => true,
                 Some(worker) => {
-                    worker.owner_retirement_requested.is_cancelled()
-                        || worker.deletion_owns_retirement().await
+                    worker.retired_for_lost_shard() || worker.deletion_owns_retirement().await
                 }
                 None => retired.retired_for_lost_shard(),
             };
             if decided_elsewhere {
                 debug!(%error, "A later lifecycle change decides the start after the revert");
                 scheduler.cancel(retry).await;
+            } else if successor
+                .as_ref()
+                .is_some_and(|worker| worker.owner_retirement_requested.is_cancelled())
+            {
+                debug!(%error, "The successor retired before the start after the revert; the scheduled start retries it");
             } else {
-                warn!(%error, "Failed to start a reverted worker; the scheduled resume retries it");
+                warn!(%error, "Failed to start a reverted worker; the scheduled start retries it");
             }
         });
     }
