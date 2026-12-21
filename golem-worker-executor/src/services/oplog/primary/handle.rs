@@ -421,6 +421,40 @@ impl PrimaryOplog {
             ),
         }
     }
+
+    /// Sends a job to the actor and waits for its reply, or gives `None` when the actor has
+    /// stopped. A deletion stops the actor of a generation that a caller can still hold.
+    async fn try_run_job<R>(
+        &self,
+        make_job: impl FnOnce(tokio::sync::oneshot::Sender<R>) -> OplogJob,
+    ) -> Option<R> {
+        let (done, done_rx) = tokio::sync::oneshot::channel();
+        self.jobs.send(make_job(done)).ok()?;
+        done_rx.await.ok()
+    }
+
+    /// The reader for a read that a stopped actor fails instead of panicking.
+    async fn reader(&self) -> Result<OplogReader, UnreadableOplog> {
+        self.try_run_job(|done| OplogJob::Reader { done })
+            .await
+            .ok_or_else(|| {
+                UnreadableOplog::new(
+                    &self.owned_agent_id.agent_id,
+                    OplogReadError::source_unavailable(OplogReadSource::Primary, self.stopped()),
+                )
+            })
+    }
+
+    /// The blob context for a payload download that a stopped actor fails instead of panicking.
+    async fn blob_context(&self) -> Result<OplogBlobContext, String> {
+        self.try_run_job(|done| OplogJob::BlobContext { done })
+            .await
+            .ok_or_else(|| self.stopped())
+    }
+
+    fn stopped(&self) -> String {
+        format!("Oplog actor for {} stopped", self.key)
+    }
 }
 impl Debug for PrimaryOplog {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
@@ -735,7 +769,7 @@ impl Oplog for PrimaryOplog {
     ) -> Result<BTreeMap<OplogIndex, OplogEntry>, UnreadableOplog> {
         let unreadable = |error| UnreadableOplog::new(&self.owned_agent_id.agent_id, error);
         checked_range_end(oplog_index, n).map_err(unreadable)?;
-        let reader = self.run_job(|done| OplogJob::Reader { done }).await;
+        let reader = self.reader().await?;
         let entries = reader
             .read_source(oplog_index, n)
             .await
@@ -748,7 +782,7 @@ impl Oplog for PrimaryOplog {
         oplog_index: OplogIndex,
         n: u64,
     ) -> Result<BTreeMap<OplogIndex, OplogEntry>, UnreadableOplog> {
-        let reader = self.run_job(|done| OplogJob::Reader { done }).await;
+        let reader = self.reader().await?;
         reader
             .read_source(oplog_index, n)
             .await
@@ -760,7 +794,7 @@ impl Oplog for PrimaryOplog {
         oplog_index: OplogIndex,
         n: u64,
     ) -> Result<BTreeMap<OplogIndex, OplogEntry>, String> {
-        let reader = self.run_job(|done| OplogJob::Reader { done }).await;
+        let reader = self.reader().await.map_err(|error| error.to_string())?;
         reader
             .read_source(oplog_index, n)
             .await
@@ -768,7 +802,7 @@ impl Oplog for PrimaryOplog {
     }
 
     async fn read(&self, oplog_index: OplogIndex) -> Result<OplogEntry, UnreadableOplog> {
-        let reader = self.run_job(|done| OplogJob::Reader { done }).await;
+        let reader = self.reader().await?;
         reader
             .read(oplog_index)
             .await
@@ -776,7 +810,7 @@ impl Oplog for PrimaryOplog {
     }
 
     async fn length(&self) -> Result<u64, UnreadableOplog> {
-        let reader = self.run_job(|done| OplogJob::Reader { done }).await;
+        let reader = self.reader().await?;
         reader
             .length()
             .await
@@ -810,7 +844,7 @@ impl Oplog for PrimaryOplog {
         payload_id: PayloadId,
         md5_hash: Vec<u8>,
     ) -> Result<Vec<u8>, String> {
-        let ctx = self.run_job(|done| OplogJob::BlobContext { done }).await;
+        let ctx = self.blob_context().await?;
         PrimaryOplogService::download_raw_payload(
             ctx.blob_storage,
             &ctx.owned_agent_id,
@@ -826,7 +860,9 @@ impl Oplog for PrimaryOplog {
         payload_id: PayloadId,
         md5_hash: Vec<u8>,
     ) -> Result<Vec<u8>, RawOplogPayloadDownloadError> {
-        let ctx = self.run_job(|done| OplogJob::BlobContext { done }).await;
+        let ctx = self.blob_context().await.map_err(|stopped| {
+            RawOplogPayloadDownloadError::Backend(anyhow::Error::msg(stopped))
+        })?;
         PrimaryOplogService::download_raw_payload_classified(
             ctx.blob_storage,
             &ctx.owned_agent_id,

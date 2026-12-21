@@ -4,12 +4,15 @@
 // the refusal an unpinned caller gets. A deletion that fails after stopping the child's state
 // actor leaves the generation cached; the call is refused the same way and does not crash the
 // caller. A call that pinned the child before the deletion stopped its state actor also fails as
-// not found, without a panic.
+// not found, without a panic, and so does a repeated call whose result read meets the stopped oplog.
 
 use super::*;
 use crate::panic_watch::{panics_naming, watch_panics_naming};
+use golem_common::base_model::InvocationAncestors;
 use golem_common::model::AgentInvocation;
+use golem_common::model::agent::{AgentError as ModelAgentError, InvocationFreshnessDisposition};
 use golem_common::model::component::ComponentId;
+use golem_common::model::invocation_context::InvocationContextStack;
 use golem_common::model::oplog::{AgentError, OplogEntry};
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_worker_executor::services::component::ComponentService;
@@ -18,6 +21,7 @@ use golem_worker_executor::storage::keyvalue::KeyValueStorageError;
 use golem_worker_executor::storage::keyvalue::fault_injecting::{
     FaultInjectingKeyValueStorage, KeyValueStorageFaults,
 };
+use golem_worker_executor::worker::target::ResolvedTarget;
 use golem_worker_executor::worker::{WorkerDeletionHook, WorkerDeletionStage};
 use std::sync::atomic::AtomicBool;
 use test_r::test;
@@ -666,6 +670,331 @@ async fn kept_handle_schedule_overtaken_by_the_deletion_is_not_found_without_a_p
         answers.caller_errors.is_empty(),
         "a schedule refused as not found must not fail an attempt of the caller: {:#?}",
         answers.caller_errors
+    );
+    Ok(())
+}
+
+/// A target with one `increment` that a kept client completed, loaded again by a new executor, so
+/// a repeated call reads the result from the oplog and not from memory.
+struct CompletedKeptCall {
+    executor: TestWorkerExecutor,
+    // The executor's RPC service, captured again by every executor that `executor` restarts as.
+    rpc: Arc<Mutex<Option<Arc<dyn Rpc>>>>,
+    faults: KeyValueStorageFaults,
+    component: ComponentDto,
+    target: OwnedAgentId,
+    caller: OwnedAgentId,
+    fingerprint: AgentFingerprint,
+    key: IdempotencyKey,
+    // The `AgentInvocationFinished` entry of the completed call.
+    result_index: OplogIndex,
+}
+
+/// A repeated kept call held where it reads the completed call's result from the oplog.
+struct HeldResultRead {
+    call: tokio::task::JoinHandle<Result<(), RpcError>>,
+    release: tokio::sync::oneshot::Sender<()>,
+}
+
+impl CompletedKeptCall {
+    async fn new(
+        last_unique_id: &LastUniqueId,
+        deps: &WorkerExecutorTestDependencies,
+        agent_counters: &PrecompiledComponent,
+        name: &str,
+    ) -> anyhow::Result<Self> {
+        let context = TestContext::new(last_unique_id);
+        let faults = KeyValueStorageFaults::default();
+        let rpc: Arc<Mutex<Option<Arc<dyn Rpc>>>> = Arc::default();
+        let executor = start_with_overrides(
+            deps,
+            &context,
+            TestExecutorOverrides {
+                wrap_key_value_storage: Some(Arc::new({
+                    let faults = faults.clone();
+                    move |inner| Arc::new(FaultInjectingKeyValueStorage::new(inner, faults.clone()))
+                })),
+                wrap_rpc: Some(Arc::new({
+                    let rpc = rpc.clone();
+                    move |inner: Arc<dyn Rpc>| {
+                        *rpc.lock().unwrap() = Some(inner.clone());
+                        inner
+                    }
+                })),
+                ..Default::default()
+            },
+        )
+        .await?;
+        let component = executor
+            .component_dep(&context.default_environment_id, agent_counters)
+            .store()
+            .await?;
+        let target_key = agent_key!("Counter", name);
+        let target = executor
+            .start_agent(&component.id, target_key.clone())
+            .await?;
+        let caller = executor
+            .start_agent(
+                &component.id,
+                agent_key!("Counter", format!("{name}-caller").as_str()),
+            )
+            .await?;
+        let fingerprint = executor.get_worker_metadata(&target).await?.fingerprint;
+        let key = IdempotencyKey::fresh();
+        let mut fixture = Self {
+            executor,
+            rpc,
+            faults,
+            component,
+            target,
+            caller,
+            fingerprint,
+            key,
+            result_index: OplogIndex::NONE,
+        };
+        fixture
+            .kept_increment()
+            .await
+            .map_err(|error| anyhow!("the first kept call failed: {error:?}"))?;
+        fixture.result_index = fixture
+            .executor
+            .get_oplog(&fixture.target, OplogIndex::INITIAL)
+            .await?
+            .iter()
+            .rev()
+            .find(|entry| matches!(entry.entry, PublicOplogEntry::AgentInvocationFinished(_)))
+            .map(|entry| entry.oplog_index)
+            .ok_or_else(|| anyhow!("the first kept call has no result in the oplog"))?;
+
+        // A new executor loads the target with no result in memory. Its replay reads the result
+        // entry before the test gates that read.
+        fixture.executor = fixture.executor.restart(Teardown::Drop).await?;
+        fixture
+            .executor
+            .invoke_and_await_agent(&fixture.component, &target_key, "count", data_value!())
+            .await?;
+        Ok(fixture)
+    }
+
+    /// Calls `increment` on the target as a kept client does: through the executor's RPC
+    /// service, with the fixture's key and the fingerprint of the incarnation it activated.
+    fn kept_increment(&self) -> impl Future<Output = Result<(), RpcError>> + Send + 'static {
+        let rpc = self
+            .rpc
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("the executor's RPC service is captured");
+        let target = self.target.clone();
+        let caller = self.caller.agent_id;
+        let fingerprint = self.fingerprint;
+        let key = self.key.clone();
+        let account_id = self.component.account_id;
+        let auth_ctx = self.executor.auth_ctx();
+        async move {
+            rpc.invoke_and_await(
+                ResolvedTarget::existing(target),
+                Some(key),
+                InvocationFreshnessDisposition::MayExist,
+                Some(fingerprint),
+                "increment".to_string(),
+                data_value!().into_parts().1,
+                account_id,
+                &caller,
+                &[],
+                InvocationContextStack::fresh(),
+                &Caller::anonymous(),
+                &InvocationAncestors::default(),
+                Vec::new(),
+                &auth_ctx,
+                None,
+            )
+            .await
+            .map(|_| ())
+        }
+    }
+
+    /// Sends the completed call again, as a caller does that lost the response, and holds it
+    /// where it reads the result entry from the oplog.
+    async fn repeat_held_at_the_result_read(&self) -> anyhow::Result<HeldResultRead> {
+        let (entered, release) = self
+            .executor
+            .gate_next_oplog_read(&self.target.agent_id, self.result_index);
+        let call = tokio::spawn(self.kept_increment().in_current_span());
+        within(
+            GATE_TIMEOUT,
+            "the repeated call to read its result",
+            entered,
+        )
+        .await??;
+        Ok(HeldResultRead { call, release })
+    }
+
+    /// Starts deleting the target and holds the deletion before it stops the target's oplog and
+    /// removes the durable state.
+    async fn delete_held_before_the_durable_state(
+        &self,
+    ) -> anyhow::Result<(
+        tokio::task::JoinHandle<anyhow::Result<()>>,
+        Arc<GateBeforeStage>,
+    )> {
+        let hook = Arc::new(GateBeforeStage {
+            target: self.target.clone(),
+            stage: WorkerDeletionStage::DurableStateRemoved,
+            gated: AtomicBool::new(false),
+            entered: tokio::sync::Semaphore::new(0),
+            release: tokio::sync::Semaphore::new(0),
+        });
+        self.executor.set_worker_deletion_hook(hook.clone());
+        let deleting = tokio::spawn({
+            let executor = self.executor.clone();
+            let target = self.target.clone();
+            async move { executor.delete_worker(&target).await }.in_current_span()
+        });
+        within(
+            GATE_TIMEOUT,
+            "the deletion to reach the durable state",
+            hook.entered.acquire(),
+        )
+        .await??
+        .forget();
+        Ok((deleting, hook))
+    }
+}
+
+impl HeldResultRead {
+    async fn answer(self) -> anyhow::Result<Result<(), RpcError>> {
+        let _ = self.release.send(());
+        Ok(within(CALL_TIMEOUT, "the repeated call to answer", self.call).await??)
+    }
+}
+
+// A kept client sends a completed call again, as a caller does that lost the response. The target,
+// loaded again, reads the result from its oplog. A deletion stops that oplog while the read waits.
+// The deletion answers the call as it answers a pinned status read, and the read does not panic on
+// the stopped oplog, which aborts an executor built with panic = "abort".
+
+#[test]
+#[timeout("2m")]
+#[tracing::instrument]
+async fn repeated_kept_call_reading_its_result_while_the_deletion_runs_is_refused(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let name = "repeated-result-read-running";
+    let fixture = CompletedKeptCall::new(last_unique_id, deps, agent_counters, name).await?;
+    // The oplog key in a panic names the agent by its ID, not by its name.
+    let target = fixture.target.agent_id.to_string();
+    watch_panics_naming(&target);
+    let read = fixture.repeat_held_at_the_result_read().await?;
+
+    // The deletion stops the target's oplog and is held where it removes the durable state.
+    let (deleting, hook) = fixture.delete_held_before_the_durable_state().await?;
+    let removal = fixture.faults.pause_next("remove");
+    hook.release.add_permits(1);
+    within(
+        GATE_TIMEOUT,
+        "the deletion to stop the oplog and reach the removal",
+        removal.entered(),
+    )
+    .await?;
+    let answer = read.answer().await?;
+    removal.release();
+    within(SETTLE_TIMEOUT, "the deletion", deleting).await???;
+
+    assert!(
+        panics_naming(&target).is_empty(),
+        "the result read must not panic on the stopped oplog: {:#?}",
+        panics_naming(&target)
+    );
+    assert!(
+        matches!(&answer, Err(RpcError::RemoteAgentError { error })
+            if matches!(error.as_ref(), ModelAgentError::InvalidInput(details)
+                if details == "Worker is being deleted")),
+        "while the deletion can still fail, the call must get the deletion's refusal: {answer:?}"
+    );
+    Ok(())
+}
+
+#[test]
+#[timeout("2m")]
+#[tracing::instrument]
+async fn repeated_kept_call_reading_its_result_after_the_durable_state_is_removed_is_not_found(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let name = "repeated-result-read-removed";
+    let fixture = CompletedKeptCall::new(last_unique_id, deps, agent_counters, name).await?;
+    // The oplog key in a panic names the agent by its ID, not by its name.
+    let target = fixture.target.agent_id.to_string();
+    watch_panics_naming(&target);
+    let read = fixture.repeat_held_at_the_result_read().await?;
+
+    within(
+        SETTLE_TIMEOUT,
+        "the deletion",
+        fixture.executor.delete_worker(&fixture.target),
+    )
+    .await??;
+    let answer = read.answer().await?;
+
+    assert!(
+        panics_naming(&target).is_empty(),
+        "the result read must not panic on the stopped oplog: {:#?}",
+        panics_naming(&target)
+    );
+    assert!(
+        matches!(answer, Err(RpcError::NotFound { .. })),
+        "once the deletion removed the durable state, the call must fail as not found: {answer:?}"
+    );
+    Ok(())
+}
+
+#[test]
+#[timeout("2m")]
+#[tracing::instrument]
+async fn repeated_kept_call_reading_its_result_after_a_failed_deletion_fails_without_a_panic(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let name = "repeated-result-read-failed";
+    let fixture = CompletedKeptCall::new(last_unique_id, deps, agent_counters, name).await?;
+    // The oplog key in a panic names the agent by its ID, not by its name.
+    let target = fixture.target.agent_id.to_string();
+    watch_panics_naming(&target);
+    let read = fixture.repeat_held_at_the_result_read().await?;
+
+    // The deletion stops the target's oplog, then fails to remove the durable state.
+    let (deleting, hook) = fixture.delete_held_before_the_durable_state().await?;
+    fixture.faults.fail(
+        "remove",
+        1,
+        KeyValueStorageError::Other("injected: removal fails".to_string()),
+    );
+    hook.release.add_permits(1);
+    let deleted = within(SETTLE_TIMEOUT, "the failed deletion", deleting).await??;
+    assert!(
+        deleted.is_err(),
+        "the injected removal failure must fail the deletion"
+    );
+    let answer = read.answer().await?;
+
+    assert!(
+        panics_naming(&target).is_empty(),
+        "the result read must not panic on the stopped oplog: {:#?}",
+        panics_naming(&target)
+    );
+    // A failed deletion leaves the agent in place, so it gives no answer of its own; the call gets
+    // the error of the read from the stopped oplog.
+    assert!(
+        matches!(answer, Err(RpcError::RemoteInternalError { .. })),
+        "after a failed deletion, the call must fail with the read error: {answer:?}"
     );
     Ok(())
 }
