@@ -16,16 +16,18 @@
 //! do and keeps them in its state. When its last method returns, the test records each resource
 //! it holds. The executor then restarts over the same storage and replays the agent, which gives
 //! the state that replay reconstruction makes. The test recreates the records in that context and
-//! checks that each recreated resource records the same as the replayed one at the same place.
+//! checks that each recreated resource records the same as the replayed one at the same place,
+//! and that the getters a guest reads give the same values for both.
 
 use crate::Tracing;
 use golem_common::data_value;
-use golem_common::model::OwnedAgentId;
 use golem_common::model::agent::ParsedAgentKey;
 use golem_common::model::component::ComponentDto;
+use golem_common::model::{OplogIndex, OwnedAgentId};
 use golem_common::schema::{FromSchema, TypedSchemaValue};
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_test_framework::dsl::{TestDsl, within};
+use golem_test_framework::oplog::OplogShape;
 use golem_worker_executor::durable_host::DurableWorkerCtx;
 use golem_worker_executor::durable_host::DurableWorkerCtxView;
 use golem_worker_executor::durable_host::runtime_image::codec::HostResourceRecord;
@@ -37,7 +39,11 @@ use golem_worker_executor_test_utils::{
 use std::collections::HashMap;
 use std::time::Duration;
 use test_r::inherit_test_dep;
+use wasmtime::component::Resource;
+use wasmtime::snapshot::HandleInfo;
 use wasmtime_wasi::WasiView;
+use wasmtime_wasi::p2::bindings::sockets::tcp::{HostTcpSocket, TcpSocket};
+use wasmtime_wasi::p2::bindings::sockets::udp::{HostUdpSocket, UdpSocket};
 
 pub(crate) mod wasi;
 
@@ -99,7 +105,78 @@ async fn record_table(
 /// representations at capture, so that it compares with a record of the replayed resource.
 struct Recreated {
     record: HostResourceRecord,
+    /// The representation of the recreated resource.
+    rep: u32,
     recreated: HostResourceRecord,
+}
+
+/// What a guest reads of a resource through getters that leave it as it was, for the types whose
+/// native state a record does not hold: the socket options come from the native socket.
+async fn native_view(
+    ctx: &mut DurableWorkerCtx<TestWorkerCtx>,
+    recipe: &str,
+    rep: u32,
+) -> Option<Vec<String>> {
+    match recipe {
+        "wasi:sockets@0.2/tcp-socket" => {
+            let socket = || Resource::<TcpSocket>::new_borrow(rep);
+            Some(vec![
+                format!("{:?}", HostTcpSocket::local_address(ctx, socket())),
+                format!("{:?}", HostTcpSocket::remote_address(ctx, socket())),
+                format!(
+                    "{:?}",
+                    HostTcpSocket::keep_alive_enabled(ctx, socket()).await
+                ),
+                format!(
+                    "{:?}",
+                    HostTcpSocket::receive_buffer_size(ctx, socket()).await
+                ),
+            ])
+        }
+        "wasi:sockets@0.2/udp-socket" => {
+            let socket = || Resource::<UdpSocket>::new_borrow(rep);
+            Some(vec![
+                format!("{:?}", HostUdpSocket::local_address(ctx, socket())),
+                format!("{:?}", HostUdpSocket::remote_address(ctx, socket())),
+                format!(
+                    "{:?}",
+                    HostUdpSocket::unicast_hop_limit(ctx, socket()).await
+                ),
+            ])
+        }
+        _ => None,
+    }
+}
+
+/// The native view of a recreated resource and of the replayed one at its place.
+struct NativeViews {
+    recipe: String,
+    rep: u32,
+    replayed: Vec<String>,
+    recreated: Vec<String>,
+}
+
+/// The native views of the recreated resources that have one.
+async fn native_views(
+    ctx: &mut DurableWorkerCtx<TestWorkerCtx>,
+    recreated: &[Recreated],
+) -> Vec<NativeViews> {
+    let mut views = Vec::new();
+    for resource in recreated {
+        let recipe = &resource.record.recipe;
+        if let Some(recreated_view) = native_view(ctx, recipe, resource.rep).await {
+            let replayed_view = native_view(ctx, recipe, resource.record.rep)
+                .await
+                .unwrap_or_default();
+            views.push(NativeViews {
+                recipe: recipe.clone(),
+                rep: resource.record.rep,
+                replayed: replayed_view,
+                recreated: recreated_view,
+            });
+        }
+    }
+    views
 }
 
 /// Recreates `live` in `ctx` and records each recreated resource.
@@ -108,7 +185,21 @@ async fn recreate_and_record(
     recipes: &Recipes,
     live: &[HostResourceRecord],
 ) -> Result<Vec<Recreated>, WorkerExecutorError> {
-    let made = recipes::recreate(ctx, recipes, live)
+    let handles = live
+        .iter()
+        .map(|record| HandleInfo {
+            instance: record.instance,
+            index: record.handle,
+            table: 0,
+            rep: record.rep,
+            ty: recipes
+                .iter()
+                .find(|recipe| recipe.name() == record.recipe)
+                .expect("the recipe of a live record exists")
+                .resource_type(),
+        })
+        .collect::<Vec<_>>();
+    let made = recipes::recreate(ctx, recipes, live, &handles)
         .await
         .map_err(|miss| WorkerExecutorError::runtime(format!("recreation missed: {miss:?}")))?;
     let captured_of = made
@@ -130,6 +221,7 @@ async fn recreate_and_record(
         })?;
         out.push(Recreated {
             record: record.clone(),
+            rep,
             recreated: HostResourceRecord {
                 instance: record.instance,
                 handle: record.handle,
@@ -153,6 +245,7 @@ struct Observed {
     live: Vec<HostResourceRecord>,
     replayed: Vec<HostResourceRecord>,
     recreated: Vec<Recreated>,
+    views: Vec<NativeViews>,
 }
 
 impl Observed {
@@ -168,8 +261,26 @@ impl Observed {
         self.replayed.iter().find(|record| record.rep == rep)
     }
 
-    /// Checks that every recreated resource records as the replayed one at its place.
+    /// The native view of the replayed resource of `recipe`, the first in the order of the table.
+    fn replayed_view_of(&self, recipe: &str) -> &[String] {
+        &self
+            .views
+            .iter()
+            .find(|view| view.recipe == recipe)
+            .unwrap_or_else(|| panic!("no {recipe} has a native view"))
+            .replayed
+    }
+
+    /// Checks that every recreated resource records as the replayed one at its place, and that
+    /// its getters give what the replayed one gives.
     fn assert_recreated_as_replayed(&self) {
+        for view in &self.views {
+            assert_eq!(
+                view.recreated, view.replayed,
+                "the getters of the recreated {} at {} give what the replayed one gives",
+                view.recipe, view.rep
+            );
+        }
         for recreated in &self.recreated {
             let replayed = self.replayed_at(recreated.record.rep).unwrap_or_else(|| {
                 panic!(
@@ -271,7 +382,8 @@ impl Holder {
                     let ctx = store.data_mut().durable_ctx_mut();
                     let replayed = record_table(ctx, &recipes).await?;
                     let recreated = recreate_and_record(ctx, &recipes, &captured).await?;
-                    let _ = replayed_tx.send((replayed, recreated));
+                    let views = native_views(ctx, &recreated).await;
+                    let _ = replayed_tx.send((replayed, recreated, views));
                     Ok(())
                 })
             },
@@ -281,15 +393,18 @@ impl Holder {
             held,
             "the replayed agent holds the same resources"
         );
-        let (replayed, recreated) =
+        let (replayed, recreated, views) =
             within(PROBE_TIMEOUT, "the replayed records", replayed_rx).await??;
-        self.executor()
-            .check_oplog_is_queryable(&self.worker_id)
+        let oplog = self
+            .executor()
+            .get_oplog(&self.worker_id, OplogIndex::INITIAL)
             .await?;
+        OplogShape::of(&oplog).assert_settled();
         Ok(Observed {
             live,
             replayed,
             recreated,
+            views,
         })
     }
 }
