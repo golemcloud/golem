@@ -23,7 +23,7 @@ use std::time::Duration;
 /// the threads that cached databases keep. It is not a hard limit on open pools: a pool opens
 /// before the cache applies its capacity, and an evicted pool closes only after the operations
 /// that use it complete.
-const MULTI_SQLITE_CACHED_DATABASES: usize = 64;
+pub(crate) const MULTI_SQLITE_CACHED_DATABASES: usize = 64;
 
 /// A cached database becomes eligible for eviction after this duration without access. The cache
 /// sweeps once a minute, so the next sweep evicts the database, up to two minutes after its last

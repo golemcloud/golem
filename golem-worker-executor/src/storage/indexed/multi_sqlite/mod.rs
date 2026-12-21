@@ -1473,4 +1473,24 @@ impl IndexedStorage for MultiSqliteIndexedStorage {
 }
 
 #[cfg(test)]
+impl MultiSqliteIndexedStorage {
+    /// Whether the cache holds the pool of the database of `namespace`.
+    pub(crate) async fn is_cached(&self, namespace: &IndexedStorageNamespace) -> bool {
+        self.root
+            .cache
+            .get(&Self::namespace_to_db(namespace))
+            .await
+            .is_some()
+    }
+
+    /// Removes the pool of the database of `namespace` from the cache, as an idle eviction does.
+    pub(crate) async fn evict_cached(&self, namespace: &IndexedStorageNamespace) {
+        self.root
+            .cache
+            .remove(&Self::namespace_to_db(namespace))
+            .await;
+    }
+}
+
+#[cfg(test)]
 mod tests;
