@@ -395,10 +395,15 @@ fn runtime_image_wit_conversions_keep_the_digest_apart_from_the_wasm_hash() {
     let base = RuntimeImageBase::Link(RuntimeImageLink {
         base: OplogIndex::from_u64(17),
     });
+    let payload = OplogPayload::External {
+        payload_id: golem_common::model::oplog::PayloadId::new(),
+        md5_hash: vec![5; 16],
+        cached: None,
+    };
     let entry = OplogEntry::Snapshot {
         timestamp: Timestamp::now_utc().rounded(),
         state: SnapshotState::RuntimeImage {
-            payload: OplogPayload::Inline(Box::new(b"image bytes".to_vec())),
+            payload: payload.clone(),
             size: 11,
             base: base.clone(),
             binding: Box::new(binding.clone()),
@@ -415,17 +420,18 @@ fn runtime_image_wit_conversions_keep_the_digest_apart_from_the_wasm_hash() {
     let golem_common::model::oplog::OplogEnrichmentEntry::Other(OplogEntry::Snapshot {
         state:
             SnapshotState::RuntimeImage {
+                payload: decoded_payload,
                 size: decoded_size,
                 base: decoded_base,
                 binding: decoded_binding,
                 digest: decoded_digest,
-                ..
             },
         ..
     }) = decoded
     else {
         panic!("expected a runtime image snapshot")
     };
+    assert_eq!(decoded_payload, payload);
     assert_eq!(decoded_size, 11);
     assert_eq!(decoded_base, base);
     assert_eq!(*decoded_binding, binding);
