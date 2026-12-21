@@ -2972,9 +2972,10 @@ async fn snapshot_load_rejects_and_falls_back(
     Ok(())
 }
 
-/// A start that selects a runtime image treats it as a miss: this executor cannot restore an
-/// image, so the restart rejects it without running the guest's load hook, loads the older
-/// application snapshot and replays the suffix.
+/// A start that selects a runtime image of an agent whose snapshots are application snapshots
+/// treats it as a miss: the agent keeps no bases of images, so the restart rejects the image
+/// without running the guest's load hook, loads the older application snapshot and replays the
+/// suffix.
 #[test]
 #[timeout("120s")]
 #[tracing::instrument]
@@ -3027,9 +3028,9 @@ async fn restart_rejects_a_runtime_image_and_falls_back_to_the_application_snaps
         .last()
         .expect("the application snapshot exists");
 
-    // Nothing produces runtime images yet, so the test records one. Its payload is a valid
-    // snapshot of the probe with a value no invocation produced: a start that handed the image
-    // to the guest's load hook would restore that value. A start takes the wallet and the
+    // This agent's snapshots are application snapshots, so the test records an image. Its
+    // payload is a valid snapshot of the probe with a value no invocation produced: a start that
+    // handed the image to the guest's load hook would restore that value. A start takes the wallet and the
     // bootstrap block of the agent from the record it selects, so the image keeps those of the
     // application snapshot.
     let OplogEntry::Snapshot {
@@ -3074,7 +3075,7 @@ async fn restart_rejects_a_runtime_image_and_falls_back_to_the_application_snaps
     let executor = executor.restart(Teardown::Drop).await?;
     let mut events = executor.capture_output(&worker_id).await?;
     executor.resume(&worker_id, false).await?;
-    let fallback = snapshot_recovery_fell_back(&mut events, "is a runtime image").await;
+    let fallback = snapshot_recovery_fell_back(&mut events, "does not restore").await;
     assert_eq!(
         fallback,
         SnapshotFallback {

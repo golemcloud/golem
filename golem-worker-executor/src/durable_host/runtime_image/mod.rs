@@ -15,6 +15,10 @@
 //! Runtime images: an idle agent's component instance captured as its Wasm state, and restored
 //! into a fresh instance in place of the guest's `load-snapshot`.
 
+pub mod agent;
 pub mod codec;
+pub mod memory;
 pub mod pagemap;
 pub(crate) mod recipes;
+pub(crate) mod recovery;
+pub mod state;

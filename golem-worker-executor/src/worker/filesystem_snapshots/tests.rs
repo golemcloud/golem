@@ -1028,6 +1028,7 @@ fn named(name: Option<&FilesystemSnapshotName>) -> String {
 
 impl PeriodicSnapshotHost for ScriptedHost {
     type Stop = &'static str;
+    type Snapshot = RawSnapshotData;
 
     async fn snapshot_guest(&mut self) -> Result<RawSnapshotData, &'static str> {
         self.call("snapshot_guest".to_string());
