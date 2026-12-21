@@ -5,14 +5,14 @@
 ///|
 pub struct WireInput {
   reader : @schema.WireReader
-  fields : Array[Int]
+  fields : Array[Int32]
 }
 
 ///|
 /// Validates the direct wire record envelope used by generated dispatch.
 pub fn decode_wire_input(
   input : @types.SchemaValueTree,
-  arity : Int,
+  arity : Int32,
   context : String,
 ) -> WireInput raise @common.AgentError {
   let reader = @schema.WireReader::new(input)
@@ -39,7 +39,7 @@ pub fn WireInput::finish(self : WireInput) -> Unit raise @common.AgentError {
 ///|
 pub fn[T : @schema.FromWire] decode_wire_param(
   input : WireInput,
-  index : Int,
+  index : Int32,
   context : String,
 ) -> T raise @common.AgentError {
   errdefer input.abort()
@@ -132,7 +132,7 @@ fn decode_input_record(
 #warnings("-unused_async")
 pub async fn decode_invocation_input(
   input : @types.SchemaValueTree,
-  arity : Int,
+  arity : Int32,
   context : String,
 ) -> Array[@model.SchemaValue] raise @common.AgentError {
   let fields = decode_input_record(input, context)
@@ -151,7 +151,7 @@ pub async fn decode_invocation_input(
 /// Owns the direct wire identity record throughout snapshot restoration.
 pub struct SnapshotIdentity {
   reader : @schema.WireReader
-  fields : Array[Int]
+  fields : Array[Int32]
 }
 
 ///|
@@ -180,7 +180,7 @@ pub fn decode_snapshot_identity(
 ///|
 pub fn[T : @schema.FromWire] decode_snapshot_identity_field(
   identity : SnapshotIdentity,
-  index : Int,
+  index : Int32,
 ) -> T raise @common.AgentError {
   match identity.fields.get(index) {
     None =>
@@ -214,7 +214,7 @@ fn SnapshotIdentity::abort(self : SnapshotIdentity) -> Unit {
 /// Decode errors are mapped to `AgentError::InvalidInput`.
 pub fn[T : @schema.FromSchema] decode_param(
   fields : Array[@model.SchemaValue],
-  index : Int,
+  index : Int32,
   context : String,
 ) -> T raise @common.AgentError {
   decode_param_with_resource_drops(
@@ -228,7 +228,7 @@ pub fn[T : @schema.FromSchema] decode_param(
 ///|
 fn[T : @schema.FromSchema] decode_param_with_resource_drops(
   fields : Array[@model.SchemaValue],
-  index : Int,
+  index : Int32,
   context : String,
   drops : @model.SchemaValueResourceDrops,
 ) -> T raise @common.AgentError {

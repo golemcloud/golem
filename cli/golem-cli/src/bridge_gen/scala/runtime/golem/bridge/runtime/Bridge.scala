@@ -36,6 +36,44 @@ object Bridge {
 
   private lazy val httpClient: HttpClient = HttpClient.newHttpClient()
 
+  def createActor(
+    configuration: Configuration,
+    actorTypeName: String,
+    parameters: SchemaValue,
+    phantomId: Option[String],
+    config: List[ActorConfigEntry]
+  ): Future[CreateActorResponse] = createAgent(configuration, actorTypeName, parameters, phantomId, config)
+
+  def invokeActor(
+    resolved: ResolvedActor,
+    methodName: String,
+    methodParameters: SchemaValue,
+    mode: String,
+    scheduleAt: Option[String]
+  ): Future[ActorInvocationResult] = invokeAgent(resolved, methodName, methodParameters, mode, scheduleAt)
+
+  def invokeStreamingActor(
+    resolved: ResolvedActor,
+    methodName: String,
+    methodParameters: () => SchemaValue,
+    constructorCodec: PublicValueCodec.Codec,
+    inputCodec: PublicValueCodec.Codec,
+    outputCodec: Option[PublicValueCodec.Codec],
+    configCodecs: List[(List[String], PublicValueCodec.Codec)]
+  ): Future[ActorInvocationResult] =
+    invokeStreamingAgent(resolved, methodName, methodParameters, constructorCodec, inputCodec, outputCodec, configCodecs)
+
+  def invokeStreamingActorCancelable(
+    resolved: ResolvedActor,
+    methodName: String,
+    methodParameters: () => SchemaValue,
+    constructorCodec: PublicValueCodec.Codec,
+    inputCodec: PublicValueCodec.Codec,
+    outputCodec: Option[PublicValueCodec.Codec],
+    configCodecs: List[(List[String], PublicValueCodec.Codec)]
+  ): (Future[ActorInvocationResult], CancellationToken) =
+    invokeStreamingAgentCancelable(resolved, methodName, methodParameters, constructorCodec, inputCodec, outputCodec, configCodecs)
+
   /** Creates (or gets) an agent and returns its identity. */
   def createAgent(
     configuration: Configuration,

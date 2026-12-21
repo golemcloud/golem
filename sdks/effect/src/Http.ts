@@ -2057,3 +2057,11 @@ const isStringBindableAst = (ast: SchemaAST.AST): boolean => {
   }
   return false
 }
+/** Actor HTTP metadata helpers; wire spellings remain unchanged. @since 1.6.0 @category constructors */
+export {
+  agentType as actorType,
+  agentVersion as actorVersion,
+  withPhantomAgent as withPhantomActor,
+  type AgentHttpInput as ActorHttpInput,
+  validateAgentHttp as validateActorHttp,
+} from "./Http.js"

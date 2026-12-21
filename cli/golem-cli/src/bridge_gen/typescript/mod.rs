@@ -783,6 +783,13 @@ impl TypeScriptBridgeGenerator {
         if self.agent_type.mode == AgentMode::Durable {
             member_naming.reserve("agentId");
         }
+        let method_names: Vec<_> = self
+            .agent_type
+            .methods
+            .iter()
+            .map(|method| member_naming.fresh(self.to_js_ident(&method.name)))
+            .collect();
+        let actor_id_name = member_naming.fresh("actorId");
         writer.write_doc(&self.agent_type.description);
         writer.begin_export_class(class_name);
         writer.declare_field("resolved", "base.RemoteAgentHandle", None);
@@ -810,9 +817,12 @@ impl TypeScriptBridgeGenerator {
             let mut getter = writer.begin_method("get agentId");
             getter.result("string");
             getter.write_line("return this.resolved.agentId;");
+            drop(getter);
+            let mut getter = writer.begin_method(&format!("get {actor_id_name}"));
+            getter.result("string");
+            getter.write_line("return this.agentId;");
         }
-        for method in &self.agent_type.methods {
-            let member_name = member_naming.fresh(self.to_js_ident(&method.name));
+        for (method, member_name) in self.agent_type.methods.iter().zip(method_names) {
             self.generate_guest_remote_method(writer, method, &member_name)?;
         }
         writer.end_export_class();
@@ -1961,6 +1971,21 @@ impl TypeScriptBridgeGenerator {
         writer: &mut TsWriter,
         _class_name: &str,
     ) -> anyhow::Result<()> {
+        let mut names = self.external_member_names();
+        for method_def in &self.agent_type.methods {
+            let name = names.fresh(self.to_js_ident(&method_def.name));
+            self.generate_ts_remote_method(writer, method_def, &name)?;
+        }
+        if self.agent_type.mode == AgentMode::Durable {
+            let actor_id_name = names.fresh("actorId");
+            let mut getter = writer.begin_method(&format!("get {actor_id_name}"));
+            getter.result("base.AgentId");
+            getter.write_line("return this.agentId;");
+        }
+        Ok(())
+    }
+
+    fn external_member_names(&self) -> ParameterNaming {
         let mut names = ParameterNaming::new();
         names.reserve_many([
             "parameters",
@@ -1970,11 +1995,7 @@ impl TypeScriptBridgeGenerator {
             "__getConfig",
             "agentId",
         ]);
-        for method_def in &self.agent_type.methods {
-            let name = names.fresh(self.to_js_ident(&method_def.name));
-            self.generate_ts_remote_method(writer, method_def, &name)?;
-        }
-        Ok(())
+        names
     }
 
     /// Generates a specific remote agent method. Agent methods are exposed the same was as agent-to-agent communication,

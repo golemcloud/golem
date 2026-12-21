@@ -51,6 +51,7 @@ log = { workspace = true }
 mac_address = { workspace = true, features = ["serde"] }
 pgvector = { workspace = true }
 pretty_assertions = { workspace = true, features = [ "unstable" ] }
+prometheus = { workspace = true }
 proptest = { workspace = true }
 prost = { workspace = true }
 prost-types = { workspace = true }

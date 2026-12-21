@@ -478,6 +478,8 @@ export const Props = {
   function: "function",
   targetComponentId: "target-component-id",
   targetAgentType: "target-agent-type",
+  /** Target actor type predicate key. @since 1.6.0 @category models */
+  targetActorType: "target-agent-type",
   dbType: "db-type",
   trapType: "trap-type",
 } as const

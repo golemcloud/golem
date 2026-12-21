@@ -123,6 +123,11 @@ export class ToolCommand {
   readonly annotations?: Common.CommandAnnotations
   private readonly wireGraph?: SchemaGraph
 
+  /** Registered function name. @since 1.6.0 @category models */
+  get functionName() {
+    return this.toolName
+  }
+
   constructor(
     readonly toolName: string,
     node: Common.CommandNode,
@@ -941,3 +946,16 @@ function canonicalDefault(schema: SchemaRef, value: SchemaValue): JsonValue | un
     return undefined
   }
 }
+/** Reflected function models and discovery. @since 1.6.0 @category models */
+export {
+  ToolReflectionError as FunctionReflectionError,
+  type ToolArgument as FunctionArgument,
+  type ReflectedToolFailure as ReflectedFunctionFailure,
+  type StartedToolInvocation as StartedFunctionInvocation,
+  ToolCommand as FunctionCommand,
+  ReflectedToolClient as ReflectedFunctionClient,
+  ToolType as FunctionType,
+  DynamicToolClient as DynamicFunctionClient,
+  getAllToolTypes as getAllFunctionTypes,
+  getToolType as getFunctionType,
+} from "./ToolReflection.js"

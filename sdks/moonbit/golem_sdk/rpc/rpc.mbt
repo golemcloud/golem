@@ -39,6 +39,7 @@ pub(all) struct CancelableScheduledInvocationReceipt {
 /// Converts a typed configuration override carrier into the leaf values sent
 /// when constructing an agent client. The agent code generator implements this
 /// trait for generated `*Override` types.
+#alias(ActorConfigOverrides)
 pub(open) trait AgentConfigOverrides {
   fn typed_values(Self) -> Array[@common.TypedAgentConfigValue] raise @common.AgentError
 }
@@ -147,6 +148,7 @@ pub fn AgentClient::get_phantom_with_config(
 }
 
 ///|
+#alias(get_actor_id)
 pub fn AgentClient::get_agent_id(
   self : AgentClient,
 ) -> String raise @common.AgentError {

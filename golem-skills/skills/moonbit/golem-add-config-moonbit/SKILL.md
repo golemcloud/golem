@@ -42,7 +42,7 @@ pub(all) struct MyAgent {
 }
 
 fn MyAgent::new(config : @config.Config[AppConfig]) -> MyAgent {
-  { config }
+  { config, }
 }
 ```
 

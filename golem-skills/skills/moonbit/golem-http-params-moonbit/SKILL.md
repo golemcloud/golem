@@ -24,7 +24,7 @@ pub(all) struct TaskAgent {
 
 ///|
 fn TaskAgent::new(task_name : String) -> TaskAgent {
-  { task_name }
+  { task_name, }
 }
 
 ///|
@@ -221,11 +221,12 @@ All custom structs and enums used as parameters or return types must be annotate
 
 ```moonbit
 #derive.golem_schema
+#derive(Eq)
 pub(all) enum Priority {
   Low
   Medium
   High
-} derive(Eq)
+}
 
 #derive.golem_schema
 pub(all) struct TaskInfo {

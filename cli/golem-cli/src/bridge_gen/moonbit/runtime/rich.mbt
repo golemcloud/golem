@@ -14,9 +14,10 @@
 
 ///|
 /// The rich `path` kind: a path in the agent's file system.
+#derive(Debug, Eq, Hash)
 pub(all) struct Path {
   value : String
-} derive(Debug, Eq, Hash)
+}
 
 ///|
 pub fn Path::new(value : String) -> Path {
@@ -25,9 +26,10 @@ pub fn Path::new(value : String) -> Path {
 
 ///|
 /// The rich `url` kind.
+#derive(Debug, Eq, Hash)
 pub(all) struct Url {
   value : String
-} derive(Debug, Eq, Hash)
+}
 
 ///|
 pub fn Url::new(value : String) -> Url {
@@ -36,9 +38,10 @@ pub fn Url::new(value : String) -> Url {
 
 ///|
 /// The rich `duration` kind: a signed number of nanoseconds.
+#derive(Debug, Eq, Hash)
 pub(all) struct Duration {
   nanoseconds : Int64
-} derive(Debug, Eq, Hash)
+}
 
 ///|
 pub fn Duration::new(nanoseconds : Int64) -> Duration {
@@ -50,23 +53,24 @@ pub fn Duration::new(nanoseconds : Int64) -> Duration {
 pub(open) trait TextSpec {
   fn type_id() -> String
   fn languages() -> Array[String]
-  fn min_length() -> UInt?
-  fn max_length() -> UInt?
+  fn min_length() -> UInt32?
+  fn max_length() -> UInt32?
   fn regex() -> String?
 }
 
 ///|
 /// The rich `text` kind: a string with an optional BCP-47 language code. The
 /// schema restrictions are checked when the value is encoded or decoded.
+#derive(Debug, Eq)
 #warnings("-unused_type_variable")
 pub struct Text[S] {
   value : String
   language : String?
-} derive(Debug, Eq)
+}
 
 ///|
 pub fn[S] Text::new(value : String, language? : String) -> Text[S] {
-  { value, language }
+  { value, language, }
 }
 
 ///|
@@ -91,17 +95,18 @@ pub(open) trait QuantityUnit {
 /// The rich `quantity` kind: the fixed-point value `mantissa * 10^-scale` in
 /// `unit`. The unit is one of the allowed suffixes of `U`, or its base unit
 /// when `U` allows no suffix.
+#derive(Debug, Eq)
 #warnings("-unused_type_variable")
 pub struct Quantity[U] {
   mantissa : Int64
-  scale : Int
+  scale : Int32
   unit : String
-} derive(Debug, Eq)
+}
 
 ///|
 pub fn[U : QuantityUnit] Quantity::new(
   mantissa : Int64,
-  scale : Int,
+  scale : Int32,
   unit : String,
 ) -> Quantity[U] raise BridgeError {
   let suffixes = U::allowed_suffixes()
@@ -115,7 +120,7 @@ pub fn[U : QuantityUnit] Quantity::new(
       "Quantity unit `\{unit}` is not allowed for \{U::base_unit()}",
     )
   }
-  { mantissa, scale, unit }
+  { mantissa, scale, unit, }
 }
 
 ///|
@@ -127,7 +132,7 @@ pub fn as_text(v : SchemaValue) -> (String, String?) raise {
 }
 
 ///|
-pub fn as_quantity(v : SchemaValue) -> (Int64, Int, String) raise {
+pub fn as_quantity(v : SchemaValue) -> (Int64, Int32, String) raise {
   match v {
     QuantityValue(mantissa, scale, unit) => (mantissa, scale, unit)
     o => mismatch("quantity", o)

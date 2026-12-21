@@ -51,6 +51,8 @@ fn param_type_contains_agent_stream(
     Parameterized(name, params) =>
       name == "AgentStream" ||
       name == "@schema.AgentStream" ||
+      name == "ActorStream" ||
+      name == "@schema.ActorStream" ||
       params
       .iter()
       .any(fn(param) {
@@ -177,9 +179,9 @@ fn rename_scope_card_param(
 /// Generates typed RPC client stubs for all agents.
 pub fn generate_client_code(
   agents : Array[AgentInfo],
-  value_types? : Array[ValueTypeInfo] = [],
-  config_types? : Array[ConfigTypeInfo] = [],
-  agent_package? : String = "",
+  value_types~ : Array[ValueTypeInfo] = [],
+  config_types~ : Array[ConfigTypeInfo] = [],
+  agent_package~ : String = "",
 ) -> @list.List[@syntax.Impl] raise AgentParseError {
   let value_types_by_name : Map[String, ValueTypeInfo] = Map([])
   for value_type in value_types {
@@ -274,6 +276,21 @@ fn emit_client(
     buf.write_string("///|\n")
     buf.write_string(
       "pub fn \{client}::get_agent_id(self : \{client}) -> String raise @common.AgentError {\n  self.client.get_agent_id()\n}\n\n",
+    )
+    let mut actor_id = "get_actor_id"
+    let mut suffix = 2
+    while agent.methods.any(meth => {
+            meth.name == actor_id ||
+            "trigger_" + meth.name == actor_id ||
+            "schedule_" + meth.name == actor_id ||
+            "schedule_cancelable_" + meth.name == actor_id
+          }) {
+      actor_id = "get_actor_id_\{suffix}"
+      suffix += 1
+    }
+    buf.write_string("///|\n")
+    buf.write_string(
+      "pub fn \{client}::\{actor_id}(self : \{client}) -> String raise @common.AgentError {\n  self.get_agent_id()\n}\n\n",
     )
     // phantom_id
     buf.write_string("///|\n")

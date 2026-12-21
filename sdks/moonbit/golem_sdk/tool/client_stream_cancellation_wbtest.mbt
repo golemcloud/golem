@@ -22,28 +22,28 @@ fn run_tool_client_stream_async(body : async () -> Unit) -> Unit raise {
 extern "wasm" fn reset_tool_client_resource_drop_counts() = "golem:test" "reset-resource-drop-counts"
 
 ///|
-extern "wasm" fn tool_client_resource_drop_count(kind : Int) -> Int = "golem:test" "resource-drop-count"
+extern "wasm" fn tool_client_resource_drop_count(kind : Int32) -> Int32 = "golem:test" "resource-drop-count"
 
 ///|
-extern "wasm" fn set_tool_client_stream_host_mode(mode : Int) = "golem:test" "set-schema-value-stream-host-mode"
+extern "wasm" fn set_tool_client_stream_host_mode(mode : Int32) = "golem:test" "set-schema-value-stream-host-mode"
 
 ///|
-extern "wasm" fn set_tool_client_host_mode(mode : Int) = "golem:test" "set-tool-host-mode"
+extern "wasm" fn set_tool_client_host_mode(mode : Int32) = "golem:test" "set-tool-host-mode"
 
 ///|
-extern "wasm" fn settle_tool_client_result() -> Int = "golem:test" "settle-tool-result"
+extern "wasm" fn settle_tool_client_result() -> Int32 = "golem:test" "settle-tool-result"
 
 ///|
 #owned(bytes)
-extern "wasm" fn tool_client_bytes_pointer(bytes : Bytes) -> Int =
+extern "wasm" fn tool_client_bytes_pointer(bytes : Bytes) -> Int32 =
   #|(func (param i32) (result i32) local.get 0)
 
 ///|
 extern "wasm" fn set_tool_client_result_node(
-  pointer : Int,
-  types : Int,
-  defs : Int,
-  name : Int,
+  pointer : Int32,
+  types : Int32,
+  defs : Int32,
+  name : Int32,
 ) = "golem:test" "tool-result-node"
 
 ///|
@@ -79,7 +79,8 @@ fn start_output_invocation(
 }
 
 ///|
-priv suberror UnknownCollectedFailure derive(Debug)
+#derive(Debug)
+priv suberror UnknownCollectedFailure
 
 ///|
 test "collection maps unknown channel errors without hiding sibling outcomes" {
@@ -160,7 +161,7 @@ test "client input encoding preserves cancellation and drops input and stdin" {
     set_tool_client_stream_host_mode(3)
     defer set_tool_client_stream_host_mode(0)
     let captured = @types.Secret::Secret(150)
-    let input_stream : @schema.AgentStream[Int] = @schema.AgentStream::produce(
+    let input_stream : @schema.AgentStream[Int32] = @schema.AgentStream::produce(
       async fn(writer) {
         input_producer_started[0] = true
         captured.drop()

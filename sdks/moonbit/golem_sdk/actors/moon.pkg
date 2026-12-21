@@ -1,0 +1,5 @@
+import {
+  "golemcloud/golem_sdk/agents",
+}
+
+supported_targets = "+wasm"

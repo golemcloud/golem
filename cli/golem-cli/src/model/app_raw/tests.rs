@@ -371,6 +371,7 @@ fn arb_external_command_model() -> BoxedStrategy<ExternalCommand> {
     (
         arb_ident(),
         arb_opt(arb_ident()),
+        arb_opt(arb_ident()),
         arb_string_index_map_model(),
         prop::collection::vec(arb_ident(), 0..=2),
         prop::collection::vec(arb_ident(), 0..=2),
@@ -378,14 +379,17 @@ fn arb_external_command_model() -> BoxedStrategy<ExternalCommand> {
         prop::collection::vec(arb_ident(), 0..=2),
     )
         .prop_map(
-            |(command, dir, env, rmdirs, mkdirs, sources, targets)| ExternalCommand {
-                command,
-                dir,
-                env,
-                rmdirs,
-                mkdirs,
-                sources,
-                targets,
+            |(command, dir, moonbit_artifact, env, rmdirs, mkdirs, sources, targets)| {
+                ExternalCommand {
+                    command,
+                    moonbit_artifact,
+                    dir,
+                    env,
+                    rmdirs,
+                    mkdirs,
+                    sources,
+                    targets,
+                }
             },
         )
         .boxed()

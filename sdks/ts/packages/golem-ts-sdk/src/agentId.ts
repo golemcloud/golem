@@ -16,7 +16,7 @@ import { makeAgentId, parseAgentId } from 'golem:agent/host@2.0.0';
 import { Uuid } from './uuid';
 import { Uuid as RawUuid, type SchemaValueTree } from 'golem:core/types@2.0.0';
 import { SchemaValue, schemaValueFromWit, schemaValueToWit } from './internal/schema-model';
-import { DynamicAgentClient, type DynamicAgentClientSurface } from './dynamicClient';
+import { DynamicAgentClient, type DynamicAgentClientView } from './dynamicClient';
 import type { ScopeCard } from './host/permissions';
 
 /** @internal Protocol implemented by typed client definitions and reflected agent types. */
@@ -136,7 +136,7 @@ export class ParsedAgentId {
   }
 
   /** Invoke this identity with schema values and no discovery or typed client definition. */
-  dynamicClient(): DynamicAgentClientSurface {
+  dynamicClient(): DynamicAgentClientView {
     return new DynamicAgentClient(this);
   }
 }

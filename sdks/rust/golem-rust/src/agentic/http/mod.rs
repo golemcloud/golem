@@ -15,6 +15,7 @@
 pub use endpoint::*;
 pub use mount::*;
 pub use router::*;
+pub use validations::validate_wire_agent_http as validate_wire_actor_http;
 pub use validations::*;
 
 mod endpoint;

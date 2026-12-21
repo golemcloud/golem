@@ -100,3 +100,5 @@ export const PrincipalSchema: PrincipalInputSchema = Schema.declare(
 export class Principal extends Context.Service<Principal, AgentCommon.Principal>()(
   "effect-golem/Principal",
 ) {}
+/** Actor caller principal; retains the agent discriminant. @since 1.6.0 @category models */
+export type { AgentPrincipal as ActorPrincipal } from "./Principal.js"

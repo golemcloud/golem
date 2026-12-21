@@ -36,6 +36,9 @@ final case class RemoteAgentClient(
   metadata: RegisteredAgentType,
   rpc: RpcInvoker
 ) {
+  def actorId: String       = agentId
+  def actorTypeName: String = agentTypeName
+
   def invokeAndAwait(
     functionName: String,
     input: JsSchemaValueTree,

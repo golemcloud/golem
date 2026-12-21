@@ -745,7 +745,18 @@ fn validate_universal_function(item_fn: &ItemFn) -> syn::Result<()> {
 }
 
 fn type_is_ident(ty: &Type, expected: &str) -> bool {
-    matches!(ty, Type::Path(path) if path.qself.is_none() && path.path.segments.last().is_some_and(|segment| segment.ident == expected && matches!(segment.arguments, PathArguments::None)))
+    matches!(ty, Type::Path(path) if path.qself.is_none() && path.path.segments.last().is_some_and(|segment| sdk_ident_matches(&segment.ident, expected) && matches!(segment.arguments, PathArguments::None)))
+}
+
+fn sdk_ident_matches(ident: &syn::Ident, expected: &str) -> bool {
+    ident == expected
+        || matches!(
+            (expected, ident.to_string().as_str()),
+            ("Tool", "Function")
+                | ("UnderlyingTool", "UnderlyingFunction")
+                | ("ToolInvokeError", "FunctionInvokeError")
+                | ("RawCustomToolError", "RawCustomFunctionError")
+        )
 }
 
 fn type_is_container(
@@ -759,7 +770,7 @@ fn type_is_container(
     let Some(segment) = path.path.segments.last() else {
         return false;
     };
-    if segment.ident != expected {
+    if !sdk_ident_matches(&segment.ident, expected) {
         return false;
     }
     let PathArguments::AngleBracketed(arguments) = &segment.arguments else {
@@ -1162,6 +1173,29 @@ mod tests {
                 .to_string()
                 .contains("unknown #[universal_tool_middleware] key `constructor`")
         );
+    }
+
+    #[test]
+    fn universal_function_middleware_accepts_mixed_sdk_type_spellings() {
+        for metadata in ["Tool", "Function"] {
+            for underlying in ["UnderlyingTool", "UnderlyingFunction"] {
+                for error in ["ToolInvokeError", "FunctionInvokeError"] {
+                    for payload in ["RawCustomToolError", "RawCustomFunctionError"] {
+                        let source = universal_function(true, false)
+                            .to_string()
+                            .replace("ToolInvokeError", error)
+                            .replace("RawCustomToolError", payload)
+                            .replace("UnderlyingTool", underlying)
+                            .replace(
+                                "tool_metadata : Tool",
+                                &format!("tool_metadata : {metadata}"),
+                            );
+                        let item: ItemFn = syn::parse_str(&source).unwrap();
+                        validate_universal_function(&item).unwrap();
+                    }
+                }
+            }
+        }
     }
 
     fn universal_function(is_async: bool, generic: bool) -> TokenStream2 {

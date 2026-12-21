@@ -57,7 +57,7 @@ Available template variables:
 - `componentDir`: the absolute effective component directory, including its `dir` override.
 - `componentDirRel`: the component directory relative to the application root, with `/` separators; empty for the root or a component outside it.
 - `cargoTarget`: the Cargo target directory, resolved lazily using the application root in Cargo workspace mode, or the component directory otherwise.
-- `moonbitBuildPackagePath`: the artifact path below `_build/wasm/<profile>/build/`. For a root package it is `<application-name>.wasm` (the part of the component name before `:`); for a subpackage it is `<componentDirRel>/<last-directory-segment>.wasm`.
+- `moonbitBuildPackagePath`: the stable suffix for Golem's staged MoonBit artifact below `_build/wasm/<profile>/staged/`. For a root package it is `<application-name>.wasm` (the part of the component name before `:`); for a subpackage it is `<componentDirRel>/<last-directory-segment>.wasm`. It does not locate Moon's compiler output, whose path depends on the effective workspace and module name.
 
 Available naming related string transforming functions:
 
@@ -79,6 +79,27 @@ Available naming related string transforming functions:
   ```
   { /* @formatter:on */}
 </Example>
+
+### MoonBit artifact staging
+
+After code generation, use `moon build --output-json` to select the component package and report its compiler artifact. Set `moonbitArtifact` to copy that artifact to a stable path for the next build step. The command must succeed and report exactly one absolute Wasm artifact path. An unchanged artifact keeps its staged timestamp, so later steps can use their normal up-to-date checks.
+
+For example, these build steps in a component template stage the debug artifact, then embed its WIT metadata:
+
+<Example>
+  { /* @formatter:off */ }
+  ```yaml
+  build:
+    - command: moon build --output-json --target wasm --target-dir "{{ appRootDir }}/_build" "{{ componentDir }}"
+      dir: "{{ appRootDir }}"
+      moonbitArtifact: "{{ appRootDir }}/_build/wasm/debug/staged/{{ moonbitBuildPackagePath }}"
+    - command: wasm-tools component embed "{{ appRootDir }}/wit" "{{ appRootDir }}/_build/wasm/debug/staged/{{ moonbitBuildPackagePath }}" --world agent-guest --encoding utf16 --output "{{ appRootDir }}/_build/wasm/debug/{{ componentName | to_snake_case }}.embed.wasm"
+      dir: "{{ appRootDir }}"
+  ```
+  { /* @formatter:on */}
+</Example>
+
+The example assumes the component's WIT world is in `wit/` at the application root. For a release build, add `--release` to `moon build` and replace `debug` with `release` in the staged and embedded paths. Use the staged path as the input to later commands, including when a workspace overrides dependencies or `MOON_WORK=off` disables the workspace.
 
 ## Component-implemented tools
 
@@ -1414,6 +1435,12 @@ For registry-backed tools, the generator reads only the release's safe tool defi
   >
     ***Required external command*** that will be used as a build step for creating
     <FieldLink path="components.<component-name>.componentWasm"/>.
+  </Field>
+
+  <Field meta={{
+    path: "components.<component-name>.build[*].moonbitArtifact",
+  }}>
+    ***Optional output path*** for the single Wasm artifact reported by `moon build --output-json`. Relative paths resolve against the command's `dir`. Golem creates the destination directory and copies the artifact only after a successful build. The staged file is also a build target for up-to-date checks and cleanup.
   </Field>
 
   <Field meta={{

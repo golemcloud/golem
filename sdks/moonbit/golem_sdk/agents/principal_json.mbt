@@ -1,8 +1,9 @@
 ///|
 /// Error type for JSON codec operations on Principal and related types.
+#derive(Debug)
 pub suberror JsonCodecError {
   JsonCodecError(String)
-} derive(Debug)
+}
 
 ///|
 fn uuid_to_json_string(uuid : @types.Uuid) -> String {

@@ -20,7 +20,7 @@ struct PollerAgent {
 }
 
 fn PollerAgent::new(name : String) -> PollerAgent {
-  { name }
+  { name, }
 }
 
 /// Kicks off the first poll

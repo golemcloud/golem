@@ -245,6 +245,7 @@ object ToolType {
 }
 
 final class ReflectedToolClient private[reflection] (val tool: ToolType) {
+  def function: ToolType                                                  = tool
   def command(path: List[String]): Either[GolemReflectError, ToolCommand] = tool.command(path)
 }
 
@@ -299,6 +300,8 @@ final class ToolCommand private[reflection] (
   val inputSchema: SchemaRef,
   private val wireInput: SchemaGraph
 ) {
+  def function: ToolType = tool
+
   private implicit val ec: ExecutionContext = ToolInvokerRuntime.executionContext
 
   val result: Option[SchemaRef]                 = body.flatMap(_.result).map(spec => tool.resultSchema(spec.tpe))
@@ -534,6 +537,7 @@ final case class ReflectedToolJsonInvocation(
 
 /** Fully dynamic tool calls accept only caller-packed values. */
 final class DynamicToolClient(val toolName: String) {
+  def functionName: String                  = toolName
   private implicit val ec: ExecutionContext = ToolInvokerRuntime.executionContext
 
   private def mapFailure(failure: ToolRpcFailure): ToolError[NamedToolError] = failure match {

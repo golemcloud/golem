@@ -1346,7 +1346,7 @@ fn is_principal_type_for_sdk(ty: &Type, sdk: &Path) -> bool {
     let sdk_root = sdk_root.ident.to_string();
     matches!(
         segments.as_slice(),
-        [root, "agentic" | "tool", "Principal"] if *root == sdk_root
+        [root, "agentic" | "tool" | "actor" | "function", "Principal"] if *root == sdk_root
     ) || matches!(
         segments.as_slice(),
         [root, "golem_agentic", "golem", "agent", "common", "Principal"] if *root == sdk_root

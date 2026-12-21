@@ -1035,9 +1035,8 @@ async fn moonbit_component_build_waits_for_independently_buildable_agent_provide
     let producer_wasm = producer_wasm.to_str().unwrap();
     let producer_final_wasm = ctx.cwd_path_join("producer/producer-final.wasm");
     let consumer_final_wasm = ctx.cwd_path_join("consumer/consumer-final.wasm");
-    let guest_bridge_manifest = ctx.cwd_path_join(
-        "golem-temp/bridge-sdk/moonbit/internal/bar-agent-guest-client/moon.mod.json",
-    );
+    let guest_bridge_manifest =
+        ctx.cwd_path_join("golem-temp/bridge-sdk/moonbit/internal/bar-agent-guest-client/moon.mod");
     let guest_bridge_dir = guest_bridge_manifest.parent().unwrap();
 
     let producer_final_wasm_hash =
@@ -1073,40 +1072,41 @@ async fn moonbit_component_build_waits_for_independently_buildable_agent_provide
     fs::create_dir_all(ctx.cwd_path_join("producer")).unwrap();
     fs::create_dir_all(ctx.cwd_path_join("consumer")).unwrap();
     fs::write_str(
-        ctx.cwd_path_join("moon.mod.json"),
-        serde_json::to_string_pretty(&serde_json::json!({
-            "name": "moonbit-guest-bridge-order",
-            "version": "0.0.1",
-            "deps": {
-                "bar-agent-guest-client": {
-                    "path": guest_bridge_dir,
-                },
-            },
-            "preferred-target": "wasm",
-        }))
-        .unwrap(),
+        ctx.cwd_path_join("moon.mod"),
+        "name = \"moonbit-guest-bridge-order\"\nversion = \"0.0.1\"\npreferred_target = \"wasm\"\nimport {\n  \"bar-agent-guest-client@0.0.1\",\n}\n",
     )
     .unwrap();
     fs::write_str(
-        ctx.cwd_path_join("producer/moon.mod.json"),
+        ctx.cwd_path_join("moon.work"),
+        format!(
+            "members = {}\n",
+            serde_json::to_string(&[".", guest_bridge_dir.to_str().unwrap()]).unwrap()
+        ),
+    )
+    .unwrap();
+    fs::write_str(
+        ctx.cwd_path_join("producer/moon.mod"),
         indoc! {r#"
-            {
-              "name": "moonbit-guest-bridge-provider",
-              "version": "0.0.1",
-              "preferred-target": "wasm"
-            }
+            name = "moonbit-guest-bridge-provider"
+            version = "0.0.1"
+            preferred_target = "wasm"
         "#},
     )
     .unwrap();
     fs::write_str(
         ctx.cwd_path_join("producer/moon.pkg"),
-        "options(\"is-main\": true)\n",
+        "pkgtype(kind: \"executable\")\n",
     )
     .unwrap();
     fs::write_str(ctx.cwd_path_join("producer/main.mbt"), "fn main {}\n").unwrap();
     fs::write_str(
+        ctx.cwd_path_join("producer/moon.work"),
+        "members = [\".\"]\n",
+    )
+    .unwrap();
+    fs::write_str(
         ctx.cwd_path_join("consumer/moon.pkg"),
-        "options(\"is-main\": true)\n",
+        "pkgtype(kind: \"executable\")\n",
     )
     .unwrap();
     fs::write_str(ctx.cwd_path_join("consumer/main.mbt"), "fn main {}\n").unwrap();
@@ -1161,6 +1161,161 @@ async fn moonbit_component_build_waits_for_independently_buildable_agent_provide
     assert!(guest_bridge_manifest.exists());
 }
 
+#[test]
+#[timeout("2m")]
+async fn moonbit_artifact_follows_effective_workspace(_tracing: &Tracing) {
+    for (workspace, disabled, package) in [
+        (true, false, "nested/component"),
+        (true, true, "nested/component"),
+        (false, false, "nested/component"),
+        (true, false, "."),
+    ] {
+        let mut ctx = TestContext::new();
+        ctx.add_env_var("MOON_WORK", if disabled { "off" } else { "" });
+        fs::write_str(
+            ctx.cwd_path_join("moon.mod"),
+            "name = \"sample/actual-module\" // project name\nversion = \"0.0.1\"\n",
+        )
+        .unwrap();
+        if workspace {
+            fs::write_str(
+                ctx.cwd_path_join("moon.work"),
+                "members = [\".\", \"dep\"]\n",
+            )
+            .unwrap();
+            fs::create_dir_all(ctx.cwd_path_join("dep")).unwrap();
+            fs::write_str(
+                ctx.cwd_path_join("dep/moon.mod"),
+                "name = \"sample/dependency\"\nversion = \"0.0.1\"\n",
+            )
+            .unwrap();
+        }
+        let package_dir = ctx.cwd_path_join(package);
+        fs::create_dir_all(&package_dir).unwrap();
+        fs::write_str(
+            package_dir.join("moon.pkg"),
+            "pkgtype(kind: \"foreign_library\")\n",
+        )
+        .unwrap();
+        fs::write_str(
+            package_dir.join("value.mbt"),
+            "pub fn answer() -> Int { 137 }\n",
+        )
+        .unwrap();
+        fs::write_str(ctx.cwd_path_join("golem.yaml"), formatdoc! {r#"
+            manifestVersion: {version}
+            app: artifact-staging
+            environments:
+              local:
+                server: local
+            components:
+              different:component:
+                dir: "{package}"
+                componentWasm: unused.wasm
+                customCommands:
+                  debug-artifact:
+                    - command: moon build --output-json --target wasm --target-dir "{root}/_build" "{component}"
+                      dir: "{root}"
+                      moonbitArtifact: "{root}/staged/debug.wasm"
+                  release-artifact:
+                    - command: moon build --output-json --target wasm --release --target-dir "{root}/_build" "{component}"
+                      dir: "{root}"
+                      moonbitArtifact: "{root}/staged/release.wasm"
+        "#, version = versions::sdk::MANIFEST, root = fs::path_to_unix_str(&ctx.cwd_path_join("")).unwrap(), component = fs::path_to_unix_str(&package_dir).unwrap()}).unwrap();
+        for profile in ["debug", "release"] {
+            let command = format!("{profile}-artifact");
+            let output = ctx.cli(["exec", &command]).await;
+            assert!(output.success_or_dump());
+            let prefix = if workspace && !disabled {
+                "sample/actual-module/"
+            } else {
+                ""
+            };
+            let suffix = if package == "." {
+                "actual-module.wasm"
+            } else {
+                "nested/component/component.wasm"
+            };
+            let source = ctx.cwd_path_join(format!("_build/wasm/{profile}/build/{prefix}{suffix}"));
+            let staged = ctx.cwd_path_join(format!("staged/{profile}.wasm"));
+            let expected = std::fs::read(source).unwrap();
+            assert!(expected.starts_with(b"\0asm"));
+            assert_eq!(std::fs::read(&staged).unwrap(), expected);
+            let modified = std::fs::metadata(&staged).unwrap().modified().unwrap();
+            let output = ctx.cli(["exec", &command]).await;
+            assert!(output.success_or_dump());
+            assert_eq!(
+                std::fs::metadata(&staged).unwrap().modified().unwrap(),
+                modified
+            );
+            std::fs::remove_file(&staged).unwrap();
+            let output = ctx.cli(["exec", &command]).await;
+            assert!(output.success_or_dump());
+            assert_eq!(std::fs::read(&staged).unwrap(), expected);
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+async fn moonbit_artifact_rejects_invalid_builds(_tracing: &Tracing) {
+    for scenario in ["missing", "multiple", "malformed", "failed", "success"] {
+        let ctx = TestContext::new();
+        fs::write_str(ctx.cwd_path_join("reported.wasm"), "new artifact").unwrap();
+        fs::write_str(ctx.cwd_path_join("staged.wasm"), "stale artifact").unwrap();
+        let artifact = serde_json::json!({"$message_type": "artifact", "path": ctx.cwd_path_join("reported.wasm")}).to_string();
+        let messages = match scenario {
+            "missing" => String::new(),
+            "multiple" => format!("{artifact}\n{artifact}\n"),
+            "malformed" => "not json\n".to_string(),
+            _ => format!("{artifact}\n"),
+        };
+        fs::write_str(ctx.cwd_path_join("messages.jsonl"), messages).unwrap();
+        fs::write_str(
+            ctx.cwd_path_join("build.sh"),
+            format!(
+                "cat messages.jsonl\nexit {}\n",
+                if scenario == "failed" { 7 } else { 0 }
+            ),
+        )
+        .unwrap();
+        fs::write_str(
+            ctx.cwd_path_join("golem.yaml"),
+            formatdoc! {r#"
+            manifestVersion: {version}
+            app: artifact-validation
+            environments:
+              local:
+                server: local
+            customCommands:
+              verify:
+                - command: sh build.sh
+                  moonbitArtifact: staged.wasm
+                - command: touch consumed
+        "#, version = versions::sdk::MANIFEST},
+        )
+        .unwrap();
+        let output = ctx.cli(["exec", "verify"]).await;
+        assert_eq!(
+            output.success(),
+            scenario == "success",
+            "scenario: {scenario}"
+        );
+        assert_eq!(
+            ctx.cwd_path_join("consumed").exists(),
+            scenario == "success"
+        );
+        assert_eq!(
+            std::fs::read_to_string(ctx.cwd_path_join("staged.wasm")).unwrap(),
+            if scenario == "success" {
+                "new artifact"
+            } else {
+                "stale artifact"
+            }
+        );
+    }
+}
+
 #[cfg(unix)]
 #[test]
 async fn moon_dependency_preparation_is_cached_per_module_root(_tracing: &Tracing) {
@@ -1177,13 +1332,18 @@ async fn moon_dependency_preparation_is_cached_per_module_root(_tracing: &Tracin
             set -eu
             case "${1:-}" in
               update)
+                test ! -f registry-index
+                : > registry-index
                 ;;
-              install)
+              tree)
+                test -f registry-index
+                test ! -f preparation-forbidden
                 mkdir -p .mooncakes
                 : > .mooncakes/prepared
                 ;;
               build)
                 test -f .mooncakes/prepared
+                : > "build-ran${2:-}"
                 ;;
               *)
                 exit 2
@@ -1202,22 +1362,17 @@ async fn moon_dependency_preparation_is_cached_per_module_root(_tracing: &Tracin
         ),
     );
 
-    let moon_mod_json = indoc! {r#"
-        {
-          "name": "identical-module",
-          "version": "0.0.1",
-          "preferred-target": "wasm"
-        }
+    let moon_mod = indoc! {r#"
+        name = "identical-module"
+        version = "0.0.1"
+        preferred_target = "wasm"
     "#};
     for module in ["a", "b"] {
         fs::create_dir_all(ctx.cwd_path_join(module)).unwrap();
-        fs::write_str(
-            ctx.cwd_path_join(format!("{module}/moon.mod.json")),
-            moon_mod_json,
-        )
-        .unwrap();
+        fs::write_str(ctx.cwd_path_join(format!("{module}/moon.mod")), moon_mod).unwrap();
     }
     fs::create_dir_all(ctx.cwd_path_join("b/.mooncakes")).unwrap();
+    fs::write_str(ctx.cwd_path_join("b/registry-index"), "cached index").unwrap();
 
     fs::write_str(
         ctx.cwd_path_join("golem.yaml"),
@@ -1237,6 +1392,8 @@ async fn moon_dependency_preparation_is_cached_per_module_root(_tracing: &Tracin
                 customCommands:
                   verify-module-preparation:
                     - command: moon build
+                  verify-cached-preparation:
+                    - command: moon build --release
 
               app:b:
                 dir: b
@@ -1244,6 +1401,8 @@ async fn moon_dependency_preparation_is_cached_per_module_root(_tracing: &Tracin
                 customCommands:
                   verify-module-preparation:
                     - command: moon build
+                  verify-cached-preparation:
+                    - command: moon build --release
         "#, MANIFEST_VERSION = versions::sdk::MANIFEST},
     )
     .unwrap();
@@ -1252,6 +1411,22 @@ async fn moon_dependency_preparation_is_cached_per_module_root(_tracing: &Tracin
     assert!(outputs.success_or_dump());
     assert!(ctx.cwd_path_join("a/.mooncakes/prepared").exists());
     assert!(ctx.cwd_path_join("b/.mooncakes/prepared").exists());
+
+    for module in ["a", "b"] {
+        fs::write_str(
+            ctx.cwd_path_join(format!("{module}/preparation-forbidden")),
+            "",
+        )
+        .unwrap();
+    }
+    let outputs = ctx.cli(["exec", "verify-cached-preparation"]).await;
+    assert!(outputs.success_or_dump());
+    for module in ["a", "b"] {
+        assert!(
+            ctx.cwd_path_join(format!("{module}/build-ran--release"))
+                .exists()
+        );
+    }
 }
 
 #[cfg(unix)]
@@ -1270,8 +1445,10 @@ async fn moon_dependency_preparation_uses_physical_ancestor_for_parent_dir(_trac
             set -eu
             case "${1:-}" in
               update)
+                : > registry-index
                 ;;
-              install)
+              tree)
+                test -f registry-index
                 mkdir -p .mooncakes
                 : > .mooncakes/prepared
                 ;;
@@ -1295,20 +1472,14 @@ async fn moon_dependency_preparation_uses_physical_ancestor_for_parent_dir(_trac
         ),
     );
 
-    let moon_mod_json = indoc! {r#"
-        {
-          "name": "module",
-          "version": "0.0.1",
-          "preferred-target": "wasm"
-        }
+    let moon_mod = indoc! {r#"
+        name = "module"
+        version = "0.0.1"
+        preferred_target = "wasm"
     "#};
-    fs::write_str(ctx.cwd_path_join("moon.mod.json"), moon_mod_json).unwrap();
+    fs::write_str(ctx.cwd_path_join("moon.mod"), moon_mod).unwrap();
     fs::create_dir_all(ctx.cwd_path_join("component/nested")).unwrap();
-    fs::write_str(
-        ctx.cwd_path_join("component/nested/moon.mod.json"),
-        moon_mod_json,
-    )
-    .unwrap();
+    fs::write_str(ctx.cwd_path_join("component/nested/moon.mod"), moon_mod).unwrap();
     fs::write_str(
         ctx.cwd_path_join("golem.yaml"),
         formatdoc! {r#"

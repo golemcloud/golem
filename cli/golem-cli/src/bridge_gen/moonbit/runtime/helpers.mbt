@@ -19,7 +19,9 @@
 
 ///|
 fn[T] mismatch(expected : String, got : SchemaValue) -> T raise {
-  raise BridgeError("Expected a \{expected} value, got \{@debug.to_string(got)}")
+  raise BridgeError(
+    "Expected a \{expected} value, got \{@debug.to_string(got)}",
+  )
 }
 
 ///|
@@ -31,7 +33,7 @@ pub fn as_bool(v : SchemaValue) -> Bool raise {
 }
 
 ///|
-pub fn as_s8(v : SchemaValue) -> Int raise {
+pub fn as_s8(v : SchemaValue) -> Int32 raise {
   match v {
     S8Value(x) => {
       if x < -128 || x > 127 {
@@ -57,7 +59,7 @@ pub fn as_s16(v : SchemaValue) -> Int16 raise {
 }
 
 ///|
-pub fn as_s32(v : SchemaValue) -> Int raise {
+pub fn as_s32(v : SchemaValue) -> Int32 raise {
   match v {
     S32Value(x) => x
     o => mismatch("s32", o)
@@ -94,7 +96,7 @@ pub fn as_u16(v : SchemaValue) -> UInt16 raise {
 }
 
 ///|
-pub fn as_u32(v : SchemaValue) -> UInt raise {
+pub fn as_u32(v : SchemaValue) -> UInt32 raise {
   match v {
     U32Value(x) => x
     o => mismatch("u32", o)
@@ -190,7 +192,7 @@ pub fn as_record(v : SchemaValue) -> Array[SchemaValue] raise {
 }
 
 ///|
-pub fn as_variant(v : SchemaValue) -> (Int, SchemaValue?) raise {
+pub fn as_variant(v : SchemaValue) -> (Int32, SchemaValue?) raise {
   match v {
     VariantValue(case_index, payload) => (case_index, payload)
     o => mismatch("variant", o)
@@ -198,7 +200,7 @@ pub fn as_variant(v : SchemaValue) -> (Int, SchemaValue?) raise {
 }
 
 ///|
-pub fn as_enum(v : SchemaValue) -> Int raise {
+pub fn as_enum(v : SchemaValue) -> Int32 raise {
   match v {
     EnumValue(case_index) => case_index
     o => mismatch("enum", o)
@@ -272,7 +274,7 @@ pub fn as_union(v : SchemaValue) -> (String, SchemaValue) raise {
 ///|
 /// Reads the payload of a non-unit variant case, raising if it is absent.
 pub fn variant_payload(
-  case_index : Int,
+  case_index : Int32,
   payload : SchemaValue?,
 ) -> SchemaValue raise {
   match payload {

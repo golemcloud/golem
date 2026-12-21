@@ -168,11 +168,41 @@ impl GoToolBridgeGenerator {
         ));
         writer.blank();
 
+        let (function, function_marker) = self.function_names();
+        writer.line(format!("type {function_marker} = {marker}"));
+        writer.blank();
+        writer.line(format!("var {function} = {TOOL_VAR}"));
+        writer.blank();
+
         for error in &self.names.errors {
             self.write_error(error, &mut writer)?;
         }
         self.write_node(0, &mut writer)?;
         Ok(writer.finish(&self.inner.package_name()))
+    }
+
+    fn function_names(&self) -> (String, String) {
+        // Allocate synonyms after every existing declaration, including user
+        // types and their cases, so no existing public identifier moves.
+        let taken = self
+            .names
+            .reserved()
+            .into_iter()
+            .chain(self.inner.named_types().into_iter().map(|(_, name)| name))
+            .chain(self.inner.quantity_units.names())
+            .chain(self.inner.content_markers.names())
+            .chain(self.inner.case_names.values().flatten().cloned())
+            .collect::<Vec<_>>();
+        let reserved = taken.iter().map(String::as_str).collect::<Vec<_>>();
+        let mut names = unique_idents_with_reserved(
+            vec![
+                "Function".to_string(),
+                format!("{}Function", to_exported_ident(&self.tool_name)),
+            ],
+            &reserved,
+        )
+        .into_iter();
+        (names.next().expect("a name"), names.next().expect("a name"))
     }
 
     /// The Go expression a node's children are declared on.
@@ -915,14 +945,16 @@ fn unit(writer: &mut GoWriter) -> String {
 mod tests {
     use super::{GoToolBridgeGenerator, go_kebab};
     use camino::Utf8Path;
-    use golem_common::schema::graph::SchemaGraph;
+    use golem_common::schema::graph::{SchemaGraph, SchemaTypeDef};
+    use golem_common::schema::metadata::TypeId;
     use golem_common::schema::schema_type::SchemaType;
-    use golem_common::schema::tool::{CommandNode, CommandTree, Doc, Globals, Tool};
+    use golem_common::schema::tool::{
+        CommandBody, CommandNode, CommandTree, Doc, Globals, Positionals, ResultSpec, Tool,
+    };
     use test_r::test;
 
-    #[test]
-    fn presented_tool_generation_keeps_rpc_lookup_identity() {
-        let tool = Tool {
+    fn tool_schema() -> Tool {
+        Tool {
             version: "1".to_string(),
             requires_filesystem: false,
             commands: CommandTree {
@@ -943,7 +975,12 @@ mod tests {
                 defs: vec![],
                 root: SchemaType::record(vec![]),
             },
-        };
+        }
+    }
+
+    #[test]
+    fn presented_tool_generation_keeps_rpc_lookup_identity() {
+        let tool = tool_schema();
         let dir = tempfile::TempDir::new().unwrap();
         let target = Utf8Path::from_path(dir.path()).unwrap();
         let mut generator = GoToolBridgeGenerator::new_with_rpc_tool_name(
@@ -963,6 +1000,12 @@ mod tests {
             client.contains("tool.DefineToolClient[PresentedSearchTool](\"lookup-tool\")"),
             "{client}"
         );
+        assert!(client.contains("var Function = Tool"), "{client}");
+        assert!(
+            client.contains("type PresentedSearchFunction = PresentedSearchTool"),
+            "{client}"
+        );
+        assert_eq!(client.matches("tool.DefineToolClient[").count(), 1);
         assert!(!client.contains("(\"presented-search\")"), "{client}");
         for file in ["client.go", "types.go", "registry.go"] {
             let source = std::fs::read_to_string(target.join(file)).unwrap();
@@ -976,6 +1019,56 @@ mod tests {
             module.contains("module golem.local/bridge/lookup-tool-tool-guest-client"),
             "{module}"
         );
+    }
+
+    #[test]
+    fn function_synonyms_do_not_rename_user_types() {
+        for user_name in ["Function", "PresentedSearchFunction"] {
+            let mut tool = tool_schema();
+            let id = TypeId::new(user_name);
+            tool.schema.defs.push(SchemaTypeDef {
+                id: id.clone(),
+                name: Some(user_name.to_string()),
+                body: SchemaType::record_from_fields([("value", SchemaType::string())]),
+            });
+            tool.commands.nodes[0].body = Some(CommandBody {
+                positionals: Positionals::default(),
+                options: vec![],
+                flags: vec![],
+                constraints: vec![],
+                stdin: None,
+                stdout: None,
+                stderr: None,
+                result: Some(ResultSpec {
+                    type_: SchemaType::ref_to(id),
+                    doc: tool.commands.nodes[0].doc.clone(),
+                    formatters: vec![],
+                    default_formatter: String::new(),
+                }),
+                errors: vec![],
+                annotations: None,
+            });
+            let generator =
+                GoToolBridgeGenerator::new(tool, Utf8Path::new("unused"), true).unwrap();
+            let client = generator.client_file().unwrap();
+            let types = generator.inner.types_file().unwrap();
+            assert!(
+                types.contains(&format!("type {user_name} struct")),
+                "{types}"
+            );
+            let (function, marker) = generator.function_names();
+            if user_name == "Function" {
+                assert_eq!(function, "Function2");
+                assert!(client.contains("var Function2 = Tool"), "{client}");
+            } else {
+                assert_eq!(marker, "PresentedSearchFunction2");
+                assert!(
+                    client.contains("type PresentedSearchFunction2 = PresentedSearchTool"),
+                    "{client}"
+                );
+            }
+            assert!(client.contains("var Root = Tool."), "{client}");
+        }
     }
 
     #[test]

@@ -609,3 +609,5 @@ export const BigInt64ArraySchema = typedArraySchema<BigInt64Array>("big-i64", Bi
  * @category codecs
  */
 export const BigUint64ArraySchema = typedArraySchema<BigUint64Array>("big-u64", BigUint64Array)
+/** Actor stream schema constructor. @since 1.6.0 @category schemas */
+export { AgentStream as ActorStream } from "./WitTypes.js"
