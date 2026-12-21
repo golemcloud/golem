@@ -3401,3 +3401,41 @@ async fn from_root_starts_at_a_fork_whose_caller_called_the_source() {
         ]
     );
 }
+
+#[test]
+async fn from_root_shows_a_root_that_was_created_again_after_the_climb_as_partial() {
+    // The climb reads the invocation of B. Then B is deleted and created again, before the walk
+    // down reads it. B is the root of the tree: the climb found no parent of B, or the walk down
+    // from A did not reach A's call to B within the scan allowance.
+    for climbed_past in [false, true] {
+        let LateCall { ib, mut oplogs, .. } = late_call();
+        let b = *ib.agent_id().unwrap();
+        if !climbed_past {
+            let mut b_oplog = Oplog::new(b);
+            b_oplog.started(ib.uuid(), "run");
+            b_oplog.settled(ib.uuid());
+            oplogs[1].1 = b_oplog;
+        }
+        let mut recreated = Oplog::new(b);
+        let PublicOplogEntry::Create(create) = &mut recreated.entries[0].entry else {
+            unreachable!("the first entry is Create")
+        };
+        create.instance_id = Uuid::from_u128(0xf2);
+        oplogs[1].1.recreated = Some(Box::new(recreated));
+        let mut server = FakeServer::new(oplogs);
+        server.scan_entries = 6;
+
+        let tree = server.trace_from_root(&ib, 10).await;
+
+        assert_eq!(
+            ids(&tree.root),
+            vec![(Some(ib.to_string()), true)],
+            "climbed past: {climbed_past}"
+        );
+        assert_eq!(
+            tree.root.state,
+            CallTreeNodeState::Partial,
+            "the oplog of B has no start of the invocation because B was created again, climbed past: {climbed_past}"
+        );
+    }
+}
