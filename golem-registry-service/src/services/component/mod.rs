@@ -304,6 +304,44 @@ impl ComponentService {
         let record = self
             .get_authorized_revision_record(component_id, revision, auth)
             .await?;
+        self.live_component_from_revision_record(component_id, record)
+            .await
+    }
+
+    /// The live revision of an oplog processor that a plugin registration names. The read is
+    /// part of the registration, so it makes today's view check of the revision without an audit
+    /// record. A revision that the caller may not view is "not found".
+    pub(crate) async fn get_plugin_source_component_revision(
+        &self,
+        component_id: ComponentId,
+        revision: ComponentRevision,
+        auth: &AuthCtx,
+    ) -> Result<Component, ComponentError> {
+        let record = self
+            .component_repo
+            .get_by_id_and_revision(component_id.0, revision.into())
+            .await?
+            .ok_or(ComponentError::ComponentNotFound(component_id))?;
+        let environment = environment_from_component_record(&record.record)?;
+        auth.authorize_permission(&component_check(
+            &environment,
+            &ComponentName(record.record.component.name.clone()),
+            ComponentVerb::View,
+            ComponentResourcePattern::Revision {
+                revision: revision.into(),
+            },
+        ))
+        .map_err(|_| ComponentError::ComponentNotFound(component_id))?;
+        self.live_component_from_revision_record(component_id, record)
+            .await
+    }
+
+    /// The component of `record`, or "not found" when the component or the revision is deleted.
+    async fn live_component_from_revision_record(
+        &self,
+        component_id: ComponentId,
+        record: ComponentExactRevisionRecord,
+    ) -> Result<Component, ComponentError> {
         if record.component_deleted_at.is_some()
             || record.record.component.revision.audit.deleted
             || record
