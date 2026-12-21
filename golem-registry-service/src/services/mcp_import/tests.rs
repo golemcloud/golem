@@ -1316,10 +1316,52 @@ async fn only_the_rest_inspection_of_an_import_writes_an_audit_record() {
     );
 }
 
-/// A preview is one decision with one audit record, however many imports it reads.
+/// A preview through the REST API is one decision with one audit record, however many imports it
+/// reads.
 #[test]
 #[timeout("30s")]
 async fn a_preview_of_two_imports_writes_one_audit_record() {
+    use poem::test::TestClient;
+
+    let upstream = Upstream::new().await;
+    let fixture = Fixture::new(&upstream).await;
+    let api = TestClient::new(crate::api::make_open_api_service(&fixture.services));
+    let bearer = format!(
+        "Bearer {}",
+        RegistryServiceConfig::default().initial_accounts["root"]
+            .token
+            .as_ref()
+            .unwrap()
+            .secret()
+    );
+    fixture.take_audit_operations().await;
+
+    upstream.reply(200, json!({"tools":[tool("first")]}));
+    upstream.reply(200, json!({"tools":[tool("second")]}));
+    api.post(format!(
+        "/v1/envs/{}/mcp-imports/resolve",
+        fixture.source.environment_id
+    ))
+    .header("Authorization", &bearer)
+    .body_json(&json!({
+        "imports": [declaration(&upstream.url), declaration(&upstream.url)],
+        "nativeToolNames": []
+    }))
+    .send()
+    .await
+    .assert_status_is_ok();
+    assert_eq!(upstream.count(), 2);
+    assert_eq!(
+        fixture.take_audit_operations().await,
+        ["preview-mcp-import"]
+    );
+}
+
+/// The discovery of the imports of a deployment is part of the deployment, which writes its own
+/// audit record. The discovery makes today's checks and writes no record.
+#[test]
+#[timeout("30s")]
+async fn deployment_discovery_writes_no_audit_record() {
     let upstream = Upstream::new().await;
     let fixture = Fixture::new(&upstream).await;
     let resolver = fixture.resolver(Default::default());
@@ -1331,21 +1373,19 @@ async fn a_preview_of_two_imports_writes_one_audit_record() {
     fixture.take_audit_operations().await;
 
     upstream.reply(200, json!({"tools":[tool("first")]}));
-    upstream.reply(200, json!({"tools":[tool("second")]}));
-    resolver
-        .preview(
+    let discovery = resolver
+        .deployment_discovery(
             fixture.source.environment_id,
-            vec![declaration(&upstream.url), declaration(&upstream.url)],
+            vec![declaration(&upstream.url)],
             vec![],
+            &BTreeSet::new(),
             deployer,
         )
-        .await
-        .unwrap();
-    assert_eq!(upstream.count(), 2);
-    assert_eq!(
-        fixture.take_audit_operations().await,
-        ["preview-mcp-import"]
-    );
+        .await;
+
+    assert!(discovery.warnings.is_empty(), "{:?}", discovery.warnings);
+    assert_eq!(upstream.count(), 1);
+    assert_eq!(fixture.take_audit_operations().await, Vec::<String>::new());
 }
 
 #[test]

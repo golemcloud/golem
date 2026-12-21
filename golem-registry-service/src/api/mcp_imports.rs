@@ -153,6 +153,9 @@ impl McpImportsApi {
         let auth = self.auth.authenticate_token(token.secret()).await?;
         let request = request.0;
         let result = async {
+            self.resolver
+                .decide_preview(environment_id.0, &auth)
+                .await?;
             let preview = self
                 .resolver
                 .preview(

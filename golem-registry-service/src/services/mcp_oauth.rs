@@ -177,8 +177,19 @@ impl McpOAuthService {
         auth: &AuthCtx,
     ) -> Result<http_policy::McpHttpPolicy, McpOAuthError> {
         let environment = self.environment(environment_id).await?;
-        http_policy::McpHttpPolicy::preview(auth, &environment, self.usage.clone(), &self.decisions)
-            .await
+        http_policy::McpHttpPolicy::preview(auth, &environment, self.usage.clone())
+    }
+
+    /// Decides an operator's preview of MCP imports before a deployment of `environment_id` for
+    /// a REST request: one decision with its audit record. The preview's own policy then makes
+    /// today's checks again without a record, as for the discovery of a deployment.
+    pub(crate) async fn decide_preview(
+        &self,
+        environment_id: EnvironmentId,
+        auth: &AuthCtx,
+    ) -> Result<(), McpOAuthError> {
+        let environment = self.environment(environment_id).await?;
+        http_policy::decide_preview(auth, &environment, &self.decisions).await
     }
 
     /// Decides an operator's inspection of the MCP imports of `environment_id` for a REST
@@ -195,7 +206,7 @@ impl McpOAuthService {
     }
 
     /// The context of one declared import of a preview, under the preview's `policy`, which
-    /// [`Self::preview_policy`] decided once for the whole preview.
+    /// [`Self::preview_policy`] checked once for the whole preview.
     pub(crate) async fn preview_context(
         &self,
         environment_id: EnvironmentId,

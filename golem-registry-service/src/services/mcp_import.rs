@@ -383,6 +383,23 @@ impl McpImportResolver {
         .map(|(_, observation)| observation)
     }
 
+    /// Decides an operator's preview of imports before a deployment of `environment_id` for a
+    /// REST request, before [`Self::preview`]: one decision with its audit record. The discovery
+    /// of a deployment makes today's checks without a record.
+    pub async fn decide_preview(
+        &self,
+        environment_id: EnvironmentId,
+        auth: &AuthCtx,
+    ) -> Result<(), McpImportResolverError> {
+        tokio::time::timeout(
+            self.inner.config.operation_timeout,
+            self.oauth.decide_preview(environment_id, auth),
+        )
+        .await
+        .map_err(|_| McpImportResolverError::Timeout)??;
+        Ok(())
+    }
+
     /// Decides an operator's inspection of the imports of `environment_id` for a REST request,
     /// before [`Self::inspect`]: one decision with its audit record. The inspection for the
     /// worker service and the periodic refresh make today's checks without a record.

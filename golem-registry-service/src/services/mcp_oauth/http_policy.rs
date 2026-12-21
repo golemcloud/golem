@@ -82,13 +82,15 @@ impl McpHttpPolicy {
         })
     }
 
-    pub async fn preview(
+    pub fn preview(
         auth: &AuthCtx,
         environment: &Environment,
         usage: Arc<AccountUsageService>,
-        decisions: &Decisions,
     ) -> Result<Self, McpOAuthError> {
-        decide_preview(auth, environment, decisions).await?;
+        authorize_environment_permission(auth, environment, EnvironmentVerb::View)
+            .map_err(|_| McpOAuthError::ImportNotFound)?;
+        authorize_environment_permission(auth, environment, EnvironmentVerb::Deploy)?;
+        authorize_environment_permission(auth, environment, EnvironmentVerb::ViewTools)?;
         Ok(Self {
             runtime_auth: None,
             owner: environment.owner_account_id,
@@ -168,7 +170,7 @@ pub(super) async fn decide_inspection(
 
 /// Decides previewing an MCP import before a deployment of `environment`: today's view, deploy
 /// and tool view checks, the first hidden as "import not found".
-async fn decide_preview(
+pub(super) async fn decide_preview(
     auth: &AuthCtx,
     environment: &Environment,
     decisions: &Decisions,
