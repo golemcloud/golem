@@ -2242,12 +2242,12 @@ fn needs_start_covers_every_status_and_kind_of_work() {
     let cases = [
         (AgentStatus::Running, true, true, true),
         (AgentStatus::Idle, false, true, true),
-        (AgentStatus::Suspended, false, true, true),
+        (AgentStatus::Suspended, false, true, false),
         (AgentStatus::Interrupted, false, false, false),
         (AgentStatus::Retrying, true, true, true),
         (AgentStatus::Failed, false, true, false),
         (AgentStatus::Exited, false, true, false),
-        (AgentStatus::Sandboxed, false, true, true),
+        (AgentStatus::Sandboxed, false, true, false),
     ];
 
     for (agent_status, without_work, with_due_work, with_cancellation) in cases {
