@@ -67,13 +67,13 @@ environments:
 Key choices:
 
 - **`server: local`** — tests run against a local server you start and stop yourself, never against `cloud`.
-- **`cli.autoConfirm: true` and `cli.reset: true`** — every `golem -E test deploy` becomes equivalent to `golem deploy --yes --reset`, deploying and then deleting leftover agents. Guest KV data remains unless the application clears it separately.
+- **`cli.autoConfirm: true` and `cli.reset: true`** — every `golem -E test deploy` becomes equivalent to `golem deploy --yes --reset`, deploying and then deleting leftover actors. Guest KV data remains unless the application clears it separately.
 - **`cli.format: json`** — lets the test harness parse CLI output reliably.
 - **`deployment.compatibilityCheck: false` / `versionCheck: false`** — these checks are valuable in production but slow down rapid test iteration on a throwaway server.
 
-## 2. Add a `test` Preset to Components and Agents
+## 2. Add a `test` Preset to Components and Actors
 
-Use a component/agent preset to inject test-only configuration: shorter timeouts, in-memory fakes, test API keys, debug logging, etc. The `componentPresets: test` line in the environment activates it.
+Use a component/actor preset to inject test-only configuration: shorter timeouts, in-memory fakes, test API keys, debug logging, etc. The `componentPresets: test` line in the environment activates it.
 
 ```yaml
 componentTemplates:
@@ -146,11 +146,11 @@ The `--ports-file` is written **atomically once all services are ready**, so pol
 
 | Field | Used for |
 |-------|----------|
-| `routerPort` | `golem deploy`, `golem agent invoke`, gRPC / management API |
+| `routerPort` | `golem deploy`, `golem actor invoke`, gRPC / management API |
 | `customRequestPort` | HTTP API endpoints exposed by the application |
 | `mcpPort` | MCP server requests |
 
-The CLI does **not** read `ports.json` automatically. Before any deploy or agent CLI command, set the built-in local URL in the harness environment and propagate it to every CLI subprocess:
+The CLI does **not** read `ports.json` automatically. Before any deploy or actor CLI command, set the built-in local URL in the harness environment and propagate it to every CLI subprocess:
 
 ```shell
 export GOLEM_BUILTIN_LOCAL_URL="http://127.0.0.1:$(jq -er '.routerPort' tests/fixtures/ports.json)"
@@ -216,13 +216,13 @@ From the application root, target the test environment by name:
 golem -E test deploy
 ```
 
-With `GOLEM_BUILTIN_LOCAL_URL` exported from step 4, this deploy targets the discovered router. Because the environment sets `cli.autoConfirm: true` and `cli.reset: true`, this is equivalent to `golem deploy --yes --reset` — no agents carry over from earlier runs. Reset does not clear guest KV buckets; clear application KV separately or use a new server data directory for full isolation.
+With `GOLEM_BUILTIN_LOCAL_URL` exported from step 4, this deploy targets the discovered router. Because the environment sets `cli.autoConfirm: true` and `cli.reset: true`, this is equivalent to `golem deploy --yes --reset` — no actors carry over from earlier runs. Reset does not clear guest KV buckets; clear application KV separately or use a new server data directory for full isolation.
 
-For faster iteration during test development, reuse the same server process across multiple deploys. `--reset` deploys, then deletes existing agents of the deployed components; it does not delete the environment or restart the server. It does not clear domains, HTTP and MCP deployments, secrets, retry policies, plugins, or component revision history. The deployment still reconciles the manifest and can update these resources, including replacement of incompatible agent secrets.
+For faster iteration during test development, reuse the same server process across multiple deploys. `--reset` deploys, then deletes existing actors of the deployed components; it does not delete the environment or restart the server. It does not clear domains, HTTP and MCP deployments, secrets, retry policies, plugins, or component revision history. The deployment still reconciles the manifest and can update these resources, including replacement of incompatible actor secrets.
 
 ## 6. Send Requests From Tests
 
-Inside the test code, invoke agents either via the CLI or by calling the HTTP / MCP endpoints directly:
+Inside the test code, invoke actors either via the CLI or by calling the HTTP / MCP endpoints directly:
 
 - **Management / invocation API** — `http://127.0.0.1:<routerPort>` (also where `golem -E test agent invoke ...` connects when it inherits `GOLEM_BUILTIN_LOCAL_URL`).
 - **HTTP API endpoints** — `http://<deployment-subdomain>.localhost:<customRequestPort>/<your-route>`, for example `http://test-api.localhost:<customRequestPort>/<your-route>`.
@@ -296,9 +296,9 @@ finally:
 
 - **Sharing state with local dev** — forgetting `--data-dir` makes tests delete or pollute the developer's default data directory. Always pass `--data-dir` for tests.
 - **Race against startup** — sending requests before the server is ready. Use the `--ports-file` as the readiness signal; do not just `sleep`.
-- **Forgetting `cli.reset: true` (or `--reset`)** — old agents survive across test runs and silently serve stale code.
+- **Forgetting `cli.reset: true` (or `--reset`)** — old actors survive across test runs and silently serve stale code.
 - **Hard-coded ports in CI** — two test jobs on the same runner collide. Always bind to port `0` and read `ports.json`.
-- **Missing test preset** — without activating a `test` preset, agents run with production environment variables and external endpoints.
+- **Missing test preset** — without activating a `test` preset, actors run with production environment variables and external endpoints.
 - **Pointing `server:` at `cloud`** — never set the test environment to `cloud`. Tests should run against an isolated local server only.
 
 ## Related Skills

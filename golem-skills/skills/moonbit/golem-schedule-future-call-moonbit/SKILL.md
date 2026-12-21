@@ -1,15 +1,15 @@
 ---
 name: golem-schedule-future-call-moonbit
-description: "Scheduling a future agent invocation from within MoonBit agent code. Use when the user asks to schedule, delay, or set a timer for calling another agent at a future time."
+description: "Scheduling a future actor (agent) invocation from within MoonBit actor code. Use when the user asks to schedule, delay, or set a timer for calling another actor at a future time."
 ---
 
-# Scheduling a Future Agent Invocation (MoonBit)
+# Scheduling a Future Actor Invocation (MoonBit)
 
 ## Overview
 
-A **scheduled invocation** enqueues a method call on the target agent to be executed at a specific future time. The call returns immediately; the target agent processes it when the scheduled time arrives.
+A **scheduled invocation** enqueues a method call on the target actor to be executed at a specific future time. The call returns immediately; the target actor processes it when the scheduled time arrives.
 
-This is for **agent-to-agent scheduled calls from code**. To schedule an invocation from the CLI, see the `golem-schedule-agent-moonbit` skill instead.
+This is for **actor-to-actor scheduled calls from code**. To schedule an invocation from the CLI, see the `golem-schedule-agent-moonbit` skill instead.
 
 ## Usage
 

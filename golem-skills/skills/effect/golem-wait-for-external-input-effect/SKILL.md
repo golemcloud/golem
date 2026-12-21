@@ -1,13 +1,13 @@
 ---
 name: golem-wait-for-external-input-effect
-description: "Waiting for external input with durable promises in an Effect-based Golem agent. Use for human-in-the-loop workflows, callbacks, external decisions, or suspending an @golemcloud/effect-golem invocation until another agent supplies data."
+description: "Waiting for external input with durable promises in an Effect-based Golem actor (agent). Use for human-in-the-loop workflows, callbacks, external decisions, or suspending an @golemcloud/effect-golem invocation until another actor supplies data."
 ---
 
-# Waiting for External Input in an Effect Golem Agent
+# Waiting for External Input in an Effect Golem Actor
 
-Use `Agents.Promises` when an invocation must durably suspend until another agent or external
+Use `Agents.Promises` when an invocation must durably suspend until another actor or external
 system supplies a one-shot byte payload. Golem owns the promise and suspension, so the waiting
-agent consumes no compute while idle and can recover through normal durable execution.
+actor consumes no compute while idle and can recover through normal durable execution.
 
 These are Golem host promises, not JavaScript `Promise` values or Effect `Deferred` values. An
 ordinary `Deferred`, fiber, queue, or callback is in-memory coordination and must not be used as a
@@ -36,7 +36,7 @@ const promiseId = yield * Agents.Promises.create;
 const bytes = yield * Agents.Promises.await(promiseId);
 ```
 
-Only the agent that created a promise may await or poll it. Another agent may complete the shared
+Only the actor that created a promise may await or poll it. Another actor may complete the shared
 `PromiseId`. Completion is one-shot; another completion fails with
 `Agents.PromiseAlreadyCompletedError`.
 
@@ -55,10 +55,10 @@ const decision = new TextDecoder().decode(bytes);
 For structured data, encode JSON before completion and parse and validate it after awaiting. Do
 not hide malformed external input by substituting an empty or default value.
 
-## Pass a Promise ID Through Agent RPC
+## Pass a Promise ID Through Actor RPC
 
 `Agents.PromiseId` is a public TypeScript type but this SDK revision does not export a ready-made
-Effect Schema for it. Agent method parameters need a Schema, so reproduce the host type's exact
+Effect Schema for it. Actor method parameters need a Schema, so reproduce the host type's exact
 structural shape:
 
 ```typescript
@@ -85,7 +85,7 @@ promise.
 
 ## Full Example: Human-in-the-Loop Approval
 
-This pattern uses two durable agents. `ApprovalAgent.request` creates the promise, hands its ID to
+This pattern uses two durable actors. `ApprovalAgent.request` creates the promise, hands its ID to
 the matching `DeciderAgent`, and then awaits it. A later HTTP call to `DeciderAgent.decide`
 completes the promise and resumes the approval invocation.
 
@@ -209,7 +209,7 @@ Register the module for side effects:
 import "./approval-agents.js";
 ```
 
-Expose both agents in the HTTP API without removing existing deployment entries:
+Expose both actors in the HTTP API without removing existing deployment entries:
 
 ```yaml
 httpApi:
@@ -240,7 +240,7 @@ yield * decider.receive.trigger({ promiseId });
 ```
 
 Both `client.get(...)` and the remote call are lazy Effects and must be yielded. Avoid synchronous
-RPC cycles: the completing agent must not call back and await a method on the already-suspended
+RPC cycles: the completing actor must not call back and await a method on the already-suspended
 creator.
 
 ## Lifecycle and Error Rules
@@ -250,12 +250,12 @@ creator.
   only the JavaScript wait; the host promise remains pending.
 - Do not add polling loops or manual retries around `await`; let Golem persist the suspension and
   replay durable execution.
-- Keep `PromiseId`, URLs, decisions, and other plain values in agent state. Never store Effects,
+- Keep `PromiseId`, URLs, decisions, and other plain values in actor state. Never store Effects,
   `Deferred`, fibers, or host resource handles in snapshot state.
 - `create`, `await`, and `complete` expose typed SDK host errors. Map them to a declared domain
   error when callers should recover, or deliberately use `Effect.orDie` when infrastructure
   failure should fail and retry the invocation.
 - Use `poll` only when a non-blocking readiness check is required. Prefer `await` for durable
   suspension instead of repeatedly polling.
-- Import every implemented agent module from `src/main.ts`, and do not edit generated files under
+- Import every implemented actor module from `src/main.ts`, and do not edit generated files under
   `golem-temp/`.

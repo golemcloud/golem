@@ -1,9 +1,9 @@
 ---
 name: golem-add-postgres-scala
-description: "Using PostgreSQL from a Scala Golem agent through golem.host.Rdbms.Postgres. Use when the user asks to connect to PostgreSQL, run SQL, or use Postgres from Scala agent code."
+description: "Using PostgreSQL from a Scala Golem actor (agent) through golem.host.Rdbms.Postgres. Use when the user asks to connect to PostgreSQL, run SQL, or use Postgres from Scala actor code."
 ---
 
-# Using PostgreSQL from a Scala Agent
+# Using PostgreSQL from a Scala Actor
 
 The Scala SDK already wraps `golem:rdbms/postgres@1.5.0` in `golem.host.Rdbms`.
 

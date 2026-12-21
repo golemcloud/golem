@@ -1,11 +1,11 @@
 ---
 name: golem-streaming-agent-moonbit
-description: "Declares, implements, and calls streaming MoonBit agent methods. Use for AgentStream input or output, nested streams, back-pressure, drop and cancellation, generated RPC clients, bridge SDKs, or CLI streaming."
+description: "Declares, implements, and calls streaming MoonBit actor (agent) methods. Use for AgentStream input or output, nested streams, back-pressure, drop and cancellation, generated RPC clients, bridge SDKs, or CLI streaming."
 ---
 
-# Streaming Agent Methods in MoonBit
+# Streaming Actor Methods in MoonBit
 
-Use `@schema.AgentStream[T]` in agent method parameters and results. A stream is recursive: it may
+Use `@schema.AgentStream[T]` in actor method parameters and results. A stream is recursive: it may
 be direct, nested in a struct, tuple, option, result, variant, or array, inside a streamed item, or
 beside independent sibling streams. Do not assign streams static positions outside their values.
 
@@ -94,7 +94,7 @@ unread input directly for zero-copy forwarding; a partially read stream cannot b
 - `write_one` and `write_all` consume their values even on peer drop or failure; never retry an
   unaccepted suffix that may own nested stream handles.
 
-## Calling Through Agent RPC
+## Calling Through Actor RPC
 
 Native and generated guest clients expose awaited methods for recursively stream-bearing schemas:
 
@@ -127,7 +127,7 @@ parameter; nested or multiple stream inputs require an SDK client. Structured ou
 lifecycle documents. Ctrl-C or disconnect detaches from, but does not cancel, the durable
 invocation; save and resume the CLI session when needed.
 
-MCP's Streamable HTTP transport does not make agent stream values MCP-compatible. Methods whose
+MCP's Streamable HTTP transport does not make actor stream values MCP-compatible. Methods whose
 schemas recursively contain streams are currently rejected. Expose a bounded stream-free adapter
 for MCP clients.
 
@@ -140,5 +140,5 @@ golem deploy --yes
 ```
 
 For runnable input, output, mixed, nested, sibling, forwarding, cancellation, and failure examples,
-see the repository's [MoonBit streaming RPC agent](https://github.com/golemcloud/golem/blob/main/test-components/agent-rpc/golem-it-agent-rpc-moonbit/main.mbt)
+see the repository's [MoonBit streaming RPC actor](https://github.com/golemcloud/golem/blob/main/test-components/agent-rpc/golem-it-agent-rpc-moonbit/main.mbt)
 and the complete [cross-language fixture](https://github.com/golemcloud/golem/tree/main/test-components/agent-rpc).

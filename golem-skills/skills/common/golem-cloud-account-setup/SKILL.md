@@ -9,7 +9,7 @@ Both `golem` and `golem-cli` can be used — all commands below work with either
 
 ## Overview
 
-Golem Cloud is the hosted version of Golem. To deploy agents to Golem Cloud you need:
+Golem Cloud is the hosted version of Golem. To deploy actors to Golem Cloud you need:
 
 1. A **GitHub account** (used for OAuth2 authentication)
 2. A **cloud CLI profile** configured in the Golem CLI
@@ -139,7 +139,7 @@ golem -L deploy               # Deploy to local server
 
 ## Golem Cloud Console
 
-Golem Cloud also provides a web management console at [console.golem.cloud](https://console.golem.cloud/) for visual management of components, agents, and deployments.
+Golem Cloud also provides a web management console at [console.golem.cloud](https://console.golem.cloud/) for visual management of components, actors, and deployments.
 
 ## Quick Start Summary
 
@@ -150,7 +150,7 @@ golem -C account get
 # 2. Deploy your application to the cloud
 golem -C deploy
 
-# 3. Interact with your cloud agents
+# 3. Interact with your cloud actors
 golem -C agent list
 ```
 

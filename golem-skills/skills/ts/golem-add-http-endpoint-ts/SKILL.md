@@ -1,13 +1,13 @@
 ---
 name: golem-add-http-endpoint-ts
-description: "Exposing a TypeScript Golem agent over HTTP. Use when the user asks to add HTTP endpoints, mount an agent to a URL path, or expose agent methods as a REST API."
+description: "Exposing a TypeScript Golem actor (agent) over HTTP. Use when the user asks to add HTTP endpoints, mount an actor to a URL path, or expose actor methods as a REST API."
 ---
 
-# Adding HTTP Endpoints to a TypeScript Golem Agent
+# Adding HTTP Endpoints to a TypeScript Golem Actor
 
 ## Overview
 
-Golem agents can be exposed over HTTP using code-first route definitions. This involves:
+Golem actors can be exposed over HTTP using code-first route definitions. This involves:
 1. Adding an `http` mount to `defineAgent(...)` with `http.mount(...)`
 2. Attaching `http: http.<verb>(...)` endpoints to methods declared with `method(...)`
 3. Adding an `httpApi` deployment section to `golem.yaml` (load the `golem-configure-api-domain` skill)
@@ -17,7 +17,7 @@ Golem agents can be exposed over HTTP using code-first route definitions. This i
 | Skill | When to Load |
 |---|---|
 | `golem-http-params-ts` | Path/query/header variable mapping, body mapping, supported types, response mapping |
-| `golem-make-http-request-ts` | Making outgoing HTTP requests from agent code, especially when calling other Golem agent endpoints (required for correct JSON body formatting) |
+| `golem-make-http-request-ts` | Making outgoing HTTP requests from actor code, especially when calling other Golem actor endpoints (required for correct JSON body formatting) |
 | `golem-add-http-auth-ts` | Enabling authentication and receiving `Principal` |
 | `golem-add-cors-ts` | Configuring CORS allowed origins |
 | `golem-configure-api-domain` | Setting up `httpApi` in `golem.yaml`, security schemes, domain deployments, and `subdomain` versus `domain` choices |
@@ -31,7 +31,7 @@ Golem agents can be exposed over HTTP using code-first route definitions. This i
 
 ## Mount Path
 
-The `http` field on `defineAgent(...)` defines the base HTTP path via `http.mount(...)`. Path variables in `{braces}` map to the agent's `id` record fields:
+The `http` field on `defineAgent(...)` defines the base HTTP path via `http.mount(...)`. Path variables in `{braces}` map to the actor's `id` record fields:
 
 ```typescript
 import { z } from 'zod';
@@ -123,7 +123,7 @@ http: http.post('/events', {
 - The live-reader limit is 1 through 16 and applies to long-poll and SSE. The append limit must be positive and cannot be set when external writes are disabled. A route-local limit rejection is `429` with `Retry-After: 1`.
 - Limits are maintained per route and worker-service node, not as a cluster-wide quota.
 
-## Phantom Agents
+## Phantom Actors
 
 With no explicit `phantomId` selector, set `phantomAgent: true` on the mount to select a fresh phantom identity for each HTTP request. An explicit path or query selector takes precedence over this policy. Requests can run on separate instances. Identity and lifecycle mode are independent: the default mode is durable; add `mode: 'ephemeral'` to `defineAgent` for ephemeral execution (which also defaults to fresh phantom selection when no selector is present).
 
@@ -132,7 +132,7 @@ export const GatewayAgent = defineAgent({
   name: 'GatewayAgent',
   id: { name: z.string() },
   http: http.mount('/gateway/{name}', { phantomAgent: true }),
-  methods: { /* each HTTP request gets its own agent instance */ },
+  methods: { /* each HTTP request gets its own actor instance */ },
 });
 ```
 

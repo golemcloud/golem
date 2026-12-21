@@ -1,13 +1,13 @@
 ---
 name: golem-multi-instance-agent-go
-description: "Addressing multiple instances of a Go agent by identity. Use when the user wants many instances of an agent (one per user/tenant/session), a composite key/identity, or ephemeral/phantom instances in a Go Golem project."
+description: "Addressing multiple instances of a Go actor (agent) by identity. Use when the user wants many instances of an actor (one per user/tenant/session), a composite key/identity, or ephemeral/phantom instances in a Go Golem project."
 ---
 
-# Multiple Instances of a Go Agent
+# Multiple Instances of a Go Actor
 
 ## Overview
 
-An agent *type* has many *instances*, each identified by its **`ID`** (the constructor parameters) and an optional phantom UUID. `Agent.Get(id)` returns a client for the durable instance with that id — **two `Get`s with the same id address the same agent**, created implicitly on first invocation. `Agent.NewPhantom(id)` adds a fresh UUID to the identity; it does not change `Spec.Mode`, which defaults to durable.
+An actor *type* has many *instances*, each identified by its **`ID`** (the constructor parameters) and an optional phantom UUID. `Agent.Get(id)` returns a client for the durable instance with that id — **two `Get`s with the same id address the same actor**, created implicitly on first invocation. `Agent.NewPhantom(id)` adds a fresh UUID to the identity; it does not change `Spec.Mode`, which defaults to durable.
 
 ## Identity: single or composite
 
@@ -32,7 +32,7 @@ var Touch = Agent.Method[golem.Unit, int64]("touch", golem.Description("Record a
 ## Addressing a specific instance
 
 ```go
-// Durable instance for this (user, device) — same id always maps to the same agent.
+// Durable instance for this (user, device) — same id always maps to the same actor.
 c := session.Agent.Get(session.ID{User: "alice", Device: "laptop"})
 hits := session.Touch.MustCall(c, golem.Unit{})
 ```
@@ -64,7 +64,7 @@ if pid, ok := c.PhantomID().Get(); ok {      // PhantomID() is Option[UUID]
 
 ## Key Constraints
 
-- The `ID` fields plus the optional phantom UUID define identity: the same full identity addresses the same durable agent. There is no separate "create" step.
+- The `ID` fields plus the optional phantom UUID define identity: the same full identity addresses the same durable actor. There is no separate "create" step.
 - Instances are **durable by default**, including phantoms. Set `Spec.Mode` separately for ephemeral execution. Capture `Client.PhantomID()` to re-address a durable phantom with `WithPhantomID`; do not treat an ephemeral invocation's ID as a reusable durable identity.
 - For an ephemeral type, call `NewPhantom(id)` again before each independent invocation, not once outside a loop of calls.
 - Over HTTP, each `ID` field must appear as a `{var}` in the mount path so a URL selects the instance (see `golem-add-http-endpoint-go`).
@@ -73,6 +73,6 @@ if pid, ok := c.PhantomID().Get(); ok {      // PhantomID() is Option[UUID]
 
 | Skill | When to Load |
 |-------|--------------|
-| `golem-add-agent-go` | Define the agent type and its `ID` |
-| `golem-call-another-agent-go` | Call a specific instance from another agent |
+| `golem-add-agent-go` | Define the actor type and its `ID` |
+| `golem-call-another-agent-go` | Call a specific instance from another actor |
 | `golem-add-http-endpoint-go` | Select an instance from a request URL |

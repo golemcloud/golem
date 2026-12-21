@@ -1,9 +1,9 @@
 ---
 name: golem-define-tool-moonbit
-description: "Defines a typed Golem tool provider in MoonBit. Use when creating tool commands, metadata, arguments, or errors."
+description: "Defines a typed Golem function (tool) provider in MoonBit. Use when creating function commands, metadata, arguments, or errors."
 ---
 
-# Define a Golem tool in MoonBit
+# Define a Golem function in MoonBit
 
 Annotate an empty struct with `#derive.tool` and implement commands as public static methods:
 

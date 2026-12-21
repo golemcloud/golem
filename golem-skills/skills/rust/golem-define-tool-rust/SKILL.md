@@ -1,9 +1,9 @@
 ---
 name: golem-define-tool-rust
-description: "Defines and implements a typed Golem tool in Rust. Use when creating a tool provider, command schema, or callable tool component."
+description: "Defines and implements a typed Golem function (tool) in Rust. Use when creating a function provider, command schema, or callable function component."
 ---
 
-# Define a Golem tool in Rust
+# Define a Golem function in Rust
 
 Declare the public command surface with `#[tool_definition]`, then implement it with
 `#[tool_implementation]`. The macro generates metadata, guest exports, and a typed client.
@@ -29,4 +29,4 @@ impl Echo for EchoImpl {
 Use `IntoSchema` and `FromSchema` for custom inputs, outputs, and error payload types. For a
 declared command error in `Result<T, E>`, derive `golem_rust::ToolError` on `E` and annotate its
 variants with `#[tool_error(...)]`. Keep the definition and implementation in provider source;
-never edit macro-generated bindings. A tool component can provide tools without defining an agent.
+never edit macro-generated bindings. A function component can provide functions without defining an actor.

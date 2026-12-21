@@ -1,15 +1,15 @@
 ---
 name: golem-file-io-ts
-description: "Reading and writing files from a TypeScript Golem agent. Use when the user asks to read files, write files, or do filesystem operations from agent code in TypeScript."
+description: "Reading and writing files from a TypeScript Golem actor (agent). Use when the user asks to read files, write files, or do filesystem operations from actor code in TypeScript."
 ---
 
-# File I/O in TypeScript Golem Agents
+# File I/O in TypeScript Golem Actors
 
 ## Overview
 
-Golem TypeScript agents run in a QuickJS-based WASM runtime that provides `node:fs` and `node:fs/promises` modules for filesystem operations. Use these to read files provisioned via the Initial File System (IFS) or to write temporary data.
+Golem TypeScript actors run in a QuickJS-based WASM runtime that provides `node:fs` and `node:fs/promises` modules for filesystem operations. Use these to read files provisioned via the Initial File System (IFS) or to write temporary data.
 
-To provision files into an agent's filesystem, load the `golem-add-initial-files` skill. To understand the full runtime environment, load the `golem-js-runtime` skill.
+To provision files into an actor's filesystem, load the `golem-add-initial-files` skill. To understand the full runtime environment, load the `golem-js-runtime` skill.
 
 ## Reading Files
 
@@ -75,7 +75,7 @@ const files = fs.readdirSync('/data');
 // files is string[]
 ```
 
-## Complete Agent Example
+## Complete Actor Example
 
 ```typescript
 import { z } from 'zod';
@@ -109,5 +109,5 @@ export const FileReaderAgentImpl = FileReaderAgent.implement({
 
 - Use `node:fs` or `node:fs/promises` — they are fully supported in the QuickJS runtime
 - Files provisioned via `golem-add-initial-files` with `read-only` permission cannot be written to
-- The filesystem is per-agent-instance — each agent has its own isolated filesystem
-- File changes within an agent are persistent across invocations (durable state)
+- The filesystem is per-actor-instance — each actor has its own isolated filesystem
+- File changes within an actor are persistent across invocations (durable state)

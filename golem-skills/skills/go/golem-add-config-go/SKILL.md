@@ -1,15 +1,15 @@
 ---
 name: golem-add-config-go
-description: "Adding typed configuration to a Go Golem agent with DefineConfiguredAgent and ctx.Config. Use when the user asks about agent config, configuration values, config structs, or passing settings to a Go agent."
+description: "Adding typed configuration to a Go Golem actor (agent) with DefineConfiguredAgent and ctx.Config. Use when the user asks about actor config, configuration values, config structs, or passing settings to a Go actor."
 ---
 
-# Adding Typed Configuration to a Go Agent
+# Adding Typed Configuration to a Go Actor
 
 ## Overview
 
-A Go agent's configuration is a single **config struct** attached to the agent's type. Each exported field becomes a config key; the platform provisions the values (from `golem.yaml`, env, or the CLI) and the agent reads them back at runtime as a typed struct. Config is materialized once per worker and cached, so reads on a hot method are near-free.
+A Go actor's configuration is a single **config struct** attached to the actor's type. Each exported field becomes a config key; the platform provisions the values (from `golem.yaml`, env, or the CLI) and the actor reads them back at runtime as a typed struct. Config is materialized once per worker and cached, so reads on a hot method are near-free.
 
-Two things change versus a plain agent:
+Two things change versus a plain actor:
 
 - define with `golem.DefineConfiguredAgent[ID, Cfg]` instead of `golem.DefineAgent[ID]`,
 - implement with `Agent.ImplementConfigured` (its constructor receives an `*golem.InitContext[ID, state, Cfg]`),
@@ -27,14 +27,14 @@ then read the config with `ctx.Config(Agent)` inside a method, or `ctx.Config()`
 ## Definition (`agents/shop/shop.go`)
 
 ```go
-// Package shop is the DEFINITION of the shop agent.
+// Package shop is the DEFINITION of the shop actor.
 package shop
 
 import "github.com/golemcloud/golem/sdks/go/golem"
 
 type ID struct{ Name string }
 
-// Config is the agent's whole config surface. Each exported field is a config
+// Config is the actor's whole config surface. Each exported field is a config
 // key; a nested struct flattens into multi-segment paths; a pointer field is
 // optional; list/map fields decode as their WIT shapes.
 type Config struct {
@@ -58,12 +58,12 @@ var (
 )
 ```
 
-Field-name conventions match plain agent types: use sized integers (`int64`, not bare `int`), a `*T` field is `option<T>`, and nested structs recurse. Field names are lowerCamelCase for the wire, with each initialism as one word (`RatePct` → `ratePct`, `APIKey` → `apiKey`, `AccountID` → `accountId`).
+Field-name conventions match plain actor types: use sized integers (`int64`, not bare `int`), a `*T` field is `option<T>`, and nested structs recurse. Field names are lowerCamelCase for the wire, with each initialism as one word (`RatePct` → `ratePct`, `APIKey` → `apiKey`, `AccountID` → `accountId`).
 
 ## Implementation (`agents/shop/impl/impl.go`)
 
 ```go
-// Package impl is the IMPLEMENTATION of the shop agent.
+// Package impl is the IMPLEMENTATION of the shop actor.
 package impl
 
 import (
@@ -120,7 +120,7 @@ agents:
 
 ## Overriding Config Over RPC
 
-When one agent calls another, the caller can override the callee's **local** (non-secret) config at client creation with the callee definition's `WithConfig`, which checks the config type at compile time:
+When one actor calls another, the caller can override the callee's **local** (non-secret) config at client creation with the callee definition's `WithConfig`, which checks the config type at compile time:
 
 ```go
 client := shop.Agent.Get(
@@ -129,19 +129,19 @@ client := shop.Agent.Get(
 )
 ```
 
-Only declared local keys can be overridden; secret fields are always platform-provisioned and are skipped. `WithConfig` replaces every local value: it sends every local field of the struct, zero values included. To set only some, or to call an agent in another component, use the generated guest client's `With<Agent>Config` option (see `golem-call-another-agent-go`). It sends only the fields you set, through `golem.WithConfigEntries(golem.ConfigEntryOf(path, value)…)`.
+Only declared local keys can be overridden; secret fields are always platform-provisioned and are skipped. `WithConfig` replaces every local value: it sends every local field of the struct, zero values included. To set only some, or to call an actor in another component, use the generated guest client's `With<Agent>Config` option (see `golem-call-another-agent-go`). It sends only the fields you set, through `golem.WithConfigEntries(golem.ConfigEntryOf(path, value)…)`.
 
 ## Key Constraints
 
-- Config is **agent-attached and instance-bound** — read only from within that agent's own constructor or methods, never from free-floating code.
+- Config is **actor-attached and instance-bound** — read only from within that actor's own constructor or methods, never from free-floating code.
 - Reading an **undeclared** key, or an unset **required** key, traps. Declare a field as a pointer (`*T`) to read an absent value back as `nil` instead of trapping.
 - Config is materialized **once per worker** and cached; local fields are read on first access and reused for the worker's life. (Secret fields stay live — see `golem-add-secret-go`.)
-- Use `golem.DefineAgent[ID]` (no config) for agents that need none; `golem.NoConfig` is the empty config type and never needs naming.
+- Use `golem.DefineAgent[ID]` (no config) for actors that need none; `golem.NoConfig` is the empty config type and never needs naming.
 
 ### Related Skills
 
 | Skill | When to Load |
 |-------|--------------|
-| `golem-add-agent-go` | Define the base agent this config attaches to |
+| `golem-add-agent-go` | Define the base actor this config attaches to |
 | `golem-add-secret-go` | Add `golem.Secret[T]` fields for sensitive values |
 | `golem-call-another-agent-go` | Override a callee's config with the definition's `WithConfig` over RPC |

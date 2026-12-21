@@ -1,18 +1,18 @@
 ---
 name: golem-add-config-scala
-description: "Adding typed configuration to Scala Golem agents. Use when the user asks to add config, configuration, settings, or environment-specific parameters to an agent."
+description: "Adding typed configuration to Scala Golem actors (agents). Use when the user asks to add config, configuration, settings, or environment-specific parameters to an actor."
 ---
 
-# Adding Typed Configuration to a Scala Agent
+# Adding Typed Configuration to a Scala Actor
 
 ## Overview
 
-Scala agents receive typed configuration via `Config[T]` from `golem.config`. The agent trait declares its config type by mixing in the `AgentConfig[T]` trait. The implementation class receives a `Config[T]` constructor parameter and accesses the resolved value lazily via `.value`.
+Scala actors receive typed configuration via `Config[T]` from `golem.config`. The actor trait declares its config type by mixing in the `AgentConfig[T]` trait. The implementation class receives a `Config[T]` constructor parameter and accesses the resolved value lazily via `.value`.
 
 ## Steps
 
 1. **Define config case classes** with `Schema.derived` in companion objects
-2. **Mix in `AgentConfig[T]`** on the agent trait
+2. **Mix in `AgentConfig[T]`** on the actor trait
 3. **Accept `Config[T]`** in the implementation constructor
 4. **Access config** via `config.value`
 
@@ -42,7 +42,7 @@ object MyAppConfig {
 }
 ```
 
-## Agent Definition
+## Actor Definition
 
 Mix in `AgentConfig[T]` alongside `BaseAgent`:
 
@@ -59,7 +59,7 @@ trait MyAgent extends BaseAgent with AgentConfig[MyAppConfig] {
 }
 ```
 
-## Agent Implementation
+## Actor Implementation
 
 Accept `Config[T]` as a constructor parameter and access the value lazily:
 
@@ -78,7 +78,7 @@ final class MyAgentImpl(input: String, config: Config[MyAppConfig]) extends MyAg
 
 ## Providing Config Values
 
-**golem.yaml** — set defaults for agents:
+**golem.yaml** — set defaults for actors:
 
 ```yaml
 agents:
@@ -90,10 +90,10 @@ agents:
         port: 5432
 ```
 
-**CLI** — override at agent creation:
+**CLI** — override at actor creation:
 
 ```shell
-golem agent new 'MyAgent("agent-1")' \
+golem actor new 'MyAgent("agent-1")' \
   --config appName="My App" \
   --config db.host=localhost \
   --config db.port=5432
@@ -113,10 +113,10 @@ val client = MyAgentClient.getWithConfig(
 ## Key Constraints
 
 - Config case classes need a companion object with `implicit val schema: Schema[T] = Schema.derived`
-- The agent trait mixes in `AgentConfig[T]` to declare its config type
+- The actor trait mixes in `AgentConfig[T]` to declare its config type
 - The implementation class receives `Config[T]` as a constructor parameter
 - Config is loaded lazily when `.value` is accessed
 - Config values in `golem.yaml` use camelCase keys matching Scala field names
 - Config cascade order: `componentTemplates` → `components` → `agents`, with presets resolved
-  within each template, component, and agent layer, not as one final global layer
+  within each template, component, and actor layer, not as one final global layer
 - If the config includes `Secret[T]` fields, also use `golem-add-secret-scala` for secret-specific declaration and CLI guidance

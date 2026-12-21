@@ -1,13 +1,13 @@
 ---
 name: golem-call-another-agent-go
-description: "Calling one Go agent from another via typed RPC. Use when the user asks to invoke, call, or communicate with another agent, do agent-to-agent RPC, or await a result from another agent in a Go Golem project."
+description: "Calling one Go actor (agent) from another via typed RPC. Use when the user asks to invoke, call, or communicate with another actor, do actor-to-actor RPC, or await a result from another actor in a Go Golem project."
 ---
 
-# Calling Another Agent (RPC) in Go
+# Calling Another Actor (RPC) in Go
 
 ## Overview
 
-Agents talk to each other through the callee's **definition** package. You get a typed client from `Agent.Get(id)` and call a method descriptor on it. The caller imports only the callee's **definition** package (its `ID`, its method descriptors) — never its `impl` — so the two implementations never form a Go import cycle.
+Actors talk to each other through the callee's **definition** package. You get a typed client from `Agent.Get(id)` and call a method descriptor on it. The caller imports only the callee's **definition** package (its `ID`, its method descriptors) — never its `impl` — so the two implementations never form a Go import cycle.
 
 Calls are durable: results are recorded in the oplog and replayed after a restart rather than re-issued.
 
@@ -44,7 +44,7 @@ func init() {
 }
 ```
 
-`Call` and `MustCall` block until the callee returns. Because a single agent processes invocations sequentially, a **synchronous self-call** (calling back into the same instance) would deadlock — use `Trigger`/`Schedule` for self-messaging (see `golem-recurring-task-go`).
+`Call` and `MustCall` block until the callee returns. Because a single actor processes invocations sequentially, a **synchronous self-call** (calling back into the same instance) would deadlock — use `Trigger`/`Schedule` for self-messaging (see `golem-recurring-task-go`).
 
 ### Plain vs Result returns
 
@@ -85,7 +85,7 @@ fut := ledger.Record.CallAsync(c, ledger.RecordIn{Amount: in.Amount}) // *golem.
 total := fut.MustGet().MustOk() // MustGet() blocks for the result; Get() returns (Out, error)
 ```
 
-Launch several and await them to fan out work across other agents.
+Launch several and await them to fan out work across other actors.
 
 ## Unwrapping a `golem.Result`
 
@@ -103,18 +103,18 @@ default:
     _ = total
 }
 
-// Or fail loud (panic on Err, which fails the calling agent):
+// Or fail loud (panic on Err, which fails the calling actor):
 total := ledger.Record.MustCall(c, in).MustOk()
 ```
 
 ## Import-cycle rule (important)
 
-- **impl packages never import each other.** All cross-agent references go through the callee's **definition** package, which imports only the SDK.
+- **impl packages never import each other.** All cross-actor references go through the callee's **definition** package, which imports only the SDK.
 - This keeps the import graph a DAG no matter how cyclic the *call* graph is (A↔B mutual calls are fine as long as each impl imports the other's def, not its impl).
 
-## Calling an agent in another component
+## Calling an actor in another component
 
-The definition package only exists inside the component that defines the agent. To call an agent that lives in another component — in any language — use the guest client `golem build` generates for it.
+The definition package only exists inside the component that defines the actor. To call an actor that lives in another component — in any language — use the guest client `golem build` generates for it.
 
 Declare the dependency on the calling component in `golem.yaml`:
 
@@ -174,7 +174,7 @@ counter, err := counters.GetCounterAgent(counters.CounterAgentID{Name: "fast"},
 | Skill | When to Load |
 |-------|--------------|
 | `golem-fire-and-forget-go` | Enqueue a call without awaiting a result (`Trigger`) |
-| `golem-recurring-task-go` | An agent messages itself / schedules future work |
+| `golem-recurring-task-go` | An actor messages itself / schedules future work |
 | `golem-multi-instance-agent-go` | Address a specific instance (or a phantom) by ID |
-| `golem-add-agent-go` | Define the agent being called |
-| `golem-agent-reflection-go` | Call agents without their Go definition (runtime discovery, remote declarations, agent ids) |
+| `golem-add-agent-go` | Define the actor being called |
+| `golem-agent-reflection-go` | Call actors without their Go definition (runtime discovery, remote declarations, actor ids) |

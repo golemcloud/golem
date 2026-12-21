@@ -1,22 +1,22 @@
 ---
 name: golem-add-webhook-rust
-description: "Using webhooks in a Rust Golem agent. Use when the user asks to create webhooks, receive webhook callbacks, integrate with webhook-driven external APIs, or generate temporary callback URLs for external services."
+description: "Using webhooks in a Rust Golem actor (agent). Use when the user asks to create webhooks, receive webhook callbacks, integrate with webhook-driven external APIs, or generate temporary callback URLs for external services."
 ---
 
-# Using Webhooks in a Rust Golem Agent
+# Using Webhooks in a Rust Golem Actor
 
 ## Overview
 
-Golem webhooks let an agent generate a public callback URL that delivers the first POST body to the agent. A webhook is backed by a Golem promise. Creating it does not suspend execution. Awaiting an incomplete promise can durably suspend the agent after the runtime's suspension delay. Suspension releases guest execution resources; persisted state remains.
+Golem webhooks let an actor generate a public callback URL that delivers the first POST body to the actor. A webhook is backed by a Golem promise. Creating it does not suspend execution. Awaiting an incomplete promise can durably suspend the actor after the runtime's suspension delay. Suspension releases guest execution resources; persisted state remains.
 
 This is useful for:
 - Integrating with webhook-driven APIs (payment gateways, CI/CD, GitHub, Stripe, etc.)
 - Receiving asynchronous callbacks from external services
-- Building event-driven workflows where an external system notifies the agent
+- Building event-driven workflows where an external system notifies the actor
 
 ### Prerequisites
 
-The agent type **must** be deployed via an HTTP API mount (`mount = "/..."` on `#[agent_definition]` and an `httpApi` deployment in `golem.yaml`). Without a mount, webhooks cannot be created.
+The actor type **must** be deployed via an HTTP API mount (`mount = "/..."` on `#[agent_definition]` and an `httpApi` deployment in `golem.yaml`). Without a mount, webhooks cannot be created.
 
 ### Related Skills
 
@@ -63,12 +63,12 @@ https://<domain>/<prefix>/<suffix>/<id>
         agents:
           OrderAgent: {}
   ```
-- **`<suffix>`** — defaults to the agent type name in `kebab-case` (e.g., `OrderAgent` → `order-agent`), customizable via `webhook_suffix`
+- **`<suffix>`** — defaults to the actor type name in `kebab-case` (e.g., `OrderAgent` → `order-agent`), customizable via `webhook_suffix`
 - **`<id>`** — a unique identifier for the specific webhook instance
 
 ## Webhook Suffix
 
-You can configure a `webhook_suffix` on the `#[agent_definition]` to override the default kebab-case agent name in the webhook URL:
+You can configure a `webhook_suffix` on the `#[agent_definition]` to override the default kebab-case actor name in the webhook URL:
 
 ```rust
 #[agent_definition(mount = "/api/orders/{id}", webhook_suffix = "/workflow-hooks")]
@@ -200,8 +200,8 @@ impl IntegrationAgent for IntegrationAgentImpl {
 
 ## Key Constraints
 
-- The agent **must** have an HTTP mount (`mount = "..."` on `#[agent_definition]`) and be deployed via `httpApi` in `golem.yaml`
+- The actor **must** have an HTTP mount (`mount = "..."` on `#[agent_definition]`) and be deployed via `httpApi` in `golem.yaml`
 - The first POST completes the promise. Duplicate POSTs return HTTP 204 without replacing the first payload; the URL is not invalidated by completion.
 - Only `POST` requests to the webhook URL will complete the promise
 - `WebhookHandler` implements `IntoFuture`, so use `.await` to wait for the callback
-- Use a durable agent for waits that must survive restarts; ephemeral waits are bounded and cannot durably suspend.
+- Use a durable actor for waits that must survive restarts; ephemeral waits are bounded and cannot durably suspend.
