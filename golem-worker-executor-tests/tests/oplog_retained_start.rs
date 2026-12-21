@@ -39,9 +39,9 @@ use golem_worker_executor::storage::keyvalue::fault_injecting::{
 };
 use golem_worker_executor_test_utils::{
     ExecutorTest, LastUniqueId, PrecompiledComponent, TestContext, TestExecutorOverrides,
-    TestWorkerExecutor, WorkerExecutorTestDependencies, force_oplog_retained_start,
-    remove_cached_status_and_result_index, start_with_overrides, start_with_snapshot_policy,
-    stored_primary_oplog_entries,
+    TestWorkerExecutor, WorkerExecutorTestDependencies, corrupt_primary_oplog_entry,
+    force_oplog_retained_start, remove_cached_status_and_result_index, remove_status_checkpoint,
+    start_with_overrides, start_with_snapshot_policy, stored_primary_oplog_entries,
 };
 use pretty_assertions::assert_eq;
 use std::sync::Arc;
@@ -859,6 +859,136 @@ async fn a_create_after_the_retained_start_finds_the_initialization(
     assert_eq!(
         initialized_after, initialized,
         "the create initializes the agent once"
+    );
+    Ok(())
+}
+
+/// A read of one entry without a component revision answers when the executor has neither the
+/// cached status nor the status checkpoint of the agent, and the retained start is after index 1.
+/// No status recompute reads below the start: the read of the `Create` entry and the read of each
+/// retained entry give the entry that a page of the oplog gave before the start moved.
+#[test]
+#[timeout("4m")]
+#[tracing::instrument]
+async fn a_single_entry_read_answers_without_a_cached_status_from_the_retained_start(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let ExecutorTest {
+        context,
+        executor,
+        component,
+    } = ExecutorTest::start_with_snapshot_policy(
+        deps,
+        last_unique_id,
+        agent_counters,
+        SnapshotPolicy::Disabled,
+    )
+    .await?;
+    let counted = counted_agent(&executor, &component, "single-entry-without-status").await?;
+    let history = executor
+        .get_oplog(&counted.agent_id, OplogIndex::INITIAL)
+        .await?;
+    let before = executor.get_worker_metadata(&counted.agent_id).await?;
+    // The release waits until the executor stopped, so it writes no status after the removal
+    // below.
+    executor.release().await?;
+    force_oplog_retained_start(deps, &context, &counted.agent_id, START_WITHOUT_SNAPSHOT).await?;
+    let (status_keys, _) = remove_cached_status_and_result_index(
+        deps,
+        &context,
+        &counted.agent_id,
+        before.fingerprint,
+    )
+    .await?;
+    remove_status_checkpoint(deps, &context, &counted.agent_id, before.fingerprint).await?;
+    assert!(
+        status_keys > 0,
+        "the cached status is removed before the restart"
+    );
+    let executor = start_with_snapshot_policy(deps, &context, SnapshotPolicy::Disabled).await?;
+
+    let mut expected = vec![history[0].clone()];
+    expected.extend(entries_from(&history, START_WITHOUT_SNAPSHOT));
+    let mut read = Vec::new();
+    for entry in &expected {
+        read.push(
+            executor
+                .get_oplog_entry(
+                    &counted.agent_id.agent_id,
+                    context.default_environment_id,
+                    entry.oplog_index,
+                    None,
+                )
+                .await?,
+        );
+    }
+
+    assert_eq!(read, expected);
+    Ok(())
+}
+
+/// A read of one entry past the end of the oplog, without a component revision, fails as an
+/// invalid index before it reads any other entry. The entry at index 2 does not decode, so a read
+/// of the entries before the requested index would fail as unreadable instead. The check runs with
+/// a cached status that does not cover the entries before the requested index, and with no cached
+/// status and no status checkpoint.
+#[test]
+#[timeout("4m")]
+#[tracing::instrument]
+async fn a_single_entry_read_past_the_end_fails_before_it_reads_the_oplog(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let ExecutorTest {
+        context,
+        executor,
+        component,
+    } = ExecutorTest::start_with_snapshot_policy(
+        deps,
+        last_unique_id,
+        agent_counters,
+        SnapshotPolicy::Disabled,
+    )
+    .await?;
+    let counted = counted_agent(&executor, &component, "single-entry-past-the-end").await?;
+    let before = executor.get_worker_metadata(&counted.agent_id).await?;
+    let past_the_end = before.last_oplog_index.next().next();
+    executor.release().await?;
+    corrupt_primary_oplog_entry(deps, &context, &counted.agent_id, OplogIndex::from_u64(2)).await?;
+
+    let read_past_the_end = async || {
+        let executor = start_with_snapshot_policy(deps, &context, SnapshotPolicy::Disabled).await?;
+        let error = executor
+            .get_oplog_entry(
+                &counted.agent_id.agent_id,
+                context.default_environment_id,
+                past_the_end,
+                None,
+            )
+            .await
+            .expect_err("no entry is past the end of the oplog");
+        executor.release().await?;
+        anyhow::Ok(format!("{error:#}"))
+    };
+    let with_cached_status = read_past_the_end().await?;
+    remove_cached_status_and_result_index(deps, &context, &counted.agent_id, before.fingerprint)
+        .await?;
+    remove_status_checkpoint(deps, &context, &counted.agent_id, before.fingerprint).await?;
+    let without_cached_status = read_past_the_end().await?;
+
+    let invalid_index = format!("has no oplog entry at index {past_the_end}");
+    assert!(
+        with_cached_status.contains(&invalid_index),
+        "{with_cached_status}"
+    );
+    assert!(
+        without_cached_status.contains(&invalid_index),
+        "{without_cached_status}"
     );
     Ok(())
 }

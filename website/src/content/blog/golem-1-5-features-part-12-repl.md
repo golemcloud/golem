@@ -1,5 +1,6 @@
 ---
 title: "Golem 1.5 features — Part 12: REPL"
+description: "Try a Golem application interactively with the TypeScript and Rust REPLs and call methods as you develop."
 date: "2026-04-20T20:00:00Z"
 author: "Daniel Vigovszky"
 tags: ["Product Updates", "Engineering Articles"]

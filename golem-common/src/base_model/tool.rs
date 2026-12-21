@@ -36,6 +36,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{Display, Formatter};
 use std::str::FromStr;
 
+crate::declare_revision!(ToolDeclarationRevision);
+
 #[derive(
     Debug,
     Clone,
@@ -310,16 +312,35 @@ pub enum ToolFilesystemAccess {
 #[cfg_attr(feature = "full", oai(rename_all = "camelCase"))]
 #[serde(rename_all = "camelCase")]
 #[allow(clippy::derive_partial_eq_without_eq)]
+pub struct ToolDeclarationConfig {
+    pub provision: ToolProvisionConfig,
+    pub binding: ToolBindingInput,
+    pub initial_permissions: crate::model::component::AgentTypeInitialPermissions,
+    /// Names of the declarations that a component-backed tool body can reach, pinned with the
+    /// declaration revision.
+    #[serde(default)]
+    #[cfg_attr(feature = "full", oai(default))]
+    pub tools: BTreeSet<ToolName>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(
+    feature = "full",
+    derive(desert_rust::BinaryCodec, poem_openapi::Object)
+)]
+#[cfg_attr(feature = "full", desert(evolution()))]
+#[cfg_attr(feature = "full", oai(rename_all = "camelCase"))]
+#[serde(rename_all = "camelCase")]
+#[allow(clippy::derive_partial_eq_without_eq)]
 pub struct ToolDeploymentMetadata {
     pub definition: Tool,
-    pub provision: ToolProvisionConfig,
-    pub environment_binding: Option<ToolBindingInput>,
+    pub configuration: ToolDeclarationConfig,
     #[serde(default)]
     #[cfg_attr(feature = "full", oai(default))]
-    pub component_bindings: BTreeMap<ComponentName, ToolBindingInput>,
+    pub components: BTreeSet<ComponentName>,
     #[serde(default)]
     #[cfg_attr(feature = "full", oai(default))]
-    pub agent_bindings: BTreeMap<AgentTypeName, ToolBindingInput>,
+    pub agents: BTreeSet<AgentTypeName>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -334,14 +355,13 @@ pub struct ToolDeploymentMetadata {
 pub struct RemoteToolDeployment {
     pub name: ToolName,
     pub release: ToolReleaseReference,
-    pub provision: ToolProvisionConfig,
-    pub environment_binding: Option<ToolBindingInput>,
+    pub configuration: ToolDeclarationConfig,
     #[serde(default)]
     #[cfg_attr(feature = "full", oai(default))]
-    pub component_bindings: BTreeMap<ComponentName, ToolBindingInput>,
+    pub components: BTreeSet<ComponentName>,
     #[serde(default)]
     #[cfg_attr(feature = "full", oai(default))]
-    pub agent_bindings: BTreeMap<AgentTypeName, ToolBindingInput>,
+    pub agents: BTreeSet<AgentTypeName>,
 }
 
 pub const TOOL_METADATA_WIT_VERSION: &str = "0.1.0";
@@ -469,6 +489,7 @@ pub enum ToolSource {
 #[allow(clippy::derive_partial_eq_without_eq)]
 pub struct RegisteredTool {
     pub type_id: crate::model::type_id::TypeId,
+    pub declaration_revision: ToolDeclarationRevision,
     #[serde(flatten)]
     #[cfg_attr(feature = "full", oai(flatten))]
     pub registration: ToolRegistration,
@@ -484,16 +505,15 @@ pub struct RegisteredTool {
 #[serde(rename_all = "camelCase")]
 #[allow(clippy::derive_partial_eq_without_eq)]
 pub struct ToolRegistration {
+    pub name: ToolName,
+    /// Set only for a protected release of the built-in shell.
+    pub shell: bool,
     pub deployment_revision: DeploymentRevision,
     #[serde(default)]
     #[cfg_attr(feature = "full", desert(default))]
     pub release_id: Option<ToolReleaseId>,
     pub definition: Tool,
-    pub provision: ToolProvisionConfig,
-    #[serde(default)]
-    #[cfg_attr(feature = "full", desert(default))]
-    #[cfg_attr(feature = "full", oai(default))]
-    pub component_bindings: BTreeMap<ComponentName, ToolBindingInput>,
+    pub configuration: ToolDeclarationConfig,
     pub source: ToolSource,
     pub owner_account_id: AccountId,
     pub owner_account_email: AccountEmail,
@@ -501,6 +521,11 @@ pub struct ToolRegistration {
     #[serde(default)]
     #[cfg_attr(feature = "full", desert(default))]
     pub metadata_digest: Hash,
+    /// The card that the registry issued from `configuration.initialPermissions` within the
+    /// deployer's delegation, pinned with the declaration revision. `None` when the declaration
+    /// grants no initial permissions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_card: Option<crate::base_model::card::PolymorphicCard>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -543,6 +568,7 @@ pub struct CompiledToolBinding {
 #[desert(evolution())]
 #[serde(rename_all = "camelCase")]
 pub struct ToolActivationSnapshot {
+    pub declaration_revision: ToolDeclarationRevision,
     pub registered_tool: ToolRegistration,
     pub binding: CompiledToolBinding,
     pub filesystem: FilesystemCapability,
@@ -576,6 +602,7 @@ impl ToolActivationSnapshot {
     pub fn processor_plugins(&self) -> impl Iterator<Item = &InstalledPlugin> {
         let mut seen = std::collections::HashSet::new();
         self.registered_tool
+            .configuration
             .provision
             .plugins
             .iter()
@@ -650,7 +677,13 @@ impl ToolActivationSnapshot {
             }
         }
         let policy = EntityActivationPolicy::Tool {
-            provision: self.registered_tool.provision.clone(),
+            implementation_name: ToolName::try_from(
+                self.registered_tool
+                    .definition
+                    .name()
+                    .ok_or("unnamed tool implementation")?,
+            )?,
+            provision: self.registered_tool.configuration.provision.clone(),
             binding: Box::new(self.binding.clone()),
             mcp_import: self.mcp_import.clone(),
         };
@@ -690,7 +723,13 @@ impl ToolActivationSnapshot {
                 ExecutableTarget::new(component_id, component_revision),
                 self.registered_tool.deployment_revision,
                 EntityActivationPolicy::Tool {
-                    provision: self.registered_tool.provision,
+                    implementation_name: ToolName::try_from(
+                        self.registered_tool
+                            .definition
+                            .name()
+                            .ok_or("unnamed tool implementation")?,
+                    )?,
+                    provision: self.registered_tool.configuration.provision,
                     binding: Box::new(self.binding),
                     mcp_import: self.mcp_import,
                 },
@@ -704,7 +743,7 @@ impl ToolActivationSnapshot {
                 host_tool_id,
                 implementation_version,
                 deployment_revision: self.registered_tool.deployment_revision,
-                provision: self.registered_tool.provision,
+                provision: self.registered_tool.configuration.provision,
                 binding: Box::new(self.binding),
                 filesystem: self.filesystem,
                 mcp_import: self.mcp_import,
@@ -953,6 +992,7 @@ impl crate::schema::conversion::IntoSchema for ToolInvocationOutput {
 pub enum ToolBindingOwner {
     AgentType { agent_type_name: AgentTypeName },
     ComponentBaseline { component_id: ComponentId },
+    Declaration,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -962,6 +1002,8 @@ pub enum ToolBindingOwner {
 #[allow(clippy::derive_partial_eq_without_eq)]
 pub struct DeployedRegisteredTool {
     pub type_id: crate::model::type_id::TypeId,
+    pub name: ToolName,
+    pub declaration_revision: ToolDeclarationRevision,
     pub deployment_revision: DeploymentRevision,
     pub release_id: Option<ToolReleaseId>,
     pub definition: Tool,
@@ -976,10 +1018,13 @@ impl From<RegisteredTool> for DeployedRegisteredTool {
     fn from(value: RegisteredTool) -> Self {
         let RegisteredTool {
             type_id,
+            declaration_revision,
             registration: value,
         } = value;
         Self {
             type_id,
+            name: value.name,
+            declaration_revision,
             deployment_revision: value.deployment_revision,
             release_id: value.release_id,
             definition: value.definition,
@@ -998,7 +1043,8 @@ impl From<RegisteredTool> for DeployedRegisteredTool {
 pub struct ToolDeploymentState {
     pub deployment_revision: DeploymentRevision,
     pub registered_tools: BTreeMap<ToolName, RegisteredTool>,
-    pub tool_bindings: BTreeMap<ToolBindingOwner, BTreeMap<ToolName, CompiledToolBinding>>,
+    /// Caller reachability only. Configuration belongs to the declaration.
+    pub tool_bindings: BTreeMap<ToolBindingOwner, BTreeSet<ToolName>>,
     pub mcp_imports: Vec<crate::base_model::mcp_import::McpImport>,
     pub tool_middleware_configuration:
         crate::base_model::tool_middleware::ToolMiddlewareConfiguration,
@@ -1006,10 +1052,103 @@ pub struct ToolDeploymentState {
         crate::model::tool_middleware::ToolMiddlewareName,
         crate::model::tool_middleware::RegisteredToolMiddleware,
     >,
-    pub tool_middleware_chains: BTreeMap<
-        ToolBindingOwner,
-        BTreeMap<ToolName, crate::model::tool_middleware::CompiledToolMiddlewareChain>,
-    >,
+    pub tool_declaration_middleware_chains:
+        BTreeMap<ToolName, crate::model::tool_middleware::CompiledToolDeclarationMiddlewareChain>,
+}
+
+#[cfg(feature = "full")]
+impl ToolDeploymentState {
+    /// Resolves declaration configuration independently of guest reachability.
+    pub fn declaration_activation(
+        &self,
+        name: &ToolName,
+        owner: &ToolBindingOwner,
+    ) -> Result<Option<ToolActivationSnapshot>, String> {
+        let Some(registered) = self.registered_tools.get(name) else {
+            return Ok(None);
+        };
+        let registration = &registered.registration;
+        if registration.name != *name
+            || registration.deployment_revision != self.deployment_revision
+        {
+            return Err(format!("tool '{name}' does not belong to this deployment"));
+        }
+        let configuration = &registration.configuration.binding;
+        if !configuration
+            .secret_keys_revealable
+            .is_subset_of(&configuration.secret_keys_readable)
+        {
+            return Err(format!(
+                "tool '{name}' reveals secrets outside its readable scope"
+            ));
+        }
+        let binding = CompiledToolBinding {
+            deployment_revision: self.deployment_revision,
+            release_id: registration.release_id,
+            owner: owner.clone(),
+            tool_name: name.clone(),
+            version: registration.definition.version.clone(),
+            metadata_version: registration.metadata_version.clone(),
+            metadata_digest: registration.metadata_digest,
+            account_id: registration.owner_account_id,
+            account_email: registration.owner_account_email.clone(),
+            parameters: configuration.parameters.clone(),
+            config_keys_readable: configuration.config_keys_readable.clone(),
+            secret_keys_readable: configuration.secret_keys_readable.clone(),
+            secret_keys_revealable: configuration.secret_keys_revealable.clone(),
+            filesystem_access: configuration.filesystem_access,
+            source: registration.source.clone(),
+            shell: registration.shell,
+        };
+        let middleware_chain = self
+            .tool_declaration_middleware_chains
+            .get(name)
+            .ok_or_else(|| format!("tool '{name}' has no compiled declaration middleware chain"))?;
+        let consistent = middleware_chain.deployment_revision == self.deployment_revision
+            && middleware_chain.tool_name == *name
+            && middleware_chain.occurrences.iter().all(|occurrence| {
+                occurrence.middleware.deployment_revision == self.deployment_revision
+                    && crate::model::tool_middleware::ToolMiddlewareName::try_from(
+                        occurrence.middleware.definition.name.as_str(),
+                    )
+                    .ok()
+                    .and_then(|name| self.registered_tool_middlewares.get(&name))
+                        == Some(&occurrence.middleware)
+                    && occurrence
+                        .secret_keys_readable
+                        .is_subset_of(&binding.secret_keys_readable)
+                    && occurrence
+                        .secret_keys_revealable
+                        .is_subset_of(&binding.secret_keys_revealable)
+                    && occurrence
+                        .secret_keys_revealable
+                        .is_subset_of(&occurrence.secret_keys_readable)
+            });
+        if !consistent {
+            return Err(format!(
+                "middleware for tool '{name}' does not describe this deployment"
+            ));
+        }
+        let filesystem = filesystem_capability(
+            binding.filesystem_access,
+            &registration.configuration.provision,
+            registration.definition.requires_filesystem,
+        )?;
+        Ok(Some(ToolActivationSnapshot {
+            declaration_revision: registered.declaration_revision,
+            registered_tool: registration.clone(),
+            binding,
+            filesystem,
+            middleware_chain: Some(crate::model::tool_middleware::CompiledToolMiddlewareChain {
+                deployment_revision: middleware_chain.deployment_revision,
+                owner: owner.clone(),
+                tool_name: middleware_chain.tool_name.clone(),
+                effective_definition: middleware_chain.effective_definition.clone(),
+                occurrences: middleware_chain.occurrences.clone(),
+            }),
+            mcp_import: None,
+        }))
+    }
 }
 
 #[cfg(test)]
@@ -1189,20 +1328,28 @@ mod tests {
                     .collect(),
             });
             ToolActivationSnapshot {
+                declaration_revision: crate::model::tool::ToolDeclarationRevision::INITIAL,
                 registered_tool: ToolRegistration {
+                    name: binding.tool_name.clone(),
+                    shell: false,
                     deployment_revision: binding.deployment_revision,
                     release_id: None,
                     definition,
-                    provision: ToolProvisionConfig {
-                        plugins: tool_plugins,
-                        ..Default::default()
+                    configuration: crate::model::tool::ToolDeclarationConfig {
+                        provision: ToolProvisionConfig {
+                            plugins: tool_plugins,
+                            ..Default::default()
+                        },
+                        binding: Default::default(),
+                        initial_permissions: Default::default(),
+                        tools: Default::default(),
                     },
-                    component_bindings: Default::default(),
                     source,
                     owner_account_id: binding.account_id,
                     owner_account_email: binding.account_email.clone(),
                     metadata_version: "0.1.0".to_string(),
                     metadata_digest: Default::default(),
+                    initial_card: None,
                 },
                 binding,
                 filesystem: FilesystemCapability::Incapable,
@@ -1462,10 +1609,14 @@ pub(crate) mod name_codec_tests {
                 name: ToolName::try_from("report-v2").unwrap(),
                 version: "1.0.0".to_string(),
             }),
-            provision: ToolProvisionConfig::default(),
-            environment_binding: None,
-            component_bindings: Default::default(),
-            agent_bindings: Default::default(),
+            configuration: crate::model::tool::ToolDeclarationConfig {
+                provision: ToolProvisionConfig::default(),
+                binding: Default::default(),
+                initial_permissions: Default::default(),
+                tools: Default::default(),
+            },
+            components: Default::default(),
+            agents: Default::default(),
         };
         let mut remote_tool = serde_json::to_value(&remote_tool).unwrap();
         // The control entry with a valid name is accepted.

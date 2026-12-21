@@ -1,5 +1,6 @@
 ---
 title: "Unveiling Golem Cloud"
+description: "Read the original vision for Golem Cloud and why the team wanted to extend durable computing beyond workflow engines."
 date: "2023-08-01"
 # date sourced from site-deploy timestamp "Tue Aug 01 2023" embedded in first wayback snapshot of post (web.archive.org/web/20230801134445/https://www.golem.cloud/post/unveiling-golem-cloud); earliest wayback snapshot of the golem.cloud site overall
 author: "Golem Cloud"

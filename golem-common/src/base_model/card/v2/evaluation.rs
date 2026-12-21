@@ -111,6 +111,7 @@ pub enum PartTarget {
         tool_name: ToolName,
     },
     Entity(EntityIdText),
+    AgentType(AgentPlace),
 }
 
 /// One (class, verb, target) of an operation. The resource is a request: a socket address or a
@@ -542,6 +543,10 @@ fn request_grant(part: &Part, recipient: Recipient) -> Result<Grant, EvaluationE
         PartTarget::Account(path) => OwnerPattern::Account(AccountPattern::Exact(path.clone())),
         PartTarget::Environment(place) => OwnerPattern::Environment(exact_environment(place)),
         PartTarget::Agent { agent_id, .. } => OwnerPattern::Agent(*agent_id),
+        PartTarget::AgentType(place) => OwnerPattern::AgentType {
+            environment: exact_environment(&place.environment),
+            agent_type: place.agent_type.clone(),
+        },
         PartTarget::Tool {
             environment,
             tool_name,

@@ -191,6 +191,8 @@ message CreateWorkerRequest {
   // For invocation-driven creation, validate this request against the creation component before
   // writing Create. Existing owners still validate when execution selects their component.
   optional golem.worker.InvocationStart invocation = 15;
+  // The call-tree ancestry of the creating call, which the constructor runs with.
+  golem.worker.InvocationAncestors ancestors = 16;
 }
 
 message CreateWorkerSuccessResponse {
@@ -284,6 +286,13 @@ message GetAgentMetadataRequest {
   golem.common.EnvironmentId environment_id = 2;
   golem.auth.AuthCtx auth_ctx = 3;
   bool include_retained_start = 4;
+  // Internal opt-in, used only after the service authorizes the retained invocation starter.
+  AcceptedToolInputRequest accepted_tool_input = 5;
+}
+
+message AcceptedToolInputRequest {
+  golem.common.UUID agent_fingerprint = 1;
+  golem.common.UUID invocation_id = 2;
 }
 
 message GetAgentMetadataResponse {
@@ -293,6 +302,19 @@ message GetAgentMetadataResponse {
   }
   // Present only on success when requested.
   optional uint64 retained_start = 3;
+  // Internal accepted standalone activation, never part of the public metadata DTO.
+  optional bytes standalone_tool = 4;
+  // Input of the pin's accepted invocation, read from its authoritative request entry.
+  StandaloneToolInput standalone_tool_input = 5;
+}
+
+message StandaloneToolInput {
+  golem.worker.AgentId agent_id = 1;
+  golem.common.EnvironmentId environment_id = 2;
+  golem.common.UUID agent_fingerprint = 3;
+  golem.common.UUID invocation_id = 4;
+  golem.schema.TypedSchemaValue input = 5;
+  bool stdin = 6;
 }
 
 message LookupAgentRequest {
@@ -470,9 +492,10 @@ message GetOplogSuccessResponse {
   optional golem.worker.OplogScan scan = 6;
 }
 
-// Reads one oplog entry in full. The executor encodes the entry as a
-// `golem.worker.OplogEntryWithIndex` message and sends the encoded bytes in chunks, so that an
-// entry larger than the message size limit can pass.
+// Reads one oplog entry in full. The executor first sends a `scan` frame. Then it encodes the
+// entry as a `golem.worker.OplogEntryWithIndex` message and sends the encoded bytes in chunks, so
+// that an entry larger than the message size limit can pass. When the scan for the component
+// revision of the entry spends its allowance, the executor sends only the `scan` frame.
 message GetOplogEntryRequest {
   golem.worker.AgentId agent_id = 1;
   golem.common.EnvironmentId environment_id = 2;
@@ -486,13 +509,30 @@ message GetOplogEntryRequest {
   // The fingerprint of the incarnation of the agent that the caller authorized. With it, the
   // read fails as not found when the agent is another incarnation.
   golem.common.UUID expected_fingerprint = 7;
+  // The point where the scan for the component revision continues: a point that an earlier read
+  // of the same oplog gave, at or before the entry.
+  optional golem.worker.OplogRevisionScan revision_scan = 8;
+  // The allowance that the scan may still spend; without it, the executor applies its configured
+  // allowance. The executor clamps it to the configured allowance.
+  optional golem.worker.OplogScanAllowance scan_allowance = 9;
 }
 
 message GetOplogEntryResponse {
   oneof result {
     bytes chunk = 1;
     golem.worker.v1.WorkerExecutionError failure = 2;
+    OplogEntryScan scan = 3;
   }
+}
+
+// The scan of a single-entry oplog read.
+message OplogEntryScan {
+  // The entry and the component revision that decodes it when the read found the revision, or
+  // else the point where the scan stopped. A later read continues the scan from the point.
+  golem.worker.OplogRevisionScan revision_scan = 1;
+  // The scan accounting of the read. `exhausted` is set when the scan spent its allowance before
+  // it found the component revision; the response then has no entry.
+  golem.worker.OplogScan scan = 2;
 }
 
 message SearchOplogRequest {
@@ -786,6 +826,10 @@ message InvocationHandleRequest {
   golem.component.Caller caller = 4;
   golem.auth.AuthCtx auth_ctx = 5;
   InvocationHandleOperation operation = 6;
+  // The call tree of the awaiting code, set only by a trusted internal caller. An await on an
+  // invocation that has not started is refused when it would wait for an invocation of this
+  // call tree.
+  golem.worker.InvocationAncestors ancestors = 7;
 }
 
 message InvocationHandleSuccess {

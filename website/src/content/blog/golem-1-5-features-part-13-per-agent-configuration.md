@@ -1,5 +1,6 @@
 ---
 title: "Golem 1.5 features — Part 13: Per-agent configuration"
+description: "See how configuration for an individual instance differs from component configuration in a Golem 1.5 application."
 date: "2026-04-21T00:00:00Z"
 author: "Daniel Vigovszky"
 tags: ["Product Updates", "Engineering Articles"]

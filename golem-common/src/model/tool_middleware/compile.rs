@@ -20,8 +20,9 @@ use crate::model::tool::{
     ToolRegistration, ToolSource,
 };
 use crate::model::tool_middleware::{
-    CompiledToolMiddlewareChain, CompiledToolMiddlewareOccurrence, RegisteredToolMiddleware,
-    ToolMiddlewareInstallation, ToolMiddlewareMergeMode, ToolMiddlewareSource,
+    CompiledToolDeclarationMiddlewareChain, CompiledToolMiddlewareChain,
+    CompiledToolMiddlewareOccurrence, RegisteredToolMiddleware, ToolMiddlewareInstallation,
+    ToolMiddlewareMergeMode, ToolMiddlewareSource,
 };
 use crate::schema::tool::compatibility::{ToolCompatibilityMode, compile_tool_compatibility};
 use crate::schema::tool::validation::{validate_tool, validate_tool_middleware};
@@ -40,15 +41,25 @@ pub struct ToolMiddlewareCompileDiagnostic {
     pub message: String,
 }
 
+/// The middleware chains of a deployment: one per declaration. A caller reaches a declaration
+/// through the declaration's chain, so the deployment compiles no per-caller chains.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CompiledToolMiddlewareChains {
-    pub chains: Vec<CompiledToolMiddlewareChain>,
+    pub declaration_chains: BTreeMap<ToolName, CompiledToolDeclarationMiddlewareChain>,
+    pub warnings: Vec<ToolMiddlewareCompileDiagnostic>,
+    pub errors: Vec<ToolMiddlewareCompileDiagnostic>,
+}
+
+/// The middleware chain of one owner's binding to a dynamically resolved tool.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CompiledOwnerToolMiddlewareChain {
+    pub chain: Option<CompiledToolMiddlewareChain>,
     pub warnings: Vec<ToolMiddlewareCompileDiagnostic>,
     pub errors: Vec<ToolMiddlewareCompileDiagnostic>,
 }
 
 struct ChainCompileContext<'a> {
-    owner: &'a ToolBindingOwner,
+    owner: Option<&'a ToolBindingOwner>,
     tool_name: &'a ToolName,
     package_tool: Option<(&'a str, &'a ToolName)>,
     config_keys_readable: &'a crate::model::tool::ConfigKeyScope,
@@ -59,12 +70,35 @@ struct ChainCompileContext<'a> {
 impl<'a> From<&'a CompiledToolBinding> for ChainCompileContext<'a> {
     fn from(binding: &'a CompiledToolBinding) -> Self {
         Self {
-            owner: &binding.owner,
+            owner: Some(&binding.owner),
             tool_name: &binding.tool_name,
             package_tool: None,
             config_keys_readable: &binding.config_keys_readable,
             secret_keys_readable: &binding.secret_keys_readable,
             secret_keys_revealable: &binding.secret_keys_revealable,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct CompiledMiddleware {
+    effective_definition: Tool,
+    occurrences: Vec<CompiledToolMiddlewareOccurrence>,
+}
+
+impl CompiledMiddleware {
+    fn for_owner(
+        self,
+        deployment_revision: DeploymentRevision,
+        tool_name: ToolName,
+        owner: ToolBindingOwner,
+    ) -> CompiledToolMiddlewareChain {
+        CompiledToolMiddlewareChain {
+            deployment_revision,
+            owner,
+            tool_name,
+            effective_definition: self.effective_definition,
+            occurrences: self.occurrences,
         }
     }
 }
@@ -84,12 +118,11 @@ pub fn compile_tool_middleware_chain(
     environment_binding: Option<&ToolBindingInput>,
     owner_binding: Option<&ToolBindingInput>,
     compatibility_mode: ToolCompatibilityMode,
-) -> CompiledToolMiddlewareChains {
+) -> CompiledOwnerToolMiddlewareChain {
     let mut warnings = Vec::new();
     let mut errors = Vec::new();
     let context = ChainCompileContext::from(binding);
     let chain = compile_one_chain(
-        deployment_revision,
         tool,
         &context,
         middleware_registrations,
@@ -101,8 +134,14 @@ pub fn compile_tool_middleware_chain(
         &mut warnings,
         &mut errors,
     );
-    CompiledToolMiddlewareChains {
-        chains: chain.into_iter().collect(),
+    CompiledOwnerToolMiddlewareChain {
+        chain: chain.map(|chain| {
+            chain.for_owner(
+                deployment_revision,
+                binding.tool_name.clone(),
+                binding.owner.clone(),
+            )
+        }),
         warnings,
         errors,
     }
@@ -119,22 +158,17 @@ pub fn compile_tool_middleware_chains(
     environment_wide_installations: &[ToolMiddlewareInstallation],
     environment_tool_bindings: &BTreeMap<ToolName, ToolBindingInput>,
     agent_tool_binding_inputs: &BTreeMap<AgentTypeName, BTreeMap<ToolName, ToolBindingInput>>,
-    component_names: &BTreeMap<ComponentId, ComponentName>,
+    _component_names: &BTreeMap<ComponentId, ComponentName>,
     component_packages: &BTreeMap<ComponentId, &ComponentPackageMetadata>,
     compatibility_mode: ToolCompatibilityMode,
 ) -> CompiledToolMiddlewareChains {
     let tools = registered_tools
         .iter()
-        .filter_map(|tool| {
-            tool.definition
-                .name()
-                .and_then(|name| ToolName::try_from(name).ok())
-                .map(|name| (name, tool))
-        })
+        .map(|tool| (tool.name.clone(), tool))
         .collect::<BTreeMap<_, _>>();
     let mut warnings = Vec::new();
     let mut errors = Vec::new();
-    let mut chains = Vec::new();
+    let mut declaration_chains = BTreeMap::new();
     let mut invalid_registry = false;
 
     // Releases are durable inputs and cannot be assumed to have passed the current validator.
@@ -181,7 +215,7 @@ pub fn compile_tool_middleware_chains(
 
     if invalid_registry {
         return CompiledToolMiddlewareChains {
-            chains,
+            declaration_chains,
             warnings,
             errors,
         };
@@ -190,7 +224,7 @@ pub fn compile_tool_middleware_chains(
     // Bindings are already filtered to activations that can produce chains. Installed
     // middleware outside that set is still deployment configuration and must not evade
     // parameter validation merely because no compiled tool binding currently selects it.
-    if tool_bindings.is_empty() {
+    if tool_bindings.is_empty() && registered_tools.is_empty() {
         validate_unselected_parameters(
             environment_wide_installations,
             middleware_registrations,
@@ -201,6 +235,9 @@ pub fn compile_tool_middleware_chains(
         );
     }
     for (tool_name, binding) in environment_tool_bindings {
+        if tools.contains_key(tool_name) {
+            continue;
+        }
         if !tool_bindings
             .iter()
             .filter(|item| &item.tool_name == tool_name)
@@ -209,12 +246,8 @@ pub fn compile_tool_middleware_chains(
                     ToolBindingOwner::AgentType { agent_type_name } => agent_tool_binding_inputs
                         .get(agent_type_name)
                         .and_then(|bindings| bindings.get(tool_name)),
-                    ToolBindingOwner::ComponentBaseline { component_id } => {
-                        component_names.get(component_id).and_then(|name| {
-                            tools
-                                .get(tool_name)
-                                .and_then(|tool| tool.component_bindings.get(name))
-                        })
+                    ToolBindingOwner::ComponentBaseline { .. } | ToolBindingOwner::Declaration => {
+                        None
                     }
                 };
                 owner_binding.is_none_or(|binding| {
@@ -236,6 +269,15 @@ pub fn compile_tool_middleware_chains(
     }
     for (agent_type_name, bindings) in agent_tool_binding_inputs {
         for (tool_name, binding) in bindings {
+            if tools.contains_key(tool_name) {
+                errors.push(ToolMiddlewareCompileDiagnostic {
+                    agent_type_name: Some(agent_type_name.clone()),
+                    tool_name: Some(tool_name.clone()),
+                    middleware_name: None,
+                    message: format!("caller middleware cannot override declaration `{tool_name}`"),
+                });
+                continue;
+            }
             if !tool_bindings.iter().any(|item| {
                 matches!(
                     &item.owner,
@@ -256,49 +298,60 @@ pub fn compile_tool_middleware_chains(
     }
 
     for binding in tool_bindings {
-        let Some(tool) = tools.get(&binding.tool_name) else {
+        if !tools.contains_key(&binding.tool_name) {
             errors.push(diagnostic(
                 &ChainCompileContext::from(binding),
                 None,
                 "compiled binding has no registered leaf tool",
             ));
-            continue;
+        }
+    }
+    for tool in registered_tools {
+        let policy = &tool.configuration.binding;
+        let mut context = ChainCompileContext {
+            owner: None,
+            tool_name: &tool.name,
+            package_tool: None,
+            config_keys_readable: &policy.config_keys_readable,
+            secret_keys_readable: &policy.secret_keys_readable,
+            secret_keys_revealable: &policy.secret_keys_revealable,
         };
-        let environment = environment_tool_bindings.get(&binding.tool_name);
-        let owner_binding = match &binding.owner {
-            ToolBindingOwner::AgentType { agent_type_name } => agent_tool_binding_inputs
-                .get(agent_type_name)
-                .and_then(|bindings| bindings.get(&binding.tool_name)),
-            ToolBindingOwner::ComponentBaseline { component_id } => component_names
-                .get(component_id)
-                .and_then(|name| tool.component_bindings.get(name)),
-        };
-        let mut context = ChainCompileContext::from(binding);
-        if binding.release_id.is_none()
-            && let ToolSource::Component { component_id, .. } = &binding.source
+        if tool.release_id.is_none()
+            && let ToolSource::Component { component_id, .. } = &tool.source
             && let Some(package) = component_packages.get(component_id)
-            && let Some(published) = package.tool_guest_names.get(&binding.tool_name)
+            && let Some(source_name) = tool
+                .definition
+                .name()
+                .and_then(|name| ToolName::try_from(name).ok())
+            && let Some(published) = package.tool_guest_names.get(&source_name)
         {
             context.package_tool = Some((&package.package_digest, published));
         }
         if let Some(chain) = compile_one_chain(
-            deployment_revision,
             &tool.definition,
             &context,
             middleware_registrations,
             environment_wide_installations,
-            environment,
-            owner_binding,
+            None,
+            Some(policy),
             component_packages,
             compatibility_mode,
             &mut warnings,
             &mut errors,
         ) {
-            chains.push(chain);
+            declaration_chains.insert(
+                tool.name.clone(),
+                CompiledToolDeclarationMiddlewareChain {
+                    deployment_revision,
+                    tool_name: tool.name.clone(),
+                    effective_definition: chain.effective_definition,
+                    occurrences: chain.occurrences,
+                },
+            );
         }
     }
     CompiledToolMiddlewareChains {
-        chains,
+        declaration_chains,
         warnings,
         errors,
     }
@@ -306,7 +359,6 @@ pub fn compile_tool_middleware_chains(
 
 #[allow(clippy::too_many_arguments)]
 fn compile_one_chain(
-    deployment_revision: DeploymentRevision,
     tool: &Tool,
     binding: &ChainCompileContext<'_>,
     middleware_registrations: &[RegisteredToolMiddleware],
@@ -317,7 +369,7 @@ fn compile_one_chain(
     compatibility_mode: ToolCompatibilityMode,
     warnings: &mut Vec<ToolMiddlewareCompileDiagnostic>,
     errors: &mut Vec<ToolMiddlewareCompileDiagnostic>,
-) -> Option<CompiledToolMiddlewareChain> {
+) -> Option<CompiledMiddleware> {
     let per_tool = effective_installations(environment, owner_binding);
     let mut resolved = Vec::new();
     let mut valid = true;
@@ -507,10 +559,7 @@ fn compile_one_chain(
         compiled_reversed.len(),
         environment_wide_count + per_tool.len()
     );
-    Some(CompiledToolMiddlewareChain {
-        deployment_revision,
-        owner: binding.owner.clone(),
-        tool_name: binding.tool_name.clone(),
+    Some(CompiledMiddleware {
         effective_definition: effective,
         occurrences: compiled_reversed,
     })
@@ -532,9 +581,9 @@ pub fn compile_discovered_tool_middleware_chain(
     environment_binding: Option<&ToolBindingInput>,
     owner_binding: Option<&ToolBindingInput>,
     compatibility_mode: ToolCompatibilityMode,
-) -> CompiledToolMiddlewareChains {
+) -> CompiledOwnerToolMiddlewareChain {
     let context = ChainCompileContext {
-        owner,
+        owner: Some(owner),
         tool_name,
         package_tool: None,
         config_keys_readable,
@@ -544,7 +593,6 @@ pub fn compile_discovered_tool_middleware_chain(
     let mut warnings = Vec::new();
     let mut errors = Vec::new();
     let chain = compile_one_chain(
-        deployment_revision,
         tool,
         &context,
         middleware_registrations,
@@ -556,8 +604,9 @@ pub fn compile_discovered_tool_middleware_chain(
         &mut warnings,
         &mut errors,
     );
-    CompiledToolMiddlewareChains {
-        chains: chain.into_iter().collect(),
+    CompiledOwnerToolMiddlewareChain {
+        chain: chain
+            .map(|chain| chain.for_owner(deployment_revision, tool_name.clone(), owner.clone())),
         warnings,
         errors,
     }
@@ -960,9 +1009,10 @@ fn diagnostic(
     message: impl Into<String>,
 ) -> ToolMiddlewareCompileDiagnostic {
     ToolMiddlewareCompileDiagnostic {
-        agent_type_name: match &binding.owner {
-            ToolBindingOwner::AgentType { agent_type_name } => Some(agent_type_name.clone()),
-            ToolBindingOwner::ComponentBaseline { .. } => None,
+        agent_type_name: match binding.owner {
+            Some(ToolBindingOwner::AgentType { agent_type_name }) => Some(agent_type_name.clone()),
+            Some(ToolBindingOwner::ComponentBaseline { .. } | ToolBindingOwner::Declaration)
+            | None => None,
         },
         tool_name: Some(binding.tool_name.clone()),
         middleware_name,

@@ -626,7 +626,7 @@ async fn gol838_derivation_pairs_wallet_with_live_or_historical_namespace(
             parent_id.clone(),
             callers::anonymous(),
             scope,
-            pinned.clone(),
+            Some(pinned.clone()),
             EntityCallMode::Synchronous,
             move |_, store| {
                 Box::pin(async move {
@@ -998,7 +998,7 @@ async fn cross_store_wallet_change(
         parent_id.clone(),
         callers::anonymous(),
         observer_scope,
-        metadata.clone(),
+        Some(metadata.clone()),
         EntityCallMode::Synchronous,
         move |_instance, store| {
             Box::pin(async move {
@@ -1056,7 +1056,7 @@ async fn cross_store_wallet_change(
         parent_id.clone(),
         callers::anonymous(),
         consumer_scope,
-        metadata,
+        Some(metadata),
         EntityCallMode::Synchronous,
         move |_instance, store| {
             Box::pin(async move {
@@ -1312,7 +1312,7 @@ async fn retained_replay_preparation_case(
             let (first_target, target): (ComponentDto, ComponentDto) = updated_rx.await
                 .map_err(|_| WorkerExecutorError::runtime("test update sender dropped"))?;
             let agent_type = ctx.parsed_agent_id().unwrap().agent_type;
-            let expected_changed = ctx.component_metadata()
+            let expected_changed = ctx.require_component_metadata()?
                 .metadata.agent_type_initial_permission_card(&agent_type)
                 != target.metadata.agent_type_provision_configs.get(&agent_type)
                     .map(|config| &config.initial_permissions);
@@ -1377,7 +1377,7 @@ async fn retained_replay_preparation_case(
                     assert_eq!(historical, historical_before + u64::from(expected_changed));
                     assert_eq!(canonical, canonical_before, "historical application must not overwrite the live wallet");
                     assert!(current);
-                    assert_eq!(ctx.component_metadata().revision, target.revision);
+                    assert_eq!(ctx.require_component_metadata()?.revision, target.revision);
                     assert_eq!(&outage.metadata_fetches()[fetches_before..],
                         &[first_target.revision, target.revision]);
                 }
@@ -1420,7 +1420,7 @@ pub(crate) async fn initialize_entity(
     parsed_agent_id: &ParsedAgentKey,
     caller: Caller,
 ) -> Result<(), WorkerExecutorError> {
-    let metadata = store.data().component_metadata().metadata.clone();
+    let metadata = store.data().require_component_metadata()?.metadata.clone();
     let init_key = InvocationId(Uuid::new_v4());
     store.data_mut().set_current_idempotency_key(init_key).await;
     store
@@ -1428,6 +1428,7 @@ pub(crate) async fn initialize_entity(
         .set_current_invocation_context(InvocationContextStack::fresh())
         .await?;
     let init = AgentInvocation::AgentInitialization {
+        ancestors: Default::default(),
         idempotency_key: init_key,
         input: parsed_agent_id.parameters.value().clone(),
         invocation_context: InvocationContextStack::fresh(),
@@ -1460,13 +1461,14 @@ pub(crate) async fn invoke_entity_method(
     method_name: &str,
     input: SchemaValue,
 ) -> Result<AgentInvocationResult, WorkerExecutorError> {
-    let metadata = store.data().component_metadata().metadata.clone();
+    let metadata = store.data().require_component_metadata()?.metadata.clone();
     let method_key = InvocationId(Uuid::new_v4());
     store
         .data_mut()
         .set_current_idempotency_key(method_key)
         .await;
     let method = AgentInvocation::AgentMethod {
+        ancestors: Default::default(),
         idempotency_key: method_key,
         method_name: method_name.to_string(),
         allow_streams: false,
@@ -1595,6 +1597,7 @@ impl ToolActivation {
             executable,
             deployment_revision,
             EntityActivationPolicy::Tool {
+                implementation_name: binding.tool_name.clone(),
                 provision,
                 binding: Box::new(binding),
                 mcp_import: None,
@@ -1667,7 +1670,7 @@ where
         parent_id.clone(),
         callers::anonymous(),
         scope,
-        owner_metadata,
+        Some(owner_metadata),
         EntityCallMode::Synchronous,
         move |instance, store| invoke(instance, store, caller),
         std::future::ready,
@@ -1724,6 +1727,7 @@ async fn stage_invocation_started(
         .execution()
         .oplog()
         .add(OplogEntry::AgentInvocationStarted {
+            ancestors: Default::default(),
             timestamp: Timestamp::now_utc(),
             invocation_id: InvocationId(Uuid::new_v4()),
             operation,
@@ -2017,7 +2021,7 @@ async fn completed_entity_replay_rejects_positional_calls(
             parent_id.clone(),
             callers::anonymous(),
             live_scope,
-            owner.metadata.clone(),
+            Some(owner.metadata.clone()),
             EntityCallMode::Synchronous,
             move |_instance, store| {
                 Box::pin(async move {
@@ -2057,7 +2061,7 @@ async fn completed_entity_replay_rejects_positional_calls(
             InvocationExecutionMode::ReplayingCompleted,
             REPLAY_IDS,
         ),
-        owner.metadata.clone(),
+        Some(owner.metadata.clone()),
         EntityCallMode::Synchronous,
         move |_instance, store| {
             Box::pin(async move {
@@ -2223,7 +2227,7 @@ async fn run_retry_decisions(
             parent_id.clone(),
             callers::anonymous(),
             scope,
-            owner.metadata.clone(),
+            Some(owner.metadata.clone()),
             EntityCallMode::Synchronous,
             move |_instance, store| {
                 Box::pin(async move {
@@ -2420,7 +2424,7 @@ async fn incomplete_tool_config_tail_reauthorizes_without_rejecting_recorded_rep
         parent_id.clone(),
         callers::anonymous(),
         live_scope,
-        owner.metadata.clone(),
+        Some(owner.metadata.clone()),
         EntityCallMode::Synchronous,
         {
             let expected = expected.clone();
@@ -2480,7 +2484,7 @@ async fn incomplete_tool_config_tail_reauthorizes_without_rejecting_recorded_rep
         parent_id.clone(),
         callers::anonymous(),
         replay_scope,
-        owner.metadata.clone(),
+        Some(owner.metadata.clone()),
         EntityCallMode::Synchronous,
         move |_instance, store| {
             Box::pin(async move {
@@ -2620,7 +2624,7 @@ async fn run_incomplete_tool_reveal_tail_reauthorization(
         parent_id.clone(),
         callers::anonymous(),
         live_scope,
-        owner.metadata.clone(),
+        Some(owner.metadata.clone()),
         EntityCallMode::Synchronous,
         {
             let expected = expected.clone();
@@ -2670,7 +2674,7 @@ async fn run_incomplete_tool_reveal_tail_reauthorization(
             InvocationExecutionMode::ReplayingIncomplete,
             (7, 8),
         ),
-        owner.metadata.clone(),
+        Some(owner.metadata.clone()),
         EntityCallMode::Synchronous,
         {
             let fail_checks = fail_checks.clone();
@@ -2786,7 +2790,7 @@ async fn gol838_retained_entity_roots_survive_body_cleanup_and_detached_settleme
             parent_id.clone(),
             callers::anonymous(),
             scope,
-            owner.metadata.clone(),
+            Some(owner.metadata.clone()),
             EntityCallMode::Synchronous,
             move |_, store| {
                 Box::pin(async move {
@@ -2945,7 +2949,7 @@ async fn transient_alternate_executable_activates_its_own_component(
     .build();
     let alternate_host = owner
         .active
-        .entity_instance_host(&alternate_activation, owner.metadata.clone())?;
+        .entity_instance_host(&alternate_activation, Some(owner.metadata.clone()))?;
     let (_, alternate_metadata) = alternate_host.activate().await?;
     assert_eq!(alternate_metadata.id, alternate_component.id);
     assert_ne!(alternate_metadata.id, owner_component.id);
@@ -2969,7 +2973,8 @@ async fn transient_scoped_invocation_appends_to_owner_oplog(
     entity: AgentEntity,
 ) -> anyhow::Result<ScopedInvocation> {
     let active_agent = &owner.active;
-    let host = active_agent.entity_instance_host(&owner_activation, owner.metadata.clone())?;
+    let host =
+        active_agent.entity_instance_host(&owner_activation, Some(owner.metadata.clone()))?;
     let owner_oplog = active_agent.execution().oplog();
     let before = owner_oplog.current_oplog_index().await;
     let hosted = host.instantiate_entity().await?;
@@ -3074,7 +3079,7 @@ async fn transient_failing_export_returns_its_error(
 ) -> anyhow::Result<OplogIndex> {
     let second_host = owner
         .active
-        .entity_instance_host(scope.activation(), owner.metadata.clone())?;
+        .entity_instance_host(scope.activation(), Some(owner.metadata.clone()))?;
     let second_hosted = second_host.instantiate_entity().await?;
     let second_start = after.next();
     let second_scope = owner.scope(
@@ -3118,7 +3123,7 @@ async fn transient_caller_cancellation_does_not_cancel_execution(
     let owner_oplog = owner.active.execution().oplog();
     let cancellation_host = owner
         .active
-        .entity_instance_host(scope.activation(), owner.metadata.clone())?;
+        .entity_instance_host(scope.activation(), Some(owner.metadata.clone()))?;
     let cancellation_hosted = cancellation_host.instantiate_entity().await?;
     let cancellation_start = second_start.next();
     let cancellation_scope = owner.scope(
@@ -3219,7 +3224,7 @@ async fn transient_body_panic_becomes_an_error(
 ) -> anyhow::Result<()> {
     let panic_host = owner
         .active
-        .entity_instance_host(scope.activation(), owner.metadata.clone())?;
+        .entity_instance_host(scope.activation(), Some(owner.metadata.clone()))?;
     let panic_hosted = panic_host.instantiate_entity().await?;
     let panic_start = cancellation_start.next();
     let panic_scope = owner.scope(
@@ -3380,7 +3385,7 @@ async fn slots_incapable_calls_overlap_in_distinct_stores(slots: &SlotLane) -> a
         root_id.clone(),
         callers::anonymous(),
         sync_scope,
-        owner_metadata.clone(),
+        Some(owner_metadata.clone()),
         EntityCallMode::Synchronous,
         move |_, store| {
             Box::pin(async move {
@@ -3399,7 +3404,7 @@ async fn slots_incapable_calls_overlap_in_distinct_stores(slots: &SlotLane) -> a
         root_id.clone(),
         callers::anonymous(),
         async_scope,
-        owner_metadata.clone(),
+        Some(owner_metadata.clone()),
         EntityCallMode::Asynchronous,
         move |_, store| {
             Box::pin(async move {
@@ -3421,7 +3426,7 @@ async fn slots_incapable_calls_overlap_in_distinct_stores(slots: &SlotLane) -> a
         root_id.clone(),
         callers::anonymous(),
         fire_scope,
-        owner_metadata.clone(),
+        Some(owner_metadata.clone()),
         EntityCallMode::FireAndForget,
         move |_, store| {
             Box::pin(async move {
@@ -3458,7 +3463,7 @@ async fn slots_incapable_calls_overlap_in_distinct_stores(slots: &SlotLane) -> a
         root_id.clone(),
         callers::anonymous(),
         duplicate_scope,
-        owner_metadata.clone(),
+        Some(owner_metadata.clone()),
         EntityCallMode::Synchronous,
         move |_, _| Box::pin(async move { Ok(()) }),
         std::future::ready,
@@ -3508,7 +3513,7 @@ async fn slots_capable_calls_run_at_once(slots: &SlotLane) -> anyhow::Result<Opl
         root_id.clone(),
         callers::anonymous(),
         first_scope,
-        owner_metadata.clone(),
+        Some(owner_metadata.clone()),
         EntityCallMode::Synchronous,
         move |_, store| {
             Box::pin(async move {
@@ -3534,7 +3539,7 @@ async fn slots_capable_calls_run_at_once(slots: &SlotLane) -> anyhow::Result<Opl
         root_id.clone(),
         callers::anonymous(),
         second_scope,
-        owner_metadata.clone(),
+        Some(owner_metadata.clone()),
         EntityCallMode::Synchronous,
         move |_, _| {
             Box::pin(async move {
@@ -3582,7 +3587,7 @@ async fn slots_body_panic_keeps_registrations_until_finalized(
         root_id.clone(),
         callers::anonymous(),
         panic_scope,
-        owner.metadata.clone(),
+        Some(owner.metadata.clone()),
         EntityCallMode::Synchronous,
         move |_, _| {
             Box::pin(async move {
@@ -3632,7 +3637,7 @@ async fn slots_capable_async_body_starts_at_its_start(
         root_id.clone(),
         callers::anonymous(),
         async_capable_scope,
-        owner.metadata.clone(),
+        Some(owner.metadata.clone()),
         EntityCallMode::Asynchronous,
         move |_, _| {
             Box::pin(async move {
@@ -3686,7 +3691,7 @@ async fn slots_dropped_capable_fire_and_forget_body_runs(
         root_id,
         callers::anonymous(),
         fire_capable_scope,
-        owner.metadata.clone(),
+        Some(owner.metadata.clone()),
         EntityCallMode::FireAndForget,
         move |_, _| {
             Box::pin(async move {
@@ -3797,7 +3802,7 @@ async fn middleware_and_nested_tool_invocations_use_generic_slots_scopes_and_met
         root_id.clone(),
         callers::anonymous(),
         middleware_scope,
-        owner.metadata.clone(),
+        Some(owner.metadata.clone()),
         EntityCallMode::Synchronous,
         move |_, store| {
             Box::pin(async move {
@@ -3828,7 +3833,7 @@ async fn middleware_and_nested_tool_invocations_use_generic_slots_scopes_and_met
                     nested_parent_for_body.clone(),
                     callers::anonymous(),
                     nested_scope,
-                    nested_owner.metadata.clone(),
+                    Some(nested_owner.metadata.clone()),
                     EntityCallMode::Synchronous,
                     move |_, store| {
                         Box::pin(async move {
@@ -3961,7 +3966,7 @@ async fn owner_deletion_cancels_entity_bodies_and_fences_admission(
         delete_parent,
         callers::anonymous(),
         delete_scope,
-        owner.metadata.clone(),
+        Some(owner.metadata.clone()),
         EntityCallMode::FireAndForget,
         move |_, _| {
             Box::pin(async move {
@@ -4015,7 +4020,7 @@ async fn owner_deletion_cancels_entity_bodies_and_fences_admission(
         ),
         callers::anonymous(),
         rejected_scope,
-        owner.metadata.clone(),
+        Some(owner.metadata.clone()),
         EntityCallMode::Synchronous,
         |_, _| Box::pin(async { Ok(()) }),
         std::future::ready,
@@ -4095,7 +4100,7 @@ async fn entity_filesystem_streams_share_root_and_run_beside_executor_inspection
         root_id.clone(),
         callers::anonymous(),
         scope,
-        owner.metadata.clone(),
+        Some(owner.metadata.clone()),
         EntityCallMode::Synchronous,
         move |instance, store| {
             Box::pin(async move {
@@ -4206,7 +4211,7 @@ async fn filesystem_capable_entity_stream_replays_on_owner_filesystem(
         parent_id.clone(),
         callers::anonymous(),
         live_scope,
-        owner.metadata.clone(),
+        Some(owner.metadata.clone()),
         EntityCallMode::Synchronous,
         move |instance, store| {
             Box::pin(async move {
@@ -4265,7 +4270,7 @@ async fn filesystem_capable_entity_stream_replays_on_owner_filesystem(
         parent_id.clone(),
         callers::anonymous(),
         replay_scope,
-        owner.metadata.clone(),
+        Some(owner.metadata.clone()),
         EntityCallMode::Synchronous,
         move |instance, store| {
             Box::pin(async move {
@@ -4444,7 +4449,7 @@ async fn entity_provisioning_is_lane_scoped_idempotent_and_conflict_checked(
         root_id.clone(),
         callers::anonymous(),
         first_scope,
-        owner.metadata.clone(),
+        Some(owner.metadata.clone()),
         EntityCallMode::Synchronous,
         move |instance, store| {
             Box::pin(async move {
@@ -4486,7 +4491,7 @@ async fn entity_provisioning_is_lane_scoped_idempotent_and_conflict_checked(
         root_id.clone(),
         callers::anonymous(),
         second_scope,
-        owner.metadata.clone(),
+        Some(owner.metadata.clone()),
         EntityCallMode::Synchronous,
         move |_, _| Box::pin(async move { Ok(()) }),
         std::future::ready,
@@ -4507,7 +4512,7 @@ async fn entity_provisioning_is_lane_scoped_idempotent_and_conflict_checked(
         root_id.clone(),
         callers::anonymous(),
         conflict_scope,
-        owner.metadata.clone(),
+        Some(owner.metadata.clone()),
         EntityCallMode::Synchronous,
         move |_, _| {
             Box::pin(async move {
@@ -4648,7 +4653,7 @@ async fn entity_secret_policy_denies_unreadable_owner_secret(
             InvocationExecutionMode::ReplayingCompleted,
             REPLAY_IDS,
         ),
-        owner.metadata.clone(),
+        Some(owner.metadata.clone()),
         EntityCallMode::Synchronous,
         move |_instance, store| {
             Box::pin(async move {
@@ -4812,7 +4817,7 @@ async fn entity_secret_policy_denies_unrevealable_owner_secret_at_reveal(
             InvocationExecutionMode::ReplayingCompleted,
             REPLAY_IDS,
         ),
-        owner.metadata.clone(),
+        Some(owner.metadata.clone()),
         EntityCallMode::Synchronous,
         move |_instance, store| {
             Box::pin(async move {
@@ -4878,7 +4883,7 @@ async fn entity_secret_policy_denies_unrevealable_owner_secret_at_reveal(
         parent_id.clone(),
         callers::anonymous(),
         replay_scope,
-        owner.metadata.clone(),
+        Some(owner.metadata.clone()),
         EntityCallMode::Synchronous,
         move |_instance, store| {
             Box::pin(async move {
@@ -5103,22 +5108,22 @@ async fn entity_agent_config_uses_owner_component_declarations(
                     ctx.process_pending_replay_events().await?;
                     assert!(ctx.test_replay_application_state().0.is_empty(), "Entity must not prepare an owner revision update");
                     assert_eq!(
-                        store.data().component_metadata().id,
+                        store.data().require_component_metadata()?.id,
                         expected_entity_component_id
                     );
                     assert_eq!(
-                        store.data().component_metadata().revision,
+                        store.data().require_component_metadata()?.revision,
                         expected_entity_component_revision
                     );
                     assert_eq!(
-                        store.data().durable_ctx().owner_component_metadata().id,
+                        store.data().durable_ctx().require_owner_component_metadata()?.id,
                         expected_owner_component_id
                     );
                     assert_eq!(
                         store
                             .data()
                             .durable_ctx()
-                            .owner_component_metadata()
+                            .require_owner_component_metadata()?
                             .revision,
                         expected_owner_component_revision
                     );

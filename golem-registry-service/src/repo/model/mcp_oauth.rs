@@ -32,7 +32,7 @@ pub enum McpImportTarget {
     Deployed(McpImportSource),
     Declared {
         environment_id: EnvironmentId,
-        import: McpImport,
+        import: Box<McpImport>,
     },
 }
 

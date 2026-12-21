@@ -1,5 +1,6 @@
 ---
 title: "Golem 1.5 features — Part 7: Configuration and Secrets"
+description: "Declare application configuration in code and supply settings and secrets for different deployment environments."
 date: "2026-04-18T00:00:00Z"
 author: "Daniel Vigovszky"
 tags: ["Product Updates", "Engineering Articles"]

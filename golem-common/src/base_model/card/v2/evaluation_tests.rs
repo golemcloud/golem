@@ -272,6 +272,49 @@ fn support_ids(evaluation: &Evaluation<'_>) -> Vec<(CardId, Option<CardTokenId>)
 }
 
 #[test]
+fn agent_type_limits_require_type_wide_explicit_authority() {
+    let w = world();
+    let me = w.agent_pair(1);
+    let part = Part {
+        verb: verb(Class::Agent, "limit"),
+        target: PartTarget::AgentType(w.agent(&w.agents[0].id).unwrap()),
+        resource: ResourcePattern::Empty,
+    };
+    for (grant, expected) in [
+        (
+            "agent(/acme/customer-1/-/shop/prod/Support(*)) @ * : limit :".to_string(),
+            true,
+        ),
+        (
+            "agent(/acme/customer-1/-/shop/prod/Worker(*)) @ * : limit :".to_string(),
+            false,
+        ),
+        (
+            "agent(/acme/customer-1/-/shop/staging/Support(*)) @ * : limit :".to_string(),
+            false,
+        ),
+        (format!("agent({}) @ * : limit :", w.id(0)), false),
+        (
+            "agent(/acme/customer-1/-/shop/prod/Support(*)) @ * : * : *".to_string(),
+            false,
+        ),
+    ] {
+        let card = w.card(1, &[&grant], &[]);
+        assert_eq!(
+            allows(
+                &w,
+                Some(&me),
+                &[wallet(&card)],
+                &[],
+                std::slice::from_ref(&part)
+            ),
+            expected,
+            "{grant}",
+        );
+    }
+}
+
+#[test]
 fn a_type_limit_masks_an_installed_card_and_installing_never_removes_authority() {
     let w = world();
     let me = w.agent_pair(0);
@@ -2140,6 +2183,31 @@ fn an_invocation_wallet_holds_only_the_cards_of_its_invocation() {
             Err(InvocationWalletError::Child)
         );
     }
+    let ending_at = |time: &str| Card {
+        bounds: vec![
+            Bound::Invocation(i7.clone()),
+            Bound::Time(time.parse().unwrap()),
+        ],
+        ..child.clone()
+    };
+    assert_eq!(
+        new(
+            i7.clone(),
+            Some(ending_at("2090-01-02T03:04:05.006789Z")),
+            vec![],
+            vec![]
+        ),
+        Err(InvocationWalletError::ChildTimeBound)
+    );
+    assert!(
+        new(
+            i7.clone(),
+            Some(ending_at("2090-01-02T03:04:05.006Z")),
+            vec![],
+            vec![]
+        )
+        .is_ok()
+    );
     assert_eq!(
         new(i7.clone(), None, vec![confined(card.clone(), &i7)], vec![]),
         Err(InvocationWalletError::AgentInstall)

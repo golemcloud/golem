@@ -26,10 +26,13 @@ use golem_common::model::{
 };
 use golem_common::schema::TypedSchemaValue;
 use golem_test_framework::dsl::invocation_session::{InvocationSession, id_target};
+use golem_worker_executor::services::environment_state::ToolActivationOutcome;
+use golem_worker_executor::services::{HasEnvironmentStateService, HasWorkerService};
 use uuid::Uuid;
 
-/// A standalone call and its derived public identity. The protobuf remains available for
-/// tests that deliberately send a conflicting or invalid request.
+/// A standalone call and its derived public identity. Construction pins the admitted activation;
+/// dispatch and retries preserve it. The protobuf remains available for tests that deliberately
+/// send a conflicting or invalid request.
 pub struct StandaloneToolCall {
     pub owned: OwnedAgentId,
     pub invocation_id: InvocationId,
@@ -37,7 +40,7 @@ pub struct StandaloneToolCall {
 }
 
 impl TestWorkerExecutor {
-    pub fn standalone_tool(
+    pub async fn standalone_tool(
         &self,
         component: &ComponentDto,
         type_id: TypeId,
@@ -48,7 +51,6 @@ impl TestWorkerExecutor {
     ) -> anyhow::Result<StandaloneToolCall> {
         let environment_id = component.environment_id;
         let account_id = component.account_id;
-        let component_id = component.id;
         let tool_name = ToolName::try_from(tool).map_err(anyhow::Error::msg)?;
         let scope = self.idempotency_scope();
         let invocation_id = StandaloneToolInvocation::unique_part(
@@ -62,9 +64,46 @@ impl TestWorkerExecutor {
             environment_id,
             &AgentId::standalone_tool_invocation(environment_id, type_id, invocation_id),
         );
+        let services = self
+            .services
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("the test service graph is not captured"))?;
+        let admitted = match services.worker_service().get(&owned).await? {
+            Some(metadata) => {
+                let pin = metadata
+                    .initial_worker_metadata
+                    .standalone_tool
+                    .ok_or_else(|| anyhow::anyhow!("existing owner has no standalone tool pin"))?;
+                (pin.consumer, pin.activation)
+            }
+            None => {
+                let environment = services.environment_state_service();
+                let consumer = environment
+                    .get_environment_identity(environment_id)
+                    .await?
+                    .ok_or_else(|| anyhow::anyhow!("consumer environment not found"))?;
+                let deployment = environment
+                    .get_current_tool_deployment_state(environment_id)
+                    .await?
+                    .ok_or_else(|| anyhow::anyhow!("tool is not registered"))?;
+                let (resolved_type_id, activation) = environment
+                    .resolve_fresh_tool_activation(
+                        &deployment,
+                        &consumer,
+                        &tool_name,
+                        &self.auth_ctx(),
+                    )
+                    .await?;
+                anyhow::ensure!(resolved_type_id == type_id, "tool type ID does not match");
+                let ToolActivationOutcome::Ready(activation) = activation else {
+                    anyhow::bail!("tool has no fresh activation: {activation:?}");
+                };
+                (consumer, *activation)
+            }
+        };
         let request = InvocationStart {
             target: Some(id_target(&owned)),
-            component_id: Some(component_id.into()),
+            component_id: None,
             idempotency_key: Some(IdempotencyKey::new(invocation_id.to_string()).into()),
             auth_ctx: Some(self.auth_ctx().into()),
             caller: Some(callers::account(account_id).into()),
@@ -77,6 +116,10 @@ impl TestWorkerExecutor {
                 command_path: vec![command.into()],
                 input: Some(input.try_into().map_err(anyhow::Error::msg)?),
                 fresh_owner: true,
+                admitted_activation: Some(
+                    golem_common::serialization::serialize(&admitted)
+                        .map_err(anyhow::Error::msg)?,
+                ),
                 ..Default::default()
             }),
             request_key: Some(InvocationRequestKey::external(scope, Some(key)).into()),
@@ -111,6 +154,7 @@ impl StandaloneToolCall {
         let mut start = self.request.clone();
         start.mode = AgentInvocationMode::Await as i32;
         start.schedule_at = None;
+        start.attempt_id = Some(Uuid::new_v4().into());
         executor.invoke_agent_session(start).await
     }
 

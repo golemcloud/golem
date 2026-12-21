@@ -78,6 +78,7 @@ fn activation() -> EntityActivation {
         ExecutableTarget::new(component_id, component_revision),
         deployment_revision,
         EntityActivationPolicy::Tool {
+            implementation_name: binding.tool_name.clone(),
             provision: ToolProvisionConfig::default(),
             binding: Box::new(binding),
             mcp_import: None,
@@ -685,6 +686,17 @@ fn mcp_activation_is_pinned_and_bound_to_bridge_revision_and_owner_environment()
         },
         protocol_version: "2026-07-28".into(),
         projected_tool: b"projection snapshot".to_vec(),
+        issued_initial_card: Some({
+            let mut card = crate::model::component::AgentTypeInitialPermissions::from_patterns(
+                vec![],
+                vec![],
+                vec![],
+                vec![],
+            )
+            .to_polymorphic_card();
+            card.parent_ids = vec![crate::model::card::CardId::new()];
+            card
+        }),
     }));
     let make = |policy| {
         EntityActivation::new_host(
@@ -814,6 +826,7 @@ fn host_activation_rejects_source_policy_identity_mismatches() {
             implementation_version,
             activation.deployment_revision,
             EntityActivationPolicy::Tool {
+                implementation_name: binding.tool_name.clone(),
                 provision: provision.clone(),
                 binding: binding.clone(),
                 mcp_import: None,
@@ -844,6 +857,7 @@ fn host_activation_rejects_invalid_source_contracts() {
             "  ".to_string(),
             activation.deployment_revision,
             EntityActivationPolicy::Tool {
+                implementation_name: binding.tool_name.clone(),
                 provision,
                 binding,
                 mcp_import: None,

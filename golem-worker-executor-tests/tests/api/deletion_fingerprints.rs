@@ -22,6 +22,8 @@ use golem_api_grpc::proto::golem::workerexecutor::v1::{
     ActivatePluginRequest, CreateWorkerRequest, InterruptWorkerRequest, activate_plugin_response,
     create_worker_response, interrupt_worker_response,
 };
+use golem_common::model::environment::EnvironmentIdentity;
+use golem_common::model::tool::ToolBindingOwner;
 use golem_common::model::{
     InvocationRequestKey, OwnedInvocationId, ScheduleId, ScheduledAction, ShardAssignment,
 };
@@ -32,9 +34,11 @@ use golem_worker_executor::storage::keyvalue::fault_injecting::{
     FaultInjectingKeyValueStorage, KeyValueStorageFaults,
 };
 use golem_worker_executor::storage::scheduler::{ClaimedScheduledAction, SchedulerStorageError};
-use golem_worker_executor_test_utils::assert_worker_error;
 use golem_worker_executor_test_utils::scheduler_storage_decorator::{
     InnerSchedulerStorage, SchedulerStorageDecorator,
+};
+use golem_worker_executor_test_utils::{
+    ToolDeployment, assert_worker_error, native_test_tool_metadata,
 };
 use pretty_assertions::assert_eq;
 use test_r::{test, timeout};
@@ -775,7 +779,7 @@ async fn wallet_read_answered_before_a_deletion_gets_the_deletion_refusal(
 // that incarnation: the matching incarnation is looked up, another one is not found, and one whose
 // deletion is running gets the deletion's refusal, for a lookup and for a call, rather than an
 // answer from the deleting generation. A target without a registered type ID is refused without
-// creating an owner. A fresh owner cannot be named by a fingerprint.
+// creating an owner. A fresh call cannot name an incarnation, while a lookup can read one.
 #[test]
 #[tracing::instrument]
 #[timeout("4m")]
@@ -826,22 +830,47 @@ async fn expected_fingerprint_external_tool_lookup_is_guarded(
             .await,
     );
     assert!(stale.contains("NOT_FOUND"), "{stale}");
-    // A fresh owner is created for the call, so a fingerprint cannot name it in any mode.
+    let definition = native_test_tool_metadata();
+    let tool_name = definition.name().unwrap().try_into().unwrap();
+    let deployment = ToolDeployment::new(context.account_id, &component)
+        .tools(vec![definition])
+        .bound_to("Counter")
+        .build();
+    let activation = deployment
+        .declaration_activation(&tool_name, &ToolBindingOwner::Declaration)
+        .map_err(anyhow::Error::msg)?
+        .unwrap();
+    let consumer = EnvironmentIdentity {
+        environment_id: context.default_environment_id,
+        application_id: context.application_id,
+        account_id: context.account_id,
+        account_email: "test@golem".into(),
+        application_name: "test-app".try_into().unwrap(),
+        environment_name: "test-env".try_into().unwrap(),
+    };
     for mode in [Mode::Lookup, Mode::Await] {
         let mut fresh = lookup(fingerprint);
         fresh.mode = mode as i32;
-        fresh.component_id = Some(component.id.into());
+        fresh.idempotency_key = Some(IdempotencyKey::fresh().into());
         if let Some(tool) = fresh.external_tool.as_mut() {
             tool.fresh_owner = true;
+            tool.admitted_activation = Some(
+                golem_common::serialization::serialize(&(consumer.clone(), activation.clone()))
+                    .map_err(anyhow::Error::msg)?,
+            );
         }
         let fresh = answer(executor.invoke_agent_session(fresh).await);
-        assert!(
-            fresh.contains("VALIDATION")
-                && fresh.contains(
-                    "a fresh external tool owner cannot have an expected agent fingerprint",
-                ),
-            "{mode:?}: {fresh}"
-        );
+        if mode == Mode::Lookup {
+            assert_eq!(fresh, "admitted");
+        } else {
+            assert!(
+                fresh.contains("VALIDATION")
+                    && fresh.contains(
+                        "a fresh external tool owner cannot have an expected agent fingerprint",
+                    ),
+                "{mode:?}: {fresh}"
+            );
+        }
     }
     let mut unnamed = lookup(fingerprint);
     unnamed.expected_callee_fingerprint = None;

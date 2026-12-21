@@ -1,5 +1,6 @@
 ---
 title: "How David Flanagan Made Golem Work For Him"
+description: "Rawkode Academy founder David Flanagan describes his experience using Golem and what drew him to durable computing."
 date: "2024-08-15"
 # date sourced from site-deploy timestamp "Thu Aug 15 2024" embedded in first wayback snapshot of post (web.archive.org/web/20240816*/https://www.golem.cloud/post/how-david-flanagan-made-golem-work-for-him)
 author: "Golem Cloud"

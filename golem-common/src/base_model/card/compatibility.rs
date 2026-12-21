@@ -144,6 +144,9 @@ pub fn check_belongs_to_part(verb: Verb, check: &PermissionTarget) -> bool {
         (Verb::Tool(decision::ToolVerb::Invoke), Check::Tool(check)) => {
             check.verb == Some(ToolVerb::Invoke)
         }
+        (Verb::Tool(decision::ToolVerb::View), Check::Tool(check)) => {
+            check.verb == Some(ToolVerb::View)
+        }
         (Verb::Account(verb), Check::Account(check)) => {
             verb == decision::AccountVerb::Update && check.verb == Some(AccountVerb::Update)
         }

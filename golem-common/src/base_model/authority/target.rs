@@ -44,6 +44,7 @@ pub enum Target {
     Account(AccountTarget),
     Application(ApplicationTarget),
     Environment(EnvironmentTarget),
+    AgentType(AgentTypeTarget),
 }
 
 /// The kind of a [`Target`], without its value.
@@ -61,6 +62,7 @@ pub enum TargetKind {
     Account,
     Application,
     Environment,
+    AgentType,
 }
 
 impl Target {
@@ -78,6 +80,7 @@ impl Target {
             Target::Account(_) => TargetKind::Account,
             Target::Application(_) => TargetKind::Application,
             Target::Environment(_) => TargetKind::Environment,
+            Target::AgentType(_) => TargetKind::AgentType,
         }
     }
 
@@ -95,7 +98,8 @@ impl Target {
             | Target::Tool(_)
             | Target::Account(_)
             | Target::Application(_)
-            | Target::Environment(_) => None,
+            | Target::Environment(_)
+            | Target::AgentType(_) => None,
         }
     }
 }
@@ -156,7 +160,8 @@ impl TargetKind {
             | TargetKind::Package
             | TargetKind::Account
             | TargetKind::Application
-            | TargetKind::Environment => None,
+            | TargetKind::Environment
+            | TargetKind::AgentType => None,
         }
     }
 }
@@ -295,4 +300,13 @@ pub struct EnvironmentTarget {
     pub account_id: AccountId,
     pub application_id: ApplicationId,
     pub environment_id: EnvironmentId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "full", derive(desert_rust::BinaryCodec))]
+#[cfg_attr(feature = "full", desert(evolution()))]
+#[serde(rename_all = "camelCase")]
+pub struct AgentTypeTarget {
+    pub environment_id: EnvironmentId,
+    pub agent_type: AgentTypeName,
 }

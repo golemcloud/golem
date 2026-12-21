@@ -1032,14 +1032,14 @@ async fn get_oplog_range(
         .ok_or_else(|| anyhow::anyhow!("the oplog range read has no result"))
 }
 
-/// The first frame of a read of the first oplog entry of the incarnation of `worker_id` that
-/// `fingerprint` names.
+/// The first frame after the `scan` frame of a read of the first oplog entry of the incarnation
+/// of `worker_id` that `fingerprint` names: a chunk of the entry, or the failure of the read.
 async fn get_oplog_entry(
     executor: &TestWorkerExecutor,
     worker_id: &OwnedAgentId,
     fingerprint: AgentFingerprint,
 ) -> anyhow::Result<get_oplog_entry_response::Result> {
-    executor
+    let mut frames = executor
         .client
         .clone()
         .get_oplog_entry(GetOplogEntryRequest {
@@ -1050,13 +1050,21 @@ async fn get_oplog_entry(
             component_revision: None,
             claims: ClaimVisibility::Hidden.to_protobuf(),
             expected_fingerprint: Some(fingerprint.0.into()),
+            revision_scan: None,
+            scan_allowance: None,
         })
         .await?
-        .into_inner()
-        .message()
-        .await?
-        .and_then(|frame| frame.result)
-        .ok_or_else(|| anyhow::anyhow!("the oplog entry read has no result"))
+        .into_inner();
+    while let Some(frame) = frames.message().await? {
+        match frame.result {
+            Some(get_oplog_entry_response::Result::Scan(_)) => continue,
+            result => {
+                return result
+                    .ok_or_else(|| anyhow::anyhow!("the oplog entry read has an empty frame"));
+            }
+        }
+    }
+    Err(anyhow::anyhow!("the oplog entry read has no result"))
 }
 
 /// An oplog read names the incarnation that its caller authorized. When the agent was deleted
@@ -1608,6 +1616,27 @@ async fn overtaken_guest_batch(
     };
     let old_end = test.grow_target_past(next).await?;
 
+    // Publishing cached status follows result-index catch-up. Wait for it before arming the
+    // gate, so the status flusher cannot take the gate and block the deletion that waits for it.
+    poll_until(
+        Duration::from_secs(30),
+        Duration::from_millis(50),
+        "the target's cached status and result index to catch up",
+        || async {
+            let cached = test
+                .executor
+                .cached_status_index(&test.target_id.agent_id)
+                .await?;
+            Ok(if cached.is_some_and(|index| index.as_u64() >= old_end) {
+                Ok(())
+            } else {
+                Err(format!(
+                    "cached status at {cached:?}, waiting for {old_end}"
+                ))
+            })
+        },
+    )
+    .await?;
     let (read_entered, release_read) = test
         .executor
         .gate_next_oplog_service_read(&test.target_id.agent_id, OplogIndex::from_u64(next));

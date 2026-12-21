@@ -1540,6 +1540,7 @@ impl TestWorkerExecutor {
             .worker_service()
             .get(&owned_agent_id)
             .await?
+            .filter(|metadata| metadata.status_is_cached)
             .and_then(|metadata| metadata.last_known_status)
             .map(|status| status.oplog_idx))
     }
@@ -3496,6 +3497,8 @@ pub struct TestExecutorOverrides {
     /// `Worker::wait_for_invocation_result` runs.
     pub wrap_shard_service: Option<Arc<WrapShardServiceFn>>,
     pub create_card_service: Option<Arc<CreateCardServiceFn>>,
+    /// Starts the production invalidation subscriber against the configured registry.
+    pub start_registry_invalidation_handler: bool,
     pub create_direct_invocation_auth: Option<Arc<CreateDirectInvocationAuthFn>>,
     pub environment_state_service: Option<Arc<dyn EnvironmentStateService>>,
     /// Replaces the named quota service so tests can assert the owner environment used by
@@ -3584,6 +3587,24 @@ impl TestExecutorOverrides {
                 Arc::new(CardServiceDefault::new(Arc::new(registry.client())))
             })),
             ..self
+        }
+    }
+
+    /// Connects the executor's registry clients and production invalidation subscriber to
+    /// `registry`, in addition to using its production card service.
+    pub fn with_registry_invalidations(self, registry: &EmulatedRegistryService) -> Self {
+        let overrides = self.with_registry(registry);
+        let configure = overrides.configure.clone();
+        let registry_config = registry.config();
+        Self {
+            start_registry_invalidation_handler: true,
+            configure: Some(Arc::new(move |config| {
+                if let Some(configure) = &configure {
+                    configure(config);
+                }
+                config.registry_service = registry_config.clone();
+            })),
+            ..overrides
         }
     }
 
@@ -3774,17 +3795,49 @@ pub async fn remove_cached_status_and_result_index(
             fingerprint,
         },
     ];
-    let [status, result_index] = namespaces.map(|namespace| async move {
-        let keys = storage
-            .keys("test", "remove_cached_status", namespace.clone())
-            .await?;
-        let count = keys.len();
-        storage
-            .del_many("test", "remove_cached_status", namespace, keys.into())
-            .await
-            .map(|_| count)
-    });
-    Ok(futures::future::try_join(status, result_index).await?)
+    let [status, result_index] =
+        namespaces.map(|namespace| remove_key_value_namespace(storage, namespace));
+    futures::future::try_join(status, result_index).await
+}
+
+/// Removes the clean status checkpoint of the agent incarnation `fingerprint` from the key-value
+/// storage of executors started with the SQLite storage config. Call it while no executor runs.
+/// Gives the number of keys that it removed.
+pub async fn remove_status_checkpoint(
+    deps: &WorkerExecutorTestDependencies,
+    context: &TestContext,
+    owned_agent_id: &OwnedAgentId,
+    fingerprint: AgentFingerprint,
+) -> anyhow::Result<usize> {
+    let storage =
+        golem_worker_executor::storage::keyvalue::sqlite::SqliteKeyValueStorage::configured(
+            &sqlite_storage_config(deps, context),
+        )
+        .await
+        .map_err(|err| anyhow!(err))?;
+    remove_key_value_namespace(
+        &storage,
+        golem_worker_executor::storage::keyvalue::KeyValueStorageNamespace::AgentStatusCheckpoint {
+            owned_agent_id: owned_agent_id.clone(),
+            fingerprint,
+        },
+    )
+    .await
+}
+
+/// Removes every key of `namespace` and gives the number of keys that it removed.
+async fn remove_key_value_namespace(
+    storage: &golem_worker_executor::storage::keyvalue::sqlite::SqliteKeyValueStorage,
+    namespace: golem_worker_executor::storage::keyvalue::KeyValueStorageNamespace,
+) -> anyhow::Result<usize> {
+    let keys = storage
+        .keys("test", "remove_cached_status", namespace.clone())
+        .await?;
+    let count = keys.len();
+    storage
+        .del_many("test", "remove_cached_status", namespace, keys.into())
+        .await?;
+    Ok(count)
 }
 
 /// The indexed storage of executors started with the SQLite storage config (`start`,
@@ -3992,6 +4045,68 @@ pub async fn copy_agent_oplog_to(
                 "entry",
                 namespace(target),
                 &target.storage_key(),
+                id,
+                value,
+                None,
+            )
+            .await?;
+    }
+    Ok(())
+}
+
+/// Replaces the stored bytes of the entry at `index` in the primary oplog of the durable agent with
+/// bytes that do not decode as an oplog entry. Every other entry keeps its bytes. Call it while no
+/// executor runs.
+pub async fn corrupt_primary_oplog_entry(
+    deps: &WorkerExecutorTestDependencies,
+    context: &TestContext,
+    owned_agent_id: &OwnedAgentId,
+    index: OplogIndex,
+) -> anyhow::Result<()> {
+    let storage = sqlite_indexed_storage(deps, context).await?;
+    let namespace = IndexedStorageNamespace::OpLog {
+        owned_agent_id: owned_agent_id.clone(),
+        agent_mode: AgentMode::Durable,
+    };
+    let key = owned_agent_id.storage_key();
+    let prefix = storage
+        .read(
+            "oplog",
+            "test_read",
+            "entry",
+            namespace.clone(),
+            &key,
+            OplogIndex::INITIAL.as_u64(),
+            index.as_u64(),
+        )
+        .await?;
+    anyhow::ensure!(
+        prefix.last().map(|(id, _)| *id) == Some(index.as_u64()),
+        "the primary oplog of {owned_agent_id} has no entry at {index}"
+    );
+    storage
+        .drop_prefix(
+            "oplog",
+            "test_corrupt",
+            namespace.clone(),
+            &key,
+            index.as_u64(),
+            None,
+        )
+        .await?;
+    for (id, value) in prefix {
+        let value = if id == index.as_u64() {
+            vec![0xff; 8]
+        } else {
+            value
+        };
+        storage
+            .append(
+                "oplog",
+                "test_corrupt",
+                "entry",
+                namespace.clone(),
+                &key,
                 id,
                 value,
                 None,
@@ -4246,6 +4361,7 @@ async fn run(
 ) -> Result<RunDetails, Error> {
     info!("Golem Worker Executor starting up...");
 
+    let start_registry_invalidation_handler = overrides.start_registry_invalidation_handler;
     bootstrap_and_run_worker_executor(
         &TestServerBootstrap {
             component_service_directory,
@@ -4257,7 +4373,7 @@ async fn run(
         prometheus_registry,
         runtime,
         join_set,
-        false,
+        start_registry_invalidation_handler,
     )
     .await
 }
@@ -5610,7 +5726,7 @@ impl WorkerCtx for TestWorkerCtx {
         self.durable_ctx.executable_component_metadata()
     }
 
-    fn component_metadata(&self) -> &Component {
+    fn component_metadata(&self) -> Option<&Component> {
         self.durable_ctx.component_metadata()
     }
 
@@ -11034,6 +11150,7 @@ impl RpcDecorator for FailingRpc {
         self_env: &[(String, String)],
         self_stack: InvocationContextStack,
         caller: &Caller,
+        ancestors: &golem_common::base_model::InvocationAncestors,
         config: Vec<AgentConfigEntryDto>,
         auth_ctx: &AuthCtx,
         scope_card: Option<golem_common::model::card::ScopeCard>,
@@ -11060,6 +11177,7 @@ impl RpcDecorator for FailingRpc {
                     self_env,
                     self_stack,
                     caller,
+                    ancestors,
                     config,
                     auth_ctx,
                     scope_card,
@@ -11135,6 +11253,7 @@ impl RpcDecorator for RecordingRpc {
         self_env: &[(String, String)],
         self_stack: InvocationContextStack,
         caller: &Caller,
+        ancestors: &golem_common::base_model::InvocationAncestors,
         config: Vec<AgentConfigEntryDto>,
         auth_ctx: &AuthCtx,
         idempotency_key: IdempotencyKey,
@@ -11149,6 +11268,7 @@ impl RpcDecorator for RecordingRpc {
                 self_env,
                 self_stack,
                 caller,
+                ancestors,
                 config,
                 auth_ctx,
                 idempotency_key,
@@ -11167,6 +11287,7 @@ impl RpcDecorator for RecordingRpc {
         self_env: &[(String, String)],
         self_stack: InvocationContextStack,
         caller: &Caller,
+        ancestors: &golem_common::base_model::InvocationAncestors,
         config: Vec<AgentConfigEntryDto>,
         auth_ctx: &AuthCtx,
         idempotency_key: Option<IdempotencyKey>,
@@ -11183,6 +11304,7 @@ impl RpcDecorator for RecordingRpc {
                 self_env,
                 self_stack,
                 caller,
+                ancestors,
                 config,
                 auth_ctx,
                 idempotency_key,
@@ -11205,6 +11327,7 @@ impl RpcDecorator for RecordingRpc {
         self_env: &[(String, String)],
         self_stack: InvocationContextStack,
         caller: &Caller,
+        ancestors: &golem_common::base_model::InvocationAncestors,
         config: Vec<AgentConfigEntryDto>,
         auth_ctx: &AuthCtx,
         scope_card: Option<golem_common::model::card::ScopeCard>,
@@ -11226,6 +11349,7 @@ impl RpcDecorator for RecordingRpc {
                 self_env,
                 self_stack,
                 caller,
+                ancestors,
                 config,
                 auth_ctx,
                 scope_card,
@@ -11247,6 +11371,7 @@ impl RpcDecorator for RecordingRpc {
         self_env: &[(String, String)],
         self_stack: InvocationContextStack,
         caller: &Caller,
+        ancestors: &golem_common::base_model::InvocationAncestors,
         config: Vec<AgentConfigEntryDto>,
         auth_ctx: &AuthCtx,
     ) -> Result<(), ServiceRpcError> {
@@ -11264,6 +11389,7 @@ impl RpcDecorator for RecordingRpc {
                 self_env,
                 self_stack,
                 caller,
+                ancestors,
                 config,
                 auth_ctx,
             )
@@ -11322,6 +11448,7 @@ impl RpcDecorator for WakeRecording {
         inner: &dyn Rpc,
         invocation_id: &golem_common::model::OwnedInvocationId,
         caller: &Caller,
+        ancestors: &golem_common::base_model::InvocationAncestors,
         operation: golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleOperation,
         auth: &AuthCtx,
     ) -> Result<
@@ -11335,7 +11462,7 @@ impl RpcDecorator for WakeRecording {
             std::future::pending::<()>().await;
         }
         inner
-            .invocation_handle(invocation_id, caller, operation, auth)
+            .invocation_handle(invocation_id, caller, ancestors, operation, auth)
             .await
     }
 }

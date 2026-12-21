@@ -425,6 +425,7 @@ async fn invoke_with_non_existing_function(
     let rejected_key = InvocationId(uuid::Uuid::new_v4());
     let cancelled_key = InvocationId(uuid::Uuid::new_v4());
     let invocation = |key, method_name: &str| AgentInvocation::AgentMethod {
+        ancestors: Default::default(),
         idempotency_key: key,
         method_name: method_name.to_string(),
         allow_streams: false,

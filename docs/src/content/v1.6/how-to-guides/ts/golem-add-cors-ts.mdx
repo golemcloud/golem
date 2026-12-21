@@ -6,9 +6,9 @@ Set `cors` on the mount options of `http.mount(...)` to apply allowed origins to
 
 ```typescript
 import { z } from 'zod';
-import { defineAgent, method, http } from '@golemcloud/golem-ts-sdk';
+import { defineActor, method, http } from '@golemcloud/golem-ts-sdk';
 
-export const MyAgent = defineAgent({
+export const MyAgent = defineActor({
   name: 'MyAgent',
   id: { name: z.string() },
   http: http.mount('/api/{name}', { cors: ['https://app.example.com'] }),
@@ -24,7 +24,7 @@ export const MyAgent = defineAgent({
 Pass `cors` in the endpoint options (the second argument to a verb builder) to add allowed origins for a specific endpoint. Origins are **unioned** with mount-level CORS:
 
 ```typescript
-export const MyAgent = defineAgent({
+export const MyAgent = defineActor({
   name: 'MyAgent',
   id: { name: z.string() },
   http: http.mount('/api/{name}', { cors: ['https://app.example.com'] }),
@@ -43,7 +43,7 @@ export const MyAgent = defineAgent({
 Use `'*'` to allow all origins:
 
 ```typescript
-export const PublicAgent = defineAgent({
+export const PublicAgent = defineActor({
   name: 'PublicAgent',
   id: { name: z.string() },
   http: http.mount('/public/{name}', { cors: ['*'] }),

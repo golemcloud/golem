@@ -1,5 +1,6 @@
 ---
 title: "Announcing Golem 1.1"
+description: "Explore ephemeral workers in Golem 1.1 and learn how to choose which parts of an application need durable execution."
 author: "John A. De Goes"
 slug: "announcing-golem-1-1"
 originalUrl: "https://golem.cloud/post/announcing-golem-1-1"

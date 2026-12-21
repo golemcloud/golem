@@ -48,6 +48,13 @@ impl<Ctx: WorkerCtx> PhysicalSendRequest<Ctx> {
             .body(body)
             .map_err(|err| ErrorCode::InternalError(Some(err.to_string())))?;
         *request.headers_mut() = self.headers.clone();
+        let redact = {
+            let secrets = self.secrets.clone();
+            move |error: ErrorCode| match &secrets {
+                Some(secrets) => secrets.redact_error(error),
+                None => error,
+            }
+        };
 
         let sent = match &self.pool {
             Some(pool) => pool
@@ -65,17 +72,18 @@ impl<Ctx: WorkerCtx> PhysicalSendRequest<Ctx> {
             },
         };
         let (response, io, connection) =
-            sent.map_err(|error| self.hooks.clone().transport_error_to_p3(&error))?;
+            sent.map_err(|error| redact(self.hooks.clone().transport_error_to_p3(&error)))?;
         let mut body_hooks = self.hooks.clone();
+        let body_redact = redact.clone();
         let response = response.map(|body| {
-            body.map_err(move |error| body_hooks.transport_error_to_p3(&error))
+            body.map_err(move |error| body_redact(body_hooks.transport_error_to_p3(&error)))
                 .boxed_unsync()
         });
         let mut io_hooks = self.hooks.clone();
         let io = Box::new(async move {
             Box::into_pin(io)
                 .await
-                .map_err(|error| io_hooks.transport_error_to_p3(&error))
+                .map_err(|error| redact(io_hooks.transport_error_to_p3(&error)))
         });
         Ok((response, io, connection))
     }
@@ -88,6 +96,7 @@ pub async fn convert_physical_send_request<Ctx, U, A>(
     recording_enabled: bool,
     restored_body: Option<DurableRequestBody>,
     restored_transmission: Option<oneshot::Sender<Result<(), ErrorCode>>>,
+    secrets: PhysicalSecrets,
 ) -> Result<PhysicalSend<Ctx>, PhysicalSendConversionError>
 where
     Ctx: WorkerCtx,
@@ -102,7 +111,7 @@ where
     });
     let converted = store.convert_request(req, final_transmission_rx).await;
 
-    let (http_request, options) = match converted {
+    let (mut http_request, options) = match converted {
         Ok(converted) => converted,
         Err(error) => {
             if let Some(error_code) = error.downcast_ref().cloned() {
@@ -118,6 +127,33 @@ where
             )));
         }
     };
+
+    // Decided after the request is converted, so a refused resend consumes its request like a
+    // conversion error does, and records its refusal on the same path.
+    let secrets = match secrets.values::<Ctx, U>(store).await {
+        Ok(Ok(secrets)) => secrets,
+        Ok(Err(error_code)) => {
+            return Err(PhysicalSendConversionError::HttpError(
+                PhysicalSendHttpError {
+                    error_code,
+                    final_transmission_tx,
+                },
+            ));
+        }
+        Err(error) => return Err(PhysicalSendConversionError::Trap(error.into())),
+    };
+    // Every attempt sends the same values, so an invalid value fails the send here, as a
+    // recorded error that no retry policy sees.
+    if let Some(secrets) = &secrets
+        && let Err(invalid) = secrets.substitute_head(&mut http_request)
+    {
+        return Err(PhysicalSendConversionError::HttpError(
+            PhysicalSendHttpError {
+                error_code: invalid.error_code(),
+                final_transmission_tx,
+            },
+        ));
+    }
 
     let (parts, body) = http_request.into_parts();
     let structural_append_tasks = store.with(|mut access| {
@@ -143,6 +179,7 @@ where
             )
         }),
         options,
+        secrets,
         final_transmission_tx,
         _phantom: PhantomData,
     }))
