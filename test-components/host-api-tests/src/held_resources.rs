@@ -20,6 +20,13 @@ fn error(error: impl std::fmt::Debug) -> String {
     format!("{error:?}")
 }
 
+fn stream_error(failure: StreamError) -> String {
+    match failure {
+        StreamError::LastOperationFailed(failure) => failure.to_debug_string(),
+        StreamError::Closed => "closed".to_string(),
+    }
+}
+
 fn loopback(port: u16) -> IpSocketAddress {
     IpSocketAddress::Ipv4(Ipv4SocketAddress {
         address: (127, 0, 0, 1),
@@ -68,12 +75,16 @@ pub trait HeldResources {
     /// stream, and a directory entry stream of `dir` that already gave one of its two entries.
     fn hold_files(&self, dir: String, content: String, skip: u64) -> Result<(), String>;
     /// Keeps a P2 TCP socket connected to `127.0.0.1:port` with its streams and their pollables.
-    /// The socket has keep-alive and a receive buffer size set before the connect. Also keeps
-    /// the error of a read from a connection to `127.0.0.1:reset_port`, whose peer resets it
-    /// after it reads one byte.
-    fn hold_tcp(&self, port: u16, reset_port: u16) -> Result<(), String>;
+    /// The socket has keep-alive and a receive buffer size set before the connect.
+    fn hold_tcp(&self, port: u16) -> Result<(), String>;
+    /// Writes one byte to a connection to `127.0.0.1:port`, whose peer resets it after it reads
+    /// one byte, and reads from it until the read fails. Keeps the error and gives `true` when
+    /// the read fails with one, and gives `false` when the stream ends instead, as it can off
+    /// Linux.
+    fn hold_reset_error(&self, port: u16) -> Result<bool, String>;
     /// Keeps a P2 UDP socket bound on `127.0.0.1` with a hop limit, streamed to
-    /// `127.0.0.1:port`, with its datagram streams and their pollables.
+    /// `127.0.0.1:port`, with its datagram streams and their pollables. The outgoing stream
+    /// keeps the permit of a `check-send`.
     fn hold_udp(&self, port: u16) -> Result<(), String>;
     /// Keeps a P2 lookup of `name` that already gave its first address, and its pollable.
     fn hold_lookup(&self, name: String) -> Result<(), String>;
@@ -86,13 +97,15 @@ pub trait HeldResources {
     async fn hold_p3(&self, path: String) -> Result<(), String>;
     /// How many resources the agent keeps.
     fn held(&self) -> u32;
-    /// Reads up to `len` bytes from the first input stream that the agent keeps.
-    fn read_held_input(&self, len: u64) -> Result<String, String>;
+    /// Reads up to `len` bytes from the input stream at `index` of the ones the agent keeps. A
+    /// failed read gives the debug string of its error, or `closed`.
+    fn read_held_input(&self, index: u32, len: u64) -> Result<String, String>;
     /// Reads the entries that the first directory entry stream that the agent keeps did not give
     /// yet, and gives their names.
     fn read_held_entries(&self) -> Result<Vec<String>, String>;
-    /// Writes `data` to the second output stream that the agent keeps and flushes it.
-    fn write_held_output(&self, data: String) -> Result<(), String>;
+    /// Writes `data` to the output stream at `index` of the ones the agent keeps and flushes it.
+    /// A failed write gives the debug string of its error, or `closed`.
+    fn write_held_output(&self, index: u32, data: String) -> Result<(), String>;
     /// Whether each pollable that the agent keeps is ready.
     fn held_pollables_ready(&self) -> Vec<bool>;
 }
@@ -166,24 +179,8 @@ impl HeldResources for HeldResourcesImpl {
         Ok(())
     }
 
-    fn hold_tcp(&self, port: u16, reset_port: u16) -> Result<(), String> {
+    fn hold_tcp(&self, port: u16) -> Result<(), String> {
         let network = wasi::sockets::instance_network::instance_network();
-        let reset = wasi::sockets::tcp_create_socket::create_tcp_socket(IpAddressFamily::Ipv4)
-            .map_err(error)?;
-        reset
-            .start_connect(&network, loopback(reset_port))
-            .map_err(error)?;
-        reset.subscribe().block();
-        let (reset_input, reset_output) = reset.finish_connect().map_err(error)?;
-        reset_output.blocking_write_and_flush(b"x").map_err(error)?;
-        let failure = loop {
-            match reset_input.blocking_read(1) {
-                Err(StreamError::LastOperationFailed(failure)) => break failure,
-                Ok(bytes) if bytes.is_empty() => continue,
-                other => return Err(format!("a read of a reset connection gave {other:?}")),
-            }
-        };
-        self.keep(Held::Failure(failure));
         let socket = wasi::sockets::tcp_create_socket::create_tcp_socket(IpAddressFamily::Ipv4)
             .map_err(error)?;
         socket.set_keep_alive_enabled(true).map_err(error)?;
@@ -202,6 +199,29 @@ impl HeldResources for HeldResourcesImpl {
         Ok(())
     }
 
+    fn hold_reset_error(&self, port: u16) -> Result<bool, String> {
+        let network = wasi::sockets::instance_network::instance_network();
+        let socket = wasi::sockets::tcp_create_socket::create_tcp_socket(IpAddressFamily::Ipv4)
+            .map_err(error)?;
+        socket
+            .start_connect(&network, loopback(port))
+            .map_err(error)?;
+        socket.subscribe().block();
+        let (input, output) = socket.finish_connect().map_err(error)?;
+        output.blocking_write_and_flush(b"x").map_err(error)?;
+        loop {
+            match input.blocking_read(1) {
+                Err(StreamError::LastOperationFailed(failure)) => {
+                    self.keep(Held::Failure(failure));
+                    return Ok(true);
+                }
+                Err(StreamError::Closed) => return Ok(false),
+                Ok(bytes) if bytes.is_empty() => continue,
+                other => return Err(format!("a read of a reset connection gave {other:?}")),
+            }
+        }
+    }
+
     fn hold_udp(&self, port: u16) -> Result<(), String> {
         let network = wasi::sockets::instance_network::instance_network();
         let socket = wasi::sockets::udp_create_socket::create_udp_socket(IpAddressFamily::Ipv4)
@@ -211,6 +231,10 @@ impl HeldResources for HeldResourcesImpl {
         socket.subscribe().block();
         socket.finish_bind().map_err(error)?;
         let (incoming, outgoing) = socket.stream(Some(loopback(port))).map_err(error)?;
+        outgoing.subscribe().block();
+        if outgoing.check_send().map_err(error)? == 0 {
+            return Err("check-send permits no datagram".to_string());
+        }
         self.keep(Held::Pollable(incoming.subscribe()));
         self.keep(Held::Pollable(outgoing.subscribe()));
         self.keep(Held::Incoming(incoming));
@@ -287,16 +311,17 @@ impl HeldResources for HeldResourcesImpl {
         self.held.borrow().len() as u32
     }
 
-    fn read_held_input(&self, len: u64) -> Result<String, String> {
+    fn read_held_input(&self, index: u32, len: u64) -> Result<String, String> {
         let held = self.held.borrow();
         let input = held
             .iter()
-            .find_map(|held| match held {
+            .filter_map(|held| match held {
                 Held::Input(input) => Some(input),
                 _ => None,
             })
-            .ok_or("the agent keeps no input stream")?;
-        let bytes = input.blocking_read(len).map_err(error)?;
+            .nth(index as usize)
+            .ok_or("the agent keeps no input stream at that index")?;
+        let bytes = input.blocking_read(len).map_err(stream_error)?;
         String::from_utf8(bytes).map_err(error)
     }
 
@@ -316,7 +341,7 @@ impl HeldResources for HeldResourcesImpl {
         Ok(names)
     }
 
-    fn write_held_output(&self, data: String) -> Result<(), String> {
+    fn write_held_output(&self, index: u32, data: String) -> Result<(), String> {
         let held = self.held.borrow();
         let output = held
             .iter()
@@ -324,14 +349,11 @@ impl HeldResources for HeldResourcesImpl {
                 Held::Output(output) => Some(output),
                 _ => None,
             })
-            .nth(1)
-            .ok_or("the agent keeps no second output stream")?;
+            .nth(index as usize)
+            .ok_or("the agent keeps no output stream at that index")?;
         output
             .blocking_write_and_flush(data.as_bytes())
-            .map_err(|failure| match failure {
-                StreamError::LastOperationFailed(failure) => failure.to_debug_string(),
-                other => error(other),
-            })
+            .map_err(stream_error)
     }
 
     fn held_pollables_ready(&self) -> Vec<bool> {
