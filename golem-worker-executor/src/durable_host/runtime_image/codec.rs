@@ -84,6 +84,16 @@ impl std::fmt::Display for ImageMiss {
     }
 }
 
+/// Why an idle instance cannot be imaged now. The agent takes no snapshot this interval.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Decline(pub String);
+
+impl std::fmt::Display for Decline {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
 /// Why an image cannot be written.
 #[derive(Debug)]
 pub struct EncodeError(pub String);
