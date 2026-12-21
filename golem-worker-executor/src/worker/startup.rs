@@ -75,6 +75,12 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         requester: Option<Caller>,
         condition: StartCondition,
     ) -> Result<Option<Uuid>, WorkerExecutorError> {
+        // Recovery never starts an ephemeral agent, and one that already ran is inactive.
+        if condition == StartCondition::WhenRecoveryRestarts
+            && this.agent_mode() != AgentMode::Durable
+        {
+            return Ok(None);
+        }
         let resumed_at = Timestamp::now_utc();
         let mut instance_guard = this.lock_non_stopping_worker().await;
         if let Some(error) = this.monthly_cleanup_failure() {
@@ -107,8 +113,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             LifecycleTransition::Unloaded(unloaded) => {
                 if condition == StartCondition::WhenRecoveryRestarts {
                     let status = this.state_actor.status().await;
-                    if this.agent_mode() != AgentMode::Durable
-                        || !DefaultWorkerService::should_track_for_assignment_recovery(&status)
+                    if !DefaultWorkerService::should_track_for_assignment_recovery(&status)
                         || !crate::durable_host::should_restart_after_shard_assignment_change(
                             &status,
                         )
