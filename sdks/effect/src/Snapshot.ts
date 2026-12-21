@@ -138,11 +138,20 @@ void ({ application: true, "runtime-image": true } satisfies Record<AgentCommon.
 export const snapshottingToWit = (
   agentName: string,
   def: SnapshotDef,
-): Effect.Effect<AgentCommon.EnabledSnapshotting, InvalidSnapshotError> =>
-  Effect.map(policyToWit(def.policy, `agent '${agentName}' snapshot`), (trigger) =>
+): Effect.Effect<AgentCommon.EnabledSnapshotting, InvalidSnapshotError> => {
+  const kind: unknown = def.kind
+  if (kind !== undefined && kind !== "application" && kind !== "runtime-image") {
+    return Effect.fail(
+      new InvalidSnapshotError(
+        `agent '${agentName}' snapshot: unknown snapshot kind '${String(kind)}', expected 'application' or 'runtime-image'`,
+      ),
+    )
+  }
+  return Effect.map(policyToWit(def.policy, `agent '${agentName}' snapshot`), (trigger) =>
     // Without a kind, the server default decides what a periodic snapshot holds.
     def.kind === undefined ? { trigger } : { trigger, kind: def.kind },
   )
+}
 
 // ---------------------------------------------------------------------------
 // Typed errors

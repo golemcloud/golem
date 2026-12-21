@@ -51,13 +51,13 @@ Snapshots are for durable actors only. An ephemeral actor takes no snapshots, an
 
 ### Snapshot Kind
 
-`kind` chooses what a periodic snapshot holds: `'application'` (the state that the typed state schema or `snapshot.save` produces) or `'runtime-image'`. Without it, the server default applies, which is `'application'`. Set it in the object form, next to `policy`, `state` or `multipart`; a kind with a `'disabled'` policy is a definition error.
+`kind` chooses what a periodic snapshot holds: `'application'` (the state that the typed state schema or `snapshot.save` produces) or `'runtime-image'`. Without it, the server default applies, which is `'application'`. Set it in the object form, next to `policy`, `state` or `multipart`; a kind alone, a kind inside a policy object such as `{ periodicSeconds: 30, kind }`, or a kind with a `'disabled'` policy is a definition error. The `multipart` form needs both hooks, also with `'runtime-image'`.
 
 ```typescript
 snapshotting: { policy: { periodicSeconds: 30 }, kind: 'runtime-image' },
 ```
 
-With `runtime-image`, a periodic snapshot is an image of the agent's WebAssembly state, so periodic snapshots call no save or load hook and the agent needs none for them. **Manual snapshot-based updates still use save and load**, because an image restores only into the component revision that took it. With `kind: 'runtime-image'` and no state schema, `implement(...)` needs no `snapshot: { save, load }` block; without one, the agent cannot take a manual snapshot-based update.
+With `runtime-image`, a periodic snapshot is an image of the agent's WebAssembly state, so periodic snapshots call no save or load hook and the agent needs none for them. **Manual snapshot-based updates still use save and load**, because an image restores only into the component revision that took it. With `kind: 'runtime-image'` and no state schema, `implement(...)` needs no `snapshot: { save, load }` block; without one, the agent cannot take a manual snapshot-based update. Without save and load support, the save returns an error that says the agent type has no snapshot hooks, so a manual snapshot-based update of the agent fails.
 
 ## Typed State Snapshotting (recommended)
 

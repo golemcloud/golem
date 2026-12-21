@@ -301,6 +301,45 @@ describe('agent metadata (Phase 3)', () => {
     ]);
   });
 
+  it('rejects a snapshot kind without a policy, state or multipart next to it', () => {
+    defineAgent({
+      name: 'KindFlatPolicy',
+      // @ts-expect-error a kind goes next to `policy`, not inside the policy
+      snapshotting: { periodicSeconds: 5, kind: 'runtime-image' },
+      id: {},
+      methods: {},
+    });
+    defineAgent({
+      name: 'KindAlone',
+      // @ts-expect-error a kind alone declares no policy
+      snapshotting: { kind: 'runtime-image' },
+      id: {},
+      methods: {},
+    });
+    for (const name of ['KindFlatPolicy', 'KindAlone']) {
+      expect(get(name)).toBeUndefined();
+      expect(AgentTypeRegistry.getRegistrationError(name)).toEqual([
+        expect.stringContaining(
+          "a snapshot kind needs a 'policy', 'state' or 'multipart' next to it",
+        ),
+      ]);
+    }
+  });
+
+  it('rejects an unknown snapshot kind', () => {
+    defineAgent({
+      name: 'KindUnknown',
+      // @ts-expect-error not a SnapshotKind
+      snapshotting: { policy: 'default', kind: 'image' },
+      id: {},
+      methods: {},
+    });
+    expect(get('KindUnknown')).toBeUndefined();
+    expect(AgentTypeRegistry.getRegistrationError('KindUnknown')).toEqual([
+      expect.stringContaining("unknown snapshot kind 'image'"),
+    ]);
+  });
+
   it('needs no save/load hooks for runtime image snapshots', () => {
     defineAgent({
       name: 'KindRuntimeImageNoHooks',
@@ -317,6 +356,17 @@ describe('agent metadata (Phase 3)', () => {
       methods: {},
     }).implement({ init: () => ({}), methods: {} });
     expect(AgentTypeRegistry.getRegistrationError('KindApplicationNoHooks')).toEqual([
+      'Implementation failed: snapshotting without a state schema requires snapshot.save and snapshot.load',
+    ]);
+
+    defineAgent({
+      name: 'KindRuntimeImageMultipartNoHooks',
+      snapshotting: { policy: 'default', kind: 'runtime-image', multipart: { state: z.null() } },
+      id: {},
+      methods: {},
+      // @ts-expect-error the multipart form requires both snapshot hooks
+    }).implement({ init: () => ({}), methods: {} });
+    expect(AgentTypeRegistry.getRegistrationError('KindRuntimeImageMultipartNoHooks')).toEqual([
       'Implementation failed: snapshotting without a state schema requires snapshot.save and snapshot.load',
     ]);
   });

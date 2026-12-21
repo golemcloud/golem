@@ -19,7 +19,7 @@ package golem.runtime
 import golem.{BaseAgent, FutureInterop, PrincipalRef, Snapshotted}
 import golem.config.{AgentConfig, Config, ConfigHolder}
 import golem.host.js.{JsSnapshot, JsSnapshottingEnabled}
-import golem.runtime.annotations.{agentDefinition, agentImplementation}
+import golem.runtime.annotations.{DurabilityMode, agentDefinition, agentImplementation}
 import golem.runtime.autowire.{AgentDefinition, AgentImplementation, SchemaPayload}
 import golem.runtime.guest.Guest
 import golem.schema.{FromSchema, IntoSchema}
@@ -304,6 +304,35 @@ object SnapshottingSpec extends ZIOSpecDefault {
   private lazy val applicationDefn: AgentDefinition[ApplicationSnapshotAgent] =
     AgentImplementation.registerClass[ApplicationSnapshotAgent, ApplicationSnapshotAgentImpl]
 
+  // Every argument is positional, so the trigger and the kind come from their positions.
+  @agentDefinition(
+    "positional-snapshot-agent",
+    DurabilityMode.Durable,
+    "",
+    false,
+    Array[String](),
+    false,
+    "",
+    "every(5)",
+    Array[(String, String)](),
+    Array[(String, String)](),
+    "",
+    "",
+    "",
+    null,
+    false,
+    SnapshotKind.runtimeImage
+  )
+  trait PositionalSnapshotAgent extends BaseAgent {
+    class Id()
+  }
+
+  @agentImplementation()
+  final class PositionalSnapshotAgentImpl() extends PositionalSnapshotAgent
+
+  private lazy val positionalDefn: AgentDefinition[PositionalSnapshotAgent] =
+    AgentImplementation.registerClass[PositionalSnapshotAgent, PositionalSnapshotAgentImpl]
+
   // ---------------------------------------------------------------------------
   // Tests
   // ---------------------------------------------------------------------------
@@ -349,6 +378,32 @@ object SnapshottingSpec extends ZIOSpecDefault {
           runtimeImageDefn.snapshotHandlers.isEmpty,
           applicationDefn.snapshotHandlers.isDefined
         )
+      },
+      test("positional snapshotting and snapshotKind arguments reach the agentType") {
+        val enabled = positionalDefn.agentType.snapshotting.asInstanceOf[JsSnapshottingEnabled].value
+        val count   = enabled.trigger.asInstanceOf[js.Dynamic].selectDynamic("val").toString
+        val kind    = enabled.kind.getOrElse("<none>")
+        assertTrue(
+          enabled.trigger.tag == "every-n-invocation",
+          count == "5",
+          kind == "runtime-image",
+          positionalDefn.snapshotHandlers.isEmpty
+        )
+      },
+      test("save of a runtime image agent without snapshot hooks returns an error") {
+        ZIO.fromFuture { implicit ec =>
+          val _     = runtimeImageDefn
+          val guest = Guest.golemAgent200Guest
+          val input = SchemaPayload.encode[Unit](())(InputRecordCodec.unit).asInstanceOf[js.Dynamic]
+          Guest.resetForTesting()
+          for {
+            _ <- FutureInterop.fromPromise(
+                   guest.initialize("runtime-image-snapshot-agent", input).asInstanceOf[js.Promise[Unit]]
+                 )
+            error <- FutureInterop.fromPromise(Guest.SaveSnapshot.save()).failed
+            _      = Guest.resetForTesting()
+          } yield assertTrue(error.getMessage.contains("has no snapshot hooks"))
+        }
       }
     ),
     suite("custom snapshot roundtrip")(
