@@ -19,7 +19,7 @@
 
 use crate::durable_host::DurableWorkerCtx;
 use crate::durable_host::runtime_image::codec::Decline;
-use crate::durable_host::runtime_image::recipes::{Recipe, Recorded, decode};
+use crate::durable_host::runtime_image::recipes::{Recipe, Recorded, decode, delete};
 use crate::durable_host::sockets::recipe::{SocketRecord, Transport, entry_record};
 use crate::workerctx::WorkerCtx;
 use futures::future::BoxFuture;
@@ -105,9 +105,10 @@ impl<Ctx: WorkerCtx> Recipe<Ctx> for TcpSocketRecipe {
         })
     }
 
-    fn discard(&self, ctx: &mut DurableWorkerCtx<Ctx>, rep: u32) {
-        let _ = ctx.table().delete(Resource::<TcpSocket>::new_own(rep));
+    fn discard(&self, ctx: &mut DurableWorkerCtx<Ctx>, rep: u32) -> Result<(), String> {
+        delete::<Ctx, TcpSocket>(ctx, rep)?;
         ctx.state.socket_entries.remove(&rep);
+        Ok(())
     }
 }
 
@@ -172,8 +173,9 @@ impl<Ctx: WorkerCtx> Recipe<Ctx> for UdpSocketRecipe {
         })
     }
 
-    fn discard(&self, ctx: &mut DurableWorkerCtx<Ctx>, rep: u32) {
-        let _ = ctx.table().delete(Resource::<UdpSocket>::new_own(rep));
+    fn discard(&self, ctx: &mut DurableWorkerCtx<Ctx>, rep: u32) -> Result<(), String> {
+        delete::<Ctx, UdpSocket>(ctx, rep)?;
         ctx.state.socket_entries.remove(&rep);
+        Ok(())
     }
 }
