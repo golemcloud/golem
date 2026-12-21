@@ -2553,6 +2553,19 @@ uniqueness. A replacement marker for a retained `End` then survives the next rec
 two visible markers for one `Start` remain corruption. Remote-transaction
 outcome cuts are still rejected. Test: `reverted_completion_marker_can_be_replaced_and_reconstructed`.
 
+A revert retires the resident instance. `Worker::revert` then starts the agent when
+shard-assignment recovery would start it from its status: a durable member of the recovery index
+(`should_track_for_assignment_recovery`) that needs a restart
+(`should_restart_after_shard_assignment_change`). A cut inside an invocation leaves it `Running`,
+so the agent runs that invocation again at once. Tests:
+`integration-tests/tests/worker.rs::a_revert_inside_a_method_invocation_runs_the_invocation_again`
+and `api/tool_env_overlay.rs::a_revert_inside_a_tool_invocation_runs_it_again_with_its_overlay`.
+The start decides on the status under the instance lock (`StartCondition::WhenRecoveryRestarts`),
+so an interrupt that committed first keeps the agent stopped. Test:
+`revert.rs::the_start_after_a_revert_keeps_an_interrupted_agent_stopped`.
+The commit and the start run in one task, so a dropped revert request still starts the agent.
+Test: `revert.rs::a_dropped_revert_request_still_runs_the_cut_invocation_again`.
+
 ## Replay cursor, claims and strictness
 
 `ReplayCursor` (`replay_state/cursor.rs`) is the single chokepoint: `try_get_oplog_entry` reads

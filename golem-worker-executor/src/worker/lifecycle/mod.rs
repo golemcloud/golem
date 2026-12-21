@@ -15,9 +15,9 @@
 use golem_common::model::InvocationId;
 use golem_common::model::caller::Caller;
 
-use super::Worker;
 use super::invocation_loop::{EphemeralStart, ephemeral_start_decision};
 use super::state_actor::StoredAppend;
+use super::{StartCondition, Worker};
 use crate::services::oplog::retention::OplogRetention;
 use crate::services::{HasAll, HasOplogService, HasWorkerService};
 use crate::workerctx::WorkerCtx;
@@ -686,9 +686,30 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             .ensure_management_fingerprint(expected_fingerprint)
             .await?;
         worker.ensure_component_agent_ingress("revert")?;
-        worker
-            .revert_internal(target, resolved_revert, requester)
-            .await
+        // The revert retires the resident instance. A cut inside an invocation leaves the agent
+        // `Running` with no instance, as a lost shard does, so the successor starts when shard
+        // recovery would start it. The start decides on the status under its instance lock, so
+        // an interrupt that wins keeps the agent stopped. The commit and the start run in one
+        // task, so a dropped request does not leave a committed cut without its start.
+        let deps = deps.clone();
+        let owned_agent_id = owned_agent_id.clone();
+        tokio::spawn(async move {
+            worker
+                .revert_internal(target, resolved_revert, requester)
+                .await?;
+            let fingerprint = worker.get_initial_worker_metadata().fingerprint;
+            drop(worker);
+            Self::get_existing_running_with_fingerprint(
+                &deps,
+                &owned_agent_id,
+                fingerprint,
+                StartCondition::WhenRecoveryRestarts,
+            )
+            .await?;
+            Ok(())
+        })
+        .await
+        .map_err(|error| WorkerExecutorError::runtime(format!("Worker revert failed: {error}")))?
     }
 
     pub async fn resolve_revert_last_invocations<T>(

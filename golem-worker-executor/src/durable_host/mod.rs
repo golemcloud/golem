@@ -66,12 +66,9 @@ use invocation::{
 };
 #[cfg(test)]
 pub(crate) use invocation::{ephemeral_suspend_trap, terminal_entry_refusal};
-pub(crate) use recovery::selected_recovery_error;
 #[cfg(test)]
-use recovery::{
-    prepare_failure, recovered_restart, recovered_status, should_replay_invocation,
-    should_restart_after_shard_assignment_change,
-};
+use recovery::{prepare_failure, recovered_restart, recovered_status, should_replay_invocation};
+pub(crate) use recovery::{selected_recovery_error, should_restart_after_shard_assignment_change};
 use replay_to_live::{
     LiveFinalization, StoreReplayState, begin_local_live_continuation, begin_replay_to_live,
 };

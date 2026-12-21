@@ -15,6 +15,7 @@
 use super::*;
 use crate::durable_host::replay_state::InvocationOverlap;
 use crate::worker::RecoveredInvocation;
+use crate::worker::StartCondition;
 use crate::worker::instance::PrimaryRuntime;
 use crate::worker::invocation::{
     BusyStop, GuestCallSettlementError, InFlightInvocation, LoweredInvocation, ReturnRecorded,
@@ -1582,6 +1583,7 @@ impl<Ctx: WorkerCtx> ExternalOperations<Ctx> for DurableWorkerCtx<Ctx> {
                     this,
                     &owned_agent_id,
                     expected_fingerprint,
+                    StartCondition::Always,
                 )
                 .await;
                 match activation {
@@ -1722,9 +1724,7 @@ fn is_failed_oplog(error: &WorkerExecutorError) -> bool {
     }
 }
 
-pub(in crate::durable_host) fn should_restart_after_shard_assignment_change(
-    status: &AgentStatusRecord,
-) -> bool {
+pub(crate) fn should_restart_after_shard_assignment_change(status: &AgentStatusRecord) -> bool {
     // A never-live agent restarts only for a pending update, also when its folded status is
     // `Interrupted`.
     if status.never_live {
