@@ -8,8 +8,10 @@
  *   - rejected: a failed approval fails the workflow and runs the compensation.
  *   - interrupted: `Workflow.interrupt` stops the waiting run and runs the compensation.
  *   - early: a deferred completed before the run waits on it is returned at once.
+ *   - waited: an awaited execute waits longer than one `awaitComplete` window, and returns when
+ *     an approval from another agent completes the run.
  */
-import { Duration, Effect } from "effect"
+import { Duration, Effect, Fiber } from "effect"
 import { GolemCli } from "../harness/golem-cli.ts"
 import { TestFailure, TestSession, defineCase, expectMatch, liftCliError } from "../harness/case.ts"
 
@@ -19,8 +21,11 @@ const run: Effect.Effect<void, TestFailure, GolemCli | TestSession> = Effect.gen
   const driver = `OrderDriver("wf-${session.stamp}")`
   const order = (name: string) => JSON.stringify(`${name}-${session.stamp}`)
 
-  const invoke = (method: string, args: ReadonlyArray<string>) =>
-    liftCliError(cli.invoke(driver, method, args)).pipe(Effect.map((r) => r.stdout))
+  // A second driver takes calls while the first one waits in an awaited `execute`.
+  const otherDriver = `OrderDriver("wf-${session.stamp}-other")`
+
+  const invoke = (method: string, args: ReadonlyArray<string>, via = driver) =>
+    liftCliError(cli.invoke(via, method, args)).pipe(Effect.map((r) => r.stdout))
 
   const fail = (message: string, diagnostic: string) =>
     Effect.fail(new TestFailure({ testName: session.currentTest, message, diagnostic }))
@@ -37,10 +42,10 @@ const run: Effect.Effect<void, TestFailure, GolemCli | TestSession> = Effect.gen
       return yield* fail(`poll ${orderId} did not reach ${expected} in time`, last)
     })
 
-  const ledgerEntries = (orderId: string) =>
-    Effect.map(invoke("ledger", [orderId]), (out) =>
+  const ledgerEntries = (orderId: string, via = driver) =>
+    Effect.map(invoke("ledger", [orderId], via), (out) =>
       Array.from(out.matchAll(/"([^"]+)"/g), (m) => m[1]!).filter(
-        (e) => e !== `wf-${session.stamp}`,
+        (e) => e !== `wf-${session.stamp}` && e !== `wf-${session.stamp}-other`,
       ),
     )
 
@@ -124,6 +129,25 @@ const run: Effect.Effect<void, TestFailure, GolemCli | TestSession> = Effect.gen
     "an awaited execute returns the workflow's success",
   )
   yield* expectLedger(early, ["reserve", `charge:res-${early.slice(1, -1)}`])
+
+  // waited: an awaited execute waits for the run through more than one window of the workflow
+  // agent's `awaitComplete`. The other driver reads the ledger and approves.
+  const waited = order("waited")
+  const waiting = yield* Effect.forkChild(invoke("execute", [waited, "0"]))
+  let waitedReserved = false
+  for (let attempt = 0; attempt < 30 && !waitedReserved; attempt++) {
+    yield* Effect.sleep(Duration.seconds(1))
+    waitedReserved = (yield* ledgerEntries(waited, otherDriver)).includes("reserve")
+  }
+  if (!waitedReserved) return yield* fail("the waited order was not reserved", "")
+  yield* Effect.sleep(Duration.seconds(35))
+  yield* invoke("approve", [waited, "0", "true"], otherDriver)
+  yield* expectMatch(
+    yield* Fiber.join(waiting),
+    /success:done:/,
+    "an execute that waits returns the workflow's success",
+  )
+  yield* expectLedger(waited, ["reserve", `charge:res-${waited.slice(1, -1)}`])
 })
 
 export const case_ = defineCase(
