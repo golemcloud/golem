@@ -2222,7 +2222,10 @@ mod tests {
 
     #[test]
     async fn runtime_image_agent_without_hooks_declines_save_and_load() {
-        use golem_rust::agentic::BaseAgent;
+        use golem_rust::agentic::{
+            BaseAgent, Component, ResolvedAgent, install_agent_exports, register_initialized_agent,
+        };
+        use golem_rust::save_snapshot::exports::golem::api::save_snapshot::Guest;
 
         let expected = "agent type 'AgentSnapshottingRuntimeImage' has no snapshot hooks, so it can only have runtime image snapshots";
         let agent = AgentSnapshottingRuntimeImageImpl {
@@ -2234,6 +2237,17 @@ mod tests {
         );
         let loaded = <AgentSnapshottingRuntimeImageImpl as AgentSnapshottingRuntimeImage>::__golem_auto_load_snapshot(b"{}");
         assert_eq!(loaded.err().as_deref(), Some(expected));
+
+        // The save export declines with the error instead of trapping.
+        install_agent_exports();
+        register_initialized_agent(ResolvedAgent::new(Box::new(
+            AgentSnapshottingRuntimeImageImpl {
+                _id: "image".to_string(),
+            },
+        )));
+        let saved = Component::save().await;
+        *golem_rust::agentic::get_state().agent_instance.borrow_mut() = Default::default();
+        assert_eq!(saved.err().as_deref(), Some(expected));
     }
 
     #[test]
