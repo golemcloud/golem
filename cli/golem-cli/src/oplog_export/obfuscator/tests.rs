@@ -3675,6 +3675,108 @@ fn snapshot_data_removed() {
 }
 
 #[test]
+fn runtime_image_hashes_are_tokens_of_the_export_key() {
+    use golem_common::model::diff::Hash;
+    use golem_common::model::oplog::{
+        PublicRuntimeImage, PublicSnapshotState, RuntimeImageBase, RuntimeImageBinding,
+        RuntimeImageLink,
+    };
+
+    let wasm_hash = Hash::new(blake3::hash(b"component wasm"));
+    let digest = Hash::new(blake3::hash(b"image bytes"));
+    let entry = with_entry(
+        5,
+        PublicOplogEntry::Snapshot(SnapshotParams {
+            timestamp: Timestamp::from(0),
+            state: PublicSnapshotState::RuntimeImage(PublicRuntimeImage {
+                binding: RuntimeImageBinding {
+                    component_revision: golem_common::model::component::ComponentRevision::new(3)
+                        .unwrap(),
+                    wasm_hash,
+                    format_version: 2,
+                },
+                base: RuntimeImageBase::Link(RuntimeImageLink {
+                    base: OplogIndex::from_u64(4),
+                }),
+                size: 4096,
+                digest,
+            }),
+            filesystem_snapshot: None,
+            bootstrap: None,
+        }),
+    );
+    let render = |mode: ExportMode| {
+        let ctx = ObfuscationContext::new(mode, KeepFlags::default(), own_agent());
+        serde_json::to_value(render_entry(&ctx, &entry, None).entry).unwrap()
+    };
+    /// The value of the report field `name`, anywhere in `node`.
+    fn field(node: &serde_json::Value, name: &str) -> Option<serde_json::Value> {
+        match node {
+            serde_json::Value::Object(map) => {
+                if map.get("name").and_then(|n| n.as_str()) == Some(name) {
+                    return map.get("value").cloned();
+                }
+                map.values().find_map(|value| field(value, name))
+            }
+            serde_json::Value::Array(values) => values.iter().find_map(|value| field(value, name)),
+            _ => None,
+        }
+    }
+    /// The token of the string leaf `node`, wherever the leaf holds it.
+    fn token(node: &serde_json::Value) -> Option<String> {
+        match node {
+            serde_json::Value::Object(map) => match map.get("token") {
+                Some(serde_json::Value::String(token)) => Some(token.clone()),
+                _ => map.values().find_map(token),
+            },
+            _ => None,
+        }
+    }
+
+    let k1 = TokenKey::from_bytes([1; 32]);
+    let k2 = TokenKey::from_bytes([2; 32]);
+    let first = render(ExportMode::Tokens(&k1));
+    let second = render(ExportMode::Tokens(&k2));
+    for report in [&first, &second] {
+        let text = report.to_string();
+        for hash in [wasm_hash, digest] {
+            assert_no_marker(&text, &hash.to_string());
+        }
+        assert!(text.contains("4096"), "the size stays: {text}");
+        assert!(
+            field(report, "componentRevision")
+                .unwrap()
+                .to_string()
+                .contains('3')
+        );
+        assert!(
+            field(report, "formatVersion")
+                .unwrap()
+                .to_string()
+                .contains('2')
+        );
+    }
+    let tokens = |report: &serde_json::Value| {
+        (
+            token(&field(report, "wasmHash").unwrap()).unwrap(),
+            token(&field(report, "digest").unwrap()).unwrap(),
+        )
+    };
+    let (first_wasm, first_digest) = tokens(&first);
+    let (second_wasm, second_digest) = tokens(&second);
+    assert_ne!(first_wasm, first_digest);
+    assert_ne!(first_wasm, second_wasm);
+    assert_ne!(first_digest, second_digest);
+    assert_eq!(
+        tokens(&render(ExportMode::Tokens(&k1))),
+        (first_wasm, first_digest)
+    );
+
+    let raw = render(ExportMode::Raw).to_string();
+    assert!(raw.contains(&wasm_hash.to_string()) && raw.contains(&digest.to_string()));
+}
+
+#[test]
 fn render_omitted_shape() {
     let key = key();
     let ctx = ObfuscationContext::new(ExportMode::Tokens(&key), KeepFlags::default(), own_agent());

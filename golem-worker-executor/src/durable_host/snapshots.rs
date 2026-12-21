@@ -313,7 +313,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             start_outcome::StartAction::RejectPeriodic(index) => {
                 warn!(
                     snapshot_index = %index,
-                    "The application snapshot of a periodic record does not load; the start selects its baseline again without this record: the previous usable periodic record, or else the authoritative baseline"
+                    "A periodic snapshot record does not load (its application snapshot failed to load, or it is a runtime image that this executor cannot restore); the start selects its baseline again without this record: the previous usable periodic record, or else the authoritative baseline"
                 );
                 store
                     .as_context()
