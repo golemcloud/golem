@@ -260,7 +260,22 @@ interface common {
 
   variant snapshotting {
     disabled,
-    enabled(snapshotting-config)
+    enabled(enabled-snapshotting)
+  }
+
+  record enabled-snapshotting {
+    /// When the agent takes a periodic snapshot.
+    trigger: snapshotting-config,
+    /// What a periodic snapshot holds; `none` means the server default.
+    kind: option<snapshot-kind>,
+  }
+
+  /// What a periodic snapshot of an agent holds.
+  enum snapshot-kind {
+    /// The state that the agent's `save-snapshot` hook returns.
+    application,
+    /// An image of the agent's Wasm runtime state.
+    runtime-image,
   }
 
   variant snapshotting-config {

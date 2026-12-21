@@ -400,8 +400,7 @@ before (value) {}
     } }
     Snapshot { record (params) {
         timestamp: timestamp_from_datetime(params.timestamp),
-        data: oplog_payload_from_wit(params.data),
-        mime_type: params.mime_type,
+        state: raw_snapshot_state_from_wit(params.state)?,
         active_cards: params
         .active_cards
         .into_iter()
@@ -961,8 +960,7 @@ before (value) {}
     } }
     Snapshot { record () => RawSnapshotParameters {
         timestamp: timestamp_to_instant(timestamp),
-        data: oplog_payload_to_wit(data)?,
-        mime_type: mime_type,
+        state: raw_snapshot_state_to_wit(state)?,
         active_cards: active_cards
         .into_iter()
         .map(|card| serde_json::to_vec(&card).map_err(|err| err.to_string()))

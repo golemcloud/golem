@@ -8035,9 +8035,9 @@ impl Oplog for TestOplog {
             .lock()
             .unwrap()
             .get(&(self.owned_agent_id.agent_id, oplog_index))
-            && let OplogEntry::Snapshot { data, .. } = &mut entry
+            && let OplogEntry::Snapshot { state, .. } = &mut entry
         {
-            *data = OplogPayload::External {
+            *state.payload_mut() = OplogPayload::External {
                 payload_id: payload_id.clone(),
                 md5_hash: Vec::new(),
                 cached: None,
@@ -8051,8 +8051,8 @@ impl Oplog for TestOplog {
             .contains(&(self.owned_agent_id.agent_id, oplog_index))
         {
             match &mut entry {
-                OplogEntry::Snapshot { data, .. } => {
-                    *data = OplogPayload::Inline(Box::new(Vec::new()))
+                OplogEntry::Snapshot { state, .. } => {
+                    *state.payload_mut() = OplogPayload::Inline(Box::new(Vec::new()))
                 }
                 OplogEntry::PendingUpdate {
                     description:

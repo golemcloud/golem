@@ -401,6 +401,20 @@ object JsSnapshottingConfig {
     JsShape.tagged[JsSnapshottingConfig]("every-n-invocation", n.asInstanceOf[js.Any])
 }
 
+/**
+ * Snapshotting that is enabled: its trigger, and an unset snapshot kind, which
+ * means the server default.
+ */
+@js.native
+sealed trait JsEnabledSnapshotting extends js.Object {
+  def trigger: JsSnapshottingConfig = js.native
+}
+
+object JsEnabledSnapshotting {
+  def apply(trigger: JsSnapshottingConfig): JsEnabledSnapshotting =
+    js.Dynamic.literal("trigger" -> trigger).asInstanceOf[JsEnabledSnapshotting]
+}
+
 @js.native
 sealed trait JsSnapshotting extends js.Object {
   def tag: String = js.native
@@ -408,13 +422,13 @@ sealed trait JsSnapshotting extends js.Object {
 
 @js.native
 sealed trait JsSnapshottingEnabled extends JsSnapshotting {
-  @JSName("val") def value: JsSnapshottingConfig = js.native
+  @JSName("val") def value: JsEnabledSnapshotting = js.native
 }
 
 object JsSnapshotting {
   def disabled: JsSnapshotting =
     JsShape.tagOnly[JsSnapshotting]("disabled")
 
-  def enabled(config: JsSnapshottingConfig): JsSnapshotting =
-    JsShape.tagged[JsSnapshotting]("enabled", config)
+  def enabled(trigger: JsSnapshottingConfig): JsSnapshotting =
+    JsShape.tagged[JsSnapshotting]("enabled", JsEnabledSnapshotting(trigger))
 }

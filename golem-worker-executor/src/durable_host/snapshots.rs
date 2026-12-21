@@ -14,6 +14,7 @@
 
 use super::*;
 use crate::golem_started::GolemStartedWork;
+use golem_common::model::oplog::SnapshotState;
 
 /// The text of a failed snapshot hook. A read-only violation names the hook and the host function
 /// that it refused, so the failure says which call the hook must not make.
@@ -362,8 +363,30 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
 
         let (data_payload, mime_type) = match oplog_entry {
             OplogEntry::Snapshot {
-                data, mime_type, ..
+                state: SnapshotState::Application { data, mime_type },
+                ..
             } => (data, mime_type),
+            OplogEntry::Snapshot {
+                state: SnapshotState::RuntimeImage { .. },
+                ..
+            } => {
+                // This executor cannot restore a runtime image: the record is a miss, which
+                // rejects it, and the start falls back to the previous usable record, the
+                // authoritative baseline or a full replay.
+                let error = format!(
+                    "The snapshot at oplog index {snapshot_index} is a runtime image, which this executor cannot restore"
+                );
+                Self::emit_snapshot_recovery_event(
+                    store,
+                    snapshot_index,
+                    false,
+                    Some(error.clone()),
+                );
+                return SnapshotRecoveryResult::Failed(
+                    WorkerExecutorError::runtime(error),
+                    FailureProvenance::Host,
+                );
+            }
             OplogEntry::PendingUpdate {
                 description:
                     UpdateDescription::SnapshotBased {

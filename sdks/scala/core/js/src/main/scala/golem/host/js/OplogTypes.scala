@@ -730,8 +730,50 @@ sealed trait JsSnapshotData extends js.Object {
 @js.native
 sealed trait JsSnapshotParameters extends js.Object {
   def timestamp: JsDatetime                  = js.native
-  def data: JsSnapshotData                   = js.native
+  def state: JsSnapshotState                 = js.native
   def filesystemSnapshot: js.UndefOr[String] = js.native
+}
+
+// --- SnapshotState ---
+
+@js.native
+sealed trait JsSnapshotState extends js.Object {
+  def tag: String = js.native
+}
+
+@js.native
+sealed trait JsSnapshotStateApplication extends JsSnapshotState {
+  @JSName("val") def value: JsSnapshotData = js.native
+}
+
+@js.native
+sealed trait JsSnapshotStateRuntimeImage extends JsSnapshotState {
+  @JSName("val") def value: JsRuntimeImageDescription = js.native
+}
+
+@js.native
+sealed trait JsRuntimeImageDescription extends js.Object {
+  def binding: JsRuntimeImageBinding = js.native
+  def base: JsRuntimeImageBase       = js.native
+  def size: js.BigInt                = js.native
+  def digest: Uint8Array             = js.native
+}
+
+@js.native
+sealed trait JsRuntimeImageBinding extends js.Object {
+  def componentRevision: js.BigInt = js.native
+  def wasmHash: Uint8Array         = js.native
+  def formatVersion: Int           = js.native
+}
+
+@js.native
+sealed trait JsRuntimeImageBase extends js.Object {
+  def tag: String = js.native
+}
+
+@js.native
+sealed trait JsRuntimeImageBaseLink extends JsRuntimeImageBase {
+  @JSName("val") def value: js.BigInt = js.native
 }
 
 // --- SnapshotConfirmedParameters ---

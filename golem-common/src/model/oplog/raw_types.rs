@@ -704,6 +704,60 @@ impl From<FilesystemSnapshotName> for String {
     }
 }
 
+/// What a `Snapshot` entry holds. Both kinds keep their bytes in an oplog payload.
+#[derive(Clone, Debug, PartialEq, BinaryCodec)]
+#[desert(evolution())]
+pub enum SnapshotState {
+    /// The state that the agent's `save-snapshot` hook returned.
+    Application {
+        data: OplogPayload<Vec<u8>>,
+        mime_type: String,
+    },
+    /// An image of the agent's Wasm runtime state.
+    RuntimeImage {
+        payload: OplogPayload<Vec<u8>>,
+        /// The size of the payload's bytes, so that a description of the image does not have
+        /// to download them.
+        size: u64,
+        base: crate::base_model::oplog::RuntimeImageBase,
+        /// Boxed, so that an image keeps `OplogEntry` as small as an application snapshot does.
+        binding: Box<crate::base_model::oplog::RuntimeImageBinding>,
+        /// The BLAKE3 hash of the image bytes in the payload. A restore checks the downloaded
+        /// bytes against it before it trusts them. Boxed for the same reason as `binding`.
+        digest: Box<crate::base_model::diff::Hash>,
+    },
+}
+
+impl SnapshotState {
+    /// The payload that holds the snapshot's bytes.
+    pub fn payload(&self) -> &OplogPayload<Vec<u8>> {
+        match self {
+            Self::Application { data, .. } => data,
+            Self::RuntimeImage { payload, .. } => payload,
+        }
+    }
+
+    /// The payload that holds the snapshot's bytes.
+    pub fn payload_mut(&mut self) -> &mut OplogPayload<Vec<u8>> {
+        match self {
+            Self::Application { data, .. } => data,
+            Self::RuntimeImage { payload, .. } => payload,
+        }
+    }
+
+    /// The snapshot's kind, with the base of a runtime image.
+    pub fn kind(&self) -> crate::model::agent::RecordedSnapshotKind {
+        match self {
+            Self::Application { .. } => crate::model::agent::RecordedSnapshotKind::Application,
+            Self::RuntimeImage { base, .. } => {
+                crate::model::agent::RecordedSnapshotKind::RuntimeImage {
+                    base: base.link_base(),
+                }
+            }
+        }
+    }
+}
+
 /// Describes a pending update
 #[derive(Clone, Debug, PartialEq, Eq, BinaryCodec)]
 #[desert(evolution())]

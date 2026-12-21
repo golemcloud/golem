@@ -293,11 +293,12 @@ export interface AgentDefinition<
 }
 
 /**
- * When the executor should snapshot, mapped to the WIT `snapshotting` variant:
+ * When the executor should snapshot, mapped to the trigger of the WIT `snapshotting` variant.
+ * An enabled policy leaves the snapshot kind to the server default:
  * - `'disabled'` → `disabled`
- * - `'default'` → `enabled(default)`
- * - `{ periodicSeconds }` → `enabled(periodic(duration))`
- * - `{ everyNInvocations }` → `enabled(every-n-invocation(u16))`
+ * - `'default'` → `enabled({ trigger: default })`
+ * - `{ periodicSeconds }` → `enabled({ trigger: periodic(duration) })`
+ * - `{ everyNInvocations }` → `enabled({ trigger: every-n-invocation(u16) })`
  */
 export type SnapshotPolicy =
   | 'disabled'
