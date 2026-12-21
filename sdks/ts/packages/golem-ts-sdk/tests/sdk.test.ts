@@ -898,13 +898,51 @@ describe('RPC client', () => {
     expect('actorId' in client).toBe(false);
   });
 
+  // A factory that rejected the method names after its host call would leave an agent behind.
+  const expectRejectedBeforeAnyHostCall = async (
+    client: {
+      upsert: (id: object) => Promise<unknown>;
+      create: (id: object) => Promise<unknown>;
+      getById: (agentId: AgentId) => Promise<unknown>;
+      bindSelf: () => Promise<unknown>;
+    },
+    message: RegExp,
+  ) => {
+    const calls = () =>
+      [WasmRpc.upsert, WasmRpc.create, WasmRpc.getById, WasmRpc.bindSelf].map(
+        (fn) => vi.mocked(fn).mock.calls.length,
+      );
+    const before = calls();
+    await expect(client.upsert({})).rejects.toThrow(message);
+    await expect(client.create({})).rejects.toThrow(message);
+    await expect(client.getById(remoteAgentId)).rejects.toThrow(message);
+    await expect(client.bindSelf()).rejects.toThrow(message);
+    expect(calls()).toEqual(before);
+  };
+
+  // The method-only factory has only getById, which looks up the agent type before it binds.
+  const expectMethodOnlyGetByIdRejectedBeforeAnyHostCall = async (
+    methods: Parameters<typeof defineAgentClient>[0]['methods'],
+    message: RegExp,
+  ) => {
+    const calls = () =>
+      [getAgentTypeByAgentId, WasmRpc.getById].map((fn) => vi.mocked(fn).mock.calls.length);
+    const before = calls();
+    await expect(defineAgentClient({ methods }).getById(remoteAgentId)).rejects.toThrow(message);
+    expect(calls()).toEqual(before);
+  };
+
   it('rejects a durable client whose agent type declares a method named agentId', async () => {
     const def = defineAgentClient({
       name: 'ClientIdentityAgent',
       id: {},
       methods: { agentId: method({ input: {}, returns: z.string() }) },
     });
-    await expect(def.client.upsert({})).rejects.toThrow(/cannot have a method named 'agentId'/);
+    await expectRejectedBeforeAnyHostCall(def.client, /cannot have a method named 'agentId'/);
+    await expectMethodOnlyGetByIdRejectedBeforeAnyHostCall(
+      { agentId: method({ input: {}, returns: z.string() }) },
+      /cannot have a method named 'agentId'/,
+    );
   });
 
   it('resolves a client whose agent type declares a method named then, exposed as then_', async () => {
@@ -927,15 +965,15 @@ describe('RPC client', () => {
   });
 
   it('rejects a client whose agent type declares methods named both then and then_', async () => {
-    const def = defineAgentClient({
-      name: 'ThenCollisionAgent',
-      id: {},
-      methods: {
-        then: method({ input: {}, returns: z.string() }),
-        then_: method({ input: {}, returns: z.string() }),
-      },
-    });
-    await expect(def.client.upsert({})).rejects.toThrow(/both 'then' and 'then_'/);
+    const then = method({ input: {}, returns: z.string() });
+    for (const methods of [
+      { then, then_: then },
+      { then_: then, then },
+    ]) {
+      const def = defineAgentClient({ name: 'ThenCollisionAgent', id: {}, methods });
+      await expectRejectedBeforeAnyHostCall(def.client, /both 'then' and 'then_'/);
+      await expectMethodOnlyGetByIdRejectedBeforeAnyHostCall(methods, /both 'then' and 'then_'/);
+    }
   });
 
   it('borrows the client default or per-call scope card for awaited calls only', async () => {
