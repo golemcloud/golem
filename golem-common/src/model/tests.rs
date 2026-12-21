@@ -1556,7 +1556,7 @@ fn worker_filter_matches() {
     let worker_metadata = AgentMetadata {
         standalone_tool: None,
         owner_kind: crate::model::agent::OwnerKind::ComponentAgent,
-        component_id,
+        component_id: Some(component_id),
         agent_type_name: Some(AgentTypeName("Worker".to_string())),
         canonical_key: Some("worker-1".to_string()),
         constructor_parameters: Some("".to_string()),
@@ -1768,7 +1768,7 @@ fn sandbox_metadata(never_live: bool, status: AgentStatus) -> AgentMetadata {
     let component_id = ComponentId(uuid!("15d70aa5-2e23-4ee3-b65c-4e1d702836a3"));
     AgentMetadata {
         standalone_tool: None,
-        component_id,
+        component_id: Some(component_id),
         agent_type_name: None,
         canonical_key: None,
         constructor_parameters: None,
@@ -1920,12 +1920,14 @@ fn agent_metadata_dto_keeps_the_underlying_status_through_the_proto() {
 fn agent_status_record_has_pending_work_for_pending_invocations() {
     let mut status = AgentStatusRecord::default();
     status.pending_invocations.push(PendingInvocationRef {
+        ancestors_here: Default::default(),
         timestamp: Timestamp::now_utc(),
         not_before: None,
         oplog_index: OplogIndex::INITIAL,
         idempotency_key: None,
         manual_update_target_revision: Some(ComponentRevision::INITIAL),
         operation: None,
+        caller_waits: true,
     });
 
     assert!(status.has_pending_work(Timestamp::now_utc()));
@@ -1936,12 +1938,14 @@ fn scheduled_invocations_become_pending_work_only_when_due() {
     let deadline = Timestamp::from(2000);
     let status = AgentStatusRecord {
         pending_invocations: vec![PendingInvocationRef {
+            ancestors_here: Default::default(),
             timestamp: Timestamp::from(1000),
             not_before: Some(deadline),
             oplog_index: OplogIndex::INITIAL,
             idempotency_key: Some(InvocationId::new()),
             manual_update_target_revision: None,
             operation: None,
+            caller_waits: true,
         }],
         ..Default::default()
     };
@@ -2199,8 +2203,9 @@ fn agent_invocation_payload_round_trip_preserves_scope_card() {
         invocation_context: InvocationContextStack::fresh(),
         caller: sample_caller(),
         scope_card: Some(scope_card.clone()),
+        ancestors: Default::default(),
     };
-    let (_, payload, _) = invocation.into_parts();
+    let (_, payload, _, _) = invocation.into_parts();
     let encoded = serialize(&payload).unwrap();
     let decoded: AgentInvocationPayload = deserialize(&encoded).unwrap();
 
@@ -2237,7 +2242,7 @@ fn manual_update_payload_round_trips_the_requester() {
     };
     assert_eq!(invocation.caller(), None);
 
-    let (idempotency_key, payload, invocation_context) = invocation.clone().into_parts();
+    let (idempotency_key, payload, invocation_context, ancestors) = invocation.clone().into_parts();
     assert_eq!(
         payload,
         AgentInvocationPayload::ManualUpdate {
@@ -2255,7 +2260,8 @@ fn manual_update_payload_round_trips_the_requester() {
         original_claims_json(&sample_caller())
     );
 
-    let rebuilt = AgentInvocation::from_parts(idempotency_key, decoded, invocation_context);
+    let rebuilt =
+        AgentInvocation::from_parts(idempotency_key, decoded, invocation_context, ancestors);
     assert_eq!(rebuilt, invocation);
     let decoded: AgentInvocation = deserialize(&serialize(&invocation).unwrap()).unwrap();
     assert_eq!(decoded, invocation);

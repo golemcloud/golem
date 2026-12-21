@@ -794,11 +794,8 @@ impl InvocationSessionState {
                         .to_string(),
                 );
             }
-            if accepted.component_revision.is_none() {
-                if !accepted.stream_mappings.is_empty()
-                    || !self.resume_cursors.is_empty()
-                    || accepted.tool_name.is_some()
-                {
+            if accepted.component_revision.is_none() && self.expected_tool.is_none() {
+                if !accepted.stream_mappings.is_empty() || !self.resume_cursors.is_empty() {
                     return Err("queued resume cannot contain stream mappings or cursors".into());
                 }
                 self.idempotency_key = Some(*invocation_key);
@@ -808,9 +805,6 @@ impl InvocationSessionState {
                 self.phase = SessionPhase::Active;
                 return Ok(());
             }
-            accepted.component_revision.ok_or_else(|| {
-                "durable invocation acceptance has no pinned component revision".to_string()
-            })?;
             validate_accepted_mappings(&accepted.stream_mappings)?;
             let mapped_stream_ids = accepted
                 .stream_mappings
@@ -950,8 +944,8 @@ impl InvocationSessionState {
                 &accepted.callee_fingerprint,
                 "durable invocation acceptance callee fingerprint",
             )?;
-            if accepted.component_revision.is_none() {
-                if !accepted.stream_mappings.is_empty() || self.expected_tool.is_some() {
+            if accepted.component_revision.is_none() && self.expected_tool.is_none() {
+                if !accepted.stream_mappings.is_empty() {
                     return Err("queued acceptance cannot publish schema-dependent mappings".into());
                 }
                 self.idempotency_key = Some(*invocation_key);
@@ -962,9 +956,6 @@ impl InvocationSessionState {
                 self.phase = SessionPhase::Active;
                 return Ok(());
             }
-            accepted.component_revision.ok_or_else(|| {
-                "durable invocation acceptance has no pinned component revision".to_string()
-            })?;
             validate_accepted_mappings(&accepted.stream_mappings)?;
             if self.deferred_input_mappings {
                 for mapping in &accepted.stream_mappings {
@@ -4896,85 +4887,90 @@ mod tests {
         };
         use golem_schema::proto::golem::schema::TypedSchemaValue;
 
-        let mut state = InvocationSessionState::default();
-        let start = trusted_request(invocation_request::Request::Start(InvocationStart {
-            idempotency_key: key(),
-            external_tool: Some(ExternalToolInvocation {
-                tool_name: "shell".to_string(),
-                command_path: vec!["run".to_string()],
-                input: Some(TypedSchemaValue {
-                    value: Some(record(Vec::new())),
-                    ..Default::default()
+        for component_revision in [None, Some(12)] {
+            let mut state = InvocationSessionState::default();
+            let start = trusted_request(invocation_request::Request::Start(InvocationStart {
+                idempotency_key: key(),
+                external_tool: Some(ExternalToolInvocation {
+                    tool_name: "shell".to_string(),
+                    command_path: vec!["run".to_string()],
+                    input: Some(TypedSchemaValue {
+                        value: Some(record(Vec::new())),
+                        ..Default::default()
+                    }),
+                    stdin: true,
+                    stdout: true,
+                    stderr: false,
+                    fresh_owner: true,
+                    expected_deployment_revision: None,
+                    env_overlay: Default::default(),
+                    admitted_activation: None,
                 }),
-                stdin: true,
-                stdout: true,
-                stderr: false,
-                fresh_owner: true,
-                expected_deployment_revision: None,
-                env_overlay: Default::default(),
-            }),
-            ..Default::default()
-        }));
-        state.validate_trusted_request(&start).unwrap();
-        let mut acceptance = accepted();
-        let Some(invocation_response::Response::Accepted(accepted)) = acceptance.response.as_mut()
-        else {
-            unreachable!()
-        };
-        accepted.tool_name = Some("shell".to_string());
-        accepted.command_path = vec!["run".to_string()];
-        accepted.stream_mappings = vec![
-            {
-                let mut mapping = mapping(70, StreamMappingRole::Input);
-                mapping.tool_byte_stream_role = Some(ToolByteStreamRole::Stdin as i32);
-                mapping
-            },
-            {
-                let mut mapping = mapping(71, StreamMappingRole::Output);
-                mapping.tool_byte_stream_role = Some(ToolByteStreamRole::Stdout as i32);
-                mapping
-            },
-        ];
-        state.validate_response(&acceptance).unwrap();
-
-        state
-            .validate_trusted_request(&trusted_request(invocation_request::Request::InputItem(
-                InputStreamItem {
-                    transport_stream_id: 70,
-                    sequence: 0,
-                    payload: Some(Payload::PackedU8(vec![1, 2])),
-                    durable_stream_id: Some(uuid(170)),
-                    epoch: 1,
+                ..Default::default()
+            }));
+            state.validate_trusted_request(&start).unwrap();
+            let mut acceptance = accepted();
+            let Some(invocation_response::Response::Accepted(accepted)) =
+                acceptance.response.as_mut()
+            else {
+                unreachable!()
+            };
+            accepted.tool_name = Some("shell".to_string());
+            accepted.command_path = vec!["run".to_string()];
+            accepted.component_revision = component_revision;
+            accepted.stream_mappings = vec![
+                {
+                    let mut mapping = mapping(70, StreamMappingRole::Input);
+                    mapping.tool_byte_stream_role = Some(ToolByteStreamRole::Stdin as i32);
+                    mapping
                 },
-            )))
-            .unwrap();
-        state
-            .validate_response(&response(invocation_response::Response::OutputItem(
-                packed_output_item(71, 0, vec![3, 4]),
-            )))
-            .unwrap();
-        state
-            .validate_response(&response(invocation_response::Response::StreamEnd(
-                output_end(71, 2),
-            )))
-            .unwrap();
-
-        let tool_result = PublicExternalToolResult {
-            result: Some(public_external_tool_result::Result::Success(
-                PublicToolInvocationResult { result: None },
-            )),
-        };
-        state
-            .validate_response(&response(invocation_response::Response::Result(
-                InvocationSessionResult {
-                    result: Some(invocation_session_result::Result::ToolResult(tool_result)),
-                    component_revision: Some(12),
-                    agent_id: Some(agent_id()),
-                    idempotency_key: invocation_key(),
-                    ..Default::default()
+                {
+                    let mut mapping = mapping(71, StreamMappingRole::Output);
+                    mapping.tool_byte_stream_role = Some(ToolByteStreamRole::Stdout as i32);
+                    mapping
                 },
-            )))
-            .unwrap();
+            ];
+            state.validate_response(&acceptance).unwrap();
+
+            state
+                .validate_trusted_request(&trusted_request(invocation_request::Request::InputItem(
+                    InputStreamItem {
+                        transport_stream_id: 70,
+                        sequence: 0,
+                        payload: Some(Payload::PackedU8(vec![1, 2])),
+                        durable_stream_id: Some(uuid(170)),
+                        epoch: 1,
+                    },
+                )))
+                .unwrap();
+            state
+                .validate_response(&response(invocation_response::Response::OutputItem(
+                    packed_output_item(71, 0, vec![3, 4]),
+                )))
+                .unwrap();
+            state
+                .validate_response(&response(invocation_response::Response::StreamEnd(
+                    output_end(71, 2),
+                )))
+                .unwrap();
+
+            let tool_result = PublicExternalToolResult {
+                result: Some(public_external_tool_result::Result::Success(
+                    PublicToolInvocationResult { result: None },
+                )),
+            };
+            state
+                .validate_response(&response(invocation_response::Response::Result(
+                    InvocationSessionResult {
+                        result: Some(invocation_session_result::Result::ToolResult(tool_result)),
+                        component_revision,
+                        agent_id: Some(agent_id()),
+                        idempotency_key: invocation_key(),
+                        ..Default::default()
+                    },
+                )))
+                .unwrap();
+        }
     }
 
     #[test]
@@ -5079,62 +5075,65 @@ mod tests {
     fn resumed_external_tool_retains_native_result_kind_and_byte_roles() {
         use crate::proto::golem::worker::{PublicExternalToolResult, PublicToolInvocationResult};
 
-        let mut state = InvocationSessionState::default();
-        state
-            .validate_public_request(&resume_attach(Vec::new()))
-            .unwrap();
-        let mut stdin = mapping(0, StreamMappingRole::Input);
-        stdin.tool_byte_stream_role = Some(ToolByteStreamRole::Stdin as i32);
-        let mut stdout = mapping(1, StreamMappingRole::Output);
-        stdout.tool_byte_stream_role = Some(ToolByteStreamRole::Stdout as i32);
-        let mut acceptance = resumed_acceptance(vec![stdin, stdout]);
-        let Some(invocation_response::Response::Accepted(accepted)) = &mut acceptance.response
-        else {
-            unreachable!()
-        };
-        accepted.tool_name = Some("shell".to_string());
-        state.validate_response(&acceptance).unwrap();
-        let mut wrong_kind = InvocationSessionState::default();
-        wrong_kind
-            .validate_public_request(&resume_attach(Vec::new()))
-            .unwrap();
-        wrong_kind.validate_response(&acceptance).unwrap();
-        assert!(wrong_kind.validate_response(&result(scalar(1))).is_err());
-        state
-            .validate_response(&response(invocation_response::Response::Result(
-                InvocationSessionResult {
-                    result: Some(invocation_session_result::Result::ToolResult(
-                        PublicExternalToolResult {
-                            result: Some(public_external_tool_result::Result::Success(
-                                PublicToolInvocationResult { result: None },
-                            )),
-                        },
-                    )),
-                    agent_id: Some(agent_id()),
-                    idempotency_key: invocation_key(),
-                    ..Default::default()
-                },
-            )))
-            .unwrap();
-
-        for mappings in [
-            vec![mapping(0, StreamMappingRole::Unspecified)],
-            vec![
-                mapping(0, StreamMappingRole::Output),
-                mapping(0, StreamMappingRole::Input),
-            ],
-        ] {
+        for component_revision in [None, Some(12)] {
             let mut state = InvocationSessionState::default();
             state
                 .validate_public_request(&resume_attach(Vec::new()))
                 .unwrap();
-            let mut invalid = acceptance.clone();
-            let Some(invocation_response::Response::Accepted(accepted)) = &mut invalid.response
+            let mut stdin = mapping(0, StreamMappingRole::Input);
+            stdin.tool_byte_stream_role = Some(ToolByteStreamRole::Stdin as i32);
+            let mut stdout = mapping(1, StreamMappingRole::Output);
+            stdout.tool_byte_stream_role = Some(ToolByteStreamRole::Stdout as i32);
+            let mut acceptance = resumed_acceptance(vec![stdin, stdout]);
+            let Some(invocation_response::Response::Accepted(accepted)) = &mut acceptance.response
             else {
                 unreachable!()
             };
-            accepted.stream_mappings = mappings;
-            assert!(state.validate_response(&invalid).is_err());
+            accepted.tool_name = Some("shell".to_string());
+            accepted.component_revision = component_revision;
+            state.validate_response(&acceptance).unwrap();
+            let mut wrong_kind = InvocationSessionState::default();
+            wrong_kind
+                .validate_public_request(&resume_attach(Vec::new()))
+                .unwrap();
+            wrong_kind.validate_response(&acceptance).unwrap();
+            assert!(wrong_kind.validate_response(&result(scalar(1))).is_err());
+            state
+                .validate_response(&response(invocation_response::Response::Result(
+                    InvocationSessionResult {
+                        result: Some(invocation_session_result::Result::ToolResult(
+                            PublicExternalToolResult {
+                                result: Some(public_external_tool_result::Result::Success(
+                                    PublicToolInvocationResult { result: None },
+                                )),
+                            },
+                        )),
+                        agent_id: Some(agent_id()),
+                        idempotency_key: invocation_key(),
+                        ..Default::default()
+                    },
+                )))
+                .unwrap();
+
+            for mappings in [
+                vec![mapping(0, StreamMappingRole::Unspecified)],
+                vec![
+                    mapping(0, StreamMappingRole::Output),
+                    mapping(0, StreamMappingRole::Input),
+                ],
+            ] {
+                let mut state = InvocationSessionState::default();
+                state
+                    .validate_public_request(&resume_attach(Vec::new()))
+                    .unwrap();
+                let mut invalid = acceptance.clone();
+                let Some(invocation_response::Response::Accepted(accepted)) = &mut invalid.response
+                else {
+                    unreachable!()
+                };
+                accepted.stream_mappings = mappings;
+                assert!(state.validate_response(&invalid).is_err());
+            }
         }
     }
 

@@ -227,6 +227,7 @@ async fn PollerAgent::schedule_next(self : Self, delay_secs : Int64) -> Unit {
 ## Key Points
 
 - The agent is durable — if it crashes, the pending scheduled invocation still fires and the agent recovers
+- Use schedule, not `trigger_`, for a self-loop, even to run the next step at once: every step of a trigger chain carries the full list of its predecessors in its call tree, so the list grows with every step, while a scheduled invocation starts a new call tree
 - Invocations are sequential — no concurrent executions of `poll` on the same agent
 - Each `schedule_` call waits only until the target accepted the invocation; the current invocation continues and completes when its method returns
 - Use a state flag to stop the loop gracefully

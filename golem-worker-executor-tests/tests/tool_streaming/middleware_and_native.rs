@@ -21,7 +21,7 @@ use super::support::{
     RustProviderFixture, SUSPEND_CHECK_INTERVAL, StreamEvidence, TOOL_OUTPUT_WRITE_FN,
     assert_cancelled_open_call_history, assert_evidence, describe_public_entry,
     empty_middleware_parameters, extracted_metadata, install_middleware_chain, is_start_of,
-    native_deployment_state, native_streaming_definition, nearest_entity_body,
+    merge_deployment, native_deployment_state, native_streaming_definition, nearest_entity_body,
     parameterized_middleware_parameters, rust_provider_deployment, start_held_websocket_peer,
     start_with_agent_sockets, wait_for_active_tool_operations,
     wait_for_promise_checkpoint_to_await,
@@ -223,7 +223,7 @@ fn mcp_tool_result(request: &Value, value: &str) -> axum::Json<Value> {
 fn import_only_mcp_upstream(deployment: &mut ToolDeploymentState, upstream: &LocalHttpServer) {
     deployment.registered_tools.clear();
     deployment.tool_bindings.clear();
-    deployment.tool_middleware_chains.clear();
+    deployment.tool_declaration_middleware_chains.clear();
     deployment.mcp_imports = vec![McpImport {
         url: upstream.url("/mcp"),
         auth: None,
@@ -232,6 +232,8 @@ fn import_only_mcp_upstream(deployment: &mut ToolDeploymentState, upstream: &Loc
         include: None,
         exclude: None,
         version: None,
+        initial_card: None,
+        issued_initial_card: None,
     }];
 }
 
@@ -1698,9 +1700,7 @@ async fn dynamic_mcp_executes_genuine_monomorphic_middleware_and_replays_offline
     import_only_mcp_upstream(&mut deployment, &upstream);
     deployment
         .tool_middleware_configuration
-        .agent_bindings
-        .entry(AgentTypeName(CALLER_AGENT_TYPE.to_string()))
-        .or_default()
+        .environment_bindings
         .insert(
             ToolName::try_from(MIDDLEWARE_PROBE_TOOL).unwrap(),
             ToolBindingInput {
@@ -3009,14 +3009,7 @@ async fn native_entity_vetoes_owner_suspension_until_cancelled(
         streaming,
         native_test_tool_metadata(),
     );
-    state.registered_tools.extend(native.registered_tools);
-    for (owner, bindings) in native.tool_bindings {
-        state
-            .tool_bindings
-            .entry(owner)
-            .or_default()
-            .extend(bindings);
-    }
+    merge_deployment(&mut state, native);
     fixture.deploy(state);
     let agent = agent_key!(CALLER_AGENT_TYPE, "native-veto-long-clock");
     let worker = executor
@@ -3121,23 +3114,21 @@ async fn assert_executing_native_vetoes_unload<F>(
     }
 }
 
-/// An executor whose environment holds two caller components side by side, each with its own
-/// agent config and its own config key scope for the native streaming tool.
+/// Two caller components with different agent config and one shared declaration scope.
 struct NativeConfigCallers {
     executor: TestWorkerExecutor,
-    /// Config `narrowed-*`; the binding may read only `allowed`.
+    /// Config `narrowed-*`.
     narrowed: ComponentDto,
-    /// Config `empty-*`; the binding may read no key.
+    /// Config `empty-*`.
     empty: ComponentDto,
 }
 
-/// Starts an executor and stores both config callers in one environment, then binds the native
-/// streaming tool to each with its own scope, before any agent runs. A test that reads through
-/// one caller therefore also proves that the sibling's binding and config are not used.
+/// Starts both callers in one environment with the same declaration policy.
 async fn native_config_callers(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     caller: &PrecompiledComponent,
+    scope: ConfigKeyScope,
 ) -> anyhow::Result<NativeConfigCallers> {
     let context = TestContext::new(last_unique_id);
     let environment_state = Arc::new(TestEnvironmentStateService::default());
@@ -3180,18 +3171,7 @@ async fn native_config_callers(
     )
     .await?;
     let empty = store("native-config-empty", "empty-allowed", "empty-denied").await?;
-    let owner = ToolBindingOwner::AgentType {
-        agent_type_name: AgentTypeName(CALLER_AGENT_TYPE.to_string()),
-    };
-    for (component, scope) in [
-        (
-            &narrowed,
-            ConfigKeyScope::Keys(BTreeSet::from([CanonicalAgentConfigPath(vec![
-                "allowed".to_string(),
-            ])])),
-        ),
-        (&empty, ConfigKeyScope::Keys(BTreeSet::new())),
-    ] {
+    for component in [&narrowed, &empty] {
         let mut deployment = native_deployment_state(
             context.account_id,
             CALLER_AGENT_TYPE,
@@ -3199,12 +3179,13 @@ async fn native_config_callers(
             native_test_tool_metadata(),
         );
         deployment
-            .tool_bindings
-            .get_mut(&owner)
-            .unwrap()
+            .registered_tools
             .get_mut(&ToolName::try_from("native-streaming").unwrap())
             .unwrap()
-            .config_keys_readable = scope;
+            .registration
+            .configuration
+            .binding
+            .config_keys_readable = scope.clone();
         environment_state.set_tool_deployment(
             context.default_environment_id,
             component.id,
@@ -3248,7 +3229,15 @@ async fn native_tool_config_reads_only_the_narrowed_keys(
 ) -> anyhow::Result<()> {
     let NativeConfigCallers {
         executor, narrowed, ..
-    } = native_config_callers(last_unique_id, deps, caller).await?;
+    } = native_config_callers(
+        last_unique_id,
+        deps,
+        caller,
+        ConfigKeyScope::Keys(BTreeSet::from([CanonicalAgentConfigPath(vec![
+            "allowed".into(),
+        ])])),
+    )
+    .await?;
     assert_eq!(
         native_config(&executor, &narrowed, "native-config-narrowed", "allowed").await?,
         "narrowed-allowed"
@@ -3271,7 +3260,13 @@ async fn native_tool_config_with_an_empty_key_scope_reads_nothing(
 ) -> anyhow::Result<()> {
     let NativeConfigCallers {
         executor, empty, ..
-    } = native_config_callers(last_unique_id, deps, caller).await?;
+    } = native_config_callers(
+        last_unique_id,
+        deps,
+        caller,
+        ConfigKeyScope::Keys(BTreeSet::new()),
+    )
+    .await?;
     for key in ["allowed", "denied"] {
         assert_eq!(
             native_config(&executor, &empty, "native-config-empty", key).await?,

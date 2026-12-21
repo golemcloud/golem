@@ -46,23 +46,23 @@ GOLEM__WORKER_EXECUTOR__FILESYSTEM_STORAGE__MODE__TYPE=ManagedXfs
 GOLEM__WORKER_EXECUTOR__FILESYSTEM_STORAGE__MODE__CONFIG__ROOT=/var/lib/golem/managed-xfs
 ```
 
-The managed XFS root cannot be combined with the deterministic agent filesystem root. Durable and ephemeral storage are separate limits; configuring one does not provide or change the other. When filesystem metering is disabled, managed XFS may still be configured for project quotas without enabling storage billing.
+The managed XFS root cannot be combined with the deterministic actor filesystem root. Durable and ephemeral storage are separate limits; configuring one does not provide or change the other. When filesystem metering is disabled, managed XFS may still be configured for project quotas without enabling storage billing.
 
 ## Metering and enforcement
 
-These switches control monthly usage accounting, caps, overage, and billing for their corresponding dimensions. Disabling a meter disables all of that monthly policy, not just export. Missing measurements are not measured zero. Per-agent safety limits and other independent non-billing controls remain active.
+These switches control monthly usage accounting, caps, overage, and billing for their corresponding dimensions. Disabling a meter disables all of that monthly policy, not just export. Missing measurements are not measured zero. Per-actor safety limits and other independent non-billing controls remain active.
 
 | Metering switch | Behavior when disabled | Controls that remain active |
 | --- | --- | --- |
 | `compute` | No compute usage accounting, monthly compute cap, overage, or billing. | Epoch-based interruption and executor scheduling |
-| `memory` | No linear-memory byte-time accounting, monthly memory cap, overage, or billing. | Per-agent memory limits, measured admission, and memory-pressure eviction |
+| `memory` | No linear-memory byte-time accounting, monthly memory cap, overage, or billing. | Per-actor memory limits, measured admission, and memory-pressure eviction |
 | `filesystem` | No allocated-byte-time accounting, monthly durable or ephemeral storage caps, overage, or billing. | Project quotas of `ManagedXfs` storage, filesystem-object limits, physical-pressure recovery, lifecycle, replay, and cleanup |
 
-With every meter disabled, monthly usage mode has no runtime effect. Maximum memory per agent remains enforced. Finite maximum storage per agent remains available only on managed quota-capable storage, currently managed XFS; unmanaged storage reports it disabled.
+With every meter disabled, monthly usage mode has no runtime effect. Maximum memory per actor remains enforced. Finite maximum storage per actor remains available only on managed quota-capable storage, currently managed XFS; unmanaged storage reports it disabled.
 
 The `ManagedXfs` storage mode does not enable storage billing. A self-hosted deployment may use `ManagedXfs` and its project quotas while leaving `filesystem = false`.
 
-Filesystem metering reads the project quota of each agent, so it needs the `ManagedXfs` storage mode. An executor with the `ReflinkXfs` storage mode and `filesystem = true` does not start: `filesystem metering requires XFS storage with project quotas`. The development modes `Temporary` and `Directory` meter no filesystem usage.
+Filesystem metering reads the project quota of each actor, so it needs the `ManagedXfs` storage mode. An executor with the `ReflinkXfs` storage mode and `filesystem = true` does not start: `filesystem metering requires XFS storage with project quotas`. The development modes `Temporary` and `Directory` meter no filesystem usage.
 
 ### Current filesystem exceptions
 

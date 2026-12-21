@@ -50,7 +50,6 @@ blake3 = { workspace = true }
 bytes = { workspace = true }
 conditional-trait-gen = { workspace = true }
 cookie = { workspace = true }
-dashmap = { workspace = true }
 derive_more = { workspace = true }
 scc = { workspace = true }
 desert_rust = { workspace = true }

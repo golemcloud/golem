@@ -620,14 +620,7 @@ async fn builtin_tool_deployment(
         }
         let next = next.build();
         if let Some(current) = deployment.as_mut() {
-            current.registered_tools.extend(next.registered_tools);
-            for (owner, bindings) in next.tool_bindings {
-                current
-                    .tool_bindings
-                    .entry(owner)
-                    .or_default()
-                    .extend(bindings);
-            }
+            merge_deployment(current, next);
         } else {
             deployment = Some(next);
         }
@@ -858,11 +851,10 @@ async fn crash_during_pending_tool_attachments(
     // body, so it would not echo while the script keeps its stdin open. The provider stays
     // incapable, as in the probe deployment.
     let streaming_tool = ToolName::try_from("streaming").expect("valid streaming tool name");
-    for bindings in deployment.tool_bindings.values_mut() {
-        for (name, binding) in bindings.iter_mut() {
-            if *name != streaming_tool {
-                binding.filesystem_access = ToolFilesystemAccess::Allowed;
-            }
+    for (name, tool) in deployment.registered_tools.iter_mut() {
+        if *name != streaming_tool {
+            tool.registration.configuration.binding.filesystem_access =
+                ToolFilesystemAccess::Allowed;
         }
     }
     environment.set_tool_deployment(

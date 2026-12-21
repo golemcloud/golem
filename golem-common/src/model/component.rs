@@ -103,13 +103,27 @@ impl ComponentDto {
             .tools()
             .iter()
             .map(|(name, metadata)| {
-                (
+                Ok((
                     name.as_str().to_string(),
                     diff::ToolDeploymentConfig {
                         definition: metadata.definition.clone(),
-                        config: metadata.provision.config.clone(),
-                        env: metadata.provision.env.clone(),
+                        tool: metadata
+                            .definition
+                            .name()
+                            .ok_or_else(|| diff::DiffError::RemoteToolIdentityInvariantViolation {
+                                reason: format!(
+                                    "tool declaration {name} has no selected source name"
+                                ),
+                            })?
+                            .try_into()
+                            .map_err(|reason| {
+                                diff::DiffError::RemoteToolIdentityInvariantViolation { reason }
+                            })?,
+                        initial_permissions: metadata.configuration.initial_permissions.clone(),
+                        config: metadata.configuration.provision.config.clone(),
+                        env: metadata.configuration.provision.env.clone(),
                         files_by_path: metadata
+                            .configuration
                             .provision
                             .files
                             .iter()
@@ -125,29 +139,20 @@ impl ComponentDto {
                             })
                             .collect(),
                         plugins_by_installation_name: metadata
+                            .configuration
                             .provision
                             .plugins
                             .iter()
                             .map(|plugin| (plugin.installation_name.clone(), plugin.to_diff()))
                             .collect(),
-                        environment_binding: metadata.environment_binding.clone(),
-                        component_bindings: metadata
-                            .component_bindings
-                            .iter()
-                            .map(|(component_name, binding)| {
-                                (component_name.0.clone(), binding.clone())
-                            })
-                            .collect(),
-                        agent_bindings: metadata
-                            .agent_bindings
-                            .iter()
-                            .map(|(agent_name, binding)| (agent_name.0.clone(), binding.clone()))
-                            .collect(),
+                        binding: metadata.configuration.binding.clone(),
+                        components: metadata.components.clone(),
+                        agents: metadata.agents.clone(),
                     }
                     .into(),
-                )
+                ))
             })
-            .collect();
+            .collect::<Result<_, diff::DiffError>>()?;
 
         Ok(diff::Component {
             wasm_hash: self.wasm_hash,
@@ -252,18 +257,28 @@ mod tests {
     use crate::model::json::NormalizedJsonValue;
     use crate::model::tool::{ToolDeploymentMetadata, ToolName, ToolProvisionConfig};
     use crate::schema::SchemaGraph;
-    use crate::schema::tool::{CommandTree, Tool};
+    use crate::schema::tool::{CommandNode, CommandTree, Tool};
     use std::collections::BTreeMap;
     use test_r::test;
 
     #[test]
     fn component_dto_tool_state_uses_the_same_canonical_diff_hash_shape() {
-        let tool_name = ToolName::try_from("grep").unwrap();
+        let tool_name = ToolName::try_from("grep-west").unwrap();
         let definition = Tool {
             requires_filesystem: false,
             http_mount: None,
             version: "1.0.0".to_string(),
-            commands: CommandTree { nodes: Vec::new() },
+            commands: CommandTree {
+                nodes: vec![CommandNode {
+                    name: "grep".into(),
+                    aliases: vec![],
+                    doc: Default::default(),
+                    http: None,
+                    globals: Default::default(),
+                    subcommands: vec![],
+                    body: None,
+                }],
+            },
             schema: SchemaGraph::empty(),
         };
         let config = NormalizedJsonValue::new(serde_json::json!({"root": "/workspace"}));
@@ -276,15 +291,19 @@ mod tests {
                 tool_name.clone(),
                 ToolDeploymentMetadata {
                     definition: definition.clone(),
-                    provision: ToolProvisionConfig {
-                        config: config.clone(),
-                        env: BTreeMap::from([("RUST_LOG".to_string(), "info".to_string())]),
-                        plugins: Vec::new(),
-                        files: Vec::new(),
+                    configuration: crate::model::tool::ToolDeclarationConfig {
+                        tools: Default::default(),
+                        provision: ToolProvisionConfig {
+                            config: config.clone(),
+                            env: BTreeMap::from([("RUST_LOG".to_string(), "info".to_string())]),
+                            plugins: Vec::new(),
+                            files: Vec::new(),
+                        },
+                        binding: Default::default(),
+                        initial_permissions: Default::default(),
                     },
-                    environment_binding: None,
-                    component_bindings: BTreeMap::new(),
-                    agent_bindings: BTreeMap::new(),
+                    components: Default::default(),
+                    agents: Default::default(),
                 },
             )]),
         )
@@ -360,14 +379,16 @@ mod tests {
             tool_deployment_configs: BTreeMap::from([(
                 tool_name.as_str().to_string(),
                 diff::ToolDeploymentConfig {
+                    tool: ToolName::try_from("grep").unwrap(),
+                    initial_permissions: Default::default(),
                     definition,
                     config,
                     env: BTreeMap::from([("RUST_LOG".to_string(), "info".to_string())]),
                     files_by_path: BTreeMap::new(),
                     plugins_by_installation_name: BTreeMap::new(),
-                    environment_binding: None,
-                    component_bindings: BTreeMap::new(),
-                    agent_bindings: BTreeMap::new(),
+                    binding: Default::default(),
+                    components: Default::default(),
+                    agents: Default::default(),
                 }
                 .into(),
             )]),

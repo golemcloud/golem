@@ -8,7 +8,8 @@ use golem_common::model::card::network_target::NetworkTargetError;
 use golem_common::model::card::network_target::lookup_target;
 pub use golem_common::model::card::network_target::{http_target, websocket_target};
 use golem_common::model::card::owner::{
-    AgentOwnerLeafPattern, AgentOwnerPattern, EnvironmentOwnerPattern, ToolOwnerPattern,
+    AgentOwnerLeafPattern, AgentOwnerPattern, EnvironmentOwnerPattern, FilesystemOwnerPattern,
+    ToolOwnerPattern,
 };
 use golem_common::model::card::*;
 use sqlparser::ast::{
@@ -28,9 +29,11 @@ use std::ops::ControlFlow;
 use crate::durable_host::DurableWorkerCtx;
 use crate::workerctx::WorkerCtx;
 
-pub fn agent_owner<Ctx: WorkerCtx>(ctx: &DurableWorkerCtx<Ctx>) -> AgentOwnerPattern {
-    let component = ctx.owner_component_metadata();
-    AgentOwnerPattern::Agent {
+pub fn agent_owner<Ctx: WorkerCtx>(
+    ctx: &DurableWorkerCtx<Ctx>,
+) -> Result<AgentOwnerPattern, golem_service_base::error::worker_executor::WorkerExecutorError> {
+    let component = ctx.require_owner_component_metadata()?;
+    Ok(AgentOwnerPattern::Agent {
         account: component.account_email.clone(),
         application: component.application_name.clone(),
         environment: component.environment_name.clone(),
@@ -41,7 +44,7 @@ pub fn agent_owner<Ctx: WorkerCtx>(ctx: &DurableWorkerCtx<Ctx>) -> AgentOwnerPat
                 .agent()
                 .map(|agent| agent.agent_type.clone()),
         ),
-    }
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -136,13 +139,13 @@ impl CanonicalGuestPath {
 }
 
 pub fn filesystem_target(
-    owner: AgentOwnerPattern,
+    owner: impl Into<FilesystemOwnerPattern>,
     verb: FilesystemVerb,
     path: &CanonicalGuestPath,
 ) -> PermissionTarget {
     PermissionTarget::Filesystem(ClassPermissionTarget {
         verb: Some(verb),
-        owner,
+        owner: owner.into(),
         resource: resource("filesystem", &escape_file_path(path.as_str().as_bytes()))
             .expect("escaped canonical paths satisfy filesystem grammar"),
     })
@@ -1928,7 +1931,7 @@ mod tests {
     }
 
     fn tool(name: &str) -> ToolOwnerPattern {
-        ToolOwnerPattern::parse(&format!("a@b.com/app/env/component/{name}")).unwrap()
+        ToolOwnerPattern::parse(&format!("a@b.com/app/env/{name}")).unwrap()
     }
 
     #[test]
@@ -2119,7 +2122,7 @@ mod tests {
         let covered_by = |grant: &str| {
             PermissionTarget::Filesystem(ClassPermissionTarget {
                 verb: Some(FilesystemVerb::Read),
-                owner: agent("x"),
+                owner: agent("x").into(),
                 resource: resource("filesystem", grant).unwrap(),
             })
         };

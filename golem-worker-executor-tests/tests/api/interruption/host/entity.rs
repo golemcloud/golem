@@ -191,6 +191,7 @@ impl ScopedEntityStop {
                 ExecutableTarget::new(component.id, component.revision),
                 deployment_revision,
                 EntityActivationPolicy::Tool {
+                    implementation_name: ToolName::try_from("monthly-scoped-entity").unwrap(),
                     provision: ToolProvisionConfig::default(),
                     binding: Box::new(CompiledToolBinding {
                         deployment_revision,
@@ -223,7 +224,7 @@ impl ScopedEntityStop {
             .unwrap(),
         );
         let slot = active.entity_slot(&activation.entity());
-        let host = active.entity_instance_host(&activation, metadata)?;
+        let host = active.entity_instance_host(&activation, Some(metadata))?;
         assert!(Arc::ptr_eq(&host.owner_execution(), &active.execution()));
         assert!(Arc::ptr_eq(&host.owner_resources(), &self.resources));
         let before_entity = worker.oplog().current_oplog_index().await;
@@ -264,7 +265,7 @@ impl ScopedEntityStop {
                     Some(&expected_scope)
                 );
                 let parsed = store.data().parsed_agent_id().unwrap();
-                let metadata = store.data().component_metadata().metadata.clone();
+                let metadata = store.data().require_component_metadata()?.metadata.clone();
                 let init_key = golem_common::model::InvocationId(uuid::Uuid::new_v4());
                 store.data_mut().set_current_idempotency_key(init_key).await;
                 store
@@ -272,6 +273,7 @@ impl ScopedEntityStop {
                     .set_current_invocation_context(InvocationContextStack::fresh())
                     .await?;
                 let init = AgentInvocation::AgentInitialization {
+                    ancestors: Default::default(),
                     idempotency_key: init_key,
                     input: parsed.parameters.value().clone(),
                     invocation_context: InvocationContextStack::fresh(),
@@ -304,6 +306,7 @@ impl ScopedEntityStop {
                     .set_current_idempotency_key(method_key)
                     .await;
                 let method = AgentInvocation::AgentMethod {
+                    ancestors: Default::default(),
                     idempotency_key: method_key,
                     method_name: "tcp_collect_p3".to_string(),
                     allow_streams: false,

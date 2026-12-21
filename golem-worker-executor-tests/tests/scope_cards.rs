@@ -4094,7 +4094,7 @@ async fn tool_card_derivations_freeze_aliases_across_reconstruction(
         .grant("ScopeCardAgent", scope_card_initial_permissions())
         .grant(
             "ScopeCardAgent",
-            parse_grants(&["tool(*/*/*/*/*) @ * : invoke : *"]),
+            parse_grants(&["tool(*/*/*/*) @ * : invoke : *"]),
         )
         .store()
         .await?;
@@ -4106,14 +4106,14 @@ async fn tool_card_derivations_freeze_aliases_across_reconstruction(
             1_u64.try_into().unwrap(),
             &[("tool", tool_component, true)],
         );
-        state
+        let name = ToolName::try_from("tool").unwrap();
+        let definition = &mut state
             .registered_tools
-            .get_mut(&ToolName::try_from("tool").unwrap())
+            .get_mut(&name)
             .unwrap()
             .registration
-            .definition
-            .commands
-            .nodes[0]
+            .definition;
+        definition.commands.nodes[0]
             .body
             .as_mut()
             .unwrap()
@@ -4130,6 +4130,11 @@ async fn tool_card_derivations_freeze_aliases_across_reconstruction(
                 env_var: None,
             });
         state
+            .tool_declaration_middleware_chains
+            .get_mut(&name)
+            .unwrap()
+            .effective_definition = definition.clone();
+        state
     };
     service.deploy_tools(&component, state(1, "path"));
     let caller = agent_key!("ScopeCardAgent", "tool-cards");
@@ -4140,12 +4145,7 @@ async fn tool_card_derivations_freeze_aliases_across_reconstruction(
         &caller,
         &caller,
         "derive_tool_cards_before_promise",
-        |release| {
-            data_value!(
-                "test@golem/test-app/test-env/tool-card-replay/tool".to_string(),
-                release
-            )
-        },
+        |release| data_value!("test@golem/test-app/test-env/tool".to_string(), release),
     )
     .await?;
     executor
@@ -10032,7 +10032,7 @@ async fn start_remaining_host_facing_test(
                 "agent(?agent) @ * : view : *",
                 "config(?agent) @ * : read : private",
                 "oplog(?agent) @ * : read : *",
-                "tool(?env/*/*) @ * : invoke : *",
+                "tool(?env/*) @ * : invoke : *",
             ]),
         )
         .store()
@@ -10591,7 +10591,7 @@ async fn denied_tool_invocation_does_not_start_the_tool_component(
             .await
             .into_iter()
             .filter(|(_, worker)| {
-                worker.get_initial_worker_metadata().component_id == tool_component_id
+                worker.get_initial_worker_metadata().component_id == Some(tool_component_id)
             })
             .count()
     };
@@ -12268,6 +12268,7 @@ fn probe_fork_stand_in_resolution(
                                             .unwrap()
                                             .into(),
                                         location: (),
+                                        revision: None,
                                     }
                                 )
                                 .await?,
@@ -12924,6 +12925,7 @@ async fn p3_environment_replay_uses_the_recorded_filtered_result(
 mod dns_records;
 mod moonbit;
 mod recorded_rpc_denial_replay;
+pub mod secret_egress;
 mod socket_policy;
 mod unreadable_card_replay;
 

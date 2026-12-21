@@ -24,6 +24,7 @@ use golem_common::model::agent::{RevertLastInvocations, RevertToOplogIndex, Reve
 use golem_common::model::component::{ComponentRevision, PluginInstallationId};
 use golem_common::model::component::{InstalledPlugin, PluginPriority};
 use golem_common::model::environment_plugin_grant::EnvironmentPluginGrantId;
+use golem_common::model::oplog::AgentError;
 use golem_common::model::oplog::OplogEntry;
 use golem_common::model::oplog::PublicAgentInvocation;
 use golem_common::model::oplog::PublicOplogEntry;
@@ -31,6 +32,7 @@ use golem_common::model::plugin_registration::PluginRegistrationId;
 use golem_common::model::{AgentStatus, OplogIndex};
 use golem_common::serialization::{decode, serialize};
 use golem_common::{agent_key, data_value};
+use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_test_framework::dsl::SETTLE_TIMEOUT;
 use golem_test_framework::dsl::{TestDsl, UpdateCounts};
 use golem_test_framework::dsl::{poll_until, within};
@@ -38,6 +40,7 @@ use golem_test_framework::oplog::{Count, OplogRules};
 use golem_worker_executor::services::golem_config::OplogConfig;
 use golem_worker_executor::storage::indexed::sqlite::SqliteIndexedStorage;
 use golem_worker_executor::storage::indexed::{IndexedStorageLabelledApi, IndexedStorageNamespace};
+use golem_worker_executor_test_utils::assert_worker_error;
 use golem_worker_executor_test_utils::callers;
 use golem_worker_executor_test_utils::{
     ComponentServiceOutage, LastUniqueId, PrecompiledComponent, TestContext, TestExecutorOverrides,
@@ -960,20 +963,15 @@ async fn revert_failed_worker_to_invoke_of_failed_invocation(
     executor.check_oplog_is_queryable(&worker_id).await?;
 
     assert!(result2.is_err());
-    {
-        let err3 = format!(
-            "{}",
-            result3.expect_err("Expected get after revert to fail")
-        );
-        assert!(
-            err3.contains("value is too large"),
-            "Expected 'value is too large' in error: {err3}"
-        );
-        assert!(
-            !err3.contains("Oplog"),
-            "Unexpected 'Oplog' in error: {err3}"
-        );
-    }
+    let err3 = result3.expect_err("Expected get after revert to fail");
+    assert_worker_error!(
+        err3,
+        WorkerExecutorError::InvocationFailed {
+            error: AgentError::DeterministicTrap(_),
+            stderr,
+        } if stderr.is_empty(),
+        "get waits behind the add that the revert kept, and fails with its repeated trap; only add carries the stderr of add"
+    );
 
     Ok(())
 }

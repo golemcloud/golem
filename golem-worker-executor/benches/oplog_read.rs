@@ -85,7 +85,7 @@ fn metadata(
     environment_id: EnvironmentId,
 ) -> AgentMetadata {
     AgentMetadata {
-        component_id: ComponentId::new(),
+        component_id: Some(ComponentId::new()),
         agent_type_name: None,
         canonical_key: None,
         owner_kind: golem_common::model::agent::OwnerKind::ComponentAgent,

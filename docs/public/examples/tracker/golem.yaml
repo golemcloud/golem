@@ -1,0 +1,40 @@
+manifestVersion: 1.6.0
+app: tracker
+environments:
+  local:
+    server: local
+    tools:
+      defaults: []
+components:
+  tracker:ts-main:
+    dir: ""
+    templates: ts
+agents:
+  Dashboard:
+    initialCard:
+      lowerBound:
+        positive:
+          - "env(?agent) @ ?agent : read : GOLEM_AGENT_ID"
+          - "agent(?component/Household(*)) @ ?agent : invoke : *"
+      upperBound:
+        negative:
+          - "network() @ ?agent : connect : *"
+  Household:
+    files:
+      - sourcePath: ./statements.csv
+        targetPath: /statements/sample.csv
+        permissions: read-only
+    initialCard:
+      lowerBound:
+        positive:
+          - "env(?agent) @ ?agent : read : GOLEM_AGENT_ID"
+          - "filesystem(?agent) @ ?agent : read : /statements/**"
+      upperBound:
+        negative:
+          - "network() @ ?agent : connect : *"
+httpApi:
+  deployments:
+    local:
+      - subdomain: tracker
+        agents:
+          Dashboard: {}

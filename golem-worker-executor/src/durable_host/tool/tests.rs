@@ -13,15 +13,15 @@
 // limitations under the License.
 
 use super::{
-    ResolvedToolCommand, SkippedToolAttachmentEndpoints, ToolOutputEntry, ToolOutputWriterEntry,
-    ToolStdinEntry, ToolStdinStreamConsumer, UnderlyingToolEntry, WitRegisteredTool,
-    await_native_entity_body, caller_tool_owner, classify_tool_discovery_error,
-    cleanup_tool_endpoints, first_output_limit_error, guest_body_accepts_admission_rejection,
-    materialize_output_writer, merge_discovered_tools, native_output_handles,
-    native_output_runtime_teardown_probe, option_args, output_limit_error,
-    publish_output_completions, recorded_tool_body_is_skipped, resolve_tool_command,
-    select_native_body_result, terminal_tool_discovery_error, validate_declared_tool_error,
-    validate_declared_tool_result, validate_native_tool_output, validate_stream_attachments,
+    SkippedToolAttachmentEndpoints, ToolOutputEntry, ToolOutputWriterEntry, ToolStdinEntry,
+    ToolStdinStreamConsumer, UnderlyingToolEntry, WitRegisteredTool, await_native_entity_body,
+    caller_tool_owner, classify_tool_discovery_error, cleanup_tool_endpoints,
+    first_output_limit_error, guest_body_accepts_admission_rejection, materialize_output_writer,
+    merge_discovered_tools, native_output_handles, native_output_runtime_teardown_probe,
+    option_args, output_limit_error, publish_output_completions, recorded_tool_body_is_skipped,
+    resolve_tool_command, select_native_body_result, terminal_tool_discovery_error,
+    validate_declared_tool_error, validate_declared_tool_result, validate_native_tool_output,
+    validate_stream_attachments,
 };
 use crate::durable_host::durability::{ClassifiedHostError, HostFailureKind};
 use crate::durable_host::entity::RecordedEntityTerminal;
@@ -76,6 +76,7 @@ use golem_common::schema::{
 };
 use golem_schema::schema::SchemaValueStream;
 use golem_service_base::error::worker_executor::WorkerExecutorError;
+use golem_service_base::model::tool_command::ResolvedToolCommand;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -962,6 +963,7 @@ fn registered_tool() -> (RegisteredTool, ComponentId) {
                 globals: Globals::default(),
                 subcommands: Vec::new(),
                 body: Some(CommandBody {
+                    prompt_hint: None,
                     positionals: Positionals {
                         fixed: vec![Positional {
                             name: "query".to_string(),
@@ -995,13 +997,20 @@ fn registered_tool() -> (RegisteredTool, ComponentId) {
 
     (
         RegisteredTool {
+            declaration_revision: golem_common::model::tool::ToolDeclarationRevision::INITIAL,
             type_id: golem_common::model::type_id::TypeId::try_from(1_u32).unwrap(),
             registration: golem_common::model::tool::ToolRegistration {
+                shell: false,
+                name: ToolName::try_from("search").unwrap(),
                 deployment_revision: DeploymentRevision::try_from(1_u64).unwrap(),
                 release_id: None,
                 definition,
-                provision: ToolProvisionConfig::default(),
-                component_bindings: Default::default(),
+                configuration: golem_common::model::tool::ToolDeclarationConfig {
+                    tools: Default::default(),
+                    provision: ToolProvisionConfig::default(),
+                    binding: Default::default(),
+                    initial_permissions: Default::default(),
+                },
                 source: ToolSource::Component {
                     component_id,
                     component_revision: ComponentRevision::try_from(7_u64).unwrap(),
@@ -1011,6 +1020,7 @@ fn registered_tool() -> (RegisteredTool, ComponentId) {
                 owner_account_email: AccountEmail::new("owner@example.com"),
                 metadata_version: "0.1.0".to_string(),
                 metadata_digest: Default::default(),
+                initial_card: None,
             },
         },
         component_id,
@@ -1079,10 +1089,9 @@ fn dynamic_middleware_deployment(expected: Tool) -> (ToolDeploymentState, ToolBi
                             ..Default::default()
                         },
                     )]),
-                    agent_bindings: BTreeMap::new(),
                 },
             registered_tool_middlewares: BTreeMap::from([(middleware_name, registration)]),
-            tool_middleware_chains: BTreeMap::new(),
+            tool_declaration_middleware_chains: BTreeMap::new(),
         },
         owner,
     )
@@ -1232,16 +1241,9 @@ fn tool_authorization_owner_is_entirely_caller_derived() {
     let publisher_account = AccountEmail::new("publisher@example.com");
     let application = ApplicationName::try_from("consumer-application").unwrap();
     let environment = EnvironmentName::try_from("consumer-environment").unwrap();
-    let component = ComponentName("consumer:agent".to_string());
     let tool_name = ToolName::try_from("search").unwrap();
 
-    let owner = caller_tool_owner(
-        &caller_account,
-        &application,
-        &environment,
-        &component,
-        &tool_name,
-    );
+    let owner = caller_tool_owner(&caller_account, &application, &environment, &tool_name);
 
     assert_eq!(
         owner,
@@ -1249,7 +1251,6 @@ fn tool_authorization_owner_is_entirely_caller_derived() {
             account: caller_account.clone(),
             application,
             environment,
-            component,
             tool: tool_name.to_string(),
         }
     );
@@ -1277,8 +1278,7 @@ fn builtin_git_structural_permissions_authorize_typed_inputs() {
     .unwrap();
     let holder = RecipientPattern::parse("acme/app/env/component/agent").unwrap();
     let grant = |resource: &str| {
-        let mut grant =
-            parse_permission("tool(acme/app/env/component/git) @ * : invoke : *").unwrap();
+        let mut grant = parse_permission("tool(acme/app/env/git) @ * : invoke : *").unwrap();
         let PermissionPattern::Tool(pattern) = &mut grant else {
             unreachable!()
         };
@@ -1296,7 +1296,7 @@ fn builtin_git_structural_permissions_authorize_typed_inputs() {
         };
         let resolved = resolve_tool_command(&tool, &command_path, &input).unwrap();
         tool_target(
-            ToolOwnerPattern::parse("acme/app/env/component/git").unwrap(),
+            ToolOwnerPattern::parse("acme/app/env/git").unwrap(),
             &command_path.iter().map(String::as_str).collect::<Vec<_>>(),
             resolved.args,
             Some(&tool),
@@ -1423,7 +1423,7 @@ fn builtin_git_structural_permissions_authorize_typed_inputs() {
     )
     .unwrap();
     let alias_target = tool_target(
-        ToolOwnerPattern::parse("acme/app/env/component/git").unwrap(),
+        ToolOwnerPattern::parse("acme/app/env/git").unwrap(),
         &["st"],
         descriptor.args,
         Some(&aliased_tool),
@@ -1477,7 +1477,7 @@ fn tool_boolean_denials_match_effective_values_including_defaults() {
             );
             let resolved = resolve_tool_command(&registered.definition, &[], &input).unwrap();
             let target = tool_target(
-                ToolOwnerPattern::parse("acme/app/env/component/tool").unwrap(),
+                ToolOwnerPattern::parse("acme/app/env/tool").unwrap(),
                 &[],
                 resolved.args,
                 Some(&registered.definition),
@@ -1485,7 +1485,7 @@ fn tool_boolean_denials_match_effective_values_including_defaults() {
             .unwrap();
             let grant = |resource| {
                 parse_permission(&format!(
-                    "tool(acme/app/env/component/tool) @ * : invoke : {resource}"
+                    "tool(acme/app/env/tool) @ * : invoke : {resource}"
                 ))
                 .unwrap()
             };

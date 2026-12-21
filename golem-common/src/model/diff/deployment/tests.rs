@@ -13,8 +13,8 @@
 // limitations under the License.
 
 use super::{
-    Deployment, EffectiveToolBinding, RemoteToolDeployment, ToolMiddlewareBindingInput,
-    effective_tool_binding, remote_tool_deployments, remote_tool_middleware_deployments,
+    Deployment, RemoteToolDeployment, effective_tool_binding, remote_tool_deployments,
+    remote_tool_middleware_deployments,
 };
 use crate::model::account::{AccountEmail, AccountId};
 use crate::model::agent::AgentTypeName;
@@ -47,6 +47,7 @@ use test_r::test;
 
 fn remote_tool() -> RemoteToolDeployment {
     RemoteToolDeployment {
+        tool: ToolName::try_from("grep").unwrap(),
         release_id: ToolReleaseId::new(),
         version: "1.0.0".to_string(),
         source_digest: crate::model::tool_release::tool_source_digest(&ToolSource::Component {
@@ -59,11 +60,10 @@ fn remote_tool() -> RemoteToolDeployment {
         metadata_version: "0.1.0".to_string(),
         metadata_digest: Hash::new(blake3::hash(b"metadata-a")),
         provision: (&ToolProvisionConfig::default()).into(),
-        component_bindings: BTreeMap::new(),
-        bindings: BTreeMap::new(),
-        environment_middleware_binding: None,
-        component_middleware_bindings: BTreeMap::new(),
-        agent_middleware_bindings: BTreeMap::new(),
+        binding: Default::default(),
+        initial_permissions: Default::default(),
+        components: BTreeSet::new(),
+        agents: BTreeSet::new(),
     }
 }
 
@@ -83,29 +83,31 @@ fn deployment_hash(tool: RemoteToolDeployment, published: bool) -> Hash {
 
 #[test]
 fn remote_tool_middleware_binding_changes_deployment_hash() {
-    let agent = AgentTypeName("Agent".to_string());
     let mut first = remote_tool();
-    first.agent_middleware_bindings.insert(
-        agent.clone(),
-        ToolMiddlewareBindingInput {
-            config_keys_readable: ConfigKeyScope::default(),
-            secret_keys_readable: SecretKeyScope::default(),
-            secret_keys_revealable: SecretKeyScope::default(),
-            middleware: None,
-            middleware_merge_mode: Some(ToolMiddlewareMergeMode::Append),
-        },
-    );
+    first.binding.middleware_merge_mode = Some(ToolMiddlewareMergeMode::Append);
     let mut changed = first.clone();
-    changed
-        .agent_middleware_bindings
-        .get_mut(&agent)
-        .unwrap()
-        .middleware_merge_mode = Some(ToolMiddlewareMergeMode::Replace);
+    changed.binding.middleware_merge_mode = Some(ToolMiddlewareMergeMode::Replace);
 
     assert_ne!(
         deployment_hash(first, false),
         deployment_hash(changed, false)
     );
+}
+
+#[test]
+fn remote_tool_hash_covers_selected_source_and_initial_card() {
+    let original = remote_tool();
+    let mut selected = original.clone();
+    selected.tool = ToolName::try_from("other-source").unwrap();
+    assert_ne!(original.hash().unwrap(), selected.hash().unwrap());
+    let mut card = original.clone();
+    card.initial_permissions.lower_bound.positive.push(
+        crate::model::card::parse_polymorphic_permission(
+            "filesystem(?agent) @ * : read : /data/**",
+        )
+        .unwrap(),
+    );
+    assert_ne!(original.hash().unwrap(), card.hash().unwrap());
 }
 
 fn mcp_import() -> McpImport {
@@ -120,7 +122,50 @@ fn mcp_import() -> McpImport {
         include: Some(vec!["read-*".to_string()]),
         exclude: None,
         version: Some(crate::base_model::mcp_import::PROTOCOL_VERSION.to_string()),
+        initial_card: None,
+        issued_initial_card: None,
     }
+}
+
+#[test]
+fn mcp_import_hash_and_diff_use_authored_card_specification() {
+    use crate::model::card::{CardId, parse_polymorphic_permission};
+    use crate::model::component::AgentTypeInitialPermissions;
+    use crate::model::diff::Diffable;
+
+    let mut authored = mcp_import();
+    let mut permissions =
+        AgentTypeInitialPermissions::from_patterns(vec![], vec![], vec![], vec![]);
+    authored.initial_card = Some(permissions.clone());
+    let mut issued = authored.clone();
+    let mut card = permissions.to_polymorphic_card();
+    card.parent_ids = vec![CardId::new()];
+    issued.issued_initial_card = Some(card.clone());
+    let mut reissued = issued.clone();
+    card.card_id = CardId::new();
+    card.parent_ids = vec![CardId::new()];
+    reissued.issued_initial_card = Some(card);
+    assert_ne!(authored, issued);
+    assert_ne!(issued, reissued);
+    for current in [&authored, &issued, &reissued] {
+        assert_eq!(authored.hash().unwrap(), current.hash().unwrap());
+        assert_eq!(McpImport::diff(current, &issued).unwrap(), None);
+        assert_eq!(current.authored(), authored);
+    }
+
+    permissions
+        .lower_bound
+        .positive
+        .push(parse_polymorphic_permission("filesystem(?agent) @ * : read : /data/**").unwrap());
+    let mut changed = issued.clone();
+    changed.initial_card = Some(permissions);
+    assert_ne!(issued.hash().unwrap(), changed.hash().unwrap());
+    assert_eq!(
+        McpImport::diff(&changed, &issued).unwrap(),
+        Some(changed.authored())
+    );
+    assert_ne!(authored.hash().unwrap(), mcp_import().hash().unwrap());
+    assert!(McpImport::diff(&authored, &mcp_import()).unwrap().is_some());
 }
 
 #[test]
@@ -449,6 +494,8 @@ fn registered_tool(
     release_id: Option<ToolReleaseId>,
 ) -> ToolRegistration {
     ToolRegistration {
+        shell: false,
+        name: ToolName::try_from(name).unwrap(),
         deployment_revision: DeploymentRevision::INITIAL,
         release_id,
         definition: Tool {
@@ -468,13 +515,18 @@ fn registered_tool(
             },
             schema: SchemaGraph::empty(),
         },
-        provision: ToolProvisionConfig::default(),
-        component_bindings: BTreeMap::new(),
+        configuration: crate::model::tool::ToolDeclarationConfig {
+            tools: Default::default(),
+            provision: ToolProvisionConfig::default(),
+            binding: Default::default(),
+            initial_permissions: Default::default(),
+        },
         source,
         owner_account_id: AccountId::new(),
         owner_account_email: AccountEmail::new("owner@example.com"),
         metadata_version: "0.1.0".to_string(),
         metadata_digest: Hash::new(blake3::hash(name.as_bytes())),
+        initial_card: None,
     }
 }
 
@@ -527,6 +579,41 @@ fn remote_tool_classification_uses_release_and_publication_identity() {
         classified["remote"].as_value().unwrap().release_id,
         remote_release_id
     );
+}
+
+#[test]
+fn remote_tool_projection_preserves_unreachable_alias_configuration() {
+    let mut tool = registered_tool(
+        "source",
+        ToolSource::Host {
+            host_tool_id: HostToolId::try_from("source-host".to_string()).unwrap(),
+            implementation_version: "1".into(),
+        },
+        Some(ToolReleaseId::new()),
+    );
+    tool.name = ToolName::try_from("declaration-alias").unwrap();
+    tool.configuration.binding.parameters =
+        NormalizedJsonValue::new(serde_json::json!({"region": "west"}));
+    let configuration = tool.configuration.clone();
+    let projected = remote_tool_deployments(
+        [tool],
+        [],
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        &BTreeSet::new(),
+    )
+    .unwrap();
+    assert_eq!(projected.len(), 1);
+    let projected = projected["declaration-alias"].as_value().unwrap();
+    assert_eq!(projected.tool.as_str(), "source");
+    assert_eq!(projected.binding, configuration.binding);
+    assert_eq!(
+        projected.initial_permissions,
+        configuration.initial_permissions
+    );
+    assert!(projected.components.is_empty());
+    assert!(projected.agents.is_empty());
 }
 
 #[test]
@@ -633,34 +720,25 @@ fn remote_tool_identity_hash_covers_release_source_metadata_provision_and_bindin
     assert_ne!(base_hash, deployment_hash(changed_provision, false));
 
     let mut changed_component_baseline = base.clone();
-    changed_component_baseline.component_bindings.insert(
-        "consumer".to_string(),
-        EffectiveToolBinding {
-            parameters: NormalizedJsonValue::new(serde_json::json!({ "limit": 5 })),
-            config_keys_readable: ConfigKeyScope::All,
-            secret_keys_readable: SecretKeyScope::All,
-            secret_keys_revealable: SecretKeyScope::All,
-            filesystem_access: ToolFilesystemAccess::Unset,
-        },
-    );
-    assert!(changed_component_baseline.bindings.is_empty());
+    changed_component_baseline
+        .components
+        .insert(ComponentName("consumer".to_string()));
+    assert!(changed_component_baseline.agents.is_empty());
     assert_ne!(
         base_hash,
         deployment_hash(changed_component_baseline, false)
     );
 
     let mut changed_binding = base.clone();
-    changed_binding.bindings.insert(
-        AgentTypeName("Agent".to_string()),
-        EffectiveToolBinding {
-            parameters: NormalizedJsonValue::new(serde_json::json!({ "limit": 5 })),
-            config_keys_readable: ConfigKeyScope::All,
-            secret_keys_readable: SecretKeyScope::All,
-            secret_keys_revealable: SecretKeyScope::All,
-            filesystem_access: ToolFilesystemAccess::Unset,
-        },
-    );
+    changed_binding.binding.parameters =
+        NormalizedJsonValue::new(serde_json::json!({ "limit": 5 }));
     assert_ne!(base_hash, deployment_hash(changed_binding, false));
+
+    let mut changed_agents = base.clone();
+    changed_agents
+        .agents
+        .insert(AgentTypeName("Agent".to_string()));
+    assert_ne!(base_hash, deployment_hash(changed_agents, false));
 
     assert_eq!(base_hash, deployment_hash(base, true));
 }

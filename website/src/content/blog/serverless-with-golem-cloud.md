@@ -1,5 +1,6 @@
 ---
 title: "Exploring Serverless Architecture with Golem Cloud"
+description: "Examine the tradeoffs of serverless computing and compare the way Golem Cloud and AWS Lambda run application code."
 date: "2023-12-04"
 # date sourced from site-deploy timestamp "Mon Dec 04 2023" embedded in first wayback snapshot of post (web.archive.org/web/20231207*/https://www.golem.cloud/post/serverless-with-golem-cloud)
 author: "John A. De Goes"

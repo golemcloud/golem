@@ -152,22 +152,22 @@ impl ComponentCommandHandler {
             for tool in &metadata.tools {
                 let tool_name = ToolName::try_from(tool.name().context("Tool has no root name")?)
                     .map_err(anyhow::Error::msg)?;
-                let declaration = app
-                    .tool_declarations()
-                    .get(&tool_name)
-                    .with_context(|| format!("Tool {tool_name} has no top-level declaration"))?;
-                if declaration
-                    .value
-                    .component
-                    .as_ref()
-                    .is_some_and(|owner| owner != name)
-                {
-                    continue;
+                // An export without a top-level declaration is implicitly declared by its
+                // component.
+                if let Some(declaration) = app.tool_declarations().get(&tool_name) {
+                    if declaration
+                        .value
+                        .component
+                        .as_ref()
+                        .is_some_and(|owner| owner != name)
+                    {
+                        continue;
+                    }
+                    ensure!(
+                        declaration.value.release.is_none(),
+                        "Tool {tool_name} selects both a local export and a release"
+                    );
                 }
-                ensure!(
-                    declaration.value.release.is_none(),
-                    "Tool {tool_name} selects both a local export and a release"
-                );
                 validate_tool(tool).map_err(|errors| {
                     anyhow::anyhow!("Invalid tool {tool_name} in {name}: {errors:?}")
                 })?;

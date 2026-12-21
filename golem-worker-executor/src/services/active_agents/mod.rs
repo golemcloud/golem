@@ -164,7 +164,7 @@ pub struct InvocationLoops {
     task_shutdown_token: CancellationToken,
     tracker: TaskTracker,
     owner_oplogs: Arc<Mutex<Vec<RegisteredOwnerOplog>>>,
-    construction_admission: Arc<Mutex<bool>>,
+    transaction_admission: Arc<Mutex<bool>>,
     drain: Arc<tokio::sync::Mutex<()>>,
     exit_stage: Arc<Mutex<String>>,
     _watcher_lifetime: Arc<InvocationLoopWatcherLifetime>,
@@ -415,6 +415,7 @@ impl<Ctx: WorkerCtx> ActiveAgents<Ctx> {
                     owner: NewOwner::untyped(component_id),
                     exclusive: false,
                     idempotency_key: None,
+                    ancestors: Default::default(),
                 },
             )
             .in_current_span()
@@ -426,8 +427,6 @@ impl<Ctx: WorkerCtx> ActiveAgents<Ctx> {
         &self,
         deps: &T,
         owned_agent_id: &OwnedAgentId,
-        component_id: ComponentId,
-        component_revision: ComponentRevision,
         invocation: golem_common::model::oplog::StandaloneToolInvocation,
         invocation_context: &InvocationContextStack,
     ) -> Result<Arc<Worker<Ctx>>, WorkerExecutorError>
@@ -437,16 +436,16 @@ impl<Ctx: WorkerCtx> ActiveAgents<Ctx> {
         let active_agent = self.get_or_add_unresolved(deps, owned_agent_id).await?;
         let caller = invocation.caller.clone();
         let key = IdempotencyKey::new(invocation.invocation_id.to_string());
-        let owner = NewOwner {
-            standalone_tool: Some(Box::new(invocation)),
-            ..NewOwner::untyped(component_id)
-        };
+        let revision = invocation
+            .executable_component()
+            .map(|(_, revision)| revision);
+        let owner = NewOwner::standalone(invocation);
         active_agent
             .primary
             .ensure_created(
                 None,
                 Vec::new(),
-                Some(component_revision),
+                revision,
                 None,
                 invocation_context.clone(),
                 caller,
@@ -456,6 +455,7 @@ impl<Ctx: WorkerCtx> ActiveAgents<Ctx> {
                     owner,
                     exclusive: false,
                     idempotency_key: Some(key),
+                    ancestors: Default::default(),
                 },
             )
             .await?;

@@ -2,7 +2,7 @@
 
 ## Overview
 
-Golem supports authentication on HTTP endpoints via OIDC providers. Authentication is enabled in the agent code and configured via security schemes in `golem.yaml`. See the [`golem-configure-api-domain`](/v1.6/how-to-guides/common/golem-configure-api-domain) skill for details on setting up security schemes and domain deployments, including when to use `subdomain` versus `domain`.
+Golem supports authentication on HTTP endpoints via OIDC providers. Authentication is enabled in the actor code and configured via security schemes in `golem.yaml`. See [Configuring HTTP API Domain Deployments](/v1.6/how-to-guides/common/golem-configure-api-domain) for details on setting up security schemes and domain deployments, including when to use `subdomain` versus `domain`.
 
 ## Enabling Auth on All Endpoints (Mount Level)
 
@@ -10,9 +10,9 @@ Set `auth: true` in the mount options of `http.mount(...)` to require authentica
 
 ```typescript
 import { z } from 'zod';
-import { defineAgent, method, http } from '@golemcloud/golem-ts-sdk';
+import { defineActor, method, http } from '@golemcloud/golem-ts-sdk';
 
-export const SecureAgent = defineAgent({
+export const SecureAgent = defineActor({
   name: 'SecureAgent',
   id: { name: z.string() },
   http: http.mount('/secure/{name}', { auth: true }),
@@ -27,7 +27,7 @@ export const SecureAgent = defineAgent({
 Set `auth: true` in the endpoint options (the second argument to a verb builder):
 
 ```typescript
-export const ApiAgent = defineAgent({
+export const ApiAgent = defineActor({
   name: 'ApiAgent',
   id: { name: z.string() },
   http: http.mount('/api/{name}'),
@@ -43,7 +43,7 @@ export const ApiAgent = defineAgent({
 Per-endpoint `auth` overrides the mount-level setting:
 
 ```typescript
-export const MostlySecureAgent = defineAgent({
+export const MostlySecureAgent = defineActor({
   name: 'MostlySecureAgent',
   id: { name: z.string() },
   http: http.mount('/api/{name}', { auth: true }),
@@ -62,9 +62,9 @@ When auth is enabled, read the authenticated user's `Principal` either from the 
 
 ```typescript
 import { z } from 'zod';
-import { defineAgent, method, http, Principal } from '@golemcloud/golem-ts-sdk';
+import { defineActor, method, http, Principal } from '@golemcloud/golem-ts-sdk';
 
-export const ApiAgent = defineAgent({
+export const ApiAgent = defineActor({
   name: 'ApiAgent',
   id: { name: z.string() },
   http: http.mount('/api/{name}', { auth: true }),
@@ -93,7 +93,7 @@ export const ApiAgentImpl = ApiAgent.implement({
 
 ## Deployment Configuration
 
-After enabling `auth: true` in code, you must configure a security scheme in `golem.yaml`. See the [`golem-configure-api-domain`](/v1.6/how-to-guides/common/golem-configure-api-domain) skill for the full details, including when to use `subdomain` versus `domain`. Quick reference:
+After enabling `auth: true` in code, you must configure a security scheme in `golem.yaml`. See [Configuring HTTP API Domain Deployments](/v1.6/how-to-guides/common/golem-configure-api-domain) for the full details, including when to use `subdomain` versus `domain`. Quick reference:
 
 ```yaml
 httpApi:

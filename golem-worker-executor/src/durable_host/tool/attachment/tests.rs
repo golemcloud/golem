@@ -2418,6 +2418,263 @@ async fn host_cancellation_interrupts_a_pending_memory_reservation() {
 }
 
 #[test]
+fn consuming_a_chunk_preserves_the_admission_deadline_and_eviction_pass() {
+    use crate::services::active_agents::admission::{
+        AdmissionController, AdmissionPolicy, EvictionPriority, EvictionSource,
+    };
+    use crate::services::active_agents::memory_probe::{MemoryProbe, MemorySnapshot};
+    use std::time::Duration;
+
+    #[derive(Debug)]
+    struct Probe(Arc<AtomicU64>);
+
+    impl MemoryProbe for Probe {
+        fn snapshot(&self) -> MemorySnapshot {
+            MemorySnapshot {
+                limit_bytes: 8,
+                current_bytes: self.0.load(Ordering::Acquire),
+            }
+        }
+    }
+
+    struct Evictions(AtomicU64);
+
+    #[async_trait::async_trait]
+    impl EvictionSource for Evictions {
+        async fn evict_at_most(&self, priority: EvictionPriority, needed_bytes: u64) -> u64 {
+            assert_eq!(priority, EvictionPriority::Idle);
+            self.0.fetch_add(1, Ordering::AcqRel);
+            // Reclamation is reported before the probe observes the released pages.
+            needed_bytes
+        }
+    }
+
+    tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .start_paused(true)
+        .build()
+        .unwrap()
+        .block_on(async {
+            for release_headroom in [false, true] {
+                let usage = Arc::new(AtomicU64::new(0));
+                let admission = Arc::new(AdmissionController::new(
+                    Box::new(Probe(usage.clone())),
+                    AdmissionPolicy { usable_ratio: 1.0 },
+                ));
+                let evictions = Arc::new(Evictions(AtomicU64::new(0)));
+                let memory = AttachmentMemory::with_test_reservation(true, {
+                    let admission = admission.clone();
+                    let evictions = evictions.clone();
+                    move |bytes| {
+                        let admission = admission.clone();
+                        let evictions = evictions.clone();
+                        async move { admission.admit(bytes, evictions.as_ref()).await }
+                    }
+                });
+                let (producer, consumer, observer) = attachment_pair(4, memory);
+                assert!(producer.configure_live());
+                producer.write(vec![1, 2]).await.unwrap();
+                usage.store(8, Ordering::Release);
+
+                let writer = producer.writer();
+                let write = writer.write(vec![3, 4]);
+                tokio::pin!(write);
+                assert!(futures::poll!(&mut write).is_pending());
+                assert_eq!(evictions.0.load(Ordering::Acquire), 1);
+
+                tokio::time::advance(Duration::from_millis(100)).await;
+                assert!(matches!(
+                    consumer.read_next().await,
+                    AttachmentRead::Item(Ok(bytes)) if bytes == vec![1, 2]
+                ));
+                assert_eq!(producer.attachment.activity().charged_bytes, 0);
+                assert!(futures::poll!(&mut write).is_pending());
+
+                if release_headroom {
+                    tokio::time::advance(Duration::from_millis(40)).await;
+                    usage.store(0, Ordering::Release);
+                    assert!(matches!(futures::poll!(&mut write), Poll::Ready(Ok(()))));
+                    assert!(observer.terminal().is_none());
+                    assert_eq!(producer.attachment.activity().charged_bytes, 2);
+                    assert_eq!(admission.headroom_bytes(), 6);
+                    assert!(matches!(
+                        consumer.read_next().await,
+                        AttachmentRead::Item(Ok(bytes)) if bytes == vec![3, 4]
+                    ));
+                    assert_eq!(admission.headroom_bytes(), 8);
+                } else {
+                    tokio::time::advance(Duration::from_millis(50)).await;
+                    assert!(
+                        matches!(
+                            futures::poll!(&mut write),
+                            Poll::Ready(Err(StreamWriteError::Closed(
+                                ByteStreamCloseCause::Failed(ByteStreamFailure::ResourceExhausted)
+                            )))
+                        ),
+                        "chunk consumption must not extend the original 150ms admission deadline"
+                    );
+                    assert_eq!(producer.attachment.activity().buffered_bytes, 0);
+                    assert_eq!(producer.attachment.activity().charged_bytes, 0);
+                }
+                assert_eq!(evictions.0.load(Ordering::Acquire), 1);
+                assert!(
+                    !producer
+                        .attachment
+                        .producer_operation
+                        .load(Ordering::Acquire)
+                );
+            }
+        });
+}
+
+#[test]
+async fn pending_admission_is_dropped_on_terminal_fence_discard_and_caller_cancellation() {
+    for action in 0..5 {
+        let (release, reserved) = tokio::sync::oneshot::channel::<()>();
+        let reserved = Arc::new(Mutex::new(Some(reserved)));
+        let memory = AttachmentMemory::with_test_reservation(true, move |bytes| {
+            let reserved = reserved.lock().unwrap().take().unwrap();
+            async move {
+                reserved.await.unwrap();
+                Some(MemoryGrant::inert(bytes))
+            }
+        });
+        let (producer, consumer, _) = attachment_pair(4, memory);
+        let writer = producer.writer();
+        let mut write = Box::pin(writer.prepare_write(vec![1, 2]));
+        assert!(futures::poll!(&mut write).is_pending());
+        match action {
+            0 => {
+                producer.cancel().unwrap();
+                assert!(matches!(
+                    futures::poll!(&mut write),
+                    Poll::Ready(Err(StreamWriteError::Closed(ByteStreamCloseCause::Failed(
+                        ByteStreamFailure::Cancelled
+                    ))))
+                ));
+            }
+            1 => {
+                producer.controller().fence_owner();
+                assert!(matches!(
+                    futures::poll!(&mut write),
+                    Poll::Ready(Err(StreamWriteError::Closed(ByteStreamCloseCause::Failed(
+                        ByteStreamFailure::Cancelled
+                    ))))
+                ));
+            }
+            2 => {
+                drop(consumer);
+                assert!(matches!(
+                    futures::poll!(&mut write),
+                    Poll::Ready(Err(StreamWriteError::Closed(
+                        ByteStreamCloseCause::ConsumerCancelled
+                    )))
+                ));
+            }
+            3 => {
+                assert!(producer.attachment.configure(AttachmentMode::Discard));
+                assert!(matches!(futures::poll!(&mut write), Poll::Ready(Ok(None))));
+            }
+            _ => drop(write),
+        }
+        assert!(release.is_closed());
+        assert_eq!(producer.attachment.activity().charged_bytes, 0);
+        assert_eq!(producer.attachment.activity().buffered_bytes, 0);
+        assert!(
+            !producer
+                .attachment
+                .producer_operation
+                .load(Ordering::Acquire)
+        );
+    }
+}
+
+#[test]
+async fn selecting_live_mode_preserves_pending_admission_with_unchanged_tracking() {
+    let (release, reserved) = tokio::sync::oneshot::channel::<()>();
+    let reserved = Arc::new(Mutex::new(Some(reserved)));
+    let memory = AttachmentMemory::with_test_reservation(true, move |bytes| {
+        let reserved = reserved
+            .lock()
+            .unwrap()
+            .take()
+            .expect("live configuration must not restart admission");
+        async move {
+            reserved.await.unwrap();
+            Some(MemoryGrant::inert(bytes))
+        }
+    });
+    let (producer, _consumer, _) = attachment_pair(4, memory);
+    let writer = producer.writer();
+    let write = writer.prepare_write(vec![1, 2]);
+    tokio::pin!(write);
+    assert!(futures::poll!(&mut write).is_pending());
+    assert!(producer.configure_live());
+    assert!(futures::poll!(&mut write).is_pending());
+    assert!(!release.is_closed());
+    release.send(()).unwrap();
+    let prepared = write.await.unwrap().unwrap();
+    assert_eq!(producer.attachment.activity().charged_bytes, 2);
+    drop(prepared);
+    assert_eq!(producer.attachment.activity().charged_bytes, 0);
+    assert!(
+        !producer
+            .attachment
+            .producer_operation
+            .load(Ordering::Acquire)
+    );
+}
+
+#[test]
+async fn admission_completion_rechecks_same_poll_terminal_fence_and_discard() {
+    for action in 0..3 {
+        for admitted in [false, true] {
+            let attachment = Arc::new(Mutex::new(None::<std::sync::Weak<ByteAttachment>>));
+            let attachment_for_memory = attachment.clone();
+            let memory = AttachmentMemory::with_test_reservation(true, move |bytes| {
+                let attachment = attachment_for_memory.lock().unwrap().clone().unwrap();
+                async move {
+                    let attachment = attachment.upgrade().unwrap();
+                    match action {
+                        0 => attachment
+                            .select_terminal(ByteStreamCloseCause::Failed(
+                                ByteStreamFailure::Cancelled,
+                            ))
+                            .unwrap(),
+                        1 => attachment.fence_owner(),
+                        _ => assert!(attachment.configure(AttachmentMode::Discard)),
+                    }
+                    admitted.then(|| MemoryGrant::inert(bytes))
+                }
+            });
+            let (producer, _consumer, _) = attachment_pair(4, memory);
+            *attachment.lock().unwrap() = Some(Arc::downgrade(&producer.attachment));
+            let writer = producer.writer();
+            let write = writer.prepare_write(vec![1, 2]);
+            tokio::pin!(write);
+            if action == 2 {
+                assert!(matches!(futures::poll!(&mut write), Poll::Ready(Ok(None))));
+            } else {
+                assert!(matches!(
+                    futures::poll!(&mut write),
+                    Poll::Ready(Err(StreamWriteError::Closed(ByteStreamCloseCause::Failed(
+                        ByteStreamFailure::Cancelled
+                    ))))
+                ));
+            }
+            assert_eq!(producer.attachment.activity().charged_bytes, 0);
+            assert_eq!(producer.attachment.activity().buffered_bytes, 0);
+            assert!(
+                !producer
+                    .attachment
+                    .producer_operation
+                    .load(Ordering::Acquire)
+            );
+        }
+    }
+}
+
+#[test]
 async fn rejected_memory_reservation_selects_resource_exhaustion_without_buffering() {
     let (producer, consumer, observer) = attachment_pair(4, rejecting_memory());
     assert!(consumer.configure_completion());

@@ -1,8 +1,8 @@
-# Annotating Agent Methods (Scala)
+# Annotating Actor Methods (Scala)
 
 ## Overview
 
-Golem agents can annotate methods with `@prompt` and `@description` annotations. These provide metadata for AI/LLM tool discovery — agents with annotated methods can be used as tools by LLM-based systems.
+Golem actors can annotate methods with `@prompt` and `@description` annotations. These provide metadata for AI/LLM tool discovery — actors with annotated methods can be used as tools by LLM-based systems.
 
 ## Annotations
 
@@ -12,12 +12,12 @@ Golem agents can annotate methods with `@prompt` and `@description` annotations.
 ## Usage
 
 ```scala
-import golem.runtime.annotations.{agentDefinition, description, prompt}
+import golem.runtime.annotations.{actorDefinition, description, prompt}
 import golem.BaseAgent
 
 import scala.concurrent.Future
 
-@agentDefinition(mount = "/inventory/{warehouseId}")
+@actorDefinition(mount = "/inventory/{warehouseId}")
 trait InventoryAgent extends BaseAgent {
   class Id(val warehouseId: String)
 

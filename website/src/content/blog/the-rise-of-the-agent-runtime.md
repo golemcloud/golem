@@ -1,5 +1,6 @@
 ---
 title: "The Rise of the Agent Runtime"
+description: "As AI writes and runs more software on behalf of users, what does the infrastructure beneath those programs need to provide?"
 date: "2026-06-10"
 author: "John A. De Goes"
 tags: ["Industry Articles", "AI Agent"]

@@ -960,7 +960,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         let component = self
             .component_service()
             .get_metadata(
-                self.component_id(),
+                self.require_component_id()?,
                 Some(descriptor.target_component_revision),
             )
             .await?;
