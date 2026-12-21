@@ -694,10 +694,7 @@ impl<Ctx: WorkerCtx> WorkerStateActor<Ctx> {
                             Err(refusal) => matches!(refusal, OplogRefusal::Unreadable(_)),
                         };
                         if notify {
-                            queue_status_notification(
-                                &status_lifecycle_jobs,
-                                &status_notification_queued,
-                            );
+                            notify_status();
                         }
                     }
                     StatusJob::Status { done } => {
@@ -711,10 +708,7 @@ impl<Ctx: WorkerCtx> WorkerStateActor<Ctx> {
                                         .commit_and_update_state(CommitLevel::Always, None)
                                         .await?
                                 {
-                                    queue_status_notification(
-                                        &status_lifecycle_jobs,
-                                        &status_notification_queued,
-                                    );
+                                    notify_status();
                                 }
                                 Ok(state.last_known_status.load_full())
                             },
