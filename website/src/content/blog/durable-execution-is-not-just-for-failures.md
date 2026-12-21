@@ -1,5 +1,6 @@
 ---
 title: "Durable Execution Is Not Just for Failures"
+description: "Run a demo with many workers and see how durable execution helps manage workloads even when every server stays healthy."
 date: "2025-03-28"
 author: "Daniel Vigovszky"
 tags:

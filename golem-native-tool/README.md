@@ -65,8 +65,7 @@ Generic subtree declarations use the same context, for example `#[command(subtre
 Create one `NativeToolDefinition` from the generated invoker and use that same definition in both
 startup inventories:
 
-- The registry's `NativeToolDescriptor` provisions protected, immutable metadata with ambient
-  availability.
+- The registry's `NativeToolDescriptor` provisions a protected, immutable, grantable release.
 - The executor's `NativeToolRegistration` pairs the exact definition with a
   `NativeToolAdapter(invoker)` handler.
 
@@ -75,11 +74,13 @@ and metadata digest. Startup and dispatch reject duplicate or mismatched identit
 implementation or its metadata therefore requires a new immutable implementation/tool version and
 coordinated registry and executor entries; never replace an existing exact version.
 
-Native tools are ambient: consumers do not add a top-level `tools.<name>.release` declaration.
-They may add an `agents.<agent>.tools.<name>` binding to narrow invocation parameters or readable
-configuration. `configKeysReadable` is intersected across the system/environment default and agent
-binding and enforced when the native implementation calls the normal config host helper. Native
-execution does not imply unrestricted configuration access.
+Consumers need an explicit environment grant and a top-level `tools.<name>.release` declaration.
+Caller tool lists select reachable declarations. Each declaration supplies shared parameters,
+configuration and middleware, and may use a different name from the release. The server validates
+the exact host implementation and metadata identity, independently of the declaration name.
+`configKeysReadable` cannot exceed the descriptor's readable scope; deployment rejects a wider
+scope, including through an alias. The normal config host helper enforces that scope during native
+execution. Native execution does not imply unrestricted configuration access.
 
 ## Verify
 

@@ -41,7 +41,7 @@ use golem_schema::schema::wit::{
     PermissionCardHandleRep, PermissionCardResolver, QuotaTokenHandleRep, QuotaTokenResolver,
     SchemaValueStreamResolver, SecretHandleRep, SecretResolver,
 };
-use golem_schema::schema::{SchemaValue, SchemaValueStream, SchemaValueStreamHandleRep};
+use golem_schema::schema::{SchemaValueStream, SchemaValueStreamHandleRep};
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use std::future::Future;
 use std::marker::PhantomData;
@@ -53,29 +53,7 @@ use wasmtime::component::{
 };
 use wasmtime::{AsContextMut, StoreContextMut};
 
-/// Returns whether a schema value contains a stream at any nesting depth.
-pub fn contains_stream(value: &SchemaValue) -> bool {
-    match value {
-        SchemaValue::Stream(_) => true,
-        SchemaValue::Record { fields } => fields.iter().any(contains_stream),
-        SchemaValue::Tuple { elements }
-        | SchemaValue::List { elements }
-        | SchemaValue::FixedList { elements } => elements.iter().any(contains_stream),
-        SchemaValue::Variant(payload) => payload.payload.as_deref().is_some_and(contains_stream),
-        SchemaValue::Map { entries } => entries
-            .iter()
-            .any(|(key, value)| contains_stream(key) || contains_stream(value)),
-        SchemaValue::Option { inner } => inner.as_deref().is_some_and(contains_stream),
-        SchemaValue::Result(payload) => match payload {
-            golem_schema::schema::schema_value::ResultValuePayload::Ok { value }
-            | golem_schema::schema::schema_value::ResultValuePayload::Err { value } => {
-                value.as_deref().is_some_and(contains_stream)
-            }
-        },
-        SchemaValue::Union(payload) => contains_stream(&payload.body),
-        _ => false,
-    }
-}
+pub use golem_service_base::model::tool_command::contains_stream;
 
 #[derive(Clone)]
 pub(crate) struct ExecutorProjectionStreams {
@@ -720,7 +698,7 @@ mod tests {
     use golem_schema::schema::metadata::MetadataEnvelope;
     use golem_schema::schema::schema_type::NamedFieldType;
     use golem_schema::schema::tool::compatibility::{ProjectionNode, RecordFieldProjection};
-    use golem_schema::schema::{SchemaGraph, SchemaType};
+    use golem_schema::schema::{SchemaGraph, SchemaType, SchemaValue};
     use test_r::{test, timeout};
 
     fn reordered_record_plan() -> ProjectionPlan {

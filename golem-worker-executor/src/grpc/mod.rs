@@ -25,8 +25,8 @@ pub(crate) use invocation_session::{
 use crate::model::event::InternalWorkerEvent;
 use crate::model::public_oplog::{
     LOG_PAGE_CURSOR_QUERY, PublicOplogPageLimits, check_oplog_cursor_query, get_public_log_page,
-    get_public_oplog_entry, get_public_oplog_page, get_public_oplog_range_page, oplog_page_cursor,
-    oplog_page_start, oplog_range_allowance, search_public_oplog_page,
+    get_public_oplog_page, get_public_oplog_range_page, oplog_page_cursor, oplog_page_start,
+    oplog_range_allowance, read_public_oplog_entry_within, search_public_oplog_page,
 };
 use crate::model::{LastError, LookupResult};
 use crate::services::rpc::DurableStreamRemoteError;

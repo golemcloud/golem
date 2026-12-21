@@ -42,6 +42,8 @@ struct Command {
     stdout: bool,
     stderr: bool,
     status: bool,
+    /// The call runs a shell command through `bash run`, whose result carries its exit code.
+    shell: bool,
     errors: BTreeMap<String, u8>,
 }
 
@@ -126,6 +128,7 @@ fn prepare_command<'js>(
     name: String,
     args: Vec<String>,
     variables: Vec<List<(String, String)>>,
+    shell: bool,
 ) -> rquickjs::Result<Value<'js>> {
     let Some(registered) = host::get_tool(&name) else {
         return Ok(Value::new_undefined(ctx));
@@ -168,6 +171,7 @@ fn prepare_command<'js>(
                         stdout,
                         stderr,
                         status: result_is_status,
+                        shell,
                         errors,
                     }),
                 },
@@ -658,7 +662,10 @@ fn render_collection<'js>(
             let rendered = decoded
                 .map_err(|_| "invalid tool result".to_string())
                 .and_then(|value| {
-                    render_result(call.command.stdout, call.command.status, value.as_ref())
+                    // Bash streams the script's output, so the shell's result is rendered
+                    // although `run` declares stdout: it carries the exit code.
+                    let output_on_stdout = call.command.stdout && !call.command.shell;
+                    render_result(output_on_stdout, call.command.status, value.as_ref())
                 });
             match rendered {
                 Ok(rendered) => (

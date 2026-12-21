@@ -196,6 +196,7 @@ fn the_running_invocation_after_a_retry_marker_is_retrying_and_listed_once() {
     let retried = key(1);
     let status = AgentStatusRecord {
         status: AgentStatus::Retrying,
+        oplog_idx: index(3),
         running: running(retried, 2, 3),
         ..AgentStatusRecord::default()
     };
@@ -215,6 +216,7 @@ fn a_running_invocation_that_recovered_from_a_retry_is_running_again() {
     let recovered = key(1);
     let status = AgentStatusRecord {
         status: AgentStatus::Running,
+        oplog_idx: index(3),
         running: running(recovered, 2, 3),
         ..AgentStatusRecord::default()
     };
@@ -234,6 +236,7 @@ fn a_queued_duplicate_of_a_key_that_exhausted_its_retries_is_not_listed() {
     let gave_up = key(1);
     let status = AgentStatusRecord {
         status: AgentStatus::Idle,
+        oplog_idx: index(5),
         pending_invocations: vec![pending(gave_up, 5, None)].into(),
         ..AgentStatusRecord::default()
     };
@@ -253,6 +256,7 @@ fn a_retry_marker_of_an_agent_that_gave_up_is_a_failure() {
     let gave_up = key(1);
     let status = AgentStatusRecord {
         status: AgentStatus::Failed,
+        oplog_idx: index(3),
         last_error_kind: Some(golem_common::model::oplog::OplogErrorKind::Invocation),
         ..AgentStatusRecord::default()
     };
@@ -265,6 +269,33 @@ fn a_retry_marker_of_an_agent_that_gave_up_is_a_failure() {
         ),
         vec![(gave_up, InvocationState::Failed, index(3))]
     );
+}
+
+#[test]
+fn a_retry_marker_newer_than_the_listed_status_is_not_a_failure() {
+    let invocation = key(1);
+    for previously_running in [false, true] {
+        let status = AgentStatusRecord {
+            status: AgentStatus::Failed,
+            oplog_idx: index(4),
+            last_error_kind: Some(golem_common::model::oplog::OplogErrorKind::Invocation),
+            running: if previously_running {
+                running(invocation, 2, 3)
+            } else {
+                RunningInvocations::default()
+            },
+            ..AgentStatusRecord::default()
+        };
+        assert_eq!(
+            states(
+                &status,
+                HashMap::from([(invocation, result(6, InvocationEnd::Retrying))]),
+                0
+            ),
+            vec![(invocation, InvocationState::Retrying, index(6))],
+            "previously_running={previously_running}"
+        );
+    }
 }
 
 #[test]

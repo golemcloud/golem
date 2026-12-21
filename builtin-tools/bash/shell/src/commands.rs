@@ -7,7 +7,11 @@ use brush_core::{
 };
 
 pub const MAX_STDIN_BYTES: usize = 16 * 1024 * 1024;
-pub type CommandFuture<'a> = BoxFuture<'a, CommandOutput>;
+/// What a bound command leaves for the shell to write after it ends, or the error of a write to
+/// one of its output writers.
+pub type CommandFuture<'a> = BoxFuture<'a, std::io::Result<CommandOutput>>;
+/// One of the shell's output descriptors, which a bound command writes as its output arrives.
+pub type OutputWriter<'a> = &'a mut (dyn futures::io::AsyncWrite + Unpin + Send);
 
 #[derive(Clone, Debug, Default)]
 pub struct CommandOutput {
@@ -37,7 +41,14 @@ pub trait CommandInvoker: Send + Sync {
 
 pub trait PreparedCommand: Send + Sync {
     fn takes_stdin(&self) -> bool;
-    fn invoke(&self, stdin: Option<Vec<u8>>) -> CommandFuture<'_>;
+    /// Runs the command. Its output goes to `stdout` and `stderr` as it arrives; the returned
+    /// [`CommandOutput`] holds only what the shell writes after the command ends.
+    fn invoke<'a>(
+        &'a self,
+        stdin: Option<Vec<u8>>,
+        stdout: OutputWriter<'a>,
+        stderr: OutputWriter<'a>,
+    ) -> CommandFuture<'a>;
 }
 
 #[derive(Clone, Default)]
@@ -146,7 +157,12 @@ fn execute(
                 } else {
                     None
                 };
-                prepared.invoke(stdin).await
+                let mut stdout = context.stdout();
+                let mut stderr = context.stderr();
+                match prepared.invoke(stdin, &mut stdout, &mut stderr).await {
+                    Ok(output) => output,
+                    Err(error) => return write_error(&context, error).await,
+                }
             }
             Some(Err(output)) => output,
             None => CommandOutput {
@@ -238,27 +254,37 @@ async fn write_output_in_order(
         Ok::<_, std::io::Error>(())
     }
     .await;
-    if let Err(error) = write {
-        #[cfg(target_arch = "wasm32")]
-        if error.kind() == std::io::ErrorKind::BrokenPipe
-            && matches!(
-                brush_core::execution::process::pipe_disposition(),
-                brush_core::traps::PipeDisposition::Ignored
-            )
-        {
-            use futures::io::AsyncWriteExt;
-            let _ = context
-                .stderr()
-                .async_io()
-                .write_all(
-                    format!("{}: write error: Broken pipe\n", context.command_name).as_bytes(),
-                )
-                .await;
-            return Ok(ExecutionResult::new(1));
-        }
-        return Err(error.into());
+    match write {
+        Ok(()) => Ok(ExecutionResult::new(output.exit_code)),
+        Err(error) => write_error(context, error).await,
     }
-    Ok(ExecutionResult::new(output.exit_code))
+}
+
+/// The outcome of a command whose write to its stdout or stderr failed. A closed pipe with
+/// SIGPIPE ignored is a plain failure the command reports; any other error goes to the shell,
+/// which turns a closed pipe into the command's SIGPIPE.
+async fn write_error(
+    context: &ExecutionContext<'_>,
+    error: std::io::Error,
+) -> Result<ExecutionResult, Error> {
+    #[cfg(target_arch = "wasm32")]
+    if error.kind() == std::io::ErrorKind::BrokenPipe
+        && matches!(
+            brush_core::execution::process::pipe_disposition(),
+            brush_core::traps::PipeDisposition::Ignored
+        )
+    {
+        use futures::io::AsyncWriteExt;
+        let _ = context
+            .stderr()
+            .async_io()
+            .write_all(format!("{}: write error: Broken pipe\n", context.command_name).as_bytes())
+            .await;
+        return Ok(ExecutionResult::new(1));
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    let _ = context;
+    Err(error.into())
 }
 
 pub(crate) fn http_registration() -> Registration<brush_core::extensions::DefaultShellExtensions> {

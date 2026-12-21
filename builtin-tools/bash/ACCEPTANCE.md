@@ -94,7 +94,8 @@ It verifies:
 - `while :; do echo x; done | cat | head -n 1`, followed by a clean second invocation.
 - Sibling discovery/help, streamed input/output, pipelines, command substitution, finite nested
   bash invocation, and the fixture's declared exit code 42.
-- Input and output exceeding 16 MiB are refused, followed by clean subsequent calls.
+- Input exceeding 16 MiB is refused, followed by a clean subsequent call. Output beyond 16 MiB
+  streams through whole.
 - A pending sibling permits local peer progress. Downstream reader closure does not cancel its
   accepted filesystem write; completed effects remain visible.
 - Shared owner files, an explicitly denied sibling filesystem binding, and an owner where the

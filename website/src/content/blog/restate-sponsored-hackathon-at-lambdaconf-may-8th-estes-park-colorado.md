@@ -1,5 +1,6 @@
 ---
 title: "Restate Sponsored Hackathon at LambdaConf, May 8th, Estes Park, Colorado"
+description: "Explore the Restate challenge, schedule and prizes at the LambdaConf hackathon in Estes Park, Colorado."
 date: "2025-05-08"
 author: "Sandra Wolf"
 tags:

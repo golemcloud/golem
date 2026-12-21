@@ -1,5 +1,6 @@
 ---
 title: "Golem 1.5 features — Part 4: Node.js compatibility"
+description: "Find out which Node.js APIs Golem 1.5 supports and what changed for JavaScript and TypeScript developers."
 date: "2026-04-14T00:00:00Z"
 author: "Daniel Vigovszky"
 tags: ["Product Updates", "Engineering Articles"]

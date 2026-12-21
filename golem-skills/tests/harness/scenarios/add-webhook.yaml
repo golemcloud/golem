@@ -96,6 +96,7 @@ steps:
         - "golem-add-webhook-ts"
       effect:
         - "golem-add-webhook-effect"
+        - "golem-fire-and-forget-effect"
         - "golem-make-http-request-effect"
       scala:
         - "golem-add-webhook-scala"

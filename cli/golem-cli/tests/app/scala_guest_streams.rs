@@ -32,6 +32,10 @@ async fn deployed_scala_streams_context() -> TestContext {
         formatdoc! {r#"
         manifestVersion: {version}
         app: scala-guest-streams
+        tools:
+          bash:
+            release: {{ account: builtin-tool-owner@golem.cloud, name: bash, version: "{bash_version}" }}
+            filesystemAccess: allowed
         environments:
           local:
             server: local
@@ -45,7 +49,7 @@ async fn deployed_scala_streams_context() -> TestContext {
             dependencies:
               agents:
                 - scala-guest-streams:provider/StreamProvider
-    "#, version = versions::sdk::MANIFEST},
+    "#, version = versions::sdk::MANIFEST, bash_version = golem_common::model::tool::BUILTIN_BASH_TOOL_VERSION},
     )
     .unwrap();
     fs::write_str(ctx.cwd_path_join("provider/src/lib.rs"), indoc! {r#"

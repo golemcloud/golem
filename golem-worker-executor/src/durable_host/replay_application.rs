@@ -100,12 +100,12 @@ pub(super) fn reserve<Ctx: WorkerCtx>(
             .and_then(|_| ctx.state.bootstrap_range.clone());
         let local_predecessor = ctx.state.replay_applications.back().cloned();
         let predecessor = order.tail.upgrade();
-        let initial_installed_revision = ctx.state.component_metadata.revision;
+        let initial_installed_revision = ctx.component_revision();
         let initial_wallet = WalletSnapshot {
             cards: ctx.state.agent_wallet_cards.clone(),
             generation: ctx.state.wallet_generation,
             wallet_id_hash: ctx.state.wallet_id_hash,
-            metadata: Arc::new(ctx.owner_component_metadata().clone()),
+            metadata: ctx.owner_component_metadata().cloned().map(Arc::new),
         };
         let inputs = RevisionUpdateInputs::of(ctx);
         let file_inputs = RevisionFileInputs::of(ctx);
@@ -257,6 +257,7 @@ pub(super) fn reserve<Ctx: WorkerCtx>(
                             .and_then(|agent| {
                                 wallet
                                     .metadata
+                                    .as_ref()?
                                     .metadata
                                     .agent_type_provision_config(&agent.agent_type)
                             })
@@ -272,7 +273,15 @@ pub(super) fn reserve<Ctx: WorkerCtx>(
                             .persist_successful_update_with_boundary(
                                 &linear_memory,
                                 *pending.description.target_revision(),
-                                wallet.metadata.component_size,
+                                wallet
+                                    .metadata
+                                    .as_ref()
+                                    .ok_or_else(|| {
+                                        WorkerExecutorError::invalid_request(
+                                            "componentless owners cannot update a component",
+                                        )
+                                    })?
+                                    .component_size,
                                 plugins,
                                 crate::worker::start_outcome::success_details_of(
                                     &pending.reference,
@@ -284,10 +293,7 @@ pub(super) fn reserve<Ctx: WorkerCtx>(
                             .await?;
                     }
                     let mut ids = captured_owner
-                        .snapshot()
-                        .cards
-                        .keys()
-                        .copied()
+                        .registry_card_ids(&captured_owner.snapshot().cards)
                         .collect::<Vec<_>>();
                     if let Some(scope) = &scope {
                         ids.extend(scope.root_card_ids.iter().copied());

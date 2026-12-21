@@ -1,9 +1,9 @@
 import { Callout } from "nextra/components"
 import { Tabs } from "@/components/tabs"
 
-# Tool Authoring and Lifecycle
+# Write a command-line function
 
-This page shows how to define, test, bind, publish, and consume a [Golem tool](/v1.6/concepts/tools). A tool is stateless metadata plus handlers. Its identity is scoped to the owning agent and tool name, and each component-tool invocation runs in a fresh isolated instance under the owner's execution.
+Golem 1.6 calls a [command-line function](/v1.6/concepts/tools) a **tool** in the manifest and registry. This guide shows how to define, test, bind, publish and call one. A tool is stateless metadata plus handlers. Its identity is scoped to the owning actor and tool name, and each component-tool invocation runs in a fresh isolated instance under the owner's execution.
 
 ## Define a tool
 
@@ -13,9 +13,9 @@ The SDKs project the same model: a command tree, inherited global options and fl
   <Tabs.Tab>
 ```typescript
 import { z } from 'zod';
-import { ok, toolDefinition } from '@golemcloud/golem-ts-sdk';
+import { ok, functionDefinition } from '@golemcloud/golem-ts-sdk';
 
-export const files = toolDefinition('files')
+export const files = functionDefinition('files')
   .version('1.0.0')
   .global('verbose', z.boolean(), { kind: 'flag', short: 'v' })
   .command('read', command => command.body(body => body
@@ -34,9 +34,9 @@ files.implement({
   <Tabs.Tab>
 ```typescript
 import { Effect, Schema } from 'effect';
-import { Tool } from '@golemcloud/effect-golem';
+import { Function as GolemFunction } from '@golemcloud/effect-golem';
 
-const files = Tool.toolDefinition('files').command('read', command =>
+const files = GolemFunction.functionDefinition('files').command('read', command =>
   command.body(body => body
     .positional('path', Schema.String)
     .returns(Schema.String)
@@ -52,7 +52,7 @@ Handlers return `Effect` values. Tool services can be supplied with the optional
   </Tabs.Tab>
   <Tabs.Tab>
 ```rust
-use golem_rust::{tool_definition, tool_implementation, ToolError};
+use golem_rust::{function_definition, function_implementation, ToolError};
 
 #[derive(ToolError)]
 enum FileError {
@@ -60,7 +60,7 @@ enum FileError {
     NotFound,
 }
 
-#[tool_definition(version = "1.0.0")]
+#[function_definition(version = "1.0.0")]
 trait Files {
     #[arg(path = "positional")]
     async fn read(&self, path: String) -> Result<String, FileError>;
@@ -68,7 +68,7 @@ trait Files {
 
 struct FilesImpl;
 
-#[tool_implementation]
+#[function_implementation]
 impl Files for FilesImpl {
     async fn read(&self, path: String) -> Result<String, FileError> { Ok(path) }
 }
@@ -85,13 +85,13 @@ enum FileError {
   case NotFound
 }
 
-@toolDefinition(name = "files", version = "1.0.0")
+@functionDefinition(name = "files", version = "1.0.0")
 trait Files {
   @arg("path", scope = "positional")
   def read(path: String): Either[FileError, String]
 }
 
-@toolImplementation()
+@functionImplementation()
 final class FilesImpl extends Files {
   def read(path: String): Either[FileError, String] = Right(path)
 }
@@ -106,7 +106,7 @@ enum FileError {
   NotFound
 }
 
-#derive.tool("files", version="1.0.0")
+#derive.function("files", version="1.0.0")
 struct Files {}
 
 #derive.arg("path", scope="positional")
@@ -121,25 +121,25 @@ Use `@asyncCore.Stream[Byte]` for stdin and `@tool.ProviderOutput` for outputs. 
 ```go
 import (
     "github.com/golemcloud/golem/sdks/go/golem"
-    "github.com/golemcloud/golem/sdks/go/golem/tool"
+    "github.com/golemcloud/golem/sdks/go/golem/function"
 )
 
 type Files struct{}
 
-var Tool = tool.DefineTool[Files]("files", tool.Spec{Version: "1.0.0"})
+var Tool = function.DefineFunction[Files]("files", function.Spec{Version: "1.0.0"})
 
-var ErrNotFound = tool.DefineToolError[golem.Unit](Tool, "not-found", tool.ErrorSpec{
-    Kind: tool.RuntimeError, ExitCode: 2,
+var ErrNotFound = function.DefineFunctionError[golem.Unit](Tool, "not-found", function.ErrorSpec{
+    Kind: function.RuntimeError, ExitCode: 2,
 })
 
 type ReadArgs struct{ Path string }
 
-var Read = Tool.Command[ReadArgs, string]("read", func(a *ReadArgs, s *tool.CommandSpec) {
+var Read = Tool.Command[ReadArgs, string]("read", func(a *ReadArgs, s *function.CommandSpec) {
     s.Positional(&a.Path)
     s.Raises(ErrNotFound)
 })
 
-var _ = Read.Handle(func(_ *tool.Context, a ReadArgs) (string, error) {
+var _ = Read.Handle(func(_ *function.Context, a ReadArgs) (string, error) {
     return a.Path, nil
 })
 ```
@@ -178,13 +178,13 @@ A tool is not a child process of its caller. It does not inherit a working direc
 
 An option or flag that the command line leaves out, and that declares an environment variable, takes the value of that variable when the caller supplies variables. The built-in Bash tool does: a tool called from a script or from a `golem ssh` session gets the shell's exported variables, and `PWD` is always the directory the shell is in. A value on the command line still wins, and the default applies when the caller supplies no such variable. From a variable, a boolean flag reads `1`, `true`, `yes`, `on`, `y` or `t` as set and `0`, `false`, `no`, `off`, `n` or `f` as not set, in any letter case, and refuses other text; a count flag reads a number. A value that comes from a variable counts as given, also for the command's constraints. Resolve relative path arguments against this option inside the tool.
 
-Callers that are not a shell supply no variables: `golem tool invoke`, generated typed clients and MCP. For them the option is an ordinary input that they pass or leave at its default.
+Callers that are not a shell supply no variables: `golem function invoke`, generated typed clients and MCP. For them the option is an ordinary input that they pass or leave at its default.
 
 ## Call through a typed client
 
 For an existing built-in tool or MCP import, use [Generate typed clients for existing tools](/v1.6/how-to-guides/common/golem-generating-tool-clients). The guide selects metadata from a release or import, generates the client with `golem build`, and shows how to import and call it. Do not manually reconstruct the existing tool's schema. Generation and deployment bindings are separate: generating a client does not authorize its calls.
 
-Definition-owned clients preserve the command tree and schemas. TypeScript uses `definition.client()`, Effect uses `Tool.client(definition)`, and the Rust, Scala, MoonBit, and Go code generators project equivalent clients. For a tool implemented in another component, add it to the consumer's tool dependencies:
+Definition-owned clients preserve the command tree and schemas. TypeScript uses `definition.client()`, Effect uses `GolemFunction.client(definition)`, and the Rust, Scala, MoonBit, and Go code generators project equivalent clients. For a tool implemented in another component, add it to the consumer's tool dependencies:
 
 ```yaml filename="golem.yaml"
 components:
@@ -235,7 +235,7 @@ Run the returned `Effect` inside the invocation's existing host-service scope. `
   </Tabs.Tab>
   <Tabs.Tab>
 ```rust
-use golem_rust::agentic::{CollectedToolInvocation, ToolInvocation};
+use golem_rust::actor::{CollectedToolInvocation, ToolInvocation};
 
 pub async fn drain<T, E>(
     invocation: ToolInvocation<T, E>,
@@ -277,9 +277,9 @@ pub async fn[T, E] drain(
 ```go
 package example
 
-import "github.com/golemcloud/golem/sdks/go/golem/tool"
+import "github.com/golemcloud/golem/sdks/go/golem/function"
 
-func Drain[O any](invocation *tool.Invocation[O]) tool.Collected[O] {
+func Drain[O any](invocation *function.Invocation[O]) function.Collected[O] {
     return invocation.Collect()
 }
 ```
@@ -314,7 +314,7 @@ Effect exports typed and universal middleware from `@golemcloud/effect-golem/mid
 
 ## Declare and bind
 
-A local declaration identifies the component that implements the tool. A binding exposes it to a component's agents, then an agent entry can override, replace, or remove inherited settings:
+A local declaration identifies the component that implements the tool. A binding exposes it to a component's actors, then an actor entry can override, replace, or remove inherited settings:
 
 ```yaml filename="golem.yaml"
 tools:
@@ -341,7 +341,7 @@ agents:
             parameters: { channel: security }
 ```
 
-Bindings expose a tool; permission cards authorize calls. Component bindings provide defaults that agent entries can override, replace, or remove. Readable configuration and secret scopes intersect across retained layers and between environment and owner bindings; revealable secrets are also limited to readable secrets. Filesystem access uses the last explicit cascade value, with denial taking precedence when environment and owner bindings are combined. `toolsMergeMode` can `upsert`, `replace`, or `remove` inherited bindings. Middleware order is environment-wide middleware, then the merged per-tool list (universal or monomorphic), then the leaf tool; `middlewareMergeMode` is `prepend` (the default), `append`, or `replace` and changes only the per-tool list.
+Bindings expose a tool; permission cards authorize calls. Component bindings provide defaults that actor entries can override, replace, or remove. Readable configuration and secret scopes intersect across retained layers and between environment and owner bindings; revealable secrets are also limited to readable secrets. Filesystem access uses the last explicit cascade value, with denial taking precedence when environment and owner bindings are combined. `toolsMergeMode` can `upsert`, `replace`, or `remove` inherited bindings. Middleware order is environment-wide middleware, then the merged per-tool list (universal or monomorphic), then the leaf tool; `middlewareMergeMode` is `prepend` (the default), `append`, or `replace` and changes only the per-tool list.
 
 The example assumes that the `audit` middleware is declared separately under `tools.middleware`.
 
@@ -364,7 +364,7 @@ toolReleases:
     files: {}
 ```
 
-The published version comes from the tool's discovered metadata. The Effect SDK currently emits tool metadata version `0.1.0`; its `toolDefinition` does not expose a version option. The `1.0.0` consumer below therefore applies to the TypeScript, Rust, Scala, MoonBit, and Go definitions shown above.
+The published version comes from the tool's discovered metadata. The Effect SDK currently emits tool metadata version `0.1.0`; its `functionDefinition` does not expose a version option. The `1.0.0` consumer below therefore applies to the TypeScript, Rust, Scala, MoonBit, and Go definitions shown above.
 
 A consumer selects an exact release and supplies its own configuration:
 
@@ -378,10 +378,10 @@ tools:
     config: { root: /workspace }
 ```
 
-Deployment reconciles the environment's release grant before reading metadata or generating clients. Publication is additive: removing `toolReleases` does not de-publish. Existing deployment snapshots stay pinned. Use `golem tool release list|get|de-publish|restore` and `golem tool grant create|list|get|delete|restore` for explicit lifecycle operations.
+Deployment reconciles the environment's release grant before reading metadata or generating clients. Publication is additive: removing `toolReleases` does not de-publish. Existing deployment snapshots stay pinned. Use `golem function release list|get|de-publish|restore` and `golem function grant create|list|get|delete|restore` for explicit lifecycle operations.
 
 <Callout type="warning">
-  A release grant permits consumption of an artifact. It does not bind the tool to an agent and is not a runtime permission-card grant.
+  A release grant permits consumption of an artifact. It does not bind the tool to an actor and is not a runtime permission-card grant.
 </Callout>
 
 ## Wrap MCP or a CLI

@@ -1,5 +1,6 @@
 ---
 title: "Golem Cloud in 2024"
+description: "Look back at Golem Cloud’s major milestones in 2024 and the team’s plans for the following year."
 author: "John A. De Goes"
 tags: ["Product Updates", "Serverless Computing", "Durable Computing", "Open Source"]
 slug: "golem-cloud-in-2024"

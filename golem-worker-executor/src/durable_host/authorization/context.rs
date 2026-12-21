@@ -82,17 +82,26 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
     }
 
     pub fn agent_auth_ctx(&self) -> AuthCtx {
+        let Some(metadata) = self.authority_component_metadata() else {
+            return AuthCtx::agent_with_effective_surface(
+                self.created_by(),
+                self.created_by_email().clone(),
+                self.agent_effective_surface(),
+            );
+        };
         let context = match &self.state.owner_context {
-            ResolvedOwnerContext::Agent(agent_id) => agent_monomorphization_context(
-                self.authority_component_metadata(),
-                &self.owned_agent_id,
-                agent_id,
-            ),
-            ResolvedOwnerContext::ComponentBaseline | ResolvedOwnerContext::OplogProcessor => {
-                component_baseline_monomorphization_context(
-                    self.authority_component_metadata(),
-                    &self.owned_agent_id,
-                )
+            ResolvedOwnerContext::StandaloneTool(_) => {
+                return AuthCtx::agent_with_effective_surface(
+                    self.created_by(),
+                    self.created_by_email().clone(),
+                    self.agent_effective_surface(),
+                );
+            }
+            ResolvedOwnerContext::Agent(agent_id) => {
+                agent_monomorphization_context(metadata, &self.owned_agent_id, agent_id)
+            }
+            ResolvedOwnerContext::OplogProcessor => {
+                component_baseline_monomorphization_context(metadata, &self.owned_agent_id)
             }
         };
         let delegation_surface = golem_common::model::card::agent_delegation_surface_from_wallet(
@@ -120,9 +129,9 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             .map(|(_, card)| card.as_ref())
     }
 
-    pub fn authority_component_metadata(&self) -> &Component {
+    pub fn authority_component_metadata(&self) -> Option<&Component> {
         if self.state.is_live() {
-            &self.state.authority_wallet.metadata
+            self.state.authority_wallet.metadata.as_deref()
         } else {
             self.owner_component_metadata()
         }
@@ -197,12 +206,21 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         let card_states = self
             .state
             .card_service
-            .check_cards(wallet.iter().map(StoredCard::card_id).collect())
+            .check_cards(
+                wallet
+                    .iter()
+                    .filter(|card| !self.state.owner_wallet.is_local_initial_card(card))
+                    .map(StoredCard::card_id)
+                    .collect(),
+            )
             .await?;
 
         Ok(wallet
             .into_iter()
-            .filter(|card| matches!(card_states.get(&card.card_id()), Some(CardState::Live(_))))
+            .filter(|card| {
+                self.state.owner_wallet.is_local_initial_card(card)
+                    || matches!(card_states.get(&card.card_id()), Some(CardState::Live(_)))
+            })
             .collect())
     }
 
@@ -589,17 +607,62 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
     }
 
     pub(in crate::durable_host) fn rederive_agent_effective_surface_from_wallet(&mut self) {
-        let context = match &self.state.owner_context {
-            ResolvedOwnerContext::Agent(agent_id) => agent_monomorphization_context(
-                self.authority_component_metadata(),
-                &self.owned_agent_id,
-                agent_id,
-            ),
-            ResolvedOwnerContext::ComponentBaseline | ResolvedOwnerContext::OplogProcessor => {
-                component_baseline_monomorphization_context(
-                    self.authority_component_metadata(),
-                    &self.owned_agent_id,
+        if let ResolvedOwnerContext::StandaloneTool(invocation) = &self.state.owner_context {
+            let project = |scope: Option<&ScopeCard>| {
+                standalone_effective_surface_from_wallet(
+                    invocation,
+                    self.authority_wallet_cards(),
+                    scope,
                 )
+                .unwrap_or_else(|error| {
+                    tracing::error!(
+                        error = %error,
+                        "Invalid standalone permission projection; denying authority"
+                    );
+                    golem_common::model::card::EffectiveSurface::default()
+                })
+            };
+            let surfaces = self
+                .state
+                .invocations
+                .entries()
+                .map(|(key, entry)| {
+                    let (scope, admitted) = match &self.runtime {
+                        OwnerRuntime::Agent => (
+                            entry.authority.bound_scope_card(),
+                            entry
+                                .authority
+                                .hidden_scope_card()
+                                .map(|card| project(Some(card))),
+                        ),
+                        OwnerRuntime::Entity(_) => (
+                            self.state
+                                .inherited_invocation_scope
+                                .as_ref()
+                                .map(|scope| &scope.card),
+                            None,
+                        ),
+                    };
+                    (*key, project(scope), admitted)
+                })
+                .collect::<Vec<_>>();
+            for (key, surface, admitted) in surfaces {
+                let authority = &mut self.state.invocations.entry_mut(key).authority;
+                authority.replace_surface(surface);
+                authority.replace_admitted_surface(admitted);
+            }
+            return;
+        }
+        let Some(metadata) = self.authority_component_metadata() else {
+            return;
+        };
+        let context = match &self.state.owner_context {
+            ResolvedOwnerContext::StandaloneTool(_) => return,
+            ResolvedOwnerContext::Agent(agent_id) => {
+                agent_monomorphization_context(metadata, &self.owned_agent_id, agent_id)
+            }
+            ResolvedOwnerContext::OplogProcessor => {
+                component_baseline_monomorphization_context(metadata, &self.owned_agent_id)
             }
         };
         let surfaces = self
@@ -719,6 +782,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         let mut card_ids = self
             .agent_wallet_cards_snapshot()
             .iter()
+            .filter(|card| !self.state.owner_wallet.is_local_initial_card(card))
             .map(StoredCard::card_id)
             .collect::<BTreeSet<_>>();
         for (_, entry) in self.state.invocations.entries() {
@@ -970,16 +1034,126 @@ pub(crate) fn agent_effective_surface_from_component_metadata(
     Ok(golem_common::model::card::agent_effective_surface_from_wallet(&context, [&card]))
 }
 
+pub(crate) fn standalone_permission_context(
+    invocation: &golem_common::model::oplog::StandaloneToolInvocation,
+) -> golem_common::model::card::ToolPermissionMonomorphizationContext {
+    golem_common::model::card::ToolPermissionMonomorphizationContext {
+        account: invocation.consumer.account_email.clone(),
+        application: invocation.consumer.application_name.clone(),
+        environment: invocation.consumer.environment_name.clone(),
+        tool_name: invocation.tool_name.clone(),
+    }
+}
+
+/// The initial card of a standalone owner, monomorphized for this invocation. A declaration
+/// uses the card that the registry issued for it, and has none when it grants no initial
+/// permissions. An MCP import uses its issued card; without one, the registry's transport grant
+/// in the activation is the owner's only authority.
+pub(crate) fn standalone_initial_card(
+    invocation: &golem_common::model::oplog::StandaloneToolInvocation,
+) -> Result<Option<StoredCard>, WorkerExecutorError> {
+    let card = match &invocation.activation.mcp_import {
+        Some(import) => match &import.issued_initial_card {
+            Some(card) => card.clone(),
+            None => mcp_transport_card(invocation),
+        },
+        None => match &invocation.activation.registered_tool.initial_card {
+            Some(card) => card.clone(),
+            None => return Ok(None),
+        },
+    };
+    golem_common::model::card::monomorphize_card_for_tool(
+        &StoredCard::Polymorphic(card),
+        &standalone_permission_context(invocation),
+    )
+    .map(|card| Some(StoredCard::Concrete(card)))
+    .map_err(WorkerExecutorError::invalid_request)
+}
+
+fn mcp_transport_card(
+    invocation: &golem_common::model::oplog::StandaloneToolInvocation,
+) -> golem_common::model::card::PolymorphicCard {
+    let permissions = &invocation
+        .activation
+        .registered_tool
+        .configuration
+        .initial_permissions;
+    let mut hash = blake3::Hasher::new_derive_key("golem.standalone-tool.initial-permission-card");
+    hash.update(invocation.consumer.environment_id.0.as_bytes());
+    hash.update(invocation.invocation_id.to_string().as_bytes());
+    hash.update(invocation.tool_name.to_string().as_bytes());
+    let mut id = [0; 16];
+    id.copy_from_slice(&hash.finalize().as_bytes()[..16]);
+    golem_common::model::card::PolymorphicCard {
+        card_id: CardId(Uuid::from_bytes(id)),
+        parent_ids: Vec::new(),
+        lower_positive: permissions.lower_bound.positive.clone(),
+        lower_negative: permissions.lower_bound.negative.clone(),
+        upper_positive: permissions.upper_bound.positive.clone(),
+        upper_negative: permissions.upper_bound.negative.clone(),
+        created_at: jiff::Timestamp::UNIX_EPOCH,
+        expires_at: None,
+        system_card: true,
+    }
+}
+
+pub(crate) fn standalone_effective_surface_from_wallet<'a>(
+    invocation: &golem_common::model::oplog::StandaloneToolInvocation,
+    cards: impl IntoIterator<Item = &'a StoredCard>,
+    scope: Option<&ScopeCard>,
+) -> Result<golem_common::model::card::EffectiveSurface, WorkerExecutorError> {
+    let context = standalone_permission_context(invocation);
+    let mut surface =
+        golem_common::model::card::tool_effective_surface_from_wallet(&context, cards)
+            .map_err(WorkerExecutorError::invalid_request)?;
+    if let Some(scope) = scope {
+        let mut scoped = golem_common::model::card::EffectiveSurface::from_grants(
+            &scope.lower_positive,
+            &scope.lower_negative,
+            &scope.upper_positive,
+            &scope.upper_negative,
+            &context.recipient(),
+        )
+        .map_err(|error| WorkerExecutorError::invalid_request(error.to_string()))?;
+        surface.source_card_ids.push(scope.scope_card_id);
+        surface.lower.append(&mut scoped.lower);
+        surface.upper.append(&mut scoped.upper);
+    }
+    Ok(surface)
+}
+
+pub(crate) fn owner_effective_surface(
+    component: Option<&Component>,
+    owned_agent_id: &OwnedAgentId,
+    owner_context: &ResolvedOwnerContext,
+) -> Result<golem_common::model::card::EffectiveSurface, WorkerExecutorError> {
+    if let ResolvedOwnerContext::StandaloneTool(invocation) = owner_context {
+        let card = standalone_initial_card(invocation)?;
+        return standalone_effective_surface_from_wallet(invocation, card.as_ref(), None);
+    }
+    owner_effective_surface_from_component_metadata(
+        component.ok_or_else(|| {
+            WorkerExecutorError::invalid_request("component owner has no metadata")
+        })?,
+        owned_agent_id,
+        owner_context,
+    )
+}
+
 pub(crate) fn owner_effective_surface_from_component_metadata(
     component: &Component,
     owned_agent_id: &OwnedAgentId,
     owner_context: &ResolvedOwnerContext,
 ) -> Result<golem_common::model::card::EffectiveSurface, WorkerExecutorError> {
     match owner_context {
+        ResolvedOwnerContext::StandaloneTool(invocation) => {
+            let card = standalone_initial_card(invocation)?;
+            standalone_effective_surface_from_wallet(invocation, card.as_ref(), None)
+        }
         ResolvedOwnerContext::Agent(agent_id) => {
             agent_effective_surface_from_component_metadata(component, owned_agent_id, agent_id)
         }
-        ResolvedOwnerContext::ComponentBaseline | ResolvedOwnerContext::OplogProcessor => {
+        ResolvedOwnerContext::OplogProcessor => {
             let card = StoredCard::Polymorphic(
                 component
                     .metadata
@@ -1035,18 +1209,29 @@ fn component_baseline_monomorphization_context(
 }
 
 pub(crate) fn owner_monomorphization_context(
-    component: &Component,
+    component: Option<&Component>,
     owned_agent_id: &OwnedAgentId,
     owner_context: &ResolvedOwnerContext,
-) -> golem_common::model::card::AgentPermissionMonomorphizationContext {
-    match owner_context {
+) -> Result<golem_common::model::card::AgentPermissionMonomorphizationContext, WorkerExecutorError>
+{
+    let component = component.ok_or_else(|| {
+        WorkerExecutorError::invalid_request(
+            "component permission templates require a component owner",
+        )
+    })?;
+    Ok(match owner_context {
+        ResolvedOwnerContext::StandaloneTool(_) => {
+            return Err(WorkerExecutorError::invalid_request(
+                "standalone tools do not resolve component permission templates",
+            ));
+        }
         ResolvedOwnerContext::Agent(agent_id) => {
             agent_monomorphization_context(component, owned_agent_id, agent_id)
         }
-        ResolvedOwnerContext::ComponentBaseline | ResolvedOwnerContext::OplogProcessor => {
+        ResolvedOwnerContext::OplogProcessor => {
             component_baseline_monomorphization_context(component, owned_agent_id)
         }
-    }
+    })
 }
 
 pub(in crate::durable_host) fn component_baseline_effective_surface_from_wallet<'a>(

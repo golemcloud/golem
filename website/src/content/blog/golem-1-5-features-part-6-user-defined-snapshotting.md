@@ -1,5 +1,6 @@
 ---
 title: "Golem 1.5 features — Part 6: User-defined snapshotting"
+description: "Choose what state to save and restore with user-defined snapshots and see how they fit into recovery in Golem 1.5."
 date: "2026-04-15T00:00:00Z"
 author: "Daniel Vigovszky"
 tags: ["Product Updates", "Engineering Articles"]

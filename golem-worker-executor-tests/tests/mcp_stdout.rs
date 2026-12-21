@@ -123,6 +123,8 @@ fn install_mcp_import(
         include: None,
         exclude: None,
         version: None,
+        initial_card: None,
+        issued_initial_card: None,
     });
     service.set_tool_deployment(
         context.default_environment_id,

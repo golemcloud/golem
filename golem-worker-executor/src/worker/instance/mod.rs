@@ -1157,7 +1157,7 @@ impl<Ctx: WorkerCtx> InstanceHost<Ctx> {
                 "Entity instance hosts require a pinned activation and entity slot",
             ));
         }
-        if runtime == OwnerRuntime::Agent && executable.component_id != owner.component_id() {
+        if runtime == OwnerRuntime::Agent && Some(executable.component_id) != owner.component_id() {
             return Err(WorkerExecutorError::runtime(
                 "Primary instance executable must be the owner's component",
             ));
@@ -1181,7 +1181,7 @@ impl<Ctx: WorkerCtx> InstanceHost<Ctx> {
         owner: &Arc<Worker<Ctx>>,
         activation: &EntityActivation,
         slot: Arc<EntitySlot>,
-        owner_component_metadata: Arc<ComponentMetadata>,
+        owner_component_metadata: Option<Arc<ComponentMetadata>>,
     ) -> Result<Self, WorkerExecutorError> {
         let executable = activation.executable_opt().ok_or_else(|| {
             WorkerExecutorError::runtime(
@@ -1203,7 +1203,7 @@ impl<Ctx: WorkerCtx> InstanceHost<Ctx> {
             owner: Arc::downgrade(owner),
             slot: Some(slot),
             activation: Some(Arc::new(activation.clone())),
-            owner_component_metadata: Some(owner_component_metadata),
+            owner_component_metadata,
             release_scope: None,
         })
     }
@@ -1579,9 +1579,7 @@ impl<Ctx: WorkerCtx> InstanceHost<Ctx> {
                 self.activation
                     .clone()
                     .expect("Entity instance host must pin its activation"),
-                self.owner_component_metadata
-                    .clone()
-                    .expect("Entity instance host must pin its owner component metadata"),
+                self.owner_component_metadata.clone(),
                 authority_wallet,
                 scope.map(|scope| scope.invocation_id().start_index()),
                 filesystem,

@@ -74,12 +74,12 @@ impl ResolvedTarget {
                     target: Some(Target::Key(key)),
                 },
                 constructor: None,
-                component_id: Some(owner.component_id.into()),
+                component_id: owner.component_id.map(Into::into),
             },
             (_, constructor) => ProtoTarget {
                 target: id_target(),
                 constructor,
-                component_id: Some(owner.component_id.into()),
+                component_id: owner.component_id.map(Into::into),
             },
         })
     }

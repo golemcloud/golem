@@ -295,7 +295,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
 
         let denied = match resolver::permission_target(
             self.state.environment_state_service.as_ref(),
-            self.owner_component_metadata().environment_id,
+            self.owner_environment_identity().environment_id,
             entry,
             SecretVerb::Reveal,
         )
@@ -320,7 +320,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         }
         let (targets, bypass) = match secret_hold_targets_for_value(
             self.state.environment_state_service.as_ref(),
-            self.owner_component_metadata().environment_id,
+            self.owner_environment_identity().environment_id,
             value,
         )
         .await

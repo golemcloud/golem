@@ -55,6 +55,7 @@ fn sample_tool() -> ToolType raise {
     }),
     errors: [],
     annotations: None,
+    prompt_hint: Some("Reflection hint"),
   }
   let definition : @toolCommon.Tool = {
     version: "1",
@@ -97,6 +98,7 @@ test "reflected tool resolves aliases and rejects input before RPC" {
   let command = sample_tool().command(["r"])
   assert_eq(command.path, ["run"])
   assert_eq(command.arguments[0].name, "message")
+  assert_eq(command.body.unwrap().prompt_hint, Some("Reflection hint"))
   let invalid = @model.SchemaValue::Record([@model.SchemaValue::S32(1)])
   match command.start_value(invalid) {
     Err(@tool.ToolError::RemoteTool(@tool.RemoteToolError::InvalidInput(_))) =>
@@ -581,6 +583,7 @@ fn bash_tool(repeatables~ : Bool = false) -> ToolType raise {
     result: None,
     errors: [],
     annotations: None,
+    prompt_hint: None,
   }
   let definition : @toolCommon.Tool = {
     version: "1",

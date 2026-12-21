@@ -85,7 +85,7 @@ Binary bytes use **unpadded base64url**, not a numeric array. Language and MIME 
 <Tabs items={["TypeScript", "Effect TypeScript", "Rust", "Scala", "MoonBit", "Go"]} storageKey="nextra-tabs-language-sdk">
 <Tabs.Tab>
 
-TypeScript agents declare runtime schemas. An arbitrary interface, type alias, or TypeScript union does not define the transport schema. The table uses the Zod adapter as a concrete example. Valibot, ArkType, and Effect adapters have their own supported constructors; do not assume that every schema library feature is supported.
+TypeScript actors declare runtime schemas. An arbitrary interface, type alias, or TypeScript union does not define the transport schema. The table uses the Zod adapter as a concrete example. Valibot, ArkType, and Effect adapters have their own supported constructors; do not assume that every schema library feature is supported.
 
 | Schema                                                | Canonical JSON                        | Guest value / remarks                                        |
 | ----------------------------------------------------- | ------------------------------------- | ------------------------------------------------------------ |
@@ -128,7 +128,7 @@ const increment = method({
 </Tabs.Tab>
 <Tabs.Tab>
 
-Effect agents use `Schema` values. Custom schemas work only when the SDK codec supports their encoded shape; this is not a promise to support arbitrary classes or index signatures.
+Effect actors use `Schema` values. Custom schemas work only when the SDK codec supports their encoded shape; this is not a promise to support arbitrary classes or index signatures.
 
 | Effect schema                                      | Canonical JSON                   | Remarks                                         |
 | -------------------------------------------------- | -------------------------------- | ----------------------------------------------- |
@@ -384,7 +384,7 @@ Guest values use `_tag`, not `tag`: `{_tag:"inline", val:"hi", languageCode:"en"
 <Tabs.Tab>
 
 ```rust
-use golem_rust::agentic::{UnstructuredText, UnstructuredBinary};
+use golem_rust::actor::{UnstructuredText, UnstructuredBinary};
 use golem_rust::AllowedLanguages;
 
 #[derive(Debug, Clone, AllowedLanguages)]
@@ -502,7 +502,7 @@ Guest arrays use `{_tag: caseName, value}`. This example's canonical JSON is `[{
 <Tabs.Tab>
 
 ```rust
-use golem_rust::agentic::MultimodalAdvanced;
+use golem_rust::actor::MultimodalAdvanced;
 use golem_rust::MultimodalSchema;
 
 #[derive(MultimodalSchema)]

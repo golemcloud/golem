@@ -235,7 +235,8 @@ final case class ExtendedCommandBody(
    * authored spec so promotion is lossless. Empty for hand-built bodies and
    * ignored by canonical conversion.
    */
-  positionalPlan: List[PositionalCandidate] = Nil
+  positionalPlan: List[PositionalCandidate] = Nil,
+  promptHint: Option[String] = None
 )
 
 /**

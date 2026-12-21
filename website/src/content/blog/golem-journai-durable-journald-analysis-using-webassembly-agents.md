@@ -1,5 +1,6 @@
 ---
 title: "Golem JournAI: Durable journald analysis using WebAssembly agents"
+description: "Follow the design of Golem JournAI, a WebAssembly application that uses durable execution to analyze Linux system logs."
 date: "2025-10-20"
 # date sourced from site-deploy timestamp "Mon Oct 20 2025" embedded in first wayback snapshot of post (web.archive.org/web/20260207223704/https://www.golem.cloud/post/golem-journai-durable-journald-analysis-using-webassembly-agents)
 author: "Daniele Torelli"

@@ -12,14 +12,6 @@ use test_r::{test, timeout};
 
 const BASH_ONLY: &str = r#"BashOnlyOwner("isolated")"#;
 
-// Further lines of an environment: a binding that keeps every secret from the default bash tool.
-const NO_SECRETS_FOR_BASH: &str =
-    "tools:\n      bash:\n        secretKeysReadable: []\n        secretKeysRevealable: []";
-
-// Further lines of the tool bindings of one agent type: a binding that lists one secret for the
-// default bash tool.
-const ONE_SECRET_FOR_BASH: &str =
-    "bash:\n        secretKeysReadable:\n          - credentials.github.token";
 const DENIED_FILES: &str = r#"DeniedFilesOwner("denied")"#;
 const MARKER: &str = "\u{276f}";
 
@@ -190,6 +182,117 @@ mod unix_process {
                 String::from_utf8_lossy(&output.stdout).into_owned(),
             ))
         }
+
+        // Runs the CLI with `input` on stdin, or with nothing to read, and a stdout that takes
+        // nothing and waits: a full socket that nobody reads. Sends an interrupt after `wait`.
+        // Gives the exit status, or none when the CLI has not exited `limit` after the interrupt;
+        // it is then killed. Also gives what the CLI wrote to stderr.
+        pub(super) fn interrupt_with_unread_stdout(
+            &self,
+            args: &[&str],
+            input: Option<&str>,
+            wait: Duration,
+            limit: Duration,
+        ) -> anyhow::Result<(Option<i32>, String)> {
+            use std::io::{Read, Seek, Write};
+            use std::os::fd::OwnedFd;
+            use std::os::unix::net::UnixStream;
+
+            // The other end stays open and unread until the CLI has exited.
+            let (mut full, _unread) = UnixStream::pair()?;
+            full.set_nonblocking(true)?;
+            for size in [4096, 1] {
+                while full.write(&vec![0u8; size]).is_ok() {}
+            }
+            full.set_nonblocking(false)?;
+            let mut stderr = tempfile::tempfile()?;
+            let mut child = std::process::Command::new(&self.path)
+                .arg("--config-dir")
+                .arg(&self.config_dir)
+                .args(args)
+                .env_remove("GOLEM_BUILTIN_LOCAL_URL")
+                .envs(&self.env)
+                .current_dir(&self.working_dir)
+                .stdin(if input.is_some() {
+                    Stdio::piped()
+                } else {
+                    Stdio::null()
+                })
+                .stdout(Stdio::from(OwnedFd::from(full)))
+                .stderr(stderr.try_clone()?)
+                .spawn()?;
+            if let Some(input) = input {
+                child
+                    .stdin
+                    .take()
+                    .expect("stdin is piped")
+                    .write_all(input.as_bytes())?;
+            }
+            std::thread::sleep(wait);
+            let sent = std::process::Command::new("kill")
+                .args(["-INT", &child.id().to_string()])
+                .status()?;
+            anyhow::ensure!(sent.success(), "the interrupt was not sent");
+            let deadline = std::time::Instant::now() + limit;
+            let code = loop {
+                if let Some(status) = child.try_wait()? {
+                    break Some(status.code().unwrap_or(-1));
+                }
+                if std::time::Instant::now() >= deadline {
+                    child.kill()?;
+                    child.wait()?;
+                    break None;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            };
+            let mut written = String::new();
+            stderr.rewind()?;
+            stderr.read_to_string(&mut written)?;
+            Ok((code, written))
+        }
+
+        // Runs the CLI in a terminal, as `cli_interactive` does, but with its stdout sent to the
+        // file at `stdout` when one is given. Gives the exit status once `session_fn` has seen the
+        // session end. A session that `session_fn` gives up on is killed.
+        pub(super) fn ssh_in_terminal(
+            &self,
+            args: &[&str],
+            stdout: Option<&std::path::Path>,
+            session_fn: impl FnOnce(&mut dyn InteractiveSession) -> anyhow::Result<()>,
+        ) -> anyhow::Result<i32> {
+            use expectrl::process::unix::{Signal, WaitStatus};
+
+            let mut command = match stdout {
+                Some(path) => {
+                    let mut command = std::process::Command::new("sh");
+                    command
+                        .args(["-c", r#"out=$1; shift; exec "$@" >"$out""#, "sh"])
+                        .arg(path)
+                        .arg(&self.path);
+                    command
+                }
+                None => std::process::Command::new(&self.path),
+            };
+            command
+                .arg("--config-dir")
+                .arg(&self.config_dir)
+                .args(args)
+                .env_remove("GOLEM_BUILTIN_LOCAL_URL")
+                .envs(&self.env)
+                .env("TERM", "xterm-256color")
+                .current_dir(&self.working_dir);
+            let session = expectrl::Session::spawn(command)?;
+            let mut session = expectrl::session::log(session, std::io::stdout())?;
+            if let Err(error) = session_fn(&mut session as &mut dyn InteractiveSession) {
+                let _ = session.get_process_mut().signal(Signal::SIGKILL);
+                let _ = session.get_process().wait();
+                return Err(error);
+            }
+            match session.get_process().wait()? {
+                WaitStatus::Exited(_, code) => Ok(code),
+                status => anyhow::bail!("golem ssh did not exit: {status:?}"),
+            }
+        }
     }
 }
 
@@ -239,9 +342,10 @@ async fn ssh_validates_the_tool_before_running() {
         assert_not_run(&missing, "not found");
     }
 
-    // An owner without the binding is refused as such.
+    // An operator can select a declaration the guest cannot reach. Its contract still has to
+    // provide bash's run command.
     let absent = ssh(&ctx, &[BASH_ONLY, "--tool", "fixture", "-c", "true"], "").await;
-    assert_not_run(&absent, "`fixture` is not bound to");
+    assert_not_run(&absent, "is not a compatible bash tool");
 
     // A bound tool that does not offer bash's `run` is refused before anything is submitted.
     let incompatible = ssh(
@@ -261,10 +365,9 @@ async fn ssh_validates_the_tool_before_running() {
     assert_eq!(marker.exit_code, 0, "{marker:?}");
 }
 
-// The manifest of this application never mentions bash.
 #[test]
 #[timeout("20 minutes")]
-async fn ssh_needs_no_bash_in_the_manifest_unless_default_tools_are_off() {
+async fn ssh_requires_a_bash_declaration_unless_default_tools_are_off() {
     let mut ctx =
         builtin_bash::context_without_bash_in_the_manifest("tools:\n      defaults: []").await;
     ctx.add_env_var("GOLEM_CLI_AGENT_HINTS", "0");
@@ -276,33 +379,28 @@ async fn ssh_needs_no_bash_in_the_manifest_unless_default_tools_are_off() {
     let says =
         |output: &Output, text: &str| output.stdout_contains(text) || output.stderr_contains(text);
 
-    // A plan shows the grant that a default tool of the registry needs, and stops there.
-    builtin_bash::write_manifest_without_bash(&ctx, ONE_SECRET_FOR_BASH, NO_SECRETS_FOR_BASH);
+    builtin_bash::write_manifest_without_bash(&ctx, "", "");
+    let missing = ctx.cli(["deploy", "--plan"]).await;
+    assert!(!missing.success());
+    assert!(says(&missing, "bash"));
+    assert!(says(&missing, "declaration"));
+
+    let bash = format!(
+        "bash:\n    release:\n      account: {}\n      name: bash\n      version: {:?}\n    filesystemAccess: allowed",
+        golem_common::model::tool::BUILTIN_TOOL_OWNER_ACCOUNT_EMAIL,
+        golem_common::model::tool::BUILTIN_BASH_TOOL_VERSION,
+    );
+    builtin_bash::write_manifest_without_bash(&ctx, &bash, "");
     let planned = ctx.cli(["deploy", "--plan"]).await;
     assert!(planned.success_or_dump());
     assert!(says(&planned, "environment tool grant reconciliation"));
-    assert!(says(&planned, "default tool bash"));
     assert!(says(&planned, "Planning stopped"));
-    builtin_bash::write_manifest_without_bash(&ctx, "", "");
 
-    // A deployment makes the grant as a step of its grant plan and adds the tool. The agents
-    // that exist already get it: the one with a sibling binding and the one that the manifest
-    // does not list at all.
+    // The explicit declaration supplies the tool selected by both existing owners.
     let deployed = builtin_bash::deploy(&ctx).await;
     assert!(says(&deployed, "environment tool grant reconciliation"));
-    assert!(says(&deployed, "default tool bash"));
     assert!(says(&deployed, "environment tool grant setup"));
-    // Its binding is the only change of this deployment: the files, and the config keys and
-    // secrets that the agent reads.
     assert!(deployed.stdout_contains("filesystemAccess: allowed"));
-    assert!(deployed.stdout_contains_ordered([
-        "configKeysReadable:",
-        "kind: all",
-        "secretKeysReadable:",
-        "kind: all",
-        "secretKeysRevealable:",
-        "kind: all",
-    ]));
     for owner in [OWNER, BASH_ONLY] {
         let on = ssh(&ctx, &[owner, "-c", "printf ok"], "").await;
         assert_output(&on, 0, "ok", "");
@@ -325,30 +423,38 @@ async fn ssh_needs_no_bash_in_the_manifest_unless_default_tools_are_off() {
     let again = builtin_bash::deploy(&ctx).await;
     assert!(!again.stdout_contains("default tool"));
 
-    // A binding on the environment limits what the tool reads, for every agent type. A list that
-    // names the tool selects it, as no list does.
+    let declaration_revision = async || {
+        let output = ctx.cli(["--format", "json", "tool", "get", "bash"]).await;
+        assert!(output.success_or_dump());
+        output.stdout_json::<serde_json::Value>().pop().unwrap()["tool"]["declarationRevision"]
+            .clone()
+    };
+    let unrestricted_revision = declaration_revision().await;
+
+    // Declaration scopes apply to every caller, including the owner that inherits defaults.
+    let limited_bash = format!("{bash}\n    secretKeysReadable: []\n    secretKeysRevealable: []");
     builtin_bash::write_manifest_without_bash(
         &ctx,
-        "",
-        &NO_SECRETS_FOR_BASH.replacen("tools:", "tools:\n      defaults: [bash]", 1),
+        &limited_bash,
+        "tools:\n      defaults: [bash]",
     );
     let limited = builtin_bash::deploy(&ctx).await;
     assert!(limited.stdout_contains("kind: keys"));
     assert!(!limited.stdout_contains("default tool"));
+    let limited_revision = declaration_revision().await;
+    assert_ne!(limited_revision, unrestricted_revision);
     for owner in [OWNER, BASH_ONLY] {
         let on = ssh(&ctx, &[owner, "-c", "printf ok"], "").await;
         assert_output(&on, 0, "ok", "");
     }
 
-    // A binding under one agent type narrows the environment binding for that agent type. A
-    // key that it lists and the environment does not allow is reported, and the tool runs.
-    builtin_bash::write_manifest_without_bash(&ctx, ONE_SECRET_FOR_BASH, NO_SECRETS_FOR_BASH);
-    let narrowed = builtin_bash::deploy(&ctx).await;
-    let place = "environments.local.tools.bash.secretKeysReadable does not allow them";
-    assert!(narrowed.stdout_contains(place) || narrowed.stderr_contains(place));
-    // The agent type lists no revealable secrets, so there is no report about them.
-    let not_listed = "tools.bash.secretKeysRevealable does not allow them";
-    assert!(!narrowed.stdout_contains(not_listed) && !narrowed.stderr_contains(not_listed));
+    // A declaration preset cannot broaden the empty base scope.
+    let narrowed_bash = format!(
+        "{limited_bash}\n    presets:\n      app-env:local:\n        secretKeysReadable: [credentials.github.token]"
+    );
+    builtin_bash::write_manifest_without_bash(&ctx, &narrowed_bash, "");
+    builtin_bash::deploy(&ctx).await;
+    assert_eq!(declaration_revision().await, limited_revision);
     for owner in [OWNER, BASH_ONLY] {
         let on = ssh(&ctx, &[owner, "-c", "printf ok"], "").await;
         assert_output(&on, 0, "ok", "");
@@ -391,6 +497,8 @@ async fn ssh_runs_commands_in_order_and_idles_without_holding_the_owner() {
             "invoke",
             "--agent",
             OWNER,
+            "--stdout",
+            "--stderr",
             "bash",
             "--",
             "run",
@@ -774,7 +882,7 @@ async fn ssh_reports_denied_operations() {
     let ctx = context().await;
     let script = concat!(
         "mkdir -p /tmp/guarded && printf owner-data >/tmp/guarded/file && ",
-        "fixture write /tmp/guarded/file forbidden",
+        "fixture-denied write /tmp/guarded/file forbidden",
     );
 
     // With `-c`, the denial is reported with a nonzero status and the process exits.
@@ -973,13 +1081,14 @@ async fn ssh_prompt_feels_like_a_shell() {
     })
     .await;
 
-    // An agent with only bash bound lists only bash.
+    // Operator sessions can select every declaration, regardless of guest reachability.
     ctx.cli_interactive(["ssh", BASH_ONLY], move |session| {
         session.set_expect_timeout(Some(Duration::from_secs(120)));
         answer_cursor_query(session)?;
         session.expect_str(MARKER)?;
         enter(session, "tools")?;
-        session.expect_regex(r"  bash[^\r\n]*\r\nRun `NAME --help`")?;
+        session.expect_regex(r"  bash[^\r\n]*\r\n  fixture")?;
+        session.expect_str("Run `NAME --help`")?;
         answer_cursor_query(session)?;
         enter(session, "exit")?;
         session.expect_eof()
@@ -1126,7 +1235,8 @@ mod interruption_tests {
 
     // Starts an interactive session, runs `script`, and presses Ctrl+C when the command runs. The
     // command must stop: the session prints `printed`, the prompt shows status 130, and `next` runs
-    // at once and prints `expected`. The command itself would run for minutes.
+    // at once and prints `expected`. The command itself would run for minutes. All of the output
+    // was on the screen when Ctrl+C came, so none of it is lost, and the session exits with 0.
     async fn stop_a_command(
         ctx: &TestContext,
         agent: &'static str,
@@ -1135,40 +1245,136 @@ mod interruption_tests {
         next: &'static str,
         expected: &'static str,
     ) {
-        ctx.cli_interactive(["ssh", agent], move |session| {
-            session.set_expect_timeout(Some(Duration::from_secs(120)));
-            // Leave the cursor query unanswered to select plain input. Cancellation and rebuilds
-            // do not need the editor, and a late terminal reply must not change these assertions.
-            session.expect_str(MARKER)?;
-            // A quick command first settles the session's own fetch of the command names.
-            enter(session, "true")?;
-            session.expect_str(MARKER)?;
-
-            enter(session, script)?;
-            // The whole running line: "Ctrl+C to stop waiting" is the line of a command that cannot
-            // be stopped.
-            session.expect_str("Ctrl+C to stop\x1b[K")?;
-            // The command has started when the stop arrives: a command that is stopped before it
-            // starts prints nothing.
-            std::thread::sleep(Duration::from_secs(3));
-            session.send("\u{3}")?;
-            // A stopped command returns within a second. The command itself would run for minutes,
-            // so this limit is far from both.
-            session.set_expect_timeout(Some(Duration::from_secs(30)));
-            if let Some(printed) = printed {
-                session.expect_str(printed)?;
-            }
-            session.expect_str("[130]")?;
-            session.expect_str(MARKER)?;
-
-            // The next command does not wait behind the stopped one.
-            enter(session, next)?;
-            session.expect_str(expected)?;
-            session.expect_str(MARKER)?;
-            enter(session, "exit")?;
-            session.expect_eof()
+        let cli = BlockingCli::new(ctx);
+        let code = tokio::task::spawn_blocking(move || {
+            cli.ssh_in_terminal(&["ssh", agent], None, |session| {
+                stop_in_session(session, script, printed, next, expected)
+            })
         })
-        .await;
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(code, 0, "{agent}: a session that lost output exits with 1");
+    }
+
+    fn stop_in_session(
+        session: &mut dyn InteractiveSession,
+        script: &str,
+        printed: Option<&str>,
+        next: &str,
+        expected: &str,
+    ) -> anyhow::Result<()> {
+        session.set_expect_timeout(Some(Duration::from_secs(120)));
+        // Leave the cursor query unanswered to select plain input. Cancellation and rebuilds
+        // do not need the editor, and a late terminal reply must not change these assertions.
+        session.expect_str(MARKER)?;
+        // A quick command first settles the session's own fetch of the command names.
+        enter(session, "true")?;
+        session.expect_str(MARKER)?;
+
+        enter(session, script)?;
+        // Output appears as the command writes it, before the stop, and the running line
+        // gives way to it. Without output, the whole running line shows: "Ctrl+C to stop
+        // waiting" is the line of a command that cannot be stopped.
+        session.expect_str(printed.unwrap_or("Ctrl+C to stop\x1b[K"))?;
+        // The command has started when the stop arrives: a command that is stopped before it
+        // starts prints nothing.
+        std::thread::sleep(Duration::from_secs(3));
+        session.send("\u{3}")?;
+        // A stopped command returns within a second. The command itself would run for minutes,
+        // so this limit is far from both.
+        session.set_expect_timeout(Some(Duration::from_secs(30)));
+        session.expect_str("[130]")?;
+        session.expect_str(MARKER)?;
+
+        // The next command does not wait behind the stopped one.
+        enter(session, next)?;
+        session.expect_str(expected)?;
+        session.expect_str(MARKER)?;
+        enter(session, "exit")?;
+        session.expect_eof()
+    }
+
+    /// A Ctrl+C during a command whose output waits for a screen or a pipe that does not read
+    /// ends `golem ssh` without one more Ctrl+C. With `-c` and with piped input, the first one
+    /// ends it. At a prompt the first one stops the command, and the second one ends the session.
+    #[test]
+    #[timeout("20 minutes")]
+    async fn ssh_ctrl_c_ends_a_command_whose_output_is_not_read() {
+        const COMMAND_MODE: &str = r#"BashOwner("unread-command-mode")"#;
+        const PIPED: &str = r#"BashOwner("unread-piped")"#;
+        const PROMPT: &str = r#"BashOwner("unread-prompt")"#;
+        // More output than waits for the screen, from a command that then runs on.
+        const SCRIPT: &str = "yes | head -c 1048576; sleep 300";
+        // A stopped command whose output cannot be shown is given up five seconds after the stop.
+        // This limit is far from that, and from the five minutes that the command would run.
+        const LIMIT: Duration = Duration::from_secs(60);
+
+        let ctx = context().await;
+        for agent in [COMMAND_MODE, PIPED, PROMPT] {
+            let made = ctx.cli(["--yes", "agent", "invoke", agent, "name"]).await;
+            assert!(made.success_or_dump());
+            // A first command loads the agent, so the next one starts well before the interrupt.
+            let made = ssh(&ctx, &[agent, "-c", "true"], "").await;
+            assert_output(&made, 0, "", "");
+        }
+
+        for (args, input) in [
+            (vec!["ssh", COMMAND_MODE, "-c", SCRIPT], None),
+            (vec!["ssh", PIPED], Some(format!("{SCRIPT}\necho after\n"))),
+        ] {
+            let cli = BlockingCli::new(&ctx);
+            let (code, stderr) = tokio::task::spawn_blocking(move || {
+                cli.interrupt_with_unread_stdout(
+                    &args,
+                    input.as_deref(),
+                    Duration::from_secs(10),
+                    LIMIT,
+                )
+            })
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(code, Some(130), "{stderr}");
+        }
+
+        // At a prompt, the screen that does not read is the command's stdout: a pipe that nobody
+        // reads. The prompt still reaches the terminal.
+        let dir = tempfile::tempdir().unwrap();
+        let screen = dir.path().join("screen");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&screen)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        // Opened to read and to write, the pipe opens at once, and it stays open unread.
+        let _unread = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&screen)
+            .unwrap();
+        let cli = BlockingCli::new(&ctx);
+        let code = tokio::task::spawn_blocking(move || {
+            cli.ssh_in_terminal(&["ssh", PROMPT], Some(&screen), |session| {
+                session.set_expect_timeout(Some(Duration::from_secs(120)));
+                session.expect_str(MARKER)?;
+                enter(session, "true")?;
+                session.expect_str(MARKER)?;
+                enter(session, SCRIPT)?;
+                // The output fills the pipe, and the command runs on.
+                std::thread::sleep(Duration::from_secs(10));
+                // The first Ctrl+C stops the command; the second stops the wait for it.
+                session.send("\u{3}")?;
+                std::thread::sleep(Duration::from_secs(1));
+                session.send("\u{3}")?;
+                session.set_expect_timeout(Some(LIMIT));
+                session.expect_eof()
+            })
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(code, 130);
     }
 
     #[test]
@@ -1265,8 +1471,8 @@ mod interruption_tests {
             let mut busy = runtime.spawn_blocking(move || {
                 let script = format!("fixture checkpoint /ssh-stop-queued {address}");
                 cli.run(&[
-                    "--yes", "tool", "invoke", "--agent", QUEUED, "bash", "--", "run", "--",
-                    &script,
+                    "--yes", "tool", "invoke", "--agent", QUEUED, "--stdout", "--stderr", "bash",
+                    "--", "run", "--", &script,
                 ])
             });
             let checkpoint = runtime.block_on(async {
@@ -1313,6 +1519,8 @@ mod interruption_tests {
                 "invoke",
                 "--stdin",
                 "/dev/null",
+                "--stdout",
+                "--stderr",
                 "--agent",
                 INPUT_END,
                 "bash",
@@ -1325,10 +1533,6 @@ mod interruption_tests {
         .await
         .expect("the tool call did not finish");
         assert!(output.success_or_dump());
-        assert!(
-            output.stdout_text().contains("done\\n"),
-            "{}",
-            output.stdout_text()
-        );
+        assert_eq!(output.stdout_text(), "done");
     }
 }

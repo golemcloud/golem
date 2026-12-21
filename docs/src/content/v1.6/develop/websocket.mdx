@@ -2,8 +2,8 @@ import { Tabs } from "@/components/tabs"
 
 # WebSocket Client
 
-Golem agents use **WASI HTTP** for outgoing HTTP requests, but WASI HTTP does not support WebSocket upgrades.
-Golem 1.5 introduces a dedicated WebSocket client API (`golem:websocket@1.5.0`) that complements WASI HTTP and allows agents to open WebSocket connections, send and receive messages, and handle connection lifecycle events.
+Golem actors use **WASI HTTP** for outgoing HTTP requests, but WASI HTTP does not support WebSocket upgrades.
+Golem provides a dedicated WebSocket client API (`golem:websocket@1.5.0`) that complements WASI HTTP and allows actors to open WebSocket connections, send and receive messages, and handle connection lifecycle events.
 
 <Tabs items={["TypeScript", "Effect TypeScript", "Rust", "Scala", "MoonBit", "Go"]} storageKey="nextra-tabs-language-sdk">
 <Tabs.Tab>
@@ -14,9 +14,9 @@ Golem 1.5 introduces a dedicated WebSocket client API (`golem:websocket@1.5.0`) 
 
     ```typescript
     import { z } from "zod";
-    import { defineAgent, method, connectWebsocket, WebsocketError } from "@golemcloud/golem-ts-sdk";
+    import { defineActor, method, connectWebsocket, WebsocketError } from "@golemcloud/golem-ts-sdk";
 
-    export const ExampleAgent = defineAgent({
+    export const ExampleAgent = defineActor({
       name: "ExampleAgent",
       id: { name: z.string() },
       methods: {
@@ -81,7 +81,7 @@ Golem 1.5 introduces a dedicated WebSocket client API (`golem:websocket@1.5.0`) 
     )
     ```
 
-    This Effect runs inside an Effect Golem agent, whose runtime supplies the WebSocket host service. `Websocket.layer(...)` provides the same socket as an Effect `Layer` when layer composition is more convenient.
+    This Effect runs inside an Effect Golem actor, whose runtime supplies the WebSocket host service. `Websocket.layer(...)` provides the same socket as an Effect `Layer` when layer composition is more convenient.
 </Tabs.Tab>
 
 <Tabs.Tab>
@@ -141,7 +141,7 @@ Golem 1.5 introduces a dedicated WebSocket client API (`golem:websocket@1.5.0`) 
 <Tabs.Tab>
     MoonBit uses the low-level WIT interface directly through generated bindings.
     Assuming your generated `golem:websocket` bindings are imported as `@websocket_client`
-    and the common agent types are imported as `@common`:
+    and the common actor types are imported as `@common`:
 
     ```moonbit
     pub async fn ExampleAgent::run(self: Self) -> Unit raise @common.AgentError {
@@ -176,7 +176,7 @@ Golem 1.5 introduces a dedicated WebSocket client API (`golem:websocket@1.5.0`) 
 
     type ID struct{ Name string }
 
-    var Agent = golem.DefineAgent[ID](golem.Spec{Name: "ExampleAgent"})
+    var Agent = golem.DefineActor[ID](golem.Spec{Name: "ExampleAgent"})
 
     var Run = Agent.Method[golem.Unit, golem.Unit]("run")
     ```

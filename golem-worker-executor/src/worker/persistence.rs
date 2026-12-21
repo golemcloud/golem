@@ -517,8 +517,13 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 )
             })?;
             let component = self.current_component.load();
-            let target_context =
-                agent_monomorphization_context(&component, &self.owned_agent_id, parsed_agent_id);
+            let target_context = agent_monomorphization_context(
+                component.as_deref().ok_or_else(|| {
+                    WorkerExecutorError::invalid_request("component agent has no metadata")
+                })?,
+                &self.owned_agent_id,
+                parsed_agent_id,
+            );
             if !card_matches_agent_recipient(&card, &target_context) {
                 return Err(WorkerExecutorError::invalid_request(
                     PERMISSION_CARD_INSTALL_RECIPIENT_MISMATCH,

@@ -1,5 +1,6 @@
 ---
 title: "Why WASM?"
+description: "Trace WebAssembly from the browser to the server and see why Golem Cloud uses it to run applications in isolation."
 date: "2023-12-04"
 # date sourced from site-deploy timestamp "Mon Dec 04 2023" at first wayback blog snapshot containing this post (web.archive.org/web/20231207190729/https://www.golem.cloud/blog?6732cdc5_page=2); post was absent from the 20230811 blog snapshot
 author: "John A. De Goes"

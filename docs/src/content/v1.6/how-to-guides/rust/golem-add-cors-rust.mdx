@@ -2,10 +2,10 @@
 
 ## Mount-Level CORS
 
-Set `cors` on `#[agent_definition]` to apply allowed origins to **all** endpoints:
+Set `cors` on `#[actor_definition]` to apply allowed origins to **all** endpoints:
 
 ```rust
-#[agent_definition(
+#[actor_definition(
     mount = "/api/{name}",
     cors = ["https://app.example.com"]
 )]
@@ -23,7 +23,7 @@ pub trait MyAgent {
 Set `cors` on `#[endpoint]` to add allowed origins for a specific endpoint. Origins are **unioned** with mount-level CORS:
 
 ```rust
-#[agent_definition(
+#[actor_definition(
     mount = "/api/{name}",
     cors = ["https://app.example.com"]
 )]
@@ -45,7 +45,7 @@ pub trait MyAgent {
 Use `"*"` to allow all origins:
 
 ```rust
-#[agent_definition(mount = "/public/{name}", cors = ["*"])]
+#[actor_definition(mount = "/public/{name}", cors = ["*"])]
 pub trait PublicAgent {
     fn new(name: String) -> Self;
 }

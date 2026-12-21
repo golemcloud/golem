@@ -41,6 +41,10 @@ async fn deploy_origin_probe(ctx: &mut TestContext) {
         formatdoc! {r#"
         manifestVersion: {version}
         app: origin-probe
+        tools:
+          bash:
+            release: {{ account: builtin-tool-owner@golem.cloud, name: bash, version: "{bash_version}" }}
+            filesystemAccess: allowed
         environments:
           local:
             server: local
@@ -55,7 +59,7 @@ async fn deploy_origin_probe(ctx: &mut TestContext) {
                 scheme: https
                 agents:
                   OriginProbe: {{}}
-    "#, version = versions::sdk::MANIFEST},
+    "#, version = versions::sdk::MANIFEST, bash_version = golem_common::model::tool::BUILTIN_BASH_TOOL_VERSION},
     )
     .unwrap();
     assert!(ctx.cli([cmd::DEPLOY, flag::YES]).await.success_or_dump());

@@ -258,6 +258,9 @@ func ToolHTTPDeclaration(opts ...MethodOpt) (toolCommon.CommandHttp, error) {
 	for _, opt := range opts {
 		opt(&options)
 	}
+	if options.hintCount != 0 {
+		return toolCommon.CommandHttp{}, fmt.Errorf("a tool command group cannot declare PromptHint; use CommandSpec.PromptHint on its body")
+	}
 	if len(options.endpoints) != 1 {
 		return toolCommon.CommandHttp{}, fmt.Errorf("a tool command declares exactly one endpoint or prefix")
 	}
