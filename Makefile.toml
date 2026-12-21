@@ -85,6 +85,11 @@ run_task = "dev-flow"
 description = "Alias to the dev-flow task"
 alias = "dev-flow"
 
+[tasks.affected]
+description = "Suggest local checks (Cargo Make may update Cargo.lock; for read-only use bun --no-install .github/main-validation/affected.ts)"
+command = "bun"
+args = ["--no-install", ".github/main-validation/affected.ts", "${@}"]
+
 [tasks.dev-flow]
 description = "Runs a full development flow, including fixing format and clippy, building and running tests"
 dependencies = [

@@ -39,6 +39,7 @@ async fn manual_periodic_snapshot_failed_manual_baseline_returns_error_without_l
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_update_v1")] agent_update_v1: &PrecompiledComponent,
+    v2: &UpdateV2,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
@@ -52,7 +53,7 @@ async fn manual_periodic_snapshot_failed_manual_baseline_returns_error_without_l
         agent_id,
         worker_id,
         snapshot_index: periodic_index,
-    } = manual_update_with_periodic_snapshot(&executor, &context, agent_update_v1).await?;
+    } = manual_update_with_periodic_snapshot(&executor, &context, agent_update_v1, v2).await?;
     let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
     let manual_index = manual_snapshot_index(&oplog).unwrap();
     executor
@@ -117,11 +118,13 @@ async fn manual_periodic_snapshot_temporary_download_failure_is_retryable_on_cac
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_update_v1")] agent_update_v1: &PrecompiledComponent,
+    v2: &UpdateV2,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
     let executor = start_with_snapshot_policy(deps, &context, EVERY_SECOND_INVOCATION).await?;
-    let agent = manual_update_with_periodic_snapshot(&executor, &context, agent_update_v1).await?;
+    let agent =
+        manual_update_with_periodic_snapshot(&executor, &context, agent_update_v1, v2).await?;
     let oplog = executor
         .get_oplog(&agent.worker_id, OplogIndex::INITIAL)
         .await?;

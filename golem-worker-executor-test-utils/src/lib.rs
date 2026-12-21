@@ -299,7 +299,7 @@ impl Debug for TestTempDir {
 #[macro_export]
 macro_rules! test_component {
     ($fn_name:ident, $tag:expr, $wasm_name:expr, $package_name:expr) => {
-        #[test_dep(scope = Shared, tagged_as = $tag)]
+        #[test_dep(scope = Shared, tagged_as = $tag, label("golem.wasm", $wasm_name))]
         pub async fn $fn_name(deps: &WorkerExecutorTestDependencies) -> PrecompiledComponent {
             tracing::info!(
                 "Pre-compiling test component '{}' (package: '{}')",
