@@ -347,6 +347,53 @@ mod tests {
         );
     }
 
+    /// A cancel inside a function keeps the caller's RETURN trap, which the function put aside
+    /// while it ran, as in bash.
+    #[test]
+    fn a_cancel_inside_a_function_keeps_the_callers_return_trap() {
+        let run = session(vec![
+            Input("trap 'echo restored' RETURN; trap -p RETURN\n"),
+            Input("f() { echo started; sleep 30; }; f\n"),
+            Wait,
+            Control(ControlItem::Cancel),
+            Wait,
+            Input("echo status=$?; trap -p RETURN\n"),
+            Input("exit 37\n"),
+        ]);
+        assert_eq!(
+            (run.code, run.stdout.as_str(), run.stderr.as_str()),
+            (
+                37,
+                "$ trap -- 'echo restored' RETURN\n$ started\n$ status=130\n\
+                 trap -- 'echo restored' RETURN\n$ ",
+                "\nexit\n"
+            )
+        );
+    }
+
+    /// A cancel in nested functions puts back the RETURN traps they put aside from the innermost
+    /// outward, as in bash: `f`'s own trap comes back and stays. Unlike bash, no RETURN trap runs.
+    #[test]
+    fn a_cancel_in_nested_functions_puts_back_the_return_traps_innermost_first() {
+        let run = session(vec![
+            Input("trap 'echo restored' RETURN\n"),
+            Input("g() { echo in-g; sleep 30; }; f() { trap 'echo f-trap' RETURN; g; }; f\n"),
+            Wait,
+            Control(ControlItem::Cancel),
+            Wait,
+            Input("echo status=$?; trap -p RETURN\n"),
+            Input("exit 37\n"),
+        ]);
+        assert_eq!(
+            (run.code, run.stdout.as_str(), run.stderr.as_str()),
+            (
+                37,
+                "$ $ in-g\n$ status=130\ntrap -- 'echo f-trap' RETURN\n$ ",
+                "\nexit\n"
+            )
+        );
+    }
+
     /// A cancelled loop leaves no loop behind: `break` at the prompt then fails as in a fresh
     /// session.
     #[test]

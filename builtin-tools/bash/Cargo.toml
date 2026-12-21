@@ -40,10 +40,10 @@ strip = "debuginfo"
 
 [patch.crates-io]
 # Each fork revision below carries a release tag in its fork; the tag names it, the revision pins it.
-# golemcloud/brush tag golem-v4.1.
-brush-core = { git = "https://github.com/golemcloud/brush", rev = "67a70a517adc798d84293c788351d38862408209" }
-brush-builtins = { git = "https://github.com/golemcloud/brush", rev = "67a70a517adc798d84293c788351d38862408209" }
-brush-parser = { git = "https://github.com/golemcloud/brush", rev = "67a70a517adc798d84293c788351d38862408209" }
+# golemcloud/brush tag golem-v4.2.
+brush-core = { git = "https://github.com/golemcloud/brush", rev = "138b05164399e55814f71e40ebd45a231a3dcff6" }
+brush-builtins = { git = "https://github.com/golemcloud/brush", rev = "138b05164399e55814f71e40ebd45a231a3dcff6" }
+brush-parser = { git = "https://github.com/golemcloud/brush", rev = "138b05164399e55814f71e40ebd45a231a3dcff6" }
 # golemcloud/coreutils tag golem-v2.
 uucore = { git = "https://github.com/golemcloud/coreutils", rev = "a90e83807f50171501d5d8f7da29469543b42e83" }
 uu_cat = { git = "https://github.com/golemcloud/coreutils", rev = "a90e83807f50171501d5d8f7da29469543b42e83" }

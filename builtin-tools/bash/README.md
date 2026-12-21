@@ -217,9 +217,10 @@ Control items (see [Contract](#contract)) act on the whole session, each after t
 that the caller sent before it. A `cancel` drops the input queued before it and keeps the input
 after it, as a terminal flushes its input on Ctrl+C. It sends INT to the command that runs, and
 only to it. Unless a `trap` catches or ignores INT, the command stops, the shell keeps its state,
-and the prompt returns. At the prompt a `cancel` sends no signal, drops the input queued before it
-and the unfinished command, sets `$?` to 130, and shows a new prompt, as bash does without an INT
-trap. An INT trap does not run at the prompt.
+and the prompt returns. A `cancel` runs no RETURN trap of the functions that it stops. At the
+prompt a `cancel` sends no signal, drops the input queued before it and the unfinished command,
+sets `$?` to 130, and shows a new prompt, as bash does without an INT trap. An INT trap does not
+run at the prompt.
 `end-of-input` ends the input of the command that runs, once; the next command reads `stdin` as
 before. An `end-of-input` that no command of the line reads is dropped when the line ends. At
 the prompt `end-of-input` ends the shell as the end of `stdin` does.
@@ -676,7 +677,7 @@ the revision, and the revision stays the pin.
 
 | Dependency | Repository | Tag | Revision |
 |---|---|---|---|
-| Brush | `golemcloud/brush` | `golem-v4.1` | `67a70a517adc798d84293c788351d38862408209` |
+| Brush | `golemcloud/brush` | `golem-v4.2` | `138b05164399e55814f71e40ebd45a231a3dcff6` |
 | Coreutils | `golemcloud/coreutils` | `golem-v2` | `a90e83807f50171501d5d8f7da29469543b42e83` |
 | sed | `golemcloud/sed` | `golem-v1` | `794cb2bc9b00ba17432fda74f1bc74d0965e46dc` |
 | jaq-json, jaq-core, jaq-std | `golemcloud/jaq` | `golem-v1` | `c26f142e19128acda39f0c6668b38a581193b388` |
