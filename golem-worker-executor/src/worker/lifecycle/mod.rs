@@ -19,6 +19,7 @@ use super::Worker;
 use super::invocation_loop::{EphemeralStart, ephemeral_start_decision};
 use super::state_actor::StoredAppend;
 use crate::services::oplog::retention::OplogRetention;
+use crate::services::worker::DefaultWorkerService;
 use crate::services::{HasAll, HasOplogService, HasWorkerService};
 use crate::workerctx::WorkerCtx;
 use golem_common::model::AgentStatusRecord;
@@ -649,7 +650,23 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         worker.ensure_component_agent_ingress("revert")?;
         worker
             .revert_internal(target, resolved_revert, requester)
-            .await
+            .await?;
+        // The revert retired the resident instance. A cut inside an invocation leaves the agent
+        // `Running` with no instance, as a lost shard does, so it starts here when shard
+        // recovery would start it: a member of the recovery index that needs a restart.
+        let fingerprint = worker.get_initial_worker_metadata().fingerprint;
+        let reverted = deps
+            .active_agents()
+            .get_existing_with_fingerprint(deps, owned_agent_id, Some(fingerprint))
+            .await?;
+        let status = reverted.try_get_repaired_status().await?;
+        if reverted.agent_mode() == AgentMode::Durable
+            && DefaultWorkerService::should_track_for_assignment_recovery(&status)
+            && crate::durable_host::should_restart_after_shard_assignment_change(&status)
+        {
+            Self::get_existing_running_with_fingerprint(deps, owned_agent_id, fingerprint).await?;
+        }
+        Ok(())
     }
 
     pub async fn resolve_revert_last_invocations<T>(

@@ -1722,9 +1722,7 @@ fn is_failed_oplog(error: &WorkerExecutorError) -> bool {
     }
 }
 
-pub(in crate::durable_host) fn should_restart_after_shard_assignment_change(
-    status: &AgentStatusRecord,
-) -> bool {
+pub(crate) fn should_restart_after_shard_assignment_change(status: &AgentStatusRecord) -> bool {
     // A never-live agent restarts only for a pending update, also when its folded status is
     // `Interrupted`.
     if status.never_live {

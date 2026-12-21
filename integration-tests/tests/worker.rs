@@ -27,7 +27,7 @@ use golem_common::base_model::api::error_code;
 use golem_common::model::account::{AccountId, AccountRevision, AccountSetPlan};
 use golem_common::model::agent::{
     AgentConfigEntryDto, AgentFileSystemNode, AgentFileSystemNodeKind, AgentMode, AgentTypeName,
-    OwnedAgentId, ParsedAgentKey,
+    OwnedAgentId, ParsedAgentKey, RevertToOplogIndex, RevertWorkerTarget,
 };
 use golem_common::model::caller::{
     AccountAuthentication, AccountPrincipal, Caller, Pair, Principal, PublicCaller, PublicPrincipal,
@@ -106,6 +106,8 @@ const ENUMERATION_RETRY_INTERVAL: Duration = Duration::from_millis(200);
 const SCHEDULE_DEADLINE: Duration = Duration::from_secs(60);
 /// How often a test reads the counter that a scheduled invocation increments.
 const COUNTER_CHECK_INTERVAL: Duration = Duration::from_millis(200);
+/// How long a test waits for a reverted agent to finish the invocation that the cut keeps.
+const REVERT_RERUN_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long a test waits after a scheduled invocation ran to see that it does not run again.
 const NO_SECOND_RUN_WINDOW: Duration = Duration::from_secs(2);
 /// How long a test waits past a 200 ms schedule for a stale invocation to be dropped.
@@ -2027,6 +2029,74 @@ async fn rest_controls_record_the_requesting_user(
             ("revert", owner.account_id),
         ]
     );
+    Ok(())
+}
+
+#[test]
+#[tracing::instrument]
+#[timeout("4m")]
+async fn a_revert_inside_a_method_invocation_runs_the_invocation_again(
+    deps: &EnvBasedTestDependencies,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let user = deps.user().await?;
+    let (_, env) = user.app_and_env().await?;
+    let component = user
+        .component(&env.id, "it_agent_counters_release")
+        .name("it:agent-counters")
+        .unique()
+        .store()
+        .await?;
+    let agent = agent_key!("Counter", "revert-inside-method");
+    let agent_id = user.start_agent(&component.id, agent.clone()).await?;
+    user.invoke_and_await_agent(&component, &agent, "increment", data_value!())
+        .await?;
+    user.invoke_and_await_agent(&component, &agent, "increment", data_value!())
+        .await?;
+    let (started, invocation_id) = user
+        .get_oplog(&agent_id, OplogIndex::INITIAL)
+        .await?
+        .into_iter()
+        .rev()
+        .find_map(|entry| match entry.entry {
+            PublicOplogEntry::AgentInvocationStarted(params) => {
+                Some((entry.oplog_index, params.invocation_id))
+            }
+            _ => None,
+        })
+        .context("the second increment has no AgentInvocationStarted")?;
+
+    // The cut keeps the start of the second increment and drops the rest of it.
+    user.revert(
+        &agent_id,
+        RevertWorkerTarget::RevertToOplogIndex(RevertToOplogIndex {
+            last_oplog_index: started,
+        }),
+    )
+    .await?;
+
+    // The agent continues the surviving invocation without another request.
+    user.wait_for_oplog(
+        &agent_id,
+        REVERT_RERUN_TIMEOUT,
+        "the surviving invocation to finish again after the revert",
+        |oplog| {
+            oplog
+                .iter()
+                .skip_while(|entry| !matches!(entry.entry, PublicOplogEntry::Revert(_)))
+                .any(|entry| {
+                    matches!(&entry.entry, PublicOplogEntry::AgentInvocationFinished(params)
+                        if params.invocation_id == invocation_id)
+                })
+        },
+    )
+    .await?;
+
+    // The retained history runs the second increment once.
+    let count = user
+        .invoke_and_await_agent(&component, &agent, "count", data_value!())
+        .await?;
+    assert_eq!(count.into_return_value(), Some(SchemaValue::U32(2)));
     Ok(())
 }
 
