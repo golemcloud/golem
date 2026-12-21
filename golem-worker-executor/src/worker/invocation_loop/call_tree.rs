@@ -124,31 +124,36 @@ impl AgentCallTree {
     ///
     /// The loop sweeps on every pass that starts nothing. Only entries that list an invocation of
     /// this agent can wait for their own call tree, and only marked awaits can be refused, so a
-    /// sweep of an agent with neither reads no entry.
+    /// sweep of an agent with neither reads no entry. Otherwise the sweep reads each entry one
+    /// time and looks up the awaits of each due entry in the marked awaits, so a long list of
+    /// invocations scheduled for later costs one pass, not one pass per marked await. The lock
+    /// of the marked awaits is held through the pass only when an await is marked.
     pub fn sweep(&self, status: &AgentStatusRecord, now: Timestamp) -> Vec<InvocationId> {
-        let agent_work_runs = self.agent_work_runs();
         let pending = &status.pending_invocations;
-        let ended: Vec<InvocationId> = if pending.any_lists_own_agent() {
-            pending
-                .iter()
-                .filter(|pending| {
-                    waits_for_own_tree(pending, &status.running, agent_work_runs, now)
-                })
-                .filter_map(|pending| pending.idempotency_key().copied())
-                .collect()
-        } else {
-            Vec::new()
-        };
-        let mut awaiters = self.awaiters.lock().unwrap();
-        for (invocation, awaiters) in awaiters.by_invocation.iter_mut() {
-            if ended.contains(invocation)
-                || !pending
-                    .get(invocation)
-                    .is_some_and(|pending| pending.is_due(now))
+        let lists_own_agent = pending.any_lists_own_agent();
+        let mut awaiters = Some(self.awaiters.lock().unwrap())
+            .filter(|awaiters| !awaiters.by_invocation.is_empty());
+        if !lists_own_agent && awaiters.is_none() {
+            return Vec::new();
+        }
+        let agent_work_runs = self.agent_work_runs();
+        let mut ended = Vec::new();
+        for pending in pending.iter().filter(|pending| pending.is_due(now)) {
+            let Some(invocation) = pending.idempotency_key() else {
+                continue;
+            };
+            if lists_own_agent && waits_for_own_tree(pending, &status.running, agent_work_runs, now)
             {
+                ended.push(*invocation);
                 continue;
             }
-            for awaiter in awaiters {
+            let Some(marked) = awaiters
+                .as_mut()
+                .and_then(|awaiters| awaiters.by_invocation.get_mut(invocation))
+            else {
+                continue;
+            };
+            for awaiter in marked {
                 if occupies(&awaiter.ancestors_here, &status.running, agent_work_runs)
                     && let Some(refuse) = awaiter.refuse.take()
                 {
@@ -383,6 +388,19 @@ mod tests {
         assert!(on_trigger_work.refused().now_or_never().is_some());
         drop(window);
         assert!(!tree.agent_work_runs());
+
+        // No entry lists the agent, so nothing is ended, but a marked await on a due entry is
+        // still refused when its awaiter's call tree occupies the agent.
+        let tree = Arc::new(AgentCallTree::new(agent()));
+        let unlisted = self::status(vec![
+            pending(10, Some(NOW + 1), false, &[]),
+            pending(11, None, false, &[]),
+        ]);
+        let mut on_due = tree.await_pending(id(11), &tree_listing(&[1]));
+        let mut on_later = tree.await_pending(id(10), &tree_listing(&[1]));
+        assert!(tree.sweep(&unlisted, Timestamp::from(NOW)).is_empty());
+        assert!(on_due.refused().now_or_never().is_some());
+        assert!(on_later.refused().now_or_never().is_none());
     }
 
     /// Dropped awaits and holds leave no mark.
