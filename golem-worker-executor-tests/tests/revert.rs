@@ -23,7 +23,7 @@ use golem_common::model::agent::{
 };
 use golem_common::model::component::{ComponentDto, ComponentRevision};
 use golem_common::model::oplog::{OplogEntry, PublicOplogEntry};
-use golem_common::model::{AgentId, AgentStatus, IdempotencyKey, OplogIndex};
+use golem_common::model::{AgentId, AgentStatus, IdempotencyKey, OplogIndex, OwnedAgentId};
 use golem_common::{agent_id, data_value};
 use golem_test_framework::dsl::{AgentResult, TestDsl, update_counts};
 use golem_worker_executor_test_utils::{
@@ -977,6 +977,110 @@ async fn revert_keeps_an_interrupted_agent_interrupted(
         "{oplog:#?}"
     );
     Ok(())
+}
+
+/// A revert refused before it stops the agent leaves the agent as it was, so it does not start a
+/// queued update of an unloaded agent either.
+#[test]
+#[tracing::instrument]
+#[timeout("120s")]
+async fn revert_refused_before_the_stop_does_not_start_queued_work(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_update_v1")] agent_update_v1: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_update_v1)
+        .store()
+        .await?;
+    let agent_id = agent_id!("UpdateTest");
+    let worker_id = executor
+        .start_agent(&component.id, agent_id.clone())
+        .await?;
+    executor
+        .wait_for_status(
+            &worker_id,
+            AgentStatus::Idle,
+            std::time::Duration::from_secs(10),
+        )
+        .await?;
+    let owned = OwnedAgentId::new(context.default_environment_id, &worker_id);
+
+    // A revert without pending work unloads the idle agent and does not start it again.
+    let cut = executor.oplog_max_index(&worker_id).await?;
+    executor
+        .invoke_and_await_agent(&component, &agent_id, "f3", data_value!())
+        .await?;
+    executor
+        .revert(
+            &worker_id,
+            RevertWorkerTarget::RevertToOplogIndex(RevertToOplogIndex {
+                last_oplog_index: cut,
+            }),
+        )
+        .await?;
+    let updated_component = executor
+        .update_component(&component.id, "it_agent_update_v2_release")
+        .await?;
+    executor
+        .manual_update_worker(&worker_id, updated_component.revision, true)
+        .await?;
+    assert!(!agent_is_started(&executor, &owned).await);
+
+    let refused = executor
+        .revert(
+            &worker_id,
+            RevertWorkerTarget::RevertToOplogIndex(RevertToOplogIndex {
+                last_oplog_index: OplogIndex::NONE,
+            }),
+        )
+        .await
+        .expect_err("a cut before the create entry is refused");
+    assert!(
+        refused
+            .to_string()
+            .contains("Cannot revert a worker before the create oplog index"),
+        "{refused}"
+    );
+
+    // A start by the revert marks the agent loading before the revert returns.
+    assert!(!agent_is_started(&executor, &owned).await);
+    let metadata = executor.get_worker_metadata(&worker_id).await?;
+    assert_eq!(metadata.component_revision, ComponentRevision::INITIAL);
+    assert_eq!(
+        update_counts(&metadata),
+        (1, 0, 0),
+        "the manual update stays pending"
+    );
+
+    // The explicit resume runs the queued update. `UpdateTest` has no snapshot export, so the
+    // manual update fails.
+    executor.resume(&worker_id, false).await?;
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        loop {
+            let metadata = executor.get_worker_metadata(&worker_id).await?;
+            if update_counts(&metadata) == (0, 0, 1) {
+                break anyhow::Ok(());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await??;
+    Ok(())
+}
+
+/// Whether the cached worker of the agent is loading or running.
+async fn agent_is_started(executor: &TestWorkerExecutor, owned: &OwnedAgentId) -> bool {
+    match executor.active_agent(owned).await {
+        Some(active_agent) => {
+            let worker = active_agent.primary();
+            worker.is_loading() || worker.is_loaded().await
+        }
+        None => false,
+    }
 }
 
 /// Starts an `UpdateTest` agent whose `f1` reports to `http_server`, and waits until it is idle.
