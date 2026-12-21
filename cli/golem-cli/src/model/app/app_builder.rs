@@ -14,9 +14,8 @@
 
 mod deployment_domain;
 
-use self::deployment_domain::{
-    resolve_http_api_domain, resolve_http_api_scheme, resolve_mcp_domain,
-};
+pub(super) use self::deployment_domain::resolve_http_api_domain;
+use self::deployment_domain::{resolve_http_api_scheme, resolve_mcp_domain};
 use super::ResourceDefinitionCreation;
 use super::ResourceName;
 use super::{
@@ -110,6 +109,29 @@ enum UniqueSourceCheckedEntityKey {
 }
 
 impl UniqueSourceCheckedEntityKey {
+    fn manifest_path(&self) -> Vec<&str> {
+        match self {
+            Self::App => vec!["app"],
+            Self::Include => vec!["includes"],
+            Self::CustomCommand(name) => vec!["customCommands", name],
+            Self::Template(name) => vec!["componentTemplates", name],
+            Self::Component(name) => vec!["components", name.as_str()],
+            Self::Agent(name) => vec!["agents", &name.0],
+            Self::Tool(name) => vec!["tools", name.as_str()],
+            Self::ToolMiddleware(name) => vec!["tools", "middleware", name.as_str()],
+            Self::Environment(name) => vec!["environments", &name.0],
+            Self::ToolReleases(name) => vec!["toolReleases", &name.0],
+            Self::ToolMiddlewareReleases(name) => vec!["toolMiddlewareReleases", &name.0],
+            Self::SecretDefaults(name) => vec!["secretDefaults", &name.0],
+            Self::RetryPolicyDefaults(name) => vec!["retryPolicyDefaults", &name.0],
+            Self::ResourceDefaults(name) => vec!["resourceDefaults", &name.0],
+            Self::McpImports(name) => vec!["mcp", "imports", &name.0],
+            Self::Bridge => vec!["bridge"],
+            Self::LocalServer => vec!["localServer"],
+            Self::Version => vec!["version"],
+        }
+    }
+
     fn entity_kind(&self) -> &'static str {
         let property = "Property";
         match self {
@@ -267,6 +289,7 @@ struct AppBuilder {
 
     all_sources: BTreeSet<PathBuf>,
     environment_sources: BTreeMap<EnvironmentName, PathBuf>,
+    declaration_sources: BTreeMap<Vec<String>, PathBuf>,
     entity_sources: HashMap<UniqueSourceCheckedEntityKey, Vec<PathBuf>>,
 }
 
@@ -343,9 +366,13 @@ impl AppBuilder {
             development_roots: builder.development_roots,
             environments,
             environment_sources: builder.environment_sources,
+            deployment_domain_local_server: builder
+                .deployment_domain_local_server
+                .or(builder.local_server),
             component_preset_selector: component_presets,
             application_name,
             all_sources: builder.all_sources,
+            declaration_sources: builder.declaration_sources,
             components: builder.components,
             agents: builder.agents,
             package_agent_defaults: BTreeMap::new(),
@@ -379,6 +406,8 @@ impl AppBuilder {
         for app in apps {
             builder.add_raw_app_preload_only(&mut validation, app);
         }
+
+        builder.validate_unique_sources(&mut validation);
 
         if builder.default_environment_names.len() > 1 {
             validation.add_error(format!(
@@ -444,10 +473,17 @@ impl AppBuilder {
     }
 
     fn add_entity_source(&mut self, key: UniqueSourceCheckedEntityKey, source: &Path) -> bool {
+        self.add_declaration_source(&key.manifest_path(), source);
         let sources = self.entity_sources.entry(key).or_default();
         let is_first = sources.is_empty();
         sources.push(source.to_path_buf());
         is_first
+    }
+
+    fn add_declaration_source(&mut self, path: &[&str], source: &Path) {
+        self.declaration_sources
+            .entry(path.iter().map(|part| (*part).to_string()).collect())
+            .or_insert_with(|| source.to_path_buf());
     }
 
     fn add_raw_app(
@@ -459,13 +495,34 @@ impl AppBuilder {
             vec![("source", app.source.to_string_lossy().to_string())],
             |validation| {
                 let app_source_dir = fs::parent_or_err(&app.source).expect("Failed to get parent");
-                self.all_sources.insert(app.source.clone());
+                if !app.package_source {
+                    self.all_sources.insert(app.source.clone());
+                }
                 if let Some(root) = app.development_root {
                     self.development_roots.insert(app.source.clone(), root);
                 }
 
+                for (key, present) in [
+                    (UniqueSourceCheckedEntityKey::App, app.application.app.is_some()),
+                    (UniqueSourceCheckedEntityKey::LocalServer, app.application.local_server.is_some()),
+                    (UniqueSourceCheckedEntityKey::Version, app.application.version.is_some()),
+                ] {
+                    if present {
+                        self.add_declaration_source(&key.manifest_path(), &app.source);
+                    }
+                }
+                if app.application.package.is_some() {
+                    self.add_declaration_source(&["package"], &app.source);
+                }
+                for name in app.application.packages.keys() {
+                    self.add_declaration_source(&["packages", name], &app.source);
+                }
                 for environment_name in app.application.environments.keys() {
                     if let Ok(environment_name) = environment_name.parse::<EnvironmentName>() {
+                        self.add_declaration_source(
+                            &UniqueSourceCheckedEntityKey::Environment(environment_name.clone()).manifest_path(),
+                            &app.source,
+                        );
                         self.environment_sources
                             .entry(environment_name)
                             .or_insert_with(|| app.source.clone());
@@ -780,6 +837,9 @@ impl AppBuilder {
                 }
 
                 for (environment, catalog) in app.application.config {
+                    for name in catalog.entries().keys() {
+                        self.add_declaration_source(&["config", &environment.0, name], &app.source);
+                    }
                     let origin = ConfigOrigin {
                         file: app.source.clone(),
                         path: vec!["config".into(), environment.0.clone()],
@@ -858,7 +918,7 @@ impl AppBuilder {
 
                 if let Some(bridge) = app.application.bridge
                     && self
-                        .add_entity_source(UniqueSourceCheckedEntityKey::Bridge, app_source_dir)
+                        .add_entity_source(UniqueSourceCheckedEntityKey::Bridge, &app.source)
                     {
                         self.bridge_sdks = WithSource::new(
                             app_source_dir.to_path_buf(),
@@ -1616,10 +1676,9 @@ impl AppBuilder {
                     component_layer_properties.validated_node_http_routers(validation);
                 let component_properties = ComponentProperties::from_merged(
                     validation,
-                    &source,
                     dir,
                     component_dir,
-                    &component_layer_properties.properties,
+                    &component_layer_properties,
                     node_http_routers,
                 );
                 Self::validate_unique_file_targets(validation, &component_properties);
