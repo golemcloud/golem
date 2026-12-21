@@ -781,28 +781,46 @@ where
             let installed_card = installed_card.clone();
             let target_holder = target_holder.clone();
             run_in_worker_task(&task_worker, async move {
-                let boundary = owner.lock_boundary().await?;
-                // A sibling task's card-event boundary may have queued, started or confirmed this
-                // transfer since the progress above was read, so the progress is read again
-                // under the boundary before anything is recorded.
-                let status = worker.get_repaired_status().await?;
-                let progress =
-                    source_transfer_progress_in(&status, &owned_agent_id, &transfer, start_index)?;
-                if progress.confirmed {
-                    return Ok(Ok(StartedTransfer::Confirmed));
-                }
-                if concrete_source
-                    && let Some(refusal) = refused_concrete_source(
-                        &progress,
+                let (boundary, progress) = loop {
+                    let boundary = owner.lock_boundary().await?;
+                    // A sibling task's card-event boundary may have queued, started or confirmed
+                    // this transfer since the progress above was read, so the progress is read
+                    // again under the boundary before anything is recorded.
+                    let status = worker.get_repaired_status().await?;
+                    let progress = source_transfer_progress_in(
                         &status,
-                        transfer_id,
-                        source_card_id,
-                        source_in_wallet,
-                        owner.snapshot().cards.contains_key(&source_card_id),
-                    )
-                {
-                    return Ok(Err(refusal));
-                }
+                        &owned_agent_id,
+                        &transfer,
+                        start_index,
+                    )?;
+                    if progress.confirmed {
+                        return Ok(Ok(StartedTransfer::Confirmed));
+                    }
+                    if concrete_source
+                        && let Some(refusal) = refused_concrete_source(
+                            &progress,
+                            &status,
+                            transfer_id,
+                            source_card_id,
+                            source_in_wallet,
+                            owner.snapshot().cards.contains_key(&source_card_id),
+                        )
+                    {
+                        return Ok(Err(refusal));
+                    }
+                    // A concrete source leaves the wallet when its transfer starts. While the
+                    // card authorizes a revoke in flight, the transfer waits for that revoke
+                    // outside the boundary, then reads its progress again.
+                    if concrete_source
+                        && !progress.started
+                        && owner.revoke_pins.is_pinned(source_card_id)
+                    {
+                        drop(boundary);
+                        owner.revoke_pins.until_unpinned(source_card_id).await;
+                        continue;
+                    }
+                    break (boundary, progress);
+                };
                 if let Some(card) = derived.filter(|_| progress.derived_card.is_none()) {
                     owner
                         .commit(

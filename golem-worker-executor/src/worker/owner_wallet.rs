@@ -665,6 +665,68 @@ impl WalletBaseline {
     }
 }
 
+/// The wallet cards that authorize revokes in flight. A revoke pins its authorizing cards under
+/// the card-event boundary and then releases the boundary, so card events do not wait for the
+/// card service. A transfer of a pinned card out of the wallet waits outside the boundary until
+/// the revoke that the card authorizes has ended.
+#[derive(Default)]
+pub(crate) struct RevokePins {
+    pinned: std::sync::Mutex<HashMap<CardId, usize>>,
+    released: tokio::sync::Notify,
+}
+
+impl RevokePins {
+    pub(crate) fn pin(self: &Arc<Self>, card_ids: Vec<CardId>) -> RevokePin {
+        let mut pinned = self.pinned.lock().unwrap();
+        for card_id in &card_ids {
+            *pinned.entry(*card_id).or_default() += 1;
+        }
+        RevokePin {
+            pins: self.clone(),
+            card_ids,
+        }
+    }
+
+    pub(crate) fn is_pinned(&self, card_id: CardId) -> bool {
+        self.pinned.lock().unwrap().contains_key(&card_id)
+    }
+
+    /// Completes once no revoke in flight pins `card_id`.
+    pub(crate) async fn until_unpinned(&self, card_id: CardId) {
+        loop {
+            let released = self.released.notified();
+            tokio::pin!(released);
+            released.as_mut().enable();
+            if !self.is_pinned(card_id) {
+                return;
+            }
+            released.await;
+        }
+    }
+}
+
+/// The pin of one revoke in flight; dropping it releases the cards.
+pub(crate) struct RevokePin {
+    pins: Arc<RevokePins>,
+    card_ids: Vec<CardId>,
+}
+
+impl Drop for RevokePin {
+    fn drop(&mut self) {
+        let mut pinned = self.pins.pinned.lock().unwrap();
+        for card_id in &self.card_ids {
+            if let Some(count) = pinned.get_mut(card_id) {
+                *count -= 1;
+                if *count == 0 {
+                    pinned.remove(card_id);
+                }
+            }
+        }
+        drop(pinned);
+        self.pins.released.notify_waiters();
+    }
+}
+
 /// The only live wallet writer for one resident replay generation.
 pub(crate) struct OwnerWallet {
     snapshot: ArcSwap<WalletSnapshot>,
@@ -682,6 +744,7 @@ pub(crate) struct OwnerWallet {
     pub(crate) replay_preparations:
         std::sync::Mutex<crate::durable_host::replay_application::ReplayPreparationOrder>,
     card_boundary: Arc<tokio::sync::Mutex<()>>,
+    pub(crate) revoke_pins: Arc<RevokePins>,
     pub(crate) baseline: WalletBaseline,
     pub(crate) append_tasks: Arc<RuntimeAppendTasks>,
     pub(crate) interest: Arc<CardInterestGeneration>,
@@ -741,6 +804,7 @@ impl OwnerWallet {
             active: AtomicBool::new(true),
             replay_preparations: Default::default(),
             card_boundary,
+            revoke_pins: Default::default(),
             baseline,
             append_tasks,
             interest,
@@ -1266,6 +1330,11 @@ impl OwnerWallet {
             else {
                 continue;
             };
+            // The boundary must not wait for a revoke's card-service call, so a retry whose
+            // source card authorizes a revoke in flight is left to a later boundary.
+            if !retry.started && self.revoke_pins.is_pinned(retry.source_card_id) {
+                continue;
+            }
             if !retry.started {
                 self.commit(
                     worker,
@@ -1500,5 +1569,57 @@ impl OwnerWallet {
         }
         audit.receipt.result.await?;
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CardId, RevokePins};
+    use std::sync::Arc;
+    use std::task::Poll;
+    use test_r::test;
+    use uuid::Uuid;
+
+    fn card(n: u128) -> CardId {
+        CardId(Uuid::from_u128(n))
+    }
+
+    #[test]
+    async fn a_transfer_waits_until_every_revoke_that_pins_its_card_has_ended() {
+        let pins = Arc::new(RevokePins::default());
+        let first_revoke = pins.pin(vec![card(1), card(2)]);
+        let second_revoke = pins.pin(vec![card(1)]);
+        let mut transfer = Box::pin(pins.until_unpinned(card(1)));
+        assert!(
+            futures::poll!(&mut transfer).is_pending(),
+            "a pinned card waits"
+        );
+
+        drop(first_revoke);
+        assert!(
+            futures::poll!(&mut transfer).is_pending(),
+            "the card still authorizes the second revoke"
+        );
+        assert!(
+            !pins.is_pinned(card(2)),
+            "the end of the first revoke releases the card that only it pinned"
+        );
+
+        drop(second_revoke);
+        assert_eq!(
+            futures::poll!(&mut transfer),
+            Poll::Ready(()),
+            "the transfer goes on once no revoke pins the card"
+        );
+    }
+
+    #[test]
+    async fn a_card_that_no_revoke_pins_does_not_wait() {
+        let pins = Arc::new(RevokePins::default());
+        let _revoke = pins.pin(vec![card(1)]);
+        assert_eq!(
+            futures::poll!(Box::pin(pins.until_unpinned(card(2)))),
+            Poll::Ready(())
+        );
     }
 }

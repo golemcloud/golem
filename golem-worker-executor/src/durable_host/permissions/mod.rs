@@ -298,7 +298,7 @@ fn ensure_card_permission<Ctx: WorkerCtx>(
     )
 }
 
-fn ensure_card_permission_in_surface(
+pub(super) fn ensure_card_permission_in_surface(
     surface: &EffectiveSurface,
     created_by_email: &AccountEmail,
     verb: CardVerb,
@@ -325,7 +325,7 @@ fn ensure_card_permission_in_surface(
     }
 }
 
-fn effective_surface_without_card(
+pub(super) fn effective_surface_without_card(
     surface: &EffectiveSurface,
     excluded_card_id: CardId,
 ) -> EffectiveSurface {
