@@ -8,8 +8,9 @@
  *   - rejected: a failed approval fails the workflow and runs the compensation.
  *   - interrupted: `Workflow.interrupt` stops the waiting run and runs the compensation.
  *   - early: a deferred completed before the run waits on it is returned at once.
- *   - waited: an awaited execute waits longer than one `awaitComplete` window, and returns when
- *     an approval from another agent completes the run.
+ *   - waited: an awaited execute of a running execution waits in the workflow agent's
+ *     `awaitComplete` windows. After one window ended and the next one started, an approval from
+ *     another agent completes the run, and the execute returns its success.
  */
 import { Duration, Effect, Fiber } from "effect"
 import { GolemCli } from "../harness/golem-cli.ts"
@@ -42,10 +43,10 @@ const run: Effect.Effect<void, TestFailure, GolemCli | TestSession> = Effect.gen
       return yield* fail(`poll ${orderId} did not reach ${expected} in time`, last)
     })
 
-  const ledgerEntries = (orderId: string, via = driver) =>
-    Effect.map(invoke("ledger", [orderId], via), (out) =>
+  const ledgerEntries = (orderId: string) =>
+    Effect.map(invoke("ledger", [orderId]), (out) =>
       Array.from(out.matchAll(/"([^"]+)"/g), (m) => m[1]!).filter(
-        (e) => e !== `wf-${session.stamp}` && e !== `wf-${session.stamp}-other`,
+        (e) => e !== `wf-${session.stamp}`,
       ),
     )
 
@@ -130,17 +131,31 @@ const run: Effect.Effect<void, TestFailure, GolemCli | TestSession> = Effect.gen
   )
   yield* expectLedger(early, ["reserve", `charge:res-${early.slice(1, -1)}`])
 
-  // waited: an awaited execute waits for the run through more than one window of the workflow
-  // agent's `awaitComplete`. The other driver reads the ledger and approves.
+  // waited: `start` runs the execution, so the awaited execute gets `Suspended` and waits in
+  // windows of the workflow agent's `awaitComplete`. The approval comes once a second window has
+  // started, that is, after the first one ended without the result. The other driver approves,
+  // because the first one waits in `execute`.
   const waited = order("waited")
+  const waitedAgent = yield* start(waited, "0")
   const waiting = yield* Effect.forkChild(invoke("execute", [waited, "0"]))
-  let waitedReserved = false
-  for (let attempt = 0; attempt < 30 && !waitedReserved; attempt++) {
-    yield* Effect.sleep(Duration.seconds(1))
-    waitedReserved = (yield* ledgerEntries(waited, otherDriver)).includes("reserve")
+  const windowsStarted = Effect.map(
+    liftCliError(cli.run(["--local", "-F", "json", "agent", "oplog", waitedAgent])),
+    ({ stdout }) =>
+      stdout
+        .split("\n")
+        .filter(
+          (line) =>
+            line.includes('"AgentInvocationStarted"') &&
+            /"methodName":\s*"await-?complete"/i.test(line),
+        ).length,
+  )
+  let windows = 0
+  for (let attempt = 0; attempt < 45 && windows < 2; attempt++) {
+    yield* Effect.sleep(Duration.seconds(2))
+    windows = yield* windowsStarted
   }
-  if (!waitedReserved) return yield* fail("the waited order was not reserved", "")
-  yield* Effect.sleep(Duration.seconds(35))
+  if (windows < 2)
+    return yield* fail(`the awaited execute started ${windows} awaitComplete windows, not 2`, "")
   yield* invoke("approve", [waited, "0", "true"], otherDriver)
   yield* expectMatch(
     yield* Fiber.join(waiting),
