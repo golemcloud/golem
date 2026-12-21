@@ -39,6 +39,11 @@ use crate::schema::schema_type::SchemaType;
 use crate::schema::schema_value::SchemaValue;
 use serde::{Deserialize, Serialize};
 
+pub use self::{
+    MonomorphicToolMiddlewareScope as MonomorphicFunctionMiddlewareScope, Tool as Function,
+    ToolMiddleware as FunctionMiddleware, ToolMiddlewareScope as FunctionMiddlewareScope,
+};
+
 pub mod argv;
 pub mod canonical;
 pub mod compatibility;

@@ -154,7 +154,7 @@ pub fn MoonBitPermissionAgent::derive_chain(
     }
     Ok(observations)
   } catch {
-    error => Err(error.to_string())
+    error => Err(Show::to_string(error))
   }
 }
 
@@ -196,7 +196,7 @@ pub fn MoonBitPermissionAgent::negative_cases(
     }
     Ok(observations)
   } catch {
-    error => Err(error.to_string())
+    error => Err(Show::to_string(error))
   }
 }
 
@@ -299,7 +299,7 @@ pub async fn MoonBitPermissionAgent::scope_rpc(
     ])
     @permissions.derive_scope([], bounds, template_parents=[root])
   } catch {
-    error => return Err(error.to_string())
+    error => return Err(Show::to_string(error))
   }
   defer scope.drop()
   let client = MoonBitPermissionAgentClient::get(target) catch {
@@ -353,7 +353,7 @@ pub fn MoonBitPermissionAgent::scope_report(
 
 ///|
 /// The number of cards in this agent's wallet.
-pub fn MoonBitPermissionAgent::wallet_card_count(self : Self) -> UInt {
+pub fn MoonBitPermissionAgent::wallet_card_count(self : Self) -> UInt32 {
   ignore(self)
   let cards = @permissions.wallet()
   @permissions.drop_all(cards)
@@ -383,14 +383,16 @@ pub fn MoonBitPermissionAgent::install_on(
     card.install(self_holder(target_agent_id))
     Ok(card.is_moved())
   } catch {
-    error => Err(error.to_string())
+    error => Err(Show::to_string(error))
   }
 }
 
 ///|
 /// Step 6: revokes the template root from the wallet and returns the number of
 /// revoked cards.
-pub fn MoonBitPermissionAgent::revoke_root(self : Self) -> Result[UInt, String] {
+pub fn MoonBitPermissionAgent::revoke_root(
+  self : Self,
+) -> Result[UInt32, String] {
   ignore(self)
   let root = require_template_root()
   try {
@@ -398,7 +400,7 @@ pub fn MoonBitPermissionAgent::revoke_root(self : Self) -> Result[UInt, String] 
     guard root.is_moved() else { abort("revoke must move the card") }
     Ok(count)
   } catch {
-    error => Err(error.to_string())
+    error => Err(Show::to_string(error))
   }
 }
 
@@ -419,7 +421,7 @@ pub fn MoonBitPermissionAgent::revoke_installed_card(
     let count = card.revoke()
     Ok(["revoked=\{count}", "card-moved=\{card.is_moved()}"])
   } catch {
-    error => Err(error.to_string())
+    error => Err(Show::to_string(error))
   }
 }
 

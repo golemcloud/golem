@@ -58,6 +58,36 @@ fn durable_agents_generate_getters() {
 }
 
 #[test]
+fn actor_identity_members_do_not_replace_user_methods() {
+    let item_trait = parse_quote! {
+        trait ExampleAgent {
+            fn new(seed: u32) -> Self;
+            fn get_actor_id(&self);
+            fn actor_id(&self);
+        }
+    };
+    let rendered = super::get_remote_client_for_type(
+        &item_trait,
+        "remote:example/agent",
+        &[quote! { seed: u32 }],
+        &[format_ident!("seed")],
+        &[],
+        &[],
+        &[],
+        true,
+        true,
+    )
+    .to_string();
+    let client = client_part(&rendered);
+    assert!(client.contains("pub async fn get_actor_id ("));
+    assert!(client.contains("pub async fn actor_id ("));
+    assert!(client.contains("pub fn get_actor_id1 ("));
+    assert!(client.contains("pub fn actor_id1 ("));
+    assert!(client.contains("pub fn get_agent_id ("));
+    assert!(client.contains("pub fn agent_id ("));
+}
+
+#[test]
 fn ephemeral_agents_generate_known_and_fresh_phantom_getters() {
     let rendered = render_client(false);
 

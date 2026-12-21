@@ -29,7 +29,7 @@ mod git;
 mod highlight;
 mod history;
 mod live;
-mod look;
+pub(crate) mod look;
 mod progress;
 mod syntax;
 

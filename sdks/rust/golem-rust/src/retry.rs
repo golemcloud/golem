@@ -176,6 +176,7 @@ pub mod builder {
         pub const FUNCTION: &str = "function";
         pub const TARGET_COMPONENT_ID: &str = "target-component-id";
         pub const TARGET_AGENT_TYPE: &str = "target-agent-type";
+        pub const TARGET_ACTOR_TYPE: &str = Self::TARGET_AGENT_TYPE;
         pub const DB_TYPE: &str = "db-type";
         pub const TRAP_TYPE: &str = "trap-type";
     }

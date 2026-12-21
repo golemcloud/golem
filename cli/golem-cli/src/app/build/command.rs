@@ -16,7 +16,7 @@ use crate::app::build::go_inputs;
 use crate::app::build::go_toolchain::{GoToolchain, ensure_go_toolchain};
 use crate::app::build::task_result_marker::{
     GenerateQuickJSCrateCommandMarkerHash, GenerateQuickJSDTSCommandMarkerHash,
-    GoModDepsMarkerHash, InjectToPrebuiltQuickJsCommandMarkerHash, MoonInstallDepsMarkerHash,
+    GoModDepsMarkerHash, InjectToPrebuiltQuickJsCommandMarkerHash, MoonSyncDepsMarkerHash,
     NpmInstallDepsMarkerHash, PreinitializeJsCommandMarkerHash, ResolvedExternalCommandMarkerHash,
     TaskResultMarker,
 };
@@ -30,11 +30,15 @@ use crate::model::app_raw::{
     GenerateQuickJSCrate, GenerateQuickJSDTS, InjectToPrebuiltQuickJs, PreinitializeJs,
 };
 use crate::model::language::GuestLanguage;
-use crate::process::{CommandExt, normalized_program_name, resolve_command_for_execution, which};
+use crate::process::{
+    CommandExt, ExitStatusExt, normalized_program_name, resolve_command_for_execution, which,
+};
 use anyhow::{Context as AnyhowContext, anyhow};
 use camino::Utf8Path;
 use golem_common::model::component::ComponentName;
 use std::path::Path;
+use std::process::Stdio;
+use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 use wasm_rquickjs::{EmbeddingMode, JsModuleSpec};
 
@@ -340,8 +344,10 @@ pub async fn execute_external_command(
         .map(|dir| base_command_dir.join(dir))
         .unwrap_or_else(|| base_command_dir.to_path_buf());
 
-    let (sources, targets) = {
-        if !command.sources.is_empty() && !command.targets.is_empty() {
+    let (sources, mut targets) = {
+        if !command.sources.is_empty()
+            && (!command.targets.is_empty() || command.moonbit_artifact.is_some())
+        {
             (
                 fs::compile_and_collect_globs_with_expanders(
                     app_root_dir,
@@ -355,6 +361,9 @@ pub async fn execute_external_command(
             (vec![], vec![])
         }
     };
+    if let Some(destination) = &command.moonbit_artifact {
+        targets.push(build_dir.join(destination));
+    }
 
     new_task_up_to_date_check(ctx)
         .with_task_result_marker(ResolvedExternalCommandMarkerHash {
@@ -454,6 +463,11 @@ pub async fn execute_external_command(
                 }
                 configure_external_command_env(&mut process, command_tokens[0].as_str(), ctx);
 
+                if let Some(destination) = &command.moonbit_artifact {
+                    return stage_moonbit_artifact(&mut process, &build_dir.join(destination))
+                        .await;
+                }
+
                 process
                     .stream_and_run(external_command_display_name(&command_tokens[0]))
                     .await
@@ -498,18 +512,13 @@ pub async fn ensure_common_deps_for_tool(
                 })
                 .await
         }
-        _ if normalized == "moon"
-            || tool_lives_in_mooncakes(tool)
-            || Path::new(tool)
-                .components()
-                .any(|component| component.as_os_str() == "__moonbin__") =>
-        {
+        "moon" | "moonx" => {
             let app_root_dir = fs::absolute_lexical_path(ctx.application().app_root_dir())?;
             let build_dir = fs::absolute_lexical_path(build_dir)?;
             let Some(moon_module_root) = build_dir
                 .ancestors()
                 .take_while(|dir| dir.starts_with(&app_root_dir))
-                .find(|dir| dir.join("moon.mod.json").exists())
+                .find(|dir| dir.join("moon.mod").exists())
             else {
                 return Ok(());
             };
@@ -542,14 +551,6 @@ pub async fn ensure_common_deps_for_tool(
         }
         _ => Ok(()),
     }
-}
-
-/// Returns true if the given tool path lives inside a `.mooncakes/` directory,
-/// meaning it is a binary installed by `moon install` from a `bin-deps` entry.
-fn tool_lives_in_mooncakes(tool: &str) -> bool {
-    Path::new(tool)
-        .components()
-        .any(|c| c.as_os_str() == ".mooncakes")
 }
 
 async fn ensure_npm_dependencies(
@@ -615,22 +616,105 @@ async fn run_npm_install(app_root_dir: &Path) -> anyhow::Result<()> {
         .await
 }
 
+async fn stage_moonbit_artifact(process: &mut Command, destination: &Path) -> anyhow::Result<()> {
+    let mut child = process
+        .kill_on_drop(true)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .context("Failed to start MoonBit artifact build")?;
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let mut artifact = None;
+    while let Some(line) = lines.next_line().await? {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let message: serde_json::Value = serde_json::from_str(&line)
+            .context("Expected JSON output from moon build --output-json")?;
+        if message["$message_type"] != "artifact" {
+            if let Some(text) = message["message"].as_str() {
+                crate::log::logln(format!(
+                    "moon | {}:{}: {text}",
+                    message["path"].as_str().unwrap_or_default(),
+                    message["loc"].as_str().unwrap_or_default(),
+                ));
+                if let Some(context) = message["context"].as_str() {
+                    crate::log::logln(context);
+                }
+            } else {
+                crate::log::logln(format!("moon | {line}"));
+            }
+            continue;
+        }
+        let path = message["path"]
+            .as_str()
+            .map(std::path::PathBuf::from)
+            .ok_or_else(|| anyhow!("MoonBit artifact message has no path"))?;
+        anyhow::ensure!(
+            path.is_absolute()
+                && path
+                    .extension()
+                    .is_some_and(|extension| extension == "wasm"),
+            "MoonBit build did not report an absolute Wasm artifact path: {}",
+            path.display()
+        );
+        anyhow::ensure!(
+            artifact.is_none(),
+            "MoonBit build reported multiple artifacts; select exactly one package"
+        );
+        artifact = Some(path);
+    }
+    child.wait().await?.check_exit_status()?;
+    let artifact = artifact.ok_or_else(|| anyhow!("MoonBit build reported no Wasm artifact; use --output-json and select a foreign-library package"))?;
+    let source = tokio::fs::canonicalize(&artifact)
+        .await
+        .with_context(|| format!("Failed to locate MoonBit artifact {}", artifact.display()))?;
+    if tokio::fs::canonicalize(destination).await.ok().as_ref() != Some(&source) {
+        let bytes = tokio::fs::read(&source).await?;
+        if !tokio::fs::read(destination)
+            .await
+            .is_ok_and(|existing| existing == bytes)
+        {
+            tokio::fs::create_dir_all(fs::parent_or_err(destination)?).await?;
+            tokio::fs::write(destination, bytes)
+                .await
+                .with_context(|| {
+                    format!(
+                        "Failed to stage MoonBit artifact at {}",
+                        destination.display()
+                    )
+                })?;
+        }
+    }
+    Ok(())
+}
+
 async fn ensure_moon_dependencies(
     ctx: &BuildContext<'_>,
     app_root_dir: &Path,
 ) -> anyhow::Result<()> {
-    let moon_mod_json_path = app_root_dir.join("moon.mod.json");
-    let mooncakes_path = app_root_dir.join(".mooncakes");
-
-    let moon_mod_json_hash = blake3::hash(&std::fs::read(&moon_mod_json_path)?)
-        .to_hex()
-        .to_string();
+    let manifest_path = app_root_dir.join("moon.mod");
+    let workspace_path = app_root_dir
+        .ancestors()
+        .map(|dir| dir.join("moon.work"))
+        .find(|path| path.exists());
+    let dependency_root = workspace_path
+        .as_deref()
+        .and_then(Path::parent)
+        .unwrap_or(app_root_dir);
+    let mooncakes_path = dependency_root.join(".mooncakes");
+    let mut inputs = blake3::Hasher::new();
+    inputs.update(&std::fs::read(&manifest_path)?);
+    if let Some(workspace) = &workspace_path {
+        inputs.update(&std::fs::read(workspace)?);
+    }
+    let inputs_hash = inputs.finalize().to_hex().to_string();
 
     let marker = TaskResultMarker::new(
         &ctx.application().task_result_marker_dir(),
-        MoonInstallDepsMarkerHash {
+        MoonSyncDepsMarkerHash {
             moon_module_root: app_root_dir,
-            moon_mod_json_hash: &moon_mod_json_hash,
+            inputs_hash: &inputs_hash,
         },
     )?;
 
@@ -643,7 +727,7 @@ async fn ensure_moon_dependencies(
             "Detected",
             format!(
                 "dependency changes, executing {}",
-                "moon install".log_color_highlight()
+                "moon tree --package --target wasm".log_color_highlight()
             ),
         );
     } else {
@@ -652,25 +736,35 @@ async fn ensure_moon_dependencies(
             format!(
                 "missing {}, executing {}",
                 ".mooncakes".log_color_highlight(),
-                "moon install".log_color_highlight()
+                "moon tree --package --target wasm".log_color_highlight()
             ),
         );
     }
 
-    marker.result(run_moon_install(app_root_dir).await)
+    marker.result(run_moon_sync(app_root_dir).await)
 }
 
-async fn run_moon_install(app_root_dir: &Path) -> anyhow::Result<()> {
-    Command::new(which("moon")?)
+async fn run_moon_sync(app_root_dir: &Path) -> anyhow::Result<()> {
+    // Resolve cached sources without requiring access to the registry.
+    let moon = which("moon")?;
+    let mut tree = Command::new(&moon);
+    tree.args(["tree", "--package", "--target", "wasm"])
+        .current_dir(app_root_dir);
+    if tree.stream_and_wait_for_status("moon").await?.success() {
+        return Ok(());
+    }
+
+    log_warn_action(
+        "Warning:",
+        "MoonBit dependency resolution failed; refreshing the registry before retrying",
+    );
+    // A missing or stale registry index can prevent dependency resolution.
+    Command::new(&moon)
         .args(["update"])
         .current_dir(app_root_dir)
         .stream_and_run("moon")
         .await?;
-    Command::new(which("moon")?)
-        .args(["install"])
-        .current_dir(app_root_dir)
-        .stream_and_run("moon")
-        .await
+    tree.stream_and_run("moon").await
 }
 
 async fn ensure_go_dependencies(

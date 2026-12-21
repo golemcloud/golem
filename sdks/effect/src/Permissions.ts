@@ -337,6 +337,8 @@ export const Holder = {
   app: (appId: string): Holder => ({ _tag: holderTags.app, appId }),
   /** An agent holder, such as the value of `SelfAgentId.SelfAgentId`. */
   agent: (agentId: CoreTypes.AgentId): Holder => ({ _tag: holderTags.agent, agentId }),
+  /** Construct the existing Agent holder variant. @since 1.6.0 @category constructors */
+  actor: (actorId: CoreTypes.AgentId): Holder => ({ _tag: holderTags.agent, agentId: actorId }),
 }
 
 /**
@@ -915,3 +917,5 @@ export const validateGrant = (
       catch: failure("validateGrant"),
     })
   })
+/** Actor permission holder lookup. @since 1.6.0 @category host services */
+export { agentHolder as actorHolder } from "./Permissions.js"

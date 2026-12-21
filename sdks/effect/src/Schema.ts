@@ -14,6 +14,7 @@ export * from "effect/Schema"
 /** @since 1.6.0 @category schemas */
 export {
   AgentStream,
+  ActorStream,
   Binary,
   Datetime,
   DiscriminatedUnion,

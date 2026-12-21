@@ -1,9 +1,11 @@
 ///|
+#derive(Debug)
 pub suberror ToolMiddlewareParseError {
   ToolMiddlewareParseError(String)
-} derive(Debug)
+}
 
 ///|
+#derive(Debug, Eq)
 pub(all) struct ToolMiddlewareCommandInfo {
   command_path : Array[String]
   handler_name : String
@@ -13,35 +15,40 @@ pub(all) struct ToolMiddlewareCommandInfo {
   error_type : ParamType
   has_stdout : Bool
   has_stderr : Bool
-} derive(Debug, Eq)
+}
 
 ///|
+#derive(Debug, Eq)
 pub(all) enum ToolMiddlewareParamSource {
   CanonicalInput(String)
   Stdin
   Principal
-} derive(Debug, Eq)
+}
 
 ///|
+#derive(Debug, Eq)
 pub(all) struct MonomorphicToolMiddlewareInfo {
   presented : ToolInfo
   expected : ToolInfo
   handlers : Array[ToolMiddlewareCommandInfo]
   underlying_methods : Array[ToolMiddlewareCommandInfo]
-} derive(Debug, Eq)
+}
 
 ///|
+#derive(Debug, Eq)
 pub(all) struct UniversalToolMiddlewareInfo {
   handler_name : String
-} derive(Debug, Eq)
+}
 
 ///|
+#derive(Debug, Eq)
 pub(all) enum ToolMiddlewareScopeInfo {
   Monomorphic(MonomorphicToolMiddlewareInfo)
   Universal(UniversalToolMiddlewareInfo)
-} derive(Debug, Eq)
+}
 
 ///|
+#derive(Debug, Eq)
 pub(all) struct ToolMiddlewareInfo {
   source_name : String
   name : String
@@ -50,7 +57,7 @@ pub(all) struct ToolMiddlewareInfo {
   description : String
   parameter_type : ParamType?
   scope : ToolMiddlewareScopeInfo
-} derive(Debug, Eq)
+}
 
 ///|
 priv struct MonomorphicMiddlewareDecl {
@@ -74,10 +81,20 @@ fn middleware_props(
   attr : @attribute.Attribute,
   name : String,
 ) -> Array[@attribute.Prop]? {
-  guard attr.raw.has_prefix("#derive." + name + "(") else {
+  let synonym = match name {
+    "tool_middleware" => "function_middleware"
+    "universal_tool_middleware" => "universal_function_middleware"
+    _ => name
+  }
+  let source_name = if attr.raw.has_prefix("#derive." + synonym + "(") {
+    synonym
+  } else {
+    name
+  }
+  guard attr.raw.has_prefix("#derive." + source_name + "(") else {
     return derive_props(attr, name)
   }
-  let prefix = "#derive." + name
+  let prefix = "#derive." + source_name
   let repaired = rewrite_command_alias_label(attr.raw)
   let reparsed = @attribute.Attribute::new(
     loc=attr.loc,
@@ -137,7 +154,8 @@ fn parse_middleware_metadata(
         } else {
           middleware_fail("Duplicate middleware name on " + owner)
         }
-      Some((Some("tool_alias" | "alias"), value)) => aliases.push(value)
+      Some((Some("tool_alias" | "function_alias" | "alias"), value)) =>
+        aliases.push(value)
       Some((Some("version"), value)) =>
         if version is None {
           version = Some(value)
@@ -777,7 +795,9 @@ fn validate_handler_signature(
     )
   }
   for index in 0..<expected.length() {
-    if actual[index] != expected[index] {
+    if actual[index].0 != expected[index].0 ||
+      canonical_middleware_type(actual[index].1) !=
+      canonical_middleware_type(expected[index].1) {
       middleware_fail(
         "Tool middleware handler '" +
         owner +
@@ -787,7 +807,8 @@ fn validate_handler_signature(
       )
     }
   }
-  if handler_return_type(decl, owner) != expected_handler_return(surface) {
+  if canonical_middleware_type(handler_return_type(decl, owner)) !=
+    canonical_middleware_type(expected_handler_return(surface)) {
     middleware_fail(
       "Tool middleware handler '" +
       owner +
@@ -901,14 +922,15 @@ fn validate_universal_handler(
   if parameter_type is Some(parameter_type) {
     expected.insert(0, ("parameters", parameter_type))
   }
-  if params != expected {
+  if params.map(pair => (pair.0, canonical_middleware_type(pair.1))) !=
+    expected.map(pair => (pair.0, canonical_middleware_type(pair.1))) {
     middleware_fail(
       owner +
       " handler must accept exactly '(invocation : @toolMiddleware.RawToolInvocation, underlying : @toolMiddleware.UnderlyingTool)'",
     )
   }
-  if handler_return_type(decl, decl.name.name) !=
-    expected_universal_return_type() {
+  if canonical_middleware_type(handler_return_type(decl, decl.name.name)) !=
+    canonical_middleware_type(expected_universal_return_type()) {
     middleware_fail(
       owner +
       " handler must return 'Result[@toolMiddleware.RawInvocationResult, @toolMiddleware.ToolInvokeError[@toolMiddleware.RawTypedSchemaValue]]'",
@@ -977,6 +999,7 @@ fn reject_qualified_tool_subtrees_for_middleware(
 }
 
 ///|
+#alias(parse_function_middlewares)
 pub fn parse_tool_middlewares(
   files : Array[(String, String)],
 ) -> Array[ToolMiddlewareInfo] raise ToolMiddlewareParseError {

@@ -1,17 +1,20 @@
 ///|
+#derive(Debug)
 pub suberror ToolParseError {
   ToolParseError(String)
-} derive(Debug)
+}
 
 ///|
+#derive(Debug, Eq)
 pub(all) enum ToolHiddenType {
   Principal
   InputStream
   OutputStream
   ErrorStream
-} derive(Debug, Eq)
+}
 
 ///|
+#derive(Debug, Eq)
 pub(all) enum ToolParamType {
   Public(ParamType)
   LabelledPublic(ParamType)
@@ -20,15 +23,17 @@ pub(all) enum ToolParamType {
   LabelledHidden(ToolHiddenType)
   OptionalHidden(ToolHiddenType)
   LabelledOptionalHidden(ToolHiddenType)
-} derive(Debug, Eq)
+}
 
 ///|
+#derive(Debug, Eq)
 pub(all) struct ToolExample {
   body : String
   title : String?
-} derive(Debug, Eq)
+}
 
 ///|
+#derive(Debug, Eq)
 pub(all) struct ToolArgInfo {
   source_param : String
   name : String?
@@ -61,9 +66,10 @@ pub(all) struct ToolArgInfo {
   doc : String?
   description : String?
   value_name : String?
-} derive(Debug, Eq)
+}
 
 ///|
+#derive(Debug, Eq)
 pub(all) struct ToolConstraintInfo {
   kind : String
   refs : Array[String]
@@ -74,18 +80,20 @@ pub(all) struct ToolConstraintInfo {
   lhs_value_is : Array[String]
   rhs_value_is : Array[String]
   value_is : Array[String]
-} derive(Debug, Eq)
+}
 
 ///|
+#derive(Debug, Eq)
 pub(all) struct ToolResultInfo {
   formatters : Array[String]
   formatter_docs : Array[(String, String)]
   defaults : Array[String]
   doc : String?
   description : String?
-} derive(Debug, Eq)
+}
 
 ///|
+#derive(Debug, Eq)
 pub(all) struct ToolErrorCaseInfo {
   name : String
   payload : VariantPayload
@@ -95,9 +103,10 @@ pub(all) struct ToolErrorCaseInfo {
   exit_code : String?
   description : String
   examples : Array[ToolExample]
-} derive(Debug, Eq)
+}
 
 ///|
+#derive(Debug, Eq)
 pub(all) struct ToolCommandInfo {
   source_name : String
   name : String
@@ -119,9 +128,10 @@ pub(all) struct ToolCommandInfo {
   examples : Array[ToolExample]
   description : String
   is_root : Bool
-} derive(Debug, Eq)
+}
 
 ///|
+#derive(Debug, Eq)
 pub(all) struct ToolInfo {
   source_name : String
   name : String
@@ -131,8 +141,8 @@ pub(all) struct ToolInfo {
   description : String
   examples : Array[ToolExample]
   commands : Array[ToolCommandInfo]
-  mut root_command : Int?
-} derive(Debug, Eq)
+  mut root_command : Int32?
+}
 
 ///|
 pub fn ToolInfo::wire_name(self : Self) -> String {
@@ -342,10 +352,24 @@ fn derive_props(
   name : String,
 ) -> Array[@attribute.Prop]? {
   match attr.parsed {
-    Some(Ident({ qual: Some("derive"), name: n, })) if n == name => Some([])
-    Some(Apply({ qual: Some("derive"), name: n, }, props)) if n == name =>
-      Some(props.to_array())
+    Some(Ident({ qual: Some("derive"), name: n, })) if canonical_derive_name(n) ==
+      name => Some([])
+    Some(Apply({ qual: Some("derive"), name: n, }, props)) if canonical_derive_name(
+        n,
+      ) ==
+      name => Some(props.to_array())
     _ => None
+  }
+}
+
+///|
+fn canonical_derive_name(name : String) -> String {
+  match name {
+    "actor" => "agent"
+    "function" => "tool"
+    "function_middleware" => "tool_middleware"
+    "universal_function_middleware" => "universal_tool_middleware"
+    _ => name
   }
 }
 
@@ -387,7 +411,11 @@ fn rewrite_command_alias_label(raw : String) -> String {
       chars[i + 2] == 'i' &&
       chars[i + 3] == 'a' &&
       chars[i + 4] == 's'
-    if is_alias {
+    if is_alias &&
+      (
+        i == 0 ||
+        !(chars[i - 1] is ('a'..<='z' | 'A'..<='Z' | '0'..<='9' | '_'))
+      ) {
       let mut next = i + 5
       while next < chars.length() && attribute_space(chars[next]) {
         next = next + 1
@@ -420,10 +448,14 @@ fn command_props(attr : @attribute.Attribute) -> Array[@attribute.Prop]? {
 
 ///|
 fn tool_props(attr : @attribute.Attribute) -> Array[@attribute.Prop]? {
-  guard attr.raw.has_prefix("#derive.tool(") else {
+  let prefix = if attr.raw.has_prefix("#derive.function(") {
+    "#derive.function"
+  } else {
+    "#derive.tool"
+  }
+  guard attr.raw.has_prefix(prefix + "(") else {
     return derive_props(attr, "tool")
   }
-  let prefix = "#derive.tool"
   let repaired = rewrite_command_alias_label(attr.raw)
   let reparsed = @attribute.Attribute::new(
     loc=attr.loc,
@@ -557,7 +589,7 @@ fn[T] set_once(
 }
 
 ///|
-fn hex_digit_value(ch : Char) -> Int? {
+fn hex_digit_value(ch : Char) -> Int32? {
   if ch >= '0' && ch <= '9' {
     Some(ch.to_int() - '0'.to_int())
   } else if ch >= 'a' && ch <= 'f' {
@@ -677,7 +709,7 @@ fn parse_arg(
           "scope" => set_once(scope, v, k)
           "kind" => set_once(kind, v, k)
           "short" => set_once(short, parse_tool_char(v, k, owner), k)
-          "alias" | "tool_alias" => aliases.push(v)
+          "alias" | "tool_alias" | "function_alias" => aliases.push(v)
           "env" => set_once(env, v, k)
           "repeatable" => set_once(repeatable, v, k)
           "delim" => set_once(delim, parse_tool_char(v, k, owner), k)
@@ -905,14 +937,21 @@ fn tool_type(ty : @syntax.Type) -> ParamType raise ToolParseError {
 fn hidden_or_public(ty : @syntax.Type) -> ToolParamType raise ToolParseError {
   let pt = tool_type(ty)
   match pt {
-    Simple("@common.Principal" | "@agentCommon.Principal" | "@tool.Principal") =>
-      Hidden(Principal)
-    Simple("@tool.ProviderOutput") => Hidden(OutputStream)
+    Simple(
+      "@common.Principal"
+      | "@agentCommon.Principal"
+      | "@actorCommon.Principal"
+      | "@tool.Principal"
+      | "@function.Principal",
+    ) => Hidden(Principal)
+    Simple("@tool.ProviderOutput" | "@function.ProviderOutput") =>
+      Hidden(OutputStream)
     Parameterized("@asyncCore.Stream" | "Stream", [_]) => Hidden(InputStream)
     Parameterized("@asyncCore.Sink" | "Sink", [_]) => Hidden(OutputStream)
     Optional(inner) =>
       match inner {
-        Simple("@tool.ProviderOutput") => OptionalHidden(OutputStream)
+        Simple("@tool.ProviderOutput" | "@function.ProviderOutput") =>
+          OptionalHidden(OutputStream)
         Parameterized("@asyncCore.Stream" | "Stream", [_]) =>
           OptionalHidden(InputStream)
         Parameterized("@asyncCore.Sink" | "Sink", [_]) =>
@@ -1223,7 +1262,8 @@ fn parse_command(
         for p in props {
           match prop_string(p) {
             Some((Some("name"), v)) => set_once(name_override, v, "name")
-            Some((Some("alias" | "tool_alias"), v)) => aliases.push(v)
+            Some((Some("alias" | "tool_alias" | "function_alias"), v)) =>
+              aliases.push(v)
             Some((Some("subtree"), v)) => set_once(subtree, v, "subtree")
             _ =>
               match prop_bool(p) {
@@ -1464,6 +1504,7 @@ fn parse_command(
 }
 
 ///|
+#alias(parse_functions)
 pub fn parse_tools(
   files : Array[(String, String)],
 ) -> Array[ToolInfo] raise ToolParseError {
@@ -1491,7 +1532,7 @@ pub fn parse_tools(
     validate_unsupported_tool_annotations(impl_)
   }
   let result : Array[ToolInfo] = []
-  let by_source : Map[String, Int] = Map([])
+  let by_source : Map[String, Int32] = Map([])
   let by_wire : Map[String, String] = Map([])
   for item in impls {
     match item {
@@ -1546,8 +1587,8 @@ pub fn parse_tools(
                     } else {
                       tool_fail("Duplicate tool version")
                     }
-                  (Some((Some("alias" | "tool_alias"), v)), _) =>
-                    aliases.push(v)
+                  (Some((Some("alias" | "tool_alias" | "function_alias"), v)), _
+                  ) => aliases.push(v)
                   (_, Some(("requires_filesystem", value))) =>
                     requires_filesystem = value
                   _ =>
@@ -1619,7 +1660,7 @@ pub fn parse_tools(
                 | "command"
                 | "result"
                 | "example",
-              )
+              ),
             ) =>
               if owner.flat_map(owner => by_source.get(owner)) is None ||
                 !(fun_decl.vis is Pub(..)) {

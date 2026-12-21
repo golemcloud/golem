@@ -6,7 +6,7 @@ inputs:
     default: '0.4.16'
   moonbit-version:
     description: 'MoonBit compiler and core version'
-    default: '0.10.11+6ff76a5f9'
+    default: '1.0.0-rc1+3c0520448'
 runs:
   using: 'composite'
   steps:

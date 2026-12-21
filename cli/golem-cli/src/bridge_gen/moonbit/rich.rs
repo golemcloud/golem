@@ -241,7 +241,8 @@ impl Specs {
 }
 
 fn write_marker(writer: &mut MoonBitWriter, name: &str) {
-    writer.line(format!("pub(all) struct {name} {{}} derive(Debug, Eq)"));
+    writer.line("#derive(Debug, Eq)");
+    writer.line(format!("pub(all) struct {name} {{}}"));
     writer.blank();
 }
 

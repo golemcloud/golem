@@ -34,8 +34,9 @@ pub(open) trait AllowedMimeTypes {
 
 ///|
 /// Language restriction that allows every language code.
+#derive(Debug, Eq)
 #warnings("-struct_never_constructed")
-pub(all) struct AnyLanguage {} derive(Debug, Eq)
+pub(all) struct AnyLanguage {}
 
 ///|
 pub impl AllowedLanguages for AnyLanguage with fn languages() {
@@ -44,8 +45,9 @@ pub impl AllowedLanguages for AnyLanguage with fn languages() {
 
 ///|
 /// MIME type restriction that allows every MIME type.
+#derive(Debug, Eq)
 #warnings("-struct_never_constructed")
-pub(all) struct AnyMimeType {} derive(Debug, Eq)
+pub(all) struct AnyMimeType {}
 
 ///|
 pub impl AllowedMimeTypes for AnyMimeType with fn mime_types() {
@@ -150,11 +152,11 @@ pub fn[M] UnstructuredBinary::url(url : String) -> UnstructuredBinary[M] {
 
 ///|
 /// Case index of the `inline` alternative of an unstructured wrapper.
-let unstructured_inline_case : UInt = 0
+let unstructured_inline_case : UInt32 = 0
 
 ///|
 /// Case index of the `url` alternative of an unstructured wrapper.
-let unstructured_url_case : UInt = 1
+let unstructured_url_case : UInt32 = 1
 
 ///|
 fn role_metadata(role : @types.Role) -> @types.MetadataEnvelope {
@@ -385,7 +387,7 @@ fn append_unstructured_wire_type(
   encoder : WireTypeEncoder,
   inline : @types.SchemaTypeBody,
   role : @types.Role,
-) -> Int {
+) -> Int32 {
   let inline = encoder.push(inline)
   let url = encoder.push(@types.UrlType(default_url_restrictions()))
   encoder.push_with_metadata(
@@ -404,9 +406,9 @@ fn append_unstructured_wire_type(
 ///|
 fn append_unstructured_wire_value(
   encoder : WireEncoder,
-  case : UInt,
+  case : UInt32,
   payload : @types.SchemaValueNode,
-) -> Int {
+) -> Int32 {
   let payload = encoder.push(payload)
   encoder.push(@types.VariantValue({ case, payload: Some(payload), }))
 }

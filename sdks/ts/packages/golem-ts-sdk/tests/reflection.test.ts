@@ -282,6 +282,9 @@ describe('agent reflection', () => {
     const before = vi.mocked(hostGetAgentType).mock.calls.length;
     const agentId = new ParsedAgentId('ReflectedEcho(one)');
     const client = agentId.dynamicClient();
+    expect(client.actorId).toBe(client.agentId);
+    expect(Object.keys(client)).not.toContain('actorId');
+    expect({ ...client }).not.toHaveProperty('actorId');
     const rpc = vi.mocked(WasmRpc.create).mock.results.at(-1)!.value;
     rpc.asyncInvokeAndAwait.mockReturnValue({
       metadata: { agentId: 'ReflectedEcho(one)', idempotencyKey: 'key' },
@@ -319,6 +322,28 @@ describe('agent reflection', () => {
 
     expect(client).not.toHaveProperty('agentId');
     expect(client.method('echo').definition.name).toBe('echo');
+  });
+
+  it('keeps durable phantom aliases out of enumeration and serialization', () => {
+    vi.mocked(hostGetAgentType).mockReturnValueOnce(registeredType());
+    const reflected = getAgentType('ReflectedEcho')!;
+    for (const phantom of [
+      reflected.client.newPhantom({ id: 'one' }),
+      reflected.client.newPhantomValue(v.record([v.string('one')])),
+    ]) {
+      if (!('client' in phantom)) throw new Error('expected a durable phantom');
+      expect(phantom.actorId).toBe(phantom.agentId);
+      expect(Object.getOwnPropertyDescriptor(phantom, 'actorId')?.enumerable).toBe(false);
+      expect(Object.keys(phantom)).toEqual(['agentId', 'phantomId', 'client']);
+      expect({ ...phantom }).not.toHaveProperty('actorId');
+      expect(
+        JSON.parse(
+          JSON.stringify(phantom, (key, value) =>
+            key === 'client' ? undefined : typeof value === 'bigint' ? value.toString() : value,
+          ),
+        ),
+      ).not.toHaveProperty('actorId');
+    }
   });
 
   it('validates reflected config before creating clients in both JSON and value styles', () => {

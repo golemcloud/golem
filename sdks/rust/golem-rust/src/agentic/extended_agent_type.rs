@@ -54,6 +54,14 @@ pub struct ExtendedAgentConfigDeclaration {
 }
 
 impl ExtendedAgentType {
+    pub fn from_actor_type(actor: AgentType) -> Result<Self, crate::schema::wit::DecodeError> {
+        Self::from_agent_type(actor)
+    }
+
+    pub fn to_actor_type(&self) -> AgentType {
+        self.to_agent_type()
+    }
+
     pub fn from_agent_type(agent: AgentType) -> Result<Self, crate::schema::wit::DecodeError> {
         let decoder = crate::schema::wit::GraphDecoder::new(&agent.schema)?;
         let defs = decoder.decode_defs()?;
@@ -204,6 +212,14 @@ pub struct EnrichedAgentMethod {
 }
 
 impl EnrichedAgentMethod {
+    pub fn to_actor_method(
+        &self,
+        input_schema: InputSchema,
+        output_schema: OutputSchema,
+    ) -> AgentMethod {
+        self.to_agent_method(input_schema, output_schema)
+    }
+
     pub fn to_agent_method(
         &self,
         input_schema: InputSchema,
@@ -230,6 +246,10 @@ pub struct ExtendedAgentConstructor {
 }
 
 impl ExtendedAgentConstructor {
+    pub fn to_actor_constructor(&self, input_schema: InputSchema) -> AgentConstructor {
+        self.to_agent_constructor(input_schema)
+    }
+
     pub fn to_agent_constructor(&self, input_schema: InputSchema) -> AgentConstructor {
         AgentConstructor {
             name: self.name.clone(),

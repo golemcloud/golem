@@ -179,6 +179,13 @@ defineAgent({
     },
     load(bytes, ctx) {
       separationRestoreCount += 1;
+      expect(ctx.actorId).toBe(ctx.agentId);
+      expect(Object.getOwnPropertyDescriptor(ctx, 'actorId')?.enumerable).toBe(false);
+      expect(Object.keys(ctx)).toEqual(['id', 'agentId', 'principal', 'phantomId', 'config']);
+      expect({ ...ctx }).not.toHaveProperty('actorId');
+      expect(
+        JSON.parse(JSON.stringify(ctx, (key, value) => (key === 'config' ? undefined : value))),
+      ).not.toHaveProperty('actorId');
       restoredPrincipal = ctx.principal;
       restoredId = ctx.id;
       restoredAgentId = ctx.agentId;

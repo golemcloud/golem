@@ -6,6 +6,6 @@ import {
   "golemcloud/golem_sdk/schema_model" @model,
 }
 
-warnings = "-44"
+warnings = "-44-deprecated_syntax"
 
 supported_targets = "+wasm"

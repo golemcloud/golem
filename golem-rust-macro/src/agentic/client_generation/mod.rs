@@ -96,6 +96,9 @@ pub fn get_remote_client_for_type(
     let with_scope_card_ident = method_names.fresh_ident("with_scope_card");
     let set_default_scope_card_ident = method_names.fresh_ident("set_default_scope_card");
     let clear_default_scope_card_ident = method_names.fresh_ident("clear_default_scope_card");
+    let get_actor_id_accessor_ident =
+        agent_is_durable.then(|| method_names.fresh_ident("get_actor_id"));
+    let actor_id_helper_ident = method_names.fresh_ident("actor_id");
     let constructor_param_idents = constructor_data_value_param_idents
         .iter()
         .chain(constructor_agent_config_param_idents)
@@ -380,6 +383,7 @@ pub fn get_remote_client_for_type(
         quote! {
             pub fn #phantom_id_accessor_ident(&self) -> Option<golem_rust::Uuid> { self.phantom_id }
             pub fn #get_agent_id_accessor_ident(&self) -> String { self.agent_id.clone() }
+            pub fn #get_actor_id_accessor_ident(&self) -> String { self.#get_agent_id_accessor_ident() }
         }
     });
     let create_bound_transport = if construction_fallible {
@@ -440,6 +444,12 @@ pub fn get_remote_client_for_type(
         ) -> Result<golem_rust::ParsedAgentId, golem_rust::GolemReflectError> {
             let constructor = #agent_id_body;
             golem_rust::ParsedAgentId::from_value(#type_name, constructor, #phantom_id_param_ident)
+        }
+        pub fn #actor_id_helper_ident(
+            #(#constructor_data_value_param_defs,)*
+            #phantom_id_param_ident: Option<golem_rust::Uuid>,
+        ) -> Result<golem_rust::ParsedAgentId, golem_rust::GolemReflectError> {
+            Self::#agent_id_helper_ident(#(#constructor_data_value_param_idents,)* #phantom_id_param_ident)
         }
     });
     quote! {

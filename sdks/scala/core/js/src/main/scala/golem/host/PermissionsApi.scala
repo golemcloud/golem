@@ -232,6 +232,10 @@ object PermissionsApi {
     final case class App(appId: UUID)                       extends Holder
     final case class Agent(agentId: HostApi.AgentIdLiteral) extends Holder
 
+    type Actor = Agent
+    val Actor: Agent.type                                                       = Agent
+    def actor(componentId: HostApi.ComponentIdLiteral, actorId: String): Holder = agent(componentId, actorId)
+
     /** An agent holder from a component id and an agent id string. */
     def agent(componentId: HostApi.ComponentIdLiteral, agentId: String): Holder =
       Agent(JsAgentId(componentId, agentId))

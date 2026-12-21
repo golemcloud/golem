@@ -27,6 +27,11 @@ final case class WireCustomToolError(name: String, payload: WitTypedSchemaValue)
 
 sealed trait WireToolRpcFailure extends Product with Serializable
 object WireToolRpcFailure {
+  type RemoteFunctionError = RemoteToolError
+  val RemoteFunctionError: RemoteToolError.type = RemoteToolError
+  type InvalidRemoteFunctionError = InvalidRemoteToolError
+  val InvalidRemoteFunctionError: InvalidRemoteToolError.type = InvalidRemoteToolError
+
   final case class ProtocolError(message: String)              extends WireToolRpcFailure
   final case class Denied(message: String)                     extends WireToolRpcFailure
   final case class NotFound(message: String)                   extends WireToolRpcFailure

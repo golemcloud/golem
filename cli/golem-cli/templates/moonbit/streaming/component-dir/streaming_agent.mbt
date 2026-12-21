@@ -5,7 +5,7 @@
 struct StreamingAgent {
   name : String
   external_auth : @config.Secret[String]
-  mut cancelled_producers : UInt
+  mut cancelled_producers : UInt32
 }
 
 ///|
@@ -25,8 +25,8 @@ fn StreamingAgent::new(
 ///|
 fn StreamingAgent::stream(
   self : Self,
-  values : Array[UInt],
-) -> @schema.AgentStream[UInt] {
+  values : Array[UInt32],
+) -> @schema.AgentStream[UInt32] {
   @schema.AgentStream::produce(async fn(writer) {
     if writer.write_all(values) is @schema.PeerDropped {
       // A rejected write is how the producer observes an early reader drop.
@@ -39,10 +39,10 @@ fn StreamingAgent::stream(
 /// Consumes values until the producer closes the input stream normally.
 pub async fn StreamingAgent::sum(
   self : Self,
-  input : @schema.AgentStream[UInt],
-) -> UInt {
+  input : @schema.AgentStream[UInt32],
+) -> UInt32 {
   defer input.drop()
-  let mut total : UInt = 0
+  let mut total : UInt32 = 0
   for ;; {
     match input.read() {
       Some(value) => total += value
@@ -53,7 +53,7 @@ pub async fn StreamingAgent::sum(
 
 ///|
 /// Produces three values and then closes normally.
-pub fn StreamingAgent::produce(self : Self) -> @schema.AgentStream[UInt] {
+pub fn StreamingAgent::produce(self : Self) -> @schema.AgentStream[UInt32] {
   self.stream([1, 2, 3])
 }
 
@@ -62,7 +62,7 @@ pub fn StreamingAgent::produce(self : Self) -> @schema.AgentStream[UInt] {
 pub fn StreamingAgent::transform(
   self : Self,
   prefix : String,
-  input : @schema.AgentStream[UInt],
+  input : @schema.AgentStream[UInt32],
 ) -> @schema.AgentStream[String] {
   @schema.AgentStream::produce(
     async fn(writer) {
@@ -86,7 +86,7 @@ pub fn StreamingAgent::transform(
 /// Returns a stream of streams.
 pub fn StreamingAgent::nested(
   self : Self,
-) -> @schema.AgentStream[@schema.AgentStream[UInt]] {
+) -> @schema.AgentStream[@schema.AgentStream[UInt32]] {
   @schema.AgentStream::produce(async fn(writer) {
     if writer.write_all([self.stream([10, 20]), self.stream([30, 40])])
       is @schema.PeerDropped {
@@ -99,8 +99,8 @@ pub fn StreamingAgent::nested(
 /// Keeps recoverable producer failures local to individual stream items.
 pub fn StreamingAgent::recoverable(
   self : Self,
-) -> @schema.AgentStream[Result[UInt, String]] {
-  let values : Array[Result[UInt, String]] = [
+) -> @schema.AgentStream[Result[UInt32, String]] {
+  let values : Array[Result[UInt32, String]] = [
     Result::Ok(1),
     Result::Err("this item could not be produced"),
     Result::Ok(2),
@@ -193,9 +193,4 @@ pub async fn StreamingAgent::read_external(
       None => return values
     }
   }
-}
-
-///|
-fn main {
-
 }

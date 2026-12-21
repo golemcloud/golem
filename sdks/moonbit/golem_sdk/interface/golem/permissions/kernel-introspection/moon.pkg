@@ -2,6 +2,6 @@ import {
   "golemcloud/golem_sdk/interface/golem/permissions/types",
 }
 
-warnings = "-44"
+warnings = "-44-deprecated_syntax-result_error_return"
 
 supported_targets = "+wasm"

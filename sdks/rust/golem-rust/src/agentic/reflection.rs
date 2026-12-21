@@ -14,6 +14,38 @@
 
 //! Runtime agent reflection and schema-free invocation.
 
+pub use self::{
+    AgentClientDefinitionBuilder as ActorClientDefinitionBuilder,
+    AgentClientMethodDefinition as ActorClientMethodDefinition,
+    AgentConfigValue as ActorConfigValue, AgentMethod as ActorMethod, AgentMode as ActorMode,
+    AgentType as ActorType, DurableAgentClient as DurableActorClient,
+    DynamicAgentClient as DynamicActorClient, DynamicAgentMethod as DynamicActorMethod,
+    DynamicToolClient as DynamicFunctionClient, EphemeralAgentClient as EphemeralActorClient,
+    FullAgentClient as FullActorClient, FullAgentClientDefinition as FullActorClientDefinition,
+    MethodOnlyAgentClient as MethodOnlyActorClient,
+    MethodOnlyAgentClientDefinition as MethodOnlyActorClientDefinition,
+    NoAgentClientConfig as NoActorClientConfig, ParsedAgentId as ParsedActorId,
+    ParsedAgentIdParts as ParsedActorIdParts, ReflectedAgentClient as ReflectedActorClient,
+    ReflectedAgentClientFactory as ReflectedActorClientFactory,
+    ReflectedAgentMethod as ReflectedActorMethod, ReflectedToolClient as ReflectedFunctionClient,
+    ReflectedToolCustomError as ReflectedFunctionCustomError, RemoteAgentError as RemoteActorError,
+    ToolArgument as FunctionArgument, ToolArgumentKind as FunctionArgumentKind,
+    ToolClientCommandDefinition as FunctionClientCommandDefinition,
+    ToolClientDefinition as FunctionClientDefinition,
+    ToolClientDefinitionBuilder as FunctionClientDefinitionBuilder, ToolCommand as FunctionCommand,
+    ToolNode as FunctionNode, ToolReflectionError as FunctionReflectionError,
+    ToolType as FunctionType, TypedAgentClient as TypedActorClient,
+    TypedAgentMethod as TypedActorMethod, TypedToolClient as TypedFunctionClient,
+    TypedToolCommand as TypedFunctionCommand, TypedUnitToolCommand as TypedUnitFunctionCommand,
+    UnselectedAgentClient as UnselectedActorClient,
+    agent_error_to_reflect as actor_error_to_reflect,
+    agentic_agent_error_to_reflect as actor_actor_error_to_reflect,
+    agentic_rpc_error_to_reflect as actor_rpc_error_to_reflect, get_agent_type as get_actor_type,
+    get_agent_type_for as get_actor_type_for, get_all_agent_types as get_all_actor_types,
+    get_all_tool_types as get_all_function_types, get_tool_type as get_function_type,
+    make_agent_id_value as make_actor_id_value,
+};
+
 pub use super::tool_reflection::{
     DynamicToolClient, ReflectedToolClient, ReflectedToolCustomError, ToolArgument,
     ToolArgumentKind, ToolClientCommandDefinition, ToolClientDefinition,
@@ -323,6 +355,10 @@ pub struct AgentMethod {
 }
 
 impl AgentMethod {
+    pub fn actor_type_name(&self) -> &str {
+        self.agent_type_name()
+    }
+
     pub fn name(&self) -> &str {
         &self.raw.name
     }
@@ -574,6 +610,23 @@ impl AgentType {
     ) -> Result<ParsedAgentId, GolemReflectError> {
         self.constructor_input.validate_value(&constructor)?;
         make_agent_id_value(self.name(), constructor, phantom_id)
+    }
+
+    pub fn actor_id_value(
+        &self,
+        constructor: SchemaValue,
+        phantom_id: Option<Uuid>,
+    ) -> Result<ParsedAgentId, GolemReflectError> {
+        self.agent_id_value(constructor, phantom_id)
+    }
+
+    #[cfg(feature = "json")]
+    pub fn actor_id_json(
+        &self,
+        constructor: &serde_json::Value,
+        phantom_id: Option<Uuid>,
+    ) -> Result<ParsedAgentId, GolemReflectError> {
+        self.agent_id_json(constructor, phantom_id)
     }
 
     #[cfg(feature = "json")]
@@ -984,6 +1037,10 @@ impl std::fmt::Debug for ReflectedAgentClient {
 }
 
 impl ReflectedAgentClient {
+    pub fn actor_id(&self) -> Option<&ParsedAgentId> {
+        self.agent_id()
+    }
+
     pub fn agent_id(&self) -> Option<&ParsedAgentId> {
         self.reusable_identity.as_ref()
     }
@@ -1295,6 +1352,14 @@ pub struct DynamicAgentClient {
 }
 
 impl DynamicAgentClient {
+    pub fn from_actor_id(actor_id: &ParsedAgentId) -> Result<Self, GolemReflectError> {
+        Self::from_agent_id(actor_id)
+    }
+
+    pub fn actor_id(&self) -> &ParsedAgentId {
+        self.agent_id()
+    }
+
     pub fn from_agent_id(agent_id: &ParsedAgentId) -> Result<Self, GolemReflectError> {
         let parts = agent_id.parts()?;
         let transport = RpcTransport::create(
@@ -2827,6 +2892,14 @@ impl<Id, Config, Mode> FullAgentClientDefinition<Id, Config, Mode>
 where
     Id: crate::IntoSchema,
 {
+    pub fn actor_id(
+        &self,
+        constructor: &Id,
+        phantom_id: Option<Uuid>,
+    ) -> Result<ParsedAgentId, GolemReflectError> {
+        self.agent_id(constructor, phantom_id)
+    }
+
     pub fn agent_id(
         &self,
         constructor: &Id,
@@ -3047,6 +3120,10 @@ pub struct TypedAgentClient {
 }
 
 impl TypedAgentClient {
+    pub fn actor_id(&self) -> Option<&ParsedAgentId> {
+        self.agent_id()
+    }
+
     pub fn agent_id(&self) -> Option<&ParsedAgentId> {
         self.reusable_identity.as_ref()
     }

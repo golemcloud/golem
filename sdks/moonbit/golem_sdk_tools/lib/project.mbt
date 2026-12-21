@@ -1,16 +1,18 @@
 ///|
 /// Represents a discovered package within a MoonBit project.
+#derive(Debug)
 pub(all) struct PackageInfo {
   rel_path : String
   dir : String
-} derive(Debug)
+}
 
 ///|
 /// Holds the scan results for a single package: its info and source files.
+#derive(Debug)
 pub(all) struct PackageScanResult {
   pkg : PackageInfo
   files : Array[(String, String)]
-} derive(Debug)
+}
 
 ///|
 /// Directories to skip during recursive package discovery.

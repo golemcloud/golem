@@ -28,8 +28,8 @@ In `moon.mod.json`:
 ```json
 {
   "deps": {
-    "moonbitlang/parser": "0.3.18",
-    "moonbitlang/lexer": "0.3.15"
+    "moonbitlang/parser": "0.4.9",
+    "moonbitlang/lexer": "0.4.5"
   }
 }
 ```

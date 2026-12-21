@@ -61,8 +61,8 @@ add. They are hand-formatted with 2-space indentation and are not
 
 ## Prerequisites and versions
 
-- **MoonBit toolchain**: `moon 0.1.20260827 (d0aaa07)`, `moonc
-  v0.10.11+6ff76a5f9 (2026-08-28)`, installed into a private `MOON_HOME` at
+- **MoonBit toolchain**: `moon 0.1.20261126`, `moonc
+  v1.0.0-rc1+3c0520448`, installed into a private `MOON_HOME` at
   `.amp/in/langs/moonbit/moonhome` with the standard installer
   (`curl -fsSL https://cli.moonbitlang.com/install/unix.sh | MOON_HOME=<dir> bash`).
   A recent toolchain is required: the SDK and harness use the `moon.mod` /

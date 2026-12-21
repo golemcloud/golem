@@ -7,6 +7,7 @@ import {
   "golemcloud/golem_sdk/schema",
   "golemcloud/golem_sdk/schema_model",
   "moonbitlang/core/debug",
+  "moonbitlang/core/json",
 }
 
 // Values
@@ -25,6 +26,7 @@ pub fn wallet() -> Array[WalletCard]
 pub fn wallet_version() -> WalletVersionToken
 
 // Errors
+#derive(Eq, @debug.Debug)
 pub(all) suberror PermissionError {
   NotPermitted(String)
   LowerBoundTooBroad(String)
@@ -38,18 +40,19 @@ pub(all) suberror PermissionError {
   InvalidVerb(String)
   InvalidOwner(String)
   InvalidRecipient(String)
-} derive(Eq, @debug.Debug)
+}
 pub fn PermissionError::kind(Self) -> String
 pub fn PermissionError::message(Self) -> String
 pub impl Show for PermissionError
 
 // Types and methods
+#derive(Eq, @debug.Debug)
 pub(all) struct Bounds {
   lower_positive : Array[PatternGrant]
   lower_negative : Array[PatternGrant]
   upper_positive : Array[PatternGrant]
   upper_negative : Array[PatternGrant]
-} derive(Eq, @debug.Debug)
+}
 pub fn Bounds::new(lower_positive? : Array[PatternGrant], lower_negative? : Array[PatternGrant], upper_positive? : Array[PatternGrant], upper_negative? : Array[PatternGrant]) -> Self
 
 pub struct CardId {
@@ -58,41 +61,46 @@ pub struct CardId {
 pub impl Eq for CardId
 pub impl Hash for CardId
 pub impl Show for CardId
-pub impl ToJson for CardId
 pub impl @debug.Debug for CardId
+pub impl @json.ToJson for CardId
 
+#derive(Eq, @debug.Debug)
 pub(all) struct CardView {
   lower_positive : Array[PatternGrant]
   lower_negative : Array[PatternGrant]
   upper_positive : Array[PatternGrant]
   upper_negative : Array[PatternGrant]
-} derive(Eq, @debug.Debug)
+}
 
+#derive(Eq, @debug.Debug)
 pub(all) enum Holder {
   Account(@schema.Uuid)
   App(@schema.Uuid)
   Agent(@types.AgentId)
-} derive(Eq, @debug.Debug)
+}
 
+#derive(Eq, @debug.Debug)
 pub(all) struct KernelModule {
   class_name : String
   verbs : Array[String]
-} derive(Eq, @debug.Debug)
+}
 
+#derive(Eq, @debug.Debug)
 pub struct Lifespan {
   // private fields
-} derive(Eq, @debug.Debug)
+}
 pub fn Lifespan::from_duration(@schema.Duration) -> Self raise PermissionError
 pub fn Lifespan::iso8601(String) -> Self
 pub fn Lifespan::to_iso8601(Self) -> String
 
+#derive(Eq, Hash, @debug.Debug)
 pub(all) struct PatternGrant {
   class : String
   owner : String
   recipient : String
   verb : String
   resource_id : String
-} derive(Eq, Hash, @debug.Debug)
+}
 
 pub struct PermissionCard {
   // private fields
@@ -105,7 +113,7 @@ pub fn PermissionCard::inspect(Self) -> CardView raise PermissionError
 pub fn PermissionCard::install(Self, Holder) -> Unit raise PermissionError
 pub fn PermissionCard::is_moved(Self) -> Bool
 pub fn PermissionCard::parents(Self) -> Array[CardId]
-pub fn PermissionCard::revoke(Self) -> UInt raise PermissionError
+pub fn PermissionCard::revoke(Self) -> UInt32 raise PermissionError
 pub impl @schema.FromSchema for PermissionCard
 pub impl @schema.FromWire for PermissionCard
 pub impl @schema.IntoSchema for PermissionCard
@@ -124,7 +132,7 @@ pub fn PersistentCard::inspect(Self) -> CardView raise PermissionError
 pub fn PersistentCard::install(Self, Holder) -> Unit raise PermissionError
 pub fn PersistentCard::is_moved(Self) -> Bool
 pub fn PersistentCard::parents(Self) -> Array[CardId]
-pub fn PersistentCard::revoke(Self) -> UInt raise PermissionError
+pub fn PersistentCard::revoke(Self) -> UInt32 raise PermissionError
 
 pub struct PolymorphicPermissionCard {
   // private fields
@@ -137,7 +145,7 @@ pub fn PolymorphicPermissionCard::inspect(Self) -> CardView raise PermissionErro
 pub fn PolymorphicPermissionCard::install(Self, Holder) -> Unit raise PermissionError
 pub fn PolymorphicPermissionCard::is_moved(Self) -> Bool
 pub fn PolymorphicPermissionCard::parents(Self) -> Array[CardId]
-pub fn PolymorphicPermissionCard::revoke(Self) -> UInt raise PermissionError
+pub fn PolymorphicPermissionCard::revoke(Self) -> UInt32 raise PermissionError
 pub impl @schema.FromSchema for PolymorphicPermissionCard
 pub impl @schema.FromWire for PolymorphicPermissionCard
 pub impl @schema.IntoSchema for PolymorphicPermissionCard
@@ -154,10 +162,11 @@ pub fn ScopeCard::inspect(Self) -> CardView raise PermissionError
 pub fn ScopeCard::is_moved(Self) -> Bool
 pub fn ScopeCard::parents(Self) -> Array[CardId]
 
+#derive(Compare, Eq, @debug.Debug)
 pub(all) struct Timestamp {
   seconds : Int64
-  nanoseconds : UInt
-} derive(Compare, Eq, @debug.Debug)
+  nanoseconds : UInt32
+}
 
 pub enum WalletCard {
   Concrete(PermissionCard)
@@ -166,10 +175,11 @@ pub enum WalletCard {
 }
 pub fn WalletCard::drop(Self) -> Unit
 
+#derive(Eq, @debug.Debug)
 pub(all) struct WalletVersionToken {
   wallet_id_hash : Bytes
   generation : UInt64
-} derive(Eq, @debug.Debug)
+}
 
 // Type aliases
 

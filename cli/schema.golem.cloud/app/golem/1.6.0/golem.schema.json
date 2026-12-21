@@ -1620,6 +1620,10 @@
           "type": "string",
           "description": "External command to execute"
         },
+        "moonbitArtifact": {
+          "type": "string",
+          "description": "Destination, relative to the command directory, for the single Wasm artifact reported by moon build --output-json. The command must select exactly one Wasm package."
+        },
         "dir": {
           "type": "string",
           "description": "Working directory for the command"
