@@ -17,6 +17,7 @@ pub mod instance_network;
 pub mod ip_name_lookup;
 pub mod network;
 pub mod policy;
+pub(crate) mod recipe;
 pub mod resolved_names;
 pub mod tcp;
 pub mod tcp_create_socket;
@@ -64,6 +65,9 @@ pub(crate) struct SocketEntry {
     /// before a reconstruction has no native future here.
     pub native_connect: bool,
     pub options: TcpSocketOptions,
+    /// The value of each option that the guest set last. Replay sets them again on the native
+    /// socket, so a recreated socket gets them too.
+    pub requested: RequestedSocketOptions,
 }
 
 impl SocketEntry {
@@ -80,6 +84,7 @@ impl SocketEntry {
             bind_pending: false,
             native_connect: false,
             options: TcpSocketOptions::default(),
+            requested: RequestedSocketOptions::default(),
         }
     }
 
@@ -145,6 +150,18 @@ impl SocketEntry {
     ) -> Option<SerializableP3IpSocketAddress> {
         native.filter(|address| expected != Some(address))
     }
+}
+
+/// The option values that the guest set on a socket, each the last one a setter applied.
+#[derive(Clone, Debug, Default, PartialEq, Eq, desert_rust::BinaryCodec)]
+pub(crate) struct RequestedSocketOptions {
+    pub keep_alive_enabled: Option<bool>,
+    pub keep_alive_idle_time: Option<u64>,
+    pub keep_alive_interval: Option<u64>,
+    pub keep_alive_count: Option<u32>,
+    pub hop_limit: Option<u8>,
+    pub receive_buffer_size: Option<u64>,
+    pub send_buffer_size: Option<u64>,
 }
 
 #[derive(Debug, Default)]

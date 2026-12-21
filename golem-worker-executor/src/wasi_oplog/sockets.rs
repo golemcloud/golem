@@ -60,29 +60,9 @@ pub(crate) fn record_stream_error(
 ) -> Result<SerializableTcpStreamError, wasmtime::Error> {
     match error {
         StreamError::Closed => Ok(SerializableTcpStreamError::Closed),
-        StreamError::LastOperationFailed(error) => {
-            let io = error.downcast_ref::<std::io::Error>();
-            let os_error = io.and_then(std::io::Error::raw_os_error);
-            let code = match io {
-                Some(_) if os_error.is_some() => None,
-                Some(io) => Some(SocketErrorCode::from(io)),
-                None => error
-                    .downcast_ref::<SocketErrorCode>()
-                    .copied()
-                    .or_else(|| {
-                        error
-                            .downcast_ref::<wasmtime_wasi::sockets::ErrorCode>()
-                            .map(|code| SocketErrorCode::from(*code))
-                    }),
-            };
-            Ok(SerializableTcpStreamError::LastOperationFailed(
-                SerializableTcpStreamFailure {
-                    os_error,
-                    code: code.map(record_socket_code),
-                    message: error.to_string(),
-                },
-            ))
-        }
+        StreamError::LastOperationFailed(error) => Ok(
+            SerializableTcpStreamError::LastOperationFailed(record_stream_failure(&error)),
+        ),
         StreamError::Trap(error) => Err(error),
     }
 }
@@ -91,15 +71,42 @@ pub(crate) fn replay_stream_error(value: SerializableTcpStreamError) -> StreamEr
     match value {
         SerializableTcpStreamError::Closed => StreamError::Closed,
         SerializableTcpStreamError::LastOperationFailed(failure) => {
-            let error = match (failure.os_error, failure.code) {
-                (Some(errno), _) => wasmtime::Error::from(std::io::Error::from_raw_os_error(errno)),
-                (None, Some(code)) => {
-                    wasmtime::Error::from(io_error(replay_socket_code(code), failure.message))
-                }
-                (None, None) => wasmtime::Error::msg(failure.message),
-            };
-            StreamError::LastOperationFailed(error)
+            StreamError::LastOperationFailed(replay_stream_failure(failure))
         }
+    }
+}
+
+/// The recorded form of the error of a failed P2 TCP stream operation.
+pub(crate) fn record_stream_failure(error: &wasmtime::Error) -> SerializableTcpStreamFailure {
+    let io = error.downcast_ref::<std::io::Error>();
+    let os_error = io.and_then(std::io::Error::raw_os_error);
+    let code = match io {
+        Some(_) if os_error.is_some() => None,
+        Some(io) => Some(SocketErrorCode::from(io)),
+        None => error
+            .downcast_ref::<SocketErrorCode>()
+            .copied()
+            .or_else(|| {
+                error
+                    .downcast_ref::<wasmtime_wasi::sockets::ErrorCode>()
+                    .map(|code| SocketErrorCode::from(*code))
+            }),
+    };
+    SerializableTcpStreamFailure {
+        os_error,
+        code: code.map(record_socket_code),
+        message: error.to_string(),
+    }
+}
+
+/// The error that a failed P2 TCP stream operation fails with when it is replayed.
+pub(crate) fn replay_stream_failure(failure: SerializableTcpStreamFailure) -> wasmtime::Error {
+    match (failure.os_error, failure.code) {
+        (Some(errno), _) => wasmtime::Error::from(std::io::Error::from_raw_os_error(errno)),
+        (None, Some(code)) => {
+            wasmtime::Error::from(io_error(replay_socket_code(code), failure.message))
+        }
+        (None, None) => wasmtime::Error::msg(failure.message),
     }
 }
 

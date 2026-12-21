@@ -24,6 +24,7 @@ use wasmtime_wasi::{InputStream, OutputStream, Pollable, StreamError, StreamResu
 pub mod error;
 pub(crate) mod native_wait;
 pub mod poll;
+pub(crate) mod recipe;
 pub mod streams;
 mod tcp_streams;
 
