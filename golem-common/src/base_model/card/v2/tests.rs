@@ -15,6 +15,7 @@
 use super::*;
 use crate::base_model::authority::AgentVerb;
 use crate::base_model::caller::Pair;
+use crate::base_model::entity::{AgentEntity, EntityInvocationRef};
 use crate::base_model::{AgentFingerprint, AgentId, InvocationId, OplogIndex};
 use goldenfile::Mint;
 use std::io::Write;
@@ -601,11 +602,11 @@ fn card_records_keep_metadata_outside_grant_text() {
         issuance: 3,
         creator: Some(Pair::new("issuer", "creator")),
         creating_instance: Some(InvocationRef::Entity(
-            crate::base_model::entity::EntityInvocationRef::new(
+            EntityInvocationRef::new(
                 crate::base_model::environment::EnvironmentId(Uuid::from_u128(11)),
                 agent_id,
                 fingerprint,
-                crate::base_model::entity::AgentEntity::ToolMiddleware("audit".try_into().unwrap()),
+                AgentEntity::ToolMiddleware("audit".try_into().unwrap()),
                 OplogIndex::from_u64(41),
             )
             .unwrap(),
@@ -1148,23 +1149,23 @@ fn grants_from_new_decode_or_new_refuses() {
     }
 }
 
-fn tool(name: &str) -> crate::base_model::entity::AgentEntity {
-    crate::base_model::entity::AgentEntity::Tool(name.try_into().unwrap())
+fn tool(name: &str) -> AgentEntity {
+    AgentEntity::Tool(name.try_into().unwrap())
 }
 
-fn middleware(name: &str) -> crate::base_model::entity::AgentEntity {
-    crate::base_model::entity::AgentEntity::ToolMiddleware(name.try_into().unwrap())
+fn middleware(name: &str) -> AgentEntity {
+    AgentEntity::ToolMiddleware(name.try_into().unwrap())
 }
 
 fn entity_invocation(
     environment_id: crate::base_model::environment::EnvironmentId,
     agent_id: AgentId,
     fingerprint: AgentFingerprint,
-    entity: crate::base_model::entity::AgentEntity,
+    entity: AgentEntity,
     start: u64,
 ) -> InvocationRef {
     InvocationRef::Entity(
-        crate::base_model::entity::EntityInvocationRef::new(
+        EntityInvocationRef::new(
             environment_id,
             agent_id,
             fingerprint,
@@ -1177,7 +1178,6 @@ fn entity_invocation(
 
 #[test]
 fn entity_invocation_refs_refuse_a_zero_start_index() {
-    use crate::base_model::entity::{AgentEntity, EntityInvocationRef};
     use crate::base_model::environment::EnvironmentId;
     let environment_id = EnvironmentId(Uuid::from_u128(11));
     let agent_id = AgentId::from_parts(7, 19);
