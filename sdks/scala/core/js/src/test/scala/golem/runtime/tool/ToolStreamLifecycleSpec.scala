@@ -62,8 +62,11 @@ object ToolStreamLifecycleSpec extends ZIOSpecDefault {
     var returns               = 0
     var pulls                 = 0
     private val done          = js.Dynamic.literal("done" -> true, "value" -> 0)
+    var released              = false
     private val returned      = Promise[Unit]()
-    def releaseReturn(): Unit = returned.success(())
+    private val entered       = Promise[Unit]()
+    val returnEntered         = entered.future
+    def releaseReturn(): Unit = { released = true; returned.success(()) }
     private val iterator      = js.Dynamic.literal(
       "next" -> (((() => {
         pulls += 1
@@ -77,6 +80,7 @@ object ToolStreamLifecycleSpec extends ZIOSpecDefault {
       }): js.Function0[js.Promise[js.Dynamic]])),
       "return" -> (((() => {
         returns += 1
+        entered.trySuccess(())
         golem.FutureInterop.toPromise(returned.future.map(_ => done)(golem.concurrent.Implicits.global))
       }): js.Function0[js.Promise[js.Dynamic]]))
     )
@@ -130,15 +134,18 @@ object ToolStreamLifecycleSpec extends ZIOSpecDefault {
         val fixture = new FailingStreamFixture
         val input   = new JsToolInputStream(fixture.stream.asInstanceOf[ToolHostApi.RawByteStream])
         val read    = input.stream.startAsync.toFuture.flatMap(_.read[Any](()).toFuture)
+        // Whether return() had resolved when the read completed: the failure must wait for it.
+        val completedAfterReturn = read.transform(_ => scala.util.Success(fixture.released))
         for {
-          _              <- ZIO.yieldNow.repeatN(20)
-          pendingOnReturn = !read.isCompleted
-          returnsBefore   = fixture.returns
-          _              <- ZIO.succeed(fixture.releaseReturn())
-          outcome        <- ZIO.fromFuture(_ => read).either
-          _              <- ZIO.fromFuture(_ => input.close())
+          _ <-
+            ZIO.fromFuture(_ => Future.firstCompletedOf(Seq(fixture.returnEntered, completedAfterReturn.map(_ => ()))))
+          returnsBefore = fixture.returns
+          _            <- ZIO.succeed(fixture.releaseReturn())
+          outcome      <- ZIO.fromFuture(_ => read).either
+          afterReturn  <- ZIO.fromFuture(_ => completedAfterReturn)
+          _            <- ZIO.fromFuture(_ => input.close())
         } yield assertTrue(
-          pendingOnReturn,
+          afterReturn,
           returnsBefore == 1,
           outcome.left.exists {
             case error: StreamError => error.value == ByteStreamFailure.Failed("boom")

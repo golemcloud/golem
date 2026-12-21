@@ -36,7 +36,7 @@ use golem_common::model::oplog::{
 use golem_common::schema::FromSchema;
 use golem_test_framework::dsl::{SETTLE_TIMEOUT, TestDsl, poll_until, within};
 use golem_test_framework::local_http::{LocalHttpServer, RawHttpServer};
-use golem_test_framework::oplog::OplogView;
+use golem_test_framework::oplog::{OplogShape, OplogView};
 use golem_worker_executor_test_utils::{
     ExecutorTest, LastUniqueId, PrecompiledComponent, Teardown, WorkerExecutorTestDependencies,
 };
@@ -614,12 +614,16 @@ async fn go_http_unread_transmission_records_nothing_and_replays(
     let test = ExecutorTest::start(deps, last_unique_id, agent_sdk_go).await?;
 
     let gets = Arc::new(AtomicUsize::new(0));
-    let gets_in_server = gets.clone();
+    let posts = Arc::new(AtomicUsize::new(0));
+    let (gets_in_server, posts_in_server) = (gets.clone(), posts.clone());
     let server = raw_http_server(move |received| {
         if received.starts_with(b"GET ") {
             gets_in_server.fetch_add(1, Ordering::SeqCst);
             b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_vec()
         } else {
+            if received.starts_with(b"POST ") {
+                posts_in_server.fetch_add(1, Ordering::SeqCst);
+            }
             Vec::new()
         }
     })
@@ -648,6 +652,7 @@ async fn go_http_unread_transmission_records_nothing_and_replays(
         .invoke_and_await_typed::<String>(&component, &http.key, "invalid-header", data_value!())
         .await?;
     let live = executor.get_oplog(&http.id, OplogIndex::INITIAL).await?;
+    let live_posts = posts.load(Ordering::SeqCst);
 
     let executor = executor.restart(Teardown::Drop).await?;
 
@@ -670,9 +675,19 @@ async fn go_http_unread_transmission_records_nothing_and_replays(
         "{header_rejected}"
     );
 
-    // Replay serves the recorded success and sends nothing again: only the live GETs arrive.
+    // Replay serves the recorded success and the recorded send failure and sends neither again:
+    // only the two live GETs arrive, and no upload attempt follows the restart.
     assert_eq!(after_replay, "ok");
     assert_eq!(gets.load(Ordering::SeqCst), 2);
+    assert!(
+        live_posts >= 1,
+        "the failing upload must reach the server live"
+    );
+    assert_eq!(posts.load(Ordering::SeqCst), live_posts);
+
+    // Both histories are settled: every call has its terminal, every invocation its settlement.
+    OplogShape::of(&live).assert_settled();
+    OplogShape::of(&replayed).assert_settled();
 
     // No unread transmission future opened a durable call, live or after the replay.
     assert!(
