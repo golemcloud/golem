@@ -303,4 +303,50 @@ describe("GolemWorkflow", () => {
       expect(remoteWaits()).toHaveLength(1)
     }).pipe(Effect.provide(GolemWorkflow.layer), Effect.provide(HostLive)),
   )
+
+  it.effect("stops a remote wait after a busy reply once its last caller left", () =>
+    Effect.gen(function* () {
+      const Remote = Workflow.make("RemoteBusy", {
+        payload: { id: Schema.String },
+        success: Schema.String,
+        idempotencyKey: ({ id }) => id,
+      })
+      GolemWorkflow.implement(Remote, () => Effect.never)
+      __setLookupAgentIdImpl(() => ({ uuid: { highBits: 0x2n, lowBits: 0x3n } }))
+      const releases: Array<(response: RpcResponse) => void> = []
+      __setRpcResponder(({ methodName }) =>
+        methodName === "run"
+          ? { tag: "ok", val: schemaValueToWit(v.string(JSON.stringify({ _tag: "Suspended" }))) }
+          : new Promise<RpcResponse>((resolve) => releases.push(resolve)),
+      )
+      const remoteWaits = () =>
+        __getRecordedRpcCalls().filter(({ methodName }) => methodName === "awaitComplete")
+
+      const settle = Effect.promise(() => new Promise((resolve) => setTimeout(resolve, 50)))
+      const busy: RpcResponse = { tag: "ok", val: schemaValueToWit(v.enum(2)) }
+      const attach = (calls: number) =>
+        Effect.gen(function* () {
+          const caller = yield* Effect.forkChild(Remote.execute({ id: "a" }))
+          yield* Effect.promise(() => vi.waitFor(() => expect(remoteWaits()).toHaveLength(calls)))
+          return caller
+        })
+
+      // The last caller leaves while the call is queued, and then the call returns `busy`.
+      const first = yield* attach(1)
+      yield* Fiber.interrupt(first)
+      releases[0]!(busy)
+      yield* settle
+      // The last caller leaves while the watch sleeps after a `busy` reply.
+      const second = yield* attach(2)
+      releases[1]!(busy)
+      yield* settle
+      yield* Fiber.interrupt(second)
+      yield* settle
+      // Each time the watch stopped instead of sleeping out a window, so a new caller waits at
+      // once.
+      const third = yield* attach(3)
+      yield* Fiber.interrupt(third)
+      releases[2]!(busy)
+    }).pipe(Effect.provide(GolemWorkflow.layer), Effect.provide(HostLive)),
+  )
 })
