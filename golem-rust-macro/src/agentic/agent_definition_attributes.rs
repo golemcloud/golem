@@ -937,7 +937,10 @@ fn parse_snapshotting_value(lit: &syn::LitStr) -> Result<TokenStream, Error> {
         }),
         "enabled" => Ok(quote! {
             golem_rust::golem_agentic::golem::agent::common::Snapshotting::Enabled(
-                golem_rust::golem_agentic::golem::agent::common::SnapshottingConfig::Default
+                golem_rust::golem_agentic::golem::agent::common::EnabledSnapshotting {
+                    trigger: golem_rust::golem_agentic::golem::agent::common::SnapshottingConfig::Default,
+                    kind: None,
+                }
             )
         }),
         other => {
@@ -954,7 +957,10 @@ fn parse_snapshotting_value(lit: &syn::LitStr) -> Result<TokenStream, Error> {
                 let nanos: u64 = duration.as_nanos() as u64;
                 Ok(quote! {
                     golem_rust::golem_agentic::golem::agent::common::Snapshotting::Enabled(
-                        golem_rust::golem_agentic::golem::agent::common::SnapshottingConfig::Periodic(#nanos)
+                        golem_rust::golem_agentic::golem::agent::common::EnabledSnapshotting {
+                            trigger: golem_rust::golem_agentic::golem::agent::common::SnapshottingConfig::Periodic(#nanos),
+                            kind: None,
+                        }
                     )
                 })
             } else if let Some(inner) = other
@@ -969,7 +975,10 @@ fn parse_snapshotting_value(lit: &syn::LitStr) -> Result<TokenStream, Error> {
                 })?;
                 Ok(quote! {
                     golem_rust::golem_agentic::golem::agent::common::Snapshotting::Enabled(
-                        golem_rust::golem_agentic::golem::agent::common::SnapshottingConfig::EveryNInvocation(#count)
+                        golem_rust::golem_agentic::golem::agent::common::EnabledSnapshotting {
+                            trigger: golem_rust::golem_agentic::golem::agent::common::SnapshottingConfig::EveryNInvocation(#count),
+                            kind: None,
+                        }
                     )
                 })
             } else {

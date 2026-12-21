@@ -860,17 +860,17 @@ fn fold_history(
                     .insert(index, Arc::new((description, requester.as_ref().clone())));
             }
             OplogEntry::Snapshot {
-                data,
-                mime_type,
+                state,
                 active_cards,
                 wallet_generation,
                 ..
             } if baselines.contains(&index) => {
+                let mut state = state.clone();
+                *state.payload_mut() = state.payload().reference();
                 history.snapshots.insert(
                     index,
                     Arc::new(SnapshotRecord {
-                        data: data.reference(),
-                        mime_type: mime_type.clone(),
+                        state,
                         active_cards: active_cards.clone(),
                         wallet_generation: *wallet_generation,
                     }),

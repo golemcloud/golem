@@ -14,7 +14,8 @@ use golem_rust::bindings::golem::api::oplog::{
     RawAgentInvocationFinishedParameters, RawAgentInvocationStartedParameters,
     RawCancelledParameters, RawCreateParameters, RawCreateResourceParameters,
     RawDropResourceParameters, RawEndParameters, RawLogParameters,
-    RawOplogProcessorCheckpointParameters, RawSnapshotParameters, RawStartParameters,
+    RawOplogProcessorCheckpointParameters, RawSnapshotParameters, RawSnapshotState,
+    RawStartParameters,
     RawSuccessfulUpdateParameters, RemoteTransactionParameters, SpanAttributes, SpanData,
     SpanFinished, SpanKind, SpanOutcome, SpanStarted, StreamTerminalOrigin,
 };
@@ -1088,7 +1089,11 @@ fn handle_rolled_back_transaction(
 
 fn handle_snapshot(params: RawSnapshotParameters, metrics: &mut Vec<OtlpMetric>) {
     let time_ns = datetime_to_nanos(&params.timestamp).to_string();
-    if let Some(size) = oplog_payload_size(&params.data) {
+    let size = match &params.state {
+        RawSnapshotState::Application(application) => oplog_payload_size(&application.data),
+        RawSnapshotState::RuntimeImage(image) => Some(image.size),
+    };
+    if let Some(size) = size {
         metrics.push(OtlpMetric {
             name: "golem.snapshot.size_bytes".to_string(),
             unit: "By".to_string(),

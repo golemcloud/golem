@@ -836,7 +836,7 @@ pub type OplogAddReceipt = BoxFuture<'static, Result<OplogIndex, OplogError>>;
 /// Dropping the sender without a position means the writer refused the entry before push.
 pub type OplogAssignment = Option<tokio::sync::oneshot::Sender<OplogIndex>>;
 pub type OplogAddPairReceipt = BoxFuture<'static, Result<(OplogIndex, OplogIndex), OplogError>>;
-pub type RetainedSnapshot = (OplogPayload<Vec<u8>>, String);
+pub type RetainedSnapshot = golem_common::model::oplog::SnapshotState;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RawDurableStreamSessionStatus {
@@ -1290,10 +1290,7 @@ pub trait Oplog: Any + Debug + Send + Sync {
         index: OplogIndex,
     ) -> Result<Option<RetainedSnapshot>, UnreadableOplog> {
         self.retention().check_agent_from(agent_id, index)?;
-        Ok(status
-            .history
-            .snapshot_payload(index)
-            .map(|(data, mime)| (data.clone(), mime.to_owned())))
+        Ok(status.history.snapshot_state(index))
     }
 
     /// Returns the inner oplog wrapped by this implementation, if any.

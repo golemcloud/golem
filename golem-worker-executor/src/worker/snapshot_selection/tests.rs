@@ -42,6 +42,7 @@ fn status(
                 (last, _) => SnapshotFiles::named(last),
             },
             bootstrap: None,
+            kind: golem_common::model::RecordedSnapshotKind::Application,
         }),
         previous_usable_automatic_snapshot: previous.map(|filesystem_snapshot| {
             UsableAutomaticSnapshot {
@@ -49,6 +50,7 @@ fn status(
                 component_revision: revision(2),
                 filesystem_snapshot,
                 bootstrap: None,
+                kind: golem_common::model::RecordedSnapshotKind::Application,
             }
         }),
         ..Default::default()
@@ -108,6 +110,7 @@ fn a_confirmed_last_entry_is_selected() {
             component_revision: revision(2),
             filesystem_snapshot: Some(name),
             bootstrap: None,
+            kind: golem_common::model::RecordedSnapshotKind::Application,
         })
     );
 }
@@ -381,6 +384,7 @@ fn the_names_in_use_are_the_candidate_successful_pending_and_authoritative_names
             component_revision: revision(2),
             files: SnapshotFiles::Confirmed(last.clone()),
             bootstrap: None,
+            kind: golem_common::model::RecordedSnapshotKind::Application,
         }),
         ..status.clone()
     };
@@ -514,12 +518,14 @@ fn a_new_snapshot_entry_moves_the_candidates_and_an_older_rejection_drops_out() 
             component_revision: revision(2),
             files: SnapshotFiles::Unconfirmed(FilesystemSnapshotName::periodic()),
             bootstrap: None,
+            kind: golem_common::model::RecordedSnapshotKind::Application,
         }),
         previous_usable_automatic_snapshot: Some(UsableAutomaticSnapshot {
             index: OplogIndex::from_u64(10),
             component_revision: revision(2),
             filesystem_snapshot: Some(name),
             bootstrap: None,
+            kind: golem_common::model::RecordedSnapshotKind::Application,
         }),
         ..before.clone()
     };
@@ -539,12 +545,14 @@ fn the_rejections_in_memory_keep_at_most_the_candidates_after_a_new_snapshot_ent
             component_revision: revision(2),
             files: SnapshotFiles::Unconfirmed(FilesystemSnapshotName::periodic()),
             bootstrap: None,
+            kind: golem_common::model::RecordedSnapshotKind::Application,
         }),
         previous_usable_automatic_snapshot: Some(UsableAutomaticSnapshot {
             index: OplogIndex::from_u64(10),
             component_revision: revision(2),
             filesystem_snapshot: Some(name),
             bootstrap: None,
+            kind: golem_common::model::RecordedSnapshotKind::Application,
         }),
         ..before.clone()
     };
@@ -582,12 +590,14 @@ fn a_rejected_record_that_reuses_a_name_falls_back_to_the_record_before_it() {
             component_revision: revision(2),
             files: SnapshotFiles::Confirmed(name.clone()),
             bootstrap: None,
+            kind: golem_common::model::RecordedSnapshotKind::Application,
         }),
         previous_usable_automatic_snapshot: Some(UsableAutomaticSnapshot {
             index: OplogIndex::from_u64(10),
             component_revision: revision(2),
             filesystem_snapshot: Some(name.clone()),
             bootstrap: None,
+            kind: golem_common::model::RecordedSnapshotKind::Application,
         }),
         ..shared
     };
@@ -605,6 +615,7 @@ fn a_rejected_record_that_reuses_a_name_falls_back_to_the_record_before_it() {
             component_revision: revision(2),
             filesystem_snapshot: Some(name),
             bootstrap: None,
+            kind: golem_common::model::RecordedSnapshotKind::Application,
         })
     );
 }
@@ -628,6 +639,7 @@ fn a_start_selection_skips_unavailable_entries_only_for_the_start() {
         component_revision: revision(2),
         filesystem_snapshot: Some(FilesystemSnapshotName::periodic()),
         bootstrap: None,
+        kind: golem_common::model::RecordedSnapshotKind::Application,
     });
     let exclusions = SnapshotExclusions::default();
     assert_eq!(exclusions.persisted_rejections(), None);
@@ -718,6 +730,39 @@ fn clearing_the_unavailable_entries_keeps_the_rejected_ones() {
     assert_eq!(
         exclusions.persisted_rejections(),
         Some(HashSet::from([OplogIndex::from_u64(10)]))
+    );
+}
+
+#[test]
+fn a_snapshot_assisted_update_skips_runtime_images_and_a_start_does_not() {
+    let mut image_last = status(None, false, Some(None));
+    image_last.last_automatic_snapshot.as_mut().unwrap().kind =
+        RecordedSnapshotKind::RuntimeImage { base: None };
+    let mut images_only = image_last.clone();
+    images_only
+        .previous_usable_automatic_snapshot
+        .as_mut()
+        .unwrap()
+        .kind = RecordedSnapshotKind::RuntimeImage {
+        base: Some(OplogIndex::from_u64(3)),
+    };
+    let unavailable = HashSet::new();
+    let update = AutomaticSnapshotFilter {
+        queue: QueueFilter::UnselectedAutomatic {
+            target: revision(3),
+            before: None,
+        },
+        ..filter(&unavailable)
+    };
+
+    assert_eq!(
+        [
+            selected_index(&image_last, filter(&unavailable)),
+            selected_index(&image_last, update),
+            selected_index(&images_only, update),
+        ],
+        [Some(10), Some(5), None],
+        "a start may select a runtime image, an assisted update selects only application snapshots"
     );
 }
 
@@ -1183,6 +1228,7 @@ fn a_record_whose_snapshot_a_failed_update_lost_is_never_selected_again() {
         component_revision: revision(2),
         filesystem_snapshot: None,
         bootstrap: None,
+        kind: golem_common::model::RecordedSnapshotKind::Application,
     };
 
     assert_eq!(
@@ -1243,6 +1289,7 @@ fn record_at(index: u64, name: Option<FilesystemSnapshotName>) -> UsableAutomati
         component_revision: revision(2),
         filesystem_snapshot: name,
         bootstrap: None,
+        kind: golem_common::model::RecordedSnapshotKind::Application,
     }
 }
 

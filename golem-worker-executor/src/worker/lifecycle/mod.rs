@@ -982,6 +982,7 @@ mod tests {
                     component_revision: ComponentRevision::new(2).unwrap(),
                     filesystem_snapshot: None,
                     bootstrap: None,
+                    kind: golem_common::model::RecordedSnapshotKind::Application,
                 },
             })),
         });
@@ -2366,7 +2367,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         status: &AgentStatusRecord,
         snapshot_index: OplogIndex,
     ) -> Result<(), WorkerExecutorError> {
-        let (payload, _) = self
+        let state = self
             .oplog
             .retained_snapshot(&self.agent_id(), status, snapshot_index)?
             .ok_or_else(|| {
@@ -2375,7 +2376,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 ))
             })?;
         self.oplog
-            .download_payload(payload)
+            .download_payload(state.payload().clone())
             .await
             .map_err(WorkerExecutorError::runtime)?;
         Ok(())

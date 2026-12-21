@@ -164,7 +164,10 @@ describe('agent metadata (Phase 3)', () => {
       id: { name: z.string() },
       methods: { ping: method({ input: {}, returns: z.string() }) },
     });
-    expect(get('snapDefault')!.snapshotting).toEqual({ tag: 'enabled', val: { tag: 'default' } });
+    expect(get('snapDefault')!.snapshotting).toEqual({
+      tag: 'enabled',
+      val: { trigger: { tag: 'default' } },
+    });
 
     defineAgent({
       name: 'snapPeriodic',
@@ -174,7 +177,7 @@ describe('agent metadata (Phase 3)', () => {
     });
     expect(get('snapPeriodic')!.snapshotting).toEqual({
       tag: 'enabled',
-      val: { tag: 'periodic', val: 30_000_000_000n },
+      val: { trigger: { tag: 'periodic', val: 30_000_000_000n } },
     });
 
     defineAgent({
@@ -185,7 +188,7 @@ describe('agent metadata (Phase 3)', () => {
     });
     expect(get('snapEveryN')!.snapshotting).toEqual({
       tag: 'enabled',
-      val: { tag: 'every-n-invocation', val: 5 },
+      val: { trigger: { tag: 'every-n-invocation', val: 5 } },
     });
 
     defineAgent({

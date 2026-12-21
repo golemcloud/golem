@@ -38,7 +38,8 @@ use golem_common::model::oplog::{
 use golem_common::model::regions::OplogRegion;
 use golem_common::model::{
     AgentStatusRecord, AssistedSelection, AuthoritativeSnapshot, AuthoritativeSnapshotKind,
-    AutomaticSnapshot, PendingUpdateKind, PendingUpdateRef, SnapshotFiles, UsableAutomaticSnapshot,
+    AutomaticSnapshot, PendingUpdateKind, PendingUpdateRef, RecordedSnapshotKind, SnapshotFiles,
+    UsableAutomaticSnapshot,
 };
 use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
@@ -616,6 +617,7 @@ fn select_automatic_snapshot(
             usable.index,
             usable.component_revision,
             usable.filesystem_snapshot.is_some(),
+            usable.kind,
         )
     };
     status
@@ -662,22 +664,28 @@ fn selects_the_last_record_once_confirmed(
             last.index,
             last.component_revision,
             last.files.name().is_some(),
+            last.kind,
         )
     })
 }
 
-/// Whether the usable record at `index` passes `filter` for a start of `status`.
+/// Whether the usable record at `index` passes `filter` for a start of `status`. A
+/// snapshot-assisted update selects only application snapshots: a runtime image is bound to the
+/// revision that took it, so an update without one replays the whole history on its target.
 fn passes(
     status: &AgentStatusRecord,
     filter: AutomaticSnapshotFilter<'_>,
     index: OplogIndex,
     component_revision: ComponentRevision,
     has_filesystem_snapshot: bool,
+    kind: RecordedSnapshotKind,
 ) -> bool {
     let queue_allows = match filter.queue {
         QueueFilter::Empty => true,
         QueueFilter::UnselectedAutomatic { target, before } => {
-            target > status.component_revision && before.is_none_or(|before| index < before)
+            target > status.component_revision
+                && before.is_none_or(|before| index < before)
+                && kind == RecordedSnapshotKind::Application
         }
         QueueFilter::Closed => false,
     };

@@ -462,8 +462,7 @@ async fn failed_primary_reports_detach_before_same_key_admission_and_keep_storag
                 );
                 let snapshot = |name: &FilesystemSnapshotName| OplogEntry::Snapshot {
                     timestamp: Timestamp::now_utc(),
-                    data: OplogPayload::Inline(Box::new(vec![])),
-                    mime_type: "application/octet-stream".to_string(),
+                    state: golem_common::model::oplog::SnapshotState::Application { data: OplogPayload::Inline(Box::new(vec![])), mime_type: "application/octet-stream".to_string() },
                     active_cards: Vec::new(),
                     wallet_generation: 0,
                     filesystem_snapshot: Some(name.clone()),

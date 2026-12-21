@@ -937,13 +937,18 @@ object OplogEntryRoundtripSpec extends ZIOSpecDefault {
         "snapshot",
         js.Dynamic.literal(
           timestamp = ts(),
-          data = js.Dynamic.literal(data = snapshotData, mimeType = "application/octet-stream"),
+          state = js.Dynamic.literal(
+            tag = "application",
+            `val` = js.Dynamic.literal(data = snapshotData, mimeType = "application/octet-stream")
+          ),
           filesystemSnapshot = "p-3f2a1b0c-9d8e-4f7a-b6c5-d4e3f2a1b0c9"
         )
       )
-      val parsed = OplogEntry.fromJs(raw).asInstanceOf[OplogEntry.Snapshot]
+      val parsed      = OplogEntry.fromJs(raw).asInstanceOf[OplogEntry.Snapshot]
+      val application = parsed.state.asInstanceOf[SnapshotState.Application]
       assertTrue(
-        parsed.data.toList == List[Byte](4, 5),
+        application.data.toList == List[Byte](4, 5),
+        application.mimeType == "application/octet-stream",
         parsed.filesystemSnapshot.contains("p-3f2a1b0c-9d8e-4f7a-b6c5-d4e3f2a1b0c9")
       )
     },
@@ -953,11 +958,70 @@ object OplogEntryRoundtripSpec extends ZIOSpecDefault {
         "snapshot",
         js.Dynamic.literal(
           timestamp = ts(),
-          data = js.Dynamic.literal(data = snapshotData, mimeType = "application/octet-stream")
+          state = js.Dynamic.literal(
+            tag = "application",
+            `val` = js.Dynamic.literal(data = snapshotData, mimeType = "application/octet-stream")
+          )
         )
       )
       val parsed = OplogEntry.fromJs(raw).asInstanceOf[OplogEntry.Snapshot]
       assertTrue(parsed.filesystemSnapshot.isEmpty)
+    },
+    test("runtime image Snapshot from dynamic") {
+      val raw = wrapEntry(
+        "snapshot",
+        js.Dynamic.literal(
+          timestamp = ts(),
+          state = js.Dynamic.literal(
+            tag = "runtime-image",
+            `val` = js.Dynamic.literal(
+              binding = js.Dynamic.literal(
+                componentRevision = js.BigInt("3"),
+                wasmHash = new Uint8Array(js.Array[Short](9, 8)),
+                formatVersion = 2
+              ),
+              base = js.Dynamic.literal(tag = "link", `val` = js.BigInt("18446744073709551615")),
+              size = js.BigInt("4096"),
+              digest = new Uint8Array(js.Array[Short](4, 255))
+            )
+          )
+        )
+      )
+      val parsed = OplogEntry.fromJs(raw).asInstanceOf[OplogEntry.Snapshot]
+      val image  = parsed.state.asInstanceOf[SnapshotState.RuntimeImage]
+      assertTrue(
+        image.binding.componentRevision == 3L,
+        image.binding.wasmHash.toList == List[Byte](9, 8),
+        image.binding.formatVersion == 2L,
+        image.base == RuntimeImageBase.Link(BigInt("18446744073709551615")),
+        image.size == BigInt(4096),
+        image.digest.toList == List[Byte](4, -1),
+        parsed.filesystemSnapshot.isEmpty
+      )
+    },
+    test("full runtime image Snapshot from dynamic") {
+      val raw = wrapEntry(
+        "snapshot",
+        js.Dynamic.literal(
+          timestamp = ts(),
+          state = js.Dynamic.literal(
+            tag = "runtime-image",
+            `val` = js.Dynamic.literal(
+              binding = js.Dynamic.literal(
+                componentRevision = js.BigInt("1"),
+                wasmHash = new Uint8Array(js.Array[Short](1)),
+                formatVersion = 1
+              ),
+              base = js.Dynamic.literal(tag = "full"),
+              size = js.BigInt("10"),
+              digest = new Uint8Array(js.Array[Short](1))
+            )
+          )
+        )
+      )
+      val image =
+        OplogEntry.fromJs(raw).asInstanceOf[OplogEntry.Snapshot].state.asInstanceOf[SnapshotState.RuntimeImage]
+      assertTrue(image.base == RuntimeImageBase.Full)
     },
     test("SnapshotConfirmed from dynamic") {
       val raw = wrapEntry(

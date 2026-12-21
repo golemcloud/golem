@@ -3654,10 +3654,14 @@ fn snapshot_data_removed() {
         4,
         PublicOplogEntry::Snapshot(SnapshotParams {
             timestamp: Timestamp::from(0),
-            data: golem_common::model::oplog::PublicSnapshotData::Raw(
-                golem_common::model::oplog::RawSnapshotData {
-                    data: b"MARKERDATA".to_vec(),
-                    mime_type: "application/x-test".into(),
+            state: golem_common::model::oplog::PublicSnapshotState::Application(
+                golem_common::model::oplog::PublicApplicationSnapshot {
+                    data: golem_common::model::oplog::PublicSnapshotData::Raw(
+                        golem_common::model::oplog::RawSnapshotData {
+                            data: b"MARKERDATA".to_vec(),
+                            mime_type: "application/x-test".into(),
+                        },
+                    ),
                 },
             ),
             filesystem_snapshot: None,
@@ -4516,7 +4520,11 @@ fn every_entry_kind() -> Vec<PublicOplogEntryWithIndex> {
         }),
         PublicOplogEntry::Snapshot(SnapshotParams {
             timestamp: ts(),
-            data: marker_snapshot(),
+            state: golem_common::model::oplog::PublicSnapshotState::Application(
+                golem_common::model::oplog::PublicApplicationSnapshot {
+                    data: marker_snapshot(),
+                },
+            ),
             filesystem_snapshot: Some("MARKER".into()),
             bootstrap: Some(golem_common::model::regions::OplogRegion {
                 start: OplogIndex::from_u64(1),

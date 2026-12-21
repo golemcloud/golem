@@ -170,7 +170,11 @@ func TestSnapshotPolicyMapsToWit(t *testing.T) {
 				if s.Tag() != common.SnapshottingEnabled {
 					t.Fatalf("want enabled, got tag %d", s.Tag())
 				}
-				cfg := s.Enabled()
+				enabled := s.Enabled()
+				if enabled.Kind.IsSome() {
+					t.Errorf("kind = %v, want none", enabled.Kind.Some())
+				}
+				cfg := enabled.Trigger
 				if cfg.Tag() != c.cfgTag {
 					t.Fatalf("config tag = %d, want %d", cfg.Tag(), c.cfgTag)
 				}
