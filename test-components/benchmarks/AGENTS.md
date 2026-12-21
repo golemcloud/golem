@@ -418,7 +418,7 @@ Query binding uses the inline `?key={var}` template (e.g. `http.get('/hello?who=
 
 ## Config & Secrets
 
-Declare a single `config` record on `defineAgent`. Any field (at any depth) wrapped in `s.secret(inner)` is a secret; every other field is a plain local value. `this.config` is statically typed: local fields read their value fresh on each access, secret fields yield a lazy `Secret<T>` handle — call `.get()` to reveal the plaintext. **Never log a secret; `.get()` fresh at the point of use.**
+Declare a single `config` record on `defineAgent`. Any field (at any depth) wrapped in `s.secret(inner)` is a secret; every other field is a plain local value. `this.config` is statically typed: local fields read their value fresh on each access, secret fields yield a lazy `Secret<T>` handle — `await secret.get()` reveals the plaintext. **Never log a secret; `await .get()` fresh at the point of use.**
 
 ```typescript
 export const ConfigAgent = defineAgent({
@@ -438,7 +438,7 @@ export const ConfigAgentImpl = ConfigAgent.implement({
   init: () => ({}),
   methods: {
     greet({ who }) { return `${this.config.greeting}, ${who}!`; },
-    keyTail()      { return this.config.apiKey.get().slice(-4); },
+    async keyTail() { return (await this.config.apiKey.get()).slice(-4); },
   },
 });
 ```

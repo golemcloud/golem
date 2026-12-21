@@ -139,7 +139,7 @@ fn IntegrationAgent::new(name : String) -> IntegrationAgent {
 ///|
 /// Creates a webhook and publishes its URL before waiting in a separate invocation
 #derive.endpoint(post="/register")
-pub fn IntegrationAgent::register(self : Self) -> String {
+pub async fn IntegrationAgent::register(self : Self) -> String {
   let webhook = @webhook.create()
   self.pending = Some(webhook)
   webhook.url()

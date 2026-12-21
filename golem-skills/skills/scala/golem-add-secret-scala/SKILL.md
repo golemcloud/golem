@@ -40,11 +40,12 @@ object MyAppConfig {
 
 ## Reading Secrets
 
-`Secret[T]` is lazy — call `.get` to explicitly reveal the current value:
+`Secret[T]` is lazy — `.get` explicitly reveals the current value and returns a `Future[T]`:
 
 ```scala
 import golem.runtime.annotations.agentImplementation
 import golem.config.Config
+import golem.concurrent.Implicits.global
 
 import scala.concurrent.Future
 
@@ -52,9 +53,10 @@ import scala.concurrent.Future
 final class MyAgentImpl(input: String, config: Config[MyAppConfig]) extends MyAgent {
   override def connect(): Future[String] = {
     val cfg = config.value
-    val key = cfg.apiKey.get
-    val pwd = cfg.db.password.get
-    Future.successful(s"Connected to ${cfg.db.host}:${cfg.db.port}")
+    for {
+      key <- cfg.apiKey.get
+      pwd <- cfg.db.password.get
+    } yield s"Connected to ${cfg.db.host}:${cfg.db.port}"
   }
 }
 ```
@@ -90,7 +92,7 @@ secretDefaults:
 
 ## Key Constraints
 
-- `Secret[T]` is lazy — call `.get` to reveal the actual value
+- `Secret[T]` is lazy — `.get` reveals the actual value as a `Future[T]`
 - Each reveal pins the resolved secret revision for deterministic retries and replay; fresh `.get` calls can observe runtime updates
 - Secret values are stored per-environment, not per-actor-instance
 - The `Secret[T]` companion provides an implicit `Schema` so `Schema.derived` works on parent case classes

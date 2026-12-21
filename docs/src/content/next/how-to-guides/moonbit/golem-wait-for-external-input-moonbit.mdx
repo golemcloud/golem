@@ -88,7 +88,7 @@ fn WorkflowAgent::new(name : String) -> WorkflowAgent {
 }
 
 /// Start an approval workflow that waits for external input
-pub fn WorkflowAgent::start_approval(self : Self) -> ApprovalRequest {
+pub async fn WorkflowAgent::start_approval(self : Self) -> ApprovalRequest {
   let promise_id = @api.create_promise()
   self.pending = Some(promise_id)
   // Return the actor ID, the oplog index and the fingerprint so the external caller can complete the promise

@@ -124,7 +124,7 @@ Then manage it via the CLI:
 golem secret create apiKey --type String --value "sk-..."
 ```
 
-Access in code with `config.value.apiKey.get`.
+Access in code with `config.value.apiKey.get`, which returns a `Future[String]`.
 
 ## Complete Actor Example
 
@@ -157,23 +157,21 @@ final class ChatAgentImpl(private val chatName: String, config: Config[MyAgentCo
   override def ask(question: String): Future[String] = {
     messages = messages :+ js.Dynamic.literal(role = "user", content = question)
 
-    val apiKey = config.value.apiKey.get
-
     val payload = js.JSON.stringify(js.Dynamic.literal(
       model = "gpt-4o",
       messages = js.Array(messages: _*)
     ))
 
-    val options = js.Dynamic.literal(
-      method = "POST",
-      headers = js.Dynamic.literal(
-        "Content-Type" -> "application/json",
-        "Authorization" -> s"Bearer $apiKey"
-      ),
-      body = payload
-    )
-
     for {
+      apiKey   <- config.value.apiKey.get
+      options   = js.Dynamic.literal(
+                    method = "POST",
+                    headers = js.Dynamic.literal(
+                      "Content-Type" -> "application/json",
+                      "Authorization" -> s"Bearer $apiKey"
+                    ),
+                    body = payload
+                  )
       response <- js.Dynamic.global.fetch(
                     "https://api.openai.com/v1/chat/completions",
                     options
