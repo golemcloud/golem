@@ -52,13 +52,14 @@ use crate::command_handler::profile::ProfileCommandHandler;
 use crate::command_handler::profile::config::ProfileConfigCommandHandler;
 use crate::command_handler::repl::ReplHandler;
 use crate::command_handler::ssh::NOT_RUN_EXIT;
-use crate::context::Context;
+use crate::context::{Context, application_source_from_global_flags};
 use crate::error::{ContextInitHintError, HintError, NonSuccessfulExit, PipedExitCode};
 use crate::log::{
     Output, RawOutputReservation, TracingSuppression, end_on_closed_pipe,
     keep_running_on_closed_output, log_anyhow_error, logln, print_bytes, print_line,
     set_log_output, watch_for_closed_stdout,
 };
+use crate::model::app::ApplicationSourceMode;
 use crate::model::format::Format;
 use crate::{command_name, init_tracing};
 use anyhow::anyhow;
@@ -135,17 +136,25 @@ impl<Hooks: CommandHandlerHooks + 'static> CommandHandler<Hooks> {
     async fn new_context(
         global_flags: GolemCliGlobalFlags,
         log_output_for_help: Option<Output>,
+        application_source: ApplicationSourceMode,
     ) -> anyhow::Result<Arc<Context>> {
         Ok(Arc::new(
-            Context::new(global_flags, log_output_for_help).await?,
+            Context::new(global_flags, log_output_for_help, application_source).await?,
         ))
     }
 
     async fn new_context_with_init_hint_error_handler(
         global_flags: GolemCliGlobalFlags,
         log_output_for_help: Option<Output>,
+        application_source: ApplicationSourceMode,
     ) -> anyhow::Result<Arc<Context>> {
-        match Self::new_context(global_flags.clone(), log_output_for_help).await {
+        match Self::new_context(
+            global_flags.clone(),
+            log_output_for_help,
+            application_source,
+        )
+        .await
+        {
             Ok(ok) => Ok(ok),
             Err(error) => {
                 set_log_output(Output::Stderr);
@@ -273,6 +282,7 @@ impl<Hooks: CommandHandlerHooks + 'static> CommandHandler<Hooks> {
                 let ctx = Self::new_context_with_init_hint_error_handler(
                     fallback_command.global_flags.clone(),
                     Some(Output::Stderr),
+                    application_source_from_global_flags(&fallback_command.global_flags),
                 )
                 .await;
 
@@ -348,21 +358,24 @@ impl<Hooks: CommandHandlerHooks + 'static> CommandHandler<Hooks> {
                     source,
                     trust_store,
                 } => {
-                    crate::package::install(&ctx.global_flags, &source, trust_store.as_deref())
+                    let calling_working_dir = crate::fs::current_dir_lexical()?;
+                    ctx.get_or_init()
+                        .await?
+                        .app_handler()
+                        .cmd_install(&calling_working_dir, &source, trust_store.as_deref())
                         .await
                 }
                 GolemCliSubcommand::Package {
                     subcommand: crate::command::PackageSubcommand::Pack { output },
                 } => {
-                    let ctx = ctx.get_or_init().await?;
-                    let (report, bytes) = ctx.component_handler().pack_application().await?;
-                    crate::package::write_package(&output, &bytes)?;
-                    ctx.log_handler().log_output(report)
+                    ctx.get_or_init()
+                        .await?
+                        .app_handler()
+                        .cmd_pack(output)
+                        .await
                 }
                 GolemCliSubcommand::Publish { dry_run: _ } => {
-                    let ctx = ctx.get_or_init().await?;
-                    let (report, _) = ctx.component_handler().pack_application().await?;
-                    ctx.log_handler().log_output(report)
+                    ctx.get_or_init().await?.app_handler().cmd_publish().await
                 }
                 GolemCliSubcommand::GenerateBridge {
                     language,
@@ -742,6 +755,7 @@ impl<Hooks: CommandHandlerHooks + 'static> LazyContext<Hooks> {
                 CommandHandler::<Hooks>::new_context_with_init_hint_error_handler(
                     self.global_flags.clone(),
                     None,
+                    application_source_from_global_flags(&self.global_flags),
                 )
                 .await?,
             );
