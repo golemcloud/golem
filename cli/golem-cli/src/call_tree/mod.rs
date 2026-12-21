@@ -488,6 +488,9 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
                                 ),
                                 Target::Unresolved,
                             ) else {
+                                if reads_past(slots, self.max_nodes, index, parent) {
+                                    continue;
+                                }
                                 return Ok(Ok(CallTreeNodeState::Partial));
                             };
                             if start.denial.is_some() {
@@ -507,6 +510,9 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
                             let Some(child) =
                                 push_child(slots, self.max_nodes, parent, tool, Target::Tool)
                             else {
+                                if reads_past(slots, self.max_nodes, index, parent) {
+                                    continue;
+                                }
                                 return Ok(Ok(CallTreeNodeState::Partial));
                             };
                             anchors.insert(entry_index, child);
@@ -742,11 +748,16 @@ fn node(call: Option<CallTreeCall>, agent_id: AgentId, operation: Option<String>
     }
 }
 
-/// Gives the tool invocations below `index`, which its step read, the state of that step.
+/// Gives the tool invocations below `index`, which its step read, the state of that step. A tool
+/// invocation with a call that the tree had no place for is `partial`.
 fn set_tool_states(slots: &mut [Slot], index: usize, state: CallTreeNodeState) {
     for child in slots[index].children.clone() {
         if matches!(slots[child].target, Target::Tool) {
-            slots[child].node.state = state;
+            slots[child].node.state = if slots[child].truncated {
+                CallTreeNodeState::Partial
+            } else {
+                state
+            };
             set_tool_states(slots, child, state);
         }
     }
@@ -775,6 +786,14 @@ fn push_child(
     let child = slots.len() - 1;
     slots[parent].children.push(child);
     Some(child)
+}
+
+/// Whether the step of the node `index` reads on after [`push_child`] refused a call of `parent`.
+/// A tool invocation at [`MAX_CALL_TREE_DEPTH`] shows none of its calls, but the invocation that
+/// the step reads can still make calls that fit in the tree, unless the tree has `max_nodes`
+/// nodes.
+fn reads_past(slots: &[Slot], max_nodes: usize, index: usize, parent: usize) -> bool {
+    parent != index && slots[parent].depth == MAX_CALL_TREE_DEPTH && slots.len() < max_nodes
 }
 
 /// The kind and the operation of the entity whose `Start` has `attribution`.

@@ -1218,11 +1218,129 @@ fn a_tree_deeper_than_the_stack_holds_stops_at_the_depth_limit() {
     assert!(!tree.complete, "the depth limit cut the chain");
     let path = first_child_path(&tree.root);
     assert_eq!(path.len(), MAX_CALL_TREE_DEPTH + 1);
-    assert!(
-        path.iter()
-            .all(|node| node.state == CallTreeNodeState::Partial),
-        "the step that read the chain stopped at the depth limit"
+    let states: Vec<_> = path.iter().map(|node| node.state).collect();
+    let mut expected = vec![CallTreeNodeState::Read; MAX_CALL_TREE_DEPTH];
+    expected.push(CallTreeNodeState::Partial);
+    assert_eq!(
+        states, expected,
+        "only the tool at the depth limit is partial"
     );
+}
+
+#[test]
+async fn a_call_below_the_depth_limit_does_not_hide_the_other_calls_of_the_invocation() {
+    let root_agent = agent(1);
+    let billing = agent(2);
+    let invocation = Uuid::from_u128(0x10);
+    let root = OwnedInvocationId::new(root_agent, InvocationId(invocation));
+    let tool = |oplog: &mut Oplog, owner: u64| {
+        oplog.start(
+            GolemEntityInvoke::FQFN,
+            Owner::Anchor(owner),
+            "tool".to_string().into_typed_schema_value().unwrap(),
+        )
+    };
+    for cut_first in [true, false] {
+        // Tool invocations nested down to one level above the limit, then two calls of the
+        // deepest one: a tool at the limit that makes a call below it, and an awaited call at
+        // the limit.
+        let mut oplog = Oplog::new(root_agent);
+        let mut owner = oplog.started(invocation, "run");
+        for _ in 1..MAX_CALL_TREE_DEPTH {
+            owner = tool(&mut oplog, owner);
+        }
+        let cut = |oplog: &mut Oplog| {
+            let at_limit = tool(oplog, owner);
+            tool(oplog, at_limit);
+        };
+        let awaited = |oplog: &mut Oplog| {
+            oplog.awaited_call(Owner::Anchor(owner), billing, "charge", 0x20);
+        };
+        if cut_first {
+            cut(&mut oplog);
+            awaited(&mut oplog);
+        } else {
+            awaited(&mut oplog);
+            cut(&mut oplog);
+        }
+        oplog.settled(invocation);
+        let server = FakeServer::new([
+            (root_agent, oplog),
+            (billing, callee_oplog(billing, "charge", 0x20)),
+        ]);
+
+        let tree = server.trace(&root, 1000).await;
+
+        assert!(!tree.complete, "the depth limit cut the tool at the limit");
+        let path = first_child_path(&tree.root);
+        let calls: Vec<_> = path[MAX_CALL_TREE_DEPTH - 1]
+            .children
+            .iter()
+            .map(|child| (child.call, child.state, child.children.len()))
+            .collect();
+        let cut = (Some(CallTreeCall::Tool), CallTreeNodeState::Partial, 0);
+        let awaited = (Some(CallTreeCall::Await), CallTreeNodeState::Read, 0);
+        assert_eq!(
+            calls,
+            if cut_first {
+                vec![cut, awaited]
+            } else {
+                vec![awaited, cut]
+            },
+            "the awaited call at the limit shows whether it comes before or after the cut tool"
+        );
+        assert!(
+            path[..MAX_CALL_TREE_DEPTH]
+                .iter()
+                .all(|node| node.state == CallTreeNodeState::Read),
+            "the step read every call of the invocation that fits in the tree"
+        );
+    }
+}
+
+#[test]
+async fn a_full_tree_stops_the_step_at_a_call_below_the_depth_limit() {
+    let root_agent = agent(1);
+    let billing = agent(2);
+    let invocation = Uuid::from_u128(0x10);
+    let root = OwnedInvocationId::new(root_agent, InvocationId(invocation));
+    for tool_call in [true, false] {
+        // Tool invocations nested down to the depth limit, which fill the tree, and then a call
+        // of the deepest one, which both limits refuse.
+        let mut oplog = Oplog::new(root_agent);
+        let mut owner = oplog.started(invocation, "run");
+        for _ in 0..MAX_CALL_TREE_DEPTH {
+            owner = oplog.start(
+                GolemEntityInvoke::FQFN,
+                Owner::Anchor(owner),
+                "tool".to_string().into_typed_schema_value().unwrap(),
+            );
+        }
+        if tool_call {
+            oplog.start(
+                GolemEntityInvoke::FQFN,
+                Owner::Anchor(owner),
+                "tool".to_string().into_typed_schema_value().unwrap(),
+            );
+        } else {
+            oplog.awaited_call(Owner::Anchor(owner), billing, "charge", 0x20);
+        }
+        oplog.settled(invocation);
+        let server = FakeServer::new([(root_agent, oplog)]);
+
+        let tree = server.trace(&root, MAX_CALL_TREE_DEPTH + 1).await;
+
+        assert!(!tree.complete, "the node limit cut the tree");
+        let states: Vec<_> = first_child_path(&tree.root)
+            .iter()
+            .map(|node| node.state)
+            .collect();
+        assert_eq!(
+            states,
+            vec![CallTreeNodeState::Partial; MAX_CALL_TREE_DEPTH + 1],
+            "the node limit stops the step, also at a call below the depth limit"
+        );
+    }
 }
 
 #[test]
