@@ -422,34 +422,39 @@ async fn owned_reconciliation_finishes_while_earlier_callers_are_not_polled() {
     use tokio::sync::oneshot;
 
     let accounting = Arc::new(residency::MemoryAccounting::default());
+    let owner_tasks = tasks::WorkerTasks::default();
     let fence = tasks::RuntimeAppendTasks::default();
     let tracker = accounting_tracker(80, 40);
     let (baseline_entered, baseline_enqueued) = oneshot::channel();
     let (baseline_done, baseline_receipt) = oneshot::channel();
-    let mut baseline =
-        Box::pin(
-            accounting.reconcile_on_owned_task(&fence, &tracker, false, move |bytes| {
-                baseline_entered.send(bytes).unwrap();
-                baseline_receipt
-            }),
-        );
+    let mut baseline = Box::pin(accounting.reconcile_on_owned_task(
+        &owner_tasks,
+        &fence,
+        &tracker,
+        false,
+        move |bytes| {
+            baseline_entered.send(bytes).unwrap();
+            baseline_receipt
+        },
+    ));
     assert!(futures::poll!(&mut baseline).is_pending());
     assert_eq!(
         baseline_enqueued.await.unwrap(),
         40,
         "the baseline holds the commit mutex until its commit is acknowledged"
     );
-    let mut accessor = Box::pin(accounting.reconcile_on_owned_task(
-        &fence,
-        &tracker,
-        false,
-        |_| panic!("the baseline was enqueued twice"),
-    ));
+    let mut accessor =
+        Box::pin(
+            accounting.reconcile_on_owned_task(&owner_tasks, &fence, &tracker, false, |_| {
+                panic!("the baseline was enqueued twice")
+            }),
+        );
     assert!(futures::poll!(&mut accessor).is_pending());
 
-    let recovery = accounting.reconcile_on_owned_task(&fence, &tracker, false, |_| {
-        panic!("the baseline was enqueued twice")
-    });
+    let recovery =
+        accounting.reconcile_on_owned_task(&owner_tasks, &fence, &tracker, false, |_| {
+            panic!("the baseline was enqueued twice")
+        });
     baseline_done.send(Ok(())).unwrap();
 
     tokio::time::timeout(RECONCILIATION_TIMEOUT, recovery)
@@ -468,29 +473,36 @@ async fn sealing_the_append_fence_waits_for_a_reconciliation_whose_caller_was_dr
     use tokio::sync::oneshot;
 
     let accounting = Arc::new(residency::MemoryAccounting::default());
+    let owner_tasks = tasks::WorkerTasks::default();
     let fence = tasks::RuntimeAppendTasks::default();
     let tracker = accounting_tracker(80, 40);
     let (first_entered, first_enqueued) = oneshot::channel();
     let (first_done, first_receipt) = oneshot::channel();
-    let mut first =
-        Box::pin(
-            accounting.reconcile_on_owned_task(&fence, &tracker, false, move |_| {
-                first_entered.send(()).unwrap();
-                first_receipt
-            }),
-        );
+    let mut first = Box::pin(accounting.reconcile_on_owned_task(
+        &owner_tasks,
+        &fence,
+        &tracker,
+        false,
+        move |_| {
+            first_entered.send(()).unwrap();
+            first_receipt
+        },
+    ));
     assert!(futures::poll!(&mut first).is_pending());
     first_enqueued.await.unwrap();
     tracker.grow(3, Instant::now());
     let (reset_entered, reset_enqueued) = oneshot::channel();
     let (reset_done, reset_receipt) = oneshot::channel();
-    let mut reset =
-        Box::pin(
-            accounting.reconcile_on_owned_task(&fence, &tracker, true, move |bytes| {
-                reset_entered.send(bytes).unwrap();
-                reset_receipt
-            }),
-        );
+    let mut reset = Box::pin(accounting.reconcile_on_owned_task(
+        &owner_tasks,
+        &fence,
+        &tracker,
+        true,
+        move |bytes| {
+            reset_entered.send(bytes).unwrap();
+            reset_receipt
+        },
+    ));
     assert!(futures::poll!(&mut reset).is_pending());
     drop(reset);
 
@@ -514,7 +526,7 @@ async fn sealing_the_append_fence_waits_for_a_reconciliation_whose_caller_was_dr
     assert!(
         matches!(
             accounting
-                .reconcile_on_owned_task(&fence, &tracker, false, |_| panic!(
+                .reconcile_on_owned_task(&owner_tasks, &fence, &tracker, false, |_| panic!(
                     "a sealed fence admitted a reconciliation"
                 ))
                 .await,

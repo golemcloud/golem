@@ -47,11 +47,13 @@ impl MemoryAccounting {
     /// queued on it directly, an accessor future can be granted the mutex while the Store
     /// holder that blocks its event loop waits for the same mutex. The owned task always runs
     /// to completion, also when the caller is cancelled. It can therefore outlive its Store,
-    /// so it holds a registration of `append_tasks`: the next Store seals that fence and waits
-    /// for the task before it commits the oplog and fixes its replay horizon, and a late
-    /// absolute baseline cannot replace the baseline of the next Store.
+    /// so it holds a registration of `append_tasks`: the next Store and a revert seal that
+    /// fence and wait for the task before they read the oplog tip, and a late absolute
+    /// baseline cannot replace the baseline of the history after it. The task runs on the
+    /// metadata tracker of `owner_tasks`, which the owner joins before it stops its state actors.
     pub(super) async fn reconcile_on_owned_task(
         self: &Arc<Self>,
+        owner_tasks: &tasks::WorkerTasks,
         append_tasks: &tasks::RuntimeAppendTasks,
         tracker: &LinearMemoryTracker,
         reset: bool,
@@ -66,10 +68,14 @@ impl MemoryAccounting {
             })?;
         let accounting = self.clone();
         let tracker = tracker.clone();
-        let reconcile = tokio::spawn(async move {
-            let _recording = recording;
-            accounting.reconcile(&tracker, reset, enqueue).await
-        });
+        let reconcile = owner_tasks
+            .spawn_metadata(async move {
+                let _recording = recording;
+                accounting.reconcile(&tracker, reset, enqueue).await
+            })
+            .map_err(|_| WorkerExecutorError::Interrupted {
+                kind: InterruptKind::Restart,
+            })?;
         match reconcile.await {
             Ok(result) => result,
             Err(join_error) => match join_error.try_into_panic() {
@@ -756,11 +762,17 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     ) -> Result<(), WorkerExecutorError> {
         let worker = self.clone();
         self.memory_accounting
-            .reconcile_on_owned_task(&self.runtime_append_tasks(), tracker, reset, move |bytes| {
-                let mut growth = worker.memory_growth.lock().unwrap();
-                *growth = Arc::new(PendingMemoryGrowth::default());
-                worker.state_actor.reconcile_memory(worker.clone(), bytes)
-            })
+            .reconcile_on_owned_task(
+                &self.tasks,
+                &self.runtime_append_tasks(),
+                tracker,
+                reset,
+                move |bytes| {
+                    let mut growth = worker.memory_growth.lock().unwrap();
+                    *growth = Arc::new(PendingMemoryGrowth::default());
+                    worker.state_actor.reconcile_memory(worker.clone(), bytes)
+                },
+            )
             .await
     }
 
