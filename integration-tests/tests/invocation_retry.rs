@@ -17,16 +17,26 @@ use crate::api::tool_env_overlay::{
     EnvOverlayObservation, HostedProbe, OBSERVE, OWNER_TERM, PROBE, empty_input,
     public_empty_input, rest_observation, run_tool_session,
 };
+use async_trait::async_trait;
 use golem_cli::error::service::ServiceError;
 use golem_cli::invocation_retry::{InvocationRetry, RetriedInvocation, RetryError};
 use golem_cli::oplog_export::export::DEFAULT_MAX_ENTRY_BYTES;
+use golem_client::ErrorInfo;
 use golem_client::api::{
-    AgentClient, InvocationClient, InvocationClientLive, RegistryServiceClient,
+    AgentClient, AgentClientLive, AgentError, InvocationClient, InvocationClientLive,
+    RegistryServiceClient,
 };
 use golem_client::model::{
-    AgentInvocationMode, AgentInvocationRequest, InvocationKind, InvocationOutcome,
-    InvocationState, InvocationSummary, NativeToolInvocationMode, NativeToolInvocationRequest,
-    NativeToolResult,
+    AgentInvocationMode, AgentInvocationRequest, AgentInvocationResult, AgentKeyRequest,
+    AgentReference, CreateAgentRequest, InvocationKind, InvocationOutcome, InvocationState,
+    InvocationSummary, NativeToolDefinition, NativeToolDescribeRequest, NativeToolInvocationMode,
+    NativeToolInvocationRequest, NativeToolInvocationResponse, NativeToolResult,
+    WorkersMetadataRequest, WorkersMetadataResponse,
+};
+use golem_common::base_model::api::error_code;
+use golem_common::base_model::deployment::DeploymentRetryPolicyDefault;
+use golem_common::base_model::retry_policy::{
+    ApiNeverPolicy, ApiPredicate, ApiPredicateFalse, ApiRetryPolicy,
 };
 use golem_common::base_model::worker::{RevertLastInvocations, RevertWorkerTarget};
 use golem_common::model::AgentStatus;
@@ -37,6 +47,7 @@ use golem_common::model::component::{
     AgentFileOptions, AgentFilePath, AgentFilePermissions, ArchiveFilePath, CanonicalFilePath,
     ComponentDto, ComponentUpdate, ToolDeploymentConfigUpdate, ToolProvisionConfigUpdate,
 };
+use golem_common::model::deployment::DeploymentRevision;
 use golem_common::model::environment::Environment;
 use golem_common::model::invocation_session_public::{
     INVOCATION_SESSION_VERSION, PublicClientMessage, PublicNativeToolTarget,
@@ -59,6 +70,7 @@ use integration_tests::registry::{env_path, share_permissions};
 use pretty_assertions::assert_eq;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::Mutex;
 use std::time::Duration;
 use test_r::{inherit_test_dep, test, timeout};
 use uuid::Uuid;
@@ -342,12 +354,6 @@ async fn hosted_tool_invocation(
     let agent = user
         .start_agent(&caller.id, agent_key!("ToolStreamingCaller", "retry"))
         .await?;
-    let input: ExternalTypedSchemaValue = StreamingInput {
-        value: "retry".into(),
-    }
-    .into_typed_schema_value()?
-    .try_into()
-    .map_err(anyhow::Error::msg)?;
     let response = deps
         .worker_service()
         .agent_http_client(&user.token)
@@ -355,18 +361,7 @@ async fn hosted_tool_invocation(
         .invoke_tool(
             &env.id.0,
             Some(&IdempotencyKey::fresh().value),
-            &NativeToolInvocationRequest {
-                agent_id: Some(agent.agent_id.0),
-                tool_name: STREAMING_TOOL.to_string(),
-                command_path: vec![NO_STREAM.to_string()],
-                input: Some(input),
-                mode: NativeToolInvocationMode::Await,
-                schedule_at: None,
-                expected_fingerprint: None,
-                expected_deployment_revision: None,
-                refuse_provisioned_files: None,
-                env_overlay: Default::default(),
-            },
+            &no_stream_request(&agent, None)?,
         )
         .await?;
     Ok(HostedToolInvocation {
@@ -376,6 +371,31 @@ async fn hosted_tool_invocation(
         user,
         env,
         agent,
+    })
+}
+
+/// A run of the `no-stream` command on `agent`, on `expected_deployment_revision` when it is set.
+fn no_stream_request(
+    agent: &OwnedAgentId,
+    expected_deployment_revision: Option<DeploymentRevision>,
+) -> anyhow::Result<NativeToolInvocationRequest> {
+    let input: ExternalTypedSchemaValue = StreamingInput {
+        value: "retry".into(),
+    }
+    .into_typed_schema_value()?
+    .try_into()
+    .map_err(anyhow::Error::msg)?;
+    Ok(NativeToolInvocationRequest {
+        agent_id: Some(agent.agent_id.0),
+        tool_name: STREAMING_TOOL.to_string(),
+        command_path: vec![NO_STREAM.to_string()],
+        input: Some(input),
+        mode: NativeToolInvocationMode::Await,
+        schedule_at: None,
+        expected_fingerprint: None,
+        expected_deployment_revision: expected_deployment_revision.map(|revision| revision.get()),
+        refuse_provisioned_files: None,
+        env_overlay: Default::default(),
     })
 }
 
@@ -468,6 +488,237 @@ async fn a_hosted_tool_invocation_is_retried_on_its_agent(
         retried.result
     );
     assert_eq!(tool_invocations(deps, &fixture).await?, 2);
+    Ok(())
+}
+
+/// The live agent client of a retry that deploys the environment again right after the retry
+/// describes the tool, and waits until the executor runs the tool on the new deployment.
+struct RedeployAfterDescribe<'a> {
+    deps: &'a EnvBasedTestDependencies,
+    fixture: &'a HostedToolInvocation,
+    agents: AgentClientLive,
+    /// The described revision, the new revision, and the tool invocations after the wait.
+    redeployed: Mutex<Option<(u64, DeploymentRevision, usize)>>,
+}
+
+impl RedeployAfterDescribe<'_> {
+    async fn redeploy(&self, described: u64) -> anyhow::Result<()> {
+        let fixture = self.fixture;
+        let current = fixture
+            .user
+            .deploy_environment_with(fixture.env.id, |deployment| {
+                deployment
+                    .retry_policy_defaults
+                    .push(DeploymentRetryPolicyDefault {
+                        name: "matches-nothing".to_string(),
+                        priority: 0,
+                        predicate: ApiPredicate::False(ApiPredicateFalse {}),
+                        policy: ApiRetryPolicy::Never(ApiNeverPolicy {}),
+                    });
+            })
+            .await?
+            .revision;
+        // The executor drops its cached tool deployment when the registry notifies it, after
+        // the deployment returns.
+        for _ in 0..100 {
+            match self
+                .agents
+                .invoke_tool(
+                    &fixture.env.id.0,
+                    Some(&IdempotencyKey::fresh().value),
+                    &no_stream_request(&fixture.agent, Some(current))?,
+                )
+                .await
+            {
+                Ok(_) => {
+                    let after = tool_invocations(self.deps, fixture).await?;
+                    *self.redeployed.lock().unwrap() = Some((described, current, after));
+                    return Ok(());
+                }
+                Err(golem_client::Error::Item(error))
+                    if error.code() == Some(error_code::DEPLOYMENT_REVISION_MISMATCH) =>
+                {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        anyhow::bail!("the executor did not see deployment revision {current}")
+    }
+}
+
+#[async_trait]
+impl AgentClient for RedeployAfterDescribe<'_> {
+    async fn get_agents_metadata(
+        &self,
+        environment_id: &Uuid,
+        agent_type_name: &str,
+        component_name: Option<&str>,
+        filter: Option<&[String]>,
+        cursor: Option<&str>,
+        count: Option<u64>,
+        precise: Option<bool>,
+    ) -> Result<WorkersMetadataResponse, golem_client::Error<AgentError>> {
+        self.agents
+            .get_agents_metadata(
+                environment_id,
+                agent_type_name,
+                component_name,
+                filter,
+                cursor,
+                count,
+                precise,
+            )
+            .await
+    }
+
+    async fn create_agent(
+        &self,
+        environment_id: &Uuid,
+        agent_type_name: &str,
+        idempotency_key: Option<&str>,
+        value: &CreateAgentRequest,
+    ) -> Result<AgentReference, golem_client::Error<AgentError>> {
+        self.agents
+            .create_agent(environment_id, agent_type_name, idempotency_key, value)
+            .await
+    }
+
+    async fn upsert_agent(
+        &self,
+        environment_id: &Uuid,
+        agent_type_name: &str,
+        value: &AgentKeyRequest,
+    ) -> Result<AgentReference, golem_client::Error<AgentError>> {
+        self.agents
+            .upsert_agent(environment_id, agent_type_name, value)
+            .await
+    }
+
+    async fn lookup_agent(
+        &self,
+        environment_id: &Uuid,
+        agent_type_name: &str,
+        value: &AgentKeyRequest,
+    ) -> Result<AgentReference, golem_client::Error<AgentError>> {
+        self.agents
+            .lookup_agent(environment_id, agent_type_name, value)
+            .await
+    }
+
+    async fn find_agents_metadata(
+        &self,
+        environment_id: &Uuid,
+        agent_type_name: &str,
+        component_name: Option<&str>,
+        value: &WorkersMetadataRequest,
+    ) -> Result<WorkersMetadataResponse, golem_client::Error<AgentError>> {
+        self.agents
+            .find_agents_metadata(environment_id, agent_type_name, component_name, value)
+            .await
+    }
+
+    async fn invoke_agent(
+        &self,
+        environment_id: &Uuid,
+        agent_type_name: &str,
+        idempotency_key: Option<&str>,
+        value: &AgentInvocationRequest,
+    ) -> Result<AgentInvocationResult, golem_client::Error<AgentError>> {
+        self.agents
+            .invoke_agent(environment_id, agent_type_name, idempotency_key, value)
+            .await
+    }
+
+    async fn invoke_tool(
+        &self,
+        environment_id: &Uuid,
+        idempotency_key: Option<&str>,
+        value: &NativeToolInvocationRequest,
+    ) -> Result<NativeToolInvocationResponse, golem_client::Error<AgentError>> {
+        self.agents
+            .invoke_tool(environment_id, idempotency_key, value)
+            .await
+    }
+
+    async fn describe_tool(
+        &self,
+        environment_id: &Uuid,
+        value: &NativeToolDescribeRequest,
+    ) -> Result<NativeToolDefinition, golem_client::Error<AgentError>> {
+        let described = self.agents.describe_tool(environment_id, value).await?;
+        self.redeploy(described.deployment_revision)
+            .await
+            .expect("the environment deploys again");
+        Ok(described)
+    }
+}
+
+/// The retry runs the tool on the deployment that it described: a deployment between the
+/// description and the admission refuses the retry, so the retry does not run a command that the
+/// new deployment can implement otherwise, or with files.
+#[test]
+#[timeout("4m")]
+async fn a_deployment_after_the_description_refuses_the_hosted_tool_retry(
+    deps: &EnvBasedTestDependencies,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let fixture = hosted_tool_invocation(deps).await?;
+    let worker_service = deps.worker_service();
+    let invocations = worker_service
+        .invocation_http_client(&fixture.user.token)
+        .await;
+    let oplog_reads = worker_service.worker_http_client(&fixture.user.token).await;
+    let agents = RedeployAfterDescribe {
+        deps,
+        fixture: &fixture,
+        agents: worker_service.agent_http_client(&fixture.user.token).await,
+        redeployed: Mutex::new(None),
+    };
+
+    let refused = InvocationRetry {
+        invocations: &invocations,
+        oplog_reads: &oplog_reads,
+        agents: &agents,
+        environment_id: fixture.env.id.0,
+        page_size: PAGE_SIZE,
+        max_entry_bytes: DEFAULT_MAX_ENTRY_BYTES,
+    }
+    .retry(&fixture.original, &IdempotencyKey::fresh())
+    .await
+    .expect_err("the deployment changed after the description");
+
+    let (described, current, after) = agents
+        .redeployed
+        .lock()
+        .unwrap()
+        .take()
+        .ok_or_else(|| anyhow::anyhow!("the retry describes the tool"))?;
+    assert!(
+        current.get() > described,
+        "the deployment changed: {described} -> {current}"
+    );
+    let refusal = refused
+        .downcast_ref::<ServiceError>()
+        .and_then(|error| match &error.kind {
+            golem_cli::error::service::ServiceErrorKind::ErrorResponse(response) => {
+                Some((response.status_code, response.code.clone()))
+            }
+            _ => None,
+        });
+    assert_eq!(
+        refusal,
+        Some((
+            409,
+            Some(error_code::DEPLOYMENT_REVISION_MISMATCH.to_string())
+        )),
+        "the retry is refused as a revision mismatch: {refused:?}"
+    );
+    assert_eq!(
+        tool_invocations(deps, &fixture).await?,
+        after,
+        "the refused retry starts nothing"
+    );
     Ok(())
 }
 

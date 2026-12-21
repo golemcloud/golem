@@ -812,7 +812,9 @@ pub const COMMAND_TABLE: &[CommandRow] = &[
     // the agent's invocations under the key, a request of its own that needs `agent : view`.
     // When the record holds a command of a tool hosted by the agent, the retry starts that
     // command again, a hosted exec; no catalog operation retries a hosted tool, so the read of
-    // the original is a request of its own there too. The server refuses a tool that provisions
+    // the original is a request of its own there too. Before the start, the CLI describes the
+    // tool for the agent, a request of its own that needs `agent : view` and, on the 2.0 card
+    // model, `tool : view`, and pins the start to the deployment revision of the description. The server refuses a tool that provisions
     // files, which needs the pending `invoke-tool-with-files`.
     CommandRow {
         path: &["invocation", "retry"],
