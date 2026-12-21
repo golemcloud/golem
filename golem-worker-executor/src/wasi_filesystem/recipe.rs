@@ -27,7 +27,7 @@
 
 use crate::durable_host::DurableWorkerCtx;
 use crate::durable_host::runtime_image::codec::Decline;
-use crate::durable_host::runtime_image::recipes::{Recipe, Recorded, declined, decode};
+use crate::durable_host::runtime_image::recipes::{Recipe, Recorded, declined, decode, delete};
 use crate::services::agent_filesystem::{
     self as agent_filesystem, AccessMode, Follow, ObjectKind, OpenNode, OpenOptions, PathTarget,
 };
@@ -222,8 +222,10 @@ impl<Ctx: WorkerCtx> Recipe<Ctx> for DescriptorRecipe {
         })
     }
 
-    fn discard(&self, ctx: &mut DurableWorkerCtx<Ctx>, rep: u32) {
-        let _ = delete_agent_descriptor(ctx, Resource::<Descriptor>::new_own(rep));
+    fn discard(&self, ctx: &mut DurableWorkerCtx<Ctx>, rep: u32) -> Result<(), String> {
+        delete_agent_descriptor(ctx, Resource::<Descriptor>::new_own(rep))
+            .map(drop)
+            .map_err(|error| error.to_string())
     }
 }
 
@@ -315,9 +317,7 @@ impl<Ctx: WorkerCtx> Recipe<Ctx> for DirectoryEntryStreamRecipe {
         })
     }
 
-    fn discard(&self, ctx: &mut DurableWorkerCtx<Ctx>, rep: u32) {
-        let _ = ctx
-            .table()
-            .delete(Resource::<ReaddirIterator>::new_own(rep));
+    fn discard(&self, ctx: &mut DurableWorkerCtx<Ctx>, rep: u32) -> Result<(), String> {
+        delete::<Ctx, ReaddirIterator>(ctx, rep).map(drop)
     }
 }

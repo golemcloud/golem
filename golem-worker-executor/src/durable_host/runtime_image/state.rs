@@ -162,6 +162,21 @@ pub fn held_host_handles<T>(
         .collect())
 }
 
+/// The `own` handles of host-defined resources that `handles`, the handle tables of an image,
+/// hold, resolved against `instance`.
+pub fn image_host_handles<T>(
+    store: &mut StoreContextMut<'_, T>,
+    instance: &Instance,
+    handles: &[InstanceHandles],
+) -> Result<Vec<HandleInfo>, String> {
+    Ok(instance
+        .handle_infos(&mut *store, &handle_tables_image(handles))
+        .map_err(|error| format!("{error:#}"))?
+        .into_iter()
+        .filter(|info| info.ty.is_host_defined())
+        .collect())
+}
+
 /// Writes `image` into `instance`, a fresh instance of the component it was captured from whose
 /// memories the caller has already restored. `host_reps` gives the representation of each
 /// recreated host resource, by (sub)instance and guest handle index. Returns the host handles

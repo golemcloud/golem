@@ -17,8 +17,10 @@
 //! A stream is stdio, a file stream or a TCP stream. Stdio holds no state. A file stream is
 //! recreated as replay leaves it: on its file, at its offset, with its effects at the next
 //! ordering points of its permission check. A TCP stream is the stand-in that a replayed
-//! `finish-connect` pushes, as a child of its socket: replay connects nothing, and a recorded
-//! stream operation does not touch the stand-in, so the stand-in has not failed yet.
+//! `finish-connect` pushes, as a child of its socket: replay connects nothing. A replayed
+//! failure of a stream operation counts as the stand-in's first failure, so the stand-in has
+//! failed when an operation of the stream failed before the image, live or in replay, and its
+//! next operation then reports a closed stream.
 //!
 //! A pollable is recreated by the `subscribe` that made it, on the recreated resource it
 //! subscribes to; a timer by the same deadline in the guest's monotonic clock. An error is
@@ -29,8 +31,10 @@ use crate::durable_host::clocks::monotonic_clock::subscribe_timer;
 use crate::durable_host::io::error::debug_string_without_backtrace;
 use crate::durable_host::io::{ManagedStdErr, ManagedStdIn, ManagedStdOut};
 use crate::durable_host::runtime_image::codec::Decline;
-use crate::durable_host::runtime_image::recipes::{Recipe, Recorded, declined, decode, parent};
-use crate::durable_host::sockets::tcp::{LostTcpInputStream, LostTcpOutputStream};
+use crate::durable_host::runtime_image::recipes::{
+    Recipe, Recorded, declined, decode, delete, parent,
+};
+use crate::durable_host::sockets::tcp::{LostTcpInputStream, LostTcpOutputStream, OpenTcpStream};
 use crate::wasi_filesystem::p2::types::{
     FileInputStreamRecord, FileOutputStreamRecord, record_file_input_stream,
     record_file_output_stream, recreate_file_input_stream, recreate_file_output_stream,
@@ -49,11 +53,14 @@ use wasmtime_wasi::p2::bindings::io::poll::{HostPollable, Pollable};
 use wasmtime_wasi::p2::bindings::io::streams::{
     HostInputStream, HostOutputStream, InputStream, OutputStream,
 };
-use wasmtime_wasi::p2::bindings::sockets::ip_name_lookup::HostResolveAddressStream;
+use wasmtime_wasi::p2::bindings::sockets::ip_name_lookup::{
+    HostResolveAddressStream, ResolveAddressStream,
+};
 use wasmtime_wasi::p2::bindings::sockets::network::ErrorCode as SocketErrorCode;
 use wasmtime_wasi::p2::bindings::sockets::tcp::{HostTcpSocket, TcpSocket};
 use wasmtime_wasi::p2::bindings::sockets::udp::{
-    HostIncomingDatagramStream, HostOutgoingDatagramStream, HostUdpSocket,
+    HostIncomingDatagramStream, HostOutgoingDatagramStream, HostUdpSocket, IncomingDatagramStream,
+    OutgoingDatagramStream, UdpSocket,
 };
 
 /// What a P2 pollable subscribes to: the rep of a resource, or a deadline of the guest's
@@ -109,8 +116,11 @@ impl PollableOrigin {
 enum InputStreamRecord {
     Stdin,
     File(FileInputStreamRecord),
-    /// A stream of the TCP socket that the record depends on.
-    Tcp,
+    /// A stream of the TCP socket that the record depends on, and whether one of its operations
+    /// failed.
+    Tcp {
+        failed: bool,
+    },
 }
 
 #[derive(BinaryCodec)]
@@ -118,8 +128,11 @@ enum OutputStreamRecord {
     Stdout,
     Stderr,
     File(FileOutputStreamRecord),
-    /// A stream of the TCP socket that the record depends on.
-    Tcp,
+    /// A stream of the TCP socket that the record depends on, and whether one of its operations
+    /// failed.
+    Tcp {
+        failed: bool,
+    },
 }
 
 #[derive(BinaryCodec)]
@@ -148,14 +161,26 @@ impl<Ctx: WorkerCtx> Recipe<Ctx> for InputStreamRecipe {
         ResourceType::host::<InputStream>()
     }
 
+    fn dependencies(&self, payload: &[u8]) -> Result<Vec<ResourceType>, String> {
+        Ok(match decode::<InputStreamRecord>(payload)? {
+            InputStreamRecord::Tcp { .. } => vec![ResourceType::host::<TcpSocket>()],
+            _ => Vec::new(),
+        })
+    }
+
     fn record<'a>(
         &'a self,
         ctx: &'a mut DurableWorkerCtx<Ctx>,
         rep: u32,
     ) -> BoxFuture<'a, Result<Recorded, Decline>> {
         Box::pin(async move {
-            if let Some(socket) = ctx.state.open_tcp_input_streams.get(&rep).copied() {
-                return Recorded::depending_on(&InputStreamRecord::Tcp, vec![socket]);
+            if let Some(stream) = ctx.state.open_tcp_input_streams.get(&rep).copied() {
+                return Recorded::depending_on(
+                    &InputStreamRecord::Tcp {
+                        failed: stream.failed,
+                    },
+                    vec![stream.socket],
+                );
             }
             if ctx.state.open_filesystem_input_streams.contains_key(&rep) {
                 let record = record_file_input_stream(ctx, rep).await?;
@@ -187,26 +212,27 @@ impl<Ctx: WorkerCtx> Recipe<Ctx> for InputStreamRecipe {
                     .map(|stream| stream.rep())
                     .map_err(|error| error.to_string()),
                 InputStreamRecord::File(record) => recreate_file_input_stream(ctx, record).await,
-                InputStreamRecord::Tcp => {
+                InputStreamRecord::Tcp { failed } => {
                     let socket = parent(depends)?;
-                    let stream: InputStream = Box::<LostTcpInputStream>::default();
+                    let stream: InputStream = Box::new(LostTcpInputStream { failed });
                     let stream = ctx
                         .table()
                         .push_child(stream, &Resource::<TcpSocket>::new_borrow(socket))
                         .map_err(|error| error.to_string())?;
                     ctx.state
                         .open_tcp_input_streams
-                        .insert(stream.rep(), socket);
+                        .insert(stream.rep(), OpenTcpStream { socket, failed });
                     Ok(stream.rep())
                 }
             }
         })
     }
 
-    fn discard(&self, ctx: &mut DurableWorkerCtx<Ctx>, rep: u32) {
-        let _ = ctx.table().delete(Resource::<InputStream>::new_own(rep));
+    fn discard(&self, ctx: &mut DurableWorkerCtx<Ctx>, rep: u32) -> Result<(), String> {
+        delete::<Ctx, InputStream>(ctx, rep)?;
         ctx.state.open_tcp_input_streams.remove(&rep);
         ctx.state.open_filesystem_input_streams.remove(&rep);
+        Ok(())
     }
 }
 
@@ -221,14 +247,26 @@ impl<Ctx: WorkerCtx> Recipe<Ctx> for OutputStreamRecipe {
         ResourceType::host::<OutputStream>()
     }
 
+    fn dependencies(&self, payload: &[u8]) -> Result<Vec<ResourceType>, String> {
+        Ok(match decode::<OutputStreamRecord>(payload)? {
+            OutputStreamRecord::Tcp { .. } => vec![ResourceType::host::<TcpSocket>()],
+            _ => Vec::new(),
+        })
+    }
+
     fn record<'a>(
         &'a self,
         ctx: &'a mut DurableWorkerCtx<Ctx>,
         rep: u32,
     ) -> BoxFuture<'a, Result<Recorded, Decline>> {
         Box::pin(async move {
-            if let Some(socket) = ctx.state.open_tcp_output_streams.get(&rep).copied() {
-                return Recorded::depending_on(&OutputStreamRecord::Tcp, vec![socket]);
+            if let Some(stream) = ctx.state.open_tcp_output_streams.get(&rep).copied() {
+                return Recorded::depending_on(
+                    &OutputStreamRecord::Tcp {
+                        failed: stream.failed,
+                    },
+                    vec![stream.socket],
+                );
             }
             if ctx.state.open_filesystem_output_streams.contains_key(&rep) {
                 let record = record_file_output_stream(ctx, rep).await?;
@@ -265,26 +303,27 @@ impl<Ctx: WorkerCtx> Recipe<Ctx> for OutputStreamRecipe {
                     .map(|stream| stream.rep())
                     .map_err(|error| error.to_string()),
                 OutputStreamRecord::File(record) => recreate_file_output_stream(ctx, record).await,
-                OutputStreamRecord::Tcp => {
+                OutputStreamRecord::Tcp { failed } => {
                     let socket = parent(depends)?;
-                    let stream: OutputStream = Box::<LostTcpOutputStream>::default();
+                    let stream: OutputStream = Box::new(LostTcpOutputStream { failed });
                     let stream = ctx
                         .table()
                         .push_child(stream, &Resource::<TcpSocket>::new_borrow(socket))
                         .map_err(|error| error.to_string())?;
                     ctx.state
                         .open_tcp_output_streams
-                        .insert(stream.rep(), socket);
+                        .insert(stream.rep(), OpenTcpStream { socket, failed });
                     Ok(stream.rep())
                 }
             }
         })
     }
 
-    fn discard(&self, ctx: &mut DurableWorkerCtx<Ctx>, rep: u32) {
-        let _ = ctx.table().delete(Resource::<OutputStream>::new_own(rep));
+    fn discard(&self, ctx: &mut DurableWorkerCtx<Ctx>, rep: u32) -> Result<(), String> {
+        delete::<Ctx, OutputStream>(ctx, rep)?;
         ctx.state.open_tcp_output_streams.remove(&rep);
         ctx.state.open_filesystem_output_streams.remove(&rep);
+        Ok(())
     }
 }
 
@@ -297,6 +336,25 @@ impl<Ctx: WorkerCtx> Recipe<Ctx> for PollableRecipe {
 
     fn resource_type(&self) -> ResourceType {
         ResourceType::host::<Pollable>()
+    }
+
+    fn dependencies(&self, payload: &[u8]) -> Result<Vec<ResourceType>, String> {
+        Ok(match decode::<PollableRecord>(payload)? {
+            PollableRecord::InputStream => vec![ResourceType::host::<InputStream>()],
+            PollableRecord::OutputStream => vec![ResourceType::host::<OutputStream>()],
+            PollableRecord::TcpSocket => vec![ResourceType::host::<TcpSocket>()],
+            PollableRecord::UdpSocket => vec![ResourceType::host::<UdpSocket>()],
+            PollableRecord::IncomingDatagramStream => {
+                vec![ResourceType::host::<IncomingDatagramStream>()]
+            }
+            PollableRecord::OutgoingDatagramStream => {
+                vec![ResourceType::host::<OutgoingDatagramStream>()]
+            }
+            PollableRecord::ResolveAddressStream => {
+                vec![ResourceType::host::<ResolveAddressStream>()]
+            }
+            PollableRecord::Timer(_) => Vec::new(),
+        })
     }
 
     fn record<'a>(
@@ -357,8 +415,8 @@ impl<Ctx: WorkerCtx> Recipe<Ctx> for PollableRecipe {
         })
     }
 
-    fn discard(&self, ctx: &mut DurableWorkerCtx<Ctx>, rep: u32) {
-        let _ = HostPollable::drop(ctx, Resource::new_own(rep));
+    fn discard(&self, ctx: &mut DurableWorkerCtx<Ctx>, rep: u32) -> Result<(), String> {
+        HostPollable::drop(ctx, Resource::new_own(rep)).map_err(|error| error.to_string())
     }
 }
 
@@ -436,7 +494,7 @@ impl<Ctx: WorkerCtx> Recipe<Ctx> for ErrorRecipe {
         })
     }
 
-    fn discard(&self, ctx: &mut DurableWorkerCtx<Ctx>, rep: u32) {
-        let _ = ctx.table().delete(Resource::<Error>::new_own(rep));
+    fn discard(&self, ctx: &mut DurableWorkerCtx<Ctx>, rep: u32) -> Result<(), String> {
+        delete::<Ctx, Error>(ctx, rep).map(drop)
     }
 }

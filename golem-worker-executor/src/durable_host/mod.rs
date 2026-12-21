@@ -1217,9 +1217,9 @@ struct PrivateDurableWorkerState {
     secret_stand_ins: secrets::disguise::StandIns,
     /// The resolver of the Store's `golem:network/dns` lookups, built at the first lookup.
     dns_resolver: Option<hickory_resolver::TokioResolver>,
-    /// The P2 TCP streams, by the rep of their resource, with the rep of their socket.
-    open_tcp_input_streams: HashMap<u32, u32>,
-    open_tcp_output_streams: HashMap<u32, u32>,
+    /// The P2 TCP streams, by the rep of their resource.
+    open_tcp_input_streams: HashMap<u32, sockets::tcp::OpenTcpStream>,
+    open_tcp_output_streams: HashMap<u32, sockets::tcp::OpenTcpStream>,
     /// What each P2 pollable the guest holds subscribes to, by the rep of its resource.
     pollable_origins: HashMap<u32, io::recipe::PollableOrigin>,
     /// Deadlines of executor-owned P2 timer pollables, removed only after resource deletion.
