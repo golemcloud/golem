@@ -177,7 +177,9 @@ cargo make generate-configs
 
 ### Preparing the pull request
 
-From the repository root, use `cargo make affected` with Bun installed to see suggested checks for staged, unstaged and non-ignored untracked paths. `cargo make affected --base origin/main` also includes changes committed since the merge base with that local ref. The command does not fetch. A missing ref or merge base is an error.
+From the repository root, run `bun --no-install .github/main-validation/affected.ts` for a read-only report of suggested checks for staged, unstaged and non-ignored untracked paths. Add `--base origin/main` to include changes committed since the merge base with that local ref. The command does not fetch. A missing ref or merge base is an error.
+
+The `cargo make affected` shortcut can create or update `Cargo.lock` before Bun starts, even when Cargo runs offline.
 
 The report reads Git, the WIT mirror rules and locked offline Cargo metadata. It runs no builds, generators or tests. A partial report lists paths or inputs that need manual review. Even when every path maps, choose tests that exercise the actual change and its callers.
 
@@ -186,7 +188,7 @@ To find test components, run a trusted test binary separately. Discovery runs re
 ```shell
 report="$(mktemp -d)/selection.json"
 cargo test -p golem-worker-executor-tests --test integration -- --discover-to "$report" auto_update_on_idle_after_manual_update
-cargo make affected --discovery "$report"
+bun --no-install .github/main-validation/affected.ts --discovery "$report"
 ```
 
 Omit the filter to find candidate tests for changed inputs in that binary. Then discover again with the filters you intend to run. The report only knows declared dependencies. A present export can be stale. Build the suggested apps separately, keep any manifest migrations, and run the selected tests without `--discover-to`.

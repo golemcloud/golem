@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, test } from "bun:test"
 import { execFileSync } from "node:child_process"
-import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs"
+import { copyFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { join, resolve } from "node:path"
 import { changedPaths, report } from "./affected.ts"
 
@@ -12,6 +12,23 @@ beforeEach(() => {
   cwd = mkdtempSync(join(scratch, "affected-"))
 })
 afterEach(() => rmSync(cwd, { recursive: true }))
+
+test("the read-only command leaves a stale Cargo.lock unchanged", () => {
+  execFileSync("git", ["init", "-q"], { cwd })
+  const tools = ".github/main-validation"
+  mkdirSync(join(cwd, tools), { recursive: true })
+  for (const file of ["affected.ts", "discovery.ts", "fixture-owners.ts"]) {
+    copyFileSync(join(root, tools, file), join(cwd, tools, file))
+  }
+  mkdirSync(join(cwd, "src"))
+  writeFileSync(join(cwd, "src/lib.rs"), "")
+  writeFileSync(join(cwd, "Cargo.toml"), "[workspace]\n[package]\nname=\"example\"\nversion=\"0.2.0\"\n")
+  const stale = "version = 4\n\n[[package]]\nname = \"example\"\nversion = \"0.1.0\"\n"
+  writeFileSync(join(cwd, "Cargo.lock"), stale)
+  const text = execFileSync("bun", ["--no-install", ".github/main-validation/affected.ts"], { cwd, encoding: "utf8" })
+  expect(readFileSync(join(cwd, "Cargo.lock"), "utf8")).toBe(stale)
+  expect(text).toContain("cargo fmt -p example")
+})
 
 test("the planner suggests its own checks", () => {
   const text = report([".github/main-validation/fixture-owners.ts"], cwd)

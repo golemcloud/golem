@@ -83,6 +83,19 @@ test("an unreadable app preserves requirements but prevents a unique producer cl
   }
 })
 
+test("a CLI build template selects only apps inheriting it in an unfiltered report", () => {
+  const text = run(
+    [{ name: "typescript", direct: [0] }, { name: "upgrade", direct: [2] }],
+    ["golem_it_agent_rpc", "golem_it_agent_sdk_ts", "it_agent_update_v1_release"],
+    [],
+    ["cli/golem-cli/templates/ts/common-on-demand/golem.yaml"]
+  )
+  expect(text.match(/reverse candidates: "typescript"/g)).toHaveLength(2)
+  expect(text).toContain("--app agent-rpc")
+  expect(text).toContain("--app agent-sdk-ts")
+  expect(text).not.toContain("--app agent-updates-v1")
+})
+
 test("root dependencies select Rust fixture builds in an unfiltered report", () => {
   const text = run(
     [{ name: "upgrade", direct: [0] }],

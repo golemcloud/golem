@@ -40,7 +40,7 @@ export function discoveryReport(paths: readonly string[], file?: string, root = 
       "Replace FILTER with a test filter or omit it for reverse candidates. Use a fresh destination each time:",
       "  report=\"$(mktemp -d)/selection.json\"",
       "  cargo test -p golem-worker-executor-tests --test integration -- --discover-to \"$report\" FILTER",
-      "  cargo make affected --discovery \"$report\""
+      "  bun --no-install .github/main-validation/affected.ts --discovery \"$report\""
     ].join("\n")
   }
   const data: Discovery = JSON.parse(readFileSync(file, "utf8"))

@@ -202,7 +202,7 @@ Load these skills for guided workflows on complex tasks:
 
 ## Before Submitting a PR
 
-Use `cargo make affected` (requires Bun) for read-only suggestions from local changes, or `cargo make affected --base <local-ref>` to include commits since the merge base. Review partial results manually. The report does not run checks or identify real caller tests.
+Use `bun --no-install .github/main-validation/affected.ts` for read-only suggestions from local changes. Add `--base <local-ref>` to include commits since the merge base. `cargo make affected` can update `Cargo.lock` before Bun starts. Review partial results manually. The report does not run checks or identify real caller tests.
 
 Validate the smallest dependency and behavior scope that fully covers the change. Use package-scoped, non-mutating format, lint, build, and test commands by default. Broaden checks when shared contracts, workspace configuration, generated artifacts, or multiple subsystems are affected.
 

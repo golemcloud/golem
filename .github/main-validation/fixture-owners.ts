@@ -39,13 +39,20 @@ const sdkInputs: Record<string, string[]> = {
 }
 
 // Only the test manifests' inheritance and copy overrides matter here.
-function* layers(layer: Layer, templates: Record<string, Layer>, stack: string[] = []): Generator<Layer> {
+function* layers(
+  layer: Layer,
+  templates: Record<string, Layer>,
+  inputs: Set<string>,
+  stack: string[] = []
+): Generator<Layer> {
   const parents = typeof layer.templates === "string" ? layer.templates.split(/\s*,\s*/) : layer.templates ?? []
   for (const name of parents) {
     if (stack.includes(name)) throw new Error(`Cyclic fixture template: ${name}`)
-    if (Object.hasOwn(templates, name)) yield* layers(templates[name]!, templates, [...stack, name])
-    else if (["rust", "ts", "go", "effect"].includes(name)) yield { guestLanguage: name }
-    else throw new Error(`Unsupported fixture template: ${name}`)
+    if (Object.hasOwn(templates, name)) yield* layers(templates[name]!, templates, inputs, [...stack, name])
+    else if (["rust", "ts", "go", "effect"].includes(name)) {
+      inputs.add(`cli/golem-cli/templates/${name}`)
+      yield { guestLanguage: name }
+    } else throw new Error(`Unsupported fixture template: ${name}`)
   }
   yield layer
 }
@@ -81,7 +88,7 @@ export function resolveFixtureOwners(root: string, exports: string[]) {
     const presets = app === "agent-sdk-moonbit" ? [preset, "release-gc"] : [preset]
     const appInputs: string[] = []
     for (const [component, spec] of Object.entries(manifest.components)) {
-      const chain = [...layers(spec, templates)]
+      const chain = [...layers(spec, templates, inputs)]
       for (const { guestLanguage } of chain) {
         if (!guestLanguage) continue
         if (!Object.hasOwn(sdkInputs, guestLanguage)) throw new Error(`Unsupported language in ${app}`)

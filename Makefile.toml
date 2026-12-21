@@ -86,7 +86,7 @@ description = "Alias to the dev-flow task"
 alias = "dev-flow"
 
 [tasks.affected]
-description = "Suggest local checks for changed paths without running them (optional: --base <ref>)"
+description = "Suggest local checks (Cargo Make may update Cargo.lock; for read-only use bun --no-install .github/main-validation/affected.ts)"
 command = "bun"
 args = ["--no-install", ".github/main-validation/affected.ts", "${@}"]
 
