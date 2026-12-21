@@ -82,9 +82,10 @@ fn snapshotting_str(s : AgentSnapshotting, kind : AgentSnapshotKind?) -> String 
     Disabled => "@common.Snapshotting::Disabled"
     Default =>
       enabled_snapshotting_str("@common.SnapshottingConfig::Default", kind)
-    Periodic(n) =>
+    // The WIT `periodic` trigger is a duration in nanoseconds.
+    Periodic(seconds) =>
       enabled_snapshotting_str(
-        "@common.SnapshottingConfig::Periodic(\{n}UL)",
+        "@common.SnapshottingConfig::Periodic(\{seconds * 1_000_000_000UL}UL)",
         kind,
       )
     EveryNInvocation(n) =>
