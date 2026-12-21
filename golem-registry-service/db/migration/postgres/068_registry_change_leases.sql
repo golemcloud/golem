@@ -2,11 +2,15 @@
 -- transaction that inserts the event, so a rollback restores the number and event numbers are
 -- consecutive in commit order. removal_event_id is the number of the latest event that removes
 -- authority. Retention cleanup deletes journal rows only, so both numbers outlive the events.
+-- lease_duration_ms and clock_rate_margin_ms hold the lease policy. The first registry that
+-- starts stores its policy, and a registry with another policy refuses to start.
 CREATE TABLE registry_change_state
 (
-    state_id           INTEGER NOT NULL,
-    committed_event_id BIGINT  NOT NULL,
-    removal_event_id   BIGINT  NOT NULL,
+    state_id             INTEGER NOT NULL,
+    committed_event_id   BIGINT  NOT NULL,
+    removal_event_id     BIGINT  NOT NULL,
+    lease_duration_ms    BIGINT,
+    clock_rate_margin_ms BIGINT,
 
     CONSTRAINT registry_change_state_pk
         PRIMARY KEY (state_id),

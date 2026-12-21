@@ -18,6 +18,7 @@ import "golem/mcp/core.proto";
 import "golem/registry/agent.proto";
 import "golem/registry/environment_state.proto";
 import "golem/registry/agent_secret.proto";
+import "google/protobuf/duration.proto";
 import "google/protobuf/empty.proto";
 import "golem/common/quota.proto";
 import "golem/registry/resource_usage_update.proto";
@@ -85,9 +86,9 @@ service RegistryService {
   rpc CreateRuntimeCard (CreateRuntimeCardRequest) returns (CreateRuntimeCardResponse);
   rpc RevokeCard (RevokeCardRequest) returns (RevokeCardResponse);
 
-  // registry invalidation stream — multiplexed event types
-  rpc SubscribeRegistryInvalidations(SubscribeRegistryInvalidationsRequest)
-      returns (stream RegistryInvalidationEvent);
+  // registry invalidation stream with freshness leases
+  rpc SubscribeRegistryInvalidations(stream RegistrySubscriptionRequest)
+      returns (stream RegistrySubscriptionResponse);
 }
 
 message AuthorizeEnvironmentRequest {
@@ -699,18 +700,64 @@ message GetResourceDefinitionByNameSuccessResponse {
 
 // ── Multiplexed registry invalidation stream ──
 
-message SubscribeRegistryInvalidationsRequest {
-  // The event_id of the last event the client successfully processed.
-  // If omitted, the server starts streaming from live events only (no replay).
-  optional uint64 last_seen_event_id = 1;
+// A client frame. The first frame of a stream is `open`; every later frame is `renew`.
+message RegistrySubscriptionRequest {
+  oneof frame {
+    RegistrySubscriptionOpen open = 1;
+    RegistryLeaseRenew renew = 2;
+  }
 }
 
-// Streamed to worker-service subscribers when any registry state changes.
-// Each event carries exactly one payload variant.
+message RegistrySubscriptionOpen {
+  // The number of the last event the client applied. Without it, the server answers with
+  // `reload_required`, and the client clears its caches before its first renewal.
+  optional uint64 last_applied_event_id = 1;
+}
+
+// Asks for a lease. The client counts the lease from the moment it sent this frame.
+message RegistryLeaseRenew {
+  uint64 renewal_id = 1;
+  uint64 applied_event_id = 2;
+}
+
+// A server frame. Events arrive in number order, with no gap.
+message RegistrySubscriptionResponse {
+  oneof frame {
+    RegistryInvalidationEvent event = 1;
+    RegistryChangeHeartbeat heartbeat = 2;
+    RegistryLeaseGranted lease_granted = 3;
+    RegistryReloadRequired reload_required = 4;
+  }
+}
+
+// The journal numbers read from the database when the server sent this frame. The server has
+// sent every event up to `committed_event_id` before it.
+message RegistryChangeHeartbeat {
+  uint64 committed_event_id = 1;
+  // The number of the latest committed event that removes authority.
+  uint64 pending_fence_event_id = 2;
+}
+
+// Answers the renewal with `renewal_id`: the client applied every event up to
+// `through_event_id`, and no later event had committed when the server checked.
+message RegistryLeaseGranted {
+  uint64 renewal_id = 1;
+  uint64 through_event_id = 2;
+  google.protobuf.Duration ttl = 3;
+}
+
+// The journal no longer holds every event after the client's cursor, or the client sent none.
+// The client clears its caches, then counts every event up to `committed_event_id` as applied.
+message RegistryReloadRequired {
+  uint64 committed_event_id = 1;
+}
+
+// One registry change. Each event carries exactly one payload variant.
 message RegistryInvalidationEvent {
+  reserved 2;
+  reserved "cursor_expired";
   uint64 event_id = 1;
   oneof payload {
-    CursorExpiredEvent cursor_expired = 2;
     DeploymentChangedEvent deployment_changed = 3;
     AccountTokensInvalidatedEvent account_tokens_invalidated = 4;
     EnvironmentPermissionsChangedEvent permissions_changed = 5;
@@ -722,12 +769,16 @@ message RegistryInvalidationEvent {
     ApplicationDeletedEvent application_deleted = 11;
     EnvironmentDeletedEvent environment_deleted = 12;
     CardRevokedEvent card_revoked = 13;
+    AccountChangedEvent account_changed = 14;
+    WalletCardInstalledEvent wallet_card_installed = 15;
+    WalletCardUninstalledEvent wallet_card_uninstalled = 16;
+    CardTombstonedEvent card_tombstoned = 17;
+    CardTokenRevokedEvent card_token_revoked = 18;
+    AccountTokenRevokedEvent account_token_revoked = 19;
+    CardLimitChangedEvent card_limit_changed = 20;
+    CardDeclarationsChangedEvent card_declarations_changed = 21;
   }
 }
-
-// Sent when the client's cursor is older than the server's retention window.
-// The client must flush all caches and use this event's event_id as its new cursor.
-message CursorExpiredEvent {}
 
 // Sent when the current deployment for an environment changes.
 message DeploymentChangedEvent {
@@ -802,3 +853,41 @@ message EnvironmentDeletedEvent {
 message CardRevokedEvent {
   repeated golem.common.UUID card_ids = 1;
 }
+
+// The account's tree node changed: its segment, display name or lifecycle.
+message AccountChangedEvent {
+  golem.common.AccountId account_id = 1;
+}
+
+// `card_id` is the text form of a 2.0 card ID.
+message WalletCardInstalledEvent {
+  golem.component.Pair holder = 1;
+  string card_id = 2;
+}
+
+message WalletCardUninstalledEvent {
+  golem.component.Pair holder = 1;
+  string card_id = 2;
+}
+
+message CardTombstonedEvent {
+  string card_id = 1;
+}
+
+message CardTokenRevokedEvent {
+  golem.common.UUID token_id = 1;
+}
+
+message AccountTokenRevokedEvent {
+  golem.common.AccountId account_id = 1;
+  golem.common.UUID token_id = 2;
+}
+
+// `limit_target` holds the limit target in the binary encoding that card data uses.
+message CardLimitChangedEvent {
+  bytes limit_target = 1;
+}
+
+// Declared initial cards changed. Declarations have no card IDs, so a subscriber drops every
+// cache entry derived from a declaration.
+message CardDeclarationsChangedEvent {}

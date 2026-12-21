@@ -45,6 +45,7 @@ use golem_service_base::config::BlobStorageConfig;
 use golem_service_base::db::sqlite::SqlitePool;
 use golem_service_base::grpc::client::MultiTargetGrpcClient;
 use golem_service_base::model::auth::audit::DecisionAudit;
+use golem_service_base::model::registry_lease::RegistryFreshness;
 use golem_service_base::service::initial_agent_files::InitialAgentFilesService;
 use golem_service_base::service::routing_table::RoutingTableService;
 use golem_service_base::storage::blob::s3::{
@@ -67,6 +68,8 @@ pub struct Services {
     pub openapi_service: Arc<crate::custom_api::openapi::OpenApiService>,
     pub mcp_capability_lookup: Arc<dyn McpCapabilityLookup + Sync + Send + 'static>,
     pub registry_service: Arc<dyn RegistryService>,
+    /// The lease state of this service's registry subscription.
+    pub registry_freshness: Arc<RegistryFreshness>,
     pub agent_resolution_cache: Arc<AgentResolutionCache>,
     pub agent_types: Arc<AgentTypeResolver>,
     pub route_resolver: Arc<RouteResolver>,
@@ -260,6 +263,7 @@ impl Services {
             openapi_service,
             mcp_capability_lookup,
             registry_service: registry_service_client,
+            registry_freshness: Arc::new(RegistryFreshness::new()),
             agent_resolution_cache,
             agent_types,
             route_resolver,

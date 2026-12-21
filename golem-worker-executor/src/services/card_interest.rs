@@ -15,10 +15,11 @@
 use golem_common::model::OwnedAgentId;
 use golem_common::model::card::CardId;
 use golem_common::model::entity::EntityInvocationId;
+use golem_service_base::model::registry_lease::RegistryFreshness;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use tokio::sync::watch;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -28,6 +29,8 @@ pub(crate) struct CardAuthorityRecoveryEpoch(u64);
 pub(crate) enum CardAuthorityRecoveryFinalize {
     Reopened,
     InterestChanged,
+    /// The registry subscription holds no lease, so events may be missing.
+    NoLease,
     StaleEpoch,
 }
 
@@ -317,6 +320,7 @@ pub struct CardInterestIndex {
     cleanup: tokio::sync::Mutex<()>,
     next_id: AtomicU64,
     authority_recovery: CardAuthorityRecovery,
+    registry_lease: OnceLock<Arc<RegistryFreshness>>,
 }
 
 impl CardInterestIndex {
@@ -391,26 +395,59 @@ impl CardInterestIndex {
         self.authority_recovery.close()
     }
 
+    /// From this call on, card authority is open only while `lease` is current.
+    pub(crate) fn require_registry_lease(&self, lease: Arc<RegistryFreshness>) {
+        let _ = self.registry_lease.set(lease);
+    }
+
+    /// Whether no recovery holds card authority closed and the registry lease, if one is
+    /// required, has not expired. Reads the lease expiry directly, so authority closes at the
+    /// expiry and not when the lease deadline task runs.
     pub(crate) fn authority_is_open(&self) -> bool {
         self.authority_recovery.is_open()
+            && self
+                .registry_lease
+                .get()
+                .is_none_or(|lease| lease.is_current())
+    }
+
+    /// Whether a recovery holds card authority closed. A recovery checks every tracked card
+    /// against the registry before it reopens authority. Unlike `authority_is_open`, it ignores
+    /// the registry lease.
+    pub(crate) fn authority_recovery_is_pending(&self) -> bool {
+        !self.authority_recovery.is_open()
     }
 
     pub(crate) async fn wait_until_authority_open(&self) {
-        self.authority_recovery.wait_until_open().await;
+        while !self.authority_is_open() {
+            self.authority_recovery.wait_until_open().await;
+            if let Some(lease) = self.registry_lease.get() {
+                lease.wait_until_current().await;
+            }
+        }
     }
 
     pub(crate) fn is_current_recovery(&self, epoch: CardAuthorityRecoveryEpoch) -> bool {
         self.authority_recovery.is_current(epoch)
     }
 
+    /// Reopens card authority after a recovery. It reopens only when the tracked cards are the
+    /// ones that the recovery checked and the registry subscription holds a lease.
     pub(crate) async fn finalize_recovery(
         &self,
         epoch: CardAuthorityRecoveryEpoch,
         expected_interest_revision: u64,
+        freshness: &RegistryFreshness,
     ) -> CardAuthorityRecoveryFinalize {
         let interests = self.interests.lock().unwrap();
+        if !self.authority_recovery.is_current(epoch) {
+            return CardAuthorityRecoveryFinalize::StaleEpoch;
+        }
         if interests.revision != expected_interest_revision {
             return CardAuthorityRecoveryFinalize::InterestChanged;
+        }
+        if !freshness.is_current() {
+            return CardAuthorityRecoveryFinalize::NoLease;
         }
         if self.authority_recovery.reopen(epoch) {
             CardAuthorityRecoveryFinalize::Reopened
@@ -452,7 +489,9 @@ impl CardInterestIndex {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_registry_lease::ScriptedLease;
     use golem_common::model::environment::EnvironmentId;
+    use std::time::Duration;
     use test_r::test;
 
     fn agent(name: &str) -> OwnedAgentId {
@@ -596,8 +635,15 @@ mod tests {
         assert_eq!(affected_agents.get(&second_agent), Some(&vec![card_id]));
     }
 
+    async fn leased() -> ScriptedLease {
+        let mut lease = ScriptedLease::start();
+        lease.grant(Duration::from_secs(60)).await;
+        lease
+    }
+
     #[test]
     async fn authority_recovery_waits_until_matching_epoch_reopens() {
+        let lease = leased().await;
         let index = CardInterestIndex::new();
         let epoch = index.close_authority();
         assert!(!index.authority_is_open());
@@ -606,7 +652,9 @@ mod tests {
         assert!(tracked.is_empty());
         let revision = index.tracked_card_ids_with_revision().await.0;
         assert_eq!(
-            index.finalize_recovery(epoch, revision).await,
+            index
+                .finalize_recovery(epoch, revision, &lease.freshness)
+                .await,
             CardAuthorityRecoveryFinalize::Reopened
         );
 
@@ -615,25 +663,80 @@ mod tests {
     }
 
     #[test]
+    async fn recovery_without_a_lease_keeps_authority_closed() {
+        let mut lease = ScriptedLease::start();
+        let index = CardInterestIndex::new();
+        let epoch = index.close_authority();
+        let revision = index.tracked_card_ids_with_revision().await.0;
+
+        assert_eq!(
+            index
+                .finalize_recovery(epoch, revision, &lease.freshness)
+                .await,
+            CardAuthorityRecoveryFinalize::NoLease
+        );
+        assert!(!index.authority_is_open());
+
+        lease.grant(Duration::from_secs(60)).await;
+        assert_eq!(
+            index
+                .finalize_recovery(epoch, revision, &lease.freshness)
+                .await,
+            CardAuthorityRecoveryFinalize::Reopened
+        );
+    }
+
+    #[test]
+    async fn a_lost_lease_closes_authority_without_a_recovery() {
+        let mut lease = leased().await;
+        let index = CardInterestIndex::new();
+        index.require_registry_lease(lease.freshness.clone());
+        assert!(index.authority_is_open());
+
+        lease.freshness.close();
+        assert!(!index.authority_is_open());
+        assert!(!index.authority_recovery_is_pending());
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(200),
+                index.wait_until_authority_open()
+            )
+            .await
+            .is_err()
+        );
+
+        lease.grant(Duration::from_secs(60)).await;
+        tokio::time::timeout(Duration::from_secs(5), index.wait_until_authority_open())
+            .await
+            .expect("authority did not reopen with a new lease");
+    }
+
+    #[test]
     async fn stale_recovery_cannot_reopen_newer_epoch() {
+        let lease = leased().await;
         let index = CardInterestIndex::new();
         let stale = index.close_authority();
         let current = index.close_authority();
         let revision = index.tracked_card_ids_with_revision().await.0;
 
         assert_eq!(
-            index.finalize_recovery(stale, revision).await,
+            index
+                .finalize_recovery(stale, revision, &lease.freshness)
+                .await,
             CardAuthorityRecoveryFinalize::StaleEpoch
         );
         assert!(!index.authority_is_open());
         assert_eq!(
-            index.finalize_recovery(current, revision).await,
+            index
+                .finalize_recovery(current, revision, &lease.freshness)
+                .await,
             CardAuthorityRecoveryFinalize::Reopened
         );
     }
 
     #[test]
     async fn interest_change_prevents_recovery_reopen() {
+        let lease = leased().await;
         let index = Arc::new(CardInterestIndex::new());
         let epoch = index.close_authority();
         let (revision, _) = index.tracked_card_ids_with_revision().await;
@@ -641,7 +744,9 @@ mod tests {
         let _registration = register(&index, agent("agent-1"), &[CardId::new()]).await;
 
         assert_eq!(
-            index.finalize_recovery(epoch, revision).await,
+            index
+                .finalize_recovery(epoch, revision, &lease.freshness)
+                .await,
             CardAuthorityRecoveryFinalize::InterestChanged
         );
         assert!(!index.authority_is_open());

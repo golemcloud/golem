@@ -208,6 +208,11 @@ document_bytes = 1048576
 request_bytes = 65536
 timeout = "20s"
 
+[advanced.registry_service.registry_change_lease]
+clock_rate_margin = "100ms"
+heartbeat_interval = "1s"
+lease_duration = "5s"
+
 [advanced.registry_service.resource_grants]
 cleanup_interval = "1m"
 
@@ -1094,6 +1099,11 @@ username = "golem"
 # document_bytes = 1048576
 # request_bytes = 65536
 # timeout = "20s"
+#
+# [advanced.registry_service.registry_change_lease]
+# clock_rate_margin = "100ms"
+# heartbeat_interval = "1s"
+# lease_duration = "5s"
 #
 # [advanced.registry_service.resource_grants]
 # cleanup_interval = "1m"

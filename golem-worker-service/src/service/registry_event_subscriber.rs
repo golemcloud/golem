@@ -20,6 +20,7 @@ use crate::service::auth::AuthService;
 use crate::service::component::ComponentService;
 use golem_common::model::agent::RegistryInvalidationEvent;
 use golem_service_base::clients::registry::{RegistryInvalidationHandler, RegistryService};
+use golem_service_base::model::registry_lease::RegistryFreshness;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
@@ -42,12 +43,14 @@ impl WorkerServiceRegistryInvalidationHandler {
         route_resolver: Arc<RouteResolver>,
         auth_service: Arc<dyn AuthService>,
         mcp_capability_lookup: Arc<dyn McpCapabilityLookup>,
+        freshness: Arc<RegistryFreshness>,
         shutdown_token: Option<CancellationToken>,
     ) {
         registry_service
             .run_registry_invalidation_event_subscriber(
                 "worker-service",
                 shutdown_token,
+                freshness,
                 Arc::new(Self {
                     component_service,
                     agent_resolution_cache,
@@ -64,11 +67,10 @@ impl WorkerServiceRegistryInvalidationHandler {
 #[async_trait::async_trait]
 #[golem_async_trait::region_simple]
 impl RegistryInvalidationHandler for WorkerServiceRegistryInvalidationHandler {
-    async fn on_event(&self, event: RegistryInvalidationEvent) {
+    async fn on_event(&self, event: RegistryInvalidationEvent) -> anyhow::Result<()> {
         if matches!(
             event,
-            RegistryInvalidationEvent::CursorExpired { .. }
-                | RegistryInvalidationEvent::DeploymentChanged { .. }
+            RegistryInvalidationEvent::DeploymentChanged { .. }
                 | RegistryInvalidationEvent::ApplicationDeleted { .. }
                 | RegistryInvalidationEvent::EnvironmentDeleted { .. }
         ) {
@@ -76,8 +78,7 @@ impl RegistryInvalidationHandler for WorkerServiceRegistryInvalidationHandler {
         }
         if matches!(
             event,
-            RegistryInvalidationEvent::CursorExpired { .. }
-                | RegistryInvalidationEvent::DeploymentChanged { .. }
+            RegistryInvalidationEvent::DeploymentChanged { .. }
                 | RegistryInvalidationEvent::DomainRegistrationChanged { .. }
                 | RegistryInvalidationEvent::SecuritySchemeChanged { .. }
                 | RegistryInvalidationEvent::ApplicationDeleted { .. }
@@ -86,13 +87,6 @@ impl RegistryInvalidationHandler for WorkerServiceRegistryInvalidationHandler {
             self.mcp_capability_lookup.invalidate_all().await;
         }
         match &event {
-            RegistryInvalidationEvent::CursorExpired { .. } => {
-                warn!("Registry invalidation cursor expired, flushing all caches");
-                self.route_resolver.clear_all().await;
-                self.agent_resolution_cache.clear().await;
-                self.agent_types.clear().await;
-                self.auth_service.clear_all_caches().await;
-            }
             RegistryInvalidationEvent::DeploymentChanged {
                 environment_id,
                 deployment_revision,
@@ -129,7 +123,8 @@ impl RegistryInvalidationHandler for WorkerServiceRegistryInvalidationHandler {
                 );
                 self.route_resolver.clear_all().await;
             }
-            RegistryInvalidationEvent::AccountTokensInvalidated { account_id, .. } => {
+            RegistryInvalidationEvent::AccountTokensInvalidated { account_id, .. }
+            | RegistryInvalidationEvent::AccountTokenRevoked { account_id, .. } => {
                 debug!(
                     account_id = %account_id,
                     "Received account tokens invalidated event"
@@ -179,7 +174,14 @@ impl RegistryInvalidationHandler for WorkerServiceRegistryInvalidationHandler {
                     .invalidate_domains_for_environment(*environment_id)
                     .await;
             }
-            RegistryInvalidationEvent::CardRevoked { .. } => {}
+            RegistryInvalidationEvent::CardRevoked { .. }
+            | RegistryInvalidationEvent::AccountChanged { .. }
+            | RegistryInvalidationEvent::WalletCardInstalled { .. }
+            | RegistryInvalidationEvent::WalletCardUninstalled { .. }
+            | RegistryInvalidationEvent::CardTombstoned { .. }
+            | RegistryInvalidationEvent::CardTokenRevoked { .. }
+            | RegistryInvalidationEvent::CardLimitChanged { .. }
+            | RegistryInvalidationEvent::CardDeclarationsChanged { .. } => {}
             RegistryInvalidationEvent::ApplicationDeleted {
                 application_id,
                 account_id,
@@ -227,6 +229,21 @@ impl RegistryInvalidationHandler for WorkerServiceRegistryInvalidationHandler {
                     .await;
             }
         }
+        Ok(())
+    }
+
+    async fn on_reload(&self, through_event_id: u64) -> anyhow::Result<()> {
+        warn!(
+            through_event_id,
+            "Registry requires a reload, flushing all caches"
+        );
+        self.component_service.invalidate_current().await;
+        self.mcp_capability_lookup.invalidate_all().await;
+        self.route_resolver.clear_all().await;
+        self.agent_resolution_cache.clear().await;
+        self.agent_types.clear().await;
+        self.auth_service.clear_all_caches().await;
+        Ok(())
     }
 }
 
@@ -360,7 +377,8 @@ mod tests {
                 event_id: 1,
                 account_id: actor,
             })
-            .await;
+            .await
+            .unwrap();
         let fresh = handler.auth_service.authenticate_token(token.clone());
         tokio::pin!(fresh);
         let immediate = futures::poll!(&mut fresh);
@@ -418,7 +436,8 @@ mod tests {
                 event_id: 1,
                 account_id: AccountId::new(),
             })
-            .await;
+            .await
+            .unwrap();
         gate.release.add_permits(1);
         assert_eq!(first.await.unwrap(), auth);
         assert_eq!(second.await.unwrap(), auth);
@@ -493,7 +512,8 @@ mod tests {
                     event_id: 1,
                     account_id: account,
                 })
-                .await;
+                .await
+                .unwrap();
             let fresh = resolve(allowed.clone());
             tokio::pin!(fresh);
             // Poll once to ensure the post-event request joins the old pending entry.
@@ -569,7 +589,8 @@ mod tests {
                     event_id: 1,
                     account_id: AccountId::new(),
                 })
-                .await;
+                .await
+                .unwrap();
             gate.release.add_permits(1);
             assert_eq!(first.await.unwrap().environment_id, deployed.environment_id);
             assert_eq!(
@@ -592,17 +613,23 @@ mod tests {
 
         let account = AccountId::new();
         let deployed = component();
+        // `None` stands for a reload.
         for event in [
-            RegistryInvalidationEvent::AccountTokensInvalidated {
+            Some(RegistryInvalidationEvent::AccountTokensInvalidated {
                 event_id: 1,
                 account_id: account,
-            },
-            RegistryInvalidationEvent::EnvironmentPermissionsChanged {
+            }),
+            Some(RegistryInvalidationEvent::AccountTokenRevoked {
                 event_id: 2,
+                account_id: account,
+                token_id: golem_common::model::auth::TokenId::new(),
+            }),
+            Some(RegistryInvalidationEvent::EnvironmentPermissionsChanged {
+                event_id: 3,
                 environment_id: deployed.environment_id,
                 grantee_account_id: account,
-            },
-            RegistryInvalidationEvent::CursorExpired { event_id: 3 },
+            }),
+            None,
         ] {
             let registry = Arc::new(TestRegistry::new(vec![], Some(deployed.clone())));
             let handler = handler(registry.clone());
@@ -685,7 +712,10 @@ mod tests {
                     .insert(token.clone(), restricted);
             }
             registry.auth_contexts.lock().unwrap().remove(&other_token);
-            handler.on_event(event.clone()).await;
+            match event.clone() {
+                Some(event) => handler.on_event(event).await.unwrap(),
+                None => handler.on_reload(4).await.unwrap(),
+            }
 
             for (token, _) in &affected {
                 let expected = registry
@@ -729,7 +759,7 @@ mod tests {
                         .is_err()
                 );
             }
-            if matches!(event, RegistryInvalidationEvent::CursorExpired { .. }) {
+            if event.is_none() {
                 assert!(
                     handler
                         .auth_service
@@ -811,7 +841,7 @@ mod tests {
             event_id: 1,
             account_id: account,
         });
-        invalidation.await;
+        invalidation.await.unwrap();
         gate.release.add_permits(1);
         lookup.await.unwrap().unwrap();
         assert_eq!(
@@ -875,7 +905,7 @@ mod tests {
                     event_id: 1,
                     account_id: account,
                 });
-            invalidation.await;
+            invalidation.await.unwrap();
             let restricted = user_auth(account, false);
             let result = async {
                 if pinned {
@@ -951,27 +981,28 @@ mod tests {
                 registry.clone(),
             )),
         };
+        // `None` stands for a reload.
         let events = [
-            RegistryInvalidationEvent::DeploymentChanged {
+            Some(RegistryInvalidationEvent::DeploymentChanged {
                 event_id: 1,
                 environment_id: a.environment_id,
                 deployment_revision: DeploymentRevision::INITIAL,
                 current_deployment_revision: CurrentDeploymentRevision::INITIAL,
-            },
-            RegistryInvalidationEvent::CursorExpired { event_id: 2 },
-            RegistryInvalidationEvent::ApplicationDeleted {
+            }),
+            None,
+            Some(RegistryInvalidationEvent::ApplicationDeleted {
                 event_id: 3,
                 application_id: a.application_id,
                 account_id: a.account_id,
                 app_name: a.application_name.0.clone(),
                 environment_ids: vec![a.environment_id],
-            },
-            RegistryInvalidationEvent::EnvironmentDeleted {
+            }),
+            Some(RegistryInvalidationEvent::EnvironmentDeleted {
                 event_id: 4,
                 environment_id: a.environment_id,
                 app_name: a.application_name.0.clone(),
                 env_name: a.environment_name.to_string(),
-            },
+            }),
         ];
         let name = AgentTypeName("Cart".to_string());
         let deployed_revision = async || {
@@ -995,7 +1026,10 @@ mod tests {
 
             *registry.deployed.lock().unwrap() = Some(b.clone());
             *registry.deployed_agent_type.lock().unwrap() = Some(registered(&name, 2));
-            handler.on_event(event).await;
+            match event {
+                Some(event) => handler.on_event(event).await.unwrap(),
+                None => handler.on_reload(2).await.unwrap(),
+            }
             assert_eq!(
                 components.get_current_by_id(a.id).await.unwrap().revision,
                 b.revision,

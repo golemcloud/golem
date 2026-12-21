@@ -294,7 +294,7 @@ pub(super) fn reserve<Ctx: WorkerCtx>(
                     }
                     ids.sort_unstable();
                     ids.dedup();
-                    if ids.is_empty() || !interest.authority_is_open() {
+                    if ids.is_empty() || interest.authority_recovery_is_pending() {
                         None
                     } else {
                         let states = cards.check_cards(ids).await?;
@@ -473,7 +473,11 @@ mod context {
             &mut self,
         ) -> Result<(), WorkerExecutorError> {
             let interested_card_ids = self.interested_card_ids();
-            if interested_card_ids.is_empty() || !self.state.card_interest_index.authority_is_open()
+            if interested_card_ids.is_empty()
+                || self
+                    .state
+                    .card_interest_index
+                    .authority_recovery_is_pending()
             {
                 return Ok(());
             }

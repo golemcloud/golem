@@ -6334,7 +6334,6 @@ mod tests {
     use golem_service_base::model::{ComponentFileSystemNode, GetOplogResponse};
     use jiff::Timestamp as JiffTimestamp;
     use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-    use std::pin::Pin;
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
     use test_r::test;
@@ -6734,18 +6733,9 @@ mod tests {
 
         async fn subscribe_registry_invalidations(
             &self,
-            _: Option<u64>,
+            _: golem_service_base::clients::registry_subscription::RegistrySubscriptionRequests,
         ) -> Result<
-            Pin<
-                Box<
-                    dyn futures::Stream<
-                            Item = Result<
-                                golem_common::model::agent::RegistryInvalidationEvent,
-                                RegistryServiceError,
-                            >,
-                        > + Send,
-                >,
-            >,
+            golem_service_base::clients::registry_subscription::RegistrySubscriptionResponses,
             RegistryServiceError,
         > {
             unimplemented!()
@@ -6755,6 +6745,9 @@ mod tests {
             &self,
             _: &'static str,
             _: Option<tokio_util::sync::CancellationToken>,
+            _freshness: std::sync::Arc<
+                golem_service_base::model::registry_lease::RegistryFreshness,
+            >,
             _: Arc<dyn golem_service_base::clients::registry::RegistryInvalidationHandler>,
         ) {
             unimplemented!()

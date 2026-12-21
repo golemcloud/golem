@@ -17445,6 +17445,31 @@ pub async fn test_registry_change_cleanup_keeps_committed_and_removal_numbers(de
     );
 }
 
+/// The first registry stores its lease policy. A registry with another lease or margin fails to
+/// claim it, and the stored policy stays.
+pub async fn test_registry_change_lease_policy_is_stored_once(deps: &Deps) {
+    use golem_registry_service::config::RegistryLeaseConfig;
+    use golem_registry_service::services::registry_change_notifier::claim_lease_policy;
+
+    let repo = deps.registry_change_repo.as_ref();
+    let policy = RegistryLeaseConfig::default();
+    claim_lease_policy(repo, &policy).await.unwrap();
+    claim_lease_policy(repo, &policy).await.unwrap();
+
+    let shorter = RegistryLeaseConfig {
+        lease_duration: std::time::Duration::from_secs(4),
+        ..policy.clone()
+    };
+    let conflict = claim_lease_policy(repo, &shorter).await.unwrap_err();
+    assert!(conflict.to_string().contains("lease_duration 5000 ms"));
+    let wider_margin = RegistryLeaseConfig {
+        clock_rate_margin: std::time::Duration::from_millis(200),
+        ..policy.clone()
+    };
+    assert!(claim_lease_policy(repo, &wider_margin).await.is_err());
+    claim_lease_policy(repo, &policy).await.unwrap();
+}
+
 pub async fn test_registry_change_card_events_round_trip(deps: &Deps) {
     let holder = Pair::new("https://login.acme.example", "subject \"with\" quotes");
     let (agent_id, fingerprint) = agent_v2();

@@ -15,7 +15,10 @@
 use crate::repo::Deps;
 use assert2::{assert, let_assert};
 use async_trait::async_trait;
+use futures::StreamExt;
+use golem_common::model::account::AccountId;
 use golem_common::model::account_path::{AccountPath, AccountSegment};
+use golem_common::model::agent::RegistryInvalidationEvent;
 use golem_registry_service::repo::account_tree::AccountTreeRepo;
 use golem_registry_service::repo::model::account_tree::{
     AccountLifecycleState, AccountNode, AccountNodeChange, AccountNodeRecord,
@@ -24,12 +27,22 @@ use golem_registry_service::repo::model::account_tree::{
 use golem_registry_service::repo::model::new_repo_uuid;
 use golem_registry_service::repo::registry_change::{ChangeEventId, RegistryChangeEvent};
 use golem_registry_service::services::account_tree_cache::AccountTreeCache;
+use golem_service_base::clients::registry::{
+    RegistryInvalidationEventSubscriberConfig, RegistryInvalidationHandler,
+};
+use golem_service_base::clients::registry_subscription::{
+    RegistrySubscriptionRequests, RegistrySubscriptionResponses,
+};
+use golem_service_base::model::registry_lease::{
+    RegistrySubscriptionRequest, RegistrySubscriptionResponse,
+};
 use golem_service_base::repo::RepoError;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::sync::Notify;
+use tokio_util::task::AbortOnDropHandle;
 use uuid::Uuid;
 
 /// A maximum age that no test reaches, for tests that do not exercise expiry.
@@ -538,7 +551,7 @@ impl AccountTreeRepo for ObservedRepo {
     }
 }
 
-/// Delivers the journal's account events since `since` to the cache, as the notifier does.
+/// Delivers the journal's account events since `since` to the cache, as its subscription does.
 async fn deliver_events(deps: &Deps, cache: &AccountTreeCache, since: ChangeEventId) {
     for event in deps
         .registry_change_repo
@@ -546,8 +559,72 @@ async fn deliver_events(deps: &Deps, cache: &AccountTreeCache, since: ChangeEven
         .await
         .unwrap()
     {
-        cache.handle_event(&event);
+        if let RegistryChangeEvent::AccountChanged {
+            event_id,
+            account_id,
+        } = event
+        {
+            cache
+                .on_event(RegistryInvalidationEvent::AccountChanged {
+                    event_id: event_id.0 as u64,
+                    account_id: AccountId(account_id),
+                })
+                .await
+                .unwrap();
+        }
     }
+}
+
+/// A cache with a lease from a scripted registry, which requires a reload when the subscription
+/// opens and grants every renewal for `ttl`. The scripted registry sends no events, so the test
+/// decides which events reach the cache.
+async fn subscribed_cache(
+    repo: Arc<dyn AccountTreeRepo>,
+    capacity: usize,
+    max_age: Duration,
+    ttl: Duration,
+) -> (Arc<AccountTreeCache>, AbortOnDropHandle<()>) {
+    let cache = Arc::new(AccountTreeCache::new(repo, capacity, max_age));
+    let subscription = AbortOnDropHandle::new(tokio::spawn({
+        let cache = cache.clone();
+        async move {
+            cache
+                .run_invalidation(
+                    &RegistryInvalidationEventSubscriberConfig::default(),
+                    None,
+                    move |requests: RegistrySubscriptionRequests| {
+                        let responses: RegistrySubscriptionResponses =
+                            Box::pin(requests.map(move |request| {
+                                Ok(match request {
+                                    RegistrySubscriptionRequest::Open { .. } => {
+                                        RegistrySubscriptionResponse::ReloadRequired {
+                                            committed_event_id: 0,
+                                        }
+                                    }
+                                    RegistrySubscriptionRequest::Renew {
+                                        renewal_id,
+                                        applied_event_id,
+                                    } => RegistrySubscriptionResponse::LeaseGranted {
+                                        renewal_id,
+                                        through_event_id: applied_event_id,
+                                        ttl,
+                                    },
+                                })
+                            }));
+                        futures::future::ready(Ok(responses))
+                    },
+                )
+                .await
+        }
+    }));
+    let leased = tokio::time::timeout(Duration::from_secs(10), async {
+        while !cache.freshness().is_current() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert!(leased.is_ok());
+    (cache, subscription)
 }
 
 fn chain_path(chain: &[AccountNode]) -> AccountPath {
@@ -562,7 +639,8 @@ pub async fn test_account_tree_cache_follows_ancestor_changes(deps: &Deps) {
     let leaf = child(deps, team.account_id, &segment("leaf")).await;
 
     let repo = ObservedRepo::new(deps.account_tree_repo.clone());
-    let cache = AccountTreeCache::new(repo.clone(), 64, LONG_MAX_AGE);
+    let (cache, _subscription) =
+        subscribed_cache(repo.clone(), 64, LONG_MAX_AGE, LONG_MAX_AGE).await;
     let leaf_path = path(&format!("/{}/team/leaf", top.as_str()));
 
     let cold = cache.ancestry(leaf.account_id).await.unwrap().unwrap();
@@ -605,7 +683,8 @@ pub async fn test_account_tree_cache_rejects_delayed_load(deps: &Deps) {
     let leaf = child(deps, acme.account_id, &segment("leaf")).await;
 
     let repo = ObservedRepo::new(deps.account_tree_repo.clone());
-    let cache = Arc::new(AccountTreeCache::new(repo.clone(), 64, LONG_MAX_AGE));
+    let (cache, _subscription) =
+        subscribed_cache(repo.clone(), 64, LONG_MAX_AGE, LONG_MAX_AGE).await;
 
     // The load reads the old ancestry, then stalls before it reaches the cache.
     repo.hold.store(true, Ordering::SeqCst);
@@ -638,7 +717,7 @@ pub async fn test_account_tree_cache_expiry_backup(deps: &Deps) {
 
     let max_age = Duration::from_secs(1);
     let repo = ObservedRepo::new(deps.account_tree_repo.clone());
-    let cache = AccountTreeCache::new(repo.clone(), 64, max_age);
+    let (cache, _subscription) = subscribed_cache(repo.clone(), 64, max_age, LONG_MAX_AGE).await;
 
     cache.ancestry(leaf.account_id).await.unwrap().unwrap();
     // The load started before this instant, so its nodes expire by `loaded + max_age`.
@@ -678,7 +757,7 @@ pub async fn test_account_tree_cache_expiry_backup(deps: &Deps) {
     assert!(effective_state(&recovered) == AccountLifecycleState::Suspended);
 }
 
-pub async fn test_account_tree_cache_eviction_and_lag(deps: &Deps) {
+pub async fn test_account_tree_cache_eviction_and_reload(deps: &Deps) {
     let root = root(deps).await;
     let acme = child(deps, root.account_id, &unique_segment(20)).await;
     let mut leaves = Vec::new();
@@ -688,7 +767,8 @@ pub async fn test_account_tree_cache_eviction_and_lag(deps: &Deps) {
 
     let repo = ObservedRepo::new(deps.account_tree_repo.clone());
     let capacity = AccountPath::MAX_DEPTH + 1;
-    let cache = Arc::new(AccountTreeCache::new(repo.clone(), capacity, LONG_MAX_AGE));
+    let (cache, _subscription) =
+        subscribed_cache(repo.clone(), capacity, LONG_MAX_AGE, LONG_MAX_AGE).await;
     for leaf in &leaves {
         cache.ancestry(leaf.account_id).await.unwrap().unwrap();
     }
@@ -709,38 +789,51 @@ pub async fn test_account_tree_cache_eviction_and_lag(deps: &Deps) {
     assert!(repo.reads() == reads + 1);
     assert!(reloaded.last().unwrap().segment == Some(segment("moved")));
 
-    // A lagged subscription may have dropped an account event, so the cache clears.
+    // A reload clears the cache, because events may have been missed.
     let last = leaves.last().unwrap();
     cache.ancestry(last.account_id).await.unwrap().unwrap();
     update(deps, last, None, AccountLifecycleState::Suspended)
         .await
         .unwrap();
-    let (sender, receiver) = tokio::sync::broadcast::channel(1);
-    for event_id in 0..3 {
-        let _ = sender.send(RegistryChangeEvent::AccountChanged {
-            event_id: ChangeEventId(event_id),
-            account_id: Uuid::new_v4(),
-        });
-    }
-    let invalidation = tokio::spawn({
-        let cache = cache.clone();
-        async move {
-            cache
-                .run_invalidation(receiver, tokio::sync::watch::channel(0).1)
-                .await
-        }
-    });
-    let cleared = tokio::time::timeout(Duration::from_secs(10), async {
-        while !cache.is_empty() {
+    cache.on_reload(0).await.unwrap();
+    assert!(cache.is_empty());
+    let fresh = cache.ancestry(last.account_id).await.unwrap().unwrap();
+    assert!(effective_state(&fresh) == AccountLifecycleState::Suspended);
+}
+
+/// Without a lease the cache serves no cached node. A suspension whose event never reaches the
+/// cache is visible once the lease expires.
+pub async fn test_account_tree_cache_reads_through_without_lease(deps: &Deps) {
+    let root = root(deps).await;
+    let acme = child(deps, root.account_id, &unique_segment(20)).await;
+    let leaf = child(deps, acme.account_id, &segment("leaf")).await;
+
+    let repo = ObservedRepo::new(deps.account_tree_repo.clone());
+    let (cache, _subscription) =
+        subscribed_cache(repo.clone(), 64, LONG_MAX_AGE, Duration::from_secs(2)).await;
+    cache.ancestry(leaf.account_id).await.unwrap().unwrap();
+    let reads = repo.reads();
+    let warm = cache.ancestry(leaf.account_id).await.unwrap().unwrap();
+    assert!(effective_state(&warm) == AccountLifecycleState::Active);
+    assert!(repo.reads() == reads);
+
+    // The suspension commits, its event never reaches the cache, and no renewal follows.
+    update(deps, &acme, None, AccountLifecycleState::Suspended)
+        .await
+        .unwrap();
+    let expired = tokio::time::timeout(Duration::from_secs(10), async {
+        while cache.freshness().is_current() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await;
-    assert!(cleared.is_ok());
-    let fresh = cache.ancestry(last.account_id).await.unwrap().unwrap();
-    assert!(effective_state(&fresh) == AccountLifecycleState::Suspended);
-    drop(sender);
-    invalidation.await.unwrap();
+    assert!(expired.is_ok());
+
+    let read = cache.ancestry(leaf.account_id).await.unwrap().unwrap();
+    assert!(effective_state(&read) == AccountLifecycleState::Suspended);
+    assert!(repo.reads() == reads + 1);
+    cache.ancestry(leaf.account_id).await.unwrap().unwrap();
+    assert!(repo.reads() == reads + 2);
 }
 
 /// A load that read an older snapshot and finishes after a newer load has installed must not
@@ -754,7 +847,8 @@ pub async fn test_account_tree_cache_keeps_newer_install_over_delayed_load(deps:
     let sibling = child(deps, team.account_id, &segment("sibling")).await;
 
     let repo = ObservedRepo::new(deps.account_tree_repo.clone());
-    let cache = Arc::new(AccountTreeCache::new(repo.clone(), 64, LONG_MAX_AGE));
+    let (cache, _subscription) =
+        subscribed_cache(repo.clone(), 64, LONG_MAX_AGE, LONG_MAX_AGE).await;
 
     // Load A reads the old ancestry of the leaf and stalls before it installs.
     repo.hold.store(true, Ordering::SeqCst);

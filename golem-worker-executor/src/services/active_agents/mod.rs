@@ -730,8 +730,20 @@ impl<Ctx: WorkerCtx> ActiveAgents<Ctx> {
         self.card_interest_index.tracked_card_ids().await
     }
 
+    #[cfg(test)]
+    pub(crate) fn card_interest_index(&self) -> &Arc<CardInterestIndex> {
+        &self.card_interest_index
+    }
+
     pub(crate) fn close_card_authority(&self) -> CardAuthorityRecoveryEpoch {
         self.card_interest_index.close_authority()
+    }
+
+    pub(crate) fn require_registry_lease(
+        &self,
+        lease: Arc<golem_service_base::model::registry_lease::RegistryFreshness>,
+    ) {
+        self.card_interest_index.require_registry_lease(lease);
     }
 
     pub(crate) fn is_current_card_authority_recovery(
@@ -751,9 +763,10 @@ impl<Ctx: WorkerCtx> ActiveAgents<Ctx> {
         &self,
         epoch: CardAuthorityRecoveryEpoch,
         expected_interest_revision: u64,
+        freshness: &golem_service_base::model::registry_lease::RegistryFreshness,
     ) -> CardAuthorityRecoveryFinalize {
         self.card_interest_index
-            .finalize_recovery(epoch, expected_interest_revision)
+            .finalize_recovery(epoch, expected_interest_revision, freshness)
             .await
     }
 

@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::clients::registry_subscription::{
+    RegistrySubscriptionRequests, RegistrySubscriptionResponses, run_registry_subscription,
+};
 use crate::custom_api::CompiledRoutes;
 use crate::grpc::client::{GrpcClient, GrpcClientConfig};
 use crate::mcp::CompiledMcp;
@@ -22,6 +25,9 @@ use crate::model::auth::tool_invocation::{ImportedToolInvocation, ToolTypeIdAllo
 use crate::model::component::Component;
 use crate::model::environment::EnvironmentState;
 use crate::model::mcp_import::McpImportObservation;
+use crate::model::registry_lease::{
+    RegistryFreshness, RegistrySubscriptionRequest, RegistrySubscriptionResponse,
+};
 use crate::model::{AccountResourceLimits, ResourceLimits};
 use async_trait::async_trait;
 use golem_api_grpc::proto::golem::registry::ResourceUsageUpdate as GrpcResourceUsageUpdate;
@@ -97,11 +103,17 @@ use tokio_util::sync::CancellationToken;
 use tonic::codec::CompressionEncoding;
 use tonic::transport::Channel;
 use tonic_tracing_opentelemetry::middleware::client::OtelGrpcService;
-use tracing::{info, warn};
 
+/// Applies registry changes to one subscriber's caches. The subscription loop calls one method
+/// at a time and counts an event as applied only after `on_event` returns `Ok`.
 #[async_trait]
 pub trait RegistryInvalidationHandler: Send + Sync {
-    async fn on_event(&self, event: RegistryInvalidationEvent);
+    /// Applies one event. An event that the subscriber does not cache is a successful no-op.
+    async fn on_event(&self, event: RegistryInvalidationEvent) -> anyhow::Result<()>;
+
+    /// Clears every cache that depends on registry state. Afterwards the subscriber counts every
+    /// event up to `through_event_id` as applied.
+    async fn on_reload(&self, through_event_id: u64) -> anyhow::Result<()>;
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -480,29 +492,19 @@ pub trait RegistryService: Send + Sync {
         resource_name: ResourceName,
     ) -> Result<ResourceDefinition, RegistryServiceError>;
 
+    /// Opens one subscription stream. The first request must be `Open`.
     async fn subscribe_registry_invalidations(
         &self,
-        last_seen_event_id: Option<u64>,
-    ) -> Result<
-        std::pin::Pin<
-            Box<
-                dyn futures::Stream<
-                        Item = Result<
-                            golem_common::model::agent::RegistryInvalidationEvent,
-                            RegistryServiceError,
-                        >,
-                    > + Send,
-            >,
-        >,
-        RegistryServiceError,
-    >;
+        requests: RegistrySubscriptionRequests,
+    ) -> Result<RegistrySubscriptionResponses, RegistryServiceError>;
 
-    /// Common helper on top of subscribe_registry_invalidations to consume and dispatch
-    /// the invalidations events.
+    /// Runs the subscription until `shutdown_token` is cancelled: applies events through
+    /// `handler`, renews the lease and keeps `freshness` open only while the lease holds.
     async fn run_registry_invalidation_event_subscriber(
         &self,
         service_name: &'static str,
         shutdown_token: Option<CancellationToken>,
+        freshness: Arc<RegistryFreshness>,
         handler: Arc<dyn RegistryInvalidationHandler>,
     );
 }
@@ -644,105 +646,18 @@ impl RegistryService for GrpcRegistryService {
         &self,
         service_name: &'static str,
         shutdown_token: Option<CancellationToken>,
+        freshness: Arc<RegistryFreshness>,
         handler: Arc<dyn RegistryInvalidationHandler>,
     ) {
-        use futures::StreamExt;
-
-        let config = self.config.invalidation_event_subscriber.clone();
-        let mut last_seen_event_id: Option<u64> = None;
-        let mut backoff = config.initial_backoff;
-
-        loop {
-            let connect_result = if let Some(shutdown_token) = shutdown_token.as_ref() {
-                tokio::select! {
-                    result = self.subscribe_registry_invalidations(last_seen_event_id) => result,
-                    _ = shutdown_token.cancelled() => {
-                        info!(service = service_name, "Registry event subscriber shutting down");
-                        return;
-                    }
-                }
-            } else {
-                self.subscribe_registry_invalidations(last_seen_event_id)
-                    .await
-            };
-
-            match connect_result {
-                Ok(mut stream) => {
-                    info!(
-                        service = service_name,
-                        "Connected to registry invalidation stream"
-                    );
-                    backoff = config.initial_backoff;
-
-                    loop {
-                        let item = if let Some(shutdown_token) = shutdown_token.as_ref() {
-                            tokio::select! {
-                                item = stream.next() => item,
-                                _ = shutdown_token.cancelled() => {
-                                    info!(service = service_name, "Registry event subscriber shutting down");
-                                    return;
-                                }
-                            }
-                        } else {
-                            stream.next().await
-                        };
-
-                        match item {
-                            Some(Ok(event)) => {
-                                if let Some(last_seen) = last_seen_event_id
-                                    && event.event_id() <= last_seen
-                                {
-                                    warn!(
-                                        service = service_name,
-                                        event_id = event.event_id(),
-                                        last_seen_event_id = last_seen,
-                                        "Ignoring out-of-order or duplicate registry event"
-                                    );
-                                    continue;
-                                }
-
-                                last_seen_event_id = Some(event.event_id());
-                                handler.on_event(event).await;
-                            }
-                            Some(Err(e)) => {
-                                warn!(
-                                    service = service_name,
-                                    "Error receiving registry event: {e}, reconnecting"
-                                );
-                                break;
-                            }
-                            None => {
-                                warn!(
-                                    service = service_name,
-                                    "Registry invalidation stream ended, reconnecting"
-                                );
-                                break;
-                            }
-                        }
-                    }
-                }
-                Err(e) => {
-                    warn!(
-                        service = service_name,
-                        "Failed to connect to registry invalidation stream: {e}"
-                    );
-                }
-            }
-
-            if let Some(shutdown_token) = shutdown_token.as_ref() {
-                tokio::select! {
-                    _ = tokio::time::sleep(backoff) => {}
-                    _ = shutdown_token.cancelled() => {
-                        info!(service = service_name, "Registry event subscriber shutting down");
-                        return;
-                    }
-                }
-            } else {
-                tokio::time::sleep(backoff).await;
-            }
-
-            backoff = (backoff * 2).min(config.max_backoff);
-        }
+        run_registry_subscription(
+            service_name,
+            &self.config.invalidation_event_subscriber,
+            shutdown_token,
+            freshness,
+            handler,
+            |requests| self.subscribe_registry_invalidations(requests),
+        )
+        .await
     }
 
     async fn authenticate_token(
@@ -1935,38 +1850,51 @@ impl RegistryService for GrpcRegistryService {
 
     async fn subscribe_registry_invalidations(
         &self,
-        last_seen_event_id: Option<u64>,
-    ) -> Result<
-        std::pin::Pin<
-            Box<
-                dyn futures::Stream<
-                        Item = Result<
-                            golem_common::model::agent::RegistryInvalidationEvent,
-                            RegistryServiceError,
-                        >,
-                    > + Send,
-            >,
-        >,
-        RegistryServiceError,
-    > {
+        requests: RegistrySubscriptionRequests,
+    ) -> Result<RegistrySubscriptionResponses, RegistryServiceError> {
         use futures::StreamExt;
-        use golem_api_grpc::proto::golem::registry::v1::SubscribeRegistryInvalidationsRequest;
+        use std::sync::Mutex;
 
+        // A bidirectional stream cannot be sent twice, so the call is made once, without retry.
+        // tonic needs a concrete stream, so the requests pass through a channel. The forwarder
+        // ends when the caller's stream ends or the call drops the channel.
+        let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            let mut requests = requests;
+            while let Some(request) = requests.next().await {
+                if sender
+                    .send(registry_subscription_request_to_proto(request))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        let receiver = Mutex::new(Some(receiver));
         let response = self
             .client
-            .call("subscribe_registry_invalidations", move |client| {
-                let request = SubscribeRegistryInvalidationsRequest { last_seen_event_id };
-                Box::pin(client.subscribe_registry_invalidations(request))
+            .call_without_retry("subscribe_registry_invalidations", move |client| {
+                let receiver = receiver.lock().unwrap().take();
+                Box::pin(async move {
+                    let receiver = receiver.ok_or_else(|| {
+                        tonic::Status::internal(
+                            "the registry subscription request stream was already sent",
+                        )
+                    })?;
+                    client
+                        .subscribe_registry_invalidations(
+                            tokio_stream::wrappers::UnboundedReceiverStream::new(receiver),
+                        )
+                        .await
+                })
             })
             .await?
             .into_inner();
 
-        let stream = response.map(move |result| match result {
-            Ok(event) => proto_registry_event_to_model(event),
+        Ok(Box::pin(response.map(|result| match result {
+            Ok(frame) => proto_registry_subscription_response_to_model(frame),
             Err(status) => Err(RegistryServiceError::from(status)),
-        });
-
-        Ok(Box::pin(stream))
+        })))
     }
 }
 
@@ -1977,9 +1905,6 @@ fn proto_registry_event_to_model(
 
     let event_id = event.event_id;
     match event.payload {
-        Some(Payload::CursorExpired(_)) => {
-            Ok(golem_common::model::agent::RegistryInvalidationEvent::CursorExpired { event_id })
-        }
         Some(Payload::DeploymentChanged(dc)) => {
             let environment_id = dc
                 .environment_id
@@ -2205,8 +2130,158 @@ fn proto_registry_event_to_model(
                 },
             )
         }
+        Some(Payload::AccountChanged(ac)) => Ok(RegistryInvalidationEvent::AccountChanged {
+            event_id,
+            account_id: required_account_id(ac.account_id, "AccountChanged")?,
+        }),
+        Some(Payload::WalletCardInstalled(wi)) => {
+            Ok(RegistryInvalidationEvent::WalletCardInstalled {
+                event_id,
+                holder: required_holder(wi.holder, "WalletCardInstalled")?,
+                card_id: parse_card_id(&wi.card_id, "WalletCardInstalled")?,
+            })
+        }
+        Some(Payload::WalletCardUninstalled(wu)) => {
+            Ok(RegistryInvalidationEvent::WalletCardUninstalled {
+                event_id,
+                holder: required_holder(wu.holder, "WalletCardUninstalled")?,
+                card_id: parse_card_id(&wu.card_id, "WalletCardUninstalled")?,
+            })
+        }
+        Some(Payload::CardTombstoned(ct)) => Ok(RegistryInvalidationEvent::CardTombstoned {
+            event_id,
+            card_id: parse_card_id(&ct.card_id, "CardTombstoned")?,
+        }),
+        Some(Payload::CardTokenRevoked(tr)) => Ok(RegistryInvalidationEvent::CardTokenRevoked {
+            event_id,
+            token_id: golem_common::base_model::authority::CardTokenId(required_uuid(
+                tr.token_id,
+                "CardTokenRevoked",
+            )?),
+        }),
+        Some(Payload::AccountTokenRevoked(tr)) => {
+            Ok(RegistryInvalidationEvent::AccountTokenRevoked {
+                event_id,
+                account_id: required_account_id(tr.account_id, "AccountTokenRevoked")?,
+                token_id: golem_common::base_model::auth::TokenId(required_uuid(
+                    tr.token_id,
+                    "AccountTokenRevoked",
+                )?),
+            })
+        }
+        Some(Payload::CardLimitChanged(lc)) => Ok(RegistryInvalidationEvent::CardLimitChanged {
+            event_id,
+            target: golem_common::serialization::decode(&lc.limit_target).map_err(|error| {
+                RegistryServiceError::internal_client_error(format!(
+                    "Invalid limit_target in CardLimitChanged: {error}"
+                ))
+            })?,
+        }),
+        Some(Payload::CardDeclarationsChanged(_)) => {
+            Ok(RegistryInvalidationEvent::CardDeclarationsChanged { event_id })
+        }
         None => Err(RegistryServiceError::internal_client_error(
             "Missing payload in RegistryInvalidationEvent",
+        )),
+    }
+}
+
+fn required_account_id(
+    account_id: Option<golem_api_grpc::proto::golem::common::AccountId>,
+    event: &str,
+) -> Result<AccountId, RegistryServiceError> {
+    account_id
+        .ok_or_else(|| {
+            RegistryServiceError::internal_client_error(format!("Missing account_id in {event}"))
+        })?
+        .try_into()
+        .map_err(|e: String| RegistryServiceError::internal_client_error(e))
+}
+
+fn required_uuid<T: Into<uuid::Uuid>>(
+    token_id: Option<T>,
+    event: &str,
+) -> Result<uuid::Uuid, RegistryServiceError> {
+    token_id.map(Into::into).ok_or_else(|| {
+        RegistryServiceError::internal_client_error(format!("Missing token_id in {event}"))
+    })
+}
+
+fn required_holder(
+    holder: Option<golem_api_grpc::proto::golem::component::Pair>,
+    event: &str,
+) -> Result<golem_common::base_model::caller::Pair, RegistryServiceError> {
+    holder.map(Into::into).ok_or_else(|| {
+        RegistryServiceError::internal_client_error(format!("Missing holder in {event}"))
+    })
+}
+
+fn parse_card_id(
+    card_id: &str,
+    event: &str,
+) -> Result<golem_common::base_model::card::v2::CardId, RegistryServiceError> {
+    card_id.parse().map_err(|error| {
+        RegistryServiceError::internal_client_error(format!("Invalid card_id in {event}: {error}"))
+    })
+}
+
+pub fn registry_subscription_request_to_proto(
+    request: RegistrySubscriptionRequest,
+) -> golem_api_grpc::proto::golem::registry::v1::RegistrySubscriptionRequest {
+    use golem_api_grpc::proto::golem::registry::v1::{
+        RegistryLeaseRenew, RegistrySubscriptionOpen, registry_subscription_request::Frame,
+    };
+
+    let frame = match request {
+        RegistrySubscriptionRequest::Open {
+            last_applied_event_id,
+        } => Frame::Open(RegistrySubscriptionOpen {
+            last_applied_event_id,
+        }),
+        RegistrySubscriptionRequest::Renew {
+            renewal_id,
+            applied_event_id,
+        } => Frame::Renew(RegistryLeaseRenew {
+            renewal_id,
+            applied_event_id,
+        }),
+    };
+    golem_api_grpc::proto::golem::registry::v1::RegistrySubscriptionRequest { frame: Some(frame) }
+}
+
+pub fn proto_registry_subscription_response_to_model(
+    response: golem_api_grpc::proto::golem::registry::v1::RegistrySubscriptionResponse,
+) -> Result<RegistrySubscriptionResponse, RegistryServiceError> {
+    use golem_api_grpc::proto::golem::registry::v1::registry_subscription_response::Frame;
+
+    match response.frame {
+        Some(Frame::Event(event)) => Ok(RegistrySubscriptionResponse::Event(
+            proto_registry_event_to_model(event)?,
+        )),
+        Some(Frame::Heartbeat(heartbeat)) => Ok(RegistrySubscriptionResponse::Heartbeat {
+            committed_event_id: heartbeat.committed_event_id,
+            pending_fence_event_id: heartbeat.pending_fence_event_id,
+        }),
+        Some(Frame::LeaseGranted(granted)) => {
+            let ttl = granted.ttl.ok_or_else(|| {
+                RegistryServiceError::internal_client_error("Missing ttl in LeaseGranted")
+            })?;
+            let ttl = Duration::try_from(ttl).map_err(|error| {
+                RegistryServiceError::internal_client_error(format!(
+                    "Invalid ttl in LeaseGranted: {error}"
+                ))
+            })?;
+            Ok(RegistrySubscriptionResponse::LeaseGranted {
+                renewal_id: granted.renewal_id,
+                through_event_id: granted.through_event_id,
+                ttl,
+            })
+        }
+        Some(Frame::ReloadRequired(reload)) => Ok(RegistrySubscriptionResponse::ReloadRequired {
+            committed_event_id: reload.committed_event_id,
+        }),
+        None => Err(RegistryServiceError::internal_client_error(
+            "Missing frame in RegistrySubscriptionResponse",
         )),
     }
 }

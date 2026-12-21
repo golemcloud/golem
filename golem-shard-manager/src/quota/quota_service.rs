@@ -351,7 +351,7 @@ impl QuotaService {
         }
     }
 
-    pub async fn on_cursor_expired(&self) {
+    pub async fn on_registry_reload(&self) {
         let mut ids = Vec::new();
         self.entries
             .iter_async(|id, _| {

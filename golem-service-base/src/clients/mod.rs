@@ -13,6 +13,7 @@
 // limitations under the License.
 
 pub mod registry;
+pub mod registry_subscription;
 pub mod shard_manager;
 pub mod shard_manager_leader;
 pub(crate) mod shard_manager_router;

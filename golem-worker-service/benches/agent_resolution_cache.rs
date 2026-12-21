@@ -322,18 +322,9 @@ impl RegistryService for BenchRegistryService {
     }
     async fn subscribe_registry_invalidations(
         &self,
-        _: Option<u64>,
+        _: golem_service_base::clients::registry_subscription::RegistrySubscriptionRequests,
     ) -> Result<
-        std::pin::Pin<
-            Box<
-                dyn futures::Stream<
-                        Item = Result<
-                            golem_common::model::agent::RegistryInvalidationEvent,
-                            RegistryServiceError,
-                        >,
-                    > + Send,
-            >,
-        >,
+        golem_service_base::clients::registry_subscription::RegistrySubscriptionResponses,
         RegistryServiceError,
     > {
         unimplemented!()
@@ -342,6 +333,7 @@ impl RegistryService for BenchRegistryService {
         &self,
         _: &'static str,
         _: Option<tokio_util::sync::CancellationToken>,
+        _freshness: std::sync::Arc<golem_service_base::model::registry_lease::RegistryFreshness>,
         _: std::sync::Arc<dyn golem_service_base::clients::registry::RegistryInvalidationHandler>,
     ) {
         unimplemented!()

@@ -27,6 +27,7 @@ use crate::repo::postgres::{PostgresDb, make_pool};
 use futures::FutureExt;
 use golem_common::config::DbPostgresConfig;
 use golem_common::model::account_path::{AccountPath, AccountSegment};
+use golem_registry_service::config::RegistryLeaseConfig;
 use golem_registry_service::repo::account_tree::{AccountTreeRepo, DbAccountTreeRepo};
 use golem_registry_service::repo::model::account_tree::{
     AccountLifecycleState, AccountNodeChange, AccountNodeRecord, AccountTreeRepoError,
@@ -39,8 +40,9 @@ use golem_registry_service::repo::registry_change::{
 };
 use golem_registry_service::services::account_tree_cache::AccountTreeCache;
 use golem_registry_service::services::registry_change_notifier::{
-    PostgresRegistryChangeNotifier, RegistryChangeNotifier,
+    PostgresRegistryChangeNotifier, RegistryChangeNotifier, serve_local_registry_subscription,
 };
+use golem_service_base::clients::registry::RegistryInvalidationEventSubscriberConfig;
 use golem_service_base::db::postgres::PostgresPool;
 use golem_service_base::db::{Pool, PoolApi};
 use std::str::FromStr;
@@ -187,13 +189,29 @@ async fn leaf_state(cache: &AccountTreeCache, leaf: Uuid) -> AccountLifecycleSta
     effective_state(&cache.ancestry(leaf).await.unwrap().unwrap())
 }
 
+/// Subscribes the cache to the registry through the local subscription server, as the registry
+/// does with its own caches.
 fn spawn_cache_invalidation(
     cache: Arc<AccountTreeCache>,
-    notifier: &PostgresRegistryChangeNotifier,
+    journal: Arc<dyn RegistryChangeRepo>,
+    notifier: Arc<PostgresRegistryChangeNotifier>,
 ) -> tokio::task::JoinHandle<()> {
-    let events = notifier.subscribe();
-    let resyncs = notifier.subscribe_resyncs();
-    tokio::spawn(async move { cache.run_invalidation(events, resyncs).await })
+    tokio::spawn(async move {
+        cache
+            .run_invalidation(
+                &RegistryInvalidationEventSubscriberConfig::default(),
+                None,
+                move |requests| {
+                    futures::future::ready(Ok(serve_local_registry_subscription(
+                        journal.clone(),
+                        notifier.as_ref(),
+                        &RegistryLeaseConfig::default(),
+                        requests,
+                    )))
+                },
+            )
+            .await
+    })
 }
 
 /// A warm cache behind a notifier whose listener goes through the proxy, with the listener
@@ -204,7 +222,11 @@ async fn fixture(config: &DbPostgresConfig, pool: &PostgresPool) -> Fixture {
     proxied.port = proxy.port;
 
     let journal: Arc<dyn RegistryChangeRepo> = Arc::new(DbRegistryChangeRepo::new(pool.clone()));
-    let notifier = PostgresRegistryChangeNotifier::new(4096, journal.clone(), &proxied);
+    let notifier = Arc::new(PostgresRegistryChangeNotifier::new(
+        4096,
+        journal.clone(),
+        &proxied,
+    ));
     let mut tasks = tokio::task::JoinSet::new();
     notifier.start_background_tasks(&mut tasks);
 
@@ -214,8 +236,12 @@ async fn fixture(config: &DbPostgresConfig, pool: &PostgresPool) -> Fixture {
         64,
         crate::repo::account_tree::LONG_MAX_AGE,
     ));
-    let invalidation = spawn_cache_invalidation(cache.clone(), &notifier);
     let events = notifier.subscribe();
+    let invalidation = spawn_cache_invalidation(cache.clone(), journal.clone(), notifier);
+    assert!(
+        wait_until(Duration::from_secs(10), || cache.freshness().is_current()).await,
+        "the cache did not get a lease"
+    );
 
     let root = root(&tree).await;
     let top = segment(&format!("n{}", new_repo_uuid().simple()));

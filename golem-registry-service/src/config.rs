@@ -279,6 +279,8 @@ pub struct RegistryServiceConfig {
     #[serde(default)]
     pub deployment_events: DeploymentEventsConfig,
     #[serde(default)]
+    pub registry_change_lease: RegistryLeaseConfig,
+    #[serde(default)]
     pub resource_grants: ResourceGrantsConfig,
     #[serde(default)]
     pub security_scheme: SecuritySchemeConfig,
@@ -349,6 +351,7 @@ impl RegistryServiceConfig {
         self.mcp_import.validate()?;
         self.http_server.validate().map_err(anyhow::Error::msg)?;
         self.durable_stream_routes.validate()?;
+        self.registry_change_lease.validate()?;
         Ok(())
     }
 }
@@ -443,6 +446,13 @@ impl SafeDisplay for RegistryServiceConfig {
             &mut result,
             "  cleanup_interval: {:?}",
             self.deployment_events.cleanup_interval
+        );
+        let _ = writeln!(
+            &mut result,
+            "registry change lease: heartbeat_interval={:?}, lease_duration={:?}, clock_rate_margin={:?}",
+            self.registry_change_lease.heartbeat_interval,
+            self.registry_change_lease.lease_duration,
+            self.registry_change_lease.clock_rate_margin
         );
 
         let _ = writeln!(
@@ -583,6 +593,7 @@ impl Default for RegistryServiceConfig {
             builtin_plugins: BuiltinPluginsConfig::default(),
             builtin_artifacts: BuiltinArtifactsConfig::default(),
             deployment_events: DeploymentEventsConfig::default(),
+            registry_change_lease: RegistryLeaseConfig::default(),
             resource_grants: ResourceGrantsConfig::default(),
             security_scheme: SecuritySchemeConfig::default(),
             mcp_oauth: golem_mcp_import::oauth::Limits::default(),
@@ -913,6 +924,66 @@ impl Default for DeploymentEventsConfig {
             retention: std::time::Duration::from_secs(24 * 3600), // 24 hours
             cleanup_interval: std::time::Duration::from_secs(3600), // 1 hour
         }
+    }
+}
+
+/// The freshness leases of registry change subscribers. A subscriber holds authority from its
+/// registry caches only while its lease holds, and a removal waits `lease_duration` plus
+/// `clock_rate_margin` after its commit. The margin covers a subscriber clock that runs slower
+/// than the registry's by at most `clock_rate_margin / (lease_duration + clock_rate_margin)`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RegistryLeaseConfig {
+    /// How often the registry sends each subscriber its committed and removal numbers.
+    #[serde(with = "humantime_serde")]
+    pub heartbeat_interval: std::time::Duration,
+    /// How long a granted lease holds, counted from the subscriber's renewal.
+    #[serde(with = "humantime_serde")]
+    pub lease_duration: std::time::Duration,
+    #[serde(with = "humantime_serde")]
+    pub clock_rate_margin: std::time::Duration,
+}
+
+impl Default for RegistryLeaseConfig {
+    fn default() -> Self {
+        Self {
+            heartbeat_interval: std::time::Duration::from_secs(1),
+            lease_duration: std::time::Duration::from_secs(5),
+            clock_rate_margin: std::time::Duration::from_millis(100),
+        }
+    }
+}
+
+impl RegistryLeaseConfig {
+    pub fn validate(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !self.heartbeat_interval.is_zero(),
+            "registry_change_lease.heartbeat_interval must be positive"
+        );
+        anyhow::ensure!(
+            self.heartbeat_interval < self.lease_duration,
+            "registry_change_lease.heartbeat_interval must be shorter than lease_duration"
+        );
+        anyhow::ensure!(
+            self.lease_duration
+                .checked_add(self.clock_rate_margin)
+                .is_some(),
+            "registry_change_lease.lease_duration plus clock_rate_margin overflows"
+        );
+        anyhow::ensure!(
+            self.lease_duration.subsec_nanos().is_multiple_of(1_000_000)
+                && self
+                    .clock_rate_margin
+                    .subsec_nanos()
+                    .is_multiple_of(1_000_000),
+            "registry_change_lease.lease_duration and clock_rate_margin must be whole milliseconds"
+        );
+        Ok(())
+    }
+
+    /// How long a removal waits after its commit before it reports success.
+    pub fn removal_wait(&self) -> std::time::Duration {
+        self.lease_duration + self.clock_rate_margin
     }
 }
 

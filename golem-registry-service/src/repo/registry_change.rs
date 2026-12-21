@@ -1046,6 +1046,14 @@ pub trait RegistryChangeRepo: Send + Sync {
     /// Get the latest committed number and the latest removal number of the journal.
     async fn get_watermark(&self) -> RepoResult<RegistryChangeWatermark>;
 
+    /// Stores the lease policy when the journal has none, and returns the stored policy as
+    /// `(lease_duration_ms, clock_rate_margin_ms)`.
+    async fn claim_lease_policy(
+        &self,
+        lease_duration_ms: i64,
+        clock_rate_margin_ms: i64,
+    ) -> RepoResult<(i64, i64)>;
+
     /// Delete events older than the given cutoff.
     async fn cleanup_old_events(&self, retention_seconds: i64) -> RepoResult<u64>;
 
@@ -1199,6 +1207,20 @@ impl RegistryChangeRepo for DbRegistryChangeRepo<PostgresPool> {
         })
     }
 
+    async fn claim_lease_policy(
+        &self,
+        lease_duration_ms: i64,
+        clock_rate_margin_ms: i64,
+    ) -> RepoResult<(i64, i64)> {
+        self.with_rw("claim_lease_policy")
+            .fetch_one_as(
+                sqlx::query_as(CLAIM_LEASE_POLICY)
+                    .bind(lease_duration_ms)
+                    .bind(clock_rate_margin_ms),
+            )
+            .await
+    }
+
     async fn cleanup_old_events(&self, retention_seconds: i64) -> RepoResult<u64> {
         let cutoff = SqlDateTime::new(
             jiff::Timestamp::now() - jiff::SignedDuration::from_secs(retention_seconds),
@@ -1350,6 +1372,20 @@ impl RegistryChangeRepo for DbRegistryChangeRepo<SqlitePool> {
         })
     }
 
+    async fn claim_lease_policy(
+        &self,
+        lease_duration_ms: i64,
+        clock_rate_margin_ms: i64,
+    ) -> RepoResult<(i64, i64)> {
+        self.with_rw("claim_lease_policy")
+            .fetch_one_as(
+                sqlx::query_as(CLAIM_LEASE_POLICY)
+                    .bind(lease_duration_ms)
+                    .bind(clock_rate_margin_ms),
+            )
+            .await
+    }
+
     async fn cleanup_old_events(&self, retention_seconds: i64) -> RepoResult<u64> {
         let cutoff = SqlDateTime::new(
             jiff::Timestamp::now() - jiff::SignedDuration::from_secs(retention_seconds),
@@ -1367,6 +1403,16 @@ impl RegistryChangeRepo for DbRegistryChangeRepo<SqlitePool> {
         Ok(result.rows_affected())
     }
 }
+
+/// Stores the lease policy in the journal state row unless it holds one. One statement locks
+/// the row, so concurrent registries agree on the first policy stored.
+const CLAIM_LEASE_POLICY: &str = indoc! { r#"
+    UPDATE registry_change_state
+    SET lease_duration_ms = COALESCE(lease_duration_ms, $1),
+        clock_rate_margin_ms = COALESCE(clock_rate_margin_ms, $2)
+    WHERE state_id = 1
+    RETURNING lease_duration_ms, clock_rate_margin_ms
+"#};
 
 /// Takes the next event number from the journal state row. The row stays locked until the
 /// transaction ends, so numbers are consecutive in commit order and a rollback returns its

@@ -822,6 +822,11 @@ async fn test_registry_change_concurrent_writers_take_consecutive_numbers(deps: 
 }
 
 #[test]
+async fn test_registry_change_lease_policy_is_stored_once(deps: &Deps) {
+    crate::repo::common::test_registry_change_lease_policy_is_stored_once(deps).await;
+}
+
+#[test]
 async fn test_registry_change_cleanup_keeps_committed_and_removal_numbers(deps: &Deps) {
     crate::repo::common::test_registry_change_cleanup_keeps_committed_and_removal_numbers(deps)
         .await;
@@ -913,8 +918,13 @@ async fn test_account_tree_cache_expiry_backup(deps: &Deps) {
 }
 
 #[test]
-async fn test_account_tree_cache_eviction_and_lag(deps: &Deps) {
-    crate::repo::account_tree::test_account_tree_cache_eviction_and_lag(deps).await;
+async fn test_account_tree_cache_eviction_and_reload(deps: &Deps) {
+    crate::repo::account_tree::test_account_tree_cache_eviction_and_reload(deps).await;
+}
+
+#[test]
+async fn test_account_tree_cache_reads_through_without_lease(deps: &Deps) {
+    crate::repo::account_tree::test_account_tree_cache_reads_through_without_lease(deps).await;
 }
 
 #[test]

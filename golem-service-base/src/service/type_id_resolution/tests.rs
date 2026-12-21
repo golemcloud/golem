@@ -11,9 +11,7 @@ use crate::model::mcp_import::McpImportObservation;
 use crate::model::{AccountResourceLimits, ResourceLimits};
 use golem_common::model::AgentId;
 use golem_common::model::account::{AccountEmail, AccountId};
-use golem_common::model::agent::{
-    AgentTypeName, RegisteredAgentType, RegistryInvalidationEvent, ResolvedAgentType,
-};
+use golem_common::model::agent::{AgentTypeName, RegisteredAgentType, ResolvedAgentType};
 use golem_common::model::application::{ApplicationId, ApplicationName};
 use golem_common::model::auth::TokenSecret;
 use golem_common::model::component::{ComponentId, ComponentRevision};
@@ -22,7 +20,6 @@ use golem_common::model::environment::EnvironmentName;
 use golem_common::model::mcp_import::McpImportSource;
 use golem_common::model::quota::{ResourceDefinition, ResourceDefinitionId, ResourceName};
 use std::collections::HashMap;
-use std::pin::Pin;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use test_r::test;
@@ -443,14 +440,9 @@ impl RegistryService for ScriptedRegistry {
     }
     async fn subscribe_registry_invalidations(
         &self,
-        _: Option<u64>,
+        _: crate::clients::registry_subscription::RegistrySubscriptionRequests,
     ) -> Result<
-        Pin<
-            Box<
-                dyn futures::Stream<Item = Result<RegistryInvalidationEvent, RegistryServiceError>>
-                    + Send,
-            >,
-        >,
+        crate::clients::registry_subscription::RegistrySubscriptionResponses,
         RegistryServiceError,
     > {
         unimplemented!()
@@ -459,6 +451,7 @@ impl RegistryService for ScriptedRegistry {
         &self,
         _: &'static str,
         _: Option<CancellationToken>,
+        _: Arc<crate::model::registry_lease::RegistryFreshness>,
         _: Arc<dyn RegistryInvalidationHandler>,
     ) {
         unimplemented!()

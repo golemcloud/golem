@@ -285,14 +285,14 @@ impl Handler {
 macro_rules! registry_service {
     (
         { $($emulated:tt)* }
-        unimplemented { $($rpc:ident($request:ident) -> $response:ty;)* }
+        unimplemented { $($rpc:ident($request:ty) -> $response:ty;)* }
     ) => {
         #[tonic::async_trait]
         impl RegistryService for Handler {
             type DownloadComponentStream =
                 BoxStream<'static, Result<DownloadComponentResponse, Status>>;
             type SubscribeRegistryInvalidationsStream =
-                BoxStream<'static, Result<RegistryInvalidationEvent, Status>>;
+                BoxStream<'static, Result<RegistrySubscriptionResponse, Status>>;
 
             $($emulated)*
 
@@ -380,6 +380,6 @@ registry_service! {
         get_resource_definition_by_id(GetResourceDefinitionByIdRequest) -> GetResourceDefinitionByIdResponse;
         get_resource_definition_by_name(GetResourceDefinitionByNameRequest) -> GetResourceDefinitionByNameResponse;
         batch_get_existing_cards(BatchGetExistingCardsRequest) -> BatchGetExistingCardsResponse;
-        subscribe_registry_invalidations(SubscribeRegistryInvalidationsRequest) -> Self::SubscribeRegistryInvalidationsStream;
+        subscribe_registry_invalidations(tonic::Streaming<RegistrySubscriptionRequest>) -> Self::SubscribeRegistryInvalidationsStream;
     }
 }
