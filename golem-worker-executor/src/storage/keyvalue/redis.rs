@@ -107,6 +107,13 @@ impl RedisKeyValueStorage {
                 "agent-invocation-result-index:{}:{fingerprint}",
                 owned_agent_id.storage_key()
             )),
+            KeyValueStorageNamespace::AgentWebhookAndPromiseIndex {
+                owned_agent_id,
+                fingerprint,
+            } => Some(format!(
+                "agent-webhook-and-promise-index:{}:{fingerprint}",
+                owned_agent_id.storage_key()
+            )),
             // Per-agent clean checkpoint hash; same per-agent isolation as `AgentStatus`.
             KeyValueStorageNamespace::AgentStatusCheckpoint {
                 owned_agent_id,

@@ -56,6 +56,8 @@ where
         | OplogEntry::PendingAgentInvocation { payload, .. } => {
             copy_payload(payload, &mut copy).await?
         }
+        OplogEntry::PromiseCreated { schema, .. } => copy_payload(schema, &mut copy).await?,
+        OplogEntry::PromiseCompleted { value, .. } => copy_payload(value, &mut copy).await?,
         OplogEntry::AgentInvocationReturned { result, .. } => {
             copy_payload(result, &mut copy).await?
         }
@@ -131,7 +133,10 @@ where
         | OplogEntry::SecretStandInCreated { .. }
         | OplogEntry::SpanClosed { .. }
         | OplogEntry::RpcWaiterRegistered { .. }
-        | OplogEntry::RpcWaitersWoken { .. } => {}
+        | OplogEntry::RpcWaitersWoken { .. }
+        | OplogEntry::WebhookCreated { .. }
+        | OplogEntry::WebhookClosed { .. }
+        | OplogEntry::WebhookGate { .. } => {}
     }
     if let OplogEntry::AgentInvocationFinished {
         invocation_id,

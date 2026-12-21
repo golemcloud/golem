@@ -156,6 +156,7 @@ impl MultiSqliteKeyValueStorage {
             KeyValueStorageNamespace::Worker { owned_agent_id }
             | KeyValueStorageNamespace::AgentStatus { owned_agent_id, .. }
             | KeyValueStorageNamespace::AgentInvocationResultIndex { owned_agent_id, .. }
+            | KeyValueStorageNamespace::AgentWebhookAndPromiseIndex { owned_agent_id, .. }
             | KeyValueStorageNamespace::AgentStatusCheckpoint { owned_agent_id, .. }
             | KeyValueStorageNamespace::AgentDurableStreamSessionIndex { owned_agent_id, .. }
             | KeyValueStorageNamespace::AgentOplogRetention { owned_agent_id }
