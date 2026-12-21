@@ -12,7 +12,18 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::services::worker::DefaultWorkerService;
 use crate::worker::*;
+
+/// When a start of an unloaded agent goes ahead.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StartCondition {
+    Always,
+    /// Only when shard-assignment recovery would start the agent from the status it has under
+    /// the instance lock: a durable member of the recovery index that needs a restart. An
+    /// interrupt or another lifecycle change that committed before the start keeps its effect.
+    WhenRecoveryRestarts,
+}
 
 impl<Ctx: WorkerCtx> Worker<Ctx> {
     pub async fn start_if_needed(
@@ -46,6 +57,24 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         existing_start_attempt: Option<Uuid>,
         requester: Option<Caller>,
     ) -> Result<Option<Uuid>, WorkerExecutorError> {
+        Self::start_if_needed_when(
+            this,
+            oom_retry_count,
+            existing_start_attempt,
+            requester,
+            StartCondition::Always,
+        )
+        .await
+    }
+    /// Starts the agent as `start_if_needed_by` does, when `condition` holds for the unloaded
+    /// agent. An agent that is loaded or loading only gets work, whatever the condition.
+    pub(in crate::worker) async fn start_if_needed_when(
+        this: Arc<Worker<Ctx>>,
+        oom_retry_count: u32,
+        existing_start_attempt: Option<Uuid>,
+        requester: Option<Caller>,
+        condition: StartCondition,
+    ) -> Result<Option<Uuid>, WorkerExecutorError> {
         let resumed_at = Timestamp::now_utc();
         let mut instance_guard = this.lock_non_stopping_worker().await;
         if let Some(error) = this.monthly_cleanup_failure() {
@@ -76,6 +105,17 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 Err(error.clone())
             }
             LifecycleTransition::Unloaded(unloaded) => {
+                if condition == StartCondition::WhenRecoveryRestarts {
+                    let status = this.state_actor.status().await;
+                    if this.agent_mode() != AgentMode::Durable
+                        || !DefaultWorkerService::should_track_for_assignment_recovery(&status)
+                        || !crate::durable_host::should_restart_after_shard_assignment_change(
+                            &status,
+                        )
+                    {
+                        return Ok(None);
+                    }
+                }
                 let start_attempt =
                     existing_start_attempt.or_else(|| this.startup_attempt.pending());
                 if start_attempt.is_none() {

@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use crate::Tracing;
+use anyhow::Context;
 use futures::StreamExt;
 use golem_api_grpc::proto::golem::workerexecutor::v1::{
     ResolveRevertLastInvocationsRequest, RevertWorkerRequest,
@@ -37,9 +38,11 @@ use golem_test_framework::dsl::SETTLE_TIMEOUT;
 use golem_test_framework::dsl::{TestDsl, UpdateCounts};
 use golem_test_framework::dsl::{poll_until, within};
 use golem_test_framework::oplog::{Count, OplogRules};
+use golem_worker_executor::services::UsesAllDeps;
 use golem_worker_executor::services::golem_config::OplogConfig;
 use golem_worker_executor::storage::indexed::sqlite::SqliteIndexedStorage;
 use golem_worker_executor::storage::indexed::{IndexedStorageLabelledApi, IndexedStorageNamespace};
+use golem_worker_executor::worker::{StartCondition, Worker};
 use golem_worker_executor_test_utils::assert_worker_error;
 use golem_worker_executor_test_utils::callers;
 use golem_worker_executor_test_utils::{
@@ -1380,5 +1383,66 @@ async fn revert_to_an_automatic_update_without_a_strategy_ignores_its_unavailabl
 
     assert_eq!(metadata.component_revision, updated_component.revision);
     assert_eq!(UpdateCounts::of(&metadata), UpdateCounts::new(0, 1, 0));
+    Ok(())
+}
+
+/// The start that a revert makes after its commit decides on the status that the agent has when
+/// the start runs. An interrupt that stopped the invocation the cut left running before that start
+/// keeps the agent interrupted: the start writes no `Resumed` and runs nothing.
+#[test]
+#[tracing::instrument]
+#[timeout("4m")]
+async fn the_start_after_a_revert_keeps_an_interrupted_agent_stopped(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_counters)
+        .store()
+        .await?;
+    let agent = agent_key!("Counter", "interrupt-before-revert-start");
+    let agent_id = executor.start_agent(&component.id, agent.clone()).await?;
+    executor
+        .invoke_agent(&component, &agent, "busy_for", data_value!(120_000u32))
+        .await?;
+    executor
+        .wait_for_status(&agent_id, AgentStatus::Running, SETTLE_TIMEOUT)
+        .await?;
+    let worker = executor
+        .active_agent(&agent_id)
+        .await
+        .context("the running agent is loaded")?
+        .primary();
+    let services = worker.all().clone();
+    let fingerprint = worker.get_initial_worker_metadata().fingerprint;
+    drop(worker);
+    executor.interrupt(&agent_id).await?;
+    executor
+        .wait_for_status(&agent_id, AgentStatus::Interrupted, SETTLE_TIMEOUT)
+        .await?;
+    let interrupted_tail = executor.oplog_max_index(&agent_id).await?;
+
+    Worker::get_existing_running_with_fingerprint(
+        &services,
+        &agent_id,
+        fingerprint,
+        StartCondition::WhenRecoveryRestarts,
+    )
+    .await?;
+
+    // A start of the interrupted invocation commits its `Resumed` before it returns.
+    assert_eq!(
+        executor.oplog_max_index(&agent_id).await?,
+        interrupted_tail,
+        "the start must not resume the interrupted invocation"
+    );
+    assert_eq!(
+        executor.get_worker_metadata(&agent_id).await?.status,
+        AgentStatus::Interrupted
+    );
     Ok(())
 }

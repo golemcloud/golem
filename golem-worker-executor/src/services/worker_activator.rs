@@ -14,7 +14,7 @@
 
 use crate::services::HasAll;
 use crate::services::oplog::ArchiveWait;
-use crate::worker::{CreateIntent, Worker};
+use crate::worker::{CreateIntent, StartCondition, Worker};
 use crate::workerctx::WorkerCtx;
 use async_trait::async_trait;
 use golem_common::base_model::agent::AgentMode;
@@ -534,6 +534,7 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + Send + Sync + 'static> WorkerActivator<
                     &self.all,
                     owned_agent_id,
                     metadata.initial_worker_metadata.fingerprint,
+                    StartCondition::Always,
                 )
                 .await
                 {

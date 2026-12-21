@@ -190,12 +190,13 @@ applied (the last `Revert` drops everything after the cut, and no invocation sta
 succeeds without writing.
 
 A revert retires the resident instance. When shard-assignment recovery would start the agent
-from the status of the retained history (a durable member of the recovery index,
-`should_track_for_assignment_recovery`, that needs a restart,
-`should_restart_after_shard_assignment_change`: it is `Running` or `Retrying`, or not
-`Interrupted` with due pending work), `Worker::revert` starts the agent before it returns. So a cut after an invocation's `AgentInvocationStarted` and before
-its terminal runs that invocation again at once; the agent does not wait for a new invocation to
-wake it.
+from its status (a durable member of the recovery index, `should_track_for_assignment_recovery`,
+that needs a restart, `should_restart_after_shard_assignment_change`: it is `Running` or
+`Retrying`, or not `Interrupted` with due pending work), `Worker::revert` starts it before it
+returns. So a cut after an invocation's `AgentInvocationStarted` and before its terminal runs that
+invocation again at once; the agent does not wait for a new invocation to wake it. The start
+decides on the status under the instance lock (`StartCondition::WhenRecoveryRestarts`), so an
+interrupt that committed before the start keeps the agent stopped.
 
 ## Never-live agents
 

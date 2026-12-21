@@ -374,11 +374,13 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         )
         .await
     }
-    /// Loads and starts only the incarnation selected by assignment recovery.
+    /// Loads only the incarnation selected by assignment recovery, and starts it when `condition`
+    /// holds.
     pub async fn get_existing_running_with_fingerprint<T>(
         deps: &T,
         owned_agent_id: &OwnedAgentId,
         expected_fingerprint: AgentFingerprint,
+        condition: StartCondition,
     ) -> Result<Arc<Self>, WorkerExecutorError>
     where
         T: HasAll<Ctx> + Send + Sync + Clone + 'static,
@@ -404,7 +406,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             });
         }
 
-        Self::start_if_needed(worker.clone()).await?;
+        Self::start_if_needed_when(worker.clone(), 0, None, None, condition).await?;
         drop(lifecycle);
         Ok(worker)
     }

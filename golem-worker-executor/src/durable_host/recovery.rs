@@ -15,6 +15,7 @@
 use super::*;
 use crate::durable_host::replay_state::InvocationOverlap;
 use crate::worker::RecoveredInvocation;
+use crate::worker::StartCondition;
 use crate::worker::instance::PrimaryRuntime;
 use crate::worker::invocation::{
     BusyStop, GuestCallSettlementError, InFlightInvocation, LoweredInvocation, ReturnRecorded,
@@ -1582,6 +1583,7 @@ impl<Ctx: WorkerCtx> ExternalOperations<Ctx> for DurableWorkerCtx<Ctx> {
                     this,
                     &owned_agent_id,
                     expected_fingerprint,
+                    StartCondition::Always,
                 )
                 .await;
                 match activation {
