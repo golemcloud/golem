@@ -38,9 +38,7 @@ impl<Ctx: WorkerCtx> InvocationLoop<Ctx> {
             // is terminal for an ephemeral owner, just as losing its invocation body is.
             if self
                 .parent
-                .add_and_commit_oplog(OplogEntry::interrupted(
-                    self.parent.interrupt_requester(kind),
-                ))
+                .add_and_commit_oplog(OplogEntry::interrupted())
                 .await
                 .is_err()
             {
@@ -80,7 +78,7 @@ impl<Ctx: WorkerCtx> InvocationLoop<Ctx> {
                     self.stop_startup_retired().await;
                     return StartupStep::Stop;
                 }
-                if ts < *self.parent.last_resume_request.lock().await {
+                if self.parent.resumed_since(ts).await {
                     debug!(
                         "Suspend during instantiation ignored because there was a resume request since it"
                     );
@@ -96,6 +94,7 @@ impl<Ctx: WorkerCtx> InvocationLoop<Ctx> {
                         ),
                     )
                     .await;
+                    self.restart_if_resumed_since(ts).await;
                     StartupStep::Stop
                 }
             }
@@ -104,9 +103,7 @@ impl<Ctx: WorkerCtx> InvocationLoop<Ctx> {
                     idle_with_due_invocations(&*self.parent.get_last_known_status().await);
                 if self
                     .parent
-                    .add_and_commit_oplog(OplogEntry::interrupted(
-                        self.parent.interrupt_requester(kind),
-                    ))
+                    .add_and_commit_oplog(OplogEntry::interrupted())
                     .await
                     .is_err()
                 {

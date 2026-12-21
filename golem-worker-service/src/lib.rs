@@ -80,6 +80,29 @@ mod openapi_dump_tests {
         let yaml = crate::openapi_yaml().await.expect("dump");
         assert!(yaml.contains("openapi"), "{yaml}");
     }
+
+    /// The server parses `revisionScan` from its string form `<index>-<revision>`, so the spec
+    /// publishes the query parameter as a string. A client that serializes an object parameter
+    /// by the form style would send its fields as separate parameters, and the scan would start
+    /// again instead of continuing.
+    #[test]
+    async fn the_revision_scan_of_a_single_entry_read_is_a_string_parameter() {
+        let yaml = crate::openapi_yaml().await.expect("dump");
+        let spec: serde_yaml::Value = serde_yaml::from_str(&yaml).expect("spec");
+        let parameters = &spec["paths"]["/v1/runtime/envs/{environment_id}/agents/{agent_id}/oplog/{oplog_index}"]
+            ["get"]["parameters"];
+        let revision_scan = parameters
+            .as_sequence()
+            .expect("the single-entry read has parameters")
+            .iter()
+            .find(|parameter| parameter["name"].as_str() == Some("revisionScan"))
+            .expect("the single-entry read has a revisionScan parameter");
+        assert_eq!(
+            revision_scan["schema"]["type"].as_str(),
+            Some("string"),
+            "{revision_scan:?}"
+        );
+    }
 }
 
 pub struct RunDetails {

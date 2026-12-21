@@ -18,7 +18,6 @@ use golem_common::model::component::{ComponentId, ComponentRevision};
 use golem_common::model::component_metadata::{ComponentMetadata, KnownExports};
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::{AgentId, InvocationId, OplogIndex};
-use golem_registry_service::RegistryService as RegistryServer;
 use golem_registry_service::config::{
     ComponentCompilationConfig, LoginConfig, RegistryServiceConfig,
 };
@@ -110,12 +109,22 @@ async fn start_registry_with_issuer(
         ..Default::default()
     };
     let mut join_set = JoinSet::new();
-    let details = RegistryServer::new(config, prometheus::Registry::new())
-        .start_for_single_executable(&mut join_set)
-        .await
-        .unwrap();
+    let services = golem_registry_service::bootstrap::Services::new_without_component_builtins(
+        &config,
+        &mut join_set,
+    )
+    .await
+    .unwrap();
+    let port = golem_registry_service::grpc::start_grpc_server(
+        "127.0.0.1:0".parse().unwrap(),
+        &config.grpc,
+        &services,
+        &mut join_set,
+    )
+    .await
+    .unwrap();
 
-    (temp_dir, db_config, join_set, details.grpc_port)
+    (temp_dir, db_config, join_set, port)
 }
 
 fn registry_client(port: u16) -> GrpcRegistryService {
@@ -129,7 +138,7 @@ fn registry_client(port: u16) -> GrpcRegistryService {
 #[test]
 #[timeout("120s")]
 async fn environment_owner_grpc_tracks_current_names_and_refuses_deleted_parents() {
-    use golem_common::model::card::owner::EnvironmentOwnerPattern;
+    use golem_common::model::environment::EnvironmentIdentity;
     use golem_registry_service::repo::account::{AccountRepo, DbAccountRepo};
 
     let (_temp_dir, db_config, mut join_set, port) = start_registry().await;
@@ -168,16 +177,11 @@ async fn environment_owner_grpc_tracks_current_names_and_refuses_deleted_parents
         .await
         .unwrap();
     let initial = client.get_environment_owner(id).await.unwrap();
-    let EnvironmentOwnerPattern::Environment {
-        account,
-        application,
-        environment,
-    } = initial
-    else {
-        panic!("concrete owner required")
-    };
-    assert_eq!(application.0, "old-app");
-    assert_eq!(environment.0, "old-env");
+    assert_eq!(initial.environment_id, id);
+    assert_eq!(initial.account_id.0, owner);
+    assert_eq!(initial.application_id.0, app.application_id);
+    assert_eq!(initial.application_name.0, "old-app");
+    assert_eq!(initial.environment_name.0, "old-env");
 
     env.revision_id += 1;
     env.name = "new-env".into();
@@ -228,18 +232,19 @@ async fn environment_owner_grpc_tracks_current_names_and_refuses_deleted_parents
     assert!(client.get_environment_owner(reused_id).await.is_ok());
     assert_eq!(
         client.get_environment_owner(id).await.unwrap(),
-        EnvironmentOwnerPattern::Environment {
-            account: account.clone(),
-            application: "new-app".try_into().unwrap(),
-            environment: "new-env".try_into().unwrap()
+        EnvironmentIdentity {
+            application_name: "new-app".try_into().unwrap(),
+            environment_name: "new-env".try_into().unwrap(),
+            ..initial.clone()
         }
     );
     assert_eq!(
         client.get_environment_owner(replacement_id).await.unwrap(),
-        EnvironmentOwnerPattern::Environment {
-            account,
-            application: "new-app".try_into().unwrap(),
-            environment: "old-env".try_into().unwrap()
+        EnvironmentIdentity {
+            environment_id: replacement_id,
+            application_name: "new-app".try_into().unwrap(),
+            environment_name: "old-env".try_into().unwrap(),
+            ..initial
         }
     );
 

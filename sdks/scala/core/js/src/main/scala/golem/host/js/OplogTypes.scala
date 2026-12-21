@@ -491,14 +491,16 @@ sealed trait JsAgentInvocationFinishedParameters extends js.Object {
   def result: JsAgentInvocationResult = js.native
   def consumedFuel: js.BigInt         = js.native
   def componentRevision: js.BigInt    = js.native
+  def awaitsSettlement: Boolean       = js.native
 }
 
 @js.native
 sealed trait JsAgentInvocationFailedParameters extends js.Object {
-  def timestamp: JsDatetime = js.native
-  def invocationId: JsUuid  = js.native
-  def error: String         = js.native
-  def startIndex: js.BigInt = js.native
+  def timestamp: JsDatetime     = js.native
+  def invocationId: JsUuid      = js.native
+  def error: String             = js.native
+  def startIndex: js.BigInt     = js.native
+  def awaitsSettlement: Boolean = js.native
 }
 
 @js.native
@@ -630,6 +632,7 @@ sealed trait JsLogTraceContext extends js.Object {
 @js.native
 sealed trait JsLogParameters extends js.Object {
   def timestamp: JsDatetime                       = js.native
+  def invocationId: js.UndefOr[JsUuid]            = js.native
   def level: String                               = js.native
   def context: String                             = js.native
   def message: String                             = js.native
@@ -662,14 +665,6 @@ sealed trait JsRevertParameters extends js.Object {
   def droppedRegion: JsOplogRegion = js.native
   def restoredRevision: js.BigInt  = js.native
   def requester: JsPublicCaller    = js.native
-}
-
-// --- InterruptedParameters ---
-
-@js.native
-sealed trait JsInterruptedParameters extends js.Object {
-  def timestamp: JsDatetime                 = js.native
-  def requester: js.UndefOr[JsPublicCaller] = js.native
 }
 
 // --- ResumedParameters ---

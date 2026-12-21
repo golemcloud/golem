@@ -135,6 +135,7 @@ before (value) { let mut value = value; value.redact_host_managed_values_for_ext
         invocation_id: invocation_id.0.into(),
         invocation: invocation.try_into()?,
         wallet_pin: public_invocation_wallet_pin_to_wit(wallet_pin),
+        ancestors: public_agent_ancestors_to_wit(ancestors),
     } }
     AgentInvocationReturned { record AgentInvocationReturnedParams => AgentInvocationReturnedParameters {
         timestamp: timestamp.into(),
@@ -150,12 +151,14 @@ before (value) { let mut value = value; value.redact_host_managed_values_for_ext
         method_name: method_name,
         consumed_fuel: consumed_fuel,
         component_revision: component_revision.get(),
+        awaits_settlement: awaits_settlement,
     } }
     AgentInvocationFailed { record AgentInvocationFailedParams => AgentInvocationFailedParameters {
         timestamp: timestamp.into(),
         invocation_id: invocation_id.0.into(),
         error: error,
         start_index: start_index.into(),
+        awaits_settlement: awaits_settlement,
     } }
     AgentInvocationSettled { record AgentInvocationSettledParams => AgentInvocationSettledParameters {
         timestamp: timestamp.into(),
@@ -181,15 +184,15 @@ before (value) { let mut value = value; value.redact_host_managed_values_for_ext
     RecoverySucceeded { override (PublicOplogEntry::RecoverySucceeded(RecoverySucceededParams { timestamp })) => Ok({
                     Self::RecoverySucceeded(timestamp.into())
                 }) }
-    Interrupted { record InterruptedParams => InterruptedParameters {
-        timestamp: timestamp.into(),
-        requester: requester.map(public_caller_to_wit),
-    } }
+    Interrupted { override (PublicOplogEntry::Interrupted(InterruptedParams { timestamp })) => Ok({
+                    Self::Interrupted(timestamp.into())
+                }) }
     Exited { override (PublicOplogEntry::Exited(ExitedParams { timestamp })) => Ok(Self::Exited(timestamp.into())) }
     PendingAgentInvocation { record PendingAgentInvocationParams => PendingAgentInvocationParameters {
         timestamp: timestamp.into(),
         not_before: not_before.map(Into::into),
         invocation: invocation.try_into()?,
+        ancestors: public_agent_ancestors_to_wit(ancestors),
     } }
     PendingUpdate { record PendingUpdateParams => PendingUpdateParameters {
         timestamp: timestamp.into(),
@@ -253,6 +256,7 @@ before (value) { let mut value = value; value.redact_host_managed_values_for_ext
     } }
     Log { record LogParams => LogParameters {
         timestamp: timestamp.into(),
+        invocation_id: invocation_id.map(|id| id.0.into()),
         level: level.into(),
         context: context,
         message: message,

@@ -20,11 +20,15 @@
 //! so an awaited call gives the callee's invocation ID once the callee's fingerprint is known. The
 //! `End` of a `trigger` and of a `schedule` records the callee's invocation ID itself.
 
+use crate::base_model::caller::PublicPrincipal;
+use crate::model::environment::EnvironmentId;
+use crate::model::oplog::PublicAgentInvocation;
+use crate::model::oplog::host_functions::HostFunctionName;
 use crate::model::oplog::host_functions::{
     GolemRpcWasmRpcInvokeAndAwaitResult, GolemRpcWasmRpcSchedule, GolemRpcWasmRpcTrigger,
     host_request_from_typed_schema_value, host_response_from_typed_schema_value,
 };
-use crate::model::oplog::public_oplog_entry::{EndParams, StartParams};
+use crate::model::oplog::public_oplog_entry::{CreateParams, EndParams, StartParams};
 use crate::model::oplog::{HostPayloadPair, HostRequest, HostResponse};
 use crate::model::{AgentFingerprint, AgentId, InvocationRequestKey, OwnedInvocationId};
 
@@ -114,6 +118,263 @@ impl AgentCall {
                 "the agent call {fqfn} has an unexpected response: {other:?}"
             )),
         }
+    }
+}
+
+/// How an oplog entry links its agent to another agent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AgentLinkKind {
+    /// An awaited call or a trigger of an agent method.
+    RpcInvoke,
+    /// A scheduled call of an agent method.
+    RpcScheduled,
+    /// A call of an agent method that the host denied before it ran.
+    RpcRejected,
+    /// A client that creates its target agent, or binds to it and creates it when it is missing.
+    RpcCreate,
+    /// A client that binds to an existing incarnation of its target agent.
+    RpcActivate,
+    /// One side of a fork.
+    Fork,
+    /// The agent that created the agent, or that called the invocation.
+    Parent,
+}
+
+/// A link that one oplog entry records: its kind and the agent that it names.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AgentLink {
+    pub kind: AgentLinkKind,
+    pub target: AgentId,
+    /// The fingerprint of the target's incarnation that the entry records.
+    pub fingerprint: Option<AgentFingerprint>,
+    /// The environment of the target that the entry records.
+    pub environment_id: Option<EnvironmentId>,
+}
+
+impl AgentLink {
+    fn to(kind: AgentLinkKind, target: AgentId) -> Self {
+        Self {
+            kind,
+            target,
+            fingerprint: None,
+            environment_id: None,
+        }
+    }
+}
+
+/// What the `End` of a link call records: the links whose target only the `End` names, and the
+/// fingerprint and the environment of the target that its `Start` names.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct EndLinks {
+    pub links: Vec<AgentLink>,
+    pub fingerprint: Option<AgentFingerprint>,
+    pub environment_id: Option<EnvironmentId>,
+}
+
+/// The host functions that link an agent to another agent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LinkFunction {
+    Invoke,
+    Schedule,
+    Upsert,
+    GetById,
+    Create,
+    PrepareInvocation,
+    ForkWorker,
+    Fork,
+}
+
+/// The link function of a host function name. A test requires every `golem::rpc` and
+/// `golem::api` host function to be a link function or a listed non-link function.
+fn link_function(function_name: &str) -> Option<LinkFunction> {
+    match HostFunctionName::from(function_name) {
+        HostFunctionName::GolemRpcWasmRpcInvokeAndAwaitResult
+        | HostFunctionName::GolemRpcWasmRpcTrigger => Some(LinkFunction::Invoke),
+        HostFunctionName::GolemRpcWasmRpcSchedule => Some(LinkFunction::Schedule),
+        HostFunctionName::GolemRpcWasmRpcUpsert => Some(LinkFunction::Upsert),
+        HostFunctionName::GolemRpcWasmRpcGetById => Some(LinkFunction::GetById),
+        HostFunctionName::GolemRpcWasmRpcCreate => Some(LinkFunction::Create),
+        HostFunctionName::GolemRpcWasmRpcPrepareInvocation => Some(LinkFunction::PrepareInvocation),
+        HostFunctionName::GolemApiForkWorker => Some(LinkFunction::ForkWorker),
+        HostFunctionName::GolemApiFork => Some(LinkFunction::Fork),
+        _ => None,
+    }
+}
+
+/// `true` when a `Start` or an `End` of `function_name` can record a link or the incarnation of
+/// a link target, so that an entry of it that a reader cannot read has unknown links.
+pub fn is_link_function(function_name: &str) -> bool {
+    link_function(function_name).is_some()
+}
+
+/// The links that `start` records. A denied call of an agent method is a rejected call: the
+/// callee never started it.
+pub fn start_links(start: &StartParams) -> Result<Vec<AgentLink>, String> {
+    let Some(function) = link_function(&start.function_name) else {
+        return Ok(vec![]);
+    };
+    if function == LinkFunction::Fork || function == LinkFunction::Create {
+        // The `End` records the target.
+        return Ok(vec![]);
+    }
+    let Some(request) = &start.request else {
+        return Err(format!("the call {} has no request", start.function_name));
+    };
+    let request = host_request_from_typed_schema_value(&start.function_name, request.clone())?;
+    let denied = start.denial.is_some();
+    let call_kind = |kind| {
+        if denied {
+            AgentLinkKind::RpcRejected
+        } else {
+            kind
+        }
+    };
+    let links = match (function, request) {
+        (LinkFunction::Invoke, HostRequest::GolemRpcInvoke(request)) => vec![AgentLink::to(
+            call_kind(AgentLinkKind::RpcInvoke),
+            request.remote_agent_id,
+        )],
+        (LinkFunction::Schedule, HostRequest::GolemRpcScheduledInvocation(request)) => {
+            vec![AgentLink::to(
+                call_kind(AgentLinkKind::RpcScheduled),
+                request.remote_agent_id,
+            )]
+        }
+        (LinkFunction::Upsert, HostRequest::GolemRpcCreate(request)) => {
+            vec![AgentLink::to(
+                AgentLinkKind::RpcCreate,
+                request.remote_agent_id,
+            )]
+        }
+        (LinkFunction::GetById, HostRequest::GolemRpcGetById(request)) => {
+            vec![AgentLink::to(
+                AgentLinkKind::RpcActivate,
+                request.remote_agent_id,
+            )]
+        }
+        (LinkFunction::PrepareInvocation, HostRequest::GolemRpcPrepareInvocation(request)) => {
+            vec![AgentLink::to(
+                AgentLinkKind::RpcActivate,
+                request.remote_agent_id,
+            )]
+        }
+        (LinkFunction::ForkWorker, HostRequest::GolemApiForkAgent(request)) => vec![
+            AgentLink::to(AgentLinkKind::Fork, request.source_agent_id),
+            AgentLink::to(AgentLinkKind::Fork, request.target_agent_id),
+        ],
+        (_, other) => {
+            return Err(format!(
+                "the call {} has an unexpected request: {other:?}",
+                start.function_name
+            ));
+        }
+    };
+    Ok(links)
+}
+
+/// What the `End` of a call of `function_name`, the function of its `Start`, records about its
+/// link target. A nil fingerprint is not a recorded fingerprint.
+pub fn end_links(function_name: &str, end: &EndParams) -> Result<EndLinks, String> {
+    let Some(function) = link_function(function_name) else {
+        return Ok(EndLinks::default());
+    };
+    if matches!(
+        function,
+        LinkFunction::Invoke | LinkFunction::Schedule | LinkFunction::ForkWorker
+    ) {
+        return Ok(EndLinks::default());
+    }
+    let Some(response) = &end.response else {
+        return Err(format!("the call {function_name} has no response"));
+    };
+    let response = host_response_from_typed_schema_value(function_name, response.clone())?;
+    let recorded = |fingerprint: AgentFingerprint| (!fingerprint.0.is_nil()).then_some(fingerprint);
+    let links = match (function, response) {
+        (LinkFunction::Upsert, HostResponse::GolemRpcCreate(response)) => EndLinks {
+            links: vec![],
+            fingerprint: response.result.ok().and_then(recorded),
+            environment_id: Some(response.target_environment_id),
+        },
+        (LinkFunction::GetById, HostResponse::GolemRpcCreated(response)) => EndLinks {
+            links: vec![],
+            fingerprint: response
+                .result
+                .ok()
+                .and_then(|(_, fingerprint)| recorded(fingerprint)),
+            environment_id: Some(response.target_environment_id),
+        },
+        (LinkFunction::Create, HostResponse::GolemRpcCreated(response)) => EndLinks {
+            links: match response.result {
+                Ok((agent_id, fingerprint)) => vec![AgentLink {
+                    kind: AgentLinkKind::RpcCreate,
+                    target: agent_id,
+                    fingerprint: recorded(fingerprint),
+                    environment_id: Some(response.target_environment_id),
+                }],
+                Err(_) => vec![],
+            },
+            fingerprint: None,
+            environment_id: None,
+        },
+        (LinkFunction::PrepareInvocation, HostResponse::GolemRpcPrepareInvocation(response)) => {
+            EndLinks {
+                links: vec![],
+                fingerprint: response.result.ok().and_then(recorded),
+                environment_id: None,
+            }
+        }
+        (LinkFunction::Fork, HostResponse::GolemApiFork(response)) => EndLinks {
+            links: response
+                .forked_agent_id
+                .filter(|_| response.result.is_ok())
+                .map(|target| AgentLink::to(AgentLinkKind::Fork, target))
+                .into_iter()
+                .collect(),
+            fingerprint: None,
+            environment_id: None,
+        },
+        (_, other) => {
+            return Err(format!(
+                "the call {function_name} has an unexpected response: {other:?}"
+            ));
+        }
+    };
+    Ok(links)
+}
+
+/// The link to the agent that created the agent of `create`.
+pub fn create_links(create: &CreateParams) -> Vec<AgentLink> {
+    create
+        .parent
+        .map(|parent| AgentLink::to(AgentLinkKind::Parent, parent))
+        .into_iter()
+        .collect()
+}
+
+/// The link to the agent that called the invocation that `invocation` starts: the immediate
+/// caller, when it is an agent.
+pub fn invocation_links(invocation: &PublicAgentInvocation) -> Vec<AgentLink> {
+    let caller = match invocation {
+        PublicAgentInvocation::AgentInitialization(params) => &params.caller,
+        PublicAgentInvocation::AgentMethodInvocation(params) => &params.caller,
+        PublicAgentInvocation::ExternalTool(params) => &params.caller,
+        // Golem starts these invocations itself.
+        PublicAgentInvocation::SaveSnapshot(_)
+        | PublicAgentInvocation::LoadSnapshot(_)
+        | PublicAgentInvocation::ProcessOplogEntries(_)
+        | PublicAgentInvocation::ManualUpdate(_) => return vec![],
+    };
+    match &caller.immediate {
+        PublicPrincipal::Agent(agent) => vec![AgentLink {
+            kind: AgentLinkKind::Parent,
+            target: agent.agent_id,
+            fingerprint: None,
+            environment_id: Some(agent.environment_id),
+        }],
+        PublicPrincipal::User(_)
+        | PublicPrincipal::Account(_)
+        | PublicPrincipal::Tool(_)
+        | PublicPrincipal::Anonymous(_) => vec![],
     }
 }
 

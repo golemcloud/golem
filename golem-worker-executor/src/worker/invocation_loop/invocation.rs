@@ -248,9 +248,7 @@ impl<Ctx: WorkerCtx> InvocationLoop<Ctx> {
         if matches!(kind, InterruptKind::Interrupt(_)) && idle_with_due_invocations(&status) {
             match self
                 .parent
-                .add_and_commit_oplog(OplogEntry::interrupted(
-                    self.parent.interrupt_requester(kind),
-                ))
+                .add_and_commit_oplog(OplogEntry::interrupted())
                 .await
             {
                 Ok(_) => {
@@ -406,11 +404,11 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
         let invocation_idempotency_key = idempotency_key;
         self.uses_streams = invocation_uses_streams(
             &invocation.invocation,
-            &or_return!(self.store.exclusive_ref(), |error| AgentStart::Ended(
+            or_return!(self.store.exclusive_ref(), |error| AgentStart::Ended(
                 self.invocation_failure_recovery(&error)
             ))
             .component_metadata()
-            .metadata,
+            .map(|component| &component.metadata),
             self.parent.parsed_agent_id.as_ref(),
         );
         if matches!(invocation.invocation, AgentInvocation::AgentMethod { .. }) {
@@ -911,7 +909,10 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
                 .await?;
             let lowered = lower_invocation(
                 invocation.invocation.clone(),
-                &self.store.exclusive_ref()?.component_metadata().metadata,
+                self.store
+                    .exclusive_ref()?
+                    .component_metadata()
+                    .map(|component| &component.metadata),
                 &self.parent.owner_context,
                 execution_input,
             );
@@ -1020,8 +1021,7 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
     ) -> CommandOutcome {
         let component_revision = or_return!(self.store.exclusive_ref(), |error| self
             .invocation_failure_recovery(&error))
-        .component_metadata()
-        .revision;
+        .component_revision();
         let mut output = AgentInvocationOutput {
             result: invocation_result,
             consumed_fuel: Some(consumed_fuel),
@@ -1117,8 +1117,7 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
                     or_return!(self.store.exclusive_ref(), |error| self
                         .invocation_failure_recovery(&error))
                     .component_metadata()
-                    .metadata
-                    .is_agent(),
+                    .is_some_and(|component| component.metadata.is_agent()),
                     kind,
                 )
             }

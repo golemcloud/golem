@@ -54,9 +54,11 @@ impl StreamRecoveryWake {
 }
 
 /// Whether a request replays the retained stream attachment. A route session is created again
-/// with a fresh attempt and an expiry deadline computed at that creation, so it matches every
-/// other part of the retained acceptance, including the execution configuration. The binding
-/// checks the expiry policy. Any other session start must repeat the retained attempt exactly.
+/// with a fresh attempt and an expiry deadline computed at that creation, and every client of the
+/// route shares it, so it ignores those and the caller's identity and matches every other part of
+/// the retained acceptance, including the execution configuration. The session keeps the
+/// identity of the request that started it. The creation admission checks the expiry policy. Any
+/// other session start must repeat the retained attempt exactly.
 ///
 /// When the execution configuration is the only difference, the retained configuration must be
 /// readable. If it is not readable, the result is its decode error, not a mismatch.
@@ -69,6 +71,7 @@ fn retained_acceptance_matches(
         Some(_) => (
             golem_common::model::durable_stream::StreamSessionAcceptance {
                 expiry_deadline_millis: retained.acceptance.expiry_deadline_millis,
+                effective_identity: retained.acceptance.effective_identity.clone(),
                 ..requested.clone()
             },
             true,
@@ -147,7 +150,9 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 idempotency_key: key,
             };
             let _session = producer.session_lock(&session_key).lock_owned().await;
-            let lookup = worker.lookup_matching_invocation(&invocation).await?;
+            let lookup = worker
+                .lookup_matching_invocation_of(&invocation, acceptance.route_scope.is_some())
+                .await?;
             if acceptance.public_session_id.is_empty() {
                 acceptance.public_session_id = key.to_string();
             }
@@ -177,7 +182,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 worker.schedule_stream_session_expiry(attached.acceptance.public_session_id.clone(), key,
                     attached.acceptance.expiry_deadline_millis).await?;
                 match worker.enqueue_worker_invocation_with_attachment(invocation,
-                    read_only_cache::InvocationEffect::UnknownAssumeMutating, None, Some(attached.clone())).await? {
+                    read_only_cache::InvocationEffect::UnknownAssumeMutating, None, Some(attached.clone()), true).await? {
                     EnqueueInvocationOutcome::Appended { stored: StoredAppend::Reported(index), .. } => {
                         attached.pending_invocation_oplog_index = index;
                         (attached, false)
@@ -477,7 +482,8 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         invocation: AgentInvocation,
     ) -> Result<OplogEntry, WorkerExecutorError> {
         self.accept_ephemeral_invocation(&invocation)?;
-        let (idempotency_key, invocation_payload, invocation_context) = invocation.into_parts();
+        let (idempotency_key, invocation_payload, invocation_context, ancestors) =
+            invocation.into_parts();
         let invocation_context = invocation_context
             .limit_depth(self.deps.config().limits.max_invocation_context_stack_depth);
         let (operation, payload) = self
@@ -498,6 +504,8 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             invocation_context.trace_id,
             invocation_context.trace_states,
             invocation_context_spans,
+            Box::new(ancestors),
+            true,
         ))
     }
     /// Accepts a durable streaming invocation with metering and attempt reporting.
@@ -1613,13 +1621,14 @@ mod tests {
     }
 
     #[test]
-    fn a_route_session_replay_with_a_fresh_attempt_and_deadline_matches() {
+    fn a_route_session_replay_with_a_fresh_attempt_deadline_and_caller_matches() {
         let retained = retained(
             acceptance(Some("route")),
             AttemptId(uuid::Uuid::from_u128(10)),
         );
         let requested = StreamSessionAcceptance {
             expiry_deadline_millis: Some(2_000),
+            effective_identity: vec![1, 3],
             ..acceptance(Some("route"))
         };
         assert_eq!(
@@ -1651,10 +1660,6 @@ mod tests {
                 live_join_buffer_events: 17,
                 ..acceptance(Some("route"))
             },
-            StreamSessionAcceptance {
-                effective_identity: vec![1, 3],
-                ..acceptance(Some("route"))
-            },
         ] {
             assert_eq!(
                 retained_acceptance_matches(
@@ -1669,12 +1674,23 @@ mod tests {
     }
 
     #[test]
-    fn a_session_without_a_route_must_repeat_the_attempt_and_the_deadline() {
+    fn a_session_without_a_route_must_repeat_the_attempt_the_deadline_and_the_caller() {
         let attempt = AttemptId(uuid::Uuid::from_u128(10));
         let retained = retained(acceptance(None), attempt);
         assert_eq!(
             retained_acceptance_matches(&retained, &acceptance(None), attempt),
             Ok(true)
+        );
+        assert_eq!(
+            retained_acceptance_matches(
+                &retained,
+                &StreamSessionAcceptance {
+                    effective_identity: vec![1, 3],
+                    ..acceptance(None)
+                },
+                attempt
+            ),
+            Ok(false)
         );
         assert_eq!(
             retained_acceptance_matches(

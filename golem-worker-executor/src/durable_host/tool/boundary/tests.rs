@@ -59,6 +59,7 @@ fn tool(input: SchemaType, result: SchemaType, error_name: &str) -> Tool {
                 globals: Globals::default(),
                 subcommands: vec![],
                 body: Some(CommandBody {
+                    prompt_hint: None,
                     positionals: Positionals {
                         fixed: vec![Positional {
                             name: "request".into(),

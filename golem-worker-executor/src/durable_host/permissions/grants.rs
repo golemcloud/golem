@@ -63,13 +63,11 @@ pub(super) async fn normalize_tool_grants<Ctx: WorkerCtx>(
                     account,
                     application,
                     environment,
-                    component,
                     tool,
                 },
-            ) if account == &ctx.owner_component_metadata().account_email
-                && application == &ctx.owner_component_metadata().application_name
-                && environment == &ctx.owner_component_metadata().environment_name
-                && component == &ctx.owner_component_metadata().component_name =>
+            ) if account == &ctx.owner_environment_identity().account_email
+                && application == &ctx.owner_environment_identity().application_name
+                && environment == &ctx.owner_environment_identity().environment_name =>
             {
                 Some(tool.clone())
             }

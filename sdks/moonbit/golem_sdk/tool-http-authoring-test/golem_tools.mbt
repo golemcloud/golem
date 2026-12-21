@@ -121,6 +121,7 @@ fn __golem_tool_def_raw_Report() -> @tool.ToolDef {
               idempotent: false,
               open_world: true,
             }),
+            prompt_hint: Some("Generate a \"report\".\nUse a narrow scope. "),
           }),
           http: Some(
             @toolCommon.CommandHttp::Endpoint({
@@ -184,6 +185,7 @@ fn __golem_tool_def_raw_Report() -> @tool.ToolDef {
               idempotent: false,
               open_world: true,
             }),
+            prompt_hint: None,
           }),
           http: Some(
             @toolCommon.CommandHttp::Endpoint({
@@ -641,6 +643,7 @@ fn __golem_tool_def_raw_Administration() -> @tool.ToolDef {
               idempotent: false,
               open_world: true,
             }),
+            prompt_hint: Some(""),
           }),
           http: Some(
             @toolCommon.CommandHttp::Prefix({
@@ -697,6 +700,7 @@ fn __golem_tool_def_raw_Administration() -> @tool.ToolDef {
               idempotent: false,
               open_world: true,
             }),
+            prompt_hint: Some("Purge only the selected record."),
           }),
           http: Some(
             @toolCommon.CommandHttp::Endpoint({
@@ -1304,6 +1308,7 @@ fn __golem_tool_def_raw_HttpOptions() -> @tool.ToolDef {
               idempotent: false,
               open_world: true,
             }),
+            prompt_hint: None,
           }),
           http: Some(
             @toolCommon.CommandHttp::Endpoint({
@@ -1521,6 +1526,515 @@ async fn __golem_tool_invoke_HttpOptions(
 
 ///|
 ///
+fn __golem_tool_def_raw_EnvHints() -> @tool.ToolDef {
+  try {
+    let def : @tool.ToolDef = {
+      version: "0.0.0",
+      requires_filesystem: false,
+      http_mount: None,
+      commands: [
+        {
+          name: "env-hints",
+          aliases: [],
+          doc: { summary: "", description: "", examples: [], },
+          globals: {
+            options: [
+              {
+                long: "global-option",
+                short: None,
+                aliases: [],
+                doc: { summary: "", description: "", examples: [], },
+                value_name: None,
+                shape: @tool.OptionShapeDef::Scalar(
+                  @schema.into_schema_graph(
+                    (@schema.TypeTag::{ } : @schema.TypeTag[String]),
+                  ),
+                ),
+                default: None,
+                required: false,
+                env_var: Some("GLOBAL_OPTION"),
+              },
+            ],
+            flags: [
+              {
+                long: "global-flag",
+                short: None,
+                aliases: [],
+                doc: { summary: "", description: "", examples: [], },
+                shape: @toolCommon.FlagShape::BoolFlag({
+                  default: false,
+                  negatable: false,
+                }),
+                env_var: Some("GLOBAL_FLAG"),
+              },
+            ],
+          },
+          subcommands: [1],
+          body: Some({
+            positionals: { fixed: [], tail: None, },
+            options: [],
+            flags: [],
+            constraints: [],
+            stdin: None,
+            stdout: None,
+            stderr: None,
+            result: None,
+            errors: [],
+            annotations: Some({
+              read_only: false,
+              destructive: true,
+              idempotent: false,
+              open_world: true,
+            }),
+            prompt_hint: Some("Root hint"),
+          }),
+          http: None,
+        },
+        {
+          name: "run",
+          aliases: [],
+          doc: { summary: "", description: "", examples: [], },
+          globals: { options: [], flags: [], },
+          subcommands: [],
+          body: Some({
+            positionals: { fixed: [], tail: None, },
+            options: [
+              {
+                long: "scalar",
+                short: None,
+                aliases: [],
+                doc: { summary: "", description: "", examples: [], },
+                value_name: None,
+                shape: @tool.OptionShapeDef::Scalar(
+                  @schema.into_schema_graph(
+                    (@schema.TypeTag::{ } : @schema.TypeTag[String]),
+                  ),
+                ),
+                default: None,
+                required: false,
+                env_var: Some("SCALAR"),
+              },
+              {
+                long: "repeated",
+                short: None,
+                aliases: [],
+                doc: { summary: "", description: "", examples: [], },
+                value_name: None,
+                shape: @tool.OptionShapeDef::RepeatableList({
+                  repetition: @toolCommon.Repetition::Repeated,
+                  item_type: @schema.into_schema_graph(
+                    (@schema.TypeTag::{ } : @schema.TypeTag[String]),
+                  ),
+                }),
+                default: Some(
+                  @tool.literal_to_schema_value(
+                    @schema.into_schema_graph(
+                      (@schema.TypeTag::{ } : @schema.TypeTag[Array[String]]),
+                    ),
+                    @tool.ToolLiteral::List([]),
+                  ),
+                ),
+                required: false,
+                env_var: Some("REPEATED"),
+              },
+              {
+                long: "mapping",
+                short: None,
+                aliases: [],
+                doc: { summary: "", description: "", examples: [], },
+                value_name: None,
+                shape: @tool.OptionShapeDef::RepeatableMap({
+                  repetition: @toolCommon.Repetition::Repeated,
+                  map_type: @schema.into_schema_graph(
+                    (@schema.TypeTag::{ } : @schema.TypeTag[Map[String, String]]),
+                  ),
+                  duplicate_key_policy: @toolCommon.DuplicateKeyPolicy::REJECT,
+                }),
+                default: Some(
+                  @tool.literal_to_schema_value(
+                    @schema.into_schema_graph(
+                      (
+                        @schema.TypeTag::{ } :
+                        @schema.TypeTag[Map[String, String]]),
+                    ),
+                    @tool.ToolLiteral::Map([]),
+                  ),
+                ),
+                required: false,
+                env_var: Some("MAPPING"),
+              },
+            ],
+            flags: [
+              {
+                long: "flag",
+                short: None,
+                aliases: [],
+                doc: { summary: "", description: "", examples: [], },
+                shape: @toolCommon.FlagShape::BoolFlag({
+                  default: false,
+                  negatable: false,
+                }),
+                env_var: Some("FLAG"),
+              },
+              {
+                long: "count",
+                short: None,
+                aliases: [],
+                doc: { summary: "", description: "", examples: [], },
+                shape: @toolCommon.FlagShape::CountFlag(None),
+                env_var: Some("COUNT"),
+              },
+            ],
+            constraints: [],
+            stdin: None,
+            stdout: None,
+            stderr: None,
+            result: None,
+            errors: [],
+            annotations: Some({
+              read_only: false,
+              destructive: true,
+              idempotent: false,
+              open_world: true,
+            }),
+            prompt_hint: None,
+          }),
+          http: None,
+        },
+      ],
+    }
+    def
+  } catch {
+    error => abort("invalid generated raw tool definition: " + repr(error))
+  }
+}
+
+///|
+///
+fn __golem_tool_def_prepare_EnvHints(
+  strict_ancestors : @tool.GlobalsDef,
+  parent_globals : @tool.GlobalsDef,
+  override_name : String?,
+  override_doc : @toolCommon.Doc?,
+  override_aliases : Array[String]?,
+  override_http : @toolCommon.CommandHttp?,
+) -> @tool.ToolDef {
+  try {
+    let carrier : @tool.ToolDef = {
+      version: "0.0.0",
+      requires_filesystem: false,
+      http_mount: None,
+      commands: [
+        {
+          name: "__golem_ancestry",
+          aliases: [],
+          doc: { summary: "", description: "", examples: [], },
+          globals: strict_ancestors,
+          subcommands: [],
+          body: None,
+          http: None,
+        },
+      ],
+    }
+    let prepared = __golem_tool_extract_prepared(
+      carrier.graft_subtree(
+        __golem_tool_def_raw_EnvHints(),
+        "env-hints",
+        parent_globals,
+        override_name,
+        override_doc,
+        override_aliases,
+        override_http?,
+      ),
+    )
+    let def = prepared
+    def
+  } catch {
+    error => abort("invalid generated prepared tool definition: " + repr(error))
+  }
+}
+
+///|
+///
+fn __golem_tool_def_EnvHints() -> @tool.ToolDef {
+  __golem_tool_def_prepare_EnvHints(
+    { options: [], flags: [], },
+    { options: [], flags: [], },
+    None,
+    None,
+    None,
+    None,
+  ).normalize_inherited_globals() catch {
+    error => abort("invalid generated tool definition: " + repr(error))
+  }
+}
+
+///|
+///
+#warnings("-alert_wit_bindgen")
+async fn __golem_tool_invoke_EnvHints(
+  __golem_command_path : Array[String],
+  __golem_input : @types.TypedSchemaValue,
+  __golem_stdin : @asyncCore.Stream[Byte]?,
+  __golem_stdout : @tool.ProviderOutput?,
+  __golem_stderr : @tool.ProviderOutput?,
+  __golem_context : @tool.InvocationContext,
+) -> Result[@toolCommon.InvocationResult, @types.ToolError] {
+  if __golem_command_path.length() == 0 {
+    let __golem_reader = @schema.WireReader::new(__golem_input.value)
+    let __golem_fields = @schema.wire_record(
+      __golem_reader,
+      __golem_input.value.root,
+      2,
+      "tool env-hints command env-hints",
+    ) catch {
+      __golem_error => {
+        __golem_reader.abort()
+        return @tool.reject_undecoded_invocation(
+          __golem_stdin,
+          @types.ToolError::InvalidInput(
+            "tool env-hints command env-hints: " + repr(__golem_error),
+          ),
+        )
+      }
+    }
+    if __golem_stdin is Some(_) {
+      __golem_reader.abort()
+      return @tool.reject_undecoded_invocation(
+        __golem_stdin,
+        @types.ToolError::InvalidInput("command does not accept a stdin stream"),
+      )
+    }
+    if __golem_stdout is Some(_) {
+      __golem_reader.abort()
+      return @tool.reject_undecoded_invocation(
+        __golem_stdin,
+        @types.ToolError::InvalidInput(
+          "command does not accept a stdout stream",
+        ),
+      )
+    }
+    if __golem_stderr is Some(_) {
+      __golem_reader.abort()
+      return @tool.reject_undecoded_invocation(
+        __golem_stdin,
+        @types.ToolError::InvalidInput(
+          "command does not accept a stderr stream",
+        ),
+      )
+    }
+    let global_option : String = @schema.FromWire::read_wire(
+      __golem_reader,
+      __golem_fields[0],
+    ) catch {
+      __golem_error => {
+        __golem_reader.abort()
+        return @tool.reject_undecoded_invocation(
+          __golem_stdin,
+          @types.ToolError::InvalidInput(
+            "tool env-hints command env-hints: failed decoding `global-option`: " +
+            repr(__golem_error),
+          ),
+        )
+      }
+    }
+    let global_flag : Bool = @schema.FromWire::read_wire(
+      __golem_reader,
+      __golem_fields[1],
+    ) catch {
+      __golem_error => {
+        __golem_reader.abort()
+        return @tool.reject_undecoded_invocation(
+          __golem_stdin,
+          @types.ToolError::InvalidInput(
+            "tool env-hints command env-hints: failed decoding `global-flag`: " +
+            repr(__golem_error),
+          ),
+        )
+      }
+    }
+    __golem_reader.finish() catch {
+      __golem_error =>
+        return @tool.reject_undecoded_invocation(
+          __golem_stdin,
+          @types.ToolError::InvalidInput(
+            "tool env-hints command env-hints: " + repr(__golem_error),
+          ),
+        )
+    }
+    return {
+      let _ = EnvHints::env_hints(global_option, global_flag)
+      Ok(@tool.invocation_result_empty())
+    }
+  }
+  if __golem_command_path.length() == 1 &&
+    ["run"].contains(__golem_command_path[0]) {
+    let __golem_reader = @schema.WireReader::new(__golem_input.value)
+    let __golem_fields = @schema.wire_record(
+      __golem_reader,
+      __golem_input.value.root,
+      7,
+      "tool env-hints command run",
+    ) catch {
+      __golem_error => {
+        __golem_reader.abort()
+        return @tool.reject_undecoded_invocation(
+          __golem_stdin,
+          @types.ToolError::InvalidInput(
+            "tool env-hints command run: " + repr(__golem_error),
+          ),
+        )
+      }
+    }
+    if __golem_stdin is Some(_) {
+      __golem_reader.abort()
+      return @tool.reject_undecoded_invocation(
+        __golem_stdin,
+        @types.ToolError::InvalidInput("command does not accept a stdin stream"),
+      )
+    }
+    if __golem_stdout is Some(_) {
+      __golem_reader.abort()
+      return @tool.reject_undecoded_invocation(
+        __golem_stdin,
+        @types.ToolError::InvalidInput(
+          "command does not accept a stdout stream",
+        ),
+      )
+    }
+    if __golem_stderr is Some(_) {
+      __golem_reader.abort()
+      return @tool.reject_undecoded_invocation(
+        __golem_stdin,
+        @types.ToolError::InvalidInput(
+          "command does not accept a stderr stream",
+        ),
+      )
+    }
+    let scalar : String? = @schema.FromWire::read_wire(
+      __golem_reader,
+      __golem_fields[2],
+    ) catch {
+      __golem_error => {
+        __golem_reader.abort()
+        return @tool.reject_undecoded_invocation(
+          __golem_stdin,
+          @types.ToolError::InvalidInput(
+            "tool env-hints command run: failed decoding `scalar`: " +
+            repr(__golem_error),
+          ),
+        )
+      }
+    }
+    let repeated : Array[String] = @schema.FromWire::read_wire(
+      __golem_reader,
+      __golem_fields[3],
+    ) catch {
+      __golem_error => {
+        __golem_reader.abort()
+        return @tool.reject_undecoded_invocation(
+          __golem_stdin,
+          @types.ToolError::InvalidInput(
+            "tool env-hints command run: failed decoding `repeated`: " +
+            repr(__golem_error),
+          ),
+        )
+      }
+    }
+    let mapping : Map[String, String] = @schema.FromWire::read_wire(
+      __golem_reader,
+      __golem_fields[4],
+    ) catch {
+      __golem_error => {
+        __golem_reader.abort()
+        return @tool.reject_undecoded_invocation(
+          __golem_stdin,
+          @types.ToolError::InvalidInput(
+            "tool env-hints command run: failed decoding `mapping`: " +
+            repr(__golem_error),
+          ),
+        )
+      }
+    }
+    let flag : Bool = @schema.FromWire::read_wire(
+      __golem_reader,
+      __golem_fields[5],
+    ) catch {
+      __golem_error => {
+        __golem_reader.abort()
+        return @tool.reject_undecoded_invocation(
+          __golem_stdin,
+          @types.ToolError::InvalidInput(
+            "tool env-hints command run: failed decoding `flag`: " +
+            repr(__golem_error),
+          ),
+        )
+      }
+    }
+    let count : UInt32 = @schema.FromWire::read_wire(
+      __golem_reader,
+      __golem_fields[6],
+    ) catch {
+      __golem_error => {
+        __golem_reader.abort()
+        return @tool.reject_undecoded_invocation(
+          __golem_stdin,
+          @types.ToolError::InvalidInput(
+            "tool env-hints command run: failed decoding `count`: " +
+            repr(__golem_error),
+          ),
+        )
+      }
+    }
+    let __golem_unused_0 : String = @schema.FromWire::read_wire(
+      __golem_reader,
+      __golem_fields[0],
+    ) catch {
+      error => {
+        __golem_reader.abort()
+        return @tool.reject_undecoded_invocation(
+          __golem_stdin,
+          @types.ToolError::InvalidInput(repr(error)),
+        )
+      }
+    }
+    let __golem_unused_1 : Bool = @schema.FromWire::read_wire(
+      __golem_reader,
+      __golem_fields[1],
+    ) catch {
+      error => {
+        __golem_reader.abort()
+        return @tool.reject_undecoded_invocation(
+          __golem_stdin,
+          @types.ToolError::InvalidInput(repr(error)),
+        )
+      }
+    }
+    __golem_reader.finish() catch {
+      __golem_error =>
+        return @tool.reject_undecoded_invocation(
+          __golem_stdin,
+          @types.ToolError::InvalidInput(
+            "tool env-hints command run: " + repr(__golem_error),
+          ),
+        )
+    }
+    @schema.release_wire(__golem_unused_0)
+    @schema.release_wire(__golem_unused_1)
+    return {
+      let _ = EnvHints::run(scalar, repeated, mapping, flag, count)
+      Ok(@tool.invocation_result_empty())
+    }
+  }
+  @tool.reject_wire_invocation(
+    __golem_input,
+    __golem_stdin,
+    @types.ToolError::InvalidCommandPath(__golem_command_path),
+  )
+}
+
+///|
+///
 fn __golem_tool_wire_Report() -> @toolCommon.Tool {
   try {
     let __golem_schema = @schema.WireTypeEncoder::new()
@@ -1556,6 +2070,7 @@ fn __golem_tool_wire_Report() -> @toolCommon.Tool {
             idempotent: false,
             open_world: true,
           }),
+          prompt_hint: Some("Generate a \"report\".\nUse a narrow scope. "),
         }),
         http: Some(
           @toolCommon.CommandHttp::Endpoint({
@@ -1621,6 +2136,7 @@ fn __golem_tool_wire_Report() -> @toolCommon.Tool {
             idempotent: false,
             open_world: true,
           }),
+          prompt_hint: None,
         }),
         http: Some(
           @toolCommon.CommandHttp::Endpoint({
@@ -1660,6 +2176,7 @@ fn __golem_tool_wire_Report() -> @toolCommon.Tool {
             idempotent: false,
             open_world: true,
           }),
+          prompt_hint: Some(""),
         }),
         http: Some(
           @toolCommon.CommandHttp::Prefix({
@@ -1718,6 +2235,7 @@ fn __golem_tool_wire_Report() -> @toolCommon.Tool {
             idempotent: false,
             open_world: true,
           }),
+          prompt_hint: Some("Purge only the selected record."),
         }),
         http: Some(
           @toolCommon.CommandHttp::Endpoint({
@@ -1792,6 +2310,7 @@ fn __golem_tool_wire_Retained() -> @toolCommon.Tool {
             idempotent: false,
             open_world: true,
           }),
+          prompt_hint: Some(""),
         }),
         http: Some(
           @toolCommon.CommandHttp::Prefix({
@@ -1850,6 +2369,7 @@ fn __golem_tool_wire_Retained() -> @toolCommon.Tool {
             idempotent: false,
             open_world: true,
           }),
+          prompt_hint: Some("Purge only the selected record."),
         }),
         http: Some(
           @toolCommon.CommandHttp::Endpoint({
@@ -1965,6 +2485,7 @@ fn __golem_tool_wire_HttpOptions() -> @toolCommon.Tool {
             idempotent: false,
             open_world: true,
           }),
+          prompt_hint: None,
         }),
         http: Some(
           @toolCommon.CommandHttp::Endpoint({
@@ -2020,6 +2541,202 @@ fn __golem_tool_wire_HttpOptions() -> @toolCommon.Tool {
 
 ///|
 ///
+fn __golem_tool_wire_EnvHints() -> @toolCommon.Tool {
+  try {
+    let __golem_schema = @schema.WireTypeEncoder::new()
+    let nodes : Array[@toolCommon.CommandNode] = [
+      {
+        name: "env-hints",
+        aliases: [],
+        doc: { summary: "", description: "", examples: [], },
+        globals: {
+          options: [
+            {
+              long: "global-option",
+              short: None,
+              aliases: [],
+              doc: { summary: "", description: "", examples: [], },
+              value_name: None,
+              shape: @toolCommon.OptionShape::Scalar(
+                @tool.wire_tool_type(
+                  __golem_schema,
+                  (@schema.TypeTag::{ } : @schema.TypeTag[String]),
+                ).index,
+              ),
+              default: None,
+              required: false,
+              env_var: Some("GLOBAL_OPTION"),
+            },
+          ],
+          flags: [
+            {
+              long: "global-flag",
+              short: None,
+              aliases: [],
+              doc: { summary: "", description: "", examples: [], },
+              shape: @toolCommon.FlagShape::BoolFlag({
+                default: false,
+                negatable: false,
+              }),
+              env_var: Some("GLOBAL_FLAG"),
+            },
+          ],
+        },
+        subcommands: [1],
+        body: Some({
+          positionals: { fixed: [], tail: None, },
+          options: [],
+          flags: [],
+          constraints: [],
+          stdin: None,
+          stdout: None,
+          stderr: None,
+          result: None,
+          errors: [],
+          annotations: Some({
+            read_only: false,
+            destructive: true,
+            idempotent: false,
+            open_world: true,
+          }),
+          prompt_hint: Some("Root hint"),
+        }),
+        http: None,
+      },
+      {
+        name: "run",
+        aliases: [],
+        doc: { summary: "", description: "", examples: [], },
+        globals: { options: [], flags: [], },
+        subcommands: [],
+        body: Some({
+          positionals: { fixed: [], tail: None, },
+          options: [
+            {
+              long: "scalar",
+              short: None,
+              aliases: [],
+              doc: { summary: "", description: "", examples: [], },
+              value_name: None,
+              shape: @toolCommon.OptionShape::Scalar(
+                @tool.wire_tool_type(
+                  __golem_schema,
+                  (@schema.TypeTag::{ } : @schema.TypeTag[String]),
+                ).index,
+              ),
+              default: None,
+              required: false,
+              env_var: Some("SCALAR"),
+            },
+            {
+              long: "repeated",
+              short: None,
+              aliases: [],
+              doc: { summary: "", description: "", examples: [], },
+              value_name: None,
+              shape: @toolCommon.OptionShape::RepeatableList({
+                repetition: @toolCommon.Repetition::Repeated,
+                item_type: @tool.wire_tool_type(
+                  __golem_schema,
+                  (@schema.TypeTag::{ } : @schema.TypeTag[String]),
+                ).index,
+              }),
+              default: Some(
+                @tool.wire_tool_literal(
+                  @tool.wire_tool_type(
+                    __golem_schema,
+                    (@schema.TypeTag::{ } : @schema.TypeTag[Array[String]]),
+                  ),
+                  @tool.ToolLiteral::List([]),
+                ),
+              ),
+              required: false,
+              env_var: Some("REPEATED"),
+            },
+            {
+              long: "mapping",
+              short: None,
+              aliases: [],
+              doc: { summary: "", description: "", examples: [], },
+              value_name: None,
+              shape: @toolCommon.OptionShape::RepeatableMap({
+                repetition: @toolCommon.Repetition::Repeated,
+                map_type: @tool.wire_tool_type(
+                  __golem_schema,
+                  (@schema.TypeTag::{ } : @schema.TypeTag[Map[String, String]]),
+                ).index,
+                duplicate_key_policy: @toolCommon.DuplicateKeyPolicy::REJECT,
+              }),
+              default: Some(
+                @tool.wire_tool_literal(
+                  @tool.wire_tool_type(
+                    __golem_schema,
+                    (@schema.TypeTag::{ } : @schema.TypeTag[Map[String, String]]),
+                  ),
+                  @tool.ToolLiteral::Map([]),
+                ),
+              ),
+              required: false,
+              env_var: Some("MAPPING"),
+            },
+          ],
+          flags: [
+            {
+              long: "flag",
+              short: None,
+              aliases: [],
+              doc: { summary: "", description: "", examples: [], },
+              shape: @toolCommon.FlagShape::BoolFlag({
+                default: false,
+                negatable: false,
+              }),
+              env_var: Some("FLAG"),
+            },
+            {
+              long: "count",
+              short: None,
+              aliases: [],
+              doc: { summary: "", description: "", examples: [], },
+              shape: @toolCommon.FlagShape::CountFlag(None),
+              env_var: Some("COUNT"),
+            },
+          ],
+          constraints: [],
+          stdin: None,
+          stdout: None,
+          stderr: None,
+          result: None,
+          errors: [],
+          annotations: Some({
+            read_only: false,
+            destructive: true,
+            idempotent: false,
+            open_world: true,
+          }),
+          prompt_hint: None,
+        }),
+        http: None,
+      },
+    ]
+    let root = __golem_schema.push(@types.RecordType([]))
+    {
+      version: "0.0.0",
+      requires_filesystem: false,
+      http_mount: None,
+      commands: { nodes, },
+      schema: {
+        type_nodes: __golem_schema.nodes,
+        defs: __golem_schema.defs,
+        root,
+      },
+    }
+  } catch {
+    error => abort("invalid generated tool descriptor: " + repr(error))
+  }
+}
+
+///|
+///
 fn init {
   try {
     @tool.register_wire_tool_invoker(
@@ -2033,6 +2750,10 @@ fn init {
     @tool.register_wire_tool_invoker(
       __golem_tool_wire_HttpOptions(),
       __golem_tool_invoke_HttpOptions,
+    )
+    @tool.register_wire_tool_invoker(
+      __golem_tool_wire_EnvHints(),
+      __golem_tool_invoke_EnvHints,
     )
   } catch {
     error => abort("failed to register generated tools: " + repr(error))

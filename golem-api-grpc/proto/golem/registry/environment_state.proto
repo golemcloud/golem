@@ -46,7 +46,7 @@ message ToolSource {
 message RegisteredTool {
   uint64 deployment_revision = 1;
   golem.tool.Tool definition = 2;
-  golem.component.ToolProvisionConfig provision = 3;
+  golem.component.ToolDeclarationConfig configuration = 3;
   ComponentToolSource source = 4;
   golem.common.AccountId owner_account_id = 5;
   string owner_account_email = 6;
@@ -54,8 +54,11 @@ message RegisteredTool {
   optional golem.common.UUID tool_release_id = 8;
   golem.common.Hash metadata_digest = 9;
   ToolSource tagged_source = 10;
-  map<string, golem.component.ToolBindingInput> component_bindings = 11;
+  string name = 11;
   uint32 type_id = 12;
+  uint64 declaration_revision = 13;
+  bool shell = 14;
+  optional bytes initial_card = 15;
 }
 
 message CompiledToolBinding {
@@ -77,6 +80,7 @@ message CompiledToolBinding {
   oneof owner {
     string agent_type_name = 16;
     golem.component.ComponentId component_baseline_id = 17;
+    bool declaration = 20;
   }
   golem.component.ConfigKeyScope config_keys_readable = 18;
   // The built-in shell: the commands it runs are calls of the agent or tool that calls or hosts it.
@@ -89,17 +93,28 @@ enum ToolFilesystemAccess {
   TOOL_FILESYSTEM_ACCESS_DENIED = 2;
 }
 
+message ToolReachability {
+  oneof owner {
+    string agent_type_name = 1;
+    golem.component.ComponentId component_baseline_id = 2;
+    bool declaration = 4;
+  }
+  repeated string tool_names = 3;
+}
+
 message ToolDeploymentState {
   uint64 deployment_revision = 1;
   repeated RegisteredTool registered_tools = 2;
-  repeated CompiledToolBinding tool_bindings = 3;
+  repeated ToolReachability tool_bindings = 3;
   // BinaryCodec snapshots preserve the complete pinned middleware descriptor, executable source,
   // per-occurrence policy, compatibility projection, and occurrence order.
   repeated bytes registered_tool_middlewares = 4;
-  repeated bytes tool_middleware_chains = 5;
+  reserved 5;
   repeated McpImport mcp_imports = 6;
   // BinaryCodec snapshot of ToolMiddlewareConfiguration for dynamic tool activation.
   bytes tool_middleware_configuration = 7;
+  // Caller-independent compiled chains, including declarations with no reachable callers.
+  repeated bytes tool_declaration_middleware_chains = 8;
 }
 
 enum McpInlineCredentialKind {
@@ -123,4 +138,6 @@ message McpImport {
   optional string version = 7;
   bool has_include = 8;
   bool has_exclude = 9;
+  optional bytes initial_card = 10;
+  optional bytes issued_initial_card = 11;
 }

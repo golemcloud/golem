@@ -84,7 +84,7 @@ pub struct SessionTokenPayload {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct SessionAgentIdentity {
-    pub component_id: Uuid,
+    pub component_id: Option<Uuid>,
     pub component_revision: Option<u64>,
     pub agent_id: AgentId,
     pub target: SessionInvocationTarget,
@@ -106,8 +106,11 @@ pub fn encode_session_agent_identity(
     identity: &SessionAgentIdentity,
 ) -> Result<String, InvocationSessionTokenError> {
     let mut bytes = Vec::new();
-    bytes.push(3);
-    bytes.extend_from_slice(identity.component_id.as_bytes());
+    bytes.push(4);
+    bytes.push(u8::from(identity.component_id.is_some()));
+    if let Some(component_id) = identity.component_id {
+        bytes.extend_from_slice(component_id.as_bytes());
+    }
     bytes.push(u8::from(identity.component_revision.is_some()));
     bytes.extend_from_slice(
         &identity
@@ -133,7 +136,7 @@ pub fn encode_session_agent_identity(
             write_identity_text(&mut bytes, &path)?;
         }
     }
-    Ok(format!("v3.{}", URL_SAFE_NO_PAD.encode(bytes)))
+    Ok(format!("v4.{}", URL_SAFE_NO_PAD.encode(bytes)))
 }
 
 fn write_identity_text(
@@ -154,27 +157,37 @@ pub fn decode_session_agent_identity(
     encoded: &str,
 ) -> Result<SessionAgentIdentity, InvocationSessionTokenError> {
     let encoded = encoded
-        .strip_prefix("v3.")
+        .strip_prefix("v4.")
         .ok_or_else(|| token_invalid("invalid session agent identity"))?;
     let bytes = URL_SAFE_NO_PAD
         .decode(encoded)
         .map_err(|_| token_invalid("invalid session agent identity"))?;
-    if bytes.len() < 43 || bytes[0] != 3 {
+    if bytes.len() < 28 || bytes[0] != 4 {
         return Err(token_invalid("invalid session agent identity"));
     }
-    let component_id = Uuid::from_slice(&bytes[1..17])
-        .map_err(|_| token_invalid("invalid session agent identity"))?;
-    let revision = u64::from_be_bytes(bytes[18..26].try_into().unwrap());
-    let component_revision = match bytes[17] {
+    let (component_id, mut offset) = match bytes[1] {
+        0 => (None, 2),
+        1 if bytes.len() >= 44 => (
+            Some(
+                Uuid::from_slice(&bytes[2..18])
+                    .map_err(|_| token_invalid("invalid session agent identity"))?,
+            ),
+            18,
+        ),
+        _ => return Err(token_invalid("invalid session component identity")),
+    };
+    let revision = u64::from_be_bytes(bytes[offset + 1..offset + 9].try_into().unwrap());
+    let component_revision = match bytes[offset] {
         0 if revision == 0 => None,
         1 => Some(revision),
         _ => return Err(token_invalid("invalid session execution revision")),
     };
+    offset += 9;
     let agent_id = AgentId(
-        Uuid::from_slice(&bytes[26..42])
+        Uuid::from_slice(&bytes[offset..offset + 16])
             .map_err(|_| token_invalid("invalid session agent identity"))?,
     );
-    let mut offset = 42;
+    offset += 16;
     let kind = *bytes
         .get(offset)
         .ok_or_else(|| token_invalid("invalid session agent identity"))?;
@@ -966,8 +979,8 @@ mod tests {
     #[test]
     fn native_session_identity_round_trips_without_method_identity() {
         let identity = SessionAgentIdentity {
-            component_id: Uuid::new_v4(),
-            component_revision: Some(17),
+            component_id: None,
+            component_revision: None,
             agent_id: AgentId::from_parts(0, 7),
             target: SessionInvocationTarget::ExternalTool {
                 tool_name: "files".to_string(),

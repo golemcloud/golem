@@ -3,15 +3,15 @@ import { ThemedImage } from "@/components/themed-image"
 
 # What is Golem?
 
-Golem is an open-source runtime for AI agents. You write an agent as an ordinary class in TypeScript, Rust, Scala, MoonBit, or Go, and deploy it to Golem. Golem runs each agent as a long-lived, isolated instance with its own memory and filesystem, and makes that instance **durable**: if a process crashes, a server restarts, or you deploy new code, the agent continues from where it was, without repeating work it already finished.
+Golem is an application cloud. Its runtime serves HTTP requests, enforces permissions and recovers interrupted work. You can run Golem locally with one binary, host it on your own infrastructure or use Golem Cloud, the managed service.
 
-The same deployment also runs the agent's **tools** (a shell, file editing, Node.js and npm, the TypeScript compiler, web fetch, and tools you write) and serves what the agent produces, such as a web app, an API, files, or a live stream of output. Golem enforces what each agent is allowed to do, independently of the agent's code or prompts.
-
-Golem runs on your machine from a single binary, on your own infrastructure, or on Golem Cloud.
+Build an app from actors and functions. For example, a function handles a request to add an item to a shopping cart. The cart’s actor remembers the items between requests, even across a server restart. This development version uses the name *agent* for an actor in its interfaces and examples.
 
 ## Where Golem fits
 
-An AI agent application usually has these parts:
+For an AI assistant, an actor can store the conversation and run the model loop. Golem records completed operations so the loop can resume after a crash. Permission cards limit which files and services the code can access.
+
+Here’s how the parts of an AI assistant fit together.
 
 | Part | What it does | In a Golem application |
 |---|---|---|

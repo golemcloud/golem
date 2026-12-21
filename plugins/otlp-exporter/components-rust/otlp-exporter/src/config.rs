@@ -1,3 +1,15 @@
+use golem_rust::ConfigSchema;
+use golem_rust::agentic::Config;
+
+#[derive(ConfigSchema)]
+pub(crate) struct InstallationConfig {
+    endpoint: Option<String>,
+    headers: Option<String>,
+    #[config_schema(rename = "service-name-mode")]
+    service_name_mode: Option<String>,
+    signals: Option<String>,
+}
+
 pub(crate) struct ExporterConfig {
     pub(crate) endpoint: String,
     pub(crate) headers: Vec<(String, String)>,
@@ -17,12 +29,15 @@ pub(crate) enum ServiceNameMode {
 }
 
 impl ExporterConfig {
-    pub(crate) fn from_params(config: &[(String, String)]) -> Result<Option<Self>, String> {
-        let endpoint = match config.iter().find(|(k, _)| k == "endpoint") {
-            Some((_, v)) if v.is_empty() => {
+    pub(crate) fn load() -> Result<Option<Self>, String> {
+        let config = Config::<InstallationConfig>::new()
+            .get()
+            .map_err(|error| format!("could not read installation config: {error:?}"))?;
+        let endpoint = match config.endpoint {
+            Some(v) if v.is_empty() => {
                 return Err("'endpoint' is configured but empty".to_string());
             }
-            Some((_, v)) => v.clone(),
+            Some(v) => v,
             None => return Ok(None),
         };
 
@@ -32,8 +47,8 @@ impl ExporterConfig {
             ));
         }
 
-        let headers = match config.iter().find(|(k, _)| k == "headers") {
-            Some((_, v)) => {
+        let headers = match config.headers {
+            Some(v) => {
                 let mut parsed = Vec::new();
                 for pair in v.split(',') {
                     let mut parts = pair.splitn(2, '=');
@@ -53,10 +68,10 @@ impl ExporterConfig {
             None => Vec::new(),
         };
 
-        let service_name_mode = match config.iter().find(|(k, _)| k == "service-name-mode") {
-            Some((_, v)) if v == "agent-id" => ServiceNameMode::AgentId,
-            Some((_, v)) if v == "agent-type" => ServiceNameMode::AgentType,
-            Some((_, v)) => {
+        let service_name_mode = match config.service_name_mode.as_deref() {
+            Some("agent-id") => ServiceNameMode::AgentId,
+            Some("agent-type") => ServiceNameMode::AgentType,
+            Some(v) => {
                 return Err(format!(
                     "invalid 'service-name-mode' value: '{}', expected 'agent-id' or 'agent-type'",
                     v
@@ -65,11 +80,11 @@ impl ExporterConfig {
             None => ServiceNameMode::AgentId,
         };
 
-        let signals = match config.iter().find(|(k, _)| k == "signals") {
-            Some((_, v)) if v.is_empty() => {
+        let signals = match config.signals {
+            Some(v) if v.is_empty() => {
                 return Err("'signals' is configured but empty".to_string());
             }
-            Some((_, v)) => {
+            Some(v) => {
                 let mut traces = false;
                 let mut logs = false;
                 let mut metrics = false;

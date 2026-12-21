@@ -1030,6 +1030,8 @@ export type OptionOptions<
     });
 
 export interface PositionalOptions<Value> {
+  readonly env?: never;
+  readonly envVar?: never;
   readonly doc?: DocInput;
   readonly valueName?: string;
   readonly required?: boolean;
@@ -1038,6 +1040,8 @@ export interface PositionalOptions<Value> {
 }
 
 export interface TailOptions {
+  readonly env?: never;
+  readonly envVar?: never;
   readonly doc?: DocInput;
   readonly valueName?: string;
   readonly min?: number;
@@ -1175,6 +1179,10 @@ export class BodyBuilder<
     });
   }
 
+  promptHint(hint: string): BodyBuilder<Args, Success, Errors, Stdin, Stdout, Stderr> {
+    return this.next({ ...this.value, promptHint: hint });
+  }
+
   positional<
     const Name extends string,
     Schema extends StandardSchemaV1,
@@ -1192,6 +1200,9 @@ export class BodyBuilder<
     Stderr
   > {
     const codec = compileToolSchema(schema, `positional ${name}`);
+    if (options?.env !== undefined || options?.envVar !== undefined) {
+      toolBuildError('invalid-metadata-value', `positional ${name} cannot declare env or envVar`);
+    }
     if (hasOwn(options, 'default')) assertNotLiveValue(options?.default);
     const defaultValue = hasOwn(options, 'default')
       ? codecValue(codec, options?.default)
@@ -1228,6 +1239,9 @@ export class BodyBuilder<
     Stdout,
     Stderr
   > {
+    if (options.env !== undefined || options.envVar !== undefined) {
+      toolBuildError('invalid-metadata-value', `tail ${name} cannot declare env or envVar`);
+    }
     return this.next({
       ...this.value,
       positionals: {

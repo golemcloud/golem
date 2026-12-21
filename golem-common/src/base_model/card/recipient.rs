@@ -19,11 +19,18 @@ use crate::model::agent::AgentTypeName;
 use crate::model::application::ApplicationName;
 use crate::model::component::ComponentName;
 use crate::model::environment::EnvironmentName;
+use crate::model::tool::ToolName;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "full", derive(desert_rust::BinaryCodec))]
 pub enum RecipientPattern {
     Any,
+    Tool {
+        account: AccountEmail,
+        application: ApplicationName,
+        environment: EnvironmentName,
+        tool_name: ToolName,
+    },
     Account {
         account: AccountEmail,
     },
@@ -144,6 +151,12 @@ impl RecipientPattern {
                 application: ApplicationName::try_from(concrete_segment(application)?)?,
                 environment: EnvironmentName::try_from(concrete_segment(environment)?)?,
             }),
+            [account, application, environment, tool] => Ok(Self::Tool {
+                account: AccountEmail::new(concrete_segment(account)?),
+                application: ApplicationName::try_from(concrete_segment(application)?)?,
+                environment: EnvironmentName::try_from(concrete_segment(environment)?)?,
+                tool_name: ToolName::try_from(concrete_segment(tool)?)?,
+            }),
             [account, "*", "*", "*", "*"] => Ok(Self::AccountAgents {
                 account: AccountEmail::new(concrete_segment(account)?),
             }),
@@ -188,6 +201,18 @@ impl RecipientPattern {
     pub fn render(&self) -> String {
         match self {
             Self::Any => "*".to_string(),
+            Self::Tool {
+                account,
+                application,
+                environment,
+                tool_name,
+            } => format!(
+                "{}/{}/{}/{}",
+                account.as_str(),
+                application.0,
+                environment.0,
+                tool_name
+            ),
             Self::Account { account } => account.as_str().to_string(),
             Self::AccountEnvironments { account } => format!("{}/*/*", account.as_str()),
             Self::ApplicationEnvironments {
@@ -258,6 +283,7 @@ impl RecipientPattern {
     pub fn subsumes(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Any, _) => true,
+            (Self::Tool { .. }, _) => self == other,
             (Self::Account { account: a }, other) => {
                 other.account_part().is_some_and(|account| a == account)
             }
@@ -359,6 +385,7 @@ impl RecipientPattern {
             | Self::EnvironmentAgents { account, .. }
             | Self::ComponentAgents { account, .. }
             | Self::ComponentExternalToolOwner { account, .. }
+            | Self::Tool { account, .. }
             | Self::Agent { account, .. } => Some(account),
             Self::Any => None,
         }
@@ -405,6 +432,12 @@ impl RecipientPattern {
                 ..
             }
             | Self::Agent {
+                account,
+                application,
+                environment,
+                ..
+            }
+            | Self::Tool {
                 account,
                 application,
                 environment,
@@ -460,7 +493,7 @@ impl RecipientPattern {
                 Some(component),
                 Some(agent_type),
             )),
-            Self::ComponentExternalToolOwner { .. } => None,
+            Self::ComponentExternalToolOwner { .. } | Self::Tool { .. } => None,
             Self::Any
             | Self::Account { .. }
             | Self::AccountEnvironments { .. }

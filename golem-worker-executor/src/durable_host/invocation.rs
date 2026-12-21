@@ -131,7 +131,10 @@ impl<Ctx: WorkerCtx> DeferredPrimaryFailure<Ctx> {
                 TrapType::Error { error, .. } => {
                     return Err(WorkerExecutorError::PreviousInvocationFailed {
                         error,
-                        stderr: worker.event_service().get_last_invocation_errors(),
+                        stderr: match &self.settlement.key {
+                            Some(key) => worker.event_service().get_invocation_errors(key),
+                            None => worker.event_service().get_last_invocation_errors(),
+                        },
                     });
                 }
                 TrapType::Interrupt(_) => {}
@@ -374,9 +377,7 @@ impl<Ctx: WorkerCtx> InvocationFailureSettlement<Ctx> {
             TrapType::Interrupt(InterruptKind::EntityCancellation) => {
                 unreachable!("entity cancellation must settle at its invocation boundary")
             }
-            TrapType::Interrupt(kind @ InterruptKind::Interrupt(_)) => Some(
-                OplogEntry::interrupted(self.worker.interrupt_requester(*kind)),
-            ),
+            TrapType::Interrupt(InterruptKind::Interrupt(_)) => Some(OplogEntry::interrupted()),
             TrapType::Interrupt(InterruptKind::Suspend(_)) => Some(OplogEntry::suspend()),
             TrapType::Interrupt(
                 InterruptKind::Jump
@@ -623,9 +624,10 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
 
     /// Makes the open invocation `invocation` the one the invocation loop acts on: the loop
     /// focuses an invocation in flight before it records its result, drains its background work
-    /// or ends its call.
-    pub fn focus_invocation(&mut self, invocation: attribution::InvocationKey) {
-        self.state.focus_invocation(invocation);
+    /// or ends its call. Returns whether the loop's entry holds the state of `invocation`: false
+    /// when `invocation` closed and a newer invocation began.
+    pub fn focus_invocation(&mut self, invocation: attribution::InvocationKey) -> bool {
+        self.state.focus_invocation(invocation)
     }
 
     /// Makes the agent-level entry the one the invocation loop acts on, before replay begins an
@@ -967,6 +969,10 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                 ..
             } => Some(RetryDecision::None),
             TrapType::Error {
+                error: AgentError::ReentrantCall(_),
+                ..
+            } => Some(RetryDecision::None),
+            TrapType::Error {
                 error: AgentError::StackOverflow,
                 ..
             } => Some(RetryDecision::None),
@@ -1040,6 +1046,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             AgentError::EphemeralCannotSuspend(_) => "ephemeral-cannot-suspend",
             AgentError::ReadOnlyViolation(_) => "read-only-violation",
             AgentError::PermissionDenied(_) => "permission-denied",
+            AgentError::ReentrantCall(_) => "reentrant-call",
         }
     }
 
@@ -1261,6 +1268,15 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         self.state
             .loop_invocation_state_mut()
             .authorize_by_operator(authorized);
+    }
+
+    pub(crate) fn set_loop_processor_config(
+        &mut self,
+        config: Vec<golem_common::model::agent::TypedAgentConfigEntry>,
+    ) {
+        self.state
+            .loop_invocation_state_mut()
+            .set_processor_config(config);
     }
 
     /// Whether the operator authorizes the host calls of the invocation the calling code is
@@ -1517,9 +1533,9 @@ impl<Ctx: WorkerCtx> InvocationHooks for DurableWorkerCtx<Ctx> {
             let selected_preparation = self
                 .public_state
                 .worker()
-                .selected_method_preparation(&invocation, input, &self.state.component_metadata)
+                .selected_method_preparation(&invocation, input, self.component_metadata())
                 .await?;
-            let (idempotency_key, _, _) = invocation.into_parts();
+            let (idempotency_key, _, _, ancestors) = invocation.into_parts();
             let _boundary = self.lock_synchronized_card_event_boundary().await?;
             let wallet = self.state.owner_wallet.snapshot();
             let start_index = self
@@ -1538,6 +1554,7 @@ impl<Ctx: WorkerCtx> InvocationHooks for DurableWorkerCtx<Ctx> {
                         pinned_card_ids: wallet.cards.keys().copied().collect(),
                         scope_card_id: scope_card.map(|card| card.scope_card_id),
                     },
+                    ancestors,
                     selected_preparation,
                 )
                 .await?;

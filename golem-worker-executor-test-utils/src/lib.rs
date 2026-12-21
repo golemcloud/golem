@@ -219,10 +219,10 @@ use golem_worker_executor::worker::{
 };
 pub use golem_worker_executor::workerctx::ReplayAdmissionStage;
 use golem_worker_executor::workerctx::{
-    CallCountManagement, EntityInvocationBodyHook, EntityInvocationManagement, ExternalOperations,
-    FuelManagement, InvocationContextManagement, InvocationHooks, InvocationManagement,
-    LogEventEmitBehaviour, P3HttpBodyProducerHook, PreparedInstance, ResultRecordedAt,
-    StatusManagement, UpdateManagement, WorkerCtx, WorkerFilesystemContext,
+    CallCountManagement, EntityCallIdentity, EntityInvocationBodyHook, EntityInvocationManagement,
+    ExternalOperations, FuelManagement, InvocationContextManagement, InvocationHooks,
+    InvocationManagement, LogEventEmitBehaviour, P3HttpBodyProducerHook, PreparedInstance,
+    ResultRecordedAt, StatusManagement, UpdateManagement, WorkerCtx, WorkerFilesystemContext,
 };
 use golem_worker_executor::{
     Bootstrap, RunDetails, bootstrap_and_run_worker_executor, derive_disjoint_sqlite_config,
@@ -1526,6 +1526,25 @@ impl TestWorkerExecutor {
         Ok(())
     }
 
+    /// The oplog index of the cached status of the agent, after which a fold of its status reads
+    /// the oplog, or `None` when the agent has no cached status.
+    pub async fn cached_status_index(
+        &self,
+        agent_id: &AgentId,
+    ) -> anyhow::Result<Option<OplogIndex>> {
+        let owned_agent_id = OwnedAgentId::new(self.context.default_environment_id, agent_id);
+        Ok(self
+            .services
+            .as_ref()
+            .ok_or_else(|| anyhow!("the test service graph is not captured"))?
+            .worker_service()
+            .get(&owned_agent_id)
+            .await?
+            .filter(|metadata| metadata.status_is_cached)
+            .and_then(|metadata| metadata.last_known_status)
+            .map(|status| status.oplog_idx))
+    }
+
     /// Evicts the cached status of the agent, and with it its persisted result index, as an
     /// archive does. The oplog stays.
     pub async fn evict_cached_status(&self, agent_id: &AgentId) -> anyhow::Result<()> {
@@ -1914,6 +1933,39 @@ impl TestWorkerExecutor {
                     release_rx,
                 },
             );
+        (entered_rx, release_tx)
+    }
+
+    /// Pauses the next `OplogService::read_exact` of the agent's oplog that starts at the given
+    /// index, before it reads the storage. The executor reads the oplog of an agent that it does
+    /// not load, such as for the public oplog reads and the guest oplog reads, through this call;
+    /// it resolves the identity of an agent with `read_source`, which this gate does not pause.
+    /// Dropping the release sender also unblocks the read.
+    pub fn gate_next_oplog_service_read(
+        &self,
+        agent_id: &AgentId,
+        oplog_index: OplogIndex,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        assert!(
+            self.additional_test_deps
+                .oplog_service_read_gates
+                .lock()
+                .unwrap()
+                .insert(
+                    (*agent_id, oplog_index),
+                    OplogReadGate {
+                        entered_tx,
+                        release_rx
+                    }
+                )
+                .is_none(),
+            "an oplog service read gate is already registered for this agent and index"
+        );
         (entered_rx, release_tx)
     }
 
@@ -2866,6 +2918,21 @@ impl TestWorkerExecutor {
         receiver
     }
 
+    /// Reports each removal of an entity invocation from one of this agent's entity Stores, with
+    /// the caller that the Store held right before and right after the removal.
+    pub fn probe_entity_scope_removal(
+        &self,
+        agent_id: &AgentId,
+    ) -> tokio::sync::mpsc::UnboundedReceiver<EntityScopeRemoval> {
+        let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+        self.additional_test_deps
+            .entity_scope_removal_probes
+            .lock()
+            .unwrap()
+            .insert(*agent_id, sender);
+        receiver
+    }
+
     /// Pauses the next live entity body after its guest export returns but before its durable
     /// terminal is selected.
     pub fn gate_next_live_entity_body_completion(
@@ -3430,6 +3497,8 @@ pub struct TestExecutorOverrides {
     /// `Worker::wait_for_invocation_result` runs.
     pub wrap_shard_service: Option<Arc<WrapShardServiceFn>>,
     pub create_card_service: Option<Arc<CreateCardServiceFn>>,
+    /// Starts the production invalidation subscriber against the configured registry.
+    pub start_registry_invalidation_handler: bool,
     pub create_direct_invocation_auth: Option<Arc<CreateDirectInvocationAuthFn>>,
     pub environment_state_service: Option<Arc<dyn EnvironmentStateService>>,
     /// Replaces the named quota service so tests can assert the owner environment used by
@@ -3518,6 +3587,24 @@ impl TestExecutorOverrides {
                 Arc::new(CardServiceDefault::new(Arc::new(registry.client())))
             })),
             ..self
+        }
+    }
+
+    /// Connects the executor's registry clients and production invalidation subscriber to
+    /// `registry`, in addition to using its production card service.
+    pub fn with_registry_invalidations(self, registry: &EmulatedRegistryService) -> Self {
+        let overrides = self.with_registry(registry);
+        let configure = overrides.configure.clone();
+        let registry_config = registry.config();
+        Self {
+            start_registry_invalidation_handler: true,
+            configure: Some(Arc::new(move |config| {
+                if let Some(configure) = &configure {
+                    configure(config);
+                }
+                config.registry_service = registry_config.clone();
+            })),
+            ..overrides
         }
     }
 
@@ -3708,17 +3795,49 @@ pub async fn remove_cached_status_and_result_index(
             fingerprint,
         },
     ];
-    let [status, result_index] = namespaces.map(|namespace| async move {
-        let keys = storage
-            .keys("test", "remove_cached_status", namespace.clone())
-            .await?;
-        let count = keys.len();
-        storage
-            .del_many("test", "remove_cached_status", namespace, keys.into())
-            .await
-            .map(|_| count)
-    });
-    Ok(futures::future::try_join(status, result_index).await?)
+    let [status, result_index] =
+        namespaces.map(|namespace| remove_key_value_namespace(storage, namespace));
+    futures::future::try_join(status, result_index).await
+}
+
+/// Removes the clean status checkpoint of the agent incarnation `fingerprint` from the key-value
+/// storage of executors started with the SQLite storage config. Call it while no executor runs.
+/// Gives the number of keys that it removed.
+pub async fn remove_status_checkpoint(
+    deps: &WorkerExecutorTestDependencies,
+    context: &TestContext,
+    owned_agent_id: &OwnedAgentId,
+    fingerprint: AgentFingerprint,
+) -> anyhow::Result<usize> {
+    let storage =
+        golem_worker_executor::storage::keyvalue::sqlite::SqliteKeyValueStorage::configured(
+            &sqlite_storage_config(deps, context),
+        )
+        .await
+        .map_err(|err| anyhow!(err))?;
+    remove_key_value_namespace(
+        &storage,
+        golem_worker_executor::storage::keyvalue::KeyValueStorageNamespace::AgentStatusCheckpoint {
+            owned_agent_id: owned_agent_id.clone(),
+            fingerprint,
+        },
+    )
+    .await
+}
+
+/// Removes every key of `namespace` and gives the number of keys that it removed.
+async fn remove_key_value_namespace(
+    storage: &golem_worker_executor::storage::keyvalue::sqlite::SqliteKeyValueStorage,
+    namespace: golem_worker_executor::storage::keyvalue::KeyValueStorageNamespace,
+) -> anyhow::Result<usize> {
+    let keys = storage
+        .keys("test", "remove_cached_status", namespace.clone())
+        .await?;
+    let count = keys.len();
+    storage
+        .del_many("test", "remove_cached_status", namespace, keys.into())
+        .await?;
+    Ok(count)
 }
 
 /// The indexed storage of executors started with the SQLite storage config (`start`,
@@ -3926,6 +4045,68 @@ pub async fn copy_agent_oplog_to(
                 "entry",
                 namespace(target),
                 &target.storage_key(),
+                id,
+                value,
+                None,
+            )
+            .await?;
+    }
+    Ok(())
+}
+
+/// Replaces the stored bytes of the entry at `index` in the primary oplog of the durable agent with
+/// bytes that do not decode as an oplog entry. Every other entry keeps its bytes. Call it while no
+/// executor runs.
+pub async fn corrupt_primary_oplog_entry(
+    deps: &WorkerExecutorTestDependencies,
+    context: &TestContext,
+    owned_agent_id: &OwnedAgentId,
+    index: OplogIndex,
+) -> anyhow::Result<()> {
+    let storage = sqlite_indexed_storage(deps, context).await?;
+    let namespace = IndexedStorageNamespace::OpLog {
+        owned_agent_id: owned_agent_id.clone(),
+        agent_mode: AgentMode::Durable,
+    };
+    let key = owned_agent_id.storage_key();
+    let prefix = storage
+        .read(
+            "oplog",
+            "test_read",
+            "entry",
+            namespace.clone(),
+            &key,
+            OplogIndex::INITIAL.as_u64(),
+            index.as_u64(),
+        )
+        .await?;
+    anyhow::ensure!(
+        prefix.last().map(|(id, _)| *id) == Some(index.as_u64()),
+        "the primary oplog of {owned_agent_id} has no entry at {index}"
+    );
+    storage
+        .drop_prefix(
+            "oplog",
+            "test_corrupt",
+            namespace.clone(),
+            &key,
+            index.as_u64(),
+            None,
+        )
+        .await?;
+    for (id, value) in prefix {
+        let value = if id == index.as_u64() {
+            vec![0xff; 8]
+        } else {
+            value
+        };
+        storage
+            .append(
+                "oplog",
+                "test_corrupt",
+                "entry",
+                namespace.clone(),
+                &key,
                 id,
                 value,
                 None,
@@ -4180,6 +4361,7 @@ async fn run(
 ) -> Result<RunDetails, Error> {
     info!("Golem Worker Executor starting up...");
 
+    let start_registry_invalidation_handler = overrides.start_registry_invalidation_handler;
     bootstrap_and_run_worker_executor(
         &TestServerBootstrap {
             component_service_directory,
@@ -4191,7 +4373,7 @@ async fn run(
         prometheus_registry,
         runtime,
         join_set,
-        false,
+        start_registry_invalidation_handler,
     )
     .await
 }
@@ -4207,6 +4389,14 @@ pub struct TestWorkerCtx {
 
 #[derive(Default)]
 struct EntityDisposalReceipt(Option<(tokio::sync::mpsc::UnboundedSender<OplogIndex>, OplogIndex)>);
+
+/// The caller that an entity Store held for the invocation that its loop runs, right before and
+/// right after the Store removed its entity invocation.
+#[derive(Clone, Debug)]
+pub struct EntityScopeRemoval {
+    pub caller_before: Option<Caller>,
+    pub caller_after: Option<Caller>,
+}
 
 impl Drop for EntityDisposalReceipt {
     fn drop(&mut self) {
@@ -5536,7 +5726,7 @@ impl WorkerCtx for TestWorkerCtx {
         self.durable_ctx.executable_component_metadata()
     }
 
-    fn component_metadata(&self) -> &Component {
+    fn component_metadata(&self) -> Option<&Component> {
         self.durable_ctx.component_metadata()
     }
 
@@ -5572,12 +5762,29 @@ impl WorkerCtx for TestWorkerCtx {
 impl EntityInvocationManagement for TestWorkerCtx {
     fn set_entity_invocation_scope(
         &mut self,
-        scope: Option<EntityInvocationScope>,
+        scope: Option<(EntityInvocationScope, EntityCallIdentity)>,
     ) -> Result<(), WorkerExecutorError> {
         let start = scope
             .as_ref()
-            .map(|scope| scope.invocation_id().start_index());
+            .map(|(scope, _)| scope.invocation_id().start_index());
+        let removal_probe = if scope.is_none() {
+            self.additional_test_deps
+                .entity_scope_removal_probes
+                .lock()
+                .unwrap()
+                .get(&self.agent_id)
+                .cloned()
+        } else {
+            None
+        };
+        let caller_before = self.durable_ctx.installed_invocation_caller();
         self.durable_ctx.set_entity_invocation_scope(scope)?;
+        if let Some(probe) = removal_probe {
+            let _ = probe.send(EntityScopeRemoval {
+                caller_before,
+                caller_after: self.durable_ctx.installed_invocation_caller(),
+            });
+        }
         if let Some(start) = start {
             self.entity_disposal.0 = self
                 .additional_test_deps
@@ -8398,6 +8605,7 @@ pub struct AdditionalTestDeps {
     oplog_read_gates: Arc<std::sync::Mutex<HashMap<(AgentId, OplogIndex), OplogReadGate>>>,
     identity_read_faults: Arc<std::sync::Mutex<IdentityReadFaults>>,
     prepared_session_authority_gates: Arc<std::sync::Mutex<PreparedSessionAuthorityGates>>,
+    oplog_service_read_gates: Arc<std::sync::Mutex<HashMap<(AgentId, OplogIndex), OplogReadGate>>>,
     oplog_payload_read_gates: Arc<std::sync::Mutex<HashMap<(OwnedAgentId, Uuid), OplogReadGate>>>,
     oplog_delete_gates: Arc<std::sync::Mutex<HashMap<(OwnedAgentId, AgentMode), OplogReadGate>>>,
     runtime_card_audit_gates:
@@ -8424,6 +8632,9 @@ pub struct AdditionalTestDeps {
         Arc<std::sync::Mutex<HashMap<AgentId, Arc<EntityReconstructionBodyGate>>>>,
     entity_store_disposal_probes:
         Arc<std::sync::Mutex<HashMap<AgentId, tokio::sync::mpsc::UnboundedSender<OplogIndex>>>>,
+    entity_scope_removal_probes: Arc<
+        std::sync::Mutex<HashMap<AgentId, tokio::sync::mpsc::UnboundedSender<EntityScopeRemoval>>>,
+    >,
     entity_settlement_access: Arc<std::sync::Mutex<EntitySettlementAccess>>,
     divergent_entity_reconstructions: Arc<std::sync::Mutex<HashSet<AgentId>>>,
     entity_reconstruction_claim_gates: IndexedExecutionGates,
@@ -8496,6 +8707,7 @@ impl AdditionalTestDeps {
             oplog_read_gates: Arc::new(std::sync::Mutex::new(HashMap::new())),
             identity_read_faults: Arc::default(),
             prepared_session_authority_gates: Arc::default(),
+            oplog_service_read_gates: Arc::default(),
             oplog_payload_read_gates: Arc::default(),
             oplog_delete_gates: Arc::default(),
             runtime_card_audit_gates: Arc::new(std::sync::Mutex::new(HashMap::new())),
@@ -8512,6 +8724,7 @@ impl AdditionalTestDeps {
             entity_reconstruction_body_gates: Arc::new(std::sync::Mutex::new(HashMap::new())),
             entity_body_start_gates: Arc::new(std::sync::Mutex::new(HashMap::new())),
             entity_store_disposal_probes: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            entity_scope_removal_probes: Arc::new(std::sync::Mutex::new(HashMap::new())),
             entity_settlement_access: Arc::default(),
             divergent_entity_reconstructions: Arc::new(std::sync::Mutex::new(HashSet::new())),
             entity_reconstruction_claim_gates: Arc::new(std::sync::Mutex::new(HashMap::new())),
@@ -10937,6 +11150,7 @@ impl RpcDecorator for FailingRpc {
         self_env: &[(String, String)],
         self_stack: InvocationContextStack,
         caller: &Caller,
+        ancestors: &golem_common::base_model::InvocationAncestors,
         config: Vec<AgentConfigEntryDto>,
         auth_ctx: &AuthCtx,
         scope_card: Option<golem_common::model::card::ScopeCard>,
@@ -10963,6 +11177,7 @@ impl RpcDecorator for FailingRpc {
                     self_env,
                     self_stack,
                     caller,
+                    ancestors,
                     config,
                     auth_ctx,
                     scope_card,
@@ -11038,6 +11253,7 @@ impl RpcDecorator for RecordingRpc {
         self_env: &[(String, String)],
         self_stack: InvocationContextStack,
         caller: &Caller,
+        ancestors: &golem_common::base_model::InvocationAncestors,
         config: Vec<AgentConfigEntryDto>,
         auth_ctx: &AuthCtx,
         idempotency_key: IdempotencyKey,
@@ -11052,6 +11268,7 @@ impl RpcDecorator for RecordingRpc {
                 self_env,
                 self_stack,
                 caller,
+                ancestors,
                 config,
                 auth_ctx,
                 idempotency_key,
@@ -11070,6 +11287,7 @@ impl RpcDecorator for RecordingRpc {
         self_env: &[(String, String)],
         self_stack: InvocationContextStack,
         caller: &Caller,
+        ancestors: &golem_common::base_model::InvocationAncestors,
         config: Vec<AgentConfigEntryDto>,
         auth_ctx: &AuthCtx,
         idempotency_key: Option<IdempotencyKey>,
@@ -11086,6 +11304,7 @@ impl RpcDecorator for RecordingRpc {
                 self_env,
                 self_stack,
                 caller,
+                ancestors,
                 config,
                 auth_ctx,
                 idempotency_key,
@@ -11108,6 +11327,7 @@ impl RpcDecorator for RecordingRpc {
         self_env: &[(String, String)],
         self_stack: InvocationContextStack,
         caller: &Caller,
+        ancestors: &golem_common::base_model::InvocationAncestors,
         config: Vec<AgentConfigEntryDto>,
         auth_ctx: &AuthCtx,
         scope_card: Option<golem_common::model::card::ScopeCard>,
@@ -11129,6 +11349,7 @@ impl RpcDecorator for RecordingRpc {
                 self_env,
                 self_stack,
                 caller,
+                ancestors,
                 config,
                 auth_ctx,
                 scope_card,
@@ -11150,6 +11371,7 @@ impl RpcDecorator for RecordingRpc {
         self_env: &[(String, String)],
         self_stack: InvocationContextStack,
         caller: &Caller,
+        ancestors: &golem_common::base_model::InvocationAncestors,
         config: Vec<AgentConfigEntryDto>,
         auth_ctx: &AuthCtx,
     ) -> Result<(), ServiceRpcError> {
@@ -11167,6 +11389,7 @@ impl RpcDecorator for RecordingRpc {
                 self_env,
                 self_stack,
                 caller,
+                ancestors,
                 config,
                 auth_ctx,
             )
@@ -11225,6 +11448,7 @@ impl RpcDecorator for WakeRecording {
         inner: &dyn Rpc,
         invocation_id: &golem_common::model::OwnedInvocationId,
         caller: &Caller,
+        ancestors: &golem_common::base_model::InvocationAncestors,
         operation: golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleOperation,
         auth: &AuthCtx,
     ) -> Result<
@@ -11238,7 +11462,7 @@ impl RpcDecorator for WakeRecording {
             std::future::pending::<()>().await;
         }
         inner
-            .invocation_handle(invocation_id, caller, operation, auth)
+            .invocation_handle(invocation_id, caller, ancestors, operation, auth)
             .await
     }
 }

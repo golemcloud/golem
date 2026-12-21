@@ -94,6 +94,7 @@ impl HasConfig for Retained {
 fn stderr(message: &str) -> OplogEntry {
     OplogEntry::Log {
         timestamp: Timestamp::now_utc(),
+        invocation: None,
         parent_start_index: None,
         level: LogLevel::Stderr,
         context: String::new(),
@@ -104,6 +105,7 @@ fn stderr(message: &str) -> OplogEntry {
 
 fn started() -> OplogEntry {
     OplogEntry::AgentInvocationStarted {
+        ancestors: Default::default(),
         timestamp: Timestamp::now_utc(),
         invocation_id: uuid::Uuid::from_u128(1).into(),
         operation: Box::new(InvocationRequestOperation::SaveSnapshot),

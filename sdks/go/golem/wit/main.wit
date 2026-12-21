@@ -1,8 +1,17 @@
 package golem:agent-guest;
 
-world agent-guest {
+// The SDK generates a single set of bindings, shared by both component shapes.
+// componentize-go selects only the world the application actually exports.
+world bindings {
+  include agent-guest;
+  export golem:api/oplog-processor@1.5.0;
+}
+
+world guest-host {
   import golem:api/host@1.5.0;
   import golem:agent/host@2.0.0;
+  import golem:agent/common@2.0.0;
+  import golem:agent/invocation-context@2.0.0;
   import golem:agent/durable-streams@2.0.0;
   import golem:tool/host@0.1.0;
   import golem:tool/underlying@0.1.0;
@@ -51,11 +60,19 @@ world agent-guest {
   // itself. p3 collapses p2's outgoing-handler/future dance into a single
   // `send: async func`, which surfaces in Go as a plain blocking call.
   import wasi:http/client@0.3.0;
+}
 
+world agent-guest {
+  include guest-host;
   include golem:agent/agent-guest@2.0.0;
   export golem:tool/guest@0.1.0;
   export golem:tool/tool-middleware-guest@0.1.0;
 
   export golem:api/save-snapshot@1.5.0;
   export golem:api/load-snapshot@1.5.0;
+}
+
+world oplog-processor-guest {
+  include guest-host;
+  export golem:api/oplog-processor@1.5.0;
 }

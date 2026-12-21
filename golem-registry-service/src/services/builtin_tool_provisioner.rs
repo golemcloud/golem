@@ -35,7 +35,8 @@ use golem_common::model::environment::{
     Environment, EnvironmentCreation, EnvironmentId, EnvironmentName,
 };
 use golem_common::model::tool::{
-    BUILTIN_BASH_TOOL_VERSION, TOOL_METADATA_WIT_VERSION, ToolName, ToolSource,
+    BUILTIN_BASH_TOOL_VERSION, TOOL_METADATA_WIT_VERSION, ToolBindingInput, ToolFilesystemAccess,
+    ToolName, ToolSource,
 };
 use golem_common::model::tool_middleware::{
     TOOL_MIDDLEWARE_METADATA_WIT_VERSION, ToolMiddlewareName, ToolMiddlewareSource,
@@ -592,17 +593,26 @@ async fn upload_component(
             )
             .expect("built-in tool metadata name was already validated");
             (
-                tool_name,
+                tool_name.clone(),
                 ToolDeploymentConfigCreation {
+                    tool: tool_name,
                     provision: ToolProvisionConfigCreation {
                         config: serde_json::json!({}).into(),
                         env: BTreeMap::new(),
                         plugin_installations: Vec::new(),
                         files: BTreeMap::new(),
                     },
-                    environment_binding: None,
-                    agent_bindings: BTreeMap::new(),
-                    component_bindings: BTreeMap::new(),
+                    binding: ToolBindingInput {
+                        filesystem_access: if tool.requires_filesystem {
+                            ToolFilesystemAccess::Allowed
+                        } else {
+                            ToolFilesystemAccess::Unset
+                        },
+                        ..Default::default()
+                    },
+                    initial_permissions: Default::default(),
+                    agents: Default::default(),
+                    components: Default::default(),
                 },
             )
         })
@@ -631,6 +641,7 @@ async fn upload_component(
                 component_name: name.clone(),
                 component_provision_config: Default::default(),
                 agent_types: vec![],
+                oplog_processor_config: None,
                 agent_type_provision_configs: BTreeMap::new(),
                 tools: tools.clone(),
                 tool_deployment_configs,
@@ -661,8 +672,9 @@ async fn upload_component(
                     )
                     .expect("built-in tool metadata name was already validated");
                     (
-                        name,
+                        name.clone(),
                         ToolDeploymentConfigUpdate {
+                            tool: Some(name),
                             provision: Some(ToolProvisionConfigUpdate {
                                 config: Some(serde_json::json!({}).into()),
                                 env: Some(BTreeMap::new()),
@@ -671,9 +683,17 @@ async fn upload_component(
                                 files_to_remove: Vec::new(),
                                 file_permission_updates: BTreeMap::new(),
                             }),
-                            environment_binding: Default::default(),
-                            component_bindings: Some(BTreeMap::new()),
-                            agent_bindings: Some(BTreeMap::new()),
+                            binding: Some(ToolBindingInput {
+                                filesystem_access: if tool.requires_filesystem {
+                                    ToolFilesystemAccess::Allowed
+                                } else {
+                                    ToolFilesystemAccess::Unset
+                                },
+                                ..Default::default()
+                            }),
+                            initial_permissions: Some(Default::default()),
+                            components: Some(Default::default()),
+                            agents: Some(Default::default()),
                         },
                     )
                 })
@@ -704,6 +724,7 @@ async fn upload_component(
                         current_revision: existing.revision,
                         component_provision_config: None,
                         agent_types: None,
+                        oplog_processor_config: None,
                         agent_type_provision_config_updates: None,
                         tools: Some(tools.clone()),
                         tool_deployment_config_updates: Some(tool_deployment_config_updates),

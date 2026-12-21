@@ -82,8 +82,7 @@ fn hide_from_oplog_processor(entry: &mut OplogEntry) -> Result<bool, String> {
         | OplogEntry::Revert { requester, .. }
         | OplogEntry::ActivatePlugin { requester, .. }
         | OplogEntry::DeactivatePlugin { requester, .. } => Ok(requester.remove_claims()),
-        OplogEntry::Interrupted { requester, .. }
-        | OplogEntry::Resumed { requester, .. }
+        OplogEntry::Resumed { requester, .. }
         | OplogEntry::CancelPendingInvocation { requester, .. } => Ok(requester
             .as_mut()
             .is_some_and(|requester| requester.remove_claims())),
@@ -101,6 +100,7 @@ fn hide_from_oplog_processor(entry: &mut OplogEntry) -> Result<bool, String> {
         | OplogEntry::Suspend { .. }
         | OplogEntry::Error { .. }
         | OplogEntry::RecoverySucceeded { .. }
+        | OplogEntry::Interrupted { .. }
         | OplogEntry::Exited { .. }
         | OplogEntry::SuccessfulUpdate { .. }
         | OplogEntry::FailedUpdate { .. }
@@ -189,8 +189,8 @@ fn remove_pinned_installation_parameters(activation: &mut ToolActivationSnapshot
             ]
         });
     let mut changed = false;
-    for plugins in
-        std::iter::once(&mut activation.registered_tool.provision.plugins).chain(middleware)
+    for plugins in std::iter::once(&mut activation.registered_tool.configuration.provision.plugins)
+        .chain(middleware)
     {
         for plugin in plugins
             .iter_mut()

@@ -210,7 +210,7 @@ pub enum AuthorizationError {
     AuthContextHasNoCards(String),
     #[error("The audit record of this operation cannot be written; retry after {} seconds", .0.retry_after.as_secs())]
     AuditUnavailable(audit::AuditUnavailable),
-    /// An agent asked to delete, revert, interrupt or crash itself through a management surface
+    /// An agent asked to delete, revert or crash itself through a management surface
     /// ([`Denial::SelfTarget`](golem_common::model::authority::Denial::SelfTarget)). No grant
     /// removes it, so it is a bad request, never a `403`.
     #[error("{}", denial::SELF_TARGET_MESSAGE)]
@@ -303,6 +303,23 @@ pub trait Authorizer: Send + Sync {
     /// Before a listing: the owners that the request's class and verb grants cover. It may be
     /// wider than the final answer, never narrower; `filter` decides each row.
     async fn scope(&self, request: &AuthorizationRequest) -> Scope;
+}
+
+/// A shared authorizer answers as the authorizer it shares, so a service can hold one behind an
+/// `Arc` and still audit it with `DecisionAudit::authorizer`.
+#[async_trait]
+impl<A: Authorizer + ?Sized> Authorizer for std::sync::Arc<A> {
+    async fn decide(&self, request: &AuthorizationRequest) -> Decision {
+        (**self).decide(request).await
+    }
+
+    async fn filter(&self, request: &AuthorizationRequest, targets: Vec<Target>) -> Vec<Target> {
+        (**self).filter(request, targets).await
+    }
+
+    async fn scope(&self, request: &AuthorizationRequest) -> Scope {
+        (**self).scope(request).await
+    }
 }
 
 // Note: Basic visibility of resources is enforced in the repo. Use this to check permissions to modify resource / access restricted resources.

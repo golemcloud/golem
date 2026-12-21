@@ -112,7 +112,7 @@ object OplogApiCompileSpec extends ZIOSpecDefault {
     case OplogEntry.Suspend(t)                              => s"suspend(${t.seconds})"
     case OplogEntry.Error(p)                                => s"error(${p.kind},${p.error})"
     case OplogEntry.RecoverySucceeded(t)                    => s"recovery-succeeded(${t.seconds})"
-    case OplogEntry.Interrupted(p)                          => s"interrupted(${p.timestamp.seconds}, ${p.requester.isDefined})"
+    case OplogEntry.Interrupted(t)                          => s"interrupted(${t.seconds})"
     case OplogEntry.Exited(t)                               => s"exited(${t.seconds})"
     case OplogEntry.SetRetryPolicy(p)                       => s"set-retry(${p.name})"
     case OplogEntry.RemoveRetryPolicy(p)                    => s"remove-retry(${p.name})"
@@ -173,7 +173,7 @@ object OplogApiCompileSpec extends ZIOSpecDefault {
         )
       ),
       OplogEntry.Suspend(ts),
-      OplogEntry.Interrupted(InterruptedParameters(ts, None)),
+      OplogEntry.Interrupted(ts),
       OplogEntry.Exited(ts),
       OplogEntry.BeginRemoteWrite(ts),
       OplogEntry.Restart(ts),
@@ -203,9 +203,9 @@ object OplogApiCompileSpec extends ZIOSpecDefault {
       OplogEntry.RpcWaiterRegistered(ts, invocationUuid, mockAgentId, invocationUuid, invocationUuid),
       OplogEntry.RpcWaitersWoken(ts, invocationUuid),
       OplogEntry.AgentInvocationFinished(
-        AgentInvocationFinishedParameters(ts, invocationUuid, Some(sampleTyped), 1000L)
+        AgentInvocationFinishedParameters(ts, invocationUuid, Some(sampleTyped), 1000L, true)
       ),
-      OplogEntry.AgentInvocationFinished(AgentInvocationFinishedParameters(ts, invocationUuid, None, 0L)),
+      OplogEntry.AgentInvocationFinished(AgentInvocationFinishedParameters(ts, invocationUuid, None, 0L, false)),
       OplogEntry.HostCall(
         HostCallParameters(
           ts,
@@ -250,11 +250,12 @@ object OplogApiCompileSpec extends ZIOSpecDefault {
       OplogEntry.FailedUpdate(FailedUpdateParameters(ts, BigInt(3), None)),
       OplogEntry.CreateResource(CreateResourceParameters(ts, BigInt(1), "handle", "golem:api")),
       OplogEntry.DropResource(DropResourceParameters(ts, BigInt(1), "handle", "golem:api")),
-      OplogEntry.Log(LogParameters(ts, LogLevel.Info, "main", "started", Some(LogTraceContext("trace-1", "span-1")))),
+      OplogEntry.Log(
+        LogParameters(ts, None, LogLevel.Info, "main", "started", Some(LogTraceContext("trace-1", "span-1")))
+      ),
       OplogEntry.ActivatePlugin(ActivatePluginParameters(ts, pluginDesc, sampleCaller)),
       OplogEntry.DeactivatePlugin(DeactivatePluginParameters(ts, pluginDesc, sampleCaller)),
       OplogEntry.Revert(RevertParameters(ts, BigInt(0), BigInt(10), BigInt(3), sampleCaller)),
-      OplogEntry.Interrupted(InterruptedParameters(ts, Some(sampleCaller))),
       OplogEntry.Resumed(ResumedParameters(ts, Some(sampleCaller))),
       OplogEntry.CancelPendingInvocation(CancelPendingInvocationParameters(ts, invocationUuid, Some(sampleCaller))),
       OplogEntry.SimulatedCrash(SimulatedCrashParameters(ts, sampleCaller)),

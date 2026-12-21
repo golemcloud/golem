@@ -1995,6 +1995,8 @@ async fn append_prepared_pending(
             TraceId::generate(),
             Vec::new(),
             Vec::new(),
+            Default::default(),
+            true,
         ))
         .await
         .expect("oplog write")
@@ -3550,6 +3552,7 @@ impl Rpc for AttachedProducerRpc {
         &self,
         _invocation_id: &golem_common::model::OwnedInvocationId,
         _caller: &golem_common::model::caller::Caller,
+        _ancestors: &golem_common::base_model::InvocationAncestors,
         _operation: golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleOperation,
         _auth: &AuthCtx,
     ) -> Result<
@@ -3568,6 +3571,7 @@ impl Rpc for AttachedProducerRpc {
         _self_env: &[(String, String)],
         _self_stack: golem_common::model::invocation_context::InvocationContextStack,
         _caller: &golem_common::model::caller::Caller,
+        _ancestors: &golem_common::base_model::InvocationAncestors,
         _config: Vec<AgentConfigEntryDto>,
         _auth_ctx: &AuthCtx,
         _idempotency_key: IdempotencyKey,
@@ -3657,6 +3661,7 @@ impl Rpc for AttachedProducerRpc {
         _self_env: &[(String, String)],
         _self_stack: golem_common::model::invocation_context::InvocationContextStack,
         _caller: &golem_common::model::caller::Caller,
+        _ancestors: &golem_common::base_model::InvocationAncestors,
         _config: Vec<AgentConfigEntryDto>,
         _auth_ctx: &AuthCtx,
         _idempotency_key: Option<IdempotencyKey>,
@@ -3678,6 +3683,7 @@ impl Rpc for AttachedProducerRpc {
         _self_env: &[(String, String)],
         _self_stack: golem_common::model::invocation_context::InvocationContextStack,
         _caller: &golem_common::model::caller::Caller,
+        _ancestors: &golem_common::base_model::InvocationAncestors,
         _config: Vec<AgentConfigEntryDto>,
         _auth_ctx: &AuthCtx,
         _scope_card: Option<golem_common::base_model::card::ScopeCard>,
@@ -3748,6 +3754,7 @@ impl Rpc for AttachedProducerRpc {
         _self_env: &[(String, String)],
         _self_stack: golem_common::model::invocation_context::InvocationContextStack,
         _caller: &golem_common::model::caller::Caller,
+        _ancestors: &golem_common::base_model::InvocationAncestors,
         _config: Vec<AgentConfigEntryDto>,
         _auth_ctx: &AuthCtx,
     ) -> Result<(), RpcError> {
@@ -9367,7 +9374,7 @@ async fn guest_authored_input_cancellation_targets_the_current_attachment_epoch(
 
     for _ in 0..2050 {
         oplog
-            .add(OplogEntry::interrupted(None))
+            .add(OplogEntry::interrupted())
             .await
             .expect("oplog write");
     }
@@ -11107,6 +11114,8 @@ async fn detach_resume_and_takeover_advance_authority_and_fence_old_epochs() {
             TraceId::generate(),
             Vec::new(),
             Vec::new(),
+            Default::default(),
+            true,
         ))
         .await
         .unwrap();
@@ -11788,6 +11797,8 @@ async fn forwarded_topology_is_committed_before_visibility_and_replays_exactly()
             TraceId::generate(),
             Vec::new(),
             Vec::new(),
+            Default::default(),
+            true,
         ))
         .await
         .unwrap();
@@ -11898,7 +11909,7 @@ async fn forwarded_topology_is_committed_before_visibility_and_replays_exactly()
 
     for _ in 0..2050 {
         consumer_oplog
-            .add(OplogEntry::interrupted(None))
+            .add(OplogEntry::interrupted())
             .await
             .expect("oplog write");
     }
@@ -12333,6 +12344,8 @@ async fn local_topology_cannot_activate_before_exact_session_attachment() {
             TraceId::generate(),
             Vec::new(),
             Vec::new(),
+            Default::default(),
+            true,
         ))
         .await
         .unwrap();
@@ -12817,6 +12830,8 @@ async fn packed_output_keeps_an_unanswered_batch_read_transient_and_resumes_with
             TraceId::generate(),
             Vec::new(),
             Vec::new(),
+            Default::default(),
+            true,
         ))
         .await
         .unwrap();
@@ -13050,6 +13065,8 @@ async fn output_catch_up_persists_a_missing_nested_transport_mapping_before_emit
             TraceId::generate(),
             Vec::new(),
             Vec::new(),
+            Default::default(),
+            true,
         ))
         .await
         .unwrap();
@@ -13598,6 +13615,8 @@ async fn resumed_foreign_parent_and_nested_output_cursors_use_the_accepted_epoch
             TraceId::generate(),
             Vec::new(),
             Vec::new(),
+            Default::default(),
+            true,
         ))
         .await
         .unwrap();
@@ -13863,7 +13882,7 @@ async fn session_control_metadata_pages_history_and_reads_only_raw_suffix_after_
     );
     for _ in 0..2050 {
         oplog
-            .add(OplogEntry::interrupted(None))
+            .add(OplogEntry::interrupted())
             .await
             .expect("oplog write");
     }
@@ -13937,7 +13956,7 @@ async fn session_mapping_recovery_pages_once_and_shares_coverage_with_clones() {
         );
         for _ in 0..2050 {
             oplog
-                .add(OplogEntry::interrupted(None))
+                .add(OplogEntry::interrupted())
                 .await
                 .expect("oplog write");
         }
@@ -13976,7 +13995,7 @@ async fn session_mapping_recovery_pages_once_and_shares_coverage_with_clones() {
         streams.clone().recover_session_mappings().await.unwrap();
         assert!(oplog.take_read_ranges().is_empty());
         let next = oplog
-            .add(OplogEntry::interrupted(None))
+            .add(OplogEntry::interrupted())
             .await
             .expect("oplog write");
         streams.recover_session_mappings().await.unwrap();

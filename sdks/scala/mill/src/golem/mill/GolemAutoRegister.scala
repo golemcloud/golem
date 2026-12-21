@@ -55,6 +55,10 @@ trait GolemAutoRegister extends ScalaJSConfigModule {
   private final case class GuestArtifact(fileName: String)
 
   private val AgentGuestArtifact = GuestArtifact("agent_guest.wasm")
+  private val OplogProcessorGuestArtifact = GuestArtifact("oplog_processor_guest.wasm")
+
+  private def guestArtifact: GuestArtifact =
+    if (golemOplogProcessor) OplogProcessorGuestArtifact else AgentGuestArtifact
 
   // ─── Private helpers ────────────────────────────────────────────────────────
 
@@ -129,12 +133,15 @@ trait GolemAutoRegister extends ScalaJSConfigModule {
   /** Base package whose `@agentImplementation` classes should be auto-registered. */
   def golemBasePackage: T[Option[String]] = Task(None)
 
+  /** Selects the oplog processor guest runtime instead of the ordinary agent guest runtime. */
+  def golemOplogProcessor: Boolean = false
+
   /**
    * Where the base guest runtime wasm should be written.
    *
    * Default: searches up from `moduleDir` for a `golem.yaml` containing an `app:` directive,
-   * then places `agent_guest.wasm` in `.generated/` under that app root. Falls back to
-   * `moduleDir / ".generated" / "agent_guest.wasm"`.
+   * then places the selected guest runtime in `.generated/` under that app root. Falls back to
+   * `moduleDir / ".generated"`.
    */
   def golemAgentGuestWasmFile: os.Path = {
     @annotation.tailrec
@@ -148,16 +155,16 @@ trait GolemAutoRegister extends ScalaJSConfigModule {
     }
 
     findAppRoot(moduleDir)
-      .map(_ / ".generated" / AgentGuestArtifact.fileName)
-      .getOrElse(moduleDir / ".generated" / AgentGuestArtifact.fileName)
+      .getOrElse(moduleDir) / ".generated" / guestArtifact.fileName
   }
 
   // ─── Tasks ──────────────────────────────────────────────────────────────────
 
   /** Ensures the base guest runtime wasm exists; writes the embedded resource if missing or out-of-date. */
   def golemEnsureAgentGuestWasm(): Command[PathRef] = Task.Command {
-    val (result, wrote) = ensureGuestWasm(AgentGuestArtifact, golemAgentGuestWasmFile)
-    if (wrote) Task.log.info(s"[golem] Wrote embedded ${AgentGuestArtifact.fileName} to ${result.path}")
+    val artifact = guestArtifact
+    val (result, wrote) = ensureGuestWasm(artifact, golemAgentGuestWasmFile)
+    if (wrote) Task.log.info(s"[golem] Wrote embedded ${artifact.fileName} to ${result.path}")
     result
   }
 

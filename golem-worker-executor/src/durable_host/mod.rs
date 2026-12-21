@@ -39,9 +39,11 @@ pub(crate) use authorization::context::{
     agent_effective_surface_from_component_metadata, agent_initial_card_from_component_metadata,
     agent_monomorphization_context, apply_invocation_wallet_pin, authority_snapshot_is_current_at,
     authorize_effective_surface, card_holder_is_agent, next_drainable_card_events,
-    owner_effective_surface_from_component_metadata, owner_monomorphization_context,
-    owner_revoked_card_ids, record_permission_decisions, remove_wallet_card, remove_wallet_cards,
-    replace_wallet_cards, transfer_started_removes_source_membership,
+    owner_effective_surface, owner_effective_surface_from_component_metadata,
+    owner_monomorphization_context, owner_revoked_card_ids, record_permission_decisions,
+    remove_wallet_card, remove_wallet_cards, replace_wallet_cards,
+    standalone_effective_surface_from_wallet, standalone_initial_card,
+    transfer_started_removes_source_membership,
 };
 #[cfg(test)]
 use authorization::context::{
@@ -638,7 +640,9 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                 parent,
                 call_mode,
                 activation: scope.activation().clone(),
-                caller: self.invocation_caller(),
+                caller: self
+                    .invocation_caller()
+                    .map_err(|error| WorkerExecutorError::runtime(format!("{error:#}")))?,
                 descriptor: golem_common::model::entity::EntityInvocationDescriptor::Tool(
                     golem_common::model::entity::ToolInvocationDescriptor {
                         attempt_ordinal: 0,
@@ -852,8 +856,26 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         self.execution_status.read().unwrap().agent_mode()
     }
 
-    pub fn component_metadata(&self) -> &Component {
-        &self.state.component_metadata
+    pub fn component_metadata(&self) -> Option<&Component> {
+        self.state.component_metadata.as_ref()
+    }
+
+    pub fn require_component_metadata(&self) -> Result<&Component, WorkerExecutorError> {
+        self.component_metadata().ok_or_else(|| {
+            WorkerExecutorError::invalid_request("operation requires a component executable")
+        })
+    }
+
+    pub fn component_revision(&self) -> golem_common::model::component::ComponentRevision {
+        self.component_metadata()
+            .map(|component| component.revision)
+            .unwrap_or(golem_common::model::component::ComponentRevision::INITIAL)
+    }
+
+    pub fn owner_environment_identity(
+        &self,
+    ) -> &golem_common::model::environment::EnvironmentIdentity {
+        &self.state.environment_identity
     }
 
     pub fn executable_component_metadata(&self) -> Option<&Component> {
@@ -863,15 +885,23 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         }
     }
 
-    pub fn owner_component_metadata(&self) -> &Component {
-        match &self.runtime {
-            OwnerRuntime::Agent => &self.state.component_metadata,
-            OwnerRuntime::Entity(_) => self
-                .state
-                .owner_component_metadata
-                .as_deref()
-                .expect("Entity Store must pin owner component metadata at dispatch"),
+    pub fn owner_component_metadata(&self) -> Option<&Component> {
+        if matches!(
+            self.owner_context(),
+            ResolvedOwnerContext::StandaloneTool(_)
+        ) {
+            return None;
         }
+        match &self.runtime {
+            OwnerRuntime::Agent => self.state.component_metadata.as_ref(),
+            OwnerRuntime::Entity(_) => self.state.owner_component_metadata.as_deref(),
+        }
+    }
+
+    pub fn require_owner_component_metadata(&self) -> Result<&Component, WorkerExecutorError> {
+        self.owner_component_metadata().ok_or_else(|| {
+            WorkerExecutorError::invalid_request("operation requires a component owner")
+        })
     }
 
     pub(crate) fn selected_tool_owner_failure(
@@ -884,7 +914,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
 
     pub fn agent_type_provision_config(&self) -> Option<&AgentTypeProvisionConfig> {
         self.state.owner_context.agent().and_then(|agent_id| {
-            self.owner_component_metadata()
+            self.owner_component_metadata()?
                 .metadata
                 .agent_type_provision_config(&agent_id.agent_type)
         })
@@ -963,15 +993,21 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             );
         logging::policy::emit_log_event_with_state::<Ctx>(
             event,
-            self.owner_component_metadata()
-                .metadata
-                .has_oplog_processor(),
+            match self.owner_context() {
+                ResolvedOwnerContext::StandaloneTool(accepted) => {
+                    accepted.activation.processor_plugins().next().is_some()
+                }
+                _ => self
+                    .owner_component_metadata()
+                    .is_some_and(|component| component.metadata.has_oplog_processor()),
+            },
             &self.owned_agent_id,
             &self.public_state,
             &self.state.replay_state,
             &self.state.oplog,
             self.state.is_live(),
             self.entity_parent_start_index(),
+            self.log_invocation_anchor(),
             trace_context,
         )
         .await;
@@ -1180,6 +1216,9 @@ struct PrivateDurableWorkerState {
     attribution: attribution::InvocationAttribution,
     /// The execution state of each invocation of this Store; see [`execution_state`].
     invocations: execution_state::Invocations,
+    /// The callers of this Store's invocations, kept for their tasks that outlive them; see
+    /// [`outgoing_caller::InvocationCallers`].
+    invocation_callers: outgoing_caller::InvocationCallers,
     /// Store-local child positions under an entity seed.
     entity_logical_key_position: Option<OplogIndex>,
     rpc: Arc<dyn Rpc>,
@@ -1244,7 +1283,8 @@ struct PrivateDurableWorkerState {
     /// restart it still points at a change that no later automatic snapshot record holds.
     last_state_change: Option<OplogIndex>,
 
-    component_metadata: Component,
+    component_metadata: Option<Component>,
+    environment_identity: golem_common::model::environment::EnvironmentIdentity,
     owner_component_metadata: Option<Arc<Component>>,
     owner_wallet: Arc<crate::worker::owner_wallet::OwnerWallet>,
     entity_replay_wallet: Option<Arc<crate::worker::owner_wallet::EntityReplayWallet>>,
@@ -1822,10 +1862,11 @@ impl PrivateDurableWorkerState {
         self.tail_work.end_invocation();
     }
 
-    /// Makes the open invocation `invocation_key` the one the invocation loop acts on; see
+    /// Makes the open invocation `invocation_key` the one the invocation loop acts on, and
+    /// returns whether the loop's entry holds its state; see
     /// [`execution_state::Invocations::focus`].
-    fn focus_invocation(&mut self, invocation_key: attribution::InvocationKey) {
-        self.invocations.focus(invocation_key);
+    fn focus_invocation(&mut self, invocation_key: attribution::InvocationKey) -> bool {
+        self.invocations.focus(invocation_key)
     }
 
     /// Makes the agent-level entry the one the invocation loop acts on; see

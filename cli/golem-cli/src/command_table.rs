@@ -172,11 +172,13 @@ pub enum Marked {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Target {
     /// The agent that the command names: by its key (`Type(parameters)`), or
-    /// by its agent ID (`Type[<uuid>]` or a bare UUID). The server takes its
+    /// by its agent ID (`Type[<uuid>]` or a bare UUID), or by the ID of one
+    /// of its invocations (`<agent ID>.<UUID>`). The server takes its
     /// environment, type, ID and fingerprint from its metadata (D25, D26).
     /// `agent upsert` names a keyed agent that may not exist yet; the server
     /// then decides on the keyed agent. A part with an invocation verb on the
-    /// agent covers the agent's invocations.
+    /// agent covers the agent's invocations. A command that names two agents,
+    /// such as `agent diff`, makes the operation once on each of them.
     Agent,
     /// The agent that the command creates, in its type and environment, with
     /// no fingerprint yet. The admission of a creation and its denial are
@@ -476,6 +478,19 @@ pub const COMMAND_TABLE: &[CommandRow] = &[
         stdin_marker_args: &[],
         destructive: false,
     },
+    // The recorded output from the oplog: the output that the live stream
+    // shows, read page by page. It starts no work and reads no agent before.
+    CommandRow {
+        path: &["agent", "log"],
+        modes: &[only("read", InvocationGrant, C::ReadAgentOutput, AGENT)],
+        interactive: false,
+        cli_only_args: &[],
+        cli_only_output_types: &[],
+        fixed_args: &["--page"],
+        capped_args: &[],
+        stdin_marker_args: &[],
+        destructive: false,
+    },
     // The automatic update of a sandbox fork is `agent : replay` (D12),
     // including a snapshot-assisted one. Its manual update stays refused.
     CommandRow {
@@ -510,25 +525,6 @@ pub const COMMAND_TABLE: &[CommandRow] = &[
         stdin_marker_args: &[],
         destructive: true,
     },
-    // Destructive although D9 does not list it: interrupting an ephemeral
-    // agent asks for a confirmation, which `--yes` gives. Interruption is not
-    // the cancellation of an invocation.
-    CommandRow {
-        path: &["agent", "interrupt"],
-        modes: &[only(
-            "interrupt",
-            ManagementControl,
-            C::InterruptAgent,
-            AGENT,
-        )],
-        interactive: false,
-        cli_only_args: &[],
-        cli_only_output_types: &[],
-        fixed_args: &[],
-        capped_args: &[],
-        stdin_marker_args: &[],
-        destructive: true,
-    },
     CommandRow {
         path: &["agent", "resume"],
         modes: &[only("resume", ManagementControl, C::ResumeAgent, AGENT)],
@@ -540,7 +536,6 @@ pub const COMMAND_TABLE: &[CommandRow] = &[
         stdin_marker_args: &[],
         destructive: false,
     },
-    // The server selects the verb from the request's `recover_immediately`.
     CommandRow {
         path: &["agent", "simulate-crash"],
         modes: &[only(
@@ -560,8 +555,10 @@ pub const COMMAND_TABLE: &[CommandRow] = &[
     // `--html` writes a host file; the viewer flags serve or open it locally. An obfuscated export
     // first requests a page at index 1. If the retained start is later, the request expires
     // before `--from` is used. The export's data pages honor `--from`. It cannot use `--page`.
-    // The catalog's `read-agent-oplog` has no resource, so a page, an entry
-    // and a search need the same grant.
+    // A graph export (`--follow-rpc`) reads the whole root and, at each followed call, the callee
+    // invocation, which is more than one page, so MCP does not offer it; MCP clients follow calls
+    // with `invocation trace`. The catalog's
+    // `read-agent-oplog` has no resource, so a page, an entry and a search need the same grant.
     CommandRow {
         path: &["agent", "oplog"],
         modes: &[only("read", ManagementRead, C::ReadAgentOplog, AGENT)],
@@ -577,13 +574,46 @@ pub const COMMAND_TABLE: &[CommandRow] = &[
             "keep_shape",
             "keep_error_text",
             "max_entry_bytes",
+            "follow_rpc",
+            "max_agents",
         ],
         cli_only_output_types: &[
             "agent.oplog-export-header",
+            "agent.oplog-export-agent",
+            "agent.oplog-export-link",
             "agent.oplog-export-entry",
             "agent.oplog-export-coverage",
         ],
         fixed_args: &["--page"],
+        capped_args: &[],
+        stdin_marker_args: &[],
+        destructive: false,
+    },
+    // One page of the oplog query per call. The CLI also reads, by its index,
+    // each entry that numbers the calls of an invocation and that is not on
+    // the page: the same operation on the same agent.
+    CommandRow {
+        path: &["agent", "timeline"],
+        modes: &[only("read", ManagementRead, C::ReadAgentOplog, AGENT)],
+        interactive: false,
+        cli_only_args: &[],
+        cli_only_output_types: &[],
+        fixed_args: &[],
+        capped_args: &[],
+        stdin_marker_args: &[],
+        destructive: false,
+    },
+    // Each page reads one page of the oplog of each agent, and the entries
+    // that complete the calls on it by their index: the operation once on each
+    // of the two agents, each with its own decision. A page needs both, so a
+    // caller who may read only one of the agents gets no page.
+    CommandRow {
+        path: &["agent", "diff"],
+        modes: &[only("read", ManagementRead, C::ReadAgentOplog, AGENT)],
+        interactive: false,
+        cli_only_args: &[],
+        cli_only_output_types: &[],
+        fixed_args: &[],
         capped_args: &[],
         stdin_marker_args: &[],
         destructive: false,
@@ -745,6 +775,33 @@ pub const COMMAND_TABLE: &[CommandRow] = &[
         stdin_marker_args: &[],
         destructive: false,
     },
+    // The agent's timeline, narrowed to the invocation: the command reads the
+    // oplog of the agent that the invocation ID names, as `agent timeline`
+    // does. A standalone tool invocation has no timeline yet.
+    CommandRow {
+        path: &["invocation", "timeline"],
+        modes: &[only("read", ManagementRead, C::ReadAgentOplog, AGENT)],
+        interactive: false,
+        cli_only_args: &[],
+        cli_only_output_types: &[],
+        fixed_args: &[],
+        capped_args: &[],
+        stdin_marker_args: &[],
+        destructive: false,
+    },
+    // The diff of the two agents that the invocation IDs name, narrowed to the
+    // two invocations: the operation once on each agent, as `agent diff`.
+    CommandRow {
+        path: &["invocation", "diff"],
+        modes: &[only("read", ManagementRead, C::ReadAgentOplog, AGENT)],
+        interactive: false,
+        cli_only_args: &[],
+        cli_only_output_types: &[],
+        fixed_args: &[],
+        capped_args: &[],
+        stdin_marker_args: &[],
+        destructive: false,
+    },
     // ── exec ─────────────────────────────────────────────────────────────
     // Without `-c`, a session; with `-c`, the script's raw stdout and stderr,
     // and no JSON output type. Each command of a session, and a script, is a
@@ -773,6 +830,16 @@ pub const COMMAND_TABLE: &[CommandRow] = &[
     CommandRow {
         path: &["tool", "invoke"],
         modes: &[
+            // Without `--agent`, a standalone invocation. The server runs it in
+            // a fresh owner agent today; the classification is that of a
+            // standalone tool invocation.
+            tool_start(mode(
+                "standalone-start",
+                &[],
+                InvocationGrant,
+                C::InvokeTool,
+                TOOL,
+            )),
             tool_start(mode(
                 "hosted-start",
                 &[arg("agent")],
@@ -780,29 +847,20 @@ pub const COMMAND_TABLE: &[CommandRow] = &[
                 C::HostedExec,
                 AGENT_AND_TOOL,
             )),
-            // The server runs this invocation in a fresh owner agent today;
-            // the classification is that of a standalone tool invocation.
-            tool_start(mode(
-                "standalone-start",
-                &[arg("component")],
-                InvocationGrant,
-                C::InvokeTool,
-                TOOL,
-            )),
             // The tool's help is its description alone.
+            mode(
+                "standalone-help",
+                &[Selector::ToolHelp("tool_args")],
+                ManagementRead,
+                C::ViewTool,
+                TOOL,
+            ),
             mode(
                 "hosted-help",
                 &[arg("agent"), Selector::ToolHelp("tool_args")],
                 ManagementRead,
                 C::ViewHostedTool,
                 AGENT_AND_TOOL,
-            ),
-            mode(
-                "standalone-help",
-                &[arg("component"), Selector::ToolHelp("tool_args")],
-                ManagementRead,
-                C::ViewTool,
-                TOOL,
             ),
         ],
         interactive: false,
@@ -830,6 +888,8 @@ mod test {
         &["invocation", "list"],
         &["invocation", "cancel"],
         &["invocation", "trace"],
+        &["invocation", "timeline"],
+        &["invocation", "diff"],
         &["ssh"],
         &["tool", "invoke"],
     ];
@@ -1037,7 +1097,7 @@ mod test {
     #[test]
     fn tool_help_is_what_the_argument_parser_answers() {
         let tool: golem_common::schema::tool::Tool =
-            serde_json::from_str(include_str!("command_handler/ssh/bash-0.3.0.json")).unwrap();
+            serde_json::from_str(include_str!("command_handler/ssh/bash-0.4.0.json")).unwrap();
         let parse = |args: &[&str]| {
             golem_schema::tool::argv::parse(
                 &tool,

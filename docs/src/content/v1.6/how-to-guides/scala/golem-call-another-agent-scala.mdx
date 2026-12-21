@@ -1,20 +1,20 @@
-# Calling Another Agent (Scala)
+# Calling Another Actor (Scala)
 
 ## Overview
 
-The SDK generates companion objects for agent-to-agent calls. Define a companion extending `AgentCompanion` on the agent trait to enable ergonomic `.get()` syntax.
+The SDK generates companion objects for actor-to-actor calls. Define a companion extending `AgentCompanion` on the actor trait to enable ergonomic `.get()` syntax.
 
 ## Setup
 
-Define the agent trait. The SDK auto-generates a `CounterAgentClient` companion object at build time:
+Define the actor trait. The SDK auto-generates a `CounterAgentClient` companion object at build time:
 
 ```scala
 import golem.BaseAgent
-import golem.runtime.annotations.agentDefinition
+import golem.runtime.annotations.actorDefinition
 
 import scala.concurrent.Future
 
-@agentDefinition()
+@actorDefinition()
 trait CounterAgent extends BaseAgent {
   class Id(val name: String)
   def increment(): Future[Int]
@@ -24,13 +24,13 @@ trait CounterAgent extends BaseAgent {
 
 ## Getting a Client
 
-Use `CounterAgentClient.get(...)` with the target agent's constructor parameters:
+Use `CounterAgentClient.get(...)` with the target actor's constructor parameters:
 
 ```scala
 val counter = CounterAgentClient.get("my-counter")
 ```
 
-This returns a `CounterAgentRemote` with per-method wrapper fields. It does **not** create the agent — the agent is created implicitly on its first invocation. If it already exists, you get a handle to the existing instance.
+This returns a `CounterAgentRemote` with per-method wrapper fields. It does **not** create the actor — the actor is created implicitly on its first invocation. If it already exists, you get a handle to the existing instance.
 
 ## Awaited Call
 
@@ -41,7 +41,7 @@ val result: Future[Int] = counter.increment()
 val count: Future[Int] = counter.getCount()
 ```
 
-The call uses `async-invoke-and-await` under the hood — the calling agent **suspends** (yields the WASM event loop) until the target agent returns. The returned `Future` is genuinely async, enabling concurrent RPC calls to multiple agents.
+The call uses `async-invoke-and-await` under the hood — the calling actor **suspends** (yields the WASM event loop) until the target actor returns. The returned `Future` is genuinely async, enabling concurrent RPC calls to multiple actors.
 
 ## Cancelable Call
 
@@ -62,16 +62,16 @@ counter.increment.scheduleAt(Datetime.afterSeconds(60)) // scheduled
 counter.increment.scheduleCancelableAt(Datetime.afterSeconds(60)) // cancelable scheduled
 ```
 
-See the [`golem-fire-and-forget-scala`](/v1.6/how-to-guides/scala/golem-fire-and-forget-scala) and [`golem-schedule-future-call-scala`](/v1.6/how-to-guides/scala/golem-schedule-future-call-scala) skills.
+See [Fire-and-Forget Actor Invocation (Scala)](/v1.6/how-to-guides/scala/golem-fire-and-forget-scala) and [Scheduling a Future Actor Invocation (Scala)](/v1.6/how-to-guides/scala/golem-schedule-future-call-scala).
 
-## Phantom Agents
+## Phantom Actors
 
-To create multiple distinct instances with the same constructor parameters, use phantom agents. See the [`golem-multi-instance-agent-scala`](/v1.6/how-to-guides/scala/golem-multi-instance-agent-scala) guide.
+To create multiple distinct instances with the same constructor parameters, use phantom actors. See the guide to [phantom actors](/v1.6/how-to-guides/scala/golem-multi-instance-agent-scala).
 
 ## Cross-Component RPC
 
-When calling agents defined in a **different component**, the generated client type is available after running `golem build` — the build step generates bridge SDK code for inter-component dependencies declared in `golem.yaml`.
+When calling actors defined in a **different component**, the generated client type is available after running `golem build` — the build step generates bridge SDK code for inter-component dependencies declared in `golem.yaml`.
 
 ## Avoiding Deadlocks
 
-**Never create RPC cycles** where A awaits B and B awaits A — this deadlocks both agents. Use `.trigger()` (fire-and-forget) to break cycles. See the [`golem-fire-and-forget-scala`](/v1.6/how-to-guides/scala/golem-fire-and-forget-scala) guide.
+**Never create RPC cycles** where A awaits B and B awaits A — this deadlocks both actors. Use `.trigger()` (fire-and-forget) to break cycles. See the [`golem-fire-and-forget-scala`](/v1.6/how-to-guides/scala/golem-fire-and-forget-scala) guide.

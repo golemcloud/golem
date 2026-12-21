@@ -15,6 +15,7 @@
 use crate::Tracing;
 use crate::app::{TestContext, cmd, flag};
 use golem_cli::{fs, versions};
+use golem_common::model::tool::BUILTIN_BASH_TOOL_VERSION as BASH_VERSION;
 use indoc::{formatdoc, indoc};
 use test_r::{inherit_test_dep, test, timeout};
 use uuid::Uuid;
@@ -120,13 +121,15 @@ async fn rust_tool_client_sends_text_refined_string_argument() {
                 templates: rust
 
             tools:
+              bash:
+                release: {{ account: builtin-tool-owner@golem.cloud, name: bash, version: "{BASH_VERSION}" }}
+                filesystemAccess: allowed
               slug:
                 component: refined-args:provider
 
             agents:
               SlugConsumerAgent:
-                tools:
-                  slug: {{}}
+                tools: [slug]
         "#, MANIFEST_VERSION = versions::sdk::MANIFEST },
     )
     .unwrap();

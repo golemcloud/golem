@@ -19,6 +19,8 @@ pub(crate) mod public_types;
 mod replay_divergence;
 pub mod secret;
 
+#[cfg(feature = "full")]
+use crate::base_model::InvocationAncestors;
 use crate::base_model::agent::{AgentMode, AgentTypeName, OwnerKind};
 use crate::base_model::caller::PublicCaller;
 use crate::base_model::component::ComponentRevision;
@@ -206,11 +208,13 @@ oplog_entry! {
             trace_states: Vec<String>,
             invocation_context: Vec<SpanData>,
             wallet_pin: Box<InvocationWalletPin>,
+            ancestors: Box<InvocationAncestors>,
         }
         public {
             invocation_id: InvocationId,
             invocation: PublicAgentInvocation,
             wallet_pin: PublicInvocationWalletPin,
+            ancestors: Vec<PublicAgentAncestors>,
         }
     },
     /// The export of a method whose result type contains streams returned, before its drain ended.
@@ -254,6 +258,9 @@ oplog_entry! {
             method_name: Option<String>,
             consumed_fuel: i64,
             component_revision: ComponentRevision,
+            /// An `AgentInvocationSettled` entry closes the invocation; when false, this entry
+            /// closes it.
+            awaits_settlement: bool,
         }
     },
     /// A method returned an error, completing only this invocation.
@@ -276,6 +283,10 @@ oplog_entry! {
             invocation_id: InvocationId,
             error: String,
             start_index: OplogIndex,
+            /// An `AgentInvocationSettled` entry closes the invocation; when false, this entry
+            /// closes it, unless an entity body recorded it (entity attribution): such an entry
+            /// ends only that entity body.
+            awaits_settlement: bool,
         }
     },
     /// The background work of an agent invocation ended after its result was recorded.
@@ -344,18 +355,12 @@ oplog_entry! {
     },
     /// Indicates that the worker has been interrupted at this point.
     /// Only used to recompute the worker's (cached) status, has no effect on execution.
-    /// `requester` is who asked for the interrupt with a management interrupt; an internal
-    /// interrupt has none.
     Interrupted {
         hint: true
-        wit_raw_type: "raw-interrupted-parameters"
-        wit_public_type: "interrupted-parameters"
-        raw {
-            requester: Option<Box<Caller>>,
-        }
-        public {
-            requester: Option<PublicCaller>,
-        }
+        wit_raw_type: "timestamp"
+        wit_public_type: "timestamp"
+        raw {}
+        public {}
     },
     /// Indicates that the worker has been exited using WASI's exit function.
     Exited {
@@ -378,10 +383,13 @@ oplog_entry! {
             trace_id: TraceId,
             trace_states: Vec<String>,
             invocation_context: Vec<SpanData>,
+            ancestors: Box<InvocationAncestors>,
+            caller_waits: bool,
         }
         public {
             invocation: PublicAgentInvocation,
             not_before: Option<Timestamp>,
+            ancestors: Vec<PublicAgentAncestors>,
         }
     },
     /// An update request arrived and will be applied as soon the worker restarts
@@ -517,16 +525,20 @@ oplog_entry! {
     /// The worker emitted a log message
     Log {
         hint: true
-        wit_raw_type: "log-parameters"
+        wit_raw_type: "raw-log-parameters"
         wit_public_type: "log-parameters"
         raw {
+            /// The entity `Start` that encloses the writer.
             parent_start_index: Option<OplogIndex>,
+            /// The `AgentInvocationStarted` of the agent invocation that wrote the line with no enclosing entity `Start`, as a guest read records it.
+            invocation: Option<OplogIndex>,
             level: LogLevel,
             context: String,
             message: String,
             trace_context: Option<LogTraceContext>,
         }
         public {
+            invocation_id: Option<InvocationId>,
             level: LogLevel,
             context: String,
             message: String,

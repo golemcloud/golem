@@ -237,14 +237,16 @@ object OplogApi {
     timestamp: ContextApi.DateTime,
     invocationId: UUID,
     response: Option[TypedSchemaValue],
-    consumedFuel: Long
+    consumedFuel: Long,
+    awaitsSettlement: Boolean
   )
 
   final case class AgentInvocationFailedParameters(
     timestamp: ContextApi.DateTime,
     invocationId: UUID,
     error: String,
-    startIndex: OplogIndex
+    startIndex: OplogIndex,
+    awaitsSettlement: Boolean
   )
 
   final case class AgentInvocationSettledParameters(
@@ -400,6 +402,7 @@ object OplogApi {
 
   final case class LogParameters(
     timestamp: ContextApi.DateTime,
+    invocationId: Option[UUID],
     level: LogLevel,
     context: String,
     message: String,
@@ -430,15 +433,6 @@ object OplogApi {
     end: OplogIndex,
     restoredRevision: BigInt,
     requester: PublicCaller
-  )
-
-  /**
-   * An interrupt. The requester is who asked for it, and is empty for an
-   * internal interrupt.
-   */
-  final case class InterruptedParameters(
-    timestamp: ContextApi.DateTime,
-    requester: Option[PublicCaller]
   )
 
   /**
@@ -535,8 +529,8 @@ object OplogApi {
     final case class RecoverySucceeded(ts: ContextApi.DateTime) extends OplogEntry {
       def timestamp: ContextApi.DateTime = ts
     }
-    final case class Interrupted(params: InterruptedParameters) extends OplogEntry {
-      def timestamp: ContextApi.DateTime = params.timestamp
+    final case class Interrupted(ts: ContextApi.DateTime) extends OplogEntry {
+      def timestamp: ContextApi.DateTime = ts
     }
     final case class Exited(ts: ContextApi.DateTime) extends OplogEntry {
       def timestamp: ContextApi.DateTime = ts
@@ -725,7 +719,8 @@ object OplogApi {
               timestamp = parseDateTime(p.timestamp),
               invocationId = JsUuid.toUuid(p.invocationId),
               error = p.error,
-              startIndex = BigInt(p.startIndex.toString)
+              startIndex = BigInt(p.startIndex.toString),
+              awaitsSettlement = p.awaitsSettlement
             )
           )
         case "agent-invocation-settled" =>
@@ -740,7 +735,7 @@ object OplogApi {
         case "suspend"            => Suspend(parseTimestamp(v.asInstanceOf[JsOplogTimestamp]))
         case "error"              => Error(parseErrorParameters(v.asInstanceOf[JsErrorParameters]))
         case "recovery-succeeded" => RecoverySucceeded(parseTimestamp(v.asInstanceOf[JsOplogTimestamp]))
-        case "interrupted"        => Interrupted(parseInterruptedParameters(v.asInstanceOf[JsInterruptedParameters]))
+        case "interrupted"        => Interrupted(parseTimestamp(v.asInstanceOf[JsOplogTimestamp]))
         case "exited"             => Exited(parseTimestamp(v.asInstanceOf[JsOplogTimestamp]))
         case "set-retry-policy"   =>
           SetRetryPolicy(parseSetRetryPolicyParameters(v.asInstanceOf[JsSetRetryPolicyParameters]))
@@ -1176,7 +1171,8 @@ object OplogApi {
       timestamp = parseDateTime(raw.timestamp),
       invocationId = JsUuid.toUuid(raw.invocationId),
       response = response,
-      consumedFuel = BigInt(raw.consumedFuel.toString).toLong
+      consumedFuel = BigInt(raw.consumedFuel.toString).toLong,
+      awaitsSettlement = raw.awaitsSettlement
     )
   }
 
@@ -1346,6 +1342,7 @@ object OplogApi {
   private def parseLogParameters(raw: JsLogParameters): LogParameters =
     LogParameters(
       timestamp = parseDateTime(raw.timestamp),
+      invocationId = raw.invocationId.toOption.map(JsUuid.toUuid),
       level = LogLevel.fromString(raw.level),
       context = raw.context,
       message = raw.message,
@@ -1373,12 +1370,6 @@ object OplogApi {
       end = BigInt(raw.droppedRegion.end.toString),
       restoredRevision = BigInt(raw.restoredRevision.toString),
       requester = parsePublicCaller(raw.requester)
-    )
-
-  private def parseInterruptedParameters(raw: JsInterruptedParameters): InterruptedParameters =
-    InterruptedParameters(
-      timestamp = parseDateTime(raw.timestamp),
-      requester = raw.requester.toOption.map(parsePublicCaller)
     )
 
   private def parseResumedParameters(raw: JsResumedParameters): ResumedParameters =

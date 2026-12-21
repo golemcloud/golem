@@ -11,12 +11,10 @@ use golem_api_grpc::proto::golem::worker::{
     StreamTerminalAuthor, ToolByteStreamRole, input_stream_item, invocation_request,
     invocation_response, invocation_session_completion, invocation_session_result,
 };
-use golem_common::model::AgentId;
 use golem_common::model::caller::Caller;
 use golem_common::model::card::{
-    AgentResourcePattern, AgentVerb, ClassPermissionTarget, EffectiveSurface, GrantSurface,
-    PermissionTarget,
-    owner::{AgentOwnerLeafPattern, AgentOwnerPattern},
+    CanonicalToolPattern, ClassPermissionTarget, EffectiveSurface, GrantSurface, PermissionTarget,
+    ToolIdentifier, ToolResourcePattern, ToolVerb, owner::ToolOwnerPattern,
 };
 use golem_common::model::durable_stream::{StreamError, StreamTerminal};
 use golem_common::model::invocation_session_public::{PublicNativeToolTarget, PublicTypedValue};
@@ -68,18 +66,21 @@ pub fn tool_metadata(export: &CompiledMcpToolExport) -> Result<Tool, ErrorData> 
 fn invocation_auth(
     deployment: &CompiledMcp,
     export: &CompiledMcpToolExport,
-    owner: AgentId,
+    command_path: &[String],
 ) -> AuthCtx {
-    let target = PermissionTarget::Agent(ClassPermissionTarget {
-        owner: AgentOwnerPattern::Agent {
+    let target = PermissionTarget::Tool(ClassPermissionTarget {
+        owner: ToolOwnerPattern::Tool {
             account: deployment.account_email.clone(),
             application: deployment.application_name.clone(),
             environment: deployment.environment_name.clone(),
-            component: export.owner_component_name.clone(),
-            agent: AgentOwnerLeafPattern::agent(owner, None),
+            tool: export.tool_name.to_string(),
         },
-        verb: Some(AgentVerb::Invoke),
-        resource: AgentResourcePattern::Any,
+        verb: Some(ToolVerb::Invoke),
+        resource: ToolResourcePattern::Invocation(CanonicalToolPattern {
+            command_path: command_path.iter().cloned().map(ToolIdentifier).collect(),
+            flags: vec![],
+            positionals: vec![],
+        }),
     });
     AuthCtx::agent_with_effective_surface(
         deployment.account_id,
@@ -112,20 +113,7 @@ pub async fn invoke(
         .definition
         .canonical_command_path(&export.command_path)
         .ok_or_else(|| invalid("the exported command path does not name a command".to_string()))?;
-    let component = worker_service
-        .creating_component(deployment.environment_id, Some(export.owner_component_id))
-        .await
-        .map_err(|e| invalid(format!("native tool component resolution failed: {e:?}")))?;
-    let (owner, _) = worker_service
-        .standalone_tool_owner(
-            &component,
-            export.tool_name.as_str(),
-            &command_path,
-            &request_key,
-        )
-        .await
-        .map_err(|e| invalid(format!("native tool owner resolution failed: {e:?}")))?;
-    let auth = invocation_auth(deployment, export, owner);
+    let auth = invocation_auth(deployment, export, &command_path);
     let input = PublicTypedValue {
         graph: input.graph().clone(),
         value: encode_public_schema_value(
@@ -144,11 +132,9 @@ pub async fn invoke(
                 environment_id: deployment.environment_id,
                 application: deployment.application_name.0.clone(),
                 environment: deployment.environment_name.0.clone(),
-                target: PublicNativeToolTarget::Component {
-                    component_id: export.owner_component_id.0,
-                },
+                target: PublicNativeToolTarget::Standalone {},
                 tool_name: export.tool_name.to_string(),
-                command_path: export.command_path.clone(),
+                command_path,
                 input,
                 stdin: stdin.is_some(),
                 stdout: body.stdout.is_some(),
@@ -513,7 +499,6 @@ mod tests {
     };
     use golem_common::model::AgentId;
     use golem_common::model::application::ApplicationName;
-    use golem_common::model::component::{ComponentId, ComponentRevision};
     use golem_common::model::environment::EnvironmentName;
     use golem_common::schema::SchemaGraph;
     use golem_schema::proto::golem::schema::{
@@ -552,14 +537,14 @@ mod tests {
             schema: SchemaGraph::empty(),
             output_schema: None,
             agent_id: AgentId::from_parts(0, 20),
-            component_id: ComponentId(uuid::Uuid::from_u128(20)),
+            component_id: None,
             application: ApplicationName("application".to_string()),
             environment: EnvironmentName("environment".to_string()),
             target: SessionInvocationTarget::ExternalTool {
                 tool_name: "tool".to_string(),
                 command_path: vec![],
             },
-            component_revision: ComponentRevision::new(1).unwrap(),
+            component_revision: None,
         }
     }
 
@@ -1013,6 +998,7 @@ mod tests {
                     globals: Default::default(),
                     subcommands: vec![],
                     body: Some(CommandBody {
+                        prompt_hint: None,
                         positionals: Default::default(),
                         options: vec![],
                         flags: vec![],
@@ -1049,8 +1035,6 @@ mod tests {
             },
         };
         let export = golem_service_base::mcp::native_tool::compile_native_tool_exports(
-            ComponentId::new(),
-            "test:owner".try_into().unwrap(),
             "test".try_into().unwrap(),
             &definition,
             None,
@@ -1185,8 +1169,6 @@ mod tests {
             .unwrap()
             .type_ = SchemaType::ref_to(record_id);
         let record_export = golem_service_base::mcp::native_tool::compile_native_tool_exports(
-            ComponentId::new(),
-            "test:owner".try_into().unwrap(),
             "test".try_into().unwrap(),
             &record_definition,
             None,
@@ -1212,6 +1194,98 @@ mod tests {
         assert_eq!(
             record_result.structured_content,
             Some(json!({"answer":"direct"}))
+        );
+    }
+
+    #[test]
+    async fn export_admission_allows_only_its_declaration_and_exact_canonical_command() {
+        use crate::mcp::invoke::test_support::InvocationHarness;
+        use golem_common::model::agent::AgentMode;
+        use golem_common::model::card::{CanonicalToolFlag, ToolInvocation, ToolInvocationValue};
+        use golem_common::model::deployment::DeploymentRevision;
+        let harness = InvocationHarness::with_run_method(AgentMode::Durable);
+        let deployment =
+            harness.compiled_mcp("tools.example.com", DeploymentRevision::INITIAL, true);
+        let export = &deployment.tools[0];
+        for path in [vec![], vec!["search".to_string()]] {
+            let auth = invocation_auth(&deployment, export, &path);
+            let permission = |tool: &str, environment: &str, command: Vec<String>| {
+                PermissionTarget::Tool(ClassPermissionTarget {
+                    owner: ToolOwnerPattern::Tool {
+                        account: deployment.account_email.clone(),
+                        application: deployment.application_name.clone(),
+                        environment: EnvironmentName(environment.to_string()),
+                        tool: tool.to_string(),
+                    },
+                    verb: Some(ToolVerb::Invoke),
+                    resource: ToolResourcePattern::Request(ToolInvocation {
+                        command_path: command.into_iter().map(ToolIdentifier).collect(),
+                        flags: vec![CanonicalToolFlag {
+                            name: ToolIdentifier("format".to_string()),
+                            value: Some(ToolInvocationValue::Literal("json".to_string())),
+                        }],
+                        positionals: vec![ToolInvocationValue::Literal(
+                            "arbitrary input".to_string(),
+                        )],
+                    }),
+                })
+            };
+            let check = |tool, environment, command| {
+                auth.authorize_permission(&permission(tool, environment, command))
+                    .is_ok()
+            };
+            let environment = deployment.environment_name.0.as_str();
+            assert!(check("native", environment, path.clone()));
+            assert!(!check("other-declaration", environment, path.clone()));
+            assert!(!check("native", "other-environment", path.clone()));
+            assert!(!check("native", environment, vec!["sibling".to_string()]));
+            let mut child = path.clone();
+            child.push("child".to_string());
+            assert!(!check("native", environment, child));
+            if !path.is_empty() {
+                assert!(!check("native", environment, vec![]));
+            }
+        }
+    }
+
+    #[test]
+    #[timeout("10s")]
+    async fn unbound_host_declaration_alias_completes_through_mcp_admission() {
+        use crate::mcp::invoke::test_support::{InvocationHarness, NativeSessions};
+        use golem_common::model::agent::AgentMode;
+        use golem_common::model::deployment::DeploymentRevision;
+        let harness = InvocationHarness::with_run_method(AgentMode::Durable);
+        let deployment =
+            harness.compiled_mcp("tools.example.com", DeploymentRevision::INITIAL, true);
+        let export = &deployment.tools[0];
+        assert_eq!(export.tool_name.as_str(), "native");
+        assert_eq!(export.definition.name(), Some("native-implementation"));
+        let (input, stdin) = export.parse_arguments(Default::default()).unwrap();
+        harness.answer_native_sessions(NativeSessions::HoldUntilReleased);
+        let (result, ()) = tokio::join!(
+            invoke(
+                &harness.worker_service,
+                &deployment,
+                export,
+                input,
+                stdin,
+                CancellationToken::new(),
+                None,
+            ),
+            async {
+                harness.native_sessions_opened(1).await;
+                harness.release_native_session();
+            }
+        );
+        let result = result.unwrap();
+        assert!(!result.is_error.unwrap_or(false));
+        assert!(result.structured_content.is_none());
+        let starts = &harness.native_sessions.lock().unwrap().starts;
+        assert_eq!(starts.len(), 1);
+        assert!(starts[0].component_id.is_none());
+        assert_eq!(
+            starts[0].external_tool.as_ref().unwrap().tool_name,
+            "native"
         );
     }
 

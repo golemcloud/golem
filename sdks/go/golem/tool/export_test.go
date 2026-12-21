@@ -44,8 +44,8 @@ func FilesMetadata(t *testing.T) Metadata {
 		s.Doc("Add a file")
 		s.Aliases("a")
 		s.Positional(&a.Path)
-		s.Flag(&a.Force).Short('f')
-		s.Option(&a.Retries).Default(1)
+		s.Flag(&a.Force).Short('f').Env("FILES_FORCE")
+		s.Option(&a.Retries).Default(1).Env("FILES_RETRIES")
 	})
 	_ = add.Handle(func(_ *Context, in AddArgs) (string, error) { return in.Path, nil })
 	return metadataOf(t, r, d, "files")
@@ -53,6 +53,24 @@ func FilesMetadata(t *testing.T) Metadata {
 
 // Files is the files fixture's identity type.
 type Files struct{}
+
+// PromptHintsMetadata declares callable parents and children with independent hints.
+func PromptHintsMetadata(t *testing.T) Metadata {
+	t.Helper()
+	r, d := newToolRegistry(), newDefinitions()
+	def := defineToolInto[Files](r, d, "hints", Spec{}, false)
+	_ = def.Body[golem.Unit, golem.Unit](func(_ *golem.Unit, s *CommandSpec) {
+		s.PromptHint("Use the parent only.")
+	}).Handle(func(_ *Context, _ golem.Unit) (golem.Unit, error) { return golem.Unit{}, nil })
+	_ = def.Command[golem.Unit, golem.Unit]("absent", nil).Handle(func(_ *Context, _ golem.Unit) (golem.Unit, error) { return golem.Unit{}, nil })
+	_ = def.Command[golem.Unit, golem.Unit]("empty", func(_ *golem.Unit, s *CommandSpec) {
+		s.PromptHint("")
+	}).Handle(func(_ *Context, _ golem.Unit) (golem.Unit, error) { return golem.Unit{}, nil })
+	_ = def.Group("group").Command[golem.Unit, golem.Unit]("nested", func(_ *golem.Unit, s *CommandSpec) {
+		s.PromptHint("  Use the child.\nKeep this text.  ")
+	}).Handle(func(_ *Context, _ golem.Unit) (golem.Unit, error) { return golem.Unit{}, nil })
+	return metadataOf(t, r, d, "hints")
+}
 
 // Bash is the bash fixture's identity type.
 type Bash struct{}

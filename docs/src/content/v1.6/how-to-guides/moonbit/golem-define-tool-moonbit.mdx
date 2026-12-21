@@ -1,10 +1,12 @@
-# Define a Golem tool in MoonBit
+# Define a command-line function in MoonBit
+
+In Golem 1.6, a [command-line function](/v1.6/concepts/tools) appears as a **tool** in the manifest and parts of the SDK. Use the `tools` key in `golem.yaml`.
 
 Annotate an empty struct with `#derive.tool` and implement commands as public static methods:
 
 ```moonbit
 /// Echo text.
-#derive.tool("echo", version="1.0.0")
+#derive.function("echo", version="1.0.0")
 struct Echo {}
 
 /// Echo one value.

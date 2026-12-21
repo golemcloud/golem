@@ -40,6 +40,7 @@ use golem_common::model::agent::RegisteredAgentTypeImplementer;
 use golem_common::model::agent::{AgentTypeName, DeployedRegisteredAgentType};
 use golem_common::model::agent_secret::{AgentSecretId, AgentSecretOwner};
 use golem_common::model::application::ApplicationName;
+use golem_common::model::card::PolymorphicCard;
 use golem_common::model::component::ComponentName;
 use golem_common::model::deployment::{
     CurrentDeployment, CurrentDeploymentRevision, Deployment, DeploymentPlan, DeploymentRevision,
@@ -56,11 +57,11 @@ use golem_common::model::security_scheme::{
     CustomProvider, Provider, SecuritySchemeId, SecuritySchemeName,
 };
 use golem_common::model::tool::{
-    CompiledToolBinding, RegisteredTool, SecretKeyScope, ToolBindingInput, ToolDeploymentState,
-    ToolFilesystemAccess, ToolName, ToolProvisionConfig, ToolRegistration, ToolSource,
+    CompiledToolBinding, RegisteredTool, SecretKeyScope, ToolBindingInput, ToolDeclarationConfig,
+    ToolDeploymentState, ToolFilesystemAccess, ToolName, ToolRegistration, ToolSource,
 };
 use golem_common::model::tool_middleware::{
-    CompiledToolMiddlewareChain, RegisteredToolMiddleware, ToolMiddlewareInstallation,
+    CompiledToolDeclarationMiddlewareChain, RegisteredToolMiddleware, ToolMiddlewareInstallation,
     ToolMiddlewareMergeMode, ToolMiddlewareName,
 };
 use golem_common::model::type_id::{TypeId, TypeIdKind};
@@ -74,7 +75,6 @@ use golem_service_base::repo::Blob;
 use golem_service_base::repo::RepoError;
 use heck::ToKebabCase;
 use sqlx::FromRow;
-use std::collections::BTreeMap;
 use std::str::FromStr;
 use uuid::Uuid;
 
@@ -289,6 +289,7 @@ pub struct DeploymentMcpImportRecord {
 pub struct DeploymentMcpImportCreationRecord {
     pub deployment: DeploymentMcpImportRecord,
     pub inline_credential: Option<Blob<McpImportCredential>>,
+    pub new_initial_card: Option<crate::repo::model::card::CardRecord>,
 }
 
 #[derive(Default)]
@@ -725,9 +726,11 @@ pub struct DeploymentRegisteredAgentTypeScopedRecord {
 pub struct DeploymentRegisteredToolRecord {
     pub environment_id: Uuid,
     pub deployment_revision_id: i64,
+    pub declaration_revision_id: i64,
     pub type_id: Option<i64>,
     pub tool_name: String,
     pub tool_release_id: Option<Uuid>,
+    pub shell: bool,
     pub source_kind: i16,
     pub component_id: Option<Uuid>,
     pub component_revision_id: Option<i64>,
@@ -737,10 +740,11 @@ pub struct DeploymentRegisteredToolRecord {
     pub owner_account_id: Uuid,
     pub owner_account_email: String,
     pub tool_definition: Blob<Tool>,
-    pub tool_provision_config: Blob<ToolProvisionConfig>,
-    pub component_bindings: Blob<BTreeMap<ComponentName, ToolBindingInput>>,
+    pub configuration: Blob<ToolDeclarationConfig>,
+    pub initial_card: Option<Blob<PolymorphicCard>>,
+    pub declaration_middlewares: Blob<Vec<RegisteredToolMiddleware>>,
     pub metadata_version: String,
-    pub metadata_digest: Option<SqlBlake3Hash>,
+    pub metadata_digest: SqlBlake3Hash,
     pub published: bool,
     pub deployment_hash: Option<SqlBlake3Hash>,
 }
@@ -787,13 +791,11 @@ impl DeploymentRegisteredToolRecord {
         Self {
             environment_id: environment_id.0,
             deployment_revision_id: registered_tool.deployment_revision.into(),
+            declaration_revision_id: 0,
             type_id: None,
-            tool_name: registered_tool
-                .definition
-                .name()
-                .expect("registered tool definition has a validated name")
-                .to_string(),
+            tool_name: registered_tool.name.to_string(),
             tool_release_id: registered_tool.release_id.map(|id| id.0),
+            shell: registered_tool.shell,
             source_kind,
             component_id,
             component_revision_id,
@@ -803,10 +805,11 @@ impl DeploymentRegisteredToolRecord {
             owner_account_id: registered_tool.owner_account_id.0,
             owner_account_email: registered_tool.owner_account_email.into_inner(),
             tool_definition: Blob::new(registered_tool.definition),
-            tool_provision_config: Blob::new(registered_tool.provision),
-            component_bindings: Blob::new(registered_tool.component_bindings),
+            configuration: Blob::new(registered_tool.configuration),
+            initial_card: registered_tool.initial_card.map(Blob::new),
+            declaration_middlewares: Blob::new(Vec::new()),
             metadata_version: registered_tool.metadata_version,
-            metadata_digest: Some(registered_tool.metadata_digest.into()),
+            metadata_digest: registered_tool.metadata_digest.into(),
             published,
             deployment_hash: deployment_hash.map(Into::into),
         }
@@ -855,17 +858,9 @@ impl TryFrom<DeploymentRegisteredToolRecord> for RegisteredTool {
                 other => return Err(anyhow!("unknown tool snapshot source kind {other}").into()),
             };
         let definition = value.tool_definition.into_value();
-        let metadata_digest = value
-            .metadata_digest
-            .map(Into::into)
-            .map(Ok)
-            .unwrap_or_else(|| {
-                golem_common::model::tool_release::tool_metadata_digest(
-                    &value.metadata_version,
-                    &definition,
-                )
-            })?;
+        let metadata_digest = value.metadata_digest.into();
         Ok(Self {
+            declaration_revision: value.declaration_revision_id.try_into()?,
             type_id: TypeId::try_from(
                 value
                     .type_id
@@ -873,18 +868,20 @@ impl TryFrom<DeploymentRegisteredToolRecord> for RegisteredTool {
             )
             .map_err(anyhow::Error::msg)?,
             registration: ToolRegistration {
+                name: ToolName::try_from(value.tool_name.as_str()).map_err(anyhow::Error::msg)?,
+                shell: value.shell,
                 deployment_revision: value.deployment_revision_id.try_into()?,
                 release_id: value
                     .tool_release_id
                     .map(golem_common::model::tool_release::ToolReleaseId),
                 definition,
-                provision: value.tool_provision_config.into_value(),
-                component_bindings: value.component_bindings.into_value(),
+                configuration: value.configuration.into_value(),
                 source,
                 owner_account_id: value.owner_account_id.into(),
                 owner_account_email: AccountEmail::new(value.owner_account_email),
                 metadata_version: value.metadata_version,
                 metadata_digest,
+                initial_card: value.initial_card.map(Blob::into_value),
             },
         })
     }
@@ -896,7 +893,6 @@ pub struct DeploymentAgentToolBindingRecord {
     pub deployment_revision_id: i64,
     pub binding_owner: String,
     pub tool_name: String,
-    pub compiled_binding: Blob<CompiledToolBinding>,
 }
 
 impl DeploymentAgentToolBindingRecord {
@@ -911,9 +907,9 @@ impl DeploymentAgentToolBindingRecord {
                 golem_common::model::tool::ToolBindingOwner::ComponentBaseline { component_id } => {
                     format!("component:{component_id}")
                 }
+                golem_common::model::tool::ToolBindingOwner::Declaration => "declaration".into(),
             },
             tool_name: binding.tool_name.to_string(),
-            compiled_binding: Blob::new(binding),
         }
     }
 }
@@ -932,7 +928,8 @@ pub struct DeploymentToolMiddlewareSnapshotRecord {
     pub environment_id: Uuid,
     pub deployment_revision_id: i64,
     pub registered_middlewares: Blob<Vec<RegisteredToolMiddleware>>,
-    pub compiled_chains: Blob<Vec<CompiledToolMiddlewareChain>>,
+    pub declaration_chains:
+        Blob<std::collections::BTreeMap<ToolName, CompiledToolDeclarationMiddlewareChain>>,
     pub compatibility_mode: String,
 }
 #[derive(Debug, Clone, PartialEq, FromRow)]
@@ -1027,14 +1024,26 @@ impl TryFrom<ToolDeploymentStateRecord> for ToolDeploymentState {
                         registered.registration.deployment_revision
                     )));
                 }
-                if registered.registration.definition.name() != Some(name.as_str()) {
-                    return Err(DeployRepoError::InternalError(anyhow!(
-                        "registered tool row name {name} does not match its definition"
-                    )));
-                }
                 Ok((name, registered))
             })
             .collect::<Result<std::collections::BTreeMap<_, _>, DeployRepoError>>()?;
+        let tool_declaration_middleware_chains = value
+            .middleware_snapshot
+            .as_ref()
+            .expect("middleware snapshot checked above")
+            .declaration_chains
+            .value()
+            .clone();
+        for (name, chain) in &tool_declaration_middleware_chains {
+            if name != &chain.tool_name
+                || chain.deployment_revision != deployment_revision
+                || !registered_tools.contains_key(name)
+            {
+                return Err(DeployRepoError::InternalError(anyhow!(
+                    "declaration middleware chain {name} does not match its deployment or declaration"
+                )));
+            }
+        }
         let mut tool_bindings = std::collections::BTreeMap::new();
         for record in value.agent_tool_bindings {
             if record.deployment_revision_id != value.deployment_revision_id {
@@ -1044,58 +1053,35 @@ impl TryFrom<ToolDeploymentStateRecord> for ToolDeploymentState {
                     value.deployment_revision_id
                 )));
             }
-            let mut binding = record.compiled_binding.into_value();
-            if binding.deployment_revision != deployment_revision
-                || match &binding.owner {
-                    golem_common::model::tool::ToolBindingOwner::AgentType { agent_type_name } => {
-                        format!("agent:{agent_type_name}")
-                    }
-                    golem_common::model::tool::ToolBindingOwner::ComponentBaseline {
-                        component_id,
-                    } => format!("component:{component_id}"),
-                } != record.binding_owner
-                || binding.tool_name.as_str() != record.tool_name
-            {
+            use golem_common::model::tool::ToolBindingOwner;
+            let owner = if let Some(name) = record.binding_owner.strip_prefix("agent:") {
+                ToolBindingOwner::AgentType {
+                    agent_type_name: AgentTypeName(name.into()),
+                }
+            } else if let Some(id) = record.binding_owner.strip_prefix("component:") {
+                ToolBindingOwner::ComponentBaseline {
+                    component_id: golem_common::model::component::ComponentId(
+                        Uuid::parse_str(id).map_err(anyhow::Error::new)?,
+                    ),
+                }
+            } else if record.binding_owner == "declaration" {
+                ToolBindingOwner::Declaration
+            } else {
                 return Err(DeployRepoError::InternalError(anyhow!(
-                    "compiled tool binding does not match its deployment, agent, or tool row identity"
+                    "invalid tool reachability owner {}",
+                    record.binding_owner
                 )));
-            }
-            let registered = registered_tools.get(&binding.tool_name).ok_or_else(|| {
-                DeployRepoError::InternalError(anyhow!(
-                    "compiled binding references unregistered tool {}",
-                    binding.tool_name
-                ))
-            })?;
-            let registered = &registered.registration;
-            if binding.metadata_digest == Hash::empty() {
-                binding.metadata_digest = registered.metadata_digest;
-            }
-            if binding.source != registered.source
-                || binding.release_id != registered.release_id
-                || binding.version != registered.definition.version
-                || binding.metadata_version != registered.metadata_version
-                || binding.metadata_digest != registered.metadata_digest
-                || binding.account_id != registered.owner_account_id
-                || binding.account_email != registered.owner_account_email
-            {
+            };
+            let name = ToolName::try_from(record.tool_name).map_err(anyhow::Error::msg)?;
+            if !registered_tools.contains_key(&name) {
                 return Err(DeployRepoError::InternalError(anyhow!(
-                    "compiled binding for tool {} does not match the registered implementation",
-                    binding.tool_name
-                )));
-            }
-            if !binding
-                .secret_keys_revealable
-                .is_subset_of(&binding.secret_keys_readable)
-            {
-                return Err(DeployRepoError::InternalError(anyhow!(
-                    "compiled binding for tool {} has revealable secret keys outside its readable scope",
-                    binding.tool_name
+                    "reachability references unregistered tool {name}"
                 )));
             }
             tool_bindings
-                .entry(binding.owner.clone())
-                .or_insert_with(std::collections::BTreeMap::new)
-                .insert(binding.tool_name.clone(), binding);
+                .entry(owner)
+                .or_insert_with(std::collections::BTreeSet::new)
+                .insert(name);
         }
         Ok(Self {
             deployment_revision,
@@ -1112,6 +1098,7 @@ impl TryFrom<ToolDeploymentStateRecord> for ToolDeploymentState {
                 Ok(record.import_config.into_value())
             }).collect::<Result<Vec<_>, _>>()?,
             tool_middleware_configuration: value.middleware_configuration,
+            tool_declaration_middleware_chains,
             registered_tool_middlewares: value
                 .middleware_snapshot
                 .as_ref()
@@ -1128,19 +1115,6 @@ impl TryFrom<ToolDeploymentStateRecord> for ToolDeploymentState {
                     )
                 })
                 .collect(),
-            tool_middleware_chains: {
-                let snapshot = value
-                    .middleware_snapshot
-                    .expect("middleware snapshot checked above");
-                let mut result = std::collections::BTreeMap::new();
-                for chain in snapshot.compiled_chains.into_value() {
-                    result
-                        .entry(chain.owner.clone())
-                        .or_insert_with(std::collections::BTreeMap::new)
-                        .insert(chain.tool_name.clone(), chain);
-                }
-                result
-            },
         })
     }
 }
@@ -1239,11 +1213,15 @@ pub struct DeploymentRevisionCreationRecord {
     pub compiled_mcp: Vec<DeploymentCompiledMcpRecord>,
     pub registered_agent_types: Vec<DeploymentRegisteredAgentTypeRecord>,
     pub registered_tools: Vec<DeploymentRegisteredToolRecord>,
+    /// Initial cards that this deployment issues for new declaration revisions, by tool name.
+    pub new_tool_initial_cards:
+        std::collections::BTreeMap<String, crate::repo::model::card::CardRecord>,
     pub agent_tool_bindings: Vec<DeploymentAgentToolBindingRecord>,
     pub mcp_imports: Vec<DeploymentMcpImportCreationRecord>,
     pub tool_releases: Vec<ToolReleaseRecord>,
     pub registered_tool_middlewares: Vec<RegisteredToolMiddleware>,
-    pub tool_middleware_chains: Vec<CompiledToolMiddlewareChain>,
+    pub tool_declaration_middleware_chains:
+        std::collections::BTreeMap<ToolName, CompiledToolDeclarationMiddlewareChain>,
     pub tool_middleware_releases: Vec<ToolMiddlewareReleaseRecord>,
     pub universal_tool_middlewares: Vec<ToolMiddlewareInstallation>,
     pub tool_compatibility_mode: ToolCompatibilityMode,
@@ -1274,7 +1252,8 @@ pub struct CompiledTools {
 
 pub struct DeploymentMiddlewareCreationInput {
     pub registered: Vec<RegisteredToolMiddleware>,
-    pub chains: Vec<CompiledToolMiddlewareChain>,
+    pub declaration_chains:
+        std::collections::BTreeMap<ToolName, CompiledToolDeclarationMiddlewareChain>,
     pub releases: Vec<ToolMiddlewareReleaseRecord>,
     pub universal: Vec<ToolMiddlewareInstallation>,
     pub compatibility_mode: ToolCompatibilityMode,
@@ -1332,10 +1311,7 @@ impl DeploymentRevisionCreationRecord {
         let registered_tools = registered_tools
             .into_iter()
             .map(|tool| {
-                let tool_name = tool
-                    .definition
-                    .name()
-                    .ok_or_else(|| anyhow!("registered tool definition has no root name"))?;
+                let tool_name = tool.name.as_str();
                 let published = published_tool_names.contains(tool_name);
                 let deployment_hash = remote_tools
                     .get(tool_name)
@@ -1410,6 +1386,7 @@ impl DeploymentRevisionCreationRecord {
                 })
                 .collect(),
             registered_tools,
+            new_tool_initial_cards: Default::default(),
             agent_tool_bindings: agent_tool_bindings
                 .into_iter()
                 .map(|binding| {
@@ -1429,12 +1406,13 @@ impl DeploymentRevisionCreationRecord {
                             import_config: Blob::new(import),
                         },
                         inline_credential: credential.map(Blob::new),
+                        new_initial_card: None,
                     })
                 })
                 .collect::<anyhow::Result<Vec<_>>>()?,
             tool_releases,
             registered_tool_middlewares: middleware.registered,
-            tool_middleware_chains: middleware.chains,
+            tool_declaration_middleware_chains: middleware.declaration_chains,
             tool_middleware_releases: middleware.releases,
             universal_tool_middlewares: middleware.universal,
             tool_compatibility_mode: middleware.compatibility_mode,

@@ -35,6 +35,11 @@ fn read(config: &Config<AppConfig>) -> Result<u32, ConfigValueError> {
 }
 ```
 
+An oplog processor can use the same `ConfigSchema` derive with `export_oplog_processor`
+instead of `export_golem_agentic`. Return `oplog_processor::installation_config_schema::<T>()`
+from `describe_installation_config` and read the installation's values with
+`Config::<T>::new().get()`. Installation config accepts static fields, not secret fields.
+
 Each `Config::get()` calls the whole config loader and reads the host's captured
 values. It returns a `Result` and adds no SDK value cache. It does not evaluate a factory
 or supply an SDK-local default. Config-backed `Secret::get()` still fetches and

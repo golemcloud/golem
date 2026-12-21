@@ -74,12 +74,12 @@ impl ResolvedTarget {
                     target: Some(Target::Key(key)),
                 },
                 constructor: None,
-                component_id: Some(owner.component_id.into()),
+                component_id: owner.component_id.map(Into::into),
             },
             (_, constructor) => ProtoTarget {
                 target: id_target(),
                 constructor,
-                component_id: Some(owner.component_id.into()),
+                component_id: owner.component_id.map(Into::into),
             },
         })
     }
@@ -89,12 +89,14 @@ impl ResolvedTarget {
         &self,
         idempotency_key: Option<IdempotencyKey>,
         invocation: Option<golem_api_grpc::proto::golem::worker::InvocationStart>,
+        ancestors: &golem_common::base_model::InvocationAncestors,
     ) -> CreateIntent {
         match &self.new_owner {
             Some(owner) => CreateIntent::Invocation {
                 owner: owner.clone(),
                 idempotency_key,
                 invocation: invocation.map(Box::new),
+                ancestors: ancestors.clone(),
             },
             None => CreateIntent::Existing,
         }
