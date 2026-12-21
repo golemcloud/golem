@@ -73,8 +73,11 @@ impl QuotaReplayState {
         token: &QuotaTokenHandle,
         live_published: bool,
     ) -> Result<(), WorkerExecutorError> {
-        if live_published && !self.pending.contains_key(&id) {
-            return Ok(());
+        if live_published {
+            if !self.pending.contains_key(&id) {
+                return Ok(());
+            }
+            self.prune_dropped();
         }
         if self.tokens.get(&id).and_then(Weak::upgrade).is_some() {
             return Err(WorkerExecutorError::runtime(format!(
@@ -86,6 +89,13 @@ impl QuotaReplayState {
         }
         self.tokens.insert(id, Arc::downgrade(token));
         Ok(())
+    }
+
+    /// Forgets the tokens whose handles are gone. During replay an entry of a dropped token tells
+    /// `apply` to ignore its later credit; once replay has published live, the registry keeps
+    /// only live tokens, so it does not grow with the replayed history.
+    pub fn prune_dropped(&mut self) {
+        self.tokens.retain(|_, token| token.strong_count() > 0);
     }
 
     pub fn apply(&mut self, credit: ReplayedQuotaCredit) -> Result<(), WorkerExecutorError> {
@@ -302,4 +312,57 @@ pub struct ReservationEntry {
     pub reserve_start: OplogIndex,
     pub token_id: Option<QuotaTokenId>,
     pub token: Weak<Mutex<QuotaTokenEntry>>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use test_r::test;
+
+    fn token() -> QuotaTokenHandle {
+        Arc::new(Mutex::new(QuotaTokenEntry::pending(
+            EnvironmentId::new(),
+            ResourceName("calls".into()),
+            71,
+            0,
+            jiff::Timestamp::UNIX_EPOCH,
+        )))
+    }
+
+    fn token_id(created_at: u64) -> QuotaTokenId {
+        QuotaTokenId::CreatedAt(OplogIndex::from_u64(created_at))
+    }
+
+    #[test]
+    fn the_replay_registry_keeps_only_live_tokens_once_live() {
+        let mut state = QuotaReplayState::default();
+        let kept = token();
+        for created_at in 1..=3 {
+            state
+                .register(token_id(created_at), &token(), false)
+                .unwrap();
+        }
+        state.register(token_id(4), &kept, false).unwrap();
+
+        // During replay a dropped token stays registered, so its later credit is ignored.
+        state
+            .apply(ReplayedQuotaCredit {
+                token: Some(token_id(2)),
+                expected_use: None,
+                credit: 9,
+                at: jiff::Timestamp::UNIX_EPOCH,
+            })
+            .unwrap();
+        assert!(
+            state.pending.is_empty(),
+            "the credit of a dropped token does not wait for a registration"
+        );
+
+        state.prune_dropped();
+        assert_eq!(
+            state.tokens.keys().copied().collect::<Vec<_>>(),
+            vec![token_id(4)],
+            "once live, the registry keeps only the tokens that are still held"
+        );
+    }
 }

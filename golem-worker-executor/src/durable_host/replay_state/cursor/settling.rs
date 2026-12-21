@@ -23,6 +23,7 @@ impl ReplayCursor {
 
     pub(super) fn publish_live(&self) {
         self.transition_phase.publish_live();
+        self.quota_credit.lock().unwrap().prune_dropped();
         self.progress.notify_waiters();
     }
 
