@@ -178,7 +178,8 @@ enum Target {
     /// The root of a walk down, with the fingerprint of its agent when the climb read it.
     Invocation(OwnedInvocationId, Option<AgentFingerprint>),
     Awaited(AgentCall),
-    /// A trigger or a schedule whose `End` records the callee's invocation ID.
+    /// A trigger or a schedule whose `End` records the callee's invocation ID, or a call on the
+    /// path, whose invocation ID the climb read.
     Accepted(OwnedInvocationId, AgentCall),
     /// A trigger or a schedule whose `End` records that the callee did not accept the call, or a
     /// call whose `Start` records that the host denied it before it ran.
@@ -774,12 +775,13 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
                                 // received it. A denial in the `End` alone is no such proof: the
                                 // host also denies a result after the callee ran.
                                 slots[child].target = Target::Unaccepted;
+                            } else if let Some(placed) = placed {
+                                // The climb read the invocation of a call on the path, also when
+                                // the callee did not start it yet, or the caller did not record
+                                // the `End` of a trigger or a schedule.
+                                slots[child].target = Target::Accepted(placed, call);
                             } else if call.kind == AgentCallKind::Await {
                                 slots[child].target = Target::Awaited(call);
-                            } else if let Some(placed) = placed {
-                                // The climb read the invocation of a trigger or a schedule on the
-                                // path, also when the caller did not record its `End`.
-                                slots[child].target = Target::Accepted(placed, call);
                             } else {
                                 unresolved.insert(entry_index, (child, call));
                             }

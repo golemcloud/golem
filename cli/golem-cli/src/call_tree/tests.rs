@@ -3507,3 +3507,52 @@ async fn from_root_shows_a_root_that_was_created_again_after_the_climb_as_partia
         );
     }
 }
+
+#[test]
+async fn from_root_shows_an_awaited_call_on_the_path_by_the_invocation_that_the_climb_read() {
+    // A awaits B. The climb reads the invocation of B: from its pending entry, or from its start
+    // before B is deleted and created again.
+    for recreated in [false, true] {
+        let (a, b) = (agent(1), agent(2));
+        let ia = awaited_id(a, "run", 0x11);
+        let ib = awaited_id(b, "run", 0x21);
+        let mut a_oplog = Oplog::new(a);
+        let started = a_oplog.started(ia.uuid(), "run");
+        a_oplog.awaited_call(Owner::Anchor(started), b, "run", 0x21);
+        let mut b_oplog = Oplog::new(b);
+        if recreated {
+            b_oplog.started_by(
+                ib.uuid(),
+                "run",
+                Some(ParentInvocation::Invocation(ia.clone())),
+            );
+            b_oplog.settled(ib.uuid());
+            let mut replacement = Oplog::new(b);
+            let PublicOplogEntry::Create(create) = &mut replacement.entries[0].entry else {
+                unreachable!("the first entry is Create")
+            };
+            create.instance_id = Uuid::from_u128(0xf2);
+            b_oplog.recreated = Some(Box::new(replacement));
+        } else {
+            b_oplog.pending(ib.uuid(), "run", ParentInvocation::Invocation(ia.clone()));
+        }
+        let server = FakeServer::new([(a, a_oplog), (b, b_oplog)]);
+
+        let tree = server.trace_from_root(&ib, 10).await;
+
+        assert_eq!(
+            ids(&tree.root),
+            vec![(Some(ia.to_string()), false), (Some(ib.to_string()), true)],
+            "recreated: {recreated}"
+        );
+        assert_eq!(
+            tree.root.children[0].state,
+            if recreated {
+                CallTreeNodeState::Partial
+            } else {
+                CallTreeNodeState::NotStarted
+            },
+            "recreated: {recreated}"
+        );
+    }
+}
