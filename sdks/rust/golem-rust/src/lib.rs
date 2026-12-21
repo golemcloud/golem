@@ -508,7 +508,7 @@ pub mod permissions;
 pub mod quota;
 pub mod secrets;
 pub mod tool;
-#[cfg(feature = "export_golem_agentic")]
+#[cfg(any(feature = "export_golem_agentic", feature = "export_oplog_processor"))]
 pub use agentic as actor;
 pub use tool as function;
 mod transaction;
