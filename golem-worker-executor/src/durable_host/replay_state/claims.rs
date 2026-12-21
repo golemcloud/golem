@@ -407,6 +407,7 @@ impl ReplayState {
     /// active entity body owns the cursor head waits for that body or for cursor progress (see
     /// [`CursorTx::active_body_owning_head`]); any other missing match is decided by
     /// [`CursorTx::decide_missing_start`].
+    #[cfg(any(test, feature = "test-utils"))]
     pub(crate) async fn claim_start_or_replay_end(
         &self,
         claim: StartClaim,
@@ -415,8 +416,9 @@ impl ReplayState {
             .await
     }
 
-    /// [`Self::claim_start_or_replay_end`] issued on behalf of a Store whose own liveness is
-    /// `store_live`. Replay admission of a Store that already continued live locally still claims
+    /// Claims a recorded `Start` on behalf of a Store whose own liveness is `store_live`, and
+    /// reports that replay already ended or that a replay jump removed the matching `Start`.
+    /// Replay admission of a Store that already continued live locally still claims
     /// while unclaimed retained `Start`s exist, so that a late owner adopts its recorded `Start`
     /// instead of appending a duplicate; when no `Start` matches before the replay target, the
     /// call is reported as [`ReplayStartClaimOutcome::StoreAlreadyLive`] rather than divergence.
