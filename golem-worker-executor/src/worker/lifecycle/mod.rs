@@ -452,30 +452,39 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         let worker = Self::get_existing_suspended(deps, owned_agent_id, principal.clone()).await?;
         worker.ensure_component_agent_ingress("revert")?;
         let fingerprint = worker.get_initial_worker_metadata().fingerprint;
-        let result = worker.revert_internal(target, resolved_revert).await;
+        let deps = deps.clone();
+        let owned_agent_id = owned_agent_id.clone();
 
         // The revert stops and retires `worker`, also when it refuses the cut, and only the
         // invocation loop runs pending work, so the same durable incarnation is started again
         // when its status needs it. A revert refused before the stop leaves `worker` cached,
-        // and it is not started. A failed start does not change the result of the revert.
-        match deps
-            .active_agents()
-            .get_existing_with_fingerprint(deps, owned_agent_id, principal, Some(fingerprint))
-            .await
-        {
-            Ok(reverted) => {
-                if !Arc::ptr_eq(&reverted, &worker)
-                    && reverted.agent_mode() == AgentMode::Durable
-                    && starts_after_revert(reverted.get_last_known_status().await.as_ref())
-                    && let Err(error) = Self::start_if_needed(reverted).await
-                {
-                    warn!(%error, "Failed to start a reverted worker");
+        // and it is not started. A failed start does not change the result of the revert. The
+        // revert and the start run in one task, so a dropped request cannot retire the worker
+        // without starting it again.
+        tokio::spawn(async move {
+            let result = worker.revert_internal(target, resolved_revert).await;
+            match deps
+                .active_agents()
+                .get_existing_with_fingerprint(&deps, &owned_agent_id, principal, Some(fingerprint))
+                .await
+            {
+                Ok(reverted) => {
+                    if !Arc::ptr_eq(&reverted, &worker)
+                        && reverted.get_initial_worker_metadata().fingerprint == fingerprint
+                        && reverted.agent_mode() == AgentMode::Durable
+                        && starts_after_revert(reverted.get_last_known_status().await.as_ref())
+                        && let Err(error) = Self::start_if_needed(reverted).await
+                    {
+                        warn!(%error, "Failed to start a reverted worker");
+                    }
                 }
+                Err(WorkerExecutorError::AgentNotFound { .. }) => {}
+                Err(error) => warn!(%error, "Failed to load a reverted worker"),
             }
-            Err(WorkerExecutorError::AgentNotFound { .. }) => {}
-            Err(error) => warn!(%error, "Failed to load a reverted worker"),
-        }
-        result
+            result
+        })
+        .await
+        .map_err(|error| WorkerExecutorError::runtime(format!("Worker revert failed: {error}")))?
     }
 
     pub async fn resolve_revert_last_invocations<T>(

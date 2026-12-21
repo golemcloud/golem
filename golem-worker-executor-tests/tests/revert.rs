@@ -885,6 +885,100 @@ async fn refused_revert_starts_the_agent_it_stopped(
     Ok(())
 }
 
+/// A revert does not resume an agent that stays interrupted: the queued invocation waits for an
+/// explicit resume, as it did before the revert.
+#[test]
+#[tracing::instrument]
+#[timeout("120s")]
+async fn revert_keeps_an_interrupted_agent_interrupted(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_update_v1")] agent_update_v1: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+    let mut http_server = TestHttpServer::start().await;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_update_v1)
+        .store()
+        .await?;
+    let agent_id = agent_id!("UpdateTest");
+    let worker_id =
+        start_reporting_update_test(&executor, &component, &agent_id, &http_server).await?;
+    let (f1_reached, f1, pending_key) =
+        queue_f3_behind_blocked_f1(&executor, &component, &agent_id, &mut http_server).await?;
+    executor.interrupt(&worker_id).await?;
+    executor
+        .wait_for_status(
+            &worker_id,
+            AgentStatus::Interrupted,
+            std::time::Duration::from_secs(30),
+        )
+        .await?;
+    f1_reached.resume();
+    f1.abort();
+
+    // A queued update without a wakeup puts an entry after `Interrupted`, so the revert can keep
+    // `Interrupted` and drop the update.
+    let updated_component = executor
+        .update_component(&component.id, "it_agent_update_v2_release")
+        .await?;
+    executor
+        .auto_update_worker(&worker_id, updated_component.revision, true)
+        .await?;
+    let oplog = executor.stored_oplog(&worker_id).await;
+    let interrupted = oplog
+        .iter()
+        .rposition(|entry| matches!(entry, OplogEntry::Interrupted { .. }))
+        .expect("the interrupt is in the oplog");
+    assert!(
+        oplog[interrupted..]
+            .iter()
+            .any(|entry| matches!(entry, OplogEntry::PendingUpdate { .. })),
+        "{oplog:#?}"
+    );
+
+    executor
+        .revert(
+            &worker_id,
+            RevertWorkerTarget::RevertToOplogIndex(RevertToOplogIndex {
+                last_oplog_index: OplogIndex::from_u64(interrupted as u64 + 1),
+            }),
+        )
+        .await?;
+
+    // A start by the revert commits `Resumed` before the revert returns.
+    let oplog = executor.stored_oplog(&worker_id).await;
+    let revert = oplog
+        .iter()
+        .position(|entry| matches!(entry, OplogEntry::Revert { .. }))
+        .expect("the revert is in the oplog");
+    assert!(
+        !oplog[revert..]
+            .iter()
+            .any(|entry| matches!(entry, OplogEntry::Resumed { .. })),
+        "{oplog:#?}"
+    );
+    assert!(
+        invocation_starts(&oplog, &pending_key).is_empty(),
+        "{oplog:#?}"
+    );
+    assert_eq!(
+        executor.get_worker_metadata(&worker_id).await?.status,
+        AgentStatus::Interrupted
+    );
+
+    executor.resume(&worker_id, false).await?;
+    let oplog = wait_until_invocation_finished(&executor, &worker_id, &pending_key).await?;
+    assert_eq!(
+        invocation_starts(&oplog, &pending_key).len(),
+        1,
+        "{oplog:#?}"
+    );
+    Ok(())
+}
+
 /// Starts an `UpdateTest` agent whose `f1` reports to `http_server`, and waits until it is idle.
 async fn start_reporting_update_test(
     executor: &TestWorkerExecutor,
