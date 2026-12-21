@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use crate::Tracing;
+use crate::active_agents::{ComponentLoadGate, GatedComponentService};
 use anyhow::Context;
 use futures::StreamExt;
 use golem_api_grpc::proto::golem::workerexecutor::v1::{
@@ -34,7 +35,7 @@ use golem_common::model::{AgentStatus, OplogIndex};
 use golem_common::serialization::{decode, serialize};
 use golem_common::{agent_key, data_value};
 use golem_service_base::error::worker_executor::WorkerExecutorError;
-use golem_test_framework::dsl::SETTLE_TIMEOUT;
+use golem_test_framework::dsl::{GATE_TIMEOUT, SETTLE_TIMEOUT};
 use golem_test_framework::dsl::{TestDsl, UpdateCounts};
 use golem_test_framework::dsl::{poll_until, within};
 use golem_test_framework::oplog::{Count, OplogRules};
@@ -1383,6 +1384,118 @@ async fn revert_to_an_automatic_update_without_a_strategy_ignores_its_unavailabl
 
     assert_eq!(metadata.component_revision, updated_component.revision);
     assert_eq!(UpdateCounts::of(&metadata), UpdateCounts::new(0, 1, 0));
+    Ok(())
+}
+
+/// A revert whose request is dropped while it commits still starts the agent for the invocation
+/// that the cut leaves running: the commit and the start belong to the revert, not to the request.
+#[test]
+#[tracing::instrument]
+#[timeout("4m")]
+async fn a_dropped_revert_request_still_runs_the_cut_invocation_again(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let gate = Arc::new(ComponentLoadGate::new());
+    let executor = start_with_overrides(
+        deps,
+        &context,
+        TestExecutorOverrides {
+            wrap_component_service: Some(Arc::new({
+                let gate = gate.clone();
+                move |inner| {
+                    Arc::new(GatedComponentService {
+                        inner,
+                        gate: gate.clone(),
+                    })
+                }
+            })),
+            ..Default::default()
+        },
+    )
+    .await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_counters)
+        .store()
+        .await?;
+    let agent = agent_key!("Counter", "dropped-revert-request");
+    let agent_id = executor.start_agent(&component.id, agent.clone()).await?;
+    for _ in 0..2 {
+        executor
+            .invoke_and_await_agent(&component, &agent, "increment", data_value!())
+            .await?;
+    }
+    let (started, invocation_id) = executor
+        .get_oplog(&agent_id, OplogIndex::INITIAL)
+        .await?
+        .into_iter()
+        .rev()
+        .find_map(|entry| match entry.entry {
+            PublicOplogEntry::AgentInvocationStarted(params) => {
+                Some((entry.oplog_index, params.invocation_id))
+            }
+            _ => None,
+        })
+        .context("the second increment has no AgentInvocationStarted")?;
+    let services = executor
+        .active_agent(&agent_id)
+        .await
+        .context("the agent is loaded after its invocations")?
+        .primary()
+        .all()
+        .clone();
+
+    // The revert loads the component of the retained history while it commits the cut. The
+    // request is dropped there.
+    gate.arm();
+    let revert = tokio::spawn({
+        let agent_id = agent_id.clone();
+        async move {
+            Worker::revert(
+                &services,
+                &agent_id,
+                RevertWorkerTarget::RevertToOplogIndex(RevertToOplogIndex {
+                    last_oplog_index: started,
+                }),
+                None,
+                None,
+                callers::anonymous(),
+            )
+            .await
+        }
+    });
+    within(
+        GATE_TIMEOUT,
+        "the revert to load the retained component",
+        gate.entered(),
+    )
+    .await?;
+    revert.abort();
+    assert!(
+        revert.await.is_err_and(|error| error.is_cancelled()),
+        "the revert request must be dropped before the revert finishes"
+    );
+    gate.release();
+
+    executor
+        .wait_for_oplog(
+            &agent_id,
+            SETTLE_TIMEOUT,
+            "the cut invocation to finish again after the dropped revert request",
+            |oplog| {
+                oplog
+                    .iter()
+                    .skip_while(|entry| !matches!(entry.entry, PublicOplogEntry::Revert(_)))
+                    .any(|entry| {
+                        matches!(&entry.entry, PublicOplogEntry::AgentInvocationFinished(params)
+                            if params.invocation_id == invocation_id)
+                    })
+            },
+        )
+        .await?;
     Ok(())
 }
 

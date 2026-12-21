@@ -197,6 +197,8 @@ returns. So a cut after an invocation's `AgentInvocationStarted` and before its 
 invocation again at once; the agent does not wait for a new invocation to wake it. The start
 decides on the status under the instance lock (`StartCondition::WhenRecoveryRestarts`), so an
 interrupt that committed before the start keeps the agent stopped.
+The commit and the start run in one task, so a revert request that is dropped still starts the
+agent.
 
 ## Never-live agents
 

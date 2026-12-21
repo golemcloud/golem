@@ -2481,6 +2481,8 @@ and `api/tool_env_overlay.rs::a_revert_inside_a_tool_invocation_runs_it_again_wi
 The start decides on the status under the instance lock (`StartCondition::WhenRecoveryRestarts`),
 so an interrupt that committed first keeps the agent stopped. Test:
 `revert.rs::the_start_after_a_revert_keeps_an_interrupted_agent_stopped`.
+The commit and the start run in one task, so a dropped revert request still starts the agent.
+Test: `revert.rs::a_dropped_revert_request_still_runs_the_cut_invocation_again`.
 
 ## Replay cursor, claims and strictness
 
