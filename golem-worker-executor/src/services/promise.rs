@@ -47,6 +47,7 @@ use std::sync::{Arc, Weak};
 use tokio::sync::Mutex;
 use tokio::sync::Notify;
 use tokio::sync::RwLock;
+use tokio::time::Instant;
 use tracing::debug;
 
 #[derive(Debug, Clone)]
@@ -58,10 +59,15 @@ pub struct PromiseHandle {
 pub struct PromiseHandleInner {
     notify: Notify,
     state: Mutex<Option<Vec<u8>>>,
+    /// Set once, after `state` holds the payload. Readiness reads it without the `state` lock,
+    /// which a duplicate completion can hold after the original completion has returned.
+    completed: AtomicBool,
     /// Whether this handle's state reflects storage: it was completed, or a storage read found
     /// no completion yet. A handle that is merely *registered* is not hydrated, and `poll` does
     /// not hand it out until it is - see [`DefaultPromiseService::poll`].
     hydrated: AtomicBool,
+    /// When the agent last started awaiting this promise (see [`PromiseHandle::begin_wait`]).
+    latest_wait: std::sync::Mutex<Instant>,
     /// Test-only seam: pauses after observing an incomplete promise but before
     /// awaiting notification, so a test can deterministically interleave completion.
     #[cfg(test)]
@@ -80,16 +86,32 @@ type AwaitReadyInterleaveHook =
     Arc<dyn Fn() -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
 
 impl PromiseHandle {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             inner: Arc::new(PromiseHandleInner {
                 notify: Notify::new(),
                 state: Mutex::new(None),
+                completed: AtomicBool::new(false),
                 hydrated: AtomicBool::new(false),
+                latest_wait: std::sync::Mutex::new(Instant::now()),
                 #[cfg(test)]
                 await_ready_interleave: std::sync::Mutex::new(None),
             }),
         }
+    }
+
+    /// Records that the agent starts awaiting this promise now.
+    ///
+    /// A guest runtime that cannot cancel an import leaves an abandoned wait running in the
+    /// host; bounding each wait by the latest start keeps such a wait from outlasting the guest's
+    /// current one.
+    pub(crate) fn begin_wait(&self) {
+        let mut latest_wait = self.inner.latest_wait.lock().unwrap();
+        *latest_wait = Instant::now();
+    }
+
+    pub(crate) fn latest_wait(&self) -> Instant {
+        *self.inner.latest_wait.lock().unwrap()
     }
 
     pub fn downgrade(&self) -> Weak<PromiseHandleInner> {
@@ -105,15 +127,11 @@ impl PromiseHandle {
     }
 
     pub async fn is_ready(&self) -> bool {
-        self.inner.state.lock().await.is_some()
+        self.is_ready_now()
     }
 
     pub fn is_ready_now(&self) -> bool {
-        self.inner
-            .state
-            .try_lock()
-            .map(|state| state.is_some())
-            .unwrap_or(false)
+        self.inner.completed.load(Ordering::Acquire)
     }
 
     pub async fn await_ready(&self) {
@@ -155,6 +173,7 @@ impl PromiseHandle {
         }
         // State update and wakeup must remain atomic with respect to awaiting handles.
         *state = Some(data);
+        self.inner.completed.store(true, Ordering::Release);
         // A completed handle needs no storage read to be trusted.
         self.mark_hydrated();
         self.inner.notify.notify_waiters();
@@ -1046,6 +1065,16 @@ mod tests {
         let _ = completion_handle.complete(vec![1]).await;
 
         assert_eq!(handle.get().await, Some(vec![1]));
+    }
+
+    /// A duplicate completion can hold the payload lock after the original completion returned.
+    /// A wait at a zero cap reads the promise only if readiness shows on the first poll.
+    #[test]
+    async fn completed_handle_is_ready_while_its_payload_is_locked() {
+        let handle = PromiseHandle::new();
+        assert!(handle.complete(vec![1]).await);
+        let _payload = handle.inner.state.lock().await;
+        assert!(futures::poll!(std::pin::pin!(handle.await_ready())).is_ready());
     }
 
     #[test]

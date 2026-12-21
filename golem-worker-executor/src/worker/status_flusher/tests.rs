@@ -199,6 +199,14 @@ impl WorkerService for MockWorkerService {
         Ok(())
     }
 
+    async fn track_for_assignment_recovery(
+        &self,
+        _owned_agent_id: &OwnedAgentId,
+        _fingerprint: AgentFingerprint,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+
     async fn remove_if_stale(
         &self,
         _owned_agent_id: &OwnedAgentId,

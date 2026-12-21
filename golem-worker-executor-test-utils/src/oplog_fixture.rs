@@ -22,9 +22,9 @@ use golem_common::model::{
     AgentFingerprint, AgentId, AgentMetadata, AgentStatusRecord, OwnedAgentId, ScanCursor,
     ShardEpoch,
 };
-use golem_common::read_only_lock;
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_worker_executor::model::ExecutionStatus;
+use golem_worker_executor::read_only_lock;
 use golem_worker_executor::services::oplog::retention::OplogRetention;
 use golem_worker_executor::services::oplog::{
     Oplog, OplogError, OplogLifecycleGuard, OplogReadError, OplogReadSource, OplogService,

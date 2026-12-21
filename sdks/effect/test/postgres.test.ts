@@ -359,6 +359,35 @@ layer(PgStub)("PgClient (mocked golem:rdbms/postgres@1.5.0)", (it) => {
     }),
   )
 
+  it.effect("interrupting a queued stream leaves the permit with the active stream", () =>
+    Effect.gen(function* () {
+      const sql = yield* PgClient.make({ connectionAddress: ADDR })
+      __seedTable(
+        "t",
+        [{ name: "n", dbType: { tag: "int4" } }],
+        [{ values: [{ tag: "int4", val: 1 }] }],
+      )
+      const opened = yield* Deferred.make<void>()
+      const open = vi.spyOn(MockPg.DbConnection.prototype, "queryStream")
+      const stream = sql`SELECT n FROM t`.stream
+      const active = yield* Effect.forkChild(
+        Stream.runForEach(stream, () =>
+          Effect.andThen(Deferred.succeed(opened, undefined), Effect.never),
+        ),
+      )
+      yield* Deferred.await(opened)
+      const queued = yield* Effect.forkChild(Stream.runDrain(stream), { startImmediately: true })
+      yield* Fiber.interrupt(queued)
+      const next = yield* Effect.forkChild(Stream.runDrain(stream), { startImmediately: true })
+      expect(open).toHaveBeenCalledTimes(1)
+      expect(__getResourceLog()).toEqual([])
+      yield* Fiber.interrupt(active)
+      yield* Fiber.join(next)
+      expect(open).toHaveBeenCalledTimes(2)
+      expect(__getResourceLog()).toEqual(["drop stream", "drop stream"])
+    }),
+  )
+
   it.effect("consume-1-then-interrupt stream releases the permit", () =>
     Effect.gen(function* () {
       const sql = yield* PgClient.make({ connectionAddress: ADDR })

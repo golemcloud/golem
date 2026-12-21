@@ -124,8 +124,8 @@ impl Drop for UnderlyingToolRevocationGuard {
 async fn materialize_returned_tool_response<Ctx: WorkerCtx>(
     ctx: &mut crate::durable_host::DurableWorkerCtx<Ctx>,
     result: Result<
-        golem_common::schema::tool::wit::wire::InvocationResult,
-        golem_common::schema::tool::wit::wire::ToolError,
+        golem_schema::schema::tool::wit::wire::InvocationResult,
+        golem_schema::schema::tool::wit::wire::ToolError,
     >,
     output_contract: &ToolOutputContract,
     allow_undeclared_custom_error: bool,
@@ -198,8 +198,8 @@ async fn materialize_returned_tool_response<Ctx: WorkerCtx>(
 pub(super) async fn materialize_guest_tool_response<Ctx: WorkerCtx>(
     accessor: &Accessor<Ctx>,
     result: Result<
-        golem_common::schema::tool::wit::wire::InvocationResult,
-        golem_common::schema::tool::wit::wire::ToolError,
+        golem_schema::schema::tool::wit::wire::InvocationResult,
+        golem_schema::schema::tool::wit::wire::ToolError,
     >,
     output_contract: &ToolOutputContract,
     allow_undeclared_custom_error: bool,
@@ -289,8 +289,8 @@ async fn run_tool_command<Ctx: WorkerCtx>(
         &Accessor<Ctx>,
     ) -> wasmtime::Result<
         Result<
-            golem_common::schema::tool::wit::wire::InvocationResult,
-            golem_common::schema::tool::wit::wire::ToolError,
+            golem_schema::schema::tool::wit::wire::InvocationResult,
+            golem_schema::schema::tool::wit::wire::ToolError,
         >,
     >,
     deadline: SettlementDeadline,

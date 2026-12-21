@@ -1,4 +1,4 @@
-{/* This page is generated from golem-common/src/metrics/catalog.rs by `cargo make generate-docs-metrics`. Do not edit it by hand. */}
+{/* This page is generated from golem-service-support/src/metrics/catalog.rs by `cargo make generate-docs-metrics`. Do not edit it by hand. */}
 
 # Metrics
 
@@ -280,7 +280,7 @@ Process-local observations of how long an executor takes to release the resource
 
 | Metric | Type | Labels | Description |
 | --- | --- | --- | --- |
-| `golem_ephemeral_promise_waiting` | gauge |  | Ephemeral actors currently waiting on promises |
+| `golem_ephemeral_promise_waiting` | gauge |  | Outstanding host waits on promises from ephemeral actors |
 | `golem_ephemeral_non_suspending_failure_total` | counter | `reason` | Ephemeral failures that replace suspension |
 | `golem_ephemeral_invocation_attempt_total` | counter | `disposition` | Ephemeral invocation attempts by freshness disposition |
 | `golem_ephemeral_known_fresh_validation_failure_total` | counter |  | Rejected KnownFresh invocation requests |

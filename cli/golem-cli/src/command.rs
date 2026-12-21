@@ -3742,7 +3742,7 @@ pub mod server {
         /// Overrides advanced.worker_executor.memory.system_memory_override and
         /// localServer.systemMemoryOverride. The executor reserves 20% for host overhead. This is
         /// not a hard RSS limit.
-        #[clap(long, value_parser = golem_common::config::byte_size::parse_positive)]
+        #[clap(long, value_parser = golem_service_support::config::byte_size::parse_positive)]
         pub system_memory_override: Option<std::num::NonZeroU64>,
 
         /// IP address to serve the main API on, defaults to 127.0.0.1. The server refuses an

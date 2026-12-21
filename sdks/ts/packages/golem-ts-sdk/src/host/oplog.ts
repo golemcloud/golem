@@ -38,6 +38,17 @@ export type SchemaValueTree = OplogTypes.SchemaValueTree;
 export type ComponentRevision = OplogTypes.ComponentRevision;
 export type OplogIndex = OplogTypes.OplogIndex;
 export type SecretStandInCreatedParameters = OplogTypes.SecretStandInCreatedParameters;
+export type WebhookKind = OplogTypes.WebhookKind;
+export type WebhookOptions = OplogTypes.WebhookOptions;
+export type WebhookHeader = OplogTypes.WebhookHeader;
+export type WebhookRequest = OplogTypes.WebhookRequest;
+export type WebhookDeliveryParameters = OplogTypes.WebhookDeliveryParameters;
+export type PendingInvocationRemovalReason = OplogTypes.PendingInvocationRemovalReason;
+export type WebhookCreatedParameters = OplogTypes.WebhookCreatedParameters;
+export type PromiseCreatedParameters = OplogTypes.PromiseCreatedParameters;
+export type WebhookClosedParameters = OplogTypes.WebhookClosedParameters;
+export type PromiseCompletedParameters = OplogTypes.PromiseCompletedParameters;
+export type WebhookGateParameters = OplogTypes.WebhookGateParameters;
 export type SnapshotBasedUpdateParameters = OplogTypes.SnapshotBasedUpdateParameters;
 export type Attribute = OplogTypes.Attribute;
 export type AttributeValue = OplogTypes.AttributeValue;
@@ -265,6 +276,11 @@ export type PublicOplogEntry =
   | { tag: 'secret-stand-in-created'; val: SecretStandInCreatedParameters }
   | { tag: 'rpc-waiter-registered'; val: RpcWaiterRegisteredParameters }
   | { tag: 'rpc-waiters-woken'; val: RpcWaitersWokenParameters }
+  | { tag: 'webhook-created'; val: WebhookCreatedParameters }
+  | { tag: 'promise-created'; val: PromiseCreatedParameters }
+  | { tag: 'webhook-closed'; val: WebhookClosedParameters }
+  | { tag: 'promise-completed'; val: PromiseCompletedParameters }
+  | { tag: 'webhook-gate'; val: WebhookGateParameters }
   | { tag: 'oplog-processor-checkpoint'; val: OplogProcessorCheckpointParameters }
   | { tag: 'simulated-crash'; val: SimulatedCrashParameters }
   | { tag: 'resume-requested'; val: ResumeRequestedParameters };

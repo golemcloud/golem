@@ -481,10 +481,8 @@ impl SshCommandHandler {
                     let owner = session.owner.clone();
                     let known = completions.clone();
                     tokio::spawn(async move {
-                        if let Ok(tools) = tool_handler.registered_tools(&owner).await {
-                            known.set_tools(tools.iter().filter_map(|tool| {
-                                tool.commands.nodes.first().map(|root| root.name.clone())
-                            }));
+                        if let Ok(names) = tool_handler.registered_tool_names(&owner).await {
+                            known.set_tools(names);
                         }
                     });
                 }
@@ -615,7 +613,7 @@ impl SshCommandHandler {
                     continue;
                 }
                 Some(LocalCommand::Tools) if at_terminal => {
-                    self.print_tools(session).await;
+                    self.print_tools(session, &completions).await;
                     continue;
                 }
                 _ => {}
@@ -1165,9 +1163,10 @@ impl SshCommandHandler {
     }
 
     /// `tools`: the tools bound to the session's agent.
-    async fn print_tools(&self, session: &Session) {
+    async fn print_tools(&self, session: &Session, completions: &Completions) {
+        let tools = self.bound_tools(session, completions);
         let listed = tokio::select! {
-            listed = tokio::time::timeout(TOOLS_WAIT, self.bound_tools(session)) => listed,
+            listed = tokio::time::timeout(TOOLS_WAIT, tools) => listed,
             _ = tokio::signal::ctrl_c() => {
                 logln("Stopped waiting for the list of tools.");
                 return;
@@ -1186,15 +1185,33 @@ impl SshCommandHandler {
         }
     }
 
-    /// The name and summary of every tool registered in the agent's environment that Golem
-    /// resolves for this agent, by name.
-    async fn bound_tools(&self, session: &Session) -> anyhow::Result<Vec<(String, String)>> {
+    /// The declaration name and summary of every tool registered in the agent's environment that
+    /// bash on the agent runs as a command. Only the agent's own code, such as this bash, is
+    /// limited to the tools bound to the agent: Golem describes any registered tool to an outside
+    /// caller.
+    async fn bound_tools(
+        &self,
+        session: &Session,
+        completions: &Completions,
+    ) -> anyhow::Result<Vec<(String, String)>> {
         let tool_handler = self.ctx.tool_handler();
-        let mut names: Vec<String> = tool_handler
-            .registered_tools(&session.owner)
-            .await?
-            .iter()
-            .filter_map(|tool| tool.commands.nodes.first().map(|root| root.name.clone()))
+        // A helper script that got no answer in time marked the agent busy, and while it is
+        // marked the command names are not fetched. The agent may be ready again by now.
+        if completions.commands().is_none() && session.busy.load(Ordering::Relaxed) {
+            let (readiness, _, _) = self.agent_state(session).await;
+            if readiness == Readiness::Ready {
+                session.busy.store(false, Ordering::Relaxed);
+            }
+        }
+        let loader = completions.clone();
+        let (registered, commands) = tokio::join!(
+            tool_handler.registered_tool_names(&session.owner),
+            tokio::task::spawn_blocking(move || loader.load_commands()),
+        );
+        let commands = commands?.ok_or_else(|| anyhow!("the agent did not list its commands"))?;
+        let mut names: Vec<String> = registered?
+            .into_iter()
+            .filter(|name| commands.contains(name))
             .collect();
         names.sort();
         names.dedup();
@@ -1219,7 +1236,7 @@ impl SshCommandHandler {
                         .unwrap_or_default();
                     tools.push((name, summary));
                 }
-                // Registered in the environment, but not bound to this agent.
+                // A tool whose description fails is left out.
                 Err(error) => {
                     first_error.get_or_insert(error);
                 }

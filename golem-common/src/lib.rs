@@ -37,38 +37,16 @@ pub mod model {
 }
 
 #[cfg(feature = "full")]
-pub mod cache;
-#[cfg(feature = "full")]
-pub mod component_introspection;
-#[cfg(feature = "full")]
-pub mod config;
-#[cfg(feature = "javascript")]
-pub mod javascript;
-#[cfg(feature = "full")]
 pub mod json_yaml;
-#[cfg(feature = "full")]
-pub mod metrics;
 #[cfg(feature = "full")]
 pub mod model;
 #[cfg(feature = "full")]
-pub mod one_shot;
-#[cfg(feature = "full")]
-pub mod poem;
-#[cfg(feature = "full")]
-pub mod read_only_lock;
-#[cfg(feature = "full")]
-pub mod redis;
-#[cfg(feature = "full")]
 pub mod resource_runtime;
-#[cfg(feature = "full")]
-pub mod retriable_error;
 #[cfg(feature = "full")]
 pub mod retries;
 #[cfg(feature = "full")]
 pub mod serialization;
-#[cfg(feature = "full")]
-pub mod tracing;
-#[cfg(any(feature = "full", feature = "javascript"))]
+#[cfg(feature = "engine")]
 pub mod wasmtime_config;
 
 mod macros;

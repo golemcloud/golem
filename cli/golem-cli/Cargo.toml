@@ -34,10 +34,12 @@ harness = false
 [dependencies]
 golem-api-grpc = { workspace = true }
 golem-client = { workspace = true }
-golem-common = { workspace = true, default-features = true, features = ["javascript"] }
+golem-common = { workspace = true, default-features = true }
+golem-component-host = { workspace = true, features = ["javascript"] }
+golem-service-support = { workspace = true }
 golem-mcp-import = { workspace = true }
 golem-package = { workspace = true }
-golem-schema = { workspace = true }
+golem-schema = { workspace = true, features = ["host"] }
 
 # External deps
 anyhow = { workspace = true }

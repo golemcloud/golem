@@ -59,9 +59,7 @@ use golem_common::model::component::{
 use golem_common::model::component::{
     AgentTypeProvisionConfigCreation, AgentTypeProvisionConfigUpdate,
 };
-use golem_common::model::component_metadata::{
-    ComponentMetadata, ComponentProcessingError, OplogProcessorConfigDeclaration,
-};
+use golem_common::model::component_metadata::{ComponentMetadata, OplogProcessorConfigDeclaration};
 use golem_common::model::environment::{Environment, EnvironmentId};
 use golem_common::model::environment_plugin_grant::EnvironmentPluginGrantId;
 use golem_common::model::tool::{
@@ -75,6 +73,7 @@ use golem_common::schema::tool::Tool;
 use golem_common::schema::tool::ToolMiddleware;
 use golem_common::schema::tool::validation::{validate_tool, validate_tool_middleware};
 use golem_common::schema::validation::{is_equivalent_cross_graph, validate_value};
+use golem_component_analysis::ComponentProcessingError;
 use golem_schema::schema::render::from_untrusted_json_value;
 use golem_service_base::model::auth::{AuthCtx, AuthorizationError};
 use golem_service_base::model::component::Component;
@@ -2427,7 +2426,7 @@ async fn analyze_and_validate_component_wasm(
     }
 
     run_cpu_bound_work(move || {
-        let mut metadata = ComponentMetadata::analyse_component_with_config(
+        let mut metadata = golem_component_analysis::analyse_component_with_config(
             &wasm,
             component_provision_config,
             agent_types,

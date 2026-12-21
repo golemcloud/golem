@@ -150,10 +150,11 @@ impl EffectExternalBridgeGenerator {
         }
         let mut names = ParameterNaming::new();
         names.reserve_many(EXTERNAL_MEMBER_NAMES.iter().copied());
-        for method in &self.agent_type.methods {
+        for (method, plan) in self.agent_type.methods.iter().zip(&self.inner.plan.methods) {
             self.write_method(
                 &mut out,
                 method,
+                plan.uses_streams,
                 &names.fresh(self.inner.to_js_ident(&method.name)),
             )?;
         }
@@ -363,24 +364,22 @@ impl EffectExternalBridgeGenerator {
         &self,
         out: &mut String,
         method: &AgentMethodSchema,
+        streaming: bool,
         name: &str,
     ) -> anyhow::Result<()> {
         let params = self.input(&method.input_schema)?;
         let output = match self.inner.ts_output(&method.output_schema)? {
             TsOutput::Unit => "void".into(),
-            TsOutput::Single(t) => {
-                self.effect_type(if method.uses_streams(&self.agent_type.schema) {
-                    self.inner.streaming_type_reference(&t)?
-                } else {
-                    self.inner.type_reference(&t)?
-                })
-            }
+            TsOutput::Single(t) => self.effect_type(if streaming {
+                self.inner.streaming_type_reference(&t)?
+            } else {
+                self.inner.type_reference(&t)?
+            }),
             TsOutput::Multimodal(cases) => self.effect_type(format!(
                 "({})[]",
                 self.inner.streaming_multimodal_tagged_union(&cases)?
             )),
         };
-        let streaming = method.uses_streams(&self.agent_type.schema);
         let output = if self.agent_type.mode == AgentMode::Ephemeral {
             format!(
                 "EffectValue<Awaited<ReturnType<transport.{}[{:?}]>>>",
@@ -398,7 +397,7 @@ impl EffectExternalBridgeGenerator {
             Some((&method.output_schema, output)),
             streaming,
         )?;
-        if !method.uses_streams(&self.agent_type.schema) {
+        if !streaming {
             self.write_sync_variant(out, name, "trigger", &params)?;
             self.write_sync_variant(out, name, "schedule", &params)?;
         }

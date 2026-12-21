@@ -91,12 +91,49 @@ message RawOplogEntry {
     RawPeriodicSnapshotRejectionsParameters periodic_snapshot_rejections = 78;
     RawSimulatedCrashParameters simulated_crash = 79;
     RawResumeRequestedParameters resume_requested = 80;
+    RawWebhookCreatedParameters webhook_created = 81;
+    RawPromiseCreatedParameters promise_created = 82;
+    RawWebhookNumberParameters webhook_closed = 83;
+    RawPromiseCompletedParameters promise_completed = 84;
+    RawWebhookGateParameters webhook_gate = 85;
   }
 }
 
 message RawSecretStandInCreatedParameters {
   google.protobuf.Timestamp timestamp = 1;
   bytes mapping = 2;
+}
+
+message RawWebhookCreatedParameters {
+  uint64 number = 1;
+  // The serialized `WebhookKind`.
+  bytes kind = 2;
+  // The serialized `WebhookOptions`.
+  bytes options = 3;
+  // The serialized creation card, if any.
+  optional bytes creation_card = 4;
+}
+
+message RawPromiseCreatedParameters {
+  uint64 number = 1;
+  RawOplogPayload schema = 2;
+  golem.common.UUID creating_invocation_id = 3;
+  // The serialized creation card, if any.
+  optional bytes creation_card = 4;
+}
+
+message RawWebhookNumberParameters {
+  uint64 number = 1;
+}
+
+message RawPromiseCompletedParameters {
+  uint64 number = 1;
+  RawOplogPayload value = 2;
+}
+
+message RawWebhookGateParameters {
+  uint64 number = 1;
+  bool open = 2;
 }
 
 // Empty message used for timestamp-only oplog variants.
@@ -325,7 +362,13 @@ message RawInvocationRequestOperation {
     google.protobuf.Empty load_snapshot = 5;
     google.protobuf.Empty save_snapshot = 6;
     google.protobuf.Empty process_oplog_entries = 7;
+    RawWebhookDeliveryOperation webhook_delivery = 8;
   }
+}
+
+message RawWebhookDeliveryOperation {
+  uint64 webhook_number = 1;
+  uint64 request_bytes = 2;
 }
 
 message RawExternalToolOperation {
@@ -519,6 +562,7 @@ message RawCancelPendingInvocationParameters {
   golem.common.UUID invocation_id = 1;
   // Who asked for the cancel. Absent for internal cleanup.
   optional golem.component.Caller requester = 2;
+  optional golem.worker.PendingInvocationRemovalReason removal_reason = 3;
 }
 
 message RawBeginRemoteTransactionParameters {

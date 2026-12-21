@@ -30,7 +30,7 @@ use golem_worker_executor_test_utils::{
 };
 use pretty_assertions::assert_eq;
 use std::collections::HashMap;
-use test_r::{inherit_test_dep, test, timeout};
+use test_r::{inherit_test_dep, test, test_dep, timeout};
 
 inherit_test_dep!(WorkerExecutorTestDependencies);
 inherit_test_dep!(LastUniqueId);
@@ -39,6 +39,13 @@ inherit_test_dep!(
     PrecompiledComponent
 );
 inherit_test_dep!(Tracing);
+
+struct KeyValueInitializer(&'static str);
+
+#[test_dep(scope = Shared, label("golem.wasm", "it_agent_initializer_key-value_release"))]
+fn key_value_initializer_wasm() -> KeyValueInitializer {
+    KeyValueInitializer("it_agent_initializer_key-value_release")
+}
 
 /// A never-live fork whose last update fails stops for good: one `FailedUpdate`, no pending
 /// update, and no instance is created after the failure. A fork of the full history diverges at
@@ -51,6 +58,7 @@ async fn a_failed_update_of_a_never_live_fork_starts_no_further_generation(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_initializer")] agent_initializer: &PrecompiledComponent,
+    key_value_initializer: &KeyValueInitializer,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let Fixture {
@@ -79,11 +87,11 @@ async fn a_failed_update_of_a_never_live_fork_starts_no_further_generation(
         .await?;
     let cut = tip(&executor, &source).await?;
     let diverging = executor
-        .update_component(&component.id, "it_agent_initializer_key-value_release")
+        .update_component(&component.id, key_value_initializer.0)
         .await?
         .revision;
     let plain = executor
-        .update_component(&component.id, "it_agent_initializer_release")
+        .update_component(&component.id, &agent_initializer.wasm_name)
         .await?
         .revision;
     let reads = storage.calls("get");

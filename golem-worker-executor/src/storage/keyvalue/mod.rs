@@ -1075,6 +1075,14 @@ pub enum KeyValueStorageNamespace {
         owned_agent_id: OwnedAgentId,
         fingerprint: AgentFingerprint,
     },
+    /// Per-incarnation index of the finished webhooks and promises that left the bounded recent
+    /// set of the cached status. Same layout and cache routing as
+    /// [`Self::AgentInvocationResultIndex`], in a namespace of its own, so a reset of one index
+    /// does not delete the fields of the other.
+    AgentWebhookAndPromiseIndex {
+        owned_agent_id: OwnedAgentId,
+        fingerprint: AgentFingerprint,
+    },
     /// Per-agent *clean* cached status checkpoint. Same physical layout as [`Self::AgentStatus`]
     /// (one structure-per-agent split into `core` / `membership` / `regions` / `updates` and
     /// per-transfer fields), but written only at structurally clean boundaries (snapshot save,
@@ -1110,6 +1118,72 @@ pub enum KeyValueStorageNamespace {
 }
 
 impl KeyValueStorageNamespace {
+    fn sql_name(&self) -> String {
+        match self {
+            Self::RunningWorkers => "running-workers".to_string(),
+            Self::Worker { .. } => "worker".to_string(),
+            // agent_id embedded so each agent's split status fields are an isolated key space
+            // (per-agent `keys`/`del_many` select only that agent's rows).
+            Self::AgentStatus {
+                owned_agent_id,
+                fingerprint,
+            } => {
+                format!(
+                    "agent-status:{}:{fingerprint}",
+                    owned_agent_id.storage_key()
+                )
+            }
+            Self::AgentInvocationResultIndex {
+                owned_agent_id,
+                fingerprint,
+            } => {
+                format!(
+                    "agent-invocation-result-index:{}:{fingerprint}",
+                    owned_agent_id.storage_key()
+                )
+            }
+            Self::AgentWebhookAndPromiseIndex {
+                owned_agent_id,
+                fingerprint,
+            } => {
+                format!(
+                    "agent-webhook-and-promise-index:{}:{fingerprint}",
+                    owned_agent_id.storage_key()
+                )
+            }
+            Self::AgentStatusCheckpoint {
+                owned_agent_id,
+                fingerprint,
+            } => {
+                format!(
+                    "agent-status-checkpoint:{}:{fingerprint}",
+                    owned_agent_id.storage_key()
+                )
+            }
+            Self::AgentDurableStreamSessionIndex {
+                owned_agent_id,
+                fingerprint,
+            } => {
+                format!(
+                    "agent:durable_stream_session_index:{}:{fingerprint}",
+                    owned_agent_id.storage_key()
+                )
+            }
+            Self::AgentOplogRetention { owned_agent_id } => {
+                format!("agent:oplog_retention:{}", owned_agent_id.storage_key())
+            }
+            Self::Promise {
+                owned_agent_id,
+                fingerprint,
+            } => format!("promises:{}:{fingerprint}", owned_agent_id.storage_key()),
+            Self::Schedule => "schedule".to_string(),
+            Self::UserDefined {
+                environment_id,
+                bucket,
+            } => format!("user-defined:{environment_id}:{bucket}"),
+        }
+    }
+
     /// Whether the namespace is one agent's derived cache, whose expiry covers the whole
     /// namespace. The SQL backends record and sweep expiry only for these.
     pub fn expires_as_a_whole(&self) -> bool {
@@ -1117,6 +1191,7 @@ impl KeyValueStorageNamespace {
             self,
             Self::AgentStatus { .. }
                 | Self::AgentInvocationResultIndex { .. }
+                | Self::AgentWebhookAndPromiseIndex { .. }
                 | Self::AgentStatusCheckpoint { .. }
                 | Self::AgentDurableStreamSessionIndex { .. }
         )
@@ -1128,6 +1203,91 @@ mod tests {
     use super::{KeyValueReadError, KeyValueStorageError, UndecodableValue};
     use golem_service_base::repo::RepoError;
     use test_r::test;
+
+    #[test]
+    fn keyvalue_sql_namespace_names() {
+        use super::KeyValueStorageNamespace::*;
+        use golem_common::model::environment::EnvironmentId;
+        use golem_common::model::{AgentFingerprint, AgentId, OwnedAgentId};
+        use uuid::Uuid;
+
+        let environment_id = EnvironmentId(Uuid::from_u128(1));
+        let owned_agent_id = OwnedAgentId::new(environment_id, &AgentId::from_parts(7, 2));
+        let fingerprint = AgentFingerprint(Uuid::from_u128(3));
+        let agent = "00000000-0000-0000-0000-000000000001/00000007-0000-8000-8000-000000000002";
+        let instance = format!("{agent}:00000000-0000-0000-0000-000000000003");
+
+        assert_eq!(RunningWorkers.sql_name(), "running-workers");
+        assert_eq!(Schedule.sql_name(), "schedule");
+        assert_eq!(
+            Worker {
+                owned_agent_id: owned_agent_id.clone()
+            }
+            .sql_name(),
+            "worker"
+        );
+        assert_eq!(
+            UserDefined {
+                environment_id,
+                bucket: "a:b".into()
+            }
+            .sql_name(),
+            "user-defined:00000000-0000-0000-0000-000000000001:a:b"
+        );
+        assert_eq!(
+            AgentOplogRetention {
+                owned_agent_id: owned_agent_id.clone()
+            }
+            .sql_name(),
+            format!("agent:oplog_retention:{agent}")
+        );
+        for (namespace, prefix) in [
+            (
+                AgentStatus {
+                    owned_agent_id: owned_agent_id.clone(),
+                    fingerprint,
+                },
+                "agent-status",
+            ),
+            (
+                AgentInvocationResultIndex {
+                    owned_agent_id: owned_agent_id.clone(),
+                    fingerprint,
+                },
+                "agent-invocation-result-index",
+            ),
+            (
+                AgentWebhookAndPromiseIndex {
+                    owned_agent_id: owned_agent_id.clone(),
+                    fingerprint,
+                },
+                "agent-webhook-and-promise-index",
+            ),
+            (
+                AgentStatusCheckpoint {
+                    owned_agent_id: owned_agent_id.clone(),
+                    fingerprint,
+                },
+                "agent-status-checkpoint",
+            ),
+            (
+                AgentDurableStreamSessionIndex {
+                    owned_agent_id: owned_agent_id.clone(),
+                    fingerprint,
+                },
+                "agent:durable_stream_session_index",
+            ),
+            (
+                Promise {
+                    owned_agent_id,
+                    fingerprint,
+                },
+                "promises",
+            ),
+        ] {
+            assert_eq!(namespace.sql_name(), format!("{prefix}:{instance}"));
+        }
+    }
 
     /// A missing value is `None`. A stored value that does not decode is an error that names the
     /// decode problem and not the stored bytes: `get_attempt_deserialize` gives the typed decode

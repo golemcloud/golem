@@ -208,6 +208,7 @@ fn cancelled(index: u64, id: u128, actor: Option<u128>) -> (OplogIndex, PublicOp
         timestamp: timestamp(index),
         invocation_id: invocation(id),
         requester: actor.map(account),
+        removal_reason: None,
     });
     (at(index), entry)
 }

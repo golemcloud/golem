@@ -26,7 +26,7 @@ use crate::filesystem::volume::FilesystemVolume;
 use crate::filesystem::volume::platform::{ProjectQuotas, assign_project, stale_project};
 use crate::metrics::agent_filesystem::{self, ProjectCleanup as ProjectCleanupMetric};
 use golem_common::model::RetryConfig;
-use golem_common::retries::RetryState;
+use golem_service_support::retries::RetryState;
 use rustix::fs::{Mode, OFlags, mkdirat, openat};
 use std::fs::File;
 use std::num::NonZeroU32;

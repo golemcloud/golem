@@ -109,11 +109,10 @@ async fn tool_middleware_cross_crate_components_and_compile_failures() {
         assert_success(&output, &format!("checking {name} export behavior"));
         let component = build_component(&fixture, &target, "minimal-exports-component", features);
         assert_component_contract(&component_wit(&component), false);
-        let metadata = golem_common::model::agent::extraction::extract_component_metadata(
-            &component, true, false,
-        )
-        .await
-        .unwrap();
+        let metadata =
+            golem_component_host::extraction::extract_component_metadata(&component, true, false)
+                .await
+                .unwrap();
         let enabled =
             |capability| usize::from(features.split(',').any(|feature| feature == capability));
         assert_eq!(metadata.agent_types.len(), enabled("agent"), "{name}");

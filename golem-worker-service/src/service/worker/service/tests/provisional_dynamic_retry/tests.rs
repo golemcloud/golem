@@ -127,14 +127,7 @@ async fn unallocated_dynamic_tool_denial_uses_ordinary_audit_and_never_dispatche
                 assert_eq!(records[0].operation, CatalogOperation::InvokeTool.name());
                 assert_ne!(records[0].outcome, AuditOutcome::Allowed);
             }
-            assert!(
-                harness
-                    .worker_client
-                    .invocation_session_starts
-                    .lock()
-                    .unwrap()
-                    .is_empty()
-            );
+            assert_eq!(harness.worker_client.invocation_session_start_count(), 0);
             if ordinary_allows {
                 let lookup = harness
                     .worker_service
@@ -959,11 +952,7 @@ async fn static_root_invocation_needs_invoke_not_environment_view() {
         "{error:?}"
     );
     let base = {
-        let starts = harness
-            .worker_client
-            .invocation_session_starts
-            .lock()
-            .unwrap();
+        let starts = harness.worker_client.invocation_session_starts();
         assert_eq!(starts.len(), 3);
         assert_eq!(starts[0].0, starts[1].0);
         for (_, request) in starts.iter() {
@@ -1001,9 +990,7 @@ async fn static_root_invocation_needs_invoke_not_environment_view() {
             .expect("a fresh-owner lookup needs no admission pin");
         let (_, forwarded) = harness
             .worker_client
-            .invocation_session_starts
-            .lock()
-            .unwrap()
+            .invocation_session_starts()
             .last()
             .cloned()
             .unwrap();

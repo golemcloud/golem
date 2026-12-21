@@ -19,10 +19,10 @@ use bytes::Bytes;
 use fred::prelude::{ClientLike, Config, Pool as FredRedisPool, ServerConfig};
 use futures::FutureExt;
 use futures::future::BoxFuture;
-use golem_common::config::DbSqliteConfig;
 use golem_common::model::AgentFingerprint;
 use golem_common::model::environment::EnvironmentId;
-use golem_common::redis::RedisPool;
+use golem_redis::RedisPool;
+use golem_service_support::config::DbSqliteConfig;
 use golem_test_framework::components::rdb::docker_postgres::DockerPostgresRdb;
 use golem_test_framework::components::redis::Redis;
 use golem_test_framework::dsl::{GATE_TIMEOUT, within};
@@ -690,7 +690,7 @@ async fn get_all_returns_namespace_snapshot(
 
 #[test]
 #[tracing::instrument]
-async fn agent_invocation_result_index_is_separate_from_agent_status(
+async fn agent_status_and_its_indexes_are_separate(
     _deps: &WorkerExecutorTestDependencies,
     #[dimension(kvs)] kvs: &Arc<dyn GetKeyValueStorage + Send + Sync>,
 ) {
@@ -701,6 +701,10 @@ async fn agent_invocation_result_index_is_separate_from_agent_status(
         fingerprint: AgentFingerprint(uuid!("00000000-0000-0000-0000-000000000001")),
     };
     let result_index_ns = KeyValueStorageNamespace::AgentInvocationResultIndex {
+        owned_agent_id: agent_id.clone(),
+        fingerprint: AgentFingerprint(uuid!("00000000-0000-0000-0000-000000000001")),
+    };
+    let webhook_index_ns = KeyValueStorageNamespace::AgentWebhookAndPromiseIndex {
         owned_agent_id: agent_id.clone(),
         fingerprint: AgentFingerprint(uuid!("00000000-0000-0000-0000-000000000001")),
     };
@@ -729,6 +733,16 @@ async fn agent_invocation_result_index_is_separate_from_agent_status(
     )
     .await
     .unwrap();
+    kvs.set(
+        SVC,
+        API,
+        ENTITY,
+        webhook_index_ns.clone(),
+        "same-key",
+        b"webhook-index-value",
+    )
+    .await
+    .unwrap();
 
     assert_eq!(
         kvs.get(SVC, API, ENTITY, status_ns, "same-key")
@@ -741,6 +755,12 @@ async fn agent_invocation_result_index_is_separate_from_agent_status(
             .await
             .unwrap(),
         Some(Bytes::from_static(b"result-index-value"))
+    );
+    assert_eq!(
+        kvs.get(SVC, API, ENTITY, webhook_index_ns, "same-key")
+            .await
+            .unwrap(),
+        Some(Bytes::from_static(b"webhook-index-value"))
     );
     assert_eq!(
         kvs.get(SVC, API, ENTITY, next_result_index_ns, "same-key",)

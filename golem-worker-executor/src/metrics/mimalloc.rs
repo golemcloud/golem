@@ -27,7 +27,7 @@
 //! from `getrusage` and is the peak of the whole process, linear memories
 //! included.
 
-use golem_common::metrics::catalog;
+use golem_service_support::metrics::catalog;
 use lazy_static::lazy_static;
 use prometheus::*;
 

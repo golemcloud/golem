@@ -1,7 +1,6 @@
 use super::*;
 use crate::bootstrap::Services;
 use crate::config::{ComponentCompilationConfig, LoginConfig, RegistryServiceConfig};
-use golem_common::config::{DbConfig, DbSqliteConfig};
 use golem_common::model::account::{AccountEmail, AccountId};
 use golem_common::model::application::{ApplicationCreation, ApplicationName};
 use golem_common::model::card::owner::{EmptyOwnerPattern, EnvironmentOwnerPattern};
@@ -25,6 +24,7 @@ use golem_service_base::clients::registry::{
 use golem_service_base::config::BlobStorageConfig;
 use golem_service_base::db::{PoolApi, sqlite::SqlitePool};
 use golem_service_base::repo::{Blob, SqlDateTime};
+use golem_service_support::config::{DbConfig, DbSqliteConfig};
 use poem::listener::{Acceptor, Listener, RustlsCertificate, RustlsConfig};
 use serde_json::{Value, json};
 use sqlx::Row;

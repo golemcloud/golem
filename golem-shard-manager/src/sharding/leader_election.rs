@@ -26,8 +26,8 @@ use etcd_client::{
     Client, Compare, CompareOp, LeaderKey, LeaseClient, LeaseKeepAliveStream, LeaseKeeper,
     ProclaimOptions, TxnOp, TxnOpResponse, TxnResponse,
 };
-use golem_common::retriable_error::IsRetriableError;
 use golem_service_base::clients::shard_manager_leader::LeaderAddress;
+use golem_service_support::retriable_error::IsRetriableError;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::convert::Infallible;

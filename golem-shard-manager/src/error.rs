@@ -17,7 +17,7 @@ use crate::sharding::error::ShardManagerError;
 use golem_api_grpc::proto::golem;
 use golem_api_grpc::proto::golem::shardmanager::v1::{shard_lease_error, shard_manager_error};
 use golem_common::base_model::api;
-use golem_common::metrics::api::ApiErrorDetails;
+use golem_common::model::error::ApiErrorDetails;
 use std::fmt::Debug;
 use std::fmt::Formatter;
 

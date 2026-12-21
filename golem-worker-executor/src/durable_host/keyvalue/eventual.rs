@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use golem_common::model::card::KvVerb;
+use golem_common::model::environment::EnvironmentId;
 use golem_common::model::oplog::host_functions::{
     KeyvalueEventualDelete, KeyvalueEventualExists, KeyvalueEventualGet, KeyvalueEventualSet,
 };
@@ -40,6 +41,36 @@ use crate::preview2::wasi::keyvalue::eventual::{
 };
 use crate::workerctx::WorkerCtx;
 
+fn read_bucket<Ctx: WorkerCtx>(
+    ctx: &mut DurableWorkerCtx<Ctx>,
+    bucket: &Resource<Bucket>,
+) -> anyhow::Result<(EnvironmentId, String)> {
+    let environment_id = ctx.owned_agent_id.environment_id();
+    let name = ctx
+        .as_wasi_view()
+        .table()
+        .get::<BucketEntry>(bucket)?
+        .name
+        .clone();
+    Ok((environment_id, name))
+}
+
+async fn live_read_denial<Ctx: WorkerCtx>(
+    ctx: &mut DurableWorkerCtx<Ctx>,
+    bucket: &str,
+    key: &str,
+) -> anyhow::Result<Option<String>> {
+    let target = kv_target(environment_owner(ctx), KvVerb::Read, bucket, key);
+    Ok(match target {
+        Ok(target) => ctx
+            .authorize_live_permission(&target)
+            .await?
+            .err()
+            .map(denial),
+        Err(error) => Some(denial(error)),
+    })
+}
+
 impl<Ctx: WorkerCtx> Host for DurableWorkerCtx<Ctx> {
     async fn get(
         &mut self,
@@ -55,22 +86,8 @@ impl<Ctx: WorkerCtx> Host for DurableWorkerCtx<Ctx> {
         let result = 'resp: {
             let (mut handle, environment_id, bucket) = match begun.resolve(self).await? {
                 ResolvedCall::Live(begun) => {
-                    let environment_id = self.owned_agent_id.environment_id();
-                    let bucket = self
-                        .as_wasi_view()
-                        .table()
-                        .get::<BucketEntry>(&bucket)?
-                        .name
-                        .clone();
-                    let target = kv_target(environment_owner(self), KvVerb::Read, &bucket, &key);
-                    let denied = match target {
-                        Ok(target) => self
-                            .authorize_live_permission(&target)
-                            .await?
-                            .err()
-                            .map(denial),
-                        Err(error) => Some(denial(error)),
-                    };
+                    let (environment_id, bucket) = read_bucket(self, &bucket)?;
+                    let denied = live_read_denial(self, &bucket, &key).await?;
                     let request = HostRequestKVBucketAndKey {
                         bucket: bucket.clone(),
                         key: key.clone(),
@@ -89,13 +106,7 @@ impl<Ctx: WorkerCtx> Host for DurableWorkerCtx<Ctx> {
                         CallReplayOutcome::Replayed(response) => break 'resp response,
                         CallReplayOutcome::Incomplete(live) => handle = live,
                     }
-                    let environment_id = self.owned_agent_id.environment_id();
-                    let bucket = self
-                        .as_wasi_view()
-                        .table()
-                        .get::<BucketEntry>(&bucket)?
-                        .name
-                        .clone();
+                    let (environment_id, bucket) = read_bucket(self, &bucket)?;
                     (handle, environment_id, bucket)
                 }
             };
@@ -360,22 +371,8 @@ impl<Ctx: WorkerCtx> Host for DurableWorkerCtx<Ctx> {
         let result = 'resp: {
             let (mut handle, environment_id, bucket) = match begun.resolve(self).await? {
                 ResolvedCall::Live(begun) => {
-                    let environment_id = self.owned_agent_id.environment_id();
-                    let bucket = self
-                        .as_wasi_view()
-                        .table()
-                        .get::<BucketEntry>(&bucket)?
-                        .name
-                        .clone();
-                    let target = kv_target(environment_owner(self), KvVerb::Read, &bucket, &key);
-                    let denied = match target {
-                        Ok(target) => self
-                            .authorize_live_permission(&target)
-                            .await?
-                            .err()
-                            .map(denial),
-                        Err(error) => Some(denial(error)),
-                    };
+                    let (environment_id, bucket) = read_bucket(self, &bucket)?;
+                    let denied = live_read_denial(self, &bucket, &key).await?;
                     let request = HostRequestKVBucketAndKey {
                         bucket: bucket.clone(),
                         key: key.clone(),
@@ -394,13 +391,7 @@ impl<Ctx: WorkerCtx> Host for DurableWorkerCtx<Ctx> {
                         CallReplayOutcome::Replayed(response) => break 'resp response,
                         CallReplayOutcome::Incomplete(live) => handle = live,
                     }
-                    let environment_id = self.owned_agent_id.environment_id();
-                    let bucket = self
-                        .as_wasi_view()
-                        .table()
-                        .get::<BucketEntry>(&bucket)?
-                        .name
-                        .clone();
+                    let (environment_id, bucket) = read_bucket(self, &bucket)?;
                     (handle, environment_id, bucket)
                 }
             };

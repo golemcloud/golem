@@ -228,7 +228,7 @@ jobs:
       - name: Install validation tooling
         run: |
           npm ci --ignore-scripts --prefix .github/main-validation
-          cargo binstall --no-confirm --force --locked cargo-test-r@2.2.14
+          cargo binstall --no-confirm --force --locked cargo-test-r@2.2.15
       - name: Execute same-source native APFS coverage
         env:
           MAIN_VALIDATION_REPORT_DIR: ${{ runner.temp }}/main-validation-apfs
