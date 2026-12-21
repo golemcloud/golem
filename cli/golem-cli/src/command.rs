@@ -2986,7 +2986,8 @@ pub mod invocation {
             /// It is resolved in the current environment; select another one with
             /// `--environment`.
             invocation_id: String,
-            /// The largest number of nodes in the tree, at most 1000
+            /// The largest number of nodes in the tree, at most 1000. With `--from-root`, a tool
+            /// invocation that holds a call on the path to the traced invocation does not count
             #[arg(long, default_value_t = 100, value_parser = clap::value_parser!(u32).range(1..=1000))]
             max_nodes: u32,
             /// Start the tree at the root above the invocation: the invocation that no other

@@ -186,9 +186,13 @@ enum Target {
 struct Slot {
     node: CallTreeNode,
     target: Target,
+    parent: usize,
     children: Vec<usize>,
     /// The node has a call that the full tree had no place for.
     truncated: bool,
+    /// A tool invocation that holds a call on the path to the traced invocation. It does not
+    /// count toward the node limit.
+    holds_path: bool,
 }
 
 /// A read that the server refused or did not find.
@@ -267,7 +271,7 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
 
     /// The whole call tree of `traced`: the climb follows the parent of each invocation up to the
     /// root, or to the highest invocation that it can read, and the walk down starts there. The
-    /// nodes of the path count toward `max_nodes`, and the walk down keeps room for them.
+    /// invocations of the path count toward `max_nodes`, and the walk down keeps room for them.
     pub async fn walk_from_root(&self, traced: &OwnedInvocationId) -> anyhow::Result<CallTree> {
         standalone_tool_check(traced)?;
         let mut path = vec![];
@@ -346,8 +350,10 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
         let mut slots = vec![Slot {
             node: root_node,
             target: Target::Invocation(root.clone()),
+            parent: 0,
             children: vec![],
             truncated: false,
+            holds_path: false,
         }];
         let mut queue = VecDeque::from([0]);
         while let Some(index) = queue.pop_front() {
@@ -498,10 +504,11 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
         let mut anchors = HashMap::from([(start_index, Anchor::Slot(index))]);
         // The tool invocations that did not fit in the tree, by the index of their `Start`, with
         // their owner. The tree shows one when a call on the path to the traced invocation
-        // turns out to be below it.
+        // turns out to be below it. One that it still holds when the step ends is a call that the
+        // tree omits.
         let mut held = HashMap::<u64, (Anchor, CallTreeNode)>::new();
-        // A call or a tool invocation did not fit in the tree, and the step read on, because the
-        // path has a callee that it did not place yet.
+        // A call did not fit in the tree, and the step read on, because the path has a callee
+        // that it did not place yet.
         let mut overflowed = false;
         // The trigger and schedule calls off the path whose `End` the walk has not read yet: only
         // their `End` gives the invocation that the walk reads next.
@@ -525,7 +532,7 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
         // invocation that it did not place yet: a task that the invocation left running can call
         // after the invocation settled.
         let mut ended = false;
-        loop {
+        let state = 'read: loop {
             let Ok(page) = self
                 .range_reads
                 .get_oplog(
@@ -640,12 +647,16 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
                                 ),
                                 Target::Unresolved,
                             ) else {
+                                slots[parent].truncated = true;
                                 if path.unplaced.is_empty() {
-                                    return Ok(Ok(CallTreeNodeState::Partial));
+                                    break 'read CallTreeNodeState::Partial;
                                 }
                                 overflowed = true;
                                 continue;
                             };
+                            if placed.is_some() {
+                                hold_path(slots, parent);
+                            }
                             slots[child].node.traced = placed.is_some() && placed == path.traced;
                             if start.denial.is_some() {
                                 // The host denied the call before it ran, so the callee never
@@ -679,13 +690,12 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
                                 Some(child) => {
                                     anchors.insert(entry_index, Anchor::Slot(child));
                                 }
-                                None if path.unplaced.is_empty() => {
-                                    return Ok(Ok(CallTreeNodeState::Partial));
-                                }
                                 None => {
-                                    overflowed = true;
                                     held.insert(entry_index, (owner, tool));
                                     anchors.insert(entry_index, Anchor::Held(entry_index));
+                                    if path.unplaced.is_empty() {
+                                        break 'read CallTreeNodeState::Partial;
+                                    }
                                 }
                             }
                         } else {
@@ -723,7 +733,7 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
                     _ => {}
                 }
                 if ended && !path.holds(invocation_id) {
-                    return Ok(Ok(read(unread || overflowed)));
+                    break 'read read(unread || overflowed);
                 }
             }
             let granted = match allowance {
@@ -736,18 +746,27 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
             let remaining = granted.after(&scan);
             match page.next {
                 None if scan.exhausted || awaits_settlement || ended => {
-                    return Ok(Ok(CallTreeNodeState::Partial));
+                    break 'read CallTreeNodeState::Partial;
                 }
-                None => return Ok(Ok(read(unread || overflowed))),
+                None => break 'read read(unread || overflowed),
                 Some(_) if scan.exhausted || remaining.is_spent() => {
-                    return Ok(Ok(CallTreeNodeState::Partial));
+                    break 'read CallTreeNodeState::Partial;
                 }
                 Some(next) => {
                     allowance = Some(remaining);
                     cursor = Some(next);
                 }
             }
+        };
+        if held.is_empty() {
+            return Ok(Ok(state));
         }
+        for (owner, _) in held.values() {
+            if let Anchor::Slot(parent) = owner {
+                slots[*parent].truncated = true;
+            }
+        }
+        Ok(Ok(CallTreeNodeState::Partial))
     }
 
     /// One step up: the parent of `invocation_id`, from its start entry, or from its pending entry
@@ -1095,7 +1114,17 @@ fn show_held(
     child
 }
 
-/// Adds a child to `parent`, or `None` when the tree has `limit` nodes.
+/// Marks the tool invocations at and above `parent` as holding a call on the path. A tool that
+/// the tree showed before it turned out to hold the path counted toward the limit until then.
+fn hold_path(slots: &mut [Slot], mut parent: usize) {
+    while matches!(slots[parent].target, Target::Tool) && !slots[parent].holds_path {
+        slots[parent].holds_path = true;
+        parent = slots[parent].parent;
+    }
+}
+
+/// Adds a child to `parent`, or `None` when the tree has `limit` nodes that count toward the node
+/// limit.
 fn push_child(
     slots: &mut Vec<Slot>,
     limit: usize,
@@ -1103,15 +1132,16 @@ fn push_child(
     node: CallTreeNode,
     target: Target,
 ) -> Option<usize> {
-    if slots.len() >= limit {
-        slots[parent].truncated = true;
+    if limit != usize::MAX && slots.iter().filter(|slot| !slot.holds_path).count() >= limit {
         return None;
     }
     slots.push(Slot {
         node,
         target,
+        parent,
         children: vec![],
         truncated: false,
+        holds_path: false,
     });
     let child = slots.len() - 1;
     slots[parent].children.push(child);
