@@ -1013,8 +1013,9 @@ impl HeldResourcesFixture {
         result.into_typed::<T>()
     }
 
-    /// Waits until the runtime image after the last finished invocation is confirmed, and gives
-    /// its index. A start restores only a confirmed image.
+    /// Waits until the runtime image after the last finished invocation is usable, and gives its
+    /// index. A start restores only a usable image: one whose filesystem snapshot is confirmed,
+    /// or one without a filesystem snapshot.
     async fn image_after_last_invocation(&self) -> anyhow::Result<OplogIndex> {
         let oplog = self
             .executor
@@ -1027,16 +1028,23 @@ impl HeldResourcesFixture {
                         matches!(entry.entry, PublicOplogEntry::AgentInvocationFinished(_))
                             .then_some(entry.oplog_index)
                     });
-                    let image = image_records(oplog).last().map(|(index, _)| *index);
+                    let image = oplog.iter().rev().find_map(|entry| match &entry.entry {
+                        PublicOplogEntry::Snapshot(params) => {
+                            Some((entry.oplog_index, params.filesystem_snapshot.is_some()))
+                        }
+                        _ => None,
+                    });
                     let confirmed = oplog.iter().rev().find_map(|entry| {
                         matches!(entry.entry, PublicOplogEntry::SnapshotConfirmed(_))
                             .then_some(entry.oplog_index)
                     });
-                    matches!(
-                        (finished, image, confirmed),
-                        (Some(finished), Some(image), Some(confirmed))
-                            if image > finished && confirmed > image
-                    )
+                    // A record without a filesystem snapshot needs no confirmation.
+                    match (finished, image) {
+                        (Some(finished), Some((image, named))) if image > finished => {
+                            !named || confirmed.is_some_and(|confirmed| confirmed > image)
+                        }
+                        _ => false,
+                    }
                 },
             )
             .await?;
@@ -1061,9 +1069,10 @@ impl HeldResourcesFixture {
 }
 
 /// An agent that keeps WASI resources restarts from its runtime image, and the restored resources
-/// behave as replay leaves them: the file stream reads on from its offset, the directory listing
-/// gives only its unread entry, the clock pollable is not due yet, and the TCP connection is lost,
-/// so its first write fails with `connection-reset`.
+/// behave as replay leaves them: the file stream reads on from its offset, the sorted directory
+/// listing gives only its unread entry, the clock pollable is not due yet while the others are
+/// ready, and the TCP connection is lost without a new connection to the peer, so its first
+/// write fails with `connection-reset`.
 #[test]
 #[timeout("120s")]
 #[tracing::instrument]
@@ -1086,7 +1095,6 @@ async fn restores_the_wasi_resources(
     store: &TestFilesystemSnapshotStore,
 ) -> anyhow::Result<()> {
     let tcp_peer = TcpPeer::start(false).await?;
-    let resetting_peer = TcpPeer::start(true).await?;
     let mut fixture =
         HeldResourcesFixture::start(deps, last_unique_id, host_api_tests, store, "wasi-restart")
             .await?;
@@ -1095,17 +1103,20 @@ async fn restores_the_wasi_resources(
             "hold_files",
             data_value!("held".to_string(), "0123456789".to_string(), 3u64),
         ),
-        ("hold_tcp", data_value!(tcp_peer.port, resetting_peer.port)),
+        ("hold_tcp", data_value!(tcp_peer.port)),
         ("hold_timer", data_value!(600_000u64)),
     ] {
         let held: Result<(), String> = fixture.call(method, params).await?;
         assert_eq!(held, Ok(()), "{method}");
     }
+    assert_eq!(tcp_peer.accepted(), 1, "the agent connects once");
     let image = fixture.image_after_last_invocation().await?;
 
     let mut fixture = fixture.restart_from(image).await?;
 
-    let read: Result<String, String> = fixture.call("read_held_input", data_value!(4u64)).await?;
+    let read: Result<String, String> = fixture
+        .call("read_held_input", data_value!(0u32, 4u64))
+        .await?;
     assert_eq!(
         read,
         Ok("3456".to_string()),
@@ -1113,37 +1124,102 @@ async fn restores_the_wasi_resources(
     );
     let entries: Result<Vec<String>, String> =
         fixture.call("read_held_entries", data_value!()).await?;
-    let entries = entries.map_err(anyhow::Error::msg)?;
     assert_eq!(
-        entries.len(),
-        1,
-        "the listing gives only its unread entry: {entries:?}"
-    );
-    assert!(
-        ["data.txt", "other.txt"].contains(&entries[0].as_str()),
-        "the unread entry is one of the directory's files: {entries:?}"
+        entries,
+        Ok(vec!["other.txt".to_string()]),
+        "the sorted listing gave data.txt before the image, and gives only other.txt"
     );
     let ready: Vec<bool> = fixture.call("held_pollables_ready", data_value!()).await?;
     assert_eq!(
-        ready.first(),
-        Some(&true),
-        "the pollable of the file stream is ready"
-    );
-    assert_eq!(
-        ready.last(),
-        Some(&false),
-        "the clock pollable is due in ten minutes, not now"
+        ready,
+        vec![true, true, true, true, false],
+        "the pollables of the file stream, of the lost TCP streams and of the socket are ready, \
+         and the clock pollable is due in ten minutes"
     );
     let written: Result<(), String> = fixture
-        .call("write_held_output", data_value!("x".to_string()))
+        .call("write_held_output", data_value!(1u32, "x".to_string()))
         .await?;
-    let error = written.expect_err("the restored TCP connection is lost");
     assert_eq!(
-        error, "connection reset",
+        written,
+        Err("connection reset".to_string()),
         "the first write of a lost connection fails with connection-reset"
     );
-    fixture
-        .executor
-        .check_oplog_is_queryable(&fixture.worker_id)
-        .await
+    assert_eq!(
+        tcp_peer.accepted(),
+        1,
+        "the restore does not connect to the peer again"
+    );
+    assert_settled(&fixture.executor, &fixture.worker_id).await
+}
+
+/// The lost TCP streams of a restored agent fail their first operation with `connection-reset`.
+/// An image taken after that failure restores streams that already failed, so a second restart
+/// gives `closed` to both directions, as a full replay of the failures does.
+#[test]
+#[timeout("120s")]
+#[tracing::instrument]
+async fn a_second_restart_restores_tcp_streams_that_already_failed(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    with_snapshot_store(|store| async move {
+        restores_failed_tcp_streams(last_unique_id, deps, host_api_tests, &store).await
+    })
+    .await
+}
+
+async fn restores_failed_tcp_streams(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    host_api_tests: &PrecompiledComponent,
+    store: &TestFilesystemSnapshotStore,
+) -> anyhow::Result<()> {
+    let tcp_peer = TcpPeer::start(false).await?;
+    let mut fixture =
+        HeldResourcesFixture::start(deps, last_unique_id, host_api_tests, store, "tcp-twice")
+            .await?;
+    let held: Result<(), String> = fixture.call("hold_tcp", data_value!(tcp_peer.port)).await?;
+    assert_eq!(held, Ok(()));
+    let image = fixture.image_after_last_invocation().await?;
+    let mut fixture = fixture.restart_from(image).await?;
+
+    let read: Result<String, String> = fixture
+        .call("read_held_input", data_value!(0u32, 1u64))
+        .await?;
+    assert_eq!(
+        read,
+        Err("connection reset".to_string()),
+        "the first read of a lost connection fails with connection-reset"
+    );
+    let written: Result<(), String> = fixture
+        .call("write_held_output", data_value!(0u32, "x".to_string()))
+        .await?;
+    assert_eq!(
+        written,
+        Err("connection reset".to_string()),
+        "the first write of a lost connection fails with connection-reset"
+    );
+    let image = fixture.image_after_last_invocation().await?;
+    let mut fixture = fixture.restart_from(image).await?;
+
+    let read: Result<String, String> = fixture
+        .call("read_held_input", data_value!(0u32, 1u64))
+        .await?;
+    assert_eq!(
+        read,
+        Err("closed".to_string()),
+        "the input stream failed before the image, so it is closed"
+    );
+    let written: Result<(), String> = fixture
+        .call("write_held_output", data_value!(0u32, "x".to_string()))
+        .await?;
+    assert_eq!(
+        written,
+        Err("closed".to_string()),
+        "the output stream failed before the image, so it is closed"
+    );
+    assert_eq!(tcp_peer.accepted(), 1, "no restore connects to the peer");
+    assert_settled(&fixture.executor, &fixture.worker_id).await
 }
