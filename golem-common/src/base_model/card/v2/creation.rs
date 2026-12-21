@@ -15,6 +15,7 @@
 //! Creation cards. A creation card is not stored: the owner of the created entity keeps one
 //! creation record per issuance with the entity, and the card is rebuilt from that record alone.
 
+use super::containment::whole_milliseconds;
 use super::{
     Bound, Card, CardId, Condition, CreationRecord, EntityRef, Grant, InvocationRef, Support,
 };
@@ -80,7 +81,10 @@ impl CreationRecord {
     /// A grantor presented through a token also gives the token's expiry as a time bound and
     /// its source networks as one more condition. A session-bound token is refused, because a
     /// card cannot keep a session. A confined record must name its invocation as
-    /// `creating_instance`, because no other holder can use the card.
+    /// `creating_instance`, or have neither a creator nor a creating instance: an anonymous
+    /// creation, whose token presents the card until the invocation ends. Every other holder
+    /// could never use the card. Each time bound has whole milliseconds, the precision that the
+    /// stores keep, so the stored record gives back the card that this call returns.
     ///
     /// An empty `grantors` is an issuance that needs no grant, such as creating one's own
     /// promise; it carries the token permission. Admission and the freshness of the grantors
@@ -128,10 +132,10 @@ impl CreationRecord {
                 }
             }
         }
-        if confinement
-            .as_ref()
-            .is_some_and(|confined| request.creating_instance.as_ref() != Some(confined))
-        {
+        let anonymous = request.creator.is_none() && request.creating_instance.is_none();
+        if confinement.as_ref().is_some_and(|confined| {
+            !anonymous && request.creating_instance.as_ref() != Some(confined)
+        }) {
             return Err(CreationError::IncompatibleConfinement);
         }
         if request
@@ -155,6 +159,14 @@ impl CreationRecord {
         if bounds.contains(&Bound::SelfBound) {
             return Err(CreationError::UnresolvedSelfBound);
         }
+        let mut rounded = Vec::new();
+        push_new(
+            &mut rounded,
+            bounds.into_iter().map(|bound| match bound {
+                Bound::Time(end) => Bound::Time(whole_milliseconds(end)),
+                other => other,
+            }),
+        );
         Ok(Self {
             entity: request.entity,
             issuance: request.issuance,
@@ -162,7 +174,7 @@ impl CreationRecord {
             creating_instance: request.creating_instance,
             grants: request.grants,
             except: request.except,
-            bounds,
+            bounds: rounded,
             conditions,
             token_permission: grantors.iter().all(|support| support.card.token_permission),
             confinement,
@@ -199,21 +211,24 @@ pub trait CreationRecordStore: Send + Sync {
     /// [`CreationStoreError::DuplicateIssuance`].
     async fn insert(&self, record: &CreationRecord) -> Result<(), CreationStoreError>;
 
-    /// The record of the issuance, or `None` when the entity has no such issuance.
+    /// The record of the issuance, or `None` when the entity has no such issuance. A stored
+    /// record that names another entity or issuance is [`CreationStoreError::InvalidRecord`].
     async fn get(
         &self,
         entity: &EntityRef,
         issuance: u32,
     ) -> Result<Option<CreationRecord>, CreationStoreError>;
 
-    /// Every record of the entity, the revoked ones included.
+    /// Every record of the entity, the revoked ones included. A stored record that names another
+    /// entity is [`CreationStoreError::InvalidRecord`].
     async fn for_entity(
         &self,
         entity: &EntityRef,
     ) -> Result<Vec<CreationRecord>, CreationStoreError>;
 
     /// Writes the tombstone of one issuance. Returns `true` when this call wrote it and `false`
-    /// when the issuance was already revoked, whose first time stays.
+    /// when the issuance was already revoked, whose first time stays. An issuance that the
+    /// entity does not have is [`CreationStoreError::UnknownIssuance`].
     async fn revoke(
         &self,
         entity: &EntityRef,

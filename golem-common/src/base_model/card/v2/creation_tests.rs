@@ -234,6 +234,7 @@ fn issuance_keeps_all_grants_and_every_grantor_restriction() {
                 agent_id: agent(),
                 fingerprint: AgentFingerprint(Uuid::from_u128(37)),
             },
+            Bound::Invocation(agent_invocation(41)),
         ],
         vec![networks("192.0.2.0/24")],
         true,
@@ -261,6 +262,7 @@ fn issuance_keeps_all_grants_and_every_grantor_restriction() {
         vec![
             x.bounds[0].clone(),
             x.bounds[1].clone(),
+            x.bounds[2].clone(),
             y.bounds[0].clone()
         ]
     );
@@ -299,8 +301,14 @@ fn creation_token_permission_requires_every_grantor() {
 #[test]
 fn creation_card_is_a_root_rebuilt_from_its_record() {
     let x = source(1, vec![], vec![], true);
-    let record = CreationRecord::issue(request(4, &["summary"]), &supports(&[x]), now()).unwrap();
+    let mut issuance = request(4, &["summary"]);
+    issuance.expires_in = Some(Duration::from_secs(60));
+    // The clock has digits below a millisecond, which the stores do not keep.
+    let record =
+        CreationRecord::issue(issuance, &supports(&[x]), at("2026-12-16T10:00:00.000500Z"))
+            .unwrap();
     let card = record.card();
+    assert_eq!(card.bounds, vec![Bound::Time(at("2026-12-16T10:01:00Z"))]);
     assert_eq!(
         card.id,
         CardId::Creation {
@@ -338,7 +346,19 @@ fn creation_keeps_the_confinement_of_its_grantors() {
     assert_eq!(record.creating_instance, Some(confined_to.clone()));
     assert_eq!(record.card().confinement, record.confinement);
 
-    // No other holder can use a confined card, so the record must name the invocation.
+    // An anonymous creation has no holder: its token presents the card until the invocation
+    // ends.
+    let mut anonymous = held_by(None);
+    anonymous.creator = None;
+    let record = CreationRecord::issue(
+        anonymous,
+        &supports(&[free.clone(), confined.clone()]),
+        now(),
+    )
+    .unwrap();
+    assert_eq!(record.confinement, Some(confined_to.clone()));
+
+    // A signed-in creator outside the invocation, or another invocation, could never use it.
     for holder in [None, Some(agent_invocation(41))] {
         assert_eq!(
             CreationRecord::issue(
@@ -426,6 +446,8 @@ async fn creation_restrictions_are_checked_before_the_record_is_stored() {
     confined.confinement = Some(agent_invocation(41));
     let mut elsewhere = source(5, vec![], vec![], true);
     elsewhere.confinement = Some(agent_invocation(42));
+    let mut self_bound = request(1, &["summary"]);
+    self_bound.bounds = vec![Bound::SelfBound];
     let mut too_long = request(1, &["summary"]);
     too_long.expires_in = Some(Duration::MAX);
     let mut no_network = request(1, &["summary"]);
@@ -452,6 +474,7 @@ async fn creation_restrictions_are_checked_before_the_record_is_stored() {
             vec![confined, elsewhere],
             CreationError::IncompatibleConfinement,
         ),
+        (self_bound, vec![], CreationError::UnresolvedSelfBound),
         (too_long, vec![], CreationError::LifetimeOutOfRange),
         (no_network, vec![], CreationError::EmptySourceNetworks),
     ];
