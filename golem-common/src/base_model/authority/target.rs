@@ -46,7 +46,6 @@ pub enum Target {
     Application(ApplicationTarget),
     Environment(EnvironmentTarget),
     Component(ComponentTarget),
-    AgentType(AgentTypeTarget),
 }
 
 /// The kind of a [`Target`], without its value.
@@ -65,7 +64,6 @@ pub enum TargetKind {
     Application,
     Environment,
     Component,
-    AgentType,
 }
 
 impl Target {
@@ -84,7 +82,6 @@ impl Target {
             Target::Application(_) => TargetKind::Application,
             Target::Environment(_) => TargetKind::Environment,
             Target::Component(_) => TargetKind::Component,
-            Target::AgentType(_) => TargetKind::AgentType,
         }
     }
 
@@ -103,8 +100,7 @@ impl Target {
             | Target::Account(_)
             | Target::Application(_)
             | Target::Environment(_)
-            | Target::Component(_)
-            | Target::AgentType(_) => None,
+            | Target::Component(_) => None,
         }
     }
 }
@@ -166,8 +162,7 @@ impl TargetKind {
             | TargetKind::Account
             | TargetKind::Application
             | TargetKind::Environment
-            | TargetKind::Component
-            | TargetKind::AgentType => None,
+            | TargetKind::Component => None,
         }
     }
 }
@@ -317,14 +312,4 @@ pub struct EnvironmentTarget {
 pub struct ComponentTarget {
     pub environment: EnvironmentTarget,
     pub component_name: ComponentName,
-}
-
-/// Every agent of one agent type in an environment, for a type-wide part that names no agent.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[cfg_attr(feature = "full", derive(desert_rust::BinaryCodec))]
-#[cfg_attr(feature = "full", desert(evolution()))]
-#[serde(rename_all = "camelCase")]
-pub struct AgentTypeTarget {
-    pub environment: EnvironmentTarget,
-    pub agent_type: AgentTypeName,
 }

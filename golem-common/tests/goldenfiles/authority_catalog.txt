@@ -180,7 +180,6 @@ list-deployed-agent-types: environment : view-agent-types [none] @ environment
 view-deployed-tool: environment : view-tools [name] @ environment
 list-deployed-tools: environment : view-tools [none] @ environment
 list-deployed-tool-middlewares: environment : view-tools [none] @ environment
-view-agent-type: agent : view [none] @ agent-type
 view-component: component : view [none] @ component
 view-component-revision: component : view [revision] @ component
 create-component: component : create [none] @ component

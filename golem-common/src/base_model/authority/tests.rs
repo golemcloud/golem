@@ -769,26 +769,20 @@ fn a_listing_of_every_resource_decides_each_row_on_its_own_resource() {
 }
 
 #[test]
-fn component_and_agent_type_targets_name_their_environment_and_round_trip() {
+fn component_targets_name_their_environment_and_round_trip() {
     let environment = EnvironmentTarget {
         account_id: AccountId(Uuid::from_u128(0xacc0)),
         application_id: ApplicationId(Uuid::from_u128(0xa0)),
         environment_id: EnvironmentId(Uuid::from_u128(0xe0)),
     };
     let component = Target::Component(ComponentTarget {
-        environment: environment.clone(),
+        environment,
         component_name: crate::base_model::component::ComponentName("shop".to_string()),
     });
-    let agent_type = Target::AgentType(AgentTypeTarget {
-        environment,
-        agent_type: AgentTypeName("Cart".to_string()),
-    });
-    for target in [&component, &agent_type] {
-        assert_eq!(&round_trip_json(target), target);
-        assert_eq!(&round_trip_desert(target), target);
-        assert_eq!(target.owner_kind(), None);
-        assert_eq!(target.kind().designated_kind(), None);
-    }
+    assert_eq!(round_trip_json(&component), component);
+    assert_eq!(round_trip_desert(&component), component);
+    assert_eq!(component.owner_kind(), None);
+    assert_eq!(component.kind().designated_kind(), None);
 
     // A revision read names the revision as its resource; the component target holds no
     // revision.
@@ -806,26 +800,6 @@ fn component_and_agent_type_targets_name_their_environment_and_round_trip() {
             component.clone()
         )
         .is_err()
-    );
-    // A type-wide view names the agent type, never an agent.
-    assert!(
-        Operation::single(
-            CatalogOperation::ViewAgentType,
-            Resource::None,
-            agent_type.clone()
-        )
-        .is_ok()
-    );
-    assert!(
-        Operation::single(
-            CatalogOperation::ViewAgentType,
-            Resource::None,
-            Target::Agent(agent())
-        )
-        .is_err()
-    );
-    assert!(
-        Operation::single(CatalogOperation::ViewComponent, Resource::None, agent_type).is_err()
     );
 }
 

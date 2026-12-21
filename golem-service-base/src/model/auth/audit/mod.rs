@@ -420,7 +420,6 @@ pub fn audited_when_allowed(operation: CatalogOperation) -> bool {
         | ViewDeployedTool
         | ListDeployedTools
         | ListDeployedToolMiddlewares
-        | ViewAgentType
         | ViewComponent
         | ViewComponentRevision
         | CreateComponent
@@ -977,10 +976,6 @@ impl From<&Target> for AuditTarget {
                 &component.environment,
                 AuditTarget::new(TargetKind::Component, component.component_name.to_string()),
             ),
-            Target::AgentType(agent_type) => Self::in_environment(
-                &agent_type.environment,
-                AuditTarget::new(TargetKind::AgentType, agent_type.agent_type.to_string()),
-            ),
         }
     }
 }
@@ -1000,6 +995,5 @@ fn target_kind_label(kind: TargetKind) -> &'static str {
         TargetKind::Application => "application",
         TargetKind::Environment => "environment",
         TargetKind::Component => "component",
-        TargetKind::AgentType => "agent-type",
     }
 }

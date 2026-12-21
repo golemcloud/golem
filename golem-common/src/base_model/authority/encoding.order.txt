@@ -186,7 +186,6 @@ list-deployed-agent-types
 view-deployed-tool
 list-deployed-tools
 list-deployed-tool-middlewares
-view-agent-type
 view-component
 view-component-revision
 create-component

@@ -658,8 +658,6 @@ catalog! {
     ListDeployedToolMiddlewares("list-deployed-tool-middlewares") => [
         (Verb::Environment(EnvironmentVerb::ViewTools), None, [Environment]),
     ],
-    /// Looking up an agent type by name: `view` on every agent of the type.
-    ViewAgentType("view-agent-type") => [(Verb::Agent(AgentVerb::View), None, [AgentType])],
     ViewComponent("view-component") => [(Verb::Component(ComponentVerb::View), None, [Component])],
     /// One revision of a component; the resource is the revision.
     ViewComponentRevision("view-component-revision") => [
