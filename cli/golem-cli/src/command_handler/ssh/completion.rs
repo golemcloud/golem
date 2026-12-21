@@ -77,6 +77,9 @@ pub struct Candidate {
 #[derive(Clone)]
 pub struct Completions {
     view: Arc<Mutex<View>>,
+    /// Held while the command names are fetched, so that a second caller waits for that answer
+    /// instead of sending the script again.
+    loading: Arc<Mutex<()>>,
     fetch: Arc<dyn Fetch>,
 }
 
@@ -88,6 +91,7 @@ impl Completions {
         };
         Self {
             view: Arc::new(Mutex::new(view)),
+            loading: Arc::default(),
             fetch,
         }
     }
@@ -113,8 +117,13 @@ impl Completions {
         self.view().commands.clone()
     }
 
-    /// Fetches the agent's command names once.
+    /// Fetches the agent's command names once. A caller that comes while they are fetched waits
+    /// for that answer, and fetches them again only when there was none.
     pub fn load_commands(&self) -> Option<Arc<BTreeSet<String>>> {
+        if let Some(commands) = self.commands() {
+            return Some(commands);
+        }
+        let _loading = self.loading.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(commands) = self.commands() {
             return Some(commands);
         }
@@ -253,7 +262,10 @@ pub fn escape_word(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{COMMANDS_SCRIPT, Completions, Fetch, Kind, escape_word, listing_script};
-    use std::sync::{Arc, Mutex};
+    use std::collections::BTreeSet;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex, mpsc};
+    use std::time::Duration;
     use test_r::test;
 
     /// Answers scripts from a table and records every call.
@@ -318,6 +330,53 @@ mod tests {
         );
         let replaced = &completions.complete("ls | l", 6)[0];
         assert_eq!((replaced.start, replaced.end), (5, 6));
+    }
+
+    #[test]
+    fn a_caller_waits_for_the_command_names_already_being_fetched() {
+        /// Holds its first answer until it is let go.
+        struct Held {
+            calls: AtomicUsize,
+            entered: Mutex<mpsc::Sender<()>>,
+            go: Mutex<mpsc::Receiver<()>>,
+        }
+
+        impl Fetch for Held {
+            fn run(&self, _cwd: &str, _script: &str) -> Option<String> {
+                if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    self.entered.lock().unwrap().send(()).unwrap();
+                    self.go.lock().unwrap().recv().unwrap();
+                }
+                Some("grep\nls\n".to_string())
+            }
+        }
+
+        let (entered, first_entered) = mpsc::channel();
+        let (go, held) = mpsc::channel();
+        let agent = Arc::new(Held {
+            calls: AtomicUsize::new(0),
+            entered: Mutex::new(entered),
+            go: Mutex::new(held),
+        });
+        let completions = Completions::new(agent.clone(), "");
+        let load = || {
+            let completions = completions.clone();
+            std::thread::spawn(move || completions.load_commands())
+        };
+        let first = load();
+        first_entered.recv().unwrap();
+        let second = load();
+        // Time for the second caller to send the script itself, if it would.
+        std::thread::sleep(Duration::from_millis(200));
+        go.send(()).unwrap();
+
+        let commands = Some(Arc::new(BTreeSet::from([
+            "grep".to_string(),
+            "ls".to_string(),
+        ])));
+        assert_eq!(first.join().unwrap(), commands);
+        assert_eq!(second.join().unwrap(), commands);
+        assert_eq!(agent.calls.load(Ordering::SeqCst), 1);
     }
 
     #[test]
