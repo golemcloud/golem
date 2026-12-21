@@ -2329,6 +2329,7 @@ async fn evicted_withdrawal(
                 timestamp: Timestamp::now_utc(),
                 invocation_id: key,
                 requester: None,
+                removal_reason: None,
             }
         })
         .await
@@ -2342,6 +2343,7 @@ async fn evicted_withdrawal(
                         timestamp: Timestamp::now_utc(),
                         invocation_id: InvocationId(uuid::Uuid::from_u128(n)),
                         requester: None,
+                        removal_reason: None,
                     })
                     .await
                     .unwrap();
@@ -2354,6 +2356,7 @@ async fn evicted_withdrawal(
             timestamp: Timestamp::now_utc(),
             invocation_id: key,
             requester: None,
+            removal_reason: None,
         })
         .await
         .unwrap();
@@ -2466,6 +2469,7 @@ async fn a_lookup_reads_the_older_result_of_a_withdrawal_only_while_the_index_is
             timestamp: Timestamp::now_utc(),
             invocation_id: key,
             requester: None,
+            removal_reason: None,
         })
         .await
         .unwrap();
@@ -3071,6 +3075,7 @@ async fn an_indexed_retry_marker_newer_than_the_status_stays_pending() {
                 timestamp: Timestamp::now_utc(),
                 invocation_id: InvocationId(uuid::Uuid::from_u128(n)),
                 requester: None,
+                removal_reason: None,
             })
             .await
             .unwrap();

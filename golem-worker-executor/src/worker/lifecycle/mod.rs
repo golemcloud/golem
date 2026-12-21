@@ -1531,7 +1531,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                     continue;
                 }
                 // The pair of a request that never started, as a rejection records it.
-                self.add_to_oplog(OplogEntry::cancel_pending_invocation(*key, None))
+                self.add_to_oplog(OplogEntry::cancel_pending_invocation(*key, None, None))
                     .await?;
                 self.add_and_commit_oplog_internal(
                     &instance,
@@ -1598,13 +1598,14 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             self.add_to_oplog(OplogEntry::cancel_pending_invocation(
                 initialization_key,
                 requester.clone(),
+                None,
             ))
             .await?;
             withdrawn.push(initialization_key);
         }
         self.add_and_commit_oplog_internal(
             instance_guard,
-            OplogEntry::cancel_pending_invocation(idempotency_key, requester),
+            OplogEntry::cancel_pending_invocation(idempotency_key, requester, None),
             Some(WorkerCommand::WorkAvailable),
         )
         .await?;
@@ -1866,6 +1867,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             );
             let retained_status = AgentStatusRecord {
                 invocation_results: self.config().invocation_results.membership(),
+                finished_targets: self.config().invocation_results.finished_targets(),
                 ..Default::default()
             };
             // The entries come from storage, where an external payload keeps no decoded value.
@@ -1960,7 +1962,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                             .is_some_and(|session| session.prepared.is_some())
                     {
                         entries.push(DurableStreamOplogRecord::InlineEntry(
-                            OplogEntry::cancel_pending_invocation(*key, None),
+                            OplogEntry::cancel_pending_invocation(*key, None, None),
                         ));
                         cut_cancelled.push(*key);
                     }
