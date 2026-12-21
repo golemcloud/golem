@@ -86,6 +86,14 @@ impl ReservePublication {
         }
         self.entry.lock().unwrap().lease = LeaseInterestHandle::Live(self.interest);
     }
+
+    /// Gives up a reserve whose persistence is unknown: the grant stays charged to the lease,
+    /// and the token keeps its previous interest.
+    fn forfeit(self) {
+        if let Some(grant) = self.grant {
+            grant.disarm();
+        }
+    }
 }
 
 async fn prepare_reserve_publication(
@@ -309,6 +317,7 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostWithStore<U> for HasSelf<DurableWork
                             worker.retire_if_shard_lost(&error);
                             std::future::ready(())
                         },
+                        ReservePublication::forfeit,
                     )
                     .await?
             } else {
@@ -1029,6 +1038,8 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostReservationWithStore<U>
                         worker.retire_if_shard_lost(&error);
                         std::future::ready(())
                     },
+                    // Dropping the settlement leaves capacity and credit unchanged.
+                    drop,
                 )
                 .await?;
             (response, delivery)

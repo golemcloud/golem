@@ -3025,3 +3025,64 @@ fn undelivered_discarded_completion_direct_divergence_error() {
         other => panic!("expected UnexpectedOplogEntry, got {other:?}"),
     }
 }
+
+#[test]
+async fn an_effect_whose_terminal_cannot_be_resolved_is_forfeited() {
+    /// An effect that a persisted terminal may already have assigned. Dropping it would refund it.
+    struct Effect;
+
+    let worker = Arc::new(());
+    let tasks = crate::worker::tasks::WorkerTasks::default().for_worker(worker.clone());
+    let recordings = crate::worker::tasks::RuntimeAppendTasks::default();
+    let published = Arc::new(AtomicUsize::new(0));
+    let (forfeited_tx, forfeited_rx) = oneshot::channel();
+    let (handoff, terminal) = prepare_access_terminal_effect_with_recovery(
+        &tasks,
+        recordings.register().unwrap(),
+        async { Ok(()) },
+        {
+            let published = published.clone();
+            move |_: Effect, _| {
+                published.fetch_add(1, Ordering::AcqRel);
+            }
+        },
+        |_| async {},
+        Some(TerminalEffectRecovery {
+            resolve: Box::pin(async { Err("the stored history is unreadable".to_string()) }),
+            forfeit: Box::new(move |effect: Effect| {
+                let _ = forfeited_tx.send(effect);
+            }),
+        }),
+    )
+    .unwrap();
+    assert!(
+        handoff
+            .send((
+                Effect,
+                Box::pin(async {
+                    Err(crate::services::oplog::OplogError::Payload(
+                        "the End acknowledgement failed".to_string(),
+                    ))
+                }),
+            ))
+            .is_ok()
+    );
+
+    let OrderedAppend::Receipt(completed) = terminal else {
+        panic!("a terminal effect completes through its receipt");
+    };
+    assert!(
+        completed.await.unwrap().is_err(),
+        "the call fails with the persistence error"
+    );
+    tokio::time::timeout(Duration::from_secs(5), forfeited_rx)
+        .await
+        .expect("the coordinator settles the effect")
+        .expect("an unresolved terminal hands the effect to forfeit instead of dropping it");
+    assert_eq!(
+        published.load(Ordering::Acquire),
+        0,
+        "an unresolved terminal does not publish the effect"
+    );
+    recordings.seal_and_wait().await;
+}

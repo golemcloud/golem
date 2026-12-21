@@ -99,10 +99,13 @@ impl EffectPersistenceRecovery {
                         if index == self.start && stored != self.expected_start {
                             return Err(EffectRecoveryError::Conflict("local-effect recovery found a different Start"));
                         }
+                        // A different terminal, such as one that a later shard owner wrote while
+                        // repairing the call, means that this coordinator's End did not persist.
                         if is_terminal
-                            && (stored != expected_end || terminal.replace(index).is_some())
+                            && stored == expected_end
+                            && terminal.replace(index).is_some()
                         {
-                            return Err(EffectRecoveryError::Conflict("local-effect recovery found a conflicting terminal"));
+                            return Err(EffectRecoveryError::Conflict("local-effect recovery found its terminal twice"));
                         }
                     }
                     if count == u64::from(horizon) - u64::from(cursor) + 1 {
@@ -484,7 +487,7 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
         EF: Future<Output = ()> + Send + 'static,
     {
         match self
-            .persist_prepared_effect(prepared, response, accept, publish, failed)
+            .persist_prepared_effect(prepared, response, accept, publish, failed, None)
             .await?
         {
             Ok((mut call, response, mut guard)) => {
@@ -501,6 +504,8 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
     /// Run lock-owning preparation through publication independently of Store polling. A
     /// synchronous import may keep the Store while awaiting one of those locks. Guest drop
     /// cancels preparation; an accepted terminal remains owned by its existing coordinator.
+    /// `forfeit` takes the effect when its persistence cannot be resolved (see
+    /// [`TerminalEffectRecovery`]): it must neither publish nor refund it.
     pub(crate) async fn complete_owned_effect<Ctx, R, X, W, F, E, EF>(
         mut self,
         access: &mut impl DurableContext<Ctx>,
@@ -508,6 +513,7 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
         prepare: W,
         publish: F,
         failed: E,
+        forfeit: impl FnOnce(R) + Send + 'static,
     ) -> anyhow::Result<(Pair::Resp, CompletionDelivery, X)>
     where
         Ctx: WorkerCtx,
@@ -553,6 +559,7 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
                                 },
                                 publish,
                                 failed,
+                                Some(Box::new(forfeit)),
                             )
                             .await?;
                         match result {
@@ -600,6 +607,7 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
         accept: A,
         publish: F,
         failed: E,
+        forfeit: Option<Box<dyn FnOnce(R) + Send>>,
     ) -> Result<
         Result<(Self, Pair::Resp, AccessTerminalGuard<P>), (Self, Pair::Resp)>,
         TerminalCallError,
@@ -648,7 +656,10 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
         let commits = *self.retry.function_type() == DurableFunctionType::WriteRemote;
         let recovery = recovery.map(|recovery| {
             use futures::FutureExt;
-            recovery.resolve(oplog.clone(), end.clone()).boxed()
+            TerminalEffectRecovery {
+                resolve: recovery.resolve(oplog.clone(), end.clone()).boxed(),
+                forfeit: forfeit.unwrap_or_else(|| Box::new(drop)),
+            }
         });
         let coordinator = prepare_access_terminal_effect_with_recovery(
             &tasks,

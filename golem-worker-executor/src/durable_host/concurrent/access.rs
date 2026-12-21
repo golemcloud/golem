@@ -55,13 +55,22 @@ where
     prepare_access_terminal_effect_with_recovery(tasks, recording, commit, publish, failed, None)
 }
 
+/// How a coordinator resolves a terminal whose persistence acknowledgement failed: `resolve`
+/// reads the stored history and returns the index of the persisted terminal, `None` when it did
+/// not persist, or an error when the history cannot answer. On that error the coordinator hands
+/// the effect to `forfeit`, which must neither publish nor refund it.
+pub(super) struct TerminalEffectRecovery<R> {
+    pub(super) resolve: futures::future::BoxFuture<'static, Result<Option<OplogIndex>, String>>,
+    pub(super) forfeit: Box<dyn FnOnce(R) + Send>,
+}
+
 pub(super) fn prepare_access_terminal_effect_with_recovery<R, C, F, E, EF>(
     tasks: &crate::worker::tasks::WorkerTasks,
     recording: tokio_util::task::task_tracker::TaskTrackerToken,
     commit: C,
     publish: F,
     failed: E,
-    recovery: Option<futures::future::BoxFuture<'static, Result<Option<OplogIndex>, String>>>,
+    recovery: Option<TerminalEffectRecovery<R>>,
 ) -> Result<TerminalEffectHandoff<R>, WorkerExecutorError>
 where
     R: Send + 'static,
@@ -99,21 +108,21 @@ where
                         cleanup.await;
                         return;
                     };
+                    // The call already fails with the persistence error, so only this worker's
+                    // invocation stops; its reconstruction reads the history that storage kept.
                     let _ = complete.send(Err(error));
-                    let persisted = match recovery.await {
-                        Ok(persisted) => persisted,
+                    match recovery.resolve.await {
+                        Ok(Some(index)) => publish(reservation, index),
+                        Ok(None) => drop(reservation),
                         Err(error) => {
-                            // An indeterminate quota grant must not unwind and refund capacity
-                            // that a persisted End already assigned. Match storage's fail-stop
-                            // contract even in a test binary compiled with unwinding enabled.
-                            eprintln!("Cannot reconcile a durable local effect: {error}");
-                            std::process::abort();
+                            // A persisted End may already have assigned the effect, so it must
+                            // neither be published nor refunded.
+                            tracing::error!(
+                                error,
+                                "cannot reconcile a durable local effect; forfeiting it"
+                            );
+                            (recovery.forfeit)(reservation);
                         }
-                    };
-                    if let Some(index) = persisted {
-                        publish(reservation, index);
-                    } else {
-                        drop(reservation);
                     }
                     cleanup.await;
                 }
