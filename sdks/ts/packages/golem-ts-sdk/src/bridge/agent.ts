@@ -278,6 +278,7 @@ export class Invocation<T> {
     try {
       output = await this.#use((raw) => withSignal(signal, () => raw.await_()));
     } catch (error) {
+      if (signal?.aborted && Object.is(error, signal.reason)) throw error;
       if (this.decodeFailure) {
         const rpc = error as RpcError;
         const payload =

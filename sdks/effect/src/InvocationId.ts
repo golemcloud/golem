@@ -72,11 +72,13 @@ export const parse = (text: string): Effect.Effect<InvocationId, InvocationIdPar
       if (text[separator] !== "." || !uuidPattern.test(uuid))
         return fail("invalid tool invocation ID")
       return Effect.try({
-        try: () =>
-          makeInvocationId(
-            { tool: decodeURIComponent(text.slice(5, separator)) },
-            uuid.toLowerCase() as Uuid,
-          ),
+        try: () => {
+          const name = decodeURIComponent(text.slice(5, separator))
+          if (!/^[a-z]/.test(name) || /[^a-z0-9-]|--|-$/.test(name)) {
+            throw new Error("invalid tool owner")
+          }
+          return makeInvocationId({ tool: name }, uuid.toLowerCase() as Uuid)
+        },
         catch: () => new InvocationIdParseError(text, "invalid tool owner"),
       })
     }

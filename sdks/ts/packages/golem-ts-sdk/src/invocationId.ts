@@ -75,10 +75,11 @@ export class InvocationId {
     if (value.startsWith('tool:')) {
       const separator = value.length - UUID_TEXT_LENGTH - 1;
       if (value[separator] !== '.') throw new Error('Invalid tool invocation ID');
-      return new InvocationId(
-        { tool: decodeURIComponent(value.slice(5, separator)) },
-        parseUuidText(value.slice(separator + 1), 'UUID'),
-      );
+      const name = decodeURIComponent(value.slice(5, separator));
+      if (!/^[a-z]/.test(name) || /[^a-z0-9-]|--|-$/.test(name)) {
+        throw new Error('Invalid tool invocation ID: invalid tool owner');
+      }
+      return new InvocationId({ tool: name }, parseUuidText(value.slice(separator + 1), 'UUID'));
     }
     if (value.length !== 2 * UUID_TEXT_LENGTH + 1 || value[UUID_TEXT_LENGTH] !== '.') {
       throw new Error(`Invalid invocation ID: expected <agent-id>.<uuid>, got ${value}`);

@@ -21,6 +21,60 @@ const text = (value: string) =>
 const uuid = { highBits: 1n, lowBits: 2n };
 
 describe('tool invocation handles and native calls', () => {
+  it.each([new Error('detached'), { detached: true }, NaN])(
+    'preserves the original abort reason for a pending typed tool wait: %s',
+    async (reason) => {
+      takeDroppedImports();
+      const raw = {
+        id: () => ({ owner: { tag: 'tool', val: 'probe' }, id: uuid }),
+        await_: vi.fn(() => new Promise<never>(() => {})),
+        cancel: vi.fn(),
+        [Symbol.dispose]: vi.fn(),
+      };
+      vi.mocked(ToolRpc).mockImplementationOnce(function () {
+        return { trigger: async () => raw } as never;
+      });
+      const method = client(toolDefinition('probe').body((body) => body.returns(z.void()))).probe;
+      const handle = await method.trigger({});
+      const controller = new AbortController();
+      const rejected = expect(handle.awaitResult({ signal: controller.signal })).rejects.toBe(
+        reason,
+      );
+      await vi.waitFor(() => expect(raw.await_).toHaveBeenCalledOnce());
+      handle[Symbol.dispose]();
+      expect(raw[Symbol.dispose]).not.toHaveBeenCalled();
+      controller.abort(reason);
+      await rejected;
+      expect(raw.cancel).not.toHaveBeenCalled();
+      expect(raw[Symbol.dispose]).toHaveBeenCalledOnce();
+      expect(takeDroppedImports()).toBe(1);
+    },
+  );
+
+  it('preserves a remote failure when the signal aborts after the import settles', async () => {
+    const controller = new AbortController();
+    const error = { tag: 'denied', val: 'remote denial' };
+    const raw = {
+      id: () => ({ owner: { tag: 'tool', val: 'probe' }, id: uuid }),
+      await_: () => {
+        const terminal = Promise.reject(error);
+        queueMicrotask(() => queueMicrotask(() => controller.abort(new Error('too late'))));
+        return terminal;
+      },
+      [Symbol.dispose]: vi.fn(),
+    };
+    vi.mocked(ToolRpc).mockImplementationOnce(function () {
+      return { trigger: async () => raw } as never;
+    });
+    const method = client(toolDefinition('probe').body((body) => body.returns(z.void()))).probe;
+    const handle = await method.trigger({});
+    await expect(handle.awaitResult({ signal: controller.signal })).rejects.toMatchObject({
+      cause: { tag: 'rpc', error },
+    });
+    expect(controller.signal.aborted).toBe(true);
+    handle[Symbol.dispose]();
+  });
+
   it.each([
     'protocol-error',
     'denied',
@@ -199,7 +253,7 @@ describe('tool invocation handles and native calls', () => {
 
   it.each<InvocationOwner>([
     { tag: 'agent', val: { uuid } },
-    { tag: 'tool', val: 'nested.tool/name' },
+    { tag: 'tool', val: 'nested-tool-name' },
   ])('uses a host-issued $tag owner for trigger, schedule and reconstruction', async (owner) => {
     const raw = {
       id: () => ({ owner, id: uuid }),

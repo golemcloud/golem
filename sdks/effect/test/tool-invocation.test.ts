@@ -207,7 +207,7 @@ describe("accepted tool invocations", () => {
 
   it.each<Core.InvocationOwner>([
     { tag: "agent", val: { uuid } },
-    { tag: "tool", val: "nested.tool/name" },
+    { tag: "tool", val: "nested-tool-name" },
   ])("retains a host-issued $tag owner and reconstructs its handle", async (owner) => {
     const raw = {
       id: () => ({ owner, id: uuid }),

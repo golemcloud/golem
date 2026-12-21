@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"net/url"
 	"reflect"
+	"regexp"
 	"strings"
 	"time"
 
@@ -308,6 +309,8 @@ func (id InvocationID) String() string {
 	return id.AgentID.String() + "." + id.UUID.String()
 }
 
+var toolOwnerPattern = regexp.MustCompile(`^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$`)
+
 // ParseInvocationID reads the text form of hosted or standalone work.
 func ParseInvocationID(s string) (InvocationID, error) {
 	invalid := func(reason string) (InvocationID, error) {
@@ -319,8 +322,8 @@ func ParseInvocationID(s string) (InvocationID, error) {
 			return invalid("expected tool:<name>.<uuid>")
 		}
 		name, err := url.PathUnescape(s[5:separator])
-		if err != nil || name == "" {
-			return invalid("expected tool:<name>.<uuid>")
+		if err != nil || !toolOwnerPattern.MatchString(name) {
+			return invalid("invalid tool owner")
 		}
 		uuid, err := ParseUUID(s[separator+1:])
 		if err != nil {
