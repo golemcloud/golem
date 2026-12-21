@@ -27,10 +27,6 @@ pub const COMMANDS_SCRIPT: &str = "compgen -c";
 pub trait Fetch: Send + Sync {
     /// The script's stdout when it ran from `cwd` and exited 0 in time; `None` otherwise.
     fn run(&self, cwd: &str, script: &str) -> Option<String>;
-
-    /// A caller waits for the command names that another caller is fetching, instead of
-    /// running the script itself.
-    fn waits_for_commands(&self) {}
 }
 
 /// What the editor knows about the agent between commands.
@@ -85,6 +81,9 @@ pub struct Completions {
     /// instead of sending the script again.
     loading: Arc<Mutex<()>>,
     fetch: Arc<dyn Fetch>,
+    /// Called when a caller waits for the command names that another caller is fetching.
+    #[cfg(test)]
+    waiting: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl Completions {
@@ -97,6 +96,8 @@ impl Completions {
             view: Arc::new(Mutex::new(view)),
             loading: Arc::default(),
             fetch,
+            #[cfg(test)]
+            waiting: None,
         }
     }
 
@@ -131,7 +132,10 @@ impl Completions {
             Ok(loading) => loading,
             Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
             Err(TryLockError::WouldBlock) => {
-                self.fetch.waits_for_commands();
+                #[cfg(test)]
+                if let Some(waiting) = &self.waiting {
+                    waiting();
+                }
                 self.loading.lock().unwrap_or_else(PoisonError::into_inner)
             }
         };
@@ -351,8 +355,7 @@ mod tests {
             Wait,
         }
 
-        /// Reports every script it runs and every caller that waits, and holds its first
-        /// answer until it is let go.
+        /// Reports every script it runs, and holds its first answer until it is let go.
         struct Held {
             calls: AtomicUsize,
             seen: Mutex<mpsc::Sender<Seen>>,
@@ -368,20 +371,18 @@ mod tests {
                 }
                 Some("grep\nls\n".to_string())
             }
-
-            fn waits_for_commands(&self) {
-                self.seen.lock().unwrap().send(Seen::Wait).unwrap();
-            }
         }
 
         let (seen, sees) = mpsc::channel();
         let (go, held) = mpsc::channel();
+        let waits = seen.clone();
         let agent = Arc::new(Held {
             calls: AtomicUsize::new(0),
             seen: Mutex::new(seen),
             go: Mutex::new(held),
         });
-        let completions = Completions::new(agent.clone(), "");
+        let mut completions = Completions::new(agent.clone(), "");
+        completions.waiting = Some(Arc::new(move || waits.send(Seen::Wait).unwrap()));
         let load = || {
             let completions = completions.clone();
             std::thread::spawn(move || completions.load_commands())
