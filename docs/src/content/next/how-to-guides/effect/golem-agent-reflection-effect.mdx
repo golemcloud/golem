@@ -3,7 +3,7 @@
 Normal RPC is the non-reflective baseline and uses the ordinary client from a shared source
 definition. Reflection adds caller-defined static, discovered, and fully dynamic clients. Import
 `Reflection` from `@golemcloud/effect-golem`. Reflection operations are Effects and their host
-requirements flow through the agent dispatcher; compose them in `Effect.gen` rather than running
+requirements flow through the actor dispatcher; compose them in `Effect.gen` rather than running
 them as promises.
 
 ```ts
@@ -26,7 +26,7 @@ const callEcho = Effect.gen(function* () {
 ```
 
 `getAgentType` and `getAgentTypeByAgentId` return `undefined` when the type is not visible in the
-current environment. Host and malformed-schema discovery failures are typed Effect errors. Agent
+current environment. Host and malformed-schema discovery failures are typed Effect errors. Actor
 identity strings are environment-scoped: parse them with `AgentIdentity.parse` before
 identity-specific discovery or binding. Use `constructorInput` and method `input`/`output`
 `SchemaRef` values to validate, pack, unpack, or render JSON schemas. Normal reflected calls use
@@ -79,7 +79,7 @@ Effect errors preserve the boundary that failed:
 - Client definition compilation and `agentId` encode caller-owned schemas. A full client validates the declared name, constructor value, and config overrides before opening RPC. A method-only client owns only method schemas and raw typed config entries.
 - Reflected `SchemaRef` packing and invocation apply all discovered restrictions and command constraints locally. Discovery returns immutable metadata and schema snapshots.
 - The host remains authoritative for visibility, authorization, environment-scoped identity resolution, effective configuration, and the deployed input schema.
-- Awaited calls verify unit/non-unit cardinality and declared output shape. `RemoteCallError`, `ToolRuntimeError`, custom agent errors, and custom tool payloads remain tagged values in the Effect error channel.
+- Awaited calls verify unit/non-unit cardinality and declared output shape. `RemoteCallError`, `ToolRuntimeError`, custom actor errors, and custom function payloads remain tagged values in the Effect error channel.
 
 In Normal RPC and caller-defined static inputs, use `Schema.optional(...)` in a struct and omit the property. Reflected JSON accepts either an omitted `option<T>` record field or an explicit `null` as absent; re-encoding may include the field with `null`. Reflection JSON Schema does not list that field in `required`:
 
@@ -104,7 +104,7 @@ Capabilities, futures, and streams cannot be packed or unpacked as reflected JSO
 
 ## Cancellation, streams, and cleanup
 
-Agent calls are Effects: fiber interruption cancels result observation, while remote side effects may already have happened. A scheduled call returns a scoped cancel Effect. Keep the scope open until the cancellation token is no longer needed:
+Actor calls are Effects: fiber interruption cancels result observation, while remote side effects may already have happened. A scheduled call returns a scoped cancel Effect. Keep the scope open until the cancellation token is no longer needed:
 
 ```ts
 import { Effect } from "effect"
@@ -120,9 +120,9 @@ const scheduled = Effect.scoped(Effect.gen(function* () {
 }))
 ```
 
-Streams and opaque capabilities have no canonical JSON form. Use the `*Value` APIs, transfer an owned handle once, and consume returned streams inside the scope. Reflected tool `startJson`/`startValue` exposes independent `stdout`, `stderr`, `result`, `collect`, and `cancel` Effects. `collect` concurrently waits for the result and both outputs and gives the result error precedence. Scope closure releases observers and owned handles; invoke `cancel` when the remote operation itself must be cancelled.
+Streams and opaque capabilities have no canonical JSON form. Use the `*Value` APIs, transfer an owned handle once, and consume returned streams inside the scope. Reflected function `startJson`/`startValue` exposes independent `stdout`, `stderr`, `result`, `collect`, and `cancel` Effects. `collect` concurrently waits for the result and both outputs and gives the result error precedence. Scope closure releases observers and owned handles; invoke `cancel` when the remote operation itself must be cancelled.
 
-## Discovery to a fully dynamic agent
+## Discovery to a fully dynamic actor
 
 Retain the discovered method snapshot and apply it explicitly around the
 dynamic call. `dynamicClient()` does not inherit the snapshot's validation

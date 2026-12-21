@@ -1,4 +1,4 @@
-# Agent Reflection and Client Approaches (Scala)
+# Actor Reflection and Client Approaches (Scala)
 
 Golem exposes four composable client approaches:
 
@@ -25,13 +25,13 @@ val method = target.flatMap(
 )
 ```
 
-Agent type names are unique in an environment. An `AgentType` exposes its
+Actor type names are unique in an environment. An `AgentType` exposes its
 current component ID, lifecycle mode, constructor
 `SchemaRef`, and method `SchemaRef`s. `SchemaRef` validates `SchemaValue`, packs
 and unpacks canonical `zio.blocks.schema.json.Json`, and renders JSON Schema.
 An omitted option record field and an explicit `null` both decode as `None`;
 re-encoding may emit `null`, and the field is omitted from JSON Schema
-`required`. A tool command's `inputSchema` also accepts JSON that omits a
+`required`. A function command's `inputSchema` also accepts JSON that omits a
 scalar option, positional with a declared default, or flag: packing fills in the
 declared default, and `toJsonSchema` does not require the argument. Issues carry
 the JSON path of the failing value. Canonical JSON encodes `s64` and `u64` as
@@ -75,11 +75,11 @@ Fully dynamic clients never discover or validate schemas. Constructor and method
 record fields must be packed in declaration order; the runtime authoritatively
 accepts or rejects the attempt.
 
-## Discover a tool, then invoke it dynamically
+## Discover a function, then invoke it dynamically
 
 This bridge deliberately carries selected discovery values into a fully
 dynamic client. It packs and validates before the call, handles transport and
-tool errors, then explicitly validates and decodes the raw result:
+function errors, then explicitly validates and decodes the raw result:
 
 ```scala
 import golem.reflection.{DynamicToolClient, Reflection}
@@ -201,7 +201,7 @@ by that codec.
 - Use `DynamicAgentClient.ephemeral(typeName, constructorValue)`
   for a raw ephemeral invocation address.
 
-Method-only and fully dynamic agent clients do not expose lifecycle factories.
+Method-only and fully dynamic actor clients do not expose lifecycle factories.
 Packed streams and owned handles still follow the Scala SDK's transfer and
 cleanup rules.
 

@@ -1,12 +1,12 @@
 ---
 name: golem-recurring-task-effect
-description: "Implementing durable recurring, cron-like, polling, cleanup, and heartbeat tasks by self-scheduling Effect Golem agent methods. Use for periodic jobs, exponential backoff, cancelable schedules, or self-scheduling agents with @golemcloud/effect-golem."
+description: "Implementing durable recurring, cron-like, polling, cleanup, and heartbeat tasks by self-scheduling Effect Golem actor (agent) methods. Use for periodic jobs, exponential backoff, cancelable schedules, or self-scheduling actors with @golemcloud/effect-golem."
 ---
 
 # Recurring Tasks via Self-Scheduling in Effect
 
-An Effect Golem agent can schedule a future invocation of one of its own methods after each run.
-The scheduled invocation is durable and survives agent suspension or recovery; the agent does not
+An Effect Golem actor can schedule a future invocation of one of its own methods after each run.
+The scheduled invocation is durable and survives actor suspension or recovery; the actor does not
 need an in-process timer, sleeping fiber, or external cron service.
 
 ## The Scheduling API
@@ -175,16 +175,16 @@ for an unexpectedly long time.
 
 ## Operational Constraints
 
-- Agent invocations are sequential, so two methods on the same agent do not mutate recurrence
+- Actor invocations are sequential, so two methods on the same actor do not mutate recurrence
   state concurrently.
 - Keep the scheduled method idempotent because durable recovery can retry an invocation.
 - Schedule the next occurrence after the current work finishes. Scheduling first can create
   overlapping intent if the current work fails and retries.
 - Treat the scheduled datetime as a lower bound, not an exact timer. The host scheduler polls for
-  due work, and the invocation may also wait behind queued work on the same agent. Tests should
+  due work, and the invocation may also wait behind queued work on the same actor. Tests should
   poll observable state or allow scheduler latency beyond the requested delay.
 - Repeated `start` calls must not create parallel scheduling chains; check the running state first.
-- Each tick grows the durable agent's oplog. For frequent or long-running recurrences, use
+- Each tick grows the durable actor's oplog. For frequent or long-running recurrences, use
   [`golem-custom-snapshot-effect`](../golem-custom-snapshot-effect/SKILL.md) and snapshot only
   schema-serializable logical state.
 - Use Effect HTTP route metadata when a poll count or status must be observable over HTTP; the
@@ -196,8 +196,8 @@ CLI method names and values use TypeScript casing and syntax for Effect applicat
 idempotency key can identify a CLI-scheduled invocation for later cancellation:
 
 ```shell
-golem agent invoke --trigger --schedule-at 2026-03-15T10:30:00Z -i 'poll-next' \
+golem actor invoke --trigger --schedule-at 2026-03-15T10:30:00Z -i 'poll-next' \
   'PollerAgent("my-poller")' poll
 
-golem agent cancel-invocation 'PollerAgent("my-poller")' 'poll-next'
+golem actor cancel-invocation 'PollerAgent("my-poller")' 'poll-next'
 ```

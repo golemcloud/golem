@@ -1,34 +1,34 @@
 ---
 name: golem-add-agent-rust
-description: "Adding a new Rust agent to a Golem component. Use when the user asks to create, add, or define a new agent type, implement an agent trait, or add agent methods in a Rust Golem project."
+description: "Adding a new Rust actor (agent) to a Golem component. Use when the user asks to create, add, or define a new actor type, implement an actor trait, or add actor methods in a Rust Golem project."
 ---
 
-# Adding a New Agent to a Rust Golem Component
+# Adding a New Actor to a Rust Golem Component
 
 ## Overview
 
-An **agent** is a durable, stateful unit of computation in Golem. Each agent type is defined as a trait annotated with `#[agent_definition]` and implemented on a struct annotated with `#[agent_implementation]`.
+An **actor** is a durable, stateful unit of computation in Golem. Each actor type is defined as a trait annotated with `#[agent_definition]` and implemented on a struct annotated with `#[agent_implementation]`.
 
 ## Steps
 
-1. **Create the agent module** — add a new file `src/<agent_name>.rs`
-2. **Define the agent trait** — annotate with `#[agent_definition]`
-3. **Implement the agent** — annotate with `#[agent_implementation]`
+1. **Create the actor module** — add a new file `src/<agent_name>.rs`
+2. **Define the actor trait** — annotate with `#[agent_definition]`
+3. **Implement the actor** — annotate with `#[agent_implementation]`
 4. **Re-export from `lib.rs`** — add `mod <agent_name>;` and `pub use <agent_name>::*;`
 5. **Build** — run `golem build` to verify
 
-## Agent Definition
+## Actor Definition
 
 ```rust
 use golem_rust::{agent_definition, agent_implementation};
 
 #[agent_definition]
 pub trait MyAgent {
-    // Constructor parameters form the agent's identity.
-    // Two agents with the same parameters are the same agent.
+    // Constructor parameters form the actor's identity.
+    // Two actors with the same parameters are the same actor.
     fn new(name: String) -> Self;
 
-    // Agent methods — can be sync or async
+    // Actor methods — can be sync or async
     fn get_count(&self) -> u32;
     fn increment(&mut self) -> u32;
     async fn fetch_data(&self, url: String) -> String;
@@ -78,7 +78,7 @@ pub struct MyData {
 
 ## Returning Failures
 
-Agent methods should distinguish between **domain errors** (expected failure outcomes) and **uncaught errors**:
+Actor methods should distinguish between **domain errors** (expected failure outcomes) and **uncaught errors**:
 
 - **Panics** fail the invocation without retry. They do not repeat completed effects.
 - **Domain errors** that the caller should observe as a normal failure result must be expressed in the method's return type using `Result<T, E>`. The error type `E` must derive `Schema` like any other custom type.
@@ -129,9 +129,9 @@ Returning `Err(WithdrawError::...)` completes the invocation successfully — th
 
 ## Key Constraints
 
-- All agent method parameters are passed by value (no references)
+- All actor method parameters are passed by value (no references)
 - All custom types need the `Schema` derive
-- Constructor parameters form the agent identity — two agents with the same parameters are the same agent
-- Agents are created implicitly on first invocation — no separate creation step
+- Constructor parameters form the actor identity — two actors with the same parameters are the same actor
+- Actors are created implicitly on first invocation — no separate creation step
 - Invocations are processed sequentially. Async I/O and stream tasks can overlap cooperatively within one invocation; this does not provide CPU-thread parallelism.
-- **Never use `block_on`** — all agent methods run in an async context. Use `async` methods and `.await` instead of blocking on futures
+- **Never use `block_on`** — all actor methods run in an async context. Use `async` methods and `.await` instead of blocking on futures

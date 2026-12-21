@@ -1,9 +1,9 @@
 ---
 name: golem-add-mysql-scala
-description: "Using MySQL from a Scala Golem agent through golem.host.Rdbms.Mysql. Use when the user asks to connect to MySQL, run SQL, or use MySQL from Scala agent code."
+description: "Using MySQL from a Scala Golem actor (agent) through golem.host.Rdbms.Mysql. Use when the user asks to connect to MySQL, run SQL, or use MySQL from Scala actor code."
 ---
 
-# Using MySQL from a Scala Agent
+# Using MySQL from a Scala Actor
 
 The Scala SDK already wraps `golem:rdbms/mysql@1.5.0` in `golem.host.Rdbms`.
 

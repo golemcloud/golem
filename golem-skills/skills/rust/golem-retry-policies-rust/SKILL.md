@@ -1,11 +1,11 @@
 ---
 name: golem-retry-policies-rust
-description: "Configuring semantic retry policies for a Rust Golem agent. Use when the user asks about retry policies, retry strategies, exponential backoff, error handling retries, transient error recovery, retry predicates, withRetryPolicy, with_named_policy, NamedPolicy, Policy composition, jitter, countBox, timeBox, andThen, or customizing how failures are retried."
+description: "Configuring semantic retry policies for a Rust Golem actor (agent). Use when the user asks about retry policies, retry strategies, exponential backoff, error handling retries, transient error recovery, retry predicates, withRetryPolicy, with_named_policy, NamedPolicy, Policy composition, jitter, countBox, timeBox, andThen, or customizing how failures are retried."
 ---
 
 # Configuring Semantic Retry Policies (Rust)
 
-Golem provides a composable, per-environment retry policy system. Policies are evaluated against error context properties and can be defined in the application manifest, managed via CLI, or created/overridden at runtime from agent code using the SDK.
+Golem provides a composable, per-environment retry policy system. Policies are evaluated against error context properties and can be defined in the application manifest, managed via CLI, or created/overridden at runtime from actor code using the SDK.
 
 Do not predicate on `is-idempotent`; the host no longer supplies that property. The explicit
 `golem:api/host.trap` function raises a deterministic trap and is never retried, even by a catch-all policy. Host retry
@@ -116,7 +116,7 @@ Context-specific properties:
 | `error-type`            | outgoing HTTP **response** only                       |
 | `function`              | worker-to-worker RPC call                             |
 | `target-component-id`   | worker-to-worker RPC call                             |
-| `target-agent-type`     | worker-to-worker RPC call (when the agent ID parses)  |
+| `target-agent-type`     | worker-to-worker RPC call (when the actor ID parses)  |
 | `db-type`               | RDBMS operations (e.g. `postgres`, `mysql`)           |
 | `trap-type`             | guest WASM trap (`transient-error`, `unknown`, …)     |
 
@@ -167,7 +167,7 @@ http-5xx-retry:
 
 ## 2. SDK: Build and Apply Retry Policies at Runtime
 
-Use `golem_rust::retry` to construct and apply retry policies from agent code:
+Use `golem_rust::retry` to construct and apply retry policies from actor code:
 
 ```rust
 use golem_rust::retry::*;
@@ -241,7 +241,7 @@ Predicate::and(vec![
 
 ## 3. Querying Retry Policies at Runtime
 
-Use the query API to inspect active policies from agent code:
+Use the query API to inspect active policies from actor code:
 
 ```rust
 use golem_rust::retry::{get_retry_policies, get_retry_policy_by_name};
@@ -300,4 +300,4 @@ When no user-defined retry policies are set, Golem activates a default catch-all
 - Higher priority policies are evaluated first; the first matching predicate wins
 - `with_named_policy` is scoped — the policy is restored when the closure exits
 - Inline retries (automatic transparent retries for transient network errors) already use the semantic retry policy system
-- Changes made via CLI or REST API take effect immediately for running agents
+- Changes made via CLI or REST API take effect immediately for running actors

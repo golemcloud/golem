@@ -1,4 +1,4 @@
-# Agent Reflection and Client Approaches (MoonBit)
+# Actor Reflection and Client Approaches (MoonBit)
 
 Golem exposes four composable client approaches:
 
@@ -8,7 +8,7 @@ Golem exposes four composable client approaches:
 - **Fully dynamic clients** use `DynamicAgentClient` or `DynamicToolClient` to transport caller-packed schema-native values without retaining a schema authority.
 
 The last three are reflection approaches. They compose: discovery can select
-schemas, canonical tool paths, and durable identities for later fully dynamic
+schemas, canonical function paths, and durable identities for later fully dynamic
 calls, while a durable `ParsedAgentId` can be rebound through a method-only,
 discovered, or fully dynamic client.
 
@@ -24,7 +24,7 @@ guard counter_type.find_method("add") is Some(add) else {
 }
 ```
 
-Agent type names and reflection identity strings are environment-scoped.
+Actor type names and reflection identity strings are environment-scoped.
 `AgentType` exposes the currently implementing component as deployment
 metadata, plus its lifecycle mode, constructor `SchemaRef`, and method schemas.
 Reflection clients do not pin that component ID. `SchemaRef::pack_json`
@@ -34,7 +34,7 @@ for introspection, including named definitions and representable restrictions;
 capabilities, futures, and streams have no JSON value representation and project
 to an unsatisfiable reflection JSON Schema. An omitted option record field and
 an explicit `null` both decode as absent; re-encoding may emit `null`, and the
-field is omitted from JSON Schema `required`. A tool command's `input_schema()`
+field is omitted from JSON Schema `required`. A function command's `input_schema()`
 also accepts JSON that omits a scalar option, positional with a declared
 default, or flag: `pack_json` fills in the declared default, and
 `to_json_schema()` does not require the argument. A JSON failure raises
@@ -90,10 +90,10 @@ Fully dynamic clients never discover or validate schemas. Constructor and method
 record fields must be packed in declaration order; the runtime authoritatively
 accepts or rejects the attempt.
 
-## Discover a tool, then invoke it dynamically
+## Discover a function, then invoke it dynamically
 
 This bridge packs and validates with a discovered snapshot, invokes through a
-fully dynamic client, handles the raw tool result, and then explicitly validates
+fully dynamic client, handles the raw function result, and then explicitly validates
 and decodes the output:
 
 ```moonbit
@@ -186,7 +186,7 @@ Method-only and full clients do not discover payload schemas. The caller's
 `IntoSchema` and `FromSchema` implementations are the schema authority. They have
 two forms.
 
-For tools, wrap any caller-owned typed client factory in a named or reusable
+For functions, wrap any caller-owned typed client factory in a named or reusable
 definition. Binding is optimistic and performs no discovery or compatibility
 preflight:
 
@@ -247,7 +247,7 @@ let reusable_id = @reflection.FullAgentClient::agent_id(
 ```
 
 Bind an existing durable ID to a full client with a constructor type tag.
-This rejects both a different declared agent name and a constructor value that
+This rejects both a different declared actor name and a constructor value that
 cannot be decoded as the declared ID shape before creating the RPC client:
 
 ```moonbit
@@ -332,7 +332,7 @@ metadata may be discovered later and rebound through a reflected client.
 
 | Situation | Use |
 |---|---|
-| Shared source definition available | Normal RPC agent client |
+| Shared source definition available | Normal RPC actor client |
 | Typed client owned by the caller | `MethodOnlyAgentClient` or `FullAgentClient` resolved by environment type name |
 | Runtime-selected method with automatic JSON conversion | `invoke_json` |
 | Explicit runtime-schema packing and inspection | `SchemaRef::pack_json`, `invoke_value`, `unpack_json`, `to_json_schema` |

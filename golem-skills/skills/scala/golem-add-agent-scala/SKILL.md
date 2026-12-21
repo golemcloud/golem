@@ -1,25 +1,25 @@
 ---
 name: golem-add-agent-scala
-description: "Adding a new Scala agent to a Golem component. Use when the user asks to create, add, or define a new agent type, implement an agent trait, or add agent methods in a Scala Golem project."
+description: "Adding a new Scala actor (agent) to a Golem component. Use when the user asks to create, add, or define a new actor type, implement an actor trait, or add actor methods in a Scala Golem project."
 ---
 
-# Adding a New Agent to a Scala Golem Component
+# Adding a New Actor to a Scala Golem Component
 
 ## Overview
 
-An **agent** is a durable, stateful unit of computation in Golem. Each agent type is defined as a **trait + implementation class** pair using annotations from `golem.runtime.annotations`.
+An **actor** is a durable, stateful unit of computation in Golem. Each actor type is defined as a **trait + implementation class** pair using annotations from `golem.runtime.annotations`.
 
 ## Steps
 
-1. **Create the agent trait file** — add `src/main/scala/<package>/<AgentName>.scala`
-2. **Create the agent implementation file** — add `src/main/scala/<package>/<AgentName>Impl.scala`
+1. **Create the actor trait file** — add `src/main/scala/<package>/<AgentName>.scala`
+2. **Create the actor implementation file** — add `src/main/scala/<package>/<AgentName>Impl.scala`
 3. **Annotate the trait** with `@agentDefinition` extending `BaseAgent`
 4. **Annotate the implementation** with `@agentImplementation()`
 5. **Build** — run `golem build` to verify
 
-## Agent Definition
+## Actor Definition
 
-The trait defines the agent's API:
+The trait defines the actor's API:
 
 ```scala
 import golem.runtime.annotations.agentDefinition
@@ -58,9 +58,9 @@ final class CounterAgentImpl(private val name: String) extends CounterAgent {
 }
 ```
 
-## Agent Identity
+## Actor Identity
 
-The agent's constructor parameters define its identity. Declare them as an inner `class Id(...)` in the trait:
+The actor's constructor parameters define its identity. Declare them as an inner `class Id(...)` in the trait:
 
 ```scala
 @agentDefinition()
@@ -96,14 +96,14 @@ trait WeatherAgent extends BaseAgent {
 }
 ```
 
-Identity fields appear in agent IDs and telemetry. Never put API keys in `Id`.
+Identity fields appear in actor IDs and telemetry. Never put API keys in `Id`.
 If the weather provider needs a key, inject `Config[WeatherConfig]` into the
 implementation with an `apiKey: Secret[String]` field and extend
 `AgentConfig[WeatherConfig]` on the trait; see `golem-add-secret-scala`.
 
 ## Returning Failures
 
-Agent methods should distinguish between **domain errors** (expected failure outcomes) and **uncaught errors**:
+Actor methods should distinguish between **domain errors** (expected failure outcomes) and **uncaught errors**:
 
 - **Uncaught errors** (`Future.failed`, thrown exceptions that escape the method) fail the invocation without retry. They do not repeat completed effects.
 - **Domain errors** that the caller should observe as a normal failure result must be expressed in the method's return type using `Either[E, A]` wrapped in a `Future`. Both `E` and `A` need a `Schema` instance.
@@ -147,7 +147,7 @@ Returning `Left(WithdrawError.X)` completes the invocation successfully — the 
 
 ## HTTP API Annotations
 
-Agents can expose methods as HTTP endpoints using `@endpoint` and `@header`:
+Actors can expose methods as HTTP endpoints using `@endpoint` and `@header`:
 
 ```scala
 import golem.runtime.annotations.{endpoint, header}
@@ -167,16 +167,16 @@ trait ApiAgent extends BaseAgent {
 ## Related Skills
 
 - Load `golem-js-runtime` for details on the QuickJS runtime environment, available Web/Node.js APIs, and npm compatibility
-- Load `golem-file-io-scala` for reading and writing files from agent code
+- Load `golem-file-io-scala` for reading and writing files from actor code
 
 ## Key Constraints
 
-- All agent traits must extend `BaseAgent` and be annotated with `@agentDefinition`
-- All agent implementations must be annotated with `@agentImplementation()`
-- Custom types used in agent methods require a `zio.blocks.schema.Schema` instance (use `derives Schema` in Scala 3)
-- Constructor parameters define agent identity — they must be serializable types with `Schema` instances
-- The `class Id(...)` inner class in the agent trait defines the constructor parameter schema
+- All actor traits must extend `BaseAgent` and be annotated with `@agentDefinition`
+- All actor implementations must be annotated with `@agentImplementation()`
+- Custom types used in actor methods require a `zio.blocks.schema.Schema` instance (use `derives Schema` in Scala 3)
+- Constructor parameters define actor identity — they must be serializable types with `Schema` instances
+- The `class Id(...)` inner class in the actor trait defines the constructor parameter schema
 - The implementation takes identity fields as separate constructor parameters in declaration order
-- Agents are created implicitly on first invocation — no separate creation step
+- Actors are created implicitly on first invocation — no separate creation step
 - Invocations are processed sequentially; asynchronous I/O and Futures can overlap within one invocation. This does not imply CPU-thread parallelism.
 - The `scalacOptions += "-experimental"` flag is required for macro annotations

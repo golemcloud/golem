@@ -1,50 +1,50 @@
 ---
 name: golem-multi-instance-agent-scala
-description: "Using phantom agents in Scala to create multiple agent instances with the same constructor parameters. Use when the user needs multiple distinct agents sharing constructor values, or asks about phantom agents, phantom IDs, getPhantom/newPhantom, or multi-instance agents in Scala."
+description: "Using phantom actors (agents) in Scala to create multiple actor instances with the same constructor parameters. Use when the user needs multiple distinct actors sharing constructor values, or asks about phantom actors, phantom IDs, getPhantom/newPhantom, or multi-instance actors in Scala."
 ---
 
-# Phantom Agents in Scala
+# Phantom Actors in Scala
 
-Phantom agents allow creating **multiple distinct agent instances** that share the same constructor parameters. Normally, an agent is uniquely identified by its constructor parameter values — calling `get` with the same parameters always returns the same agent. Phantom agents add an extra **phantom ID** (a UUID) to the identity, so you can have many independent instances with identical parameters.
+Phantom actors allow creating **multiple distinct actor instances** that share the same constructor parameters. Normally, an actor is uniquely identified by its constructor parameter values — calling `get` with the same parameters always returns the same actor. Phantom actors add an extra **phantom ID** (a UUID) to the identity, so you can have many independent instances with identical parameters.
 
-## Agent ID Format
+## Actor ID Format
 
-A phantom agent's ID appends the phantom UUID in square brackets:
+A phantom actor's ID appends the phantom UUID in square brackets:
 
 ```
 agent-type(param1, param2)[a09f61a8-677a-40ea-9ebe-437a0df51749]
 ```
 
-A non-phantom agent ID has no bracket suffix:
+A non-phantom actor ID has no bracket suffix:
 
 ```
 agent-type(param1, param2)
 ```
 
-## Creating and Addressing Phantom Agents (RPC)
+## Creating and Addressing Phantom Actors (RPC)
 
 The native definition-derived Scala SDK client extends `AgentCompanionBase` and provides the following synchronous factories. This section and its UUID recipes describe native SDK clients, not CLI-generated bridges.
 
 | Method | Description |
 |--------|-------------|
-| `Client.get(params...)` | Get or create a **non-phantom** (durable) agent identified solely by its parameters |
-| `Client.newPhantom(params...)` | Select a fresh phantom invocation/instance according to the agent mode |
-| `Client.getPhantom(params..., phantom)` | Get or create a phantom agent with a **specific** UUID |
+| `Client.get(params...)` | Get or create a **non-phantom** (durable) actor identified solely by its parameters |
+| `Client.newPhantom(params...)` | Select a fresh phantom invocation/instance according to the actor mode |
+| `Client.getPhantom(params..., phantom)` | Get or create a phantom actor with a **specific** UUID |
 
-**Note:** Ephemeral agents only get `getPhantom` and `newPhantom` — they do not have a `get` method.
+**Note:** Ephemeral actors only get `getPhantom` and `newPhantom` — they do not have a `get` method.
 
 ### Example (Durable Counter)
 
 ```scala
 import java.util.UUID
 
-// Non-phantom: always the same agent for the same name
+// Non-phantom: always the same actor for the same name
 val counter = CounterClient.get("shared")
 
 // New logical phantom proxy: instance creation happens on first invocation
 val phantom1 = CounterClient.newPhantom("shared")
 val phantom2 = CounterClient.newPhantom("shared")
-// phantom1 and phantom2 are different agents, both with name="shared"
+// phantom1 and phantom2 are different actors, both with name="shared"
 
 // Reconnect to an existing phantom by its UUID
 val existingId: UUID = UUID.fromString("6ba7b810-9dad-11d1-80b4-00c04fd430c8")
@@ -58,7 +58,7 @@ phantom1.increment().map { result =>
 
 ### WithConfig Variants
 
-If the agent has config fields, additional methods are generated (`getWithConfig` only for durable targets):
+If the actor has config fields, additional methods are generated (`getWithConfig` only for durable targets):
 
 - `Client.getWithConfig(params..., configFields...)`
 - `Client.newPhantomWithConfig(params..., configFields...)`
@@ -84,16 +84,16 @@ CounterClient.getPhantom("counter-name", phantomUuid)
 // newPhantom: constructor params only
 CounterClient.newPhantom("counter-name")
 
-// For DURABLE agents, newPhantom delegates with a generated idempotency key:
+// For DURABLE actors, newPhantom delegates with a generated idempotency key:
 // def newPhantom(name: String): CounterRemote =
 //   getPhantom(name, HostApi.generateIdempotencyKey())
 ```
 
 ## Key Points
 
-- Phantom identity and durability mode are independent. Durable phantom agents persist just like regular durable agents; ephemeral invocations discard their memory. If the executor restarts while preparing an ephemeral invocation, Golem can replay the recorded initialization so that the method can still start. Once the method starts, a failure is terminal; Golem does not replay the method.
+- Phantom identity and durability mode are independent. Durable phantom actors persist just like regular durable actors; ephemeral invocations discard their memory. If the executor restarts while preparing an ephemeral invocation, Golem can replay the recorded initialization so that the method can still start. Once the method starts, a failure is terminal; Golem does not replay the method.
 - The phantom ID is a `java.util.UUID`.
 - For durable targets, `newPhantom` generates a UUID via `HostApi.generateIdempotencyKey()`. For ephemeral targets it resolves without a phantom override; invocation metadata supplies the actual identity. Factory construction is synchronous in both cases.
-- For durable targets, `getPhantom` with the same UUID and parameters addresses the same persistent agent. For ephemeral targets it selects an invocation identity, not reusable persistent state.
-- Phantom and non-phantom agents with the same constructor parameters are **different agents** — they do not share state.
-- Durable agents get `get`, `getPhantom`, and `newPhantom`; ephemeral agents get only `getPhantom` and `newPhantom`.
+- For durable targets, `getPhantom` with the same UUID and parameters addresses the same persistent actor. For ephemeral targets it selects an invocation identity, not reusable persistent state.
+- Phantom and non-phantom actors with the same constructor parameters are **different actors** — they do not share state.
+- Durable actors get `get`, `getPhantom`, and `newPhantom`; ephemeral actors get only `getPhantom` and `newPhantom`.

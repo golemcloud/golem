@@ -1,13 +1,13 @@
 ---
 name: golem-call-from-external-ts
-description: "Calling Golem agents from external TypeScript/Node.js applications using generated bridge SDKs. Use when the user wants to invoke agents from outside the Golem platform, from a Node.js server, script, or any TypeScript application."
+description: "Calling Golem actors (agents) from external TypeScript/Node.js applications using generated bridge SDKs. Use when the user wants to invoke actors from outside the Golem platform, from a Node.js server, script, or any TypeScript application."
 ---
 
-# Calling Agents from External TypeScript Applications
+# Calling Actors from External TypeScript Applications
 
 ## Overview
 
-Golem can generate typed TypeScript client libraries (bridge SDKs) for calling agents from any external Node.js or TypeScript application — a web server, a CLI tool, a serverless function, etc. The generated client communicates with the Golem server's REST API and provides a fully typed interface matching the agent's methods.
+Golem can generate typed TypeScript client libraries (bridge SDKs) for calling actors from any external Node.js or TypeScript application — a web server, a CLI tool, a serverless function, etc. The generated client communicates with the Golem server's REST API and provides a fully typed interface matching the actor's methods.
 
 ## Step 1: Enable Bridge Generation
 
@@ -17,15 +17,15 @@ Add a `bridge` section to `golem.yaml`:
 bridge:
   ts:
     external:
-      agents: "*"                    # Generate for all agents
-      # Or list specific agents:
+      agents: "*"                    # Generate for all actors
+      # Or list specific actors:
       # agents:
       #   - MyAgent
       #   - my-app:billing
       outputDir: ./bridge-sdk/ts     # Optional custom output directory
 ```
 
-The `agents` field accepts `"*"` (all agents), or a list of agent type names or component names (`namespace:name`).
+The `agents` field accepts `"*"` (all actors), or a list of actor type names or component names (`namespace:name`).
 
 ## Step 2: Generate the Bridge SDK
 
@@ -35,7 +35,7 @@ The recommended approach is to declare the bridge in `golem.yaml` (as shown abov
 golem build --yes
 ```
 
-This produces an npm package per agent type (e.g., `my-agent-client/`) in the configured output directory (or `golem-temp/bridge-sdk/ts/` by default). Re-running `golem build` after agent changes keeps the generated client in sync automatically.
+This produces an npm package per actor type (e.g., `my-agent-client/`) in the configured output directory (or `golem-temp/bridge-sdk/ts/` by default). Re-running `golem build` after actor changes keeps the generated client in sync automatically.
 
 Avoid invoking `golem generate-bridge` manually — it exists as a low-level escape hatch, but the manifest-driven flow above is the supported way to keep bridges configured, reproducible, and up to date.
 
@@ -71,7 +71,7 @@ globalConfig({
   environment: 'local',
 });
 
-// Get or create an agent instance
+// Get or create an actor instance
 const agent = await MyAgent.get('my-instance');
 
 // Call methods — fully typed parameters and return values
@@ -109,9 +109,9 @@ configure({ server: { type: 'local' }, application: 'my-app', environment: 'loca
 Past the window the call rejects with `StreamingUnreachableError` (from
 `@golemcloud/golem-ts-bridge`), with `endpoint`, `reconnectWindowMs` and `lastCause`.
 
-## Phantom Agents
+## Phantom Actors
 
-To create multiple agent instances that share the same identity (`id`) field values, use phantom agents:
+To create multiple actor instances that share the same identity (`id`) field values, use phantom actors:
 
 ```typescript
 import { v4 as uuidv4 } from 'uuid';
@@ -125,9 +125,9 @@ Or generate a random phantom ID automatically:
 const agent = await MyAgent.newPhantom('shared-name');
 ```
 
-## Agent Configuration
+## Actor Configuration
 
-If the agent has local configuration fields, use the `WithConfig` variants:
+If the actor has local configuration fields, use the `WithConfig` variants:
 
 ```typescript
 const agent = await MyAgent.getWithConfig(
@@ -142,9 +142,9 @@ The generated npm package depends on `@golemcloud/golem-ts-bridge` (the shared b
 
 ## Key Points
 
-- Bridge generation runs during `golem build` — agents must be built first so their type information is available
-- The generated code is fully typed — method parameters and return types match the agent definition
+- Bridge generation runs during `golem build` — actors must be built first so their type information is available
+- The generated code is fully typed — method parameters and return types match the actor definition
 - All custom types (records, variants, enums, flags) are generated as corresponding TypeScript types
 - The client uses `fetch` for HTTP communication
-- Each agent type gets its own npm package with `package.json`, `tsconfig.json`, and a `.ts` source file
+- Each actor type gets its own npm package with `package.json`, `tsconfig.json`, and a `.ts` source file
 - Run `npm install && npm run build` in the generated package before using it

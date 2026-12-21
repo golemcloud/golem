@@ -1,9 +1,9 @@
 ---
 name: golem-add-ignite-effect
-description: "Uses Apache Ignite 2 from an Effect-based Golem agent through @golemcloud/effect-golem/ignite2. Use when connecting to Ignite, running Ignite SQL, or adding transactional database operations to an Effect agent."
+description: "Uses Apache Ignite 2 from an Effect-based Golem actor (agent) through @golemcloud/effect-golem/ignite2. Use when connecting to Ignite, running Ignite SQL, or adding transactional database operations to an Effect actor."
 ---
 
-# Using Apache Ignite from an Effect Agent
+# Using Apache Ignite from an Effect Actor
 
 Use the Effect SDK's Ignite adapter. Native Node database drivers cannot run in the Golem
 WebAssembly runtime.
@@ -55,7 +55,7 @@ through Effect context.
 ## Open and Reuse a Connection
 
 Ignite uses thin-client URLs such as `ignite://host:10800`. Construct the client once in the
-agent's `init` Effect and return it as state before `methods` constructs the handlers:
+actor's `init` Effect and return it as state before `methods` constructs the handlers:
 
 ```typescript
 // In the existing .implement({ ... }) object:
@@ -83,13 +83,13 @@ alongside them, not an empty object or handlers. For the default counter templat
 `.implement<Ref.Ref<{ count: number }>>` so the new `{ state, sql }` type is inferred (or update
 the explicit type). The handlers belong in `methods: ({ state, sql }) => ({ ... })`.
 
-Do not call `IgniteClient.make` in every method. It opens a host connection when the agent
+Do not call `IgniteClient.make` in every method. It opens a host connection when the actor
 implementation is initialized; reusing the client also serializes access correctly. The Ignite
 host API has no explicit close operation.
 
-## Add the Agent Method Contract
+## Add the Actor Method Contract
 
-Add the method to the existing agent's `methods` map and give it a string success schema:
+Add the method to the existing actor's `methods` map and give it a string success schema:
 
 ```typescript
 checkIgnite: method({
@@ -102,9 +102,9 @@ checkIgnite: method({
 Then add a handler with the same property name to the object returned by `methods`. Keep all
 existing method contracts and handlers unchanged unless the task explicitly asks otherwise.
 
-The agent type used by the CLI comes from the definition's `name`, not the exported TypeScript
+The actor type used by the CLI comes from the definition's `name`, not the exported TypeScript
 constant. If the requested invocation is `CounterAgent("db-test")`, the definition must contain
-`name: "CounterAgent"`, not `name: "Counter"`. Keep the matching agent key in `golem.yaml`
+`name: "CounterAgent"`, not `name: "Counter"`. Keep the matching actor key in `golem.yaml`
 aligned as well:
 
 ```yaml
@@ -116,7 +116,7 @@ httpApi:
           CounterAgent: {}
 ```
 
-Changing only the exported constant name does not change the registered agent type.
+Changing only the exported constant name does not change the registered actor type.
 
 ## Read the First Row and Column
 
@@ -139,7 +139,7 @@ checkIgnite: () =>
   }).pipe(Effect.orDie),
 ```
 
-This handler succeeds with a plain `string`; it does not expose a result wrapper in the agent
+This handler succeeds with a plain `string`; it does not expose a result wrapper in the actor
 method contract. Do not return `rows[0]?.[0]` without checking it: an absent cell is `undefined`,
 which does not satisfy `Schema.String`.
 
@@ -249,10 +249,10 @@ verify rollback semantics for the deployed Ignite configuration.
   `IgniteClient.layer`.
 - Use `SqlSchema`, `SqlResolver`, and `Migrator` from `effect/sql` with the same adapter
   layer, while avoiding nested transactions on Ignite.
-- Return Effects from agent handlers; do not replace them with `async` functions.
-- Reuse one `IgniteClient` per implemented agent instance.
-- Declare every added handler in the agent's `methods` map with an Effect Schema.
-- Keep the `defineAgent` name and `golem.yaml` agent key equal to the type used for invocation.
+- Return Effects from actor handlers; do not replace them with `async` functions.
+- Reuse one `IgniteClient` per implemented actor instance.
+- Declare every added handler in the actor's `methods` map with an Effect Schema.
+- Keep the `defineAgent` name and `golem.yaml` actor key equal to the type used for invocation.
 - Let host retry policy handle retryable SQL host failures. A returned `SqlError` still needs
   handling or mapping at the method boundary; `Effect.orDie` does not guarantee retry.
 - Use `.values` for positional results or account for Ignite's default uppercase column names.

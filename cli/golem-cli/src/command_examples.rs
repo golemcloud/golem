@@ -78,7 +78,7 @@ pub const GENERATE_BRIDGE: &str = "Examples:
   golem-cli generate-bridge
 
   # Generate a TypeScript bridge SDK for a specific agent type
-  golem-cli generate-bridge --language ts --agent-type-name CounterAgent
+  golem-cli generate-bridge --language ts --actor-type-name CounterAgent
 
   # Restrict to one component and write into a chosen output directory
   golem-cli generate-bridge --component-name my-component --output-dir ./bridges";
@@ -118,10 +118,10 @@ pub const DEPLOY: &str = "Examples:
   golem-cli deploy --yes --reset
 
   # Update existing running agents to the new component version
-  golem-cli deploy --yes --update-agents automatic
+  golem-cli deploy --yes --update-actors automatic
 
   # Delete and recreate all agents using the new version
-  golem-cli deploy --yes --redeploy-agents
+  golem-cli deploy --yes --redeploy-actors
 
   # Show what would change without applying anything
   golem-cli deploy --plan
@@ -143,20 +143,20 @@ pub const CLEAN: &str = "Examples:
 
 pub const UPDATE_AGENTS: &str = "Examples:
   # Try to automatically update all running agents of the application
-  golem-cli update-agents
+  golem-cli update-actors
 
   # Restrict to selected components, manual mode, and wait for completion
-  golem-cli update-agents my-component --update-mode manual --await
+  golem-cli update-actors my-component --update-mode manual --await
 
   # Do not wake up suspended agents (update applies on next wake-up)
-  golem-cli update-agents --disable-wakeup";
+  golem-cli update-actors --disable-wakeup";
 
 pub const REDEPLOY_AGENTS: &str = "Examples:
   # Delete and recreate all running agents of the application using the current version
-  golem-cli redeploy-agents
+  golem-cli redeploy-actors
 
   # Restrict to selected components
-  golem-cli redeploy-agents my-component";
+  golem-cli redeploy-actors my-component";
 
 pub const EXEC: &str = "Examples:
   # Custom commands are defined under `customCommands:` in the application's golem.yaml.
@@ -199,233 +199,233 @@ pub const COMPLETION: &str = "Examples:
 
 pub const AGENT_NEW: &str = "Examples:
   # Create an instance of an agent with no parameters
-  golem-cli agent new 'MyAgent()'
+  golem-cli actor new 'MyAgent()'
 
   # Create an instance with a string parameter (note the shell quoting)
-  golem-cli agent new 'ChatRoom(\"general\")'
+  golem-cli actor new 'ChatRoom(\"general\")'
 
   # Provide environment variables visible to the agent
-  golem-cli agent new 'MyAgent(\"u-123\")' --env API_URL=https://api.example.com --env LOG_LEVEL=debug
+  golem-cli actor new 'MyAgent(\"u-123\")' --env API_URL=https://api.example.com --env LOG_LEVEL=debug
 
   # Provide configuration values declared by the agent
-  golem-cli agent new 'MyAgent()' --config max_retries=5 --config timeout_seconds=30
+  golem-cli actor new 'MyAgent()' --config max_retries=5 --config timeout_seconds=30
 
   # Address an agent in a specific environment
-  golem-cli agent new 'staging/MyAgent(\"u-123\")'";
+  golem-cli actor new 'staging/MyAgent(\"u-123\")'";
 
 pub const AGENT_INVOKE: &str = "Examples:
   # Invoke a function with no arguments
-  golem-cli agent invoke 'MyAgent()' get_status
+  golem-cli actor invoke 'MyAgent()' get_status
 
   # Pass arguments using the agent's language syntax (Rust shown here);
   # quote the whole AGENT_ID and string arguments to protect them from the shell
-  golem-cli agent invoke 'MyAgent(\"u-123\")' process_order '\"order-456\"' 42
+  golem-cli actor invoke 'MyAgent(\"u-123\")' process_order '\"order-456\"' 42
 
   # Pass a record literal
-  golem-cli agent invoke 'MyAgent(\"u-123\")' update_profile 'MyProfile { display_name: \"Alice\", age: Some(30) }'
+  golem-cli actor invoke 'MyAgent(\"u-123\")' update_profile 'MyProfile { display_name: \"Alice\", age: Some(30) }'
 
   # Fire-and-forget (do not wait for the result)
-  golem-cli agent invoke -t 'MyAgent()' start_background_job '\"job-123\"'
+  golem-cli actor invoke -t 'MyAgent()' start_background_job '\"job-123\"'
 
   # Use an explicit idempotency key (use \"-\" to auto-generate one)
-  golem-cli agent invoke -i my-unique-key 'MyAgent()' do_work
-  golem-cli agent invoke -i - 'MyAgent()' do_work
+  golem-cli actor invoke -i my-unique-key 'MyAgent()' do_work
+  golem-cli actor invoke -i - 'MyAgent()' do_work
 
   # Schedule for the future (RFC 3339 / ISO 8601, UTC)
-  golem-cli agent invoke --trigger --schedule-at 2027-03-15T10:30:00Z 'Reporter()' send_report
+  golem-cli actor invoke --trigger --schedule-at 2027-03-15T10:30:00Z 'Reporter()' send_report
 
   # Stream only log entries, no invocation markers
-  golem-cli agent invoke --logs-only 'MyAgent()' run
+  golem-cli actor invoke --logs-only 'MyAgent()' run
 
   # Address an agent in a specific environment
-  golem-cli agent invoke 'staging/MyAgent(\"u-123\")' get_status";
+  golem-cli actor invoke 'staging/MyAgent(\"u-123\")' get_status";
 
 pub const AGENT_GET: &str = "Examples:
   # Get full metadata for an agent (status, version, env, config, etc.)
-  golem-cli agent get 'CounterAgent(\"my-counter\")'
+  golem-cli actor get 'CounterAgent(\"my-counter\")'
 
   # Address an agent in a non-default environment
-  golem-cli agent get 'staging/CounterAgent(\"my-counter\")'
+  golem-cli actor get 'staging/CounterAgent(\"my-counter\")'
 
   # Machine-readable output
-  golem-cli agent get 'CounterAgent(\"my-counter\")' --format json";
+  golem-cli actor get 'CounterAgent(\"my-counter\")' --format json";
 
 pub const AGENT_DELETE: &str = "Examples:
   # Delete an agent (this drops its state permanently)
-  golem-cli agent delete 'CounterAgent(\"my-counter\")'
+  golem-cli actor delete 'CounterAgent(\"my-counter\")'
 
   # Address an agent in a non-default environment
-  golem-cli agent delete 'staging/CounterAgent(\"my-counter\")'";
+  golem-cli actor delete 'staging/CounterAgent(\"my-counter\")'";
 
 pub const AGENT_LIST: &str = "Examples:
   # List all (durable) agents in the current environment
-  golem-cli agent list
+  golem-cli actor list
 
   # List agents of a specific agent type
-  golem-cli agent list CounterAgent
+  golem-cli actor list CounterAgent
 
   # List agents belonging to a specific component
-  golem-cli agent list --component-name my-component
+  golem-cli actor list --component-name my-component
 
   # Filter on metadata; multiple --filter flags are AND-combined
-  golem-cli agent list --filter 'status == Running' --filter 'name like %counter%'
-  golem-cli agent list --filter 'env.region == us-east'
+  golem-cli actor list --filter 'status == Running' --filter 'name like %counter%'
+  golem-cli actor list --filter 'env.region == us-east'
 
   # Include ephemeral agents (or only ephemeral ones)
-  golem-cli agent list --mode all
-  golem-cli agent list --mode ephemeral
+  golem-cli actor list --mode all
+  golem-cli actor list --mode ephemeral
 
   # Pagination
-  golem-cli agent list --max-count 10
-  golem-cli agent list --max-count 10 --scan-cursor '<cursor-from-previous-output>'
+  golem-cli actor list --max-count 10
+  golem-cli actor list --max-count 10 --scan-cursor '<cursor-from-previous-output>'
 
   # Force fresh status for each agent
-  golem-cli agent list --precise
+  golem-cli actor list --precise
 
   # Watch mode (text output only, default 400ms refresh)
-  golem-cli agent list --refresh
-  golem-cli agent list --refresh=1000";
+  golem-cli actor list --refresh
+  golem-cli actor list --refresh=1000";
 
 pub const AGENT_STREAM: &str = "Examples:
   # Stream stdout / stderr / log output from an agent
-  golem-cli agent stream 'CounterAgent(\"my-counter\")'
+  golem-cli actor stream 'CounterAgent(\"my-counter\")'
 
   # Hide log levels and timestamps; show only payload entries
-  golem-cli agent stream 'CounterAgent(\"my-counter\")' --stream-no-timestamp --stream-no-log-level --logs-only
+  golem-cli actor stream 'CounterAgent(\"my-counter\")' --stream-no-timestamp --stream-no-log-level --logs-only
 
   # In structured formats, each stream event is emitted as a separate document
-  golem-cli --format json agent stream 'CounterAgent(\"my-counter\")'";
+  golem-cli --format json actor stream 'CounterAgent(\"my-counter\")'";
 
 pub const AGENT_UPDATE: &str = "Examples:
   # Update one agent in automatic mode (default), to the current deployed revision
-  golem-cli agent update 'Counter(\"my-counter\")'
+  golem-cli actor update 'Counter(\"my-counter\")'
 
   # Switch to manual update mode
-  golem-cli agent update 'Counter(\"my-counter\")' manual
+  golem-cli actor update 'Counter(\"my-counter\")' manual
 
   # Pin to a specific target revision and wait for completion
-  golem-cli agent update 'Counter(\"my-counter\")' automatic 3 --await
+  golem-cli actor update 'Counter(\"my-counter\")' automatic 3 --await
 
   # Do not wake suspended agents; update applies on next wake-up
-  golem-cli agent update 'Counter(\"my-counter\")' --disable-wakeup";
+  golem-cli actor update 'Counter(\"my-counter\")' --disable-wakeup";
 
 pub const AGENT_INTERRUPT: &str = "Examples:
   # Interrupt a running agent
-  golem-cli agent interrupt 'CounterAgent(\"my-counter\")'
+  golem-cli actor interrupt 'CounterAgent(\"my-counter\")'
 
   # Address an agent in a non-default environment
-  golem-cli agent interrupt 'staging/CounterAgent(\"my-counter\")'";
+  golem-cli actor interrupt 'staging/CounterAgent(\"my-counter\")'";
 
 pub const AGENT_RESUME: &str = "Examples:
   # Resume an interrupted agent
-  golem-cli agent resume 'CounterAgent(\"my-counter\")'
+  golem-cli actor resume 'CounterAgent(\"my-counter\")'
 
   # Address an agent in a non-default environment
-  golem-cli agent resume 'staging/CounterAgent(\"my-counter\")'";
+  golem-cli actor resume 'staging/CounterAgent(\"my-counter\")'";
 
 pub const AGENT_SIMULATE_CRASH: &str = "Examples:
   # Simulate a crash on an agent (it recovers automatically)
-  golem-cli agent simulate-crash 'CounterAgent(\"my-counter\")'
+  golem-cli actor simulate-crash 'CounterAgent(\"my-counter\")'
 
   # Useful test loop: invoke, crash, invoke again, verify state survived
-  golem-cli agent invoke   'Counter(\"c1\")' increment
-  golem-cli agent simulate-crash 'Counter(\"c1\")'
-  golem-cli agent invoke   'Counter(\"c1\")' get_value";
+  golem-cli actor invoke   'Counter(\"c1\")' increment
+  golem-cli actor simulate-crash 'Counter(\"c1\")'
+  golem-cli actor invoke   'Counter(\"c1\")' get_value";
 
 pub const AGENT_OPLOG: &str = "Examples:
   # Stream the entire oplog of an agent
-  golem-cli agent oplog 'CounterAgent(\"my-counter\")'
+  golem-cli actor oplog 'CounterAgent(\"my-counter\")'
 
   # Continue from a specific oplog index
-  golem-cli agent oplog 'CounterAgent(\"my-counter\")' --from 100
+  golem-cli actor oplog 'CounterAgent(\"my-counter\")' --from 100
 
   # Filter using a Lucene query
-  golem-cli agent oplog 'CounterAgent(\"my-counter\")' --query 'error'
-  golem-cli agent oplog 'CounterAgent(\"my-counter\")' --query 'function_name:increment'
+  golem-cli actor oplog 'CounterAgent(\"my-counter\")' --query 'error'
+  golem-cli actor oplog 'CounterAgent(\"my-counter\")' --query 'function_name:increment'
 
   # In structured formats, each oplog entry is emitted as a separate document
-  golem-cli --format json agent oplog 'CounterAgent(\"my-counter\")'
+  golem-cli --format json actor oplog 'CounterAgent(\"my-counter\")'
 
   # Explore the oplog in an interactive viewer served locally (loads pages on demand, opens the browser)
-  golem-cli agent oplog 'CounterAgent(\"my-counter\")' --serve
+  golem-cli actor oplog 'CounterAgent(\"my-counter\")' --serve
 
   # Write a self-contained HTML viewer of the oplog and open it in the browser
-  golem-cli agent oplog 'CounterAgent(\"my-counter\")' --html oplog.html --open";
+  golem-cli actor oplog 'CounterAgent(\"my-counter\")' --html oplog.html --open";
 
 pub const AGENT_REVERT: &str = "Examples:
   # Undo the agent's last N invocations
-  golem-cli agent revert 'CounterAgent(\"c1\")' --number-of-invocations 1
+  golem-cli actor revert 'CounterAgent(\"c1\")' --number-of-invocations 1
 
-  # Or revert state to a specific oplog index (use `agent oplog` to find one)
-  golem-cli agent revert 'CounterAgent(\"c1\")' --last-oplog-index 42
+  # Or revert state to a specific oplog index (use `actor oplog` to find one)
+  golem-cli actor revert 'CounterAgent(\"c1\")' --last-oplog-index 42
 
   # The two flags are mutually exclusive";
 
 pub const AGENT_CANCEL_INVOCATION: &str = "Examples:
   # Cancel a still-enqueued invocation by its idempotency key
-  golem-cli agent cancel-invocation 'CounterAgent(\"my-counter\")' my-key-123
+  golem-cli actor cancel-invocation 'CounterAgent(\"my-counter\")' my-key-123
 
   # Address an agent in a non-default environment
-  golem-cli agent cancel-invocation 'staging/CounterAgent(\"my-counter\")' my-key-123";
+  golem-cli actor cancel-invocation 'staging/CounterAgent(\"my-counter\")' my-key-123";
 
 pub const AGENT_FILES: &str = "Examples:
   # List the agent's root filesystem
-  golem-cli agent files 'CounterAgent(\"c1\")'
+  golem-cli actor files 'CounterAgent(\"c1\")'
 
   # List a specific directory
-  golem-cli agent files 'CounterAgent(\"c1\")' /data
+  golem-cli actor files 'CounterAgent(\"c1\")' /data
 
   # Machine-readable output
-  golem-cli agent files 'CounterAgent(\"c1\")' --format json";
+  golem-cli actor files 'CounterAgent(\"c1\")' --format json";
 
 pub const AGENT_FILE_CONTENTS: &str = "Examples:
   # Save a file using its guest basename in the current directory
-  golem-cli agent file-contents 'CounterAgent(\"c1\")' /data/log.txt
+  golem-cli actor file-contents 'CounterAgent(\"c1\")' /data/log.txt
 
   # Save the contents to a local file
-  golem-cli agent file-contents 'CounterAgent(\"c1\")' /data/log.txt --output ./log.txt
+  golem-cli actor file-contents 'CounterAgent(\"c1\")' /data/log.txt --output ./log.txt
 
   # Stream the raw file bytes to stdout
-  golem-cli agent file-contents 'CounterAgent(\"c1\")' /data/log.txt --output -
+  golem-cli actor file-contents 'CounterAgent(\"c1\")' /data/log.txt --output -
 
   # Machine-readable metadata about the saved file
-  golem-cli --format json agent file-contents 'CounterAgent(\"c1\")' /data/log.txt --output ./log.txt";
+  golem-cli --format json actor file-contents 'CounterAgent(\"c1\")' /data/log.txt --output ./log.txt";
 
 pub const AGENT_ACTIVATE_PLUGIN: &str = "Examples:
   # First list installed plugins for the agent's component (and their priorities):
   golem-cli component get my-component
 
   # Activate by plugin name
-  golem-cli agent activate-plugin --plugin-name my-plugin 'CounterAgent(\"c1\")'
+  golem-cli actor activate-plugin --plugin-name my-plugin 'CounterAgent(\"c1\")'
 
   # If multiple installations of the same plugin exist, disambiguate by priority
-  golem-cli agent activate-plugin --plugin-name my-plugin --plugin-priority 10 'CounterAgent(\"c1\")'";
+  golem-cli actor activate-plugin --plugin-name my-plugin --plugin-priority 10 'CounterAgent(\"c1\")'";
 
 pub const AGENT_DEACTIVATE_PLUGIN: &str = "Examples:
   # First list installed plugins for the agent's component (and their priorities):
   golem-cli component get my-component
 
   # Deactivate by plugin name
-  golem-cli agent deactivate-plugin --plugin-name my-plugin 'CounterAgent(\"c1\")'
+  golem-cli actor deactivate-plugin --plugin-name my-plugin 'CounterAgent(\"c1\")'
 
   # If multiple installations of the same plugin exist, disambiguate by priority
-  golem-cli agent deactivate-plugin --plugin-name my-plugin --plugin-priority 10 'CounterAgent(\"c1\")'";
+  golem-cli actor deactivate-plugin --plugin-name my-plugin --plugin-priority 10 'CounterAgent(\"c1\")'";
 
 // Agent type commands ------------------------------------------------------------------------------
 
 pub const AGENT_TYPE_LIST: &str = "Examples:
   # List all deployed agent types in the current environment
-  golem-cli agent-type list
+  golem-cli actor-type list
 
   # JSON output for scripting
-  golem-cli agent-type list --format json";
+  golem-cli actor-type list --format json";
 
 pub const AGENT_TYPE_GET: &str = "Examples:
   # Show metadata of a deployed agent type (functions, parameters, mode, ...)
-  golem-cli agent-type get CounterAgent
+  golem-cli actor-type get CounterAgent
 
   # JSON output
-  golem-cli agent-type get CounterAgent --format json";
+  golem-cli actor-type get CounterAgent --format json";
 
 // Component commands -------------------------------------------------------------------------------
 
@@ -451,17 +451,17 @@ pub const COMPONENT_GET: &str = "Examples:
 
 pub const COMPONENT_UPDATE_AGENTS: &str = "Examples:
   # Update all running agents of the selected component to the current version
-  golem-cli component update-agents my-component
+  golem-cli component update-actors my-component
 
   # Manual update mode, wait for completion
-  golem-cli component update-agents my-component --update-mode manual --await
+  golem-cli component update-actors my-component --update-mode manual --await
 
   # Do not wake suspended agents
-  golem-cli component update-agents my-component --disable-wakeup";
+  golem-cli component update-actors my-component --disable-wakeup";
 
 pub const COMPONENT_REDEPLOY_AGENTS: &str = "Examples:
   # Delete and recreate all running agents of the selected component
-  golem-cli component redeploy-agents my-component";
+  golem-cli component redeploy-actors my-component";
 
 pub const COMPONENT_MANIFEST_TRACE: &str = "Examples:
   # Show component manifest properties together with which manifest file/line
@@ -646,7 +646,7 @@ pub const SERVER_RUN: &str = "Examples:
   golem-cli server run --clean --yes
 
   # Persist data and agent filesystems in a chosen location
-  golem-cli server run --data-dir ./my-data --agent-filesystem-root ./agent-fs
+  golem-cli server run --data-dir ./my-data --actor-filesystem-root ./agent-fs
 
   # Write actual port assignments to a JSON file (handy for scripts)
   golem-cli server run --ports-file ./ports.json
@@ -714,12 +714,12 @@ pub const ACCOUNT_LIMITS_SHOW: &str = "Examples:
   golem-cli account limits show --account owner@example.com";
 
 pub const ACCOUNT_LIMITS_SET: &str = "Examples:
-  golem-cli account limits set --max-storage-per-agent 1048576
-  golem-cli account limits set --max-memory-per-agent 2097152 --account owner@example.com";
+  golem-cli account limits set --max-storage-per-actor 1048576
+  golem-cli account limits set --max-memory-per-actor 2097152 --account owner@example.com";
 
 pub const ACCOUNT_LIMITS_UNSET: &str = "Examples:
-  golem-cli account limits unset --max-storage-per-agent
-  golem-cli account limits unset --max-memory-per-agent --account owner@example.com";
+  golem-cli account limits unset --max-storage-per-actor
+  golem-cli account limits unset --max-memory-per-actor --account owner@example.com";
 
 pub const ACCOUNT_PERMISSION_SHARE_LIST: &str = "Examples:
   # List permission shares owned by the current account
@@ -784,10 +784,10 @@ pub const CARD_LIST: &str = "Examples:
   golem-cli card list --account owner@example.com
 
   # List only environment-default and agent-initial account cards
-  golem-cli card list --include-environment-defaults --include-agent-initials
+  golem-cli card list --include-environment-defaults --include-actor-initials
 
   # List cards in an agent's runtime wallet
-  golem-cli card list --agent shopping-cart/123";
+  golem-cli card list --actor shopping-cart/123";
 
 pub const CARD_GET: &str = "Examples:
   # Get a card by ID
@@ -966,58 +966,59 @@ pub const RESOURCE_LIST: &str = "Examples:
 
 pub const TOOL_LIST: &str = "Examples:
   # List tools in the selected environment's current deployment
-  golem-cli tool list";
+  golem-cli function list";
 
 pub const TOOL_GET: &str = "Examples:
   # Get a deployed tool by name
-  golem-cli tool get search";
+  golem-cli function get search";
 
-pub const TOOL_MIDDLEWARE_LIST: &str = "Examples:\n  golem-cli tool middleware list";
-pub const TOOL_MIDDLEWARE_GET: &str = "Examples:\n  golem-cli tool middleware get audit";
-pub const TOOL_MIDDLEWARE_GRANT_CREATE: &str = "Examples:\n  golem-cli tool middleware grant create --release-id 00000000-0000-0000-0000-000000000001\n\n  golem-cli tool middleware grant create --account publisher@example.com --name audit --version 1.2.0";
-pub const TOOL_MIDDLEWARE_GRANT_LIST: &str = "Examples:\n  golem-cli tool middleware grant list";
+pub const TOOL_MIDDLEWARE_LIST: &str = "Examples:\n  golem-cli function middleware list";
+pub const TOOL_MIDDLEWARE_GET: &str = "Examples:\n  golem-cli function middleware get audit";
+pub const TOOL_MIDDLEWARE_GRANT_CREATE: &str = "Examples:\n  golem-cli function middleware grant create --release-id 00000000-0000-0000-0000-000000000001\n\n  golem-cli function middleware grant create --account publisher@example.com --name audit --version 1.2.0";
+pub const TOOL_MIDDLEWARE_GRANT_LIST: &str =
+    "Examples:\n  golem-cli function middleware grant list";
 
 pub const TOOL_GRANT_CREATE: &str = "Examples:
   # Grant a release by ID to the selected environment
-  golem-cli tool grant create --release-id 00000000-0000-0000-0000-000000000001
+  golem-cli function grant create --release-id 00000000-0000-0000-0000-000000000001
 
   # Grant a release by publisher, name, and version
-  golem-cli tool grant create --account publisher@example.com --name search --version 1.2.0";
+  golem-cli function grant create --account publisher@example.com --name search --version 1.2.0";
 
 pub const TOOL_GRANT_LIST: &str = "Examples:
   # List active grants in the selected environment
-  golem-cli tool grant list";
+  golem-cli function grant list";
 
 pub const TOOL_GRANT_GET: &str = "Examples:
   # Get an active grant by ID
-  golem-cli tool grant get 00000000-0000-0000-0000-000000000001";
+  golem-cli function grant get 00000000-0000-0000-0000-000000000001";
 
 pub const TOOL_GRANT_DELETE: &str = "Examples:
   # Delete an administrator-managed grant by ID
-  golem-cli tool grant delete 00000000-0000-0000-0000-000000000001";
+  golem-cli function grant delete 00000000-0000-0000-0000-000000000001";
 
 pub const TOOL_GRANT_RESTORE: &str = "Examples:
   # Restore a deleted grant by ID
-  golem-cli tool grant restore 00000000-0000-0000-0000-000000000001";
+  golem-cli function grant restore 00000000-0000-0000-0000-000000000001";
 
 pub const TOOL_RELEASE_LIST: &str = "Examples:
   # List releases owned by the authenticated account
-  golem-cli tool release list
+  golem-cli function release list
 
   # List releases for a specific account ID
-  golem-cli tool release list --account-id 00000000-0000-0000-0000-000000000001";
+  golem-cli function release list --account-id 00000000-0000-0000-0000-000000000001";
 
 pub const TOOL_RELEASE_GET: &str = "Examples:
   # Get a published tool release by ID
-  golem-cli tool release get 00000000-0000-0000-0000-000000000001";
+  golem-cli function release get 00000000-0000-0000-0000-000000000001";
 
 pub const TOOL_RELEASE_DE_PUBLISH: &str = "Examples:
   # Prevent new deployments and grants from using a release
-  golem-cli tool release de-publish 00000000-0000-0000-0000-000000000001";
+  golem-cli function release de-publish 00000000-0000-0000-0000-000000000001";
 
 pub const TOOL_RELEASE_RESTORE: &str = "Examples:
   # Make a de-published release available again
-  golem-cli tool release restore 00000000-0000-0000-0000-000000000001";
+  golem-cli function release restore 00000000-0000-0000-0000-000000000001";
 
 #[cfg(test)]
 mod tests {

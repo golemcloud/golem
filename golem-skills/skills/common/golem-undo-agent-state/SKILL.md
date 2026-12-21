@@ -1,20 +1,20 @@
 ---
 name: golem-undo-agent-state
-description: "Reverting agent state by undoing operations. Use when reverting invocations, rolling back agent state, or recovering from errors by undoing recorded operations."
+description: "Reverting actor (agent) state by undoing operations. Use when reverting invocations, rolling back actor state, or recovering from errors by undoing recorded operations."
 ---
 
-# Undoing Agent State
+# Undoing Actor State
 
 Both `golem` and `golem-cli` can be used — all commands below work with either binary.
 
-The `<AGENT_ID>` format depends on the agent's language — refer to the language-specific invocation skills for the exact syntax.
+The `<AGENT_ID>` format depends on the actor's language — refer to the language-specific invocation skills for the exact syntax.
 
-## `agent revert` — Undo Operations
+## `actor revert` — Undo Operations
 
-Reverts an agent by undoing its last recorded operations. Useful for recovering from errors or unwanted state changes.
+Reverts an actor by undoing its last recorded operations. Useful for recovering from errors or unwanted state changes.
 
 ```shell
-golem agent revert <AGENT_ID> [OPTIONS]
+golem actor revert <AGENT_ID> [OPTIONS]
 ```
 
 ### Flags
@@ -28,12 +28,12 @@ golem agent revert <AGENT_ID> [OPTIONS]
 
 Revert the last invocation:
 ```shell
-golem agent revert <AGENT_ID> --number-of-invocations 1 --yes
+golem actor revert <AGENT_ID> --number-of-invocations 1 --yes
 ```
 
-Revert to a specific oplog index (use `agent oplog` to find the index):
+Revert to a specific oplog index (use `actor oplog` to find the index):
 ```shell
-golem agent revert <AGENT_ID> --last-oplog-index 42 --yes
+golem actor revert <AGENT_ID> --last-oplog-index 42 --yes
 ```
 
 Reverting is destructive and asks for interactive confirmation; pass `--yes` (`-Y`) when running non-interactively.

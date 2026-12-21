@@ -1,13 +1,13 @@
 ---
 name: golem-wait-for-external-input-rust
-description: "Waiting for external input using Golem promises in a Rust Golem project. Use when the user asks about promises, waiting for external events, human-in-the-loop workflows, pausing an agent until an external signal, or suspending execution until data arrives from outside."
+description: "Waiting for external input using Golem promises in a Rust Golem project. Use when the user asks about promises, waiting for external events, human-in-the-loop workflows, pausing an actor (agent) until an external signal, or suspending execution until data arrives from outside."
 ---
 
 # Waiting for External Input with Golem Promises (Rust)
 
 ## Overview
 
-A **Golem promise** lets a durable agent wait for an external event. Creating a promise does not
+A **Golem promise** lets a durable actor wait for an external event. Creating a promise does not
 suspend execution. Publish its ID before awaiting it. An incomplete wait can durably suspend after
 the runtime's suspension delay; this is not an immediate zero-resource guarantee. Completion is
 first-write-wins: subsequent completions do not replace the original bytes.
@@ -59,7 +59,7 @@ let promise_id = create_promise();
 let data: Vec<u8> = await_promise(&promise_id).await;
 ```
 
-### 3. Complete a Promise from Another Agent
+### 3. Complete a Promise from Another Actor
 
 ```rust
 complete_promise(&promise_id, b"done");
@@ -69,7 +69,7 @@ complete_promise_json(&promise_id, MyResponse { status: "approved".into() }).unw
 
 ## PromiseId Structure
 
-A `PromiseId` contains an `agent_id` and an `oplog_idx`. To let an external system complete the promise via the Golem REST API, the agent must expose both fields. The external caller then sends:
+A `PromiseId` contains an `agent_id` and an `oplog_idx`. To let an external system complete the promise via the Golem REST API, the actor must expose both fields. The external caller then sends:
 
 ```
 POST /v1/components/{component_id}/workers/{agent_name}/complete
@@ -155,10 +155,10 @@ curl -X POST "$GOLEM_BASE_URL/v1/components/$COMPONENT_ID/workers/$AGENT_NAME_EN
   --data "{\"oplogIdx\":$OPLOG_IDX,\"data\":[34,65,112,112,114,111,118,101,100,34]}"
 ```
 
-The bytes encode the JSON string `"Approved"`. URL-encode the agent name in the path. Malformed
+The bytes encode the JSON string `"Approved"`. URL-encode the actor name in the path. Malformed
 JSON returns a domain error in the example; a later completion cannot repair the first payload.
 
 - **Human-in-the-loop**: Pause a workflow until a human approves or rejects
 - **Webhook callbacks**: Wait for an external HTTP callback to arrive
-- **Inter-agent synchronization**: One agent creates a promise, another completes it
+- **Inter-actor synchronization**: One actor creates a promise, another completes it
 - **External event ingestion**: Suspend until an IoT sensor, payment gateway, or third-party API sends a signal

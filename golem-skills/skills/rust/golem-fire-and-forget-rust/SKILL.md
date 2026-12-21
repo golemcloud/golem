@@ -1,13 +1,13 @@
 ---
 name: golem-fire-and-forget-rust
-description: "Triggering an agent invocation without waiting for the result in a Rust Golem project. Use when the user asks about fire-and-forget calls, async triggers, or enqueuing agent work."
+description: "Triggering an actor (agent) invocation without waiting for the result in a Rust Golem project. Use when the user asks about fire-and-forget calls, async triggers, or enqueuing actor work."
 ---
 
-# Fire-and-Forget Agent Invocation (Rust)
+# Fire-and-Forget Actor Invocation (Rust)
 
 ## Overview
 
-A **fire-and-forget** call enqueues a method invocation on the target agent and returns immediately without waiting for the result. The target agent processes the invocation asynchronously.
+A **fire-and-forget** call enqueues a method invocation on the target actor and returns immediately without waiting for the result. The target actor processes the invocation asynchronously.
 
 ## Usage
 
@@ -26,10 +26,10 @@ processor.trigger_process_batch(batch_data);
 
 ## When to Use
 
-- **Breaking RPC cycles**: If agent A calls agent B and B needs to call back to A, use `trigger_` for the callback to avoid deadlocks
-- **Background work**: Enqueue work on another agent without blocking the current agent
-- **Fan-out**: Trigger work on many agents in parallel without waiting for all results
-- **Event-driven patterns**: Notify other agents about events without coupling to their processing time
+- **Breaking RPC cycles**: If actor A calls actor B and B needs to call back to A, use `trigger_` for the callback to avoid deadlocks
+- **Background work**: Enqueue work on another actor without blocking the current actor
+- **Fan-out**: Trigger work on many actors in parallel without waiting for all results
+- **Event-driven patterns**: Notify other actors about events without coupling to their processing time
 
 ## Example: Breaking a Deadlock
 
@@ -48,5 +48,5 @@ a.trigger_on_work_done(result); // OK: fire-and-forget
 From the command line, use `--trigger`:
 
 ```shell
-golem agent invoke --trigger 'CounterAgent("my-counter")' increment
+golem actor invoke --trigger 'CounterAgent("my-counter")' increment
 ```

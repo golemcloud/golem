@@ -6,7 +6,7 @@ description: "Exposes and consumes Durable Streams in TypeScript. Use for stream
 # Durable Streams in TypeScript
 
 Durable Streams is the resumable HTTP protocol for an invocation's typed stream slots. It differs
-from generic agent-to-agent streaming: `s.stream(...)` and `AgentStream<T>` define RPC values;
+from generic actor-to-actor streaming: `s.stream(...)` and `AgentStream<T>` define RPC values;
 Durable Streams adds stable session/slot URLs for external append, read, resume, cancellation, and
 fork operations.
 
@@ -49,7 +49,7 @@ inputs or outputs. `$result` selects a direct stream result or scalar result; an
 result creates one slot per field. A public `name` replaces the canonical URL name. JSON slots
 may explicitly set `contentType: 'application/json'` only. Direct `s.stream(s.u8())` byte slots
 may override it with a concrete non-text, non-JSON MIME type (including no `+json` suffix),
-without parameters or wildcards. Add the agent to an `httpApi`
+without parameters or wildcards. Add the actor to an `httpApi`
 deployment in `golem.yaml`.
 
 The protocol paths are `<base>`, `<base>/invocations/<session>`, and
@@ -68,7 +68,7 @@ arguments are not entirely path/query-bound.
   returned offset and long-poll cursor. A 204 long-poll or empty/up-to-date response is not EOF;
   up-to-date plus `Stream-Closed: true` is EOF.
 - Missing, gone, cancelled, decode, and transport outcomes are errors, not clean closure. DELETE
-  tombstones a slot; session DELETE cancels open streams without interrupting arbitrary agent code.
+  tombstones a slot; session DELETE cancels open streams without interrupting arbitrary actor code.
 - Admission, append, body, and fork limits return 429/413. Honor `Retry-After`. An uncertain
   pending append must not be split or changed; size new appends before submitting them.
 - Create a fork by PUT with `Stream-Forked-From` and optional offset/sub-offset, initial content,

@@ -1,22 +1,22 @@
 ---
 name: golem-add-http-endpoint-go
-description: "Exposing a Go agent's methods over HTTP. Use when the user wants to add an HTTP endpoint/route to an agent, mount an agent under a URL path, make agent methods callable over HTTP, or map path/query/header parameters in a Go Golem project."
+description: "Exposing a Go actor's (agent's) methods over HTTP. Use when the user wants to add an HTTP endpoint/route to an actor, mount an actor under a URL path, make actor methods callable over HTTP, or map path/query/header parameters in a Go Golem project."
 ---
 
-# Exposing a Go Agent over HTTP
+# Exposing a Go Actor over HTTP
 
 ## Overview
 
-HTTP mounting is **metadata only**: you declare, on the agent's definition, a URL prefix for the agent and a route for each method. The platform routes matching requests to the right instance and method — there is no incoming-request handler to write. To handle raw requests yourself (a `net/http` handler, streaming bodies, a website), use an HTTP router instead (see `golem-http-router-go`).
+HTTP mounting is **metadata only**: you declare, on the actor's definition, a URL prefix for the actor and a route for each method. The platform routes matching requests to the right instance and method — there is no incoming-request handler to write. To handle raw requests yourself (a `net/http` handler, streaming bodies, a website), use an HTTP router instead (see `golem-http-router-go`).
 
 Two pieces, both on the **definition**:
 
-1. `Spec.HTTP = &golem.Mount{Path: "…"}` — the agent-level prefix. Its `{var}` segments bind the agent's user-supplied constructor (`ID`) fields, so a request URL selects the instance. **Every user-supplied `ID` field must appear as a `{var}`; exclude auto-injected `golem.Principal` fields.**
+1. `Spec.HTTP = &golem.Mount{Path: "…"}` — the actor-level prefix. Its `{var}` segments bind the actor's user-supplied constructor (`ID`) fields, so a request URL selects the instance. **Every user-supplied `ID` field must appear as a `{var}`; exclude auto-injected `golem.Principal` fields.**
 2. `golem.HTTP(golem.GET("/suffix"), …)` as a method option — one or more routes per method, with request data bound to the method's input fields.
 
 ## Steps
 
-1. **Add a mount** to the agent's `Spec`: `HTTP: &golem.Mount{Path: "/counters/{name}"}`.
+1. **Add a mount** to the actor's `Spec`: `HTTP: &golem.Mount{Path: "/counters/{name}"}`.
 2. **Add routes** to methods with the `golem.HTTP(...)` option and a verb constructor.
 3. **Bind request data** to input fields (path `{var}`, `golem.Query`, `golem.Header`, or the JSON body).
 4. **Build**, then **deploy behind an HTTP API** so the routes are served.
@@ -67,7 +67,7 @@ The handlers are ordinary handlers (see `golem-add-agent-go`) — nothing HTTP-s
   ```go
   golem.HTTP(golem.GET("/items/{sku}", golem.EndpointAuth(true)))
   ```
-- `Mount{CORS: []string{"*"}}` sets allowed origins for the agent; `golem.EndpointCORS(patterns...)` adds patterns for one route.
+- `Mount{CORS: []string{"*"}}` sets allowed origins for the actor; `golem.EndpointCORS(patterns...)` adds patterns for one route.
 
 ## Verbs
 
@@ -102,9 +102,9 @@ Upload = Agent.Method[UploadIn, int64]("upload",
 - `MaxReadersPerStream` is 1 through 16 and applies to long-poll and SSE. `MaxAppendsPerSecond` must not be combined with `NoExternalWrites`. A limit rejection is `429` with `Retry-After: 1`; limits are per route and worker-service node, not cluster-wide.
 - A stream input cannot be bound from the path, query or a header.
 
-## Serving the Agent's Own Files
+## Serving the Actor's Own Files
 
-`Mount.ExposeFiles` serves files from the agent's filesystem under its mount, without calling a method:
+`Mount.ExposeFiles` serves files from the actor's filesystem under its mount, without calling a method:
 
 ```go
 var Agent = golem.DefineAgent[ID](golem.Spec{
@@ -119,7 +119,7 @@ var Agent = golem.DefineAgent[ID](golem.Spec{
 })
 ```
 
-- The agent must be durable and not a phantom, and every user-supplied `ID` field must be a scalar captured exactly once by `Mount.Path` (no `{*rest}`), so a request names exactly one agent. Exclude auto-injected `golem.Principal` fields.
+- The actor must be durable and not a phantom, and every user-supplied `ID` field must be a scalar captured exactly once by `Mount.Path` (no `{*rest}`), so a request names exactly one actor. Exclude auto-injected `golem.Principal` fields.
 - Mappings are tried in order; repeating a route with another path gives a fallback. A subtree route ends in `/*` and its path in `/$1`.
 - Only `GET` and `HEAD` are served, with ranges and conditional requests. There is no directory listing, implicit index file or symlink following — expose only directories meant for HTTP.
 - Files the constructor or a method writes (with `os.WriteFile`) are served as they change.
@@ -128,13 +128,13 @@ var Agent = golem.DefineAgent[ID](golem.Spec{
 ## Key Constraints
 
 - Every user-supplied `ID` field must appear as a `{var}` in `Mount.Path` (else the platform can't identify the instance), excluding auto-injected `golem.Principal`. Mount segments may be literals or named variables, but never a catch-all. A trailing `{*rest}` is allowed only in an endpoint suffix.
-- A method with an HTTP endpoint but no agent-level `Spec.HTTP` mount is a definition error — set the mount.
+- A method with an HTTP endpoint but no actor-level `Spec.HTTP` mount is a definition error — set the mount.
 - Serving the routes requires an HTTP API deployment (see the manifest `httpApi` configuration); mounting alone only advertises the routes.
 
 ### Related Skills
 
 | Skill | When to Load |
 |-------|--------------|
-| `golem-add-agent-go` | Define the agent whose methods you're exposing |
-| `golem-make-http-request-go` | Make an *outgoing* HTTP request from agent code |
+| `golem-add-agent-go` | Define the actor whose methods you're exposing |
+| `golem-make-http-request-go` | Make an *outgoing* HTTP request from actor code |
 | `golem-multi-instance-agent-go` | The `{var}` path segments select an instance by ID |

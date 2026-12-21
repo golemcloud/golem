@@ -1,4 +1,4 @@
-# Calling Another Agent from an Effect Golem Agent
+# Calling Another Actor from an Effect Golem Actor
 
 Every value returned by `defineAgent(...)` has a typed `client`. For durable targets, obtain a remote handle by yielding
 `Target.client.get(id)`, then invoke one of its methods with the declared named-input
@@ -17,13 +17,13 @@ const registerCount = (name: string, count: number) =>
 ```
 
 The function-call form of `register(...)` invokes the target and suspends the caller until the
-typed result arrives. Agent handlers already receive the SDK's host services, so production handler
+typed result arrives. Actor handlers already receive the SDK's host services, so production handler
 code does not provide a separate RPC `Layer`.
 
 ## Define and Address the Target
 
 Define the target contract with `defineAgent`, `method`, and Effect Schema. The implemented value
-retains the same typed `client` as the unimplemented agent spec.
+retains the same typed `client` as the unimplemented actor spec.
 
 ```typescript
 import { Effect, Ref, Schema } from "effect";
@@ -94,8 +94,8 @@ const getRegistry = Effect.gen(function* () {
 });
 ```
 
-Getting a handle does not eagerly run the target constructor. The target agent is created or loaded
-when first invoked, and later calls with the same agent id fields address the same durable
+Getting a handle does not eagerly run the target constructor. The target actor is created or loaded
+when first invoked, and later calls with the same actor id fields address the same durable
 instance.
 
 ## Await a Remote Result in a Handler
@@ -129,7 +129,7 @@ use `try`/`catch` around an unexecuted Effect.
 ## Imports and Registration
 
 - Import local modules with their emitted `.js` suffix under the generated NodeNext/ESM setup.
-- Import the target's exported agent spec or implemented value to access `.client`.
+- Import the target's exported actor spec or implemented value to access `.client`.
 - Ensure `src/main.ts` imports every implementation module for side-effect registration.
 - For larger layouts, keep the `defineAgent(...)` spec in one module and call `.implement({ ... })` in
   a separate implementation module. Callers can then import the spec without registering another
@@ -137,7 +137,7 @@ use `try`/`catch` around an unexecuted Effect.
 
 ## SDK Boundary
 
-An encoded agent identity can be parsed once and bound to a typed definition:
+An encoded actor identity can be parsed once and bound to a typed definition:
 
 ```typescript
 import { AgentIdentity, Client } from "@golemcloud/effect-golem";
@@ -154,7 +154,7 @@ existing identity to an ephemeral definition. Method-only bindings do not valida
 or type name. Binding is not remote schema discovery and does not grant permissions: invocation
 still requires host authorization. Handle parse, binding, and invocation errors deliberately.
 
-For a separately deployed component, declare an agent dependency in the consuming component:
+For a separately deployed component, declare an actor dependency in the consuming component:
 
 ```yaml
 components:
@@ -173,6 +173,6 @@ example, `yield* peer.echo("hello")`. These calls return Effects, not Promises. 
 declarations for the exact identity, method, and configuration shapes; do not edit generated files.
 This guest bridge is distinct from the external REST bridge used by Node.js applications.
 
-Avoid awaited RPC cycles such as A waiting for B while B waits for A; sequential durable agents can
+Avoid awaited RPC cycles such as A waiting for B while B waits for A; sequential durable actors can
 deadlock. Use the real remote method's `.trigger(input)` form only when fire-and-forget semantics are
 acceptable and the result is not needed.

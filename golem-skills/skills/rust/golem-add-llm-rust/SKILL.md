@@ -1,12 +1,12 @@
 ---
 name: golem-add-llm-rust
-description: "Adds provider-backed AI capabilities to a Rust Golem agent. Use for LLMs, embeddings, search, vector or graph databases, speech, video, or code execution."
+description: "Adds provider-backed AI capabilities to a Rust Golem actor (agent). Use for LLMs, embeddings, search, vector or graph databases, speech, video, or code execution."
 ---
 
-# Add AI capabilities to a Rust agent
+# Add AI capabilities to a Rust actor
 
 The `golemcloud/golem-ai` project provides provider-neutral core crates and provider crates. Golem
-agents now target `wasm32-wasip2` and WASI HTTP 0.3, so dependency selection matters.
+actors now target `wasm32-wasip2` and WASI HTTP 0.3, so dependency selection matters.
 
 ## Select matching dependencies
 

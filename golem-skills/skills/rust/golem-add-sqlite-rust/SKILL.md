@@ -1,6 +1,6 @@
 ---
 name: golem-add-sqlite-rust
-description: "Use embedded SQLite from a Rust Golem agent with rusqlite and the WASI VFS. Use for local SQL state, file-backed SQLite, or an agent-owned embedded database."
+description: "Use embedded SQLite from a Rust Golem actor (agent) with rusqlite and the WASI VFS. Use for local SQL state, file-backed SQLite, or an actor-owned embedded database."
 ---
 
 # Using Embedded SQLite from Rust
@@ -21,10 +21,10 @@ rusqlite = { git = "https://github.com/golemcloud/rusqlite", rev = "40024c3f7a2e
 libsqlite3-sys = { git = "https://github.com/golemcloud/rusqlite", rev = "40024c3f7a2e1dfc2b36aac33e3d84ee04bfb700" }
 ```
 
-Add the optional `functions`, `session`, `backup`, or `serialize` features only when the agent uses
+Add the optional `functions`, `session`, `backup`, or `serialize` features only when the actor uses
 those APIs. Build with `golem build --yes`, which targets `wasm32-wasip2`.
 
-## File-backed agent database
+## File-backed actor database
 
 ```rust
 use golem_rust::{agent_definition, agent_implementation};
@@ -94,15 +94,15 @@ snapshot-based manual update. See `golem-custom-snapshot-rust` for executor setu
 ## Resource and runtime limits
 
 - In-memory databases, temporary tables, query results, and SQLite caches consume WebAssembly
-  linear memory and count toward the account's per-agent memory limit.
-- Database files, journals, and other SQLite files count toward the per-agent filesystem limit.
+  linear memory and count toward the account's per-actor memory limit.
+- Database files, journals, and other SQLite files count toward the per-actor filesystem limit.
   Inspect the effective values with `golem account limits show`; do not assume a fixed cloud limit.
-- The database belongs to one agent. Keep exactly one connection open per file: the WASI VFS has no
+- The database belongs to one actor. Keep exactly one connection open per file: the WASI VFS has no
   file locking and is compiled without thread safety.
 - The VFS has no temporary-file support. Keep temporary storage in memory.
 - Do not use `journal_mode=TRUNCATE`; file truncation is not implemented. Avoid
   `journal_mode=PERSIST` with attached databases.
 - Native loadable extensions are unavailable, and Unix-style paths are limited to 512 bytes.
 
-Use an external relational database when data must be shared or queried across agents, exceed one
-agent's memory or disk allowance, or be managed independently of the agent lifecycle.
+Use an external relational database when data must be shared or queried across actors, exceed one
+actor's memory or disk allowance, or be managed independently of the actor lifecycle.

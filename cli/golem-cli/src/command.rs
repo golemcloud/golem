@@ -531,13 +531,13 @@ impl GolemCliCommand {
     fn invalid_arg_matchers() -> Vec<InvalidArgMatcher> {
         vec![
             InvalidArgMatcher {
-                subcommands: vec!["agent", "invoke"],
+                subcommands: vec!["actor", "invoke"],
                 found_positional_args: vec![],
                 missing_positional_arg: "agent_id",
                 to_partial_match: |_| GolemCliCommandPartialMatch::AgentInvokeMissingAgentName,
             },
             InvalidArgMatcher {
-                subcommands: vec!["agent", "invoke"],
+                subcommands: vec!["actor", "invoke"],
                 found_positional_args: vec!["agent_id"],
                 missing_positional_arg: "function_name",
                 to_partial_match: |args| {
@@ -721,8 +721,12 @@ pub enum GolemCliSubcommand {
         /// Optional filter for component names; can be defined multiple times
         #[clap(long)]
         component_name: Vec<ComponentName>,
-        /// Optional filter for agent type names; can be defined multiple times
-        #[clap(long, alias = "actor-type-name")]
+        /// Optional filter for actor type names; can be defined multiple times
+        #[clap(
+            long = "actor-type-name",
+            alias = "agent-type-name",
+            value_name = "ACTOR_TYPE_NAME"
+        )]
         agent_type_name: Vec<AgentTypeName>,
         /// Optional output directory for the generated SDK. When not
         /// specified, generated code is written to per-component temporary
@@ -809,7 +813,7 @@ pub enum GolemCliSubcommand {
     /// `exit N` ends the session.
     #[command(after_help = crate::command_examples::SSH)]
     Ssh {
-        /// The existing agent, in the same forms `tool invoke --agent` accepts
+        /// The existing agent, in the same forms `function invoke --actor` accepts
         agent_id: RawAgentId,
         /// Run this script once and exit with its status instead of opening a prompt. Its stdout
         /// and stderr are passed through unchanged; status 255 means it did not run, or that its
@@ -821,8 +825,13 @@ pub enum GolemCliSubcommand {
             allow_hyphen_values = true
         )]
         command: Option<String>,
-        /// The tool binding to use; any tool whose `run` operation matches bash's works
-        #[arg(long, alias = "function", value_name = "NAME", default_value = "bash")]
+        /// The function binding to use; any function whose `run` operation matches bash's works
+        #[arg(
+            long = "function",
+            alias = "tool",
+            value_name = "NAME",
+            default_value = "bash"
+        )]
         tool: ToolName,
         /// The directory the first command starts in; defaults to the agent's starting directory
         #[arg(long, value_name = "DIR")]
@@ -891,8 +900,8 @@ pub enum GolemCliSubcommand {
         #[command(flatten)]
         component_name: OptionalComponentNames,
     },
-    /// Try to automatically update all existing agents of the application to the current version
-    #[command(alias = "update-actors", after_help = crate::command_examples::UPDATE_AGENTS)]
+    /// Try to automatically update all existing actors of the application to the current version
+    #[command(name = "update-actors", alias = "update-agents", after_help = crate::command_examples::UPDATE_AGENTS)]
     UpdateAgents {
         #[command(flatten)]
         component_name: OptionalComponentNames,
@@ -906,8 +915,8 @@ pub enum GolemCliSubcommand {
         #[arg(long, default_value_t = false)]
         disable_wakeup: bool,
     },
-    /// Redeploy all agents of the application using the current version
-    #[command(alias = "redeploy-actors", after_help = crate::command_examples::REDEPLOY_AGENTS)]
+    /// Redeploy all actors of the application using the current version
+    #[command(name = "redeploy-actors", alias = "redeploy-agents", after_help = crate::command_examples::REDEPLOY_AGENTS)]
     RedeployAgents {
         #[command(flatten)]
         component_name: OptionalComponentNames,
@@ -931,8 +940,8 @@ pub enum GolemCliSubcommand {
         #[clap(subcommand)]
         subcommand: EnvironmentSubcommand,
     },
-    /// Manage tools
-    #[command(alias = "function")]
+    /// Manage functions
+    #[command(name = "function", alias = "tool")]
     Tool {
         #[clap(subcommand)]
         subcommand: ToolSubcommand,
@@ -942,14 +951,14 @@ pub enum GolemCliSubcommand {
         #[clap(subcommand)]
         subcommand: ComponentSubcommand,
     },
-    /// Invoke and manage agents
-    #[command(alias = "actor", after_help = crate::command_glossary::AGENT_GROUP_AFTER)]
+    /// Invoke and manage actors
+    #[command(name = "actor", alias = "agent", after_help = crate::command_glossary::AGENT_GROUP_AFTER)]
     Agent {
         #[clap(subcommand)]
         subcommand: AgentSubcommand,
     },
-    /// Manage deployed agent types
-    #[command(alias = "actor-type")]
+    /// Manage deployed actor types
+    #[command(name = "actor-type", alias = "agent-type")]
     AgentType {
         #[clap(subcommand)]
         subcommand: AgentTypeSubcommand,
@@ -1154,19 +1163,23 @@ pub mod shared_args {
     #[derive(Debug, Args, Clone)]
     #[group(id = "post_deploy_action", multiple = false)]
     pub struct PostDeployArgs {
-        /// Update existing agents with auto or manual update mode. Mutually exclusive with `--redeploy-agents` and `--reset`.
+        /// Update existing agents with auto or manual update mode. Mutually exclusive with `--redeploy-actors` and `--reset`.
         #[clap(
-            long,
-            alias = "update-actors",
+            long = "update-actors",
+            alias = "update-agents",
             value_name = "UPDATE_MODE",
             short,
             group = "post_deploy_action"
         )]
         pub update_agents: Option<AgentUpdateMode>,
-        /// DESTRUCTIVE: Deletes and recreates existing agents, losing their state. This action is irreversible. Mutually exclusive with `--update-agents` and `--reset`.
-        #[clap(long, alias = "redeploy-actors", group = "post_deploy_action")]
+        /// DESTRUCTIVE: Deletes and recreates existing agents, losing their state. This action is irreversible. Mutually exclusive with `--update-actors` and `--reset`.
+        #[clap(
+            long = "redeploy-actors",
+            alias = "redeploy-agents",
+            group = "post_deploy_action"
+        )]
         pub redeploy_agents: bool,
-        /// DESTRUCTIVE: Deploys, then deletes existing agents of the deployed components. All state of these agents is lost. The environment is retained: domains, HTTP and MCP deployments, secrets, retry policies, and plugins are not cleared. Deployment can still update these resources, including replacing incompatible agent secrets. This action is irreversible. Mutually exclusive with `--update-agents` and `--redeploy-agents`.
+        /// DESTRUCTIVE: Deploys, then deletes existing agents of the deployed components. All state of these agents is lost. The environment is retained: domains, HTTP and MCP deployments, secrets, retry policies, and plugins are not cleared. Deployment can still update these resources, including replacing incompatible agent secrets. This action is irreversible. Mutually exclusive with `--update-actors` and `--redeploy-actors`.
         #[clap(long, short, group = "post_deploy_action")]
         pub reset: bool,
     }
@@ -1431,8 +1444,8 @@ pub mod tool {
     #[derive(Debug, Args)]
     #[command(group(ArgGroup::new("target").required(true).multiple(false).args(["agent", "component"])))]
     pub struct ToolInvokeArgs {
-        /// Existing agent that owns the invocation
-        #[arg(long, alias = "actor")]
+        /// Existing actor that owns the invocation
+        #[arg(long = "actor", alias = "agent", value_name = "ACTOR")]
         pub agent: Option<RawAgentId>,
         /// Component used to create a fresh ephemeral invocation owner without constructing an agent
         #[arg(long)]
@@ -1565,8 +1578,8 @@ pub mod component {
             /// Optional component revision to get
             revision: Option<ComponentRevision>,
         },
-        /// Try to automatically update all existing agents of the selected component to the current version
-        #[command(alias = "update-actors", after_help = crate::command_examples::COMPONENT_UPDATE_AGENTS)]
+        /// Try to automatically update all existing actors of the selected component to the current version
+        #[command(name = "update-actors", alias = "update-agents", after_help = crate::command_examples::COMPONENT_UPDATE_AGENTS)]
         UpdateAgents {
             #[command(flatten)]
             component_name: OptionalComponentName,
@@ -1580,8 +1593,8 @@ pub mod component {
             #[arg(long, default_value_t = false)]
             disable_wakeup: bool,
         },
-        /// Redeploy all agents of the selected component using the current version
-        #[command(alias = "redeploy-actors", after_help = crate::command_examples::COMPONENT_REDEPLOY_AGENTS)]
+        /// Redeploy all actors of the selected component using the current version
+        #[command(name = "redeploy-actors", alias = "redeploy-agents", after_help = crate::command_examples::COMPONENT_REDEPLOY_AGENTS)]
         RedeployAgents {
             #[command(flatten)]
             component_name: OptionalComponentName,
@@ -1659,7 +1672,7 @@ pub mod worker {
             /// Fuzzy/kebab-case matching is also accepted (e.g. `get-status`).
             ///
             /// Discover available functions for an agent type with:
-            ///   `golem-cli agent-type get <AGENT_TYPE>`
+            ///   `golem-cli actor-type get <AGENT_TYPE>`
             function_name: AgentFunctionName,
             #[arg(
                 help = crate::command_glossary::INVOKE_ARGS_SHORT,
@@ -2907,37 +2920,41 @@ pub mod account {
             #[command(flatten)]
             account: AccountScopeOptionalArgs,
 
-            /// Maximum storage per agent in bytes. Cannot exceed the plan ceiling.
+            /// Maximum storage per actor in bytes. Cannot exceed the plan ceiling.
             #[arg(
-                long,
-                alias = "max-storage-per-actor",
+                long = "max-storage-per-actor",
+                alias = "max-storage-per-agent",
                 value_name = "BYTES",
                 required_unless_present = "max_memory_per_agent",
                 conflicts_with = "max_memory_per_agent"
             )]
             max_storage_per_agent: Option<u64>,
 
-            /// Maximum linear memory per agent in bytes.
-            #[arg(long, alias = "max-memory-per-actor", value_name = "BYTES")]
+            /// Maximum linear memory per actor in bytes.
+            #[arg(
+                long = "max-memory-per-actor",
+                alias = "max-memory-per-agent",
+                value_name = "BYTES"
+            )]
             max_memory_per_agent: Option<u64>,
         },
-        /// Clear one per-agent resource override.
+        /// Clear one per-actor resource override.
         #[command(after_help = crate::command_examples::ACCOUNT_LIMITS_UNSET)]
         Unset {
             #[command(flatten)]
             account: AccountScopeOptionalArgs,
 
-            /// Clear the maximum storage per-agent override.
+            /// Clear the maximum storage per-actor override.
             #[arg(
-                long = "max-storage-per-agent",
-                alias = "max-storage-per-actor",
+                long = "max-storage-per-actor",
+                alias = "max-storage-per-agent",
                 required_unless_present = "max_memory_per_agent",
                 conflicts_with = "max_memory_per_agent"
             )]
             max_storage_per_agent: bool,
 
-            /// Clear the maximum memory per-agent override.
-            #[arg(long, alias = "max-memory-per-actor")]
+            /// Clear the maximum memory per-actor override.
+            #[arg(long = "max-memory-per-actor", alias = "max-memory-per-agent")]
             max_memory_per_agent: bool,
         },
     }
@@ -3074,14 +3091,14 @@ pub mod card {
 
     #[derive(Debug, Subcommand)]
     pub enum CardSubcommand {
-        /// List cards owned by an account, or cards in an agent's wallet with --agent.
+        /// List cards owned by an account, or cards in an actor's wallet with --actor.
         #[command(after_help = crate::command_examples::CARD_LIST)]
         List {
             #[command(flatten)]
             account: AccountScopeOptionalArgs,
 
-            /// List cards in an agent's wallet instead of account-owned cards. Activates the agent if not already active.
-            #[arg(long, alias = "actor", conflicts_with_all = ["account", "account_id"])]
+            /// List cards in an actor's wallet instead of account-owned cards. Activates the actor if not already active.
+            #[arg(long = "actor", alias = "agent", value_name = "ACTOR", conflicts_with_all = ["account", "account_id"])]
             agent: Option<RawAgentId>,
 
             /// Include account root cards. If no include flags are set, all account card kinds are included.
@@ -3097,7 +3114,11 @@ pub mod card {
             include_environment_defaults: bool,
 
             /// Include agent-initial cards. If no include flags are set, all account card kinds are included.
-            #[arg(long, alias = "include-actor-initials", conflicts_with = "agent")]
+            #[arg(
+                long = "include-actor-initials",
+                alias = "include-agent-initials",
+                conflicts_with = "agent"
+            )]
             include_agent_initials: bool,
         },
 
@@ -3193,7 +3214,11 @@ pub mod server {
         /// The agent segment is the agent name, with each character that is not
         /// an ASCII letter, a digit, `-` or `_` replaced by `_`, cut to 32
         /// characters, then `-` and the BLAKE3 hash of the agent id.
-        #[clap(long, alias = "actor-filesystem-root")]
+        #[clap(
+            long = "actor-filesystem-root",
+            alias = "agent-filesystem-root",
+            value_name = "ACTOR_FILESYSTEM_ROOT"
+        )]
         pub agent_filesystem_root: Option<PathBuf>,
     }
 
@@ -3482,6 +3507,171 @@ mod test {
         }
         let help = GolemCliCommand::command().render_long_help().to_string();
         assert!(!help.contains("[aliases:"));
+    }
+
+    #[test]
+    fn actor_and_function_spellings_are_canonical_in_help() {
+        let root = GolemCliCommand::command();
+        let find = |path: &[&str]| {
+            path.iter().fold(&root, |command, name| {
+                command
+                    .get_subcommands()
+                    .find(|subcommand| subcommand.get_name() == *name)
+                    .unwrap_or_else(|| panic!("{path:?}: no subcommand named {name}"))
+            })
+        };
+
+        for (path, old) in [
+            (vec!["actor"], "agent"),
+            (vec!["actor-type"], "agent-type"),
+            (vec!["function"], "tool"),
+            (vec!["update-actors"], "update-agents"),
+            (vec!["redeploy-actors"], "redeploy-agents"),
+            (vec!["component", "update-actors"], "update-agents"),
+            (vec!["component", "redeploy-actors"], "redeploy-agents"),
+        ] {
+            let command = find(&path);
+            assert_eq!(command.get_visible_aliases().count(), 0, "{path:?}");
+            assert!(
+                command.get_all_aliases().any(|alias| alias == old),
+                "{path:?} does not accept {old}"
+            );
+        }
+
+        #[allow(unused_mut)]
+        let mut flags = vec![
+            (
+                vec!["generate-bridge"],
+                "actor-type-name",
+                "agent-type-name",
+            ),
+            (vec!["ssh"], "function", "tool"),
+            (vec!["deploy"], "update-actors", "update-agents"),
+            (vec!["deploy"], "redeploy-actors", "redeploy-agents"),
+            (vec!["function", "invoke"], "actor", "agent"),
+            (vec!["card", "list"], "actor", "agent"),
+            (
+                vec!["card", "list"],
+                "include-actor-initials",
+                "include-agent-initials",
+            ),
+            (
+                vec!["account", "limits", "set"],
+                "max-storage-per-actor",
+                "max-storage-per-agent",
+            ),
+            (
+                vec!["account", "limits", "set"],
+                "max-memory-per-actor",
+                "max-memory-per-agent",
+            ),
+            (
+                vec!["account", "limits", "unset"],
+                "max-storage-per-actor",
+                "max-storage-per-agent",
+            ),
+            (
+                vec!["account", "limits", "unset"],
+                "max-memory-per-actor",
+                "max-memory-per-agent",
+            ),
+        ];
+        #[cfg(feature = "server-commands")]
+        flags.push((
+            vec!["server", "run"],
+            "actor-filesystem-root",
+            "agent-filesystem-root",
+        ));
+        for (path, new, old) in flags {
+            let mut command = find(&path).clone();
+            let help = command.render_long_help().to_string();
+            assert!(help.contains(&format!("--{new}")), "{path:?}:\n{help}");
+            assert!(!help.contains(&format!("--{old}")), "{path:?}:\n{help}");
+            let arg = command
+                .get_arguments()
+                .find(|arg| arg.get_long() == Some(new))
+                .unwrap_or_else(|| panic!("{path:?}: no --{new}"));
+            assert!(
+                arg.get_all_aliases()
+                    .is_some_and(|aliases| aliases.contains(&old)),
+                "{path:?}: --{new} does not accept --{old}"
+            );
+        }
+
+        let help = GolemCliCommand::command().render_long_help().to_string();
+        for line in help.lines().map(str::trim_start) {
+            for old in [
+                "agent ",
+                "agent-type ",
+                "tool ",
+                "update-agents ",
+                "redeploy-agents ",
+            ] {
+                assert!(!line.starts_with(old), "{line}");
+            }
+        }
+
+        fn collect_hidden_long_flags(command: &Command, flags: &mut BTreeSet<String>) {
+            for arg in command.get_arguments() {
+                let visible = arg.get_visible_aliases().unwrap_or_default();
+                for alias in arg.get_all_aliases().unwrap_or_default() {
+                    if !visible.contains(&alias) {
+                        flags.insert(format!("--{alias}"));
+                    }
+                }
+            }
+            for subcommand in command.get_subcommands() {
+                collect_hidden_long_flags(subcommand, flags);
+            }
+        }
+
+        fn assert_examples_use_new_spellings(
+            path: &mut Vec<String>,
+            command: &Command,
+            old_flags: &BTreeSet<String>,
+        ) {
+            path.push(command.get_name().to_string());
+            let help = command.clone().render_long_help().to_string();
+            for line in help.lines().map(str::trim_start) {
+                if line.starts_with("golem ") || line.starts_with("golem-cli ") {
+                    let old = line.split_whitespace().find(|token| {
+                        let name = token.split('=').next().unwrap_or(token);
+                        matches!(
+                            name,
+                            "agent" | "agent-type" | "tool" | "update-agents" | "redeploy-agents"
+                        ) || old_flags.contains(name)
+                    });
+                    assert!(old.is_none(), "{}: {old:?} in {line}", path.join(" "));
+                }
+            }
+            for subcommand in command.get_subcommands() {
+                assert_examples_use_new_spellings(path, subcommand, old_flags);
+            }
+            path.pop();
+        }
+        let mut old_flags = BTreeSet::new();
+        collect_hidden_long_flags(&GolemCliCommand::command(), &mut old_flags);
+        assert!(old_flags.contains("--update-agents"), "{old_flags:?}");
+        assert_examples_use_new_spellings(&mut vec![], &GolemCliCommand::command(), &old_flags);
+
+        let metadata = GolemCliCommand::collect_metadata_for_repl();
+        let actor = metadata
+            .subcommands
+            .iter()
+            .find(|command| command.name == "actor")
+            .unwrap();
+        assert_eq!(actor.hidden_aliases, vec!["agent".to_string()]);
+        let update_actors = metadata
+            .subcommands
+            .iter()
+            .find(|command| command.name == "deploy")
+            .unwrap()
+            .args
+            .iter()
+            .find(|arg| arg.id == "update_agents")
+            .unwrap();
+        assert_eq!(update_actors.long, vec!["update-actors".to_string()]);
+        assert_eq!(update_actors.hidden_long, vec!["update-agents".to_string()]);
     }
 
     #[test]

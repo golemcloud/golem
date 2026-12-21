@@ -1,17 +1,17 @@
 ---
 name: golem-http-params-ts
-description: "Mapping HTTP request elements to TypeScript agent parameters. Use when the user asks about path variables, query parameters, header mapping, request body mapping, supported parameter types, or response type mapping for HTTP endpoints."
+description: "Mapping HTTP request elements to TypeScript actor (agent) parameters. Use when the user asks about path variables, query parameters, header mapping, request body mapping, supported parameter types, or response type mapping for HTTP endpoints."
 ---
 
 # HTTP Request and Response Parameter Mapping (TypeScript)
 
 ## Overview
 
-When an agent is exposed over HTTP, Golem maps parts of each HTTP request to the agent `id` record and to method inputs. This skill covers how path segments, query parameters, headers, and request bodies are mapped, which schema types are supported for each, and how return schemas map to HTTP responses.
+When an actor is exposed over HTTP, Golem maps parts of each HTTP request to the actor `id` record and to method inputs. This skill covers how path segments, query parameters, headers, and request bodies are mapped, which schema types are supported for each, and how return schemas map to HTTP responses.
 
 ## Path Variables
 
-Path variables `{varName}` map by name — mount-path variables bind to the agent's `id` fields, endpoint-path variables bind to the method's `input` keys:
+Path variables `{varName}` map by name — mount-path variables bind to the actor's `id` fields, endpoint-path variables bind to the method's `input` keys:
 
 ```typescript
 import { z } from 'zod';
@@ -69,7 +69,7 @@ getData: method({
 }),
 ```
 
-> **Note:** Unlike the old decorator API, the `http.mount(...)` does **not** support a mount-level `headers` map. Every agent `id` field must be supplied by a mount **path** variable. Header binding is available on endpoints only, and binds to method inputs.
+> **Note:** Unlike the old decorator API, the `http.mount(...)` does **not** support a mount-level `headers` map. Every actor `id` field must be supplied by a mount **path** variable. Header binding is available on endpoints only, and binds to method inputs.
 
 ## Supported Schema Types for Path, Query, and Header Variables
 
@@ -266,4 +266,4 @@ whoAmI({ caller }) {
 
 ## Related Skills
 
-- Load `golem-add-http-endpoint-ts` for the high-level workflow of defining and mounting HTTP endpoints on an agent
+- Load `golem-add-http-endpoint-ts` for the high-level workflow of defining and mounting HTTP endpoints on an actor

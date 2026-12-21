@@ -1,20 +1,20 @@
 ---
 name: golem-custom-snapshot-scala
-description: "Enabling snapshot-based recovery and implementing custom snapshot save/load functions for Scala agents. Use when adding manual update support, custom state serialization, or — equally importantly — when a long-running agent's oplog is growing large and recovery/replay is becoming slow (heartbeats, polling loops, recurring tasks, frequent state changes). Snapshotting compacts the oplog and lets recovery start from the latest snapshot instead of replaying full history."
+description: "Enabling snapshot-based recovery and implementing custom snapshot save/load functions for Scala actors (agents). Use when adding manual update support, custom state serialization, or — equally importantly — when a long-running actor's oplog is growing large and recovery/replay is becoming slow (heartbeats, polling loops, recurring tasks, frequent state changes). Snapshotting compacts the oplog and lets recovery start from the latest snapshot instead of replaying full history."
 ---
 
 # Custom Snapshots in Scala
 
-Golem agents can implement snapshotting to support manual (snapshot-based) updates and snapshot-based recovery. The Scala SDK provides two approaches: automatic JSON-based snapshotting via `Snapshotted[S]` and custom binary hooks.
+Golem actors can implement snapshotting to support manual (snapshot-based) updates and snapshot-based recovery. The Scala SDK provides two approaches: automatic JSON-based snapshotting via `Snapshotted[S]` and custom binary hooks.
 
 ## When to Use Snapshotting
 
 Snapshotting solves two distinct problems:
 
-1. **Manual / snapshot-based component updates** — required when updating agents between incompatible component versions.
-2. **Fast recovery and reduced replay work** — for long-running agents whose oplog grows over time (heartbeats, polling loops, recurring tasks, agents with frequent state changes). Without snapshotting, every recovery replays the full oplog from the beginning, which becomes increasingly expensive. With periodic snapshotting (`every(N)` or `periodic(...)`), recovery starts from the latest snapshot and replays only the entries after it.
+1. **Manual / snapshot-based component updates** — required when updating actors between incompatible component versions.
+2. **Fast recovery and reduced replay work** — for long-running actors whose oplog grows over time (heartbeats, polling loops, recurring tasks, actors with frequent state changes). Without snapshotting, every recovery replays the full oplog from the beginning, which becomes increasingly expensive. With periodic snapshotting (`every(N)` or `periodic(...)`), recovery starts from the latest snapshot and replays only the entries after it.
 
-> **You cannot opt out of oplog writes for a durable agent.** Snapshots reduce recovery replay work; they do not reduce oplog writes or stored oplog volume. Do *not* try to skip persistence.
+> **You cannot opt out of oplog writes for a durable actor.** Snapshots reduce recovery replay work; they do not reduce oplog writes or stored oplog volume. Do *not* try to skip persistence.
 
 ## Enabling Snapshotting
 
@@ -39,7 +39,7 @@ The `snapshotting` parameter accepts these values:
 | `"every(N)"` | Snapshot every N successful function calls (use `"every(1)"` for every invocation) |
 | `"periodic(duration)"` | Snapshot at most once per time interval (e.g., `"periodic(30s)"`) |
 
-Snapshots are for durable agents only. An ephemeral agent takes no snapshots, and the SDK refuses an ephemeral agent definition whose `snapshotting` value is not disabled, with an error that names the agent.
+Snapshots are for durable actors only. An ephemeral actor takes no snapshots, and the SDK refuses an ephemeral actor definition whose `snapshotting` value is not disabled, with an error that names the actor.
 
 ```scala
 @agentDefinition(snapshotting = "periodic(30s)")
@@ -62,7 +62,7 @@ object CounterState {
 }
 ```
 
-**2. Enable snapshotting on the agent definition:**
+**2. Enable snapshotting on the actor definition:**
 
 ```scala
 @agentDefinition(snapshotting = "every(1)")
@@ -166,35 +166,35 @@ object SnapshotCounterImpl {
 ### Method Signatures
 
 ```scala
-// Save: serialize the agent's current state to bytes
+// Save: serialize the actor's current state to bytes
 def saveSnapshot(): Future[Array[Byte]]
 
-// Companion factory: construct a complete agent from bytes and restore context
+// Companion factory: construct a complete actor from bytes and restore context
 def loadSnapshot(
   bytes: Array[Byte],
   context: SnapshotRestoreContext
 ): Future[Implementation]
 ```
 
-The macro detects these convention methods and wires them into the snapshot exports automatically. The restore context provides identity fields, the full agent ID, restored principal, phantom ID, and fresh configuration.
+The macro detects these convention methods and wires them into the snapshot exports automatically. The restore context provides identity fields, the full actor ID, restored principal, phantom ID, and fresh configuration.
 
 ## Restoration Is Read-Only
 
-`loadSnapshot` is a specially supported SDK lifecycle operation, not an agent method. Normal construction is skipped, and the factory must return the complete fresh instance. Golem installs it only after the returned `Future` succeeds.
+`loadSnapshot` is a specially supported SDK lifecycle operation, not an actor method. Normal construction is skipped, and the factory must return the complete fresh instance. Golem installs it only after the returned `Future` succeeds.
 
-Snapshot loading runs in read-only mode and writes nothing to the oplog. Decoding, local computation, config reads, and other permitted reads can be used to construct the instance. Mutating host operations and outgoing HTTP or agent RPC calls are rejected before they take effect.
+Snapshot loading runs in read-only mode and writes nothing to the oplog. Decoding, local computation, config reads, and other permitted reads can be used to construct the instance. Mutating host operations and outgoing HTTP or actor RPC calls are rejected before they take effect.
 
-If the factory fails, partial state is discarded. A manual update remains on the previous component version. During automatic recovery, Golem recreates the component without the failed automatic snapshot. It then tries the previous usable automatic snapshot. After that, it uses the authoritative baseline of the last successful update or a full replay. During an automatic update, the update fails, and the agent stays on its source revision: with `UPDATE_SNAPSHOT_INCOMPATIBLE` when the update selected an automatic snapshot, else with `UPDATE_REPLAY_FAILED`. Without a pending update, when the snapshot of the last successful update does not load, the start of the agent fails.
+If the factory fails, partial state is discarded. A manual update remains on the previous component version. During automatic recovery, Golem recreates the component without the failed automatic snapshot. It then tries the previous usable automatic snapshot. After that, it uses the authoritative baseline of the last successful update or a full replay. During an automatic update, the update fails, and the actor stays on its source revision: with `UPDATE_SNAPSHOT_INCOMPATIBLE` when the update selected an automatic snapshot, else with `UPDATE_REPLAY_FAILED`. Without a pending update, when the snapshot of the last successful update does not load, the start of the actor fails.
 
-## Agent Files
+## Actor Files
 
-A snapshot holds only the agent's in-memory state: the JSON of `Snapshotted[S]`, or the bytes that `saveSnapshot` returns. It does not hold the files that the agent wrote.
+A snapshot holds only the actor's in-memory state: the JSON of `Snapshotted[S]`, or the bytes that `saveSnapshot` returns. It does not hold the files that the actor wrote.
 
-- On an executor with filesystem snapshots, Golem captures the agent's files at the same point as the snapshot and restores them before `loadSnapshot` runs, so `loadSnapshot` can read them. The snapshot and the files form one restore point.
+- On an executor with filesystem snapshots, Golem captures the actor's files at the same point as the snapshot and restores them before `loadSnapshot` runs, so `loadSnapshot` can read them. The snapshot and the files form one restore point.
 - Do not write files in `saveSnapshot` or `loadSnapshot`, and do not copy file contents into the snapshot to keep them. Golem does not run `saveSnapshot` again in a replay, and `loadSnapshot` runs in read-only mode.
-- On an executor without filesystem snapshots, Golem takes a snapshot only while the agent's files are its initial files. After the agent changes its files, Golem takes no automatic snapshot: a start uses an older restore point or replays the full oplog, which writes the files again without data loss. A snapshot-based manual update fails with `UPDATE_NEEDS_FILESYSTEM_SNAPSHOTS`.
+- On an executor without filesystem snapshots, Golem takes a snapshot only while the actor's files are its initial files. After the actor changes its files, Golem takes no automatic snapshot: a start uses an older restore point or replays the full oplog, which writes the files again without data loss. A snapshot-based manual update fails with `UPDATE_NEEDS_FILESYSTEM_SNAPSHOTS`.
 
-Filesystem snapshots are off by default on standalone executors and on local servers, except `golem server run` on macOS. See [Agent files and snapshots](https://learn.golem.cloud/next/develop/snapshotting#agent-files-and-snapshots).
+Filesystem snapshots are off by default on standalone executors and on local servers, except `golem server run` on macOS. See [Actor files and snapshots](https://learn.golem.cloud/next/develop/snapshotting#agent-files-and-snapshots).
 
 ## Best Practices
 

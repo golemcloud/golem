@@ -65,7 +65,7 @@ Common context properties are:
 
 - Every context: `verb`, `noun-uri`, `uri-scheme`, `uri-host`, `uri-port`, `uri-path`
 - HTTP responses: `status-code`, `error-type`
-- Agent-to-agent RPC: `function`, `target-component-id`, `target-agent-type`
+- Actor-to-actor RPC: `function`, `target-component-id`, `target-agent-type`
 - RDBMS operations: `db-type`
 - Guest traps: `trap-type`
 
@@ -149,18 +149,18 @@ Use `.priority(number)` and `.appliesWhen(predicate)` to change those fields. Us
 
 ## Choose Persistent or Scoped Host Installation
 
-`Retry.setPolicy` adds or overwrites a policy for the current durable agent and persists the
+`Retry.setPolicy` adds or overwrites a policy for the current durable actor and persists the
 change to its oplog:
 
 ```typescript
 const installPolicy = Retry.setPolicy(httpTransient);
 
-// In an agent init Effect.gen block:
+// In an actor init Effect.gen block:
 yield* Retry.setPolicy(httpTransient);
 ```
 
 Installing during `init` makes the policy available to all
-handlers of that agent instance. It remains active until overwritten or removed.
+handlers of that actor instance. It remains active until overwritten or removed.
 
 Use `Retry.withPolicy` when the policy should apply only while one Effect runs:
 
@@ -215,7 +215,7 @@ yield* Retry.removePolicy("http-transient");
 ```
 
 `Retry.getPolicies()` returns raw named policies with `name`, `priority`, `predicate`, and `policy`
-fields. Do not hardcode query results. There is no API to mutate the current agent retry counter;
+fields. Do not hardcode query results. There is no API to mutate the current actor retry counter;
 `maxRetries` configures a policy rather than changing runtime metadata.
 
 ## Keep Application-Level Retries Separate
@@ -273,7 +273,7 @@ golem retry-policy update http-transient --priority 15
 golem retry-policy delete http-transient
 ```
 
-CLI changes affect running agents immediately in the selected environment. Agent method names and
+CLI changes affect running actors immediately in the selected environment. Actor method names and
 invocation values in Effect projects use TypeScript casing and syntax, for example
 `listRetryPolicies` and `RetryAgent("test")`.
 
@@ -283,7 +283,7 @@ Without a matching user policy, Golem uses the built-in default: 3 total attempt
 factor 3, delays clamped to 100ms–1s, and 15% jitter.
 
 - Retry policy definitions are environment-specific; runtime installations are active for the
-  current agent instance.
+  current actor instance.
 - Names are unique within the active policy set; setting the same name overwrites it.
 - Higher priority wins and only the first matching policy applies.
 - Status-code retries require an explicit `status-code` predicate.
