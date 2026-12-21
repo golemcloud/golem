@@ -32,6 +32,7 @@ use crate::durable_host::websocket::WebSocketConnectionPool;
 use crate::filesystem_snapshot::AgentSnapshots;
 use crate::metrics::workers::record_worker_call;
 use crate::model::ExecutionStatus;
+use crate::read_only_lock;
 use crate::services::agent_filesystem_snapshots::{
     AgentFilesystemSnapshots, Baseline, ForkCopy, PublishFound, fork_flight,
 };
@@ -81,7 +82,6 @@ use golem_common::model::{
     AgentFingerprint, AgentMetadata, InvocationId, PendingUpdateKind, PendingUpdateRef, Timestamp,
 };
 use golem_common::model::{AgentId, OwnedAgentId};
-use golem_common::read_only_lock;
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_service_base::model::auth::AuthCtx;
 use std::sync::Arc;
@@ -1024,6 +1024,7 @@ impl<Ctx: WorkerCtx> DefaultWorkerFork<Ctx> {
                     timestamp: now,
                     invocation_id: idempotency_key,
                     requester: None,
+                    removal_reason: None,
                 })
                 .await?;
         }
@@ -1715,6 +1716,7 @@ mod tests {
             OplogEntry::cancel_pending_invocation(
                 test_invocation_id("fork-requester".to_string()),
                 Some(Box::new(requester.clone())),
+                None,
             ),
         ];
         for entry in entries {

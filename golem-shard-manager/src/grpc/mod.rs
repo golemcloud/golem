@@ -25,8 +25,8 @@ use golem_common::model::protobuf::{
     executor_count_to_proto, ip_addr_from_proto, lease_ttl_to_proto,
 };
 use golem_common::model::{Pod, ShardId};
-use golem_common::recorded_grpc_api_request;
 use golem_service_base::clients::shard_manager::canonical_advertised_ip;
+use golem_service_support::recorded_grpc_api_request;
 use jiff::Timestamp;
 use std::collections::BTreeMap;
 use std::net::SocketAddr;

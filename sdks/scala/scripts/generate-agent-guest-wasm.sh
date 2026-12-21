@@ -178,8 +178,7 @@ for role_spec in "${roles[@]}"; do
   name_table="${artifact%.wasm}.names.json"
   cargo run \
     --manifest-path "$sdk_root/../../Cargo.toml" \
-    -p golem-common \
-    --no-default-features \
+    -p golem-component-host \
     --features javascript \
     --bin golem-js-name-table \
     -- "$out_wasm" "$gen_dir/$name_table"

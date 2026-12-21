@@ -25,9 +25,9 @@ use golem_api_grpc::proto::golem::workerexecutor::v1::worker_executor_client::Wo
 use golem_common::model::Pod;
 use golem_common::model::ShardId;
 use golem_common::model::protobuf::executor_count_to_proto;
-use golem_common::retries::with_retriable_errors;
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_service_base::grpc::client::MultiTargetGrpcClient;
+use golem_service_support::retries::with_retriable_errors;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use tokio::time::error::Elapsed;

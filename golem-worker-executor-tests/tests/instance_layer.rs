@@ -1076,11 +1076,9 @@ async fn cross_store_wallet_change(
                     let result = wallet::Host::install_card(
                         ctx,
                         source.expect("source is in the wallet"),
-                        types::Holder::Agent(
-                            transfer_target
-                                .expect("a transfer has a started target")
-                                .into(),
-                        ),
+                        types::Holder::Agent(golem_component_host::agent::encode_agent_id(
+                            transfer_target.expect("a transfer has a started target"),
+                        )),
                     )
                     .await?;
                     assert!(result.is_ok(), "source transfer must complete: {result:?}");

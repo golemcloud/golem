@@ -36,8 +36,8 @@ const inputRoots = [
   "scripts/copy-agent-template.mjs",
   "scripts/template-matrix.mjs",
   "scripts/artifact-manifest.mjs",
-  "../../golem-common/src/javascript.rs",
-  "../../golem-common/src/bin/golem-js-name-table.rs",
+  "../../golem-component-host/src/javascript.rs",
+  "../../golem-component-host/src/bin/golem-js-name-table.rs",
 ]
 const outputPaths = [
   ...templateMatrix.flatMap(({ wasmFile, nameTableFile }) => [

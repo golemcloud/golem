@@ -3,9 +3,9 @@
 
 use anyhow::{Context, ensure};
 use camino::{Utf8Path, Utf8PathBuf};
-use golem_common::javascript::{JS_COMPILATION_CACHE_MAX_BYTES, preinitialize_js};
-use golem_common::model::agent::extraction::extract_agent_type_schemas;
 use golem_common::model::component::ComponentName;
+use golem_component_host::extraction::extract_agent_type_schemas;
+use golem_component_host::javascript::{JS_COMPILATION_CACHE_MAX_BYTES, preinitialize_js};
 use std::path::{Path, PathBuf};
 use test_r::{test, timeout};
 use wasmtime::component::{
@@ -217,7 +217,7 @@ async fn smoke_test(
             .starts_with(expected.trim_end_matches('0'))
     );
     assert_ne!(quick_agents[0].description, expected);
-    golem_common::javascript::preinitialize_js(
+    golem_component_host::javascript::preinitialize_js(
         &ComponentName("js-guest:smoke".to_string()),
         Utf8Path::from_path(guest).context("Non-UTF-8 guest path")?,
         Utf8Path::from_path(&initialized).context("Non-UTF-8 temporary path")?,

@@ -726,7 +726,7 @@ impl<U: Send + 'static, Ctx: WorkerCtx> durability::HostLiveCustomDurableInvocat
     async fn finish(
         accessor: &Accessor<U, Self>,
         resource: Resource<LiveCustomDurableInvocation>,
-        response: golem_common::schema::wit::wire::TypedSchemaValue,
+        response: golem_schema::schema::wit::wire::TypedSchemaValue,
         forced_commit: bool,
     ) -> anyhow::Result<()> {
         finish_custom_invocation(accessor, resource, response, forced_commit, false).await
@@ -735,7 +735,7 @@ impl<U: Send + 'static, Ctx: WorkerCtx> durability::HostLiveCustomDurableInvocat
     async fn finish_async(
         accessor: &Accessor<U, Self>,
         resource: Resource<LiveCustomDurableInvocation>,
-        response: golem_common::schema::wit::wire::TypedSchemaValue,
+        response: golem_schema::schema::wit::wire::TypedSchemaValue,
         forced_commit: bool,
     ) -> anyhow::Result<()> {
         finish_custom_invocation(accessor, resource, response, forced_commit, true).await
@@ -745,7 +745,7 @@ impl<U: Send + 'static, Ctx: WorkerCtx> durability::HostLiveCustomDurableInvocat
 async fn finish_custom_invocation<U: Send + 'static, Ctx: WorkerCtx>(
     accessor: &Accessor<U, HasSelf<DurableWorkerCtx<Ctx>>>,
     resource: Resource<LiveCustomDurableInvocation>,
-    response: golem_common::schema::wit::wire::TypedSchemaValue,
+    response: golem_schema::schema::wit::wire::TypedSchemaValue,
     forced_commit: bool,
     async_completion: bool,
 ) -> anyhow::Result<()> {
@@ -760,7 +760,7 @@ async fn finish_custom_invocation<U: Send + 'static, Ctx: WorkerCtx>(
             .start_index
             .ok_or_else(|| anyhow::anyhow!("custom durable invocation is already closed"))?;
         require_custom_children_finished(ctx, start_index)?;
-        let response = golem_common::schema::wit::decode_typed_rejecting_quota_with(response, ctx)
+        let response = golem_schema::schema::wit::decode_typed_rejecting_quota_with(response, ctx)
             .map_err(|e| {
                 anyhow::anyhow!("Failed to decode durable function response schema value: {e}")
             })?;
@@ -949,7 +949,7 @@ impl<U: Send + 'static, Ctx: WorkerCtx> durability::HostWithStore<U>
     async fn begin_custom_durable_invocation(
         accessor: &Accessor<U, Self>,
         function_name: String,
-        request: golem_common::schema::wit::wire::TypedSchemaValue,
+        request: golem_schema::schema::wit::wire::TypedSchemaValue,
         function_type: durability::DurableFunctionType,
     ) -> anyhow::Result<durability::CustomDurableInvocation> {
         begin_custom_invocation(accessor, function_name, request, function_type, false).await
@@ -958,7 +958,7 @@ impl<U: Send + 'static, Ctx: WorkerCtx> durability::HostWithStore<U>
     async fn begin_custom_durable_invocation_async(
         accessor: &Accessor<U, Self>,
         function_name: String,
-        request: golem_common::schema::wit::wire::TypedSchemaValue,
+        request: golem_schema::schema::wit::wire::TypedSchemaValue,
         function_type: durability::DurableFunctionType,
     ) -> anyhow::Result<durability::CustomDurableInvocation> {
         begin_custom_invocation(accessor, function_name, request, function_type, true).await
@@ -968,7 +968,7 @@ impl<U: Send + 'static, Ctx: WorkerCtx> durability::HostWithStore<U>
 async fn begin_custom_invocation<U: Send + 'static, Ctx: WorkerCtx>(
     accessor: &Accessor<U, HasSelf<DurableWorkerCtx<Ctx>>>,
     function_name: String,
-    request: golem_common::schema::wit::wire::TypedSchemaValue,
+    request: golem_schema::schema::wit::wire::TypedSchemaValue,
     function_type: durability::DurableFunctionType,
     async_completion: bool,
 ) -> anyhow::Result<durability::CustomDurableInvocation> {
@@ -996,7 +996,7 @@ async fn begin_custom_invocation<U: Send + 'static, Ctx: WorkerCtx>(
         cleanup_sink,
     ) = accessor.with(|mut access| {
         let ctx = access.get();
-        let request = golem_common::schema::wit::decode_typed_rejecting_quota_with(request, ctx)
+        let request = golem_schema::schema::wit::decode_typed_rejecting_quota_with(request, ctx)
             .map_err(|e| {
                 anyhow::anyhow!("Failed to decode durable function request schema value: {e}")
             })?;

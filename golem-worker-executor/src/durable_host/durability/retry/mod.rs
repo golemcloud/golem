@@ -753,7 +753,7 @@ impl InFunctionRetryController {
         }
     }
 
-    /// Like `try_trigger_retry`, but supports in-function retries for eligible host functions.
+    /// Like `try_trigger_retry`, but supports in-function retries for transient failures.
     ///
     /// Returns:
     /// - `Ok(InternalRetryResult::Persist)` — persist the result (success or permanent/exhausted failure)
@@ -830,13 +830,6 @@ impl InFunctionRetryController {
             return Ok(InternalRetryResult::Persist);
         }
 
-        if !self.is_eligible_for_internal_retry() {
-            let message = err.to_string();
-            let failure = Error::new(ClassifiedHostError { kind, message });
-            fallback(ctx, failure, properties).await?;
-            return Ok(InternalRetryResult::Persist);
-        }
-
         let decision = self
             .retry_state
             .decide_retry_with_properties(ctx, self.function_label, &properties)
@@ -861,16 +854,6 @@ impl InFunctionRetryController {
                 // If try_trigger_retry returned Ok, retries are exhausted — persist the failure
                 Ok(InternalRetryResult::Persist)
             }
-        }
-    }
-
-    /// Checks whether the current function type is eligible for in-function retry.
-    fn is_eligible_for_internal_retry(&self) -> bool {
-        match &self.function_type {
-            DurableFunctionType::ReadRemote
-            | DurableFunctionType::ReadLocal
-            | DurableFunctionType::WriteLocal
-            | DurableFunctionType::WriteRemote => true,
         }
     }
 

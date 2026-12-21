@@ -23,7 +23,6 @@ use crate::model::http_api::deployment::{HttpApiDeploymentGetView, HttpApiDeploy
 use crate::model::mcp::McpDeploymentDeployProperties;
 use anyhow::{anyhow, bail};
 use golem_client::api::{ApiDeploymentClient, McpDeploymentClient};
-use golem_common::cache::SimpleCache;
 use golem_common::model::deployment::DeploymentPlanHttpApiDeploymentEntry;
 use golem_common::model::diff;
 use golem_common::model::domain_registration::Domain;
@@ -33,6 +32,7 @@ use golem_common::model::http_api_deployment::{
     HttpApiDeploymentUpdate,
 };
 use golem_common::model::mcp_deployment::{McpDeployment, McpDeploymentId, McpDeploymentRevision};
+use golem_service_support::cache::SimpleCache;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 

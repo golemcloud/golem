@@ -16,21 +16,22 @@ use anyhow::{Context, anyhow};
 use golem_common::base_model::component_metadata::{
     AgentTypeProvisionConfig, ComponentProvisionConfig, ConfigBinding, KnownExports,
 };
-use golem_common::cache::{BackgroundEvictionMode, Cache, FullCacheEvictionMode, SimpleCache};
 use golem_common::model::account::AccountEmail;
 use golem_common::model::account::AccountId;
 use golem_common::model::agent::AgentTypeName;
-use golem_common::model::agent::extraction::extract_component_metadata;
 use golem_common::model::application::{ApplicationId, ApplicationName};
 use golem_common::model::component::{ComponentDto, ComponentId, ComponentName, ComponentRevision};
-use golem_common::model::component_metadata::OplogProcessorConfigDeclaration;
 use golem_common::model::component_metadata::{
-    ComponentMetadata, LinearMemory, RawComponentMetadata,
+    ComponentMetadata, LinearMemory, OplogProcessorConfigDeclaration,
 };
 use golem_common::model::diff::{Hash, Hashable};
 use golem_common::model::environment::{EnvironmentId, EnvironmentName};
 use golem_common::schema::agent::AgentTypeSchema;
+use golem_component_host::extraction::extract_component_metadata;
 use golem_service_base::model::component::Component;
+use golem_service_support::cache::{
+    BackgroundEvictionMode, Cache, FullCacheEvictionMode, SimpleCache,
+};
 use golem_test_framework::dsl::default_test_agent_initial_permissions_for_account;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -250,7 +251,8 @@ impl FileSystemComponentWriter {
         path: &Path,
     ) -> anyhow::Result<(Vec<LinearMemory>, KnownExports)> {
         let component_bytes = &tokio::fs::read(path).await?;
-        let raw_component_metadata = RawComponentMetadata::analyse_component(component_bytes)?;
+        let raw_component_metadata =
+            golem_component_analysis::analyse_raw_component(component_bytes)?;
 
         Ok((
             raw_component_metadata.memories,

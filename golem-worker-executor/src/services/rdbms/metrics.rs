@@ -15,7 +15,7 @@
 use std::time::{Duration, Instant};
 
 use crate::services::rdbms::RdbmsType;
-use golem_common::metrics::catalog;
+use golem_service_support::metrics::catalog;
 use lazy_static::lazy_static;
 use prometheus::*;
 

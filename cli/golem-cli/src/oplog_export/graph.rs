@@ -1284,6 +1284,7 @@ fn started_invocation_id(invocation: &PublicAgentInvocation) -> Option<Invocatio
         PublicAgentInvocation::AgentMethodInvocation(params) => Some(params.invocation_id),
         PublicAgentInvocation::ExternalTool(params) => Some(params.invocation_id),
         PublicAgentInvocation::ProcessOplogEntries(params) => Some(params.invocation_id),
+        PublicAgentInvocation::WebhookDelivery(params) => Some(params.invocation_id),
         PublicAgentInvocation::SaveSnapshot(_)
         | PublicAgentInvocation::LoadSnapshot(_)
         | PublicAgentInvocation::ManualUpdate(_) => None,

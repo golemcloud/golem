@@ -14,7 +14,8 @@ autotests = false
 [dependencies]
 golem-api-grpc = { workspace = true }
 golem-client = { workspace = true }
-golem-common = { workspace = true }
+golem-common = { workspace = true, features = ["engine"] }
+golem-service-support = { workspace = true }
 golem-schema = { workspace = true, features = ["protobuf"] }
 golem-service-base = { workspace = true }
 golem-size-analysis = { workspace = true }
@@ -53,6 +54,7 @@ serde_yaml = { workspace = true }
 wasmtime = { workspace = true }
 
 [dev-dependencies]
+golem-component-host = { workspace = true }
 golem-shard-manager = { workspace = true }
 
 aws-sdk-s3 = { workspace = true }

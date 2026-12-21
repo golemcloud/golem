@@ -21,6 +21,8 @@ harness = false
 golem-api-grpc = { workspace = true }
 golem-client = { workspace = true }
 golem-common = { workspace = true, default-features = true }
+golem-component-host = { workspace = true }
+golem-service-support = { workspace = true }
 golem-model-mock = { workspace = true }
 golem-schema = { workspace = true }
 golem-service-base = { workspace = true }
@@ -30,7 +32,6 @@ axum = { workspace = true }
 base64 = { workspace = true }
 opentelemetry = { workspace = true }
 opentelemetry_sdk = { workspace = true }
-applying = { workspace = true }
 async-trait = { workspace = true }
 async_zip = { workspace = true, features = ["tokio", "tokio-fs", "deflate"] }
 bytes = { workspace = true }

@@ -49,6 +49,7 @@ impl NamespaceRoutedKeyValueStorage {
             KeyValueStorageNamespace::Worker { .. }
                 | KeyValueStorageNamespace::AgentStatus { .. }
                 | KeyValueStorageNamespace::AgentInvocationResultIndex { .. }
+                | KeyValueStorageNamespace::AgentWebhookAndPromiseIndex { .. }
                 | KeyValueStorageNamespace::AgentStatusCheckpoint { .. }
                 | KeyValueStorageNamespace::AgentDurableStreamSessionIndex { .. }
         )

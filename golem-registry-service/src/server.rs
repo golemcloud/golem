@@ -15,13 +15,13 @@
 use anyhow::Context;
 use golem_common::SafeDisplay;
 use golem_common::base_model::volume::{Volume, VolumeUpdate};
-use golem_common::config::{DbConfig, LoadOrDump};
-use golem_common::tracing::init_tracing_with_default_env_filter;
 use golem_registry_service::api::make_open_api_service;
 use golem_registry_service::bootstrap::Services;
 use golem_registry_service::config::{RegistryServiceConfig, make_config_loader};
 use golem_registry_service::{RegistryService, metrics};
 use golem_service_base::config::BlobStorageConfig;
+use golem_service_support::config::{DbConfig, LoadOrDump};
+use golem_service_support::tracing::init_tracing_with_default_env_filter;
 use opentelemetry_sdk::trace::SdkTracer;
 use poem_openapi::types::Example;
 use prometheus::Registry;

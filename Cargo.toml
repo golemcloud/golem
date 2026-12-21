@@ -8,14 +8,18 @@ members = [
     "golem-async-trait",
     "golem-client",
     "golem-common",
+    "golem-component-analysis",
     "test-components/human-approval-service",
     "golem-mcp-import",
     "golem-model-mock",
     "golem-native-tool",
     "golem-package",
+    "golem-redis",
     "golem-rust-macro",
     "golem-service-base",
+    "golem-service-support",
     "golem-component-compilation-service",
+    "golem-component-host",
     "golem-registry-service",
     "golem-test-framework",
     "golem-js-guest-tests",
@@ -49,27 +53,29 @@ print_stderr = "deny"
 license-file = "LICENSE"
 
 [workspace.dependencies]
-golem-a2a = { version = "=0.0.0", path = "golem-a2a" }
 golem-api-grpc = { version = "=0.0.0", path = "golem-api-grpc" }
 golem-async-trait = { version = "=0.0.0", path = "golem-async-trait" }
 golem-cli = { version = "=0.0.0", path = "cli/golem-cli" }
 golem-client = { version = "=0.0.0", path = "golem-client" }
 golem-common = { version = "=0.0.0", path = "golem-common", default-features = false }
+golem-component-analysis = { path = "golem-component-analysis" }
 golem-human-approval = { version = "=0.0.0", path = "test-components/human-approval-service" }
 golem-component-compilation-service = { path = "golem-component-compilation-service" }
+golem-component-host = { path = "golem-component-host" }
 golem-mcp-import = { version = "=0.0.0", path = "golem-mcp-import" }
 golem-model-mock = { version = "=0.0.0", path = "golem-model-mock" }
 golem-native-tool = { version = "=0.0.0", path = "golem-native-tool" }
 golem-openapi-client-generator = { version = "=0.0.0", path = "golem-openapi-client-generator" }
 golem-package = { version = "=0.0.0", path = "golem-package" }
+golem-redis = { version = "=0.0.0", path = "golem-redis" }
 golem-registry-service = { path = "golem-registry-service" }
 golem-rust-macro = { version = "=0.0.0", path = "golem-rust-macro" }
 golem-schema = { version = "=0.0.0", path = "golem-schema", default-features = false }
 golem-schema-derive = { version = "=0.0.0", path = "golem-schema-derive" }
 golem-service-base = { version = "=0.0.0", path = "golem-service-base" }
+golem-service-support = { version = "=0.0.0", path = "golem-service-support" }
 golem-shard-manager = { path = "golem-shard-manager" }
 golem-size-analysis = { version = "=0.0.0", path = "golem-size-analysis", default-features = false }
-golem-templates = { version = "=0.0.0", path = "cli/golem-templates" }
 golem-test-framework = { version = "=0.0.0", path = "golem-test-framework" }
 golem-tool-metadata = { version = "=0.0.0", path = "golem-tool-metadata", default-features = false }
 golem-worker-executor = { version = "=0.0.0", path = "golem-worker-executor" }
@@ -84,17 +90,13 @@ aes-gcm-siv = { version = "0.11.1", default-features = false, features = ["aes",
 anyhow = "1.0.97"
 applying = "1.0.1"
 arc-swap = "1.9.1"
-arbitrary = "1.4.1"
 assert2 = "0.3.15"
 async-broadcast = "0.7.2"
-async-fs = "2.1.2"
-async-hash = "0.5.4"
 async-lock = "3.4.0"
 async-openai = { version = "0.43.0", default-features = false, features = ["chat-completion"] }
 async-rwlock = "1.3.0"
 async-trait = "0.1.87"
 async_zip = { version = "0.0.17", features = ["tokio", "tokio-fs", "deflate"] }
-auditable-serde = "0.8.0"
 aws-config = "1.5.10"
 aws-credential-types = "1.3.0"
 aws-runtime = "1.9.1"
@@ -117,13 +119,10 @@ camino = "1.1.10"
 cap-fs-ext = "3.4.5"
 cap-std = "3.4.5"
 cap-time-ext = "3.4.5"
-cargo_metadata = "0.21.0"
-cargo_toml = "0.22.1"
 clap = { version = "4.5.60", features = ["derive", "suggestions", "color", "help", ] }
 clap-verbosity-flag = { version = "3.0.4", features = ["tracing"] }
 clap_complete = "4.5.66"
 colored = "3.0.0"
-colored-diff = "0.2.3"
 # `custom_styling` makes comfy-table measure cell content with ANSI escapes
 # stripped, which is required for cells that carry their own coloring.
 comfy-table = { version = "7.2.2", features = ["custom_styling"] }
@@ -141,14 +140,12 @@ dashmap = "7.0.0-rc2"
 data-encoding = "2.11.1"
 derive_more = { version = "2.0.1", features = ["display", "into", "from_str"] }
 desert_rust = { version = "0.2.0", features = ["bigdecimal", "uuid", "jiff", "nonempty-collections", "serde-json", "bit-vec", "url", "mac_address", "im"] }
-dir-diff = "0.3.3"
 dirs = "6.0.0"
 docker_credential = "1.4.0"
 dotenvy = "0.15.7"
 etcd-client = { git = "https://github.com/golemcloud/etcd-client", rev = "1a3789dedac7e3d21982dfc6b612b1834f53df26", features = ["tls"] }
 evicting_cache_map = "0.4.0"
 expectrl = "0.8.0"
-fancy-regex = "0.14.0"
 fastrand = "2.3.0"
 fd-lock = "4.0.4"
 figment = { version = "0.10.19", features = ["toml", "env"] }
@@ -161,7 +158,6 @@ futures-concurrency = "7.6.3"
 futures-util = "0.3.31"
 fuzzy-matcher = "0.3.7"
 ignite-v2-client = "1.0.1"
-git-version = "0.3.9"
 glob-match = "0.2.1"
 goldenfile = "1.8.0"
 governor = { version = "0.10.4", features = ["std"], default-features = false }
@@ -199,18 +195,14 @@ jiff = { version = "1.0.1", features = ["serde"] }
 jsonschema = { version = "0.38.1", default-features = false }
 jsonwebtoken = "9.2.0"
 k8s-openapi = { version = "0.24.0", features = ["earliest"] }
-kill_tree = "0.2.4"
 kube = { version = "0.98.0", features = ["runtime", "derive"] }
-kube-derive = "0.98.0"
 lazy_static = "1.5.0"
-leb128 = "0.2.5"
 lenient_bool = "0.1.1"
 libc = "0.2.186"
 libsqlite3-sys = "=0.30.1"
 linux-raw-sys = { version = "0.12.1", features = ["general", "ioctl"] }
 log = "0.4.26"
 mac_address = "1.1.8"
-mappable-rc = "0.1.1"
 md5 = "0.7.0"
 metrics = "0.24.2"
 metrics-prometheus = "0.11.1"
@@ -221,16 +213,12 @@ mime_guess = "2.0.5"
 mimalloc = "0.1.52"
 minijinja = { version = "2.7.0", default-features = false, features = ["builtins", "debug", "macros", "multi_template", "adjacent_loop_items", "std_collections", "serde"] }
 
-nanoid = "0.4.0"
-nondestructive = "0.0.26"
 nonempty-collections = "1.2.1"
 nonzero_ext = "0.3.0"
 num-bigint = "0.4"
-num-traits = "0.2.19"
 oauth2 = { version = "5.0.0", default-features = false }
 oci-client = "0.16.1"
 oci-spec = "0.9.0"
-once_cell = "1.21.0"
 openapiv3 = "=2.0.0"
 openidconnect = "4.0.1"
 opentelemetry = "0.32.0"
@@ -244,14 +232,12 @@ poem-derive = { version = "=3.1.12" }
 poem-openapi = { version = "=5.1.16", features = ["cookie", "humantime", "swagger-ui", "time", "url", "uuid", "websocket", ] }
 poem-openapi-derive = "=5.1.16"
 portable-pty = "0.9.0"
-postgres = "0.19.10"
 pretty_assertions = "1.4.1"
 prettyplease = "0.2.25"
 proc-macro-crate = "3.4.0"
 proc-macro2 = "1.0.92"
 prometheus = { version = "0.14.0", features = ["process"] }
 proptest = "=1.5.0"
-proptest-arbitrary-interop = "0.1.0"
 prost = "0.14.1"
 prost-build = "0.14.1"
 prost-types = "0.14.1"
@@ -286,18 +272,15 @@ semver = "1.0.26"
 serde = { version = "1.0", features = ["derive"] }
 serde_derive = "1.0.219"
 serde_json = { version = "1.0", features = ["raw_value"] }
-serde_json_path = "0.7.1"
 serde_with = "3.24.0"
 serde_yaml = { version = "0.9.34" }
 sha2 = { version = "0.10.8", features = ["compress"] }
 shadow-rs = { version = "1.2.0", default-features = false, features = ["build"] }
-shell-words = "1.1.0"
 shlex = "2.0.1"
 sigstore-crypto = "0.17.0"
 sigstore-types = "0.17.0"
 similar = "2.7.0"
 socket2 = "0.6"
-spdx = "0.10.8"
 sqlparser = { version = "=0.62.0", features = ["visitor"] }
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "tls-rustls", "sqlite", "postgres", "mysql", "uuid", "migrate", "derive", "time", "json", "bigdecimal", "mac_address", "bit-vec", "ipnetwork", ] }
 sqlx-core = { version = "0.8" }
@@ -314,7 +297,7 @@ tap = "1.0.1"
 tar = "0.4.46"
 tempfile = "3.18.0"
 terminal_size = "0.4.2"
-test-r = { version = "3.0.16", default-features = true }
+test-r = { version = "3.0.18", default-features = true }
 testcontainers = { version = "0.27.1" }
 testcontainers-modules = { version = "0.15.0", features = ["postgres", "redis", "mysql", ] }
 textwrap = { version = "0.16.1", default-features = false, features = ["unicode-linebreak", "unicode-width"] }
@@ -322,7 +305,6 @@ thiserror = "2.0.12"
 time = { version = "0.3.41", features = ["default", "macros"] }
 tokio = { version = "1.44", features = ["macros", "rt-multi-thread", "sync", "io-std", "net", "tracing", "process", "signal"] }
 tokio-metrics = { version = "0.5.0", features = ["metrics-rs-integration"] }
-tokio-postgres = "0.7.13"
 tokio-rustls = { version = "0.26.2" }
 tokio-stream = { version = "0.1", features = ["sync"] }
 tokio-tungstenite = { version = "0.27.0", features = ["rustls-tls-webpki-roots"] }
@@ -363,30 +345,23 @@ urlencoding = "2.1.3"
 uuid = { version = "1.15.1", features = ["serde", "v4", "v5", "v7"] }
 version-compare = "0.2.0"
 walkdir = "2.5.0"
-warp = "0.3.7"
 wasip2 = "1.0.2"
 wasm-encoder = "0.251.0"
 wasm-metadata = { version = "0.251.0", features = ["oci"] }
 wasm-rquickjs = { version = "0.5.8", features = ["optimize", "use-golem-wasmtime"] }
-wasm-wave = "0.251"
 wasmparser = "0.251.0"
 wasmprinter = "0.251.0"
 wasmtime = { version = "=50.0.1", features = ["component-model", "component-model-async", "component-model-bytes", "anyhow"] }
 wasmtime-wasi = { version = "=50.0.1", default-features = false, features = ["p2", "p3"] }
 wasmtime-wasi-http = { version = "=50.0.1", features = ["p3"] }
-wasmtime-wizer = { version = "=50.0.1", features = ["component-model", "wasmtime"] }
 wat = "1.248.0"
 wax = "0.7.0"
 webbrowser = "1.0.4"
-webpki-roots = { version = "0.26.7" }
 windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Globalization", "Win32_System_Console"] }
 which = "8.0.0"
 wit-bindgen = { git = "https://github.com/golemcloud/wit-bindgen", rev = "d3b26c17256b958ef02094ef2a2e90f9fcec46e2", version = "=0.63.0" }
-wit-bindgen-rust = "0.58.0"
 wit-component = "0.251"
-wit-encoder = "0.251"
 wit-parser = "0.251"
-x509-certificate = "0.23.1"
 x509-parser = "0.18.1"
 zstd = "0.13"
 

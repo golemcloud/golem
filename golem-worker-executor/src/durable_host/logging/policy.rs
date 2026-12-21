@@ -78,7 +78,7 @@ pub async fn emit_log_event_with_state<Ctx: WorkerCtx>(
                 // Under `target::PLUGIN_LOG` rather than this module: the plugin
                 // decides how much of this there is, so an operator needs to be
                 // able to name it on its own.
-                use golem_common::tracing::target::PLUGIN_LOG;
+                use golem_service_support::tracing::target::PLUGIN_LOG;
                 match level {
                     LogLevel::Stdout | LogLevel::Debug | LogLevel::Trace => {
                         tracing::debug!(
