@@ -1023,19 +1023,14 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 WorkerInstance::Running(running) => Some(running.durable_invocation_taken.clone()),
                 _ => None,
             };
-            let taken_key = match &taken {
+            let mut taken_key = match &taken {
                 Some(taken) => Some(taken.key.lock().await),
                 None => None,
             };
             if let Some(taken) = &taken
-                && taken_key
-                    .as_ref()
-                    .is_some_and(|key| key.as_ref() == Some(&idempotency_key))
+                && let Some(key) = taken_key.take_if(|key| key.as_ref() == Some(&idempotency_key))
             {
-                // Registered before the locks are dropped, so the release cannot be missed.
-                let mut released = std::pin::pin!(taken.released.notified());
-                released.as_mut().enable();
-                drop(taken_key);
+                let released = taken.wait_for_release(key);
                 drop(instance_guard);
                 released.await;
                 continue;

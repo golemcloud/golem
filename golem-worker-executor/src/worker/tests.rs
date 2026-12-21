@@ -1755,3 +1755,36 @@ fn terminal_interrupt_can_be_queued_for_a_resuming_claimed_generation() {
     assert_eq!(claimed.unload_request.reason, UnloadReason::Deleting);
     assert!(matches!(state, WorkerInterruptState::TerminalClaimed));
 }
+
+/// A cancellation of the taken invocation waits for its release (`Worker::cancel_invocation`).
+/// The wait must not finish before the release, must not keep the lock that the release takes,
+/// and must not miss a release that comes before it is first polled.
+#[test]
+async fn a_cancellation_waits_for_the_release_of_the_taken_invocation() {
+    use futures::FutureExt;
+
+    let taken = TakenDurableInvocation::default();
+    *taken.key.lock().await = Some(IdempotencyKey::fresh());
+    let mut released = taken.wait_for_release(taken.key.lock().await);
+    assert!(
+        released.as_mut().now_or_never().is_none(),
+        "the wait finished before the release"
+    );
+    tokio::time::timeout(Duration::from_secs(1), taken.release())
+        .await
+        .expect("the wait kept the lock of the taken key");
+    assert!(released.now_or_never().is_some());
+
+    // The cancellation gives up its locks before it first polls the wait, so the loop can
+    // release the invocation in between.
+    let taken = TakenDurableInvocation::default();
+    *taken.key.lock().await = Some(IdempotencyKey::fresh());
+    let released = taken.wait_for_release(taken.key.lock().await);
+    tokio::time::timeout(Duration::from_secs(1), taken.release())
+        .await
+        .expect("the wait kept the lock of the taken key");
+    assert!(
+        released.now_or_never().is_some(),
+        "the wait missed a release before its first poll"
+    );
+}

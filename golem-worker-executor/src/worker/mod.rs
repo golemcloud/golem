@@ -922,6 +922,19 @@ impl TakenDurableInvocation {
         *self.key.lock().await = None;
         self.released.notify_waiters();
     }
+
+    /// Registers for the release of the taken invocation, then gives up the lock on its key.
+    /// The registration comes first, so a release right after the lock is given up still wakes
+    /// the returned future.
+    pub(crate) fn wait_for_release(
+        &self,
+        key: tokio::sync::MutexGuard<'_, Option<IdempotencyKey>>,
+    ) -> std::pin::Pin<Box<tokio::sync::futures::Notified<'_>>> {
+        let mut released = Box::pin(self.released.notified());
+        released.as_mut().enable();
+        drop(key);
+        released
+    }
 }
 
 #[derive(Debug)]
