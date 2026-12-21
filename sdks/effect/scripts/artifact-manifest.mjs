@@ -36,9 +36,14 @@ const inputRoots = [
   "scripts/copy-agent-template.mjs",
   "scripts/template-matrix.mjs",
   "scripts/artifact-manifest.mjs",
+  "../../golem-common/src/javascript.rs",
+  "../../golem-common/src/bin/golem-js-name-table.rs",
 ]
 const outputPaths = [
-  ...templateMatrix.map(({ wasmFile }) => join(packageDir, "wasm", wasmFile)),
+  ...templateMatrix.flatMap(({ wasmFile, nameTableFile }) => [
+    join(packageDir, "wasm", wasmFile),
+    join(packageDir, "wasm", nameTableFile),
+  ]),
   ...bundleFiles.map((path) => join(packageDir, path)),
 ]
 

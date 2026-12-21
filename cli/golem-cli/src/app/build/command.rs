@@ -158,6 +158,7 @@ async fn execute_preinitialize_js(
                     &output,
                     source,
                     Some(&ctx.application_context().js_compilation_cache_dir),
+                    true,
                 )
                 .await?;
                 if let Some(stats) = result.compilation_cache {

@@ -269,12 +269,14 @@ defineAgent({
     await publicComponentBundle.close()
   }
 
-  for (const { wasmFile } of templateMatrix) {
+  for (const { wasmFile, nameTableFile } of templateMatrix) {
     const artifact = join(installed, "wasm", wasmFile)
     if (!statSync(artifact).isFile() || statSync(artifact).size < 8)
       throw new Error(`Invalid ${wasmFile}`)
     const magic = readFileSync(artifact).subarray(0, 4).toString("hex")
     if (magic !== "0061736d") throw new Error(`${wasmFile} is not a WebAssembly binary`)
+    if (!JSON.parse(readFileSync(join(installed, "wasm", nameTableFile), "utf8")).modules)
+      throw new Error(`Invalid ${nameTableFile}`)
   }
 
   const privateModules = nullExports.map((pattern) => {

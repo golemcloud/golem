@@ -15,6 +15,9 @@ pub const JS_COMPILATION_CACHE_MAX_BYTES: u64 = 512 * 1024 * 1024;
 
 /// Preinitializes the current JavaScript source in an unchanged guest template.
 /// Only compiled native code is cached; each call initializes a fresh instance.
+/// With `strip_core_names`, the output has no core Wasm `name` sections: trap backtraces show
+/// function indexes, which `wasm-rquickjs decode-names` resolves with the name table extracted
+/// from the output of the same call without it.
 ///
 /// A failure names the component. When the initializer traps, the error keeps the guest's
 /// diagnostics, such as a JavaScript exception and its stack, and the trap cause, such as
@@ -27,6 +30,7 @@ pub async fn preinitialize_js(
     output: &Utf8Path,
     source: String,
     cache_dir: Option<&Path>,
+    strip_core_names: bool,
 ) -> anyhow::Result<OptimizeResult> {
     let engine_config = create_wasmtime_config_without_fs_cache();
     let cache_dir = if let Some(directory) = cache_dir {
@@ -67,6 +71,7 @@ pub async fn preinitialize_js(
             sources: Some(&sources),
             engine_config: Some(&engine_config),
             cache_config: cache_config.as_ref(),
+            strip_core_names,
         },
     )
     .await;

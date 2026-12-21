@@ -5173,6 +5173,7 @@ dependencies = [
  "tracing-subscriber",
  "url",
  "uuid",
+ "wasm-rquickjs",
  "wasmtime",
  "wasmtime-wasi",
  "wat",
@@ -12913,11 +12914,11 @@ dependencies = [
 
 [[package]]
 name = "wasm-rquickjs"
-version = "0.5.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "049d964ac8c3138995a2434be8eb69fc1d854491d421d48a4bebc9e514695d52"
+version = "0.0.0"
+source = "git+https://github.com/golemcloud/wasm-rquickjs?rev=3f083a8eb6a394de1b09afb3b8c90fd3e79a4635#3f083a8eb6a394de1b09afb3b8c90fd3e79a4635"
 dependencies = [
  "anyhow",
+ "blake3",
  "bytes",
  "camino",
  "heck",
@@ -12927,6 +12928,8 @@ dependencies = [
  "proc-macro2",
  "quote",
  "rand 0.10.4",
+ "serde",
+ "serde_json",
  "syn 2.0.119",
  "tokio",
  "toml_edit 0.22.27",

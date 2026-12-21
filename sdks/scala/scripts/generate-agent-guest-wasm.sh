@@ -172,6 +172,20 @@ for role_spec in "${roles[@]}"; do
   install -m 0644 "$out_wasm" "$sdk_root/sbt/src/main/resources/golem/wasm/$artifact"
   install -m 0644 "$out_wasm" "$sdk_root/mill/resources/golem/wasm/$artifact"
 
+  # The `preinitializeJs` build step removes core Wasm names; this table resolves the function
+  # indexes of trap backtraces with `wasm-rquickjs decode-names`.
+  echo "[agent-guest] Generating $role name table..." >&2
+  name_table="${artifact%.wasm}.names.json"
+  cargo run \
+    --manifest-path "$sdk_root/../../Cargo.toml" \
+    -p golem-common \
+    --no-default-features \
+    --features javascript \
+    --bin golem-js-name-table \
+    -- "$out_wasm" "$gen_dir/$name_table"
+  install -m 0644 "$gen_dir/$name_table" "$sdk_root/sbt/src/main/resources/golem/wasm/$name_table"
+  install -m 0644 "$gen_dir/$name_table" "$sdk_root/mill/resources/golem/wasm/$name_table"
+
   echo "[agent-guest] Copying TypeScript d.ts definitions to wit/dts/..." >&2
   if [[ "$role" == agent-guest ]]; then
     rm -rf "$sdk_root/wit/dts"

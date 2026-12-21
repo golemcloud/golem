@@ -14,6 +14,7 @@ tool-middleware-template/
 .template-target/
 golem-types-generated/
 wasm/*.wasm
+wasm/*.names.json
 wasm/artifact-provenance.json
 
 # Integration test build outputs

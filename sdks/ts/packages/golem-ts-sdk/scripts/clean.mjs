@@ -17,6 +17,7 @@ removePath(path.join(packageDir, 'package-lock.json'));
 for (const template of templateMatrix) {
   removePath(path.join(packageDir, template.wrapperDirectory));
   removePath(path.join(packageDir, 'wasm', template.wasmFile));
+  removePath(path.join(packageDir, 'wasm', template.nameTableFile));
 }
 
 console.log('\nRun `npm install` before building again.\n');

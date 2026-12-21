@@ -65,6 +65,7 @@ mod invocation_waits;
 pub mod key_value_storage;
 pub mod keyvalue;
 pub mod mcp_stdout;
+pub mod name_tables;
 pub mod namespace_routed_key_value_storage;
 pub mod never_live;
 pub mod non_serial;

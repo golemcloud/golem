@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process"
 import { copyFileSync, existsSync, mkdirSync } from "node:fs"
 import { join, resolve } from "node:path"
 import { templateMatrix } from "./template-matrix.mjs"
@@ -11,5 +12,27 @@ for (const template of templateMatrix) {
   if (!existsSync(source)) throw new Error(`Built wrapper artifact not found: ${source}`)
   mkdirSync(join(packageDir, "wasm"), { recursive: true })
   copyFileSync(source, destination)
+
+  // The `preinitializeJs` build step removes core Wasm names; this table resolves the function
+  // indexes of trap backtraces with `wasm-rquickjs decode-names`.
+  execFileSync(
+    "cargo",
+    [
+      "run",
+      "--manifest-path",
+      resolve(packageDir, "../../Cargo.toml"),
+      "-p",
+      "golem-common",
+      "--no-default-features",
+      "--features",
+      "javascript",
+      "--bin",
+      "golem-js-name-table",
+      "--",
+      destination,
+      join(packageDir, "wasm", template.nameTableFile),
+    ],
+    { stdio: "inherit" },
+  )
 }
 writeProvenance()

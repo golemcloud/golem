@@ -14,6 +14,11 @@ build = "build.rs"
 [lib]
 harness = false
 
+[[bin]]
+name = "golem-js-name-table"
+required-features = ["javascript"]
+test = false
+
 [features]
 default = ["full"]
 

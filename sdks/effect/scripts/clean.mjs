@@ -10,6 +10,7 @@ for (const path of [
   ".template-target",
   ...templateMatrix.map(({ wrapperDirectory }) => wrapperDirectory),
   ...templateMatrix.map(({ wasmFile }) => join("wasm", wasmFile)),
+  ...templateMatrix.map(({ nameTableFile }) => join("wasm", nameTableFile)),
 ]) {
   rmSync(join(packageDir, path), { recursive: true, force: true })
 }
