@@ -52,8 +52,8 @@ pub struct BuiltinArtifactsConfig {
     /// Per-artifact source overrides. Defaults use the release manifest or local inventory.
     pub source_overrides: BTreeMap<String, BuiltinArtifactSource>,
     /// Backoff for downloads that fail with a connection, request or body error, or with an
-    /// HTTP 429 or 5xx status. `max_attempts` counts the first attempt. A zero
-    /// `max_jitter_factor` disables jitter.
+    /// HTTP 429 or 5xx status. `max_attempts` counts the first attempt, `multiplier` must be a
+    /// whole number, and a zero `max_jitter_factor` disables jitter.
     pub retries: RetryConfig,
     /// Total time one artifact download may take, across all attempts and the backoff between
     /// them. Each attempt and each backoff is cut to the time that remains.
@@ -96,9 +96,12 @@ impl BuiltinArtifactsConfig {
             retries.min_delay <= retries.max_delay,
             "builtin_artifacts.retries.min_delay must be no greater than max_delay"
         );
+        // `get_delay` truncates the multiplier to a whole number.
         anyhow::ensure!(
-            retries.multiplier.is_finite() && retries.multiplier >= 1.0,
-            "builtin_artifacts.retries.multiplier must be a finite number of at least 1"
+            retries.multiplier.is_finite()
+                && retries.multiplier >= 1.0
+                && retries.multiplier.fract() == 0.0,
+            "builtin_artifacts.retries.multiplier must be a whole number of at least 1"
         );
         anyhow::ensure!(
             retries
@@ -1074,6 +1077,7 @@ pub fn make_config_loader() -> ConfigLoader<RegistryServiceConfig> {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
+    use std::time::Duration;
 
     use test_r::test;
 
@@ -1250,6 +1254,40 @@ mod tests {
             .unwrap();
         for id in ["git_tool", "typescript_tools", "web_fetch"] {
             assert_eq!(artifacts[id], defaults[id]);
+        }
+    }
+
+    #[test]
+    pub fn builtin_artifact_retry_policy_is_validated() {
+        let valid = BuiltinArtifactsConfig {
+            max_download_time: Duration::MAX,
+            ..Default::default()
+        };
+        valid.validate().unwrap();
+        let mut whole = valid.clone();
+        whole.retries.multiplier = 3.0;
+        whole.validate().unwrap();
+
+        let mut fractional = valid.clone();
+        fractional.retries.multiplier = 1.5;
+        let mut negative_jitter = valid.clone();
+        negative_jitter.retries.max_jitter_factor = Some(-0.1);
+        let mut inverted_delays = valid.clone();
+        inverted_delays.retries.min_delay = Duration::from_secs(60);
+        let mut no_attempts = valid.clone();
+        no_attempts.retries.max_attempts = 0;
+        let no_time = BuiltinArtifactsConfig {
+            max_download_time: Duration::ZERO,
+            ..valid
+        };
+        for invalid in [
+            fractional,
+            negative_jitter,
+            inverted_delays,
+            no_attempts,
+            no_time,
+        ] {
+            assert!(invalid.validate().is_err(), "{invalid:?}");
         }
     }
 

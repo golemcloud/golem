@@ -494,7 +494,10 @@ fn resolve_locked(
         }
     }
 
-    let deadline = std::time::Instant::now() + max_download_time;
+    // Measured from the start rather than as a deadline `Instant`, which a very large
+    // `max_download_time` would overflow.
+    let start = std::time::Instant::now();
+    let remaining = || max_download_time.saturating_sub(start.elapsed());
     let mut attempts = 0;
     let (temporary, actual_sha256) = loop {
         attempts += 1;
@@ -503,9 +506,7 @@ fn resolve_locked(
             attempt = attempts,
             "Downloading built-in artifact"
         );
-        let timeout = deadline
-            .saturating_duration_since(std::time::Instant::now())
-            .min(ATTEMPT_TIMEOUT);
+        let timeout = remaining().min(ATTEMPT_TIMEOUT);
         let error = match download_once(
             handle,
             client,
@@ -529,7 +530,7 @@ fn resolve_locked(
         else {
             return Err(error.context(failed()));
         };
-        if delay >= deadline.saturating_duration_since(std::time::Instant::now()) {
+        if delay >= remaining() {
             return Err(error.context(format!(
                 "{} within the download time limit of {max_download_time:?}",
                 failed()
@@ -1551,7 +1552,8 @@ mod tests {
             &server,
             Some(expected.clone()),
             fast_retries(10),
-            LONG,
+            // A deadline `Instant` this far ahead would overflow.
+            Duration::MAX,
             BuiltinArtifactShutdown::never(),
         );
 
