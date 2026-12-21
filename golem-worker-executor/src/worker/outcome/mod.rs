@@ -14,6 +14,7 @@
 
 use crate::model::TrapType;
 use crate::services::golem_config::GolemConfig;
+use crate::services::oplog::{OplogPayloadDownloadError, OplogReadError, OplogReadSource};
 use crate::services::resource_limits::{MonthlyResourceCapacityError, MonthlyResourceExhaustion};
 use crate::workerctx::WorkerCtx;
 use golem_common::model::OplogIndex;
@@ -353,13 +354,15 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     }
     pub async fn lookup_invocation_result(&self, key: &IdempotencyKey) -> LookupResult {
         let status = self.state_actor.status().await;
-        self.lookup_invocation_result_in(status, key).await
+        self.lookup_invocation_result_in(status, key)
+            .await
+            .unwrap_or_else(|error| LookupResult::Complete(Err(error.into())))
     }
     /// [`Self::lookup_invocation_result`] for a caller that may hold a generation whose state
-    /// actor a deletion has stopped: that read fails instead of panicking, with the routing miss
-    /// when the shard was lost. Callers may hold the instance lock, so it does not ask whether a
-    /// deletion retired the generation; a caller that wants the deletion's refusal maps the
-    /// error itself.
+    /// actor or oplog a deletion has stopped: the status read and the read of a result that is
+    /// not in memory fail instead of panicking, with the routing miss when the shard was lost.
+    /// Callers may hold the instance lock, so it does not ask whether a deletion retired the
+    /// generation; a caller that wants the deletion's refusal maps the error itself.
     pub(crate) async fn try_lookup_invocation_result(
         &self,
         key: &IdempotencyKey,
@@ -368,7 +371,10 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             Err(_) if self.retired_for_lost_shard() => return Err(self.retirement_error()),
             status => status?,
         };
-        Ok(self.lookup_invocation_result_in(status, key).await)
+        match self.lookup_invocation_result_in(status, key).await {
+            Err(_) if self.retired_for_lost_shard() => Err(self.retirement_error()),
+            result => result.map_err(WorkerExecutorError::from),
+        }
     }
     async fn lookup_invocation_result_in(
         &self,
@@ -378,7 +384,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         // than the last.
         status: Arc<AgentStatusRecord>,
         key: &IdempotencyKey,
-    ) -> LookupResult {
+    ) -> Result<LookupResult, UnreadableOplog> {
         let cached = self
             .hydrated_invocation_results
             .read()
@@ -407,7 +413,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             match self.resolve_old_invocation_result_index(&status, key).await {
                 Ok(oplog_idx) => oplog_idx
                     .map(|oplog_idx| (Arc::new(InvocationResult::Lazy { oplog_idx }), oplog_idx)),
-                Err(error) => return LookupResult::Complete(Err(error.into())),
+                Err(error) => return Ok(LookupResult::Complete(Err(error.into()))),
             }
         };
         if let Some((mut result, result_oplog_idx)) = maybe_result {
@@ -421,7 +427,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                     )
                     .await
             {
-                return LookupResult::Complete(Err(error.into()));
+                return Err(error);
             }
             self.hydrated_invocation_results.write().await.insert(
                 key.clone(),
@@ -429,7 +435,11 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 status.invocation_results.revert_generation(),
                 result_oplog_idx,
             );
-            lookup_result_from_cached_result(&status, key, Arc::unwrap_or_clone(result))
+            Ok(lookup_result_from_cached_result(
+                &status,
+                key,
+                Arc::unwrap_or_clone(result),
+            ))
         } else {
             let is_pending = status
                 .pending_invocations
@@ -437,9 +447,9 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 .any(|entry| entry.has_idempotency_key(key));
             let is_current = status.current_idempotency_key.as_ref() == Some(key);
             if is_pending || is_current {
-                LookupResult::Pending
+                Ok(LookupResult::Pending)
             } else {
-                LookupResult::New
+                Ok(LookupResult::New)
             }
         }
     }
@@ -832,9 +842,23 @@ impl InvocationResult {
                 } => {
                     let invocation_result: AgentInvocationResult = services
                         .oplog()
-                        .download_payload(result)
+                        .download_payload_classified(result)
                         .await
-                        .expect("failed to deserialize function response payload");
+                        .map_err(|error| {
+                            let detail = format!(
+                                "failed to load the result payload at oplog index {oplog_idx}: {error:#}"
+                            );
+                            let source = OplogReadSource::Other("oplog payload store");
+                            let error = match error {
+                                OplogPayloadDownloadError::Backend(_) => {
+                                    OplogReadError::source_unavailable(source, detail)
+                                }
+                                OplogPayloadDownloadError::Corrupt(_) => {
+                                    OplogReadError::corruption(source, detail)
+                                }
+                            };
+                            UnreadableOplog::new(&owned_agent_id.agent_id, error)
+                        })?;
                     Ok(AgentInvocationOutput {
                         result: invocation_result,
                         consumed_fuel: Some(consumed_fuel as u64),

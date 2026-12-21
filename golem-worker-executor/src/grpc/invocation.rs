@@ -321,14 +321,21 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
                 .canonicalize_owned_agent_id(&OwnedAgentId::new(environment_id, &agent_id))
                 .await?;
             self.ensure_worker_belongs_to_this_executor(&agent_id)?;
-            return Worker::get_exact_existing_suspended_for_response(
+            let (worker, response_lease) = Worker::get_exact_existing_suspended_for_response(
                 self,
                 &owned_agent_id,
                 request.principal(),
                 expected_fingerprint,
             )
-            .await
-            .map(Some);
+            .await?;
+            if worker.agent_mode() != AgentMode::Ephemeral
+                && worker.pending_startup_attempt().is_none()
+            {
+                // The caller has not bound its task scope yet, so a deletion may already have
+                // stopped this generation's state actor.
+                worker.get_pinned_status().await?;
+            }
+            return Ok(Some((worker, response_lease)));
         }
         if golem_common::model::agent::OwnerKind::is_reserved_instance_name(&agent_id.agent_id) {
             self.ensure_worker_belongs_to_this_executor(&agent_id)?;
