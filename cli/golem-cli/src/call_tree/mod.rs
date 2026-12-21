@@ -502,11 +502,12 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
         // The node that each `Start` index numbers calls for: the invocation, its tool
         // invocations, and the custom durable invocations of both.
         let mut anchors = HashMap::from([(start_index, Anchor::Slot(index))]);
-        // The tool invocations that did not fit in the tree, by the index of their `Start`, with
-        // their owner. The tree shows one when a call on the path to the traced invocation
-        // turns out to be below it. One that it still holds when the step ends is a call that the
-        // tree omits.
-        let mut held = HashMap::<u64, (Anchor, CallTreeNode)>::new();
+        // The tool invocations that the tree did not show, because they did not fit or came after
+        // the end of the invocation, by the index of their `Start`, with their owner and whether
+        // they came after the end. The tree shows one when a call on the path to the traced
+        // invocation turns out to be below it. One from before the end that it still holds when
+        // the step ends is a call that the tree omits.
+        let mut held = HashMap::<u64, (Anchor, CallTreeNode, bool)>::new();
         // A call did not fit in the tree, and the step read on, because the path has a callee
         // that it did not place yet.
         let mut overflowed = false;
@@ -530,7 +531,8 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
         let mut awaits_settlement = false;
         // The walk read the end of the invocation. It reads on while the path has a callee of the
         // invocation that it did not place yet: a task that the invocation left running can call
-        // after the invocation settled.
+        // after the invocation settled. Past the end, it adds only the calls on the path, so that
+        // the tree is the tree of the root plus the path.
         let mut ended = false;
         let state = 'read: loop {
             let Ok(page) = self
@@ -622,6 +624,9 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
                             // that the tree kept for it, below the tool invocations that hold
                             // it.
                             let placed = path.place(&call);
+                            if ended && placed.is_none() {
+                                continue;
+                            }
                             let (parent, limit) = match (owner, &placed) {
                                 (Anchor::Slot(parent), None) => {
                                     (parent, path.limit(self.max_nodes))
@@ -677,21 +682,21 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
                             let mut tool = node(Some(call), *agent_id, operation);
                             tool.start_index = Some(entry_index);
                             let shown = match owner {
-                                Anchor::Slot(parent) => push_child(
+                                Anchor::Slot(parent) if !ended => push_child(
                                     slots,
                                     path.limit(self.max_nodes),
                                     parent,
                                     tool.clone(),
                                     Target::Tool,
                                 ),
-                                Anchor::Held(_) => None,
+                                _ => None,
                             };
                             match shown {
                                 Some(child) => {
                                     anchors.insert(entry_index, Anchor::Slot(child));
                                 }
                                 None => {
-                                    held.insert(entry_index, (owner, tool));
+                                    held.insert(entry_index, (owner, tool, ended));
                                     anchors.insert(entry_index, Anchor::Held(entry_index));
                                     if path.unplaced.is_empty() {
                                         break 'read CallTreeNodeState::Partial;
@@ -758,15 +763,18 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
                 }
             }
         };
-        if held.is_empty() {
-            return Ok(Ok(state));
-        }
-        for (owner, _) in held.values() {
-            if let Anchor::Slot(parent) = owner {
+        let mut omitted = false;
+        for (owner, _, late) in held.values() {
+            if let (Anchor::Slot(parent), false) = (owner, late) {
                 slots[*parent].truncated = true;
+                omitted = true;
             }
         }
-        Ok(Ok(CallTreeNodeState::Partial))
+        Ok(Ok(if omitted {
+            CallTreeNodeState::Partial
+        } else {
+            state
+        }))
     }
 
     /// One step up: the parent of `invocation_id`, from its start entry, or from its pending entry
@@ -1095,10 +1103,10 @@ fn set_tool_states(slots: &mut [Slot], index: usize, state: CallTreeNodeState) {
 fn show_held(
     slots: &mut Vec<Slot>,
     anchors: &mut HashMap<u64, Anchor>,
-    held: &mut HashMap<u64, (Anchor, CallTreeNode)>,
+    held: &mut HashMap<u64, (Anchor, CallTreeNode, bool)>,
     tool: u64,
 ) -> usize {
-    let Some((owner, node)) = held.remove(&tool) else {
+    let Some((owner, node, _)) = held.remove(&tool) else {
         let Some(Anchor::Slot(shown)) = anchors.get(&tool) else {
             unreachable!("a held anchor names a held or a shown tool invocation")
         };
