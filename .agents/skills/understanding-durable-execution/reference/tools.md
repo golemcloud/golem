@@ -73,8 +73,10 @@ entity `Start`.
 - `set_entity_invocation_scope` also installs the call's `EntityCallIdentity`: the tool call's
   caller and, for a middleware layer, the wrapped tool from the pinned plan.
   `instantiate_entity_with_scope` installs both before the component starts, so start-up code
-  (the core module's `_initialize`, which runs Rust constructors) reads the call's caller and calls
-  out as the wrapped tool. Removing the scope removes both. The code of an open entity invocation
+  (the core module's `_initialize`, which runs Rust constructors) can read the installed caller.
+  Every import that calls another agent is async and start-up code runs in the synchronous
+  `_initialize`, so start-up code cannot call out; the middleware body calls out as the wrapped
+  tool. Removing the scope removes both. The code of an open entity invocation
   that has no caller gets `MissingCaller::into_host_error`, a permanent host error: the invocation
   fails once and never acts as the agent.
 - The inherited scope applies as soon as it is installed. The entity's first live authority
