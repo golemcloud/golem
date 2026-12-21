@@ -18,7 +18,10 @@ use crate::repo::security_scheme::SecuritySchemeRepo;
 use crate::services::account_usage::AccountUsageService;
 use crate::services::account_usage::error::AccountUsageError;
 use crate::services::decision::Decisions;
+use crate::services::domain_registration::environment_owner;
+use crate::services::security_scheme::security_scheme_check;
 use golem_common::model::account::AccountId;
+use golem_common::model::card::EnvironmentSecuritySchemeVerb;
 use golem_common::model::environment::{Environment, EnvironmentId};
 use golem_common::model::mcp_import::{
     McpImport, McpImportCredential, McpImportDeployment, McpImportSource,
@@ -167,6 +170,19 @@ impl ResolvedImport {
     ) -> Result<(), McpOAuthError> {
         let (scheme, _) = self.oauth()?;
         http_policy::decide_operator(auth, &self.environment, &scheme.name, decisions).await
+    }
+
+    /// Today's check of the operator, without a record: the update of the import's security
+    /// scheme. A consent or a completion makes it again around its calls to the provider, after
+    /// the first check of its request decided the operation.
+    fn check_operator(&self, auth: &AuthCtx) -> Result<(), McpOAuthError> {
+        let (scheme, _) = self.oauth()?;
+        auth.authorize_permission(&security_scheme_check(
+            environment_owner(&self.environment),
+            &scheme.name,
+            EnvironmentSecuritySchemeVerb::Update,
+        ))?;
+        Ok(())
     }
 }
 
@@ -487,7 +503,7 @@ impl McpOAuthService {
     ) -> Result<Url, McpOAuthError> {
         let target = target.into();
         let resolved = self.resolve_target(&target).await?;
-        resolved.authorize_operator(auth, &self.decisions).await?;
+        resolved.check_operator(auth)?;
         let (scheme, key) = resolved.oauth()?;
         let issuer = scheme
             .provider_type
@@ -528,7 +544,7 @@ impl McpOAuthService {
         let request = client.authorize(&scopes)?;
         // Discovery can take time; do not bind consent to a retired scheme.
         let current = self.resolve_target(&target).await?;
-        current.authorize_operator(auth, &self.decisions).await?;
+        current.check_operator(auth)?;
         if current.oauth()?.1 != key {
             return Err(McpOAuthError::ContextChanged);
         }
@@ -579,7 +595,7 @@ impl McpOAuthService {
                 return Err(McpOAuthError::InvalidCallback);
             }
             let resolved = self.resolve_target(&session.target).await?;
-            resolved.authorize_operator(auth, &self.decisions).await?;
+            resolved.check_operator(auth)?;
             let (scheme, key) = resolved.oauth()?;
             if key != claim.key {
                 return Err(McpOAuthError::ContextChanged);
@@ -608,7 +624,7 @@ impl McpOAuthService {
                 .await?;
             let tokens = tokens(token, issued_at, session.clone(), None)?;
             let current = self.resolve_target(&session.target).await?;
-            current.authorize_operator(auth, &self.decisions).await?;
+            current.check_operator(auth)?;
             if current.oauth()?.1 != key {
                 return Err(McpOAuthError::ContextChanged);
             }

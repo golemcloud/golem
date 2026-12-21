@@ -7,7 +7,8 @@ use golem_common::model::application::{ApplicationCreation, ApplicationName};
 use golem_common::model::card::owner::{EmptyOwnerPattern, EnvironmentOwnerPattern};
 use golem_common::model::card::recipient::RecipientPattern;
 use golem_common::model::card::{
-    ClassPermissionPattern, EffectiveSurface, EnvironmentResourcePattern, EnvironmentVerb,
+    ClassPermissionPattern, EffectiveSurface, EnvironmentResourcePattern,
+    EnvironmentSecuritySchemeResourcePattern, EnvironmentSecuritySchemeVerb, EnvironmentVerb,
     NetworkResourcePattern, NetworkVerb, PermissionPattern, PortPattern,
 };
 use golem_common::model::environment::{EnvironmentCreation, EnvironmentName};
@@ -339,6 +340,14 @@ impl Fixture {
     }
 
     async fn oauth_import_and_grant(&self, upstream: &Upstream) -> uuid::Uuid {
+        let scheme = self.oauth_import(upstream).await;
+        self.consent(upstream, &AuthCtx::System).await;
+        scheme
+    }
+
+    /// Replaces the import of the fixture with an import of `upstream` that uses the security
+    /// scheme `oauth`, and returns the id of that scheme.
+    async fn oauth_import(&self, upstream: &Upstream) -> uuid::Uuid {
         let issuer = format!("https://127.0.0.1:{}", upstream.port);
         let scheme = uuid::Uuid::new_v4();
         let owner: uuid::Uuid = self
@@ -370,11 +379,17 @@ impl Fixture {
         .unwrap();
         self.pool.with_rw("mcp-resolver-test", "oauth-import").execute(sqlx::query("INSERT INTO deployment_mcp_imports (environment_id,deployment_revision_id,import_index,import_hash,import_config,inline_credential) VALUES ($1,1,0,$2,$3,$4)")
             .bind(self.source.environment_id.0).bind(vec![0_u8;32]).bind(Blob::new(import)).bind(credential.map(Blob::new))).await.unwrap();
+        scheme
+    }
 
+    /// The consent of the operator `auth` to the OAuth import of `upstream`: `authorize`, then
+    /// `complete_operator` with the callback of the provider.
+    async fn consent(&self, upstream: &Upstream, auth: &AuthCtx) {
+        let issuer = format!("https://127.0.0.1:{}", upstream.port);
         let consent = self
             .services
             .mcp_oauth_service
-            .authorize(&self.source, &AuthCtx::System)
+            .authorize(&self.source, auth)
             .await
             .unwrap();
         let state = consent
@@ -393,11 +408,10 @@ impl Fixture {
                     code: Some("code".into()),
                     error: None,
                 },
-                &AuthCtx::System,
+                auth,
             )
             .await
             .unwrap();
-        scheme
     }
 
     async fn oauth_generation(&self) -> uuid::Uuid {
@@ -1386,6 +1400,46 @@ async fn deployment_discovery_writes_no_audit_record() {
     assert!(discovery.warnings.is_empty(), "{:?}", discovery.warnings);
     assert_eq!(upstream.count(), 1);
     assert_eq!(fixture.take_audit_operations().await, Vec::<String>::new());
+}
+
+/// The consent of an operator to an OAuth import, and its completion, are one decision each with
+/// one audit record. The checks that each makes again around its calls to the provider write no
+/// record.
+#[test]
+#[timeout("30s")]
+async fn an_operator_consent_and_its_completion_write_one_audit_record_each() {
+    let upstream = Upstream::with_oauth(true).await;
+    let fixture = Fixture::new(&upstream).await;
+    fixture.oauth_import(&upstream).await;
+    let email = AccountEmail::new("collaborator@test.invalid");
+    let recipient = RecipientPattern::Account {
+        account: email.clone(),
+    };
+    let grant = PermissionPattern::EnvironmentSecurityScheme(ClassPermissionPattern {
+        verb: Some(EnvironmentSecuritySchemeVerb::Update),
+        owner: EnvironmentOwnerPattern::Environment {
+            account: RegistryServiceConfig::default().initial_accounts["root"]
+                .email
+                .clone(),
+            application: ApplicationName("imports".into()),
+            environment: EnvironmentName("test".into()),
+        },
+        recipient: recipient.clone(),
+        resource: EnvironmentSecuritySchemeResourcePattern::Any,
+    });
+    let operator = AuthCtx::agent_with_effective_surface(
+        AccountId::new(),
+        email,
+        EffectiveSurface::from_grants(&[grant], &[], &[], &[], &recipient).unwrap(),
+    );
+    fixture.take_audit_operations().await;
+
+    fixture.consent(&upstream, &operator).await;
+
+    assert_eq!(
+        fixture.take_audit_operations().await,
+        ["manage-mcp-oauth", "manage-mcp-oauth"]
+    );
 }
 
 #[test]
