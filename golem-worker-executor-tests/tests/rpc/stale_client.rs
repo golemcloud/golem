@@ -10,6 +10,10 @@ use golem_common::model::environment::EnvironmentId;
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_service_base::model::component::Component;
 use golem_worker_executor::services::component::ComponentService;
+use golem_worker_executor::storage::keyvalue::KeyValueStorageError;
+use golem_worker_executor::storage::keyvalue::fault_injecting::{
+    FaultInjectingKeyValueStorage, KeyValueStorageFaults,
+};
 use golem_worker_executor::worker::{WorkerDeletionHook, WorkerDeletionStage};
 use pretty_assertions::assert_eq;
 use std::sync::atomic::AtomicBool;
@@ -257,6 +261,8 @@ enum SessionCall {
     Await,
     Trigger,
     ScheduleAt,
+    /// A schedule an hour ahead, which stays queued in the scheduler.
+    ScheduleLater,
     Lookup,
 }
 
@@ -394,6 +400,13 @@ async fn session_call(
             AgentInvocationMode::Schedule,
             Some(prost_types::Timestamp {
                 seconds: chrono::Utc::now().timestamp(),
+                nanos: 0,
+            }),
+        ),
+        SessionCall::ScheduleLater => (
+            AgentInvocationMode::Schedule,
+            Some(prost_types::Timestamp {
+                seconds: chrono::Utc::now().timestamp() + 3600,
                 nanos: 0,
             }),
         ),
@@ -924,16 +937,13 @@ async fn kept_call_racing_deletion(
         .map_err(|_| anyhow::anyhow!("{method} did not reach the metadata gate"))??
         .forget();
 
-    let hook = Arc::new(GateBeforeStage {
-        target: OwnedAgentId::new(
+    let hook = Arc::new(GateBeforeStage::new(
+        OwnedAgentId::new(
             fixture.context.default_environment_id,
             &fixture.target_worker,
         ),
-        stage: WorkerDeletionStage::CacheRemoved,
-        gated: AtomicBool::new(false),
-        entered: tokio::sync::Semaphore::new(0),
-        release: tokio::sync::Semaphore::new(0),
-    });
+        WorkerDeletionStage::CacheRemoved,
+    ));
     fixture.executor.set_worker_deletion_hook(hook.clone());
     let deleting = tokio::spawn({
         let executor = fixture.executor.clone();
@@ -998,6 +1008,436 @@ async fn kept_handle_call_overtaken_by_the_deletion_is_not_found_without_a_panic
         "a kept call that the deletion overtakes after it acquired the target must fail as not \
          found without a panic, which aborts an executor built with panic = \"abort\": \
          {failures:#?}"
+    );
+    Ok(())
+}
+
+// A kept call while the deletion of its target is held. Before `CacheRemoved` the deletion has
+// removed the durable state and stopped the state actor of the generation that the cache still
+// holds, so the pinned call fails as not found. Before `DurableStateRemoved` a running deletion
+// answers the deletion refusal. A deletion that fails after it stopped the state actor leaves the
+// generation cached; the call gets the same refusal. No call panics on the stopped state actor.
+
+/// How long a kept call or a session start waits for its answer while a deletion is held.
+const ANSWER_TIMEOUT: Duration = Duration::from_secs(10);
+
+impl GateBeforeStage {
+    fn new(target: OwnedAgentId, stage: WorkerDeletionStage) -> Self {
+        Self {
+            target,
+            stage,
+            gated: AtomicBool::new(false),
+            entered: tokio::sync::Semaphore::new(0),
+            release: tokio::sync::Semaphore::new(0),
+        }
+    }
+
+    async fn wait_until_gated(&self) -> anyhow::Result<()> {
+        tokio::time::timeout(RACE_STEP_TIMEOUT, self.entered.acquire())
+            .await
+            .map_err(|_| anyhow::anyhow!("the deletion did not reach {:?}", self.stage))??
+            .forget();
+        Ok(())
+    }
+
+    fn release(&self) {
+        self.release.add_permits(1);
+    }
+}
+
+fn fault_injecting_key_value_storage(faults: &KeyValueStorageFaults) -> TestExecutorOverrides {
+    TestExecutorOverrides {
+        wrap_key_value_storage: Some(Arc::new({
+            let faults = faults.clone();
+            move |storage| Arc::new(FaultInjectingKeyValueStorage::new(storage, faults.clone()))
+        })),
+        ..TestExecutorOverrides::default()
+    }
+}
+
+/// Starts deleting `worker`, holds the deletion once it reaches the durable state, makes the next
+/// key-value removal fail and releases it, so the deletion fails after it stopped the runtime and
+/// the state actor, before it deletes the oplog.
+async fn fail_deletion_at_durable_state(
+    executor: &TestWorkerExecutor,
+    faults: &KeyValueStorageFaults,
+    worker: &OwnedAgentId,
+) -> anyhow::Result<()> {
+    let hook = Arc::new(GateBeforeStage::new(
+        worker.clone(),
+        WorkerDeletionStage::DurableStateRemoved,
+    ));
+    executor.set_worker_deletion_hook(hook.clone());
+    let deleting = tokio::spawn({
+        let executor = executor.clone();
+        let worker = worker.agent_id.clone();
+        async move { executor.delete_worker(&worker).await }
+    });
+    hook.wait_until_gated().await?;
+    faults.fail(
+        "remove",
+        1,
+        KeyValueStorageError::Other("injected: removal fails".to_string()),
+    );
+    hook.release();
+    let deleted = tokio::time::timeout(RACE_STEP_TIMEOUT, deleting)
+        .await
+        .map_err(|_| anyhow::anyhow!("the failed deletion did not finish"))??;
+    assert!(
+        deleted.is_err(),
+        "the injected removal failure must fail the deletion"
+    );
+    Ok(())
+}
+
+struct GatedDeletionAnswers {
+    /// Each kept call and the guest's answer to it.
+    calls: Vec<(String, Result<(), String>)>,
+    /// Panics that name the target.
+    panics: Vec<String>,
+}
+
+/// Calls the target through the kept client with each RPC kind while its deletion is held before
+/// `stage`. With `fail_removal`, the deletion fails at the removal of the durable state instead.
+async fn kept_calls_during_gated_deletion(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    host_api_tests: &PrecompiledComponent,
+    agent_counters: &PrecompiledComponent,
+    stage: WorkerDeletionStage,
+    fail_removal: bool,
+    suffix: &str,
+) -> anyhow::Result<GatedDeletionAnswers> {
+    watch_race_panics();
+    let target_name = format!("{RACE_TARGET_PREFIX}gated-{suffix}");
+    let faults = KeyValueStorageFaults::default();
+    let fixture = StaleClient::new_with(
+        last_unique_id,
+        deps,
+        host_api_tests,
+        agent_counters,
+        &target_name,
+        fault_injecting_key_value_storage(&faults),
+    )
+    .await?;
+    let target = OwnedAgentId::new(
+        fixture.context.default_environment_id,
+        &fixture.target_worker,
+    );
+
+    let mut deleting = None;
+    if fail_removal {
+        fail_deletion_at_durable_state(&fixture.executor, &faults, &target).await?;
+    } else {
+        let hook = Arc::new(GateBeforeStage::new(target.clone(), stage));
+        fixture.executor.set_worker_deletion_hook(hook.clone());
+        deleting = Some((
+            hook.clone(),
+            tokio::spawn({
+                let executor = fixture.executor.clone();
+                let target_worker = fixture.target_worker.clone();
+                async move { executor.delete_worker(&target_worker).await }
+            }),
+        ));
+        hook.wait_until_gated().await?;
+    }
+    assert!(
+        fixture.executor.worker_is_cached(&target).await,
+        "the deleting generation must still be cached while the deletion is held"
+    );
+
+    let mut calls = Vec::new();
+    for method in KEPT_RPC_CALLS {
+        let answer = tokio::time::timeout(
+            ANSWER_TIMEOUT,
+            fixture.executor.invoke_and_await_agent(
+                &fixture.caller_component,
+                &fixture.caller,
+                method,
+                data_value!("increment"),
+            ),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("{method} did not finish while the deletion was held"))??
+        .into_typed::<Result<(), String>>()?;
+        calls.push((method.to_string(), answer));
+    }
+
+    if let Some((hook, deleting)) = deleting {
+        hook.release();
+        tokio::time::timeout(RACE_STEP_TIMEOUT, deleting)
+            .await
+            .map_err(|_| anyhow::anyhow!("the deletion did not finish"))???;
+    }
+    Ok(GatedDeletionAnswers {
+        calls,
+        panics: race_panics_naming(&target_name),
+    })
+}
+
+fn kept_answers_without_a_panic(
+    answers: GatedDeletionAnswers,
+) -> Vec<(String, Result<(), String>)> {
+    assert!(
+        answers.panics.is_empty(),
+        "the kept calls must not panic on the stopped state actor, which aborts an executor built \
+         with panic = \"abort\": {:#?}",
+        answers.panics
+    );
+    answers.calls
+}
+
+fn assert_refused_as_being_deleted(calls: Vec<(String, Result<(), String>)>) {
+    for (method, answer) in calls {
+        assert!(
+            matches!(
+                &answer,
+                Err(error) if error.starts_with("RpcError::RemoteAgentError(")
+                    && error.contains("being deleted")
+            ),
+            "{method} through a client to a target being deleted must get the deletion refusal: \
+             {answer:?}"
+        );
+    }
+}
+
+#[test]
+#[timeout("2m")]
+async fn kept_handle_to_a_child_whose_durable_state_is_removed_is_not_found(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let answers = kept_calls_during_gated_deletion(
+        last_unique_id,
+        deps,
+        host_api_tests,
+        agent_counters,
+        WorkerDeletionStage::CacheRemoved,
+        false,
+        "removed",
+    )
+    .await?;
+    for (method, answer) in kept_answers_without_a_panic(answers) {
+        assert!(
+            matches!(&answer, Err(error) if error.starts_with("RpcError::NotFound(")),
+            "{method} through a client to a target whose durable state is removed must fail as \
+             not found: {answer:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+#[timeout("2m")]
+async fn kept_handle_to_a_child_being_deleted_is_refused(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let answers = kept_calls_during_gated_deletion(
+        last_unique_id,
+        deps,
+        host_api_tests,
+        agent_counters,
+        WorkerDeletionStage::DurableStateRemoved,
+        false,
+        "running",
+    )
+    .await?;
+    assert_refused_as_being_deleted(kept_answers_without_a_panic(answers));
+    Ok(())
+}
+
+#[test]
+#[timeout("2m")]
+async fn kept_handle_to_a_child_whose_deletion_failed_is_refused(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let answers = kept_calls_during_gated_deletion(
+        last_unique_id,
+        deps,
+        host_api_tests,
+        agent_counters,
+        WorkerDeletionStage::DurableStateRemoved,
+        true,
+        "failed",
+    )
+    .await?;
+    assert_refused_as_being_deleted(kept_answers_without_a_panic(answers));
+    Ok(())
+}
+
+/// The session starts that main's deletion tests send: await, an immediate schedule and a
+/// schedule an hour ahead.
+const DELETION_SESSION_CALLS: [SessionCall; 3] = [
+    SessionCall::Await,
+    SessionCall::Trigger,
+    SessionCall::ScheduleLater,
+];
+
+/// Sends `call` to `target` with `fingerprint` and describes how the executor answered it.
+async fn session_answer(
+    executor: &TestWorkerExecutor,
+    component: &ComponentDto,
+    target: &AgentId,
+    call: SessionCall,
+    fingerprint: AgentFingerprint,
+) -> String {
+    let answer = tokio::time::timeout(
+        ANSWER_TIMEOUT,
+        session_call(
+            executor,
+            component,
+            target,
+            call,
+            "increment",
+            fingerprint,
+            IdempotencyKey::fresh(),
+        ),
+    )
+    .await;
+    match answer {
+        Err(_) => format!("{call:?}: timed out"),
+        Ok(Ok(())) => format!("{call:?}: admitted"),
+        Ok(Err(error)) => format!("{call:?}: {error:#}"),
+    }
+}
+
+// A session start that names an incarnation by its fingerprint gets the deletion refusal while a
+// deletion of that incarnation runs, because the deletion can still fail and leave the agent in
+// place, and not found once the deletion has removed its durable state.
+#[test]
+#[timeout("5m")]
+async fn expected_fingerprint_of_a_deleting_incarnation_is_not_found_once_removed(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    watch_race_panics();
+    let mut failures = Vec::new();
+    for (stage, expected) in [
+        (
+            WorkerDeletionStage::ExecutionFenced,
+            InvocationRejectionReason::Validation,
+        ),
+        (
+            WorkerDeletionStage::StreamsCleaned,
+            InvocationRejectionReason::Validation,
+        ),
+        (
+            WorkerDeletionStage::DurableStateRemoved,
+            InvocationRejectionReason::Validation,
+        ),
+        (
+            WorkerDeletionStage::CacheRemoved,
+            InvocationRejectionReason::NotFound,
+        ),
+    ] {
+        let name = format!("{RACE_TARGET_PREFIX}session-{stage:?}");
+        let callee = SessionCallee::new(last_unique_id, deps, agent_counters, &name).await?;
+        let fingerprint = callee.fingerprint().await?;
+        let target =
+            OwnedAgentId::new(callee.context.default_environment_id, &callee.target_worker);
+        let hook = Arc::new(GateBeforeStage::new(target, stage));
+        callee.executor.set_worker_deletion_hook(hook.clone());
+        let deleting = tokio::spawn({
+            let executor = callee.executor.clone();
+            let target_worker = callee.target_worker.clone();
+            async move { executor.delete_worker(&target_worker).await }
+        });
+        hook.wait_until_gated().await?;
+        for call in DELETION_SESSION_CALLS {
+            // Before the deletion fences execution, a delayed schedule is accepted into the
+            // scheduler, which drops it when it fires because its incarnation is gone.
+            if stage == WorkerDeletionStage::ExecutionFenced
+                && matches!(call, SessionCall::ScheduleLater)
+            {
+                continue;
+            }
+            let answer = session_answer(
+                &callee.executor,
+                &callee.component,
+                &callee.target_worker,
+                call,
+                fingerprint,
+            )
+            .await;
+            if !answer.contains(&format!(
+                "Agent invocation rejected ({}):",
+                expected.as_str_name()
+            )) {
+                failures.push(format!("{stage:?} {answer}"));
+            }
+        }
+        hook.release();
+        let _ = tokio::time::timeout(RACE_STEP_TIMEOUT, deleting).await;
+        failures.extend(race_panics_naming(&name));
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+    Ok(())
+}
+
+// A deletion that fails after it stopped the state actor leaves the agent in place, with the
+// stopped generation still cached. A session start that names that incarnation gets the deletion
+// refusal, and the executor keeps serving: the retried deletion succeeds.
+#[test]
+#[timeout("4m")]
+async fn expected_fingerprint_after_a_failed_deletion_gets_the_deletion_refusal(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    watch_race_panics();
+    let name = format!("{RACE_TARGET_PREFIX}session-failed-delete");
+    let context = TestContext::new(last_unique_id);
+    let faults = KeyValueStorageFaults::default();
+    let executor =
+        start_with_overrides(deps, &context, fault_injecting_key_value_storage(&faults)).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_counters)
+        .store()
+        .await?;
+    let worker = executor
+        .start_agent(&component.id, agent_id!("Counter", &name))
+        .await?;
+    let fingerprint = executor.get_worker_metadata(&worker).await?.fingerprint;
+    let target = OwnedAgentId::new(context.default_environment_id, &worker);
+
+    fail_deletion_at_durable_state(&executor, &faults, &target).await?;
+    assert!(
+        executor.get_worker_metadata_opt(&worker).await?.is_some(),
+        "the failed deletion leaves the agent in place"
+    );
+
+    let mut failures = Vec::new();
+    for call in DELETION_SESSION_CALLS {
+        let answer = session_answer(&executor, &component, &worker, call, fingerprint).await;
+        if !(answer.contains(&format!(
+            "Agent invocation rejected ({}):",
+            InvocationRejectionReason::Validation.as_str_name()
+        )) && answer.contains("being deleted"))
+        {
+            failures.push(answer);
+        }
+    }
+    failures.extend(race_panics_naming(&name));
+    assert!(failures.is_empty(), "{failures:#?}");
+
+    executor.delete_worker(&worker).await?;
+    assert!(
+        executor.get_worker_metadata_opt(&worker).await?.is_none(),
+        "the retried deletion removes the agent"
     );
     Ok(())
 }
