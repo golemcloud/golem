@@ -7002,7 +7002,7 @@ async fn mismatched_invocation_rejects_before_later_delivery_but_waits_for_earli
 #[test]
 #[test_r::timeout("10s")]
 async fn call_without_recorded_start_is_not_gated_by_a_delivery_of_a_later_invocation() {
-    let later_call = {
+    let later_call_start = || {
         let mut start = start_resolution();
         if let OplogEntry::Start { invocation_id, .. } = &mut start {
             *invocation_id = Some(DurableInvocationId::new(OplogIndex::from_u64(3), 0));
@@ -7014,7 +7014,7 @@ async fn call_without_recorded_start_is_not_gated_by_a_delivery_of_a_later_invoc
             timestamp: Timestamp::now_utc(),
         },
         invocation_finished(),
-        later_call,
+        later_call_start(),
         end_for(3, 42),
         delivered_for(3),
         invocation_finished(),
@@ -7028,6 +7028,37 @@ async fn call_without_recorded_start_is_not_gated_by_a_delivery_of_a_later_invoc
     let error = tokio::time::timeout(Duration::from_secs(2), rs.claim_start_or_replay_end(extra))
         .await
         .expect("a call the invocation did not make must diverge, not wait")
+        .map(|_| ())
+        .expect_err("a call without a recorded Start must be rejected");
+    assert!(matches!(
+        error,
+        WorkerExecutorError::UnexpectedOplogEntry { .. }
+    ));
+
+    // The same history made visible by target growth: first the end of the current
+    // invocation alone, which adds no completion marker, then the later invocation's delivery.
+    let rs = replay_state_over(vec![
+        OplogEntry::RecoverySucceeded {
+            timestamp: Timestamp::now_utc(),
+        },
+        invocation_finished(),
+        later_call_start(),
+        end_for(3, 42),
+        delivered_for(3),
+        invocation_finished(),
+    ])
+    .await;
+    rs.set_replay_target(OplogIndex::from_u64(1)).await.unwrap();
+    rs.set_replay_target(OplogIndex::from_u64(2)).await.unwrap();
+    rs.set_replay_target(OplogIndex::from_u64(6)).await.unwrap();
+    let extra = StartClaim::unowned(
+        &HostFunctionName::MonotonicClockNow,
+        &DurableFunctionType::ReadLocal,
+    )
+    .with_invocation_id(Some(test_invocation_id(0)));
+    let error = tokio::time::timeout(Duration::from_secs(2), rs.claim_start_or_replay_end(extra))
+        .await
+        .expect("an invocation end exposed by target growth must bound the claim")
         .map(|_| ())
         .expect_err("a call without a recorded Start must be rejected");
     assert!(matches!(
