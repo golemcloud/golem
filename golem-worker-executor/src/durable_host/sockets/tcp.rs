@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::durable_host::io::recipe::PollableOrigin;
 use crate::wasi_oplog::sockets as wire;
 use bytes::Bytes;
 use wasmtime::component::Resource;
@@ -485,8 +486,8 @@ impl<Ctx: WorkerCtx> HostTcpSocket for DurableWorkerCtx<Ctx> {
                 entry.local_address = Some(local);
                 entry.remote_address = Some(remote);
                 entry.native_connect = false;
-                self.state.open_tcp_input_streams.insert(input.rep());
-                self.state.open_tcp_output_streams.insert(output.rep());
+                self.state.open_tcp_input_streams.insert(input.rep(), rep);
+                self.state.open_tcp_output_streams.insert(output.rep(), rep);
                 Ok((input, output))
             }
             Err(error) => {
@@ -526,8 +527,12 @@ impl<Ctx: WorkerCtx> HostTcpSocket for DurableWorkerCtx<Ctx> {
     > {
         self.observe_function_call("sockets::tcp", "accept");
         let result = HostTcpSocket::accept(&mut self.as_wasi_view().sockets(), self_)?;
-        self.state.open_tcp_input_streams.insert(result.1.rep());
-        self.state.open_tcp_output_streams.insert(result.2.rep());
+        self.state
+            .open_tcp_input_streams
+            .insert(result.1.rep(), result.0.rep());
+        self.state
+            .open_tcp_output_streams
+            .insert(result.2.rep(), result.0.rep());
         Ok(result)
     }
 
@@ -598,8 +603,14 @@ impl<Ctx: WorkerCtx> HostTcpSocket for DurableWorkerCtx<Ctx> {
         value: bool,
     ) -> Result<(), SocketError> {
         self.observe_function_call("sockets::tcp", "set_keep_alive_enabled");
-        check_option_access(self, self_.rep())?;
-        HostTcpSocket::set_keep_alive_enabled(&mut self.as_wasi_view().sockets(), self_, value)
+        let rep = self_.rep();
+        check_option_access(self, rep)?;
+        HostTcpSocket::set_keep_alive_enabled(&mut self.as_wasi_view().sockets(), self_, value)?;
+        tcp_entry(self, rep)
+            .map_err(SocketError::trap)?
+            .requested
+            .keep_alive_enabled = Some(value);
+        Ok(())
     }
 
     async fn keep_alive_idle_time(
@@ -617,8 +628,14 @@ impl<Ctx: WorkerCtx> HostTcpSocket for DurableWorkerCtx<Ctx> {
         value: Duration,
     ) -> Result<(), SocketError> {
         self.observe_function_call("sockets::tcp", "set_keep_alive_idle_time");
-        check_option_access(self, self_.rep())?;
-        HostTcpSocket::set_keep_alive_idle_time(&mut self.as_wasi_view().sockets(), self_, value)
+        let rep = self_.rep();
+        check_option_access(self, rep)?;
+        HostTcpSocket::set_keep_alive_idle_time(&mut self.as_wasi_view().sockets(), self_, value)?;
+        tcp_entry(self, rep)
+            .map_err(SocketError::trap)?
+            .requested
+            .keep_alive_idle_time = Some(value);
+        Ok(())
     }
 
     async fn keep_alive_interval(
@@ -636,8 +653,14 @@ impl<Ctx: WorkerCtx> HostTcpSocket for DurableWorkerCtx<Ctx> {
         value: Duration,
     ) -> Result<(), SocketError> {
         self.observe_function_call("sockets::tcp", "set_keep_alive_interval");
-        check_option_access(self, self_.rep())?;
-        HostTcpSocket::set_keep_alive_interval(&mut self.as_wasi_view().sockets(), self_, value)
+        let rep = self_.rep();
+        check_option_access(self, rep)?;
+        HostTcpSocket::set_keep_alive_interval(&mut self.as_wasi_view().sockets(), self_, value)?;
+        tcp_entry(self, rep)
+            .map_err(SocketError::trap)?
+            .requested
+            .keep_alive_interval = Some(value);
+        Ok(())
     }
 
     async fn keep_alive_count(&mut self, self_: Resource<TcpSocket>) -> Result<u32, SocketError> {
@@ -652,8 +675,14 @@ impl<Ctx: WorkerCtx> HostTcpSocket for DurableWorkerCtx<Ctx> {
         value: u32,
     ) -> Result<(), SocketError> {
         self.observe_function_call("sockets::tcp", "set_keep_alive_count");
-        check_option_access(self, self_.rep())?;
-        HostTcpSocket::set_keep_alive_count(&mut self.as_wasi_view().sockets(), self_, value)
+        let rep = self_.rep();
+        check_option_access(self, rep)?;
+        HostTcpSocket::set_keep_alive_count(&mut self.as_wasi_view().sockets(), self_, value)?;
+        tcp_entry(self, rep)
+            .map_err(SocketError::trap)?
+            .requested
+            .keep_alive_count = Some(value);
+        Ok(())
     }
 
     async fn hop_limit(&mut self, self_: Resource<TcpSocket>) -> Result<u8, SocketError> {
@@ -664,8 +693,14 @@ impl<Ctx: WorkerCtx> HostTcpSocket for DurableWorkerCtx<Ctx> {
 
     fn set_hop_limit(&mut self, self_: Resource<TcpSocket>, value: u8) -> Result<(), SocketError> {
         self.observe_function_call("sockets::tcp", "set_hop_limit");
-        check_option_access(self, self_.rep())?;
-        HostTcpSocket::set_hop_limit(&mut self.as_wasi_view().sockets(), self_, value)
+        let rep = self_.rep();
+        check_option_access(self, rep)?;
+        HostTcpSocket::set_hop_limit(&mut self.as_wasi_view().sockets(), self_, value)?;
+        tcp_entry(self, rep)
+            .map_err(SocketError::trap)?
+            .requested
+            .hop_limit = Some(value);
+        Ok(())
     }
 
     async fn receive_buffer_size(
@@ -683,8 +718,14 @@ impl<Ctx: WorkerCtx> HostTcpSocket for DurableWorkerCtx<Ctx> {
         value: u64,
     ) -> Result<(), SocketError> {
         self.observe_function_call("sockets::tcp", "set_receive_buffer_size");
-        check_option_access(self, self_.rep())?;
-        HostTcpSocket::set_receive_buffer_size(&mut self.as_wasi_view().sockets(), self_, value)
+        let rep = self_.rep();
+        check_option_access(self, rep)?;
+        HostTcpSocket::set_receive_buffer_size(&mut self.as_wasi_view().sockets(), self_, value)?;
+        tcp_entry(self, rep)
+            .map_err(SocketError::trap)?
+            .requested
+            .receive_buffer_size = Some(value);
+        Ok(())
     }
 
     async fn send_buffer_size(&mut self, self_: Resource<TcpSocket>) -> Result<u64, SocketError> {
@@ -699,13 +740,24 @@ impl<Ctx: WorkerCtx> HostTcpSocket for DurableWorkerCtx<Ctx> {
         value: u64,
     ) -> Result<(), SocketError> {
         self.observe_function_call("sockets::tcp", "set_send_buffer_size");
-        check_option_access(self, self_.rep())?;
-        HostTcpSocket::set_send_buffer_size(&mut self.as_wasi_view().sockets(), self_, value)
+        let rep = self_.rep();
+        check_option_access(self, rep)?;
+        HostTcpSocket::set_send_buffer_size(&mut self.as_wasi_view().sockets(), self_, value)?;
+        tcp_entry(self, rep)
+            .map_err(SocketError::trap)?
+            .requested
+            .send_buffer_size = Some(value);
+        Ok(())
     }
 
     fn subscribe(&mut self, self_: Resource<TcpSocket>) -> wasmtime::Result<Resource<Pollable>> {
         self.observe_function_call("sockets::tcp", "subscribe");
-        HostTcpSocket::subscribe(&mut self.as_wasi_view().sockets(), self_)
+        let socket = self_.rep();
+        let pollable = HostTcpSocket::subscribe(&mut self.as_wasi_view().sockets(), self_)?;
+        self.state
+            .pollable_origins
+            .insert(pollable.rep(), PollableOrigin::TcpSocket(socket));
+        Ok(pollable)
     }
 
     async fn shutdown(

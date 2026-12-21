@@ -1,0 +1,359 @@
+//! A durable agent that keeps WASI host resources in its state across invocations, for the
+//! runtime image recipe tests. Each `hold_*` method makes resources as an agent does and keeps
+//! them; the test records and recreates them on the host.
+
+use golem_rust::wasip3::filesystem::preopens as p3_preopens;
+use golem_rust::wasip3::filesystem::types as p3_types;
+use golem_rust::{agent_definition, agent_implementation};
+use std::cell::RefCell;
+use wasi::filesystem::types::{
+    Descriptor, DescriptorFlags, DirectoryEntryStream, OpenFlags, PathFlags,
+};
+use wasi::io::poll::Pollable;
+use wasi::io::streams::{Error as StreamFailure, InputStream, OutputStream, StreamError};
+use wasi::sockets::ip_name_lookup::ResolveAddressStream;
+use wasi::sockets::network::{IpAddressFamily, IpSocketAddress, Ipv4SocketAddress, Network};
+use wasi::sockets::tcp::TcpSocket;
+use wasi::sockets::udp::{IncomingDatagramStream, OutgoingDatagramStream, UdpSocket};
+
+fn error(error: impl std::fmt::Debug) -> String {
+    format!("{error:?}")
+}
+
+fn loopback(port: u16) -> IpSocketAddress {
+    IpSocketAddress::Ipv4(Ipv4SocketAddress {
+        address: (127, 0, 0, 1),
+        port,
+    })
+}
+
+fn p3_loopback(port: u16) -> golem_rust::wasip3::sockets::types::IpSocketAddress {
+    golem_rust::wasip3::sockets::types::IpSocketAddress::Ipv4(
+        golem_rust::wasip3::sockets::types::Ipv4SocketAddress {
+            address: (127, 0, 0, 1),
+            port,
+        },
+    )
+}
+
+/// A resource the agent keeps. Streams and pollables come before what they belong to, so they
+/// are dropped first.
+#[allow(dead_code)]
+enum Held {
+    Pollable(Pollable),
+    Input(InputStream),
+    Output(OutputStream),
+    Failure(StreamFailure),
+    Entries(DirectoryEntryStream),
+    Descriptor(Descriptor),
+    Lookup(ResolveAddressStream),
+    Incoming(IncomingDatagramStream),
+    Outgoing(OutgoingDatagramStream),
+    Tcp(TcpSocket),
+    Udp(UdpSocket),
+    Network(Network),
+    TerminalInput(wasi::cli::terminal_input::TerminalInput),
+    TerminalOutput(wasi::cli::terminal_output::TerminalOutput),
+    P3Descriptor(p3_types::Descriptor),
+    P3Tcp(golem_rust::wasip3::sockets::types::TcpSocket),
+    P3Udp(golem_rust::wasip3::sockets::types::UdpSocket),
+}
+
+#[agent_definition(snapshotting = "enabled")]
+pub trait HeldResources {
+    fn new(name: String) -> Self;
+
+    /// Keeps the root preopen, the directory `dir` and the file `dir/data.txt` with `content`,
+    /// an input stream of the file from `skip`, an append stream of it, a pollable of the input
+    /// stream, and a directory entry stream of `dir` that already gave one of its two entries.
+    fn hold_files(&self, dir: String, content: String, skip: u64) -> Result<(), String>;
+    /// Keeps a P2 TCP socket connected to `127.0.0.1:port` with its streams and their pollables.
+    /// The socket has keep-alive and a receive buffer size set before the connect. Also keeps
+    /// the error of a read from a connection to `127.0.0.1:reset_port`, whose peer resets it
+    /// after it reads one byte.
+    fn hold_tcp(&self, port: u16, reset_port: u16) -> Result<(), String>;
+    /// Keeps a P2 UDP socket bound on `127.0.0.1` with a hop limit, streamed to
+    /// `127.0.0.1:port`, with its datagram streams and their pollables.
+    fn hold_udp(&self, port: u16) -> Result<(), String>;
+    /// Keeps a P2 lookup of `name` that already gave its first address, and its pollable.
+    fn hold_lookup(&self, name: String) -> Result<(), String>;
+    /// Keeps a pollable of a monotonic clock that is due in `ms` milliseconds.
+    fn hold_timer(&self, ms: u64) -> Result<(), String>;
+    /// Keeps stdin, stdout and stderr, the terminals when there are any, and the network.
+    fn hold_stdio(&self) -> Result<(), String>;
+    /// Keeps the P3 root preopen and a P3 descriptor of `path`, a P3 TCP socket bound on
+    /// `127.0.0.1` with a hop limit, and a P3 UDP socket bound on `127.0.0.1`.
+    async fn hold_p3(&self, path: String) -> Result<(), String>;
+    /// How many resources the agent keeps.
+    fn held(&self) -> u32;
+    /// Reads up to `len` bytes from the first input stream that the agent keeps.
+    fn read_held_input(&self, len: u64) -> Result<String, String>;
+    /// Reads the entries that the first directory entry stream that the agent keeps did not give
+    /// yet, and gives their names.
+    fn read_held_entries(&self) -> Result<Vec<String>, String>;
+    /// Writes `data` to the second output stream that the agent keeps and flushes it.
+    fn write_held_output(&self, data: String) -> Result<(), String>;
+    /// Whether each pollable that the agent keeps is ready.
+    fn held_pollables_ready(&self) -> Vec<bool>;
+}
+
+pub struct HeldResourcesImpl {
+    held: RefCell<Vec<Held>>,
+}
+
+impl HeldResourcesImpl {
+    fn keep(&self, held: Held) {
+        self.held.borrow_mut().push(held);
+    }
+}
+
+fn root() -> Result<Descriptor, String> {
+    wasi::filesystem::preopens::get_directories()
+        .into_iter()
+        .map(|(descriptor, _)| descriptor)
+        .next()
+        .ok_or_else(|| "no preopened directory".to_string())
+}
+
+#[agent_implementation]
+impl HeldResources for HeldResourcesImpl {
+    fn new(_name: String) -> Self {
+        Self {
+            held: RefCell::new(Vec::new()),
+        }
+    }
+
+    fn hold_files(&self, dir: String, content: String, skip: u64) -> Result<(), String> {
+        let root = root()?;
+        root.create_directory_at(&dir).map_err(error)?;
+        let directory = root
+            .open_at(
+                PathFlags::empty(),
+                &dir,
+                OpenFlags::DIRECTORY,
+                DescriptorFlags::READ | DescriptorFlags::MUTATE_DIRECTORY,
+            )
+            .map_err(error)?;
+        let file = directory
+            .open_at(
+                PathFlags::empty(),
+                "data.txt",
+                OpenFlags::CREATE,
+                DescriptorFlags::READ | DescriptorFlags::WRITE,
+            )
+            .map_err(error)?;
+        file.write(content.as_bytes(), 0).map_err(error)?;
+        directory
+            .open_at(
+                PathFlags::empty(),
+                "other.txt",
+                OpenFlags::CREATE,
+                DescriptorFlags::WRITE,
+            )
+            .map_err(error)?;
+        let input = file.read_via_stream(skip).map_err(error)?;
+        let output = file.append_via_stream().map_err(error)?;
+        let pollable = input.subscribe();
+        let entries = directory.read_directory().map_err(error)?;
+        entries.read_directory_entry().map_err(error)?;
+        self.keep(Held::Pollable(pollable));
+        self.keep(Held::Input(input));
+        self.keep(Held::Output(output));
+        self.keep(Held::Entries(entries));
+        self.keep(Held::Descriptor(file));
+        self.keep(Held::Descriptor(directory));
+        self.keep(Held::Descriptor(root));
+        Ok(())
+    }
+
+    fn hold_tcp(&self, port: u16, reset_port: u16) -> Result<(), String> {
+        let network = wasi::sockets::instance_network::instance_network();
+        let reset = wasi::sockets::tcp_create_socket::create_tcp_socket(IpAddressFamily::Ipv4)
+            .map_err(error)?;
+        reset
+            .start_connect(&network, loopback(reset_port))
+            .map_err(error)?;
+        reset.subscribe().block();
+        let (reset_input, reset_output) = reset.finish_connect().map_err(error)?;
+        reset_output.blocking_write_and_flush(b"x").map_err(error)?;
+        let failure = loop {
+            match reset_input.blocking_read(1) {
+                Err(StreamError::LastOperationFailed(failure)) => break failure,
+                Ok(bytes) if bytes.is_empty() => continue,
+                other => return Err(format!("a read of a reset connection gave {other:?}")),
+            }
+        };
+        self.keep(Held::Failure(failure));
+        let socket = wasi::sockets::tcp_create_socket::create_tcp_socket(IpAddressFamily::Ipv4)
+            .map_err(error)?;
+        socket.set_keep_alive_enabled(true).map_err(error)?;
+        socket.set_receive_buffer_size(16384).map_err(error)?;
+        socket
+            .start_connect(&network, loopback(port))
+            .map_err(error)?;
+        socket.subscribe().block();
+        let (input, output) = socket.finish_connect().map_err(error)?;
+        self.keep(Held::Pollable(input.subscribe()));
+        self.keep(Held::Pollable(output.subscribe()));
+        self.keep(Held::Pollable(socket.subscribe()));
+        self.keep(Held::Input(input));
+        self.keep(Held::Output(output));
+        self.keep(Held::Tcp(socket));
+        Ok(())
+    }
+
+    fn hold_udp(&self, port: u16) -> Result<(), String> {
+        let network = wasi::sockets::instance_network::instance_network();
+        let socket = wasi::sockets::udp_create_socket::create_udp_socket(IpAddressFamily::Ipv4)
+            .map_err(error)?;
+        socket.set_unicast_hop_limit(9).map_err(error)?;
+        socket.start_bind(&network, loopback(0)).map_err(error)?;
+        socket.subscribe().block();
+        socket.finish_bind().map_err(error)?;
+        let (incoming, outgoing) = socket.stream(Some(loopback(port))).map_err(error)?;
+        self.keep(Held::Pollable(incoming.subscribe()));
+        self.keep(Held::Pollable(outgoing.subscribe()));
+        self.keep(Held::Incoming(incoming));
+        self.keep(Held::Outgoing(outgoing));
+        self.keep(Held::Udp(socket));
+        Ok(())
+    }
+
+    fn hold_lookup(&self, name: String) -> Result<(), String> {
+        let network = wasi::sockets::instance_network::instance_network();
+        let lookup =
+            wasi::sockets::ip_name_lookup::resolve_addresses(&network, &name).map_err(error)?;
+        lookup.subscribe().block();
+        lookup.resolve_next_address().map_err(error)?;
+        self.keep(Held::Pollable(lookup.subscribe()));
+        self.keep(Held::Lookup(lookup));
+        Ok(())
+    }
+
+    fn hold_timer(&self, ms: u64) -> Result<(), String> {
+        self.keep(Held::Pollable(
+            wasi::clocks::monotonic_clock::subscribe_duration(ms * 1_000_000),
+        ));
+        Ok(())
+    }
+
+    fn hold_stdio(&self) -> Result<(), String> {
+        self.keep(Held::Input(wasi::cli::stdin::get_stdin()));
+        self.keep(Held::Output(wasi::cli::stdout::get_stdout()));
+        self.keep(Held::Output(wasi::cli::stderr::get_stderr()));
+        if let Some(terminal) = wasi::cli::terminal_stdin::get_terminal_stdin() {
+            self.keep(Held::TerminalInput(terminal));
+        }
+        if let Some(terminal) = wasi::cli::terminal_stdout::get_terminal_stdout() {
+            self.keep(Held::TerminalOutput(terminal));
+        }
+        self.keep(Held::Network(
+            wasi::sockets::instance_network::instance_network(),
+        ));
+        Ok(())
+    }
+
+    async fn hold_p3(&self, path: String) -> Result<(), String> {
+        use golem_rust::wasip3::sockets::types::{
+            IpAddressFamily as P3Family, TcpSocket as P3Tcp, UdpSocket as P3Udp,
+        };
+
+        let (root, _) = p3_preopens::get_directories()
+            .into_iter()
+            .next()
+            .ok_or("no P3 preopened directory")?;
+        let file = root
+            .open_at(
+                p3_types::PathFlags::empty(),
+                path.trim_start_matches('/').to_string(),
+                p3_types::OpenFlags::CREATE,
+                p3_types::DescriptorFlags::READ | p3_types::DescriptorFlags::WRITE,
+            )
+            .await
+            .map_err(error)?;
+        let tcp = P3Tcp::create(P3Family::Ipv4).map_err(error)?;
+        tcp.set_hop_limit(42).map_err(error)?;
+        tcp.bind(p3_loopback(0)).map_err(error)?;
+        let udp = P3Udp::create(P3Family::Ipv4).map_err(error)?;
+        udp.bind(p3_loopback(0)).map_err(error)?;
+        self.keep(Held::P3Descriptor(file));
+        self.keep(Held::P3Descriptor(root));
+        self.keep(Held::P3Tcp(tcp));
+        self.keep(Held::P3Udp(udp));
+        Ok(())
+    }
+
+    fn held(&self) -> u32 {
+        self.held.borrow().len() as u32
+    }
+
+    fn read_held_input(&self, len: u64) -> Result<String, String> {
+        let held = self.held.borrow();
+        let input = held
+            .iter()
+            .find_map(|held| match held {
+                Held::Input(input) => Some(input),
+                _ => None,
+            })
+            .ok_or("the agent keeps no input stream")?;
+        let bytes = input.blocking_read(len).map_err(error)?;
+        String::from_utf8(bytes).map_err(error)
+    }
+
+    fn read_held_entries(&self) -> Result<Vec<String>, String> {
+        let held = self.held.borrow();
+        let entries = held
+            .iter()
+            .find_map(|held| match held {
+                Held::Entries(entries) => Some(entries),
+                _ => None,
+            })
+            .ok_or("the agent keeps no directory entry stream")?;
+        let mut names = Vec::new();
+        while let Some(entry) = entries.read_directory_entry().map_err(error)? {
+            names.push(entry.name);
+        }
+        Ok(names)
+    }
+
+    fn write_held_output(&self, data: String) -> Result<(), String> {
+        let held = self.held.borrow();
+        let output = held
+            .iter()
+            .filter_map(|held| match held {
+                Held::Output(output) => Some(output),
+                _ => None,
+            })
+            .nth(1)
+            .ok_or("the agent keeps no second output stream")?;
+        output
+            .blocking_write_and_flush(data.as_bytes())
+            .map_err(|failure| match failure {
+                StreamError::LastOperationFailed(failure) => failure.to_debug_string(),
+                other => error(other),
+            })
+    }
+
+    fn held_pollables_ready(&self) -> Vec<bool> {
+        self.held
+            .borrow()
+            .iter()
+            .filter_map(|held| match held {
+                Held::Pollable(pollable) => Some(pollable.ready()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The agent keeps host resources, and only a runtime image holds them.
+    async fn save_snapshot(&self) -> Result<Vec<u8>, String> {
+        Err("HeldResources has no application snapshot".to_string())
+    }
+
+    async fn load_snapshot(
+        _bytes: Vec<u8>,
+        _context: golem_rust::agentic::SnapshotRestoreContext,
+    ) -> Result<Self, String> {
+        Err("HeldResources has no application snapshot".to_string())
+    }
+}

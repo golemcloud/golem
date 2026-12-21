@@ -483,8 +483,8 @@ pub(super) async fn splice<Ctx: WorkerCtx>(
     len: u64,
     blocking: bool,
 ) -> Result<u64, StreamError> {
-    let tcp_dest = ctx.state.open_tcp_output_streams.contains(&dest);
-    let tcp_src = ctx.state.open_tcp_input_streams.contains(&src);
+    let tcp_dest = ctx.state.open_tcp_output_streams.contains_key(&dest);
+    let tcp_src = ctx.state.open_tcp_input_streams.contains_key(&src);
     let permit = match (tcp_dest, blocking) {
         (true, true) => write_ready(ctx, dest).await?,
         (true, false) => check_write(ctx, dest).await?,

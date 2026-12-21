@@ -595,11 +595,17 @@ impl<Ctx: WorkerCtx> types::HostUdpSocket for DurableP3View<'_, Ctx> {
             "sockets::types::udp-socket",
             "set-unicast-hop-limit",
         );
+        let rep = socket.rep();
         types::HostUdpSocket::set_unicast_hop_limit(
             &mut WasiSocketsView::sockets(self.0),
             socket,
             value,
-        )
+        )?;
+        udp_entry(self.0.durable_ctx_mut(), rep)
+            .map_err(SocketError::trap)?
+            .requested
+            .hop_limit = Some(value);
+        Ok(())
     }
 
     async fn get_receive_buffer_size(&mut self, socket: Resource<UdpSocket>) -> SocketResult<u64> {
@@ -622,11 +628,17 @@ impl<Ctx: WorkerCtx> types::HostUdpSocket for DurableP3View<'_, Ctx> {
             "sockets::types::udp-socket",
             "set-receive-buffer-size",
         );
+        let rep = socket.rep();
         types::HostUdpSocket::set_receive_buffer_size(
             &mut WasiSocketsView::sockets(self.0),
             socket,
             value,
-        )
+        )?;
+        udp_entry(self.0.durable_ctx_mut(), rep)
+            .map_err(SocketError::trap)?
+            .requested
+            .receive_buffer_size = Some(value);
+        Ok(())
     }
 
     async fn get_send_buffer_size(&mut self, socket: Resource<UdpSocket>) -> SocketResult<u64> {
@@ -649,11 +661,17 @@ impl<Ctx: WorkerCtx> types::HostUdpSocket for DurableP3View<'_, Ctx> {
             "sockets::types::udp-socket",
             "set-send-buffer-size",
         );
+        let rep = socket.rep();
         types::HostUdpSocket::set_send_buffer_size(
             &mut WasiSocketsView::sockets(self.0),
             socket,
             value,
-        )
+        )?;
+        udp_entry(self.0.durable_ctx_mut(), rep)
+            .map_err(SocketError::trap)?
+            .requested
+            .send_buffer_size = Some(value);
+        Ok(())
     }
 
     fn drop(&mut self, sock: Resource<UdpSocket>) -> wasmtime::Result<()> {
