@@ -275,11 +275,12 @@ impl PrepareInputObservation {
         let mut record = self.observation.record;
         let mut recorded_index = None;
         if let Some(recorded) = &self.observation.recorded {
-            let original = self
-                .streams
-                .session_record_at(recorded.original_index)
-                .await?;
-            if !record.matches_reobserved(&original) {
+            self.streams
+                .oplog
+                .retention()
+                .check_agent_from(self.streams.producer.agent_id(), recorded.original_index)
+                .map_err(SessionError::from)?;
+            if !record.matches_reobserved(&recorded.original) {
                 return Err(WorkerExecutorError::unexpected_oplog_entry(
                     recorded.original_index,
                     "unchanged logical consumer input",

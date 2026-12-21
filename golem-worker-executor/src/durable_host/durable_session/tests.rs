@@ -680,9 +680,10 @@ async fn recorded_input_observation() -> (
     (
         PrepareInputObservation {
             observation: PendingConsumerObservation {
-                record,
+                record: record.clone(),
                 recorded: Some(ConsumerObservations {
                     original_index: OplogIndex::from_u64(3),
+                    original: Arc::new(record),
                     boundaries: vec![(
                         OplogIndex::from_u64(3),
                         StreamConsumerObservation::Guest {
@@ -738,6 +739,34 @@ async fn cancelled_stream_read_reports_divergence_before_and_after_preparation()
         assert!(error.to_string().contains("cancelled native stream read"));
         assert!(replay.get_oplog_entry(None).await.is_err());
     }
+}
+
+#[test]
+#[test_r::timeout("10s")]
+async fn replayed_consumer_observation_rejects_changed_input() {
+    let (mut task, _receiver) = recorded_input_observation().await;
+    let StreamSessionRecord::ConsumerItemValue(record) = &mut task.observation.record else {
+        panic!("expected a consumer byte observation");
+    };
+    record.value[0] = 43;
+
+    let error = task
+        .prepare()
+        .await
+        .unwrap_err()
+        .downcast::<WorkerExecutorError>()
+        .unwrap();
+
+    assert!(matches!(
+        &error,
+        WorkerExecutorError::UnexpectedOplogEntry { divergence }
+            if divergence.oplog_index == OplogIndex::from_u64(3)
+    ));
+    assert!(
+        error
+            .to_string()
+            .contains("read differs from original observation")
+    );
 }
 
 #[test]
@@ -8241,6 +8270,78 @@ async fn guest_byte_journal_covers_only_observed_bytes_after_reconstruction() {
     assert_eq!(record.value, vec![44, 60]);
     assert_eq!(record.source_offset.sub_index(), 3);
     assert_eq!(record.consumer_read_ordinal, 3);
+}
+
+#[test]
+async fn consumer_history_recovers_interleaved_records_across_oplog_windows() {
+    let (streams, input) = external_inline_source_for_test().await;
+    let handle = input.input.handle.clone();
+    let binding = streams.binding(input.input.transport_stream_id).unwrap();
+    let reader_id = input.input.reader_id.clone().await.unwrap();
+    for ordinal in 0..1100_u64 {
+        // A long gap must not make a batch span an unbounded number of unrelated entries.
+        let gap = if ordinal == 1099 { 2050 } else { 1 };
+        for _ in 0..gap {
+            streams
+                .oplog
+                .add(OplogEntry::grow_memory(17))
+                .await
+                .unwrap();
+        }
+        let record = StreamSessionRecord::ConsumerItemValue(StreamConsumerItemValueRecord {
+            format_version: STREAM_CONSUMER_RECORD_FORMAT_VERSION,
+            observation: StreamConsumerObservation::Host,
+            reobserves: None,
+            session_key: streams.session_reference.clone(),
+            reader_id,
+            source_offset: StreamOffset::new(OplogIndex::from_u64(23), ordinal as u32),
+            consumer_read_ordinal: ordinal,
+            value: vec![(ordinal % 251) as u8],
+            packed_u8: true,
+            recursive_mappings: vec![],
+        });
+        streams
+            .producer
+            .append_session_record(None, record)
+            .await
+            .unwrap();
+    }
+    streams.oplog.commit(CommitLevel::Always).await.unwrap();
+    drop(input);
+
+    let producer = DurableStreamStore::load(
+        streams.oplog.clone(),
+        handle.producer_environment_id,
+        handle.producer,
+        handle.expected_producer_fingerprint,
+        None,
+    )
+    .await
+    .unwrap();
+    let resumed = StreamSession::open(
+        producer,
+        streams.oplog.clone(),
+        streams.session_reference.clone(),
+        [binding],
+    )
+    .await
+    .unwrap();
+    let mut replay = DurableInputProducer::new(
+        resumed
+            .endpoint(handle, 0, SessionStreamRole::Input)
+            .await
+            .unwrap(),
+    );
+    for ordinal in 0..1100 {
+        assert!(
+            matches!(
+                replay.receive_value(None).await.unwrap(),
+                Some(DurableInputEvent::Item(SchemaValue::U8(byte)))
+                    if byte == (ordinal % 251) as u8
+            ),
+            "wrong byte at ordinal {ordinal} after reconstruction"
+        );
+    }
 }
 
 #[test]

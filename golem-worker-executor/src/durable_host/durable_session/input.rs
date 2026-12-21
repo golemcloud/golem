@@ -1183,9 +1183,26 @@ impl StreamSession {
         let mut events = Vec::new();
         let mut nested_mappings = HashMap::new();
         let mut observations = HashMap::new();
-        for index in self.consumer_history_positions(reader_id).await? {
-            let record = self.session_record_at(index).await?;
-            if let Some(original_index) = record.reobserves() {
+        let positions = self.consumer_history_positions(reader_id).await?;
+        let mut entries = std::collections::BTreeMap::new();
+        for &index in &positions {
+            if !entries.contains_key(&index) {
+                // Consumer records can be interleaved with other streams and host calls.
+                // Bound the oplog window, not the number of selected consumer records.
+                let last = positions.last().copied().unwrap_or(index);
+                let count = (last.as_u64() - index.as_u64() + 1).min(1024);
+                entries = self.oplog.read_exact(index, count).await?;
+            }
+            let record = DurableStreamStore::decode_session_record(
+                self.oplog.as_ref(),
+                self.producer.agent_id(),
+                index,
+                entries
+                    .remove(&index)
+                    .expect("exact read includes the selected consumer record"),
+            )
+            .await?;
+            let original = if let Some(original_index) = record.reobserves() {
                 let original = self.session_record_at(original_index).await?;
                 if original_index >= index || !record.matches_reobserved(&original) {
                     return Err(SessionError::from(
@@ -1196,7 +1213,12 @@ impl StreamSession {
                         ),
                     ));
                 }
-            }
+                original
+            } else {
+                record.clone()
+            };
+            // Share packed observations without rereading the same immutable record per byte.
+            let original = Arc::new(original);
             match &record {
                 StreamSessionRecord::ConsumerItemValue(record) => {
                     for offset in 0..record.logical_item_count() {
@@ -1206,6 +1228,7 @@ impl StreamSession {
                                 .entry(ordinal)
                                 .or_insert_with(|| ConsumerObservations {
                                     original_index: record.reobserves.unwrap_or(index),
+                                    original: original.clone(),
                                     boundaries: Vec::new(),
                                 });
                         observed
@@ -1218,6 +1241,7 @@ impl StreamSession {
                         .entry(record.consumer_read_ordinal)
                         .or_insert_with(|| ConsumerObservations {
                             original_index: record.reobserves.unwrap_or(index),
+                            original: original.clone(),
                             boundaries: Vec::new(),
                         });
                     observed
