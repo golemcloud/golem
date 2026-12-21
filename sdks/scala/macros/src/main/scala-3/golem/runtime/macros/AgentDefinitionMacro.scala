@@ -29,6 +29,7 @@ import golem.runtime.{
   OutputMetadata,
   ParameterMetadata,
   ReadOnlyConfig,
+  SnapshotKind,
   Snapshotting,
   SnapshottingConfig,
   WireAgentMetadata
@@ -244,7 +245,10 @@ object AgentDefinitionMacro {
       if (router) Snapshotting.Disabled
       else
         Snapshotting
-          .parse(extractAgentDefinitionStringArg(sym, "snapshotting", 7).getOrElse("disabled"))
+          .parse(
+            extractAgentDefinitionStringArg(sym, "snapshotting", 7).getOrElse("disabled"),
+            extractAgentDefinitionStringArg(sym, "snapshotKind", 15).getOrElse("")
+          )
           .fold(error => report.errorAndAbort(error), value => value)
     val metadata = AgentMetadata(
       name,
@@ -367,7 +371,9 @@ object AgentDefinitionMacro {
 
     val snapshottingStr =
       extractAgentDefinitionStringArg(typeSymbol, "snapshotting", positionalIndex = 7).getOrElse("disabled")
-    val snapshottingValue: Snapshotting = Snapshotting.parse(snapshottingStr) match {
+    val snapshotKindStr =
+      extractAgentDefinitionStringArg(typeSymbol, "snapshotKind", positionalIndex = 15).getOrElse("")
+    val snapshottingValue: Snapshotting = Snapshotting.parse(snapshottingStr, snapshotKindStr) match {
       case Right(v)  => v
       case Left(err) =>
         report.errorAndAbort(s"Invalid snapshotting on @agentDefinition for ${typeSymbol.fullName}: $err")
@@ -375,12 +381,19 @@ object AgentDefinitionMacro {
     if (!router && isEphemeral && snapshottingValue != Snapshotting.Disabled)
       report.errorAndAbort(HttpAgentValidation.ephemeralSnapshotting(agentTypeName))
     val snapshottingExpr: Expr[Snapshotting] = snapshottingValue match {
-      case Snapshotting.Disabled                                    => '{ Snapshotting.Disabled }
-      case Snapshotting.Enabled(SnapshottingConfig.Default)         => '{ Snapshotting.Enabled(SnapshottingConfig.Default) }
-      case Snapshotting.Enabled(SnapshottingConfig.Periodic(nanos)) =>
-        '{ Snapshotting.Enabled(SnapshottingConfig.Periodic(${ Expr(nanos) })) }
-      case Snapshotting.Enabled(SnapshottingConfig.EveryN(count)) =>
-        '{ Snapshotting.Enabled(SnapshottingConfig.EveryN(${ Expr(count) })) }
+      case Snapshotting.Disabled              => '{ Snapshotting.Disabled }
+      case Snapshotting.Enabled(config, kind) =>
+        val configExpr: Expr[SnapshottingConfig] = config match {
+          case SnapshottingConfig.Default         => '{ SnapshottingConfig.Default }
+          case SnapshottingConfig.Periodic(nanos) => '{ SnapshottingConfig.Periodic(${ Expr(nanos) }) }
+          case SnapshottingConfig.EveryN(count)   => '{ SnapshottingConfig.EveryN(${ Expr(count) }) }
+        }
+        val kindExpr: Expr[Option[SnapshotKind]] = kind match {
+          case None                            => '{ None }
+          case Some(SnapshotKind.Application)  => '{ Some(SnapshotKind.Application) }
+          case Some(SnapshotKind.RuntimeImage) => '{ Some(SnapshotKind.RuntimeImage) }
+        }
+        '{ Snapshotting.Enabled($configExpr, $kindExpr) }
     }
 
     val kindExpr = if (router) '{ AgentTypeKind.HttpRouter } else '{ AgentTypeKind.Regular }
@@ -886,13 +899,21 @@ object AgentDefinitionMacro {
     Quotes
   )(symbol: quotes.reflect.Symbol, argName: String, positionalIndex: Int, trim: Boolean = true): Option[String] = {
     import quotes.reflect.*
+    // A literal, or a reference to a constant such as `SnapshotKind.runtimeImage`.
+    def constantString(term: Term): Option[String] = term match {
+      case Literal(StringConstant(value)) => Some(value)
+      case other                          =>
+        other.tpe.widenTermRefByName match {
+          case ConstantType(StringConstant(value)) => Some(value)
+          case _                                   => None
+        }
+    }
     symbol.annotations.collectFirst {
       case Apply(Select(New(tpt), _), args)
           if tpt.tpe.dealias.typeSymbol.fullName == "golem.runtime.annotations.agentDefinition" =>
-        args.collectFirst { case NamedArg(`argName`, Literal(StringConstant(value))) =>
-          value
-        }.orElse {
-          if (positionalIndex >= 0) args.lift(positionalIndex).collect { case Literal(StringConstant(v)) => v }
+        args.collectFirst { case NamedArg(`argName`, value) => constantString(value) }.flatten.orElse {
+          if (positionalIndex >= 0)
+            args.lift(positionalIndex).filterNot(_.isInstanceOf[NamedArg]).flatMap(constantString)
           else None
         }
     }.flatten.map(value => if (trim) value.trim else value).filter(_.nonEmpty)

@@ -155,6 +155,16 @@ pub(all) enum AgentSnapshotting {
 }
 
 ///|
+/// What a periodic snapshot of an agent holds, parsed from the `snapshot_kind`
+/// prop of `#derive.agent`. An agent without the prop leaves the kind to the
+/// server default.
+#derive(Debug, Eq)
+pub(all) enum AgentSnapshotKind {
+  Application
+  RuntimeImage
+}
+
+///|
 /// Complete parsed information about an agent, including its constructor, methods, and mode.
 #derive(Debug)
 pub(all) struct AgentInfo {
@@ -162,6 +172,7 @@ pub(all) struct AgentInfo {
   description : String
   mode : AgentMode
   snapshotting : AgentSnapshotting
+  snapshot_kind : AgentSnapshotKind?
   constructor_params : Array[(String, ParamType)]
   constructor_description : String
   constructor_prompt_hint : String?
@@ -336,6 +347,36 @@ fn extract_agent_snapshotting(
       _ => ()
     }
   })
+  result
+}
+
+///|
+/// Extracts the snapshot kind from `#derive.agent` attributes.
+/// Recognized labeled prop: `snapshot_kind="application"` or
+/// `snapshot_kind="runtime-image"`.
+fn extract_agent_snapshot_kind(
+  attrs : @list.List[@attribute.Attribute],
+) -> AgentSnapshotKind? raise AgentParseError {
+  let mut result : AgentSnapshotKind? = None
+  for attr in attrs {
+    match attr.parsed {
+      Some(Apply({ qual: Some("derive"), name: "agent", }, props)) =>
+        for prop in props {
+          match prop {
+            Labeled("snapshot_kind", String("application")) =>
+              result = Some(Application)
+            Labeled("snapshot_kind", String("runtime-image")) =>
+              result = Some(RuntimeImage)
+            Labeled("snapshot_kind", String(s)) =>
+              raise AgentParseError(
+                "Unknown snapshot_kind value '\{s}'. Expected: application or runtime-image",
+              )
+            _ => ()
+          }
+        }
+      _ => ()
+    }
+  }
   result
 }
 
@@ -1496,6 +1537,7 @@ pub fn parse_agents(
   let agent_names : Map[String, String] = Map([])
   let agent_modes : Map[String, AgentMode] = Map([])
   let agent_snapshotting : Map[String, AgentSnapshotting] = Map([])
+  let agent_snapshot_kinds : Map[String, AgentSnapshotKind] = Map([])
   let agent_a2a : Map[String, A2aInfo] = Map([])
   let agent_constructors : Map[
     String,
@@ -1557,6 +1599,14 @@ pub fn parse_agents(
           agent_names[name] = desc
           agent_modes[name] = mode
           agent_snapshotting[name] = snapshotting
+          if extract_agent_snapshot_kind(type_decl.attrs) is Some(kind) {
+            if snapshotting is Disabled {
+              raise AgentParseError(
+                "Agent '\{name}' declares snapshot_kind, which needs enabled snapshotting; declare a snapshotting trigger too",
+              )
+            }
+            agent_snapshot_kinds[name] = kind
+          }
           if router {
             if type_decl.attrs.iter().any(a => a.raw.has_prefix("#derive.a2a")) {
               raise AgentParseError(
@@ -1884,7 +1934,10 @@ pub fn parse_agents(
       )
     }
     let has_json_derives = agent_json_derives.get(name).unwrap_or(false)
+    let snapshot_kind = agent_snapshot_kinds.get(name)
+    // Runtime image snapshots call no snapshot hook, so they need none.
     if !(snapshotting is Disabled) &&
+      !(snapshot_kind is Some(RuntimeImage)) &&
       !has_json_derives &&
       !has_snapshot_saver &&
       !has_multipart {
@@ -1903,6 +1956,7 @@ pub fn parse_agents(
           description,
           mode: agent_modes.get(name).unwrap_or(Durable),
           snapshotting,
+          snapshot_kind,
           constructor_params: params,
           constructor_description: ctor_desc,
           constructor_prompt_hint: ctor_hint,

@@ -70,6 +70,26 @@ object SnapshottingParseSpec extends ZIOSpecDefault {
     },
     test("whitespace trimmed") {
       assertTrue(Snapshotting.parse("  enabled  ") == Right(Snapshotting.Enabled(SnapshottingConfig.Default)))
+    },
+    test("declared snapshot kind") {
+      assertTrue(
+        Snapshotting.parse("every(4)", "runtime-image") ==
+          Right(Snapshotting.Enabled(SnapshottingConfig.EveryN(4), Some(SnapshotKind.RuntimeImage))),
+        Snapshotting.parse("enabled", "application") ==
+          Right(Snapshotting.Enabled(SnapshottingConfig.Default, Some(SnapshotKind.Application)))
+      )
+    },
+    test("empty snapshot kind is the server default") {
+      assertTrue(Snapshotting.parse("enabled", "") == Right(Snapshotting.Enabled(SnapshottingConfig.Default, None)))
+    },
+    test("snapshot kind needs enabled snapshotting") {
+      assertTrue(
+        Snapshotting.parse("disabled", "runtime-image") ==
+          Left("snapshotKind needs enabled snapshotting; declare a snapshotting trigger too")
+      )
+    },
+    test("unknown snapshot kind") {
+      assertTrue(Snapshotting.parse("enabled", "runtime_image").isLeft)
     }
   )
 }

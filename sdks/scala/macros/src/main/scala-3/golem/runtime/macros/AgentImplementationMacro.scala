@@ -25,6 +25,7 @@ import golem.runtime.{
   InputRecordCodec,
   MethodMetadata,
   SnapshotHandlers,
+  SnapshotKind,
   SnapshotPayload,
   Snapshotting,
   SyncImplementationMethod,
@@ -341,11 +342,12 @@ object AgentImplementationMacro {
               implSymbol.companionModule.declaredMethod("loadSnapshot").nonEmpty)
           )
             report.errorAndAbort("Multipart snapshot hooks cannot be combined with byte hooks or Snapshotted[S]")
-          val customHooks         = detectCustomSnapshotHooks(implSymbol, snapshottedState.isDefined)
-          val snapshotting        = extractSnapshottingFromTrait(traitSymbol)
+          val customHooks  = detectCustomSnapshotHooks(implSymbol, snapshottedState.isDefined)
+          val snapshotting = extractSnapshottingFromTrait(traitSymbol)
+          // Runtime image snapshots call no snapshot hook, so they need none.
           val snapshottingEnabled = snapshotting match {
-            case Snapshotting.Enabled(_) => true
-            case _                       => false
+            case Snapshotting.Enabled(_, kind) => !kind.contains(SnapshotKind.RuntimeImage)
+            case _                             => false
           }
 
           if (partsHooks.isDefined) {
@@ -635,17 +637,27 @@ object AgentImplementationMacro {
   private def extractSnapshottingFromTrait(using Quotes)(traitSymbol: quotes.reflect.Symbol): Snapshotting = {
     import quotes.reflect.*
 
-    val snapStr = traitSymbol.annotations.collectFirst {
-      case Apply(Select(New(tpt), _), args)
-          if tpt.tpe.dealias.typeSymbol.fullName == "golem.runtime.annotations.agentDefinition" =>
-        args.collectFirst { case NamedArg("snapshotting", Literal(StringConstant(v))) =>
-          v
-        }.orElse {
-          args.lift(7).collect { case Literal(StringConstant(v)) => v }
+    // A literal, or a reference to a constant such as `SnapshotKind.runtimeImage`.
+    def constantString(term: Term): Option[String] = term match {
+      case Literal(StringConstant(v)) => Some(v)
+      case other                      =>
+        other.tpe.widenTermRefByName match {
+          case ConstantType(StringConstant(v)) => Some(v)
+          case _                               => None
         }
-    }.flatten.getOrElse("disabled")
+    }
+    def stringArg(name: String, index: Int): Option[String] =
+      traitSymbol.annotations.collectFirst {
+        case Apply(Select(New(tpt), _), args)
+            if tpt.tpe.dealias.typeSymbol.fullName == "golem.runtime.annotations.agentDefinition" =>
+          args.collectFirst { case NamedArg(`name`, value) => constantString(value) }.flatten.orElse {
+            args.lift(index).filterNot(_.isInstanceOf[NamedArg]).flatMap(constantString)
+          }
+      }.flatten
 
-    Snapshotting.parse(snapStr).getOrElse(Snapshotting.Disabled)
+    Snapshotting
+      .parse(stringArg("snapshotting", 7).getOrElse("disabled"), stringArg("snapshotKind", 15).getOrElse(""))
+      .getOrElse(Snapshotting.Disabled)
   }
 
   private def detectCustomSnapshotHooks(using
