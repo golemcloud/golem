@@ -185,7 +185,7 @@ completion activates only the incarnation that created the promise, through
 `enqueue_exact_existing(.., Resume)`, after it releases the gate; it never creates an agent, and a
 missing or re-created agent is left alone.
 
-Keyed invocation admission checks fatal agent health inside the status actor's append job, after result-generation validation and before appending the pending entry. Acquiring a worker earlier does not authorize work after its constructor fails. A failed or exited agent refuses new immediate and scheduled methods without writing to its oplog. Generation changes return the caller to same-key result lookup first; recorded outcomes keep precedence. If failed health comes from recovery and a startup attempt is pending, ingress waits for that exact attempt's `WorkerLoaded` result without holding the lifecycle guard, then retries result lookup and admission. It does not wait for queued methods to finish or bypass the serialized health check. Keyless manual updates use their separate admission path so failed agents can still be repaired.
+Keyed invocation admission checks fatal agent health inside the status actor's append job, after result-generation validation and before appending the pending entry. Acquiring a worker earlier does not authorize work after its constructor fails. A failed or exited agent refuses new immediate and scheduled methods without writing to its oplog. Generation changes return the caller to same-key result lookup first; recorded outcomes keep precedence. If failed health comes from recovery and a startup attempt is pending, ingress waits for that exact attempt's `WorkerLoaded` result without holding the lifecycle guard, then retries result lookup and admission. It does not wait for queued methods to finish or bypass the serialized health check. Manual updates require the source instance to save a snapshot: dispatch and the serialized admission job refuse them for failed and exited agents before queueing, even with `disable_wakeup`. Dispatch refuses before it fetches the target revision's metadata, so a slow registry or a target that changes the agent's mode does not delay or replace the refusal. An unloaded agent whose failed start left a cached startup error gives the same refusal, not that error, when its repaired status is `Failed` or `Exited`. Error and exit entries that `Worker::add_and_commit_oplog` writes append and commit through the same actor queue, including recovery failures, so a failure queued first is published before manual admission checks health. An invocation rejection (`InvalidRequest` or `PermissionDenied`) appends its error directly, because it does not fail the agent. The status actor never acquires the lifecycle lock. A failed agent can recover with `revert` or an automatic update. Never-live agents refuse manual updates with `AgentNeverLive` before the status policy.
 
 Durable scheduling commits `PendingAgentInvocation { not_before }` in the target oplog before
 returning acceptance, without starting its guest. Local and remote guest calls use the same target
@@ -228,6 +228,8 @@ wake lost between the pending commit and the wake insert. A cancellation that co
 construction can leave a registered wake behind; its delivery finds no pending entry and is
 acknowledged without effect. A lost wake is not recovered while the target stays unloaded or stays
 resident without another construction.
+
+An ephemeral promise wait cannot suspend its agent. Its `ephemeral_max_sleep` deadline counts from the latest wait on that `PromiseHandle`. Older waits recheck the timestamp when their timers fire. Starting a wait on another promise does not extend the deadline. A guest that leaves host waits running and keeps re-awaiting the same promise can accumulate outstanding waits until completion, expiry or interruption.
 
 Two persistence steps matter for every crash window: **append** puts an entry in the oplog
 buffer; **commit** makes it recoverable (`commit_oplog_and_update_state(CommitLevel)`). The
@@ -473,8 +475,29 @@ revoked/reassigned shard, or an oplog write refused on the shard epoch), and ins
 reconstructing, that generation is retired — stopped without writing its status, dropped from
 this executor and never restarted — and the executor that now holds the shard reconstructs it.
 
+Memory admission compares the larger of measured usage and granted memory with the usable ceiling.
+After an idle-then-warm eviction pass reports any reclaimed bytes, it rechecks the atomic reservation
+every 10 ms for up to 150 ms, including a final check at the deadline, without another eviction pass.
+The cached probe and resident-page release can lag a stop; the eviction tally never grants capacity.
+No reclamation adds no wait. Persistent pressure returns to the startup backoff, or a growth refusal.
+Cancellation during this observation window owns no new reservation; successful admission returns
+its `MemoryGrant` without another await. The window bounds observation after eviction, not eviction
+duration or scheduler delay. Owner: `services/active_agents/admission/mod.rs`.
+
+Attachment writes and external durable-stream batches use the same window. A write retains its
+reservation across ordinary queue notifications, but terminal, fence and discard changes cancel it.
+Stream admission counts against the whole-attempt deadline. After admission returns, the host checks
+that deadline before interpreting a grant or refusal and before charging HTTP quota: expired
+admission returns `Timeout`, drops any grant and sends no request. Refusal before expiry returns
+`Unavailable`.
+
 Eviction (`EvictionClass::{LoadedIdle, WarmRunnable}`) never unloads a worker that is executing or
-holds non-durable in-memory work. A `WarmRunnable` eviction starts the worker again in a spawned
+holds non-durable in-memory work. Memory-pressure eviction owns its entire fence, stop or reopen,
+cleanup and restart sequence in an independent task; cancelling admission only stops waiting for it.
+The task does not belong to the victim's `WorkerTasks`, which stopping the victim can drain.
+`InvocationLoops::spawn_transaction` admits it under the same shutdown gate as worker construction.
+Shutdown refuses new transactions and joins admitted ones before draining worker metadata and oplogs.
+A `WarmRunnable` eviction starts the worker again in a spawned
 task (`stop_if_evictable_with_outcome`): the callers of its pending invocations already started it
 and only wait, and the start waits for memory admission. Ephemeral agents are fail-stop:
 `reconstructed_ephemeral` rebuilds only for observation and result lookup, "but the instance must
@@ -601,7 +624,7 @@ The Wasmtime fork preserves limiter `Err` as an immediate trap. Golem returns `O
 
 The per-Store tracker retains a refusal until another admission attempt, ordinary growth failure, committed growth, instantiation or invocation entry. Terminal `GcHeapOutOfMemory<()>` uses it to distinguish `ExceededMemoryLimit` from `OutOfMemory`; absent a refusal, it is `OutOfMemory`. A guest GC allocation trap exits the component event loop before root completion or settlement, preserving the reason until classification. Primary exports, tool/middleware bodies and core instantiation retain typed memory failures. Collection reclaims objects without reducing allocated capacity. Heap doubling and collector headroom can still reject an allocation whose live bytes are below the plan limit; the limit applies to capacity.
 
-At the replay tail, the tracker synchronously enqueues `MemorySizeReconciled { bytes }` if allocation differs from the saved baseline, and enables subsequent `GrowMemory` recording under the same transition lock. The lifecycle actor orders the absolute reset before later deltas, including growth during reconstruction settlement. `Worker` owns the commit receipts through `MemoryAccounting` in `worker/residency.rs`, keyed by weak references to each tracker's transition identity. Publication and snapshot resets join that tracker's previous receipt before starting another cutover. Cancellation preserves the receipt and a failed commit remains authoritative for that tracker; a replacement Store does not inherit it. Receipt ownership retains no tracker or memory grants, and the next reconciliation prunes expired identities. A fresh, already-live primary enables growth recording when finalization enqueues its initial delta and awaits its commit before exposing the instance. Successful snapshot-only recovery and manual snapshot loading reset the baseline after the load, even when the cursor was already live. Snapshot recovery with a replay suffix waits for the normal replay-tail boundary. Both entries are replay-skippable accounting hints, not assertions that GC capacity must match on replay. Completed entity replay retains historical admission; an incomplete entity acquires its own live reservation before continuation.
+At the replay tail, the tracker synchronously enqueues `MemorySizeReconciled { bytes }` if allocation differs from the saved baseline, and enables subsequent `GrowMemory` recording under the same transition lock. The lifecycle actor orders the absolute reset before later deltas, including growth during reconstruction settlement. `Worker` owns the commit receipts through `MemoryAccounting` in `worker/residency.rs`, keyed by weak references to each tracker's transition identity. Publication and snapshot resets join that tracker's previous receipt before starting another cutover. Cancellation preserves the receipt and a failed commit remains authoritative for that tracker; a replacement Store does not inherit it. Reconciliation runs on an owned task (`MemoryAccounting::reconcile_on_owned_task`): a replaying accessor future that waits for the fair commit mutex could otherwise be granted it while recovery, which holds the Store and so blocks that future's event loop, waits for the same mutex. The task runs to completion after its caller is cancelled and can outlive its Store. It holds a registration of that Store's runtime append fence. The next Store seals the fence and waits for the task before it commits the oplog and fixes its replay horizon, and a revert seals it before it drains the lifecycle actor and reads the tip of the stopped oplog, so a late baseline is committed before the next Store reconciles or the revert cuts, never after. The task runs on the owner's metadata tracker, which the owner joins before it stops its state actors. Receipt ownership retains no tracker or memory grants, and the next reconciliation prunes expired identities. A fresh, already-live primary enables growth recording when finalization enqueues its initial delta and awaits its commit before exposing the instance. Successful snapshot-only recovery and manual snapshot loading reset the baseline after the load, even when the cursor was already live. Snapshot recovery with a replay suffix waits for the normal replay-tail boundary. Both entries are replay-skippable accounting hints, not assertions that GC capacity must match on replay. Completed entity replay retains historical admission; an incomplete entity acquires its own live reservation before continuation.
 
 If accounting starts inside a core initializer, the tracker captures its baseline even when the sample equals the saved baseline and needs no hint. Initializer growth remains unrecorded until enumeration. Final reconciliation records allocation above that sample whether primary live publication has happened or is still pending. Without an accounting sample, replay reconciliation emits no delta and live reconciliation uses the saved startup value. Primary finalization joins the generation's preceding accounting receipt, ends reconciliation once, and enqueues its residual through the lifecycle actor under the tracker transition lock. It retains the final commit receipt before awaiting; retries and forced resets join that receipt rather than repeating the delta, and failed receipts remain authoritative. The actor updates the startup requirement after committing even if the initiating caller was cancelled. Finalization never waits for live publication or native disposal, and entities do not enqueue primary memory hints.
 
@@ -1324,12 +1347,14 @@ finalization, joins Store destruction and retained callbacks, then joins those c
 layers. These distinctions prevent an old owner from removing, reopening, or writing lifecycle
 state for its replacement without adding a second recovery path.
 
-The production shutdown token closes construction admission, fences oplogs and cancels worker
+The production shutdown token closes transaction admission, fences oplogs and cancels worker
 tasks through the `InvocationLoops` watcher before gRPC stops. `server.rs` waits for tracked
 shutdown work within `SHUTDOWN_GRACE`, then stops the server join set. This interval can therefore
 refuse requests even though the transport remains open. `wait_for_exit()` also stops worker roots
-and joins cleanup; it is an active drain, not a passive wait. Concurrent drain callers serialize,
-and a failed drain keeps registrations for retry.
+and joins cleanup; it is an active drain, not a passive wait. Worker construction and memory-eviction
+transactions admitted before shutdown finish before worker metadata and captured oplog layers close.
+An explicit drain also closes transaction admission without relying on external token cancellation.
+Concurrent drain callers serialize, and a failed drain keeps registrations for retry.
 
 On executor shutdown, the active-agent cache task removes its cached workers regardless of TTL.
 Each worker owns the service graph that owns the cache, so leaving the entries cached would
@@ -2491,6 +2516,14 @@ a later delivery cannot postpone the mismatch, since the changed guest may never
 If a sibling already drained that Start into retained history, reject the mismatch before
 waiting at the cursor's next delivery boundary: retained calls precede that boundary.
 This lets incompatible automatic updates fail instead of parking behind their own old history.
+When no `Start` has the invocation id at all, the next terminal of the claiming invocation
+(its `AgentInvocationFinished` or local `AgentInvocationFailed`, from the invocation boundaries)
+bounds the wait while the invocation's export has not returned: every delivery before that
+terminal still comes first, whichever invocation it belongs to, but a delivery after the
+terminal cannot postpone the divergence, because the cursor reaches it only after the guest call
+returns. A snapshot whose load makes the next
+invocation call something it did not call live therefore fails and falls back instead of
+hanging.
 
 **Invocation ids.** Scan-ahead alone cannot tell apart concurrent calls with the same function:
 their host tasks reach the claim in an order that depends on host scheduling (a replayed 600 s

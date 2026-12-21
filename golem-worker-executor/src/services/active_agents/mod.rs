@@ -164,7 +164,7 @@ pub struct InvocationLoops {
     task_shutdown_token: CancellationToken,
     tracker: TaskTracker,
     owner_oplogs: Arc<Mutex<Vec<RegisteredOwnerOplog>>>,
-    construction_admission: Arc<Mutex<bool>>,
+    transaction_admission: Arc<Mutex<bool>>,
     drain: Arc<tokio::sync::Mutex<()>>,
     exit_stage: Arc<Mutex<String>>,
     _watcher_lifetime: Arc<InvocationLoopWatcherLifetime>,
