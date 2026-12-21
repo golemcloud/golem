@@ -94,6 +94,11 @@ impl<K: Eq + Hash> InvalidationGenerations<K> {
         invalidated_at.clear();
     }
 
+    /// The generation of the last invalidation of every resource.
+    pub fn all_invalidated_at(&self) -> u64 {
+        self.all_invalidated_at.load(Ordering::SeqCst)
+    }
+
     /// Whether a value of the resource fetched at `generation` is still valid.
     pub fn is_current(&self, key: K, generation: u64) -> bool {
         let resource = self
