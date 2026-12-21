@@ -25,7 +25,7 @@ use golem_worker_executor::services::golem_config::OplogConfig;
 use test_r::{test, timeout};
 
 /// A scope-card executor that keeps every entry in the primary oplog.
-async fn start_primary_only_executor(
+pub(super) async fn start_primary_only_executor(
     deps: &WorkerExecutorTestDependencies,
     context: &TestContext,
     authority: Arc<ScopeCardAuthority>,
