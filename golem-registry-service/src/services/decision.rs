@@ -945,7 +945,7 @@ mod tests {
             (
                 "list the HTTP API deployments",
                 Op::ListHttpApiDeployments,
-                vec![env_view.clone(), http(Http::View)],
+                vec![env_view.clone()],
             ),
             (
                 "create an HTTP API deployment",
@@ -979,7 +979,7 @@ mod tests {
             (
                 "list the MCP deployments",
                 Op::ListMcpDeployments,
-                vec![env_view.clone(), mcp(Mcp::View)],
+                vec![env_view.clone()],
             ),
             (
                 "create an MCP deployment",
@@ -1063,7 +1063,7 @@ mod tests {
             (
                 "list the retry policies",
                 Op::ListRetryPolicies,
-                vec![env_view.clone(), retry(Retry::View)],
+                vec![env_view.clone()],
             ),
             (
                 "create a retry policy",
@@ -1088,7 +1088,7 @@ mod tests {
             (
                 "list the security schemes",
                 Op::ListSecuritySchemes,
-                vec![env_view.clone(), scheme(Scheme::View)],
+                vec![env_view.clone()],
             ),
             (
                 "create a security scheme",
