@@ -2861,3 +2861,98 @@ fn only_a_never_started_ephemeral_agent_with_scheduled_or_no_work_may_start_cold
         None
     );
 }
+
+#[test]
+fn the_snapshot_kind_of_an_agent_type_overrides_the_server_default_and_an_unset_kind_takes_it() {
+    use acquisition::resolve_snapshot_kind;
+    use golem_common::base_model::agent::{
+        EnabledSnapshotting, SnapshotKind, Snapshotting, SnapshottingConfig,
+    };
+    use golem_common::base_model::component_metadata::KnownExports;
+    use golem_common::model::agent::{
+        AgentMode, AgentTypeName, ParsedAgentKey, ResolvedOwnerContext,
+    };
+    use golem_common::model::component_metadata::ComponentMetadata;
+    use golem_common::schema::TypedSchemaValue;
+    use golem_common::schema::agent::{
+        AgentConstructorSchema, AgentTypeKind, AgentTypeSchema, InputSchema,
+    };
+    use golem_common::schema::graph::SchemaGraph;
+    use golem_common::schema::schema_type::SchemaType;
+    use golem_schema::Empty;
+    use std::collections::BTreeMap;
+
+    let metadata = |snapshotting: Snapshotting| {
+        ComponentMetadata::from_parts(
+            KnownExports::default(),
+            Vec::new(),
+            vec![AgentTypeSchema {
+                kind: AgentTypeKind::Regular,
+                type_name: AgentTypeName("Counter".to_string()),
+                description: String::new(),
+                source_language: String::new(),
+                schema: SchemaGraph::empty(),
+                constructor: AgentConstructorSchema {
+                    name: None,
+                    description: String::new(),
+                    prompt_hint: None,
+                    input_schema: InputSchema::Parameters(Vec::new()),
+                },
+                methods: Vec::new(),
+                dependencies: Vec::new(),
+                mode: AgentMode::Durable,
+                serial: true,
+                http_mount: None,
+                snapshotting,
+                config: Vec::new(),
+                a2a: None,
+            }],
+            BTreeMap::new(),
+        )
+    };
+    let enabled = |kind: Option<SnapshotKind>| {
+        metadata(Snapshotting::Enabled(EnabledSnapshotting {
+            trigger: SnapshottingConfig::Default(Empty {}),
+            kind,
+        }))
+    };
+    let counter = ResolvedOwnerContext::Agent(Box::new(ParsedAgentKey::new(
+        AgentTypeName("Counter".to_string()),
+        TypedSchemaValue::new(
+            SchemaGraph::anonymous(SchemaType::record(Vec::new())),
+            SchemaValue::Record { fields: Vec::new() },
+        ),
+    )));
+    use SnapshotKind::{Application, RuntimeImage};
+
+    for (declared, default, expected) in [
+        (Some(RuntimeImage), Application, RuntimeImage),
+        (Some(Application), RuntimeImage, Application),
+        (None, Application, Application),
+        (None, RuntimeImage, RuntimeImage),
+    ] {
+        assert_eq!(
+            resolve_snapshot_kind(default, &counter, &enabled(declared)),
+            expected,
+            "declared {declared:?} with the server default {default:?}"
+        );
+    }
+    assert_eq!(
+        resolve_snapshot_kind(
+            RuntimeImage,
+            &counter,
+            &metadata(Snapshotting::Disabled(Empty {}))
+        ),
+        RuntimeImage,
+        "an agent type without snapshots declares no kind"
+    );
+    assert_eq!(
+        resolve_snapshot_kind(
+            RuntimeImage,
+            &ResolvedOwnerContext::OplogProcessor,
+            &enabled(Some(RuntimeImage))
+        ),
+        Application,
+        "an oplog processor has no agent type and takes application snapshots"
+    );
+}

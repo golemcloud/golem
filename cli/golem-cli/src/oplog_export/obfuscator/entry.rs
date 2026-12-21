@@ -347,38 +347,6 @@ fn snapshot_size(data: &PublicSnapshotData) -> (u64, Option<String>) {
     }
 }
 
-/// The state of a snapshot entry. Application snapshot data is removed; its case, size and MIME
-/// type stay. A runtime image description holds no bytes and stays whole.
-fn snapshot_state(state: &PublicSnapshotState) -> ReportNode {
-    match state {
-        PublicSnapshotState::Application(application) => kept_case(
-            CaseKind::Variant,
-            None,
-            "Application",
-            None,
-            Some(
-                Fields::new()
-                    .add("data", removed_snapshot(&application.data))
-                    .build(),
-            ),
-        ),
-        PublicSnapshotState::RuntimeImage(image) => kept_case(
-            CaseKind::Variant,
-            None,
-            "RuntimeImage",
-            None,
-            Some(
-                Fields::new()
-                    .add("binding", kept(&image.binding))
-                    .add("base", kept(&image.base))
-                    .add("size", number(image.size))
-                    .add("digest", kept(&image.digest))
-                    .build(),
-            ),
-        ),
-    }
-}
-
 /// Snapshot data is removed; its case, size and MIME type stay.
 fn removed_snapshot(data: &PublicSnapshotData) -> ReportNode {
     let (size, mime_type) = snapshot_size(data);
@@ -515,6 +483,50 @@ impl Walker<'_, '_> {
     /// to a string, otherwise over its JSON text.
     fn tok<T: Serialize>(&self, value: &T) -> ReportNode {
         self.str_leaf(&serde_text(value), Region::Customer)
+    }
+
+    /// The state of a snapshot entry. Application snapshot data is removed; its case, size and
+    /// MIME type stay. A runtime image keeps its kind, base, size, component revision and format
+    /// version. Its Wasm hash and its digest are tokens: they are the same in every export of
+    /// the agent, so in clear they would link reports to each other and to the component.
+    fn snapshot_state(&self, state: &PublicSnapshotState) -> ReportNode {
+        match state {
+            PublicSnapshotState::Application(application) => kept_case(
+                CaseKind::Variant,
+                None,
+                "Application",
+                None,
+                Some(
+                    Fields::new()
+                        .add("data", removed_snapshot(&application.data))
+                        .build(),
+                ),
+            ),
+            PublicSnapshotState::RuntimeImage(image) => kept_case(
+                CaseKind::Variant,
+                None,
+                "RuntimeImage",
+                None,
+                Some(
+                    Fields::new()
+                        .add(
+                            "binding",
+                            Fields::new()
+                                .add(
+                                    "componentRevision",
+                                    number(image.binding.component_revision.get()),
+                                )
+                                .add("wasmHash", self.tok(&image.binding.wasm_hash))
+                                .add("formatVersion", number(image.binding.format_version.into()))
+                                .build(),
+                        )
+                        .add("base", kept(&image.base))
+                        .add("size", number(image.size))
+                        .add("digest", self.tok(&image.digest))
+                        .build(),
+                ),
+            ),
+        }
     }
 
     /// A collection of Golem values as one `list` token; with `--keep-shape` its length and an
@@ -1633,7 +1645,7 @@ impl Walker<'_, '_> {
                 filesystem_snapshot,
                 bootstrap,
             }) => Fields::new()
-                .add("state", snapshot_state(state))
+                .add("state", self.snapshot_state(state))
                 .opt(
                     "filesystemSnapshot",
                     filesystem_snapshot.as_ref().map(|s| self.tok(s)),

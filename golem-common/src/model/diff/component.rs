@@ -484,6 +484,54 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_kind_changes_component_hash_and_diff() {
+        use crate::model::agent::{
+            EnabledSnapshotting, SnapshotKind, Snapshotting, SnapshottingConfig,
+        };
+        let with_kind = |kind: Option<SnapshotKind>| {
+            let mut agent_type = counter_agent_type(crate::schema::SchemaType::string());
+            agent_type.snapshotting = Snapshotting::Enabled(EnabledSnapshotting {
+                trigger: SnapshottingConfig::Default(golem_schema::Empty {}),
+                kind,
+            });
+            Component {
+                agent_types: BTreeMap::from([("Counter".to_string(), agent_type.into())]),
+                ..component(tool_config(None))
+            }
+        };
+        let unset = with_kind(None);
+        let application = with_kind(Some(SnapshotKind::Application));
+        let runtime_image = with_kind(Some(SnapshotKind::RuntimeImage));
+
+        // The server default is `Application`, but an unset kind is a different declaration: a
+        // later default can differ, so the agent type keeps what the component declared.
+        assert_ne!(unset.hash().unwrap(), application.hash().unwrap());
+        assert_ne!(application.hash().unwrap(), runtime_image.hash().unwrap());
+        assert_eq!(
+            runtime_image.hash().unwrap(),
+            with_kind(Some(SnapshotKind::RuntimeImage)).hash().unwrap()
+        );
+        for (new, current) in [
+            (&application, &unset),
+            (&runtime_image, &application),
+            (&unset, &runtime_image),
+        ] {
+            let diff = new.diff_with_current(current).unwrap().unwrap();
+            assert!(!diff.wasm_changed);
+            assert!(matches!(
+                diff.agent_type_changes.get("Counter"),
+                Some(BTreeMapDiffValue::Update(DiffForHashOf::ValueDiff { .. }))
+            ));
+        }
+        assert!(
+            runtime_image
+                .diff_with_current(&with_kind(Some(SnapshotKind::RuntimeImage)))
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
     fn json_tool_field_changes_deployment_hash_and_definition_diff() {
         let mut current_config = tool_config(None);
         current_config.definition.schema.root =
