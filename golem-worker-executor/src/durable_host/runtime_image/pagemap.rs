@@ -68,7 +68,10 @@ mod linux {
     pub(super) fn written_pages(start: usize, len: usize) -> Option<Vec<u32>> {
         // SAFETY: `sysconf` has no preconditions.
         let host_page = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).ok()?;
-        if host_page % PAGE != 0 || start % host_page != 0 || len % host_page != 0 {
+        if !host_page.is_multiple_of(PAGE)
+            || !start.is_multiple_of(host_page)
+            || !len.is_multiple_of(host_page)
+        {
             return None;
         }
         let file = std::fs::File::open("/proc/self/pagemap").ok()?;
@@ -77,8 +80,10 @@ mod linux {
         file.read_exact_at(&mut bytes, (start / host_page * 8) as u64)
             .ok()?;
         let entries: Vec<u64> = bytes
-            .chunks_exact(8)
-            .map(|entry| u64::from_ne_bytes(entry.try_into().unwrap()))
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|entry| u64::from_ne_bytes(*entry))
             .collect();
         Some(expand(&entries, host_page))
     }
