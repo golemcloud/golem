@@ -319,7 +319,9 @@ pub struct ReservationEntry {
     pub reservation: Reservation,
     pub reserve_start: OplogIndex,
     pub token_id: Option<QuotaTokenId>,
-    pub token: Weak<Mutex<QuotaTokenEntry>>,
+    /// The token that funded the reservation. A reservation settles also after the guest has
+    /// dropped, merged or transferred its token, so live execution and replay commit alike.
+    pub token: QuotaTokenHandle,
 }
 
 #[cfg(test)]

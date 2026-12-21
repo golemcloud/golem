@@ -9844,6 +9844,98 @@ async fn a_persisted_quota_commit_reconstructs_before_guest_delivery(
     Ok(())
 }
 
+/// A reservation keeps the token that funded it: the guest drops the token before it commits, and
+/// the commit still settles, live and when the executor crashes after the commit End persisted and
+/// before the guest received the result.
+#[test]
+#[timeout("120s")]
+async fn a_reservation_commits_after_the_guest_drops_its_token(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] guest: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    for crashes_before_delivery in [false, true] {
+        let context = TestContext::new(last_unique_id);
+        let (quota, _, _) = bounded_quota(2);
+        let executor = start_with_overrides(
+            deps,
+            &context,
+            TestExecutorOverrides {
+                quota_service: Some(quota.clone()),
+                ..Default::default()
+            },
+        )
+        .await?;
+        let component = executor
+            .component_dep(&context.default_environment_id, guest)
+            .store()
+            .await?;
+        let agent = agent_key!("SharedTally", context.redis_prefix());
+        let worker = executor.start_agent(&component.id, agent.clone()).await?;
+        let resource = ResourceName("commit-after-token-drop".into());
+        let mut probe = quota
+            .acquire(component.environment_id, resource.clone(), 2, 0, None)
+            .await;
+        let key = IdempotencyKey::fresh();
+        let method = "commit_quota_after_dropping_its_token";
+        let args = data_value!(resource.0, 2u64, 1u64);
+        let executor = if crashes_before_delivery {
+            let mut gate = executor.gate_next_call_end(&worker.agent_id, true).await;
+            executor
+                .invoke_agent_with_key(&component, &agent, &key, method, args.clone())
+                .await?;
+            loop {
+                within(GATE_TIMEOUT, "the next persisted End", gate.entered()).await?;
+                let entries = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+                if entries.iter().any(|entry| {
+                    entry.oplog_index == gate.start_index()
+                        && matches!(&entry.entry, PublicOplogEntry::Start(start)
+                        if start.function_name == "golem::quota::reservation::commit")
+                }) {
+                    break;
+                }
+                let next = executor.gate_next_call_end(&worker.agent_id, true).await;
+                drop(std::mem::replace(&mut gate, next));
+            }
+            executor.crash_at_gate(gate).await?
+        } else {
+            executor
+        };
+        within(
+            SETTLE_TIMEOUT,
+            "the commit of a reservation whose token dropped",
+            executor.invoke_and_await_agent_with_key(&component, &agent, &key, method, args),
+        )
+        .await??;
+
+        let entries = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+        let start = entries
+            .iter()
+            .find(|entry| {
+                matches!(&entry.entry, PublicOplogEntry::Start(start)
+                    if start.function_name == "golem::quota::reservation::commit")
+            })
+            .expect("commit Start")
+            .oplog_index;
+        assert_eq!(entries.call(start).ends.len(), 1);
+        assert_eq!(entries.call(start).deliveries.len(), 1);
+        let ReserveResult::Ok(refunded) = within(
+            GATE_TIMEOUT,
+            "the refund of the unused unit",
+            quota.try_reserve(&mut probe, 1),
+        )
+        .await?
+        else {
+            anyhow::bail!(
+                "the commit after the token drop lost its refund (crash: {crashes_before_delivery})"
+            );
+        };
+        quota.commit(&mut probe, refunded, 1).await;
+    }
+    Ok(())
+}
+
 #[test]
 #[timeout("120s")]
 async fn dropping_a_quota_reserve_refunds_only_before_publication(

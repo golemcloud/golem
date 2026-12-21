@@ -305,6 +305,14 @@ pub trait SharedTally {
 
     async fn commit_quota(&self, resource: String, reserved: u64, used: u64);
 
+    /// Reserves, drops the token that funded the reservation, then commits the reservation.
+    async fn commit_quota_after_dropping_its_token(
+        &self,
+        resource: String,
+        reserved: u64,
+        used: u64,
+    );
+
     async fn commit_shared_quota(&self, resource: String);
 
     fn split_shared_quota(&self) -> bool;
@@ -2493,6 +2501,18 @@ impl SharedTally for SharedTallyImpl {
     async fn commit_quota(&self, resource: String, reserved: u64, used: u64) {
         let token = QuotaToken::new(&resource, reserved);
         token.reserve(reserved).await.unwrap().commit(used).await;
+    }
+
+    async fn commit_quota_after_dropping_its_token(
+        &self,
+        resource: String,
+        reserved: u64,
+        used: u64,
+    ) {
+        let token = QuotaToken::new(&resource, reserved);
+        let reservation = token.reserve(reserved).await.unwrap();
+        drop(token);
+        reservation.commit(used).await;
     }
 
     async fn commit_shared_quota(&self, resource: String) {

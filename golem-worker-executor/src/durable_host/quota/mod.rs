@@ -338,7 +338,7 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostWithStore<U> for HasSelf<DurableWork
                     reservation,
                     reserve_start,
                     token_id: token,
-                    token: Arc::downgrade(&entry),
+                    token: entry.clone(),
                 };
                 return delivery
                     .deliver_at_accessor_terminal_with_result(
@@ -921,10 +921,7 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostReservationWithStore<U>
         let (entry, token, svc, worker) = with_import_access(accessor, |mut access| {
             let ctx = access.get();
             let entry = ctx.table().delete(self_)?;
-            let token = entry
-                .token
-                .upgrade()
-                .ok_or_else(|| anyhow::anyhow!("quota token for this reservation was consumed"))?;
+            let token = entry.token.clone();
             Ok::<_, anyhow::Error>((
                 entry,
                 token,
