@@ -140,7 +140,7 @@ invocation), or with `AgentWork` from a snapshot save or load, after dropping fr
 entry the invocations that the published status shows ended (`AgentStatusRecord::has_ended`); a
 tool body's call uses its owner invocation's tree; a schedule sends an empty tree. The tree is
 recorded in the call's `Start` request. A resend after replay builds the tree again from a status
-that can show more ends; the target's idempotency check does not compare trees, and an ended
+that can show other ends; the target's idempotency check does not compare trees, and an ended
 invocation never occupies the target again. There is no self-call trap: a self-call
 reaches the target's admission like any call, which refuses it with `reentrant-call` where it
 would wait (`worker/AGENTS.md`). The entity arm's `OwnerLane::ensure_synchronous_owner_call`

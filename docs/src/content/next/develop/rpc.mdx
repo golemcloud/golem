@@ -984,7 +984,7 @@ An awaited call is a single call: there is no form that starts a call now and aw
 
 ### Calls back into the call tree
 
-Golem records, for every invocation, the invocations it descends from: an awaited call, a trigger and a create add the calling invocation to the list that the caller itself carries, and leave out the invocations of the calling agent that have already ended there. A schedule, a request from outside Golem and a webhook delivery start an empty list. Background work that runs after an invocation returned its result carries the list of that invocation.
+Golem records, for every invocation, the invocations it descends from: an awaited call, a trigger and a create add the calling invocation to the list that the caller itself carries, and leave out the invocations of the calling agent that the agent's status shows have ended there. An agent with many finished invocations keeps exact results only for its recent ones, so an invocation that ended long ago can stay in the list. A listed invocation that ended never makes a call wait, so this changes only the size of the list. A schedule, a request from outside Golem and a webhook delivery start an empty list. Background work that runs after an invocation returned its result carries the list of that invocation.
 
 A call that would wait for one of its own ancestors can never start. When its caller waits for it, Golem refuses it at once with the `reentrant-call` RPC error. It is never retried:
 

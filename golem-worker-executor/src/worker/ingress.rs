@@ -1556,9 +1556,11 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 .map(|operation| (self.call_tree.local(&invocation.ancestors()), operation));
             // Advisory: refuses a request to a full agent before its payload is uploaded, so
             // retries against a full agent upload nothing. The append job decides, so the
-            // published status is enough here: waiting for the state actor's current status
-            // would queue every request behind the commits in flight. A request whose call tree
-            // lists the agent is never refused for the bound.
+            // published status is enough here, and reading it adds no wait for the state actor.
+            // Every method or tool request carries its invocation ID and already read the
+            // recorded result of that ID from the state actor above, so it still queues once
+            // behind the commits in flight: the recorded result of its ID comes before a
+            // refusal. A request whose call tree lists the agent is never refused for the bound.
             if let Some((ancestors_here, _)) = &admission_request
                 && ancestors_here.is_empty()
             {

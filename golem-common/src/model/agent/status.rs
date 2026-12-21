@@ -1676,8 +1676,10 @@ impl AgentStatusRecord {
     }
 
     /// Whether the invocation `key` ended for good: its result is recorded, and it neither runs
-    /// nor settles. A later status says the same unless a revert removes the result, so an older
-    /// status can only miss an end.
+    /// nor settles. Only `true` is certain. A status that lags can miss an end, and once the
+    /// result membership is indexed it keeps only the recent results exactly, so an end that
+    /// later results evicted is missed too. A missed end keeps the invocation in an outgoing call
+    /// tree, which is safe because an ended invocation never occupies the agent again.
     pub fn has_ended(&self, key: &InvocationId) -> bool {
         self.invocation_results.contains_key(key) && self.running.get(key).is_none()
     }
