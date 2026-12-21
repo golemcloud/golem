@@ -1853,3 +1853,37 @@ async fn stale_fills_do_not_replace_or_remove_a_newer_fill() {
     assert_eq!(newer, Ok(7));
     assert_eq!(later, Ok(7));
 }
+
+#[test]
+async fn removing_a_pending_fill_keeps_the_capacity_count() {
+    for weak in [false, true] {
+        let cache = bounded_cache(1, "remove_pending_count");
+        cache
+            .get_or_insert_simple(&5, async || Ok::<u64, String>(5))
+            .await
+            .unwrap();
+
+        let (tx, rx) = tokio::sync::oneshot::channel::<u64>();
+        let mut stale = Box::pin(
+            cache.get_or_insert_simple(&10, async move || Ok::<u64, String>(rx.await.unwrap())),
+        );
+        assert!(futures::poll!(stale.as_mut()).is_pending());
+        if weak {
+            cache.create_weak_remover(10)();
+        } else {
+            cache.remove(&10).await;
+        }
+        tx.send(10).unwrap();
+        assert_eq!(stale.await, Ok(10));
+
+        cache
+            .get_or_insert_simple(&20, async || Ok::<u64, String>(20))
+            .await
+            .unwrap();
+        assert_eq!(
+            cache.iter().await.len(),
+            1,
+            "removing a pending fill must not lower the count of cached entries (weak: {weak})"
+        );
+    }
+}

@@ -604,7 +604,11 @@ impl<
     }
 
     pub async fn remove(&self, key: &K) {
-        let removed = self.state.items.remove_async(key).await.is_some();
+        // Only cached values are counted, so removing a pending entry leaves the count as is.
+        let removed = matches!(
+            self.state.items.remove_async(key).await,
+            Some((_, Item::Cached { .. }))
+        );
         if removed {
             let count = self.state.count.fetch_sub(1, Ordering::Relaxed);
             record_cache_size(self.name, count.saturating_sub(1));
@@ -693,7 +697,10 @@ impl<
         let name = self.name;
         move || {
             if let Some(state) = weak_state.upgrade() {
-                let removed = state.items.remove_sync(&key).is_some();
+                let removed = matches!(
+                    state.items.remove_sync(&key),
+                    Some((_, Item::Cached { .. }))
+                );
                 if removed {
                     let count = state.count.fetch_sub(1, Ordering::Relaxed);
                     record_cache_size(name, count.saturating_sub(1));
@@ -864,22 +871,21 @@ impl<
             |item: &Item<V, PV, E>| matches!(item, Item::Pending { id, .. } if *id == own_id);
         match value {
             Ok(success_value) => {
-                let stored = self
+                // Clone before taking the bucket lock, and drop the replaced pending entry
+                // after it is released, so lookups of the key do not wait for either.
+                let cached = Item::Cached {
+                    value: success_value.clone(),
+                    last_access: Instant::now(),
+                };
+                let replaced = self
                     .state
                     .items
                     .update_async(key, |_, item| {
-                        let owned = owns(item);
-                        if owned {
-                            *item = Item::Cached {
-                                value: success_value.clone(),
-                                last_access: Instant::now(),
-                            };
-                        }
-                        owned
+                        owns(item).then(|| std::mem::replace(item, cached))
                     })
                     .await
-                    .unwrap_or(false);
-                if !stored {
+                    .flatten();
+                if replaced.is_none() {
                     return false;
                 }
                 let new_count = self
