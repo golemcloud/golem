@@ -65,6 +65,7 @@ pub struct BridgeDependencyPlan {
     entries: BTreeMap<BridgeDependencyId, BridgeDependencyAction>,
     dependencies: BTreeMap<ComponentName, BTreeSet<ComponentDependency>>,
     manifest_tools: BTreeSet<String>,
+    required_manifest_tools: BTreeSet<String>,
     manifest_components: BTreeSet<ComponentName>,
     middleware_inputs: Vec<MiddlewareInput>,
 }
@@ -115,7 +116,11 @@ impl BridgeDependencyPlan {
         if ctx.custom_bridge_sdk_target().is_none() {
             for (_, _, targets) in app.bridge_sdks().for_all_used_modes() {
                 if let Some(tools) = &targets.tools {
-                    plan.manifest_tools.extend(tools.clone().into_set());
+                    let tools = tools.clone().into_set();
+                    if !tools.contains("*") {
+                        plan.required_manifest_tools.extend(tools.iter().cloned());
+                    }
+                    plan.manifest_tools.extend(tools);
                 }
             }
         }
@@ -257,14 +262,6 @@ impl BridgeDependencyPlan {
                     tools.insert(name.to_string());
                 }
             }
-            if let Some(scope) = self.environment_requests()
-                && (matcher == "*" || scope.names.contains(matcher))
-            {
-                selected.insert(BridgeDependencyId::EnvironmentTools);
-                if matcher != "*" {
-                    tools.insert(matcher.clone());
-                }
-            }
         }
         if !self.manifest_tools.is_empty() {
             for component in &self.manifest_components {
@@ -286,6 +283,29 @@ impl BridgeDependencyPlan {
                         tools.insert(name.to_string());
                     }
                 }
+            }
+        }
+        if let Some(scope) = self.environment_requests() {
+            for matcher in &self.manifest_tools {
+                if matcher != "*" && !scope.names.contains(matcher) {
+                    continue;
+                }
+                selected.insert(BridgeDependencyId::EnvironmentTools);
+                if matcher == "*" {
+                    continue;
+                }
+                if let Some(environment) = environment
+                    && self.required_manifest_tools.contains(matcher)
+                    && !tools.contains(matcher)
+                    && self
+                        .manifest_components
+                        .iter()
+                        .all(|name| metadata.contains_key(name))
+                {
+                    let name = ToolName::try_from(matcher.as_str()).map_err(anyhow::Error::msg)?;
+                    environment.tool(&name)?;
+                }
+                tools.insert(matcher.clone());
             }
         }
         if selected.contains(&BridgeDependencyId::EnvironmentTools)
@@ -434,12 +454,14 @@ mod tests {
     use crate::model::app_raw;
     use test_r::test;
 
-    fn inventory() -> (BridgeDependencyPlan, ApplicationContext, tempfile::TempDir) {
+    fn inventory(bridges: &str) -> (BridgeDependencyPlan, ApplicationContext, tempfile::TempDir) {
         let directory = tempfile::tempdir().unwrap();
         let manifest = directory.path().join("golem.yaml");
         std::fs::write(
             &manifest,
-            r#"
+            format!(
+                "{}\n{bridges}",
+                r#"
 manifestVersion: 2.0.0
 app: bridge-dependency-inputs
 environments:
@@ -471,7 +493,8 @@ mcp:
     local:
       - url: https://tools.example/mcp
         prefix: acme
-"#,
+"#
+            ),
         )
         .unwrap();
         let raw = vec![app_raw::ApplicationWithSource::from_yaml_file(&manifest).unwrap()];
@@ -521,7 +544,7 @@ mcp:
 
     #[test]
     fn bridge_dependency_inputs_select_fixed_releases_and_late_environment_scope() {
-        let (mut plan, ctx, _directory) = inventory();
+        let (mut plan, ctx, _directory) = inventory("");
         let limits = BuildPlanLimits::default();
         let early = ComponentName("app:early".into());
         let remote = BridgeDependencyId::Tool("search".try_into().unwrap());
@@ -647,6 +670,20 @@ mcp:
                 .unwrap(),
             BTreeSet::from([BridgeDependencyId::EnvironmentTools])
         );
+        plan.manifest_tools = BTreeSet::from(["native-echo".into(), "acme-search-files".into()]);
+        plan.required_manifest_tools = plan.manifest_tools.clone();
+        plan.manifest_components.clear();
+        assert_eq!(
+            plan.selected(
+                &ctx,
+                &BTreeSet::new(),
+                &BTreeMap::new(),
+                Some(&result),
+                limits
+            )
+            .unwrap(),
+            BTreeSet::from([BridgeDependencyId::EnvironmentTools])
+        );
         let fixed_edges = plan.edge_count();
         let bounded = super::super::BuildPlan::new(
             vec![],
@@ -688,9 +725,10 @@ mcp:
         let component = ComponentName("app:late".into());
         plan.dependencies.insert(component.clone(), BTreeSet::new());
         plan.manifest_components.insert(component.clone());
-        plan.manifest_tools.insert("native-echo".into());
-        let metadata = BTreeMap::from([(
-            component,
+        plan.manifest_tools = BTreeSet::from(["native-echo".into()]);
+        plan.required_manifest_tools = plan.manifest_tools.clone();
+        let mut metadata = BTreeMap::from([(
+            component.clone(),
             ExtractedComponentMetadata {
                 tools: vec![definition("native-echo")],
                 agent_types: vec![],
@@ -705,11 +743,71 @@ mcp:
                 .unwrap(),
             BTreeSet::from([BridgeDependencyId::EnvironmentTools])
         );
+        metadata.get_mut(&component).unwrap().tools.clear();
+        assert!(
+            plan.selected(&ctx, &late, &metadata, Some(&result), limits)
+                .unwrap_err()
+                .to_string()
+                .contains("Environment tool dependency 'native-echo' was not found")
+        );
+        metadata.clear();
+        assert_eq!(
+            plan.selected(&ctx, &late, &metadata, Some(&result), limits)
+                .unwrap(),
+            BTreeSet::from([BridgeDependencyId::EnvironmentTools])
+        );
+        plan.manifest_components.clear();
+        assert!(
+            plan.selected(&ctx, &late, &metadata, Some(&result), limits)
+                .unwrap_err()
+                .to_string()
+                .contains("Environment tool dependency 'native-echo' was not found")
+        );
+    }
+
+    #[test]
+    fn wildcard_only_supersedes_explicit_matchers_in_the_same_bridge_request() {
+        for (bridges, valid) in [
+            (
+                "bridge:\n  rust:\n    internal:\n      tools: ['*', missing]\n",
+                true,
+            ),
+            (
+                "bridge:\n  rust:\n    internal:\n      tools: ['*', missing]\n  ts:\n    internal:\n      tools: [missing]\n",
+                false,
+            ),
+        ] {
+            let (mut plan, ctx, _directory) = inventory(bridges);
+            plan.manifest_components.clear();
+            let environment = ResolvedEnvironmentTools {
+                environment_id: golem_common::model::environment::EnvironmentId::new(),
+                ambient_tools: vec![],
+                mcp_tools: vec![],
+                mcp_diagnostics: vec![],
+            };
+            let result = plan.selected(
+                &ctx,
+                &BTreeSet::new(),
+                &BTreeMap::new(),
+                Some(&environment),
+                BuildPlanLimits::default(),
+            );
+            if valid {
+                assert!(result.is_ok(), "{result:?}");
+            } else {
+                assert!(
+                    result
+                        .unwrap_err()
+                        .to_string()
+                        .contains("'missing' was not found")
+                );
+            }
+        }
     }
 
     #[test]
     fn bridge_dependencies_refuse_unknown_inputs_and_check_both_sides_of_bounds() {
-        let (plan, ctx, _directory) = inventory();
+        let (plan, ctx, _directory) = inventory("");
         let remote = BridgeDependencyId::Tool("search".try_into().unwrap());
         let selected = BTreeSet::from([remote]);
         let mut limits = BuildPlanLimits {
