@@ -2524,6 +2524,61 @@ async fn from_root_does_not_count_a_tool_that_holds_the_path_toward_the_node_lim
 }
 
 #[test]
+async fn from_root_reports_a_call_below_a_held_tool_that_the_tree_omits() {
+    let (a, b, c) = (agent(1), agent(2), agent(3));
+    let ia = OwnedInvocationId::new(a, InvocationId(Uuid::from_u128(0x10)));
+    let ib = awaited_id(b, "run", 0x21);
+    for omitted in ["call", "tool"] {
+        // The tree has room for A and B only, so it holds the tool T. T makes another call or
+        // starts another tool, and then calls B, which shows T.
+        let mut a_oplog = Oplog::new(a);
+        let started = a_oplog.started(ia.uuid(), "run");
+        let tool = a_oplog.start(
+            GolemEntityInvoke::FQFN,
+            Owner::Anchor(started),
+            "tool".to_string().into_typed_schema_value().unwrap(),
+        );
+        if omitted == "call" {
+            a_oplog.awaited_call(Owner::Anchor(tool), c, "run", 0x31);
+        } else {
+            a_oplog.start(
+                GolemEntityInvoke::FQFN,
+                Owner::Anchor(tool),
+                "inner".to_string().into_typed_schema_value().unwrap(),
+            );
+        }
+        a_oplog.awaited_call(Owner::Anchor(tool), b, "run", 0x21);
+        a_oplog.settled(ia.uuid());
+        let mut b_oplog = Oplog::new(b);
+        b_oplog.started_by(
+            ib.uuid(),
+            "run",
+            Some(ParentInvocation::Invocation(ia.clone())),
+        );
+        b_oplog.settled(ib.uuid());
+        let server = FakeServer::new([
+            (a, a_oplog),
+            (b, b_oplog),
+            (c, callee_oplog(c, "run", 0x31)),
+        ]);
+
+        let tree = server.trace_from_root(&ib, 2).await;
+
+        assert_eq!(
+            ids(&tree.root),
+            vec![
+                (Some(ia.to_string()), false),
+                (None, false),
+                (Some(ib.to_string()), true)
+            ],
+            "{omitted}"
+        );
+        assert!(!tree.complete, "the tree omits the {omitted} below T");
+        assert_eq!(tree.root.state, CallTreeNodeState::Partial, "{omitted}");
+    }
+}
+
+#[test]
 async fn from_root_that_reaches_the_node_limit_is_incomplete() {
     let (a, b, c) = (agent(1), agent(2), agent(3));
     let ia = OwnedInvocationId::new(a, InvocationId(Uuid::from_u128(0x10)));
