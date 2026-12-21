@@ -137,6 +137,15 @@ impl PostgresKeyValueStorage {
                     owned_agent_id.storage_key()
                 )
             }
+            KeyValueStorageNamespace::AgentWebhookAndPromiseIndex {
+                owned_agent_id,
+                fingerprint,
+            } => {
+                format!(
+                    "agent-webhook-and-promise-index:{}:{fingerprint}",
+                    owned_agent_id.storage_key()
+                )
+            }
             KeyValueStorageNamespace::AgentStatusCheckpoint {
                 owned_agent_id,
                 fingerprint,

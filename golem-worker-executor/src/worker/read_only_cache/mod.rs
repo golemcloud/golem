@@ -220,7 +220,8 @@ pub fn classify_invocation(
         | AgentInvocation::ManualUpdate { .. }
         | AgentInvocation::LoadSnapshot { .. }
         | AgentInvocation::SaveSnapshot { .. }
-        | AgentInvocation::ProcessOplogEntries { .. } => InvocationEffect::Mutating,
+        | AgentInvocation::ProcessOplogEntries { .. }
+        | AgentInvocation::WebhookDelivery { .. } => InvocationEffect::Mutating,
     }
 }
 
