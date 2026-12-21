@@ -843,7 +843,7 @@ impl GoBridgeGenerator {
             names.actor
         ));
         w.line(format!(
-            "func (c {}) {}() *bridge.Actor {{",
+            "func (c {}) {}() *bridge.Agent {{",
             n.client, names.actor
         ));
         w.indent();
@@ -1296,7 +1296,7 @@ mod tests {
         let (client, _) = generator.external_files().unwrap();
         assert!(
             client
-                .contains("func (c CounterClient) Actor() *bridge.Actor {\n\treturn c.Agent()\n}"),
+                .contains("func (c CounterClient) Actor() *bridge.Agent {\n\treturn c.Agent()\n}"),
             "{client}"
         );
         assert!(
