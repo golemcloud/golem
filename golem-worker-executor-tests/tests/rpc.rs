@@ -12939,8 +12939,53 @@ async fn rpc_constructor_rejection_text_follows_its_record_format(
     );
     drop(executor);
 
-    // Cold replay of the new record returns the same redacted text.
-    let executor = start(deps, &context).await?;
+    // A fresh invocation after the restart reconstructs the caller first. Replay of the recorded
+    // rejection must return the redacted text without discovery, or it diverges from the
+    // recorded result.
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let executor = start_with_overrides(
+        deps,
+        &context,
+        TestExecutorOverrides {
+            wrap_component_service: Some(Arc::new({
+                let events = events.clone();
+                move |inner| {
+                    Arc::new(TracingComponentService {
+                        inner,
+                        events: events.clone(),
+                        outage: None,
+                    })
+                }
+            })),
+            ..Default::default()
+        },
+    )
+    .await?;
+    let fresh = executor
+        .invoke_and_await_agent(
+            &component,
+            &caller_id,
+            "inspect_mistyped_rpc_constructor",
+            data_value!(),
+        )
+        .await?
+        .into_typed::<String>()?;
+    assert_eq!(fresh, live);
+    assert_eq!(
+        events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|event| **event == ComponentTraceEvent::Discovery)
+            .count(),
+        1,
+        "only the fresh resolution asks discovery"
+    );
+    let oplog = executor.get_oplog(&caller, OplogIndex::INITIAL).await?;
+    let replayed_resolutions = rpc_resolutions(&oplog);
+    assert_eq!(replayed_resolutions.len(), 2, "{replayed_resolutions:?}");
+    assert_eq!(replayed_resolutions[0], resolutions[0]);
+    // The recorded result of the first invocation stays the same.
     let again = executor
         .invoke_and_await_agent_with_key(
             &component,
