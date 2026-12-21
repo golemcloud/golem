@@ -277,6 +277,7 @@ impl RunningWorker {
         let waiting_for_command_clone = waiting_for_command.clone();
         let durable_invocation_taken = Arc::<TakenDurableInvocation>::default();
         let durable_invocation_taken_clone = durable_invocation_taken.clone();
+        let durable_invocation_taken_on_exit = durable_invocation_taken.clone();
         let concurrent_agent_permit_held = Arc::new(AtomicBool::new(true));
         let concurrent_agent_permit_held_clone = Arc::clone(&concurrent_agent_permit_held);
         let filesystem_activity = Arc::new(StdMutex::new(None));
@@ -341,6 +342,10 @@ impl RunningWorker {
                     },
                 )
                 .await;
+                // A loop that unwinds skips its own release. Releasing after the panic cleanup
+                // stopped the generation wakes a waiting cancellation, which then finds no
+                // running generation.
+                durable_invocation_taken_on_exit.release().await;
             },
             move || {
                 let shutdown = shutdown_parent.durable_stream_producer.shutdown();

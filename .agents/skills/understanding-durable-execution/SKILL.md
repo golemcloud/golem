@@ -2349,7 +2349,8 @@ under the same lock that `cancel_invocation` holds until its withdrawal is commi
 read the pending invocations before it took the queue lock, so a cancellation committed before the
 check ends the attempt without starting it. A cancellation after the check finds the key and waits
 until the loop releases it: when `Started` is committed (`Worker::release_taken_durable_invocation`)
-or when the execution returns without one. Then it withdraws the invocation if it is still
+or when the execution returns without one. The loop task also releases it when it ends, after the
+panic cleanup of a loop that unwound stopped the generation. Then it withdraws the invocation if it is still
 pending, for example after an interrupt stopped the loop before the start, and otherwise reports it
 as not found, as for a running invocation. `Started` thus stays the point after which an
 invocation cannot be cancelled. The loop removes the pending entry of a taken duplicate that

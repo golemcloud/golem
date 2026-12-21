@@ -358,9 +358,9 @@ async fn interrupt_during_hydration_of_a_taken_invocation_keeps_it_from_running(
 /// The router's cleanup on a client disconnect while the invocation loop hydrates the invocation
 /// it took: the cancellation waits for the loop, the interrupt stops the loop before the
 /// invocation starts, and the cancellation then withdraws the invocation, so it does not run
-/// after a resume. The cancellation is sent before the hydration is released; the test does not
-/// force it to reach the executor first, but a cancellation that arrives later withdraws the
-/// invocation too.
+/// after a resume. The cancellation must still be waiting a second after it is sent, while the
+/// hydration is held, so a cancellation that refuses or answers at once for a taken invocation
+/// fails the test.
 #[test]
 #[timeout("60s")]
 async fn cancel_and_interrupt_during_hydration_withdraw_the_taken_invocation(
@@ -385,12 +385,20 @@ async fn cancel_and_interrupt_during_hydration_withdraw_the_taken_invocation(
         .await
         .context("the taken invocation was not hydrated")??;
 
-    let cancel = tokio::spawn({
+    let mut cancel = tokio::spawn({
         let executor = executor.clone();
         let id = id.clone();
         let key = key.clone();
         async move { executor.cancel_invocation(&id, &key).await }
     });
+    // The loop holds the key while hydration is held, so the cancellation can only wait for it.
+    // A cancellation that answers before the release has not waited for the taken invocation.
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1), &mut cancel)
+            .await
+            .is_err(),
+        "the cancellation answered while the loop held the invocation"
+    );
     let mut interrupt = interrupt_queued(&executor, context.default_environment_id, &id).await?;
     drop(release);
     if !interrupt.is_finished() {
