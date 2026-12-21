@@ -130,7 +130,7 @@ impl MemoryDelta {
         current: &[u8],
         candidates: Option<&[u32]>,
     ) -> Result<MemoryDelta, EncodeError> {
-        if current.len() % PAGE != 0 || current.len() as u64 > MAX_MEMORY_BYTES {
+        if !current.len().is_multiple_of(PAGE) || current.len() as u64 > MAX_MEMORY_BYTES {
             return Err(EncodeError(format!(
                 "memory {index} of core instance {instance} has {} bytes",
                 current.len()
@@ -186,7 +186,7 @@ impl MemoryDelta {
 
     /// Checks the length and the page list without decompressing anything.
     fn check(&self) -> Result<usize, ImageMiss> {
-        if self.byte_len > MAX_MEMORY_BYTES || self.byte_len % PAGE as u64 != 0 {
+        if self.byte_len > MAX_MEMORY_BYTES || !self.byte_len.is_multiple_of(PAGE as u64) {
             return Err(ImageMiss::Decode(format!(
                 "memory {} of instance {} has a length of {} bytes",
                 self.index, self.instance, self.byte_len
@@ -237,7 +237,7 @@ impl MemoryDelta {
             .try_reserve_exact(byte_len - memory.len())
             .map_err(|error| ImageMiss::Decode(error.to_string()))?;
         memory.resize(byte_len, 0);
-        for (page, xored) in self.pages.iter().zip(raw.chunks_exact(PAGE)) {
+        for (page, xored) in self.pages.iter().zip(raw.as_chunks::<PAGE>().0) {
             let start = *page as usize * PAGE;
             for (byte, x) in memory[start..start + PAGE].iter_mut().zip(xored) {
                 *byte ^= x;
@@ -416,6 +416,9 @@ impl RuntimeImage {
     }
 }
 
+/// The memories that a chain restores, by core instance position and memory index.
+pub type RestoredMemories = Vec<((u32, u32), Vec<u8>)>;
+
 /// Rebuilds the memories of the last image of a chain. `chain` holds a full image and the links
 /// on top of it, each with the oplog index of the entry that holds it; `fresh` gives the memory
 /// of a fresh instance, by core instance position and memory index. `max_bytes` bounds the total
@@ -428,7 +431,7 @@ pub fn apply_chain(
     chain: &[(OplogIndex, RuntimeImage)],
     mut fresh: impl FnMut(u32, u32) -> Option<Vec<u8>>,
     max_bytes: u64,
-) -> Result<Vec<((u32, u32), Vec<u8>)>, ImageMiss> {
+) -> Result<RestoredMemories, ImageMiss> {
     let ((_, first), links) = chain
         .split_first()
         .ok_or_else(|| ImageMiss::Shape("the image chain is empty".to_string()))?;
