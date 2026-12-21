@@ -786,8 +786,8 @@ async fn the_scheduled_start_of_a_revert_does_not_resume_an_interrupted_agent(
     Ok(())
 }
 
-/// A revert request that the caller drops after the revert committed its cut still starts the
-/// agent, so the invocation that the cut left running finishes without another request.
+/// A revert request that the caller drops before the revert commits its cut still commits it and
+/// starts the agent, so the invocation that the cut left running finishes without another request.
 #[test]
 #[tracing::instrument]
 #[timeout("4m")]
@@ -847,7 +847,7 @@ async fn a_dropped_revert_request_still_runs_the_cut_invocation_again(
         .all()
         .clone();
 
-    // The revert loads the component of the retained history while it commits the cut. The
+    // The revert loads the component of the retained history before it commits the cut. The
     // request is dropped there.
     gate.arm();
     let revert = tokio::spawn({
