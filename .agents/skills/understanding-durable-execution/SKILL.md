@@ -3906,6 +3906,22 @@ agent never has an automatic record: `resolve_agent_properties` gives it
 `SnapshotPolicy::Disabled`, because a start from a snapshot record skips the initialization that
 the replay of an ephemeral agent needs, and that replay then fails.
 
+A `Snapshot` record has a `state` of one of two kinds (`SnapshotState`): `Application`, the
+bytes and MIME type that `save-snapshot` returned, or `RuntimeImage`, an image of the Wasm runtime
+state in the payload with its size, a `base` (`Full`, or `Link` to an earlier image), a `binding`
+(component revision, Wasm hash, image format version) and the BLAKE3 `digest` of the bytes. The
+public oplog shows an image without its bytes. An agent type declares the kind of its periodic
+snapshots in `enabled-snapshotting.kind`; `None` takes the executor's `default_snapshot_kind`
+(`Application`), resolved per agent by `acquisition.rs::resolve_snapshot_kind`. The
+`AutomaticSnapshot` of the status records the kind, and the base of a link. The executor does not
+capture or restore images yet: `take_guest_snapshot` skips the periodic snapshot of an agent type
+of the `RuntimeImage` kind, and a start that selects an image record treats it as a miss:
+`try_load_snapshot` emits the failed recovery without running the load hook, the start rejects
+the record (`PeriodicSnapshotRejections`) and falls back to the previous usable record, the
+authoritative baseline or a full replay. A snapshot-assisted update selects only `Application`
+records, because it hands the record to the target's load hook. Both kinds are hints; a cut that
+keeps a link without its base is valid, and the image then counts as a miss.
+
 `decide_start` reads the head of the update queue and gives one `StartDecision`:
 
 - `PersistStrategy` for a public `Automatic` admission `P` at the head that has no strategy yet.
