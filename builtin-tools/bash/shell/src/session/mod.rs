@@ -372,16 +372,12 @@ impl Session {
         self.time_limit = Some(limit);
     }
 
-    /// Acts on the caller's control items while the shell runs, as a terminal acts on Ctrl+C and
-    /// Ctrl+D. `cancel` sends INT to the foreground command and everything it started, as Ctrl+C
-    /// does: a script or a command without an INT trap ends with status 130, and one with a trap
-    /// runs it and goes on. In an interactive session `cancel` first drops the input queued
-    /// before it, and the session then reads its next command. At the prompt `cancel` sends no
-    /// signal: it drops the input queued before it and the unfinished command, and `$?` becomes
-    /// 130, as in bash without an INT trap.
-    /// `end-of-input` ends the foreground command's input once; at the prompt it ends the
-    /// session (see [`Session::interact`]). Without control items nothing but the time limit
-    /// stops a script.
+    /// Acts on a call's control items while its script runs, as a terminal acts on Ctrl+C.
+    /// `cancel` sends INT to the script and everything it started, as Ctrl+C does: a script
+    /// without an INT trap ends with status 130, and one with a trap runs it and goes on. A call
+    /// reads no input, so `end-of-input` changes nothing. Without control items nothing but the
+    /// time limit stops a script. A session takes its control items through its input instead,
+    /// in order with the bytes (see [`SessionInput::control`]).
     pub fn set_control(&mut self, items: impl futures::Stream<Item = ControlItem> + 'static) {
         self.control = Some(Box::pin(items));
     }
@@ -767,8 +763,7 @@ impl Session {
             brush_core::execution::process::Dispositions::from_traps(self.shell.traps());
         let completed = std::cell::Cell::new(false);
         let time_limit = self.time_limit;
-        // Taken before the script borrows the session for as long as it runs. An interactive
-        // session follows its control items itself, also at the prompt.
+        // Taken before the script borrows the session for as long as it runs.
         let control = self.control.take();
         // A session's input that hangs up stops the command that runs, as a terminal's hang-up
         // does; the shell's own exit, which runs its EXIT trap, is not stopped.
@@ -833,7 +828,7 @@ impl Session {
             };
             // The control items are polled first, so a cancel that is already there reaches the
             // script before its first turn.
-            let follow = control::follow(items, followed, None);
+            let follow = control::follow(items, followed);
             match futures::future::select(std::pin::pin!(follow), std::pin::pin!(script)).await {
                 futures::future::Either::Left((never, _)) => match never {},
                 futures::future::Either::Right((result, _)) => result,

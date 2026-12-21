@@ -53,9 +53,10 @@ impl Session {
     /// writes its output as it runs. The command that runs reads what follows it on `input`. At
     /// the end of the input, or at an end of input on an empty line, the shell exits with the last
     /// command's status, after `exit` on stderr, as bash does; when the input hung up, it exits as
-    /// bash does on SIGHUP. Control items (see [`Session::set_control`]) act on the session from
-    /// start to end. Returns the status the shell exits with. Once a reader has gone, the session
-    /// goes on without writing to it, as bash does when its terminal has gone.
+    /// bash does on SIGHUP. The caller's control items come through `input`, in order with its
+    /// bytes (see [`SessionInput::control`]), and act on the session from start to end. Returns
+    /// the status the shell exits with. Once a reader has gone, the session goes on without
+    /// writing to it, as bash does when its terminal has gone.
     ///
     /// A command longer than 1 MiB is refused with status 2. In a here-document's body the reader
     /// drops the body up to its delimiter and reads on, so no line of the refused command runs.
@@ -68,26 +69,7 @@ impl Session {
     ) -> u8 {
         self.input = Some(input.clone());
         #[cfg(target_arch = "wasm32")]
-        if let Some(items) = self.control.take() {
-            let follow =
-                super::control::follow(items, self.shell.processes().clone(), Some(input.clone()));
-            let shell = self.read_and_run(input, identity, output);
-            return match futures::future::select(std::pin::pin!(follow), std::pin::pin!(shell))
-                .await
-            {
-                futures::future::Either::Left((never, _)) => match never {},
-                futures::future::Either::Right((status, _)) => status,
-            };
-        }
-        self.read_and_run(input, identity, output).await
-    }
-
-    async fn read_and_run(
-        &mut self,
-        input: SessionInput,
-        identity: &AgentIdentity,
-        output: &mut impl SessionOutput,
-    ) -> u8 {
+        input.interrupt_in(self.shell.processes().clone());
         let _ = self.shell.start_interactive_session();
         'commands: loop {
             if let Some(status) = self.write_prompt(false, identity, output).await {

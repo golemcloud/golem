@@ -1,10 +1,11 @@
 //! The standard input of an interactive session: the bytes its caller sends, read in order by the
 //! session's line reader and by the foreground command, as a terminal's input is shared by bash
-//! and the program it runs. An end of input (Ctrl+D) takes its place among the bytes, as a
-//! terminal queues it. An end of input that arrives while a line runs belongs to that line: the
-//! line's command reads it, or it is dropped when the line ends. Bytes join the queue as soon as
-//! the shell receives them, so an end of input or a discard acts after every byte received
-//! before it.
+//! and the program it runs. The caller's control items come through the same handle (see
+//! [`SessionInput::control`]), so each acts after the bytes sent before it and before the bytes
+//! sent after it, as a terminal acts on Ctrl+C and Ctrl+D in the order they are typed. An end of
+//! input (Ctrl+D) takes its place among the bytes, as a terminal queues it. An end of input that
+//! arrives while a line runs belongs to that line: the line's command reads it, or it is dropped
+//! when the line ends.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -12,6 +13,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll, Waker};
 
 use brush_core::openfiles::{OpenFile, Stream};
+
+use super::ControlItem;
 
 /// While the shell has more bytes than this to read, [`SessionInput::send`] waits.
 const CAPACITY: usize = 64 << 10;
@@ -46,6 +49,9 @@ struct Shared {
     waiting: Vec<(usize, Waker)>,
     /// The one task that waits for a hang-up; each poll replaces it.
     hang_up_waiter: Option<Waker>,
+    /// The shell's processes; a cancel interrupts their process `$$`, the command that runs.
+    #[cfg(target_arch = "wasm32")]
+    processes: Option<brush_core::process_table::ProcessTable>,
 }
 
 impl Shared {
@@ -85,8 +91,8 @@ impl Shared {
 
 /// The session's input. A clone is the same input, through a handle of its own: each handle
 /// waits for at most one task, as a reader, a sender or the line reader each holds one.
-/// [`SessionInput::send`], [`SessionInput::push`], [`SessionInput::end`] and
-/// [`SessionInput::hang_up`] are its writing side.
+/// [`SessionInput::send`], [`SessionInput::push`], [`SessionInput::control`],
+/// [`SessionInput::end`] and [`SessionInput::hang_up`] are its writing side.
 pub struct SessionInput {
     shared: Arc<Mutex<Shared>>,
     handle: usize,
@@ -120,10 +126,9 @@ impl SessionInput {
         }
     }
 
-    /// Adds bytes the caller sent at once, before any later end of input or discard, and returns
-    /// a future that waits while more than 64 KiB is queued that the shell has not read, so a
-    /// caller that sends faster than the shell reads waits. Bytes sent after the input ended are
-    /// dropped.
+    /// Adds bytes the caller sent at once, before any later control item, and returns a future
+    /// that waits while more than 64 KiB is queued that the shell has not read, so a caller that
+    /// sends faster than the shell reads waits. Bytes sent after the input ended are dropped.
     pub fn send<'a>(&'a self, bytes: &[u8]) -> impl Future<Output = ()> + use<'a> {
         let waiting = self.with(|shared| {
             if shared.ended || bytes.is_empty() {
@@ -208,11 +213,42 @@ impl SessionInput {
         }
     }
 
+    /// Acts on a control item of the caller at once: after the bytes sent before it, and before
+    /// the bytes sent after it, as a terminal acts on Ctrl+C and Ctrl+D in the order they are
+    /// typed. `cancel` drops everything sent and not read yet, ends of input included, as a
+    /// terminal flushes its input on Ctrl+C. It sends INT to the command that runs and everything
+    /// it started: without an INT trap the command ends with status 130, and the session reads
+    /// its next command; with one, the trap runs and the command goes on. At the prompt `cancel`
+    /// sends no signal: the line reader drops the unfinished command, and `$?` becomes 130, as in
+    /// bash without an INT trap. `end-of-input` ends the input of the command that runs once;
+    /// at the prompt it ends the session (see [`super::Session::interact`]). `hang-up` has no
+    /// effect yet.
+    pub fn control(&self, item: ControlItem) {
+        match item {
+            ControlItem::Cancel => {
+                self.discard();
+                #[cfg(target_arch = "wasm32")]
+                if let Some(table) = self.with(|shared| shared.processes.clone()) {
+                    use brush_core::execution::process::{self, signals};
+                    process::signal_process_group(&table, table.shell_pid(), signals::INT);
+                }
+            }
+            ControlItem::EndOfInput => self.end_of_input(),
+            ControlItem::HangUp => log::info!("hang-up received; it has no effect"),
+        }
+    }
+
+    /// Lets a cancel interrupt the command that runs as process `$$` of `table`.
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn interrupt_in(&self, table: brush_core::process_table::ProcessTable) {
+        self.with(|shared| shared.processes = Some(table));
+    }
+
     /// Ends the input once, after the bytes already sent: the read that reaches it reads end of
     /// file, and later reads wait for more input, as after Ctrl+D at a terminal. While a line
     /// runs, the end of input is that line's: if no command of the line reads it, it is dropped
     /// when the line ends, and the prompt reads the bytes after it.
-    pub fn end_of_input(&self) {
+    fn end_of_input(&self) {
         let waiting = self.with(|shared| {
             let end = EndOfInput {
                 at: shared.buffer.len(),
@@ -227,7 +263,7 @@ impl SessionInput {
     /// Drops everything sent and not read yet, ends of input included, as a terminal flushes its
     /// input on Ctrl+C. What is sent later is kept. While no line runs, the line reader also drops
     /// the command it has read so far (see [`SessionInput::read_line`]).
-    pub fn discard(&self) {
+    fn discard(&self) {
         let waiting = self.with(|shared| {
             shared.buffer.clear();
             shared.ends_of_input.clear();
@@ -294,7 +330,7 @@ impl SessionInput {
     /// part of a line it holds; or what is left before an end of input or the end of the input.
     /// `None` at an end of input on an empty line, and at the end of the input. The line reader
     /// takes no byte past the newline, so the command that the line runs reads what follows it.
-    /// [`Cancelled`] once after a [`SessionInput::discard`] that came while no line ran.
+    /// [`Cancelled`] once after a cancel that came while no line ran.
     pub(crate) async fn read_line(&self) -> Result<Option<Vec<u8>>, Cancelled> {
         std::future::poll_fn(|cx| {
             let (poll, waiting) = self.with(|shared| {

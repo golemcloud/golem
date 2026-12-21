@@ -1,8 +1,9 @@
 //! The control items of a session or a `run` call: what Ctrl+C and Ctrl+D send, and the hang-up
-//! of an idle session. They arrive apart from the input, so an item never ends the input stream,
-//! and each acts after the input bytes that the shell received before it.
+//! of an idle session. They arrive apart from the input, so an item never ends the input stream.
+//! A session's caller hands each item to [`super::SessionInput::control`], so it acts after the
+//! input bytes sent before it and before those sent after it.
 
-/// One control item (see [`super::Session::set_control`]).
+/// One control item (see [`super::SessionInput::control`] and [`super::Session::set_control`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ControlItem {
     /// Ctrl+C: drops the queued input, and sends INT to the foreground command; at the prompt it
@@ -15,33 +16,22 @@ pub enum ControlItem {
     HangUp,
 }
 
-/// Acts on `items` as they arrive, for as long as the shell runs. `cancel` drops the input queued
-/// before it, as a terminal flushes its input on Ctrl+C, so a line typed ahead never runs. The
-/// foreground command runs as process `$$` of `table`, so `cancel` also sends INT to it and
-/// everything it started; at the prompt no such process runs, and `cancel` sends no signal: the
-/// line reader drops the unfinished command instead (see [`super::SessionInput::read_line`]).
-/// `end-of-input` takes its place in `input` after the bytes that came before it.
+/// Acts on a call's `items` as they arrive, for as long as its script runs. The script runs as
+/// process `$$` of `table`, so `cancel` sends INT to it and everything it started. A call reads
+/// no input, so `end-of-input` changes nothing.
 #[cfg(target_arch = "wasm32")]
 pub(super) async fn follow(
     mut items: futures::stream::LocalBoxStream<'static, ControlItem>,
     table: brush_core::process_table::ProcessTable,
-    input: Option<super::SessionInput>,
 ) -> std::convert::Infallible {
     use brush_core::execution::process::{self, signals};
     use futures::StreamExt;
     while let Some(item) = items.next().await {
         match item {
             ControlItem::Cancel => {
-                if let Some(input) = &input {
-                    input.discard();
-                }
                 process::signal_process_group(&table, table.shell_pid(), signals::INT);
             }
-            ControlItem::EndOfInput => {
-                if let Some(input) = &input {
-                    input.end_of_input();
-                }
-            }
+            ControlItem::EndOfInput => {}
             ControlItem::HangUp => log::info!("hang-up received; it has no effect"),
         }
     }
@@ -115,8 +105,6 @@ mod tests {
             .await
             .unwrap();
             setup(&mut session);
-            let (items, control) = futures::channel::mpsc::unbounded();
-            session.set_control(control);
             let input = SessionInput::default();
             input.push(b"PS1='$ '\n");
             let caller = {
@@ -125,7 +113,7 @@ mod tests {
                     for step in steps {
                         match step {
                             Input(text) => input.push(text.as_bytes()),
-                            Control(item) => items.unbounded_send(item).unwrap(),
+                            Control(item) => input.control(item),
                             Wait => tokio::time::sleep(TURN).await,
                         }
                     }
@@ -193,6 +181,23 @@ mod tests {
         assert_eq!(
             (run.code, run.stdout.as_str(), run.stderr.as_str()),
             (0, "$ $ $ 130\n$ ", "\nexit\n")
+        );
+    }
+
+    /// Ctrl+C drops only the input sent before it, also when the input after it comes in the
+    /// same turn, before the shell reads anything.
+    #[test]
+    fn a_cancel_keeps_the_input_sent_after_it() {
+        let run = session(vec![
+            Wait,
+            Input("echo discard-me\n"),
+            Control(ControlItem::Cancel),
+            Input("echo keep-me $?\n"),
+            Input("exit\n"),
+        ]);
+        assert_eq!(
+            (run.code, run.stdout.as_str(), run.stderr.as_str()),
+            (0, "$ $ keep-me 130\n$ ", "\nexit\n")
         );
     }
 
@@ -421,6 +426,23 @@ mod tests {
             Input("false\n"),
             Wait,
             Control(ControlItem::EndOfInput),
+        ]);
+        assert_eq!(
+            (run.code, run.stdout.as_str(), run.stderr.as_str()),
+            (1, "$ $ ", "exit\n")
+        );
+    }
+
+    /// Ctrl+D at the prompt comes before the input sent after it, also in the same turn: the
+    /// shell ends with the last status, and the later lines never run.
+    #[test]
+    fn end_of_input_comes_before_the_input_sent_after_it() {
+        let run = session(vec![
+            Input("false\n"),
+            Wait,
+            Control(ControlItem::EndOfInput),
+            Input("echo after-eof\n"),
+            Input("exit 37\n"),
         ]);
         assert_eq!(
             (run.code, run.stdout.as_str(), run.stderr.as_str()),

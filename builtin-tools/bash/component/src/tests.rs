@@ -240,7 +240,7 @@ fn stdin_that_waits_for_room(
 fn an_end_of_input_comes_after_the_stdin_that_waits_for_room() {
     use std::io::Read as _;
     let (_stdin, input, _pumped) = stdin_that_waits_for_room(b"tail\n");
-    input.end_of_input();
+    input.control(bash_shell::session::ControlItem::EndOfInput);
     let mut read = vec![0; 128 << 10];
     let count = input.clone().read(&mut read).unwrap();
     assert_eq!(count, (64 << 10) + 5);
@@ -249,11 +249,11 @@ fn an_end_of_input_comes_after_the_stdin_that_waits_for_room() {
 }
 
 #[test]
-fn a_discard_drops_the_stdin_that_waits_for_room_and_keeps_what_follows() {
+fn a_cancel_drops_the_stdin_that_waits_for_room_and_keeps_what_follows() {
     use futures::FutureExt as _;
     use std::io::Read as _;
     let (stdin, input, mut pumped) = stdin_that_waits_for_room(b"typed ahead\n");
-    input.discard();
+    input.control(bash_shell::session::ControlItem::Cancel);
     stdin.unbounded_send(Ok(b"after\n".to_vec())).unwrap();
     let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
     assert!(pumped.poll_unpin(&mut cx).is_pending());

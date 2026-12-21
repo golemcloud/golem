@@ -214,7 +214,7 @@ of that data waits, a command that does not read `stdin` keeps the failure unsee
 ends.
 
 Control items (see [Contract](#contract)) act on the whole session, each after the `stdin` bytes
-that the shell received before it. A `cancel` drops the input queued before it and keeps the input
+that the caller sent before it. A `cancel` drops the input queued before it and keeps the input
 after it, as a terminal flushes its input on Ctrl+C. It sends INT to the command that runs, and
 only to it. Unless a `trap` catches or ignores INT, the command stops, the shell keeps its state,
 and the prompt returns. At the prompt a `cancel` sends no signal, drops the input queued before it
