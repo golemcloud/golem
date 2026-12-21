@@ -103,8 +103,9 @@ async fn interrupt_queued(
 
 /// Releases the permit that keeps the agents of the account from starting and takes it again for
 /// the same holder. The scheduler grants permits in FIFO order, so a start attempt that still
-/// waited for the released permit would get it first; a re-acquisition that does not wait shows
-/// that no such attempt is left.
+/// waited for the released permit gets it first, and the re-acquisition waits until that attempt
+/// returns it. The re-acquisition alone does not show that no attempt was left; the caller's
+/// checks of the oplog show that no such attempt started the invocation.
 async fn release_and_reacquire_permit(
     executor: &TestWorkerExecutor,
     held_permit: golem_worker_executor::services::active_agents::ConcurrentAgentPermit,
@@ -272,8 +273,9 @@ async fn cancel_then_interrupt_during_hydration_keeps_the_taken_invocation_from_
 /// The interrupt alone keeps the taken invocation pending without starting it, and the
 /// cancellation then withdraws it. A cancellation that arrives while the stop is outstanding
 /// waits for it (`lock_non_stopping_worker`). One that arrives after the interrupt is accepted
-/// but before the instance is `Stopping` withdraws the entry under the instance lock before the
-/// loop's recheck, as in the cancel-then-interrupt test; this test does not force that order.
+/// but before the instance is `Stopping` can withdraw the entry under the instance lock, before
+/// or after the loop's recheck declines the start for the retiring owner. Either way the
+/// invocation does not start. This test does not force those orders.
 #[test]
 #[timeout("60s")]
 async fn interrupt_then_cancel_during_hydration_keeps_the_taken_invocation_from_running(
