@@ -616,6 +616,9 @@ async fn go_http_unread_transmission_records_nothing_and_replays(
     let gets = Arc::new(AtomicUsize::new(0));
     let posts = Arc::new(AtomicUsize::new(0));
     let (gets_in_server, posts_in_server) = (gets.clone(), posts.clone());
+    // The server counts an upload only after it has read the failed body, which can be after
+    // the invocation returned, so the test waits for this signal before it samples the count.
+    let (post_received, mut post_receipts) = unbounded_channel::<()>();
     let server = raw_http_server(move |received| {
         if received.starts_with(b"GET ") {
             gets_in_server.fetch_add(1, Ordering::SeqCst);
@@ -623,6 +626,7 @@ async fn go_http_unread_transmission_records_nothing_and_replays(
         } else {
             if received.starts_with(b"POST ") {
                 posts_in_server.fetch_add(1, Ordering::SeqCst);
+                let _ = post_received.send(());
             }
             Vec::new()
         }
@@ -652,6 +656,13 @@ async fn go_http_unread_transmission_records_nothing_and_replays(
         .invoke_and_await_typed::<String>(&component, &http.key, "invalid-header", data_value!())
         .await?;
     let live = executor.get_oplog(&http.id, OplogIndex::INITIAL).await?;
+    within(
+        SETTLE_TIMEOUT,
+        "the server to receive the failing upload",
+        post_receipts.recv(),
+    )
+    .await?
+    .expect("the server dropped its upload signal before an upload arrived");
     let live_posts = posts.load(Ordering::SeqCst);
 
     let executor = executor.restart(Teardown::Drop).await?;
@@ -679,10 +690,6 @@ async fn go_http_unread_transmission_records_nothing_and_replays(
     // only the two live GETs arrive, and no upload attempt follows the restart.
     assert_eq!(after_replay, "ok");
     assert_eq!(gets.load(Ordering::SeqCst), 2);
-    assert!(
-        live_posts >= 1,
-        "the failing upload must reach the server live"
-    );
     assert_eq!(posts.load(Ordering::SeqCst), live_posts);
 
     // Both histories are settled: every call has its terminal, every invocation its settlement.
