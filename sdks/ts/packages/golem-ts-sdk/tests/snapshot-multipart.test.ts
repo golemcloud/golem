@@ -637,7 +637,9 @@ describe('explicit multipart snapshots', () => {
       await sdk.loadSnapshot.load(wireSnapshot({}), input);
       await expect(sdk.saveSnapshot.save()).resolves.toBeDefined();
       omitted = true;
-      await expect(sdk.saveSnapshot.save()).rejects.toContain('not a plain JSON value');
+      await expect(sdk.saveSnapshot.save()).rejects.toContain(
+        'snapshot state does not match its declared schema: the schema output cannot be compared after omitting undefined fields',
+      );
     },
   );
 

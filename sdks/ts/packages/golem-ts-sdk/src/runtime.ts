@@ -970,8 +970,12 @@ class ResolvedAgentImpl {
       );
       if (omitted) {
         // The comparison only supports values whose contents the encoder can inspect.
-        encodeSnapshotState(state);
-        encodeSnapshotState(restored);
+        try {
+          encodeSnapshotState(state);
+          encodeSnapshotState(restored);
+        } catch {
+          throw 'snapshot state does not match its declared schema: the schema output cannot be compared after omitting undefined fields; leave undefined keys out of the saved input or return plain schema output';
+        }
         const difference = valueDifference(state, restored, []);
         if (difference !== undefined) {
           throw `snapshot state does not match its declared schema: the restored state differs at ${difference}`;
