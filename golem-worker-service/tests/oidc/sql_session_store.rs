@@ -17,10 +17,10 @@ use super::session_store::{
     sample_pending_pkce, sample_session,
 };
 use super::{Tracing, postgres_config, postgres_store, unique_postgres_config};
-use golem_common::config::{DbPostgresConfig, DbSqliteConfig};
 use golem_service_base::db::postgres::PostgresPool;
 use golem_service_base::db::sqlite::SqlitePool;
 use golem_service_base::db::{Pool, PoolApi};
+use golem_service_support::config::{DbPostgresConfig, DbSqliteConfig};
 use golem_test_framework::components::rdb::docker_postgres::DockerPostgresRdb;
 use golem_worker_service::config::{
     DEFAULT_POSTGRES_SESSION_STORE_SCHEMA, with_session_store_schema,

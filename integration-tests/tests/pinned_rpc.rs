@@ -18,8 +18,8 @@ use golem_common::model::agent::{AgentTypeName, OwnedAgentId, ParsedAgentKey};
 use golem_common::model::oplog::OplogIndex;
 use golem_common::model::oplog::{PublicAgentInvocation, PublicOplogEntry};
 use golem_common::model::{PromiseId, RoutingTable};
-use golem_common::tracing::{TracingConfig, init_tracing_with_default_debug_env_filter};
 use golem_common::{agent_key, data_value};
+use golem_service_support::tracing::{TracingConfig, init_tracing_with_default_debug_env_filter};
 use golem_test_framework::config::dsl_impl::TestUserContext;
 use golem_test_framework::config::{
     DbType, EnvBasedTestDependencies, EnvBasedTestDependenciesConfig, TestDependencies,

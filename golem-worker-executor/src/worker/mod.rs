@@ -124,6 +124,8 @@ use crate::durable_host::{
 use crate::filesystem::sandbox::{SandboxFilesystem, SandboxFilesystemAdapter};
 use crate::metrics::workers::AdmissionPhase;
 use crate::model::{AgentConfig, ExecutionStatus, HydratedUpdate, LookupResult, TrapType};
+use crate::one_shot::OneShotEvent;
+use crate::read_only_lock;
 use crate::services::active_agents::{
     ActiveAgent, MemoryGrant, RegisteredConcurrentAccount, WorkerComponentCharge,
 };
@@ -198,7 +200,6 @@ use golem_common::base_model::durable_stream::{
     StreamSessionResumeAttemptRecord,
 };
 use golem_common::base_model::oplog::QueuedCardEvent;
-use golem_common::cache::PendingOrFinal;
 use golem_common::model::AgentStatus;
 use golem_common::model::InterruptKind;
 use golem_common::model::InvocationEnd;
@@ -232,16 +233,15 @@ use golem_common::model::{
     PendingUpdateRef, RetryPolicyState, ShardAssignment, ShardEpoch, ShardId,
     StoredAgentInvocationPayload, Timestamp,
 };
-use golem_common::one_shot::OneShotEvent;
-use golem_common::read_only_lock;
-use golem_common::related_span;
 use golem_common::retries::get_delay;
 use golem_common::schema::TypedSchemaValue;
-use golem_common::tracing::TraceOrigin;
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_service_base::model::FileReadResponse;
 use golem_service_base::model::GetFileSystemNodeResult;
 use golem_service_base::model::auth::AuthCtx;
+use golem_service_support::cache::PendingOrFinal;
+use golem_service_support::related_span;
+use golem_service_support::tracing::TraceOrigin;
 use prost::Message;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -750,7 +750,7 @@ pub struct ResolvedWorkerData<Ctx: WorkerCtx> {
 
     /// Per-worker read-only method result cache. See
     /// [`crate::worker::read_only_cache`] for the design notes.
-    read_only_cache: golem_common::cache::Cache<
+    read_only_cache: golem_service_support::cache::Cache<
         read_only_cache::ReadOnlyCacheKey,
         read_only_cache::PendingReadOnlyCacheEntry,
         Arc<read_only_cache::ReadOnlyCacheEntry>,
@@ -1652,6 +1652,7 @@ enum StopResult {
 mod resource_release_tests;
 
 pub use acquisition::merge_agent_env_with_default_env;
+pub use ingress::OwnerSend;
 pub(crate) use ingress::{
     await_scalar_invocation, require_canonical_command_path,
     require_expected_tool_deployment_revision,
@@ -1663,6 +1664,7 @@ pub(crate) use lifecycle::retirement::retired_by_assignment;
 use lifecycle::stop::{invocation_keys_failed_on_giving_up, invocation_keys_to_fail};
 use read_only_cache::{build_read_only_cache_entry, is_no_cache, populate_read_only_cache};
 use runtime::shared_linear_memory_error;
+pub use state_actor::{SendOutcome, SendRefusal};
 use streaming::sessions::{
     durable_stream_attempt_error_outcome, persisted_stream_descriptor_matches,
     stream_attempt_matches, stream_slot_session_matches, validate_stream_session_record,

@@ -37,14 +37,14 @@ pub mod validation;
 pub use golem_schema::schema::proptest_strategies;
 #[cfg(feature = "full")]
 pub use golem_schema::schema::protobuf::schema_value_to_proto_with_streams;
-#[cfg(feature = "full")]
-pub use golem_schema::schema::wit;
 pub use golem_schema::schema::{
     canonical, conversion, derive, fingerprint, graph, host_managed, metadata, multimodal,
     schema_type, schema_value, stream, unstructured,
 };
 
-#[cfg(test)]
+#[cfg(all(feature = "full", feature = "proptest"))]
+pub use tests::golden_numeric_schema_types;
+#[cfg(any(test, all(feature = "full", feature = "proptest")))]
 mod tests;
 
 pub use agent::{

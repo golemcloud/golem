@@ -12,7 +12,7 @@
 
 use super::{Deps, SqliteDb};
 use crate::repo::{TestDb, common, volumes};
-use golem_common::config::{DbConfig, DbSqliteConfig};
+use golem_service_support::config::{DbConfig, DbSqliteConfig};
 use test_r::{inherit_test_dep, test};
 
 inherit_test_dep!(Deps);

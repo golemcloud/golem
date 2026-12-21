@@ -1,7 +1,7 @@
 use super::{BenchmarkRecorder, ResultKey};
 use crate::components::worker_executor_cluster::WorkerExecutorCluster;
 use anyhow::{Context, bail, ensure};
-use golem_common::metrics::catalog;
+use golem_service_support::metrics::catalog;
 use std::collections::BTreeMap;
 use std::time::Duration;
 

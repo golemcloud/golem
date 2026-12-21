@@ -73,7 +73,7 @@ import { PostgresHostClient } from "../host/PostgresHostClient.js"
 import {
   READ_PREFIX_RE,
   RETURNING_RE,
-  dropHostResource,
+  acquireResultStream,
   hostCall,
   sqlErrorFor,
 } from "../internal/rdbmsShared.js"
@@ -326,24 +326,14 @@ const buildConnection = (target: Target, decodeTemporal: TemporalDecodeMode): Co
       // stream completion AND on early interruption.
       return Stream.unwrap(
         Effect.gen(function* () {
-          // Acquire the lock for the duration of the stream and
-          // register the matching `release(1)` finalizer atomically
-          // wrt interruption — otherwise an interrupt landing
-          // between `take` and `addFinalizer` would leak the permit.
-          yield* Effect.uninterruptibleMask((restore) =>
-            Effect.gen(function* () {
-              yield* restore(lock.take(1))
-              yield* Effect.addFinalizer(() => lock.release(1))
-            }),
-          )
-          const dbStream = yield* hostCall(
+          const dbStream = yield* acquireResultStream(
+            lock,
             async () => {
               const encoded = encodeAllParams(params)
               return await targetQueryStream(target, sql, encoded)
             },
             (cause) => sqlError(cause, "Failed to open result stream", "executeStream"),
           )
-          yield* Effect.addFinalizer(() => Effect.sync(() => dropHostResource(dbStream)))
           const columns = yield* hostCall(
             async () => await dbStream.getColumns(),
             (cause) => sqlError(cause, "Failed to fetch stream columns", "executeStream"),

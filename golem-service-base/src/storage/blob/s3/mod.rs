@@ -47,7 +47,7 @@ use futures::{Stream, TryFutureExt, TryStreamExt};
 use golem_common::model::Timestamp;
 use golem_common::model::agent::AgentMode;
 use golem_common::model::environment::EnvironmentId;
-use golem_common::retries::with_retries_customized;
+use golem_service_support::retries::with_retries_customized;
 use http_body::SizeHint;
 use http_body_util::BodyExt;
 use http_body_util::combinators::BoxBody;
@@ -1616,7 +1616,7 @@ impl S3BlobStorage {
         Some(Self::error_string(error))
     }
 
-    /// Gives the text that the retry loop (`with_retries_customized` in `golem_common::retries`)
+    /// Gives the text that the retry loop (`with_retries_customized` in `golem_service_support::retries`)
     /// records for a `GetObject` error, or `None` for an error that the loop does not record and
     /// does not count as a failure.
     ///
@@ -1633,7 +1633,7 @@ impl S3BlobStorage {
         }
     }
 
-    /// Gives the text that the retry loop (`with_retries_customized` in `golem_common::retries`)
+    /// Gives the text that the retry loop (`with_retries_customized` in `golem_service_support::retries`)
     /// records for a `CopyObject` error, or `None` for an error that the loop does not record
     /// and does not count as a failure.
     ///

@@ -18,55 +18,6 @@ use jiff::Timestamp as JiffTimestamp;
 
 use super::SerializableDateTime;
 
-impl From<wasmtime_wasi::p3::bindings::clocks::system_clock::Instant> for SerializableDateTime {
-    fn from(value: wasmtime_wasi::p3::bindings::clocks::system_clock::Instant) -> Self {
-        Self {
-            seconds: value.seconds,
-            nanoseconds: value.nanoseconds,
-        }
-    }
-}
-
-impl From<SerializableDateTime> for wasmtime_wasi::p3::bindings::clocks::system_clock::Instant {
-    fn from(value: SerializableDateTime) -> Self {
-        Self {
-            seconds: value.seconds,
-            nanoseconds: value.nanoseconds,
-        }
-    }
-}
-
-impl From<wasmtime_wasi::p2::bindings::clocks::wall_clock::Datetime> for SerializableDateTime {
-    fn from(value: wasmtime_wasi::p2::bindings::clocks::wall_clock::Datetime) -> Self {
-        // The P2 `datetime` seconds field is unsigned; values beyond `i64::MAX`
-        // (hundreds of billions of years from now) saturate instead of wrapping.
-        Self {
-            seconds: i64::try_from(value.seconds).unwrap_or(i64::MAX),
-            nanoseconds: value.nanoseconds,
-        }
-    }
-}
-
-impl From<SerializableDateTime> for wasmtime_wasi::p2::bindings::clocks::wall_clock::Datetime {
-    fn from(value: SerializableDateTime) -> Self {
-        // The P2 `wall-clock` `datetime` type has unsigned seconds and cannot
-        // represent pre-epoch instants, so those clamp to the epoch itself
-        // (zeroing the nanoseconds too, otherwise the result would be *after*
-        // the epoch and thus further from the original value).
-        if value.seconds < 0 {
-            Self {
-                seconds: 0,
-                nanoseconds: 0,
-            }
-        } else {
-            Self {
-                seconds: value.seconds as u64,
-                nanoseconds: value.nanoseconds,
-            }
-        }
-    }
-}
-
 impl From<SerializableDateTime> for SystemTime {
     fn from(value: SerializableDateTime) -> Self {
         // Pre-epoch instants are preserved: `seconds` is the floored second with

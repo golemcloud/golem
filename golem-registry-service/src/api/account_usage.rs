@@ -26,9 +26,9 @@ use golem_common::model::account_usage::{
     SetAdminResourceGrant, SetMemoryLimit, SetMonthlyUsageMode, SetStorageLimit, StorageLimit,
 };
 use golem_common::model::poem::datetime::OpenApiTimestamp;
-use golem_common::recorded_http_api_request;
 use golem_service_base::api_tags::ApiTags;
 use golem_service_base::model::auth::GolemSecurityScheme;
+use golem_service_support::recorded_http_api_request;
 use jiff::Timestamp;
 use poem_openapi::param::{Path, Query};
 use poem_openapi::payload::Json;

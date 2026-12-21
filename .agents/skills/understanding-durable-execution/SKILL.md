@@ -187,6 +187,63 @@ missing or re-created agent is left alone.
 
 Keyed invocation admission checks fatal agent health inside the status actor's append job, after result-generation validation and before appending the pending entry. Acquiring a worker earlier does not authorize work after its constructor fails. A failed or exited agent refuses new immediate and scheduled methods without writing to its oplog. Generation changes return the caller to same-key result lookup first; recorded outcomes keep precedence. If failed health comes from recovery and a startup attempt is pending, ingress waits for that exact attempt's `WorkerLoaded` result without holding the lifecycle guard, then retries result lookup and admission. It does not wait for queued methods to finish or bypass the serialized health check. Manual updates require the source instance to save a snapshot: dispatch and the serialized admission job refuse them for failed and exited agents before queueing, even with `disable_wakeup`. Dispatch refuses before it fetches the target revision's metadata, so a slow registry or a target that changes the agent's mode does not delay or replace the refusal. An unloaded agent whose failed start left a cached startup error gives the same refusal, not that error, when its repaired status is `Failed` or `Exited`. Error and exit entries that `Worker::add_and_commit_oplog` writes append and commit through the same actor queue, including recovery failures, so a failure queued first is published before manual admission checks health. An invocation rejection (`InvalidRequest` or `PermissionDenied`) appends its error directly, because it does not fail the agent. The status actor never acquires the lifecycle lock. A failed agent can recover with `revert` or an automatic update. Never-live agents refuse manual updates with `AgentNeverLive` before the status policy.
 
+Webhooks and promises of an owner are oplog records (`WebhookCreated`, `PromiseCreated`,
+`WebhookClosed`, `PromiseCompleted`, `WebhookGate`), folded into `AgentStatusRecord::{webhooks,
+promises, webhook_deliveries, finished_targets}` and one shared `next_webhook_or_promise_number`. A
+revert undoes the records in its deleted regions, but their numbers stay used. A delivery whose
+start a revert drops never runs and leaves its webhook; one whose finish it drops runs again and
+still counts. `webhooks` and `promises` keep only the open targets and the closed or used webhooks
+with a queued delivery. A promise finishes at its first send, and a webhook when it is closed or
+used and its last delivery left the queue. The finished record moves to `finished_targets`, ordered
+by the entry that finished it. A durable owner keeps the latest
+`invocation_results.finished_webhooks_and_promises_capacity` of them; an older one leaves the set,
+which then reports `evicted`. An ephemeral owner keeps every one. The status keeps each open
+webhook, open promise and queued delivery in a split field of its own (`wh:`, `pr:`, `wd:`) and the
+finished set in one field, so a status write that changes none of them writes the core only. The
+recovery predicate compares `latest_promise_send`, the `PromiseCompleted` entry of the latest first
+send, with `suspend_index`. The rebuildable webhook and promise index
+(`KeyValueStorageNamespace::AgentWebhookAndPromiseIndex`, one per fingerprint) holds every finished
+target of a durable owner. Its catch-up folds the oplog after its covered index in chunks with the
+same fold, and fails as expired when the oplog no longer keeps one of these entries other than the
+`Create` entry: a fold from the retained start would miss the creation of a target. It carries the
+open records to the next chunk in a field of their own (`open`), which a chunk writes only when its
+fold can have changed them, and records the close of a used webhook that finished in an earlier
+chunk. The `metadata` field holds only the coverage and the revert generation, so a lookup reads
+nothing that grows with the open records. A lookup answers only when the index covers the status and has its revert
+generation, so a revert resets the index. It goes with the cached status, as the invocation result
+index does. A webhook delivery (a `WebhookDelivery` pending invocation) and a promise send enter
+only through `Worker::send_to_owner`: it acquires the existing owner pinned to its fingerprint
+without creating it, checks a promise value against the schema in its `PromiseCreated` entry, and
+runs one status job (`StatusJob::AppendSend`) that checks the record (`send_decision`), appends and
+commits with `CommitLevel::Always` before it answers. When the status after the send tracks the
+owner for recovery and the current status does not (`send_starts_tracking`), the job adds the owner
+to `RunningWorkers` before the append, so a crash between the commit and the index write of the
+published status cannot lose the start. A failed index write fails the send before anything is
+stored. A send that the status refuses as unknown is answered in `send_to_owner` when the status
+evicted a finished record and the number is below the next number and names no open target: from the
+recent set, else from the index after one catch-up. An index that is still incomplete after the
+catch-up is a transient error, never `UnknownWebhook` or `UnknownPromise`. The send runs in a
+`TaskScope` bound to the owner's `WorkerTasks`, so a deletion or a final retirement stops it before
+the owner's oplog stops. After the commit it signals a running owner and requests, without awaiting,
+the start of a sleeping owner that is not failed. The first send to a promise wins; a later send is
+`PromiseAlreadySent` and requests the start again. The fold keeps the index of the `Suspend` entry
+of a suspended owner (`suspend_index`), and recovery after a shard assignment starts a suspended
+owner with a promise value after it, so a start lost after the commit is not lost for good. A
+never-live owner refuses a new send with `AgentNeverLive`. A delivery is deduplicated like keyed
+admission: the lookup reads every result of the owner before the upload, a known invocation ID with
+the same request appends nothing, another request is an `IdempotencyConflict`, a never-live owner
+and the webhook's record refuse a new delivery before its upload, and the job asks for a new lookup
+when the result generations changed or another send stored the delivery. A delivery or a promise
+value that the job refuses after its upload, whose job fails before its append
+(`SendAppendError::NotStored`, such as a failed index write), or whose lifecycle lock fails after
+the upload, deletes its upload (`Oplog::delete_raw_payload`); a failed append or commit keeps it
+(`SendAppendError::MaybeStored`), because its commit outcome is unknown. Unlike keyed admission, the job does not refuse a failed owner: the send is stored, the
+owner stays failed and is not started for it, also by recovery after a shard assignment
+(`has_pending_work_to_recover`), and ordinary invocations are still refused. A delivery leaves its
+webhook's pending count at its `AgentInvocationFinished` or its `CancelPendingInvocation`; only a
+removal of a delivery carries a `removal_reason`. Tests:
+`tests/webhooks_and_promises.rs`, `worker/state_actor/report_tests.rs::a_send_is_stored_before_it_is_accepted_and_the_first_promise_send_wins`, `worker/status/tests.rs::a_revert_undoes_webhook_and_promise_records_but_keeps_their_numbers_used`, `worker/status/tests.rs::a_reverted_start_drops_a_delivery_and_a_reverted_finish_keeps_it`, `worker/status/tests.rs::finished_webhooks_and_promises_leave_the_status_for_a_bounded_recent_set`, `worker/status/tests.rs::a_send_starts_recovery_tracking_exactly_when_the_status_after_it_is_tracked`, `services/worker/tests.rs::webhook_and_promise_records_stay_out_of_the_core`, `services/worker/tests.rs::webhook_and_promise_index_resumes_across_chunks_and_keeps_a_later_close`, `services/worker/tests.rs::webhook_and_promise_index_is_rebuilt_after_a_revert`.
+
 Durable scheduling commits `PendingAgentInvocation { not_before }` in the target oplog before
 returning acceptance, without starting its guest. Local and remote guest calls use the same target
 admission contract, pinned to the activated incarnation. Same-key repair preserves the original
@@ -5279,23 +5336,25 @@ the guest-requested reason. It becomes `AgentError::DeterministicTrap` and is ne
 This rule does not change the retry-policy handling of generic `AgentError::Unknown` errors.
 Do not predicate retry policies on `is-idempotent`; the host no longer supplies that property.
 
-A failed durable call has two recovery paths (`durable_host/durability.rs`):
+A failed durable call has two retry paths (`durable_host/durability/retry/mod.rs`):
 
 - **In-function retry** re-runs the effect inside the same host call under the same `Start`.
-  `InFunctionRetryState::decide_retry_with_properties` allows it only when the function type is
-  `is_eligible_for_internal_retry` (`ReadLocal`/`ReadRemote`/`WriteLocal`/`WriteRemote`), the resolved
-  `NamedRetryPolicy` still permits an attempt, and the delay is ≤ `max_in_function_retry_delay`
-  or the call waits durably (an accessor call with a runtime activity on a durable agent outside
-  snapshotting mode, which waits on a runtime timer that the suspension coordinator treats as
-  passive). Each attempt appends and commits an
+  A transient failure can enter this loop for any of `ReadLocal`, `ReadRemote`, `WriteLocal`,
+  or `WriteRemote` unless the protocol excludes it. The resolved `NamedRetryPolicy` must permit
+  another attempt. The delay must fit `max_in_function_retry_delay` or, for a call that waits
+  durably, `MAX_DURABLE_RETRY_WAIT`. Each attempt appends and commits an
   `OplogEntry::Error { retry_from, retry_at, retrying_start_index, .. }` hint; repair of a
   `Start` left incomplete during the wait first waits the rest of the backoff until the
   `retry_at` that names it, which its `End` or `Cancelled` ends.
   RDBMS transaction statements bypass this loop: transaction membership and statement retry
   refusal belong to the RDBMS protocol, independently of incomplete-repair authorization.
-- **Trap-based retry** is the fallback (`FallBackToTrap`/`Exhausted` →
-  `try_trigger_host_trap_retry`): the invocation traps, `on_invocation_failure` produces a
-  `RetryDecision`, and the whole worker is reconstructed and replayed to `retry_from`.
+- **Trap-based retry** is the fallback when the controller returns `FallBackToTrap`. If the
+  invocation traps, `on_invocation_failure` decides whether to reconstruct the worker and replay
+  to `retry_from`. On `Exhausted`, the inline loop returns the failure for persistence.
+
+**Incomplete-call repair** is a separate decision during replay. `can_reexecute_on_incomplete_replay`
+allows a top-level call to repair its own `Start`. A child needs authorization from its protocol
+owner, which decides whether to repeat the effect or record typed resource loss.
 
 For a selected policy containing a `TimeBox`, the persisted retry state also carries the
 sequence's first-decision timestamp and a monotonic elapsed high-water mark. Policy evaluation
@@ -5303,15 +5362,14 @@ uses `max(previous_elapsed, now - started_at)`, so restart/replay and a backward
 cannot reset the elapsed budget. The first decision sees zero elapsed, and the canonical
 `elapsed >= limit` boundary gives up. Policies without a `TimeBox` retain their existing state.
 
-In-function retry is the large optimisation over trap-based reconstruction; a new or changed
-durable function must pick its `DurableFunctionType` with that eligibility in mind. Decision
-table and tests: `reference/retries.md`.
+See `reference/retries.md` for the retry rules and tests.
 
 ## Review checklist for executor changes
 
 1. Does every new nondeterministic host interaction go through `begin_durable_function` and a
-   `DurableCallSession`, with a `DurableFunctionType` chosen for both its incomplete-replay
-   re-execution and its in-function retry eligibility (the same predicate)?
+   `DurableCallSession`? Check two decisions independently:
+   - On a transient failure, do the protocol, retry policy and delay permit inline retry?
+   - On replay of an incomplete `Start`, is the call top-level or did its protocol owner authorize child repair?
 2. Does the replay path claim by identity and fail on missing `Start` rather than skipping?
 3. Is guest observation recorded (`CompletionDelivered`/`Discarded`) as the tail op of the host
    function, and is the replay boundary preserved?

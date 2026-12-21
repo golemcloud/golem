@@ -338,6 +338,7 @@ async fn a_requested_cancel_is_an_item_of_its_invocation_and_other_controls_of_t
         timestamp: Timestamp::from(6),
         invocation_id: InvocationId(Uuid::from_u128(0xd)),
         requester: Some(caller(8)),
+        removal_reason: None,
     });
     let started = started(1, 0xa, "input");
     let page = vec![

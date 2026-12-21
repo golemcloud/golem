@@ -14,7 +14,6 @@
 
 use crate::Tracing;
 use crate::oplog_blob_archive::new_s3_test;
-use golem_common::config::DbSqliteConfig;
 use golem_common::model::OwnedAgentId;
 use golem_common::model::agent::ParsedAgentKey;
 use golem_common::model::component::ComponentDto;
@@ -24,6 +23,7 @@ use golem_service_base::db::sqlite::SqlitePool;
 use golem_service_base::storage::blob::BlobStorage;
 use golem_service_base::storage::blob::memory::InMemoryBlobStorage;
 use golem_service_base::storage::blob::sqlite::SqliteBlobStorage;
+use golem_service_support::config::DbSqliteConfig;
 use golem_test_framework::dsl::TestDsl;
 use golem_worker_executor::metrics::storage::{
     STORAGE_BYTES_WRITTEN_TOTAL, STORAGE_OBJECTS_DELETED_TOTAL, STORAGE_OBJECTS_WRITTEN_TOTAL,

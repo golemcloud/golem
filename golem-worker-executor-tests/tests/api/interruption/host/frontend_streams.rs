@@ -8,11 +8,11 @@ use golem_api_grpc::proto::golem::worker::{
     invocation_session_result, stream_terminal,
 };
 use golem_common::model::agent::AgentMode;
-use golem_common::model::agent::extraction::extract_component_metadata;
 use golem_common::model::durable_stream::StreamSessionRecord;
 use golem_common::model::oplog::{OplogEntry, PublicExternalToolResult};
 use golem_common::model::{InvocationRequestKey, OwnedAgentId};
 use golem_common::schema::{NamedFieldType, SchemaGraph, SchemaType, TypedSchemaValue};
+use golem_component_host::extraction::extract_component_metadata;
 use golem_schema::proto::golem::common::Uuid as ProtoUuid;
 use golem_test_framework::dsl::invocation_session::InvocationStartBuilder;
 use golem_test_framework::dsl::{GATE_TIMEOUT, SETTLE_TIMEOUT, within};

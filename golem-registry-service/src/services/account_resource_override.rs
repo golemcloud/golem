@@ -601,10 +601,10 @@ mod tests {
     async fn a_clear_checks_the_owner_before_the_plan() {
         use crate::bootstrap::Services;
         use crate::config::{ComponentCompilationConfig, LoginConfig, RegistryServiceConfig};
-        use golem_common::config::{DbConfig, DbSqliteConfig};
         use golem_common::model::card::parse_permission;
         use golem_common::model::card::recipient::RecipientPattern;
         use golem_service_base::config::BlobStorageConfig;
+        use golem_service_support::config::{DbConfig, DbSqliteConfig};
 
         let directory = tempfile::tempdir().unwrap();
         let config = RegistryServiceConfig {

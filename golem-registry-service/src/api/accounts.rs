@@ -23,11 +23,11 @@ use golem_common::model::account::{
 };
 use golem_common::model::auth::{Token, TokenCreation, TokenWithSecret};
 use golem_common::model::plan::Plan;
-use golem_common::recorded_http_api_request;
 use golem_schema::Empty;
 use golem_service_base::api_tags::ApiTags;
 use golem_service_base::model::auth::AuthCtx;
 use golem_service_base::model::auth::GolemSecurityScheme;
+use golem_service_support::recorded_http_api_request;
 use poem_openapi::param::{Path, Query};
 use poem_openapi::payload::Json;
 use poem_openapi::*;
