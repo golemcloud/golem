@@ -421,12 +421,13 @@ pub(crate) enum PeriodicFailure {
 
 /// What a periodic snapshot needs from the invocation loop of the agent.
 pub(crate) trait PeriodicSnapshotHost {
-    /// What ends the snapshot when the save hook of the guest does not give a snapshot.
+    /// What ends the snapshot when the guest's state is not taken.
     type Stop;
-    /// Runs the save hook of the guest.
-    fn snapshot_guest(
-        &mut self,
-    ) -> impl Future<Output = Result<RawSnapshotData, Self::Stop>> + Send;
+    /// The guest's state that the record holds.
+    type Snapshot: Send;
+    /// Takes the guest's state: runs the save hook of the guest, or captures a runtime image.
+    fn snapshot_guest(&mut self)
+    -> impl Future<Output = Result<Self::Snapshot, Self::Stop>> + Send;
     /// The confirmed snapshot that a capture compares with now.
     fn since(&self) -> Option<ConfirmedFilesystemSnapshot>;
     /// Captures the tree against the mark `since`, and gives `None` when the capture failed.
@@ -445,7 +446,7 @@ pub(crate) trait PeriodicSnapshotHost {
     /// when its payload is not made.
     fn entry(
         &self,
-        snapshot: RawSnapshotData,
+        snapshot: Self::Snapshot,
         name: Option<FilesystemSnapshotName>,
     ) -> impl Future<Output = Result<OplogEntry, String>> + Send;
     /// Appends `entry`, with the confirmation record of `confirmed_at_once` in the same append,

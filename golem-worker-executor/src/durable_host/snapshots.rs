@@ -335,6 +335,10 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         store: &mut (impl AsContextMut<Data = Ctx> + Send),
         instance: &Instance,
     ) -> SnapshotRecoveryResult {
+        // The core initializer has just run and nothing else has: its memories are the base of
+        // full runtime images.
+        runtime_image::recovery::keep_initial_bases(store, instance);
+
         let snapshot_index = store
             .as_context()
             .data()
@@ -369,24 +373,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             OplogEntry::Snapshot {
                 state: SnapshotState::RuntimeImage { .. },
                 ..
-            } => {
-                // This executor cannot restore a runtime image: the record is a miss, which
-                // rejects it, and the start falls back to the previous usable record, the
-                // authoritative baseline or a full replay.
-                let error = format!(
-                    "The snapshot at oplog index {snapshot_index} is a runtime image, which this executor cannot restore"
-                );
-                Self::emit_snapshot_recovery_event(
-                    store,
-                    snapshot_index,
-                    false,
-                    Some(error.clone()),
-                );
-                return SnapshotRecoveryResult::Failed(
-                    WorkerExecutorError::runtime(error),
-                    FailureProvenance::Host,
-                );
-            }
+            } => return Self::restore_runtime_image(store, instance, snapshot_index).await,
             OplogEntry::PendingUpdate {
                 description:
                     UpdateDescription::SnapshotBased {
@@ -667,6 +654,56 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             debug!("Snapshot loaded successfully from oplog index {snapshot_index}");
             Self::emit_snapshot_recovery_event(store, snapshot_index, true, None);
             SnapshotRecoveryResult::Success
+        }
+    }
+
+    /// Restores the runtime image record at `snapshot_index` in place of the guest's
+    /// `load-snapshot`. A record that does not restore is a failed load, which rejects it; the
+    /// start then runs on a new instance and selects its baseline again.
+    async fn restore_runtime_image(
+        store: &mut (impl AsContextMut<Data = Ctx> + Send),
+        instance: &Instance,
+        snapshot_index: OplogIndex,
+    ) -> SnapshotRecoveryResult {
+        let started = std::time::Instant::now();
+        match runtime_image::recovery::restore(store, instance, snapshot_index).await {
+            Ok(()) => {
+                crate::metrics::workers::record_runtime_image_restore("restored");
+                info!(
+                    %snapshot_index,
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    "Restored the runtime image"
+                );
+                let ctx = store.as_context();
+                let ctx = ctx.data().durable_ctx();
+                if ctx.is_live()
+                    && let Err(error) = ctx.reconcile_memory_accounting(true).await
+                {
+                    return SnapshotRecoveryResult::Unavailable(error, FailureProvenance::Host);
+                }
+                Self::emit_snapshot_recovery_event(store, snapshot_index, true, None);
+                SnapshotRecoveryResult::Success
+            }
+            Err(failure) => {
+                crate::metrics::workers::record_runtime_image_restore(match failure {
+                    runtime_image::recovery::RestoreFailure::Miss(_) => "miss",
+                    runtime_image::recovery::RestoreFailure::Broken(_) => "broken",
+                });
+                let error = format!(
+                    "The runtime image at oplog index {snapshot_index} does not restore: {failure}"
+                );
+                warn!(%snapshot_index, reason = %failure, "The runtime image does not restore");
+                Self::emit_snapshot_recovery_event(
+                    store,
+                    snapshot_index,
+                    false,
+                    Some(error.clone()),
+                );
+                SnapshotRecoveryResult::Failed(
+                    WorkerExecutorError::runtime(error),
+                    FailureProvenance::Host,
+                )
+            }
         }
     }
 

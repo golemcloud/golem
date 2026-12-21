@@ -3829,12 +3829,19 @@ state in the payload with its size, a `base` (`Full`, or `Link` to an earlier im
 public oplog shows an image without its bytes. An agent type declares the kind of its periodic
 snapshots in `enabled-snapshotting.kind`; `None` takes the executor's `default_snapshot_kind`
 (`Application`), resolved per agent by `acquisition.rs::resolve_snapshot_kind`. The
-`AutomaticSnapshot` of the status records the kind, and the base of a link. The executor does not
-capture or restore images yet: `take_guest_snapshot` skips the periodic snapshot of an agent type
-of the `RuntimeImage` kind, and a start that selects an image record treats it as a miss:
-`try_load_snapshot` emits the failed recovery without running the load hook, the start rejects
-the record (`PeriodicSnapshotRejections`) and falls back to the previous usable record, the
-authoritative baseline or a full replay. A snapshot-assisted update selects only `Application`
+`AutomaticSnapshot` of the status records the kind, and the base of a link. For an agent of the
+`RuntimeImage` kind (`durable_host/runtime_image`), `try_load_snapshot` first keeps the memories
+right after the core initializer as the base of full images (`recovery::keep_initial_bases`).
+`take_guest_snapshot` captures the idle instance in place of the save hook: XORed page deltas of
+each memory against the initial bases (full) or the previous image (a link, at most
+`runtime_image_links_per_full` in a row, comparing only pages that pagemap shows written), plus
+globals, tables, dropped segments, the GC heap, the handle tables and host-resource records. A
+declined capture takes no snapshot this interval. The image becomes the base of the next link only
+after its record commits. A start that selects an image record reads the chain back to its full
+image (at most 256 entries), checks each payload against its own entry's digest and the binding,
+and restores it in place of `load-snapshot`. Any miss, and a restore that broke the instance, is a
+failed load: the start rejects the record (`PeriodicSnapshotRejections`) and falls back, on a new
+instance, to the previous usable record, the authoritative baseline or a full replay. A snapshot-assisted update selects only `Application`
 records, because it hands the record to the target's load hook. Both kinds are hints; a cut that
 keeps a link without its base is valid, and the image then counts as a miss.
 

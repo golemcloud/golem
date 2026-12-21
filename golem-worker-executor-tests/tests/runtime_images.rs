@@ -1,0 +1,361 @@
+// Copyright 2024-2026 Golem Cloud
+//
+// Licensed under the Golem Source License v1.1 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://license.golem.cloud/LICENSE
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Runtime images as the periodic snapshots of an agent: the capture at the periodic snapshot,
+//! and the restore at a start in place of the guest's `load-snapshot`.
+
+use crate::Tracing;
+use golem_api_grpc::proto::golem::worker::LogEvent;
+use golem_common::model::account::AccountId;
+use golem_common::model::agent::{AgentConfigEntryDto, SnapshotKind};
+use golem_common::model::component::ComponentDto;
+use golem_common::model::oplog::{
+    OplogEntry, OplogIndex, PublicOplogEntry, PublicOplogEntryWithIndex, PublicSnapshotState,
+    RuntimeImageBase, SnapshotState,
+};
+use golem_common::model::{AgentEvent, AgentStatus};
+use golem_common::{agent_key, data_value};
+use golem_test_framework::dsl::{TestDsl, within};
+use golem_worker_executor::services::golem_config::SnapshotPolicy;
+use golem_worker_executor_test_utils::callers;
+use golem_worker_executor_test_utils::{
+    LastUniqueId, PrecompiledComponent, Teardown, TestContext, TestExecutorOverrides,
+    TestWorkerExecutor, WorkerExecutorTestDependencies, start_with_overrides,
+};
+use pretty_assertions::assert_eq;
+use serde::Deserialize;
+use std::time::Duration;
+use test_r::{inherit_test_dep, test, timeout};
+use tokio::sync::mpsc::UnboundedReceiver;
+
+inherit_test_dep!(WorkerExecutorTestDependencies);
+inherit_test_dep!(LastUniqueId);
+inherit_test_dep!(
+    #[tagged_as("agent_sdk_rust")]
+    PrecompiledComponent
+);
+inherit_test_dep!(Tracing);
+
+/// How long a test waits for automatic snapshots and for snapshot recovery events.
+const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a test waits for an agent to reach a status.
+const STATUS_TIMEOUT: Duration = Duration::from_secs(10);
+/// A snapshot after every second invocation: increments 1 and 2 give a full image, 3 and 4 a
+/// link on it, and a fifth increment is the tail that a restart replays.
+const EVERY_SECOND_INVOCATION: SnapshotPolicy = SnapshotPolicy::EveryNInvocation { count: 2 };
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ProbeStatus {
+    value: u64,
+    constructor_calls_now: u32,
+    load_calls_now: u32,
+}
+
+/// An executor whose server default snapshot kind is the runtime image, and the Rust SDK test
+/// component, whose `SnapshotLoadProbe` leaves the kind to the server.
+struct ImageFixture {
+    executor: TestWorkerExecutor,
+    component: ComponentDto,
+}
+
+async fn start_image_fixture(
+    deps: &WorkerExecutorTestDependencies,
+    last_unique_id: &LastUniqueId,
+    agent_sdk_rust: &PrecompiledComponent,
+) -> anyhow::Result<ImageFixture> {
+    let context = TestContext::new(last_unique_id);
+    let marker = format!("image-{}", context.redis_prefix());
+    let executor = start_with_overrides(
+        deps,
+        &context,
+        TestExecutorOverrides::configured(|config| {
+            config.oplog.default_snapshotting = EVERY_SECOND_INVOCATION;
+            config.oplog.default_snapshot_kind = SnapshotKind::RuntimeImage;
+        }),
+    )
+    .await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_sdk_rust)
+        .with_agent_config(
+            "SnapshotLoadProbe",
+            vec![AgentConfigEntryDto {
+                path: vec!["marker".to_string()],
+                value: serde_json::Value::String(marker).into(),
+            }],
+        )
+        .store()
+        .await?;
+    Ok(ImageFixture {
+        executor,
+        component,
+    })
+}
+
+/// The runtime image records of `oplog`, in order, with whether each is a link.
+fn image_records(oplog: &[PublicOplogEntryWithIndex]) -> Vec<(OplogIndex, bool)> {
+    oplog
+        .iter()
+        .filter_map(|entry| match &entry.entry {
+            PublicOplogEntry::Snapshot(params) => match &params.state {
+                PublicSnapshotState::RuntimeImage(image) => Some((
+                    entry.oplog_index,
+                    matches!(image.base, RuntimeImageBase::Link(_)),
+                )),
+                PublicSnapshotState::Application(_) => {
+                    panic!("an agent of the runtime image kind wrote an application snapshot")
+                }
+            },
+            _ => None,
+        })
+        .collect()
+}
+
+/// Waits for the recovery to succeed, and gives the index of the record it restored. A failed
+/// recovery fails the test.
+async fn snapshot_recovery_succeeded(events: &mut UnboundedReceiver<LogEvent>) -> OplogIndex {
+    within(SNAPSHOT_TIMEOUT, "the snapshot recovery event", async {
+        while let Some(event) = events.recv().await {
+            match AgentEvent::try_from(event) {
+                Ok(AgentEvent::SnapshotRecoverySucceeded { snapshot_index, .. }) => {
+                    return snapshot_index;
+                }
+                Ok(AgentEvent::SnapshotRecoveryFailed {
+                    snapshot_index,
+                    error,
+                    ..
+                }) => panic!("Snapshot recovery from {snapshot_index} failed: {error}"),
+                _ => {}
+            }
+        }
+        panic!("Worker event stream ended before the snapshot recovery event")
+    })
+    .await
+    .expect("Timed out waiting for the snapshot recovery event")
+}
+
+/// Increments the probe from `from` to `to`, and checks each result.
+async fn increment(
+    fixture: &ImageFixture,
+    agent_id: &golem_common::model::agent::ParsedAgentKey,
+    from: u64,
+    to: u64,
+) -> anyhow::Result<()> {
+    let caller = callers::account(AccountId::new());
+    for expected in from..=to {
+        let result = fixture
+            .executor
+            .invoke_and_await_agent_as_caller(
+                &fixture.component,
+                agent_id,
+                caller.clone(),
+                "increment",
+                data_value!(),
+            )
+            .await?;
+        assert_eq!(result.into_typed::<u64>()?, expected);
+    }
+    Ok(())
+}
+
+async fn status(
+    executor: &TestWorkerExecutor,
+    component: &ComponentDto,
+    agent_id: &golem_common::model::agent::ParsedAgentKey,
+) -> anyhow::Result<ProbeStatus> {
+    let status = executor
+        .invoke_and_await_agent_as_caller(
+            component,
+            agent_id,
+            callers::account(AccountId::new()),
+            "status",
+            data_value!(),
+        )
+        .await?
+        .into_typed::<String>()?;
+    Ok(serde_json::from_str(&status)?)
+}
+
+/// A restart restores the agent from its last runtime image, a link on a full image, without
+/// the guest's `load-snapshot` and without replaying the invocations before the image, and
+/// replays only the invocation after it.
+#[test]
+#[timeout("120s")]
+#[tracing::instrument]
+async fn a_restart_restores_the_last_runtime_image_and_replays_only_the_tail(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let fixture = start_image_fixture(deps, last_unique_id, agent_sdk_rust).await?;
+    let agent_id = agent_key!("SnapshotLoadProbe", "image");
+    let worker_id = fixture
+        .executor
+        .keyed_agent_id(fixture.component.environment_id, &agent_id)?;
+
+    increment(&fixture, &agent_id, 1, 4).await?;
+    let oplog = fixture
+        .executor
+        .wait_for_oplog(
+            &worker_id,
+            SNAPSHOT_TIMEOUT,
+            "the runtime images after the second and the fourth increment",
+            |oplog| image_records(oplog).len() == 2,
+        )
+        .await?;
+    let images = image_records(&oplog);
+    assert_eq!(
+        images.iter().map(|(_, link)| *link).collect::<Vec<_>>(),
+        vec![false, true],
+        "the first image is full and the second is a link on it"
+    );
+    let last_image = images[1].0;
+    // The tail: an increment after the last image, which the restart replays.
+    increment(&fixture, &agent_id, 5, 5).await?;
+
+    let executor = fixture.executor.restart(Teardown::Drop).await?;
+    let mut events = executor.capture_output(&worker_id).await?;
+    executor.resume(&worker_id, false).await?;
+    assert_eq!(
+        snapshot_recovery_succeeded(&mut events).await,
+        last_image,
+        "the start restores the last image"
+    );
+    executor
+        .wait_for_status(&worker_id, AgentStatus::Idle, STATUS_TIMEOUT)
+        .await?;
+
+    let status = status(&executor, &fixture.component, &agent_id).await?;
+    assert_eq!(
+        status.value, 5,
+        "the image holds 4 and the replayed tail adds 1"
+    );
+    assert_eq!(
+        status.load_calls_now, 0,
+        "the restore does not run the guest's load-snapshot"
+    );
+    assert_eq!(
+        status.constructor_calls_now, 1,
+        "the constructor ran once, before the image, and the restore does not run it again"
+    );
+    Ok(())
+}
+
+/// An image whose bytes do not match the digest its record holds is a miss: the start rejects
+/// the record and restores the image before it.
+#[test]
+#[timeout("120s")]
+#[tracing::instrument]
+async fn an_image_whose_bytes_do_not_match_its_digest_falls_back_to_the_image_before_it(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let fixture = start_image_fixture(deps, last_unique_id, agent_sdk_rust).await?;
+    let agent_id = agent_key!("SnapshotLoadProbe", "corrupt");
+    let worker_id = fixture
+        .executor
+        .keyed_agent_id(fixture.component.environment_id, &agent_id)?;
+
+    increment(&fixture, &agent_id, 1, 2).await?;
+    let oplog = fixture
+        .executor
+        .wait_for_oplog(
+            &worker_id,
+            SNAPSHOT_TIMEOUT,
+            "the full runtime image after the second increment",
+            |oplog| image_records(oplog).len() == 1,
+        )
+        .await?;
+    let good_image = image_records(&oplog)[0].0;
+
+    // A record that names the good image's payload with the digest of other bytes.
+    let OplogEntry::Snapshot {
+        state:
+            SnapshotState::RuntimeImage {
+                payload,
+                size,
+                base,
+                binding,
+                ..
+            },
+        active_cards,
+        wallet_generation,
+        bootstrap,
+        ..
+    } = fixture.executor.stored_oplog(&worker_id.agent_id).await[good_image.as_u64() as usize - 1]
+        .clone()
+    else {
+        panic!("the entry at {good_image} is the runtime image");
+    };
+    let corrupt = fixture
+        .executor
+        .add_and_commit_oplog_entry(
+            &worker_id.agent_id,
+            OplogEntry::snapshot(
+                SnapshotState::RuntimeImage {
+                    payload,
+                    size,
+                    base,
+                    binding,
+                    digest: Box::new(golem_common::model::diff::Hash::new(blake3::hash(
+                        b"other bytes",
+                    ))),
+                },
+                active_cards,
+                wallet_generation,
+                None,
+                bootstrap,
+            ),
+        )
+        .await?;
+
+    let executor = fixture.executor.restart(Teardown::Drop).await?;
+    let mut events = executor.capture_output(&worker_id).await?;
+    executor.resume(&worker_id, false).await?;
+    let failed = within(SNAPSHOT_TIMEOUT, "the rejected image", async {
+        while let Some(event) = events.recv().await {
+            if let Ok(AgentEvent::SnapshotRecoveryFailed {
+                snapshot_index,
+                error,
+                ..
+            }) = AgentEvent::try_from(event)
+            {
+                return (snapshot_index, error);
+            }
+        }
+        panic!("Worker event stream ended before the rejected image")
+    })
+    .await?;
+    assert_eq!(failed.0, corrupt, "the start rejects the corrupt record");
+    assert!(
+        failed.1.contains("do not match the recorded digest"),
+        "the digest check rejects it: {}",
+        failed.1
+    );
+    assert_eq!(
+        snapshot_recovery_succeeded(&mut events).await,
+        good_image,
+        "the start then restores the image before it"
+    );
+    executor
+        .wait_for_status(&worker_id, AgentStatus::Idle, STATUS_TIMEOUT)
+        .await?;
+    let status = status(&executor, &fixture.component, &agent_id).await?;
+    assert_eq!(status.value, 2);
+    assert_eq!(status.load_calls_now, 0);
+    Ok(())
+}

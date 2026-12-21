@@ -436,6 +436,9 @@ pub struct DurableWorkerCtx<Ctx: WorkerCtx> {
     agent_export_funcs: AgentExportFuncs,
     /// The Store's file locks; dropping the context releases them.
     file_locks: Option<crate::worker::file_locks::FileLockHolder>,
+    /// The bases of the runtime images of an agent whose snapshots are runtime images: the
+    /// memories after the core initializer, and the last image written or restored.
+    pub(crate) runtime_images: Option<runtime_image::agent::AgentImages>,
     _store_alive_guard: StoreAliveGuard,
 }
 

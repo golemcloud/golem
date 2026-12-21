@@ -1,0 +1,327 @@
+// Copyright 2024-2026 Golem Cloud
+//
+// Licensed under the Golem Source License v1.1 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://license.golem.cloud/LICENSE
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! The parts of a start that concern runtime images: the bases kept right after the core
+//! initializer, and the restore of a selected image record in place of the guest's
+//! `load-snapshot`.
+//!
+//! A restore reads the chain of the selected record back to its full image through the bases
+//! that the oplog entries record, at most [`MAX_CHAIN_LEN`] entries. Each entry gives the digest
+//! that its payload must have and the index that the image stands at. A miss is found before the
+//! first write into the instance; a failure after it leaves the instance broken. The caller
+//! treats both as a failed load, which rejects the record, and the next start runs on a new
+//! instance.
+
+use super::agent::AgentImages;
+use super::codec::{
+    FORMAT_VERSION, ImageBase, ImageBinding, ImageMiss, MAX_CHAIN_LEN, MAX_MEMORY_BYTES,
+    RuntimeImage,
+};
+use super::recipes;
+use crate::durable_host::DurableWorkerCtx;
+use crate::services::oplog::OplogOps;
+use crate::services::{HasOplog, HasWorker};
+use crate::workerctx::WorkerCtx;
+use golem_common::base_model::oplog::{RuntimeImageBase, RuntimeImageBinding, RuntimeImageLink};
+use golem_common::model::agent::SnapshotKind;
+use golem_common::model::oplog::{OplogEntry, OplogIndex, SnapshotState};
+use golem_schema::Empty;
+use wasmtime::AsContextMut;
+use wasmtime::component::Instance;
+
+/// Whether the periodic snapshots of the agent of `ctx` are runtime images.
+pub(crate) fn takes_runtime_images<Ctx: WorkerCtx>(ctx: &DurableWorkerCtx<Ctx>) -> bool {
+    ctx.component_metadata().is_some_and(|component| {
+        crate::worker::acquisition::resolve_snapshot_kind(
+            ctx.state.config.oplog.default_snapshot_kind,
+            ctx.owner_context(),
+            &component.metadata,
+        ) == SnapshotKind::RuntimeImage
+    })
+}
+
+/// What the images of the agent of `ctx` are bound to, inside the image.
+pub(crate) fn binding<Ctx: WorkerCtx>(ctx: &DurableWorkerCtx<Ctx>) -> Option<ImageBinding> {
+    let component = ctx.component_metadata()?;
+    Some(ImageBinding {
+        format_version: FORMAT_VERSION,
+        agent_id: *ctx.agent_id(),
+        fingerprint: ctx
+            .public_state
+            .worker()
+            .get_initial_worker_metadata()
+            .fingerprint,
+        component_revision: component.revision,
+        wasm_hash: component.wasm_hash,
+    })
+}
+
+/// What the images of the agent of `ctx` are bound to, as the `Snapshot` entry records it.
+pub(crate) fn recorded_binding<Ctx: WorkerCtx>(
+    ctx: &DurableWorkerCtx<Ctx>,
+) -> Option<RuntimeImageBinding> {
+    let component = ctx.component_metadata()?;
+    Some(RuntimeImageBinding {
+        component_revision: component.revision,
+        wasm_hash: component.wasm_hash,
+        format_version: FORMAT_VERSION,
+    })
+}
+
+/// Keeps the memories of `instance`, whose core initializer has just run, as the base of the
+/// full images of an agent whose snapshots are runtime images. An agent whose bases cannot be
+/// kept declines every capture of this start.
+pub(crate) fn keep_initial_bases<Ctx: WorkerCtx>(
+    store: &mut (impl AsContextMut<Data = Ctx> + Send),
+    instance: &Instance,
+) {
+    let kept = if takes_runtime_images(store.as_context().data().durable_ctx()) {
+        match AgentImages::after_initializer(&mut store.as_context_mut(), instance) {
+            Ok(images) => Some(images),
+            Err(error) => {
+                tracing::warn!(%error, "Cannot keep the bases of runtime images; captures decline");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    store
+        .as_context_mut()
+        .data_mut()
+        .durable_ctx_mut()
+        .runtime_images = kept;
+}
+
+/// Why a selected image record did not restore.
+#[derive(Debug)]
+pub(crate) enum RestoreFailure {
+    /// Found before the first write into the instance.
+    Miss(ImageMiss),
+    /// The instance is broken.
+    Broken(String),
+}
+
+impl std::fmt::Display for RestoreFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            RestoreFailure::Miss(miss) => write!(f, "{miss}"),
+            RestoreFailure::Broken(error) => {
+                write!(f, "the restore broke the instance: {error}")
+            }
+        }
+    }
+}
+
+/// Restores the image record at `index` into `instance`, whose core initializer has just run.
+pub(crate) async fn restore<Ctx: WorkerCtx>(
+    store: &mut (impl AsContextMut<Data = Ctx> + Send),
+    instance: &Instance,
+    index: OplogIndex,
+) -> Result<(), RestoreFailure> {
+    let Some(mut images) = store
+        .as_context_mut()
+        .data_mut()
+        .durable_ctx_mut()
+        .runtime_images
+        .take()
+    else {
+        return Err(RestoreFailure::Miss(ImageMiss::Shape(
+            "the agent keeps no bases of runtime images".to_string(),
+        )));
+    };
+    let result = restore_with(store, instance, index, &mut images).await;
+    store
+        .as_context_mut()
+        .data_mut()
+        .durable_ctx_mut()
+        .runtime_images = Some(images);
+    result
+}
+
+async fn restore_with<Ctx: WorkerCtx>(
+    store: &mut (impl AsContextMut<Data = Ctx> + Send),
+    instance: &Instance,
+    index: OplogIndex,
+    images: &mut AgentImages,
+) -> Result<(), RestoreFailure> {
+    let (binding, recorded) = {
+        let context = store.as_context();
+        let ctx = context.data().durable_ctx();
+        match (binding(ctx), recorded_binding(ctx)) {
+            (Some(binding), Some(recorded)) => (binding, recorded),
+            _ => {
+                return Err(RestoreFailure::Miss(ImageMiss::Shape(
+                    "the agent has no component".to_string(),
+                )));
+            }
+        }
+    };
+    let chain = read_chain(store, index, &binding, &recorded)
+        .await
+        .map_err(RestoreFailure::Miss)?;
+    let (_, last) = chain.last().expect("a chain holds at least one image");
+
+    let recipes = recipes::recipes::<Ctx>();
+    let held = super::state::held_host_handles(&mut store.as_context_mut(), instance)
+        .map_err(|error| RestoreFailure::Miss(ImageMiss::Shape(error)))?;
+    for info in &held {
+        if !recipes
+            .iter()
+            .any(|recipe| recipe.resource_type() == info.ty)
+        {
+            return Err(RestoreFailure::Miss(ImageMiss::Shape(format!(
+                "the core initializer holds a host resource at handle {} of instance {} that no \
+                 recipe can delete",
+                info.index, info.instance
+            ))));
+        }
+    }
+    let host_reps = recipes::recreate(
+        store.as_context_mut().data_mut().durable_ctx_mut(),
+        &recipes,
+        &last.host_resources,
+    )
+    .await
+    .map_err(RestoreFailure::Miss)?;
+
+    let budget = memory_budget(store, instance);
+    let dropped = images
+        .restore(
+            &mut store.as_context_mut(),
+            instance,
+            &chain,
+            &host_reps,
+            budget,
+        )
+        .await
+        .map_err(RestoreFailure::Miss)?
+        .map_err(|broken| RestoreFailure::Broken(broken.0))?;
+
+    let mut context = store.as_context_mut();
+    let ctx = context.data_mut().durable_ctx_mut();
+    for info in dropped {
+        if let Some(recipe) = recipes
+            .iter()
+            .find(|recipe| recipe.resource_type() == info.ty)
+        {
+            recipe.discard(ctx, info.rep);
+        }
+    }
+    Ok(())
+}
+
+/// Reads the image record at `index` and the records it is based on, back to a full image, and
+/// decodes each image against the digest and the index of its own entry.
+async fn read_chain<Ctx: WorkerCtx>(
+    store: &mut (impl AsContextMut<Data = Ctx> + Send),
+    index: OplogIndex,
+    binding: &ImageBinding,
+    recorded: &RuntimeImageBinding,
+) -> Result<Vec<(OplogIndex, RuntimeImage)>, ImageMiss> {
+    let oplog = store.as_context().data().get_public_state().oplog();
+    let mut chain = Vec::new();
+    let mut next = Some(index);
+    while let Some(at) = next {
+        if chain.len() == MAX_CHAIN_LEN {
+            return Err(ImageMiss::Shape(format!(
+                "the image chain of the record at {index} holds more than {MAX_CHAIN_LEN} images"
+            )));
+        }
+        let entry = oplog.read(at).await.map_err(|error| {
+            ImageMiss::Shape(format!("the entry at {at} cannot be read: {error}"))
+        })?;
+        let OplogEntry::Snapshot {
+            state:
+                SnapshotState::RuntimeImage {
+                    payload,
+                    base,
+                    binding: entry_binding,
+                    digest,
+                    ..
+                },
+            ..
+        } = entry
+        else {
+            return Err(ImageMiss::Shape(format!(
+                "the entry at {at} is not a runtime image"
+            )));
+        };
+        if *entry_binding != *recorded {
+            return Err(ImageMiss::Shape(format!(
+                "the entry at {at} records the binding {entry_binding:?}, not {recorded:?}"
+            )));
+        }
+        let link_base = base.link_base();
+        if link_base.is_some_and(|base| base >= at) {
+            return Err(ImageMiss::Shape(format!(
+                "the image at {at} is based on a later entry"
+            )));
+        }
+        let bytes = oplog
+            .download_payload_classified(payload)
+            .await
+            .map_err(|error| {
+                ImageMiss::Decode(format!("the payload of the image at {at}: {error}"))
+            })?;
+        let image = RuntimeImage::from_bytes(&bytes, &digest, binding)?;
+        if image.base != image_base(&base) {
+            return Err(ImageMiss::Shape(format!(
+                "the image at {at} has another base than its entry records"
+            )));
+        }
+        chain.push((at, image));
+        next = link_base;
+    }
+    chain.reverse();
+    Ok(chain)
+}
+
+/// The base of an image as its oplog entry records it.
+pub(crate) fn image_base(base: &RuntimeImageBase) -> ImageBase {
+    match base.link_base() {
+        Some(base) => ImageBase::Link { base },
+        None => ImageBase::Full,
+    }
+}
+
+/// The base that an oplog entry records for an image.
+pub(crate) fn recorded_base(base: ImageBase) -> RuntimeImageBase {
+    match base {
+        ImageBase::Full => RuntimeImageBase::Full(Empty {}),
+        ImageBase::Link { base } => RuntimeImageBase::Link(RuntimeImageLink { base }),
+    }
+}
+
+/// The most bytes the memories of `instance` can hold, which bounds the memories an image may
+/// restore into it.
+fn memory_budget<Ctx: WorkerCtx>(
+    store: &mut (impl AsContextMut<Data = Ctx> + Send),
+    instance: &Instance,
+) -> u64 {
+    let mut store = store.as_context_mut();
+    let mut budget: u64 = 0;
+    for core in instance.snapshot_core_instances(&mut store) {
+        for (_, memory) in core.snapshot_memories(&mut store) {
+            let ty = memory.ty(&store);
+            let most = ty
+                .maximum()
+                .map(|pages| pages.saturating_mul(ty.page_size()))
+                .unwrap_or(MAX_MEMORY_BYTES)
+                .min(MAX_MEMORY_BYTES);
+            budget = budget.saturating_add(most);
+        }
+    }
+    budget
+}
