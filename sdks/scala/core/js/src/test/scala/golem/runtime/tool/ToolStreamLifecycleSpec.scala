@@ -22,6 +22,7 @@ import golem.runtime.tool.host.ToolHostApi
 import golem.tool.{ByteStreamFailure, ToolInputStream}
 import zio.blocks.async.*
 import zio.blocks.streams.{JvmType, Stream}
+import zio.blocks.streams.internal.StreamError
 import zio.ZIO
 import zio.test.*
 
@@ -45,6 +46,37 @@ object ToolStreamLifecycleSpec extends ZIOSpecDefault {
           js.Promise.resolve(done)
         }): js.Function0[js.Promise[js.Dynamic]])
       )
+    val value = js.Dynamic.literal()
+    js.Dynamic.global.Reflect.set(
+      value,
+      js.Symbol.asyncIterator,
+      ((() => {
+        iterators += 1
+        iterator.asInstanceOf[JsByteStreamIterator]
+      }): js.Function0[JsByteStreamIterator])
+    )
+    StreamFixture(value.asInstanceOf[js.Object], () => closes, () => iterators)
+  }
+
+  private def failingStream(): StreamFixture = {
+    var closes    = 0
+    var iterators = 0
+    var pulls     = 0
+    val done      = js.Dynamic.literal("done" -> true, "value" -> 0)
+    val failed    = js.Dynamic.literal(
+      "done"  -> false,
+      "value" -> js.Dynamic.literal("tag" -> "err", "val" -> js.Dynamic.literal("tag" -> "failed", "val" -> "boom"))
+    )
+    val iterator = js.Dynamic.literal(
+      "next" -> (((() => {
+        pulls += 1
+        js.Promise.resolve(if (pulls == 1) failed else done)
+      }): js.Function0[js.Promise[js.Dynamic]])),
+      "return" -> (((() => {
+        closes += 1
+        js.Promise.resolve(done)
+      }): js.Function0[js.Promise[js.Dynamic]]))
+    )
     val value = js.Dynamic.literal()
     js.Dynamic.global.Reflect.set(
       value,
@@ -90,6 +122,27 @@ object ToolStreamLifecycleSpec extends ZIOSpecDefault {
           _ <- ZIO.fromFuture(_ => input.cancel())
           _ <- ZIO.fromFuture(_ => input.close())
         } yield assertTrue(fixture.closeCount() == 1, fixture.iteratorCount() == 1)
+      },
+      test("reading a failure item closes the tool input's JS iterator once") {
+        val fixture = failingStream()
+        val input   = new JsToolInputStream(fixture.stream.asInstanceOf[ToolHostApi.RawByteStream])
+        val read    = {
+          import golem.concurrent.Implicits.global
+          input.stream.startAsync.toFuture.flatMap(_.read[Any](()).toFuture)
+        }
+        ZIO
+          .fromFuture(_ => read)
+          .either
+          .map(outcome =>
+            assertTrue(
+              outcome.left.exists {
+                case error: StreamError => error.value == ByteStreamFailure.Failed("boom")
+                case _                  => false
+              },
+              fixture.closeCount() == 1,
+              fixture.iteratorCount() == 1
+            )
+          )
       },
       test("host stdin closure cancels a custom input source exactly once") {
         val blocked = Promise[Unit]()
