@@ -102,6 +102,8 @@ interface Watch {
   /** The fibers that wait for the execution now. */
   waiting: number
   readonly complete: Deferred.Deferred<void>
+  /** Completed when the last fiber stops waiting, while the watch sleeps after a `busy` reply. */
+  left: Deferred.Deferred<void> | undefined
 }
 
 /** The remote waits of this agent, by `<tag>/<executionId>`. */
@@ -511,7 +513,8 @@ const makeEngine = (
       // `suspendedRetrySchedule` step that Effect races with this hook ends its wait at once,
       // also while a call is still queued in the workflow agent. The call in flight ends within
       // one window; then the watch stops when no fiber waits any more, so no calls pile up in
-      // the workflow agent across retry steps.
+      // the workflow agent across retry steps. The watch also stops instead of sleeping after a
+      // `busy` reply, and ends such a sleep when the last fiber leaves.
       awaitComplete: (workflow, executionId) => {
         const state = localOf(workflow._tag, executionId)
         if (state !== undefined) return operations(state).awaitComplete
@@ -525,20 +528,28 @@ const makeEngine = (
             Effect.succeed("busy" as const),
           ),
         )
-        // Returns `false` when the watch stopped because no fiber waits any more. The check and
-        // the removal run in one step, so no fiber joins a watch that stopped.
+        // Stops the watch when no fiber waits any more. The check and the removal run in one
+        // step, so no fiber joins a watch that stopped.
+        const stopIfIdle = (watch: Watch) =>
+          Effect.sync(() => {
+            if (watch.waiting > 0) return false
+            watches.delete(key)
+            return true
+          })
+        // Returns `false` when the watch stopped because no fiber waits any more. After a `busy`
+        // reply, the watch sleeps for one window, and the sleep ends when the last fiber leaves.
         const watchWindows = (watch: Watch) =>
           Effect.gen(function* () {
             while (true) {
-              const idle = yield* Effect.sync(() => {
-                if (watch.waiting > 0) return false
-                watches.delete(key)
-                return true
-              })
-              if (idle) return false
+              if (yield* stopIfIdle(watch)) return false
               const outcome = yield* awaitWindow
               if (outcome === "complete") return true
-              if (outcome === "busy") yield* Effect.sleep(AwaitWindow)
+              if (outcome !== "busy" || (yield* stopIfIdle(watch))) continue
+              const left = Deferred.makeUnsafe<void>()
+              watch.left = left
+              yield* Effect.raceFirst(Effect.sleep(AwaitWindow), Deferred.await(left)).pipe(
+                Effect.ensuring(Effect.sync(() => (watch.left = undefined))),
+              )
             }
           })
         // A completion or a failure of the watch ends the wait of every fiber that waits on it.
@@ -553,14 +564,24 @@ const makeEngine = (
         return Effect.uninterruptibleMask((restore) =>
           Effect.gen(function* () {
             const existing = watches.get(key)
-            const watch = existing ?? { waiting: 0, complete: Deferred.makeUnsafe<void>() }
+            const watch: Watch = existing ?? {
+              waiting: 0,
+              complete: Deferred.makeUnsafe<void>(),
+              left: undefined,
+            }
             watch.waiting++
             if (existing === undefined) {
               watches.set(key, watch)
               yield* Effect.forkDetach(watchLoop(watch))
             }
             yield* restore(Deferred.await(watch.complete)).pipe(
-              Effect.ensuring(Effect.sync(() => watch.waiting--)),
+              Effect.ensuring(
+                Effect.sync(() => {
+                  watch.waiting--
+                  if (watch.waiting === 0 && watch.left !== undefined)
+                    Deferred.doneUnsafe(watch.left, Exit.void)
+                }),
+              ),
             )
           }),
         )
