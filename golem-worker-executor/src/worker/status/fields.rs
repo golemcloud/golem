@@ -52,60 +52,110 @@ pub(super) fn calculate_pending_invocations(
     steps: &BTreeMap<OplogIndex, UpdateStep>,
     entries: &BTreeMap<OplogIndex, OplogEntry>,
 ) -> PendingInvocations {
-    entries
-        .iter()
-        .fold(initial, |mut result, (oplog_idx, entry)| {
-            let step = steps.get(oplog_idx);
-            if let Some(index) = step.and_then(UpdateStep::consumed_admission) {
-                result.retain(|invocation| invocation.oplog_index != index);
+    // A fold of a long region, such as a status computed from the whole oplog, can push a
+    // backlog of schedules in descending order of their deadlines. One sort of the deadlines at
+    // the end costs less than an ordered insertion for each.
+    let mut schedules = entries.values().filter(|entry| {
+        matches!(
+            entry,
+            OplogEntry::PendingAgentInvocation {
+                not_before: Some(_),
+                ..
             }
-            match entry {
-                OplogEntry::PendingAgentInvocation {
-                    timestamp,
-                    not_before,
-                    invocation_id: idempotency_key,
-                    ancestors,
-                    caller_waits,
-                    ..
-                } => {
-                    // A manual update is the only invocation variant without a semantic
-                    // idempotency key, so we capture its target revision and drop the (freshly
-                    // generated, unused) idempotency key for it. The region fold decoded the
-                    // invocation and gave a manual update its step.
-                    let manual_update_target_revision =
-                        step.and_then(UpdateStep::manual_admission_target);
-                    let idempotency_key = if manual_update_target_revision.is_some() {
-                        None
-                    } else {
-                        Some(*idempotency_key)
-                    };
-                    result.push(PendingInvocationRef {
-                        timestamp: *timestamp,
-                        not_before: *not_before,
-                        oplog_index: *oplog_idx,
-                        idempotency_key,
-                        manual_update_target_revision,
-                        operation: request_operation(entry),
-                        ancestors_here: agent_id
-                            .map(|agent_id| ancestors.on(agent_id))
-                            .unwrap_or_default(),
-                        caller_waits: *caller_waits,
-                    });
-                }
-                OplogEntry::AgentInvocationStarted {
-                    invocation_id: idempotency_key,
-                    ..
-                }
-                | OplogEntry::CancelPendingInvocation {
-                    invocation_id: idempotency_key,
-                    ..
-                } => {
-                    result.retain(|invocation| !invocation.has_idempotency_key(idempotency_key));
-                }
-                _ => {}
+        )
+    });
+    let mut result = initial;
+    if schedules.nth(1).is_some() {
+        result.rebuild(|list| fold_pending_invocations(list, agent_id, steps, entries));
+    } else {
+        fold_pending_invocations(&mut result, agent_id, steps, entries);
+    }
+    result
+}
+
+/// The pending list that [`fold_pending_invocations`] changes.
+trait PendingList {
+    fn push(&mut self, pending: PendingInvocationRef);
+    fn retain(&mut self, keep: impl FnMut(&PendingInvocationRef) -> bool);
+}
+
+impl PendingList for Vec<PendingInvocationRef> {
+    fn push(&mut self, pending: PendingInvocationRef) {
+        Vec::push(self, pending)
+    }
+
+    fn retain(&mut self, keep: impl FnMut(&PendingInvocationRef) -> bool) {
+        Vec::retain(self, keep)
+    }
+}
+
+impl PendingList for PendingInvocations {
+    fn push(&mut self, pending: PendingInvocationRef) {
+        PendingInvocations::push(self, pending)
+    }
+
+    fn retain(&mut self, keep: impl FnMut(&PendingInvocationRef) -> bool) {
+        PendingInvocations::retain(self, keep)
+    }
+}
+
+fn fold_pending_invocations(
+    result: &mut impl PendingList,
+    agent_id: Option<&AgentId>,
+    steps: &BTreeMap<OplogIndex, UpdateStep>,
+    entries: &BTreeMap<OplogIndex, OplogEntry>,
+) {
+    for (oplog_idx, entry) in entries {
+        let step = steps.get(oplog_idx);
+        if let Some(index) = step.and_then(UpdateStep::consumed_admission) {
+            result.retain(|invocation| invocation.oplog_index != index);
+        }
+        match entry {
+            OplogEntry::PendingAgentInvocation {
+                timestamp,
+                not_before,
+                invocation_id: idempotency_key,
+                ancestors,
+                caller_waits,
+                ..
+            } => {
+                // A manual update is the only invocation variant without a semantic
+                // idempotency key, so we capture its target revision and drop the (freshly
+                // generated, unused) idempotency key for it. The region fold decoded the
+                // invocation and gave a manual update its step.
+                let manual_update_target_revision =
+                    step.and_then(UpdateStep::manual_admission_target);
+                let idempotency_key = if manual_update_target_revision.is_some() {
+                    None
+                } else {
+                    Some(*idempotency_key)
+                };
+                result.push(PendingInvocationRef {
+                    timestamp: *timestamp,
+                    not_before: *not_before,
+                    oplog_index: *oplog_idx,
+                    idempotency_key,
+                    manual_update_target_revision,
+                    operation: request_operation(entry),
+                    ancestors_here: agent_id
+                        .map(|agent_id| ancestors.on(agent_id))
+                        .unwrap_or_default(),
+                    caller_waits: *caller_waits,
+                });
             }
-            result
-        })
+            OplogEntry::AgentInvocationStarted {
+                invocation_id: idempotency_key,
+                ..
+            }
+            | OplogEntry::CancelPendingInvocation {
+                invocation_id: idempotency_key,
+                ..
+            } => {
+                result.retain(|invocation| !invocation.has_idempotency_key(idempotency_key));
+            }
+            _ => {}
+        }
+    }
 }
 
 pub(crate) fn calculate_pending_card_events(

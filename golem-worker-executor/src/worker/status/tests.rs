@@ -1712,6 +1712,66 @@ fn the_never_live_mark_survives_folds_and_reports_sandboxed_over_the_folded_stat
     assert_eq!(exited.underlying_status(), Some(AgentStatus::Exited));
 }
 
+/// A status computed from a region with a backlog of schedules, in descending order of their
+/// deadlines, counts the due invocations as one that folds the same entries one at a time.
+#[test]
+fn a_region_of_schedules_in_descending_order_counts_the_due_invocations() {
+    let retry = RetryConfig::default();
+    let scheduled = |index: u128, deadline: u64| {
+        let mut entry = pending_invocation_entry(&InvocationId(Uuid::from_u128(index)));
+        let OplogEntry::PendingAgentInvocation { not_before, .. } = &mut entry else {
+            unreachable!()
+        };
+        *not_before = Some(Timestamp::from(deadline));
+        entry
+    };
+    // Deadlines 1000, 900, ..., 100, then one invocation without a deadline.
+    let mut entries = BTreeMap::from([(OplogIndex::from_u64(1), create_with_mark(false))]);
+    for step in 0..10u64 {
+        entries.insert(
+            OplogIndex::from_u64(2 + step),
+            scheduled(100 + step as u128, 1_000 - 100 * step),
+        );
+    }
+    entries.insert(
+        OplogIndex::from_u64(12),
+        pending_invocation_entry(&InvocationId(Uuid::from_u128(200))),
+    );
+
+    let at_once = update_status_with_new_entries(
+        AgentMode::Durable,
+        AgentStatusRecord::default(),
+        entries.clone(),
+        &retry,
+    )
+    .unwrap();
+    let one_by_one = entries
+        .into_iter()
+        .fold(AgentStatusRecord::default(), |status, entry| {
+            update_status_with_new_entries(
+                AgentMode::Durable,
+                status,
+                BTreeMap::from([entry]),
+                &retry,
+            )
+            .unwrap()
+        });
+
+    for (now, due) in [(50, 1), (100, 2), (550, 6), (999, 10), (1_000, 11)] {
+        for status in [&at_once, &one_by_one] {
+            let pending = &status.pending_invocations;
+            assert!(
+                pending.due_count_reaches(due, Timestamp::from(now)),
+                "{due} invocations are due at {now}"
+            );
+            assert!(
+                !pending.due_count_reaches(due + 1, Timestamp::from(now)),
+                "only {due} invocations are due at {now}"
+            );
+        }
+    }
+}
+
 /// A pending entry keeps only the part of its call-tree ancestry that names the agent holding it,
 /// and the fold takes that agent from `Create` even when `Create` was folded earlier.
 #[test]

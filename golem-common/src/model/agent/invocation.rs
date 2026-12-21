@@ -1479,6 +1479,14 @@ impl PendingInvocations {
         self.summary = PendingSummary::default();
     }
 
+    /// Applies `change` to the plain list, then builds the summary again with one sort of the
+    /// deadlines. For a change that pushes many scheduled entries, such as a fold of an oplog
+    /// region: each [`Self::push`] inserts its deadline in order and shifts the later ones.
+    pub fn rebuild(&mut self, change: impl FnOnce(&mut Vec<PendingInvocationRef>)) {
+        change(&mut self.list);
+        self.summary = PendingSummary::of(&self.list);
+    }
+
     /// The pending invocation `key`.
     pub fn get(&self, key: &InvocationId) -> Option<&PendingInvocationRef> {
         self.list
