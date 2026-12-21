@@ -9,7 +9,7 @@ Both `golem` and `golem-cli` can be used — all commands below work with either
 
 The `<AGENT_ID>` format depends on the actor's language — refer to the language-specific invocation skills for the exact syntax.
 
-## `agent simulate-crash` — Simulate a Crash
+## `actor simulate-crash` — Simulate a Crash
 
 Simulates a crash on an actor for testing purposes. The actor starts recovering and resuming immediately by replaying its operation log.
 

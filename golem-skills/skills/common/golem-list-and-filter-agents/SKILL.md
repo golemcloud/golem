@@ -7,7 +7,7 @@ description: "Listing and querying actors (agents) with filters. Use when listin
 
 Both `golem` and `golem-cli` can be used — all commands below work with either binary.
 
-## `agent list` — List All Actors
+## `actor list` — List All Actors
 
 ```shell
 golem actor list

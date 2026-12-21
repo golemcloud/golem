@@ -11,7 +11,7 @@ The `<AGENT_ID>` format depends on the actor's language — refer to the languag
 
 To check actor metadata and status, load the `golem-get-agent-metadata` skill. To revert actor state, load the `golem-undo-agent-state` skill.
 
-## `agent oplog` — Query the Operation Log
+## `actor oplog` — Query the Operation Log
 
 Stream or search an actor's operation log (oplog). The oplog records every operation the actor has performed — invocations, side effects, persistence boundaries, etc.
 
@@ -36,7 +36,7 @@ If neither `--from` nor `--query` is provided, the entire oplog is streamed.
 
 ### Output
 
-Each text entry is printed with its index (e.g. `#00042:`) followed by a labeled header and fields. In structured formats (`json`, `yaml`, `toon`), `agent oplog` emits one output document per entry with `$type: "agent.oplog"`, `index`, `attribution`, and `entry`; parse stdout as a sequence of documents, not as one array or object. The entry types rendered are:
+Each text entry is printed with its index (e.g. `#00042:`) followed by a labeled header and fields. In structured formats (`json`, `yaml`, `toon`), `actor oplog` emits one output document per entry with `$type: "agent.oplog"`, `index`, `attribution`, and `entry`; parse stdout as a sequence of documents, not as one array or object. The entry types rendered are:
 
 | Entry | Description |
 |-------|-------------|

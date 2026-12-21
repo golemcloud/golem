@@ -294,7 +294,7 @@ pub const AGENT_STREAM: &str = "Examples:
   golem-cli actor stream 'CounterAgent(\"my-counter\")' --stream-no-timestamp --stream-no-log-level --logs-only
 
   # In structured formats, each stream event is emitted as a separate document
-  golem-cli --format json agent stream 'CounterAgent(\"my-counter\")'";
+  golem-cli --format json actor stream 'CounterAgent(\"my-counter\")'";
 
 pub const AGENT_UPDATE: &str = "Examples:
   # Update one agent in automatic mode (default), to the current deployed revision
@@ -344,7 +344,7 @@ pub const AGENT_OPLOG: &str = "Examples:
   golem-cli actor oplog 'CounterAgent(\"my-counter\")' --query 'function_name:increment'
 
   # In structured formats, each oplog entry is emitted as a separate document
-  golem-cli --format json agent oplog 'CounterAgent(\"my-counter\")'
+  golem-cli --format json actor oplog 'CounterAgent(\"my-counter\")'
 
   # Explore the oplog in an interactive viewer served locally (loads pages on demand, opens the browser)
   golem-cli actor oplog 'CounterAgent(\"my-counter\")' --serve
@@ -389,7 +389,7 @@ pub const AGENT_FILE_CONTENTS: &str = "Examples:
   golem-cli actor file-contents 'CounterAgent(\"c1\")' /data/log.txt --output -
 
   # Machine-readable metadata about the saved file
-  golem-cli --format json agent file-contents 'CounterAgent(\"c1\")' /data/log.txt --output ./log.txt";
+  golem-cli --format json actor file-contents 'CounterAgent(\"c1\")' /data/log.txt --output ./log.txt";
 
 pub const AGENT_ACTIVATE_PLUGIN: &str = "Examples:
   # First list installed plugins for the agent's component (and their priorities):

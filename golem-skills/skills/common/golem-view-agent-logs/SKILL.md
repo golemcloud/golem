@@ -7,9 +7,9 @@ description: "Viewing actor (agent) logs and output. Use when streaming actor st
 
 Both `golem` and `golem-cli` can be used — all commands below work with either binary.
 
-## `agent invoke` — Log Streaming During Invocation
+## `actor invoke` — Log Streaming During Invocation
 
-By default, `agent invoke` streams the actor's stdout, stderr, and log channels live while the invocation runs:
+By default, `actor invoke` streams the actor's stdout, stderr, and log channels live while the invocation runs:
 
 ```shell
 golem actor invoke <AGENT_ID> <FUNCTION_NAME> [ARGUMENTS...]
@@ -24,7 +24,7 @@ golem actor invoke <AGENT_ID> <FUNCTION_NAME> [ARGUMENTS...]
 | `--stream-no-timestamp` | Hide timestamps from text streamed output. Structured formats still include `timestamp`. |
 | `--logs-only` | Only show entries coming from the actor — suppress invocation markers and stream status messages/events. |
 
-These flags can be appended to any `agent invoke` command. For the invocation syntax itself (actor ID, function name, arguments), refer to the language-specific invocation skills.
+These flags can be appended to any `actor invoke` command. For the invocation syntax itself (actor ID, function name, arguments), refer to the language-specific invocation skills.
 
 ### Structured Streaming Output
 
@@ -61,7 +61,7 @@ Show only actor-emitted output:
 golem actor invoke ... --logs-only
 ```
 
-## `agent stream` — Live Stream an Actor's Output
+## `actor stream` — Live Stream an Actor's Output
 
 Connect to a running actor and live stream its stdout, stderr, and log channels via WebSocket. The stream reconnects automatically if the connection drops.
 

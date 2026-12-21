@@ -15,7 +15,7 @@ Actor invocations are processed sequentially — one at a time. When an invocati
 
 An idempotency key is a unique string assigned to an invocation. You can set one explicitly when triggering an invocation with `--idempotency-key`, or use `--idempotency-key -` to have Golem auto-generate one. The pending invocation count is visible in the actor's metadata (`golem actor get`).
 
-## `agent cancel-invocation` — Cancel a Queued Invocation
+## `actor cancel-invocation` — Cancel a Queued Invocation
 
 Cancels a pending invocation that has not started yet, identified by its idempotency key.
 

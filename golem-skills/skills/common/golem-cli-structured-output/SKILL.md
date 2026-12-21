@@ -12,9 +12,9 @@ Both `golem` and `golem-cli` can emit machine-readable structured output. Use th
 Use the global `--format` flag before the command:
 
 ```shell
-golem --format json agent list
+golem --format json actor list
 golem --format yaml component list
-golem --format toon agent stream <AGENT_ID>
+golem --format toon actor stream <AGENT_ID>
 ```
 
 For automation, prefer `--format json` unless you specifically need YAML or TOON.
@@ -93,8 +93,8 @@ Some commands emit a stream of documents:
 
 | Command | `$type` | Shape |
 |---------|---------|-------|
-| `agent stream` | `agent.stream` | One document per stream event |
-| `agent oplog` | `agent.oplog` | One document per oplog entry |
+| `actor stream` | `agent.stream` | One document per stream event |
+| `actor oplog` | `agent.oplog` | One document per oplog entry |
 
 For compact `--format json`, each streamed document is emitted as one JSON line. Parse stdout line by line. For `pretty-json`, YAML, and TOON, parse stdout as a sequence or framed stream, not as one JSON object or array.
 
@@ -122,7 +122,7 @@ Parse stdout by splitting on exact `@toon` and `@end` marker lines.
 
 ## Text-Only Interactive Output
 
-Some interactive terminal modes are text-only. For example, `agent list --refresh` continuously redraws the terminal and cannot be combined with structured formats such as `--format json`, `--format yaml`, or `--format toon`.
+Some interactive terminal modes are text-only. For example, `actor list --refresh` continuously redraws the terminal and cannot be combined with structured formats such as `--format json`, `--format yaml`, or `--format toon`.
 
 ## Practical Parsing Guidance
 

@@ -133,7 +133,7 @@ These shortcuts work with any command:
 
 ```shell
 golem -C component list       # List components on Golem Cloud
-golem -C agent list           # List agents on Golem Cloud
+golem -C actor list           # List agents on Golem Cloud
 golem -L deploy               # Deploy to local server
 ```
 
@@ -151,7 +151,7 @@ golem -C account get
 golem -C deploy
 
 # 3. Interact with your cloud actors
-golem -C agent list
+golem -C actor list
 ```
 
 ## Related Skills

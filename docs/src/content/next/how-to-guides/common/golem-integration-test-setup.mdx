@@ -219,7 +219,7 @@ For faster iteration during test development, reuse the same server process acro
 
 Inside the test code, invoke actors either via the CLI or by calling the HTTP / MCP endpoints directly:
 
-- **Management / invocation API** — `http://127.0.0.1:<routerPort>` (also where `golem -E test agent invoke ...` connects when it inherits `GOLEM_BUILTIN_LOCAL_URL`).
+- **Management / invocation API** — `http://127.0.0.1:<routerPort>` (also where `golem -E test actor invoke ...` connects when it inherits `GOLEM_BUILTIN_LOCAL_URL`).
 - **HTTP API endpoints** — `http://<deployment-subdomain>.localhost:<customRequestPort>/<your-route>`, for example `http://test-api.localhost:<customRequestPort>/<your-route>`.
 - **MCP** — `http://<deployment-subdomain>.localhost:<mcpPort>/mcp`, for example `http://test-mcp.localhost:<mcpPort>/mcp`.
 

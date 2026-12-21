@@ -688,6 +688,7 @@ type ReplCliCommand = {
   about: string;
   args: CliArgMetadata[];
   flagArgs: Map<string, CliArgMetadata>;
+  hiddenFlagArgs: Map<string, CliArgMetadata>;
   positionalArgs: CliArgMetadata[];
 };
 
@@ -713,7 +714,9 @@ export function collectReplCliCommands(root: CliCommandMetadata): ReplCliCommand
       ),
     ];
     const about = command.about ?? command.longAbout ?? command.name;
-    const { globalFlagArgs, flagArgs, positionalArgs } = partitionArgs(command.args);
+    const { globalFlagArgs, flagArgs, hiddenFlagArgs, positionalArgs } = partitionArgs(
+      command.args,
+    );
 
     flagArgs.set('--help', {
       action: '',
@@ -724,6 +727,7 @@ export function collectReplCliCommands(root: CliCommandMetadata): ReplCliCommand
       isPositional: false,
       isRequired: false,
       long: [],
+      hiddenLong: [],
       possibleValues: [],
       short: [],
       takesValue: false,
@@ -748,6 +752,7 @@ export function collectReplCliCommands(root: CliCommandMetadata): ReplCliCommand
         about,
         args: command.args,
         flagArgs,
+        hiddenFlagArgs,
         positionalArgs,
       });
     } else {
@@ -768,10 +773,12 @@ export function collectReplCliCommands(root: CliCommandMetadata): ReplCliCommand
 function partitionArgs(args: CliArgMetadata[]): {
   globalFlagArgs: Map<string, CliArgMetadata>;
   flagArgs: Map<string, CliArgMetadata>;
+  hiddenFlagArgs: Map<string, CliArgMetadata>;
   positionalArgs: CliArgMetadata[];
 } {
   const globalFlagArgs = new Map<string, CliArgMetadata>();
   const flagArgs = new Map<string, CliArgMetadata>();
+  const hiddenFlagArgs = new Map<string, CliArgMetadata>();
 
   const positionalArgs = args
     .filter((arg) => arg.isPositional)
@@ -780,6 +787,9 @@ function partitionArgs(args: CliArgMetadata[]): {
   for (const arg of args) {
     if (arg.isPositional) continue;
 
+    for (const long of arg.hiddenLong) {
+      hiddenFlagArgs.set(`--${long}`, arg);
+    }
     if (arg.long.length > 0) {
       for (const long of arg.long) {
         flagArgs.set(`--${long}`, arg);
@@ -797,7 +807,7 @@ function partitionArgs(args: CliArgMetadata[]): {
     }
   }
 
-  return { globalFlagArgs, flagArgs, positionalArgs };
+  return { globalFlagArgs, flagArgs, hiddenFlagArgs, positionalArgs };
 }
 
 function parseArgs(command: ReplCliCommand, tokens: string[]) {
@@ -817,7 +827,7 @@ function parseArgs(command: ReplCliCommand, tokens: string[]) {
       break;
     }
 
-    const flagArg = command.flagArgs.get(token);
+    const flagArg = command.flagArgs.get(token) ?? command.hiddenFlagArgs.get(token);
     if (flagArg) {
       usedArgIds.add(flagArg.id);
       if (flagArg.takesValue) {

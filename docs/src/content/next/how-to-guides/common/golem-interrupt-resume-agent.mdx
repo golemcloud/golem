@@ -4,7 +4,7 @@ Both `golem` and `golem-cli` can be used — all commands below work with either
 
 The `<AGENT_ID>` format depends on the actor's language — refer to the language-specific invocation skills for the exact syntax.
 
-## `agent interrupt` — Pause an Actor
+## `actor interrupt` — Pause an Actor
 
 Interrupts a running actor, stopping its execution. A durable actor preserves its state and transitions to `Interrupted`. This is not a maintenance lock: a new invocation can start an interrupted durable actor without an explicit resume. Stop incoming invocations separately if the actor must remain interrupted.
 
@@ -32,7 +32,7 @@ Interrupt an actor in a specific environment:
 golem actor interrupt 'my-env/CounterAgent("my-counter")'
 ```
 
-## `agent resume` — Resume an Interrupted Actor
+## `actor resume` — Resume an Interrupted Actor
 
 Resumes a durable actor that was previously interrupted, continuing its persisted execution. Explicit resume fails for ephemeral actors. After resume, the status depends on the work: it can be `Running`, `Idle`, or `Suspended`.
 

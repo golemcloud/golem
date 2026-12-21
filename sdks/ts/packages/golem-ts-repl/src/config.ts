@@ -78,6 +78,7 @@ export type CliArgMetadata = {
   isHidden: boolean;
   index?: number | null;
   long: string[];
+  hiddenLong: string[];
   short: string[];
   defaultValues: string[];
   takesValue: boolean;

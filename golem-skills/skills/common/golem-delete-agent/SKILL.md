@@ -9,7 +9,7 @@ Both `golem` and `golem-cli` can be used — all commands below work with either
 
 The `<AGENT_ID>` format depends on the actor's language — refer to the language-specific invocation skills for the exact syntax.
 
-## `agent delete` — Delete an Actor Instance
+## `actor delete` — Delete an Actor Instance
 
 Permanently removes an actor instance and all its associated state (oplog, memory, etc.).
 

@@ -9,7 +9,7 @@ Both `golem` and `golem-cli` can be used — all commands below work with either
 
 The `<AGENT_ID>` format depends on the actor's language — refer to the language-specific invocation skills for the exact syntax.
 
-## `agent revert` — Undo Operations
+## `actor revert` — Undo Operations
 
 Reverts an actor by undoing its last recorded operations. Useful for recovering from errors or unwanted state changes.
 
@@ -31,7 +31,7 @@ Revert the last invocation:
 golem actor revert <AGENT_ID> --number-of-invocations 1 --yes
 ```
 
-Revert to a specific oplog index (use `agent oplog` to find the index):
+Revert to a specific oplog index (use `actor oplog` to find the index):
 ```shell
 golem actor revert <AGENT_ID> --last-oplog-index 42 --yes
 ```

@@ -141,6 +141,15 @@ impl CliCommandMetadata {
             .map(|value| value.to_string())
             .collect::<Vec<_>>();
 
+        let visible_long_aliases = arg.get_visible_aliases().unwrap_or_default();
+        let hidden_long = arg
+            .get_all_aliases()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|alias| !visible_long_aliases.contains(alias))
+            .map(|alias| alias.to_string())
+            .collect();
+
         CliArgMetadata {
             id: arg.get_id().to_string(),
             help: arg.get_help().map(|s| s.to_string()),
@@ -163,6 +172,7 @@ impl CliCommandMetadata {
             is_hidden: arg.is_hide_set(),
             index: arg.get_index(),
             long,
+            hidden_long,
             short,
             default_values: arg
                 .get_default_values()
@@ -204,6 +214,7 @@ pub struct CliArgMetadata {
     pub is_hidden: bool,
     pub index: Option<usize>,
     pub long: Vec<String>,
+    pub hidden_long: Vec<String>,
     pub short: Vec<String>,
     pub default_values: Vec<String>,
     pub takes_value: bool,

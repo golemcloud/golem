@@ -9,7 +9,7 @@ Both `golem` and `golem-cli` can be used — all commands below work with either
 
 The `<AGENT_ID>` format depends on the actor's language — refer to the language-specific invocation skills for the exact syntax.
 
-## `agent files` — List Files in an Actor's Directory
+## `actor files` — List Files in an Actor's Directory
 
 ```shell
 golem actor files <AGENT_ID> [PATH]
@@ -41,7 +41,7 @@ Get output as JSON:
 golem actor files 'CounterAgent("c1")' --format json
 ```
 
-## `agent file-contents` — Download a File from an Actor
+## `actor file-contents` — Download a File from an Actor
 
 ```shell
 golem actor file-contents <AGENT_ID> <PATH> [--output <LOCAL_FILE|->]
@@ -77,7 +77,7 @@ golem actor file-contents 'CounterAgent("c1")' /data/log.txt --output -
 
 Get machine-readable metadata about the saved file:
 ```shell
-golem --format json agent file-contents 'CounterAgent("c1")' /data/log.txt --output ./downloads/counter.log
+golem --format json actor file-contents 'CounterAgent("c1")' /data/log.txt --output ./downloads/counter.log
 ```
 
 Structured output uses `$type: "agent.file-contents"` and reports fields such as `saved`, `outputPath`, and `bytes`. The file bytes are written to the host file, not embedded in the structured output document.

@@ -103,4 +103,42 @@ describe('CLI command aliases', () => {
       replServer.close();
     }
   });
+
+  it('parses hidden flag aliases without offering them as completions', async () => {
+    const deploy: CliCommandMetadata = {
+      ...command(['deploy']),
+      args: [
+        {
+          id: 'update_agents',
+          valueNames: ['UPDATE_MODE'],
+          valueHint: 'Unknown',
+          possibleValues: [
+            { name: 'automatic', hidden: false, aliases: [] },
+            { name: 'manual', hidden: false, aliases: [] },
+          ],
+          action: 'Set',
+          isPositional: false,
+          isRequired: false,
+          isGlobal: false,
+          isHidden: false,
+          long: ['update-actors'],
+          hiddenLong: ['update-agents'],
+          short: ['u'],
+          defaultValues: [],
+          takesValue: true,
+        },
+      ],
+    };
+    const interop = new CliReplInterop({
+      binary: 'golem',
+      appMainDir: '.',
+      clientConfig: { environment: 'local' } as any,
+      commandMetadata: command([], [], [deploy]),
+    });
+
+    expect(await interop.complete('.deploy --update-agents a')).toEqual([['automatic'], 'a']);
+    expect(await interop.complete('.deploy --update-actors a')).toEqual([['automatic'], 'a']);
+    const [flags] = (await interop.complete('.deploy --update'))!;
+    expect(flags).toEqual(['--update-actors']);
+  });
 });

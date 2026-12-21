@@ -3610,6 +3610,47 @@ mod test {
                 assert!(!line.starts_with(old), "{line}");
             }
         }
+
+        fn assert_examples_use_new_spellings(path: &mut Vec<String>, command: &Command) {
+            path.push(command.get_name().to_string());
+            let help = command.clone().render_long_help().to_string();
+            for line in help.lines().map(str::trim_start) {
+                if line.starts_with("golem-cli ") {
+                    assert!(
+                        !line.split_whitespace().any(|token| matches!(
+                            token,
+                            "agent" | "agent-type" | "tool" | "update-agents" | "redeploy-agents"
+                        )),
+                        "{}: {line}",
+                        path.join(" ")
+                    );
+                }
+            }
+            for subcommand in command.get_subcommands() {
+                assert_examples_use_new_spellings(path, subcommand);
+            }
+            path.pop();
+        }
+        assert_examples_use_new_spellings(&mut vec![], &GolemCliCommand::command());
+
+        let metadata = GolemCliCommand::collect_metadata_for_repl();
+        let actor = metadata
+            .subcommands
+            .iter()
+            .find(|command| command.name == "actor")
+            .unwrap();
+        assert_eq!(actor.hidden_aliases, vec!["agent".to_string()]);
+        let update_actors = metadata
+            .subcommands
+            .iter()
+            .find(|command| command.name == "deploy")
+            .unwrap()
+            .args
+            .iter()
+            .find(|arg| arg.id == "update_agents")
+            .unwrap();
+        assert_eq!(update_actors.long, vec!["update-actors".to_string()]);
+        assert_eq!(update_actors.hidden_long, vec!["update-agents".to_string()]);
     }
 
     #[test]
