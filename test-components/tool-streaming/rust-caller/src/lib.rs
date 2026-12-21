@@ -33,6 +33,7 @@ use std::io::{Read, Write};
 use streaming_tool_guest_client::{StreamSummary, StreamingClient, StreamingRunError};
 use typed_output_stream_tool_guest_client::TypedOutputStreamClient;
 
+mod call_tree;
 mod wallet_recovery;
 
 #[allow(dead_code)]
@@ -138,6 +139,14 @@ fn initialize_component_baseline_clock() {
         // agent constructor.
         std::hint::black_box(std::time::Instant::now());
     }
+}
+
+/// What one `bash run` call wrote to each stream, and its exit code.
+#[derive(Debug, Clone, IntoSchema, FromSchema, IntoWire, FromWire, WireSchema)]
+pub struct BashOutput {
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub exit_code: u8,
 }
 
 #[derive(Debug, Clone, IntoSchema, FromSchema, IntoWire, FromWire, WireSchema)]
@@ -963,6 +972,7 @@ pub trait ToolStreamingCaller {
     async fn single_store_http_atomic_probe(&self);
     async fn principal_context(&self, context: InvocationContext) -> Vec<String>;
     async fn run_bash(&self, script: String) -> String;
+    async fn run_bash_live(&self, script: String) -> BashOutput;
     async fn matrix_core_observation(&self) -> MatrixObservation;
 }
 
@@ -5803,58 +5813,22 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
     }
 
     async fn run_bash(&self, script: String) -> String {
-        let input = TypedSchemaValue::new(
-            SchemaGraph::anonymous(SchemaType::record(
-                // The canonical input of `bash run`: the positional script, then the options.
-                [
-                    ("script", SchemaType::string()),
-                    ("cwd", SchemaType::string()),
-                    ("timeout", SchemaType::u32()),
-                ]
-                .into_iter()
-                .map(|(name, body)| golem_rust::schema::NamedFieldType {
-                    name: name.to_string(),
-                    body,
-                    metadata: Default::default(),
-                })
-                .collect(),
-            )),
-            SchemaValue::Record {
-                fields: vec![
-                    SchemaValue::String(script),
-                    SchemaValue::String(String::new()),
-                    SchemaValue::U32(60),
-                ],
-            },
-        );
-        let result = ToolRpc::create("bash")
-            .expect("bash tool RPC creation failed")
-            .invoke_and_await(
-                vec!["run".to_string()],
-                golem_rust::encode_typed_schema_value(&input).expect("encode bash wire input"),
-                None,
-                None,
-                None,
-            )
-            .await
-            .expect("bash result");
-        let value =
-            decode_typed_schema_value_owned(result.result.expect("bash returns its output"))
-                .expect("decode bash output");
-        let SchemaValue::Record { fields } = value.value() else {
-            panic!("bash returns a record")
-        };
-        let [
-            SchemaValue::String(stdout),
-            SchemaValue::String(stderr),
-            SchemaValue::U8(0),
-            _,
-        ] = fields.as_slice()
-        else {
-            panic!("bash failed: {fields:?}")
-        };
+        let output = run_bash_script(script, |_, _| {}).await;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.exit_code, 0, "bash failed: {stderr}");
         assert!(stderr.is_empty(), "bash wrote to stderr: {stderr}");
-        stdout.clone()
+        String::from_utf8(output.stdout).expect("bash stdout is UTF-8")
+    }
+
+    async fn run_bash_live(&self, script: String) -> BashOutput {
+        // Each chunk that arrives shows what both streams have given so far, so that a test sees
+        // the output arrive while the script runs.
+        run_bash_script(script, |stdout, stderr| {
+            if !stdout.is_empty() && !stderr.is_empty() {
+                println!("bash so far: stdout={stdout:?} stderr={stderr:?}");
+            }
+        })
+        .await
     }
 
     async fn matrix_core_observation(&self) -> MatrixObservation {
@@ -5902,6 +5876,82 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
             error_reason: rejection.reason,
             error_retryable: rejection.retryable,
         }
+    }
+}
+
+/// Runs `script` with `bash run`, reading its stdout and stderr while it runs. After each chunk,
+/// `arrived` gets what stdout and stderr have given so far.
+async fn run_bash_script(script: String, arrived: impl Fn(&[u8], &[u8])) -> BashOutput {
+    let input = TypedSchemaValue::new(
+        SchemaGraph::anonymous(SchemaType::record(
+            // The canonical input of `bash run`: the positional script, then the options.
+            [
+                ("script", SchemaType::string()),
+                ("cwd", SchemaType::string()),
+                ("timeout", SchemaType::u32()),
+            ]
+            .into_iter()
+            .map(|(name, body)| golem_rust::schema::NamedFieldType {
+                name: name.to_string(),
+                body,
+                metadata: Default::default(),
+            })
+            .collect(),
+        )),
+        SchemaValue::Record {
+            fields: vec![
+                SchemaValue::String(script),
+                SchemaValue::String(String::new()),
+                SchemaValue::U32(60),
+            ],
+        },
+    );
+    // Bash streams the script's stdout and stderr, so both are read while the call runs.
+    let (stdout_target, mut stdout) = tool_host::create_output();
+    let (stderr_target, mut stderr) = tool_host::create_output();
+    let rpc = ToolRpc::create("bash").expect("bash tool RPC creation failed");
+    let run = rpc.invoke_and_await(
+        vec!["run".to_string()],
+        golem_rust::encode_typed_schema_value(&input).expect("encode bash wire input"),
+        None,
+        Some(stdout_target),
+        Some(stderr_target),
+    );
+    let streams = [
+        std::cell::RefCell::new(Vec::new()),
+        std::cell::RefCell::new(Vec::new()),
+    ];
+    let read_stdout = async {
+        while let Some(item) = stdout.next().await {
+            streams[0]
+                .borrow_mut()
+                .extend(item.expect("bash stdout failed"));
+            arrived(&streams[0].borrow(), &streams[1].borrow());
+        }
+    };
+    let read_stderr = async {
+        while let Some(item) = stderr.next().await {
+            streams[1]
+                .borrow_mut()
+                .extend(item.expect("bash stderr failed"));
+            arrived(&streams[0].borrow(), &streams[1].borrow());
+        }
+    };
+    let (result, (), ()) = (run, read_stdout, read_stderr).join().await;
+    let result = result.expect("bash result");
+    let value = decode_typed_schema_value_owned(result.result.expect("bash returns its result"))
+        .expect("decode bash result");
+    let SchemaValue::Record { fields } = value.value() else {
+        panic!("bash returns a record")
+    };
+    let [SchemaValue::U8(exit_code), _] = fields.as_slice() else {
+        panic!("bash returns its exit code and directory: {fields:?}")
+    };
+    let [stdout, stderr] = streams.map(std::cell::RefCell::into_inner);
+    BashOutput {
+        stdout,
+        stderr,
+        exit_code: *exit_code,
     }
 }
 

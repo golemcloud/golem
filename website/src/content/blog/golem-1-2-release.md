@@ -1,5 +1,6 @@
 ---
 title: "Golem 1.2 Release"
+description: "Explore Golem Desktop and the updated CLI in Golem 1.2, released during KubeCon in London."
 date: "2025-04-03"
 author: "John A. De Goes"
 tags: ["Product Updates", "Announcements"]

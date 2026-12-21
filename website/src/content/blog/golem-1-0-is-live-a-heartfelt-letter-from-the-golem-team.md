@@ -1,5 +1,6 @@
 ---
 title: "Golem 1.0 is Live: A Heartfelt Letter from The Golem Team"
+description: "The Golem team looks back at the first experiments in the Scottish Highlands and explains what shipped in version 1.0."
 date: "2024-08-23"
 author: "Golem Cloud"
 tags: ["Product Updates", "Durable Computing", "WebAssembly", "Open Source", "Serverless"]

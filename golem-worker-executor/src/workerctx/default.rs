@@ -49,9 +49,10 @@ use crate::services::worker_proxy::WorkerProxy;
 use crate::services::{HasAll, NoAdditionalDeps, worker_enumeration};
 use crate::worker::{InvocationFailureDecision, Worker};
 use crate::workerctx::{
-    CallCountManagement, EntityInvocationManagement, ExternalOperations, FuelManagement,
-    InvocationContextManagement, InvocationHooks, InvocationManagement, PreparedInstance,
-    ResultRecordedAt, StatusManagement, UpdateManagement, WorkerCtx, WorkerFilesystemContext,
+    CallCountManagement, EntityCallIdentity, EntityInvocationManagement, ExternalOperations,
+    FuelManagement, InvocationContextManagement, InvocationHooks, InvocationManagement,
+    PreparedInstance, ResultRecordedAt, StatusManagement, UpdateManagement, WorkerCtx,
+    WorkerFilesystemContext,
 };
 use anyhow::Error;
 use async_trait::async_trait;
@@ -1195,7 +1196,7 @@ impl WorkerCtx for Context {
         self.durable_ctx.executable_component_metadata()
     }
 
-    fn component_metadata(&self) -> &Component {
+    fn component_metadata(&self) -> Option<&Component> {
         self.durable_ctx.component_metadata()
     }
 
@@ -1235,7 +1236,7 @@ impl WorkerCtx for Context {
 impl EntityInvocationManagement for Context {
     fn set_entity_invocation_scope(
         &mut self,
-        scope: Option<EntityInvocationScope>,
+        scope: Option<(EntityInvocationScope, EntityCallIdentity)>,
     ) -> Result<(), WorkerExecutorError> {
         self.durable_ctx.set_entity_invocation_scope(scope)
     }

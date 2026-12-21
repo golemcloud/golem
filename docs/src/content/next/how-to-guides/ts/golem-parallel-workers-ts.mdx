@@ -271,6 +271,6 @@ RegionWorker.methods.runReport)`. Dropping a handle does not stop the child.
 
 - **No threads**: Golem is single-threaded per agent — parallelism is achieved by distributing across agent instances
 - **Durability**: All RPC calls, promises, and fork operations are durably recorded — work survives crashes
-- **Deadlock avoidance**: Never have two agents awaiting each other synchronously — use `.trigger()` to break cycles
+- **Call cycles**: Two agents awaiting each other get a `reentrant-call` RPC error for the call back — use `.trigger()` for it
 - **Identity**: These examples create new durable agents without a key with `create(...)`. Retain `await client.agentId()` to address one later with `getById`. If using `upsert(id)` instead, namespace the id records by coordinator and job to avoid sharing children unintentionally.
 - **Cleanup**: Durable children and forks persist after the coordinator finishes. Delete only instances the coordinator owns and no caller still needs; never delete shared workers merely because one job finished.

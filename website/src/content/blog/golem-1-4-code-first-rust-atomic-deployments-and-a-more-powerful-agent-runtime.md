@@ -1,5 +1,6 @@
 ---
 title: "Golem 1.4: Code-First Rust, Atomic Deployments, and a More Powerful Agent Runtime"
+description: "Define components in Rust, separate interfaces from implementations and deploy related changes together with Golem 1.4."
 date: "2025-12-22"
 author: "John A. De Goes"
 tags: ["Product Updates"]

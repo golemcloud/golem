@@ -1,9 +1,9 @@
-# Adding HTTP Endpoints to a Rust Golem Agent
+# Adding HTTP Endpoints to a Rust Golem Actor
 
 ## Overview
 
-Golem agents can be exposed over HTTP using code-first route definitions. This involves:
-1. Adding a `mount` parameter to `#[agent_definition]`
+Golem actors can be exposed over HTTP using code-first route definitions. This involves:
+1. Adding a `mount` parameter to `#[actor_definition]`
 2. Annotating trait methods with `#[endpoint(...)]`
 3. Adding an `httpApi` deployment section to `golem.yaml` (See the [`golem-configure-api-domain`](/v1.6/how-to-guides/common/golem-configure-api-domain) guide)
 
@@ -11,26 +11,26 @@ Golem agents can be exposed over HTTP using code-first route definitions. This i
 | Guide | Description |
 |---|---|
 | [`golem-http-params-rust`](/v1.6/how-to-guides/rust/golem-http-params-rust) | Path/query/header variable mapping, body mapping, supported types, response mapping |
-| [`golem-make-http-request-rust`](/v1.6/how-to-guides/rust/golem-make-http-request-rust) | Making outgoing HTTP requests from agent code, especially when calling other Golem agent endpoints (required for correct JSON body formatting) |
+| [`golem-make-http-request-rust`](/v1.6/how-to-guides/rust/golem-make-http-request-rust) | Making outgoing HTTP requests from actor code, especially when calling other Golem actor endpoints (required for correct JSON body formatting) |
 | [`golem-add-http-auth-rust`](/v1.6/how-to-guides/rust/golem-add-http-auth-rust) | Enabling authentication |
 | [`golem-add-cors-rust`](/v1.6/how-to-guides/rust/golem-add-cors-rust) | Configuring CORS allowed origins |
 | [`golem-configure-api-domain`](/v1.6/how-to-guides/common/golem-configure-api-domain) | Setting up `httpApi` in `golem.yaml`, security schemes, domain deployments, and `subdomain` versus `domain` choices |
 
 ## Steps
 
-1. Add `mount = "/path/{param}"` to `#[agent_definition(...)]`
+1. Add `mount = "/path/{param}"` to `#[actor_definition(...)]`
 2. Add `#[endpoint(get = "/...")]` (or `post`, `put`, `delete`) to trait methods
 3. Add `httpApi` deployment to `golem.yaml` (see [`golem-configure-api-domain`](/v1.6/how-to-guides/common/golem-configure-api-domain) guide)
 4. Build and deploy
 
 ## Mount Path
 
-The `mount` parameter on `#[agent_definition]` defines the base HTTP path. Path variables in `{braces}` map to constructor parameters:
+The `mount` parameter on `#[actor_definition]` defines the base HTTP path. Path variables in `{braces}` map to constructor parameters:
 
 ```rust
-use golem_rust::{agent_definition, agent_implementation, endpoint};
+use golem_rust::{actor_definition, actor_implementation, endpoint};
 
-#[agent_definition(mount = "/api/tasks/{task_name}")]
+#[actor_definition(mount = "/api/tasks/{task_name}")]
 pub trait TaskAgent {
     fn new(task_name: String) -> Self;
 
@@ -64,7 +64,7 @@ fn delete_item(&mut self, id: String);
 
 Endpoint paths are relative to the mount path. A method can have multiple `#[endpoint(...)]` attributes to expose it under different routes.
 
-For details on how path variables, query parameters, headers, and request bodies map to method parameters, See the [`golem-http-params-rust`](/v1.6/how-to-guides/rust/golem-http-params-rust) guide.
+For details on how path variables, query parameters, headers, and request bodies map to method parameters, see the [`golem-http-params-rust`](/v1.6/how-to-guides/rust/golem-http-params-rust) guide.
 
 ## Durable Stream Route Customization
 
@@ -97,15 +97,15 @@ fn events(&mut self, input: AgentStream<u8>) -> AgentStream<u8>;
 - The live-reader limit is 1 through 16 and applies to long-poll and SSE. The append limit must be positive and cannot be set when external writes are disabled. A route-local limit rejection is `429` with `Retry-After: 1`.
 - Limits are maintained per route and worker-service node, not as a cluster-wide quota.
 
-## Phantom Agents
+## Phantom Actors
 
-Set `phantom_agent = true` to create a new agent instance for each HTTP request, enabling fully parallel processing:
+Set `phantom_agent = true` to create a new actor instance for each HTTP request, enabling fully parallel processing:
 
 ```rust
-#[agent_definition(mount = "/gateway/{name}", phantom_agent = true)]
+#[actor_definition(mount = "/gateway/{name}", phantom_agent = true)]
 pub trait GatewayAgent {
     fn new(name: String) -> Self;
-    // Each HTTP request gets its own agent instance
+    // Each HTTP request gets its own actor instance
 }
 ```
 
@@ -162,7 +162,7 @@ fn download(&self, id: String) -> Result<Option<UnstructuredBinary<String>>, Err
 ## Complete Example
 
 ```rust
-use golem_rust::{agent_definition, agent_implementation, endpoint, Schema};
+use golem_rust::{actor_definition, actor_implementation, endpoint, Schema};
 
 #[derive(Clone, Schema)]
 pub struct Task {
@@ -176,7 +176,7 @@ pub struct ErrorResponse {
     pub error: String,
 }
 
-#[agent_definition(mount = "/task-agents/{name}")]
+#[actor_definition(mount = "/task-agents/{name}")]
 pub trait TaskAgent {
     fn new(name: String) -> Self;
 
@@ -198,7 +198,7 @@ struct TaskAgentImpl {
     tasks: Vec<Task>,
 }
 
-#[agent_implementation]
+#[actor_implementation]
 impl TaskAgent for TaskAgentImpl {
     fn new(name: String) -> Self {
         Self { name, tasks: vec![] }
@@ -246,7 +246,7 @@ httpApi:
 
 ## Key Constraints
 
-- A `mount` path is required on `#[agent_definition]` before any `#[endpoint]` attributes can be used
+- A `mount` path is required on `#[actor_definition]` before any `#[endpoint]` attributes can be used
 - All constructor parameters must be provided via mount path variables
 - Path/query/header variable names must exactly match method parameter names
 - Catch-all path variables `{*name}` can only appear as the last path segment

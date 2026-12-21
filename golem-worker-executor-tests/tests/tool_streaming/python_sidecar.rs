@@ -233,6 +233,7 @@ async fn exercise_python_session(
                     fresh_owner: false,
                     expected_deployment_revision: None,
                     env_overlay: Default::default(),
+                    admitted_activation: None,
                 }),
                 request_key: Some(
                     InvocationRequestKey::external(executor.idempotency_scope(), Some(&key)).into(),

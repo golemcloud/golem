@@ -73,7 +73,7 @@ func TestWitTagSwitchesCoverEveryCase(t *testing.T) {
 		// client.go agentErrorToGo.
 		{"golem_agent_common", "AgentError", "client.go agentErrorToGo", 5},
 		// rpc.go rpcErrorToGo.
-		{"golem_agent_host", "RpcError", "rpc.go rpcErrorToGo", 8},
+		{"golem_agent_host", "RpcError", "rpc.go rpcErrorToGo", 9},
 		// invocation_handle.go invocationStatusFromWit.
 		{"golem_agent_host", "InvocationStatus", "invocation_handle.go invocationStatusFromWit", 10},
 		// caller.go principalFromWit: an unknown principal must never pass as anonymous.
@@ -83,9 +83,9 @@ func TestWitTagSwitchesCoverEveryCase(t *testing.T) {
 		// promise.go webhookErrorToGo.
 		{"golem_agent_host", "WebhookError", "promise.go webhookErrorToGo", 2},
 		// oplog/oplog_wasm.go readErrorFromWit.
-		{"golem_api_oplog", "OplogReadError", "oplog readErrorFromWit", 2},
+		{"golem_api_oplog", "OplogReadError", "oplog readErrorFromWit", 3},
 		// websocket/websocket.go wsError.
-		{"golem_websocket_client", "Error", "websocket wsError", 7},
+		{"golem_websocket_client", "Error", "websocket wsError", 8},
 		// durablestreams/reader.go errorFromWire converts the kind by position.
 		{"golem_agent_durable_streams", "DurableStreamErrorKind", "durablestreams ErrorKind", 14},
 		// rdbms/postgres: pgError; tagName, and decodeFlat with decodeLazy.

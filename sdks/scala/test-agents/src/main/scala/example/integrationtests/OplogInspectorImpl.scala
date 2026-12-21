@@ -118,7 +118,7 @@ final class OplogInspectorImpl(@unused private val name: String) extends OplogIn
       case OplogApi.OplogEntry.Error(p)   =>
         s"ERROR @ $ts kind=${p.kind} '${p.error}' retryFrom=${p.retryFrom}"
       case OplogApi.OplogEntry.RecoverySucceeded(t)      => s"RECOVERY_SUCCEEDED @ ${t.seconds}s"
-      case OplogApi.OplogEntry.Interrupted(t)            => s"INTERRUPTED @ ${t.seconds}s"
+      case OplogApi.OplogEntry.Interrupted(_)            => s"INTERRUPTED @ $ts"
       case OplogApi.OplogEntry.Exited(t)                 => s"EXITED @ ${t.seconds}s"
       case OplogApi.OplogEntry.SetRetryPolicy(p)         => s"SET_RETRY_POLICY @ $ts name=${p.name}"
       case OplogApi.OplogEntry.RemoveRetryPolicy(p)      => s"REMOVE_RETRY_POLICY @ $ts name=${p.name}"
@@ -162,7 +162,9 @@ final class OplogInspectorImpl(@unused private val name: String) extends OplogIn
         }
         s"LOG @ $ts [$level] ${p.context}: ${p.message}"
       case OplogApi.OplogEntry.Restart(t)                      => s"RESTART @ ${t.seconds}s"
-      case OplogApi.OplogEntry.Resumed(t)                      => s"RESUMED @ ${t.seconds}s"
+      case OplogApi.OplogEntry.Resumed(_)                      => s"RESUMED @ $ts"
+      case OplogApi.OplogEntry.ResumeRequested(_)              => s"RESUME_REQUESTED @ $ts"
+      case OplogApi.OplogEntry.SimulatedCrash(_)               => s"SIMULATED_CRASH @ $ts"
       case OplogApi.OplogEntry.ActivatePlugin(p)               => s"ACTIVATE_PLUGIN @ $ts ${p.plugin.name}@${p.plugin.version}"
       case OplogApi.OplogEntry.DeactivatePlugin(p)             => s"DEACTIVATE_PLUGIN @ $ts ${p.plugin.name}@${p.plugin.version}"
       case OplogApi.OplogEntry.Revert(p)                       => s"REVERT @ $ts range=[${p.start},${p.end}]"
@@ -174,8 +176,10 @@ final class OplogInspectorImpl(@unused private val name: String) extends OplogIn
       case OplogApi.OplogEntry.RolledBackRemoteTransaction(p)  => s"ROLLED_BACK_TX @ $ts begin=${p.beginIndex}"
       case OplogApi.OplogEntry.Snapshot(t, data, mime, fs)     =>
         s"SNAPSHOT @ ${t.seconds}s ${data.length}B mime=$mime fs=${fs.getOrElse("none")}"
-      case OplogApi.OplogEntry.SnapshotConfirmed(t, fs) => s"SNAPSHOT_CONFIRMED @ ${t.seconds}s fs=$fs"
-      case OplogApi.OplogEntry.SpanClosed(t, idx, sf)   =>
+      case OplogApi.OplogEntry.SnapshotConfirmed(t, fs)               => s"SNAPSHOT_CONFIRMED @ ${t.seconds}s fs=$fs"
+      case OplogApi.OplogEntry.PeriodicSnapshotRejections(t, indexes) =>
+        s"PERIODIC_SNAPSHOT_REJECTIONS @ ${t.seconds}s indexes=${indexes.mkString(",")}"
+      case OplogApi.OplogEntry.SpanClosed(t, idx, sf) =>
         s"SPAN_CLOSED @ ${t.seconds}s start=${idx.getOrElse("none")} span=${sf.spanId} outcome=${sf.outcome}"
       case OplogApi.OplogEntry.FilesystemOrderingPoint(t, anchor, point) =>
         s"FILESYSTEM_ORDERING_POINT @ ${t.seconds}s anchor=$anchor point=$point"

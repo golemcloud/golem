@@ -15,7 +15,10 @@
 use super::*;
 use crate::services::golem_config::ScanBudget;
 use crate::services::oplog::retention::{OplogReadBatch, OplogRetention};
-use golem_common::model::oplog::{OplogCursor, OplogScan, OplogScanAllowance};
+use golem_common::model::AgentId;
+use golem_common::model::oplog::{
+    OplogCursor, OplogRevisionScan, OplogScan, OplogScanAllowance, PublicOplogEntryRead,
+};
 use golem_service_base::error::worker_executor::StaleCursorReason;
 use std::collections::BTreeMap;
 use std::num::NonZeroU64;
@@ -42,6 +45,33 @@ trait ChunkBuilder: OwnerStartAccess {
     }
 }
 
+/// Selects the entries of an oplog read.
+#[derive(Clone, Copy)]
+enum EntryFilter<'a> {
+    /// The entries that match a search query.
+    Query(&'a CompiledQuery),
+    /// The recorded output of the agent: its `Log` entries.
+    Log,
+}
+
+impl EntryFilter<'_> {
+    /// Whether the read converts `entry` to its public form: a `Log` read skips every other entry
+    /// before it converts it.
+    fn reads(&self, entry: &OplogEntry) -> bool {
+        match self {
+            Self::Query(_) => true,
+            Self::Log => matches!(entry, OplogEntry::Log { .. }),
+        }
+    }
+
+    fn keeps(&self, entry: &PublicOplogEntry) -> bool {
+        match self {
+            Self::Query(query) => entry.matches(query),
+            Self::Log => true,
+        }
+    }
+}
+
 /// The chunk of a reader in the executor process, which gets every entry in full.
 struct InProcessChunk;
 
@@ -65,12 +95,18 @@ impl ChunkBuilder for InProcessChunk {
 
 /// The chunk of a guest, whose oplog grant check covers only the indexes of its batch. The
 /// attribution of an entry reads an owning `Start` outside the batch only after `access` allows
-/// it. The chunk does not read the expected request of a replay divergence outside its batch;
-/// [`unread_expected_requests`] names these divergences, and the caller reads their requests with
-/// [`read_expected_requests`] after the grant check covers them.
+/// it, and so does the public form of an entry for the entry that holds a result that it refers
+/// to. The attribution reads no `Start` below the retained start. The public form fails as
+/// expired at a referred entry below the retained start, without a grant check and without a read,
+/// also at index 1, which the oplog lets a reader read alone. The chunk does not read the expected
+/// request of a replay divergence outside its batch; [`unread_expected_requests`] names these
+/// divergences, and the caller reads their requests with [`read_expected_requests`] after the
+/// grant check covers them.
 struct GuestChunk<'a, A> {
     /// The indexes that the grant check of the batch covers.
     window: RangeInclusive<OplogIndex>,
+    agent_id: &'a AgentId,
+    retention: OplogRetention,
     access: &'a mut A,
 }
 
@@ -83,10 +119,19 @@ fn guest_window(start: OplogIndex, count: usize) -> RangeInclusive<OplogIndex> {
 }
 
 impl<'a, A: OwnerStartAccess> GuestChunk<'a, A> {
-    /// The chunk of a guest batch of `count` indexes from `start`.
-    fn new(start: OplogIndex, count: usize, access: &'a mut A) -> Self {
+    /// The chunk of a guest batch of `count` indexes from `start` in the oplog of `agent_id`,
+    /// which has `retention`.
+    fn new(
+        start: OplogIndex,
+        count: usize,
+        agent_id: &'a AgentId,
+        retention: OplogRetention,
+        access: &'a mut A,
+    ) -> Self {
         Self {
             window: guest_window(start, count),
+            agent_id,
+            retention,
             access,
         }
     }
@@ -94,6 +139,9 @@ impl<'a, A: OwnerStartAccess> GuestChunk<'a, A> {
 
 impl<A: OwnerStartAccess> OwnerStartAccess for GuestChunk<'_, A> {
     async fn check(&mut self, index: OplogIndex) -> Result<(), String> {
+        self.retention
+            .check_agent_from(self.agent_id, index)
+            .map_err(|error| WorkerExecutorError::from(error).to_string())?;
         if self.window.contains(&index) {
             Ok(())
         } else {
@@ -244,7 +292,7 @@ pub async fn get_public_oplog_chunk(
     owned_agent_id: &OwnedAgentId,
     agent_mode: AgentMode,
     retention: OplogRetention,
-    owner_component_id: ComponentId,
+    owner_component_id: impl Into<Option<ComponentId>>,
     owner_kind: OwnerKind,
     agent_type_name: Option<&AgentTypeName>,
     initial_component_revision: ComponentRevision,
@@ -252,6 +300,7 @@ pub async fn get_public_oplog_chunk(
     count: usize,
     claims: ClaimVisibility,
 ) -> Result<PublicOplogChunk, WorkerExecutorError> {
+    let owner_component_id = owner_component_id.into();
     let (chunk, _) = read_public_oplog_chunk(
         components,
         oplog_service,
@@ -283,7 +332,7 @@ pub async fn get_public_oplog_page(
     owned_agent_id: &OwnedAgentId,
     agent_mode: AgentMode,
     retention: OplogRetention,
-    owner_component_id: ComponentId,
+    owner_component_id: impl Into<Option<ComponentId>>,
     owner_kind: OwnerKind,
     agent_type_name: Option<&AgentTypeName>,
     initial_component_revision: ComponentRevision,
@@ -294,6 +343,7 @@ pub async fn get_public_oplog_page(
     PublicOplogChunk<golem_api_grpc::proto::golem::worker::OplogPageEntry>,
     WorkerExecutorError,
 > {
+    let owner_component_id = owner_component_id.into();
     let (chunk, _) = read_public_oplog_chunk(
         components,
         oplog_service,
@@ -316,21 +366,63 @@ pub async fn get_public_oplog_page(
 }
 
 /// Reads one oplog entry in full. `component_revision` is the revision to decode the entry with,
-/// as an oplog page reports it for an omitted entry; without it, the reader scans the oplog up to
-/// the entry to find the revision. The read serves the `Create` entry at index 1 also when it is
-/// below the retained start; any other entry below the start is expired.
+/// as an oplog page reports it for an omitted entry; without it, the reader scans the retained
+/// oplog up to the entry to find the revision, after it checked the index. The read serves the
+/// `Create` entry at index 1 also when it is below the retained start; any other entry below the
+/// start is expired.
 pub async fn get_public_oplog_entry(
     components: Arc<dyn ComponentService>,
     oplog_service: Arc<dyn OplogService>,
     owned_agent_id: &OwnedAgentId,
     agent_mode: AgentMode,
-    owner_component_id: ComponentId,
+    owner_component_id: impl Into<Option<ComponentId>>,
     owner_kind: OwnerKind,
     agent_type_name: Option<&AgentTypeName>,
     oplog_index: OplogIndex,
     component_revision: Option<ComponentRevision>,
     claims: ClaimVisibility,
 ) -> Result<PublicOplogEntryWithIndex, WorkerExecutorError> {
+    let read = read_public_oplog_entry_within(
+        components,
+        oplog_service,
+        owned_agent_id,
+        agent_mode,
+        owner_component_id,
+        owner_kind,
+        agent_type_name,
+        oplog_index,
+        component_revision,
+        None,
+        RangeScan::unlimited().limit,
+        claims,
+    )
+    .await?;
+    Ok(read
+        .entry
+        .expect("an unlimited scan finds the component revision"))
+}
+
+/// Reads one oplog entry in full, as [`get_public_oplog_entry`] does, but scans for the component
+/// revision of the entry only within `allowance`. Without `component_revision`, the scan continues
+/// from `resume`, a point that an earlier read of the same oplog gave, or else starts at the
+/// retained start. When the scan spends the allowance before it reaches the entry, the read
+/// returns no entry and the point where the scan stopped.
+#[allow(clippy::too_many_arguments)]
+pub async fn read_public_oplog_entry_within(
+    components: Arc<dyn ComponentService>,
+    oplog_service: Arc<dyn OplogService>,
+    owned_agent_id: &OwnedAgentId,
+    agent_mode: AgentMode,
+    owner_component_id: impl Into<Option<ComponentId>>,
+    owner_kind: OwnerKind,
+    agent_type_name: Option<&AgentTypeName>,
+    oplog_index: OplogIndex,
+    component_revision: Option<ComponentRevision>,
+    resume: Option<OplogRevisionScan>,
+    allowance: OplogScanAllowance,
+    claims: ClaimVisibility,
+) -> Result<PublicOplogEntryRead, WorkerExecutorError> {
+    let owner_component_id = owner_component_id.into();
     let last_index = oplog_service
         .get_last_index(owned_agent_id, agent_mode)
         .await?;
@@ -341,17 +433,29 @@ pub async fn get_public_oplog_entry(
     }
     let retention = oplog_service.retention(owned_agent_id, agent_mode).await?;
     retention.check_agent_read(&owned_agent_id.agent_id, oplog_index, 1)?;
-    let component_revision = match component_revision {
-        Some(component_revision) => component_revision,
+    let (component_revision, scan) = match component_revision {
+        Some(component_revision) => (component_revision, RangeScan::new(allowance).report(false)),
         None => {
-            find_component_revision_at(
+            match scan_component_revision_within(
                 oplog_service.clone(),
                 owned_agent_id,
                 agent_mode,
                 retention,
                 oplog_index,
+                resume,
+                allowance,
             )
             .await?
+            {
+                (RevisionScan::Found(revision), scan) => (revision, scan),
+                (RevisionScan::Stopped(stopped), scan) => {
+                    return Ok(PublicOplogEntryRead {
+                        entry: None,
+                        revision_scan: stopped,
+                        scan,
+                    });
+                }
+            }
         }
     };
     let (chunk, _) = read_public_oplog_range(
@@ -373,10 +477,18 @@ pub async fn get_public_oplog_entry(
         &mut None,
     )
     .await?;
-    chunk.entries.into_iter().next().ok_or_else(|| {
+    let entry = chunk.entries.into_iter().next().ok_or_else(|| {
         WorkerExecutorError::unknown(format!(
             "agent {owned_agent_id} has no oplog entry at index {oplog_index}"
         ))
+    })?;
+    Ok(PublicOplogEntryRead {
+        entry: Some(entry),
+        revision_scan: OplogRevisionScan {
+            next_oplog_index: oplog_index,
+            component_revision,
+        },
+        scan,
     })
 }
 
@@ -392,13 +504,13 @@ async fn read_public_oplog_chunk<B: ChunkBuilder>(
     owned_agent_id: &OwnedAgentId,
     agent_mode: AgentMode,
     retention: OplogRetention,
-    owner_component_id: ComponentId,
+    owner_component_id: Option<ComponentId>,
     owner_kind: OwnerKind,
     agent_type_name: Option<&AgentTypeName>,
     initial_component_revision: ComponentRevision,
     initial_oplog_index: OplogIndex,
     count: usize,
-    filter: Option<&Query>,
+    filter: Option<EntryFilter<'_>>,
     claims: ClaimVisibility,
     builder: &mut B,
     pinned_plugins: &mut Option<Vec<InstalledPlugin>>,
@@ -445,14 +557,14 @@ async fn read_public_oplog_range<B: ChunkBuilder>(
     owned_agent_id: &OwnedAgentId,
     agent_mode: AgentMode,
     retention: OplogRetention,
-    owner_component_id: ComponentId,
+    owner_component_id: Option<ComponentId>,
     owner_kind: OwnerKind,
     agent_type_name: Option<&AgentTypeName>,
     initial_component_revision: ComponentRevision,
     initial_oplog_index: OplogIndex,
     last_index: OplogIndex,
     range: Option<OplogReadBatch>,
-    filter: Option<&Query>,
+    filter: Option<EntryFilter<'_>>,
     claims: ClaimVisibility,
     builder: &mut B,
     pinned_plugins: &mut Option<Vec<InstalledPlugin>>,
@@ -476,10 +588,17 @@ async fn read_public_oplog_range<B: ChunkBuilder>(
         && raw_entries.values().any(|entry| {
             matches!(
                 entry,
-                OplogEntry::Create { .. } | OplogEntry::OplogProcessorCheckpoint { .. }
+                OplogEntry::Create { .. }
+                    | OplogEntry::OplogProcessorCheckpoint { .. }
+                    | OplogEntry::ActivatePlugin { .. }
+                    | OplogEntry::DeactivatePlugin { .. }
             )
         })
     {
+        builder
+            .check(OplogIndex::INITIAL)
+            .await
+            .map_err(WorkerExecutorError::permission_denied)?;
         let create;
         let entry = if let Some(entry) = raw_entries.get(&OplogIndex::INITIAL) {
             entry
@@ -529,39 +648,43 @@ async fn read_public_oplog_range<B: ChunkBuilder>(
             .specifies_component_revision()
             .unwrap_or(current_component_revision);
 
-        let attribution = attribution_resolver
-            .attribution_for_entry(index, &raw_entry, builder)
+        if filter.is_none_or(|filter| filter.reads(&raw_entry)) {
+            let owner = attribution_resolver
+                .owner_of_entry(index, &raw_entry, builder)
+                .await?;
+            let entry = PublicOplogEntry::from_enrichment_entry(
+                index,
+                raw_entry.into(),
+                oplog_service.clone(),
+                components.clone(),
+                owned_agent_id,
+                agent_mode,
+                owner_component_id,
+                owner_kind,
+                agent_type_name,
+                entry_component_revision,
+                claims,
+                pinned_plugins.as_deref(),
+                expected_request_window.as_ref(),
+                builder,
+            )
             .await?;
-        let entry = PublicOplogEntry::from_enrichment_entry(
-            index,
-            raw_entry.into(),
-            oplog_service.clone(),
-            components.clone(),
-            owned_agent_id,
-            agent_mode,
-            owner_component_id,
-            owner_kind,
-            agent_type_name,
-            entry_component_revision,
-            claims,
-            pinned_plugins.as_deref(),
-            expected_request_window.as_ref(),
-        )
-        .await?;
-        if filter.is_none_or(|query| entry.matches(query)) {
-            let entry = PublicOplogEntryWithIndex {
-                oplog_index: index,
-                attribution,
-                entry,
-            };
-            match builder
-                .admit(entry, entry_component_revision)
-                .map_err(WorkerExecutorError::unknown)?
-            {
-                Some(chunk_entry) => entries.push(chunk_entry),
-                None => {
-                    page_full = true;
-                    break;
+            let entry = owner.complete(entry);
+            if filter.is_none_or(|filter| filter.keeps(&entry)) {
+                let entry = PublicOplogEntryWithIndex {
+                    oplog_index: index,
+                    attribution: owner.attribution,
+                    entry,
+                };
+                match builder
+                    .admit(entry, entry_component_revision)
+                    .map_err(WorkerExecutorError::unknown)?
+                {
+                    Some(chunk_entry) => entries.push(chunk_entry),
+                    None => {
+                        page_full = true;
+                        break;
+                    }
                 }
             }
         }
@@ -598,7 +721,7 @@ pub(crate) async fn search_public_oplog(
     owned_agent_id: &OwnedAgentId,
     agent_mode: AgentMode,
     retention: OplogRetention,
-    owner_component_id: ComponentId,
+    owner_component_id: impl Into<Option<ComponentId>>,
     owner_kind: OwnerKind,
     agent_type_name: Option<&AgentTypeName>,
     initial_component_revision: ComponentRevision,
@@ -606,11 +729,12 @@ pub(crate) async fn search_public_oplog(
     initial_oplog_index: OplogIndex,
     last_oplog_index: Option<OplogIndex>,
     count: usize,
-    query: &Query,
+    query: &CompiledQuery,
     budget: ScanBudget,
     claims: ClaimVisibility,
     access: &mut impl OwnerStartAccess,
 ) -> Result<PublicOplogSearchResult, WorkerExecutorError> {
+    let owner_component_id = owner_component_id.into();
     search_public_oplog_with(
         component_service,
         oplog_service,
@@ -624,10 +748,16 @@ pub(crate) async fn search_public_oplog(
         initial_oplog_index,
         last_oplog_index,
         count,
-        query,
+        EntryFilter::Query(query),
         budget,
         claims,
-        GuestChunk::new(window_start, count, access),
+        GuestChunk::new(
+            window_start,
+            count,
+            &owned_agent_id.agent_id,
+            retention,
+            access,
+        ),
     )
     .await
 }
@@ -641,7 +771,7 @@ pub async fn search_public_oplog_page(
     owned_agent_id: &OwnedAgentId,
     agent_mode: AgentMode,
     retention: OplogRetention,
-    owner_component_id: ComponentId,
+    owner_component_id: impl Into<Option<ComponentId>>,
     owner_kind: OwnerKind,
     agent_type_name: Option<&AgentTypeName>,
     initial_component_revision: ComponentRevision,
@@ -654,7 +784,8 @@ pub async fn search_public_oplog_page(
     PublicOplogSearchResult<golem_api_grpc::proto::golem::worker::OplogPageEntry>,
     WorkerExecutorError,
 > {
-    let query = Query::parse(query).map_err(WorkerExecutorError::unknown)?;
+    let owner_component_id = owner_component_id.into();
+    let query = CompiledQuery::parse(query).map_err(WorkerExecutorError::invalid_request)?;
     search_public_oplog_with(
         component_service,
         oplog_service,
@@ -668,9 +799,57 @@ pub async fn search_public_oplog_page(
         initial_oplog_index,
         None,
         limits.count,
-        &query,
+        EntryFilter::Query(&query),
         budget,
         claims,
+        RemotePage::new(limits),
+    )
+    .await
+}
+
+/// The query text that the cursors of the recorded-output pages of [`get_public_log_page`] carry,
+/// so that an oplog read or a search refuses such a cursor, and a recorded-output read refuses
+/// theirs. No search has this query, because the query parser refuses the unclosed group.
+pub const LOG_PAGE_CURSOR_QUERY: &str = "(recorded-output";
+
+/// Reads a page of the recorded output of an agent for a remote reader: the `Log` entries of its
+/// oplog (stdout, stderr and `wasi:logging`), in oplog order, with the limits of
+/// `get_public_oplog_page`. Only the `Log` entries count against the limits. The read stops early
+/// when `budget` is spent. It reads only the oplog, so it never loads the agent.
+#[allow(clippy::too_many_arguments)]
+pub async fn get_public_log_page(
+    component_service: Arc<dyn ComponentService>,
+    oplog_service: Arc<dyn OplogService>,
+    owned_agent_id: &OwnedAgentId,
+    agent_mode: AgentMode,
+    retention: OplogRetention,
+    owner_component_id: Option<ComponentId>,
+    owner_kind: OwnerKind,
+    agent_type_name: Option<&AgentTypeName>,
+    initial_component_revision: ComponentRevision,
+    initial_oplog_index: OplogIndex,
+    limits: PublicOplogPageLimits,
+    budget: ScanBudget,
+) -> Result<
+    PublicOplogSearchResult<golem_api_grpc::proto::golem::worker::OplogPageEntry>,
+    WorkerExecutorError,
+> {
+    search_public_oplog_with(
+        component_service,
+        oplog_service,
+        owned_agent_id,
+        agent_mode,
+        retention,
+        owner_component_id,
+        owner_kind,
+        agent_type_name,
+        initial_component_revision,
+        initial_oplog_index,
+        None,
+        limits.count,
+        EntryFilter::Log,
+        budget,
+        ClaimVisibility::Hidden,
         RemotePage::new(limits),
     )
     .await
@@ -689,14 +868,14 @@ async fn search_public_oplog_with<B: ChunkBuilder>(
     owned_agent_id: &OwnedAgentId,
     agent_mode: AgentMode,
     retention: OplogRetention,
-    owner_component_id: ComponentId,
+    owner_component_id: Option<ComponentId>,
     owner_kind: OwnerKind,
     agent_type_name: Option<&AgentTypeName>,
     initial_component_revision: ComponentRevision,
     initial_oplog_index: OplogIndex,
     last_oplog_index: Option<OplogIndex>,
     count: usize,
-    query: &Query,
+    filter: EntryFilter<'_>,
     budget: ScanBudget,
     claims: ClaimVisibility,
     mut builder: B,
@@ -729,7 +908,7 @@ async fn search_public_oplog_with<B: ChunkBuilder>(
             current_component_revision,
             current_index,
             chunk_size,
-            Some(query),
+            Some(filter),
             claims,
             &mut builder,
             &mut pinned_plugins,
@@ -769,42 +948,105 @@ pub async fn find_component_revision_at(
     retention: OplogRetention,
     start: OplogIndex,
 ) -> Result<ComponentRevision, WorkerExecutorError> {
-    let revision = scan_component_revision(
+    match scan_component_revision(
         oplog_service,
         owned_agent_id,
         agent_mode,
         retention,
         start,
+        None,
         &mut RangeScan::unlimited(),
     )
-    .await?;
-    Ok(revision.expect("an unlimited scan finds the component revision"))
+    .await?
+    {
+        RevisionScan::Found(revision) => Ok(revision),
+        RevisionScan::Stopped(_) => unreachable!("an unlimited scan finds the component revision"),
+    }
 }
 
-/// Scans the retained entries before `start` and charges them to `scan`. Returns `None` when
-/// `scan` is spent before the scan reaches `start`. The scan checks the allowance between batches.
+/// The result of a component revision scan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RevisionScan {
+    /// The revision to decode the entry at the end of the scan with.
+    Found(ComponentRevision),
+    /// The scan spent its allowance before it reached the entry. A later scan continues from
+    /// the point.
+    Stopped(OplogRevisionScan),
+}
+
+/// The component revision before `start`, scanned within `allowance`. The scan continues from
+/// `resume`, a point of an earlier scan of the same oplog, or else starts at the retained start.
+/// A point at or below the retained start is ignored, because the revision of the retained start
+/// covers the entries that the oplog no longer keeps. A point after `start` is an invalid
+/// request. Returns the result and what the scan charged to `allowance`.
+pub async fn scan_component_revision_within(
+    oplog_service: Arc<dyn OplogService>,
+    owned_agent_id: &OwnedAgentId,
+    agent_mode: AgentMode,
+    retention: OplogRetention,
+    start: OplogIndex,
+    resume: Option<OplogRevisionScan>,
+    allowance: OplogScanAllowance,
+) -> Result<(RevisionScan, OplogScan), WorkerExecutorError> {
+    let mut scan = RangeScan::new(allowance);
+    let result = scan_component_revision(
+        oplog_service,
+        owned_agent_id,
+        agent_mode,
+        retention,
+        start,
+        resume,
+        &mut scan,
+    )
+    .await?;
+    let exhausted = matches!(result, RevisionScan::Stopped(_));
+    Ok((result, scan.report(exhausted)))
+}
+
+/// Scans the retained entries before `start`, from `resume` or else from the retained start, and
+/// charges them to `scan`. Returns where the scan stopped when `scan` is spent before the scan
+/// reaches `start`. The scan checks the allowance between batches.
 async fn scan_component_revision(
     oplog_service: Arc<dyn OplogService>,
     owned_agent_id: &OwnedAgentId,
     agent_mode: AgentMode,
     retention: OplogRetention,
     start: OplogIndex,
+    resume: Option<OplogRevisionScan>,
     scan: &mut RangeScan,
-) -> Result<Option<ComponentRevision>, WorkerExecutorError> {
-    let mut revision = retention.revision_before_start();
+) -> Result<RevisionScan, WorkerExecutorError> {
+    if let Some(resume) = resume
+        && resume.next_oplog_index > start
+    {
+        return Err(WorkerExecutorError::invalid_request(format!(
+            "the revision scan continues at {}, after the entry {start}",
+            resume.next_oplog_index
+        )));
+    }
+    let (mut current, mut revision) = match resume {
+        Some(resume) if resume.next_oplog_index > retention.start() => {
+            (resume.next_oplog_index, resume.component_revision)
+        }
+        _ => (retention.start(), retention.revision_before_start()),
+    };
     let last_oplog_index = oplog_service
         .get_last_index(owned_agent_id, agent_mode)
         .await?;
     // No entry is before `start`, or the oplog is empty.
     if start <= OplogIndex::INITIAL || !last_oplog_index.is_defined() {
-        return Ok(Some(revision));
+        return Ok(RevisionScan::Found(revision));
     }
     let last = start.previous().min(last_oplog_index);
     const BATCH_SIZE: u64 = 256;
-    let mut current = retention.start();
+    let mut advanced = false;
     while let Some(chunk) = OplogReadBatch::within(current, last, BATCH_SIZE) {
-        if scan.is_spent() {
-            return Ok(None);
+        // With entries left, the scan reads one batch before the time limit applies, so that a
+        // scan that continues from the point of an earlier one always makes progress.
+        if scan.is_spent() && (advanced || scan.remaining_entries() == 0) {
+            return Ok(RevisionScan::Stopped(OplogRevisionScan {
+                next_oplog_index: current,
+                component_revision: revision,
+            }));
         }
         let count = chunk.count.min(scan.remaining_entries());
         let entries = oplog_service
@@ -817,9 +1059,10 @@ async fn scan_component_revision(
             .unwrap_or(revision);
         scan.charge(count);
         current = OplogIndex::from_u64(chunk.start.as_u64() + count);
+        advanced = true;
     }
 
-    Ok(Some(revision))
+    Ok(RevisionScan::Found(revision))
 }
 
 /// The allowance of an oplog range read, and what the read charged to it so far. The time runs
@@ -948,10 +1191,15 @@ fn checked_range_start(
 /// The allowance covers the entries that the read reads to find the component revision at
 /// `from`, when it has no cursor, and the entries that it reads for the page, also those that the
 /// byte limit of the page leaves out. The read checks it between storage batches, so a batch can
-/// take it past its limit, as the scan budget of a search can.
+/// take it past its limit, as the scan budget of a search can. Its entry count does not count the
+/// owning entries that the public form of an entry reads outside the range: the entity `Start`
+/// entries of its attribution and the `AgentInvocationStarted` of a `Log` entry's writer. The time
+/// of these reads is part of the time that the read charges. The read needs no grant of these
+/// indexes, because the public form of the entry includes them.
 /// When the allowance runs out before the end of the range, the page reports `exhausted`; a page
 /// that reaches the end of the range is complete, also when it spent the allowance. A cursor
-/// continues the range where the page stopped; it must be within the range.
+/// continues the range where the page stopped; it must be within the range. The cursor names
+/// the incarnation `fingerprint` of the agent.
 ///
 /// `retention` is the retention of the oplog, which the caller reads once. A range read is a
 /// page: a `to` below the retained start is expired, also at index 1, before the read charges any
@@ -965,9 +1213,10 @@ pub async fn get_public_oplog_range_page(
     owned_agent_id: &OwnedAgentId,
     agent_mode: AgentMode,
     retention: OplogRetention,
-    owner_component_id: ComponentId,
+    owner_component_id: impl Into<Option<ComponentId>>,
     owner_kind: OwnerKind,
     agent_type_name: Option<&AgentTypeName>,
+    fingerprint: AgentFingerprint,
     cursor: Option<OplogCursor>,
     from: Option<OplogIndex>,
     to: OplogIndex,
@@ -975,6 +1224,7 @@ pub async fn get_public_oplog_range_page(
     allowance: OplogScanAllowance,
     claims: ClaimVisibility,
 ) -> Result<PublicOplogRangePage, WorkerExecutorError> {
+    let owner_component_id = owner_component_id.into();
     let mut scan = RangeScan::new(allowance);
     let from = checked_range_start(
         retention,
@@ -1004,9 +1254,14 @@ pub async fn get_public_oplog_range_page(
                 agent_mode,
                 retention,
                 from,
+                None,
                 &mut scan,
             )
             .await?;
+            let revision = match revision {
+                RevisionScan::Found(revision) => Some(revision),
+                RevisionScan::Stopped(_) => None,
+            };
             (from, revision)
         }
     };
@@ -1030,7 +1285,7 @@ pub async fn get_public_oplog_range_page(
     let cursor_at = |next: OplogIndex, revision: ComponentRevision| OplogCursor {
         next_oplog_index: next.as_u64(),
         current_component_revision: revision.into(),
-        query_hash: OplogCursor::query_hash(None),
+        query_hash: OplogCursor::query_hash(fingerprint, None),
     };
     if scan.is_spent() {
         return Ok(empty(Some(cursor_at(start, revision)), scan.report(true)));
@@ -1152,7 +1407,7 @@ pub(crate) async fn get_guest_oplog_chunk<R: Future<Output = Result<ComponentRev
     oplog_service: Arc<dyn OplogService>,
     owned_agent_id: &OwnedAgentId,
     agent_mode: AgentMode,
-    owner_component_id: ComponentId,
+    owner_component_id: impl Into<Option<ComponentId>>,
     owner_kind: OwnerKind,
     agent_type_name: Option<&AgentTypeName>,
     next_oplog_index: OplogIndex,
@@ -1162,6 +1417,7 @@ pub(crate) async fn get_guest_oplog_chunk<R: Future<Output = Result<ComponentRev
     claims: ClaimVisibility,
     access: &mut impl OwnerStartAccess,
 ) -> Result<PublicOplogChunk, String> {
+    let owner_component_id = owner_component_id.into();
     let retention = oplog_service
         .retention(owned_agent_id, agent_mode)
         .await
@@ -1184,7 +1440,13 @@ pub(crate) async fn get_guest_oplog_chunk<R: Future<Output = Result<ComponentRev
         count,
         None,
         claims,
-        &mut GuestChunk::new(next_oplog_index, count, access),
+        &mut GuestChunk::new(
+            next_oplog_index,
+            count,
+            &owned_agent_id.agent_id,
+            retention,
+            access,
+        ),
         &mut None,
     )
     .await
@@ -1209,7 +1471,7 @@ pub(crate) async fn search_guest_oplog<R: Future<Output = Result<ComponentRevisi
     oplog_service: Arc<dyn OplogService>,
     owned_agent_id: &OwnedAgentId,
     agent_mode: AgentMode,
-    owner_component_id: ComponentId,
+    owner_component_id: impl Into<Option<ComponentId>>,
     owner_kind: OwnerKind,
     agent_type_name: Option<&AgentTypeName>,
     next_oplog_index: OplogIndex,
@@ -1222,7 +1484,8 @@ pub(crate) async fn search_guest_oplog<R: Future<Output = Result<ComponentRevisi
     claims: ClaimVisibility,
     access: &mut impl OwnerStartAccess,
 ) -> Result<PublicOplogSearchResult, String> {
-    let query = Query::parse(query)?;
+    let owner_component_id = owner_component_id.into();
+    let query = CompiledQuery::parse(query)?;
     let retention = oplog_service
         .retention(owned_agent_id, agent_mode)
         .await
@@ -1283,33 +1546,35 @@ pub fn guest_oplog_read_error(error: WorkerExecutorError) -> String {
     }
 }
 
-/// The cursor of an oplog page of `query` whose next unread entry is `next_oplog_index`. A page has
-/// a cursor if and only if the oplog has entries after the page, also when the page itself is
-/// empty because a search spent its scan budget before any match.
+/// The cursor of an oplog page of `query` of the incarnation `fingerprint` whose next unread entry
+/// is `next_oplog_index`. A page has a cursor if and only if the oplog has entries after the page,
+/// also when the page itself is empty because a search spent its scan budget before any match.
 pub fn oplog_page_cursor(
     next_oplog_index: OplogIndex,
     current_component_revision: ComponentRevision,
     last_index: OplogIndex,
+    fingerprint: AgentFingerprint,
     query: Option<&str>,
 ) -> Option<OplogCursor> {
     (next_oplog_index <= last_index).then(|| OplogCursor {
         next_oplog_index: next_oplog_index.as_u64(),
         current_component_revision: current_component_revision.into(),
-        query_hash: OplogCursor::query_hash(query),
+        query_hash: OplogCursor::query_hash(fingerprint, query),
     })
 }
 
-/// Refuses a cursor of the pages of another query as stale, because continuing it would mix the
-/// results of two reads. The check reads no storage, so a read makes it before it resolves the
-/// agent: a mismatched cursor then fails the same way whether or not the agent and its storage
-/// can be read.
+/// Refuses a cursor of the pages of another query, or of another incarnation of the agent, as
+/// stale, because continuing it would mix the results of two reads. The incarnation is the one
+/// that the read resolved, so a read makes the check after it resolves the agent: the cursor of
+/// an agent that was deleted and created again under the same ID names the old incarnation.
 pub fn check_oplog_cursor_query(
     owned_agent_id: &OwnedAgentId,
+    fingerprint: AgentFingerprint,
     cursor: Option<&OplogCursor>,
     query: Option<&str>,
 ) -> Result<(), WorkerExecutorError> {
     match cursor {
-        Some(cursor) if cursor.query_hash != OplogCursor::query_hash(query) => {
+        Some(cursor) if cursor.query_hash != OplogCursor::query_hash(fingerprint, query) => {
             Err(WorkerExecutorError::StaleCursor {
                 agent_id: owned_agent_id.agent_id,
                 next_oplog_index: OplogIndex::from_u64(cursor.next_oplog_index),
@@ -1535,6 +1800,64 @@ mod read_error_tests {
         .expect("an undecodable payload must fail the search");
 
         assert_unreadable_at_entry_6(&owned_agent_id, error);
+    }
+
+    /// A query with an invalid regular expression fails the search as an invalid request, and
+    /// fails the guest search with an error, before either reads an entry.
+    #[test]
+    async fn an_invalid_regular_expression_fails_the_search_as_a_request_error() {
+        let (service, owned_agent_id) = oplog_with_undecodable_end().await;
+
+        let error = search_public_oplog_page(
+            Arc::new(UnusedComponentService),
+            service.clone(),
+            &owned_agent_id,
+            AgentMode::Durable,
+            OplogRetention::FULL,
+            ComponentId(Uuid::from_u128(0xc0)),
+            OwnerKind::ComponentAgent,
+            None,
+            ComponentRevision::INITIAL,
+            OplogIndex::from_u64(2),
+            PublicOplogPageLimits {
+                count: 10,
+                max_bytes: 1 << 20,
+                max_entry_bytes: 1 << 20,
+            },
+            "/(/",
+            ScanBudget::default(),
+            ClaimVisibility::Hidden,
+        )
+        .await
+        .err()
+        .expect("an invalid regular expression must fail the search");
+        let WorkerExecutorError::InvalidRequest { details } = &error else {
+            panic!("expected an invalid request, got {error:?}");
+        };
+        assert!(details.contains("Invalid regular expression"), "{details}");
+
+        let error = search_guest_oplog(
+            Arc::new(UnusedComponentService),
+            service,
+            &owned_agent_id,
+            AgentMode::Durable,
+            ComponentId(Uuid::from_u128(0xc0)),
+            OwnerKind::ComponentAgent,
+            None,
+            OplogIndex::from_u64(2),
+            None,
+            10,
+            Some(ComponentRevision::INITIAL),
+            |_| async { Ok(ComponentRevision::INITIAL) },
+            "/(/",
+            ScanBudget::default(),
+            ClaimVisibility::Hidden,
+            &mut crate::model::public_oplog::attribution::UnrestrictedOwnerStarts,
+        )
+        .await
+        .err()
+        .expect("an invalid regular expression must fail the guest search");
+        assert!(error.contains("Invalid regular expression"), "{error}");
     }
 
     /// The error is `OplogFailed` for the agent that owns the oplog, and names entry 6 and the

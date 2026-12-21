@@ -1714,13 +1714,20 @@ mod moon_dependency_tests {
             #!/bin/sh
             set -eu
             case "${1:-}" in
+              update)
+                test ! -f registry-index
+                : > registry-index
+                ;;
               tree)
                 test "$*" = "tree --package --target wasm"
+                test -f registry-index
+                test ! -f preparation-forbidden
                 mkdir -p .mooncakes
                 : > .mooncakes/prepared
                 ;;
               build)
                 test -f .mooncakes/prepared
+                : > "build-ran${2:-}"
                 ;;
               *)
                 exit 2
@@ -1749,6 +1756,7 @@ mod moon_dependency_tests {
             fs::write_str(ctx.cwd_path_join(format!("{module}/moon.mod")), moon_mod).unwrap();
         }
         fs::create_dir_all(ctx.cwd_path_join("b/.mooncakes")).unwrap();
+        fs::write_str(ctx.cwd_path_join("b/registry-index"), "cached index").unwrap();
 
         fs::write_str(
             ctx.cwd_path_join("golem.yaml"),
@@ -1768,6 +1776,8 @@ mod moon_dependency_tests {
                 customCommands:
                   verify-module-preparation:
                     - command: moon build
+                  verify-cached-preparation:
+                    - command: moon build --release
 
               app:b:
                 dir: b
@@ -1775,6 +1785,8 @@ mod moon_dependency_tests {
                 customCommands:
                   verify-module-preparation:
                     - command: moon build
+                  verify-cached-preparation:
+                    - command: moon build --release
         "#, MANIFEST_VERSION = versions::sdk::MANIFEST},
         )
         .unwrap();
@@ -1783,6 +1795,22 @@ mod moon_dependency_tests {
         assert!(outputs.success_or_dump());
         assert!(ctx.cwd_path_join("a/.mooncakes/prepared").exists());
         assert!(ctx.cwd_path_join("b/.mooncakes/prepared").exists());
+
+        for module in ["a", "b"] {
+            fs::write_str(
+                ctx.cwd_path_join(format!("{module}/preparation-forbidden")),
+                "",
+            )
+            .unwrap();
+        }
+        let outputs = ctx.cli(["exec", "verify-cached-preparation"]).await;
+        assert!(outputs.success_or_dump());
+        for module in ["a", "b"] {
+            assert!(
+                ctx.cwd_path_join(format!("{module}/build-ran--release"))
+                    .exists()
+            );
+        }
     }
 
     #[test]
@@ -1799,8 +1827,12 @@ mod moon_dependency_tests {
             #!/bin/sh
             set -eu
             case "${1:-}" in
+              update)
+                : > registry-index
+                ;;
               tree)
                 test "$*" = "tree --package --target wasm"
+                test -f registry-index
                 mkdir -p .mooncakes
                 : > .mooncakes/prepared
                 ;;
@@ -1886,6 +1918,7 @@ async fn custom_scala_component_build_waits_for_agent_and_tool_guest_bridge_sdks
     )
     .unwrap();
     let metadata = ExtractedComponentMetadata {
+        oplog_processor_config: None,
         agent_types: serde_json::from_value(agent_types).unwrap(),
         tools: vec![echo_tool()],
         tool_middlewares: Vec::new(),
@@ -1992,6 +2025,7 @@ async fn custom_typescript_component_build_waits_for_agent_and_tool_guest_bridge
     )
     .unwrap();
     let metadata = ExtractedComponentMetadata {
+        oplog_processor_config: None,
         agent_types: serde_json::from_value(agent_types).unwrap(),
         tools: vec![echo_tool()],
         tool_middlewares: Vec::new(),
@@ -2100,6 +2134,7 @@ fn echo_tool() -> Tool {
                 globals: Globals::default(),
                 subcommands: vec![],
                 body: Some(CommandBody {
+                    prompt_hint: None,
                     positionals: Positionals {
                         fixed: vec![Positional {
                             name: "message".to_string(),
@@ -2158,6 +2193,8 @@ async fn tool_publication_only_plan_qualifies_stage_comparison(_tracing: &Tracin
         environments:
           local:
             server: local
+            tools:
+              defaults: []
 
         components:
           app:tools:
@@ -2174,6 +2211,7 @@ async fn tool_publication_only_plan_qualifies_stage_comparison(_tracing: &Tracin
     assert!(build.success_or_dump());
     super::backdate_mtime(&final_wasm);
     let metadata = ExtractedComponentMetadata {
+        oplog_processor_config: None,
         agent_types: Vec::new(),
         tools: vec![echo_tool()],
         tool_middlewares: Vec::new(),
@@ -8437,6 +8475,10 @@ async fn manifest_plugins_install_on_deploy_and_uninstall_when_removed(_tracing:
             formatdoc! {"
                 manifestVersion: {MANIFEST_VERSION}
                 app: {app_name}
+                tools:
+                  bash:
+                    release: {{ account: builtin-tool-owner@golem.cloud, name: bash, version: \"{bash_version}\" }}
+                    filesystemAccess: allowed
                 environments:
                   local:
                     server: local
@@ -8447,7 +8489,10 @@ async fn manifest_plugins_install_on_deploy_and_uninstall_when_removed(_tracing:
                 agents:
                   CounterAgent:
                     plugins: {plugins}
-            ", MANIFEST_VERSION = versions::sdk::MANIFEST},
+            ",
+                MANIFEST_VERSION = versions::sdk::MANIFEST,
+                bash_version = golem_common::model::tool::BUILTIN_BASH_TOOL_VERSION
+            },
         )
         .unwrap();
     };
@@ -8479,8 +8524,12 @@ async fn manifest_plugins_install_on_deploy_and_uninstall_when_removed(_tracing:
     assert_eq!(plugins[0]["pluginName"], "golem-otlp-exporter");
     assert_eq!(plugins[0]["installationName"], "export-telemetry");
     assert_eq!(plugins[0]["pluginVersion"], version.as_str());
+    // Each installation parameter is a JSON-encoded value of the declared config type.
+    let endpoint = plugins[0]["parameters"]["endpoint"]
+        .as_str()
+        .expect("installation parameters are strings");
     assert_eq!(
-        plugins[0]["parameters"]["endpoint"],
+        serde_json::from_str::<serde_json::Value>(endpoint).unwrap(),
         "http://127.0.0.1:4318"
     );
 
@@ -8509,6 +8558,11 @@ async fn basic_ifs_deploy(_tracing: &Tracing) {
 
             app: test-app-name
 
+            tools:
+              bash:
+                release: {{ account: builtin-tool-owner@golem.cloud, name: bash, version: '{bash_version}' }}
+                filesystemAccess: allowed
+
             environments:
               local:
                 server: local
@@ -8530,7 +8584,7 @@ async fn basic_ifs_deploy(_tracing: &Tracing) {
                       targetPath: /src/lib.rs
                       permissions: read-write
 
-        ", MANIFEST_VERSION = versions::sdk::MANIFEST},
+        ", MANIFEST_VERSION = versions::sdk::MANIFEST, bash_version = golem_common::model::tool::BUILTIN_BASH_TOOL_VERSION},
     )
     .unwrap();
 
@@ -8561,6 +8615,11 @@ async fn basic_ifs_deploy(_tracing: &Tracing) {
 
             app: test-app-name
 
+            tools:
+              bash:
+                release: {{ account: builtin-tool-owner@golem.cloud, name: bash, version: '{bash_version}' }}
+                filesystemAccess: allowed
+
             environments:
               local:
                 server: local
@@ -8582,7 +8641,7 @@ async fn basic_ifs_deploy(_tracing: &Tracing) {
                       targetPath: /src/lib.rs
                       permissions: read-only
 
-        ", MANIFEST_VERSION = versions::sdk::MANIFEST},
+        ", MANIFEST_VERSION = versions::sdk::MANIFEST, bash_version = golem_common::model::tool::BUILTIN_BASH_TOOL_VERSION},
     )
     .unwrap();
 
@@ -8680,6 +8739,11 @@ async fn deploy_reset_rejects_invalid_config_and_replaces_incompatible_secrets(_
 
             app: test-app-reset-incompatible
 
+            tools:
+              bash:
+                release: {{ account: builtin-tool-owner@golem.cloud, name: bash, version: "{bash_version}" }}
+                filesystemAccess: allowed
+
             environments:
               local:
                 server: local
@@ -8693,7 +8757,8 @@ async fn deploy_reset_rejects_invalid_config_and_replaces_incompatible_secrets(_
                 config:
                   value: 1
             "#,
-            MANIFEST_VERSION = versions::sdk::MANIFEST
+            MANIFEST_VERSION = versions::sdk::MANIFEST,
+            bash_version = golem_common::model::tool::BUILTIN_BASH_TOOL_VERSION
         },
     )
     .unwrap();
@@ -8768,6 +8833,11 @@ async fn deploy_reset_rejects_invalid_config_and_replaces_incompatible_secrets(_
 
             app: test-app-reset-incompatible
 
+            tools:
+              bash:
+                release: {{ account: builtin-tool-owner@golem.cloud, name: bash, version: "{bash_version}" }}
+                filesystemAccess: allowed
+
             environments:
               local:
                 server: local
@@ -8785,7 +8855,8 @@ async fn deploy_reset_rejects_invalid_config_and_replaces_incompatible_secrets(_
                 secret: first
                 apiKey: stable
             "#,
-            MANIFEST_VERSION = versions::sdk::MANIFEST
+            MANIFEST_VERSION = versions::sdk::MANIFEST,
+            bash_version = golem_common::model::tool::BUILTIN_BASH_TOOL_VERSION
         },
     )
     .unwrap();
@@ -8842,6 +8913,11 @@ async fn deploy_reset_rejects_invalid_config_and_replaces_incompatible_secrets(_
 
             app: test-app-reset-incompatible
 
+            tools:
+              bash:
+                release: {{ account: builtin-tool-owner@golem.cloud, name: bash, version: "{bash_version}" }}
+                filesystemAccess: allowed
+
             environments:
               local:
                 server: local
@@ -8859,7 +8935,8 @@ async fn deploy_reset_rejects_invalid_config_and_replaces_incompatible_secrets(_
                 secret: 42
                 apiKey: "{{{{ GOLEM_TEST_RESET_UNSET_API_KEY }}}}"
             "#,
-            MANIFEST_VERSION = versions::sdk::MANIFEST
+            MANIFEST_VERSION = versions::sdk::MANIFEST,
+            bash_version = golem_common::model::tool::BUILTIN_BASH_TOOL_VERSION
         },
     )
     .unwrap();
@@ -9009,6 +9086,11 @@ async fn component_level_ifs_with_multiple_agents_deploys(_tracing: &Tracing) {
 
             app: test-app-component-level-ifs
 
+            tools:
+              bash:
+                release: {{ account: builtin-tool-owner@golem.cloud, name: bash, version: '{bash_version}' }}
+                filesystemAccess: allowed
+
             environments:
               local:
                 server: local
@@ -9023,7 +9105,7 @@ async fn component_level_ifs_with_multiple_agents_deploys(_tracing: &Tracing) {
                     - sourcePath: src/main.ts
                       targetPath: /main.ts
                       permissions: read-only
-        ", MANIFEST_VERSION = versions::sdk::MANIFEST},
+        ", MANIFEST_VERSION = versions::sdk::MANIFEST, bash_version = golem_common::model::tool::BUILTIN_BASH_TOOL_VERSION},
     )
     .unwrap();
 
@@ -9071,6 +9153,11 @@ async fn component_level_ifs_with_multiple_agents_deploys(_tracing: &Tracing) {
 
             app: test-app-component-level-ifs
 
+            tools:
+              bash:
+                release: {{ account: builtin-tool-owner@golem.cloud, name: bash, version: '{bash_version}' }}
+                filesystemAccess: allowed
+
             environments:
               local:
                 server: local
@@ -9090,7 +9177,7 @@ async fn component_level_ifs_with_multiple_agents_deploys(_tracing: &Tracing) {
                 - sourcePath: src/main.ts
                   targetPath: /sample-main.ts
                   permissions: read-only
-        ", MANIFEST_VERSION = versions::sdk::MANIFEST},
+        ", MANIFEST_VERSION = versions::sdk::MANIFEST, bash_version = golem_common::model::tool::BUILTIN_BASH_TOOL_VERSION},
     )
     .unwrap();
 
@@ -9135,6 +9222,11 @@ async fn component_level_ifs_with_multiple_agents_deploys(_tracing: &Tracing) {
 
             app: test-app-component-level-ifs
 
+            tools:
+              bash:
+                release: {{ account: builtin-tool-owner@golem.cloud, name: bash, version: '{bash_version}' }}
+                filesystemAccess: allowed
+
             environments:
               local:
                 server: local
@@ -9154,7 +9246,7 @@ async fn component_level_ifs_with_multiple_agents_deploys(_tracing: &Tracing) {
                 - sourcePath: src/sample-agent.ts
                   targetPath: /shared.ts
                   permissions: read-only
-        ", MANIFEST_VERSION = versions::sdk::MANIFEST},
+        ", MANIFEST_VERSION = versions::sdk::MANIFEST, bash_version = golem_common::model::tool::BUILTIN_BASH_TOOL_VERSION},
     )
     .unwrap();
 

@@ -547,6 +547,67 @@ pub trait SecretHandleAgent {
     fn set_secret(&mut self, secret: GuestSecretHandle);
 
     fn secret_handles(&self, additional: Vec<GuestSecretHandle>) -> Vec<GuestSecretHandle>;
+
+    /// Sends the requests concurrently, each with exactly its headers and body, following up to
+    /// its `max_redirects` redirects with the same headers. Returns each final response, or the
+    /// failure.
+    async fn send_requests(
+        &self,
+        requests: Vec<OutgoingRequest>,
+    ) -> Vec<Result<SentResponse, SendFailure>>;
+}
+
+/// The final response to one request of `SecretHandleAgent::send_requests`.
+#[derive(IntoSchema, FromSchema, IntoWire, FromWire, WireSchema)]
+pub struct SentResponse {
+    pub status: u16,
+    pub body: String,
+}
+
+/// Why one request of `SecretHandleAgent::send_requests` failed.
+#[derive(IntoSchema, FromSchema, IntoWire, FromWire, WireSchema)]
+pub enum SendFailure {
+    /// Golem refused the request's stand-ins; `kind` is the egress-auth kind.
+    EgressAuth { kind: String },
+    /// The agent has no network permission for the request.
+    RequestDenied,
+    /// The response body ended before it was complete.
+    ResponseIncomplete,
+    /// Any other error, as the debug text of its error code.
+    Other { error: String },
+}
+
+impl SendFailure {
+    fn of(error: &golem_rust::wasip3::http::types::ErrorCode) -> Self {
+        use golem_rust::wasip3::http::types::ErrorCode;
+        match error {
+            ErrorCode::InternalError(Some(text)) if text.starts_with(EGRESS_AUTH_PREFIX) => {
+                let kind = text[EGRESS_AUTH_PREFIX.len()..]
+                    .split(": ")
+                    .next()
+                    .unwrap_or_default();
+                Self::EgressAuth {
+                    kind: kind.to_string(),
+                }
+            }
+            ErrorCode::HttpRequestDenied => Self::RequestDenied,
+            ErrorCode::HttpResponseIncomplete => Self::ResponseIncomplete,
+            error => Self::Other {
+                error: format!("{error:?}"),
+            },
+        }
+    }
+}
+
+/// One plain-HTTP request that `SecretHandleAgent::send_requests` sends.
+#[derive(IntoSchema, FromSchema, IntoWire, FromWire, WireSchema)]
+pub struct OutgoingRequest {
+    pub method: String,
+    pub authority: String,
+    pub path_with_query: String,
+    pub headers: Vec<(String, String)>,
+    pub body: String,
+    pub max_redirects: u8,
 }
 
 struct SecretHandleAgentImpl {
@@ -689,6 +750,13 @@ impl SecretHandleAgent for SecretHandleAgentImpl {
             .collect()
     }
 
+    async fn send_requests(
+        &self,
+        requests: Vec<OutgoingRequest>,
+    ) -> Vec<Result<SentResponse, SendFailure>> {
+        futures::future::join_all(requests.into_iter().map(send_http_request)).await
+    }
+
     async fn save_snapshot(&self) -> Result<Vec<u8>, String> {
         if self.snapshot_disguise {
             let config = Config::<SecretHandleAgentConfig>::new();
@@ -809,5 +877,102 @@ impl RpcLocalConfigAgent for RpcLocalConfigAgentImpl {
             Err(error) => panic!("failed to create the LocalConfigAgent: {error}"),
         };
         client.echo_local_config().await
+    }
+}
+
+/// The prefix of the `internal-error` text by which Golem reports an egress-auth refusal.
+const EGRESS_AUTH_PREFIX: &str = "golem-egress-auth: ";
+
+async fn send_http_request(request: OutgoingRequest) -> Result<SentResponse, SendFailure> {
+    let OutgoingRequest {
+        method,
+        mut authority,
+        mut path_with_query,
+        headers,
+        body,
+        max_redirects,
+    } = request;
+    use golem_rust::wasip3::http::{client, types};
+    use golem_rust::wasip3::wit_bindgen::StreamResult;
+    use golem_rust::wasip3::{wit_future, wit_stream};
+
+    let mut hops = 0;
+    loop {
+        let fields = types::Fields::from_list(
+            &headers
+                .iter()
+                .map(|(name, value)| (name.clone(), value.as_bytes().to_vec()))
+                .collect::<Vec<_>>(),
+        )
+        .map_err(|error| SendFailure::Other {
+            error: format!("headers:{error:?}"),
+        })?;
+        let (mut body_tx, body_rx) = wit_stream::new();
+        let (trailers_tx, trailers_rx) = wit_future::new(|| Ok(None));
+        let (request, transmit) = types::Request::new(fields, Some(body_rx), trailers_rx, None);
+        let method = match method.as_str() {
+            "GET" => types::Method::Get,
+            "POST" => types::Method::Post,
+            "PUT" => types::Method::Put,
+            other => types::Method::Other(other.to_string()),
+        };
+        request.set_method(&method).unwrap();
+        request.set_scheme(Some(&types::Scheme::Http)).unwrap();
+        request.set_authority(Some(&authority)).unwrap();
+        request.set_path_with_query(Some(&path_with_query)).unwrap();
+        let bytes = body.clone().into_bytes();
+        let (sent, _transmitted, ()) =
+            futures::join!(client::send(request), async { transmit.await }, async {
+                let _ = body_tx.write_all(bytes).await;
+                drop(body_tx);
+                let _ = trailers_tx.write(Ok(None)).await;
+            });
+        let response = sent.map_err(|error| SendFailure::of(&error))?;
+        let status = response.get_status_code();
+        let location = response
+            .get_headers()
+            .get("location")
+            .into_iter()
+            .next()
+            .and_then(|location| String::from_utf8(location).ok());
+        let (response_done_tx, response_done_rx) = wit_future::new(|| Ok(()));
+        let (mut stream, trailers) = types::Response::consume_body(response, response_done_rx);
+        let mut bytes = Vec::new();
+        let mut buffer = Vec::with_capacity(1024);
+        loop {
+            let (result, next) = stream.read(buffer).await;
+            buffer = next;
+            match result {
+                StreamResult::Complete(n) => {
+                    bytes.extend_from_slice(&buffer[..n]);
+                    buffer.clear();
+                }
+                StreamResult::Dropped | StreamResult::Cancelled => break,
+            }
+        }
+        drop(stream);
+        let trailers = trailers.await;
+        let _ = response_done_tx.write(Ok(())).await;
+        if let Err(error) = trailers {
+            return Err(SendFailure::of(&error));
+        }
+        if (300..400).contains(&status)
+            && hops < max_redirects
+            && let Some(location) = location
+            && let Some(rest) = location.strip_prefix("http://")
+        {
+            let (next_authority, next_path) = match rest.find('/') {
+                Some(slash) => (&rest[..slash], &rest[slash..]),
+                None => (rest, "/"),
+            };
+            authority = next_authority.to_string();
+            path_with_query = next_path.to_string();
+            hops += 1;
+            continue;
+        }
+        return Ok(SentResponse {
+            status,
+            body: String::from_utf8_lossy(&bytes).into_owned(),
+        });
     }
 }

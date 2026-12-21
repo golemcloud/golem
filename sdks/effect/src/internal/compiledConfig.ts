@@ -7,22 +7,20 @@ import { SecretsClient } from "../host/SecretsClient.js"
 import { createGuestSecretHandle } from "./schema-model/secretHandle.js"
 import { SECRET_INTERNAL } from "./schema-model/secretInternal.js"
 
-export interface WireConfigLeaf {
+export interface WireConfigLeaf<RD = unknown, RE = unknown> {
   readonly source: Common.AgentConfigSource
   readonly path: ReadonlyArray<string>
   readonly propertyPath: ReadonlyArray<string>
   readonly codec: {
     readonly schemaGraph: Core.SchemaGraph
-    readonly encode: (
-      value: unknown,
-    ) => Effect.Effect<Core.SchemaValueTree, Schema.SchemaError, any>
-    readonly decode: (tree: Core.SchemaValueTree) => Effect.Effect<unknown, Schema.SchemaError, any>
+    readonly encode: (value: unknown) => Effect.Effect<Core.SchemaValueTree, Schema.SchemaError, RE>
+    readonly decode: (tree: Core.SchemaValueTree) => Effect.Effect<unknown, Schema.SchemaError, RD>
   }
   readonly declarationSchema: Core.SchemaGraph
 }
 
-export function compiledConfigRuntime(
-  leaves: ReadonlyArray<WireConfigLeaf>,
+export function compiledConfigRuntime<RD, RE>(
+  leaves: ReadonlyArray<WireConfigLeaf<RD, RE>>,
   branches: ReadonlySet<string>,
 ) {
   const ensure = (root: Record<string, unknown>, path: ReadonlyArray<string>) => {

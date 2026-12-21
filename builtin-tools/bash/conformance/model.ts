@@ -24,6 +24,7 @@ export const CaseData = Schema.Struct({
   tags: Schema.Array(Schema.String),
   options: Schema.Struct({
     no_tmp: Schema.optional(Schema.Boolean),
+    session: Schema.optional(Schema.Boolean),
     timeout: Schema.optional(Schema.Number.pipe(Schema.positive()))
   }),
   expected: Schema.optional(
@@ -62,6 +63,21 @@ export const Golden = Schema.Struct({
 export type Golden = typeof Golden.Type
 
 export const hash = (data: string | Uint8Array) => createHash("sha256").update(data).digest("hex").slice(0, 16)
+// A session case's script is the session's input, so the same text recorded as a script is
+// another case.
+export const caseHash = (c: Pick<Case, "script" | "options">) =>
+  hash(c.options.session ? `#--session--\n${c.script}` : c.script)
+// The lines `bash -i` writes first when its input is not a terminal. A session has no terminal
+// and no job control, and says nothing about them.
+const sessionPreamble = "bash: cannot set terminal process group (-1): Not a tty\nbash: no job control in this shell\n"
+export function sessionStderr(stderr: Buffer): Buffer {
+  if (!stderr.subarray(0, sessionPreamble.length).equals(Buffer.from(sessionPreamble))) {
+    throw new ValidationError({
+      message: `bash -i did not start with its terminal notes: ${JSON.stringify(stderr.toString())}`
+    })
+  }
+  return stderr.subarray(sessionPreamble.length)
+}
 export const decodeBytes = (value: Bytes): Buffer =>
   "text" in value
     ? Buffer.from(value.text)
@@ -139,7 +155,7 @@ export function goldenFor(
   if (!entry) {
     throw new ValidationError({ message: "no golden; run conformance.ts record for this case" })
   }
-  if (entry.script !== hash(c.script)) {
+  if (entry.script !== caseHash(c)) {
     throw new ValidationError({ message: "golden is for an older script; re-record" })
   }
   return { status: entry.status, stdout: entry.stdout, stderr: entry.stderr }

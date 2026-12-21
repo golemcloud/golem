@@ -133,8 +133,8 @@ steps:
     shell:
       command: "golem"
       args:
-        effect: ["agent", "delete", "Counter(\"c1\")"]
-        rust: &delete-counter-agent ["agent", "delete", "CounterAgent(\"c1\")"]
+        effect: ["agent", "delete", "Counter(\"c1\")", "--yes"]
+        rust: &delete-counter-agent ["agent", "delete", "CounterAgent(\"c1\")", "--yes"]
         ts: *delete-counter-agent
         scala: *delete-counter-agent
         moonbit: *delete-counter-agent

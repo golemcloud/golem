@@ -1023,6 +1023,7 @@ impl<Ctx: WorkerCtx> DefaultWorkerFork<Ctx> {
                 .add(OplogEntry::CancelPendingInvocation {
                     timestamp: now,
                     invocation_id: idempotency_key,
+                    requester: None,
                 })
                 .await?;
         }
@@ -1178,7 +1179,7 @@ impl<Ctx: WorkerCtx> DefaultWorkerFork<Ctx> {
         // Resume can fail after publication, so retries reconcile the immutable marker and
         // retry this operation without replacing the fork or appending a second synthetic result.
         self.worker_proxy
-            .resume(&target, true, auth_ctx)
+            .resume(&target, true, fork_request.caller.clone(), auth_ctx)
             .await
             .map_err(|error| {
                 WorkerExecutorError::failed_to_resume_worker(*target_agent_id, error.into())
@@ -1630,6 +1631,7 @@ mod tests {
         let source = owned_agent_id("source");
         let target = owned_agent_id("target");
         let entry = OplogEntry::AgentInvocationStarted {
+            ancestors: Default::default(),
             timestamp: Timestamp::now_utc(),
             invocation_id: test_invocation_id("fork-wallet-pin".to_string()),
             operation: Box::new(InvocationRequestOperation::AgentMethod {
@@ -1665,6 +1667,74 @@ mod tests {
         }
     }
 
+    /// The history of a fork must never be read for these entries: they have no payload.
+    struct NoHistory;
+
+    #[async_trait::async_trait]
+    impl crate::services::oplog::InvocationResultReader for NoHistory {
+        async fn read(&self, _: OplogIndex) -> anyhow::Result<OplogEntry> {
+            panic!("an entry with a requester reads no history")
+        }
+
+        async fn download<
+            T: desert_rust::BinaryCodec + std::fmt::Debug + Clone + PartialEq + Send + Sync + 'static,
+        >(
+            &self,
+            _: OplogPayload<T>,
+        ) -> anyhow::Result<T> {
+            panic!("an entry with a requester downloads no payload")
+        }
+    }
+
+    /// A fork copies every entry that holds a requester unchanged: both roles and the tokens of
+    /// the requester, and the plugin, region or invocation that it requested.
+    #[test]
+    async fn fork_copies_every_requester_unchanged() {
+        use golem_common::model::component::PluginInstallationId;
+        use golem_common::model::regions::OplogRegion;
+
+        let source = owned_agent_id("source");
+        let target = owned_agent_id("target");
+        let requester = crate::test_callers::sample_caller();
+        assert!(!requester.original.equals(&requester.immediate));
+        let installation = PluginInstallationId::new();
+        let entries = [
+            OplogEntry::activate_plugin(installation, Box::new(requester.clone())),
+            OplogEntry::deactivate_plugin(installation, Box::new(requester.clone())),
+            OplogEntry::revert(
+                OplogRegion {
+                    start: OplogIndex::from_u64(3),
+                    end: OplogIndex::from_u64(5),
+                },
+                revision(2),
+                Box::new(requester.clone()),
+            ),
+            OplogEntry::resumed(Some(Box::new(requester.clone()))),
+            OplogEntry::simulated_crash(Box::new(requester.clone())),
+            OplogEntry::resume_requested(Box::new(requester.clone())),
+            OplogEntry::cancel_pending_invocation(
+                test_invocation_id("fork-requester".to_string()),
+                Some(Box::new(requester.clone())),
+            ),
+        ];
+        for entry in entries {
+            let mut copied = rewrite_forked_oplog_entry(entry.clone(), &source, &target);
+            payload::copy_entry_payloads(
+                &mut copied,
+                OplogIndex::from_u64(6),
+                &NoHistory,
+                |_, _| {
+                    std::future::ready(Err::<golem_common::model::oplog::RawOplogPayload, String>(
+                        "an entry with a requester has no payload to copy".to_string(),
+                    ))
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(copied, entry);
+        }
+    }
+
     #[test]
     fn fork_target_create_records_the_fork_request_not_the_source_request() {
         use golem_common::model::account::AccountId;
@@ -1690,7 +1760,7 @@ mod tests {
         let entry = OplogEntry::create(Box::new(CreateParameters {
             standalone_tool: None,
             agent_id: source,
-            component_id: ComponentId(Uuid::from_u128(2)),
+            component_id: Some(ComponentId(Uuid::from_u128(2))),
             agent_type_name: None,
             canonical_key: None,
             owner_kind: OwnerKind::ComponentAgent,
@@ -1833,6 +1903,7 @@ mod tests {
 
     fn manual_invocation(target: u64) -> OplogEntry {
         OplogEntry::PendingAgentInvocation {
+            ancestors: Default::default(),
             timestamp: Timestamp::now_utc(),
             not_before: None,
             invocation_id: InvocationId(Uuid::new_v4()),
@@ -1845,6 +1916,7 @@ mod tests {
             trace_id: TraceId::generate(),
             trace_states: Vec::new(),
             invocation_context: Vec::new(),
+            caller_waits: true,
         }
     }
 
@@ -2014,6 +2086,7 @@ mod tests {
     #[test]
     fn the_updates_of_the_kept_entries_are_the_updates_of_the_whole_prefix() {
         let invocation = OplogEntry::PendingAgentInvocation {
+            ancestors: Default::default(),
             timestamp: Timestamp::now_utc(),
             not_before: None,
             invocation_id: InvocationId(Uuid::new_v4()),
@@ -2024,6 +2097,7 @@ mod tests {
             trace_id: TraceId::generate(),
             trace_states: Vec::new(),
             invocation_context: Vec::new(),
+            caller_waits: true,
         };
         let entries = [
             automatic_admission(3),
@@ -2098,6 +2172,7 @@ mod tests {
         assert!(!fork_updates(&entries, &[]).0.is_empty());
 
         let stored = OplogEntry::PendingAgentInvocation {
+            ancestors: Default::default(),
             timestamp: Timestamp::now_utc(),
             not_before: None,
             invocation_id: InvocationId(Uuid::new_v4()),
@@ -2116,6 +2191,7 @@ mod tests {
             trace_id: TraceId::generate(),
             trace_states: Vec::new(),
             invocation_context: Vec::new(),
+            caller_waits: true,
         };
         assert!(matches!(
             ForkUpdates::update_entry(stored, Some(revision(4))),

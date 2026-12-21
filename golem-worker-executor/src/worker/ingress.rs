@@ -18,6 +18,7 @@ use golem_common::model::InvocationId;
 
 use crate::worker::*;
 
+use golem_common::base_model::InvocationAncestors;
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::{IdempotencyKey, ScheduleId, ScheduledAction};
 
@@ -172,7 +173,11 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                             }
                             LookupResult::New => {}
                         }
-                        if self.current_component.load().revision == ro.component_revision
+                        if self
+                            .current_component
+                            .load()
+                            .as_ref()
+                            .is_some_and(|component| component.revision == ro.component_revision)
                             && self.read_only_cache_epoch.load(Ordering::SeqCst) == cur_epoch
                             && !entry.is_expired(tokio::time::Instant::now())
                         {
@@ -234,7 +239,13 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 // For ReadOnly the helper returns the epoch captured under the
                 // enqueue lock; using any other epoch could store stale data.
                 let captured = match self
-                    .enqueue_worker_invocation_with_attachment(invocation, effect, None, attachment)
+                    .enqueue_worker_invocation_with_attachment(
+                        invocation,
+                        effect,
+                        None,
+                        attachment,
+                        !requires_own_record,
+                    )
                     .await?
                 {
                     EnqueueInvocationOutcome::Existing => None,
@@ -412,17 +423,16 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             let component_revision = self.state_actor.status().await.component_revision;
             let component = self
                 .component_service()
-                .get_metadata(self.component_id(), Some(component_revision))
+                .get_metadata(self.require_component_id()?, Some(component_revision))
                 .await?;
             let owner = match &self.owner_context {
+                ResolvedOwnerContext::StandaloneTool(_) => ToolBindingOwner::Declaration,
                 ResolvedOwnerContext::Agent(agent) => ToolBindingOwner::AgentType {
                     agent_type_name: agent.agent_type.clone(),
                 },
-                ResolvedOwnerContext::ComponentBaseline | ResolvedOwnerContext::OplogProcessor => {
-                    ToolBindingOwner::ComponentBaseline {
-                        component_id: component.id,
-                    }
-                }
+                ResolvedOwnerContext::OplogProcessor => ToolBindingOwner::ComponentBaseline {
+                    component_id: component.id,
+                },
             };
             match self
                 .environment_state_service()
@@ -489,6 +499,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             stdout,
             stderr,
             activation,
+            ancestors: Default::default(),
             invocation_context,
             caller,
             scope_card,
@@ -643,7 +654,11 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 if let Some(error) = observation_guard.startup_failure() {
                     return Err(error.clone());
                 }
-                if self.current_component.load().revision != ro.component_revision
+                if self
+                    .current_component
+                    .load()
+                    .as_ref()
+                    .is_none_or(|component| component.revision != ro.component_revision)
                     || self.read_only_cache_epoch.load(Ordering::SeqCst) != cur_epoch
                 {
                     break 'observation;
@@ -683,7 +698,11 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                             }
                             LookupResult::New => {}
                         }
-                        if self.current_component.load().revision != ro.component_revision
+                        if self
+                            .current_component
+                            .load()
+                            .as_ref()
+                            .is_none_or(|component| component.revision != ro.component_revision)
                             || self.read_only_cache_epoch.load(Ordering::SeqCst) != cur_epoch
                             || entry.is_expired(tokio::time::Instant::now())
                         {
@@ -700,6 +719,14 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                             .remove_if_cached(&key, move |current| Arc::ptr_eq(current, &me))
                             .await;
                     }
+                }
+
+                // The cache key holds no ancestry, so a pending miss can belong to a caller
+                // outside the call tree that has to wait for this tree's invocation on the
+                // agent. A caller whose tree lists the agent goes through its own admission,
+                // which refuses it with `reentrant-call` when it would wait for its ancestor.
+                if invocation.ancestors().lists(&self.owned_agent_id.agent_id) {
+                    break 'observation;
                 }
 
                 // Coalesce concurrent first-time misses for this key. Only the
@@ -791,8 +818,11 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 idempotency_key = %idempotency_key,
             ))
             .await;
-                let namespace_current = self.current_component.load().revision
-                    == ro.component_revision
+                let namespace_current = self
+                    .current_component
+                    .load()
+                    .as_ref()
+                    .is_some_and(|component| component.revision == ro.component_revision)
                     && self.read_only_cache_epoch.load(Ordering::SeqCst) == cur_epoch;
                 drop(observation_guard);
                 if !namespace_current {
@@ -1070,13 +1100,24 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         &self,
         invocation: &AgentInvocation,
     ) -> Result<LookupResult, WorkerExecutorError> {
+        self.lookup_matching_invocation_of(invocation, false).await
+    }
+
+    /// Like [`Self::lookup_matching_invocation`], but a request of a route session matches the
+    /// accepted one from any caller, because every client of a route shares its sessions.
+    pub(in crate::worker) async fn lookup_matching_invocation_of(
+        &self,
+        invocation: &AgentInvocation,
+        route_session: bool,
+    ) -> Result<LookupResult, WorkerExecutorError> {
         let key = Self::require_idempotency_key(invocation)?;
         let result = self.try_lookup_invocation_result(&key).await?;
         if result != LookupResult::New {
-            self.ensure_matching_invocation_payload(
+            self.ensure_matching_invocation_payload_of(
                 &key,
                 &invocation.clone().into_parts().1,
                 result.recorded_revision(),
+                route_session,
             )
             .await?;
         }
@@ -1093,20 +1134,42 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         request: &AgentInvocationPayload,
         recorded_revision: Option<ComponentRevision>,
     ) -> Result<(), WorkerExecutorError> {
+        self.ensure_matching_invocation_payload_of(key, request, recorded_revision, false)
+            .await
+    }
+
+    async fn ensure_matching_invocation_payload_of(
+        &self,
+        key: &InvocationId,
+        request: &AgentInvocationPayload,
+        recorded_revision: Option<ComponentRevision>,
+        route_session: bool,
+    ) -> Result<(), WorkerExecutorError> {
         let Some(accepted) = self.accepted_invocation_payload(key).await? else {
             return Ok(());
         };
         let decode = |input: &golem_common::model::agent::AgentMethodInput| {
             self.decode_scalar_method_input(request, input)
         };
-        if accepted.same_caller_request_decoding(request, decode, false) {
+        let same = |result_admits_external_rest| {
+            if route_session {
+                accepted.same_route_session_request_decoding(
+                    request,
+                    decode,
+                    result_admits_external_rest,
+                )
+            } else {
+                accepted.same_caller_request_decoding(request, decode, result_admits_external_rest)
+            }
+        };
+        if same(false) {
             return Ok(());
         }
         if let Some(revision) = recorded_revision
             && self
                 .method_result_admits_external_rest(request, revision)
                 .await?
-            && accepted.same_caller_request_decoding(request, decode, true)
+            && same(true)
         {
             return Ok(());
         }
@@ -1130,7 +1193,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         };
         let component = self
             .component_service()
-            .get_metadata(self.initial_worker_metadata.component_id, Some(revision))
+            .get_metadata(self.require_component_id()?, Some(revision))
             .await?;
         let Some(agent_type) = component.metadata.find_agent_type_by_name_ref(agent_type) else {
             return Ok(false);
@@ -1164,7 +1227,10 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         }
         let agent_type = &self.parsed_agent_id.as_ref()?.agent_type;
         let component = self.current_component.load();
-        let agent_type = component.metadata.find_agent_type_by_name_ref(agent_type)?;
+        let agent_type = component
+            .as_ref()?
+            .metadata
+            .find_agent_type_by_name_ref(agent_type)?;
         let method = agent_type
             .methods
             .iter()
@@ -1274,6 +1340,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 trace_id,
                 trace_states,
                 invocation_context,
+                ancestors,
                 ..
             } => {
                 let operation = *operation;
@@ -1293,8 +1360,12 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                     trace_states,
                     invocation_context,
                 );
-                let invocation =
-                    AgentInvocation::from_parts(idempotency_key, agent_payload, invocation_context);
+                let invocation = AgentInvocation::from_parts(
+                    idempotency_key,
+                    agent_payload,
+                    invocation_context,
+                    *ancestors,
+                );
                 Ok(HydratedInvocation {
                     invocation,
                     operation,
@@ -1343,8 +1414,9 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         oplog: &Arc<dyn Oplog>,
         invocation: AgentInvocation,
         not_before: Option<Timestamp>,
+        caller_waits: bool,
     ) -> Result<(Option<InvocationId>, OplogEntry), WorkerExecutorError> {
-        let (semantic_key, idempotency_key, invocation_payload, invocation_context) =
+        let (semantic_key, idempotency_key, invocation_payload, invocation_context, ancestors) =
             into_pending_invocation_parts(invocation);
         let invocation_context = invocation_context
             .limit_depth(self.deps.config().limits.max_invocation_context_stack_depth);
@@ -1367,6 +1439,8 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 invocation_context.trace_id,
                 invocation_context.trace_states,
                 invocation_context_spans,
+                Box::new(ancestors),
+                caller_waits,
             ),
         ))
     }
@@ -1387,6 +1461,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             read_only_cache_effect,
             not_before,
             None,
+            true,
         )
         .await
     }
@@ -1397,6 +1472,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         read_only_cache_effect: read_only_cache::InvocationEffect,
         not_before: Option<Timestamp>,
         attachment: Option<StreamSessionAttachedRecord>,
+        caller_waits: bool,
     ) -> Result<EnqueueInvocationOutcome, WorkerExecutorError> {
         self.ensure_invocation_owner(&invocation)?;
         // Carried on the span so the two sides of the hand-off share a searchable
@@ -1463,8 +1539,48 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             }
 
             let caller_payload = invocation.clone().into_parts().1;
+            // Only callers' requests are checked: a method or a tool, not a manual update or work
+            // of the executor itself. A scheduled invocation is never refused, and an ephemeral
+            // agent runs only the invocation that created it.
+            let admission_request = (not_before.is_none()
+                && self.agent_mode() == AgentMode::Durable)
+                .then(|| caller_payload.operation())
+                .flatten()
+                .filter(|operation| {
+                    matches!(
+                        operation,
+                        golem_common::model::InvocationOperation::Method(_)
+                            | golem_common::model::InvocationOperation::Tool(_)
+                    )
+                })
+                .map(|operation| {
+                    let ancestors_here = invocation
+                        .ancestors()
+                        .on(&self.owned_agent_id.agent_id)
+                        .cloned()
+                        .collect::<std::collections::BTreeSet<_>>();
+                    (ancestors_here, operation)
+                });
+            // Advisory: refuses a request to a full agent before its payload is uploaded, so
+            // retries against a full agent upload nothing. The append job decides. A request
+            // whose call tree lists the agent is never refused for the bound.
+            if let Some((ancestors_here, _)) = &admission_request
+                && ancestors_here.is_empty()
+            {
+                let limits = &self.deps.config().limits;
+                if super::invocation_loop::pending_bound_full(
+                    &*self.state_actor.try_status().await?,
+                    limits.max_pending_invocations_per_agent,
+                    Timestamp::now_utc(),
+                ) {
+                    return Err(WorkerExecutorError::PendingBoundFull {
+                        agent_id: self.owned_agent_id.agent_id,
+                        retry_after_seconds: limits.pending_bound_retry_after.as_secs(),
+                    });
+                }
+            }
             let (semantic_idempotency_key, entry) = self
-                .pending_invocation_entry(&self.oplog, invocation, not_before)
+                .pending_invocation_entry(&self.oplog, invocation, not_before, caller_waits)
                 .await?;
 
             // Snapshot the epoch for a later read-only cache fill. Keyed admission releases and
@@ -1547,6 +1663,18 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                             continue;
                         }
                     }
+                    let admission = match &admission_request {
+                        Some((ancestors_here, operation)) => Some(
+                            self.append_admission(
+                                status.component_revision,
+                                ancestors_here.clone(),
+                                operation.clone(),
+                                caller_waits,
+                            )
+                            .await?,
+                        ),
+                        None => None,
+                    };
                     match self
                         .state_actor
                         .append_invocation_if_version(
@@ -1555,6 +1683,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                             *idempotency_key,
                             status.invocation_results.change_generation(),
                             status.invocation_results.revert_generation(),
+                            admission,
                             instance_guard,
                         )
                         .await?
@@ -1605,6 +1734,97 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         }
         .instrument(span)
         .await
+    }
+
+    /// The admission checks of a new invocation request against the agent at
+    /// `component_revision`: the configured bounds, and, for a request whose call tree lists the
+    /// agent, whether its agent type is serial.
+    async fn append_admission(
+        &self,
+        component_revision: ComponentRevision,
+        ancestors_here: std::collections::BTreeSet<golem_common::base_model::AncestorInvocation>,
+        operation: golem_common::model::InvocationOperation,
+        caller_waits: bool,
+    ) -> Result<super::state_actor::AppendAdmission, WorkerExecutorError> {
+        let limits = &self.deps.config().limits;
+        let policy = if ancestors_here.is_empty() {
+            None
+        } else {
+            Some((
+                super::invocation_loop::AdmissionPolicy::new(
+                    limits.max_running_invocations_per_agent,
+                    self.invocation_overlap_at(component_revision).await?,
+                ),
+                component_revision,
+            ))
+        };
+        Ok(super::state_actor::AppendAdmission {
+            policy,
+            ancestors_here,
+            operation,
+            caller_waits,
+            agent_work_runs: self.agent_work_window.clone(),
+            held: self.held_invocations.clone(),
+            pending_bound: limits.max_pending_invocations_per_agent,
+            pending_bound_retry_after: limits.pending_bound_retry_after,
+        })
+    }
+
+    /// Whether an `await()` on the pending invocation `key` from the call tree `ancestors` would
+    /// wait for an invocation of that call tree on this agent
+    /// ([`super::invocation_loop::AdmissionPolicy::await_reenters`]).
+    pub(crate) async fn await_reenters(
+        &self,
+        key: &InvocationId,
+        ancestors: &golem_common::base_model::InvocationAncestors,
+    ) -> Result<bool, WorkerExecutorError> {
+        let ancestors_here = ancestors
+            .on(&self.owned_agent_id.agent_id)
+            .cloned()
+            .collect::<std::collections::BTreeSet<_>>();
+        let agent_work_runs = self.agent_work_runs();
+        let status = self.state_actor.try_status().await?;
+        if !super::invocation_loop::occupies(&ancestors_here, &status.running, agent_work_runs)
+            && !self.held_invocations.holds_any(&ancestors_here)
+        {
+            return Ok(false);
+        }
+        let policy = super::invocation_loop::AdmissionPolicy::new(
+            self.deps.config().limits.max_running_invocations_per_agent,
+            self.invocation_overlap_at(status.component_revision)
+                .await?,
+        );
+        Ok(policy.await_reenters(
+            &status,
+            key,
+            &ancestors_here,
+            agent_work_runs,
+            &self.held_invocations,
+            Timestamp::now_utc(),
+        ))
+    }
+
+    /// Whether the invocations of the agent overlap at `component_revision`.
+    async fn invocation_overlap_at(
+        &self,
+        component_revision: ComponentRevision,
+    ) -> Result<crate::durable_host::replay_state::InvocationOverlap, WorkerExecutorError> {
+        Ok(match (&self.parsed_agent_id, self.component_id()) {
+            (None, _) | (_, None) => {
+                crate::durable_host::replay_state::InvocationOverlap::of_agent_type(None)
+            }
+            (Some(agent_id), Some(component_id)) => {
+                let component = self
+                    .component_service()
+                    .get_metadata(component_id, Some(component_revision))
+                    .await?;
+                crate::durable_host::replay_state::InvocationOverlap::of_agent_type(
+                    component
+                        .metadata
+                        .find_agent_type_by_name_ref(&agent_id.agent_type),
+                )
+            }
+        })
     }
 
     /// Commits scheduled work without starting the guest. Retrying acceptance repairs its wake
@@ -2001,14 +2221,16 @@ pub(in crate::worker) fn into_pending_invocation_parts(
     InvocationId,
     AgentInvocationPayload,
     InvocationContextStack,
+    InvocationAncestors,
 ) {
     let semantic_idempotency_key = invocation.idempotency_key().cloned();
-    let (storage_idempotency_key, payload, invocation_context) = invocation.into_parts();
+    let (storage_idempotency_key, payload, invocation_context, ancestors) = invocation.into_parts();
     (
         semantic_idempotency_key,
         storage_idempotency_key,
         payload,
         invocation_context,
+        ancestors,
     )
 }
 

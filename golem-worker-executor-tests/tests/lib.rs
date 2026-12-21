@@ -30,6 +30,7 @@ pub mod agent_sdk_go;
 pub mod agent_sdk_moonbit;
 pub mod agent_sdk_ts;
 pub mod api;
+pub mod archive_footprint;
 pub mod background_work;
 mod blob_mutation_storage;
 pub mod blobstore;
@@ -37,6 +38,7 @@ mod cancel_rejection;
 pub mod compatibility;
 pub mod concurrent_delivery_order;
 pub mod concurrent_runtime_events;
+mod control_records;
 pub mod custom_durability_scala;
 mod custom_durability_support;
 pub mod durability;
@@ -82,6 +84,7 @@ pub mod rdbms_concurrent;
 pub mod rdbms_guest;
 pub mod rdbms_service;
 pub mod readonly;
+pub mod reentrancy;
 pub mod resource_limits;
 pub mod retry_lifecycle;
 pub mod retry_policies;
@@ -95,6 +98,7 @@ pub mod scheduled_ephemeral;
 pub mod scheduler_storage;
 mod scheduler_waits;
 pub mod scope_cards;
+mod snapshot_save_logs;
 pub mod socket_replay;
 pub mod stale_writer;
 pub mod suspension_races;
@@ -245,10 +249,12 @@ fn test_observer_filter(
 fn test_observer_layers()
 -> Vec<Box<dyn tracing_subscriber::Layer<tracing_subscriber::Registry> + Send + Sync>> {
     vec![
+        snapshot_save_logs::layer(),
         invocation_timings::layer(),
         invocation_waits::layer(),
         scheduler_waits::layer(),
         entity_fence_waits::layer(),
+        scope_cards::secret_egress::layer(),
     ]
 }
 

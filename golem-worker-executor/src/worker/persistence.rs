@@ -61,11 +61,15 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             },
         };
         if result == Some(false) {
-            self.worker_service()
-                .remove_cached_status(
-                    &self.owned_agent_id,
-                    self.initial_worker_metadata.fingerprint,
-                )
+            // No flush or checkpoint writes between the removal and the next change of the
+            // status, so the archived agent keeps no cached status.
+            self.status_flusher
+                .remove_cached(self.status_checkpointer.remove_cached(
+                    self.worker_service().remove_cached_status(
+                        &self.owned_agent_id,
+                        self.initial_worker_metadata.fingerprint,
+                    ),
+                ))
                 .await?;
         }
         Ok(result)
@@ -508,8 +512,13 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 )
             })?;
             let component = self.current_component.load();
-            let target_context =
-                agent_monomorphization_context(&component, &self.owned_agent_id, parsed_agent_id);
+            let target_context = agent_monomorphization_context(
+                component.as_deref().ok_or_else(|| {
+                    WorkerExecutorError::invalid_request("component agent has no metadata")
+                })?,
+                &self.owned_agent_id,
+                parsed_agent_id,
+            );
             if !card_matches_agent_recipient(&card, &target_context) {
                 return Err(WorkerExecutorError::invalid_request(
                     PERMISSION_CARD_INSTALL_RECIPIENT_MISMATCH,

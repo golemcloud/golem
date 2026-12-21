@@ -100,6 +100,7 @@ impl SchedulerWorkerAccess for ExpiryWorkerAccessMock {
     async fn archive_oplog(
         &self,
         _owned_agent_id: &OwnedAgentId,
+        _expected_fingerprint: Option<AgentFingerprint>,
         _last_oplog_index: OplogIndex,
         _wait: ArchiveWait,
     ) -> Result<Option<bool>, WorkerExecutorError> {
@@ -177,6 +178,7 @@ impl SchedulerWorkerAccess for SchedulerWorkerAccessMock {
     async fn archive_oplog(
         &self,
         _owned_agent_id: &OwnedAgentId,
+        _expected_fingerprint: Option<AgentFingerprint>,
         _last_oplog_index: OplogIndex,
         _wait: ArchiveWait,
     ) -> Result<Option<bool>, WorkerExecutorError> {
@@ -271,12 +273,17 @@ impl SchedulerWorkerAccess for RecordingActiveWorkerAccess {
         panic!("scheduled actions must not use unpinned activation")
     }
 
+    /// Archives only the incarnation the action names, as `get_existing_with_fingerprint` does.
     async fn archive_oplog(
         &self,
         _owned_agent_id: &OwnedAgentId,
+        expected_fingerprint: Option<AgentFingerprint>,
         _last_oplog_index: OplogIndex,
         _wait: ArchiveWait,
     ) -> Result<Option<bool>, WorkerExecutorError> {
+        if expected_fingerprint != Some(self.fingerprint) {
+            return Ok(None);
+        }
         self.wait_until_completion().await;
         self.executions.lock().unwrap().push("archive".to_string());
         Ok(Some(true))
@@ -354,6 +361,7 @@ impl SchedulerWorkerAccess for FailingWakeWorkerAccess {
     async fn archive_oplog(
         &self,
         _owned_agent_id: &OwnedAgentId,
+        _expected_fingerprint: Option<AgentFingerprint>,
         _last_oplog_index: OplogIndex,
         _wait: ArchiveWait,
     ) -> Result<Option<bool>, WorkerExecutorError> {
@@ -424,6 +432,7 @@ impl SchedulerWorkerAccess for ActiveWorkerAccessMock {
     async fn archive_oplog(
         &self,
         _owned_agent_id: &OwnedAgentId,
+        _expected_fingerprint: Option<AgentFingerprint>,
         _last_oplog_index: OplogIndex,
         _wait: ArchiveWait,
     ) -> Result<Option<bool>, WorkerExecutorError> {
@@ -514,6 +523,7 @@ impl SchedulerWorkerAccess for FailingActivationWorkerAccess {
     async fn archive_oplog(
         &self,
         _owned_agent_id: &OwnedAgentId,
+        _expected_fingerprint: Option<AgentFingerprint>,
         _last_oplog_index: OplogIndex,
         _wait: ArchiveWait,
     ) -> Result<Option<bool>, WorkerExecutorError> {
@@ -585,6 +595,7 @@ impl SchedulerWorkerAccess for DelayedActiveWorkerAccessMock {
     async fn archive_oplog(
         &self,
         _owned_agent_id: &OwnedAgentId,
+        _expected_fingerprint: Option<AgentFingerprint>,
         _last_oplog_index: OplogIndex,
         _wait: ArchiveWait,
     ) -> Result<Option<bool>, WorkerExecutorError> {
@@ -1143,6 +1154,7 @@ fn scheduled_action_variants() -> Vec<ScheduledAction> {
             account_id: AccountId::new(),
             owned_agent_id: owned_agent_id.clone(),
             agent_mode: AgentMode::Durable,
+            target_worker_fingerprint: AgentFingerprint::new(),
             last_oplog_index: OplogIndex::from_u64(42),
             next_after: Duration::from_secs(60),
         },
@@ -1371,7 +1383,12 @@ async fn acknowledgement_uses_completion_time_not_original_tick() {
 #[test]
 #[test_r::timeout("10s")]
 async fn batch_lease_renewal_covers_running_and_queued_actions() {
-    for scenario in ["same-agent", "distinct-agents", "archive"] {
+    for scenario in [
+        "same-agent",
+        "distinct-agents",
+        "archive",
+        "archive-recreated",
+    ] {
         let storage = Arc::new(InMemorySchedulerStorage::new());
         let owned_agent_id = OwnedAgentId::new(EnvironmentId::new(), &agent(scenario));
         let fingerprint = AgentFingerprint::new();
@@ -1399,19 +1416,28 @@ async fn batch_lease_renewal_covers_running_and_queued_actions() {
             CancellationToken::new(),
         );
         let mut expected = Vec::new();
-        if scenario == "archive" {
+        if scenario.starts_with("archive") {
+            // An action scheduled for an incarnation the agent no longer has archives nothing.
+            let recreated = scenario == "archive-recreated";
             svc.schedule(
                 tick - jiff::SignedDuration::from_secs(10),
                 ScheduledAction::ArchiveOplog {
                     account_id: AccountId::new(),
                     owned_agent_id,
                     agent_mode: AgentMode::Durable,
+                    target_worker_fingerprint: if recreated {
+                        AgentFingerprint::new()
+                    } else {
+                        fingerprint
+                    },
                     last_oplog_index: OplogIndex::from_u64(1),
                     next_after: Duration::from_secs(3600),
                 },
             )
             .await;
-            expected.push("archive".to_string());
+            if !recreated {
+                expected.push("archive".to_string());
+            }
         } else {
             for index in 0..3 {
                 let invocation_id = InvocationId(Uuid::new_v4());
@@ -1486,13 +1512,14 @@ async fn lease_renewal_refuses_expired_work_and_cancels_in_flight_archival() {
             ..Default::default()
         });
         let owned_agent_id = OwnedAgentId::new(EnvironmentId::new(), &agent("lost-lease"));
+        let fingerprint = AgentFingerprint::new();
         let executions = Arc::new(Mutex::new(Vec::new()));
         let started = CancellationToken::new();
         let svc = SchedulerServiceDefault::new(
             storage.clone(),
             create_shard_service_mock(),
             Arc::new(RecordingActiveWorkerAccess {
-                fingerprint: AgentFingerprint::new(),
+                fingerprint,
                 executions: executions.clone(),
                 // Cancellation must drop this future, not wait for completion.
                 complete_not_before: Some(
@@ -1517,6 +1544,7 @@ async fn lease_renewal_refuses_expired_work_and_cancels_in_flight_archival() {
                     account_id: AccountId::new(),
                     owned_agent_id,
                     agent_mode: AgentMode::Durable,
+                    target_worker_fingerprint: fingerprint,
                     last_oplog_index: OplogIndex::from_u64(1),
                     next_after: Duration::from_secs(3600),
                 },
@@ -1684,6 +1712,7 @@ async fn each_batch_claims_with_fresh_time_but_archive_followup_uses_original_ti
         account_id: AccountId::new(),
         owned_agent_id: owned_agent_id.clone(),
         agent_mode: AgentMode::Durable,
+        target_worker_fingerprint: fingerprint,
         last_oplog_index: OplogIndex::from_u64(42),
         next_after,
     };
@@ -2033,7 +2062,16 @@ async fn retention_registration_rechecks_authority_after_recreation_and_repairs_
     use golem_common::model::tool::{ToolBindingOwner, ToolSource};
 
     for pause_before_read in [true, false] {
-        let owner = OwnedAgentId::new(EnvironmentId::new(), &AgentId::from_parts(42, 3));
+        let environment_id = EnvironmentId::new();
+        let invocation_id = InvocationId::new();
+        let owner = OwnedAgentId::new(
+            environment_id,
+            &AgentId::standalone_tool_invocation(
+                environment_id,
+                42u32.try_into().unwrap(),
+                invocation_id,
+            ),
+        );
         let a = AgentFingerprint::new();
         let b = AgentFingerprint::new();
         let old = AgentFingerprint::new();
@@ -2053,15 +2091,15 @@ async fn retention_registration_rechecks_authority_after_recreation_and_repairs_
             let mut activation = crate::test_tools::tool_activation(
                 "registration-race".try_into().unwrap(),
                 source,
-                ToolBindingOwner::ComponentBaseline { component_id },
+                ToolBindingOwner::Declaration,
                 account_id,
             );
             activation.registered_tool.metadata_version = "0.1.0".into();
             activation.binding.metadata_version = "0.1.0".into();
-            activation.registered_tool.provision.config =
+            activation.registered_tool.configuration.provision.config =
                 NormalizedJsonValue::new(serde_json::json!({"retention": "weekly"}));
             OplogEntry::create(Box::new(CreateParameters {
-                component_id,
+                component_id: Some(component_id),
                 agent_type_name: None,
                 canonical_key: None,
                 constructor_parameters: None,
@@ -2086,9 +2124,13 @@ async fn retention_registration_rechecks_authority_after_recreation_and_repairs_
                 ),
                 standalone_tool: Some(Box::new(
                     golem_common::model::oplog::StandaloneToolInvocation {
+                        consumer: golem_common::model::environment::EnvironmentIdentity {
+                            account_id,
+                            ..crate::test_tools::consumer_identity(owner.environment_id)
+                        },
                         tool_name: "registration-race".to_string().try_into().unwrap(),
                         command_path: vec![],
-                        invocation_id: InvocationId::new(),
+                        invocation_id,
                         caller: Caller::anonymous(),
                         activation,
                     },
@@ -2253,6 +2295,7 @@ async fn failed_archive_existence_check_is_not_acknowledged() {
                 account_id: AccountId::new(),
                 owned_agent_id,
                 agent_mode: AgentMode::Durable,
+                target_worker_fingerprint: AgentFingerprint::new(),
                 last_oplog_index: OplogIndex::from_u64(42),
                 next_after: Duration::from_secs(60),
             },

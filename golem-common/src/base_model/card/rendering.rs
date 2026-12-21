@@ -174,6 +174,24 @@ pub(super) trait RenderFragment {
     fn render_fragment(&self) -> Result<String, String>;
 }
 
+impl RenderFragment for super::owner::FilesystemOwnerPattern {
+    fn render_fragment(&self) -> Result<String, String> {
+        match self {
+            Self::Agent(owner) => owner.render_fragment(),
+            Self::Tool(owner) => owner.render_fragment(),
+        }
+    }
+}
+
+impl RenderFragment for super::owner::PolymorphicFilesystemOwnerPattern {
+    fn render_fragment(&self) -> Result<String, String> {
+        match self {
+            Self::Agent(owner) => owner.render_fragment(),
+            Self::Tool(owner) => owner.render_fragment(),
+        }
+    }
+}
+
 impl RenderFragment for PolymorphicEmptyOwnerPattern {
     fn render_fragment(&self) -> Result<String, String> {
         match self {
@@ -468,49 +486,31 @@ impl RenderFragment for PolymorphicToolOwnerPattern {
     fn render_fragment(&self) -> Result<String, String> {
         match self {
             Self::Concrete(owner) => owner.render_fragment(),
-            Self::AccountTools => Ok("?account/*/*/*/*".to_string()),
+            Self::AccountTools => Ok("?account/*/*/*".to_string()),
             Self::AccountApplicationTools { application } => {
-                Ok(format!("?account/{}/*/*/*", application.0))
+                Ok(format!("?account/{}/*/*", application.0))
             }
             Self::AccountEnvironmentTools {
                 application,
                 environment,
-            } => Ok(format!("?account/{}/{}/*/*", application.0, environment.0)),
-            Self::AccountComponentTools {
-                application,
-                environment,
-                component,
-            } => Ok(format!(
-                "?account/{}/{}/{}/*",
-                application.0, environment.0, component.0
-            )),
+            } => Ok(format!("?account/{}/{}/*", application.0, environment.0)),
             Self::AccountTool {
                 application,
                 environment,
-                component,
                 tool,
             } => Ok(format!(
-                "?account/{}/{}/{}/{}",
-                application.0, environment.0, component.0, tool
+                "?account/{}/{}/{}",
+                application.0, environment.0, tool
             )),
-            Self::ApplicationTools => Ok("?app/*/*/*".to_string()),
+            Self::ApplicationTools => Ok("?app/*/*".to_string()),
             Self::ApplicationEnvironmentTools { environment } => {
-                Ok(format!("?app/{}/*/*", environment.0))
+                Ok(format!("?app/{}/*", environment.0))
             }
-            Self::ApplicationComponentTools {
-                environment,
-                component,
-            } => Ok(format!("?app/{}/{}/*", environment.0, component.0)),
-            Self::ApplicationTool {
-                environment,
-                component,
-                tool,
-            } => Ok(format!("?app/{}/{}/{}", environment.0, component.0, tool)),
-            Self::EnvTools => Ok("?env/*/*".to_string()),
-            Self::EnvComponentTools { component } => Ok(format!("?env/{}/*", component.0)),
-            Self::EnvTool { component, tool } => Ok(format!("?env/{}/{}", component.0, tool)),
-            Self::ComponentTools => Ok("?component/*".to_string()),
-            Self::ComponentTool { tool } => Ok(format!("?component/{}", tool)),
+            Self::ApplicationTool { environment, tool } => {
+                Ok(format!("?app/{}/{}", environment.0, tool))
+            }
+            Self::EnvTools => Ok("?env/*".to_string()),
+            Self::EnvTool { tool } => Ok(format!("?env/{}", tool)),
         }
     }
 }
@@ -518,46 +518,32 @@ impl RenderFragment for PolymorphicToolOwnerPattern {
 impl RenderFragment for ToolOwnerPattern {
     fn render_fragment(&self) -> Result<String, String> {
         match self {
-            Self::AnyTools => Ok("*/*/*/*/*".to_string()),
-            Self::AccountTools { account } => Ok(format!("{}/*/*/*/*", account.as_str())),
+            Self::AnyTools => Ok("*/*/*/*".to_string()),
+            Self::AccountTools { account } => Ok(format!("{}/*/*/*", account.as_str())),
             Self::ApplicationTools {
                 account,
                 application,
-            } => Ok(format!("{}/{}/*/*/*", account.as_str(), application.0)),
+            } => Ok(format!("{}/{}/*/*", account.as_str(), application.0)),
             Self::EnvironmentTools {
                 account,
                 application,
                 environment,
             } => Ok(format!(
-                "{}/{}/{}/*/*",
+                "{}/{}/{}/*",
                 account.as_str(),
                 application.0,
                 environment.0
-            )),
-            Self::ComponentTools {
-                account,
-                application,
-                environment,
-                component,
-            } => Ok(format!(
-                "{}/{}/{}/{}/*",
-                account.as_str(),
-                application.0,
-                environment.0,
-                component.0
             )),
             Self::Tool {
                 account,
                 application,
                 environment,
-                component,
                 tool,
             } => Ok(format!(
-                "{}/{}/{}/{}/{}",
+                "{}/{}/{}/{}",
                 account.as_str(),
                 application.0,
                 environment.0,
-                component.0,
                 tool
             )),
         }
@@ -624,8 +610,8 @@ render_verb!(EnvVerb { Read => "read" });
 render_verb!(OplogVerb { Read => "read" });
 render_verb!(ConfigVerb { Read => "read" });
 render_verb!(SecretVerb { Hold => "hold", Mint => "mint", Reveal => "reveal" });
-render_verb!(AgentVerb { Invoke => "invoke", View => "view", Delete => "delete", Interrupt => "interrupt", Resume => "resume", UpdateRevision => "update-revision", Fork => "fork", Revert => "revert", CancelInvocation => "cancel-invocation", ActivatePlugin => "activate-plugin", DeactivatePlugin => "deactivate-plugin" });
-render_verb!(ToolVerb { Invoke => "invoke" });
+render_verb!(AgentVerb { Invoke => "invoke", View => "view", Delete => "delete", SimulateCrash => "simulate-crash", Resume => "resume", UpdateRevision => "update-revision", Fork => "fork", Revert => "revert", CancelInvocation => "cancel-invocation", ActivatePlugin => "activate-plugin", DeactivatePlugin => "deactivate-plugin" });
+render_verb!(ToolVerb { Invoke => "invoke", View => "view" });
 render_verb!(KvVerb { Read => "read", Write => "write", Delete => "delete", List => "list" });
 render_verb!(BlobVerb { Read => "read", Write => "write", Delete => "delete", List => "list" });
 render_verb!(RdbmsVerb { Query => "query", Mutate => "mutate", Unanalyzed => "unanalyzed" });

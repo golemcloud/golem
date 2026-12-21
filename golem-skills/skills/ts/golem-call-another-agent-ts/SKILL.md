@@ -128,9 +128,9 @@ No npm install, package path
 dependency, manual bridge-generation command, or REST client `configure()` call
 is needed: `golem build` regenerates the bridge before the consumer compiles.
 
-## Avoiding Deadlocks
+## Avoiding Call Cycles
 
-**Never create RPC cycles** where A awaits B and B awaits A — this deadlocks both
-agents. Use `.trigger()` (fire-and-forget), which waits only until the target
-accepts the invocation, to break cycles. See the
+**Never create RPC cycles** where A awaits B and B awaits A — Golem refuses the
+call back with the `reentrant-call` RPC error. Use `.trigger()` (fire-and-forget),
+which waits only until the target accepts the invocation, for the call back. See the
 `golem-fire-and-forget-ts` skill.

@@ -17,6 +17,10 @@
 //! Oplog indexes never renumber. The retained start comes from a record in the
 //! `AgentOplogRetention` key-value namespace, and [`advance_oplog_retention`] only moves it
 //! forward. The record also stores the raw conversion revision immediately before that index.
+//! A release of the oplog rows of a fully archived agent moves the record into its bottom archive
+//! (`MultiLayerOplog::release`), and the next writable open of the agent stores it in the
+//! key-value namespace again. Without a record in the namespace the retention is the one in the
+//! archive, read through [`OplogService::retention`] of the service below the layer.
 //! The `Create` entry at index 1 is the identity of the agent.
 //! When the start is above 1, an empty read and a read of the `Create` entry alone are the only
 //! reads below the start that are allowed. A read of more than the `Create` entry from index 1 is
@@ -318,13 +322,58 @@ async fn load(
     })
 }
 
-/// The retention of the oplog of the agent in `agent_mode`.
+/// The retention in the record of the oplog of the agent in `agent_mode`, the full oplog without
+/// a record.
+#[cfg(test)]
 pub async fn read_oplog_retention(
     storage: &(dyn KeyValueStorage + Send + Sync),
     owned_agent_id: &OwnedAgentId,
     agent_mode: AgentMode,
 ) -> Result<OplogRetention, UnreadableOplog> {
     Ok(load(storage, owned_agent_id, agent_mode).await?.0)
+}
+
+/// The retention record of the oplog of the agent in `agent_mode`, or `None` when the key-value
+/// storage holds none: the oplog keeps every entry, or a release moved the record into the bottom
+/// archive.
+pub async fn read_stored_oplog_retention(
+    storage: &(dyn KeyValueStorage + Send + Sync),
+    owned_agent_id: &OwnedAgentId,
+    agent_mode: AgentMode,
+) -> Result<Option<OplogRetention>, UnreadableOplog> {
+    let (retention, stored) = load(storage, owned_agent_id, agent_mode).await?;
+    Ok(stored.map(|_| retention))
+}
+
+/// Stores `retention` as the record of the oplog of the agent in `agent_mode`, only while the
+/// key-value storage holds no record. Answers whether it stored it; a record that another writer
+/// stored in between stays.
+pub async fn restore_oplog_retention(
+    storage: &(dyn KeyValueStorage + Send + Sync),
+    owned_agent_id: &OwnedAgentId,
+    agent_mode: AgentMode,
+    retention: OplogRetention,
+) -> Result<bool, UnreadableOplog> {
+    let encoded = serialize(&retention).map_err(|error| {
+        UnreadableOplog::new(
+            &owned_agent_id.agent_id,
+            OplogReadError::corruption(SOURCE, error),
+        )
+    })?;
+    let field = field(agent_mode);
+    storage
+        .compare_and_set_many(
+            SVC_NAME,
+            "restore_retention",
+            ENTITY_NAME,
+            namespace(owned_agent_id),
+            field,
+            None,
+            &[],
+            &[(field, &encoded)],
+        )
+        .await
+        .map_err(|error| unreadable(&owned_agent_id.agent_id, error))
 }
 
 /// Moves the retained start of the agent's oplog forward to `to`. A start at or after `to` stays.
@@ -361,6 +410,11 @@ async fn try_advance_oplog_retention(
     to: OplogIndex,
 ) -> Result<Option<OplogRetention>, UnreadableOplog> {
     let (current, stored) = load(storage, owned_agent_id, agent_mode).await?;
+    // Without a record the retention is the one a release left in the archive, or the full oplog.
+    let current = match stored {
+        Some(_) => current,
+        None => oplog.retention(owned_agent_id, agent_mode).await?,
+    };
     if to <= current.start() {
         return Ok(Some(current));
     }
@@ -407,6 +461,34 @@ async fn try_advance_oplog_retention(
         .await
         .map_err(|error| unreadable(&owned_agent_id.agent_id, error))?;
     Ok(written.then_some(advanced))
+}
+
+/// Removes the retention record of the oplog of the agent in `agent_mode`, only while it holds
+/// `expected`. Answers whether it removed it.
+pub async fn remove_oplog_retention_if_unchanged(
+    storage: &(dyn KeyValueStorage + Send + Sync),
+    owned_agent_id: &OwnedAgentId,
+    agent_mode: AgentMode,
+    expected: OplogRetention,
+) -> Result<bool, UnreadableOplog> {
+    let (current, stored) = load(storage, owned_agent_id, agent_mode).await?;
+    let Some(stored) = stored.filter(|_| current == expected) else {
+        return Ok(false);
+    };
+    let field = field(agent_mode);
+    storage
+        .compare_and_set_many(
+            SVC_NAME,
+            "remove_retention",
+            ENTITY_NAME,
+            namespace(owned_agent_id),
+            field,
+            Some(&stored),
+            &[field],
+            &[],
+        )
+        .await
+        .map_err(|error| unreadable(&owned_agent_id.agent_id, error))
 }
 
 /// Removes the retention record of the oplog of the agent in `agent_mode`.

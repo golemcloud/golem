@@ -8,13 +8,13 @@ Production filesystem snapshots require Linux 5.8 or later and a dedicated XFS f
 
 | Requirement | `ReflinkXfs` | `ManagedXfs` |
 | --- | --- | --- |
-| Per-agent disk limit (`max_disk_space_per_worker`) | Not enforced; logged at startup | Enforced by each agent's project quota |
+| Per-actor disk limit (`max_disk_space_per_worker`) | Not enforced; logged at startup | Enforced by each actor's project quota |
 | Filesystem metering (`resource_usage_metering.filesystem`) | Refused at startup | Supported |
 | Volume free-space checks, capture admission and write pressure recovery | Supported | Supported |
 | Mount option | `noquota` | `prjquota` |
 | Privilege | No capability | `CAP_SYS_ADMIN` for the separate `xfs-quotad` process; host user namespace |
 
-Use `ReflinkXfs` unless you need per-agent disk quotas or filesystem metering. The executor needs no capability in either mode.
+Use `ReflinkXfs` unless you need per-actor disk quotas or filesystem metering. The executor needs no capability in either mode.
 
 ## Prepare storage without project quotas
 
@@ -61,14 +61,14 @@ The environment variables are `GOLEM__FILESYSTEM_STORAGE__MODE__TYPE=ReflinkXfs`
 
 `ReflinkXfs` refuses mounts with project quota accounting, including `prjquota` or `pqnoenforce`. It has these limits:
 
-- **No per-agent disk limit.** The executor logs `Per-agent disk limits are not enforced on storage without per-agent accounting` at startup. One agent can fill the volume. The pressure targets still apply to the whole volume. When a write finds the volume full, the executor unloads idle agents and retries. If that frees too little space, the write fails with an out-of-space error, never a quota error. Capture admission skips snapshots while the volume is below its targets.
+- **No per-actor disk limit.** The executor logs `Per-agent disk limits are not enforced on storage without per-agent accounting` at startup. One actor can fill the volume. The pressure targets still apply to the whole volume. When a write finds the volume full, the executor unloads idle actors and retries. If that frees too little space, the write fails with an out-of-space error, never a quota error. Capture admission skips snapshots while the volume is below its targets.
 - **No filesystem metering.** Set `[resource_usage_metering] filesystem = false`. With `true`, startup fails with `filesystem metering requires XFS storage with project quotas`.
 
 See [configuration](/v1.6/operate/filesystem_snapshots/configuration) for pressure settings.
 
 ## Prepare storage with project quotas
 
-Use `ManagedXfs` when you need per-agent disk quotas or filesystem metering. Create a dedicated XFS filesystem with reflink and mount it with project quotas.
+Use `ManagedXfs` when you need per-actor disk quotas or filesystem metering. Create a dedicated XFS filesystem with reflink and mount it with project quotas.
 
 <Callout type="warning">
   `mkfs.xfs` destroys existing data on the selected device. Back up any data you need and verify the device before running it.
@@ -143,9 +143,9 @@ For `ReflinkXfs`, the root must belong to uid 65534. For `ManagedXfs`, run `xfs-
 
 Only `ManagedXfs` needs `xfs-quotad`. Linux requires `CAP_SYS_ADMIN` to read and set XFS project quotas. This capability also permits `XFS_IOC_OPEN_BY_HANDLE`, which can open any file on the volume, including for writing, without a permission check. Never give it to the executor that runs guest Wasm.
 
-The executor sends quota calls over a Unix socket to the separate `xfs-quotad` process. The daemon serves one XFS root and runs no agent code. It accepts only three calls: read the volume's quota state, read a project's quota, and set a project's limits. It refuses other changes. The protocol cannot open files.
+The executor sends quota calls over a Unix socket to the separate `xfs-quotad` process. The daemon serves one XFS root and runs no actor code. It accepts only three calls: read the volume's quota state, read a project's quota, and set a project's limits. It refuses other changes. The protocol cannot open files.
 
-An escape from the Wasm sandbox into the executor gains no file access through the daemon. It still has the executor's own access: it can change all agents' files on the volume and can change or remove any project's limits through the daemon.
+An escape from the Wasm sandbox into the executor gains no file access through the daemon. It still has the executor's own access: it can change all actors' files on the volume and can change or remove any project's limits through the daemon.
 
 The image is `golemservices/golem-xfs-quotad`. Its entrypoint is `golem-xfs-quotad`:
 
@@ -183,7 +183,7 @@ Start the daemon before the executor. The executor connects at startup and stops
 
 Run the daemon as a native sidecar: an init container with `restartPolicy: Always` and a startup probe on the socket. This delays the executor until the daemon listens. Kubernetes requires `allowPrivilegeEscalation: true` when adding `SYS_ADMIN`.
 
-Use `fsGroupChangePolicy: OnRootMismatch` to avoid an ownership walk over the whole agent volume on every pod start. With the default, `Always`, the kubelet walks the volume each time. A CSI driver with `VOLUME_MOUNT_GROUP` applies the group itself and ignores both policies.
+Use `fsGroupChangePolicy: OnRootMismatch` to avoid an ownership walk over the whole actor volume on every pod start. With the default, `Always`, the kubelet walks the volume each time. A CSI driver with `VOLUME_MOUNT_GROUP` applies the group itself and ignores both policies.
 
 ```yaml
 securityContext:
@@ -320,7 +320,7 @@ Startup checks must also confirm:
 - The executor can open and identify the XFS root, read its geometry, validate its block size, and reopen it through its stable descriptor.
 - Pressure byte and object targets fit within the volume's capacity.
 - The volume is writable, its identity has not changed, and free-space observations work.
-- The executor can create `.scratch` and `.initial-files` with no project identity and remove stale contents. Captures use `.scratch`. Both directories are outside agent directories and, in `ManagedXfs`, outside agent quotas.
+- The executor can create `.scratch` and `.initial-files` with no project identity and remove stale contents. Captures use `.scratch`. Both directories are outside actor directories and, in `ManagedXfs`, outside actor quotas.
 
 `ManagedXfs` additionally checks:
 

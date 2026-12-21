@@ -240,6 +240,9 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         if self.is_host_primary() {
             return startup_component_requirement(component_id, current_revision, 0, 0, 0);
         }
+        let Some(component_id) = component_id else {
+            return startup_component_requirement(None, current_revision, 0, 0, 0);
+        };
         let current_size = metadata.last_known_status.component_size;
 
         // Mirror create_instance. Deterministically rejected assisted heads are failed without
@@ -257,7 +260,10 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 component_id,
                 current_revision,
                 current_size,
-                current.metadata.initial_linear_memory_bytes(),
+                current
+                    .as_ref()
+                    .map(|component| component.metadata.initial_linear_memory_bytes())
+                    .unwrap_or(0),
                 canonical_bytes,
             );
         }
@@ -280,7 +286,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             match classify_target_charge(&result) {
                 TargetChargeAction::ChargeTarget(charge) => {
                     return StartupComponentChargeRequirement {
-                        component_id,
+                        component_id: Some(component_id),
                         component_revision,
                         module_bytes: charge.module_bytes,
                         startup_linear_memory_bytes: charge.initial_linear_memory_bytes,
@@ -299,7 +305,10 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                         component_id,
                         current_revision,
                         current_size,
-                        current.metadata.initial_linear_memory_bytes(),
+                        current
+                            .as_ref()
+                            .map(|component| component.metadata.initial_linear_memory_bytes())
+                            .unwrap_or(0),
                         canonical_bytes,
                     );
                 }
@@ -335,7 +344,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         }
         let metadata = self.get_latest_worker_metadata().await;
         Some((
-            metadata.component_id,
+            metadata.component_id?,
             metadata.last_known_status.component_revision,
             metadata.last_known_status.component_size,
         ))
@@ -881,14 +890,14 @@ pub(in crate::worker) fn classify_target_charge(
 }
 
 pub(in crate::worker) fn startup_component_requirement(
-    component_id: ComponentId,
+    component_id: impl Into<Option<ComponentId>>,
     component_revision: ComponentRevision,
     module_bytes: u64,
     initial_linear_memory_bytes: u64,
     canonical_linear_memory_bytes: u64,
 ) -> StartupComponentChargeRequirement {
     StartupComponentChargeRequirement {
-        component_id,
+        component_id: component_id.into(),
         component_revision,
         module_bytes,
         startup_linear_memory_bytes: canonical_linear_memory_bytes,

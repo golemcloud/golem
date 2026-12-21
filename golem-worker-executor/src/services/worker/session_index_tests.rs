@@ -54,9 +54,7 @@ use golem_common::model::durable_stream::{
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::invocation_context::TraceId;
 use golem_common::model::oplog::OplogPayload;
-use golem_common::model::{
-    AgentFingerprint, AgentMetadata, DurableStreamPublicBinding, DurableStreamSessionIndex,
-};
+use golem_common::model::{AgentFingerprint, AgentMetadata, DurableStreamSessionIndex};
 use golem_common::read_only_lock;
 use golem_service_base::error::worker_executor::OplogFailure;
 use golem_service_base::model::component::Component;
@@ -124,7 +122,9 @@ fn create_entry(
     OplogEntry::create(Box::new(golem_common::model::oplog::CreateParameters {
         standalone_tool: None,
         agent_id: id.agent_id,
-        component_id: golem_common::model::component::ComponentId(uuid::Uuid::nil()),
+        component_id: Some(golem_common::model::component::ComponentId(
+            uuid::Uuid::nil(),
+        )),
         agent_type_name: None,
         canonical_key: None,
         owner_kind: golem_common::model::agent::OwnerKind::ComponentAgent,
@@ -1135,7 +1135,11 @@ async fn the_stream_session_suffix_fold_needs_the_fork_marker_in_the_index() {
     .into_inline_entry();
     oplog
         .add_pair(
-            OplogEntry::revert(region, ComponentRevision::INITIAL),
+            OplogEntry::revert(
+                region,
+                ComponentRevision::INITIAL,
+                Box::new(golem_common::model::caller::Caller::anonymous()),
+            ),
             Box::new(move |_| marker),
         )
         .await
@@ -1189,18 +1193,6 @@ impl WorkerService for ScriptedCoverage {
                 .expect("a scripted lookup"),
         );
         Ok(metadata)
-    }
-
-    async fn lookup_durable_stream_public_binding(
-        &self,
-        _owned_agent_id: &OwnedAgentId,
-        _agent_mode: AgentMode,
-        _fingerprint: AgentFingerprint,
-        _route_scope: &str,
-        _public_session_id: &str,
-    ) -> Result<Option<DurableStreamPublicBinding>, crate::durable_host::durable_stream::SessionError>
-    {
-        unimplemented!()
     }
 
     async fn get(
@@ -1273,6 +1265,15 @@ impl WorkerService for ScriptedCoverage {
         _previous_status: Option<&golem_common::model::AgentStatusRecord>,
         _status_value: golem_common::model::AgentStatusRecord,
     ) -> Result<golem_common::model::AgentStatusRecord, WorkerExecutorError> {
+        unimplemented!()
+    }
+
+    async fn read_cached_status(
+        &self,
+        _owned_agent_id: &OwnedAgentId,
+        _fingerprint: AgentFingerprint,
+        _agent_mode: AgentMode,
+    ) -> Result<Option<golem_common::model::AgentStatusRecord>, WorkerExecutorError> {
         unimplemented!()
     }
 
@@ -1527,7 +1528,9 @@ fn agent_metadata_with_identity(
     AgentMetadata {
         standalone_tool: None,
         agent_id: id.agent_id,
-        component_id: golem_common::model::component::ComponentId(uuid::Uuid::nil()),
+        component_id: Some(golem_common::model::component::ComponentId(
+            uuid::Uuid::nil(),
+        )),
         agent_type_name: None,
         canonical_key: None,
         owner_kind: golem_common::model::agent::OwnerKind::ComponentAgent,
@@ -1817,7 +1820,11 @@ async fn recovery_cache_refolds_a_cut_committed_after_its_snapshot() {
     .into_inline_entry();
     oplog
         .add_pair(
-            OplogEntry::revert(region, ComponentRevision::INITIAL),
+            OplogEntry::revert(
+                region,
+                ComponentRevision::INITIAL,
+                Box::new(golem_common::model::caller::Caller::anonymous()),
+            ),
             Box::new(move |_| marker),
         )
         .await
@@ -1927,7 +1934,11 @@ async fn reverted_session_is_absent_from_warm_and_cold_indexes_across_empty_chun
                 DurableStreamOplogRecord::Session(None, Box::new(cut)).into_inline_entry();
             oplog
                 .add_pair(
-                    OplogEntry::revert(region, ComponentRevision::INITIAL),
+                    OplogEntry::revert(
+                        region,
+                        ComponentRevision::INITIAL,
+                        Box::new(golem_common::model::caller::Caller::anonymous()),
+                    ),
                     Box::new(move |_| marker_entry),
                 )
                 .await
@@ -2156,7 +2167,11 @@ async fn self_revert_retains_foreign_consumer_prefix_across_partial_page_and_rep
     let marker = DurableStreamOplogRecord::Session(None, Box::new(cut)).into_inline_entry();
     oplog
         .add_pair(
-            OplogEntry::revert(region, ComponentRevision::INITIAL),
+            OplogEntry::revert(
+                region,
+                ComponentRevision::INITIAL,
+                Box::new(golem_common::model::caller::Caller::anonymous()),
+            ),
             Box::new(move |_| marker),
         )
         .await
@@ -2395,7 +2410,11 @@ async fn concurrent_index_services_refold_same_paired_revert_without_stale_rows(
     let marker = DurableStreamOplogRecord::Session(None, Box::new(cut)).into_inline_entry();
     oplog
         .add_pair(
-            OplogEntry::revert(region, ComponentRevision::INITIAL),
+            OplogEntry::revert(
+                region,
+                ComponentRevision::INITIAL,
+                Box::new(golem_common::model::caller::Caller::anonymous()),
+            ),
             Box::new(move |_| marker),
         )
         .await
@@ -2478,6 +2497,8 @@ async fn append_pending_invocation(oplog: &dyn Oplog, key: &InvocationId) -> Opl
             TraceId::generate(),
             Vec::new(),
             Vec::new(),
+            Default::default(),
+            true,
         ))
         .await
         .expect("oplog write")
@@ -3383,11 +3404,11 @@ fn test_route_scope() -> String {
 }
 
 #[test]
-async fn public_bindings_isolate_routes_and_recreated_generations_after_rebuild() {
+async fn route_session_statuses_isolate_routes_and_survive_rebuild() {
     use golem_common::model::durable_stream::durable_stream_route_scope;
 
     let (service, _kv, oplog_service) = service_with_oplog().await;
-    let id = owned_agent("route-bindings");
+    let id = owned_agent("route-sessions");
     let oplog = create_oplog(oplog_service.as_ref(), &id).await;
     let public = "shared-name";
     let scopes = [
@@ -3414,8 +3435,21 @@ async fn public_bindings_isolate_routes_and_recreated_generations_after_rebuild(
     for (scope, key) in scopes.iter().zip(&keys) {
         append_accepted_session(oplog.as_ref(), prepare(key, Some(scope.clone()))).await;
     }
-    // Ordinary invocation sessions never publish a route binding.
-    append_accepted_session(oplog.as_ref(), prepare(&InvocationId(Uuid::new_v4()), None)).await;
+    let ordinary = InvocationId(Uuid::new_v4());
+    append_accepted_session(oplog.as_ref(), prepare(&ordinary, None)).await;
+    // An expiry with a stale deadline is ignored.
+    append_session(
+        oplog.as_ref(),
+        StreamSessionRecord::Expired(StreamSessionExpiredRecord {
+            format_version: 1,
+            session_key: keys[1],
+            public_session_id: public.into(),
+            route_scope: scopes[1].clone(),
+            expected_deadline_millis: 5_000,
+            expired_at_millis: 10_000,
+        }),
+    )
+    .await;
     append_session(
         oplog.as_ref(),
         StreamSessionRecord::Expired(StreamSessionExpiredRecord {
@@ -3425,25 +3459,6 @@ async fn public_bindings_isolate_routes_and_recreated_generations_after_rebuild(
             route_scope: scopes[0].clone(),
             expected_deadline_millis: 10_000,
             expired_at_millis: 10_000,
-        }),
-    )
-    .await;
-    let replacement = InvocationId(Uuid::new_v4());
-    append_accepted_session(
-        oplog.as_ref(),
-        prepare(&replacement, Some(scopes[0].clone())),
-    )
-    .await;
-    // A delayed expiry of the retired generation cannot retire its replacement.
-    append_session(
-        oplog.as_ref(),
-        StreamSessionRecord::Expired(StreamSessionExpiredRecord {
-            format_version: 1,
-            session_key: keys[0],
-            public_session_id: public.into(),
-            route_scope: scopes[0].clone(),
-            expected_deadline_millis: 10_000,
-            expired_at_millis: 20_000,
         }),
     )
     .await;
@@ -3457,166 +3472,34 @@ async fn public_bindings_isolate_routes_and_recreated_generations_after_rebuild(
                 .await
                 .unwrap();
         }
-        for (index, scope) in scopes.iter().enumerate() {
-            let expected = if index == 0 {
-                &replacement
-            } else {
-                &keys[index]
-            };
-            assert!(matches!(service.stream_session_index.lookup_public_binding(
-                &id, AgentMode::Durable, test_fingerprint(), scope, public,
-            ).await.unwrap(), Some(DurableStreamPublicBinding::Live { session_key, .. }) if &session_key == expected));
+        for (index, (scope, key)) in scopes.iter().zip(&keys).enumerate() {
             let status = service
                 .stream_session_index
-                .lookup_latest(&id, AgentMode::Durable, test_fingerprint(), expected)
+                .lookup_latest(&id, AgentMode::Durable, test_fingerprint(), key)
                 .await
                 .unwrap()
                 .unwrap();
             assert_eq!(status.route_scope.as_ref(), Some(scope));
             assert_eq!(status.public_session_id.as_deref(), Some(public));
-            assert!(!status.expired);
+            assert_eq!(status.expiry_deadline_millis, Some(10_000));
+            assert_eq!(
+                status.expired,
+                index == 0,
+                "rebuild {rebuild}, route {index}"
+            );
         }
-        assert_eq!(
-            service
-                .stream_session_index
-                .lookup_public_binding(
-                    &id,
-                    AgentMode::Durable,
-                    test_fingerprint(),
-                    &durable_stream_route_scope("environment", "1", "missing"),
-                    public,
-                )
-                .await
-                .unwrap(),
-            None
-        );
+        let ordinary = service
+            .stream_session_index
+            .lookup_latest(&id, AgentMode::Durable, test_fingerprint(), &ordinary)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ordinary.route_scope, None);
     }
 }
 
 #[test]
-async fn public_binding_projection_is_fenced_and_rebuildable() {
-    let (service, _kv, oplog_service) = service_with_oplog().await;
-    let id = owned_agent("public-binding");
-    let oplog = create_oplog(oplog_service.as_ref(), &id).await;
-    let first = test_invocation_id("internal-1".into());
-    let second = test_invocation_id("internal-2".into());
-    let public = "report-42";
-
-    let mut prepared = prepared_record(&id, &first);
-    let StreamSessionRecord::Prepared(record) = &mut prepared else {
-        unreachable!()
-    };
-    record.public_session_id = public.into();
-    record.expiry_policy = StreamSessionExpiryPolicy::Sliding { ttl_seconds: 10 };
-    record.expiry_deadline_millis = Some(10_000);
-    append_session(oplog.as_ref(), prepared.clone()).await;
-    append_session(
-        oplog.as_ref(),
-        StreamSessionRecord::ExpiryRefreshed(StreamSessionExpiryRefreshedRecord {
-            format_version: 1,
-            session_key: first,
-            public_session_id: public.into(),
-            route_scope: test_route_scope(),
-            expected_deadline_millis: 10_000,
-            refreshed_at_millis: 10_000,
-            deadline_millis: 20_000,
-        }),
-    )
-    .await;
-    append_session(oplog.as_ref(), prepared.clone()).await;
-    append_session(
-        oplog.as_ref(),
-        StreamSessionRecord::Expired(StreamSessionExpiredRecord {
-            format_version: 1,
-            session_key: first,
-            public_session_id: public.into(),
-            route_scope: test_route_scope(),
-            expected_deadline_millis: 10_000,
-            expired_at_millis: 20_000,
-        }),
-    )
-    .await;
-    append_session(
-        oplog.as_ref(),
-        StreamSessionRecord::Expired(StreamSessionExpiredRecord {
-            format_version: 1,
-            session_key: first,
-            public_session_id: public.into(),
-            route_scope: test_route_scope(),
-            expected_deadline_millis: 20_000,
-            expired_at_millis: 20_000,
-        }),
-    )
-    .await;
-    append_session(oplog.as_ref(), prepared).await;
-    append_session(
-        oplog.as_ref(),
-        StreamSessionRecord::ExportForkInitialized(StreamExportForkInitializedRecord {
-            format_version: 1,
-            public_session_id: public.into(),
-            route_scope: test_route_scope(),
-            session_key: second,
-            source_invocation: session_key(&id, &first),
-            request_hash: vec![7; 32],
-            expiry_policy: StreamSessionExpiryPolicy::None,
-            expiry_deadline_millis: None,
-        }),
-    )
-    .await;
-    oplog.commit(CommitLevel::Always).await.unwrap();
-
-    let expected = DurableStreamPublicBinding::Live {
-        session_key: second,
-        expiry_policy: StreamSessionExpiryPolicy::None,
-        expiry_deadline_millis: None,
-    };
-    assert_eq!(
-        service
-            .stream_session_index
-            .lookup_public_binding(
-                &id,
-                AgentMode::Durable,
-                test_fingerprint(),
-                &test_route_scope(),
-                public
-            )
-            .await
-            .unwrap(),
-        Some(expected.clone())
-    );
-    assert_eq!(
-        service
-            .stream_session_index
-            .lookup_latest(&id, AgentMode::Durable, test_fingerprint(), &second)
-            .await
-            .unwrap()
-            .and_then(|status| status.public_session_id),
-        Some(public.into())
-    );
-
-    service
-        .stream_session_index
-        .clear(&id, test_fingerprint())
-        .await
-        .unwrap();
-    assert_eq!(
-        service
-            .stream_session_index
-            .lookup_public_binding(
-                &id,
-                AgentMode::Durable,
-                test_fingerprint(),
-                &test_route_scope(),
-                public
-            )
-            .await
-            .unwrap(),
-        Some(expected)
-    );
-}
-
-#[test]
-async fn target_only_public_binding_status_survives_transitions_and_rebuild() {
+async fn target_only_session_status_survives_transitions_and_rebuild() {
     let (service, _kv, oplog_service) = service_with_oplog().await;
     let id = owned_agent("target-only-binding");
     let oplog = create_oplog(oplog_service.as_ref(), &id).await;
@@ -3663,14 +3546,6 @@ async fn target_only_public_binding_status_survives_transitions_and_rebuild() {
     }
     oplog.commit(CommitLevel::Always).await.unwrap();
 
-    assert!(matches!(
-        service
-            .stream_session_index
-            .lookup_public_binding(&id, AgentMode::Durable, test_fingerprint(), &test_route_scope(), public)
-            .await
-            .unwrap(),
-        Some(DurableStreamPublicBinding::Retired { session_key }) if session_key == key
-    ));
     let expired = service
         .stream_session_index
         .lookup_latest(&id, AgentMode::Durable, test_fingerprint(), &key)
@@ -3718,25 +3593,6 @@ async fn target_only_public_binding_status_survives_transitions_and_rebuild() {
     indexed_records.push((replacement_index, replacement));
     oplog.commit(CommitLevel::Always).await.unwrap();
 
-    let expected = DurableStreamPublicBinding::Live {
-        session_key: key,
-        expiry_policy: StreamSessionExpiryPolicy::Sliding { ttl_seconds: 10 },
-        expiry_deadline_millis: Some(40_000),
-    };
-    assert_eq!(
-        service
-            .stream_session_index
-            .lookup_public_binding(
-                &id,
-                AgentMode::Durable,
-                test_fingerprint(),
-                &test_route_scope(),
-                public
-            )
-            .await
-            .unwrap(),
-        Some(expected.clone())
-    );
     let status = service
         .stream_session_index
         .lookup_latest(&id, AgentMode::Durable, test_fingerprint(), &key)
@@ -3752,20 +3608,6 @@ async fn target_only_public_binding_status_survives_transitions_and_rebuild() {
         .clear(&id, test_fingerprint())
         .await
         .unwrap();
-    assert_eq!(
-        service
-            .stream_session_index
-            .lookup_public_binding(
-                &id,
-                AgentMode::Durable,
-                test_fingerprint(),
-                &test_route_scope(),
-                public
-            )
-            .await
-            .unwrap(),
-        Some(expected)
-    );
     let rebuilt = service
         .stream_session_index
         .lookup_latest(&id, AgentMode::Durable, test_fingerprint(), &key)
@@ -3787,7 +3629,7 @@ async fn target_only_public_binding_status_survives_transitions_and_rebuild() {
 }
 
 #[test]
-async fn fork_cut_clears_public_bindings_after_partial_catch_up() {
+async fn fork_cut_resets_inherited_session_expiry_after_partial_catch_up() {
     let (service, _kv, oplog_service) = service_with_oplog().await;
     let id = owned_agent("public-binding-fork");
     let oplog = create_oplog(oplog_service.as_ref(), &id).await;
@@ -3823,12 +3665,6 @@ async fn fork_cut_clears_public_bindings_after_partial_catch_up() {
                 .await
                 .unwrap();
         }
-        assert!(matches!(
-            service.stream_session_index.lookup_public_binding(
-                &id, AgentMode::Durable, test_fingerprint(), &test_route_scope(), public,
-            ).await.unwrap(),
-            Some(DurableStreamPublicBinding::Live { session_key, .. }) if session_key == key
-        ));
         let status = service
             .stream_session_index
             .lookup_latest(&id, AgentMode::Durable, test_fingerprint(), &key)
@@ -3841,15 +3677,6 @@ async fn fork_cut_clears_public_bindings_after_partial_catch_up() {
     }
     append_session(oplog.as_ref(), prepared).await;
     oplog.commit(CommitLevel::Always).await.unwrap();
-
-    assert!(matches!(
-        service
-            .stream_session_index
-            .lookup_public_binding(&id, AgentMode::Durable, test_fingerprint(), &test_route_scope(), public)
-            .await
-            .unwrap(),
-        Some(DurableStreamPublicBinding::Live { session_key, .. }) if session_key == key
-    ));
 
     append_memory_hint(oplog.as_ref()).await;
     let cut = StreamSessionRecord::ForkCut(StreamForkCutRecord {
@@ -3866,20 +3693,6 @@ async fn fork_cut_clears_public_bindings_after_partial_catch_up() {
     append_session(oplog.as_ref(), cut).await;
     oplog.commit(CommitLevel::Always).await.unwrap();
 
-    assert_eq!(
-        service
-            .stream_session_index
-            .lookup_public_binding(
-                &id,
-                AgentMode::Durable,
-                test_fingerprint(),
-                &test_route_scope(),
-                public
-            )
-            .await
-            .unwrap(),
-        None
-    );
     assert_eq!(
         service
             .stream_session_index
@@ -3907,20 +3720,6 @@ async fn fork_cut_clears_public_bindings_after_partial_catch_up() {
     assert_eq!(
         service
             .stream_session_index
-            .lookup_public_binding(
-                &id,
-                AgentMode::Durable,
-                test_fingerprint(),
-                &test_route_scope(),
-                public
-            )
-            .await
-            .unwrap(),
-        None
-    );
-    assert_eq!(
-        service
-            .stream_session_index
             .lookup_latest(&id, AgentMode::Durable, test_fingerprint(), &key)
             .await
             .unwrap()
@@ -3940,7 +3739,7 @@ async fn fork_cut_clears_public_bindings_after_partial_catch_up() {
 }
 
 #[test]
-async fn self_revert_preserves_retained_public_binding_in_warm_and_cold_indexes() {
+async fn self_revert_preserves_retained_session_status_in_warm_and_cold_indexes() {
     use golem_common::model::durable_stream::StreamForkCutRecord;
     use golem_common::model::regions::OplogRegion;
 
@@ -3959,26 +3758,19 @@ async fn self_revert_preserves_retained_public_binding_in_warm_and_cold_indexes(
     append_accepted_session(oplog.as_ref(), prepared).await;
     let discarded = append_memory_hint(oplog.as_ref()).await;
     oplog.commit(CommitLevel::Always).await.unwrap();
-
-    let expected = DurableStreamPublicBinding::Live {
-        session_key: key,
-        expiry_policy: StreamSessionExpiryPolicy::Sliding { ttl_seconds: 30 },
-        expiry_deadline_millis: Some(40_000),
-    };
-    assert_eq!(
-        service
+    let retained = || async {
+        let status = service
             .stream_session_index
-            .lookup_public_binding(
-                &id,
-                AgentMode::Durable,
-                test_fingerprint(),
-                &test_route_scope(),
-                public
-            )
+            .lookup_latest(&id, AgentMode::Durable, test_fingerprint(), &key)
             .await
-            .unwrap(),
-        Some(expected.clone())
-    );
+            .unwrap()
+            .unwrap();
+        assert_eq!(status.public_session_id.as_deref(), Some(public));
+        assert_eq!(status.route_scope, Some(test_route_scope()));
+        assert_eq!(status.expiry_deadline_millis, Some(40_000));
+        assert!(!status.expired);
+    };
+    retained().await;
 
     let region = OplogRegion {
         start: discarded,
@@ -4001,46 +3793,24 @@ async fn self_revert_preserves_retained_public_binding_in_warm_and_cold_indexes(
     .into_inline_entry();
     oplog
         .add_pair(
-            OplogEntry::revert(region, ComponentRevision::INITIAL),
+            OplogEntry::revert(
+                region,
+                ComponentRevision::INITIAL,
+                Box::new(golem_common::model::caller::Caller::anonymous()),
+            ),
             Box::new(move |_| marker),
         )
         .await
         .unwrap();
     oplog.commit(CommitLevel::Always).await.unwrap();
 
-    assert_eq!(
-        service
-            .stream_session_index
-            .lookup_public_binding(
-                &id,
-                AgentMode::Durable,
-                test_fingerprint(),
-                &test_route_scope(),
-                public
-            )
-            .await
-            .unwrap(),
-        Some(expected.clone())
-    );
+    retained().await;
     service
         .stream_session_index
         .clear(&id, test_fingerprint())
         .await
         .unwrap();
-    assert_eq!(
-        service
-            .stream_session_index
-            .lookup_public_binding(
-                &id,
-                AgentMode::Durable,
-                test_fingerprint(),
-                &test_route_scope(),
-                public
-            )
-            .await
-            .unwrap(),
-        Some(expected)
-    );
+    retained().await;
 }
 
 #[test]
@@ -4440,7 +4210,6 @@ async fn a_lookup_answers_from_coverage_that_another_writer_advanced_past_its_ho
             };
             let session_key = prepared_value.attempt.session_key.clone();
             let attachment_id = prepared_value.attempt.attachment_id;
-            let public = prepared_value.public_session_id.clone();
             let attempt = AttemptId::fresh();
             append_session(oplog.as_ref(), prepared).await;
             let resumed = append_session(
@@ -4477,7 +4246,7 @@ async fn a_lookup_answers_from_coverage_that_another_writer_advanced_past_its_ho
             let writer = independent_stream_index(kv.clone(), &oplog_service);
             let gate = faults.gate_next_pass(label);
             let lookup = tokio::spawn({
-                let (id, session_key, public) = (id.clone(), session_key.clone(), public.clone());
+                let (id, session_key) = (id.clone(), session_key.clone());
                 async move {
                     match label {
                         "lookup_resume" => reader
@@ -4495,15 +4264,14 @@ async fn a_lookup_answers_from_coverage_that_another_writer_advanced_past_its_ho
                             .await
                             .map(|recovery| format!("{} sessions", recovery.sessions.len())),
                         _ => reader
-                            .lookup_public_binding(
-                                &id,
-                                AgentMode::Durable,
-                                test_fingerprint(),
-                                &test_route_scope(),
-                                &public,
-                            )
+                            .lookup_latest(&id, AgentMode::Durable, test_fingerprint(), &invocation)
                             .await
-                            .map(|binding| format!("{}", binding.is_some())),
+                            .map(|status| {
+                                format!(
+                                    "{:?}",
+                                    status.map(|status| status.first_prepared.is_some())
+                                )
+                            }),
                     }
                 }
             });
@@ -4519,7 +4287,7 @@ async fn a_lookup_answers_from_coverage_that_another_writer_advanced_past_its_ho
             let expected = match label {
                 "lookup_resume" => format!("{:?}", Some(resumed)),
                 "read_recovery" => "1 sessions".to_string(),
-                _ => "false".to_string(),
+                _ => format!("{:?}", Some(true)),
             };
             assert_eq!(
                 tokio::time::timeout(std::time::Duration::from_secs(5), lookup)
@@ -4808,7 +4576,7 @@ async fn raw_session_cache_uses_the_oplog_owner_fingerprint_in_both_modes() {
 }
 
 #[test]
-async fn stale_mode_hint_accepts_a_same_mode_recreated_fingerprint() {
+async fn identity_resolution_finds_the_fingerprint_of_a_recreated_agent() {
     let (service, _kv, oplog_service) = service_with_oplog().await;
     let id = owned_agent("same-mode-recreation");
     let first_fingerprint = AgentFingerprint(uuid::Uuid::from_u128(101));
@@ -4831,6 +4599,7 @@ async fn stale_mode_hint_accepts_a_same_mode_recreated_fingerprint() {
             &mut oplog_service.lock_lifecycle(&id.agent_id).await,
             &id,
             AgentMode::Durable,
+            crate::services::oplog::tests::TEST_FINGERPRINT,
             None,
         )
         .await
@@ -4843,17 +4612,10 @@ async fn stale_mode_hint_accepts_a_same_mode_recreated_fingerprint() {
     let identity = service.resolve_agent_identity(&id).await.unwrap().unwrap();
     assert_eq!(identity.agent_mode, AgentMode::Durable);
     assert_eq!(identity.fingerprint, second_fingerprint);
-    assert_eq!(
-        service.read_cached_agent_mode(&id).await.unwrap(),
-        Some(CachedAgentMode {
-            agent_mode: AgentMode::Durable,
-            fingerprint: second_fingerprint,
-        })
-    );
 }
 
 #[test]
-async fn stale_durable_hint_falls_back_to_current_ephemeral_create_and_is_removed() {
+async fn identity_resolution_finds_an_ephemeral_create_after_the_durable_probe() {
     let indexed = Arc::new(InMemoryIndexedStorage::new());
     let blobs = Arc::new(InMemoryBlobStorage::new());
     let primary = Arc::new(
@@ -4888,18 +4650,7 @@ async fn stale_durable_hint_falls_back_to_current_ephemeral_create_and_is_remove
         Arc::new(GolemConfig::default()),
     );
     let id = owned_agent("cross-mode-recreation");
-    let stale_fingerprint = AgentFingerprint(uuid::Uuid::from_u128(201));
     let current_fingerprint = AgentFingerprint(uuid::Uuid::from_u128(202));
-    service
-        .write_cached_agent_mode(
-            &id,
-            &CachedAgentMode {
-                agent_mode: AgentMode::Durable,
-                fingerprint: stale_fingerprint,
-            },
-        )
-        .await
-        .unwrap();
     let oplog = create_oplog_with_identity(
         oplog_service.as_ref(),
         &id,
@@ -4911,12 +4662,11 @@ async fn stale_durable_hint_falls_back_to_current_ephemeral_create_and_is_remove
     let identity = service.resolve_agent_identity(&id).await.unwrap().unwrap();
     assert_eq!(identity.agent_mode, AgentMode::Ephemeral);
     assert_eq!(identity.fingerprint, current_fingerprint);
-    assert_eq!(service.read_cached_agent_mode(&id).await.unwrap(), None);
     drop(oplog);
 }
 
 #[test]
-async fn warm_durable_identity_resolution_reads_only_the_hinted_create() {
+async fn durable_identity_resolution_reads_one_create_and_writes_nothing() {
     let indexed = Arc::new(InMemoryIndexedStorage::new());
     let oplog_service = Arc::new(
         PrimaryOplogService::new(
@@ -4947,35 +4697,23 @@ async fn warm_durable_identity_resolution_reads_only_the_hinted_create() {
     let fingerprint = AgentFingerprint(uuid::Uuid::from_u128(301));
     let oplog = create_oplog_with_fingerprint(oplog_service.as_ref(), &id, fingerprint).await;
     oplog.commit(CommitLevel::Always).await.unwrap();
-    service.resolve_agent_identity(&id).await.unwrap().unwrap();
     let reads = indexed.read_count();
-    let writes = faults.calls("write_cached_agent_mode");
 
     let identity = service.resolve_agent_identity(&id).await.unwrap().unwrap();
     assert_eq!(identity.fingerprint, fingerprint);
     assert_eq!(indexed.read_count(), reads + 1);
-    assert_eq!(faults.calls("write_cached_agent_mode"), writes);
-
-    inner_kv
-        .with_entity("test", "corrupt_hint", "agent_mode")
-        .set_raw(
-            KeyValueStorageNamespace::Worker {
-                owned_agent_id: id.clone(),
-            },
-            &DefaultWorkerService::agent_mode_key(&id),
-            &[],
-        )
-        .await
-        .unwrap();
     assert_eq!(
-        service
-            .resolve_agent_identity(&id)
+        inner_kv
+            .with("test", "worker_keys")
+            .keys(KeyValueStorageNamespace::Worker {
+                owned_agent_id: id.clone(),
+            })
             .await
-            .unwrap()
-            .unwrap()
-            .fingerprint,
-        fingerprint
+            .unwrap(),
+        Vec::<String>::new(),
+        "a cold identity resolution writes nothing"
     );
+    drop(faults);
 }
 
 #[test]
@@ -5583,7 +5321,11 @@ async fn stream_free_results_skip_session_reads_and_control_rows_across_chunks()
     .into_inline_entry();
     oplog
         .add_pair(
-            OplogEntry::revert(region, ComponentRevision::INITIAL),
+            OplogEntry::revert(
+                region,
+                ComponentRevision::INITIAL,
+                Box::new(golem_common::model::caller::Caller::anonymous()),
+            ),
             Box::new(move |_| marker),
         )
         .await
@@ -6759,6 +6501,7 @@ async fn a_stream_index_rebuild_over_an_undecodable_later_chunk_keeps_the_unread
         &CompressedOplogChunk {
             count: 2,
             compressed_data: zstd::encode_all(&encoded[..encoded.len() / 2], 0).unwrap(),
+            pin: 0,
         },
     )
     .await;
@@ -6887,6 +6630,7 @@ async fn store_undecodable_chunk(
         &crate::services::oplog::CompressedOplogChunk {
             count,
             compressed_data: zstd::encode_all(&encoded[..encoded.len() / 2], 0).unwrap(),
+            pin: 0,
         },
     )
     .await;

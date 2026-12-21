@@ -1,14 +1,16 @@
-# Call a Golem tool from TypeScript
+# Call a command-line function from TypeScript
+
+In Golem 1.6, a [command-line function](/v1.6/concepts/tools) appears as a **tool** in the manifest and parts of the SDK. Use the `tools` key in `golem.yaml`.
 
 ## Call an existing tool through a generated client
 
-Load [`golem-generating-tool-clients`](/v1.6/how-to-guides/common/golem-generating-tool-clients) to select a built-in release or MCP import,
+See [Generate typed clients for existing tools](/v1.6/how-to-guides/common/golem-generating-tool-clients) to select a built-in release or MCP import,
 add it to the consumer's `dependencies.tools`, and configure its runtime binding.
 `golem build` automatically generates the TypeScript client without an explicit
 bridge selection. Wire the generated package into the consumer. Do not copy the
-existing tool's schema into `toolDefinition`.
+existing tool's schema into `functionDefinition`.
 
-For the built-in `bash` release `0.2.1`, call from an agent method:
+For the built-in `bash` release `0.2.1`, call from an actor method:
 
 ```typescript
 import { BashClient } from 'bash-tool-guest-client';
@@ -28,16 +30,16 @@ Generated clients report declared errors with `tag: 'tool'` and RPC failures wit
 ## Call from a definition owned by the application
 
 When the application owns the definition, bind a client from it, or use
-`toolClientDefinition` for a caller-owned subset:
+`functionClientDefinition` for a caller-owned subset:
 
 ```typescript
-import { ToolCallError, toolClientDefinition, toolDefinition } from '@golemcloud/golem-ts-sdk';
+import { ToolCallError, functionClientDefinition, functionDefinition } from '@golemcloud/golem-ts-sdk';
 import { z } from 'zod/v4';
 
-const echo = toolDefinition('echo').body((body) =>
+const echo = functionDefinition('echo').body((body) =>
   body.positional('value', z.string()).returns(z.string()),
 );
-const client = toolClientDefinition(echo).client('echo');
+const client = functionClientDefinition(echo).client('echo');
 
 try {
   const value = await client.echo({ value: 'hello' });

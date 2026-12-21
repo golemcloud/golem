@@ -145,7 +145,10 @@ async fn otlp_basic_trace_export(
     otlp_component(
         &user,
         &env,
-        BTreeMap::from([("endpoint".to_string(), jaeger.otlp_http_endpoint())]),
+        BTreeMap::from([(
+            "endpoint".to_string(),
+            serde_json::json!(jaeger.otlp_http_endpoint()).to_string(),
+        )]),
     )
     .await?;
     let domain = deploy_http_agent(&user, &env.id, AGENT).await?;
@@ -259,9 +262,18 @@ async fn otlp_all_signals_export(
         &user,
         &env,
         BTreeMap::from([
-            ("endpoint".to_string(), otel_collector.otlp_http_endpoint()),
-            ("signals".to_string(), "traces,logs,metrics".to_string()),
-            ("service-name-mode".to_string(), "agent-type".to_string()),
+            (
+                "endpoint".to_string(),
+                serde_json::json!(otel_collector.otlp_http_endpoint()).to_string(),
+            ),
+            (
+                "signals".to_string(),
+                serde_json::json!("traces,logs,metrics").to_string(),
+            ),
+            (
+                "service-name-mode".to_string(),
+                serde_json::json!("agent-type").to_string(),
+            ),
         ]),
     )
     .await?;

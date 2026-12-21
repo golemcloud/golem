@@ -15,21 +15,24 @@
 //! The denial renderers of the worker service's surfaces other than REST (REST's is
 //! `crate::api::common::RestDenials`).
 //!
-//! No call site uses them yet. Each surface's owner wires them when it wires `decide`, and also
+//! Only the gRPC answer of a self-target refusal uses one of them yet
+//! (`InternalCallDenials::self_target`). Each surface's owner wires them when it wires `decide`, and also
 //! sends its real "not found" answers for designated kinds through [`DenialRenderer::unknown`],
 //! so that a denial and an unknown ID give the same answer (5.3 Rule 21). Where a surface already
 //! answers an unknown ID, its renderer gives that same answer; a test checks each one.
 
 use crate::api::common::{ApiEndpointError, RestDenials};
 use crate::custom_api::model::RouteExecutionResult;
-use golem_api_grpc::proto::golem::common::ErrorBody;
+use golem_api_grpc::proto::golem::common::{ErrorBody, ErrorsBody};
 use golem_api_grpc::proto::golem::worker::v1::agent_error;
 use golem_common::base_model::api::error_code;
 use golem_common::model::authority::GrantText;
 use golem_common::model::error::ErrorBody as RestErrorBody;
 use golem_common::model::invocation_session_public::PublicErrorCode;
 use golem_common::model::security_scheme::SecuritySchemeId;
-use golem_service_base::model::auth::denial::{DenialRenderer, FORBIDDEN_MESSAGE, UnknownId};
+use golem_service_base::model::auth::denial::{
+    DenialRenderer, FORBIDDEN_MESSAGE, SELF_TARGET_MESSAGE, UnknownId,
+};
 use poem_openapi::payload::Json;
 
 /// The text of an answer that asks the caller to sign in.
@@ -59,6 +62,10 @@ impl DenialRenderer for HttpRouteDenials {
     fn sign_in_required(&self, scheme: Option<&SecuritySchemeId>) -> ApiEndpointError {
         RestDenials.sign_in_required(scheme)
     }
+
+    fn self_target(&self) -> ApiEndpointError {
+        RestDenials.self_target()
+    }
 }
 
 /// Durable Streams reads, which answer outside the routes' error path.
@@ -80,6 +87,10 @@ impl DenialRenderer for StreamReadDenials {
     fn sign_in_required(&self, _scheme: Option<&SecuritySchemeId>) -> RouteExecutionResult {
         crate::custom_api::durable_streams::response(http::StatusCode::UNAUTHORIZED)
     }
+
+    fn self_target(&self) -> RouteExecutionResult {
+        crate::custom_api::durable_streams::response(http::StatusCode::BAD_REQUEST)
+    }
 }
 
 /// Webhook callbacks, which answer an unknown or forged webhook ID with an empty `404`.
@@ -99,6 +110,10 @@ impl DenialRenderer for WebhookDenials {
 
     fn sign_in_required(&self, _scheme: Option<&SecuritySchemeId>) -> RouteExecutionResult {
         crate::custom_api::webhooks::empty_response(http::StatusCode::UNAUTHORIZED)
+    }
+
+    fn self_target(&self) -> RouteExecutionResult {
+        crate::custom_api::webhooks::empty_response(http::StatusCode::BAD_REQUEST)
     }
 }
 
@@ -121,6 +136,13 @@ impl DenialRenderer for AttachDenials {
         (
             PublicErrorCode::Unauthorized,
             SIGN_IN_REQUIRED_MESSAGE.to_string(),
+        )
+    }
+
+    fn self_target(&self) -> (PublicErrorCode, String) {
+        (
+            PublicErrorCode::ValidationError,
+            SELF_TARGET_MESSAGE.to_string(),
         )
     }
 }
@@ -152,6 +174,13 @@ impl DenialRenderer for InternalCallDenials {
             code: error_code::AUTH_UNAUTHORIZED.to_string(),
         })
     }
+
+    fn self_target(&self) -> agent_error::Error {
+        agent_error::Error::BadRequest(ErrorsBody {
+            errors: vec![SELF_TARGET_MESSAGE.to_string()],
+            code: error_code::SELF_TARGET.to_string(),
+        })
+    }
 }
 
 /// MCP: JSON-RPC errors.
@@ -178,6 +207,13 @@ impl DenialRenderer for McpDenials {
         rmcp::ErrorData::invalid_request(
             SIGN_IN_REQUIRED_MESSAGE,
             Some(serde_json::json!({"code": error_code::AUTH_UNAUTHORIZED})),
+        )
+    }
+
+    fn self_target(&self) -> rmcp::ErrorData {
+        rmcp::ErrorData::invalid_params(
+            SELF_TARGET_MESSAGE,
+            Some(serde_json::json!({"code": error_code::SELF_TARGET})),
         )
     }
 }
@@ -495,6 +531,71 @@ mod tests {
                 "code": "AUTH_FORBIDDEN",
                 "missingGrant": "tool(E/grep) : invoke",
             }))
+        );
+    }
+
+    /// A self-target refusal is each surface's bad request with code `SELF_TARGET`: never its
+    /// `403`, which would ask for a grant that cannot help, and never its "not found".
+    #[test]
+    async fn a_self_target_refusal_is_a_bad_request_on_every_surface() {
+        let (status, body) = wire(RestDenials.render(&Denial::SelfTarget, &[])).await;
+        assert_eq!(status, poem::http::StatusCode::BAD_REQUEST);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&body).unwrap(),
+            serde_json::json!({"errors": [SELF_TARGET_MESSAGE], "code": "SELF_TARGET"})
+        );
+        assert_eq!(
+            wire(HttpRouteDenials.render(&Denial::SelfTarget, &[])).await,
+            (status, body)
+        );
+
+        assert_eq!(
+            InternalCallDenials.render(&Denial::SelfTarget, &[]),
+            agent_error::Error::BadRequest(ErrorsBody {
+                errors: vec![SELF_TARGET_MESSAGE.to_string()],
+                code: "SELF_TARGET".to_string(),
+            })
+        );
+
+        let mcp = McpDenials.render(&Denial::SelfTarget, &[]);
+        assert_eq!(mcp.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+        assert_eq!(mcp.message, SELF_TARGET_MESSAGE);
+        assert_eq!(mcp.data, Some(serde_json::json!({"code": "SELF_TARGET"})));
+
+        assert_eq!(
+            AttachDenials.render(&Denial::SelfTarget, &[]),
+            (
+                PublicErrorCode::ValidationError,
+                SELF_TARGET_MESSAGE.to_string()
+            )
+        );
+        for rendered in [
+            StreamReadDenials.render(&Denial::SelfTarget, &[]),
+            WebhookDenials.render(&Denial::SelfTarget, &[]),
+        ] {
+            assert_eq!(rendered.status, http::StatusCode::BAD_REQUEST);
+        }
+    }
+
+    /// The worker service's own error for the refusal answers as the renderers do, over gRPC and
+    /// over REST.
+    #[test]
+    async fn the_self_target_error_of_the_worker_service_answers_as_its_renderers() {
+        assert_eq!(
+            agent_error::Error::from(WorkerServiceError::SelfTarget),
+            InternalCallDenials.render(&Denial::SelfTarget, &[])
+        );
+        assert_eq!(
+            wire(ApiEndpointError::from(WorkerServiceError::SelfTarget)).await,
+            wire(RestDenials.render(&Denial::SelfTarget, &[])).await
+        );
+        assert!(matches!(
+            WorkerServiceError::from(AuthorizationError::SelfTarget),
+            WorkerServiceError::SelfTarget
+        ));
+        assert_eq!(
+            wire(ApiEndpointError::from(AuthorizationError::SelfTarget)).await,
+            wire(RestDenials.render(&Denial::SelfTarget, &[])).await
         );
     }
 }

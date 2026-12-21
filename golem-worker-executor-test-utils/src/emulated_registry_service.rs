@@ -31,8 +31,9 @@
 //! - `RevokeCard` removes the card and its stored descendants and gives the IDs it removed. For
 //!   a card that is unknown or revoked already, it answers `NotFound`.
 //!
-//! It does not check which cards may be revoked (`managed_by`, system cards), and it sends no
-//! registry invalidations. Every other RPC answers `Status::unimplemented` with its name.
+//! It does not check which cards may be revoked (`managed_by`, system cards). Tests can send
+//! registry invalidations explicitly; card mutations do not send them automatically.
+//! Every other RPC answers `Status::unimplemented` with its name.
 
 use futures::stream::BoxStream;
 use golem_api_grpc::proto::golem::common::ErrorBody;
@@ -46,16 +47,21 @@ use golem_service_base::clients::registry::{GrpcRegistryService, GrpcRegistrySer
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use tokio::net::TcpListener;
-use tokio_stream::wrappers::TcpListenerStream;
+use tokio::sync::mpsc;
+use tokio_stream::wrappers::{ReceiverStream, TcpListenerStream};
 use tokio_util::task::AbortOnDropHandle;
 use tonic::codec::CompressionEncoding;
 use tonic::{Request, Response, Status};
+
+type InvalidationSubscribers =
+    Arc<Mutex<Vec<mpsc::Sender<Result<RegistryInvalidationEvent, Status>>>>>;
 
 #[derive(Default)]
 struct Cards {
     /// The stored cards, with the provenance of the runtime-derived ones.
     stored: HashMap<CardId, (StoredCard, Option<CardManagedByRuntimeDerived>)>,
     revoked: HashSet<CardId>,
+    check_requests: Vec<Vec<CardId>>,
 }
 
 impl Cards {
@@ -134,6 +140,7 @@ impl Cards {
 #[derive(Clone)]
 pub struct EmulatedRegistryService {
     cards: Arc<Mutex<Cards>>,
+    invalidations: InvalidationSubscribers,
     port: u16,
     _server: Arc<AbortOnDropHandle<()>>,
 }
@@ -143,7 +150,8 @@ impl EmulatedRegistryService {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let port = listener.local_addr()?.port();
         let cards = Arc::new(Mutex::new(Cards::default()));
-        let service = RegistryServiceServer::new(Handler(cards.clone()))
+        let invalidations = Arc::new(Mutex::new(Vec::new()));
+        let service = RegistryServiceServer::new(Handler(cards.clone(), invalidations.clone()))
             .accept_compressed(CompressionEncoding::Gzip)
             .send_compressed(CompressionEncoding::Gzip);
         let server = tokio::spawn(async move {
@@ -157,6 +165,7 @@ impl EmulatedRegistryService {
         });
         Ok(Self {
             cards,
+            invalidations,
             port,
             _server: Arc::new(AbortOnDropHandle::new(server)),
         })
@@ -178,17 +187,48 @@ impl EmulatedRegistryService {
         self.cards.lock().unwrap().revoked.contains(&card_id)
     }
 
-    /// A production registry client that calls this service.
-    pub(crate) fn client(&self) -> GrpcRegistryService {
-        GrpcRegistryService::new(&GrpcRegistryServiceConfig {
+    pub fn check_requests(&self) -> Vec<Vec<CardId>> {
+        self.cards.lock().unwrap().check_requests.clone()
+    }
+
+    pub fn invalidation_subscriber_count(&self) -> usize {
+        self.invalidations
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|sender| !sender.is_closed())
+            .count()
+    }
+
+    /// Sends a live event to every connected subscriber. Events are not retained for reconnects.
+    pub fn emit_invalidation(&self, event: RegistryInvalidationEvent) -> anyhow::Result<()> {
+        let mut subscribers = self.invalidations.lock().unwrap();
+        subscribers.retain(|sender| !sender.is_closed());
+        anyhow::ensure!(
+            !subscribers.is_empty(),
+            "no registry invalidation subscriber"
+        );
+        for sender in subscribers.iter() {
+            sender.try_send(Ok(event.clone()))?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn config(&self) -> GrpcRegistryServiceConfig {
+        GrpcRegistryServiceConfig {
             host: "127.0.0.1".to_string(),
             port: self.port,
             ..GrpcRegistryServiceConfig::default()
-        })
+        }
+    }
+
+    /// A production registry client that calls this service.
+    pub(crate) fn client(&self) -> GrpcRegistryService {
+        GrpcRegistryService::new(&self.config())
     }
 }
 
-struct Handler(Arc<Mutex<Cards>>);
+struct Handler(Arc<Mutex<Cards>>, InvalidationSubscribers);
 
 fn card_not_found(card_id: CardId) -> registry_service_error::Error {
     registry_service_error::Error::NotFound(ErrorBody {
@@ -220,7 +260,15 @@ impl Handler {
         &self,
         request: BatchGetCardsRequest,
     ) -> Result<BatchGetCardsSuccessResponse, registry_service_error::Error> {
-        let cards = self.0.lock().unwrap();
+        let mut cards = self.0.lock().unwrap();
+        cards.check_requests.push(
+            request
+                .card_ids
+                .iter()
+                .cloned()
+                .map(|id| CardId(id.into()))
+                .collect(),
+        );
         let found = request
             .card_ids
             .into_iter()
@@ -313,6 +361,17 @@ macro_rules! registry_service {
 
 registry_service! {
     {
+        async fn subscribe_registry_invalidations(
+            &self,
+            _request: Request<SubscribeRegistryInvalidationsRequest>,
+        ) -> Result<Response<Self::SubscribeRegistryInvalidationsStream>, Status> {
+            let (sender, receiver) = mpsc::channel(16);
+            let mut subscribers = self.1.lock().unwrap();
+            subscribers.retain(|sender| !sender.is_closed());
+            subscribers.push(sender);
+            Ok(Response::new(Box::pin(ReceiverStream::new(receiver))))
+        }
+
         async fn batch_get_cards(
             &self,
             request: Request<BatchGetCardsRequest>,
@@ -380,6 +439,5 @@ registry_service! {
         get_resource_definition_by_id(GetResourceDefinitionByIdRequest) -> GetResourceDefinitionByIdResponse;
         get_resource_definition_by_name(GetResourceDefinitionByNameRequest) -> GetResourceDefinitionByNameResponse;
         batch_get_existing_cards(BatchGetExistingCardsRequest) -> BatchGetExistingCardsResponse;
-        subscribe_registry_invalidations(SubscribeRegistryInvalidationsRequest) -> Self::SubscribeRegistryInvalidationsStream;
     }
 }

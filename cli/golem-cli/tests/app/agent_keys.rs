@@ -49,6 +49,11 @@ async fn deploy_app(ctx: &mut TestContext) {
 
             app: {APP_NAME}
 
+            tools:
+              bash:
+                release: {{ account: builtin-tool-owner@golem.cloud, name: bash, version: "{bash_version}" }}
+                filesystemAccess: allowed
+
             environments:
               local:
                 server: local
@@ -65,7 +70,7 @@ async fn deploy_app(ctx: &mut TestContext) {
               CounterAgent:
                 config:
                   mark: ''
-        "#, MANIFEST_VERSION = versions::sdk::MANIFEST },
+        "#, MANIFEST_VERSION = versions::sdk::MANIFEST, bash_version = golem_common::model::tool::BUILTIN_BASH_TOOL_VERSION },
     )
     .unwrap();
 
@@ -539,7 +544,7 @@ async fn get_by_id_keeps_the_recorded_schema_live_and_after_reconstruction() {
     )
     .await;
     assert!(
-        ctx.cli([cmd::AGENT, "simulate-crash", &caller_id])
+        ctx.cli([flag::YES, cmd::AGENT, "simulate-crash", &caller_id])
             .await
             .success_or_dump()
     );

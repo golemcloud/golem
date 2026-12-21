@@ -16,6 +16,9 @@
 
 use super::standalone_fixture::BaselineOwnerComponentService;
 use super::*;
+use golem_common::model::environment::EnvironmentIdentity;
+use golem_common::model::tool::ToolActivationSnapshot;
+use golem_test_framework::dsl::invocation_session::SessionTerminal;
 use golem_test_framework::oplog::{Calls, OplogRules, OplogView, Terminals};
 use golem_worker_executor_test_utils::Teardown;
 use golem_worker_executor_test_utils::scheduler_storage_decorator::SchedulerStorageDecorator;
@@ -32,7 +35,7 @@ async fn tool_guest_invocation_id_names_its_public_owner_and_can_call_an_agent(
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
-    let environment_state = Arc::new(TestEnvironmentStateService::default());
+    let environment_state = Arc::new(TestEnvironmentStateService::for_context(&context));
     let overrides = TestExecutorOverrides {
         environment_state_service: Some(environment_state.clone()),
         wrap_component_service: Some(Arc::new(|inner| {
@@ -49,7 +52,7 @@ async fn tool_guest_invocation_id_names_its_public_owner_and_can_call_an_agent(
     let executor = start_with_overrides(deps, &context, overrides).await?;
     let BaselineToolDeployment {
         component,
-        mut deployment,
+        deployment,
         ..
     } = BaselineToolDeployment::store(&executor, deps, &context, provider, caller).await?;
     let tool = ToolName::try_from("streaming").unwrap();
@@ -58,16 +61,7 @@ async fn tool_guest_invocation_id_names_its_public_owner_and_can_call_an_agent(
     let agent_owner = ToolBindingOwner::AgentType {
         agent_type_name: AgentTypeName("ToolStreamingCaller".into()),
     };
-    let mut hosted_bindings = deployment.tool_bindings[&ToolBindingOwner::ComponentBaseline {
-        component_id: component.id,
-    }]
-        .clone();
-    for binding in hosted_bindings.values_mut() {
-        binding.owner = agent_owner.clone();
-    }
-    deployment
-        .tool_bindings
-        .insert(agent_owner, hosted_bindings);
+    assert!(deployment.tool_bindings.contains_key(&agent_owner));
     environment_state.set_tool_deployment(
         context.default_environment_id,
         component.id,
@@ -81,17 +75,19 @@ async fn tool_guest_invocation_id_names_its_public_owner_and_can_call_an_agent(
     for standalone in [true, false] {
         let key = IdempotencyKey::fresh();
         let request_key = InvocationRequestKey::external(executor.idempotency_scope(), Some(&key));
-        let call = executor.standalone_tool(
-            &component,
-            type_id,
-            "streaming",
-            "invocation-id",
-            &key,
-            InvocationIdInput {
-                rpc_name: standalone.then(|| "standalone-guest-id".into()),
-            }
-            .into_typed_schema_value()?,
-        )?;
+        let call = executor
+            .standalone_tool(
+                &component,
+                type_id,
+                "streaming",
+                "invocation-id",
+                &key,
+                InvocationIdInput {
+                    rpc_name: standalone.then(|| "standalone-guest-id".into()),
+                }
+                .into_typed_schema_value()?,
+            )
+            .await?;
         let owner = if standalone {
             call.owned.agent_id
         } else {
@@ -144,7 +140,9 @@ async fn standalone_tool_owner_converges_and_recovers_without_repeating_effects(
     let provider_component = &fixture.tools.provider;
     let effects = &fixture.effects;
     let effect_gate = &fixture.effect_gate;
-    let call = fixture.call(&executor, &IdempotencyKey::fresh().value, "native-order")?;
+    let call = fixture
+        .call(&executor, &IdempotencyKey::fresh().value, "native-order")
+        .await?;
     let owned = call.owned.clone();
     let request = call.request.clone();
 
@@ -169,23 +167,26 @@ async fn standalone_tool_owner_converges_and_recovers_without_repeating_effects(
     let first = results.remove(0);
     assert_eq!(first, second);
     assert_eq!(effects.load(Ordering::SeqCst), 1);
-    assert_eq!(fixture.owner_loads(), 1);
+    assert_eq!(fixture.owner_loads(), 0);
     let metadata = executor.get_worker_metadata(&owned).await?;
     assert_eq!(metadata.owner_kind, OwnerKind::StandaloneTool);
     let before = executor.get_oplog(&owned, OplogIndex::INITIAL).await?;
     assert!(
         matches!(&before[0].entry, PublicOplogEntry::Create(parameters) if parameters.agent_mode == AgentMode::Durable)
     );
-    // Same key, other component → idempotency-key-conflict, first oplog unchanged.
+    // The removed component selector is invalid even for a completed same-key invocation.
     let mut conflict = request.clone();
     conflict.component_id = Some(provider_component.id.into());
     let error = executor.invoke_agent_session(conflict).await.unwrap_err();
-    assert_eq!(
-        error
-            .invocation_error()
-            .expect("typed rejection")
-            .rejection_reason(),
-        Some(InvocationRejectionReason::IdempotencyConflict)
+    assert!(
+        matches!(
+            error.invocation_error(),
+            Some(InvocationError::Rejected {
+                worker_error: Some(WorkerExecutorError::InvalidRequest { .. }),
+                ..
+            })
+        ),
+        "obsolete standalone component selectors must be rejected: {error:#}"
     );
     assert_eq!(
         before,
@@ -241,8 +242,8 @@ async fn standalone_tool_owner_converges_and_recovers_without_repeating_effects(
             "{error:#}"
         );
     }
-    // The owner's address is agent-shaped, but an invocation handle refuses it once the
-    // loaded owner shows a standalone tool, and a cancel withdraws nothing.
+    // System can observe the exact accepted invocation through its handle. Cancelling the
+    // completed invocation leaves its result and history unchanged.
     let handle_caller = callers::tool_principal(owned.environment_id, "streaming");
     for operation in [
         golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleOperation::Status,
@@ -254,6 +255,7 @@ async fn standalone_tool_owner_converges_and_recovers_without_repeating_effects(
             .clone()
             .invocation_handle(
                 golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleRequest {
+                    ancestors: Default::default(),
                     agent_id: Some(owned.agent_id.into()),
                     environment_id: Some(owned.environment_id.into()),
                     invocation_id: Some(call.invocation_id.0.into()),
@@ -265,17 +267,34 @@ async fn standalone_tool_owner_converges_and_recovers_without_repeating_effects(
             .await?
             .into_inner()
             .result;
-        assert!(
-            matches!(
-                &result,
-                Some(golem_api_grpc::proto::golem::workerexecutor::v1::invocation_handle_response::Result::Failure(error))
-                    if matches!(
-                        error.error,
-                        Some(golem_api_grpc::proto::golem::worker::v1::worker_execution_error::Error::InvalidRequest(_))
-                    )
-            ),
-            "{operation:?}: {result:?}"
-        );
+        use golem_api_grpc::proto::golem::workerexecutor::v1::{
+            InvocationHandleOperation, InvocationLifecycleState, invocation_handle_response,
+            invocation_handle_success,
+        };
+        let Some(invocation_handle_response::Result::Success(success)) = result else {
+            panic!("{operation:?}: {result:?}");
+        };
+        match (operation, success.result) {
+            (
+                InvocationHandleOperation::Status,
+                Some(invocation_handle_success::Result::Status(state)),
+            ) => {
+                assert_eq!(state, InvocationLifecycleState::Completed as i32);
+            }
+            (
+                InvocationHandleOperation::Await,
+                Some(invocation_handle_success::Result::Output(output)),
+            ) => {
+                assert_eq!(output.result, first.result);
+            }
+            (
+                InvocationHandleOperation::Cancel,
+                Some(invocation_handle_success::Result::Cancelled(cancelled)),
+            ) => {
+                assert!(!cancelled);
+            }
+            (_, result) => panic!("{operation:?}: {result:?}"),
+        }
     }
     assert_eq!(
         before,
@@ -325,8 +344,8 @@ async fn standalone_scheduled_and_cancelled_invocations_survive_restart(
     let StandaloneSetup { fixture, executor } =
         StandaloneFixture::start(last_unique_id, deps, provider, caller).await?;
     let effects = &fixture.effects;
-    let scheduled_request = |label: &str| -> anyhow::Result<StandaloneToolCall> {
-        let mut call = fixture.call(&executor, label, "native-order")?;
+    let scheduled_request = async |label: &str| -> anyhow::Result<StandaloneToolCall> {
+        let mut call = fixture.call(&executor, label, "native-order").await?;
         call.request.mode = ProtoInvocationMode::Schedule as i32;
         let due = jiff::Timestamp::now() - jiff::SignedDuration::from_secs(1);
         call.request.schedule_at = Some(prost_types::Timestamp {
@@ -339,7 +358,7 @@ async fn standalone_scheduled_and_cancelled_invocations_survive_restart(
         owned: scheduled_owner,
         request: mut scheduled,
         ..
-    } = scheduled_request("scheduled-survives-restart")?;
+    } = scheduled_request("scheduled-survives-restart").await?;
     let due_after_restart = jiff::Timestamp::now() + jiff::SignedDuration::from_secs(10);
     scheduled.schedule_at = Some(prost_types::Timestamp {
         seconds: due_after_restart.as_second(),
@@ -349,12 +368,12 @@ async fn standalone_scheduled_and_cancelled_invocations_survive_restart(
         owned: pending_owner,
         invocation_id: pending_id,
         request: pending,
-    } = scheduled_request("cancelled-due-pending")?;
+    } = scheduled_request("cancelled-due-pending").await?;
     let StandaloneToolCall {
         owned: cancelled_owner,
         invocation_id: cancelled_id,
         request: mut cancelled,
-    } = scheduled_request("cancelled-across-restart")?;
+    } = scheduled_request("cancelled-across-restart").await?;
     let future = jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1);
     cancelled.schedule_at = Some(prost_types::Timestamp {
         seconds: future.as_second(),
@@ -408,6 +427,178 @@ struct ScheduledInvocations {
     due_after_restart: jiff::Timestamp,
 }
 
+async fn refuse_changed_activation(
+    executor: &TestWorkerExecutor,
+    call: &StandaloneToolCall,
+) -> anyhow::Result<()> {
+    let outcome = executor
+        .open_unvalidated_session(call.request.clone())
+        .await?
+        .collect()
+        .await?;
+    assert!(
+        matches!(
+            outcome.terminal,
+            SessionTerminal::Rejected(InvocationError::Rejected {
+                worker_error: Some(WorkerExecutorError::InvalidRequest { ref details }), ..
+            }) if details == "standalone tool activation changed after admission; retry through the worker service"
+        ),
+        "unexpected activation refusal: {:?}",
+        outcome.terminal
+    );
+    Ok(())
+}
+
+#[test]
+#[timeout("3m")]
+async fn standalone_admitted_activation_that_differs_from_its_revision_is_refused(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("tool_streaming_rust_provider")] provider: &PrecompiledComponent,
+    #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let StandaloneSetup { fixture, executor } =
+        StandaloneFixture::start(last_unique_id, deps, provider, caller).await?;
+    let mut call = fixture
+        .call(&executor, "changed-definition", "native-order")
+        .await?;
+    // The executor resolves the activation again at the admitted deployment revision and
+    // refuses a start whose admitted activation it cannot reproduce exactly.
+    let external_tool = call.request.external_tool.as_mut().unwrap();
+    let (consumer, mut admitted): (EnvironmentIdentity, ToolActivationSnapshot) =
+        golem_common::serialization::deserialize(
+            external_tool.admitted_activation.as_deref().unwrap(),
+        )
+        .map_err(anyhow::Error::msg)?;
+    admitted
+        .registered_tool
+        .definition
+        .version
+        .push_str("-changed");
+    external_tool.admitted_activation = Some(
+        golem_common::serialization::serialize(&(consumer, admitted))
+            .map_err(anyhow::Error::msg)?,
+    );
+
+    refuse_changed_activation(&executor, &call).await?;
+
+    assert!(
+        executor
+            .get_worker_metadata_opt(&call.owned)
+            .await?
+            .is_none()
+    );
+    assert!(executor.stored_oplog(&call.owned.agent_id).await.is_empty());
+    assert_eq!(fixture.effects.load(Ordering::SeqCst), 0);
+    assert_eq!(fixture.owner_loads(), 0);
+    Ok(())
+}
+
+#[test]
+#[timeout("3m")]
+async fn standalone_stored_owner_refuses_another_admitted_pin_and_retries_without_discovery(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("tool_streaming_rust_provider")] provider: &PrecompiledComponent,
+    #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let StandaloneSetup { fixture, executor } =
+        StandaloneFixture::start(last_unique_id, deps, provider, caller).await?;
+    let admitted_a = fixture
+        .call(&executor, "competing-pin", "native-order")
+        .await?;
+    let tool = ToolName::try_from("streaming").unwrap();
+    let mut changed = fixture.tools.deployment.clone();
+    changed
+        .registered_tools
+        .get_mut(&tool)
+        .unwrap()
+        .registration
+        .definition
+        .version
+        .push_str("-changed");
+    fixture.environment.set_tool_deployment(
+        fixture.context.default_environment_id,
+        fixture.tools.component.id,
+        fixture.tools.component.revision,
+        Some(changed),
+    );
+    let admitted_b = fixture
+        .call(&executor, "competing-pin", "native-order")
+        .await?;
+    assert_eq!(admitted_a.owned, admitted_b.owned);
+    assert_ne!(
+        admitted_a
+            .request
+            .external_tool
+            .as_ref()
+            .unwrap()
+            .admitted_activation,
+        admitted_b
+            .request
+            .external_tool
+            .as_ref()
+            .unwrap()
+            .admitted_activation,
+    );
+    let result = admitted_b.result(&executor).await?;
+    let before = executor.stored_oplog(&admitted_b.owned.agent_id).await;
+
+    refuse_changed_activation(&executor, &admitted_a).await?;
+
+    assert_eq!(
+        executor.stored_oplog(&admitted_b.owned.agent_id).await,
+        before
+    );
+    assert_eq!(fixture.effects.load(Ordering::SeqCst), 1);
+    fixture.environment.set_tool_deployment(
+        fixture.context.default_environment_id,
+        fixture.tools.component.id,
+        fixture.tools.component.revision,
+        None,
+    );
+    let retained = fixture
+        .call(&executor, "competing-pin", "native-order")
+        .await?;
+    assert_eq!(
+        retained
+            .request
+            .external_tool
+            .as_ref()
+            .unwrap()
+            .admitted_activation,
+        admitted_b
+            .request
+            .external_tool
+            .as_ref()
+            .unwrap()
+            .admitted_activation,
+        "retained requests reuse the stored pin, not current discovery"
+    );
+    assert_eq!(retained.result(&executor).await?, result);
+    assert_eq!(admitted_b.result(&executor).await?, result);
+    // A lookup only reads, so it needs no admission pin.
+    let mut lookup = admitted_b.request.clone();
+    lookup.mode = ProtoInvocationMode::Lookup as i32;
+    lookup.attempt_id = Some(uuid::Uuid::new_v4().into());
+    lookup.external_tool.as_mut().unwrap().admitted_activation = None;
+    let looked_up = executor.invoke_agent_session(lookup).await?;
+    assert_eq!(
+        looked_up.result, result.result,
+        "a pinless lookup returns the recorded result"
+    );
+    assert_eq!(fixture.effects.load(Ordering::SeqCst), 1);
+    OplogShape::of(
+        &executor
+            .get_oplog(&admitted_b.owned, OplogIndex::INITIAL)
+            .await?,
+    )
+    .assert_settled();
+    Ok(())
+}
+
 async fn verify_scheduled_and_cancelled_after_restart(
     executor: &TestWorkerExecutor,
     fixture: &StandaloneFixture,
@@ -428,13 +619,17 @@ async fn verify_scheduled_and_cancelled_after_restart(
         jiff::Timestamp::now() < due_after_restart,
         "restart must precede the scheduled deadline"
     );
+    // Only the starter of a standalone invocation may cancel it.
+    let starter = executor.as_requester(golem_worker_executor_test_utils::callers::account(
+        fixture.context.account_id,
+    ));
     assert!(
-        executor
+        starter
             .cancel_invocation(&pending_owner, &pending_id)
             .await?
     );
     assert!(
-        executor
+        starter
             .cancel_invocation(&cancelled_owner, &cancelled_id)
             .await?
     );
@@ -496,12 +691,39 @@ async fn standalone_invalid_activation_does_not_create_an_owner(
 ) -> anyhow::Result<()> {
     let StandaloneSetup { fixture, executor } =
         StandaloneFixture::start(last_unique_id, deps, provider, caller).await?;
+    let mut obsolete = fixture
+        .call(&executor, "obsolete-selector", "native-order")
+        .await?;
+    obsolete.request.component_id = Some(fixture.tools.component.id.into());
+    let error = executor
+        .invoke_agent_session(obsolete.request)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            error.invocation_error(),
+            Some(InvocationError::Rejected {
+                worker_error: Some(WorkerExecutorError::InvalidRequest { .. }),
+                ..
+            })
+        ),
+        "obsolete standalone component selectors must be rejected: {error:#}"
+    );
+    assert!(executor.get_worker_metadata(&obsolete.owned).await.is_err());
+    assert!(
+        executor
+            .stored_oplog(&obsolete.owned.agent_id)
+            .await
+            .is_empty()
+    );
     // Both deployment and canonical-command validation precede the durable Create pin.
     let StandaloneToolCall {
         owned: unaccepted_owner,
         request: mut unaccepted,
         ..
-    } = fixture.call(&executor, "standalone-unaccepted", "standalone-unaccepted")?;
+    } = fixture
+        .call(&executor, "standalone-unaccepted", "standalone-unaccepted")
+        .await?;
     unaccepted
         .external_tool
         .as_mut()
@@ -581,9 +803,22 @@ async fn standalone_create_pin_survives_loss_before_pending_and_unavailable_disc
         Some(discovery.clone()),
     )
     .await?;
+    discovery.use_context(&fixture.context).await;
+    discovery.client_admissions.store(2, Ordering::SeqCst);
     *discovery.first_deployment.write().unwrap() = Some(Arc::new(fixture.tools.deployment.clone()));
+    discovery.inner.set_tool_deployment(
+        fixture.context.default_environment_id,
+        fixture.tools.component.id,
+        fixture.tools.component.revision,
+        Some(fixture.tools.deployment.clone()),
+    );
     discovery.release_first_call();
-    let call = fixture.call(&executor, "create-before-pending", "native-order")?;
+    let call = fixture
+        .call(&executor, "create-before-pending", "native-order")
+        .await?;
+    let fresh = fixture
+        .call(&executor, "no-pin-during-discovery-outage", "native-order")
+        .await?;
     let mut gate = executor
         .gate_before_next_oplog_commit(&call.owned.agent_id, |entry| {
             matches!(entry, OplogEntry::PendingAgentInvocation { .. })
@@ -670,7 +905,7 @@ async fn standalone_create_pin_survives_loss_before_pending_and_unavailable_disc
         "a revision mismatch must leave only the winning Create"
     );
     assert_eq!(fixture.effects.load(Ordering::SeqCst), 0);
-    assert_eq!(discovery.activation_calls(), 1);
+    assert_eq!(discovery.activation_calls(), 3);
     retry
         .external_tool
         .as_mut()
@@ -689,7 +924,7 @@ async fn standalone_create_pin_survives_loss_before_pending_and_unavailable_disc
     );
     assert_eq!(
         discovery.activation_calls(),
-        1,
+        3,
         "the Create pin bypasses unavailable discovery"
     );
     assert_eq!(fixture.effects.load(Ordering::SeqCst), 1);
@@ -707,7 +942,6 @@ async fn standalone_create_pin_survives_loss_before_pending_and_unavailable_disc
         standalone_middleware::accepted_activation(&executor, &call.owned).await?,
         pin
     );
-    let fresh = fixture.call(&executor, "no-pin-during-discovery-outage", "native-order")?;
     assert!(fresh.result(&executor).await.is_err());
     assert!(
         executor
@@ -731,7 +965,9 @@ async fn standalone_accepted_revision_precedence_running_and_reconstructed(
 ) -> anyhow::Result<()> {
     let StandaloneSetup { fixture, executor } =
         StandaloneFixture::start(last_unique_id, deps, provider, caller).await?;
-    let call = fixture.call(&executor, "revision-precedence", "native-order")?;
+    let call = fixture
+        .call(&executor, "revision-precedence", "native-order")
+        .await?;
     fixture.effect_gate.hold_next.store(true, Ordering::SeqCst);
     let original = call.attach(&executor).await?;
     within(
@@ -746,7 +982,9 @@ async fn standalone_accepted_revision_precedence_running_and_reconstructed(
         .as_mut()
         .unwrap()
         .expected_deployment_revision = Some(999);
-    let mut retried_call = fixture.call(&executor, "revision-precedence", "native-order")?;
+    let mut retried_call = fixture
+        .call(&executor, "revision-precedence", "native-order")
+        .await?;
     retried_call.request = retry.clone();
     let follower = retried_call.attach(&executor).await?;
     fixture.effect_gate.release.notify_one();
@@ -810,7 +1048,7 @@ async fn standalone_tool_checkpoint_crashes_do_not_repeat_effects(
         ("standalone-before-effect", 0, 1),
         ("standalone-after-effect", 2, 2),
     ] {
-        let call = fixture.call(&executor, value, value)?;
+        let call = fixture.call(&executor, value, value).await?;
         let checkpoint = stop_at_effect_checkpoint(
             &mut fixture.checkpoints,
             &executor,
@@ -837,8 +1075,8 @@ async fn standalone_tool_checkpoint_crashes_do_not_repeat_effects(
         assert_eq!(fixture.effects.load(Ordering::SeqCst), after_recovery);
         assert_eq!(
             fixture.owner_loads(),
-            loads_before_recovery + 1,
-            "the pinned component source must reconstruct its baseline primary"
+            loads_before_recovery,
+            "standalone reconstruction must not load a consumer component"
         );
         assert_eq!(
             fixture.effect_gate.attempts.load(Ordering::SeqCst),
@@ -907,7 +1145,9 @@ async fn standalone_tool_promise_completion_survives_restart(
         mut fixture,
         mut executor,
     } = StandaloneFixture::start(last_unique_id, deps, provider, caller).await?;
-    let call = fixture.call(&executor, "standalone-promise", "standalone-promise")?;
+    let call = fixture
+        .call(&executor, "standalone-promise", "standalone-promise")
+        .await?;
     let promise = suspend_standalone_at_promise(&mut fixture, &executor, &call).await?;
     executor = executor.restart(Teardown::Drop).await?;
     complete_standalone_promise_after_restart(&fixture, &executor, &call, promise).await
@@ -962,11 +1202,13 @@ async fn standalone_tool_ambiguous_http_retry_keeps_its_durable_key(
         fixture,
         mut executor,
     } = StandaloneFixture::start(last_unique_id, deps, provider, caller).await?;
-    let call = fixture.call(
-        &executor,
-        "standalone-held-effect",
-        "standalone-held-effect",
-    )?;
+    let call = fixture
+        .call(
+            &executor,
+            "standalone-held-effect",
+            "standalone-held-effect",
+        )
+        .await?;
     let attempts = commit_effect_without_http_response(&fixture, &executor, &call).await?;
     drop(executor);
     fixture.effect_gate.release.notify_one();
@@ -1063,6 +1305,7 @@ struct RetentionOwners {
     fingerprint: AgentFingerprint,
     suspended_owner: OwnedAgentId,
     timer_crash_owner: OwnedAgentId,
+    timer_crash_fingerprint: AgentFingerprint,
     timer_crash: InvocationStart,
 }
 
@@ -1070,7 +1313,9 @@ async fn commit_terminal_before_retention_timer_insert(
     fixture: &mut StandaloneFixture,
     executor: &TestWorkerExecutor,
 ) -> anyhow::Result<RetentionOwners> {
-    let original = fixture.call(executor, "standalone-retained", "native-order")?;
+    let original = fixture
+        .call(executor, "standalone-retained", "native-order")
+        .await?;
     original.result(executor).await?;
     let owned = original.owned;
     let request = original.request;
@@ -1081,7 +1326,9 @@ async fn commit_terminal_before_retention_timer_insert(
         owned: suspended_owner,
         request: mut suspended,
         ..
-    } = fixture.call(executor, "retention-suspended", "standalone-promise")?;
+    } = fixture
+        .call(executor, "retention-suspended", "standalone-promise")
+        .await?;
     suspended.mode = ProtoInvocationMode::Schedule as i32;
     executor.invoke_agent_session(suspended).await?;
     let suspended_promise = fixture.promises.reach("standalone-promise").await?;
@@ -1091,11 +1338,13 @@ async fn commit_terminal_before_retention_timer_insert(
         owned: timer_crash_owner,
         request: timer_crash,
         ..
-    } = fixture.call(
-        executor,
-        "standalone-retention-crash",
-        "standalone-retention-crash",
-    )?;
+    } = fixture
+        .call(
+            executor,
+            "standalone-retention-crash",
+            "standalone-retention-crash",
+        )
+        .await?;
     retention_insert.hold_next.store(true, Ordering::SeqCst);
     let mut trigger = timer_crash.clone();
     trigger.mode = ProtoInvocationMode::Schedule as i32;
@@ -1107,13 +1356,15 @@ async fn commit_terminal_before_retention_timer_insert(
     )
     .await?;
     // Terminal persisted, timer insertion lost → cold load must repair deletion.
+    let oplog = executor.stored_oplog(&timer_crash_owner.agent_id).await;
     assert!(
-        executor
-            .stored_oplog(&timer_crash_owner.agent_id)
-            .await
+        oplog
             .iter()
             .any(|entry| matches!(entry, OplogEntry::AgentInvocationFinished { .. }))
     );
+    let Some(OplogEntry::Create { parameters, .. }) = oplog.first() else {
+        anyhow::bail!("retention timer owner has no Create entry");
+    };
     assert!(
         storage
             .get_action(&ScheduleId::for_finished_invocation(&timer_crash_owner))
@@ -1126,6 +1377,7 @@ async fn commit_terminal_before_retention_timer_insert(
         fingerprint: metadata.fingerprint,
         suspended_owner,
         timer_crash_owner,
+        timer_crash_fingerprint: AgentFingerprint(parameters.instance_id),
         timer_crash,
     })
 }
@@ -1140,6 +1392,7 @@ async fn repair_retention_timers_after_restart(
         request,
         suspended_owner,
         timer_crash_owner,
+        timer_crash_fingerprint,
         timer_crash,
         ..
     } = owners;
@@ -1193,6 +1446,7 @@ async fn repair_retention_timers_after_restart(
                 account_id: context.account_id,
                 owned_agent_id: timer_crash_owner.clone(),
                 agent_mode: AgentMode::Durable,
+                target_worker_fingerprint: *timer_crash_fingerprint,
                 last_oplog_index: ARCHIVE_LAST_INDEX,
                 next_after: Duration::from_secs(1),
             })
@@ -1257,7 +1511,8 @@ async fn verify_old_timer_cannot_delete_replacement(
     let executor = start_with_overrides(deps, context, expired_replacement).await?;
     let mut replacement_request = request.clone();
     replacement_request.external_tool.as_mut().unwrap().input = fixture
-        .call(&executor, "retention-replacement", "retention-replacement")?
+        .call(&executor, "retention-replacement", "retention-replacement")
+        .await?
         .request
         .external_tool
         .unwrap()
@@ -1309,235 +1564,5 @@ async fn verify_old_timer_cannot_delete_replacement(
         replacement.fingerprint
     );
     assert_eq!(effects.load(Ordering::SeqCst), 1);
-    Ok(())
-}
-
-#[test]
-#[tracing::instrument]
-#[timeout("3m")]
-async fn standalone_tool_retains_startup_failure_and_reschedules_deletion(
-    last_unique_id: &LastUniqueId,
-    deps: &WorkerExecutorTestDependencies,
-    #[tagged_as("tool_streaming_rust_provider")] provider: &PrecompiledComponent,
-    #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
-    _tracing: &Tracing,
-) -> anyhow::Result<()> {
-    let StandaloneSetup { fixture, executor } =
-        StandaloneFixture::start(last_unique_id, deps, provider, caller).await?;
-    let context = &fixture.context;
-    let component = &fixture.tools.component;
-    let deployment = fixture.tools.deployment.clone();
-    let environment_state = &fixture.environment;
-    let overrides = &fixture.overrides;
-    let retention_insert = &fixture.retention_insert;
-    let storage = fixture.storage.lock().unwrap().clone().unwrap();
-    let failed_component = executor
-        .component_dep(&context.default_environment_id, caller)
-        .name("virtual-native-policy-failed")
-        .store()
-        .await?;
-    let mut failed_deployment = deployment;
-    let baseline = ToolBindingOwner::ComponentBaseline {
-        component_id: component.id,
-    };
-    let mut bindings = failed_deployment.tool_bindings.remove(&baseline).unwrap();
-    let failed_baseline = ToolBindingOwner::ComponentBaseline {
-        component_id: failed_component.id,
-    };
-    for binding in bindings.values_mut() {
-        binding.owner = failed_baseline.clone();
-    }
-    failed_deployment
-        .tool_bindings
-        .insert(failed_baseline, bindings);
-    environment_state.set_tool_deployment(
-        context.default_environment_id,
-        failed_component.id,
-        failed_component.revision,
-        Some(failed_deployment),
-    );
-    let StandaloneToolCall {
-        owned: failed_owner,
-        invocation_id: failed_id,
-        request: mut failed_start,
-    } = fixture.call(
-        &executor,
-        "standalone-startup-failure",
-        "standalone-startup-failure",
-    )?;
-    failed_start.component_id = Some(failed_component.id.into());
-    failed_start.mode = ProtoInvocationMode::Schedule as i32;
-    drop(executor);
-    let hold_deletion = CancellationToken::new();
-    let mut short_retention = overrides.clone();
-    short_retention.configure = Some(Arc::new(|config| {
-        config.standalone_tool_invocation_retention = INITIAL_FAILURE_RETENTION;
-    }));
-    short_retention.wrap_scheduler_storage = Some(Arc::new({
-        let release = hold_deletion.clone();
-        let hold_retention_insert = Arc::new(retention_storage::HoldRetentionInsert {
-            gate: retention_insert.clone(),
-        })
-        .wrap_scheduler_storage();
-        move |inner| {
-            Arc::new(PausedScheduler {
-                release: release.clone(),
-                invocation_wake: Default::default(),
-                acknowledged: Default::default(),
-            })
-            .wrap_scheduler_storage()(hold_retention_insert(inner))
-        }
-    }));
-    let executor = start_with_overrides(deps, context, short_retention.clone()).await?;
-    executor.invoke_agent_session(failed_start.clone()).await?;
-    executor
-        .wait_for_status(&failed_owner, AgentStatus::Failed, SETTLE_TIMEOUT)
-        .await?;
-    let failed_history = executor.stored_oplog(&failed_owner.agent_id).await;
-    // Primary instantiation refused → retained Error, no invocation Started, deletion timer present.
-    assert!(
-        failed_history
-            .iter()
-            .any(|entry| matches!(entry, OplogEntry::Error { .. }))
-    );
-    let failed_oplog = executor
-        .get_oplog(&failed_owner, OplogIndex::INITIAL)
-        .await?;
-    assert!(failed_oplog.invocation_starts().is_empty());
-    assert!(
-        storage
-            .get_action(&ScheduleId::for_finished_invocation(&failed_owner))
-            .await?
-            .is_some()
-    );
-    let failed_summary = executor
-        .get_invocation(
-            &failed_owner.agent_id,
-            failed_owner.environment_id,
-            failed_id,
-        )
-        .await?
-        .expect("the failed standalone invocation must remain readable")
-        .expect("the accepted invocation must have a summary");
-    assert_eq!(
-        failed_summary.state,
-        InvocationLifecycleState::Failed as i32
-    );
-    drop(executor);
-    verify_retained_startup_failure_after_restart(
-        deps,
-        &fixture,
-        short_retention,
-        RetainedStartupFailure {
-            owner: failed_owner,
-            request: failed_start,
-            history: failed_history,
-            invocation_id: failed_id,
-            summary: failed_summary,
-        },
-        hold_deletion,
-    )
-    .await
-}
-
-struct RetainedStartupFailure {
-    owner: OwnedAgentId,
-    request: InvocationStart,
-    history: Vec<OplogEntry>,
-    invocation_id: InvocationId,
-    summary: InvocationSummary,
-}
-
-async fn verify_retained_startup_failure_after_restart(
-    deps: &WorkerExecutorTestDependencies,
-    fixture: &StandaloneFixture,
-    mut short_retention: TestExecutorOverrides,
-    failure: RetainedStartupFailure,
-    hold_deletion: CancellationToken,
-) -> anyhow::Result<()> {
-    let RetainedStartupFailure {
-        owner: failed_owner,
-        request: mut failed_start,
-        history: failed_history,
-        invocation_id: failed_id,
-        summary: failed_summary,
-    } = failure;
-    let context = &fixture.context;
-    let retention_insert = &fixture.retention_insert;
-    short_retention.configure = Some(Arc::new(|config| {
-        config.standalone_tool_invocation_retention = EXTENDED_FAILURE_RETENTION;
-    }));
-    let executor = start_with_overrides(deps, context, short_retention).await?;
-    assert_eq!(
-        executor.get_worker_metadata(&failed_owner).await?.status,
-        AgentStatus::Failed
-    );
-    assert_eq!(
-        executor.stored_oplog(&failed_owner.agent_id).await,
-        failed_history
-    );
-    assert_eq!(
-        executor
-            .get_invocation(
-                &failed_owner.agent_id,
-                failed_owner.environment_id,
-                failed_id
-            )
-            .await?
-            .expect("a restart must not hide the failed invocation"),
-        Some(failed_summary),
-        "the public summary must retain its terminal failure after restart"
-    );
-    // Same-key lookup after restart → same typed failure, unchanged retained history.
-    failed_start.mode = ProtoInvocationMode::Await as i32;
-    let failure = within(
-        FAILURE_LOOKUP_TIMEOUT,
-        "the same-key lookup of the retained failure to reach its result",
-        executor.invoke_agent_session(failed_start),
-    )
-    .await
-    .expect("a retained primary startup failure must answer a same-key caller");
-    let failure = failure.expect_err("a terminal startup failure became a success");
-    assert!(
-        matches!(
-            failure.invocation_error(),
-            Some(InvocationError::Failed { .. })
-        ),
-        "the same-key caller gets the failure outcome, not a rejection: {failure:#}"
-    );
-    let Some(WorkerExecutorError::FailedToResumeAgent { reason, .. }) = failure.worker_error()
-    else {
-        anyhow::bail!("expected FailedToResumeAgent: {failure:#}");
-    };
-    assert!(
-        matches!(reason.as_ref(), WorkerExecutorError::Runtime { details } if details == "primary instantiation refused"),
-        "{failure:#}"
-    );
-    assert_eq!(
-        executor.stored_oplog(&failed_owner.agent_id).await,
-        failed_history,
-        "reading the retained failure must not execute the owner again"
-    );
-    // Old retention deadline → rescheduled deletion, not premature removal.
-    hold_deletion.cancel();
-    within(
-        SETTLE_TIMEOUT,
-        "the retention deletion to reach its reschedule",
-        retention_insert.rescheduled.notified(),
-    )
-    .await?;
-    assert_eq!(
-        executor.get_worker_metadata(&failed_owner).await?.status,
-        AgentStatus::Failed
-    );
-    wait_for_retention_deletion(&executor, &failed_owner)
-        .await
-        .expect("terminal startup failure was not deleted by retention after restart");
-    assert!(
-        executor
-            .stored_oplog(&failed_owner.agent_id)
-            .await
-            .is_empty()
-    );
     Ok(())
 }

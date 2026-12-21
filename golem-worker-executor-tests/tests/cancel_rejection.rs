@@ -81,6 +81,7 @@ async fn unrepresentable_schedule_is_rejected_before_committing_pending_work(
         )
         .await?;
     let invocation = |key: InvocationId| AgentInvocation::AgentMethod {
+        ancestors: Default::default(),
         idempotency_key: key,
         method_name: "inc_global_by".to_string(),
         input: data_value!(1u64).into_parts().1.try_into().unwrap(),
@@ -203,6 +204,7 @@ async fn late_rejection_after_cancel(
         )
         .await?;
     let invocation = |key: &InvocationId, value: u64| AgentInvocation::AgentMethod {
+        ancestors: Default::default(),
         idempotency_key: *key,
         method_name: "inc_global_by".to_string(),
         input: data_value!(value).into_parts().1.try_into().unwrap(),
@@ -222,7 +224,7 @@ async fn late_rejection_after_cancel(
     worker.schedule_invocation(invocation(&key, 5), due).await?;
     if cancel_first {
         assert_eq!(
-            worker.cancel_invocation(key).await?,
+            worker.cancel_invocation(key, None).await?,
             golem_worker_executor::worker::CancelInvocationOutcome::Withdrawn
         );
     }
@@ -230,7 +232,7 @@ async fn late_rejection_after_cancel(
     // The durable host's rejection pair for the withdrawn invocation.
     let error = AgentError::InvalidRequest("Agent method 'gone' not found".to_string());
     worker
-        .add_to_oplog(OplogEntry::cancel_pending_invocation(key))
+        .add_to_oplog(OplogEntry::cancel_pending_invocation(key, None))
         .await?;
     worker
         .add_and_commit_oplog(OplogEntry::error(
@@ -254,7 +256,7 @@ async fn late_rejection_after_cancel(
             .schedule_invocation(invocation(&other, 1), due)
             .await?;
         assert_eq!(
-            worker.cancel_invocation(other).await?,
+            worker.cancel_invocation(other, None).await?,
             golem_worker_executor::worker::CancelInvocationOutcome::Withdrawn
         );
     }
@@ -379,6 +381,7 @@ async fn invocations_are_listed_the_same_after_eviction_and_restart(
         )
         .await?;
     let invocation = |key: &InvocationId| AgentInvocation::AgentMethod {
+        ancestors: Default::default(),
         idempotency_key: *key,
         method_name: "inc_global_by".to_string(),
         input: data_value!(1u64).into_parts().1.try_into().unwrap(),
@@ -402,7 +405,7 @@ async fn invocations_are_listed_the_same_after_eviction_and_restart(
         let key = InvocationId(uuid::Uuid::new_v4());
         worker.schedule_invocation(invocation(&key), due).await?;
         assert_eq!(
-            worker.cancel_invocation(key).await?,
+            worker.cancel_invocation(key, None).await?,
             golem_worker_executor::worker::CancelInvocationOutcome::Withdrawn
         );
         cancelled.push(key);
@@ -512,6 +515,7 @@ async fn a_withdrawn_duplicate_of_an_older_result_keeps_that_result(
         AgentTypeName("ScheduledInvocationClient".to_string()),
     );
     let invocation = |key: &InvocationId| AgentInvocation::AgentMethod {
+        ancestors: Default::default(),
         idempotency_key: *key,
         method_name: "inc_global_by".to_string(),
         input: data_value!(1u64).into_parts().1.try_into().unwrap(),
@@ -554,7 +558,7 @@ async fn a_withdrawn_duplicate_of_an_older_result_keeps_that_result(
         let other = InvocationId(uuid::Uuid::new_v4());
         worker.schedule_invocation(invocation(&other), due).await?;
         assert_eq!(
-            worker.cancel_invocation(other).await?,
+            worker.cancel_invocation(other, None).await?,
             golem_worker_executor::worker::CancelInvocationOutcome::Withdrawn
         );
     }
@@ -586,10 +590,12 @@ async fn a_withdrawn_duplicate_of_an_older_result_keeps_that_result(
             TraceId::generate(),
             Vec::new(),
             Vec::new(),
+            Default::default(),
+            true,
         ))
         .await?;
     worker
-        .add_and_commit_oplog(OplogEntry::cancel_pending_invocation(finished))
+        .add_and_commit_oplog(OplogEntry::cancel_pending_invocation(finished, None))
         .await?;
 
     let listed = worker
@@ -724,6 +730,7 @@ async fn cancel_decides_before_reading_recent_results(
         )
         .await?;
     let invocation = |key: &InvocationId| AgentInvocation::AgentMethod {
+        ancestors: Default::default(),
         idempotency_key: *key,
         method_name: "inc_global_by".to_string(),
         input: data_value!(1u64).into_parts().1.try_into().unwrap(),
@@ -776,7 +783,7 @@ async fn cancel_decides_before_reading_recent_results(
         .schedule_invocation(invocation(&rejected), due)
         .await?;
     worker
-        .add_to_oplog(OplogEntry::cancel_pending_invocation(rejected))
+        .add_to_oplog(OplogEntry::cancel_pending_invocation(rejected, None))
         .await?;
     worker
         .add_and_commit_oplog(OplogEntry::error(

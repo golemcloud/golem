@@ -588,6 +588,13 @@ async fn assert_manual_periodic_snapshot_rejection(
         Some(new_index)
     } else {
         let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
+        let rejection_index = oplog
+            .last_index_of(|entry| {
+                matches!(entry, PublicOplogEntry::PeriodicSnapshotRejections(rejections)
+                    if rejections.indexes == [rejected_index])
+            })
+            .expect("successful fallback must commit the exact rejected index");
+        assert!(rejection_index > rejected_index);
         assert_eq!(
             oplog
                 .last_index_of(|entry| matches!(entry, PublicOplogEntry::Snapshot(_)))
@@ -599,7 +606,9 @@ async fn assert_manual_periodic_snapshot_rejection(
     let executor = if newer_snapshot {
         executor
     } else {
-        executor.restart(Teardown::Drop).await?
+        let executor = executor.restart(Teardown::Drop).await?;
+        executor.evict_cached_status(&worker_id.agent_id).await?;
+        executor
     };
     let mut events = if newer_snapshot {
         events

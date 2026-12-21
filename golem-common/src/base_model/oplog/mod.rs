@@ -19,6 +19,8 @@ pub(crate) mod public_types;
 mod replay_divergence;
 pub mod secret;
 
+#[cfg(feature = "full")]
+use crate::base_model::InvocationAncestors;
 use crate::base_model::agent::{AgentMode, AgentTypeName, OwnerKind};
 use crate::base_model::caller::PublicCaller;
 use crate::base_model::component::ComponentRevision;
@@ -206,10 +208,13 @@ oplog_entry! {
             trace_states: Vec<String>,
             invocation_context: Vec<SpanData>,
             wallet_pin: Box<InvocationWalletPin>,
+            ancestors: Box<InvocationAncestors>,
         }
         public {
+            invocation_id: InvocationId,
             invocation: PublicAgentInvocation,
             wallet_pin: PublicInvocationWalletPin,
+            ancestors: Vec<PublicAgentAncestors>,
         }
     },
     /// The export of a method whose result type contains streams returned, before its drain ended.
@@ -253,6 +258,9 @@ oplog_entry! {
             method_name: Option<String>,
             consumed_fuel: i64,
             component_revision: ComponentRevision,
+            /// An `AgentInvocationSettled` entry closes the invocation; when false, this entry
+            /// closes it.
+            awaits_settlement: bool,
         }
     },
     /// A method returned an error, completing only this invocation.
@@ -275,6 +283,10 @@ oplog_entry! {
             invocation_id: InvocationId,
             error: String,
             start_index: OplogIndex,
+            /// An `AgentInvocationSettled` entry closes the invocation; when false, this entry
+            /// closes it, unless an entity body recorded it (entity attribution): such an entry
+            /// ends only that entity body.
+            awaits_settlement: bool,
         }
     },
     /// The background work of an agent invocation ended after its result was recorded.
@@ -371,10 +383,13 @@ oplog_entry! {
             trace_id: TraceId,
             trace_states: Vec<String>,
             invocation_context: Vec<SpanData>,
+            ancestors: Box<InvocationAncestors>,
+            caller_waits: bool,
         }
         public {
             invocation: PublicAgentInvocation,
             not_before: Option<Timestamp>,
+            ancestors: Vec<PublicAgentAncestors>,
         }
     },
     /// An update request arrived and will be applied as soon the worker restarts
@@ -510,16 +525,20 @@ oplog_entry! {
     /// The worker emitted a log message
     Log {
         hint: true
-        wit_raw_type: "log-parameters"
+        wit_raw_type: "raw-log-parameters"
         wit_public_type: "log-parameters"
         raw {
+            /// The entity `Start` that encloses the writer.
             parent_start_index: Option<OplogIndex>,
+            /// The `AgentInvocationStarted` of the agent invocation that wrote the line with no enclosing entity `Start`, as a guest read records it.
+            invocation: Option<OplogIndex>,
             level: LogLevel,
             context: String,
             message: String,
             trace_context: Option<LogTraceContext>,
         }
         public {
+            invocation_id: Option<InvocationId>,
             level: LogLevel,
             context: String,
             message: String,
@@ -534,64 +553,79 @@ oplog_entry! {
         raw {}
         public {}
     },
-    /// Marks that an unfinished durable invocation was admitted to resume
+    /// Marks that an unfinished durable invocation was admitted to resume. `requester` is who
+    /// asked for the start with a management resume; a start that no resume asked for has none.
     Resumed {
         hint: true
-        wit_raw_type: "timestamp"
-        wit_public_type: "timestamp"
-        raw {}
-        public {}
+        wit_raw_type: "raw-resumed-parameters"
+        wit_public_type: "resumed-parameters"
+        raw {
+            requester: Option<Box<Caller>>,
+        }
+        public {
+            requester: Option<PublicCaller>,
+        }
     },
-    /// Activates a plugin for the worker
+    /// Activates a plugin for the worker. `requester` is who asked for the activation.
     ActivatePlugin {
         hint: true
         wit_raw_type: "raw-activate-plugin-parameters"
         wit_public_type: "activate-plugin-parameters"
         raw {
             installation_id: PluginInstallationId,
+            requester: Box<Caller>,
         }
         public {
-            plugin: PluginInstallationDescription
+            plugin: PluginInstallationDescription,
+            requester: PublicCaller,
         }
     },
-    /// Deactivates a plugin for the worker
+    /// Deactivates a plugin for the worker. `requester` is who asked for the deactivation.
     DeactivatePlugin {
         hint: true
         wit_raw_type: "raw-deactivate-plugin-parameters"
         wit_public_type: "deactivate-plugin-parameters"
         raw {
             installation_id: PluginInstallationId,
+            requester: Box<Caller>,
         }
         public {
-            plugin: PluginInstallationDescription
+            plugin: PluginInstallationDescription,
+            requester: PublicCaller,
         }
     },
-    /// Drops an oplog region after an external revert request.
+    /// Drops an oplog region after an external revert request. `requester` is who asked for the
+    /// revert.
     Revert {
         hint: true
-        wit_raw_type: "revert-parameters"
+        wit_raw_type: "raw-revert-parameters"
         wit_public_type: "revert-parameters"
         raw {
             dropped_region: OplogRegion,
             /// The component revision that the agent runs the entries after the revert with: the
             /// revision in effect at the end of the retained history.
             restored_revision: ComponentRevision,
+            requester: Box<Caller>,
         }
         public {
             dropped_region: OplogRegion,
             restored_revision: ComponentRevision,
+            requester: PublicCaller,
         }
     },
-    /// Removes a pending invocation from the invocation queue
+    /// Removes a pending invocation from the invocation queue. `requester` is who asked for the
+    /// cancel; a withdrawal that no one asked for, such as internal cleanup, has none.
     CancelPendingInvocation {
         hint: true
-        wit_raw_type: "cancel-pending-invocation-parameters"
+        wit_raw_type: "raw-cancel-pending-invocation-parameters"
         wit_public_type: "cancel-pending-invocation-parameters"
         raw {
             invocation_id: InvocationId,
+            requester: Option<Box<Caller>>,
         }
         public {
             invocation_id: InvocationId,
+            requester: Option<PublicCaller>,
         }
     },
     /// Marks the beginning of a remote transaction
@@ -1201,6 +1235,46 @@ oplog_entry! {
         }
         public {
             invocation_id: InvocationId,
+        }
+    },
+    /// Replaces the rejected periodic snapshot indexes of this agent incarnation.
+    PeriodicSnapshotRejections {
+        hint: true
+        wit_raw_type: "raw-periodic-snapshot-rejections-parameters"
+        wit_public_type: "periodic-snapshot-rejections-parameters"
+        raw {
+            fingerprint: AgentFingerprint,
+            indexes: Vec<OplogIndex>,
+        }
+        public {
+            indexes: Vec<OplogIndex>,
+        }
+    },
+    /// Records an accepted simulated crash and who requested it. It is committed when the
+    /// interrupt queue accepts the crash's restart, before the restart, and changes no status.
+    SimulatedCrash {
+        hint: true
+        wit_raw_type: "raw-simulated-crash-parameters"
+        wit_public_type: "simulated-crash-parameters"
+        raw {
+            requester: Box<Caller>,
+        }
+        public {
+            requester: PublicCaller,
+        }
+    },
+    /// Records an accepted management resume that writes no `Resumed`, and who requested it. It
+    /// is committed under the instance lock before the resume starts or wakes the agent, and
+    /// changes no status.
+    ResumeRequested {
+        hint: true
+        wit_raw_type: "raw-resume-requested-parameters"
+        wit_public_type: "resume-requested-parameters"
+        raw {
+            requester: Box<Caller>,
+        }
+        public {
+            requester: PublicCaller,
         }
     }
 }

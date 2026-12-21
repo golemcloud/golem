@@ -12,11 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::model::agent::AgentTypeName;
-use crate::model::component::ComponentName;
 use crate::model::diff;
-use crate::model::tool::ToolBindingInput;
-use std::collections::{BTreeMap, BTreeSet};
 
 pub use crate::base_model::deploy_validation_warning::*;
 pub use crate::base_model::deployment::*;
@@ -92,53 +88,6 @@ impl DeploymentPlan {
                         bs.iter().map(|(n, b)| (n.to_string(), b.into())).collect(),
                     )
                 })
-                .collect(),
-        }
-    }
-}
-
-impl DeploymentPlanAmbientToolEntry {
-    pub fn to_diffable(
-        &self,
-        agent_types: impl IntoIterator<Item = AgentTypeName>,
-        overrides: &BTreeMap<AgentTypeName, ToolBindingInput>,
-        component_overrides: &BTreeMap<ComponentName, ToolBindingInput>,
-    ) -> diff::RemoteToolDeployment {
-        let bindings = agent_types
-            .into_iter()
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .filter_map(|agent| {
-                diff::effective_tool_binding(Some(&self.environment_binding), overrides.get(&agent))
-                    .map(|(binding, _)| (agent, binding))
-            })
-            .collect();
-        let component_bindings = component_overrides
-            .iter()
-            .filter_map(|(component, binding)| {
-                diff::effective_tool_binding(Some(&self.environment_binding), Some(binding))
-                    .map(|(binding, _)| (component.0.clone(), binding))
-            })
-            .collect();
-        diff::RemoteToolDeployment {
-            release_id: self.release_id,
-            version: self.version.0.clone(),
-            source_digest: self.source_digest,
-            owner_account_id: self.owner_account_id,
-            owner_account_email: self.owner_account_email.clone(),
-            metadata_version: self.metadata_version.0.clone(),
-            metadata_digest: self.metadata_digest,
-            provision: (&self.provision).into(),
-            component_bindings,
-            bindings,
-            environment_middleware_binding: Some((&self.environment_binding).into()),
-            component_middleware_bindings: component_overrides
-                .iter()
-                .map(|(component, binding)| (component.0.clone(), binding.into()))
-                .collect(),
-            agent_middleware_bindings: overrides
-                .iter()
-                .map(|(agent, binding)| (agent.clone(), binding.into()))
                 .collect(),
         }
     }

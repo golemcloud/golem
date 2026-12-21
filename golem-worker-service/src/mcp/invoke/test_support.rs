@@ -41,7 +41,7 @@ use golem_common::model::component::{
 use golem_common::model::component_metadata::ComponentMetadata;
 use golem_common::model::diff::Hash;
 use golem_common::model::environment::{EnvironmentId, EnvironmentName};
-use golem_common::model::filesystem::FileByteSelection;
+use golem_common::model::filesystem::{FileByteSelection, FileReadMode};
 use golem_common::model::oplog::{OplogCursor, OplogIndex};
 use golem_common::model::type_id::{TypeId, TypeIdKind};
 use golem_common::model::{
@@ -65,12 +65,22 @@ use uuid::Uuid;
 #[derive(Clone)]
 struct HarnessRegistryService {
     environment_id: EnvironmentId,
+    consumer: golem_common::model::environment::EnvironmentIdentity,
+    tool_state: golem_common::model::tool::ToolDeploymentState,
     registered: RegisteredAgentType,
     native_tool_type_id: TypeId,
 }
 
 #[async_trait]
 impl RegistryService for HarnessRegistryService {
+    async fn get_environment_owner(
+        &self,
+        environment_id: EnvironmentId,
+    ) -> Result<golem_common::model::environment::EnvironmentIdentity, RegistryServiceError> {
+        assert_eq!(environment_id, self.environment_id);
+        Ok(self.consumer.clone())
+    }
+
     async fn resolve_tool_type_id(
         &self,
         environment_id: EnvironmentId,
@@ -251,7 +261,12 @@ impl RegistryService for HarnessRegistryService {
         _: EnvironmentId,
     ) -> Result<golem_service_base::model::environment::EnvironmentState, RegistryServiceError>
     {
-        unimplemented!()
+        Ok(golem_service_base::model::environment::EnvironmentState {
+            agent_deployment_details: HashMap::new(),
+            agent_secrets: HashMap::new(),
+            retry_policies: vec![],
+            tool_deployment: Some(self.tool_state.clone()),
+        })
     }
 
     async fn get_resource_definition_by_id(
@@ -298,8 +313,7 @@ impl RegistryService for HarnessRegistryService {
     }
 }
 
-/// The definition of the harness's native tool `native`: one command without input or output
-/// streams.
+/// The implementation behind the declaration `native`: one command without byte streams.
 fn native_tool_definition() -> golem_common::schema::tool::Tool {
     use golem_common::schema::tool::{
         CommandBody, CommandNode, CommandTree, Doc, Positionals, Tool,
@@ -311,13 +325,14 @@ fn native_tool_definition() -> golem_common::schema::tool::Tool {
         schema: SchemaGraph::empty(),
         commands: CommandTree {
             nodes: vec![CommandNode {
-                name: "native".to_string(),
+                name: "native-implementation".to_string(),
                 aliases: vec![],
                 doc: Doc::default(),
                 http: None,
                 globals: Default::default(),
                 subcommands: vec![],
                 body: Some(CommandBody {
+                    prompt_hint: None,
                     positionals: Positionals::default(),
                     options: vec![],
                     flags: vec![],
@@ -423,6 +438,7 @@ pub(crate) struct FileReadCall {
     pub target: RoutedTarget,
     pub path: String,
     pub selection: FileByteSelection,
+    pub mode: FileReadMode,
     pub environment_id: EnvironmentId,
     pub account_id: AccountId,
     pub auth: AuthCtx,
@@ -512,6 +528,9 @@ struct RecordingWorkerClient {
     durable_stream_reads: Arc<Mutex<VecDeque<
         Option<golem_api_grpc::proto::golem::workerexecutor::v1::ReadStreamSlotSuccess>,
     >>>,
+    durable_stream_read_requests: Arc<Mutex<Vec<
+        golem_api_grpc::proto::golem::workerexecutor::v1::ReadStreamSlotRequest,
+    >>>,
     durable_stream_creations: Arc<Mutex<VecDeque<
         golem_api_grpc::proto::golem::workerexecutor::v1::CreateStreamSessionSuccess,
     >>>,
@@ -543,6 +562,7 @@ impl WorkerClient for RecordingWorkerClient {
         auth_ctx: AuthCtx,
         invocation_context: Option<InvocationContext>,
         caller: golem_api_grpc::proto::golem::component::Caller,
+        _ancestors: Option<golem_api_grpc::proto::golem::worker::InvocationAncestors>,
         _idempotency_key: Option<IdempotencyKey>,
         _freshness_disposition: golem_common::model::agent::InvocationFreshnessDisposition,
         _invocation: Option<golem_api_grpc::proto::golem::worker::InvocationStart>,
@@ -573,6 +593,7 @@ impl WorkerClient for RecordingWorkerClient {
         auth: AuthCtx,
         _: Option<InvocationContext>,
         caller: golem_api_grpc::proto::golem::component::Caller,
+        _ancestors: Option<golem_api_grpc::proto::golem::worker::InvocationAncestors>,
         idempotency_key: Option<IdempotencyKey>,
         _: Option<golem_api_grpc::proto::golem::worker::InvocationStart>,
     ) -> WorkerResult<(AgentId, AgentFingerprint)> {
@@ -631,9 +652,19 @@ impl WorkerClient for RecordingWorkerClient {
     async fn interrupt(
         &self,
         _: &AgentId,
-        _: bool,
         _: EnvironmentId,
         _: AgentFingerprint,
+        _: AuthCtx,
+    ) -> WorkerResult<()> {
+        unimplemented!()
+    }
+
+    async fn simulate_crash(
+        &self,
+        _: &AgentId,
+        _: EnvironmentId,
+        _: AgentFingerprint,
+        _: Caller,
         _: AuthCtx,
     ) -> WorkerResult<()> {
         unimplemented!()
@@ -655,10 +686,29 @@ impl WorkerClient for RecordingWorkerClient {
             .map(|metadata| ExistingAgent {
                 state_oplog_index: metadata.last_oplog_index,
                 metadata,
-                component_id: self.component_id,
+                component_id: Some(self.component_id),
+                standalone_tool: None,
+                standalone_tool_input: None,
                 retained_start: None,
             })
             .ok_or(WorkerServiceError::AgentNotFound(*agent_id))
+    }
+
+    async fn get_metadata_with_tool_input(
+        &self,
+        agent_id: &AgentId,
+        environment_id: EnvironmentId,
+        include_retained_start: bool,
+        accepted_tool_input: Option<(AgentFingerprint, golem_common::model::InvocationId)>,
+        auth: AuthCtx,
+    ) -> WorkerResult<ExistingAgent> {
+        if accepted_tool_input.is_some() {
+            return Err(WorkerServiceError::Internal(
+                "MCP test client has no accepted standalone input".into(),
+            ));
+        }
+        self.get_metadata(agent_id, environment_id, include_retained_start, auth)
+            .await
     }
 
     async fn find_metadata(
@@ -682,6 +732,7 @@ impl WorkerClient for RecordingWorkerClient {
         _: bool,
         _: EnvironmentId,
         _: AgentFingerprint,
+        _: Caller,
         _: AuthCtx,
     ) -> WorkerResult<()> {
         unimplemented!()
@@ -710,6 +761,7 @@ impl WorkerClient for RecordingWorkerClient {
         _: Option<crate::service::worker::OplogRangeRead>,
         _: golem_common::model::caller::ClaimVisibility,
         _: EnvironmentId,
+        _: golem_common::model::AgentFingerprint,
         _: AuthCtx,
     ) -> Result<GetOplogResponse, crate::service::worker::WorkerServiceError> {
         unimplemented!()
@@ -723,6 +775,19 @@ impl WorkerClient for RecordingWorkerClient {
         _: String,
         _: golem_common::model::caller::ClaimVisibility,
         _: EnvironmentId,
+        _: golem_common::model::AgentFingerprint,
+        _: AuthCtx,
+    ) -> Result<GetOplogResponse, crate::service::worker::WorkerServiceError> {
+        unimplemented!()
+    }
+
+    async fn get_agent_log(
+        &self,
+        _: &AgentId,
+        _: Option<OplogCursor>,
+        _: u64,
+        _: EnvironmentId,
+        _: golem_common::model::AgentFingerprint,
         _: AuthCtx,
     ) -> Result<GetOplogResponse, crate::service::worker::WorkerServiceError> {
         unimplemented!()
@@ -733,11 +798,14 @@ impl WorkerClient for RecordingWorkerClient {
         _: &AgentId,
         _: OplogIndex,
         _: Option<golem_common::model::component::ComponentRevision>,
+        _: Option<golem_common::model::oplog::OplogRevisionScan>,
+        _: Option<golem_common::model::oplog::OplogScanAllowance>,
         _: golem_common::model::caller::ClaimVisibility,
         _: EnvironmentId,
+        _: golem_common::model::AgentFingerprint,
         _: AuthCtx,
     ) -> Result<
-        golem_common::model::oplog::PublicOplogEntryWithIndex,
+        golem_common::model::oplog::PublicOplogEntryRead,
         crate::service::worker::WorkerServiceError,
     > {
         unimplemented!()
@@ -747,10 +815,14 @@ impl WorkerClient for RecordingWorkerClient {
         &self,
         _: &AgentId,
         _: CanonicalFilePath,
+        _: golem_common::model::filesystem::FileReadMode,
         _: EnvironmentId,
         _: AccountId,
         _: AuthCtx,
-    ) -> WorkerResult<Vec<ComponentFileSystemNode>> {
+    ) -> WorkerResult<(
+        golem_common::model::filesystem::FileReadSource,
+        Vec<ComponentFileSystemNode>,
+    )> {
         unimplemented!()
     }
 
@@ -769,6 +841,7 @@ impl WorkerClient for RecordingWorkerClient {
         target: &RoutedTarget,
         path: CanonicalFilePath,
         selection: FileByteSelection,
+        mode: FileReadMode,
         environment_id: EnvironmentId,
         account_id: AccountId,
         auth: AuthCtx,
@@ -778,6 +851,7 @@ impl WorkerClient for RecordingWorkerClient {
             target: target.clone(),
             path: path.to_string(),
             selection,
+            mode,
             environment_id,
             account_id,
             auth,
@@ -798,6 +872,7 @@ impl WorkerClient for RecordingWorkerClient {
         _: PluginPriority,
         _: EnvironmentId,
         _: AgentFingerprint,
+        _: Caller,
         _: AuthCtx,
     ) -> WorkerResult<()> {
         unimplemented!()
@@ -809,6 +884,7 @@ impl WorkerClient for RecordingWorkerClient {
         _: PluginPriority,
         _: EnvironmentId,
         _: AgentFingerprint,
+        _: Caller,
         _: AuthCtx,
     ) -> WorkerResult<()> {
         unimplemented!()
@@ -836,6 +912,7 @@ impl WorkerClient for RecordingWorkerClient {
         _: Option<ResolvedRevert>,
         _: EnvironmentId,
         _: AgentFingerprint,
+        _: Caller,
         _: AuthCtx,
     ) -> WorkerResult<()> {
         unimplemented!()
@@ -856,6 +933,7 @@ impl WorkerClient for RecordingWorkerClient {
         _: &AgentId,
         _: &golem_common::model::InvocationId,
         _: EnvironmentId,
+        _: Option<Caller>,
         _: AuthCtx,
         _: Option<AgentFingerprint>,
     ) -> WorkerResult<bool> {
@@ -913,6 +991,7 @@ impl WorkerClient for RecordingWorkerClient {
         _: AccountId,
         auth: AuthCtx,
         caller: golem_api_grpc::proto::golem::component::Caller,
+        _ancestors: Option<golem_api_grpc::proto::golem::worker::InvocationAncestors>,
         _: Option<golem_api_grpc::proto::golem::worker::EncodedScopeCard>,
         _: Option<AgentFingerprint>,
         _requires_own_record: bool,
@@ -1075,9 +1154,13 @@ impl WorkerClient for RecordingWorkerClient {
     async fn read_stream_slot(
         &self,
         _: &AgentId,
-        _: golem_api_grpc::proto::golem::workerexecutor::v1::ReadStreamSlotRequest,
+        request: golem_api_grpc::proto::golem::workerexecutor::v1::ReadStreamSlotRequest,
     ) -> WorkerResult<Option<golem_api_grpc::proto::golem::workerexecutor::v1::ReadStreamSlotSuccess>>
     {
+        self.durable_stream_read_requests
+            .lock()
+            .unwrap()
+            .push(request);
         self.durable_stream_reads
             .lock()
             .unwrap()
@@ -1107,7 +1190,7 @@ impl WorkerClient for RecordingWorkerClient {
         _: ComponentRevision,
         _: golem_common::model::InvocationId,
         _: AccountId,
-        _: HashMap<String, String>,
+        _: Vec<golem_api_grpc::proto::golem::worker::TypedAgentConfigEntry>,
         _: golem_api_grpc::proto::golem::worker::AgentMetadata,
         _: OplogIndex,
         _: Vec<golem_api_grpc::proto::golem::worker::RawOplogEntry>,
@@ -1142,6 +1225,10 @@ pub(crate) struct InvocationHarness {
     >>>,
     pub(crate) durable_stream_reads: Arc<Mutex<VecDeque<
         Option<golem_api_grpc::proto::golem::workerexecutor::v1::ReadStreamSlotSuccess>,
+    >>>,
+    /// Each durable stream read request, in order.
+    pub(crate) durable_stream_read_requests: Arc<Mutex<Vec<
+        golem_api_grpc::proto::golem::workerexecutor::v1::ReadStreamSlotRequest,
     >>>,
     pub(crate) durable_stream_creations: Arc<Mutex<VecDeque<
         golem_api_grpc::proto::golem::workerexecutor::v1::CreateStreamSessionSuccess,
@@ -1307,6 +1394,7 @@ impl InvocationHarness {
         let durable_stream_forks = Arc::new(Mutex::new(Vec::new()));
         let durable_stream_fork_result = Arc::new(Mutex::new(None));
         let durable_stream_reads = Arc::new(Mutex::new(VecDeque::new()));
+        let durable_stream_read_requests = Arc::new(Mutex::new(Vec::new()));
         let durable_stream_creations = Arc::new(Mutex::new(VecDeque::new()));
         let file_reads = Arc::new(FileReadMock::default());
         let creates = Arc::new(CreateMock::default());
@@ -1333,6 +1421,7 @@ impl InvocationHarness {
             durable_stream_forks: durable_stream_forks.clone(),
             durable_stream_fork_result: durable_stream_fork_result.clone(),
             durable_stream_reads: durable_stream_reads.clone(),
+            durable_stream_read_requests: durable_stream_read_requests.clone(),
             durable_stream_creations: durable_stream_creations.clone(),
             contexts: contexts.clone(),
             invocation_output,
@@ -1342,8 +1431,26 @@ impl InvocationHarness {
         });
 
         let type_id = TypeId::try_from(42u32).unwrap();
+        let mut tool_state = crate::service::component::tests::tool_deployment_state(
+            &component,
+            "native",
+            native_tool_definition(),
+            [],
+        );
+        tool_state
+            .registered_tools
+            .values_mut()
+            .next()
+            .unwrap()
+            .registration
+            .source = golem_common::model::tool::ToolSource::Host {
+            host_tool_id: "native".to_string().try_into().unwrap(),
+            implementation_version: "1".to_string(),
+        };
         let registry = Arc::new(HarnessRegistryService {
             environment_id,
+            consumer: golem_common::model::environment::EnvironmentIdentity::from(&component),
+            tool_state,
             native_tool_type_id: TypeId::try_from(43u32).unwrap(),
             registered: RegisteredAgentType {
                 type_id,
@@ -1405,6 +1512,7 @@ impl InvocationHarness {
             durable_stream_forks,
             durable_stream_fork_result,
             durable_stream_reads,
+            durable_stream_read_requests,
             durable_stream_creations,
             contexts,
             native_sessions,
@@ -1450,20 +1558,16 @@ impl InvocationHarness {
         }
     }
 
-    /// A native tool `native` of the harness's component, without input or output streams.
+    /// The declaration `native`, without input or output streams.
     fn native_export(&self) -> golem_service_base::mcp::CompiledMcpToolExport {
-        let mut export = golem_service_base::mcp::native_tool::compile_native_tool_exports(
-            self.component_id,
-            "test:owner".try_into().unwrap(),
+        golem_service_base::mcp::native_tool::compile_native_tool_exports(
             "native".try_into().unwrap(),
             &native_tool_definition(),
             None,
             None,
         )
         .unwrap()
-        .remove(0);
-        export.owner_component_name = ComponentName("mcp-component".to_string());
-        export
+        .remove(0)
     }
 
     /// Answers the next invocation sessions as `mode` says.

@@ -91,7 +91,7 @@ export const ApiAgentImpl = ApiAgent.implement({
 });
 ```
 
-The principal kinds are `user`, `account` (a Golem account, for example the CLI), `agent`, `tool` and `anonymous`; narrow with `kind`. A `Principal` or a `Caller` is a live value: it cannot be a method input, a result or part of a value type, and the build fails if a signature holds one. To store an identity, keep `ctx.caller.original.ref`, a `PrincipalRef`, and compare with `equals`; declare it in a schema with `s.principalRef()`. The default snapshot cannot save a `PrincipalRef` value yet, so with it keep `ref.toString()` in a string field and parse it back with `PrincipalRef.parse` when you use it. `this.getId()`, which returns the agent's `AgentId`, is also available on every handler's `this`.
+The principal kinds are `user`, `account` (a Golem account, for example the CLI), `agent`, `tool` and `anonymous`; narrow with `kind`. A `Principal` or a `Caller` is a live value: it cannot be a method input, a result or part of a value type, and the build fails if a signature holds one. To store an identity, keep `ctx.caller.original.ref`, a `PrincipalRef`, and compare with `equals`; declare it in a schema with `s.principalRef()`. A default snapshot saves it and restores a `PrincipalRef` that compares equal. `this.getId()`, which returns the agent's `AgentId`, is also available on every handler's `this`.
 
 ## Deployment Configuration
 

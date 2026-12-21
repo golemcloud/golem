@@ -1,5 +1,6 @@
 ---
 title: "Golem 1.5 features — Part 1: Code-first routes"
+description: "Define HTTP routes in application code. Follow examples of mount points and endpoints in Golem 1.5."
 date: "2026-04-08T00:00:00Z"
 author: "Daniel Vigovszky"
 tags: ["Product Updates", "Engineering Articles"]

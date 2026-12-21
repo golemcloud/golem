@@ -132,8 +132,10 @@ before (value) { let mut value = value; value.redact_host_managed_values_for_ext
     } }
     AgentInvocationStarted { record AgentInvocationStartedParams => AgentInvocationStartedParameters {
         timestamp: timestamp.into(),
+        invocation_id: invocation_id.0.into(),
         invocation: invocation.try_into()?,
         wallet_pin: public_invocation_wallet_pin_to_wit(wallet_pin),
+        ancestors: public_agent_ancestors_to_wit(ancestors),
     } }
     AgentInvocationReturned { record AgentInvocationReturnedParams => AgentInvocationReturnedParameters {
         timestamp: timestamp.into(),
@@ -149,12 +151,14 @@ before (value) { let mut value = value; value.redact_host_managed_values_for_ext
         method_name: method_name,
         consumed_fuel: consumed_fuel,
         component_revision: component_revision.get(),
+        awaits_settlement: awaits_settlement,
     } }
     AgentInvocationFailed { record AgentInvocationFailedParams => AgentInvocationFailedParameters {
         timestamp: timestamp.into(),
         invocation_id: invocation_id.0.into(),
         error: error,
         start_index: start_index.into(),
+        awaits_settlement: awaits_settlement,
     } }
     AgentInvocationSettled { record AgentInvocationSettledParams => AgentInvocationSettledParameters {
         timestamp: timestamp.into(),
@@ -188,6 +192,7 @@ before (value) { let mut value = value; value.redact_host_managed_values_for_ext
         timestamp: timestamp.into(),
         not_before: not_before.map(Into::into),
         invocation: invocation.try_into()?,
+        ancestors: public_agent_ancestors_to_wit(ancestors),
     } }
     PendingUpdate { record PendingUpdateParams => PendingUpdateParameters {
         timestamp: timestamp.into(),
@@ -251,6 +256,7 @@ before (value) { let mut value = value; value.redact_host_managed_values_for_ext
     } }
     Log { record LogParams => LogParameters {
         timestamp: timestamp.into(),
+        invocation_id: invocation_id.map(|id| id.0.into()),
         level: level.into(),
         context: context,
         message: message,
@@ -259,16 +265,19 @@ before (value) { let mut value = value; value.redact_host_managed_values_for_ext
     Restart { override (PublicOplogEntry::Restart(RestartParams { timestamp })) => Ok({
                     Self::Restart(timestamp.into())
                 }) }
-    Resumed { override (PublicOplogEntry::Resumed(ResumedParams { timestamp })) => Ok({
-                    Self::Resumed(timestamp.into())
-                }) }
+    Resumed { record ResumedParams => ResumedParameters {
+        timestamp: timestamp.into(),
+        requester: requester.map(public_caller_to_wit),
+    } }
     ActivatePlugin { record ActivatePluginParams => ActivatePluginParameters {
         timestamp: timestamp.into(),
         plugin: plugin.into(),
+        requester: public_caller_to_wit(requester),
     } }
     DeactivatePlugin { record DeactivatePluginParams => DeactivatePluginParameters {
         timestamp: timestamp.into(),
         plugin: plugin.into(),
+        requester: public_caller_to_wit(requester),
     } }
     Revert { record RevertParams => RevertParameters {
         timestamp: timestamp.into(),
@@ -277,10 +286,12 @@ before (value) { let mut value = value; value.redact_host_managed_values_for_ext
             end: dropped_region.end.into(),
         },
         restored_revision: restored_revision.get(),
+        requester: public_caller_to_wit(requester),
     } }
     CancelPendingInvocation { record CancelPendingInvocationParams => CancelPendingInvocationParameters {
         timestamp: timestamp.into(),
         invocation_id: invocation_id.0.into(),
+        requester: requester.map(public_caller_to_wit),
     } }
     BeginRemoteTransaction { record BeginRemoteTransactionParams => BeginRemoteTransactionParameters {
         timestamp: timestamp.into(),
@@ -466,6 +477,18 @@ before (value) { let mut value = value; value.redact_host_managed_values_for_ext
     RpcWaitersWoken { record RpcWaitersWokenParams => RpcWaitersWokenParameters {
         timestamp: timestamp.into(),
         invocation_id: invocation_id.0.into(),
+    } }
+    PeriodicSnapshotRejections { record PeriodicSnapshotRejectionsParams => PeriodicSnapshotRejectionsParameters {
+        timestamp: timestamp.into(),
+        indexes: indexes.into_iter().map(Into::into).collect(),
+    } }
+    SimulatedCrash { record SimulatedCrashParams => SimulatedCrashParameters {
+        timestamp: timestamp.into(),
+        requester: public_caller_to_wit(requester),
+    } }
+    ResumeRequested { record ResumeRequestedParams => ResumeRequestedParameters {
+        timestamp: timestamp.into(),
+        requester: public_caller_to_wit(requester),
     } }
 });
 

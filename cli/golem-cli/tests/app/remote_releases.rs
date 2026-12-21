@@ -56,7 +56,7 @@ inherit_test_dep!(Tracing);
 
 pub(super) struct RegistryUser {
     account_id: AccountId,
-    account_email: AccountEmail,
+    pub(super) account_email: AccountEmail,
     pub(super) token: TokenSecret,
     client: RegistryServiceClientLive,
 }
@@ -146,6 +146,7 @@ fn remote_release_tool(version: &str) -> Tool {
                 globals: Globals::default(),
                 subcommands: Vec::new(),
                 body: Some(CommandBody {
+                    prompt_hint: None,
                     positionals: Positionals::default(),
                     options: Vec::new(),
                     flags: Vec::new(),
@@ -165,15 +166,17 @@ fn remote_release_tool(version: &str) -> Tool {
 
 fn publisher_tool_config() -> ToolDeploymentConfigCreation {
     ToolDeploymentConfigCreation {
+        tool: "search".parse().unwrap(),
         provision: ToolProvisionConfigCreation {
             config: NormalizedJsonValue::new(serde_json::json!({})),
             env: BTreeMap::new(),
             plugin_installations: Vec::new(),
             files: BTreeMap::new(),
         },
-        environment_binding: None,
-        component_bindings: BTreeMap::new(),
-        agent_bindings: BTreeMap::new(),
+        binding: Default::default(),
+        initial_permissions: Default::default(),
+        components: Default::default(),
+        agents: Default::default(),
     }
 }
 
@@ -234,6 +237,7 @@ async fn remote_release_bridge_automatically_reconciles_its_environment_grant(
                 component_name: ComponentName::try_from("publisher-tools:search")
                     .map_err(anyhow::Error::msg)?,
                 agent_types: Vec::new(),
+                oplog_processor_config: None,
                 agent_type_provision_configs: BTreeMap::new(),
                 tools: vec![remote_release_tool("1.2.0")],
                 tool_deployment_configs: BTreeMap::from([(
@@ -306,6 +310,7 @@ tools:
       account: {publisher_account}
       name: search
       version: "1.2.0"
+    middleware: [audit]
   middleware:
     audit:
       release:
@@ -321,10 +326,6 @@ environments:
       allowInsecure: true
       auth:
         staticToken: {token}
-    tools:
-      search:
-        middleware: [audit]
-
 bridge:
   rust:
     internal:
@@ -610,7 +611,7 @@ environments:
 
 #[test]
 #[timeout("5m")]
-async fn default_tool_uses_its_grant_pinned_by_release_id_in_read_only_runs(
+async fn declared_bash_reconciles_explicit_grant_references(
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let mut ctx = TestContext::new();
@@ -622,7 +623,7 @@ async fn default_tool_uses_its_grant_pinned_by_release_id_in_read_only_runs(
     let (application, environment) =
         create_app_and_environment(&user, "default-tool-pinned").await?;
     let yaml_string = |value: &str| serde_json::to_string(value).unwrap();
-    // `tools` is the top-level tools section of the manifest, or nothing.
+    // `tools` is the explicit top-level tools section of the manifest.
     let manifest = |tools: &str| {
         format!(
             r#"manifestVersion: {MANIFEST_VERSION}
@@ -656,8 +657,13 @@ environments:
     let says =
         |output: &Output, text: &str| output.stdout_contains(text) || output.stderr_contains(text);
 
-    // The default tool gets an automatic grant that follows the coordinates of its release.
-    fs::write_str(ctx.cwd_path_join("golem.yaml"), manifest(""))?;
+    let coordinates = format!(
+        "tools:\n  bash:\n    release:\n      account: {}\n      name: bash\n      version: {:?}\n    filesystemAccess: allowed\n",
+        golem_common::model::tool::BUILTIN_TOOL_OWNER_ACCOUNT_EMAIL,
+        golem_common::model::tool::BUILTIN_BASH_TOOL_VERSION,
+    );
+    // A coordinate declaration gets an automatic grant that follows the release.
+    fs::write_str(ctx.cwd_path_join("golem.yaml"), manifest(&coordinates))?;
     let deployed = ctx.cli([flag::YES, cmd::DEPLOY]).await;
     assert!(deployed.success_or_dump());
     assert!(says(&deployed, "environment tool grant setup"));
@@ -669,7 +675,7 @@ environments:
     fs::write_str(
         ctx.cwd_path_join("golem.yaml"),
         manifest(&format!(
-            "tools:\n  bash:\n    release:\n      releaseId: {}\n",
+            "tools:\n  bash:\n    release:\n      releaseId: {}\n    filesystemAccess: allowed\n",
             granted.release.id
         )),
     )?;
@@ -680,9 +686,7 @@ environments:
     assert!(pinned_grant.grant.automatic);
     assert!(!pinned_grant.grant.follow_coordinates);
 
-    // Without the declaration the default tool is back. Its release is granted, so a run that
-    // changes no grant keeps the tool, and it leaves the grant as it is.
-    fs::write_str(ctx.cwd_path_join("golem.yaml"), manifest(""))?;
+    // Read-only runs accept the unchanged explicit reference without changing its grant.
     for run in ["--plan", "--stage"] {
         let read_only = ctx.cli([flag::YES, cmd::DEPLOY, run]).await;
         assert!(read_only.success_or_dump(), "{run}");
@@ -698,8 +702,25 @@ environments:
         assert!(!unchanged.grant.follow_coordinates, "{run}");
     }
 
-    // A deployment changes the mode of the grant as a step of its grant plan. The release was
-    // granted before, so the plan has no new grant for the default tool.
+    // Selecting coordinates requires reconciliation even when they identify the same release.
+    fs::write_str(ctx.cwd_path_join("golem.yaml"), manifest(&coordinates))?;
+    let plan = ctx.cli([flag::YES, cmd::DEPLOY, "--plan"]).await;
+    assert!(plan.success_or_dump());
+    assert!(says(&plan, "Planning stopped"));
+    let unchanged = only_grant().await?;
+    assert_eq!(unchanged.grant.id, granted.grant.id);
+    assert!(!unchanged.grant.follow_coordinates);
+    let stage = ctx.cli([flag::YES, cmd::DEPLOY, "--stage"]).await;
+    assert!(!stage.success());
+    assert!(says(
+        &stage,
+        "requires environment tool or tool middleware grant changes"
+    ));
+    let unchanged = only_grant().await?;
+    assert_eq!(unchanged.grant.id, granted.grant.id);
+    assert!(!unchanged.grant.follow_coordinates);
+
+    // A deployment changes the existing grant back to coordinate tracking.
     let redeployed = ctx.cli([flag::YES, cmd::DEPLOY]).await;
     assert!(redeployed.success_or_dump());
     assert!(says(&redeployed, "environment tool grant reconciliation"));
@@ -742,6 +763,7 @@ async fn remote_middleware_release_is_pinned_across_accounts(
                 component_name: ComponentName::try_from("publisher-middleware:audit")
                     .map_err(anyhow::Error::msg)?,
                 agent_types: Vec::new(),
+                oplog_processor_config: None,
                 agent_type_provision_configs: BTreeMap::new(),
                 tools: Vec::new(),
                 tool_deployment_configs: BTreeMap::new(),
@@ -925,6 +947,7 @@ environments:
                 current_revision: publisher_component.revision,
                 component_provision_config: None,
                 agent_types: None,
+                oplog_processor_config: None,
                 agent_type_provision_config_updates: None,
                 tools: None,
                 tool_deployment_config_updates: None,

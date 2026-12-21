@@ -8,6 +8,7 @@ import type { AgentMetadata } from "./Agent.js"
 import {
   ConfigError,
   encodeOverrides,
+  type ConfigEncodingServices,
   type ConfigFields,
   type NonSecretOverride,
 } from "./Config.js"
@@ -40,20 +41,24 @@ import { decodeFromWire, type UnsupportedSchemaError } from "./WitCodec.js"
 type AnyMethodSpec = MethodSpec<any, any, any>
 export type RpcError = Exclude<
   AgentHost.RpcError,
-  { readonly tag: "cancelled" } | { readonly tag: "cannot-cancel-running" }
+  | { readonly tag: "cancelled" }
+  | { readonly tag: "cannot-cancel-running" }
+  | { readonly tag: "reentrant-call" }
 >
 /**
  * Failures of remote calls and client construction. `RpcCallError` carries the host
  * `rpc-error`: `not-found` for an unknown agent ID, an ID of another agent type, or an unknown
  * invocation; `denied` for a caller that is neither the starter of an invocation nor a manager;
  * and `conflict` for a keyed create whose key is current. `RpcCancelled` means the awaited
- * invocation was cancelled before it started, and `RpcCannotCancelRunning` that a cancellation
- * found the invocation already running.
+ * invocation was cancelled before it started, `RpcCannotCancelRunning` that a cancellation
+ * found the invocation already running, and `RpcReentrantCall` that the call would wait for an
+ * invocation of its target that the call itself descends from, so it would never run.
  */
 export type RemoteCallError =
   | { readonly _tag: "RpcCallError"; readonly cause: RpcError }
   | { readonly _tag: "RpcCancelled"; readonly reason: string }
   | { readonly _tag: "RpcCannotCancelRunning"; readonly reason: string }
+  | { readonly _tag: "RpcReentrantCall"; readonly reason: string }
   | { readonly _tag: "InvalidUuidError"; readonly value: string; readonly reason: string }
   | { readonly _tag: "RemoteResponseError"; readonly reason: string }
   | { readonly _tag: "ScopeCardUnavailableError"; readonly reason: string }
@@ -240,15 +245,28 @@ export interface DurableClient<
     RemoteCallError | UnsupportedSchemaError,
     RpcClient | Scope.Scope
   >
-  /** Create an agent and connect to it after its successful initialization. */
-  readonly create: (
-    input: MethodInput<C>,
-    options?: CreateOptions<F>,
-  ) => Effect.Effect<
-    RemoteAgent<M>,
-    RemoteCallError | UnsupportedSchemaError | ConfigError,
-    RpcClient | Scope.Scope
-  >
+  /**
+   * Create an agent and connect to it after its successful initialization.
+   * Config encoding services are required only when options can contain config overrides.
+   */
+  readonly create: {
+    (
+      input: MethodInput<C>,
+      options?: CreateOptions<never>,
+    ): Effect.Effect<
+      RemoteAgent<M>,
+      RemoteCallError | UnsupportedSchemaError | ConfigError,
+      RpcClient | Scope.Scope
+    >
+    (
+      input: MethodInput<C>,
+      options?: CreateOptions<F>,
+    ): Effect.Effect<
+      RemoteAgent<M>,
+      RemoteCallError | UnsupportedSchemaError | ConfigError,
+      RpcClient | Scope.Scope | ConfigEncodingServices<F>
+    >
+  }
   /**
    * Connect to the existing agent with the given ID. It never creates an agent: an unknown ID or
    * an ID of another agent type fails with an `RpcCallError` whose cause is `not-found`.

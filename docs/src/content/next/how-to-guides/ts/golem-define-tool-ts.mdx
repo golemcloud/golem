@@ -22,6 +22,12 @@ option, flag, tail, stdin/stdout/stderr, result, and declared-error metadata; us
 such as Zod schemas for typed data. Provider handlers return `ok(result)` or a declared `err(...)`.
 Call `.implement(...)` only once per definition.
 
+## Prompt hints and environment defaults
+
+Set `.promptHint('Use this command to report status.')` on the command's body builder. The hint belongs only to that body: it does not inherit from a parent or apply to sibling commands. Bodyless groups cannot carry a hint. Omission and an explicitly empty string are distinct metadata values. This is discovery metadata, not MCP prompt serving.
+
+Use `.option('cwd', z.string(), { env: 'PWD', default: '/' })` and `.flag('verbose', { env: 'VERBOSE' })` on the body builder. Global argument options also accept `env`. These annotations declare environment fallback metadata. For command-line parsing with a supplied call environment, an explicit argument wins over the named variable, which wins over the declared default. The metadata does not read host environment variables or make Bash forward exported variables; Bash integration is not yet implemented. Typed clients and MCP do not supply a shell environment.
+
 ## Declare HTTP routes
 
 Use the SDK's `http` helpers on the definition and command builders:

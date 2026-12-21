@@ -50,7 +50,7 @@ use golem_worker_executor::storage::scheduler::{ClaimedScheduledAction, Schedule
 use golem_worker_executor::worker::target::ResolvedTarget;
 use golem_worker_executor_test_utils::{
     LastUniqueId, PrecompiledComponent, TestContext, TestExecutorOverrides, TestWorkerExecutor,
-    WorkerExecutorTestDependencies, start_with_overrides,
+    WorkerExecutorTestDependencies, callers, start_with_overrides,
 };
 use pretty_assertions::assert_eq;
 use std::sync::{Arc, Mutex};
@@ -217,6 +217,7 @@ impl Rpc for HoldFirstSchedule {
         &self,
         invocation_id: &golem_common::model::OwnedInvocationId,
         caller: &golem_common::model::caller::Caller,
+        ancestors: &golem_common::base_model::InvocationAncestors,
         operation: golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleOperation,
         auth: &AuthCtx,
     ) -> Result<
@@ -224,7 +225,7 @@ impl Rpc for HoldFirstSchedule {
         golem_service_base::error::worker_executor::WorkerExecutorError,
     > {
         self.inner
-            .invocation_handle(invocation_id, caller, operation, auth)
+            .invocation_handle(invocation_id, caller, ancestors, operation, auth)
             .await
     }
 
@@ -237,6 +238,7 @@ impl Rpc for HoldFirstSchedule {
         self_env: &[(String, String)],
         self_stack: InvocationContextStack,
         caller: &Caller,
+        ancestors: &golem_common::base_model::InvocationAncestors,
         config: Vec<AgentConfigEntryDto>,
         auth_ctx: &AuthCtx,
         idempotency_key: IdempotencyKey,
@@ -251,6 +253,7 @@ impl Rpc for HoldFirstSchedule {
                 self_env,
                 self_stack,
                 caller,
+                ancestors,
                 config,
                 auth_ctx,
                 idempotency_key,
@@ -309,6 +312,7 @@ impl Rpc for HoldFirstSchedule {
         env: &[(String, String)],
         stack: InvocationContextStack,
         callee_caller: &Caller,
+        ancestors: &golem_common::base_model::InvocationAncestors,
         config: Vec<AgentConfigEntryDto>,
         auth: &AuthCtx,
         key: Option<IdempotencyKey>,
@@ -327,6 +331,7 @@ impl Rpc for HoldFirstSchedule {
                 env,
                 stack,
                 callee_caller,
+                ancestors,
                 config,
                 auth,
                 key,
@@ -348,6 +353,7 @@ impl Rpc for HoldFirstSchedule {
         env: &[(String, String)],
         stack: InvocationContextStack,
         callee_caller: &Caller,
+        ancestors: &golem_common::base_model::InvocationAncestors,
         config: Vec<AgentConfigEntryDto>,
         auth: &AuthCtx,
         card: Option<golem_common::model::card::ScopeCard>,
@@ -365,6 +371,7 @@ impl Rpc for HoldFirstSchedule {
                 env,
                 stack,
                 callee_caller,
+                ancestors,
                 config,
                 auth,
                 card,
@@ -385,6 +392,7 @@ impl Rpc for HoldFirstSchedule {
         env: &[(String, String)],
         stack: InvocationContextStack,
         callee_caller: &Caller,
+        ancestors: &golem_common::base_model::InvocationAncestors,
         config: Vec<AgentConfigEntryDto>,
         auth: &AuthCtx,
     ) -> Result<(), RpcError> {
@@ -401,6 +409,7 @@ impl Rpc for HoldFirstSchedule {
                 env,
                 stack,
                 callee_caller,
+                ancestors,
                 config,
                 auth,
             )
@@ -680,9 +689,11 @@ async fn cancelled_scheduled_ephemeral_target_case(
         assert!(executor.cancel_invocation(&target, &key).await?);
     } else {
         executor
-            .invoke_and_await_agent(
+            .invoke_and_await_agent_impl(
                 &component,
                 &agent_key!("ScheduledInvocationClient", CLIENT),
+                None,
+                Some(callers::user("https://idp.example", "alice")),
                 "cancel_scheduled",
                 data_value!(),
             )
@@ -717,6 +728,54 @@ async fn cancelled_scheduled_ephemeral_target_case(
     OplogRules::of(&entries)
         .invocation_starts(Count::exactly(0))
         .check();
+
+    // Both cancellations, of the method and of the constructor reservation, name the requester
+    // of the cancel. The resumes continue no interrupted invocation, so neither writes `Resumed`.
+    let stored = executor
+        .stored_oplog_in_mode(&target.agent_id, AgentMode::Ephemeral)
+        .await;
+    let requesters = stored
+        .iter()
+        .filter_map(|entry| match entry {
+            OplogEntry::CancelPendingInvocation { requester, .. } => Some(requester.clone()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert!(
+        !stored
+            .iter()
+            .any(|entry| matches!(entry, OplogEntry::Resumed { .. })),
+        "{stored:?}"
+    );
+    assert_eq!(requesters.len(), 2, "{stored:?}");
+    assert_eq!(requesters[0], requesters[1], "{stored:?}");
+    let requester = requesters[0]
+        .as_deref()
+        .expect("the cancel names its requester");
+    if public_cancel {
+        assert_eq!(*requester, executor.requester());
+    } else {
+        // The client agent cancels with its token, in an invocation by alice: alice is the
+        // original requester and the client agent the immediate one.
+        assert!(
+            requester
+                .original
+                .equals(&callers::user("https://idp.example", "alice").original),
+            "{requester:?}"
+        );
+        let client = executor.keyed_agent_id(
+            component.environment_id,
+            &agent_key!("ScheduledInvocationClient", CLIENT),
+        )?;
+        assert!(
+            matches!(
+                &requester.immediate,
+                golem_common::model::caller::Principal::Agent(agent)
+                    if agent.address == client.agent_id
+            ),
+            "{requester:?}"
+        );
+    }
     Ok(())
 }
 
@@ -764,7 +823,7 @@ async fn scheduled_ephemeral_cancellation_behind_its_start_cancels_nothing(
         .await
         .expect("the starting target must be active")
         .primary();
-    let mut cancellation = Box::pin(worker.cancel_invocation(key));
+    let mut cancellation = Box::pin(worker.cancel_invocation(key, None));
     assert!(futures::poll!(&mut cancellation).is_pending());
     drop(restart);
     assert_ne!(

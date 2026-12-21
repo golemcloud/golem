@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use super::standalone_fixture::{
-    BaselineOwnerComponentService, BaselineOwnerPlugins, rebind_to_baseline,
+    BaselineOwnerComponentService, BaselineOwnerPlugins, configure_standalone_declarations,
 };
 use super::support::{
     CALLER_AGENT_TYPE, ProbeEffectServer, RUST_MIDDLEWARE_RECORDED_NAME, RUST_MIDDLEWARE_WASM,
@@ -63,15 +63,14 @@ impl MiddlewareServers {
 }
 
 /// Installs on `deployment` a chain of `tool_name` of the middleware `name` of the stored Rust
-/// middleware `middleware`, with empty parameters, for [`CALLER_AGENT_TYPE`], then moves the
-/// agent type's chains to the baseline of `component_id`.
+/// middleware `middleware`, with empty parameters, on the canonical declaration chain.
 fn install_baseline_chain(
     deployment: &mut ToolDeploymentState,
     middleware: &ComponentDto,
     metadata: &ExtractedComponentMetadata,
     tool_name: &ToolName,
     name: &str,
-    component_id: ComponentId,
+    _component_id: ComponentId,
 ) {
     let definition = metadata
         .tool_middlewares
@@ -91,30 +90,22 @@ fn install_baseline_chain(
             empty_middleware_parameters(definition),
         )],
     );
-    let agent = ToolBindingOwner::AgentType {
-        agent_type_name: AgentTypeName(CALLER_AGENT_TYPE.into()),
-    };
-    let baseline = ToolBindingOwner::ComponentBaseline { component_id };
-    let mut chains = deployment.tool_middleware_chains.remove(&agent).unwrap();
-    for chain in chains.values_mut() {
-        chain.owner = baseline.clone();
-    }
-    deployment.tool_middleware_chains.insert(baseline, chains);
 }
 
-/// Sets the parameters of the binding of `tool_name` of `owner` to `{"marker": marker}`.
+/// Sets the declaration parameters of `tool_name` to `{"marker": marker}`.
 fn set_binding_marker(
     deployment: &mut ToolDeploymentState,
-    owner: &ToolBindingOwner,
+    _owner: &ToolBindingOwner,
     tool_name: &ToolName,
     marker: &str,
 ) {
     deployment
-        .tool_bindings
-        .get_mut(owner)
-        .unwrap()
+        .registered_tools
         .get_mut(tool_name)
         .unwrap()
+        .registration
+        .configuration
+        .binding
         .parameters = NormalizedJsonValue::new(serde_json::json!({ "marker": marker }));
 }
 
@@ -158,7 +149,7 @@ struct StoredComponents {
 }
 
 /// The deployment of the standalone middleware test: the lifecycle middleware around
-/// [`PROBE_TOOL_NAME`] on the baseline, copied to the agent type for the hosted owner.
+/// [`PROBE_TOOL_NAME`], reachable from the agent type for the hosted owner.
 struct BaselineChain {
     deployment: ToolDeploymentState,
     baseline: ToolBindingOwner,
@@ -170,8 +161,8 @@ struct BaselineChain {
 }
 
 /// Builds the baseline chain: the tool provisions plugins `a` and `b`, the lifecycle occurrence
-/// provisions a repeated `a`, `c` and `d`, and the baseline binding carries the marker
-/// `accepted-before-redeploy`. The agent type gets copies of the baseline bindings and chains.
+/// provisions a repeated `a`, `c` and `d`, and the declaration carries the marker
+/// `accepted-before-redeploy`.
 async fn build_baseline_and_hosted_deployment(
     deps: &WorkerExecutorTestDependencies,
     context: &TestContext,
@@ -199,23 +190,23 @@ async fn build_baseline_and_hosted_deployment(
     let baseline = ToolBindingOwner::ComponentBaseline {
         component_id: stored.component.id,
     };
-    rebind_to_baseline(&mut deployment, stored.component.id);
+    configure_standalone_declarations(&mut deployment);
     let provision = &mut deployment
         .registered_tools
         .get_mut(&tool_name)
         .unwrap()
         .registration
+        .configuration
         .provision;
     provision.plugins = plugins[..2].to_vec();
     provision.env.extend(probe.env());
     let mut repeated_a = plugins[0].clone();
-    repeated_a
-        .parameters
-        .insert("callback-url".into(), processor_effects.url("duplicate-a"));
+    repeated_a.parameters.insert(
+        "callback-url".into(),
+        serde_json::json!(processor_effects.url("duplicate-a")).to_string(),
+    );
     deployment
-        .tool_middleware_chains
-        .get_mut(&baseline)
-        .unwrap()
+        .tool_declaration_middleware_chains
         .get_mut(&tool_name)
         .unwrap()
         .occurrences[0]
@@ -231,20 +222,7 @@ async fn build_baseline_and_hosted_deployment(
     let agent_owner = ToolBindingOwner::AgentType {
         agent_type_name: AgentTypeName(CALLER_AGENT_TYPE.into()),
     };
-    let mut hosted_bindings = deployment.tool_bindings[&baseline].clone();
-    for binding in hosted_bindings.values_mut() {
-        binding.owner = agent_owner.clone();
-    }
-    deployment
-        .tool_bindings
-        .insert(agent_owner.clone(), hosted_bindings);
-    let mut hosted_chains = deployment.tool_middleware_chains[&baseline].clone();
-    for chain in hosted_chains.values_mut() {
-        chain.owner = agent_owner.clone();
-    }
-    deployment
-        .tool_middleware_chains
-        .insert(agent_owner, hosted_chains);
+    assert!(deployment.tool_bindings.contains_key(&agent_owner));
     Ok(BaselineChain {
         deployment,
         baseline,
@@ -275,17 +253,19 @@ async fn assert_hosted_owner_uses_agent_plugins(
         .await?;
     let fingerprint = executor.get_worker_metadata(&hosted).await?.fingerprint;
     let hosted_key = IdempotencyKey::fresh();
-    let hosted_call = executor.standalone_tool(
-        scene.component,
-        chain.type_id,
-        PROBE_TOOL_NAME,
-        "apply",
-        &hosted_key,
-        ToolValueInput {
-            value: "lifecycle-effect(hosted)".into(),
-        }
-        .into_typed_schema_value()?,
-    )?;
+    let hosted_call = executor
+        .standalone_tool(
+            scene.component,
+            chain.type_id,
+            PROBE_TOOL_NAME,
+            "apply",
+            &hosted_key,
+            ToolValueInput {
+                value: "lifecycle-effect(hosted)".into(),
+            }
+            .into_typed_schema_value()?,
+        )
+        .await?;
     let mut hosted_request = hosted_call.request;
     hosted_request.target = Some(id_target(&hosted));
     hosted_request.idempotency_key = Some(hosted_key.into());
@@ -366,18 +346,15 @@ async fn survive_restarts_at_lifecycle_checkpoints(
                 .get_mut(&chain.tool_name)
                 .unwrap()
                 .registration
+                .configuration
                 .provision;
             for plugin in &mut provision.plugins {
-                plugin.parameters.insert(
-                    "callback-url".into(),
-                    processor_effects.url(&format!("new-{}", plugin.installation_name)),
-                );
+                plugin.parameters =
+                    processor_effects.parameters(&format!("new-{}", plugin.installation_name));
             }
             chain
                 .deployment
-                .tool_middleware_chains
-                .get_mut(&chain.baseline)
-                .unwrap()
+                .tool_declaration_middleware_chains
                 .get_mut(&chain.tool_name)
                 .unwrap()
                 .occurrences[0]
@@ -412,14 +389,16 @@ async fn assert_fresh_key_uses_redeployed_middleware(
     processor_effects: &mut ProcessorEffects,
 ) -> anyhow::Result<()> {
     let new_key = IdempotencyKey::new("after-baseline-redeploy".into());
-    let fresh_call = executor.standalone_tool(
-        scene.component,
-        chain.type_id,
-        PROBE_TOOL_NAME,
-        "apply",
-        &new_key,
-        input,
-    )?;
+    let fresh_call = executor
+        .standalone_tool(
+            scene.component,
+            chain.type_id,
+            PROBE_TOOL_NAME,
+            "apply",
+            &new_key,
+            input,
+        )
+        .await?;
     let new_owner = fresh_call.owned.clone();
     let fresh = fresh_call.result(executor).await?;
     // New key after redeployment → new middleware and parameters, no old lifecycle effect.
@@ -434,6 +413,27 @@ async fn assert_fresh_key_uses_redeployed_middleware(
             .parameters
             .0,
         serde_json::json!({"marker": "fresh-after-redeploy"})
+    );
+    let fresh_permissions = accepted_activation(executor, &new_owner)
+        .await?
+        .registered_tool
+        .configuration
+        .initial_permissions;
+    assert_eq!(
+        fresh_permissions,
+        chain.deployment.registered_tools[&chain.tool_name]
+            .registration
+            .configuration
+            .initial_permissions
+    );
+    assert_ne!(
+        fresh_permissions,
+        accepted_activation(executor, owner)
+            .await?
+            .registered_tool
+            .configuration
+            .initial_permissions,
+        "a new key uses the redeployed card while the restarted owner retains its accepted card"
     );
     assert!(
         probe.effects.try_recv().is_err(),
@@ -487,7 +487,7 @@ async fn standalone_middleware_waits_survive_restarts_before_and_after_leaf(
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
-    let environment = Arc::new(TestEnvironmentStateService::default());
+    let environment = Arc::new(TestEnvironmentStateService::for_context(&context));
     let baseline_plugins = Arc::new(std::sync::RwLock::new(BaselineOwnerPlugins::default()));
     let mut processor_effects = ProcessorEffects::start().await?;
     let mut servers = MiddlewareServers::start().await?;
@@ -500,6 +500,7 @@ async fn standalone_middleware_waits_survive_restarts_before_and_after_leaf(
     let overrides = TestExecutorOverrides {
         wrap_component_service: Some(Arc::new({
             let baseline_plugins = baseline_plugins.clone();
+            let extra_env = extra_env.clone();
             move |inner| {
                 Arc::new(BaselineOwnerComponentService {
                     inner,
@@ -556,6 +557,13 @@ async fn standalone_middleware_waits_survive_restarts_before_and_after_leaf(
         &processor_effects,
     )
     .await?;
+    for tool in chain.deployment.registered_tools.values_mut() {
+        tool.registration
+            .configuration
+            .provision
+            .env
+            .extend(extra_env.clone());
+    }
     let scene = ChainScene {
         context: &context,
         environment: &environment,
@@ -579,14 +587,16 @@ async fn standalone_middleware_waits_survive_restarts_before_and_after_leaf(
         value: "suspend(standalone-73)".into(),
     }
     .into_typed_schema_value()?;
-    let call = executor.standalone_tool(
-        &stored.component,
-        chain.type_id,
-        PROBE_TOOL_NAME,
-        "apply",
-        &key,
-        input.clone(),
-    )?;
+    let call = executor
+        .standalone_tool(
+            &stored.component,
+            chain.type_id,
+            PROBE_TOOL_NAME,
+            "apply",
+            &key,
+            input.clone(),
+        )
+        .await?;
     let owner = call.owned.clone();
     call.start(&executor).await?;
     let original_pin = accepted_activation(&executor, &owner).await?;
@@ -665,6 +675,217 @@ async fn standalone_middleware_waits_survive_restarts_before_and_after_leaf(
 
 #[test]
 #[timeout("3m")]
+async fn hosted_declaration_pin_survives_redeploy_and_agent_update_until_deletion(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("tool_streaming_rust_provider")] provider: &PrecompiledComponent,
+    #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let mut servers = MiddlewareServers::start().await?;
+    let fixture = super::support::RustProviderFixture::start(
+        deps,
+        last_unique_id,
+        provider,
+        caller,
+        TestExecutorOverrides::default().with_agent_sockets(),
+    )
+    .await?;
+    let executor = &fixture.executor;
+    let middleware = fixture
+        .store_middleware(deps, "hosted-pin-middleware")
+        .await?;
+    let tool_name = ToolName::try_from(PROBE_TOOL_NAME).unwrap();
+    let owner = ToolBindingOwner::AgentType {
+        agent_type_name: AgentTypeName(CALLER_AGENT_TYPE.into()),
+    };
+    let mut deployment = fixture.provider_deployment();
+    install_baseline_chain(
+        &mut deployment,
+        &middleware.component,
+        &middleware.metadata,
+        &tool_name,
+        "streaming-lifecycle",
+        fixture.caller.id,
+    );
+    set_binding_marker(
+        &mut deployment,
+        &owner,
+        &tool_name,
+        "accepted-before-redeploy",
+    );
+    fixture.deploy(deployment.clone());
+    let env = servers
+        .promises
+        .agent_env("MIDDLEWARE")
+        .into_iter()
+        .chain(servers.probe.env())
+        .collect();
+    let hosted = executor
+        .start_agent_with(
+            &fixture.caller.id,
+            agent_key!(CALLER_AGENT_TYPE, "hosted-pin-lifetime"),
+            env,
+            Vec::new(),
+        )
+        .await?;
+    let fingerprint = executor.get_worker_metadata(&hosted).await?.fingerprint;
+    let key = IdempotencyKey::fresh();
+    let mut call = executor
+        .standalone_tool(
+            &fixture.caller,
+            deployment.registered_tools[&tool_name].type_id,
+            PROBE_TOOL_NAME,
+            "apply",
+            &key,
+            ToolValueInput {
+                value: "suspend(hosted-pin)".into(),
+            }
+            .into_typed_schema_value()?,
+        )
+        .await?;
+    call.request.target = Some(id_target(&hosted));
+    call.request.idempotency_key = Some(key.into());
+    call.request.expected_callee_fingerprint = Some(fingerprint.0.into());
+    call.request.external_tool.as_mut().unwrap().fresh_owner = false;
+    call.start(executor).await?;
+    let before = servers.promises.reach("lifecycle-before-leaf").await?;
+    executor
+        .wait_for_status(&hosted, AgentStatus::Suspended, SETTLE_TIMEOUT)
+        .await?;
+    let oplog = executor
+        .active_agent(&hosted)
+        .await
+        .expect("hosted owner")
+        .execution()
+        .oplog();
+    let mut accepted = None;
+    for entry in executor.stored_oplog(&hosted.agent_id).await {
+        let OplogEntry::PendingAgentInvocation {
+            operation, payload, ..
+        } = entry
+        else {
+            continue;
+        };
+        if let AgentInvocationPayload::ExternalTool { activation, .. } = oplog
+            .download_request(operation.as_ref().clone(), payload)
+            .await
+            .map_err(anyhow::Error::msg)?
+        {
+            accepted = Some(activation);
+        }
+    }
+    let accepted = accepted.expect("accepted hosted activation");
+    assert_eq!(
+        accepted.binding.parameters.0,
+        serde_json::json!({"marker": "accepted-before-redeploy"})
+    );
+    redeploy_parameterized_middleware(&mut deployment, &owner, &tool_name, &middleware.metadata)?;
+    fixture.deploy(deployment.clone());
+    let updated = executor
+        .update_component(&fixture.caller.id, &caller.wasm_name)
+        .await?;
+    fixture.environment_state.set_tool_deployment(
+        fixture.context.default_environment_id,
+        fixture.caller.id,
+        updated.revision,
+        Some(deployment.clone()),
+    );
+    executor
+        .auto_update_worker(&hosted, updated.revision, false)
+        .await?;
+    golem_test_framework::dsl::poll_until(
+        SETTLE_TIMEOUT,
+        Duration::from_millis(20),
+        "hosting agent update",
+        || async {
+            let metadata = executor.get_worker_metadata(&hosted).await?;
+            Ok(if metadata.component_revision == updated.revision {
+                Ok(())
+            } else {
+                Err(format!(
+                    "component revision {}",
+                    metadata.component_revision
+                ))
+            })
+        },
+    )
+    .await?;
+    assert!(
+        servers.probe.effects.try_recv().is_err(),
+        "the leaf is still held after update"
+    );
+    executor
+        .complete_promise(
+            &fixture.context.default_environment_id,
+            &PromiseId {
+                agent_id: hosted.agent_id,
+                fingerprint,
+                oplog_idx: before.oplog_index,
+            },
+            Vec::new(),
+        )
+        .await?;
+    servers.promises.reach("lifecycle-after-leaf").await?;
+    assert_eq!(
+        servers.probe.effects.try_recv()?,
+        "lifecycle-effect(suspend(hosted-pin))"
+    );
+    assert!(
+        servers.probe.effects.try_recv().is_err(),
+        "update/replay must not repeat the leaf"
+    );
+    executor
+        .wait_for_status(&hosted, AgentStatus::Suspended, SETTLE_TIMEOUT)
+        .await?;
+    let mut attached = executor
+        .open_unvalidated_session(call.request.clone())
+        .await?;
+    assert!(matches!(
+        attached.next().await?,
+        Some(invocation_response::Response::Accepted(_))
+    ));
+    executor.delete_worker(&hosted).await?;
+    within(SETTLE_TIMEOUT, "hosted deletion terminal", async {
+        while let Some(response) = attached.next().await? {
+            match response {
+                invocation_response::Response::Finished(completion) => {
+                    let Some(invocation_session_completion::Outcome::Failure(failure)) =
+                        completion.outcome
+                    else {
+                        anyhow::bail!("deleted invocation must fail");
+                    };
+                    let error = WorkerExecutorError::try_from(
+                        failure.worker_error.expect("deletion worker error"),
+                    )
+                    .map_err(anyhow::Error::msg)?;
+                    assert!(
+                        match &error {
+                            WorkerExecutorError::Interrupted { .. }
+                            | WorkerExecutorError::AgentNotFound { .. } => true,
+                            WorkerExecutorError::InvalidRequest { details } => {
+                                details == "Worker is being deleted"
+                            }
+                            _ => false,
+                        },
+                        "unexpected deletion failure: {error:?}"
+                    );
+                    return Ok(());
+                }
+                invocation_response::Response::Ready(_) => {}
+                other => anyhow::bail!("unexpected deleted invocation response: {other:?}"),
+            }
+        }
+        anyhow::bail!("deleted invocation closed without its terminal")
+    })
+    .await??;
+    assert!(executor.get_worker_metadata_opt(&hosted).await?.is_none());
+    assert!(servers.probe.effects.try_recv().is_err());
+    Ok(())
+}
+
+#[test]
+#[timeout("3m")]
 async fn standalone_concurrent_candidates_use_the_winning_create_for_body_and_processors(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
@@ -681,6 +902,7 @@ async fn standalone_concurrent_candidates_use_the_winning_create_for_body_and_pr
         Some(discovery.clone()),
     )
     .await?;
+    discovery.use_context(&fixture.context).await;
     let mut callbacks = ProcessorEffects::start().await?;
     let processor = executor
         .component(
@@ -701,6 +923,7 @@ async fn standalone_concurrent_candidates_use_the_winning_create_for_body_and_pr
         .get_mut(&tool)
         .unwrap()
         .registration
+        .configuration
         .provision
         .plugins = vec![winner_plugin.clone()];
     let loser_server = start_native_order_http_server(None).await;
@@ -711,14 +934,16 @@ async fn standalone_concurrent_candidates_use_the_winning_create_for_body_and_pr
         .get_mut(&tool)
         .unwrap()
         .registration
+        .configuration
         .provision;
     provision.env.insert(
         "NATIVE_ORDER_HTTP_PORT".into(),
         loser_server.port.to_string(),
     );
-    provision.plugins[0]
-        .parameters
-        .insert("callback-url".into(), callbacks.url("loser"));
+    provision.plugins[0].parameters.insert(
+        "callback-url".into(),
+        serde_json::json!(callbacks.url("loser")).to_string(),
+    );
     *discovery.first_deployment.write().unwrap() = Some(Arc::new(loser));
     discovery.inner.set_tool_deployment(
         fixture.context.default_environment_id,
@@ -727,9 +952,13 @@ async fn standalone_concurrent_candidates_use_the_winning_create_for_body_and_pr
         Some(winner),
     );
 
-    // The first candidate waits for the competing Create, then attaches to the winner.
-    let call = fixture.call(&executor, "different-candidates-same-key", "native-order")?;
-    let first = call.attach(&executor);
+    // Client admission pins the winner. A delayed executor resolution must not substitute
+    // another activation, even when the same-key owner already exists.
+    discovery.client_admissions.store(1, Ordering::SeqCst);
+    let call = fixture
+        .call(&executor, "different-candidates-same-key", "native-order")
+        .await?;
+    let first = executor.invoke_agent_session(call.request.clone());
     tokio::pin!(first);
     tokio::select! {
         _ = discovery.wait_for_first_call_to_block() => {}
@@ -737,7 +966,19 @@ async fn standalone_concurrent_candidates_use_the_winning_create_for_body_and_pr
     }
     let winning_result = call.result(&executor).await?;
     discovery.release_first_call();
-    assert_eq!(first.await?.result().await?, winning_result);
+    let error = first
+        .await
+        .expect_err("the changed candidate must be refused");
+    assert!(
+        matches!(
+            error.invocation_error(),
+            Some(InvocationError::Rejected {
+                worker_error: Some(WorkerExecutorError::InvalidRequest { details }), ..
+            }) if details == "standalone tool activation changed after admission; retry through the worker service"
+        ),
+        "{error:#}"
+    );
+    assert_eq!(call.result(&executor).await?, winning_result);
 
     // The body and the processors use the winning Create.
     let activation = accepted_activation(&executor, &call.owned).await?;
@@ -762,7 +1003,7 @@ async fn standalone_concurrent_candidates_use_the_winning_create_for_body_and_pr
             .iter()
             .all(|(label, _)| label == "winner")
     );
-    assert_eq!(discovery.activation_calls(), 2);
+    assert_eq!(discovery.activation_calls(), 3);
     let entries = executor.stored_oplog(&call.owned.agent_id).await;
     assert_eq!(
         entries
@@ -858,9 +1099,6 @@ async fn deploy_processor_chain(
         .await?;
     let metadata = extracted_metadata(deps, RUST_MIDDLEWARE_WASM).await?;
     let tool = ToolName::try_from("streaming").unwrap();
-    let baseline = ToolBindingOwner::ComponentBaseline {
-        component_id: fixture.tools.component.id,
-    };
     let mut deployment = fixture.tools.deployment.clone();
     install_baseline_chain(
         &mut deployment,
@@ -880,12 +1118,11 @@ async fn deploy_processor_chain(
         .get_mut(&tool)
         .unwrap()
         .registration
+        .configuration
         .provision
         .plugins = vec![plugins.tool.clone(), plugins.second_tool.clone()];
     deployment
-        .tool_middleware_chains
-        .get_mut(&baseline)
-        .unwrap()
+        .tool_declaration_middleware_chains
         .get_mut(&tool)
         .unwrap()
         .occurrences[0]
@@ -942,7 +1179,9 @@ async fn admit_batch_without_receipt(
     // Keep the source in a real HTTP call until both processor owners exist. This lets the
     // next batch's admission receipt be gated without predicting a random processor identity.
     fixture.effect_gate.hold_next.store(true, Ordering::SeqCst);
-    let call = fixture.call(executor, "processor-unconfirmed-restart", "native-order")?;
+    let call = fixture
+        .call(executor, "processor-unconfirmed-restart", "native-order")
+        .await?;
     let session = call.attach(executor).await?;
     within(
         SETTLE_TIMEOUT,
@@ -1132,6 +1371,7 @@ async fn assert_resend_reuses_admitted_key(
             invocation_id,
             batch.accepted_payload.clone(),
             InvocationContextStack::fresh(),
+            Default::default(),
         ))
         .await?;
     assert!(matches!(
@@ -1300,11 +1540,13 @@ async fn admitted_processor_batch_survives_unconfirmed_restart(
         fixture.tools.component.revision,
         Some(deployment),
     );
-    let fresh = fixture.call(
-        &executor,
-        "processor-after-unconfirmed-restart",
-        "native-order",
-    )?;
+    let fresh = fixture
+        .call(
+            &executor,
+            "processor-after-unconfirmed-restart",
+            "native-order",
+        )
+        .await?;
     fresh.result(&executor).await?;
     effects
         .wait_for(&fresh.owned, &["tool", "tool-second", "middleware"])
@@ -1484,6 +1726,19 @@ impl ProcessorEffects {
         format!("http://{}/{name}", self.address)
     }
 
+    fn parameters(&self, name: &str) -> BTreeMap<String, String> {
+        BTreeMap::from([
+            (
+                "callback-url".into(),
+                serde_json::json!(self.url(name)).to_string(),
+            ),
+            (
+                "settings".into(),
+                serde_json::json!({"batchLimit": 23, "labels": ["installation", name]}).to_string(),
+            ),
+        ])
+    }
+
     fn plugin(
         &self,
         context: &TestContext,
@@ -1495,7 +1750,7 @@ impl ProcessorEffects {
             installation_name: name.to_string(),
             environment_plugin_grant_id: Some(EnvironmentPluginGrantId(processor.id.0)),
             priority: PluginPriority(0),
-            parameters: BTreeMap::from([("callback-url".into(), self.url(name))]),
+            parameters: self.parameters(name),
             plugin_registration_id: Some(PluginRegistrationId(processor.id.0)),
             plugin_name: "processor".into(),
             plugin_version: "1".into(),
@@ -1531,6 +1786,15 @@ impl ProcessorEffects {
         while let Ok(callback) = self.callbacks.try_recv() {
             self.observed.push(callback);
         }
+        for (label, body) in &self.observed {
+            if labels.contains(&label.as_str()) && body["source_worker_id"] == source {
+                assert_eq!(
+                    body["settings"],
+                    serde_json::json!({"batch_limit": 23, "labels": ["installation", label]}),
+                    "processor installation {label} read another installation's config"
+                );
+            }
+        }
         Ok(())
     }
 
@@ -1565,15 +1829,25 @@ fn redeploy_parameterized_middleware(
     metadata: &ExtractedComponentMetadata,
 ) -> anyhow::Result<()> {
     set_binding_marker(deployment, baseline, tool_name, "fresh-after-redeploy");
+    deployment
+        .registered_tools
+        .get_mut(tool_name)
+        .unwrap()
+        .registration
+        .configuration
+        .initial_permissions
+        .lower_bound
+        .negative
+        .push(golem_common::model::card::parse_polymorphic_permission(
+            "secret(test@golem/test-app/test-env) @ * : hold : redeployed-only",
+        )?);
     let parameterized = metadata
         .tool_middlewares
         .iter()
         .find(|definition| definition.name == "streaming-parameterized")
         .unwrap();
     let occurrence = &mut deployment
-        .tool_middleware_chains
-        .get_mut(baseline)
-        .unwrap()
+        .tool_declaration_middleware_chains
         .get_mut(tool_name)
         .unwrap()
         .occurrences[0];
@@ -1586,20 +1860,13 @@ fn redeploy_parameterized_middleware(
     for registered in deployment.registered_tools.values_mut() {
         registered.registration.deployment_revision = revision;
     }
-    for bindings in deployment.tool_bindings.values_mut() {
-        for binding in bindings.values_mut() {
-            binding.deployment_revision = revision;
-        }
-    }
     for middleware in deployment.registered_tool_middlewares.values_mut() {
         middleware.deployment_revision = revision;
     }
-    for chains in deployment.tool_middleware_chains.values_mut() {
-        for chain in chains.values_mut() {
-            chain.deployment_revision = revision;
-            for occurrence in &mut chain.occurrences {
-                occurrence.middleware.deployment_revision = revision;
-            }
+    for chain in deployment.tool_declaration_middleware_chains.values_mut() {
+        chain.deployment_revision = revision;
+        for occurrence in &mut chain.occurrences {
+            occurrence.middleware.deployment_revision = revision;
         }
     }
     Ok(())
@@ -1641,4 +1908,275 @@ fn tool_result_value(result: InvocationSessionResult) -> anyhow::Result<SchemaVa
         anyhow::bail!("expected a successful tool result: {result:?}");
     };
     Ok(result.result.expect("tool value").value().clone())
+}
+
+#[test]
+#[timeout("3m")]
+async fn standalone_nested_call_pins_the_current_callee_declaration_independently(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("tool_streaming_rust_provider")] provider: &PrecompiledComponent,
+    #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    use golem_common::model::entity::{
+        EntityActivationPolicy, EntityInvocationPlanReference, EntityInvocationRequest,
+    };
+    use golem_common::model::oplog::payload::HostRequest;
+
+    let StandaloneSetup { fixture, executor } =
+        StandaloneFixture::start(last_unique_id, deps, provider, caller).await?;
+    let tool = ToolName::try_from("capable-streaming").unwrap();
+    let owner = ToolBindingOwner::AgentType {
+        agent_type_name: AgentTypeName(CALLER_AGENT_TYPE.into()),
+    };
+    let mut deployment = fixture.tools.deployment.clone();
+    let parent_name = ToolName::try_from("capable-alias").unwrap();
+    let mut parent = deployment.registered_tools[&tool].clone();
+    parent.type_id = 202u32.try_into().unwrap();
+    parent.registration.name = parent_name.clone();
+    deployment
+        .registered_tools
+        .insert(parent_name.clone(), parent);
+    let mut chain = deployment.tool_declaration_middleware_chains[&tool].clone();
+    chain.tool_name = parent_name.clone();
+    deployment
+        .tool_declaration_middleware_chains
+        .insert(parent_name.clone(), chain);
+    set_binding_marker(&mut deployment, &owner, &parent_name, "accepted-parent");
+    let consumer = fixture
+        .environment
+        .get_environment_identity(fixture.context.default_environment_id)
+        .await?
+        .expect("consumer environment");
+    let context = golem_common::model::card::ToolPermissionMonomorphizationContext {
+        account: consumer.account_email,
+        application: consumer.application_name,
+        environment: consumer.environment_name,
+        tool_name: parent_name.clone(),
+    };
+    support::set_declaration_initial_permissions(
+        &mut deployment
+            .registered_tools
+            .get_mut(&parent_name)
+            .unwrap()
+            .registration,
+        golem_common::model::component::AgentTypeInitialPermissions::from_patterns(
+            golem_common::model::card::default_tool_initial_permission_grants(&context),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        ),
+    );
+    fixture.environment.set_tool_deployment(
+        fixture.context.default_environment_id,
+        fixture.tools.component.id,
+        fixture.tools.component.revision,
+        Some(deployment.clone()),
+    );
+    let mut call = executor
+        .standalone_tool(
+            &fixture.tools.component,
+            deployment.registered_tools[&parent_name].type_id,
+            parent_name.as_str(),
+            "run-capable",
+            &IdempotencyKey::fresh(),
+            support::canonical_command_input(
+                &deployment.registered_tools[&tool].registration.definition,
+                "run-capable",
+                vec![(
+                    "path",
+                    SchemaValue::String("nested-capable:/nested-parent.bin".into()),
+                )],
+            )?,
+        )
+        .await?;
+    let request = call.request.external_tool.as_mut().unwrap();
+    request.stdin = true;
+    request.stdout = true;
+    let mut session = executor.open_session(call.request.clone()).await?;
+    let Some(invocation_response::Response::Accepted(accepted)) = session.next().await? else {
+        anyhow::bail!("standalone parent was not accepted");
+    };
+    // The real provider consumes all stdin before starting its nested call.
+    let pin = accepted_activation(&executor, &call.owned).await?;
+    assert!(pin.registered_tool.configuration.tools.contains(&tool));
+    set_binding_marker(&mut deployment, &owner, &parent_name, "unaccepted-parent");
+    set_binding_marker(&mut deployment, &owner, &tool, "current-callee");
+    for name in [&parent_name, &tool] {
+        deployment
+            .registered_tools
+            .get_mut(name)
+            .unwrap()
+            .registration
+            .configuration
+            .tools
+            .clear();
+    }
+    deployment.tool_bindings.clear();
+    fixture.environment.set_tool_deployment(
+        fixture.context.default_environment_id,
+        fixture.tools.component.id,
+        fixture.tools.component.revision,
+        Some(deployment.clone()),
+    );
+    let input = accepted
+        .stream_mappings
+        .iter()
+        .find(|mapping| mapping.tool_byte_stream_role == Some(ToolByteStreamRole::Stdin as i32))
+        .expect("parent stdin");
+    session
+        .send_request(InvocationRequest {
+            request: Some(invocation_request::Request::StreamEnd(StreamEnd {
+                transport_stream_id: input.transport_stream_id,
+                producer_sequence: 0,
+                direction: StreamDirection::Input as i32,
+                authored_by: StreamTerminalAuthor::Guest as i32,
+                outcome: Some(
+                    StreamTerminal::Finished
+                        .try_into()
+                        .map_err(anyhow::Error::msg)?,
+                ),
+                durable_stream_id: input.handle.as_ref().unwrap().stream_id,
+                epoch: accepted.epoch,
+                ..Default::default()
+            })),
+        })
+        .await?;
+    let mut result = None;
+    while let Some(response) = session.next().await? {
+        if let invocation_response::Response::Result(value) = response {
+            assert!(result.replace(value).is_none());
+        }
+    }
+    let result = result.expect("nested parent result");
+    tool_result_value(result.clone())?;
+    let handle = crate::invocation_reads::handle_request(
+        &executor,
+        &call.owned,
+        &Caller::entry(callers::tool_principal(
+            call.owned.environment_id,
+            parent_name.as_str(),
+        )),
+        call.invocation_id,
+        golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleOperation::Await,
+        &golem_service_base::model::auth::AuthCtx::System,
+    )
+    .await?;
+    let golem_api_grpc::proto::golem::workerexecutor::v1::invocation_handle_response::Result::Success(handle) = handle else {
+        anyhow::bail!("nested tool handle failed: {handle:?}");
+    };
+    let Some(
+        golem_api_grpc::proto::golem::workerexecutor::v1::invocation_handle_success::Result::Output(
+            output,
+        ),
+    ) = handle.result
+    else {
+        anyhow::bail!("nested tool handle returned no output");
+    };
+    assert_eq!(output.result, result.result);
+    assert_eq!(
+        output.component_revision,
+        Some(fixture.tools.provider.revision.get())
+    );
+    let worker = &call.owned;
+    assert_eq!(
+        executor
+            .get_file_contents(worker, "/capable-order.log")
+            .await?,
+        b"NO".as_slice()
+    );
+
+    let entries = executor.stored_oplog(&worker.agent_id).await;
+    let active = executor.active_agent(&call.owned).await.unwrap();
+    let mut markers = Vec::new();
+    for entry in &entries {
+        if let OplogEntry::Start {
+            function_name,
+            request: Some(payload),
+            ..
+        } = entry
+            && function_name.to_string() == support::ENTITY_INVOKE_FN
+        {
+            let HostRequest::EntityInvocation(request) = active
+                .execution()
+                .oplog()
+                .download_payload(payload.clone())
+                .await
+                .map_err(anyhow::Error::msg)?
+            else {
+                anyhow::bail!("expected entity request");
+            };
+            let request = desert_rust::deserialize::<EntityInvocationRequest>(&request.metadata)?;
+            let EntityInvocationPlanReference::Root { plan } = request.plan else {
+                anyhow::bail!("each tool call pins its own root plan");
+            };
+            let EntityActivationPolicy::Tool { binding, .. } = plan
+                .layer(0)
+                .map_err(anyhow::Error::msg)?
+                .activation()
+                .policy()
+            else {
+                anyhow::bail!("expected tool policy");
+            };
+            markers.push(binding.parameters.0.clone());
+        }
+    }
+    assert_eq!(
+        markers,
+        vec![
+            serde_json::json!({"marker": "accepted-parent"}),
+            serde_json::json!({"marker": "current-callee"}),
+        ]
+    );
+    drop(active);
+    set_binding_marker(&mut deployment, &owner, &tool, "later-declaration");
+    fixture.environment.set_tool_deployment(
+        fixture.context.default_environment_id,
+        fixture.tools.component.id,
+        fixture.tools.component.revision,
+        Some(deployment),
+    );
+    drop(session);
+    let executor = executor.restart(Teardown::Drop).await?;
+    let mut resume =
+        golem_test_framework::dsl::invocation_session::resume_attach(&call.request, &accepted);
+    resume.expected_callee_fingerprint = accepted.callee_fingerprint;
+    let mut recovered = executor.resume_session(resume).await?;
+    let mut recovered_result = None;
+    while let Some(response) = within(
+        SETTLE_TIMEOUT,
+        "the next resumed nested-call frame or transport EOF",
+        recovered.next(),
+    )
+    .await??
+    {
+        if let invocation_response::Response::Result(value) = response {
+            assert!(recovered_result.replace(value).is_none());
+        }
+    }
+    assert_eq!(recovered_result, Some(result));
+    assert_eq!(
+        within(
+            SETTLE_TIMEOUT,
+            "read the restored parent activation",
+            accepted_activation(&executor, &call.owned)
+        )
+        .await??,
+        pin
+    );
+    assert_eq!(
+        executor
+            .stored_oplog(&worker.agent_id)
+            .await
+            .iter()
+            .filter(|entry| {
+                matches!(entry, OplogEntry::Start { function_name, .. }
+            if function_name.to_string() == support::ENTITY_INVOKE_FN)
+            })
+            .count(),
+        2
+    );
+    assert_eq!(fixture.owner_loads(), 0);
+    Ok(())
 }

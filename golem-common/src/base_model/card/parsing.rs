@@ -477,7 +477,7 @@ fn legacy_agent_debug_alias_fields() -> [(&'static str, &'static str, &'static s
         ("env", "read", "*"),
         ("config", "read", "*"),
         ("agent", "fork", ""),
-        ("agent", "interrupt", ""),
+        ("agent", "simulate-crash", ""),
         ("agent", "resume", ""),
     ]
 }

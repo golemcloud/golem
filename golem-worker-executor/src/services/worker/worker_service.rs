@@ -14,7 +14,6 @@
 
 use super::running_workers::stale_reason;
 use super::*;
-use golem_common::serialization::DecodeError;
 
 #[async_trait]
 impl WorkerService for DefaultWorkerService {
@@ -132,28 +131,63 @@ impl WorkerService for DefaultWorkerService {
                 debug_assert_eq!(persisted_agent_mode, agent_mode);
                 debug_assert_eq!(AgentFingerprint(instance_id), resolved_fingerprint);
                 let agent_mode = persisted_agent_mode;
-                let component_metadata = self
-                    .component_service
-                    .get_metadata(component_id, Some(component_revision))
-                    .await
-                    .map_or_else(
-                        |e| match e {
-                            WorkerExecutorError::ComponentNotFound { .. } => Ok(None),
-                            other => Err(other),
-                        },
-                        |v| Ok(Some(v)),
-                    )
-                    .unwrap_or_else(|err| {
-                        panic!("failed to get component metadata for {owned_agent_id}: {err}")
-                    });
-                let Some(component_metadata) = component_metadata else {
-                    return Ok(None);
+                let consumer =
+                    if owner_kind == golem_common::model::agent::OwnerKind::StandaloneTool {
+                        let accepted = standalone_tool.as_ref().ok_or_else(|| {
+                            WorkerExecutorError::invalid_request(
+                                "standalone owner has no accepted activation",
+                            )
+                        })?;
+                        accepted
+                            .validate_owner(agent_id, environment_id, component_id)
+                            .map_err(WorkerExecutorError::invalid_request)?;
+                        if created_by != accepted.consumer.account_id {
+                            return Err(WorkerExecutorError::invalid_request(
+                                "standalone owner account does not match its consumer",
+                            ));
+                        }
+                        Some(&accepted.consumer)
+                    } else {
+                        None
+                    };
+                let component_metadata = if consumer.is_some() {
+                    None
+                } else {
+                    let id = component_id.ok_or_else(|| {
+                        WorkerExecutorError::invalid_request(
+                            "component owner has no executable component",
+                        )
+                    })?;
+                    match self
+                        .component_service
+                        .get_metadata(id, Some(component_revision))
+                        .await
+                    {
+                        Ok(component) => Some(component),
+                        Err(WorkerExecutorError::ComponentNotFound { .. }) => return Ok(None),
+                        Err(error) => return Err(error),
+                    }
+                };
+                let created_by_email = match consumer {
+                    Some(consumer) => consumer.account_email.clone(),
+                    None => component_metadata
+                        .as_ref()
+                        .ok_or_else(|| {
+                            WorkerExecutorError::invalid_request("missing component metadata")
+                        })?
+                        .account_email
+                        .clone(),
                 };
                 let config = local_agent_config
                     .into_iter()
                     .map(|lac| {
                         lac.enrich_with_type(
-                            &component_metadata.metadata,
+                            &component_metadata
+                                .as_ref()
+                                .ok_or_else(|| {
+                                    "standalone owners cannot have agent config".to_string()
+                                })?
+                                .metadata,
                             owner_kind,
                             agent_type_name.as_ref(),
                         )
@@ -174,10 +208,11 @@ impl WorkerService for DefaultWorkerService {
                     config,
                     environment_id,
                     created_by,
-                    created_by_email: component_metadata.account_email,
+                    created_by_email,
                     created_at: timestamp,
                     parent,
                     last_known_status: AgentStatusRecord {
+                        agent_id: Some(agent_id),
                         component_revision,
                         component_revision_for_replay: component_revision,
                         component_size,
@@ -199,18 +234,12 @@ impl WorkerService for DefaultWorkerService {
                 };
 
                 let fingerprint = AgentFingerprint(instance_id);
+                let mut status_is_cached = true;
                 let last_known_status = match self
-                    .read_cached_status(owned_agent_id, fingerprint)
+                    .read_cached_status(owned_agent_id, fingerprint, agent_mode)
                     .await?
                 {
-                    Some(mut status) => {
-                        // `agent_mode` is `#[transient]` and therefore not part of the status
-                        // blob; restore it from the authoritative value resolved above so the
-                        // returned record carries the correct mode instead of the `Durable`
-                        // deserialization default.
-                        status.agent_mode = agent_mode;
-                        Some(status)
-                    }
+                    Some(status) => Some(status),
                     // No cached status (cache miss, missing for ephemeral workers, or stale
                     // format) -> recompute from oplog, preferring to fold forward from the clean
                     // checkpoint (if any) over a full re-read.
@@ -252,26 +281,21 @@ impl WorkerService for DefaultWorkerService {
                                 return Ok(Some(GetWorkerMetadataResult {
                                     initial_worker_metadata,
                                     last_known_status: None,
+                                    status_is_cached: false,
                                 }));
                             }
                         };
 
-                        // Cold path: no in-memory previous, reconcile against stored fields.
                         // The persisted result index is a cache of the same oplog, so it goes
                         // with the status it was caught up to and is rebuilt from the oplog.
-                        // Ephemeral agents have no persisted index.
+                        // Ephemeral agents have no persisted index. A cold read writes no status:
+                        // an archived agent keeps none, and a worker that loads writes it with
+                        // its first flush.
                         if agent_mode != AgentMode::Ephemeral {
                             self.clear_invocation_result_index(owned_agent_id, fingerprint)
                                 .await?;
                         }
-                        self.write_cached_status(
-                            owned_agent_id,
-                            fingerprint,
-                            None,
-                            last_known_status.clone(),
-                        )
-                        .await?;
-
+                        status_is_cached = false;
                         Some(last_known_status)
                     }
                 };
@@ -279,6 +303,7 @@ impl WorkerService for DefaultWorkerService {
                 Ok(Some(GetWorkerMetadataResult {
                     initial_worker_metadata,
                     last_known_status,
+                    status_is_cached,
                 }))
             }
             Some(_) => panic!("Encountered malformed oplog without create oplog entry"),
@@ -335,10 +360,13 @@ impl WorkerService for DefaultWorkerService {
             None => true,
         };
 
-        // The oplog goes after everything it can rebuild, so a crash part-way leaves an oplog
-        // behind: the next attempt (or load) re-derives whatever of the state below is missing and
-        // finishes from there. Removed first, a crash would leave orphaned keys that a retry reads
-        // as an agent already gone. The promises and the recovery-index entry come after it: the
+        // The oplog goes after everything it can rebuild, so a crash before the oplog delete leaves
+        // the agent behind: the next attempt (or load) re-derives whatever of the state below is
+        // missing and finishes from there. The oplog delete retires the `Create` entry first, so a
+        // crash inside it leaves no agent: the worker service's delete then answers `NotFound`,
+        // and the rest of the oplog and the promises stay as debris. A create of the
+        // same agent removes the oplog debris; the promises stay orphaned under the deleted
+        // fingerprint. The promises and the recovery-index entry come after the oplog: the
         // promises cannot be rebuilt from the oplog, and a recovery-index entry a crash leaves
         // behind names no oplog, so the next recovery scan drops it.
         //
@@ -354,23 +382,17 @@ impl WorkerService for DefaultWorkerService {
 
         self.remove_cached_status(owned_agent_id, fingerprint)
             .await?;
-        self.stream_session_index
-            .clear(owned_agent_id, fingerprint)
-            .await
-            .map_err(|error| error.into_worker_executor_error(WorkerExecutorError::runtime))?;
-        self.key_value_storage
-            .with("worker", "remove_rejected_periodic_snapshot")
-            .del(
-                Self::rejected_periodic_snapshots_namespace(owned_agent_id),
-                &Self::rejected_periodic_snapshots_field(fingerprint),
-            )
-            .await
-            .map_err(WorkerExecutorError::runtime)?;
 
         // Only this incarnation's oplog: a recreated agent's is not the deleting one's to remove.
         if delete_current_oplog {
             self.oplog_service
-                .delete(lifecycle, owned_agent_id, agent_mode, expected_epoch)
+                .delete(
+                    lifecycle,
+                    owned_agent_id,
+                    agent_mode,
+                    fingerprint,
+                    expected_epoch,
+                )
                 .await?;
         }
         after_oplog_delete(fingerprint);
@@ -436,74 +458,10 @@ impl WorkerService for DefaultWorkerService {
             Self::checkpoint_namespace(owned_agent_id, fingerprint),
         )
         .await?;
-        self.remove_cached_agent_mode_if_fingerprint(owned_agent_id, fingerprint)
+        self.stream_session_index
+            .clear(owned_agent_id, fingerprint)
             .await
-    }
-
-    async fn get_rejected_periodic_snapshots(
-        &self,
-        owned_agent_id: &OwnedAgentId,
-        fingerprint: AgentFingerprint,
-    ) -> Result<HashSet<OplogIndex>, WorkerExecutorError> {
-        let value: Option<Result<Vec<OplogIndex>, DecodeError>> = self
-            .key_value_storage
-            .with_entity("worker", "get_rejected_periodic_snapshots", "oplog_indexes")
-            .get_attempt_deserialize(
-                Self::rejected_periodic_snapshots_namespace(owned_agent_id),
-                &Self::rejected_periodic_snapshots_field(fingerprint),
-            )
-            .await
-            .map_err(WorkerExecutorError::runtime)?;
-        // The stored rejections are a hint: a set that does not decode is a miss. A start can
-        // select a rejected entry again and reject it again.
-        Ok(value.and_then(Result::ok).into_iter().flatten().collect())
-    }
-
-    async fn reject_periodic_snapshots(
-        &self,
-        owned_agent_id: &OwnedAgentId,
-        fingerprint: AgentFingerprint,
-        status: &AgentStatusRecord,
-        oplog_indexes: &HashSet<OplogIndex>,
-    ) -> Result<(), WorkerExecutorError> {
-        let namespace = Self::rejected_periodic_snapshots_namespace(owned_agent_id);
-        let field = Self::rejected_periodic_snapshots_field(fingerprint);
-        loop {
-            let current = self
-                .key_value_storage
-                .with_entity(
-                    "worker",
-                    "read_rejected_periodic_snapshots",
-                    "oplog_indexes",
-                )
-                .get_raw(namespace.clone(), &field)
-                .await
-                .map_err(WorkerExecutorError::runtime)?;
-            // A stored set that does not decode is a miss, and this write replaces it.
-            let current_indexes = current
-                .as_deref()
-                .and_then(|current| decode::<Vec<OplogIndex>>(current).ok())
-                .unwrap_or_default();
-            let Some(to_store) = rejections_to_store(current_indexes, status, oplog_indexes) else {
-                return Ok(());
-            };
-            let encoded = serialize(&to_store).map_err(WorkerExecutorError::runtime)?;
-            let updated = self
-                .key_value_storage
-                .with_entity("worker", "reject_periodic_snapshots", "oplog_indexes")
-                .compare_and_set_many_raw(
-                    namespace.clone(),
-                    &field,
-                    current.as_deref(),
-                    &[],
-                    &[(field.as_str(), encoded.as_slice())],
-                )
-                .await
-                .map_err(WorkerExecutorError::runtime)?;
-            if updated {
-                return Ok(());
-            }
-        }
+            .map_err(|error| error.into_worker_executor_error(WorkerExecutorError::runtime))
     }
 
     async fn lookup_durable_stream_session(
@@ -527,25 +485,6 @@ impl WorkerService for DefaultWorkerService {
                 fingerprint,
                 status.oplog_idx,
                 key,
-            )
-            .await
-    }
-
-    async fn lookup_durable_stream_public_binding(
-        &self,
-        owned_agent_id: &OwnedAgentId,
-        agent_mode: AgentMode,
-        fingerprint: AgentFingerprint,
-        route_scope: &str,
-        public_session_id: &str,
-    ) -> Result<Option<DurableStreamPublicBinding>, SessionError> {
-        self.stream_session_index
-            .lookup_public_binding(
-                owned_agent_id,
-                agent_mode,
-                fingerprint,
-                route_scope,
-                public_session_id,
             )
             .await
     }
@@ -935,56 +874,18 @@ impl WorkerService for DefaultWorkerService {
         owned_agent_id: &OwnedAgentId,
     ) -> Result<Option<ResolvedAgentIdentity>, WorkerExecutorError> {
         record_worker_call("resolve_agent_identity");
-        let hint = self.read_cached_agent_mode(owned_agent_id).await?;
-        record_agent_identity_resolution(if hint.is_some() { "hint" } else { "no_hint" });
-        let first_mode = hint
-            .as_ref()
-            .map_or(AgentMode::Durable, |hint| hint.agent_mode);
-        let second_mode = match first_mode {
-            AgentMode::Durable => AgentMode::Ephemeral,
-            AgentMode::Ephemeral => AgentMode::Durable,
-        };
-        let resolved = match self
-            .read_agent_identity_in_mode(owned_agent_id, first_mode)
+        // Durable agents are probed first; the oplog is the only record of the mode.
+        match self
+            .read_agent_identity_in_mode(owned_agent_id, AgentMode::Durable)
             .await?
         {
-            Some(identity) => Some(identity),
+            Some(identity) => Ok(Some(identity)),
             None => {
                 record_agent_identity_resolution("alternate_mode_fallback");
-                self.read_agent_identity_in_mode(owned_agent_id, second_mode)
-                    .await?
+                self.read_agent_identity_in_mode(owned_agent_id, AgentMode::Ephemeral)
+                    .await
             }
-        };
-
-        match &resolved {
-            Some(identity) if identity.agent_mode == AgentMode::Durable => {
-                let actual = CachedAgentMode {
-                    agent_mode: identity.agent_mode,
-                    fingerprint: identity.fingerprint,
-                };
-                if hint.as_ref() != Some(&actual) {
-                    match self.write_cached_agent_mode(owned_agent_id, &actual).await {
-                        Ok(()) if hint.is_some() => {
-                            record_agent_identity_resolution("stale_hint_replacement");
-                        }
-                        Ok(()) => {}
-                        Err(err) => {
-                            error!("Failed to cache the agent mode for {owned_agent_id}: {err}");
-                        }
-                    }
-                }
-            }
-            Some(_) if hint.is_some() => {
-                match self.remove_cached_agent_mode(owned_agent_id).await {
-                    Ok(()) => record_agent_identity_resolution("stale_hint_replacement"),
-                    Err(err) => {
-                        error!("Failed to remove stale agent mode for {owned_agent_id}: {err}");
-                    }
-                }
-            }
-            _ => {}
         }
-        Ok(resolved)
     }
 
     async fn write_cached_status(
@@ -1025,6 +926,25 @@ impl WorkerService for DefaultWorkerService {
         )
         .await
         .map_err(WorkerExecutorError::runtime)
+    }
+
+    async fn read_cached_status(
+        &self,
+        owned_agent_id: &OwnedAgentId,
+        fingerprint: AgentFingerprint,
+        agent_mode: AgentMode,
+    ) -> Result<Option<AgentStatusRecord>, WorkerExecutorError> {
+        let status = self
+            .read_split_status(
+                owned_agent_id,
+                Self::status_namespace(owned_agent_id, fingerprint),
+            )
+            .await?;
+        // `agent_mode` is transient (not part of `core`); restore the authoritative value.
+        Ok(status.map(|mut status| {
+            status.agent_mode = agent_mode;
+            status
+        }))
     }
 
     async fn read_status_checkpoint(

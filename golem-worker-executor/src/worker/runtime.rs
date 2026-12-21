@@ -59,7 +59,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         filesystem: FilesystemCapability,
         executable: WorkerCtxExecutable,
         activation: Arc<golem_common::model::entity::EntityActivation>,
-        owner_component_metadata: Arc<golem_service_base::model::component::Component>,
+        owner_component_metadata: Option<Arc<golem_service_base::model::component::Component>>,
         authority_wallet: Vec<StoredCard>,
         entity_start_index: Option<OplogIndex>,
         filesystem_generation: crate::services::agent_filesystem::FilesystemGenerationHandle,
@@ -71,16 +71,27 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         }
         let worker_metadata = self.get_latest_worker_metadata().await;
         let agent_effective_surface = match &self.owner_context {
+            ResolvedOwnerContext::StandaloneTool(invocation) => {
+                crate::durable_host::standalone_effective_surface_from_wallet(
+                    invocation,
+                    &authority_wallet,
+                    None,
+                )?
+            }
             ResolvedOwnerContext::Agent(agent_id) => {
                 agent_effective_surface_from_component_metadata(
-                    &owner_component_metadata,
+                    owner_component_metadata.as_deref().ok_or_else(|| {
+                        WorkerExecutorError::invalid_request("component owner has no metadata")
+                    })?,
                     &self.owned_agent_id,
                     agent_id,
                 )?
             }
-            ResolvedOwnerContext::ComponentBaseline | ResolvedOwnerContext::OplogProcessor => {
+            ResolvedOwnerContext::OplogProcessor => {
                 crate::durable_host::owner_effective_surface_from_component_metadata(
-                    &owner_component_metadata,
+                    owner_component_metadata.as_deref().ok_or_else(|| {
+                        WorkerExecutorError::invalid_request("component owner has no metadata")
+                    })?,
                     &self.owned_agent_id,
                     &self.owner_context,
                 )?
@@ -106,7 +117,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                     implementation_version: expected_version,
                 },
             ) if host_tool_id == expected_id && implementation_version == expected_version => {
-                owner_component_metadata.revision
+                worker_metadata.last_known_status.component_revision
             }
             (WorkerCtxExecutable::Component(_), _) | (WorkerCtxExecutable::Native { .. }, _) => {
                 return Err(WorkerExecutorError::runtime(
@@ -117,10 +128,18 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         let initial_agent_config = match &self.owner_context {
             ResolvedOwnerContext::Agent(agent_id) => {
                 let agent_type = owner_component_metadata
+                    .as_ref()
+                    .ok_or_else(|| {
+                        WorkerExecutorError::invalid_request("component agent has no metadata")
+                    })?
                     .metadata
                     .find_agent_type_by_name_ref(&agent_id.agent_type)
                     .expect("Active agent type was not declared in component metadata");
                 let component_config = owner_component_metadata
+                    .as_ref()
+                    .ok_or_else(|| {
+                        WorkerExecutorError::invalid_request("component agent has no metadata")
+                    })?
                     .metadata
                     .agent_type_config(&agent_id.agent_type)
                     .unwrap_or_default();
@@ -129,7 +148,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                     .map(|(path, value)| TypedAgentConfigEntry { path, value })
                     .collect()
             }
-            ResolvedOwnerContext::ComponentBaseline | ResolvedOwnerContext::OplogProcessor => {
+            ResolvedOwnerContext::StandaloneTool(_) | ResolvedOwnerContext::OplogProcessor => {
                 Vec::new()
             }
         };
@@ -232,7 +251,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 agent_effective_surface,
                 Some(authority_wallet),
                 entity_start_index,
-                Some(owner_component_metadata),
+                owner_component_metadata,
             ),
             self.execution_status.clone(),
             self.file_loader(),
@@ -282,7 +301,7 @@ impl RunningWorker {
     ) -> Result<Box<[golem_common::model::component::InitialAgentFile]>, WorkerExecutorError> {
         let metadata = parent
             .component_service()
-            .get_metadata(parent.component_id(), Some(revision))
+            .get_metadata(parent.require_component_id()?, Some(revision))
             .await?;
         Ok(parent
             .parsed_agent_id
@@ -447,9 +466,7 @@ impl RunningWorker {
         parent.hydrated_invocation_results.write().await.clear();
 
         let mut worker_metadata = parent.get_latest_worker_metadata().await;
-        let mut decision = parent
-            .decide_start(&worker_metadata.last_known_status)
-            .await?;
+        let mut decision = parent.decide_start(&worker_metadata.last_known_status);
         if let StartDecision::PersistStrategy {
             description,
             admission_index,
@@ -541,7 +558,7 @@ impl RunningWorker {
             if let Some(head) = &pending_update_ref {
                 let metadata = parent
                     .component_service()
-                    .get_metadata(component_id, Some(component_revision))
+                    .get_metadata(parent.require_component_id()?, Some(component_revision))
                     .await;
                 if let Err(error) = &metadata
                     && matches!(
@@ -568,25 +585,28 @@ impl RunningWorker {
             }
 
             let loaded = if host_primary {
-                parent
-                    .component_service()
-                    .get_metadata(component_id, Some(component_revision))
-                    .await
-                    .map(|metadata| (None, metadata))
+                Ok((None, None))
             } else {
                 parent
                     .component_service()
-                    .get(&parent.engine(), component_id, component_revision)
+                    .get(
+                        &parent.engine(),
+                        parent.require_component_id()?,
+                        component_revision,
+                    )
                     .await
-                    .map(|(component, metadata)| (Some(component), metadata))
+                    .map(|(component, metadata)| (Some(component), Some(metadata)))
             };
             match loaded {
                 Ok((component, component_metadata)) => {
                     if let Some(pending_update_ref) = &pending_update_ref
                         && let Some(agent_id) = &parent.parsed_agent_id
-                        && let Some(target_agent_type) = component_metadata
-                            .metadata
-                            .find_agent_type_by_name_ref(&agent_id.agent_type)
+                        && let Some(target_agent_type) =
+                            component_metadata.as_ref().and_then(|metadata| {
+                                metadata
+                                    .metadata
+                                    .find_agent_type_by_name_ref(&agent_id.agent_type)
+                            })
                         && target_agent_type.mode != worker_metadata.agent_mode
                     {
                         let details = format!(
@@ -665,7 +685,9 @@ impl RunningWorker {
         };
 
         // A host primary instantiates no module, so Wasm feature support does not apply to it.
-        if !host_primary && let Some(reason) = component_support_error(&component_metadata.metadata)
+        if let Some(reason) = component_metadata
+            .as_ref()
+            .and_then(|component| component_support_error(&component.metadata))
         {
             if let Some(head) = &pending_update_ref {
                 let action = Self::start_action(
@@ -688,7 +710,7 @@ impl RunningWorker {
         // metadata was already fetched above, so no extra fetch is incurred.
         parent
             .current_component
-            .store(Arc::new(component_metadata.clone()));
+            .store(component_metadata.clone().map(Arc::new));
 
         let start_filesystem = match StartFilesystem::load_and_plan(
             &parent,
@@ -722,23 +744,28 @@ impl RunningWorker {
         };
         let component_version_for_replay = start_filesystem.replay_revision();
 
-        let component_metadata_for_replay =
-            if component_metadata.revision == component_version_for_replay {
-                component_metadata.clone()
-            } else {
+        let component_metadata_for_replay = match &component_metadata {
+            None => None,
+            Some(metadata) if metadata.revision == component_version_for_replay => {
+                Some(metadata.clone())
+            }
+            Some(_) => Some(
                 parent
                     .component_service()
-                    .get_metadata(component_id, Some(component_version_for_replay))
+                    .get_metadata(
+                        parent.require_component_id()?,
+                        Some(component_version_for_replay),
+                    )
                     .await
-                    .map_err(start_outcome::component_startup_error)?
-            };
+                    .map_err(start_outcome::component_startup_error)?,
+            ),
+        };
 
-        let agent_effective_surface =
-            crate::durable_host::owner_effective_surface_from_component_metadata(
-                &component_metadata_for_replay,
-                &parent.owned_agent_id,
-                &parent.owner_context,
-            )?;
+        let agent_effective_surface = crate::durable_host::owner_effective_surface(
+            component_metadata_for_replay.as_ref(),
+            &parent.owned_agent_id,
+            &parent.owner_context,
+        )?;
 
         let skipped_regions = start_filesystem
             .replay()
@@ -770,22 +797,37 @@ impl RunningWorker {
                     if updates.contains_key(&revision) {
                         continue;
                     }
-                    let overlap = if revision == component_metadata_for_replay.revision {
-                        overlap_in(&component_metadata_for_replay)
-                    } else if revision == component_metadata.revision {
-                        overlap_in(&component_metadata)
+                    let overlap = if component_metadata_for_replay
+                        .as_ref()
+                        .is_some_and(|metadata| revision == metadata.revision)
+                    {
+                        overlap_in(component_metadata_for_replay.as_ref().ok_or_else(|| {
+                            WorkerExecutorError::invalid_request("component agent has no metadata")
+                        })?)
+                    } else if component_metadata
+                        .as_ref()
+                        .is_some_and(|metadata| revision == metadata.revision)
+                    {
+                        overlap_in(component_metadata.as_ref().ok_or_else(|| {
+                            WorkerExecutorError::invalid_request("component agent has no metadata")
+                        })?)
                     } else {
                         overlap_in(
                             &parent
                                 .component_service()
-                                .get_metadata(component_id, Some(revision))
+                                .get_metadata(parent.require_component_id()?, Some(revision))
                                 .await
                                 .map_err(start_outcome::component_startup_error)?,
                         )
                     };
                     updates.insert(revision, overlap);
                 }
-                ReplayOverlap::new(overlap_in(&component_metadata_for_replay), updates)
+                ReplayOverlap::new(
+                    overlap_in(component_metadata_for_replay.as_ref().ok_or_else(|| {
+                        WorkerExecutorError::invalid_request("component agent has no metadata")
+                    })?),
+                    updates,
+                )
             }
         };
 
@@ -795,21 +837,33 @@ impl RunningWorker {
             .as_ref()
             .and_then(|agent_id| {
                 component_metadata_for_replay
+                    .as_ref()?
                     .metadata
                     .agent_type_provision_configs()
                     .get(&agent_id.agent_type)
             })
             .map(|config| config.files.clone())
             .unwrap_or_else(|| {
-                if matches!(
-                    parent.owner_context,
-                    ResolvedOwnerContext::ComponentBaseline | ResolvedOwnerContext::OplogProcessor
-                ) {
-                    component_metadata_for_replay
-                        .metadata
-                        .component_provision_config()
+                if let ResolvedOwnerContext::StandaloneTool(invocation) = &parent.owner_context {
+                    return invocation
+                        .activation
+                        .registered_tool
+                        .configuration
+                        .provision
                         .files
-                        .clone()
+                        .clone();
+                }
+                if matches!(parent.owner_context, ResolvedOwnerContext::OplogProcessor) {
+                    component_metadata_for_replay
+                        .as_ref()
+                        .map(|component| {
+                            component
+                                .metadata
+                                .component_provision_config()
+                                .files
+                                .clone()
+                        })
+                        .unwrap_or_default()
                 } else {
                     Vec::new()
                 }
@@ -969,7 +1023,8 @@ impl RunningWorker {
             parent
                 .commit_oplog_and_update_state(CommitLevel::Always)
                 .await?;
-            let horizon = parent.oplog.current_oplog_index().await;
+            let status = parent.get_repaired_status().await?;
+            let horizon = status.oplog_idx;
             let mut main_regions = skipped_regions.clone();
             if let Some(attempt) = replay.attempt_region(horizon) {
                 main_regions.add(attempt);
@@ -979,7 +1034,7 @@ impl RunningWorker {
                 parent.owned_agent_id.clone(),
                 parent.owner_context.clone(),
                 parent.component_service(),
-                &component_metadata_for_replay,
+                component_metadata_for_replay.as_ref(),
                 parent.oplog.as_ref(),
                 snapshot_index,
                 worker_metadata.config.clone(),
@@ -991,7 +1046,7 @@ impl RunningWorker {
                     main_regions.clone(),
                     snapshot_index,
                     baseline,
-                    horizon,
+                    status,
                     parent.tasks.clone(),
                     overlap,
                     &wallet_installation_guard,
@@ -1075,7 +1130,34 @@ impl RunningWorker {
             parent.owner_execution(),
             parent.owner_runtime_resources(),
             FilesystemCapability::Capable,
-            WorkerCtxExecutable::Component(Box::new(component_metadata_for_replay)),
+            match component_metadata_for_replay {
+                Some(component) => WorkerCtxExecutable::Component(Box::new(component)),
+                None => match &parent.owner_context {
+                    ResolvedOwnerContext::StandaloneTool(invocation) => {
+                        match &invocation.activation.binding.source {
+                            golem_common::model::tool::ToolSource::Host {
+                                host_tool_id,
+                                implementation_version,
+                            } => WorkerCtxExecutable::Native {
+                                host_tool_id: host_tool_id.clone(),
+                                implementation_version: implementation_version.clone(),
+                            },
+                            _ => {
+                                return Err(WorkerExecutorError::invalid_request(
+                                    "component tool has no executable metadata",
+                                )
+                                .into());
+                            }
+                        }
+                    }
+                    _ => {
+                        return Err(WorkerExecutorError::invalid_request(
+                            "component owner has no executable metadata",
+                        )
+                        .into());
+                    }
+                },
+            },
             None,
         )
         .await
@@ -1088,11 +1170,22 @@ impl RunningWorker {
             }
         };
 
-        let instance_host = match instance::InstanceHost::new(
-            &parent,
-            OwnerRuntime::Agent,
-            ExecutableTarget::new(component_id, component_metadata.revision),
-        ) {
+        let instance_host = match component_id
+            .map(|component_id| {
+                instance::InstanceHost::new(
+                    &parent,
+                    OwnerRuntime::Agent,
+                    ExecutableTarget::new(
+                        component_id,
+                        component_metadata
+                            .as_ref()
+                            .map(|component| component.revision)
+                            .unwrap_or(component_version_for_replay),
+                    ),
+                )
+            })
+            .transpose()
+        {
             Ok(instance_host) => instance_host,
             Err(error) => {
                 drop(context);
@@ -1145,6 +1238,12 @@ impl RunningWorker {
                     &parent.release_scope(),
                 ));
             };
+            let instance_host = instance_host.ok_or_else(|| {
+                InstanceCreationFailure::host(
+                    InstanceCreationStage::Storage,
+                    WorkerExecutorError::invalid_request("Wasm runtime has no executable identity"),
+                )
+            })?;
             let mut hosted = instance_host.instantiate(context, &component).await?;
             instance_host
                 .reconcile_linear_memories(&mut hosted)

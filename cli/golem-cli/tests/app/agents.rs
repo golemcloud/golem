@@ -1,5 +1,6 @@
 use crate::app::{
-    CLOSED_OUTPUT_EXIT, CloseWhen, ClosedStream, TestContext, cmd, flag, merge_into_manifest,
+    CLOSED_OUTPUT_EXIT, CloseWhen, ClosedStream, Output, TestContext, cmd, flag,
+    merge_into_manifest,
 };
 use crate::{crate_path, workspace_path};
 use std::path::PathBuf;
@@ -20,6 +21,7 @@ use golem_common::model::durable_stream::{
     StreamTerminalOrigin, StreamTerminalRecord,
 };
 use golem_common::model::oplog::PublicOplogEntry;
+use golem_common::model::tool::BUILTIN_BASH_TOOL_VERSION as BASH_VERSION;
 use golem_common::schema::FromSchema;
 use indoc::{formatdoc, indoc};
 use std::io::Write;
@@ -58,6 +60,11 @@ pub(super) async fn streaming_invocation_context() -> TestContext {
                 config:
                   count: 0
                   label: streaming-fixture
+
+            tools:
+              bash:
+                release: {{ account: builtin-tool-owner@golem.cloud, name: bash, version: "{BASH_VERSION}" }}
+                filesystemAccess: allowed
 
             environments:
               local:
@@ -3203,6 +3210,11 @@ async fn test_rust_code_first_with_rpc_and_all_types() {
               rust-code-first:rust-main:
                 templates: rust
 
+            tools:
+              bash:
+                release: {{ account: builtin-tool-owner@golem.cloud, name: bash, version: "{BASH_VERSION}" }}
+                filesystemAccess: allowed
+
             # We also test that we can generate the bridge SDKs during the build process
             bridge:
               ts:
@@ -3615,12 +3627,14 @@ async fn test_rust_tool_guest_bridge_e2e() {
                     - tool-bridge:provider/echo
 
             tools:
+              bash:
+                release: {{ account: builtin-tool-owner@golem.cloud, name: bash, version: "{BASH_VERSION}" }}
+                filesystemAccess: allowed
               echo: {{}}
 
             agents:
               EchoConsumerAgent:
-                tools:
-                  echo: {{}}
+                tools: [echo]
 
             bridge:
               rust:
@@ -3786,14 +3800,22 @@ async fn rust_ambient_native_client_executes_through_golem() {
                 dir: middleware
                 templates: rust
             tools:
+              bash:
+                release: {{ account: builtin-tool-owner@golem.cloud, name: bash, version: "{BASH_VERSION}" }}
+                filesystemAccess: allowed
+              native-conformance:
+                release:
+                  account: builtin-tool-owner@golem.cloud
+                  name: native-conformance
+                  version: "1.0.0"
               middleware:
                 native-conformance-audit:
                   component: native-client:middleware
             agents:
               NativeConsumer:
-                tools:
-                  native-conformance: {{}}
+                tools: [native-conformance]
               UnauthorizedNativeConsumer:
+                tools: [native-conformance]
                 initialCard:
                   lowerBound:
                     positive:
@@ -3811,7 +3833,7 @@ async fn rust_ambient_native_client_executes_through_golem() {
                       - 'rdbms(?env) @ ?agent : * : *.*.*'
                       - 'card(?account) @ ?agent : * : *'
                     negative:
-                      - 'tool(?env/*/*) @ ?agent : * : *'
+                      - 'tool(?env/*) @ ?agent : * : *'
                   upperBound: {{ positive: [], negative: [] }}
             bridge:
               rust:
@@ -4038,6 +4060,11 @@ async fn rust_ambient_native_client_executes_through_golem() {
         "2",
     );
     ctx.start_server().await;
+    let manifest_path = ctx.cwd_path_join("golem.yaml");
+    let mut manifest: serde_yaml::Value =
+        serde_yaml::from_str(&fs::read_to_string(&manifest_path).unwrap()).unwrap();
+    manifest["tools"]["native-conformance"]["release"]["version"] = "2.0.0".into();
+    fs::write_str(&manifest_path, serde_yaml::to_string(&manifest).unwrap()).unwrap();
     fs::write_str(
         ctx.cwd_path_join("consumer/src/counter_agent.rs"),
         indoc! {r#"
@@ -4137,6 +4164,9 @@ async fn test_mixed_agent_and_tool_component_deployment_e2e() {
               MixedAgent: {{}}
 
             tools:
+              bash:
+                release: {{ account: builtin-tool-owner@golem.cloud, name: bash, version: "{BASH_VERSION}" }}
+                filesystemAccess: allowed
               echo: {{}}
         "#, MANIFEST_VERSION = versions::sdk::MANIFEST },
     )
@@ -4232,8 +4262,7 @@ async fn deploy_raw_output_tool(ctx: &mut TestContext) {
               tool-raw-stdout:provider:
                 dir: .
                 templates: rust
-                tools:
-                  raw-output: {{}}
+                tools: [raw-output]
 
             tools:
               raw-output: {{}}
@@ -4309,8 +4338,6 @@ async fn tool_invoke_stdout_contains_only_raw_bytes() {
             [
                 cmd::TOOL,
                 cmd::INVOKE,
-                "--component",
-                "tool-raw-stdout:provider",
                 "raw-output",
                 "--stdout",
                 "--",
@@ -4333,8 +4360,6 @@ async fn tool_invoke_stdout_contains_only_raw_bytes() {
             [
                 cmd::TOOL,
                 cmd::INVOKE,
-                "--component",
-                "tool-raw-stdout:provider",
                 "raw-output",
                 "--",
                 "repeat",
@@ -4352,8 +4377,6 @@ async fn tool_invoke_stdout_contains_only_raw_bytes() {
                 "json",
                 cmd::TOOL,
                 cmd::INVOKE,
-                "--component",
-                "tool-raw-stdout:provider",
                 "--idempotency-key",
                 "structured-cli-repeat",
                 "raw-output",
@@ -4373,8 +4396,7 @@ async fn tool_invoke_stdout_contains_only_raw_bytes() {
     assert!(String::from_utf8_lossy(repeated.stdout()).contains("a ba ba b"));
     let document: serde_json::Value = serde_json::from_slice(repeated.stdout()).unwrap();
     let receipt = &document["response"];
-    let owner: golem_common::model::AgentId =
-        serde_json::from_value(receipt["agentId"].clone()).unwrap();
+    assert!(receipt["agentId"].is_null());
     let invocation_id = receipt["idempotencyKey"].as_str().unwrap();
     Uuid::parse_str(invocation_id).expect("the receipt contains the final invocation UUID");
     assert_ne!(invocation_id, "structured-cli-repeat");
@@ -4391,8 +4413,6 @@ async fn tool_invoke_stdout_contains_only_raw_bytes() {
             "json",
             cmd::TOOL,
             cmd::INVOKE,
-            "--component",
-            "tool-raw-stdout:provider",
             "--trigger",
             "raw-output",
             "--",
@@ -4449,14 +4469,11 @@ async fn tool_invoke_stdout_contains_only_raw_bytes() {
         found["summary"]["invocationId"],
         format!("raw-output.{invocation_id}")
     );
-    assert!(owner.type_id().is_some());
     let second = ctx
         .cli([
             flag::YES,
             cmd::TOOL,
             cmd::INVOKE,
-            "--component",
-            "tool-raw-stdout:provider",
             "--idempotency-key",
             "structured-cli-repeat",
             "raw-output",
@@ -4491,14 +4508,7 @@ async fn tool_invoke_stdout_contains_only_raw_bytes() {
         std::collections::HashSet::from(["tool:raw-output/repeat", "tool:raw-output/length"])
     );
     let removed = ctx
-        .cli([
-            cmd::TOOL,
-            cmd::INVOKE,
-            "--component",
-            "tool-raw-stdout:provider",
-            "raw-output",
-            "--lookup",
-        ])
+        .cli([cmd::TOOL, cmd::INVOKE, "raw-output", "--lookup"])
         .await;
     assert!(!removed.success());
     assert!(
@@ -4514,8 +4524,6 @@ async fn tool_invoke_stdout_contains_only_raw_bytes() {
             [
                 cmd::TOOL,
                 cmd::INVOKE,
-                "--component",
-                "tool-raw-stdout:provider",
                 "raw-output",
                 "--stdout",
                 "--",
@@ -4537,8 +4545,6 @@ async fn tool_invoke_stdout_contains_only_raw_bytes() {
             [
                 cmd::TOOL,
                 cmd::INVOKE,
-                "--component",
-                "tool-raw-stdout:provider",
                 "raw-output",
                 "--stdout",
                 "--output",
@@ -4584,8 +4590,6 @@ async fn a_reader_that_leaves_the_raw_output_of_tool_invoke_ends_the_command_wit
                 [
                     cmd::TOOL,
                     cmd::INVOKE,
-                    "--component",
-                    "tool-raw-stdout:provider",
                     "raw-output",
                     raw_stream,
                     "--",
@@ -4894,12 +4898,14 @@ async fn test_moonbit_tool_guest_bridge_e2e() {
                     - moonbit-tool-bridge:provider/echo
 
             tools:
+              bash:
+                release: {{ account: builtin-tool-owner@golem.cloud, name: bash, version: "{BASH_VERSION}" }}
+                filesystemAccess: allowed
               echo: {{}}
 
             agents:
               EchoConsumerAgent:
-                tools:
-                  echo: {{}}
+                tools: [echo]
 
             bridge:
               moonbit:
@@ -5191,6 +5197,183 @@ async fn test_previous_invocation_failed_revert_workflow() {
     assert!(outputs.stdout_contains("1"));
 }
 
+/// The CLI shows the entry of each management control's effect with the profile's account as its
+/// requester, in text and in JSON, and the oplog search finds the entries by that account.
+#[test]
+async fn test_control_records_name_the_requesting_account() {
+    let mut ctx = TestContext::new();
+    ctx.start_server().await;
+
+    let outputs = ctx
+        .cli([flag::YES, cmd::NEW, "control-records", flag::TEMPLATE, "ts"])
+        .await;
+    assert!(outputs.success_or_dump());
+    ctx.cd("control-records");
+
+    fs::write_str(
+        ctx.cwd_path_join("src/counter-agent.ts"),
+        indoc! { r#"
+            import { z } from 'zod';
+            import { defineAgent, method, http } from '@golemcloud/golem-ts-sdk';
+
+            export const CounterAgent = defineAgent({
+              name: 'CounterAgent',
+              id: { name: z.string() },
+              http: http.mount('/counters/{name}'),
+              methods: {
+                increment: method({ input: {}, returns: z.number() }),
+                slow: method({ input: {}, returns: z.number() }),
+              },
+            });
+
+            export const CounterAgentImpl = CounterAgent.implement({
+              init: () => ({ count: 0 }),
+              methods: {
+                increment() {
+                  this.count += 1;
+                  return this.count;
+                },
+                async slow() {
+                  await new Promise<void>((resolve) => setTimeout(resolve, 120_000));
+                  return this.count;
+                },
+              },
+            });
+        "# },
+    )
+    .unwrap();
+
+    let outputs = ctx.cli([cmd::DEPLOY, flag::YES]).await;
+    assert!(outputs.success_or_dump());
+
+    let agent = r#"CounterAgent("controls")"#;
+    for _ in 0..2 {
+        let outputs = ctx
+            .cli([flag::YES, cmd::AGENT, cmd::INVOKE, agent, "increment"])
+            .await;
+        assert!(outputs.success_or_dump());
+    }
+    let outputs = ctx
+        .cli([
+            flag::YES,
+            cmd::AGENT,
+            "revert",
+            agent,
+            "--number-of-invocations",
+            "1",
+        ])
+        .await;
+    assert!(outputs.success_or_dump());
+
+    let wait_for_call = || async {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                let status = get_update_await_metadata(&ctx, agent).await.status;
+                if status == "Running" || status == "Suspended" {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .expect("the slow invocation must run before it is controlled");
+    };
+    let outputs = ctx.cli([flag::YES, cmd::AGENT, "resume", agent]).await;
+    assert!(outputs.success_or_dump());
+    let outputs = ctx
+        .cli([
+            flag::YES,
+            cmd::AGENT,
+            cmd::INVOKE,
+            agent,
+            "slow",
+            "--trigger",
+        ])
+        .await;
+    assert!(outputs.success_or_dump());
+    wait_for_call().await;
+    let outputs = ctx
+        .cli([flag::YES, cmd::AGENT, "simulate-crash", agent])
+        .await;
+    assert!(outputs.success_or_dump());
+
+    // JSON: one entry with a requester per control, each requested by the profile's account in
+    // both roles.
+    let outputs = ctx
+        .cli([cmd::AGENT, "oplog", agent, flag::FORMAT, "json"])
+        .await;
+    assert!(outputs.success_or_dump());
+    let entries = outputs.stdout_json::<serde_json::Value>();
+    let records = entries
+        .iter()
+        .filter(|entry| !entry["entry"]["requester"].is_null())
+        .collect::<Vec<_>>();
+    let types = records
+        .iter()
+        .map(|entry| entry["entry"]["type"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        types,
+        ["Revert", "ResumeRequested", "SimulatedCrash"],
+        "{entries:#?}"
+    );
+    let requester = &records[0]["entry"]["requester"];
+    assert_eq!(requester["original"]["kind"], "account", "{requester}");
+    assert_eq!(requester["original"], requester["immediate"]);
+    for record in &records {
+        assert_eq!(&record["entry"]["requester"], requester, "{record}");
+    }
+    let account_id = requester["original"]["accountId"]
+        .as_str()
+        .expect("an account requester names its account")
+        .to_string();
+
+    // Text: every record shows its requester under "requested by:".
+    let outputs = ctx.cli([cmd::AGENT, "oplog", agent]).await;
+    assert!(outputs.success_or_dump());
+    let text = outputs.stdout_text();
+    let lines = text.lines().collect::<Vec<_>>();
+    let requested = lines
+        .iter()
+        .enumerate()
+        .filter(|(_, line)| line.trim() == "requested by:")
+        .map(|(index, _)| lines[index + 1].trim())
+        .collect::<Vec<_>>();
+    assert_eq!(requested.len(), 3, "{text}");
+    assert!(
+        requested
+            .iter()
+            .all(|line| line.starts_with("original caller:   account")),
+        "{text}"
+    );
+
+    // The search by the requesting account finds exactly the records.
+    let outputs = ctx
+        .cli([
+            cmd::AGENT,
+            "oplog",
+            agent,
+            "--query",
+            &format!("requester.original:{account_id}"),
+            flag::FORMAT,
+            "json",
+        ])
+        .await;
+    assert!(outputs.success_or_dump());
+    let found = outputs
+        .stdout_json::<serde_json::Value>()
+        .into_iter()
+        .map(|entry| entry["index"].clone())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        found,
+        records
+            .iter()
+            .map(|entry| entry["index"].clone())
+            .collect::<Vec<_>>()
+    );
+}
+
 #[test]
 async fn test_long_agent_key_rejected_in_invoke_repl_and_rpc() {
     let mut ctx = TestContext::new();
@@ -5222,6 +5405,10 @@ async fn test_long_agent_key_rejected_in_invoke_repl_and_rpc() {
             components:
               long-agent-key-rejected:ts-main:
                 templates: ts
+            tools:
+              bash:
+                release: {{ account: builtin-tool-owner@golem.cloud, name: bash, version: "{BASH_VERSION}" }}
+                filesystemAccess: allowed
         "#, MANIFEST_VERSION = versions::sdk::MANIFEST },
     )
     .unwrap();
@@ -5358,6 +5545,11 @@ async fn test_ts_code_first_with_rpc_and_all_types() {
             components:
               ts-code-first:ts-main:
                 templates: ts
+
+            tools:
+              bash:
+                release: {{ account: builtin-tool-owner@golem.cloud, name: bash, version: "{BASH_VERSION}" }}
+                filesystemAccess: allowed
 
             # We also test that we can generate the bridge SDKs during the build process
             bridge:
@@ -5994,6 +6186,10 @@ async fn setup_list_mode_filter_app(ctx: &mut TestContext, app_name: &str) {
             components:
               {app_name}:rust-main:
                 templates: rust
+            tools:
+              bash:
+                release: {{ account: builtin-tool-owner@golem.cloud, name: bash, version: "{BASH_VERSION}" }}
+                filesystemAccess: allowed
         "#, MANIFEST_VERSION = versions::sdk::MANIFEST },
     )
     .unwrap();
@@ -6505,6 +6701,10 @@ async fn test_agent_update_await_correlates_exact_admitted_attempts() {
             components:
               {app_name}:rust-main:
                 templates: rust
+            tools:
+              bash:
+                release: {{ account: builtin-tool-owner@golem.cloud, name: bash, version: "{BASH_VERSION}" }}
+                filesystemAccess: allowed
         "#, MANIFEST_VERSION = versions::sdk::MANIFEST },
     )
     .unwrap();
@@ -6518,7 +6718,8 @@ async fn test_agent_update_await_correlates_exact_admitted_attempts() {
 
     let queued_agent = r#"UpdateAwaitAgent("queued")"#;
     // Disable-wakeup only suppresses immediate activation; shard recovery can still start queued
-    // work. An interrupted agent stays stopped through recovery as well.
+    // work. The agent stays busy in `wait` through recovery, and a manual update starts only on
+    // an idle agent, so the update stays queued.
     let outputs = ctx
         .cli([cmd::AGENT, cmd::INVOKE, queued_agent, "wait", "--trigger"])
         .await;
@@ -6533,13 +6734,7 @@ async fn test_agent_update_await_correlates_exact_admitted_attempts() {
         }
     })
     .await
-    .expect("the invocation must start before it can be interrupted");
-    let outputs = ctx.cli([cmd::AGENT, "interrupt", queued_agent]).await;
-    assert!(outputs.success_or_dump());
-    assert_eq!(
-        get_update_await_metadata(&ctx, queued_agent).await.status,
-        "Interrupted"
-    );
+    .expect("the invocation must start before the update is queued");
 
     ctx.server_process.take().unwrap().kill().await.unwrap();
     ctx.startup_ports = None;
@@ -6956,10 +7151,15 @@ async fn test_agent_oplog_served_viewer() {
     );
 
     let second_page: serde_json::Value = get(&format!(
-        "api/oplog?from=1&count=2&cursorIndex={}&cursorRevision={}",
-        cursor["nextOplogIndex"], cursor["currentComponentRevision"]
+        "api/oplog?from=1&count=2&cursorIndex={}&cursorRevision={}&cursorQueryHash={}",
+        cursor["nextOplogIndex"],
+        cursor["currentComponentRevision"],
+        url::form_urlencoded::byte_serialize(cursor["queryHash"].as_str().unwrap().as_bytes())
+            .collect::<String>()
     ))
     .await
+    .unwrap()
+    .error_for_status()
     .unwrap()
     .json()
     .await
@@ -7285,4 +7485,171 @@ async fn test_agent_oplog_shows_claims_on_request_on_every_output() {
         "{text}"
     );
     assert!(!text.contains("claims:"), "{text}");
+}
+
+/// `agent delete` asks before the delete request. A shell that cannot answer refuses, and the
+/// agent stays; `--yes` answers the question.
+#[test]
+#[timeout("10 minutes")]
+async fn agent_delete_asks_before_it_deletes() {
+    let ctx = super::mcp_serve::counters_context(&["local"]).await;
+    let agent = r#"Counter("delete-asks")"#;
+    super::mcp_serve::invoke(&ctx, "local", agent).await;
+    let get = async || ctx.cli(["-E", "local", cmd::AGENT, "get", agent]).await;
+
+    let refused = ctx.cli(["-E", "local", cmd::AGENT, "delete", agent]).await;
+    assert!(!refused.success(), "an unanswered delete succeeded");
+    assert!(
+        refused.stdout_contains("--yes"),
+        "{}",
+        refused.stdout_text()
+    );
+    assert!(
+        get().await.success_or_dump(),
+        "an unanswered delete deleted the agent"
+    );
+
+    let deleted = ctx
+        .cli([flag::YES, "-E", "local", cmd::AGENT, "delete", agent])
+        .await;
+    assert!(deleted.success_or_dump());
+    let missing = get().await;
+    assert!(
+        !missing.success(),
+        "the agent is still there after the delete"
+    );
+}
+
+/// The ID of the running `EphemeralCounter` that is not in `earlier`. An ephemeral agent has no
+/// key, so its ID is the only address that reaches it. A listing can still show the agent of an
+/// earlier run as running, so the caller names those agents.
+async fn running_ephemeral_counter(ctx: &TestContext, earlier: &[String]) -> String {
+    tokio::time::timeout(Duration::from_secs(120), async {
+        loop {
+            let outputs = ctx
+                .cli([
+                    "-E",
+                    "local",
+                    cmd::AGENT,
+                    cmd::LIST,
+                    "EphemeralCounter",
+                    "--mode",
+                    "ephemeral",
+                    flag::FORMAT,
+                    "json",
+                ])
+                .await;
+            let running = outputs
+                .stdout_json::<serde_json::Value>()
+                .into_iter()
+                .flat_map(|listing| listing["agents"].as_array().cloned().unwrap_or_default())
+                .find(|agent| {
+                    agent["status"] == "Running"
+                        && !earlier.iter().any(|id| agent["agentId"] == id.as_str())
+                });
+            if let Some(agent) = running {
+                return agent["agentId"].as_str().unwrap().to_string();
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    })
+    .await
+    .expect("the ephemeral invocation did not start")
+}
+
+/// Runs `simulate-crash` on a new running ephemeral agent, with `--yes` or without it, and
+/// returns the agent's ID and the output of its invocation. The invocation runs until the test
+/// releases it after the crash command returns, so a crash request that the command sent at any
+/// point reached a running agent. An ephemeral agent is fail-stop, so such a crash fails the
+/// invocation; without a crash, the released invocation succeeds. `earlier` names the agents of
+/// earlier runs.
+async fn crash_a_running_ephemeral_agent(
+    ctx: &TestContext,
+    yes: bool,
+    earlier: &[String],
+) -> (String, Output) {
+    let agent = format!(r#"EphemeralCounter("crash-asks-{yes}")"#);
+    let gate_name = format!(r#""crash-gate-{yes}""#);
+    let gate = format!("Counter({gate_name})");
+    let invocation = ctx.cli([
+        "-E",
+        "local",
+        cmd::AGENT,
+        cmd::INVOKE,
+        &agent,
+        "spin_until_released",
+        &gate_name,
+        "300000",
+        "--no-stream",
+    ]);
+    let crash = async {
+        let agent_id = running_ephemeral_counter(ctx, earlier).await;
+        let mut args = vec![
+            "-E",
+            "local",
+            cmd::AGENT,
+            "simulate-crash",
+            &agent_id,
+            flag::FORMAT,
+            "json",
+        ];
+        if yes {
+            args.insert(0, flag::YES);
+        }
+        let crash = ctx.cli(args).await;
+        let release = ctx
+            .cli(["-E", "local", cmd::AGENT, cmd::INVOKE, &gate, "increment"])
+            .await;
+        assert!(release.success_or_dump(), "the release failed");
+        (agent_id.clone(), crash)
+    };
+    let (invocation, (agent_id, crash)) = tokio::join!(invocation, crash);
+    let reported = crash
+        .stdout_text()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter(|document| document["$type"] == "agent.simulate-crash")
+        .count();
+    if yes {
+        assert!(crash.success_or_dump(), "the answered crash failed");
+        assert_eq!(reported, 1);
+    } else {
+        assert!(!crash.success(), "an unanswered crash succeeded");
+        assert!(
+            crash.stdout_contains("--yes") || crash.stderr_contains("--yes"),
+            "{}\n{}",
+            crash.stdout_text(),
+            crash.stderr_text()
+        );
+        assert_eq!(reported, 0, "an unanswered crash reported a crash");
+    }
+    (agent_id, invocation)
+}
+
+/// `agent simulate-crash` asks before the crash request. A shell that cannot answer refuses,
+/// and the running agent's invocation succeeds; `--yes` answers the question, the crash goes
+/// through, and the invocation fails.
+#[test]
+#[timeout("10 minutes")]
+async fn agent_simulate_crash_asks_before_it_crashes() {
+    let ctx = super::mcp_serve::counters_context(&["local"]).await;
+
+    let (refused, invocation) = crash_a_running_ephemeral_agent(&ctx, false, &[]).await;
+    assert!(
+        invocation.success_or_dump(),
+        "an unanswered crash failed the invocation"
+    );
+    let (_, invocation) = crash_a_running_ephemeral_agent(&ctx, true, &[refused]).await;
+    assert!(
+        !invocation.success(),
+        "an answered crash of a running ephemeral agent did not fail its invocation"
+    );
+    // A restart, not a plain interrupt, ends a running ephemeral invocation with this error.
+    assert!(
+        invocation.stdout_contains("ephemeral agent cannot be restarted")
+            || invocation.stderr_contains("ephemeral agent cannot be restarted"),
+        "{}\n{}",
+        invocation.stdout_text(),
+        invocation.stderr_text()
+    );
 }

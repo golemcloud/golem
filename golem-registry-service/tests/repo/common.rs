@@ -18,12 +18,25 @@ use assert2::{assert, check, let_assert};
 use async_trait::async_trait;
 use futures::FutureExt;
 use futures::future::join_all;
+use golem_common::base_model::account_path::AccountPath;
 use golem_common::base_model::agent::{
     AgentIdBinding, AgentIdBindingDetails, AgentMode, AgentTypeName, CorsOptions,
     HttpEndpointDetails, HttpMethod, HttpMountDetails, PathSegment, Snapshotting,
 };
+use golem_common::base_model::authority::{
+    AccountTarget, AgentTarget, AgentTypeTarget, AuthorizationRequest, CardTokenId,
+    CatalogOperation, Class, Decision, Denial, EntityIdText, Grantors, Operation, PresentedToken,
+    Resource, Scope, SessionRef, Target, ToolTarget,
+};
+use golem_common::base_model::caller::{
+    AccountAuthentication, AccountPrincipal, AgentPrincipal, Caller, Principal, ToolPrincipal,
+};
+use golem_common::base_model::caller::{GolemSubject, Pair};
+use golem_common::base_model::card::v2;
+use golem_common::base_model::card::v2::{AgentPlace, Directory, EntityOwner, EnvironmentPlace};
 use golem_common::base_model::component_metadata::KnownExports;
 use golem_common::base_model::volume::{VolumeAuthPath, VolumeConfig, VolumeKind, VolumeRevision};
+use golem_common::model::Timestamp as GolemTimestamp;
 use golem_common::model::account::{AccountEmail, AccountId, AccountRevision, AccountSetPlan};
 use golem_common::model::account_usage::{
     AccountUsagePeriod, AdminResourceGrantChangeValue, AdminResourceGrantDimension,
@@ -50,17 +63,20 @@ use golem_common::model::diff::{self, Hashable};
 use golem_common::model::environment::{
     EnvironmentCreation, EnvironmentId, EnvironmentName, EnvironmentUpdate,
 };
+use golem_common::model::golem_issuer::GolemIssuer;
 use golem_common::model::http_api_deployment::HttpApiDeploymentAgentOptions;
 use golem_common::model::json::NormalizedJsonValue;
 use golem_common::model::plan::PlanId;
 use golem_common::model::tool::{
     CompiledToolBinding, ConfigKeyScope, HostToolId, RegisteredTool, SecretKeyScope,
-    TOOL_METADATA_WIT_VERSION, ToolBindingInput, ToolBindingOwner, ToolDeploymentMetadata,
-    ToolFilesystemAccess, ToolName, ToolProvisionConfig, ToolRegistration, ToolSource,
+    TOOL_METADATA_WIT_VERSION, ToolBindingInput, ToolBindingOwner, ToolDeclarationConfig,
+    ToolDeploymentMetadata, ToolFilesystemAccess, ToolName, ToolProvisionConfig, ToolRegistration,
+    ToolSource,
 };
+use golem_common::model::tool_middleware::compile::compile_tool_middleware_chains;
 use golem_common::model::tool_middleware::{
-    CompiledToolMiddlewareChain, CompiledToolMiddlewareOccurrence, RegisteredToolMiddleware,
-    ToolMiddlewareInstallation, ToolMiddlewareMergeMode, ToolMiddlewareName, ToolMiddlewareSource,
+    CompiledToolMiddlewareOccurrence, RegisteredToolMiddleware, ToolMiddlewareInstallation,
+    ToolMiddlewareMergeMode, ToolMiddlewareName, ToolMiddlewareSource,
 };
 use golem_common::model::tool_middleware_release::{
     ToolMiddlewareReleaseId, tool_middleware_metadata_digest,
@@ -86,6 +102,12 @@ use golem_registry_service::repo::account_resource_override::{
 use golem_registry_service::repo::account_usage::{DbAccountUsageRepo, SetMonthlyUsageModeError};
 use golem_registry_service::repo::application::DbApplicationRepo;
 use golem_registry_service::repo::card::{CardRepo, DbCardRepo};
+use golem_registry_service::repo::card_store::{
+    CardStoreRepo, CardStoreRepoError, DbCardStoreRepo,
+};
+use golem_registry_service::repo::card_token::{
+    CardTokenMetadata, CardTokenRecord, CardTokenRepo, CardTokenRepoError, DbCardTokenRepo,
+};
 use golem_registry_service::repo::component::{ComponentRepo, DbComponentRepo};
 use golem_registry_service::repo::deployment::{DbDeploymentRepo, DeploymentRepo};
 use golem_registry_service::repo::environment::{
@@ -94,6 +116,7 @@ use golem_registry_service::repo::environment::{
 };
 use golem_registry_service::repo::environment_tool_grant::EnvironmentToolGrantRepoError;
 use golem_registry_service::repo::environment_tool_middleware_grant::EnvironmentToolMiddlewareGrantRepoError;
+use golem_registry_service::repo::limit::{DbLimitRepo, LimitRepo, LimitRepoError};
 use golem_registry_service::repo::model::account::{
     AccountDeletionHoldRecord, AccountExtRevisionRecord, AccountRepoError, AccountRevisionRecord,
 };
@@ -156,7 +179,13 @@ use golem_registry_service::repo::tool_middleware_release::{
 };
 use golem_registry_service::repo::tool_release::{DbToolReleaseRepo, ToolReleaseRepoError};
 use golem_registry_service::repo::volume::{DbVolumeRepo, VolumeRepo, VolumeRepoError};
+use golem_registry_service::services::card_store::{CardStoreError, CardStoreService};
+use golem_registry_service::services::card_token::{
+    CardTokenError, CardTokenOptions, CardTokenRecoveryLog, CardTokenService,
+    NoopCardTokenRecoveryLog,
+};
 use golem_registry_service::services::component_object_store::ComponentObjectStore;
+use golem_registry_service::services::limit::{LimitService, LimitServiceError};
 use golem_registry_service::services::registry_change_notifier::RequiresNotificationSignalExt;
 use golem_registry_service::services::registry_change_notifier::{
     RegistryChangeNotifier, SqliteRegistryChangeNotifier,
@@ -178,9 +207,10 @@ use golem_schema::http::{CustomHttpMethod, FileMapping, LiteralSegment};
 use golem_service_base::clients::registry::ResourceUsageMetering;
 use golem_service_base::db::{LabelledPoolApi, LabelledPoolTransaction, Pool, PoolApi};
 use golem_service_base::db::{postgres::PostgresPool, sqlite::SqlitePool};
+use golem_service_base::model::auth::Authorizer;
 use golem_service_base::model::auth::{AuthCtx, AuthorizationError};
 use golem_service_base::repo::Blob;
-use golem_service_base::repo::{NumericU64, SqlDateTime};
+use golem_service_base::repo::{NumericU64, RepoResult, SqlDateTime};
 use golem_service_base::storage::blob::memory::InMemoryBlobStorage;
 use golem_service_base::storage::blob::{
     BlobMetadata, BlobMissingError, BlobRangeStream, BlobStorage, BlobStorageBackend,
@@ -188,9 +218,11 @@ use golem_service_base::storage::blob::{
 };
 use heck::ToKebabCase;
 use jiff::Timestamp;
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::default::Default;
 use std::path::PathBuf;
+use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use strum::IntoEnumIterator;
@@ -465,7 +497,7 @@ fn empty_deployment_creation(
         mcp_imports: vec![],
         tool_releases: vec![],
         registered_tool_middlewares: vec![],
-        tool_middleware_chains: vec![],
+        tool_declaration_middleware_chains: BTreeMap::new(),
         tool_middleware_releases: vec![],
         universal_tool_middlewares: vec![],
         tool_compatibility_mode: Default::default(),
@@ -479,6 +511,7 @@ fn empty_deployment_creation(
         created_resource_definitions: vec![],
         created_retry_policies: vec![],
         user_account_id,
+        new_tool_initial_cards: Default::default(),
     }
 }
 
@@ -523,6 +556,7 @@ fn package_test_config(wasm: String) -> golem_package::PackageConfig {
             PackageComponent {
                 wasm,
                 metadata: ExtractedComponentMetadata {
+                    oplog_processor_config: None,
                     agent_types: vec![],
                     tools: vec![],
                     tool_middlewares: vec![],
@@ -1702,6 +1736,1213 @@ pub async fn test_card_dag_revoke_transaction_rolls_back_atomically(deps: &Deps)
                 .card_id(),
             card.card_id()
         );
+    }
+}
+
+fn card_store_v2(deps: &Deps) -> (CardStoreService, GolemIssuer) {
+    let issuer = GolemIssuer::generate();
+    let repo: Arc<dyn CardStoreRepo> = match &deps.test_db {
+        TestDb::Postgres(pool) => Arc::new(DbCardStoreRepo::logged(pool.clone())),
+        TestDb::Sqlite(pool) => Arc::new(DbCardStoreRepo::logged(pool.clone())),
+    };
+    (CardStoreService::new(repo, issuer.clone()), issuer)
+}
+
+struct LimitFacts {
+    issuer: String,
+    accounts: Vec<(AccountId, AccountPath)>,
+    environments: Vec<(EnvironmentId, EnvironmentPlace)>,
+    agents: Vec<(golem_common::model::AgentId, AgentPlace)>,
+}
+
+impl LimitFacts {
+    fn new(issuer: &GolemIssuer) -> Self {
+        Self {
+            issuer: issuer.to_string(),
+            accounts: (1..=4)
+                .zip(["/acme", "/acme/a", "/acme/a/shop", "/acme/ab"])
+                .map(|(id, path)| (AccountId(Uuid::from_u128(id)), path.parse().unwrap()))
+                .collect(),
+            environments: vec![(
+                EnvironmentId(Uuid::from_u128(10)),
+                EnvironmentPlace {
+                    account: "/acme/a".parse().unwrap(),
+                    application: ApplicationName("shop".into()),
+                    environment: EnvironmentName("prod".into()),
+                },
+            )],
+            agents: vec![],
+        }
+    }
+}
+
+impl Directory for LimitFacts {
+    fn golem_issuer(&self) -> &str {
+        &self.issuer
+    }
+    fn account_path(&self, id: &AccountId) -> Option<AccountPath> {
+        self.accounts
+            .iter()
+            .find(|(key, _)| key == id)
+            .map(|(_, value)| value.clone())
+    }
+    fn environment(&self, id: &EnvironmentId) -> Option<EnvironmentPlace> {
+        self.environments
+            .iter()
+            .find(|(key, _)| key == id)
+            .map(|(_, value)| value.clone())
+    }
+    fn agent(&self, id: &golem_common::model::AgentId) -> Option<AgentPlace> {
+        self.agents
+            .iter()
+            .find(|(key, _)| key == id)
+            .map(|(_, value)| value.clone())
+    }
+    fn entity_owner(&self, _: Class, _: &EntityIdText) -> Option<EntityOwner> {
+        None
+    }
+}
+
+struct LimitAuthorizer(bool);
+
+#[async_trait]
+impl Authorizer for LimitAuthorizer {
+    async fn decide(&self, _: &AuthorizationRequest) -> Decision {
+        if self.0 {
+            Decision::Allow(Grantors::default())
+        } else {
+            Decision::Deny(Denial::Forbidden {
+                missing_grant: None,
+            })
+        }
+    }
+    async fn filter(&self, _: &AuthorizationRequest, targets: Vec<Target>) -> Vec<Target> {
+        targets
+    }
+    async fn scope(&self, _: &AuthorizationRequest) -> Scope {
+        Scope::default()
+    }
+}
+
+fn limit_store(deps: &Deps, issuer: &GolemIssuer) -> (Arc<dyn LimitRepo>, LimitService) {
+    let repo: Arc<dyn LimitRepo> = match &deps.test_db {
+        TestDb::Postgres(pool) => Arc::new(DbLimitRepo::logged(pool.clone())),
+        TestDb::Sqlite(pool) => Arc::new(DbLimitRepo::logged(pool.clone())),
+    };
+    (repo.clone(), LimitService::new(repo, issuer.clone()))
+}
+
+fn limit_account(issuer: &str, id: u128) -> Principal {
+    Principal::Account(AccountPrincipal {
+        issuer: issuer.to_string(),
+        account_id: AccountId(Uuid::from_u128(id)),
+        authentication: AccountAuthentication::ApiToken,
+    })
+}
+
+fn limit_request(target: &v2::LimitTarget, principal: Principal) -> AuthorizationRequest {
+    let (operation, target) = match target {
+        v2::LimitTarget::Account(account_id) => (
+            CatalogOperation::LimitAccount,
+            Target::Account(AccountTarget {
+                account_id: *account_id,
+            }),
+        ),
+        v2::LimitTarget::AgentType {
+            environment_id,
+            agent_type,
+        } => (
+            CatalogOperation::LimitAgentType,
+            Target::AgentType(AgentTypeTarget {
+                environment_id: *environment_id,
+                agent_type: agent_type.clone(),
+            }),
+        ),
+        v2::LimitTarget::Tool {
+            environment_id,
+            tool_name,
+        } => (
+            CatalogOperation::LimitTool,
+            Target::Tool(ToolTarget {
+                environment_id: *environment_id,
+                tool_name: tool_name.clone(),
+            }),
+        ),
+        v2::LimitTarget::Agent {
+            agent_id,
+            fingerprint,
+        } => (
+            CatalogOperation::LimitAgent,
+            Target::Agent(AgentTarget {
+                environment_id: EnvironmentId(Uuid::from_u128(10)),
+                agent_type: AgentTypeName("Support".into()),
+                agent_id: *agent_id,
+                fingerprint: Some(*fingerprint),
+            }),
+        ),
+    };
+    AuthorizationRequest::new(
+        Caller {
+            original: principal.clone(),
+            immediate: principal,
+            tokens: vec![],
+        },
+        Operation::single(operation, Resource::None, target).unwrap(),
+    )
+}
+
+pub async fn test_limit_store_roundtrip_and_target_isolation(deps: &Deps) {
+    let issuer = GolemIssuer::generate();
+    let (_, store) = limit_store(deps, &issuer);
+    let facts = LimitFacts::new(&issuer);
+    let targets = [
+        v2::LimitTarget::Account(AccountId(Uuid::from_u128(2))),
+        v2::LimitTarget::AgentType {
+            environment_id: EnvironmentId(Uuid::from_u128(10)),
+            agent_type: AgentTypeName("support".into()),
+        },
+        v2::LimitTarget::AgentType {
+            environment_id: EnvironmentId(Uuid::from_u128(11)),
+            agent_type: AgentTypeName("support".into()),
+        },
+        v2::LimitTarget::Tool {
+            environment_id: EnvironmentId(Uuid::from_u128(10)),
+            tool_name: "support".parse().unwrap(),
+        },
+        v2::LimitTarget::Tool {
+            environment_id: EnvironmentId(Uuid::from_u128(11)),
+            tool_name: "support".parse().unwrap(),
+        },
+    ];
+    let mut limits = vec![];
+    for (n, target) in targets.iter().enumerate() {
+        assert_eq!(store.get(target).await.unwrap(), None);
+        let mut grant: v2::Grant = format!("filesystem(?agent) @ * : read : /data/{n}/**")
+            .parse()
+            .unwrap();
+        grant.agent_fingerprints.insert(
+            AgentId::from_parts(7, 15),
+            AgentFingerprint(Uuid::from_u128(75)),
+        );
+        let limit = v2::Limit::new(
+            target.clone(),
+            vec![grant],
+            vec![
+                format!("filesystem(?agent) @ * : read : /data/{n}/private/**")
+                    .parse()
+                    .unwrap(),
+            ],
+        )
+        .unwrap();
+        let request = limit_request(target, limit_account("https://external.example", 1));
+        store
+            .set(limit.clone(), &request, &LimitAuthorizer(true), &facts)
+            .await
+            .unwrap();
+        limits.push(limit);
+    }
+    for limit in &limits {
+        assert_eq!(store.get(&limit.target).await.unwrap(), Some(limit.clone()));
+    }
+    let empty = v2::Limit::new(targets[1].clone(), vec![], vec![]).unwrap();
+    let request = limit_request(&empty.target, limit_account("https://external.example", 1));
+    store
+        .set(empty.clone(), &request, &LimitAuthorizer(true), &facts)
+        .await
+        .unwrap();
+    assert_eq!(store.get(&empty.target).await.unwrap(), Some(empty.clone()));
+    assert_eq!(
+        store.get(&targets[2]).await.unwrap(),
+        Some(limits[2].clone())
+    );
+    for target in &targets {
+        let request = limit_request(target, limit_account("https://external.example", 1));
+        assert!(
+            store
+                .remove(target, &request, &LimitAuthorizer(true), &facts)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !store
+                .remove(target, &request, &LimitAuthorizer(true), &facts)
+                .await
+                .unwrap()
+        );
+        assert_eq!(store.get(target).await.unwrap(), None);
+    }
+}
+
+pub async fn test_limit_changes_require_owner_scope(deps: &Deps) {
+    let issuer = GolemIssuer::generate();
+    let (_, store) = limit_store(deps, &issuer);
+    let facts = LimitFacts::new(&issuer);
+    let target = v2::LimitTarget::Account(AccountId(Uuid::from_u128(2)));
+    let limit = v2::Limit::new(target.clone(), vec![], vec![]).unwrap();
+    let request = limit_request(&target, limit_account(&issuer.to_string(), 1));
+    for target in [
+        target.clone(),
+        v2::LimitTarget::AgentType {
+            environment_id: EnvironmentId(Uuid::from_u128(10)),
+            agent_type: AgentTypeName("Support".into()),
+        },
+        v2::LimitTarget::Tool {
+            environment_id: EnvironmentId(Uuid::from_u128(10)),
+            tool_name: "git".parse().unwrap(),
+        },
+    ] {
+        let limit = v2::Limit::new(target.clone(), vec![], vec![]).unwrap();
+        let request = limit_request(&target, request.principal.clone());
+        store
+            .set(limit.clone(), &request, &LimitAuthorizer(true), &facts)
+            .await
+            .unwrap();
+        let replacement = v2::Limit::new(
+            target.clone(),
+            vec!["network(?account) @ * : connect : *:443".parse().unwrap()],
+            vec![],
+        )
+        .unwrap();
+        assert!(matches!(
+            store
+                .set(replacement, &request, &LimitAuthorizer(false), &facts)
+                .await,
+            Err(LimitServiceError::Denied(_))
+        ));
+        assert!(matches!(
+            store
+                .remove(&target, &request, &LimitAuthorizer(false), &facts)
+                .await,
+            Err(LimitServiceError::Denied(_))
+        ));
+        assert_eq!(store.get(&target).await.unwrap(), Some(limit));
+        if !matches!(target, v2::LimitTarget::Account(_)) {
+            store
+                .remove(&target, &request, &LimitAuthorizer(true), &facts)
+                .await
+                .unwrap();
+        }
+    }
+    let other = limit_request(
+        &v2::LimitTarget::Account(AccountId(Uuid::from_u128(3))),
+        request.principal.clone(),
+    );
+    assert!(matches!(
+        store
+            .set(limit.clone(), &other, &LimitAuthorizer(true), &facts)
+            .await,
+        Err(LimitServiceError::InvalidRequest)
+    ));
+    assert!(matches!(
+        store
+            .remove(&target, &other, &LimitAuthorizer(true), &facts)
+            .await,
+        Err(LimitServiceError::InvalidRequest)
+    ));
+    let mut wrong_operation = request.clone();
+    wrong_operation.operation = Operation::single(
+        CatalogOperation::UpdateAccount,
+        Resource::None,
+        Target::Account(AccountTarget {
+            account_id: AccountId(Uuid::from_u128(2)),
+        }),
+    )
+    .unwrap();
+    assert!(matches!(
+        store
+            .set(
+                limit.clone(),
+                &wrong_operation,
+                &LimitAuthorizer(true),
+                &facts
+            )
+            .await,
+        Err(LimitServiceError::InvalidRequest)
+    ));
+    assert_eq!(store.get(&target).await.unwrap(), Some(limit));
+    store
+        .remove(&target, &request, &LimitAuthorizer(true), &facts)
+        .await
+        .unwrap();
+    let absent = v2::LimitTarget::Account(AccountId(Uuid::from_u128(4)));
+    let request = limit_request(&absent, request.principal);
+    assert!(matches!(
+        store
+            .remove(&absent, &request, &LimitAuthorizer(false), &facts)
+            .await,
+        Err(LimitServiceError::Denied(_))
+    ));
+}
+
+pub async fn test_limit_changes_refuse_self_and_enclosing_targets(deps: &Deps) {
+    let issuer = GolemIssuer::generate();
+    let (_, store) = limit_store(deps, &issuer);
+    let mut facts = LimitFacts::new(&issuer);
+    let env = EnvironmentId(Uuid::from_u128(10));
+    let agent = AgentPrincipal::of_agent(
+        issuer.to_string(),
+        golem_common::model::AgentId::from_parts(7, 1),
+        golem_common::model::AgentFingerprint(Uuid::from_u128(99)),
+        AgentTypeName("Support".into()),
+        env,
+    );
+    let own_agent = v2::LimitTarget::Agent {
+        agent_id: agent.address,
+        fingerprint: agent.fingerprint,
+    };
+    facts.agents.push((
+        agent.address,
+        AgentPlace {
+            environment: facts.environment(&env).unwrap(),
+            agent_type: agent.agent_type.clone(),
+        },
+    ));
+    let own_type = v2::LimitTarget::AgentType {
+        environment_id: env,
+        agent_type: agent.agent_type.clone(),
+    };
+    let own_tool = v2::LimitTarget::Tool {
+        environment_id: env,
+        tool_name: "git".parse().unwrap(),
+    };
+    let tool = Principal::Tool(ToolPrincipal {
+        issuer: issuer.to_string(),
+        environment_id: env,
+        tool_name: "git".parse().unwrap(),
+    });
+    for (principal, targets) in [
+        (
+            limit_account(&issuer.to_string(), 2),
+            vec![
+                v2::LimitTarget::Account(AccountId(Uuid::from_u128(1))),
+                v2::LimitTarget::Account(AccountId(Uuid::from_u128(2))),
+            ],
+        ),
+        (
+            Principal::Agent(agent.clone()),
+            vec![
+                v2::LimitTarget::Account(AccountId(Uuid::from_u128(1))),
+                v2::LimitTarget::Account(AccountId(Uuid::from_u128(2))),
+                own_type.clone(),
+                own_agent,
+                v2::LimitTarget::Agent {
+                    agent_id: agent.address,
+                    fingerprint: golem_common::model::AgentFingerprint(Uuid::from_u128(100)),
+                },
+            ],
+        ),
+        (
+            tool.clone(),
+            vec![
+                v2::LimitTarget::Account(AccountId(Uuid::from_u128(1))),
+                v2::LimitTarget::Account(AccountId(Uuid::from_u128(2))),
+                own_tool.clone(),
+            ],
+        ),
+    ] {
+        for target in targets {
+            let mut request = limit_request(&target, principal.clone());
+            request.caller.original = limit_account("https://external.example", 99);
+            assert!(matches!(
+                store
+                    .check_change(&target, &request, &LimitAuthorizer(true), &facts)
+                    .await,
+                Err(LimitServiceError::Denied(_))
+            ));
+            if !matches!(target, v2::LimitTarget::Agent { .. }) {
+                assert!(matches!(
+                    store
+                        .set(
+                            v2::Limit::new(target.clone(), vec![], vec![]).unwrap(),
+                            &request,
+                            &LimitAuthorizer(true),
+                            &facts
+                        )
+                        .await,
+                    Err(LimitServiceError::Denied(_))
+                ));
+                assert!(matches!(
+                    store
+                        .remove(&target, &request, &LimitAuthorizer(true), &facts)
+                        .await,
+                    Err(LimitServiceError::Denied(_))
+                ));
+                assert_eq!(store.get(&target).await.unwrap(), None);
+            }
+        }
+    }
+    for principal in [
+        limit_account(&issuer.to_string(), 2),
+        Principal::Agent(agent.clone()),
+        tool.clone(),
+    ] {
+        for id in [3, 4] {
+            let target = v2::LimitTarget::Account(AccountId(Uuid::from_u128(id)));
+            let request = limit_request(&target, principal.clone());
+            store
+                .check_change(&target, &request, &LimitAuthorizer(true), &facts)
+                .await
+                .unwrap();
+        }
+    }
+    let sibling = v2::LimitTarget::Account(AccountId(Uuid::from_u128(2)));
+    store
+        .check_change(
+            &sibling,
+            &limit_request(&sibling, limit_account(&issuer.to_string(), 4)),
+            &LimitAuthorizer(true),
+            &facts,
+        )
+        .await
+        .unwrap();
+    for (environment_id, name) in [
+        (EnvironmentId(Uuid::from_u128(11)), "Support"),
+        (env, "Other"),
+    ] {
+        let target = v2::LimitTarget::AgentType {
+            environment_id,
+            agent_type: AgentTypeName(name.into()),
+        };
+        store
+            .check_change(
+                &target,
+                &limit_request(&target, Principal::Agent(agent.clone())),
+                &LimitAuthorizer(true),
+                &facts,
+            )
+            .await
+            .unwrap();
+    }
+    for (environment_id, name) in [(EnvironmentId(Uuid::from_u128(11)), "git"), (env, "other")] {
+        let target = v2::LimitTarget::Tool {
+            environment_id,
+            tool_name: name.parse().unwrap(),
+        };
+        store
+            .check_change(
+                &target,
+                &limit_request(&target, tool.clone()),
+                &LimitAuthorizer(true),
+                &facts,
+            )
+            .await
+            .unwrap();
+    }
+    let unknown = v2::LimitTarget::Account(AccountId(Uuid::from_u128(999)));
+    let request = limit_request(&unknown, Principal::Agent(agent.clone()));
+    assert!(matches!(
+        store
+            .check_change(&unknown, &request, &LimitAuthorizer(true), &facts)
+            .await,
+        Err(LimitServiceError::MissingFacts)
+    ));
+    let foreign = LimitFacts::new(&GolemIssuer::generate());
+    let request = limit_request(&own_tool, limit_account(&issuer.to_string(), 1));
+    assert!(matches!(
+        store
+            .check_change(&own_tool, &request, &LimitAuthorizer(true), &foreign)
+            .await,
+        Err(LimitServiceError::MissingFacts)
+    ));
+    facts.environments.clear();
+    let target = v2::LimitTarget::Account(AccountId(Uuid::from_u128(1)));
+    let request = limit_request(&target, Principal::Agent(agent.clone()));
+    assert!(matches!(
+        store
+            .check_change(&target, &request, &LimitAuthorizer(true), &facts)
+            .await,
+        Err(LimitServiceError::MissingFacts)
+    ));
+    let external = Principal::Agent(AgentPrincipal {
+        issuer: "https://external.example".into(),
+        ..agent
+    });
+    let request = limit_request(&own_type, external);
+    store
+        .check_change(&own_type, &request, &LimitAuthorizer(true), &facts)
+        .await
+        .unwrap();
+    let external = Principal::Tool(ToolPrincipal {
+        issuer: "https://external.example".into(),
+        environment_id: env,
+        tool_name: "git".parse().unwrap(),
+    });
+    let request = limit_request(&own_tool, external);
+    store
+        .check_change(&own_tool, &request, &LimitAuthorizer(true), &facts)
+        .await
+        .unwrap();
+    let own_account = v2::LimitTarget::Account(AccountId(Uuid::from_u128(2)));
+    let request = limit_request(&own_account, limit_account("https://external.example", 2));
+    store
+        .check_change(&own_account, &request, &LimitAuthorizer(true), &facts)
+        .await
+        .unwrap();
+}
+
+pub async fn test_limit_survives_redeployment(deps: &Deps) {
+    let env = setup_resolve_env(deps).await;
+    let issuer = GolemIssuer::generate();
+    let (_, store) = limit_store(deps, &issuer);
+    let facts = LimitFacts::new(&issuer);
+    let targets = [
+        v2::LimitTarget::AgentType {
+            environment_id: EnvironmentId(env.environment_id),
+            agent_type: AgentTypeName("shared-name".into()),
+        },
+        v2::LimitTarget::Tool {
+            environment_id: EnvironmentId(env.environment_id),
+            tool_name: "shared-name".parse().unwrap(),
+        },
+    ];
+    deps.full_deployment_repo
+        .deploy_current(
+            type_id_deployment(deps, &env, 2, "shared-name").await,
+            false,
+        )
+        .await
+        .unwrap()
+        .signal_new_events_available(&deps.test_registry_change_notifier());
+    for target in &targets {
+        store
+            .set(
+                v2::Limit::new(target.clone(), vec![], vec![]).unwrap(),
+                &limit_request(target, limit_account("https://external.example", 1)),
+                &LimitAuthorizer(true),
+                &facts,
+            )
+            .await
+            .unwrap();
+    }
+    deps.full_deployment_repo
+        .deploy_current(
+            type_id_deployment(deps, &env, 3, "shared-name").await,
+            false,
+        )
+        .await
+        .unwrap()
+        .signal_new_events_available(&deps.test_registry_change_notifier());
+    let (_, fresh) = limit_store(deps, &issuer);
+    for target in &targets {
+        assert_eq!(
+            fresh.get(target).await.unwrap(),
+            Some(v2::Limit::new(target.clone(), vec![], vec![]).unwrap())
+        );
+        let replacement = v2::Limit::new(
+            target.clone(),
+            vec!["network(?account) @ * : connect : *:443".parse().unwrap()],
+            vec![],
+        )
+        .unwrap();
+        fresh
+            .set(
+                replacement.clone(),
+                &limit_request(target, limit_account("https://external.example", 1)),
+                &LimitAuthorizer(true),
+                &facts,
+            )
+            .await
+            .unwrap();
+        assert_eq!(store.get(target).await.unwrap(), Some(replacement));
+    }
+}
+
+pub async fn test_limit_store_refuses_agent_rows(deps: &Deps) {
+    let issuer = GolemIssuer::generate();
+    let (repo, store) = limit_store(deps, &issuer);
+    let before = limit_row_count(deps).await;
+    let mut facts = LimitFacts::new(&issuer);
+    let id = golem_common::model::AgentId::from_parts(7, 1);
+    facts.agents.push((
+        id,
+        AgentPlace {
+            environment: facts
+                .environment(&EnvironmentId(Uuid::from_u128(10)))
+                .unwrap(),
+            agent_type: AgentTypeName("Support".into()),
+        },
+    ));
+    let target = v2::LimitTarget::Agent {
+        agent_id: id,
+        fingerprint: golem_common::model::AgentFingerprint(Uuid::from_u128(99)),
+    };
+    let limit = v2::Limit::new(target.clone(), vec![], vec![]).unwrap();
+    let request = limit_request(&target, limit_account("https://external.example", 1));
+    store
+        .check_change(&target, &request, &LimitAuthorizer(true), &facts)
+        .await
+        .unwrap();
+    let mut wrong = request.clone();
+    let other = v2::LimitTarget::Agent {
+        agent_id: id,
+        fingerprint: golem_common::model::AgentFingerprint(Uuid::from_u128(100)),
+    };
+    wrong.operation = limit_request(&other, request.principal.clone()).operation;
+    assert!(matches!(
+        store
+            .check_change(&target, &wrong, &LimitAuthorizer(true), &facts)
+            .await,
+        Err(LimitServiceError::InvalidRequest)
+    ));
+    facts.environments.push((
+        EnvironmentId(Uuid::from_u128(11)),
+        EnvironmentPlace {
+            account: "/acme/a".parse().unwrap(),
+            application: ApplicationName("shop".into()),
+            environment: EnvironmentName("staging".into()),
+        },
+    ));
+    let Target::Agent(place) = request.operation.parts()[0].target.clone() else {
+        unreachable!();
+    };
+    for wrong_place in [
+        AgentTarget {
+            agent_type: AgentTypeName("Other".into()),
+            ..place.clone()
+        },
+        AgentTarget {
+            environment_id: EnvironmentId(Uuid::from_u128(11)),
+            ..place
+        },
+    ] {
+        let mut wrong = request.clone();
+        wrong.operation = Operation::single(
+            CatalogOperation::LimitAgent,
+            Resource::None,
+            Target::Agent(wrong_place),
+        )
+        .unwrap();
+        assert!(matches!(
+            store
+                .check_change(&target, &wrong, &LimitAuthorizer(true), &facts)
+                .await,
+            Err(LimitServiceError::InvalidRequest)
+        ));
+    }
+    let unknown = v2::LimitTarget::Agent {
+        agent_id: golem_common::model::AgentId::from_parts(7, 2),
+        fingerprint: golem_common::model::AgentFingerprint(Uuid::from_u128(99)),
+    };
+    assert!(matches!(
+        store
+            .check_change(
+                &unknown,
+                &limit_request(&unknown, request.principal.clone()),
+                &LimitAuthorizer(true),
+                &facts
+            )
+            .await,
+        Err(LimitServiceError::MissingFacts)
+    ));
+    assert!(matches!(
+        repo.get(&target).await,
+        Err(LimitRepoError::AgentLimit)
+    ));
+    assert!(matches!(
+        repo.set(&limit).await,
+        Err(LimitRepoError::AgentLimit)
+    ));
+    assert!(matches!(
+        repo.remove(&target).await,
+        Err(LimitRepoError::AgentLimit)
+    ));
+    assert!(matches!(
+        store.get(&target).await,
+        Err(LimitServiceError::AgentLimit)
+    ));
+    assert!(matches!(
+        store
+            .set(limit, &request, &LimitAuthorizer(true), &facts)
+            .await,
+        Err(LimitServiceError::AgentLimit)
+    ));
+    assert!(matches!(
+        store
+            .remove(&target, &request, &LimitAuthorizer(true), &facts)
+            .await,
+        Err(LimitServiceError::AgentLimit)
+    ));
+    assert_eq!(limit_row_count(deps).await, before);
+}
+
+pub async fn test_limit_store_accepts_the_longest_deployable_names(deps: &Deps) {
+    let issuer = GolemIssuer::generate();
+    let (_, store) = limit_store(deps, &issuer);
+    let facts = LimitFacts::new(&issuer);
+    // Pseudo-random letters, so that PostgreSQL cannot compress the index row.
+    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut name = |len: usize| -> String {
+        (0..len)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                char::from(b'a' + (state % 26) as u8)
+            })
+            .collect()
+    };
+    let environment_id = EnvironmentId(Uuid::from_u128(10));
+    // The longest names that the `environment_agent_type_ids` key accepts on PostgreSQL.
+    for target in [
+        v2::LimitTarget::AgentType {
+            environment_id,
+            agent_type: AgentTypeName(name(2664)),
+        },
+        v2::LimitTarget::Tool {
+            environment_id,
+            tool_name: name(2668).parse().unwrap(),
+        },
+    ] {
+        let limit = v2::Limit::new(target.clone(), vec![], vec![]).unwrap();
+        let request = limit_request(&target, limit_account("https://external.example", 1));
+        store
+            .set(limit.clone(), &request, &LimitAuthorizer(true), &facts)
+            .await
+            .unwrap();
+        assert_eq!(store.get(&target).await.unwrap(), Some(limit));
+        assert!(
+            store
+                .remove(&target, &request, &LimitAuthorizer(true), &facts)
+                .await
+                .unwrap()
+        );
+    }
+}
+
+async fn limit_row_count(deps: &Deps) -> i64 {
+    let count: (i64,) = match &deps.test_db {
+        TestDb::Postgres(pool) => pool
+            .with_ro("test", "limit_rows")
+            .fetch_one_as(sqlx::query_as("SELECT COUNT(*) FROM limits"))
+            .await
+            .unwrap(),
+        TestDb::Sqlite(pool) => pool
+            .with_ro("test", "limit_rows")
+            .fetch_one_as(sqlx::query_as("SELECT COUNT(*) FROM limits"))
+            .await
+            .unwrap(),
+    };
+    count.0
+}
+
+fn stored_card_v2(ancestors: Vec<v2::CardId>) -> v2::Card {
+    v2::Card {
+        id: v2::CardId::Stored(Uuid::new_v4()),
+        ancestors,
+        grants: vec!["kv(?env) @ * : read : *".parse().unwrap()],
+        except: Vec::new(),
+        conditions: Vec::new(),
+        bounds: Vec::new(),
+        token_permission: false,
+        confinement: None,
+        revoked_at: None,
+    }
+}
+
+fn derived_card_v2(parents: &[&v2::Card]) -> v2::Card {
+    let mut ancestors: Vec<v2::CardId> = Vec::new();
+    for parent in parents {
+        for id in parent.ancestors.iter().chain([&parent.id]) {
+            if !ancestors.contains(id) {
+                ancestors.push(id.clone());
+            }
+        }
+    }
+    stored_card_v2(ancestors)
+}
+
+fn person_pair() -> Pair {
+    Pair::new("https://login.acme.example", Uuid::new_v4().to_string())
+}
+
+fn tool_pair(issuer: &GolemIssuer) -> Pair {
+    Pair::new(
+        issuer.as_str(),
+        GolemSubject::Tool {
+            environment_id: EnvironmentId(Uuid::new_v4()),
+            tool_name: ToolName::try_from("pdf").unwrap(),
+        }
+        .to_string(),
+    )
+}
+
+fn agent_v2() -> (AgentId, AgentFingerprint) {
+    (
+        AgentId::from_parts(7, Uuid::new_v4().as_u128() >> 38),
+        AgentFingerprint::new(),
+    )
+}
+
+fn card_ids_v2(cards: Vec<v2::Card>) -> Vec<v2::CardId> {
+    cards.into_iter().map(|card| card.id).collect()
+}
+
+async fn card_store_row_counts(deps: &Deps) -> (i64, i64, i64, i64) {
+    let query = "SELECT (SELECT COUNT(*) FROM stored_cards), (SELECT COUNT(*) FROM wallet_entries), (SELECT COUNT(*) FROM initial_card_revocations), (SELECT COUNT(*) FROM narrowing_revocations)";
+    match &deps.test_db {
+        TestDb::Postgres(pool) => pool
+            .with_ro("test", "card_store_row_counts")
+            .fetch_one_as(sqlx::query_as(query))
+            .await
+            .unwrap(),
+        TestDb::Sqlite(pool) => pool
+            .with_ro("test", "card_store_row_counts")
+            .fetch_one_as(sqlx::query_as(query))
+            .await
+            .unwrap(),
+    }
+}
+
+pub async fn test_card_store_reads_only_by_holder_or_card_id(deps: &Deps) {
+    let (store, _) = card_store_v2(deps);
+    let alice = person_pair();
+    let bob = person_pair();
+    let alice_card = stored_card_v2(Vec::new());
+    let bob_card = stored_card_v2(Vec::new());
+    store.store(alice_card.clone()).await.unwrap();
+    store.store(bob_card.clone()).await.unwrap();
+    store.install(&alice, &alice_card.id).await.unwrap();
+    store.install(&bob, &bob_card.id).await.unwrap();
+
+    assert_eq!(
+        card_ids_v2(store.wallet(&alice).await.unwrap()),
+        vec![alice_card.id.clone()]
+    );
+    assert_eq!(
+        card_ids_v2(store.wallet(&bob).await.unwrap()),
+        vec![bob_card.id.clone()]
+    );
+    assert_eq!(store.wallet(&person_pair()).await.unwrap(), Vec::new());
+    assert_eq!(store.get(&bob_card.id).await.unwrap(), Some(bob_card));
+
+    let tables =
+        "('stored_cards', 'wallet_entries', 'initial_card_revocations', 'narrowing_revocations')";
+    let indexes: Vec<(String, bool)> = match &deps.test_db {
+        TestDb::Postgres(pool) => pool
+            .with_ro("test", "card_store_indexes")
+            .fetch_all_as(sqlx::query_as(&format!(
+                "SELECT i.relname::TEXT, x.indisprimary FROM pg_index x JOIN pg_class i ON i.oid = x.indexrelid JOIN pg_class t ON t.oid = x.indrelid WHERE t.relname IN {tables}"
+            )))
+            .await
+            .unwrap(),
+        TestDb::Sqlite(pool) => pool
+            .with_ro("test", "card_store_indexes")
+            .fetch_all_as(sqlx::query_as(&format!(
+                "SELECT l.name, l.origin = 'pk' FROM sqlite_master m JOIN pragma_index_list(m.name) l WHERE m.type = 'table' AND m.name IN {tables}"
+            )))
+            .await
+            .unwrap(),
+    };
+    assert!(indexes.len() >= 4, "{indexes:?}");
+    for (name, primary) in indexes {
+        assert!(primary, "index {name} serves a read that is not by its key");
+    }
+}
+
+pub async fn test_card_store_keeps_one_record_for_two_installations(deps: &Deps) {
+    let (store, issuer) = card_store_v2(deps);
+    let bob = person_pair();
+    let pdf = tool_pair(&issuer);
+    let card = stored_card_v2(Vec::new());
+    let before = card_store_row_counts(deps).await;
+    store.store(card.clone()).await.unwrap();
+    store.install(&bob, &card.id).await.unwrap();
+    store.install(&pdf, &card.id).await.unwrap();
+    store.install(&pdf, &card.id).await.unwrap();
+    let after = card_store_row_counts(deps).await;
+    assert_eq!((after.0 - before.0, after.1 - before.1), (1, 2));
+
+    assert!(store.uninstall(&bob, &card.id).await.unwrap());
+    assert_eq!(store.wallet(&bob).await.unwrap(), Vec::new());
+    assert_eq!(store.wallet(&pdf).await.unwrap(), vec![card.clone()]);
+    assert_eq!(store.get(&card.id).await.unwrap(), Some(card.clone()));
+
+    store.install(&bob, &card.id).await.unwrap();
+    assert!(store.revoke(&card.id).await.unwrap());
+    for holder in [&bob, &pdf] {
+        let held = store.wallet(holder).await.unwrap();
+        assert_eq!(card_ids_v2(held.clone()), vec![card.id.clone()]);
+        assert!(store.is_revoked(&held[0]).await.unwrap());
+    }
+
+    assert!(store.uninstall(&bob, &card.id).await.unwrap());
+    assert!(!store.uninstall(&bob, &card.id).await.unwrap());
+    let record = store.get(&card.id).await.unwrap().unwrap();
+    assert!(record.revoked_at.is_some());
+    assert!(!store.revoke(&card.id).await.unwrap());
+}
+
+pub async fn test_card_store_tombstone_ends_descendants_through_ancestor_lists(deps: &Deps) {
+    let (store, _) = card_store_v2(deps);
+    let root = stored_card_v2(Vec::new());
+    let left = derived_card_v2(&[&root]);
+    let right = derived_card_v2(&[&root]);
+    let diamond = derived_card_v2(&[&left, &right]);
+    assert_eq!(
+        diamond.ancestors,
+        vec![root.id.clone(), left.id.clone(), right.id.clone()]
+    );
+    for card in [&root, &left, &right, &diamond] {
+        store.store(card.clone()).await.unwrap();
+    }
+
+    assert!(store.revoke(&left.id).await.unwrap());
+
+    let mut tombstones = Vec::new();
+    for card in [&root, &left, &right, &diamond] {
+        let stored = store.get(&card.id).await.unwrap().unwrap();
+        if stored.revoked_at.is_some() {
+            tombstones.push(stored.id.clone());
+        }
+        assert_eq!(
+            store.is_revoked(&stored).await.unwrap(),
+            card.id == left.id || card.id == diamond.id,
+            "{}",
+            card.id
+        );
+    }
+    assert_eq!(tombstones, vec![left.id.clone()]);
+}
+
+pub async fn test_card_store_keeps_the_full_ancestor_list(deps: &Deps) {
+    let (store, issuer) = card_store_v2(deps);
+    let (agent_id, fingerprint) = agent_v2();
+    let initial = v2::CardId::Initial {
+        holder: tool_pair(&issuer),
+        declared_by: v2::TypeOrTool::Tool {
+            environment_id: EnvironmentId(Uuid::new_v4()),
+            tool_name: ToolName::try_from("pdf").unwrap(),
+        },
+    };
+    let narrowing = v2::CardId::Narrowing {
+        agent_id,
+        fingerprint,
+        entry: OplogIndex::from_u64(5),
+    };
+    let first = stored_card_v2(vec![initial.clone()]);
+    let second = derived_card_v2(&[&first]);
+    let mut card = derived_card_v2(&[&second]);
+    card.ancestors.insert(1, narrowing.clone());
+    store.store(first.clone()).await.unwrap();
+    store.store(second.clone()).await.unwrap();
+    store.store(card.clone()).await.unwrap();
+
+    let stored = store.get(&card.id).await.unwrap().unwrap();
+    assert_eq!(stored, card);
+    assert_eq!(
+        stored.ancestors,
+        vec![
+            initial.clone(),
+            narrowing,
+            first.id.clone(),
+            second.id.clone()
+        ]
+    );
+    assert!(!store.is_revoked(&stored).await.unwrap());
+
+    assert!(store.revoke(&initial).await.unwrap());
+    assert!(!store.revoke(&initial).await.unwrap());
+    assert!(store.is_revoked(&stored).await.unwrap());
+
+    let lent = v2::CardId::Lent {
+        invocation: v2::InvocationRef::Agent {
+            agent_id,
+            fingerprint,
+            invocation_id: InvocationId(Uuid::new_v4()),
+        },
+        ordinal: 0,
+    };
+    assert!(matches!(
+        store.revoke(&lent).await,
+        Err(CardStoreError::Store(CardStoreRepoError::NoTombstoneHere(
+            _
+        )))
+    ));
+    assert!(!store.is_revoked(&stored_card_v2(vec![lent])).await.unwrap());
+
+    assert!(matches!(
+        store
+            .store(v2::Card {
+                id: initial.clone(),
+                ..stored_card_v2(Vec::new())
+            })
+            .await,
+        Err(CardStoreError::Store(CardStoreRepoError::NotStored(_)))
+    ));
+    assert!(matches!(
+        store.install(&person_pair(), &initial).await,
+        Err(CardStoreError::Store(CardStoreRepoError::NotStored(_)))
+    ));
+    assert!(matches!(
+        store.store(card.clone()).await,
+        Err(CardStoreError::Store(
+            CardStoreRepoError::CardAlreadyExists(_)
+        ))
+    ));
+    assert!(matches!(
+        store
+            .install(&person_pair(), &v2::CardId::Stored(Uuid::new_v4()))
+            .await,
+        Err(CardStoreError::Store(CardStoreRepoError::UnknownCard(_)))
+    ));
+}
+
+pub async fn test_card_store_revokes_through_a_chain_of_a_thousand_derivations(deps: &Deps) {
+    let (store, _) = card_store_v2(deps);
+    let mut chain = vec![stored_card_v2(Vec::new())];
+    for _ in 1..1000 {
+        let next = derived_card_v2(&[chain.last().unwrap()]);
+        chain.push(next);
+    }
+    for card in &chain {
+        store.store(card.clone()).await.unwrap();
+    }
+    let last = store.get(&chain[999].id).await.unwrap().unwrap();
+    assert_eq!(last.ancestors.len(), 999);
+    let before_middle = store.get(&chain[699].id).await.unwrap().unwrap();
+    assert!(!store.is_revoked(&last).await.unwrap());
+
+    assert!(store.revoke(&chain[700].id).await.unwrap());
+    assert!(store.is_revoked(&last).await.unwrap());
+    assert!(!store.is_revoked(&before_middle).await.unwrap());
+
+    assert!(store.revoke(&chain[0].id).await.unwrap());
+    assert!(store.is_revoked(&before_middle).await.unwrap());
+}
+
+pub async fn test_card_store_writes_no_row_per_agent(deps: &Deps) {
+    let (store, issuer) = card_store_v2(deps);
+    let (agent_id, fingerprint) = agent_v2();
+    let agent = Pair::new(
+        issuer.as_str(),
+        GolemSubject::Agent {
+            agent_id: agent_id.0,
+            fingerprint,
+        }
+        .to_string(),
+    );
+    let card = stored_card_v2(Vec::new());
+    store.store(card.clone()).await.unwrap();
+    let before = card_store_row_counts(deps).await;
+
+    assert!(matches!(
+        store.install(&agent, &card.id).await,
+        Err(CardStoreError::AgentWallet(_))
+    ));
+    assert!(matches!(
+        store.uninstall(&agent, &card.id).await,
+        Err(CardStoreError::AgentWallet(_))
+    ));
+    assert!(matches!(
+        store.wallet(&agent).await,
+        Err(CardStoreError::AgentWallet(_))
+    ));
+    assert_eq!(card_store_row_counts(deps).await, before);
+
+    let narrowing = v2::CardId::Narrowing {
+        agent_id,
+        fingerprint,
+        entry: OplogIndex::from_u64(3),
+    };
+    let derived = stored_card_v2(vec![narrowing.clone()]);
+    assert!(!store.is_revoked(&derived).await.unwrap());
+    assert!(store.revoke(&narrowing).await.unwrap());
+    assert!(!store.revoke(&narrowing).await.unwrap());
+    let after = card_store_row_counts(deps).await;
+    assert_eq!(after, (before.0, before.1, before.2, before.3 + 1));
+    assert!(store.is_revoked(&derived).await.unwrap());
+}
+
+pub async fn test_card_store_accepts_holders_and_initial_cards_of_any_size(deps: &Deps) {
+    let (store, _) = card_store_v2(deps);
+    // Random text, so that no backend can compress it below its index entry limit.
+    let long = |prefix: &str| {
+        let mut text = prefix.to_string();
+        for _ in 0..250 {
+            text.push_str(&Uuid::new_v4().to_string());
+        }
+        text
+    };
+    let holder = Pair::new(long("https://login."), long(""));
+    let neighbour = Pair::new(holder.issuer.clone(), format!("{}-", holder.subject));
+    let card = stored_card_v2(Vec::new());
+    store.store(card.clone()).await.unwrap();
+
+    store.install(&holder, &card.id).await.unwrap();
+    assert_eq!(store.wallet(&holder).await.unwrap(), vec![card.clone()]);
+    assert_eq!(store.wallet(&neighbour).await.unwrap(), Vec::new());
+    assert!(!store.uninstall(&neighbour, &card.id).await.unwrap());
+    assert!(store.uninstall(&holder, &card.id).await.unwrap());
+
+    let initial = v2::CardId::Initial {
+        holder: holder.clone(),
+        declared_by: v2::TypeOrTool::Tool {
+            environment_id: EnvironmentId(Uuid::new_v4()),
+            tool_name: ToolName::try_from("pdf").unwrap(),
+        },
+    };
+    let other_initial = v2::CardId::Initial {
+        holder: neighbour,
+        declared_by: v2::TypeOrTool::Tool {
+            environment_id: EnvironmentId(Uuid::new_v4()),
+            tool_name: ToolName::try_from("pdf").unwrap(),
+        },
+    };
+    let derived = stored_card_v2(vec![initial.clone()]);
+    assert!(store.revoke(&initial).await.unwrap());
+    assert!(!store.revoke(&initial).await.unwrap());
+    assert!(store.is_revoked(&derived).await.unwrap());
+    assert!(
+        !store
+            .is_revoked(&stored_card_v2(vec![other_initial]))
+            .await
+            .unwrap()
+    );
+}
+
+pub async fn test_card_store_revoke_racing_store_leaves_a_tombstone(deps: &Deps) {
+    let (store, _) = card_store_v2(deps);
+    for _ in 0..200 {
+        let card = stored_card_v2(Vec::new());
+        // Polling the revoke first sends its update before the insert, which opens the window
+        // where the update finds no record and the follow-up read finds a live one.
+        let (revoked, stored) = tokio::join!(store.revoke(&card.id), store.store(card.clone()));
+        stored.unwrap();
+        match revoked {
+            Ok(_) => {
+                let record = store.get(&card.id).await.unwrap().unwrap();
+                assert!(
+                    record.revoked_at.is_some(),
+                    "revoke of {} returned Ok but left the card live",
+                    card.id
+                );
+            }
+            Err(CardStoreError::Store(CardStoreRepoError::UnknownCard(_))) => {}
+            Err(other) => panic!("unexpected revoke error: {other}"),
+        }
+    }
+}
+
+pub async fn test_card_store_install_racing_store_leaves_a_wallet_entry(deps: &Deps) {
+    let (store, _) = card_store_v2(deps);
+    for _ in 0..200 {
+        let holder = person_pair();
+        let card = stored_card_v2(Vec::new());
+        // Polling the install first sends its statements before the insert of the record, which
+        // opens the window where install looks for the card before the record commits.
+        let (installed, stored) =
+            tokio::join!(store.install(&holder, &card.id), store.store(card.clone()));
+        stored.unwrap();
+        match installed {
+            Ok(()) => assert_eq!(
+                store.wallet(&holder).await.unwrap(),
+                vec![card.clone()],
+                "install of {} returned Ok but left no wallet entry",
+                card.id
+            ),
+            Err(CardStoreError::Store(CardStoreRepoError::UnknownCard(_))) => {}
+            Err(other) => panic!("unexpected install error: {other}"),
+        }
     }
 }
 
@@ -5519,6 +6760,172 @@ pub async fn test_component_upload_reference_lifetime(deps: &Deps) {
     );
 }
 
+pub async fn test_component_executable_revision(deps: &Deps) {
+    use golem_common::model::component::{AgentTypeInitialPermissions, ComponentPackageMetadata};
+    use sqlx::types::Json;
+
+    let owner = deps.create_account().await;
+    let app = deps.create_application(owner.revision.account_id).await;
+    let env = deps.create_env(app.revision.application_id).await;
+    let binary_hash = SqlBlake3Hash::new(blake3::hash(b"executable"));
+    let other_binary_hash = SqlBlake3Hash::new(blake3::hash(b"other-executable"));
+    let package = ComponentPackageMetadata {
+        source: "registry.example/tools/search:1.0.0".into(),
+        package_digest: "sha256:package".into(),
+        layer_digest: "sha256:layer".into(),
+        tool_guest_names: BTreeMap::from([(
+            "search".try_into().unwrap(),
+            "guest-search".try_into().unwrap(),
+        )]),
+    };
+    let declaration = ToolDeploymentMetadata {
+        definition: make_test_tool("search", "1.0.0"),
+        configuration: ToolDeclarationConfig {
+            tools: Default::default(),
+            provision: ToolProvisionConfig::default(),
+            binding: ToolBindingInput::default(),
+            initial_permissions: Default::default(),
+        },
+        components: BTreeSet::new(),
+        agents: BTreeSet::new(),
+    };
+    let mut changed_declaration = declaration.clone();
+    changed_declaration.configuration.provision.config =
+        NormalizedJsonValue::new(serde_json::json!({"region": "west"}));
+    changed_declaration.configuration.binding.parameters =
+        NormalizedJsonValue::new(serde_json::json!({"limit": 17}));
+    changed_declaration.configuration.initial_permissions =
+        AgentTypeInitialPermissions::from_patterns(
+            vec![
+                golem_common::model::card::parse_polymorphic_permission(
+                    "filesystem(?agent) @ * : read : /docs/**",
+                )
+                .unwrap(),
+            ],
+            vec![],
+            vec![],
+            vec![],
+        );
+    changed_declaration
+        .components
+        .insert(golem_common::model::component::ComponentName(
+            "caller".into(),
+        ));
+    changed_declaration
+        .agents
+        .insert(AgentTypeName("SearchAgent".into()));
+    let metadata = |declaration| {
+        ComponentMetadata::from_parts_with_tools(
+            KnownExports::default(),
+            vec![],
+            vec![],
+            BTreeMap::new(),
+            BTreeMap::from([("search-alias".try_into().unwrap(), declaration)]),
+        )
+    };
+    let original_metadata = metadata(declaration);
+    let changed_metadata = metadata(changed_declaration);
+    let revision = ComponentRevisionRecord {
+        component_id: new_repo_uuid(),
+        revision_id: 0,
+        hash: SqlBlake3Hash::empty(),
+        audit: DeletableRevisionAuditFields::new(owner.revision.account_id),
+        size: 10.into(),
+        metadata: Blob::new(original_metadata.clone()),
+        object_store_key: "executable-revision".into(),
+        binary_hash: other_binary_hash,
+        package_metadata: Some(Json(package.clone())),
+    };
+    deps.component_repo
+        .create(
+            env.revision.environment_id,
+            "executable-revision",
+            revision.clone(),
+            vec![],
+        )
+        .await
+        .unwrap();
+    let other = deps
+        .component_repo
+        .create(
+            env.revision.environment_id,
+            "other-executable-revision",
+            ComponentRevisionRecord {
+                component_id: new_repo_uuid(),
+                binary_hash,
+                ..revision.clone()
+            },
+            vec![],
+        )
+        .await
+        .unwrap();
+
+    let mut changed_mapping = package.clone();
+    changed_mapping.tool_guest_names.insert(
+        "search".try_into().unwrap(),
+        "renamed-guest".try_into().unwrap(),
+    );
+    let mut changed_source = package.clone();
+    changed_source.source = "registry.example/tools/search:2.0.0".into();
+    let mut changed_package_digest = package.clone();
+    changed_package_digest.package_digest = "sha256:other-package".into();
+    let mut changed_layer_digest = package.clone();
+    changed_layer_digest.layer_digest = "sha256:other-layer".into();
+    let variants = [
+        (None, original_metadata.clone(), 1),
+        (Some(package.clone()), original_metadata.clone(), 2),
+        (Some(package.clone()), changed_metadata.clone(), 2),
+        (Some(changed_mapping), original_metadata.clone(), 4),
+        (Some(changed_source), original_metadata.clone(), 5),
+        (Some(changed_package_digest), original_metadata.clone(), 6),
+        (Some(changed_layer_digest), original_metadata.clone(), 7),
+        (None, changed_metadata.clone(), 1),
+        (Some(package), changed_metadata, 2),
+    ];
+    for (index, (package_metadata, metadata, expected)) in variants.into_iter().enumerate() {
+        let revision_id = index as i64 + 1;
+        deps.component_repo
+            .update(
+                ComponentRevisionRecord {
+                    revision_id,
+                    binary_hash,
+                    package_metadata: package_metadata.map(Json),
+                    metadata: Blob::new(metadata),
+                    ..revision.clone()
+                },
+                vec![],
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            deps.component_repo
+                .find_executable_revision(revision.component_id, revision_id)
+                .await
+                .unwrap(),
+            Some(expected),
+            "revision {revision_id}",
+        );
+    }
+    for (component_id, target, expected) in [
+        (revision.component_id, 0, Some(0)),
+        (revision.component_id, 1, Some(1)),
+        (revision.component_id, 2, Some(2)),
+        (other.revision.component_id, 0, Some(0)),
+        (revision.component_id, -1, None),
+        (revision.component_id, 10, None),
+        (new_repo_uuid(), 9, None),
+    ] {
+        assert_eq!(
+            deps.component_repo
+                .find_executable_revision(component_id, target)
+                .await
+                .unwrap(),
+            expected,
+            "component {component_id}, revision {target}",
+        );
+    }
+}
+
 pub async fn test_component_stage(deps: &Deps) {
     let user = deps.create_account().await;
     let app = deps.create_application(user.revision.account_id).await;
@@ -5642,10 +7049,14 @@ pub async fn test_component_stage(deps: &Deps) {
                         },
                         schema: SchemaGraph::empty(),
                     },
-                    provision: ToolProvisionConfig::default(),
-                    environment_binding: None,
-                    component_bindings: BTreeMap::new(),
-                    agent_bindings: BTreeMap::new(),
+                    configuration: ToolDeclarationConfig {
+                        tools: Default::default(),
+                        provision: ToolProvisionConfig::default(),
+                        binding: ToolBindingInput::default(),
+                        initial_permissions: Default::default(),
+                    },
+                    components: BTreeSet::new(),
+                    agents: BTreeSet::new(),
                 },
             )]),
         )),
@@ -5778,6 +7189,16 @@ pub async fn test_component_stage(deps: &Deps) {
     assert!(components[0].revision == revision_1);
     assert!(components[1].revision == other_component_revision_0);
 
+    for revision_id in [0, 1] {
+        assert_eq!(
+            deps.component_repo
+                .find_executable_revision(component_id, revision_id)
+                .await
+                .unwrap(),
+            Some(revision_id),
+        );
+    }
+
     let delete_with_old_revision = deps
         .component_repo
         .delete(user.revision.account_id, component_id, 1)
@@ -5815,6 +7236,16 @@ pub async fn test_component_stage(deps: &Deps) {
         assert_eq!(exact.latest_deletion_revision, Some(2));
     }
 
+    for revision_id in [0, 1, 2] {
+        assert_eq!(
+            deps.component_repo
+                .find_executable_revision(component_id, revision_id)
+                .await
+                .unwrap(),
+            None,
+        );
+    }
+
     let revision_after_delete = ComponentRevisionRecord {
         component_id: new_repo_uuid(),
         ..revision_0.clone()
@@ -5838,6 +7269,16 @@ pub async fn test_component_stage(deps: &Deps) {
     .unwrap();
     let_assert!(created_after_delete = created_after_delete);
     assert!(created_after_delete.revision == revision_after_delete);
+
+    for (revision_id, expected) in [(0, None), (1, None), (2, None), (3, Some(3))] {
+        assert_eq!(
+            deps.component_repo
+                .find_executable_revision(component_id, revision_id)
+                .await
+                .unwrap(),
+            expected,
+        );
+    }
 
     let services = environment_service_deps(deps);
     for (revision_id, deleted) in [(0, false), (1, false), (2, true), (3, false)] {
@@ -12436,7 +13877,7 @@ pub async fn test_http_agent_metadata_blob_roundtrip(deps: &Deps) {
                 agent_tool_bindings: vec![],
                 mcp_imports: vec![],
                 registered_tool_middlewares: vec![],
-                tool_middleware_chains: vec![],
+                tool_declaration_middleware_chains: BTreeMap::new(),
                 tool_middleware_releases: vec![],
                 universal_tool_middlewares: vec![],
                 tool_compatibility_mode: Default::default(),
@@ -12450,6 +13891,7 @@ pub async fn test_http_agent_metadata_blob_roundtrip(deps: &Deps) {
                 created_resource_definitions: vec![],
                 created_retry_policies: vec![],
                 user_account_id: owner.revision.account_id,
+                new_tool_initial_cards: Default::default(),
             },
             false,
         )
@@ -12535,6 +13977,8 @@ pub async fn test_component_delete_rejects_retained_source_references(deps: &Dep
         .create(
             ToolReleaseRecord::from_registered_tool(
                 &ToolRegistration {
+                    shell: false,
+                    name: ToolName::try_from("retained-release").unwrap(),
                     deployment_revision: DeploymentRevision::INITIAL,
                     release_id: None,
                     metadata_digest: golem_common::model::tool_release::tool_metadata_digest(
@@ -12543,14 +13987,19 @@ pub async fn test_component_delete_rejects_retained_source_references(deps: &Dep
                     )
                     .unwrap(),
                     definition: release_tool,
-                    provision: ToolProvisionConfig::default(),
-                    component_bindings: BTreeMap::new(),
+                    configuration: ToolDeclarationConfig {
+                        tools: Default::default(),
+                        provision: ToolProvisionConfig::default(),
+                        binding: ToolBindingInput::default(),
+                        initial_permissions: Default::default(),
+                    },
                     source: release_source,
                     owner_account_id: AccountId(owner_account_id),
                     owner_account_email: golem_common::model::account::AccountEmail::new(
                         owner.revision.email.clone(),
                     ),
                     metadata_version: TOOL_METADATA_WIT_VERSION.to_string(),
+                    initial_card: None,
                 },
                 true,
                 AccountId(owner_account_id),
@@ -12677,7 +14126,7 @@ pub async fn test_component_delete_rejects_retained_source_references(deps: &Dep
                 agent_tool_bindings: Vec::new(),
                 mcp_imports: Vec::new(),
                 registered_tool_middlewares: Vec::new(),
-                tool_middleware_chains: Vec::new(),
+                tool_declaration_middleware_chains: BTreeMap::new(),
                 tool_middleware_releases: Vec::new(),
                 universal_tool_middlewares: Vec::new(),
                 tool_compatibility_mode: Default::default(),
@@ -12691,6 +14140,7 @@ pub async fn test_component_delete_rejects_retained_source_references(deps: &Dep
                 created_resource_definitions: Vec::new(),
                 created_retry_policies: Vec::new(),
                 user_account_id: owner_account_id,
+                new_tool_initial_cards: Default::default(),
             },
             false,
         )
@@ -12750,11 +14200,17 @@ pub async fn test_tool_release_and_grant_repository_contracts(deps: &Deps) {
         component_name: golem_common::model::component::ComponentName(component_name.clone()),
     };
     let registered = ToolRegistration {
+        shell: false,
+        name: ToolName::try_from("phase-one-tool").unwrap(),
         deployment_revision: DeploymentRevision::INITIAL,
         release_id: None,
         definition: definition.clone(),
-        provision: ToolProvisionConfig::default(),
-        component_bindings: BTreeMap::new(),
+        configuration: ToolDeclarationConfig {
+            tools: Default::default(),
+            provision: ToolProvisionConfig::default(),
+            binding: ToolBindingInput::default(),
+            initial_permissions: Default::default(),
+        },
         source: component_source.clone(),
         owner_account_id: actor,
         owner_account_email: golem_common::model::account::AccountEmail::new(
@@ -12762,6 +14218,7 @@ pub async fn test_tool_release_and_grant_repository_contracts(deps: &Deps) {
         ),
         metadata_version: TOOL_METADATA_WIT_VERSION.to_string(),
         metadata_digest: Default::default(),
+        initial_card: None,
     };
     let component_record =
         ToolReleaseRecord::from_registered_tool(&registered, true, actor).unwrap();
@@ -13882,6 +15339,7 @@ pub async fn test_deployment_tool_snapshot_and_rollback(deps: &Deps) {
         include: (index == 0).then(Vec::new),
         exclude: None,
         version: None,
+        initial_card: None,
     };
 
     let deployment_creation = |deployment_revision_id: i64,
@@ -13899,6 +15357,8 @@ pub async fn test_deployment_tool_snapshot_and_rollback(deps: &Deps) {
         let mut registered_tools = tools
             .into_iter()
             .map(|definition| ToolRegistration {
+                shell: false,
+                name: ToolName::try_from(definition.name().unwrap()).unwrap(),
                 deployment_revision,
                 release_id: None,
                 metadata_digest: golem_common::model::tool_release::tool_metadata_digest(
@@ -13907,14 +15367,19 @@ pub async fn test_deployment_tool_snapshot_and_rollback(deps: &Deps) {
                 )
                 .unwrap(),
                 definition,
-                provision: ToolProvisionConfig::default(),
-                component_bindings: BTreeMap::new(),
+                configuration: ToolDeclarationConfig {
+                    tools: Default::default(),
+                    provision: ToolProvisionConfig::default(),
+                    binding: ToolBindingInput::default(),
+                    initial_permissions: Default::default(),
+                },
                 source: source.clone(),
                 owner_account_id: AccountId(owner_account_id),
                 owner_account_email: golem_common::model::account::AccountEmail::new(
                     owner_account_email.clone(),
                 ),
                 metadata_version: TOOL_METADATA_WIT_VERSION.to_string(),
+                initial_card: None,
             })
             .collect::<Vec<_>>();
         let tool_releases = published_tool
@@ -14045,7 +15510,7 @@ pub async fn test_deployment_tool_snapshot_and_rollback(deps: &Deps) {
         };
         let (
             registered_tool_middlewares,
-            tool_middleware_chains,
+            tool_declaration_middleware_chains,
             tool_middleware_releases,
             universal_tool_middlewares,
             published_tool_middlewares,
@@ -14152,33 +15617,31 @@ pub async fn test_deployment_tool_snapshot_and_rollback(deps: &Deps) {
                 ]),
             )]);
             let effective_definition = make_test_tool("alpha", "1.0.0");
-            let chain = CompiledToolMiddlewareChain {
-                deployment_revision,
-                owner: ToolBindingOwner::AgentType {
-                    agent_type_name: AgentTypeName(agent_type_name.clone()),
-                },
-                tool_name: alpha,
-                effective_definition: effective_definition.clone(),
-                occurrences: vec![CompiledToolMiddlewareOccurrence {
-                    middleware: published.clone(),
-                    parameters: TypedSchemaValue::new(
-                        published.definition.parameter_schema.clone(),
-                        SchemaValue::Record { fields: Vec::new() },
-                    ),
-                    provision: ToolProvisionConfig::default(),
-                    config_keys_readable: Default::default(),
-                    secret_keys_readable: SecretKeyScope::All,
-                    secret_keys_revealable: SecretKeyScope::All,
-                    filesystem_access: ToolFilesystemAccess::Allowed,
-                    expected_definition: None,
-                    presented_definition: None,
-                    next_effective_definition: effective_definition,
-                    compatibility: None,
-                }],
-            };
+            let chain =
+                golem_common::model::tool_middleware::CompiledToolDeclarationMiddlewareChain {
+                    deployment_revision,
+                    tool_name: alpha.clone(),
+                    effective_definition: effective_definition.clone(),
+                    occurrences: vec![CompiledToolMiddlewareOccurrence {
+                        middleware: published.clone(),
+                        parameters: TypedSchemaValue::new(
+                            published.definition.parameter_schema.clone(),
+                            SchemaValue::Record { fields: Vec::new() },
+                        ),
+                        provision: ToolProvisionConfig::default(),
+                        config_keys_readable: Default::default(),
+                        secret_keys_readable: SecretKeyScope::All,
+                        secret_keys_revealable: SecretKeyScope::All,
+                        filesystem_access: ToolFilesystemAccess::Allowed,
+                        expected_definition: None,
+                        presented_definition: None,
+                        next_effective_definition: effective_definition,
+                        compatibility: None,
+                    }],
+                };
             (
                 vec![published, remote],
-                vec![chain],
+                BTreeMap::from([(alpha, chain)]),
                 vec![published_release, remote_release],
                 universal,
                 vec![ToolMiddlewareName::try_from("audit-u").unwrap()],
@@ -14190,7 +15653,7 @@ pub async fn test_deployment_tool_snapshot_and_rollback(deps: &Deps) {
         } else {
             (
                 Vec::new(),
-                Vec::new(),
+                BTreeMap::new(),
                 Vec::new(),
                 Vec::new(),
                 Vec::new(),
@@ -14249,6 +15712,7 @@ pub async fn test_deployment_tool_snapshot_and_rollback(deps: &Deps) {
                                 import_config: Blob::new(import),
                             },
                             inline_credential: credential.map(Blob::new),
+                            new_initial_card: None,
                         }
                     })
                     .collect()
@@ -14256,7 +15720,7 @@ pub async fn test_deployment_tool_snapshot_and_rollback(deps: &Deps) {
                 Vec::new()
             },
             registered_tool_middlewares,
-            tool_middleware_chains,
+            tool_declaration_middleware_chains,
             tool_middleware_releases,
             universal_tool_middlewares,
             tool_compatibility_mode,
@@ -14270,6 +15734,7 @@ pub async fn test_deployment_tool_snapshot_and_rollback(deps: &Deps) {
             created_resource_definitions: Vec::new(),
             created_retry_policies: Vec::new(),
             user_account_id: owner_account_id,
+            new_tool_initial_cards: Default::default(),
         }
     };
 
@@ -14381,13 +15846,6 @@ pub async fn test_deployment_tool_snapshot_and_rollback(deps: &Deps) {
         );
     }
     assert_eq!(exact_first_state.deployment_revision.get(), 1);
-    let expected_agent_configuration = BTreeMap::from([(
-        AgentTypeName(agent_type_name.clone()),
-        expected_agent_middleware_bindings[&AgentTypeName(agent_type_name.clone())]
-            .iter()
-            .map(|(name, binding)| (name.clone(), binding.clone()))
-            .collect(),
-    )]);
     assert_eq!(
         exact_first_state.tool_middleware_configuration,
         golem_common::model::tool_middleware::ToolMiddlewareConfiguration {
@@ -14395,29 +15853,24 @@ pub async fn test_deployment_tool_snapshot_and_rollback(deps: &Deps) {
             compatibility_mode:
                 golem_common::schema::tool::compatibility::ToolCompatibilityMode::Nominal,
             environment_bindings: expected_environment_middleware_bindings.clone(),
-            agent_bindings: expected_agent_configuration,
         }
     );
     assert_eq!(
         exact_second_state.tool_middleware_configuration,
         golem_common::model::tool_middleware::ToolMiddlewareConfiguration::default()
     );
-    assert_eq!(
+    assert!(
         exact_first_state.tool_bindings[&ToolBindingOwner::AgentType {
             agent_type_name: agent_type.clone()
-        }][&alpha]
-            .parameters
-            .0,
-        serde_json::json!({ "revision": 1 })
+        }]
+            .contains(&alpha)
     );
     assert_eq!(exact_second_state.deployment_revision.get(), 2);
-    assert_eq!(
+    assert!(
         exact_second_state.tool_bindings[&ToolBindingOwner::AgentType {
             agent_type_name: agent_type.clone()
-        }][&alpha]
-            .parameters
-            .0,
-        serde_json::json!({ "revision": 2 })
+        }]
+            .contains(&alpha)
     );
     assert!(
         deps.full_deployment_repo
@@ -14636,19 +16089,16 @@ pub async fn test_deployment_tool_snapshot_and_rollback(deps: &Deps) {
         "2.0.0"
     );
     assert_eq!(
-        current.tool_bindings[&ToolBindingOwner::AgentType {
-            agent_type_name: AgentTypeName(agent_type_name.clone())
-        }][&ToolName::try_from("alpha").unwrap()]
+        current.registered_tools[&ToolName::try_from("alpha").unwrap()]
+            .registration
             .metadata_version,
         TOOL_METADATA_WIT_VERSION
     );
-    assert_eq!(
+    assert!(
         current.tool_bindings[&ToolBindingOwner::AgentType {
             agent_type_name: AgentTypeName(agent_type_name.clone())
-        }][&ToolName::try_from("alpha").unwrap()]
-            .parameters
-            .0,
-        serde_json::json!({ "revision": 2 })
+        }]
+            .contains(&ToolName::try_from("alpha").unwrap())
     );
 
     let updated_component_revision_id = component_revision_id + 1;
@@ -14783,20 +16233,23 @@ pub async fn test_deployment_tool_snapshot_and_rollback(deps: &Deps) {
         component_name: golem_common::model::component::ComponentName(component_name.clone()),
     };
     let mut remote_registered_tool = ToolRegistration {
+        shell: false,
+        name: ToolName::try_from("remote-search").unwrap(),
         deployment_revision: DeploymentRevision::try_from(4_i64).unwrap(),
         release_id: None,
         definition: remote_definition.clone(),
-        provision: ToolProvisionConfig {
-            config: NormalizedJsonValue::new(serde_json::json!({ "consumer": true })),
-            ..ToolProvisionConfig::default()
-        },
-        component_bindings: BTreeMap::from([(
-            golem_common::model::component::ComponentName("consumer".to_string()),
-            ToolBindingInput {
+        configuration: ToolDeclarationConfig {
+            tools: Default::default(),
+            provision: ToolProvisionConfig {
+                config: NormalizedJsonValue::new(serde_json::json!({ "consumer": true })),
+                ..ToolProvisionConfig::default()
+            },
+            binding: ToolBindingInput {
                 parameters: NormalizedJsonValue::new(serde_json::json!({ "baseline": "remote" })),
                 ..ToolBindingInput::default()
             },
-        )]),
+            initial_permissions: Default::default(),
+        },
         source: remote_source.clone(),
         owner_account_id: AccountId(owner_account_id),
         owner_account_email: golem_common::model::account::AccountEmail::new(
@@ -14808,6 +16261,7 @@ pub async fn test_deployment_tool_snapshot_and_rollback(deps: &Deps) {
             &remote_definition,
         )
         .unwrap(),
+        initial_card: None,
     };
     let remote_release = ToolReleaseRecord::from_registered_tool(
         &remote_registered_tool,
@@ -15479,11 +16933,17 @@ async fn type_id_deployment(
         },
     );
     let tool = ToolRegistration {
+        shell: false,
+        name: ToolName::try_from(name).unwrap(),
         deployment_revision: DeploymentRevision::try_from(revision).unwrap(),
         release_id: None,
-        definition: make_test_tool(name, "1.0.0"),
-        provision: ToolProvisionConfig::default(),
-        component_bindings: BTreeMap::new(),
+        definition: make_test_tool("implementation", "1.0.0"),
+        configuration: ToolDeclarationConfig {
+            tools: Default::default(),
+            provision: ToolProvisionConfig::default(),
+            binding: ToolBindingInput::default(),
+            initial_permissions: Default::default(),
+        },
         source: ToolSource::Component {
             component_id: ComponentId(agent.component_id),
             component_revision: ComponentRevision::try_from(agent.component_revision_id).unwrap(),
@@ -15498,9 +16958,10 @@ async fn type_id_deployment(
         metadata_version: TOOL_METADATA_WIT_VERSION.to_string(),
         metadata_digest: golem_common::model::tool_release::tool_metadata_digest(
             TOOL_METADATA_WIT_VERSION,
-            &make_test_tool(name, "1.0.0"),
+            &make_test_tool("implementation", "1.0.0"),
         )
         .unwrap(),
+        initial_card: None,
     };
     let mut creation = empty_deployment_creation(
         env.environment_id,
@@ -15516,6 +16977,358 @@ async fn type_id_deployment(
         None,
     )];
     creation
+}
+
+pub async fn test_tool_declaration_revisions(deps: &Deps) {
+    let env = setup_resolve_env(deps).await;
+    let mut initial_revisions = Vec::new();
+    for deployment_revision in 2..=5 {
+        let mut creation =
+            type_id_deployment(deps, &env, deployment_revision, "first-declaration").await;
+        creation.registered_agent_types.clear();
+        let mut first = creation.registered_tools.remove(0);
+        assert_eq!(first.tool_name, "first-declaration");
+        assert_eq!(first.tool_definition.value().name(), Some("implementation"));
+        let mut second = first.clone();
+        second.tool_name = "second-declaration".into();
+        let mut configuration = first.configuration.value().clone();
+        let middleware_definition = ToolMiddleware {
+            name: "declaration-middleware".into(),
+            version: "1.0.0".into(),
+            aliases: vec!["middleware-alias".into()],
+            doc: Doc::default(),
+            parameter_schema: SchemaGraph::empty(),
+            scope: ToolMiddlewareScope::Monomorphic(Box::new(
+                golem_common::schema::tool::MonomorphicToolMiddlewareScope {
+                    presented: make_test_tool("presentation", "1.0.0"),
+                    expected: Some(first.tool_definition.value().clone()),
+                },
+            )),
+        };
+        let middleware_pin = RegisteredToolMiddleware {
+            deployment_revision: DeploymentRevision::try_from(deployment_revision).unwrap(),
+            release_id: None,
+            metadata_digest: tool_middleware_metadata_digest(
+                TOOL_METADATA_WIT_VERSION,
+                &middleware_definition,
+            )
+            .unwrap(),
+            definition: middleware_definition,
+            provision: ToolProvisionConfig::default(),
+            source: ToolMiddlewareSource::Component {
+                component_id: ComponentId(first.component_id.unwrap()),
+                component_revision: ComponentRevision::try_from(
+                    first.component_revision_id.unwrap(),
+                )
+                .unwrap(),
+                component_name: golem_common::model::component::ComponentName(
+                    first.component_name.clone().unwrap(),
+                ),
+            },
+            owner_account_id: AccountId(first.owner_account_id),
+            owner_account_email: AccountEmail::new(first.owner_account_email.clone()),
+            metadata_version: TOOL_METADATA_WIT_VERSION.into(),
+        };
+        configuration.binding.middleware = Some(vec![ToolMiddlewareInstallation {
+            name: ToolMiddlewareName::try_from("middleware-alias").unwrap(),
+            version: Some("1.0.0".into()),
+            account: Some(AccountEmail::new(first.owner_account_email.clone())),
+            parameters: NormalizedJsonValue::new(serde_json::json!({})),
+            secret_keys_readable: None,
+            secret_keys_revealable: None,
+            filesystem_access: ToolFilesystemAccess::Unset,
+        }]);
+        let mut environment_middleware = middleware_pin.clone();
+        environment_middleware.definition.name = "environment-middleware".into();
+        environment_middleware.definition.aliases.clear();
+        environment_middleware.definition.scope = ToolMiddlewareScope::Universal;
+        environment_middleware.metadata_digest = tool_middleware_metadata_digest(
+            TOOL_METADATA_WIT_VERSION,
+            &environment_middleware.definition,
+        )
+        .unwrap();
+        creation.registered_tool_middlewares = vec![middleware_pin.clone(), environment_middleware];
+        if deployment_revision >= 3 {
+            creation.universal_tool_middlewares = vec![ToolMiddlewareInstallation {
+                name: ToolMiddlewareName::try_from("environment-middleware").unwrap(),
+                version: None,
+                account: None,
+                parameters: NormalizedJsonValue::new(serde_json::json!({})),
+                secret_keys_readable: None,
+                secret_keys_revealable: None,
+                filesystem_access: ToolFilesystemAccess::Unset,
+            }];
+        }
+        configuration.binding.parameters = NormalizedJsonValue::new(serde_json::json!({
+            "limit": if deployment_revision >= 4 { 20 } else { 10 }
+        }));
+        configuration.tools = BTreeSet::from([ToolName::try_from(if deployment_revision == 5 {
+            "nested-audit"
+        } else {
+            "nested-search"
+        })
+        .unwrap()]);
+        first.configuration = Blob::new(configuration);
+        creation.registered_tools = vec![first, second];
+        creation.environment_tool_middleware_bindings.insert(
+            ToolName::try_from("first-declaration").unwrap(),
+            ToolBindingInput {
+                config_keys_readable: ConfigKeyScope::Keys(BTreeSet::from([
+                    CanonicalAgentConfigPath(vec![format!("deployment-{deployment_revision}")]),
+                ])),
+                ..ToolBindingInput::default()
+            },
+        );
+        let declarations = creation
+            .registered_tools
+            .iter()
+            .map(|record| ToolRegistration {
+                shell: false,
+                name: ToolName::try_from(record.tool_name.as_str()).unwrap(),
+                deployment_revision: DeploymentRevision::try_from(deployment_revision).unwrap(),
+                release_id: record.tool_release_id.map(ToolReleaseId),
+                definition: record.tool_definition.value().clone(),
+                configuration: record.configuration.value().clone(),
+                source: ToolSource::Component {
+                    component_id: ComponentId(record.component_id.unwrap()),
+                    component_revision: ComponentRevision::try_from(
+                        record.component_revision_id.unwrap(),
+                    )
+                    .unwrap(),
+                    component_name: golem_common::model::component::ComponentName(
+                        record.component_name.clone().unwrap(),
+                    ),
+                },
+                owner_account_id: AccountId(record.owner_account_id),
+                owner_account_email: AccountEmail::new(record.owner_account_email.clone()),
+                metadata_version: record.metadata_version.clone(),
+                metadata_digest: record.metadata_digest.into(),
+                initial_card: None,
+            })
+            .collect::<Vec<_>>();
+        let compiled = compile_tool_middleware_chains(
+            DeploymentRevision::try_from(deployment_revision).unwrap(),
+            &declarations,
+            &[],
+            &creation.registered_tool_middlewares,
+            &creation.universal_tool_middlewares,
+            &creation.environment_tool_middleware_bindings,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            creation.tool_compatibility_mode,
+        );
+        assert!(compiled.errors.is_empty(), "{:?}", compiled.errors);
+        assert_eq!(compiled.declaration_chains.len(), 2);
+        let expected_chains = compiled.declaration_chains;
+        assert_eq!(
+            expected_chains[&ToolName::try_from("first-declaration").unwrap()]
+                .effective_definition
+                .name(),
+            Some("presentation")
+        );
+        assert_eq!(
+            expected_chains[&ToolName::try_from("first-declaration").unwrap()]
+                .occurrences
+                .len(),
+            if deployment_revision >= 3 { 2 } else { 1 }
+        );
+        assert_eq!(
+            expected_chains[&ToolName::try_from("second-declaration").unwrap()]
+                .occurrences
+                .len(),
+            usize::from(deployment_revision >= 3)
+        );
+        creation.tool_declaration_middleware_chains = expected_chains.clone();
+        deps.full_deployment_repo
+            .deploy_current(creation, false)
+            .await
+            .unwrap()
+            .signal_new_events_available(&deps.test_registry_change_notifier());
+        let rows = deps
+            .full_deployment_repo
+            .list_deployment_registered_tools(env.environment_id, deployment_revision)
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].tool_definition, rows[1].tool_definition);
+        assert_eq!(rows[0].declaration_middlewares.value().len(), 1);
+        assert_eq!(
+            rows[0].declaration_middlewares.value()[0].source,
+            middleware_pin.source
+        );
+        assert_eq!(
+            rows[0].declaration_middlewares.value()[0].definition.name,
+            "declaration-middleware"
+        );
+        assert!(rows[1].declaration_middlewares.value().is_empty());
+        assert_ne!(rows[0].type_id, rows[1].type_id);
+        let revisions = rows
+            .iter()
+            .map(|row| row.declaration_revision_id)
+            .collect::<Vec<_>>();
+        if deployment_revision == 2 {
+            initial_revisions = revisions;
+        } else if deployment_revision == 3 {
+            assert_eq!(
+                revisions, initial_revisions,
+                "unrelated deployment changes must reuse declarations"
+            );
+        } else {
+            assert_eq!(revisions[0], initial_revisions[0] + deployment_revision - 3);
+            assert_eq!(revisions[1], initial_revisions[1]);
+        }
+        let state: golem_common::model::tool::ToolDeploymentState = deps
+            .full_deployment_repo
+            .get_tool_deployment_state(env.environment_id, deployment_revision)
+            .await
+            .unwrap()
+            .unwrap()
+            .try_into()
+            .unwrap();
+        assert_eq!(
+            state.registered_tools.len(),
+            2,
+            "declarations with no callers must persist"
+        );
+        assert!(state.tool_bindings.is_empty());
+        assert_eq!(state.tool_declaration_middleware_chains, expected_chains);
+        let distributed: golem_api_grpc::proto::golem::registry::ToolDeploymentState =
+            state.clone().into();
+        let received: golem_common::model::tool::ToolDeploymentState =
+            distributed.try_into().unwrap();
+        assert_eq!(received.registered_tools, state.registered_tools);
+        assert_eq!(received.tool_declaration_middleware_chains, expected_chains);
+        assert_eq!(
+            state.tool_middleware_configuration.environment_bindings
+                [&ToolName::try_from("first-declaration").unwrap()]
+                .config_keys_readable,
+            ConfigKeyScope::Keys(BTreeSet::from([CanonicalAgentConfigPath(vec![format!(
+                "deployment-{deployment_revision}"
+            )]),]))
+        );
+    }
+    let old = deps
+        .full_deployment_repo
+        .get_tool_declaration_revision(
+            env.environment_id,
+            "first-declaration",
+            initial_revisions[0],
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        old.configuration.value().binding.parameters.0,
+        serde_json::json!({"limit": 10})
+    );
+    assert_eq!(
+        old.configuration.value().tools,
+        BTreeSet::from([ToolName::try_from("nested-search").unwrap()])
+    );
+    deps.full_deployment_repo
+        .set_current_deployment_current(env.owner_account_id, env.environment_id, 2)
+        .await
+        .unwrap()
+        .signal_new_events_available(&deps.test_registry_change_notifier());
+    let current = deps
+        .full_deployment_repo
+        .get_currently_deployed_revision(env.environment_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(current.revision_id, 2);
+    let restored = deps
+        .full_deployment_repo
+        .list_deployment_registered_tools(env.environment_id, current.revision_id)
+        .await
+        .unwrap();
+    assert_eq!(
+        restored
+            .iter()
+            .map(|row| row.declaration_revision_id)
+            .collect::<Vec<_>>(),
+        initial_revisions
+    );
+    assert!(
+        deps.full_deployment_repo
+            .get_tool_declaration_revision(
+                env.environment_id,
+                "first-declaration",
+                initial_revisions[0] + 1
+            )
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    let allocations = deps
+        .full_deployment_repo
+        .list_environment_type_ids(env.environment_id)
+        .await
+        .unwrap();
+    let mut failed = type_id_deployment(deps, &env, 6, "failed-declaration").await;
+    failed.registered_agent_types.clear();
+    // The second insert fails after the first declaration and its mapping were inserted.
+    let mut invalid = failed.registered_tools[0].clone();
+    invalid.tool_name = "invalid-declaration".into();
+    invalid.owner_account_id = new_repo_uuid();
+    failed.registered_tools.push(invalid);
+    assert!(
+        deps.full_deployment_repo
+            .deploy_current(failed, false)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        deps.full_deployment_repo
+            .list_environment_type_ids(env.environment_id)
+            .await
+            .unwrap(),
+        allocations
+    );
+    assert!(
+        deps.full_deployment_repo
+            .list_deployment_registered_tools(env.environment_id, 6)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    for name in ["failed-declaration", "invalid-declaration"] {
+        assert!(
+            deps.full_deployment_repo
+                .get_tool_declaration_revision(env.environment_id, name, 0)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+    let revision_count: (i64,) = match &deps.test_db {
+        TestDb::Postgres(pool) => pool
+            .with_ro("test", "declaration_count")
+            .fetch_one_as(
+                sqlx::query_as(
+                    "SELECT COUNT(*) FROM tool_declaration_revisions WHERE environment_id = $1",
+                )
+                .bind(env.environment_id),
+            )
+            .await
+            .unwrap(),
+        TestDb::Sqlite(pool) => pool
+            .with_ro("test", "declaration_count")
+            .fetch_one_as(
+                sqlx::query_as(
+                    "SELECT COUNT(*) FROM tool_declaration_revisions WHERE environment_id = $1",
+                )
+                .bind(env.environment_id),
+            )
+            .await
+            .unwrap(),
+    };
+    assert_eq!(
+        revision_count.0, 4,
+        "failed transactions must not leave orphan revisions"
+    );
 }
 
 pub async fn test_environment_type_ids_survive_removal_and_readdition(deps: &Deps) {
@@ -15925,8 +17738,11 @@ pub async fn test_environment_type_ids_rollback_and_environment_isolation(deps: 
 
 pub async fn test_environment_discovered_tool_type_ids(deps: &Deps) {
     let env = setup_resolve_env(deps).await;
+    use golem_common::model::environment::EnvironmentIdentity;
+    use golem_mcp_import::tool::{Limits, ProjectedTool};
+    use golem_schema::schema::render::json_value::from_untrusted_json_value;
     use golem_service_base::model::auth::tool_invocation::{
-        ImportedToolInvocation, ToolTypeIdAllocation,
+        ImportedToolInvocation, ToolTypeIdAllocation, tool_invocation,
     };
     let registered = deps
         .full_deployment_repo
@@ -15934,7 +17750,7 @@ pub async fn test_environment_discovered_tool_type_ids(deps: &Deps) {
         .await
         .unwrap()
         .remove(0);
-    let component = deps
+    let component: golem_service_base::model::component::Component = deps
         .component_repo
         .get_by_id_and_revision(registered.component_id, registered.component_revision_id)
         .await
@@ -15943,14 +17759,37 @@ pub async fn test_environment_discovered_tool_type_ids(deps: &Deps) {
         .record
         .try_into_model()
         .unwrap();
+    let identity = EnvironmentIdentity::from(&component);
+    let definition = ProjectedTool::new(
+        &serde_json::json!({
+            "name": "discovered-a",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"path": {"type": "string"}},
+                "required": ["path"],
+                "additionalProperties": false
+            }
+        }),
+        "discovered-a",
+        Limits::default(),
+    )
+    .unwrap()
+    .definition;
+    let graph = definition.canonical_input_record_schema(0).unwrap();
+    let value = from_untrusted_json_value(
+        &graph,
+        &graph.root,
+        &serde_json::json!({"path": "/workspace/discovered"}),
+    )
+    .unwrap();
+    let input = TypedSchemaValue::new(graph, value);
+    let actual = tool_invocation(&definition, &[], &input).unwrap();
     let invocation = |name: &str| ImportedToolInvocation {
         environment_id: EnvironmentId(env.environment_id),
-        component_id: component.id,
-        component_revision: component.revision,
         tool_name: ToolName::try_from(name).unwrap(),
         command_path: Vec::new(),
         unique: golem_common::model::InvocationId(Uuid::new_v4()),
-        method_name: None,
+        input: input.clone(),
     };
     let epoch = deps
         .full_deployment_repo
@@ -15964,13 +17803,15 @@ pub async fn test_environment_discovered_tool_type_ids(deps: &Deps) {
     let (first, second, deployed) = tokio::join!(
         deps.full_deployment_repo.allocate_imported_tool_type_id(
             &first_request,
-            &component,
+            &identity,
+            &actual,
             &AuthCtx::System,
             epoch,
         ),
         deps.full_deployment_repo.allocate_imported_tool_type_id(
             &second_request,
-            &component,
+            &identity,
+            &actual,
             &AuthCtx::System,
             epoch,
         ),
@@ -15986,7 +17827,13 @@ pub async fn test_environment_discovered_tool_type_ids(deps: &Deps) {
             other => panic!("unexpected allocation outcome: {other:?}"),
         }
         deps.full_deployment_repo
-            .allocate_imported_tool_type_id(request, &component, &AuthCtx::System, epoch + 1)
+            .allocate_imported_tool_type_id(
+                request,
+                &identity,
+                &actual,
+                &AuthCtx::System,
+                epoch + 1,
+            )
             .await
             .unwrap();
     }
@@ -16024,7 +17871,8 @@ pub async fn test_environment_discovered_tool_type_ids(deps: &Deps) {
         deps.full_deployment_repo
             .allocate_imported_tool_type_id(
                 &invocation("stale-snapshot"),
-                &component,
+                &identity,
+                &actual,
                 &AuthCtx::System,
                 epoch,
             )
@@ -16055,7 +17903,13 @@ pub async fn test_environment_discovered_tool_type_ids(deps: &Deps) {
     );
     for request in [&shared_request, &first_request] {
         deps.full_deployment_repo
-            .allocate_imported_tool_type_id(request, &component, &AuthCtx::System, epoch + 1)
+            .allocate_imported_tool_type_id(
+                request,
+                &identity,
+                &actual,
+                &AuthCtx::System,
+                epoch + 1,
+            )
             .await
             .unwrap();
     }
@@ -16075,7 +17929,13 @@ pub async fn test_environment_discovered_tool_type_ids(deps: &Deps) {
         .unwrap()
         .signal_new_events_available(&deps.test_registry_change_notifier());
     deps.full_deployment_repo
-        .allocate_imported_tool_type_id(&shared_request, &component, &AuthCtx::System, epoch + 2)
+        .allocate_imported_tool_type_id(
+            &shared_request,
+            &identity,
+            &actual,
+            &AuthCtx::System,
+            epoch + 2,
+        )
         .await
         .unwrap();
     assert_eq!(
@@ -16269,7 +18129,7 @@ async fn setup_resolve_env(deps: &Deps) -> ResolveTestEnv {
         agent_tool_bindings: vec![],
         mcp_imports: vec![],
         registered_tool_middlewares: Vec::new(),
-        tool_middleware_chains: Vec::new(),
+        tool_declaration_middleware_chains: BTreeMap::new(),
         tool_middleware_releases: Vec::new(),
         universal_tool_middlewares: Vec::new(),
         tool_compatibility_mode: Default::default(),
@@ -16283,6 +18143,7 @@ async fn setup_resolve_env(deps: &Deps) -> ResolveTestEnv {
         created_resource_definitions: vec![],
         created_retry_policies: vec![],
         user_account_id: owner_account_id,
+        new_tool_initial_cards: Default::default(),
     };
 
     deps.full_deployment_repo
@@ -17688,7 +19549,7 @@ pub async fn missing_security_retains_active_route_barrier(deps: &Deps) {
             mcp_imports: vec![],
             tool_releases: vec![],
             registered_tool_middlewares: vec![],
-            tool_middleware_chains: vec![],
+            tool_declaration_middleware_chains: BTreeMap::new(),
             tool_middleware_releases: vec![],
             universal_tool_middlewares: vec![],
             tool_compatibility_mode: Default::default(),
@@ -17702,6 +19563,7 @@ pub async fn missing_security_retains_active_route_barrier(deps: &Deps) {
             created_resource_definitions: vec![],
             created_retry_policies: vec![],
             user_account_id: owner.revision.account_id,
+            new_tool_initial_cards: Default::default(),
         },
         false,
     )
@@ -18455,4 +20317,996 @@ pub async fn test_audit_staging_keeps_the_record_of_a_decision(deps: &Deps) {
         .unwrap()
         .unwrap();
     assert!(stored.to_audit_record().unwrap() == record);
+}
+
+/// Token values computed outside this code base from the token form: the 43 base62 digits of a
+/// 256-bit number, the 6 base62 digits of the CRC32 of those digits, and the SHA-256 of the whole
+/// value.
+const CARD_TOKEN_VECTORS: [(&str, &str); 4] = [
+    (
+        "golem_ct_00000000000000000000000000000000000000000002CZclj",
+        "b344d6da40ae68fa8ffa0473d3d27518871f196b00033af0cb778d397bf2cc8b",
+    ),
+    (
+        "golem_ct_00000000000000000000000000000000000000000010HNUPx",
+        "1be89e4b81f0491fcff55a2ead631ee3d90f07415817994ffa893aeef41d5c20",
+    ),
+    (
+        "golem_ct_yhjskwdA6OZ1AL1YmHWZWm8LLG7HjnuCA2j5rOw8Xp13sRzl1",
+        "b1d85d47d9f2cf8cf731c27f16fcef2790c3f2aad0e42ed6e927b5a7f41db6de",
+    ),
+    (
+        "golem_ct_003aUlTJC7tjlCTQj2uNU3MFagCXG9LRKRcwGkBIDlf1Yo7hP",
+        "65e4015c9c95347ab42e676d6eeee2274511ec6a0c699b7edbe6d15458d78958",
+    ),
+];
+
+/// A value in the token form that no test stores.
+const ABSENT_CARD_TOKEN: &str = "golem_ct_ehv1hsdOHPxDuX3xn9YyIKbgl4yJuySCWzdimD4heup3lAlsO";
+
+/// A '-' in the random part, with the CRC32 of those 43 characters.
+const NON_ALPHABET_CARD_TOKEN: &str = "golem_ct_000000000000000000000000000000000000000000-0V0SnO";
+
+/// 2^256 with a correct checksum: one more than the largest random part.
+const OVERFLOWING_CARD_TOKEN: &str = "golem_ct_yhjskwdA6OZ1AL1YmHWZWm8LLG7HjnuCA2j5rOw8Xp21MwCft";
+
+fn card_token_repo(deps: &Deps) -> Arc<dyn CardTokenRepo> {
+    match &deps.test_db {
+        TestDb::Postgres(pool) => Arc::new(DbCardTokenRepo::logged(pool.clone())),
+        TestDb::Sqlite(pool) => Arc::new(DbCardTokenRepo::logged(pool.clone())),
+    }
+}
+
+fn card_token_service(repo: Arc<dyn CardTokenRepo>) -> CardTokenService {
+    CardTokenService::new(repo, Arc::new(NoopCardTokenRecoveryLog))
+}
+
+fn token_card_v2() -> v2::Card {
+    v2::Card {
+        token_permission: true,
+        ..stored_card_v2(Vec::new())
+    }
+}
+
+fn millis_from_now(delta: i64) -> GolemTimestamp {
+    GolemTimestamp::from((GolemTimestamp::now_utc().to_millis() as i64 + delta) as u64)
+}
+
+fn sha256_of(value: &str) -> [u8; 32] {
+    Sha256::digest(value.as_bytes()).into()
+}
+
+type CardTokenRow = (Vec<u8>, Vec<u8>, String, Option<String>, Option<Vec<u8>>);
+
+async fn card_token_row(deps: &Deps, id: CardTokenId) -> CardTokenRow {
+    let query = "SELECT value_hash, source_networks, card_id, maker, session FROM card_tokens WHERE token_id = $1";
+    match &deps.test_db {
+        TestDb::Postgres(pool) => pool
+            .with_ro("test", "card_token_row")
+            .fetch_one_as(sqlx::query_as(query).bind(id.0))
+            .await
+            .unwrap(),
+        TestDb::Sqlite(pool) => pool
+            .with_ro("test", "card_token_row")
+            .fetch_one_as(sqlx::query_as(query).bind(id.0))
+            .await
+            .unwrap(),
+    }
+}
+
+async fn card_token_lent_child_is_null(deps: &Deps, id: CardTokenId) -> bool {
+    let query = "SELECT lent_child IS NULL FROM card_tokens WHERE token_id = $1";
+    match &deps.test_db {
+        TestDb::Postgres(pool) => {
+            let (null,): (bool,) = pool
+                .with_ro("test", "card_token_lent_child_is_null")
+                .fetch_one_as(sqlx::query_as(query).bind(id.0))
+                .await
+                .unwrap();
+            null
+        }
+        TestDb::Sqlite(pool) => {
+            let (null,): (bool,) = pool
+                .with_ro("test", "card_token_lent_child_is_null")
+                .fetch_one_as(sqlx::query_as(query).bind(id.0))
+                .await
+                .unwrap();
+            null
+        }
+    }
+}
+
+async fn clear_card_token_lent_child(deps: &Deps, id: CardTokenId) {
+    let query = "UPDATE card_tokens SET lent_child = NULL WHERE token_id = $1";
+    let updated = match &deps.test_db {
+        TestDb::Postgres(pool) => pool
+            .with_rw("test", "clear_card_token_lent_child")
+            .execute(sqlx::query(query).bind(id.0))
+            .await
+            .unwrap()
+            .rows_affected(),
+        TestDb::Sqlite(pool) => pool
+            .with_rw("test", "clear_card_token_lent_child")
+            .execute(sqlx::query(query).bind(id.0))
+            .await
+            .unwrap()
+            .rows_affected(),
+    };
+    assert_eq!(updated, 1);
+}
+
+fn invocation_v2() -> v2::InvocationRef {
+    let (agent_id, fingerprint) = agent_v2();
+    v2::InvocationRef::Agent {
+        agent_id,
+        fingerprint,
+        invocation_id: InvocationId(Uuid::new_v4()),
+    }
+}
+
+/// A lent child whose grants, exceptions, conditions, bounds and confinement differ from the
+/// defaults of the other test cards.
+fn lent_child_v2(lender: &v2::Card, invocation: &v2::InvocationRef, ordinal: u32) -> v2::Card {
+    v2::Card {
+        id: v2::CardId::Lent {
+            invocation: invocation.clone(),
+            ordinal,
+        },
+        ancestors: lender
+            .ancestors
+            .iter()
+            .cloned()
+            .chain([lender.id.clone()])
+            .collect(),
+        grants: vec!["filesystem(?agent) @ * : write : /data/**".parse().unwrap()],
+        except: vec![
+            "filesystem(?agent) @ * : write : /data/secret/**"
+                .parse()
+                .unwrap(),
+        ],
+        conditions: vec![v2::Condition::SourceNetworks(vec![
+            "192.168.0.0/16".parse().unwrap(),
+        ])],
+        bounds: vec![
+            v2::Bound::Time(millis_from_now(3_600_000)),
+            v2::Bound::Invocation(invocation.clone()),
+        ],
+        token_permission: true,
+        confinement: Some(invocation.clone()),
+        revoked_at: None,
+    }
+}
+
+/// A directory that knows no account, environment, agent or entity. A derivation that keeps its
+/// source's grants needs no fact from it.
+struct NoDirectory;
+
+impl v2::Directory for NoDirectory {
+    fn golem_issuer(&self) -> &str {
+        ""
+    }
+
+    fn account_path(&self, _: &AccountId) -> Option<AccountPath> {
+        None
+    }
+
+    fn environment(&self, _: &EnvironmentId) -> Option<v2::EnvironmentPlace> {
+        None
+    }
+
+    fn agent(&self, _: &AgentId) -> Option<v2::AgentPlace> {
+        None
+    }
+
+    fn entity_owner(&self, _: Class, _: &EntityIdText) -> Option<v2::EntityOwner> {
+        None
+    }
+}
+
+/// Counts the reads that reach the store.
+struct CountingCardTokenRepo {
+    inner: Arc<dyn CardTokenRepo>,
+    reads: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl CardTokenRepo for CountingCardTokenRepo {
+    async fn insert(&self, record: &CardTokenRecord) -> Result<(), CardTokenRepoError> {
+        self.inner.insert(record).await
+    }
+
+    async fn get(&self, id: CardTokenId) -> RepoResult<Option<CardTokenRecord>> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        self.inner.get(id).await
+    }
+
+    async fn get_by_value_hash(
+        &self,
+        value_hash: &[u8; 32],
+    ) -> RepoResult<Option<CardTokenRecord>> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        self.inner.get_by_value_hash(value_hash).await
+    }
+
+    async fn list_by_card(&self, card: &v2::CardId) -> RepoResult<Vec<CardTokenMetadata>> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        self.inner.list_by_card(card).await
+    }
+
+    async fn revoke(&self, id: CardTokenId, revoked_at: &SqlDateTime) -> RepoResult<bool> {
+        self.inner.revoke(id, revoked_at).await
+    }
+}
+
+/// A recovery log that can refuse its writes. Each write notes whether the token was still live
+/// in the store while the write was pending.
+struct FakeCardTokenRecoveryLog {
+    repo: Arc<dyn CardTokenRepo>,
+    fail: AtomicBool,
+    records: std::sync::Mutex<Vec<(CardTokenId, GolemTimestamp, bool)>>,
+}
+
+#[async_trait]
+impl CardTokenRecoveryLog for FakeCardTokenRecoveryLog {
+    async fn record_revocation(
+        &self,
+        id: CardTokenId,
+        revoked_at: GolemTimestamp,
+    ) -> Result<(), anyhow::Error> {
+        let live = self
+            .repo
+            .get(id)
+            .await
+            .unwrap()
+            .is_some_and(|record| record.token().revoked_at.is_none());
+        self.records.lock().unwrap().push((id, revoked_at, live));
+        if self.fail.load(Ordering::SeqCst) {
+            Err(anyhow::anyhow!("the recovery log is unavailable"))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+pub async fn test_card_token_hash_only_and_metadata_listing(deps: &Deps) {
+    let service = card_token_service(card_token_repo(deps));
+    let card = token_card_v2();
+    let other_card = token_card_v2();
+    let first = service
+        .create(
+            &card,
+            Some(Pair::new("https://login.acme.example", "a\0b")),
+            CardTokenOptions {
+                expires_at: Some(
+                    GolemTimestamp::from_str("2999-01-01T00:00:00.123456789Z").unwrap(),
+                ),
+                source_networks: vec!["10.0.0.0/8".parse().unwrap()],
+                session: Some(SessionRef("s\0t".to_string())),
+            },
+        )
+        .await
+        .unwrap();
+    let second = service
+        .create(&card, None, CardTokenOptions::default())
+        .await
+        .unwrap();
+    let other = service
+        .create(&other_card, None, CardTokenOptions::default())
+        .await
+        .unwrap();
+    assert!(first.value.value() != second.value.value());
+
+    for created in [&first, &second, &other] {
+        let value = created.value.value();
+        let random_part = &value.as_bytes()["golem_ct_".len()..][..43];
+        let (hash, networks, card_id, maker, session) =
+            card_token_row(deps, created.metadata.id).await;
+        assert_eq!(hash, sha256_of(value).to_vec());
+        for column in [
+            networks,
+            card_id.into_bytes(),
+            maker.unwrap_or_default().into_bytes(),
+            session.unwrap_or_default(),
+        ] {
+            assert!(
+                !column.windows(random_part.len()).any(|w| w == random_part),
+                "a column holds the token value"
+            );
+        }
+        let resolved = service.resolve(&created.value).await.unwrap().unwrap();
+        assert_eq!(resolved.token().id, created.metadata.id);
+        assert_eq!(resolved.token().value_hash, sha256_of(value));
+    }
+
+    assert_eq!(
+        first.metadata.expires_at,
+        Some(GolemTimestamp::from_str("2999-01-01T00:00:00.123Z").unwrap())
+    );
+    let mut expected = vec![first.metadata.clone(), second.metadata.clone()];
+    for _ in 0..6 {
+        expected.push(
+            service
+                .create(&card, None, CardTokenOptions::default())
+                .await
+                .unwrap()
+                .metadata,
+        );
+    }
+    expected.sort_by_key(|metadata| metadata.id);
+    assert_eq!(service.list_by_card(&card.id).await.unwrap(), expected);
+    assert_eq!(
+        service.list_by_card(&other_card.id).await.unwrap(),
+        vec![other.metadata.clone()]
+    );
+    assert_eq!(
+        service.list_by_card(&token_card_v2().id).await.unwrap(),
+        Vec::new()
+    );
+}
+
+pub async fn test_card_token_format_and_checksum(deps: &Deps) {
+    let repo = card_token_repo(deps);
+    let service = card_token_service(repo.clone());
+    let card = token_card_v2();
+
+    for _ in 0..3 {
+        let created = service
+            .create(&card, None, CardTokenOptions::default())
+            .await
+            .unwrap();
+        let value = created.value.value();
+        assert_eq!(value.len(), 58, "{value}");
+        let digits = value.strip_prefix("golem_ct_").unwrap();
+        assert!(digits.bytes().all(|b| b.is_ascii_alphanumeric()), "{value}");
+        let resolved = service.resolve(&created.value).await.unwrap().unwrap();
+        assert_eq!(resolved.token().id, created.metadata.id);
+    }
+
+    for (value, hash_hex) in CARD_TOKEN_VECTORS {
+        let value_hash: [u8; 32] = hex::decode(hash_hex).unwrap().try_into().unwrap();
+        let token = v2::Token {
+            id: CardTokenId(Uuid::new_v4()),
+            value_hash,
+            card: card.id.clone(),
+            maker: None,
+            expires_at: None,
+            source_networks: Vec::new(),
+            session: None,
+            revoked_at: None,
+        };
+        match repo
+            .insert(&CardTokenRecord::new(token, None).unwrap())
+            .await
+        {
+            Ok(()) | Err(CardTokenRepoError::TokenAlreadyExists(_)) => {}
+            Err(error) => panic!("{error}"),
+        }
+        let resolved = service.resolve(&PresentedToken::new(value)).await.unwrap();
+        assert_eq!(
+            resolved.map(|record| record.token().value_hash),
+            Some(value_hash),
+            "{value}"
+        );
+    }
+}
+
+pub async fn test_card_token_malformed_values_do_not_read(deps: &Deps) {
+    let reads = Arc::new(AtomicUsize::new(0));
+    let service = card_token_service(Arc::new(CountingCardTokenRepo {
+        inner: card_token_repo(deps),
+        reads: reads.clone(),
+    }));
+    let valid = ABSENT_CARD_TOKEN;
+    let last = if valid.ends_with('O') { 'P' } else { 'O' };
+    let malformed = vec![
+        String::new(),
+        valid.replacen("golem_ct_", "golem_cx_", 1),
+        valid[..57].to_string(),
+        format!("{valid}0"),
+        format!(" {valid}"),
+        format!("{valid} "),
+        format!("{}\u{e9}{}", &valid[..20], &valid[22..]),
+        format!("{}-{}", &valid[..20], &valid[21..]),
+        format!("{}{last}", &valid[..57]),
+        OVERFLOWING_CARD_TOKEN.to_string(),
+        NON_ALPHABET_CARD_TOKEN.to_string(),
+    ];
+    for value in malformed {
+        assert!(
+            service
+                .resolve(&PresentedToken::new(value.clone()))
+                .await
+                .unwrap()
+                .is_none(),
+            "{value}"
+        );
+    }
+    assert_eq!(reads.load(Ordering::SeqCst), 0);
+
+    assert!(
+        service
+            .resolve(&PresentedToken::new(valid))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(reads.load(Ordering::SeqCst), 1);
+}
+
+pub async fn test_card_token_unique_hash_and_id(deps: &Deps) {
+    let repo = card_token_repo(deps);
+    let service = card_token_service(repo.clone());
+    let card = token_card_v2();
+    let first = service
+        .create(&card, None, CardTokenOptions::default())
+        .await
+        .unwrap();
+    let second = service
+        .create(&card, None, CardTokenOptions::default())
+        .await
+        .unwrap();
+    let first_token = repo.get(first.metadata.id).await.unwrap().unwrap();
+    let second_token = repo.get(second.metadata.id).await.unwrap().unwrap();
+
+    let same_hash = v2::Token {
+        id: CardTokenId(Uuid::new_v4()),
+        card: token_card_v2().id,
+        ..first_token.token().clone()
+    };
+    assert!(matches!(
+        repo.insert(&CardTokenRecord::new(same_hash, None).unwrap())
+            .await,
+        Err(CardTokenRepoError::TokenAlreadyExists(_))
+    ));
+    let same_id = v2::Token {
+        value_hash: sha256_of(&Uuid::new_v4().to_string()),
+        card: token_card_v2().id,
+        ..second_token.token().clone()
+    };
+    assert!(matches!(
+        repo.insert(&CardTokenRecord::new(same_id.clone(), None).unwrap())
+            .await,
+        Err(CardTokenRepoError::TokenAlreadyExists(_))
+    ));
+
+    assert_eq!(
+        service.resolve(&first.value).await.unwrap(),
+        Some(first_token)
+    );
+    assert_eq!(
+        repo.get(second.metadata.id).await.unwrap(),
+        Some(second_token)
+    );
+    assert_eq!(
+        repo.get_by_value_hash(&same_id.value_hash).await.unwrap(),
+        None
+    );
+}
+
+pub async fn test_card_token_creation_rejects_invalid_card_or_expiry(deps: &Deps) {
+    let service = card_token_service(card_token_repo(deps));
+    let refusals = [
+        (stored_card_v2(Vec::new()), None),
+        (
+            v2::Card {
+                revoked_at: Some(millis_from_now(-1_000)),
+                ..token_card_v2()
+            },
+            None,
+        ),
+        (
+            v2::Card {
+                bounds: vec![v2::Bound::SelfBound],
+                ..token_card_v2()
+            },
+            None,
+        ),
+        (
+            v2::Card {
+                bounds: vec![
+                    v2::Bound::Time(millis_from_now(3_600_000)),
+                    v2::Bound::Time(millis_from_now(-1_000)),
+                ],
+                ..token_card_v2()
+            },
+            None,
+        ),
+    ];
+    let mut errors = Vec::new();
+    for (card, expires_at) in &refusals {
+        let error = service
+            .create(
+                card,
+                None,
+                CardTokenOptions {
+                    expires_at: *expires_at,
+                    ..CardTokenOptions::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        errors.push(error.to_string());
+        assert_eq!(service.list_by_card(&card.id).await.unwrap(), Vec::new());
+    }
+    assert!(matches!(
+        errors.as_slice(),
+        [a, b, c, d] if a.contains("token permission")
+            && b.contains("revoked")
+            && c.contains("self bound")
+            && d.contains("ended")
+    ));
+
+    let end = millis_from_now(3_600_000);
+    let bounded = v2::Card {
+        bounds: vec![
+            v2::Bound::Time(millis_from_now(7_200_000)),
+            v2::Bound::Time(end),
+            v2::Bound::Time(millis_from_now(10_800_000)),
+        ],
+        ..token_card_v2()
+    };
+    for expires_at in [
+        GolemTimestamp::from(end.to_millis() + 1),
+        millis_from_now(-1_000),
+        GolemTimestamp::from_str("1969-12-31T23:59:59Z").unwrap(),
+    ] {
+        assert!(matches!(
+            service
+                .create(
+                    &bounded,
+                    None,
+                    CardTokenOptions {
+                        expires_at: Some(expires_at),
+                        ..CardTokenOptions::default()
+                    },
+                )
+                .await,
+            Err(CardTokenError::InvalidExpiry)
+        ));
+    }
+    assert_eq!(service.list_by_card(&bounded.id).await.unwrap(), Vec::new());
+
+    let unbounded = token_card_v2();
+    assert!(matches!(
+        service
+            .create(
+                &unbounded,
+                None,
+                CardTokenOptions {
+                    expires_at: Some(GolemTimestamp::from_str("9999-12-31T00:00:00Z").unwrap()),
+                    ..CardTokenOptions::default()
+                },
+            )
+            .await,
+        Err(CardTokenError::InvalidExpiry)
+    ));
+    assert_eq!(
+        service.list_by_card(&unbounded.id).await.unwrap(),
+        Vec::new()
+    );
+
+    let at_end = service
+        .create(
+            &bounded,
+            None,
+            CardTokenOptions {
+                expires_at: Some(end),
+                ..CardTokenOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+    let without_expiry = service
+        .create(&bounded, None, CardTokenOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(at_end.metadata.expires_at, Some(end));
+    assert_eq!(without_expiry.metadata.expires_at, None);
+    assert_eq!(service.list_by_card(&bounded.id).await.unwrap().len(), 2);
+}
+
+pub async fn test_card_token_revoke_preserves_card_and_first_time(deps: &Deps) {
+    let repo = card_token_repo(deps);
+    let service = card_token_service(repo.clone());
+    let (store, _) = card_store_v2(deps);
+    let card = token_card_v2();
+    store.store(card.clone()).await.unwrap();
+    let first = service
+        .create(&card, None, CardTokenOptions::default())
+        .await
+        .unwrap();
+    let second = service
+        .create(&card, None, CardTokenOptions::default())
+        .await
+        .unwrap();
+
+    assert!(service.revoke(first.metadata.id).await.unwrap());
+    let revoked_at = repo
+        .get(first.metadata.id)
+        .await
+        .unwrap()
+        .unwrap()
+        .token()
+        .revoked_at;
+    assert!(revoked_at.is_some());
+
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    assert!(!service.revoke(first.metadata.id).await.unwrap());
+    assert!(
+        !repo
+            .revoke(first.metadata.id, &SqlDateTime::now())
+            .await
+            .unwrap()
+    );
+    assert!(!service.revoke(CardTokenId(Uuid::new_v4())).await.unwrap());
+
+    let resolved = service.resolve(&first.value).await.unwrap().unwrap();
+    assert_eq!(resolved.token().revoked_at, revoked_at);
+    assert_eq!(
+        repo.get(second.metadata.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .token()
+            .revoked_at,
+        None
+    );
+    assert_eq!(service.list_by_card(&card.id).await.unwrap().len(), 2);
+    assert_eq!(store.get(&card.id).await.unwrap(), Some(card.clone()));
+    assert!(!store.is_revoked(&card).await.unwrap());
+}
+
+pub async fn test_card_token_recovery_failure_prevents_revoke(deps: &Deps) {
+    let repo = card_token_repo(deps);
+    let recovery = Arc::new(FakeCardTokenRecoveryLog {
+        repo: repo.clone(),
+        fail: AtomicBool::new(true),
+        records: std::sync::Mutex::new(Vec::new()),
+    });
+    let service = CardTokenService::new(repo.clone(), recovery.clone());
+    let created = service
+        .create(&token_card_v2(), None, CardTokenOptions::default())
+        .await
+        .unwrap();
+    let id = created.metadata.id;
+
+    assert!(matches!(
+        service.revoke(id).await,
+        Err(CardTokenError::RecoveryRecord(_))
+    ));
+    assert_eq!(
+        service
+            .resolve(&created.value)
+            .await
+            .unwrap()
+            .unwrap()
+            .token()
+            .revoked_at,
+        None
+    );
+
+    recovery.fail.store(false, Ordering::SeqCst);
+    assert!(service.revoke(id).await.unwrap());
+    let records = recovery.records.lock().unwrap().clone();
+    assert_eq!(records.len(), 2);
+    assert!(
+        records
+            .iter()
+            .all(|(record_id, _, live)| *record_id == id && *live)
+    );
+    assert_eq!(
+        repo.get(id).await.unwrap().unwrap().token().revoked_at,
+        Some(records[1].1)
+    );
+
+    assert!(!service.revoke(id).await.unwrap());
+    assert_eq!(recovery.records.lock().unwrap().len(), 2);
+}
+
+pub async fn test_card_token_keeps_typed_card_ids(deps: &Deps) {
+    let service = card_token_service(card_token_repo(deps));
+    let issuer = GolemIssuer::generate();
+    let (agent_id, fingerprint) = agent_v2();
+    let invocation = invocation_v2();
+    let confined = v2::Card {
+        ancestors: vec![v2::CardId::Stored(Uuid::new_v4())],
+        bounds: vec![v2::Bound::Invocation(invocation.clone())],
+        confinement: Some(invocation),
+        ..token_card_v2()
+    };
+    let initial = v2::CardId::Initial {
+        holder: tool_pair(&issuer),
+        declared_by: v2::TypeOrTool::Tool {
+            environment_id: EnvironmentId(Uuid::new_v4()),
+            tool_name: ToolName::try_from("pdf").unwrap(),
+        },
+    };
+    let narrowing = v2::CardId::Narrowing {
+        agent_id,
+        fingerprint,
+        entry: OplogIndex::from_u64(9),
+    };
+    for card in [
+        confined,
+        v2::Card {
+            id: initial,
+            ..token_card_v2()
+        },
+        v2::Card {
+            id: narrowing,
+            ..token_card_v2()
+        },
+    ] {
+        let card_id = card.id.clone();
+        let created = service
+            .create(&card, None, CardTokenOptions::default())
+            .await
+            .unwrap();
+        let resolved = service.resolve(&created.value).await.unwrap().unwrap();
+        assert_eq!(resolved.token().card, card_id);
+        assert_eq!(resolved.lent_child(), None);
+        assert!(card_token_lent_child_is_null(deps, created.metadata.id).await);
+        assert_eq!(
+            service.list_by_card(&card_id).await.unwrap(),
+            vec![created.metadata]
+        );
+    }
+}
+
+pub async fn test_card_token_accepts_initial_cards_of_any_size(deps: &Deps) {
+    let service = card_token_service(card_token_repo(deps));
+    // Random text, so that no backend can compress it below its index entry limit.
+    let long = |prefix: &str| {
+        let mut text = prefix.to_string();
+        for _ in 0..250 {
+            text.push_str(&Uuid::new_v4().to_string());
+        }
+        text
+    };
+    let holder = Pair::new(long("https://login."), long(""));
+    let neighbour = Pair::new(holder.issuer.clone(), format!("{}-", holder.subject));
+    let declared_by = v2::TypeOrTool::Tool {
+        environment_id: EnvironmentId(Uuid::new_v4()),
+        tool_name: ToolName::try_from("pdf").unwrap(),
+    };
+    let initial = v2::CardId::Initial {
+        holder: holder.clone(),
+        declared_by: declared_by.clone(),
+    };
+    let other_initial = v2::CardId::Initial {
+        holder: neighbour,
+        declared_by,
+    };
+    let card = v2::Card {
+        id: initial.clone(),
+        ..token_card_v2()
+    };
+    let created = service
+        .create(&card, None, CardTokenOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        service
+            .resolve(&created.value)
+            .await
+            .unwrap()
+            .unwrap()
+            .token()
+            .card,
+        initial
+    );
+    assert_eq!(
+        service.list_by_card(&initial).await.unwrap(),
+        vec![created.metadata]
+    );
+    assert_eq!(
+        service.list_by_card(&other_initial).await.unwrap(),
+        Vec::new()
+    );
+}
+
+pub async fn test_card_token_lent_child_copy_and_ancestors(deps: &Deps) {
+    let repo = card_token_repo(deps);
+    let service = card_token_service(repo.clone());
+    let (store, _) = card_store_v2(deps);
+    let root = token_card_v2();
+    let lender = v2::Card {
+        token_permission: true,
+        ..derived_card_v2(&[&root])
+    };
+    store.store(root.clone()).await.unwrap();
+    store.store(lender.clone()).await.unwrap();
+    let invocation = invocation_v2();
+    let derived = root
+        .derive(
+            v2::Derivation {
+                grants: root.grants.clone(),
+                expires_in: Some(std::time::Duration::from_secs(3_600)),
+                ..v2::Derivation::default()
+            },
+            v2::CardId::Stored(Uuid::new_v4()),
+            "2030-01-02T02:04:05.006789Z".parse().unwrap(),
+            &NoDirectory,
+        )
+        .unwrap();
+    let mut child = lent_child_v2(&lender, &invocation, 3);
+    child.bounds.extend(derived.bounds);
+    assert_eq!(child.ancestors, vec![root.id.clone(), lender.id.clone()]);
+
+    let created = service
+        .create(&child, None, CardTokenOptions::default())
+        .await
+        .unwrap();
+    let id = created.metadata.id;
+    let resolved = service.resolve(&created.value).await.unwrap().unwrap();
+    assert_eq!(resolved.token().card, child.id);
+    assert_eq!(resolved.lent_child(), Some(&child));
+    assert!(!card_token_lent_child_is_null(deps, created.metadata.id).await);
+    assert_eq!(
+        repo.get(created.metadata.id).await.unwrap(),
+        Some(resolved.clone())
+    );
+    assert_eq!(
+        service.list_by_card(&child.id).await.unwrap(),
+        vec![created.metadata]
+    );
+    assert!(matches!(
+        store.get(&child.id).await,
+        Err(CardStoreError::Store(CardStoreRepoError::NotStored(_)))
+    ));
+
+    let copy = resolved.lent_child().unwrap();
+    assert!(!store.is_revoked(copy).await.unwrap());
+    assert!(store.revoke(&root.id).await.unwrap());
+    assert!(store.is_revoked(copy).await.unwrap());
+
+    let token = resolved.token().clone();
+    let sibling = lent_child_v2(&lender, &invocation, 4);
+    let elsewhere = v2::Card {
+        confinement: Some(invocation_v2()),
+        ..child.clone()
+    };
+    let refusals = [
+        (token.clone(), None),
+        (token.clone(), Some(sibling)),
+        (token.clone(), Some(elsewhere.clone())),
+        (
+            token.clone(),
+            Some(v2::Card {
+                confinement: None,
+                ..child.clone()
+            }),
+        ),
+        (
+            token.clone(),
+            Some(v2::Card {
+                bounds: vec![v2::Bound::Invocation(invocation_v2())],
+                ..child.clone()
+            }),
+        ),
+        (
+            v2::Token {
+                card: lender.id.clone(),
+                ..token.clone()
+            },
+            Some(child.clone()),
+        ),
+    ];
+    for (token, lent_child) in refusals {
+        assert!(matches!(
+            CardTokenRecord::new(token, lent_child),
+            Err(CardTokenRepoError::InvalidLentChild(..))
+        ));
+    }
+
+    assert!(matches!(
+        service
+            .create(&elsewhere, None, CardTokenOptions::default())
+            .await,
+        Err(CardTokenError::Store(CardTokenRepoError::InvalidLentChild(
+            ..
+        )))
+    ));
+    assert_eq!(service.list_by_card(&child.id).await.unwrap().len(), 1);
+
+    let mut precise = lent_child_v2(&lender, &invocation, 5);
+    precise.bounds.push(v2::Bound::Time(
+        "2090-01-02T03:04:05.006789Z".parse().unwrap(),
+    ));
+    assert!(matches!(
+        service
+            .create(&precise, None, CardTokenOptions::default())
+            .await,
+        Err(CardTokenError::TimeBoundPrecision)
+    ));
+    assert_eq!(service.list_by_card(&precise.id).await.unwrap(), Vec::new());
+    assert!(matches!(
+        CardTokenRecord::new(
+            v2::Token {
+                card: precise.id.clone(),
+                ..token.clone()
+            },
+            Some(precise.clone()),
+        ),
+        Err(CardTokenRepoError::InvalidLentChild(..))
+    ));
+
+    clear_card_token_lent_child(deps, id).await;
+    assert!(repo.get(id).await.is_err());
+    assert!(service.resolve(&created.value).await.is_err());
+}
+
+pub async fn test_card_token_final_outcome_ends_only_child_tokens(deps: &Deps) {
+    let repo = card_token_repo(deps);
+    let recovery = Arc::new(FakeCardTokenRecoveryLog {
+        repo: repo.clone(),
+        fail: AtomicBool::new(true),
+        records: std::sync::Mutex::new(Vec::new()),
+    });
+    let service = CardTokenService::new(repo.clone(), recovery.clone());
+    let lender = token_card_v2();
+    let child = lent_child_v2(&lender, &invocation_v2(), 0);
+    let other = lent_child_v2(&lender, &invocation_v2(), 0);
+    let mut tokens = Vec::new();
+    for card in [&child, &child, &child, &other] {
+        tokens.push(
+            service
+                .create(card, None, CardTokenOptions::default())
+                .await
+                .unwrap()
+                .metadata
+                .id,
+        );
+    }
+    let revoked_at = |id| {
+        let repo = repo.clone();
+        async move { repo.get(id).await.unwrap().unwrap().token().revoked_at }
+    };
+    let at = GolemTimestamp::from_str("2026-01-02T03:04:05.006007008Z").unwrap();
+    let stored_at = GolemTimestamp::from_str("2026-01-02T03:04:05.006Z").unwrap();
+
+    assert!(matches!(
+        service.end_lent_child(&lender.id, at).await,
+        Err(CardTokenError::NotLentChild)
+    ));
+    for unstorable in ["1969-12-31T23:59:59Z", "9999-12-31T00:00:00Z"] {
+        assert!(matches!(
+            service
+                .end_lent_child(&child.id, GolemTimestamp::from_str(unstorable).unwrap())
+                .await,
+            Err(CardTokenError::InvalidRevocationTime)
+        ));
+    }
+    assert!(recovery.records.lock().unwrap().is_empty());
+    assert!(matches!(
+        service.end_lent_child(&child.id, at).await,
+        Err(CardTokenError::RecoveryRecord(_))
+    ));
+    for id in &tokens {
+        assert_eq!(revoked_at(*id).await, None);
+    }
+
+    recovery.fail.store(false, Ordering::SeqCst);
+    assert!(service.revoke(tokens[1]).await.unwrap());
+    let first_revocation = revoked_at(tokens[1]).await;
+    assert!(first_revocation.is_some_and(|first| first != stored_at));
+
+    assert_eq!(service.end_lent_child(&child.id, at).await.unwrap(), 2);
+    assert_eq!(revoked_at(tokens[0]).await, Some(stored_at));
+    assert_eq!(revoked_at(tokens[1]).await, first_revocation);
+    assert_eq!(revoked_at(tokens[2]).await, Some(stored_at));
+    assert_eq!(revoked_at(tokens[3]).await, None);
+
+    let records = recovery.records.lock().unwrap().len();
+    assert_eq!(service.end_lent_child(&child.id, at).await.unwrap(), 0);
+    assert_eq!(service.end_lent_child(&other.id, at).await.unwrap(), 1);
+    assert_eq!(revoked_at(tokens[3]).await, Some(stored_at));
+    let recorded = recovery.records.lock().unwrap().clone();
+    assert_eq!(recorded.len(), records + 1);
+    assert!(
+        recorded
+            .iter()
+            .filter(|(id, _, _)| *id != tokens[1])
+            .all(|(_, time, live)| *time == stored_at && *live)
+    );
 }

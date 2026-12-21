@@ -41,7 +41,7 @@ use crate::log::{
     log_failed_to, log_warn, log_warn_action, logln, message_for_output, try_print_bytes,
 };
 use crate::model::agent::action_result::{
-    AgentDeleteView, AgentFileContentsResult, AgentInterruptResult, AgentProcessorToggleResult,
+    AgentDeleteView, AgentFileContentsResult, AgentFileSource, AgentProcessorToggleResult,
     AgentResumeResult, AgentRevertResult, AgentSimulateCrashResult,
 };
 use crate::model::agent::files::{AgentFilesView, FileNodeView};
@@ -49,6 +49,7 @@ use crate::model::agent::oplog::{AgentOplogEntryView, AgentOplogPageView};
 use crate::model::agent::oplog_html::{
     OplogViewerDocument, OplogViewerMode, render_oplog_viewer_html,
 };
+use crate::model::agent::recorded_output::{AgentLogEntryView, AgentLogPageView, AgentLogText};
 use crate::model::agent::{
     AgentAddress, AgentCreateView, AgentGetView, AgentListCursor, AgentUpsertView,
     agent_id_display, format_agent_id_match, format_timestamp,
@@ -60,9 +61,15 @@ use crate::model::help::{
     ParameterErrorTableView,
 };
 use crate::model::invoke_result_view::InvokeResultView;
+use crate::model::oplog_diff::AgentDiffView;
 use crate::model::text_format::{log_fuzzy_match, log_text_view};
+use crate::model::timeline::AgentTimelineView;
+use crate::oplog_diff::{DiffAlignment, DiffCursor, DiffOperand};
+use crate::oplog_export::graph::{DEFAULT_MAX_AGENTS, FollowOptions};
 use anyhow::{anyhow, bail};
 use colored::Colorize;
+use golem_client::model::AgentFilesSourceKind;
+use golem_common::model::filesystem::FileReadSource;
 use golem_common::model::invocation_session_public::PublicErrorCode;
 use jiff::Timestamp as JiffTimestamp;
 
@@ -249,7 +256,17 @@ impl AgentCommandHandler {
                     agent_type_name,
                     stream_args,
                 } => self.cmd_repl_stream(agent_type_name, stream_args).await,
-                AgentSubcommand::Interrupt { agent_id } => self.cmd_interrupt(agent_id).await,
+                AgentSubcommand::Log {
+                    agent_id,
+                    page,
+                    cursor,
+                } => {
+                    if page {
+                        self.cmd_log_page(agent_id, cursor).await
+                    } else {
+                        self.cmd_log(agent_id).await
+                    }
+                }
                 AgentSubcommand::Update {
                     agent_id,
                     mode,
@@ -304,6 +321,18 @@ impl AgentCommandHandler {
                         .await
                     }
                 }
+                AgentSubcommand::Timeline { agent_id, cursor } => {
+                    self.cmd_timeline(agent_id, cursor).await
+                }
+                AgentSubcommand::Diff {
+                    a,
+                    b,
+                    align,
+                    cursor,
+                } => {
+                    self.cmd_diff(a, b, align, cursor.map(|cursor| *cursor))
+                        .await
+                }
                 AgentSubcommand::Revert {
                     agent_id,
                     last_oplog_index,
@@ -312,12 +341,17 @@ impl AgentCommandHandler {
                     self.cmd_revert(agent_id, last_oplog_index, number_of_invocations)
                         .await
                 }
-                AgentSubcommand::Files { agent_id, path } => self.cmd_files(agent_id, path).await,
+                AgentSubcommand::Files {
+                    agent_id,
+                    path,
+                    latest,
+                } => self.cmd_files(agent_id, path, latest).await,
                 AgentSubcommand::FileContents {
                     agent_id,
                     path,
                     output,
-                } => self.cmd_file_contents(agent_id, path, output).await,
+                    latest,
+                } => self.cmd_file_contents(agent_id, path, output, latest).await,
                 AgentSubcommand::ActivateProcessor {
                     agent_id,
                     processor_name,
@@ -925,13 +959,30 @@ impl AgentCommandHandler {
         let agent_id_match = self.match_agent_id(agent_id.agent_id).await?;
         let agent_id = self.agent_id_of(&agent_id_match).await?;
 
+        if !self
+            .ctx
+            .interactive_handler()
+            .confirm_simulate_crash(&agent_id_match.display_name())?
+        {
+            bail!(NonSuccessfulExit);
+        }
+
         log_action(
             "Simulating crash",
             format!("for agent {}", format_agent_id_match(&agent_id_match)),
         );
 
-        self.interrupt_agent(&agent_id_match, &agent_id, true)
-            .await?;
+        self.ctx
+            .golem_clients()
+            .await?
+            .worker
+            .simulate_crash(
+                &agent_id_match.environment.environment_id.0,
+                &agent_id.0,
+                None,
+            )
+            .await
+            .map_service_error()?;
 
         log_action(
             "Simulated crash",
@@ -959,17 +1010,17 @@ impl AgentCommandHandler {
         export: OplogExportArgs,
     ) -> anyhow::Result<()> {
         self.ctx.silence_app_context_init().await;
-        let lookup_error = |error| {
-            if export.obfuscate {
-                oplog_export::read_failed(error)
+        // `--follow-rpc` without `--obfuscate` gives the raw graph export.
+        let export_path = export.obfuscate || export.follow_rpc.is_some();
+        let lookup_error = |error: anyhow::Error| {
+            if export_path {
+                oplog_export::read_failed(error).into()
             } else {
                 error
             }
         };
         let (agent_id_match, component, agent_id) = {
-            let _log_output = export
-                .obfuscate
-                .then(|| LogOutput::new(LogOutputTarget::TracingDebug));
+            let _log_output = export_path.then(|| LogOutput::new(LogOutputTarget::TracingDebug));
             let agent_id_match = self
                 .match_agent_id(agent_id.agent_id)
                 .await
@@ -982,8 +1033,22 @@ impl AgentCommandHandler {
         };
 
         let batch_size = self.ctx.http_batch_size();
-        if export.obfuscate {
+        if export_path {
             let options = oplog_export::export_options(&export, from, query, batch_size);
+            if let Some(depth) = export.follow_rpc {
+                return oplog_export::cmd_oplog_graph_export(
+                    self.ctx.clone(),
+                    agent_id_match.environment.environment_id,
+                    agent_id,
+                    options,
+                    FollowOptions {
+                        depth,
+                        max_agents: export.max_agents.unwrap_or(DEFAULT_MAX_AGENTS),
+                    },
+                    export.obfuscate,
+                )
+                .await;
+            }
             if viewer.serve {
                 return oplog_serve::serve_oplog_export_viewer(
                     self.ctx.clone(),
@@ -1192,6 +1257,207 @@ impl AgentCommandHandler {
             entries,
             cursor: page.next.map(|cursor| cursor.to_string()),
         })
+    }
+
+    /// The environment, ID and display name of the agent whose recorded output a command reads.
+    /// The read needs only the view of the agent, so an agent ID, bare or with its type, is used
+    /// as `agent get` uses it, without the match that lists the agents of the type. The type of a
+    /// typed ID is checked against the agent's metadata, which the view of the agent shows.
+    async fn log_target(
+        &self,
+        agent_id: RawAgentId,
+    ) -> anyhow::Result<(EnvironmentId, AgentId, String)> {
+        let (environment, address) = self.resolve_agent_address(agent_id).await?;
+        if let Some((type_name, agent_id)) = parse_agent_id_address(&address) {
+            let type_name = match type_name {
+                None => None,
+                Some(name) => {
+                    let metadata = self
+                        .ctx
+                        .golem_clients()
+                        .await?
+                        .worker
+                        .get_worker_metadata(&environment.environment_id.0, &agent_id.0, None)
+                        .await
+                        .map_service_error()?;
+                    if metadata
+                        .agent_type_name
+                        .as_ref()
+                        .is_none_or(|actual| actual.0 != name)
+                    {
+                        bail!("Agent ID {agent_id} does not belong to the specified agent type");
+                    }
+                    metadata.agent_type_name
+                }
+            };
+            return Ok((
+                environment.environment_id,
+                agent_id,
+                agent_id_display(type_name.as_ref(), &agent_id),
+            ));
+        }
+        let matched = self
+            .match_agent_id_in_environment(environment, address)
+            .await?;
+        Ok((
+            matched.environment.environment_id,
+            self.agent_id_of(&matched).await?,
+            matched.display_name(),
+        ))
+    }
+
+    /// The agent's recorded output, page by page, as one `agent.log` document per entry.
+    async fn cmd_log(&self, agent_id: AgentIdArgs) -> anyhow::Result<()> {
+        self.ctx.silence_app_context_init().await;
+        let (environment_id, agent_id, agent_name) = self.log_target(agent_id.agent_id).await?;
+
+        let structured = self.ctx.format().is_structured();
+        let mut text = AgentLogText::new(Some(agent_name));
+        let mut cursor = Option::<OplogCursor>::None;
+        let mut end = None;
+        let mut had_entries = false;
+        loop {
+            let page = async {
+                anyhow::Ok(
+                    self.ctx
+                        .golem_clients()
+                        .await?
+                        .worker
+                        .get_agent_log(
+                            &environment_id.0,
+                            &agent_id.0,
+                            self.ctx.http_batch_size(),
+                            cursor.as_ref(),
+                            None,
+                        )
+                        .await
+                        .map_service_error()?,
+                )
+            }
+            .await;
+            let page = match page {
+                Ok(page) => page,
+                Err(error) => {
+                    // The lines that the earlier pages left open are output that was read, so
+                    // they show before the error.
+                    if !structured {
+                        text.finish();
+                    }
+                    return Err(error);
+                }
+            };
+            let end = *end.get_or_insert(page.last_index);
+            let (entries, next) = AgentLogEntryView::page_up_to(page.entries, page.next, end);
+            for entry in entries {
+                had_entries = true;
+                if structured {
+                    self.ctx.log_handler().log_output(entry)?;
+                } else {
+                    text.print(&entry);
+                }
+            }
+            match next {
+                Some(next) => cursor = Some(next),
+                None => break,
+            }
+        }
+
+        if !structured {
+            text.finish();
+            if !had_entries {
+                log_warn("The agent has no recorded output.")
+            }
+        }
+
+        Ok(())
+    }
+
+    /// One server page of the agent's recorded output, as one `agent.log-page` document.
+    async fn cmd_log_page(
+        &self,
+        agent_id: AgentIdArgs,
+        cursor: Option<OplogCursor>,
+    ) -> anyhow::Result<()> {
+        self.ctx.silence_app_context_init().await;
+        let (environment_id, agent_id, agent_name) = self.log_target(agent_id.agent_id).await?;
+
+        let page = self
+            .ctx
+            .golem_clients()
+            .await?
+            .worker
+            .get_agent_log(
+                &environment_id.0,
+                &agent_id.0,
+                self.ctx.http_batch_size(),
+                cursor.as_ref(),
+                None,
+            )
+            .await
+            .map_service_error()?;
+
+        self.ctx.log_handler().log_output(AgentLogPageView {
+            entries: page
+                .entries
+                .into_iter()
+                .map(AgentLogEntryView::from_page_entry)
+                .collect(),
+            cursor: page.next.map(|cursor| cursor.to_string()),
+            agent_name: Some(agent_name),
+        })
+    }
+
+    async fn cmd_timeline(
+        &self,
+        agent_id: AgentIdArgs,
+        cursor: Option<crate::timeline::TimelineCursor>,
+    ) -> anyhow::Result<()> {
+        self.ctx.silence_app_context_init().await;
+        let agent_id_match = self.match_agent_id(agent_id.agent_id).await?;
+        let agent_id = self.agent_id_of(&agent_id_match).await?;
+        let page = crate::timeline::read_timeline_page(
+            &self.ctx.golem_clients().await?.worker,
+            &agent_id_match.environment.environment_id,
+            &agent_id,
+            None,
+            cursor.as_ref(),
+            self.ctx.http_batch_size(),
+        )
+        .await?;
+        self.ctx
+            .log_handler()
+            .log_output(AgentTimelineView(page.into()))
+    }
+
+    async fn cmd_diff(
+        &self,
+        a: RawAgentId,
+        b: RawAgentId,
+        align: DiffAlignment,
+        cursor: Option<DiffCursor>,
+    ) -> anyhow::Result<()> {
+        self.ctx.silence_app_context_init().await;
+        let mut operands = Vec::new();
+        for agent_id in [a, b] {
+            let agent_id_match = self.match_agent_id(agent_id).await?;
+            operands.push(DiffOperand {
+                environment_id: agent_id_match.environment.environment_id,
+                agent_id: self.agent_id_of(&agent_id_match).await?,
+                invocation: None,
+            });
+        }
+        let page = crate::oplog_diff::read_diff_page(
+            &self.ctx.golem_clients().await?.worker,
+            &operands[0],
+            &operands[1],
+            align,
+            cursor.as_ref(),
+            self.ctx.http_batch_size(),
+        )
+        .await?;
+        self.ctx
+            .log_handler()
+            .log_output(AgentDiffView(page.into()))
     }
 
     async fn cmd_revert(
@@ -1507,7 +1773,12 @@ impl AgentCommandHandler {
                         &name.0,
                         Some(&agent_type.implemented_by.component_name),
                         &WorkersMetadataRequest {
-                            filter: Some(AgentFilter::new_id(FilterComparator::Equal, agent_id)),
+                            // Without a mode, the executor scans only durable agents; an
+                            // ephemeral agent has no key, so its ID is its only address.
+                            filter: Some(
+                                AgentFilter::new_id(FilterComparator::Equal, agent_id)
+                                    .and(all_modes_filter()),
+                            ),
                             cursor,
                             count: Some(self.ctx.http_batch_size()),
                             precise: Some(false),
@@ -1920,47 +2191,6 @@ impl AgentCommandHandler {
         Ok(AgentsMetadataResponseView { agents, cursor })
     }
 
-    async fn cmd_interrupt(&self, agent_id: AgentIdArgs) -> anyhow::Result<()> {
-        self.ctx.silence_app_context_init().await;
-        let agent_id_match = self.match_agent_id(agent_id.agent_id).await?;
-        let (component, agent_id) = self.component_by_agent_id_match(&agent_id_match).await?;
-
-        if component
-            .metadata
-            .agent_types
-            .iter()
-            .map(|agent_type| &agent_type.declaration)
-            .find(|agent_type| agent_type.type_name == agent_id_match.agent_type_name)
-            .is_some_and(|agent_type| agent_type.mode == AgentMode::Ephemeral)
-            && !self
-                .ctx
-                .interactive_handler()
-                .confirm_interrupt_ephemeral_agent()?
-        {
-            bail!(NonSuccessfulExit);
-        }
-
-        log_action(
-            "Interrupting",
-            format!("agent {}", format_agent_id_match(&agent_id_match)),
-        );
-
-        self.interrupt_agent(&agent_id_match, &agent_id, false)
-            .await?;
-
-        log_action(
-            "Interrupted",
-            format!("agent {}", format_agent_id_match(&agent_id_match)),
-        );
-
-        self.ctx.log_handler().log_output(AgentInterruptResult {
-            interrupted: true,
-            agent_id,
-        })?;
-
-        Ok(())
-    }
-
     async fn cmd_resume(&self, agent_id: AgentIdArgs) -> anyhow::Result<()> {
         self.ctx.silence_app_context_init().await;
         let agent_id_match = self.match_agent_id(agent_id.agent_id).await?;
@@ -2142,6 +2372,14 @@ impl AgentCommandHandler {
         let agent_id_match = self.match_agent_id(agent_id.agent_id).await?;
         let agent_id = self.agent_id_of(&agent_id_match).await?;
 
+        if !self
+            .ctx
+            .interactive_handler()
+            .confirm_delete_agent(&agent_id_match.display_name())?
+        {
+            bail!(NonSuccessfulExit);
+        }
+
         log_warn_action(
             "Deleting",
             format!("agent {}", format_agent_id_match(&agent_id_match)),
@@ -2158,7 +2396,12 @@ impl AgentCommandHandler {
         Ok(())
     }
 
-    async fn cmd_files(&self, agent_id: AgentIdArgs, path: String) -> anyhow::Result<()> {
+    async fn cmd_files(
+        &self,
+        agent_id: AgentIdArgs,
+        path: String,
+        latest: bool,
+    ) -> anyhow::Result<()> {
         self.ctx.silence_app_context_init().await;
         let agent_id_match = self.match_agent_id(agent_id.agent_id).await?;
         let agent_id = self.agent_id_of(&agent_id_match).await?;
@@ -2180,6 +2423,7 @@ impl AgentCommandHandler {
                 &agent_id.0,
                 &path,
                 None,
+                Some(latest),
             )
             .await
             .map_service_error()
@@ -2198,8 +2442,22 @@ impl AgentCommandHandler {
             }
         };
 
+        let source = match (nodes.source.kind, nodes.source.oplog_index) {
+            (AgentFilesSourceKind::Live, None) => FileReadSource::Live,
+            (AgentFilesSourceKind::Snapshot, Some(index)) => FileReadSource::Snapshot {
+                index: OplogIndex::from_u64(index),
+            },
+            _ => bail!("Invalid source of the listed files"),
+        };
+        log_action(
+            "Listed files",
+            format!("from the {}", source.to_string().log_color_highlight()),
+        );
+        let source = AgentFileSource::from(source);
+
         // Convert nodes to AgentFilesView with human-readable timestamps
         let view = AgentFilesView {
+            source,
             nodes: nodes
                 .nodes
                 .into_iter()
@@ -2236,12 +2494,13 @@ impl AgentCommandHandler {
         agent_id: AgentIdArgs,
         path: String,
         output: Option<String>,
+        latest: bool,
     ) -> anyhow::Result<()> {
         let stream_to_stdout = output.as_deref() == Some("-");
         // Keep progress and errors separate from the raw byte stream so this
         // mode is safe to pipe into another process or redirect to a file.
         let _stderr_logs = stream_to_stdout.then(|| LogOutput::new(LogOutputTarget::Stderr));
-        self.cmd_file_contents_inner(agent_id, path, output, stream_to_stdout)
+        self.cmd_file_contents_inner(agent_id, path, output, latest, stream_to_stdout)
             .await
     }
 
@@ -2250,11 +2509,17 @@ impl AgentCommandHandler {
         agent_id: AgentIdArgs,
         path: String,
         output: Option<String>,
+        latest: bool,
         stream_to_stdout: bool,
     ) -> anyhow::Result<()> {
         self.ctx.silence_app_context_init().await;
         let agent_id_match = self.match_agent_id(agent_id.agent_id).await?;
         let agent_id = self.agent_id_of(&agent_id_match).await?;
+
+        let output_path = match output {
+            Some(ref output) => output.clone(),
+            None => default_file_output_name(&path)?,
+        };
 
         log_action(
             "Downloading file",
@@ -2266,13 +2531,14 @@ impl AgentCommandHandler {
         );
 
         let clients = self.ctx.golem_clients().await?;
-        let file_contents = match clients
+        let (file_contents, headers) = match clients
             .worker
             .get_file_content(
                 &agent_id_match.environment.environment_id.0,
                 &agent_id.0,
                 &path,
                 None,
+                Some(latest),
             )
             .await
             .map_service_error()
@@ -2290,15 +2556,17 @@ impl AgentCommandHandler {
                 return Err(e.into());
             }
         };
-
-        let output_path = if let Some(ref output) = output {
-            output.clone()
-        } else {
-            std::path::Path::new(&path)
-                .file_name()
-                .map(|f| f.to_string_lossy().to_string())
-                .unwrap_or_else(|| "output.bin".to_string())
-        };
+        let header = |name| headers.get(name).and_then(|value| value.to_str().ok());
+        let source = FileReadSource::from_header_values(
+            header(FileReadSource::SOURCE_HEADER),
+            header(FileReadSource::SNAPSHOT_INDEX_HEADER),
+        )
+        .map_err(|error| anyhow!(error))?;
+        log_action(
+            "Downloaded file",
+            format!("from the {}", source.to_string().log_color_highlight()),
+        );
+        let source = AgentFileSource::from(source);
 
         if stream_to_stdout {
             try_print_bytes(&file_contents)?;
@@ -2319,6 +2587,7 @@ impl AgentCommandHandler {
                     path,
                     output_path: output_path.into(),
                     bytes: 0,
+                    source,
                 })?;
                 return Ok(());
             }
@@ -2336,6 +2605,7 @@ impl AgentCommandHandler {
                     path,
                     output_path: output_path.into(),
                     bytes: file_contents.len(),
+                    source,
                 })?;
                 Ok(())
             }
@@ -3293,6 +3563,20 @@ fn component_agent_types(
         .collect()
 }
 
+/// The local name that `agent file-contents` saves the file at the escaped `path` under when no
+/// `--output` is given: the escaped text after the last `/`, on every OS, or `output.bin` when
+/// `path` has no file name. A name that holds a path separator of the local OS, such as a
+/// backslash on Windows, cannot be one local file of that name, so it needs `--output`.
+fn default_file_output_name(path: &str) -> anyhow::Result<String> {
+    match path.rsplit('/').next().unwrap_or_default() {
+        "" | "." | ".." => Ok("output.bin".to_string()),
+        name if name.contains(std::path::is_separator) => Err(anyhow!(
+            "The file name {name} holds a path separator of this system, so it cannot be a local file name; choose the local file with --output"
+        )),
+        name => Ok(name.to_string()),
+    }
+}
+
 /// Reads an ID address: a bare agent UUID, or `Type[<uuid>]`. Any other text is a key.
 fn parse_agent_id_address(text: &str) -> Option<(Option<String>, AgentId)> {
     if let Ok(uuid) = Uuid::parse_str(text) {
@@ -3396,29 +3680,6 @@ impl AgentCommandHandler {
         error.context(format!(
             "The previous invocation failed and the agent cannot accept new invocations.\n\nTo discard the failed invocation and restore the preceding agent state, run:\n\n  {command}\n\nThis permanently removes the failed invocation and any later recorded agent state.\nExternal side effects already performed by that invocation may not be undone.\n\nThe error of the server"
         ))
-    }
-
-    async fn interrupt_agent(
-        &self,
-        agent_id_match: &AgentIdMatch,
-        agent_id: &AgentId,
-        recover_immediately: bool,
-    ) -> anyhow::Result<()> {
-        let clients = self.ctx.golem_clients().await?;
-
-        clients
-            .worker
-            .interrupt_worker(
-                &agent_id_match.environment.environment_id.0,
-                &agent_id.0,
-                Some(recover_immediately),
-                None,
-            )
-            .await
-            .map(|_| ())
-            .map_service_error()?;
-
-        Ok(())
     }
 
     async fn match_agent_id_in_environment(
@@ -4267,8 +4528,8 @@ fn validate_ordinary_agent_type(agent_type: &AgentTypeSchema) -> anyhow::Result<
 mod tests {
     use super::{
         AgentListCursor, AgentListMode, AgentUpdateMode, PageScanGrant, PageScanRequest,
-        ScanCursor, apply_list_mode_filter, is_selected_update_attempt, parse_agent_id_address,
-        parse_agent_key, parse_method_argument_schema_value,
+        ScanCursor, apply_list_mode_filter, default_file_output_name, is_selected_update_attempt,
+        parse_agent_id_address, parse_agent_key, parse_method_argument_schema_value,
         parse_method_parameters_with_error_table, pending_update_progress, read_page,
         redeploy_parameters, render_revert_command, split_agent_id, validate_ordinary_agent_type,
     };
@@ -4343,6 +4604,34 @@ mod tests {
             };
             cursor = Some(AgentListCursor::decode(&next).unwrap());
             assert!(pages.len() < 100, "the pages do not end");
+        }
+    }
+
+    #[test]
+    fn a_file_download_saves_under_the_escaped_text_after_the_last_slash() {
+        assert_eq!(
+            default_file_output_name("/data/state.json").unwrap(),
+            "state.json"
+        );
+        for path in ["/", "", "/logs/.", "/logs/.."] {
+            assert_eq!(
+                default_file_output_name(path).unwrap(),
+                "output.bin",
+                "{path}"
+            );
+        }
+        // A backslash is file name text on Linux and macOS, but a path separator on Windows,
+        // where `..\\x` would name a file outside the current directory.
+        for (path, name) in [
+            ("/logs/a\\*b.log", "a\\*b.log"),
+            ("/logs/two\\nlines.log", "two\\nlines.log"),
+            ("/logs/..\\\\x", "..\\\\x"),
+        ] {
+            if cfg!(windows) {
+                assert!(default_file_output_name(path).is_err(), "{path}");
+            } else {
+                assert_eq!(default_file_output_name(path).unwrap(), name);
+            }
         }
     }
 

@@ -26,6 +26,7 @@ mod domain_registration;
 mod environment;
 mod environment_plugin_grants;
 mod http_api_deployment;
+mod oplog_entry;
 mod permission_share;
 mod plugin_registration;
 mod reports;
@@ -41,3 +42,7 @@ use golem_test_framework::config::EnvBasedTestDependencies;
 use test_r::inherit_test_dep;
 
 inherit_test_dep!(EnvBasedTestDependencies);
+inherit_test_dep!(
+    #[tagged_as("postgres")]
+    EnvBasedTestDependencies
+);

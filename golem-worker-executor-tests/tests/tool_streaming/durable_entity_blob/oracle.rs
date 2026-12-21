@@ -96,6 +96,7 @@ fn oracle_fixture() -> OplogSnapshot {
     };
     let raw = vec![
         OplogEntry::AgentInvocationStarted {
+            ancestors: Default::default(),
             timestamp,
             invocation_id: key,
             operation: Box::new(payload.request_operation()),
@@ -135,7 +136,9 @@ fn oracle_fixture() -> OplogSnapshot {
     ];
     let entries = vec![
         PublicOplogEntry::AgentInvocationStarted(AgentInvocationStartedParams {
+            ancestors: Default::default(),
             timestamp,
+            invocation_id: key,
             invocation: PublicAgentInvocation::AgentInitialization(AgentInitializationParameters {
                 invocation_id: key,
                 constructor_parameters: input,

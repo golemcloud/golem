@@ -663,12 +663,29 @@ fn generate(yaml_path: PathBuf, out_dir: OsString) {
                 "golem_common::model::oplog::PublicOplogEntryWithIndex",
             ),
             (
+                "PublicOplogEntryRead",
+                "golem_common::model::oplog::PublicOplogEntryRead",
+            ),
+            (
+                "OplogRevisionScan",
+                "golem_common::model::oplog::OplogRevisionScan",
+            ),
+            (
                 "PublicOplogPageEntry",
                 "golem_common::model::oplog::PublicOplogPageEntry",
             ),
             (
                 "OmittedOplogEntry",
                 "golem_common::model::oplog::OmittedOplogEntry",
+            ),
+            (
+                "AgentLogPageEntry",
+                "golem_common::model::oplog::AgentLogPageEntry",
+            ),
+            ("AgentLogLine", "golem_common::model::oplog::AgentLogLine"),
+            (
+                "OmittedAgentLogLine",
+                "golem_common::model::oplog::OmittedAgentLogLine",
             ),
             // http_api_deployment
             (
@@ -730,6 +747,10 @@ fn generate(yaml_path: PathBuf, out_dir: OsString) {
             (
                 "AgentConfigDeclarationSchema",
                 "golem_common::schema::agent::AgentConfigDeclarationSchema",
+            ),
+            (
+                "OplogProcessorConfigDeclaration",
+                "golem_common::model::component_metadata::OplogProcessorConfigDeclaration",
             ),
             ("InputSchema", "golem_common::schema::InputSchema"),
             ("OutputSchema", "golem_common::schema::OutputSchema"),

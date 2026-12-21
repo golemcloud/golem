@@ -153,6 +153,7 @@ fn body(
             })
             .collect(),
         annotations: value.annotations,
+        prompt_hint: value.prompt_hint,
         positional_plan: Vec::new(),
     }
 }
@@ -479,6 +480,7 @@ mod tests {
                                 idempotent: true,
                                 open_world: false,
                             }),
+                            prompt_hint: Some("Read the selected path".into()),
                         }),
                     },
                 ],

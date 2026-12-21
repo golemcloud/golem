@@ -76,7 +76,7 @@ impl Display for UpdateStateError {
 /// the revision.
 pub(crate) struct RevisionUpdateInputs {
     pub(crate) component_service: Arc<dyn ComponentService>,
-    pub(crate) component_id: ComponentId,
+    pub(crate) component_id: Option<ComponentId>,
 }
 
 impl RevisionUpdateInputs {
@@ -84,7 +84,7 @@ impl RevisionUpdateInputs {
     pub(crate) fn of<Ctx: WorkerCtx>(ctx: &DurableWorkerCtx<Ctx>) -> Self {
         Self {
             component_service: ctx.state.component_service.clone(),
-            component_id: ctx.owner_component_metadata().id,
+            component_id: ctx.owner_component_metadata().map(|component| component.id),
         }
     }
 }
@@ -158,13 +158,13 @@ impl RevisionUpdate {
         if let Some((_, cards)) = &self.agent_state {
             replace_wallet_cards(&mut wallet.cards, &mut wallet.generation, cards.clone())?;
         }
-        wallet.metadata = Arc::new(self.metadata.clone());
+        wallet.metadata = Some(Arc::new(self.metadata.clone()));
         Ok(())
     }
 
     pub(crate) fn install_metadata<Ctx: WorkerCtx>(&self, ctx: &mut DurableWorkerCtx<Ctx>) {
         assert_eq!(ctx.runtime, super::OwnerRuntime::Agent);
-        ctx.state.component_metadata = self.metadata.clone();
+        ctx.state.component_metadata = Some(self.metadata.clone());
         ctx.executable =
             crate::workerctx::WorkerCtxExecutable::Component(Box::new(self.metadata.clone()));
         if let Some((config, _)) = &self.agent_state {
@@ -186,7 +186,14 @@ pub(crate) async fn prepare_revision_update(
         component_id,
     } = inputs;
     let metadata = component_service
-        .get_metadata(component_id, Some(new_revision))
+        .get_metadata(
+            component_id.ok_or_else(|| {
+                UpdateStateError::Metadata(WorkerExecutorError::invalid_request(
+                    "componentless owners cannot update a component",
+                ))
+            })?,
+            Some(new_revision),
+        )
         .await
         .map_err(UpdateStateError::Metadata)?;
     let AgentInputs {

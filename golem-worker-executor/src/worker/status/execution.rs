@@ -81,7 +81,9 @@ pub(super) fn calculate_latest_worker_status(
                 && invocation_id.is_some()
                 && matches!(
                     error,
-                    AgentError::InvalidRequest(_) | AgentError::PermissionDenied(_)
+                    AgentError::InvalidRequest(_)
+                        | AgentError::PermissionDenied(_)
+                        | AgentError::ReentrantCall(_)
                 )
             {
                 current_status = idle_unless_running(running_after, *idx);
@@ -193,6 +195,8 @@ pub(super) fn calculate_latest_worker_status(
             OplogEntry::ActivatePlugin { .. } => {}
             OplogEntry::DeactivatePlugin { .. } => {}
             OplogEntry::Revert { .. } => {}
+            OplogEntry::SimulatedCrash { .. } => {}
+            OplogEntry::ResumeRequested { .. } => {}
             OplogEntry::CancelPendingInvocation { .. } => {}
             OplogEntry::BeginRemoteTransaction { .. } => {
                 current_status = AgentStatus::Running;
@@ -211,6 +215,7 @@ pub(super) fn calculate_latest_worker_status(
             }
             OplogEntry::Snapshot { .. } => {}
             OplogEntry::SnapshotConfirmed { .. } => {}
+            OplogEntry::PeriodicSnapshotRejections { .. } => {}
             OplogEntry::SpanClosed { .. } => {}
             OplogEntry::SecretStandInCreated { .. } => {}
             OplogEntry::RpcWaiterRegistered { .. } => {}
@@ -347,5 +352,6 @@ pub(super) fn is_worker_error_retriable(
         AgentError::EphemeralCannotSuspend(_) => false,
         AgentError::ReadOnlyViolation(_) => false,
         AgentError::PermissionDenied(_) => false,
+        AgentError::ReentrantCall(_) => false,
     }
 }

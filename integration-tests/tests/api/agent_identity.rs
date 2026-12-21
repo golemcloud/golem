@@ -1257,12 +1257,8 @@ async fn management_statuses(
             ),
         ),
         (
-            "interrupt_worker",
-            status(
-                &client
-                    .interrupt_worker(&environment, &agent, None, None)
-                    .await,
-            ),
+            "simulate_crash",
+            status(&client.simulate_crash(&environment, &agent, None).await),
         ),
         (
             "resume_worker",
@@ -1309,13 +1305,17 @@ async fn management_statuses(
             "get_oplog_entry",
             status(
                 &client
-                    .get_oplog_entry(&environment, &agent, 1, None, None, None)
+                    .get_oplog_entry(&environment, &agent, 1, None, None, None, None, None, None)
                     .await,
             ),
         ),
         (
             "get_files",
-            status(&client.get_files(&environment, &agent, "/", None).await),
+            status(
+                &client
+                    .get_files(&environment, &agent, "/", None, None)
+                    .await,
+            ),
         ),
         (
             "get_agent_wallet",
@@ -1325,7 +1325,7 @@ async fn management_statuses(
             "get_file_content",
             status(
                 &client
-                    .get_file_content(&environment, &agent, "/missing.txt", None)
+                    .get_file_content(&environment, &agent, "/missing.txt", None, None)
                     .await,
             ),
         ),

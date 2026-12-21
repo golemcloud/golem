@@ -1364,6 +1364,7 @@ async fn constructor_failure_refuses_admission_on_an_already_acquired_worker(
         let before = executor.stored_oplog(&worker_id.agent_id).await;
         for scheduled in [false, true] {
             let invocation = AgentInvocation::AgentMethod {
+                ancestors: Default::default(),
                 idempotency_key: InvocationId(uuid::Uuid::new_v4()),
                 method_name: "value".to_string(),
                 allow_streams: false,
@@ -2252,7 +2253,7 @@ async fn rust_static_corpus_values_survive_reconstruction(
 
 #[test]
 #[tracing::instrument]
-async fn agent_self_rpc_is_not_allowed(
+async fn a_serial_agent_self_rpc_is_a_reentrant_call(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_rpc")] agent_rpc: &PrecompiledComponent,
@@ -2272,12 +2273,10 @@ async fn agent_self_rpc_is_not_allowed(
         .invoke_and_await_agent(&component, &agent_id, "selfRpc", data_value!())
         .await;
 
-    let err = result.expect_err("Expected an error");
-    assert_worker_error!(
-        err,
-        WorkerExecutorError::InvocationFailed { error, .. }
-            if error.message().contains("RPC calls to the same agent are not supported"),
-        "self-RPC must fail the invocation"
+    let err = result.expect_err("a serial agent's self-call would wait for its caller");
+    assert!(
+        err.to_string().contains("reentrant-call"),
+        "the self-call fails with reentrant-call instead of hanging: {err}"
     );
 
     let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
@@ -2742,7 +2741,7 @@ async fn rpc_created_agents_do_not_inherit_the_caller_environment(
     let child_metadata = executor.get_worker_metadata(&child_worker_id).await?;
     let parent_identity = cached_identity(&executor, &worker_id).await;
     let child_identity = cached_identity(&executor, &child_worker_id).await;
-    assert_eq!(parent_identity.component_id, component.id);
+    assert_eq!(parent_identity.component_id, Some(component.id));
     assert_eq!(
         parent_identity
             .agent_type_name
@@ -2751,7 +2750,7 @@ async fn rpc_created_agents_do_not_inherit_the_caller_environment(
         Some("TestAgent")
     );
     assert_eq!(parent_identity.canonical_key, Some(agent_id.to_string()));
-    assert_eq!(child_identity.component_id, component.id);
+    assert_eq!(child_identity.component_id, Some(component.id));
     assert_eq!(
         child_identity
             .agent_type_name
@@ -3113,7 +3112,7 @@ async fn create_oplog_entry_persists_durable_agent_mode(
     let metadata = executor.get_worker_metadata(&worker_id).await?;
     assert_eq!(metadata.agent_id, worker_id.agent_id);
     let identity = cached_identity(&executor, &worker_id).await;
-    assert_eq!(identity.component_id, component.id);
+    assert_eq!(identity.component_id, Some(component.id));
     assert_eq!(
         identity
             .agent_type_name
@@ -3135,12 +3134,12 @@ async fn create_oplog_entry_persists_durable_agent_mode(
         .await
         .expect("explicitly created durable agent without a key is cached");
     let unkeyed_metadata = unkeyed_worker.get_initial_worker_metadata();
-    assert_eq!(unkeyed_metadata.component_id, component.id);
+    assert_eq!(unkeyed_metadata.component_id, Some(component.id));
     assert_eq!(unkeyed_metadata.agent_type_name, identity.agent_type_name);
     assert_eq!(unkeyed_metadata.agent_mode, AgentMode::Durable);
     assert_eq!(unkeyed_metadata.canonical_key, None);
     let parameters = stored_create(&unkeyed_worker).await?;
-    assert_eq!(parameters.component_id, component.id);
+    assert_eq!(parameters.component_id, Some(component.id));
     assert_eq!(parameters.agent_type_name, unkeyed_metadata.agent_type_name);
     assert_eq!(parameters.canonical_key, None);
 
@@ -3179,7 +3178,7 @@ async fn create_oplog_entry_persists_ephemeral_agent_mode(
     let identity_checked = executor.probe_next_primary_context(&worker_id.agent_id, move |ctx| {
         Box::pin(async move {
             let identity = cached_identity(&identity_executor, ctx.owned_agent_id()).await;
-            assert_eq!(identity.component_id, component_id);
+            assert_eq!(identity.component_id, Some(component_id));
             assert_eq!(
                 identity
                     .agent_type_name
@@ -3610,7 +3609,7 @@ async fn fork_publication_retry_preserves_independent_state_across_restart(
     let cut = prefix.last().unwrap().oplog_index;
     let target_id = crate::fork::fresh_fork_target(&source_id);
     let source_metadata = cached_identity(&executor, &source_id).await;
-    assert_eq!(source_metadata.component_id, component.id);
+    assert_eq!(source_metadata.component_id, Some(component.id));
     assert_eq!(
         source_metadata
             .agent_type_name
@@ -3640,7 +3639,7 @@ async fn fork_publication_retry_preserves_independent_state_across_restart(
     )
     .await?;
     let fork_metadata = cached_identity(&executor, &target_id).await;
-    assert_eq!(fork_metadata.component_id, component.id);
+    assert_eq!(fork_metadata.component_id, Some(component.id));
     assert_eq!(
         fork_metadata.agent_type_name,
         source_metadata.agent_type_name
@@ -4133,6 +4132,73 @@ async fn expected_fingerprint_admits_only_the_named_incarnation(
         1,
         "no refused call ran on the new incarnation"
     );
+    Ok(())
+}
+
+/// The worker service checks an oplog read against the agent's metadata before it asks the
+/// executor. An agent deleted between the two is not found, as it is for the metadata check, and
+/// not an invalid request: `golem invocation trace` shows a node that is not found as opaque.
+#[test]
+#[timeout("2m")]
+#[tracing::instrument]
+async fn an_oplog_read_of_a_deleted_agent_is_agent_not_found(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start(deps, last_unique_id, agent_counters).await?;
+    let agent = agent_key!("Counter", "deleted-oplog-read");
+    let worker_id = executor.start_agent(&component.id, agent.clone()).await?;
+    executor
+        .invoke_and_await_typed::<u32>(&component, &agent, "increment", data_value!())
+        .await?;
+
+    executor.delete_worker(&worker_id).await?;
+
+    let reads = [
+        (
+            "get_oplog",
+            executor
+                .get_oplog(&worker_id, OplogIndex::INITIAL)
+                .await
+                .map(|_| ()),
+        ),
+        (
+            "get_oplog_entry",
+            executor
+                .get_oplog_entry(
+                    &worker_id.agent_id,
+                    worker_id.environment_id,
+                    OplogIndex::INITIAL,
+                    None,
+                )
+                .await
+                .map(|_| ()),
+        ),
+        (
+            "search_oplog",
+            executor
+                .search_oplog(&worker_id, "increment")
+                .await
+                .map(|_| ()),
+        ),
+    ];
+    for (read, result) in reads {
+        let error = result.expect_err("the agent is deleted");
+        assert!(
+            matches!(
+                error.downcast_ref::<WorkerExecutorError>(),
+                Some(WorkerExecutorError::AgentNotFound { agent_id })
+                    if *agent_id == worker_id.agent_id
+            ),
+            "{read} of the deleted agent must be agent not found: {error:#}"
+        );
+    }
     Ok(())
 }
 

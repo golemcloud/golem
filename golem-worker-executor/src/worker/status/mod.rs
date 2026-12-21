@@ -63,6 +63,7 @@ pub(super) use reconstruction::fold_committed_status;
 use reconstruction::hydrate_initial_pending_evidence;
 pub(crate) use reconstruction::hydrate_lookup_payloads;
 pub(crate) use reconstruction::hydrate_stream_session_payloads;
+pub(crate) use reconstruction::latest_agent_status;
 pub(crate) use reconstruction::skipped_regions_at;
 pub use reconstruction::try_fold_status_from;
 #[cfg(test)]
@@ -143,6 +144,30 @@ pub(crate) fn decoding_revision_at(
         .rev()
         .find(|(switch, _)| *switch < index)
         .map(|(_, revision)| *revision)
+}
+
+/// The component revision to decode the entry at `index` with: [`decoding_revision_at`] in
+/// `status`, or else `create_revision`, the revision of the `Create` entry. It reads no oplog
+/// entry.
+pub(crate) fn component_revision_at(
+    status: &AgentStatusRecord,
+    create_revision: ComponentRevision,
+    index: OplogIndex,
+) -> ComponentRevision {
+    decoding_revision_at(status, index).unwrap_or(create_revision)
+}
+
+/// The component revision to decode the entry at `index` with, from a cached status:
+/// [`component_revision_at`] when `status` covers the entries before `index`, and `None`
+/// otherwise. A status that ends earlier misses the revision switches between its end and
+/// `index`, so the reader must scan the oplog instead.
+pub(crate) fn cached_component_revision_at(
+    status: &AgentStatusRecord,
+    create_revision: ComponentRevision,
+    index: OplogIndex,
+) -> Option<ComponentRevision> {
+    (status.oplog_idx >= index.previous())
+        .then(|| component_revision_at(status, create_revision, index))
 }
 
 // update a worker status with new entries. Returns None if the status cannot be calculated from the new entries alone and needs to be recalculated from the beginning.
@@ -299,14 +324,38 @@ fn update_status_with_precomputed_regions(
             &mut terminal_failure_index,
         );
 
-    let pending_invocations =
-        calculate_pending_invocations(last_known.pending_invocations, steps, &new_entries);
+    let agent_id = new_entries
+        .values()
+        .find_map(|entry| match entry {
+            OplogEntry::Create { parameters, .. } => Some(parameters.agent_id),
+            _ => None,
+        })
+        .or(last_known.agent_id);
+    let pending_invocations = calculate_pending_invocations(
+        last_known.pending_invocations,
+        agent_id.as_ref(),
+        steps,
+        &new_entries,
+    );
     let pending_card_events =
         calculate_pending_card_events(last_known.pending_card_events, &new_entries);
     let received_card_transfers =
         calculate_received_card_transfers(last_known.received_card_transfers, &new_entries);
     let source_card_transfers =
         calculate_source_card_transfers(last_known.source_card_transfers, &new_entries);
+    // A rejection belongs to the incarnation, not to the invocation history being reverted.
+    let rejected_periodic_snapshots = new_entries
+        .values()
+        .rev()
+        .find_map(|entry| match entry {
+            OplogEntry::PeriodicSnapshotRejections {
+                fingerprint,
+                indexes,
+                ..
+            } => Some((*fingerprint, indexes.clone())),
+            _ => None,
+        })
+        .or(last_known.rejected_periodic_snapshots);
     let mut secret_stand_ins = last_known.secret_stand_ins;
     for (index, entry) in &new_entries {
         if !deleted_regions.is_in_deleted_region(*index)
@@ -463,6 +512,7 @@ fn update_status_with_precomputed_regions(
     }));
 
     Ok(AgentStatusRecord {
+        agent_id,
         oplog_idx: new_entries
             .keys()
             .max()
@@ -523,6 +573,7 @@ fn update_status_with_precomputed_regions(
         authoritative_snapshot,
         last_automatic_snapshot,
         previous_usable_automatic_snapshot,
+        rejected_periodic_snapshots,
         invocations_since_snapshot,
         agent_mode,
     })

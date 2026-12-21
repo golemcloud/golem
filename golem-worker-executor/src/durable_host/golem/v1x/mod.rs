@@ -143,7 +143,7 @@ pub(crate) async fn resolve_agent_owner<Ctx: WorkerCtx>(
     let environment_id = ctx.owned_agent_id.environment_id;
     let (component_id, agent_type) = if agent_id == ctx.agent_id() {
         (
-            ctx.owner_component_metadata().id,
+            ctx.owner_component_metadata().map(|component| component.id),
             ctx.public_state
                 .worker()
                 .get_initial_worker_metadata()
@@ -170,11 +170,14 @@ pub(crate) async fn resolve_agent_owner<Ctx: WorkerCtx>(
                     return Ok(None);
                 };
                 (
-                    registered.implemented_by.component_id,
+                    Some(registered.implemented_by.component_id),
                     Some(registered.agent_type.type_name),
                 )
             }
         }
+    };
+    let Some(component_id) = component_id else {
+        return Ok(None);
     };
     let component = component_owner(ctx, component_id).await?;
     Ok(Some(AgentOwnerPattern::Agent {
@@ -191,8 +194,11 @@ pub(super) async fn component_owner<Ctx: WorkerCtx>(
     ctx: &DurableWorkerCtx<Ctx>,
     component_id: ComponentId,
 ) -> Result<golem_service_base::model::component::Component, WorkerExecutorError> {
-    let component = if component_id == ctx.owner_component_metadata().id {
-        ctx.owner_component_metadata().clone()
+    let component = if let Some(component) = ctx
+        .owner_component_metadata()
+        .filter(|component| component.id == component_id)
+    {
+        component.clone()
     } else {
         ctx.state
             .component_service
@@ -482,6 +488,9 @@ impl<Ctx: WorkerCtx> Host for DurableWorkerCtx<Ctx> {
             }
 
             let retry_properties = RetryContext::golem_api("update-agent");
+            // The requester is the caller of every call that this code makes: the original
+            // caller of the chain, and this code as the immediate one.
+            let caller = self.outgoing_caller().map_err(|error| handle.trap(error))?;
             let result = loop {
                 let result = self
                     .state
@@ -491,9 +500,7 @@ impl<Ctx: WorkerCtx> Host for DurableWorkerCtx<Ctx> {
                         target_revision,
                         mode,
                         false,
-                        // The requester is the caller of every call that this code makes:
-                        // the original caller of the chain, and this code as the immediate one.
-                        self.outgoing_caller(),
+                        caller.clone(),
                         handle.agent_auth_ctx(),
                     )
                     .await;
@@ -715,7 +722,7 @@ impl<Ctx: WorkerCtx> Host for DurableWorkerCtx<Ctx> {
 
             let owned_source_agent_id = OwnedAgentId::new(environment_id, &source_agent_id);
             let retry_properties = RetryContext::golem_api("fork-agent");
-            let caller = self.outgoing_caller();
+            let caller = self.outgoing_caller().map_err(|error| handle.trap(error))?;
             let result = loop {
                 let result = self
                     .state
@@ -871,6 +878,9 @@ impl<Ctx: WorkerCtx> Host for DurableWorkerCtx<Ctx> {
 
             let retry_properties = RetryContext::golem_api("revert-agent");
             let owned_agent_id = OwnedAgentId::new(self.owned_agent_id.environment_id, &agent_id);
+            // The requester is the caller of every call that this code makes: the original
+            // caller of the chain, and this code as the immediate one.
+            let caller = self.outgoing_caller().map_err(|error| handle.trap(error))?;
             let result = loop {
                 let result = self
                     .worker_proxy()
@@ -878,6 +888,7 @@ impl<Ctx: WorkerCtx> Host for DurableWorkerCtx<Ctx> {
                         &owned_agent_id,
                         target.clone(),
                         resolved_revert.clone(),
+                        caller.clone(),
                         handle.agent_auth_ctx(),
                     )
                     .await;
@@ -931,9 +942,9 @@ impl<Ctx: WorkerCtx> Host for DurableWorkerCtx<Ctx> {
                     .component_service
                     .resolve_component(
                         component_slug.clone(),
-                        self.owner_component_metadata().environment_id,
-                        self.owner_component_metadata().application_id,
-                        self.owner_component_metadata().account_id,
+                        self.owner_environment_identity().environment_id,
+                        self.owner_environment_identity().application_id,
+                        self.owner_environment_identity().account_id,
                     )
                     .await;
                 match handle
@@ -1040,10 +1051,11 @@ impl<Ctx: WorkerCtx> Host for DurableWorkerCtx<Ctx> {
                 .await?;
 
             let created_by = self.created_by();
+            let caller = self.outgoing_caller().map_err(|error| handle.trap(error))?;
             let fork_request = CreateRequest::new(
                 CreateRequestKind::Fork,
                 None,
-                self.outgoing_caller(),
+                caller,
                 &self.clone_as_inherited_stack(&self.state.invocation_state().current_span_id),
             );
             let fork_result = loop {

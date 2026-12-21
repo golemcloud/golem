@@ -34,6 +34,7 @@ use crate::model::InvocationContext;
 use crate::services::card_interest::CardInterestContribution;
 use crate::worker::owner_lane::OwnerInvocationId;
 use golem_common::model::OwnedInvocationId;
+use golem_common::model::agent::TypedAgentConfigEntry;
 use golem_common::model::caller::Caller;
 use golem_common::model::card::{CardId, EffectiveSurface, ScopeCard, StoredCard};
 use golem_common::model::invocation_context::SpanId;
@@ -428,12 +429,15 @@ impl InvocationAuthority {
 pub struct InvocationExecutionState {
     /// The `AgentInvocationStarted` index of a primary-Store invocation, once it is recorded.
     pub start_index: Option<OplogIndex>,
-    /// The caller of the running export call. The executor reads it through
-    /// `invocation_caller`, which falls back to the agent itself in both roles.
+    /// The caller of the invocation's call, from the start of the call until the invocation
+    /// finishes. The executor reads it through `invocation_caller`, which keeps it for the
+    /// invocation's tasks that outlive the invocation.
     pub caller: Option<Caller>,
     /// The tool that the running middleware layer wraps: the last layer of its call's plan.
     /// The layer's own calls carry its identity. It goes with the caller.
     pub middleware_wrapped_tool: Option<Box<golem_common::model::tool::CompiledToolBinding>>,
+    /// The call-tree ancestry of the running export call. It goes with the caller.
+    pub ancestors: golem_common::base_model::InvocationAncestors,
     /// The ID of the running export call, when it is an invocation with an invocation ID.
     pub invocation_id: Option<OwnedInvocationId>,
     /// The spans of the invocation's invocation context.
@@ -451,6 +455,8 @@ pub struct InvocationExecutionState {
     /// so the batch's host calls skip the agent's permission checks. Set only while the
     /// executor-created `ProcessOplogEntries` call is dispatched.
     operator_authorized: bool,
+    /// Installation config captured in the durable input of an oplog processor batch.
+    processor_config: Vec<TypedAgentConfigEntry>,
     /// The fallback retry point: the index attached to an `Error` entry for a trap that happens
     /// outside any in-flight durable call. `begin_function`, transaction begin and the explicit
     /// HTTP and RPC retry-point writes maintain it, so it normally tracks the last persisted side
@@ -504,6 +510,18 @@ impl InvocationExecutionState {
     /// of an oplog-processor batch.
     pub fn authorize_by_operator(&mut self, authorized: bool) {
         self.operator_authorized = authorized;
+        if !authorized {
+            self.processor_config.clear();
+        }
+    }
+
+    pub(crate) fn set_processor_config(&mut self, config: Vec<TypedAgentConfigEntry>) {
+        self.processor_config = config;
+    }
+
+    pub(crate) fn processor_config(&self) -> Option<&[TypedAgentConfigEntry]> {
+        self.operator_authorized
+            .then_some(self.processor_config.as_slice())
     }
 
     pub fn streams(&self) -> &InvocationStreams {
@@ -515,6 +533,35 @@ impl InvocationExecutionState {
     }
 }
 
+impl InvocationExecutionState {
+    /// Installs the caller of the export call. Removing it also removes the tool that a running
+    /// middleware layer wraps and the call-tree ancestry, so the agent-level entry that this
+    /// entry becomes at its close never lists the invocation's ancestors.
+    pub fn set_caller(&mut self, caller: Option<Caller>) {
+        if caller.is_none() {
+            self.middleware_wrapped_tool = None;
+            self.ancestors = golem_common::base_model::InvocationAncestors::default();
+        }
+        self.caller = caller;
+    }
+
+    /// The ancestry that a call made by the running export call carries to its target: the
+    /// export call's own ancestry, with `agent` and the export call's invocation added. Work
+    /// without an invocation ID, a snapshot save or load, adds the agent's own work.
+    pub fn outgoing_ancestors(
+        &self,
+        agent: golem_common::model::AgentId,
+    ) -> golem_common::base_model::InvocationAncestors {
+        let own = match &self.invocation_id {
+            Some(invocation_id) => {
+                golem_common::base_model::AncestorInvocation::Invocation(invocation_id.id())
+            }
+            None => golem_common::base_model::AncestorInvocation::AgentWork,
+        };
+        self.ancestors.extended_with(agent, own)
+    }
+}
+
 impl Default for InvocationExecutionState {
     fn default() -> Self {
         let invocation_context = InvocationContext::new(None);
@@ -523,12 +570,14 @@ impl Default for InvocationExecutionState {
             start_index: None,
             caller: None,
             middleware_wrapped_tool: None,
+            ancestors: golem_common::base_model::InvocationAncestors::default(),
             invocation_id: None,
             invocation_context,
             current_span_id,
             strictness: InvocationStrictness::Normal,
             read_only_method_name: None,
             operator_authorized: false,
+            processor_config: Vec::new(),
             retry_point: OplogIndex::INITIAL,
             http_call_count: 0,
             rpc_call_count: 0,
@@ -550,6 +599,9 @@ impl Default for InvocationExecutionState {
 pub struct Invocations {
     loop_key: InvocationKey,
     entries: HashMap<InvocationKey, InvocationExecutionState>,
+    /// The anchor and the import ordinals of each invocation whose entry closed while its tasks
+    /// can still make guest calls; see [`Self::closed_numbering`].
+    closed_numbering: HashMap<InvocationKey, (OplogIndex, ImportOrdinals)>,
 }
 
 impl Default for Invocations {
@@ -557,6 +609,7 @@ impl Default for Invocations {
         Self {
             loop_key: InvocationKey::AgentLevel,
             entries: HashMap::from([(InvocationKey::AgentLevel, Default::default())]),
+            closed_numbering: HashMap::new(),
         }
     }
 }
@@ -571,8 +624,10 @@ impl Invocations {
     /// invocation is not in flight is closed first: such an invocation ended without a
     /// settlement that closed it, for example by a failure. The new entry starts from the
     /// agent-level entry, which holds the state of the invocation that closed last, until the
-    /// loop sets the new invocation's own start index, context and caller. Beginning the loop's
-    /// invocation again after it closed reopens its entry unchanged.
+    /// loop sets the new invocation's own start index, context and caller. A new invocation
+    /// starts with the normal strictness: the invocation that closed last can be read-only, and
+    /// the end of its call does not reach the new entry. Beginning the loop's invocation again
+    /// after it closed reopens its entry unchanged.
     pub fn begin(&mut self, key: InvocationKey) {
         if key == self.loop_key && self.entries.contains_key(&key) {
             return;
@@ -589,6 +644,7 @@ impl Invocations {
         for existing in ended {
             self.close(existing);
         }
+        self.closed_numbering.remove(&key);
         self.loop_key = key;
         if key == InvocationKey::AgentLevel {
             return;
@@ -613,7 +669,9 @@ impl Invocations {
             entry.tail_work.reopen();
         } else {
             entry.tail_work = TailWorkTracker::default();
-            entry.operator_authorized = false;
+            entry.authorize_by_operator(false);
+            entry.strictness = InvocationStrictness::Normal;
+            entry.read_only_method_name = None;
             entry.trap_retry_scopes.clear();
             entry.authority.rebind_scope();
             entry.replayed_terminal = None;
@@ -635,6 +693,10 @@ impl Invocations {
         if let Some(mut entry) = self.entries.remove(&key) {
             entry.tail_work.close();
             entry.in_flight = false;
+            if let Some(anchor) = entry.start_index.filter(|index| *index != OplogIndex::NONE) {
+                self.closed_numbering
+                    .insert(key, (anchor, entry.import_ordinals.clone()));
+            }
             let agent_level = self
                 .entries
                 .get_mut(&InvocationKey::AgentLevel)
@@ -650,10 +712,15 @@ impl Invocations {
     /// of the loop's entry, and unattributed work, use its entry from now on. The loop focuses an
     /// invocation in flight before it records its result, drains its background work or ends its
     /// call.
-    pub fn focus(&mut self, key: InvocationKey) {
+    ///
+    /// Returns whether the loop's entry now holds the state of `key`: its open entry, or the
+    /// agent-level entry while `key` is the loop's invocation that closed. It is false when `key`
+    /// closed and a newer invocation began, so the loop's entry is the newer invocation's.
+    pub fn focus(&mut self, key: InvocationKey) -> bool {
         if self.is_open(key) {
             self.loop_key = key;
         }
+        self.loop_key == key
     }
 
     /// Makes the agent-level entry the one the loop acts on. Replay focuses it before it
@@ -715,6 +782,36 @@ impl Invocations {
                 .filter(|key| self.is_open(*key))
                 .unwrap_or(self.loop_key),
         }
+    }
+
+    /// The anchor and the import ordinals of `attributed` when it is an invocation whose entry
+    /// closed. Its work that resumes after it settled still belongs to it, so its guest calls
+    /// continue its own numbering. [`Self::key`] counts such work as the invocation the loop runs
+    /// or last ran, which depends on scheduling.
+    pub fn closed_numbering(
+        &self,
+        attributed: Option<InvocationKey>,
+    ) -> Option<(OplogIndex, &ImportOrdinals)> {
+        let key = attributed.filter(|key| !self.is_open(*key))?;
+        self.closed_numbering
+            .get(&key)
+            .map(|(anchor, ordinals)| (*anchor, ordinals))
+    }
+
+    /// The invocation that owns what the guest calls of `attributed` open, such as custom
+    /// durable invocations and their scopes: `attributed` while it is a closed invocation whose
+    /// calls continue its own numbering ([`Self::closed_numbering`]), otherwise [`Self::key`].
+    pub fn owner_key(&self, attributed: Option<InvocationKey>) -> InvocationKey {
+        match attributed {
+            Some(key) if self.closed_numbering(Some(key)).is_some() => key,
+            attributed => self.key(attributed),
+        }
+    }
+
+    /// Forgets the numbering of the closed invocations that `keep` does not keep: those whose
+    /// tasks all exited, so that no guest call of theirs can start anymore.
+    pub fn retain_closed_numbering(&mut self, keep: impl Fn(InvocationKey) -> bool) {
+        self.closed_numbering.retain(|key, _| keep(*key));
     }
 
     /// The key of the entry that `attributed` reads: the entry of [`Self::key`] while it is
@@ -856,6 +953,91 @@ mod tests {
     }
 
     #[test]
+    fn a_call_carries_the_callers_ancestry_with_the_running_work_added() {
+        use golem_common::base_model::{AncestorInvocation, InvocationAncestors};
+        use golem_common::model::{AgentFingerprint, IdempotencyKey, OwnedInvocationId};
+
+        let agent = golem_common::model::AgentId::from_parts(1, 1);
+        let upstream = golem_common::model::AgentId::from_parts(1, 2);
+        let upstream_call = AncestorInvocation::Invocation(InvocationId(uuid::Uuid::from_u128(7)));
+        // The agent is already listed once: an earlier invocation of it is up the tree.
+        let earlier = AncestorInvocation::Invocation(InvocationId(uuid::Uuid::from_u128(8)));
+        let running = OwnedInvocationId::internal(
+            agent,
+            AgentFingerprint(uuid::Uuid::from_u128(9)),
+            "run",
+            &IdempotencyKey::from("running"),
+        );
+        let mut state = InvocationExecutionState {
+            ancestors: [(upstream, upstream_call), (agent, earlier)]
+                .into_iter()
+                .collect(),
+            invocation_id: Some(running.clone()),
+            ..Default::default()
+        };
+
+        let expected: InvocationAncestors = [
+            (upstream, upstream_call),
+            (agent, earlier),
+            (agent, AncestorInvocation::Invocation(running.id())),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(state.outgoing_ancestors(agent), expected);
+
+        // Work without an invocation ID, a snapshot save or load, adds the agent's own work.
+        state.invocation_id = None;
+        let expected: InvocationAncestors = [
+            (upstream, upstream_call),
+            (agent, earlier),
+            (agent, AncestorInvocation::AgentWork),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(state.outgoing_ancestors(agent), expected);
+    }
+
+    #[test]
+    fn the_ancestry_stays_until_the_caller_is_removed_and_later_work_never_inherits_it() {
+        use golem_common::base_model::{AncestorInvocation, InvocationAncestors};
+
+        let mut invocations = Invocations::default();
+        let first = invocation();
+        let second = invocation();
+        let ancestors: InvocationAncestors = [(
+            golem_common::model::AgentId::from_parts(1, 2),
+            AncestorInvocation::Invocation(InvocationId(uuid::Uuid::from_u128(3))),
+        )]
+        .into_iter()
+        .collect();
+
+        invocations.begin(first);
+        let entry = invocations.loop_entry_mut();
+        entry.set_caller(Some(Caller::anonymous()));
+        entry.ancestors = ancestors.clone();
+
+        // Background work of the invocation, attributed to it while it drains, reads the map.
+        assert_eq!(invocations.get(Some(first)).ancestors, ancestors);
+
+        invocations.loop_entry_mut().set_caller(None);
+        assert!(invocations.get(Some(first)).ancestors.is_empty());
+        invocations.close(first);
+
+        assert!(
+            invocations
+                .get(Some(InvocationKey::AgentLevel))
+                .ancestors
+                .is_empty(),
+            "agent-level work must not list the closed invocation's ancestors"
+        );
+        invocations.begin(second);
+        assert!(
+            invocations.get(Some(second)).ancestors.is_empty(),
+            "a new invocation starts without the previous invocation's ancestors"
+        );
+    }
+
+    #[test]
     fn work_of_the_closed_loop_invocation_reads_its_folded_state_until_the_next_begins() {
         let mut invocations = Invocations::default();
         let first = invocation();
@@ -929,6 +1111,53 @@ mod tests {
         invocations.begin(third);
         assert!(!invocations.is_open(second));
         assert_eq!(invocations.get(None).retry_point, OplogIndex::from_u64(7));
+    }
+
+    #[test]
+    fn the_late_end_of_a_replaced_invocation_cannot_focus_it() {
+        let mut invocations = Invocations::default();
+        let settled = invocation();
+        let newer = invocation();
+
+        invocations.begin(settled);
+        assert!(invocations.focus(settled));
+        invocations.close(settled);
+        // Until a newer invocation begins, the loop's entry holds the closed invocation's state.
+        assert!(invocations.focus(settled));
+
+        invocations.begin(newer);
+        invocations.loop_entry_mut().retry_point = OplogIndex::from_u64(7);
+        // The end of the settled call comes late: its focus fails, and the loop's entry stays
+        // the newer invocation's.
+        assert!(!invocations.focus(settled));
+        assert_eq!(invocations.key(None), newer);
+        assert_eq!(invocations.get(None).retry_point, OplogIndex::from_u64(7));
+    }
+
+    #[test]
+    fn a_new_invocation_starts_with_the_normal_strictness_after_a_read_only_one_closed() {
+        let mut invocations = Invocations::default();
+        let read_only = invocation();
+        let writer = invocation();
+
+        invocations.begin(read_only);
+        let entry = invocations.loop_entry_mut();
+        entry.strictness = InvocationStrictness::ReadOnly;
+        entry.read_only_method_name = Some("total".to_string());
+        invocations.close(read_only);
+
+        // Reopening the closed invocation keeps its strictness.
+        invocations.begin(read_only);
+        assert_eq!(
+            invocations.get(None).strictness,
+            InvocationStrictness::ReadOnly
+        );
+        invocations.close(read_only);
+
+        invocations.begin(writer);
+        let entry = invocations.get(None);
+        assert_eq!(entry.strictness, InvocationStrictness::Normal);
+        assert_eq!(entry.read_only_method_name, None);
     }
 
     fn scope_card(root_card_ids: Vec<CardId>) -> ScopeCard {

@@ -167,7 +167,7 @@ async fn a_third_executor_refreshes_both_existing_counts_within_one_lease(_traci
     let config = EnvBasedTestDependenciesConfig {
         worker_executor_cluster_size: 1,
         number_of_shards_override: Some(1),
-        db_type: DbType::Sqlite,
+        db_type: DbType::Postgres,
         redis_host: "127.0.0.1".to_string(),
         redis_port: 23100,
         registry_http_port: 23101,
@@ -1351,8 +1351,8 @@ impl ProviderCheckpoints {
         })
     }
 
-    /// The environment of the caller component, which the provider tool reads its ports from.
-    fn caller_env(&self) -> BTreeMap<String, String> {
+    /// The environment of the tool declaration, which the provider reads its ports from.
+    fn tool_env(&self) -> BTreeMap<String, String> {
         let port = self.server.port().to_string();
         BTreeMap::from([
             ("PROVIDER_PROMISE_CHECKPOINT_PORT".into(), port.clone()),
@@ -1410,7 +1410,7 @@ async fn standalone_tool_oplog_processors_survive_executor_reconstruction(
         &user,
         &env.id,
         StandaloneToolOptions {
-            caller_env: checkpoints.caller_env(),
+            tool_env: checkpoints.tool_env(),
             filesystem_access: ToolFilesystemAccess::Allowed,
             plugin_name_suffix: format!("-{}", Uuid::new_v4()),
         },
@@ -1441,7 +1441,7 @@ async fn standalone_tool_oplog_processors_survive_executor_reconstruction(
     );
     assert_eq!(checkpoints.effects(), 1);
 
-    await_and_check_deliveries(&user, &processors, &source).await
+    await_and_check_deliveries(deps, &processors, &source).await
 }
 
 /// Schedules the tool invocation, waits for the provider's promise checkpoint and the first
@@ -1490,7 +1490,7 @@ async fn schedule_and_capture_source(
         environment_id: processors.env,
         agent_id: source_id.parse()?,
     };
-    let oplog = user.get_oplog(&source, OplogIndex::INITIAL).await?;
+    let oplog = StandaloneToolProcessors::source_oplog(deps, &source).await?;
     let PublicOplogEntry::Create(create) = &oplog[0].entry else {
         panic!("standalone source has no Create entry")
     };
@@ -1527,7 +1527,7 @@ async fn schedule_and_capture_source(
 /// The tool and middleware processors each receive the one finished invocation of `source`,
 /// once, and the baseline processor receives nothing.
 async fn await_and_check_deliveries(
-    user: &TestUserContext<EnvBasedTestDependencies>,
+    deps: &EnvBasedTestDependencies,
     processors: &StandaloneToolProcessors,
     source: &OwnedAgentId,
 ) -> anyhow::Result<()> {
@@ -1542,7 +1542,7 @@ async fn await_and_check_deliveries(
     tokio::time::sleep(QUIET_WINDOW).await;
     let tool = processors.tool.batches();
     let middleware = processors.middleware.batches();
-    let oplog = user.get_oplog(source, OplogIndex::INITIAL).await?;
+    let oplog = StandaloneToolProcessors::source_oplog(deps, source).await?;
     let finishes = finished_indices(&oplog);
     assert_eq!(finishes.len(), 1);
     let source_id = source.agent_id.to_string();

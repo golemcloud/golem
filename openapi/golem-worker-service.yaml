@@ -152,6 +152,21 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '429':
+          description: |-
+            The target cannot take the request now; a new try can succeed. When the target agent has
+            too many pending invocations, the request was not accepted, and `Retry-After` gives the
+            number of seconds to wait before the retry.
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+          headers:
+            RETRY-AFTER:
+              deprecated: false
+              schema:
+                type: integer
+                format: uint64
         '500':
           description: ''
           content:
@@ -189,7 +204,7 @@ paths:
         - `Running` if the agent is currently executing
         - `Idle` if the agent is waiting for an invocation
         - `Suspended` if the agent was running but is now waiting to be resumed by an event (such as end of a sleep, a promise, etc)
-        - `Interrupted` if the agent was interrupted by the user
+        - `Interrupted` if Golem interrupted the agent, for example to clean up an unfinished HTTP request
         - `Retrying` if the agent failed, and an automatic retry was scheduled for it
         - `Failed` if the agent failed and there are no more retries scheduled for it
         - `Exited` if the agent explicitly exited using the exit WASI function
@@ -273,6 +288,21 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '429':
+          description: |-
+            The target cannot take the request now; a new try can succeed. When the target agent has
+            too many pending invocations, the request was not accepted, and `Retry-After` gives the
+            number of seconds to wait before the retry.
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+          headers:
+            RETRY-AFTER:
+              deprecated: false
+              schema:
+                type: integer
+                format: uint64
         '500':
           description: ''
           content:
@@ -382,6 +412,21 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '429':
+          description: |-
+            The target cannot take the request now; a new try can succeed. When the target agent has
+            too many pending invocations, the request was not accepted, and `Retry-After` gives the
+            number of seconds to wait before the retry.
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+          headers:
+            RETRY-AFTER:
+              deprecated: false
+              schema:
+                type: integer
+                format: uint64
         '500':
           description: ''
           content:
@@ -404,16 +449,17 @@ paths:
       - Cookie: []
       - Token: []
       operationId: complete_promise
-  /v1/runtime/envs/{environment_id}/agents/{agent_id}/interrupt:
+  /v1/runtime/envs/{environment_id}/agents/{agent_id}/simulate-crash:
     post:
       tags:
       - Worker
-      summary: Interrupt an agent
+      summary: Simulate a crash of an agent
       description: |-
-        Interrupts the execution of an agent.
-        The agent's status will be Interrupted unless the recover-immediately parameter was used, in which case it remains as it was.
-        An interrupted agent can be still used, and it is going to be automatically resumed the first time it is used.
-        For example in case of a new invocation, the previously interrupted invocation is continued before the new one gets processed.
+        Records a simulated crash in the agent's oplog and restarts the agent from its oplog, as
+        after a real crash. The status of a durable agent does not change: a running invocation
+        continues after the restart. An ephemeral agent cannot restart in process, so a simulated
+        crash fails the invocation that it runs. A simulated crash of an agent that is not running,
+        suspended or retrying changes nothing.
       parameters:
       - name: environment_id
         schema:
@@ -431,14 +477,6 @@ paths:
         required: true
         deprecated: false
         explode: true
-      - name: recovery-immediately
-        schema:
-          type: boolean
-        in: query
-        description: if true will simulate an agent recovery. Defaults to false.
-        required: false
-        deprecated: false
-        explode: true
       - name: expectedFingerprint
         schema:
           type: string
@@ -453,7 +491,7 @@ paths:
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/InterruptResponse'
+                $ref: '#/components/schemas/SimulateCrashResponse'
         '400':
           description: ''
           content:
@@ -502,6 +540,21 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '429':
+          description: |-
+            The target cannot take the request now; a new try can succeed. When the target agent has
+            too many pending invocations, the request was not accepted, and `Retry-After` gives the
+            number of seconds to wait before the retry.
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+          headers:
+            RETRY-AFTER:
+              deprecated: false
+              schema:
+                type: integer
+                format: uint64
         '500':
           description: ''
           content:
@@ -523,7 +576,7 @@ paths:
       security:
       - Cookie: []
       - Token: []
-      operationId: interrupt_worker
+      operationId: simulate_crash
   /v1/runtime/envs/{environment_id}/agents/{agent_id}/resume:
     post:
       tags:
@@ -609,6 +662,21 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '429':
+          description: |-
+            The target cannot take the request now; a new try can succeed. When the target agent has
+            too many pending invocations, the request was not accepted, and `Retry-After` gives the
+            number of seconds to wait before the retry.
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+          headers:
+            RETRY-AFTER:
+              deprecated: false
+              schema:
+                type: integer
+                format: uint64
         '500':
           description: ''
           content:
@@ -722,6 +790,21 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '429':
+          description: |-
+            The target cannot take the request now; a new try can succeed. When the target agent has
+            too many pending invocations, the request was not accepted, and `Retry-After` gives the
+            number of seconds to wait before the retry.
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+          headers:
+            RETRY-AFTER:
+              deprecated: false
+              schema:
+                type: integer
+                format: uint64
         '500':
           description: ''
           content:
@@ -897,6 +980,21 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '429':
+          description: |-
+            The target cannot take the request now; a new try can succeed. When the target agent has
+            too many pending invocations, the request was not accepted, and `Retry-After` gives the
+            number of seconds to wait before the retry.
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+          headers:
+            RETRY-AFTER:
+              deprecated: false
+              schema:
+                type: integer
+                format: uint64
         '500':
           description: ''
           content:
@@ -928,8 +1026,13 @@ paths:
         Oplog pages omit entries whose encoded form is larger than a server limit, and describe
         them by their type, timestamp, size and component revision. This endpoint returns such an
         entry in full. Pass the component revision of the description to save the server from
-        scanning the oplog for it. With `include=claims`, the users among the callers also show
-        their verified claims.
+        scanning the oplog for it. Without it, the server scans the oplog before the entry for the
+        revision within a scan allowance: `scanEntries` and `scanMillis`, or else its configured
+        allowance. When the scan spends the allowance, the response has no `entry`, `scan` has
+        `exhausted` set, and `revisionScan` is where the scan stopped: pass it back as
+        `revisionScan` to continue the scan, also for a read of a later entry. Otherwise
+        `revisionScan` names the entry and the component revision that decodes it. With
+        `include=claims`, the users among the callers also show their verified claims.
       parameters:
       - name: environment_id
         schema:
@@ -978,13 +1081,41 @@ paths:
         required: false
         deprecated: false
         explode: true
+      - name: revisionScan
+        schema:
+          type: string
+        in: query
+        description: |-
+          Where the scan for the component revision continues, as an earlier read of the same
+          oplog gave it, in the string form `<index>-<revision>` of its `revisionScan`.
+        required: false
+        deprecated: false
+        explode: true
+      - name: scanEntries
+        schema:
+          type: integer
+          format: uint64
+        in: query
+        description: The remaining entry allowance of the scan. Goes with `scanMillis`.
+        required: false
+        deprecated: false
+        explode: true
+      - name: scanMillis
+        schema:
+          type: integer
+          format: uint64
+        in: query
+        description: The remaining time allowance of the scan, in milliseconds.
+        required: false
+        deprecated: false
+        explode: true
       responses:
         '200':
           description: ''
           content:
             application/json; charset=utf-8:
               schema:
-                $ref: '#/components/schemas/PublicOplogEntryWithIndex'
+                $ref: '#/components/schemas/PublicOplogEntryRead'
         '400':
           description: ''
           content:
@@ -1033,6 +1164,21 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '429':
+          description: |-
+            The target cannot take the request now; a new try can succeed. When the target agent has
+            too many pending invocations, the request was not accepted, and `Retry-After` gives the
+            number of seconds to wait before the retry.
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+          headers:
+            RETRY-AFTER:
+              deprecated: false
+              schema:
+                type: integer
+                format: uint64
         '500':
           description: ''
           content:
@@ -1055,11 +1201,171 @@ paths:
       - Cookie: []
       - Token: []
       operationId: get_oplog_entry
+  /v1/runtime/envs/{environment_id}/agents/{agent_id}/log:
+    get:
+      tags:
+      - Worker
+      summary: Get the recorded output of an agent
+      description: |-
+        Returns a page of the agent's recorded stdout, stderr and `wasi:logging` output: the `Log`
+        entries of its oplog, in oplog order, from the retained start of the oplog. The read never
+        loads the agent, so it also reads an unloaded or failed agent. It needs the permission to
+        view the agent, and shows only the output and the invocation that wrote it, not the
+        attribution or the trace context of the oplog entries. A page ends early when the
+        server's scan budget ends the read, so a page with a cursor can have fewer entries, or
+        none. Pass the cursor back for the next page. Pages omit large entries as oplog pages do.
+      parameters:
+      - name: environment_id
+        schema:
+          type: string
+          format: uuid
+        in: path
+        required: true
+        deprecated: false
+        explode: true
+      - name: agent_id
+        schema:
+          type: string
+          format: uuid
+        in: path
+        required: true
+        deprecated: false
+        explode: true
+      - name: count
+        schema:
+          type: integer
+          format: uint64
+        in: query
+        required: true
+        deprecated: false
+        explode: true
+      - name: cursor
+        schema:
+          $ref: '#/components/schemas/OplogCursor'
+        in: query
+        required: false
+        deprecated: false
+        explode: true
+      - name: expectedFingerprint
+        schema:
+          type: string
+          format: uuid
+        in: query
+        required: false
+        deprecated: false
+        explode: true
+      responses:
+        '200':
+          description: ''
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/AgentLogPage'
+        '400':
+          description: ''
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorsBody'
+        '401':
+          description: ''
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '403':
+          description: ''
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ForbiddenErrorBody'
+        '404':
+          description: ''
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '409':
+          description: ''
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '413':
+          description: ''
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '415':
+          description: ''
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '422':
+          description: A limit was exceeded, or the idempotency key was already used for a different request.
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '429':
+          description: |-
+            The target cannot take the request now; a new try can succeed. When the target agent has
+            too many pending invocations, the request was not accepted, and `Retry-After` gives the
+            number of seconds to wait before the retry.
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+          headers:
+            RETRY-AFTER:
+              deprecated: false
+              schema:
+                type: integer
+                format: uint64
+        '500':
+          description: ''
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBodyWithOptionalWorkerError'
+        '503':
+          description: The audit record of the operation cannot be written; the operation did not run.
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+          headers:
+            RETRY-AFTER:
+              required: true
+              deprecated: false
+              schema:
+                type: string
+      security:
+      - Cookie: []
+      - Token: []
+      operationId: get_agent_log
   /v1/runtime/envs/{environment_id}/agents/{agent_id}/files/{file_name}:
     get:
       tags:
       - Worker
       summary: List files in an agent
+      description: |-
+        A loaded agent lists its live directory. An unloaded or failed agent lists the directory of
+        its newest filesystem snapshot, as the capture of the snapshot saved it, without a start of
+        the agent. Each listed file of a snapshot reads from the same snapshot. An unloaded agent
+        without a snapshot is loaded and lists its live directory. A failed agent without a
+        snapshot gives `AGENT_FILES_NOT_RECONSTRUCTIBLE`. With `latest`, an agent that can run is
+        loaded and lists its live directory. The `source` field is `live`, or `snapshot` with the
+        oplog index of the snapshot. A never-live agent, such as a sandbox fork, cannot run, so it
+        lists like a failed agent in both modes, without a start.
+
+        The file path and each listed name are in their escaped form: `\\` for a backslash, `\*`
+        for an asterisk, `\n` and `\t`, and `\xNN` for each byte of another control character or
+        of a name that is not UTF-8. A filesystem permission and the audit record name the escaped
+        path. A path that no name escapes to, such as one with an unescaped `*`, and a path whose
+        name is not UTF-8 give `VALIDATION_ERROR`.
       parameters:
       - name: environment_id
         schema:
@@ -1088,6 +1394,13 @@ paths:
         schema:
           type: string
           format: uuid
+        in: query
+        required: false
+        deprecated: false
+        explode: true
+      - name: latest
+        schema:
+          type: boolean
         in: query
         required: false
         deprecated: false
@@ -1147,6 +1460,21 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '429':
+          description: |-
+            The target cannot take the request now; a new try can succeed. When the target agent has
+            too many pending invocations, the request was not accepted, and `Retry-After` gives the
+            number of seconds to wait before the retry.
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+          headers:
+            RETRY-AFTER:
+              deprecated: false
+              schema:
+                type: integer
+                format: uint64
         '500':
           description: ''
           content:
@@ -1257,6 +1585,21 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '429':
+          description: |-
+            The target cannot take the request now; a new try can succeed. When the target agent has
+            too many pending invocations, the request was not accepted, and `Retry-After` gives the
+            number of seconds to wait before the retry.
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+          headers:
+            RETRY-AFTER:
+              deprecated: false
+              schema:
+                type: integer
+                format: uint64
         '500':
           description: ''
           content:
@@ -1284,6 +1627,22 @@ paths:
       tags:
       - Worker
       summary: Get contents of a file in an agent
+      description: |-
+        A loaded agent gives its live file. An unloaded or failed agent gives the file of its newest
+        filesystem snapshot, as the capture of the snapshot saved it, without a start of the agent
+        and without the initial files of the target revision of an update. An unloaded agent without
+        a snapshot is loaded and gives its live file. A failed agent
+        without a snapshot gives `AGENT_FILES_NOT_RECONSTRUCTIBLE`. With `latest`, an agent that can
+        run is loaded and gives its live file. A never-live agent cannot run, so it reads like a
+        failed agent in both modes, without a start. The `Golem-File-Source` header is `live` or
+        `snapshot`; for `snapshot`, the `Golem-File-Snapshot-Index` header is the oplog index of
+        the snapshot.
+
+        The file path is in the escaped form of a listing: `\\` for a backslash, `\*` for an
+        asterisk, `\n` and `\t`, and `\xNN` for each byte of another control character or of a
+        name that is not UTF-8. A filesystem permission and the audit record name the escaped
+        path. A path that no name escapes to, such as one with an unescaped `*`, and a path whose
+        name is not UTF-8 give `VALIDATION_ERROR`.
       parameters:
       - name: environment_id
         schema:
@@ -1316,6 +1675,13 @@ paths:
         required: false
         deprecated: false
         explode: true
+      - name: latest
+        schema:
+          type: boolean
+        in: query
+        required: false
+        deprecated: false
+        explode: true
       responses:
         '200':
           description: ''
@@ -1324,6 +1690,19 @@ paths:
               schema:
                 type: string
                 format: binary
+          headers:
+            GOLEM-FILE-SOURCE:
+              description: '`live` for the live files of the agent, `snapshot` for a filesystem snapshot.'
+              required: true
+              deprecated: false
+              schema:
+                type: string
+            GOLEM-FILE-SNAPSHOT-INDEX:
+              description: The oplog index of the filesystem snapshot, for a `snapshot` source.
+              deprecated: false
+              schema:
+                type: integer
+                format: uint64
         '400':
           description: ''
           content:
@@ -1372,6 +1751,21 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '429':
+          description: |-
+            The target cannot take the request now; a new try can succeed. When the target agent has
+            too many pending invocations, the request was not accepted, and `Retry-After` gives the
+            number of seconds to wait before the retry.
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+          headers:
+            RETRY-AFTER:
+              deprecated: false
+              schema:
+                type: integer
+                format: uint64
         '500':
           description: ''
           content:
@@ -1491,6 +1885,21 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '429':
+          description: |-
+            The target cannot take the request now; a new try can succeed. When the target agent has
+            too many pending invocations, the request was not accepted, and `Retry-After` gives the
+            number of seconds to wait before the retry.
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+          headers:
+            RETRY-AFTER:
+              deprecated: false
+              schema:
+                type: integer
+                format: uint64
         '500':
           description: ''
           content:
@@ -1610,6 +2019,21 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '429':
+          description: |-
+            The target cannot take the request now; a new try can succeed. When the target agent has
+            too many pending invocations, the request was not accepted, and `Retry-After` gives the
+            number of seconds to wait before the retry.
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+          headers:
+            RETRY-AFTER:
+              deprecated: false
+              schema:
+                type: integer
+                format: uint64
         '500':
           description: ''
           content:
@@ -1724,6 +2148,21 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '429':
+          description: |-
+            The target cannot take the request now; a new try can succeed. When the target agent has
+            too many pending invocations, the request was not accepted, and `Retry-After` gives the
+            number of seconds to wait before the retry.
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+          headers:
+            RETRY-AFTER:
+              deprecated: false
+              schema:
+                type: integer
+                format: uint64
         '500':
           description: ''
           content:
@@ -1840,6 +2279,21 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '429':
+          description: |-
+            The target cannot take the request now; a new try can succeed. When the target agent has
+            too many pending invocations, the request was not accepted, and `Retry-After` gives the
+            number of seconds to wait before the retry.
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+          headers:
+            RETRY-AFTER:
+              deprecated: false
+              schema:
+                type: integer
+                format: uint64
         '500':
           description: ''
           content:
@@ -1943,6 +2397,21 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '429':
+          description: |-
+            The target cannot take the request now; a new try can succeed. When the target agent has
+            too many pending invocations, the request was not accepted, and `Retry-After` gives the
+            number of seconds to wait before the retry.
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+          headers:
+            RETRY-AFTER:
+              deprecated: false
+              schema:
+                type: integer
+                format: uint64
         '500':
           description: ''
           content:
@@ -2057,6 +2526,21 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '429':
+          description: |-
+            The target cannot take the request now; a new try can succeed. When the target agent has
+            too many pending invocations, the request was not accepted, and `Retry-After` gives the
+            number of seconds to wait before the retry.
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+          headers:
+            RETRY-AFTER:
+              deprecated: false
+              schema:
+                type: integer
+                format: uint64
         '500':
           description: ''
           content:
@@ -2215,6 +2699,21 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '429':
+          description: |-
+            The target cannot take the request now; a new try can succeed. When the target agent has
+            too many pending invocations, the request was not accepted, and `Retry-After` gives the
+            number of seconds to wait before the retry.
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+          headers:
+            RETRY-AFTER:
+              deprecated: false
+              schema:
+                type: integer
+                format: uint64
         '500':
           description: ''
           content:
@@ -2320,6 +2819,21 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '429':
+          description: |-
+            The target cannot take the request now; a new try can succeed. When the target agent has
+            too many pending invocations, the request was not accepted, and `Retry-After` gives the
+            number of seconds to wait before the retry.
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+          headers:
+            RETRY-AFTER:
+              deprecated: false
+              schema:
+                type: integer
+                format: uint64
         '500':
           description: ''
           content:
@@ -2427,6 +2941,21 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '429':
+          description: |-
+            The target cannot take the request now; a new try can succeed. When the target agent has
+            too many pending invocations, the request was not accepted, and `Retry-After` gives the
+            number of seconds to wait before the retry.
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+          headers:
+            RETRY-AFTER:
+              deprecated: false
+              schema:
+                type: integer
+                format: uint64
         '500':
           description: ''
           content:
@@ -2556,6 +3085,21 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '429':
+          description: |-
+            The target cannot take the request now; a new try can succeed. When the target agent has
+            too many pending invocations, the request was not accepted, and `Retry-After` gives the
+            number of seconds to wait before the retry.
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+          headers:
+            RETRY-AFTER:
+              deprecated: false
+              schema:
+                type: integer
+                format: uint64
         '500':
           description: ''
           content:
@@ -2687,6 +3231,21 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '429':
+          description: |-
+            The target cannot take the request now; a new try can succeed. When the target agent has
+            too many pending invocations, the request was not accepted, and `Retry-After` gives the
+            number of seconds to wait before the retry.
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+          headers:
+            RETRY-AFTER:
+              deprecated: false
+              schema:
+                type: integer
+                format: uint64
         '500':
           description: ''
           content:
@@ -2713,7 +3272,7 @@ paths:
     post:
       tags:
       - Agent
-      summary: Invoke a tool on an existing agent or a fresh component baseline owner
+      summary: Invoke a tool declaration on an existing agent or as a standalone invocation
       description: |-
         Uses normal invocation permissions, queueing and idempotency. Byte stdin, stdout and stderr
         require an attached invocation session rather than this scalar endpoint.
@@ -2744,8 +3303,8 @@ paths:
           description: |-
             An accepted invocation carries `Golem-Invocation-Id`, its invocation ID as in the REST
             paths of invocations, and `Golem-Environment-Id`, the environment in which the ID
-            resolves. A lookup carries neither. The ID of a standalone tool invocation, which runs on
-            a fresh owner, cannot be read through the invocation endpoints.
+            resolves. A lookup carries neither. Both hosted and standalone tool invocations can be
+            read through the invocation endpoints.
           content:
             application/json; charset=utf-8:
               schema:
@@ -2807,6 +3366,21 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '429':
+          description: |-
+            The target cannot take the request now; a new try can succeed. When the target agent has
+            too many pending invocations, the request was not accepted, and `Retry-After` gives the
+            number of seconds to wait before the retry.
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+          headers:
+            RETRY-AFTER:
+              deprecated: false
+              schema:
+                type: integer
+                format: uint64
         '500':
           description: ''
           content:
@@ -2833,7 +3407,7 @@ paths:
     post:
       tags:
       - Agent
-      summary: Return the effective definition of a tool bound to an existing agent or component baseline.
+      summary: Return the effective declaration of a standalone tool or a tool on an existing host agent.
       parameters:
       - name: environment_id
         schema:
@@ -2904,6 +3478,21 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '429':
+          description: |-
+            The target cannot take the request now; a new try can succeed. When the target agent has
+            too many pending invocations, the request was not accepted, and `Retry-After` gives the
+            number of seconds to wait before the retry.
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+          headers:
+            RETRY-AFTER:
+              deprecated: false
+              schema:
+                type: integer
+                format: uint64
         '500':
           description: ''
           content:
@@ -3003,6 +3592,21 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '429':
+          description: |-
+            The target cannot take the request now; a new try can succeed. When the target agent has
+            too many pending invocations, the request was not accepted, and `Retry-After` gives the
+            number of seconds to wait before the retry.
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+          headers:
+            RETRY-AFTER:
+              deprecated: false
+              schema:
+                type: integer
+                format: uint64
         '500':
           description: ''
           content:
@@ -3165,6 +3769,21 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '429':
+          description: |-
+            The target cannot take the request now; a new try can succeed. When the target agent has
+            too many pending invocations, the request was not accepted, and `Retry-After` gives the
+            number of seconds to wait before the retry.
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+          headers:
+            RETRY-AFTER:
+              deprecated: false
+              schema:
+                type: integer
+                format: uint64
         '500':
           description: ''
           content:
@@ -3304,6 +3923,21 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '429':
+          description: |-
+            The target cannot take the request now; a new try can succeed. When the target agent has
+            too many pending invocations, the request was not accepted, and `Retry-After` gives the
+            number of seconds to wait before the retry.
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+          headers:
+            RETRY-AFTER:
+              deprecated: false
+              schema:
+                type: integer
+                format: uint64
         '500':
           description: ''
           content:
@@ -3410,6 +4044,21 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '429':
+          description: |-
+            The target cannot take the request now; a new try can succeed. When the target agent has
+            too many pending invocations, the request was not accepted, and `Retry-After` gives the
+            number of seconds to wait before the retry.
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+          headers:
+            RETRY-AFTER:
+              deprecated: false
+              schema:
+                type: integer
+                format: uint64
         '500':
           description: ''
           content:
@@ -3513,6 +4162,21 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '429':
+          description: |-
+            The target cannot take the request now; a new try can succeed. When the target agent has
+            too many pending invocations, the request was not accepted, and `Retry-After` gives the
+            number of seconds to wait before the retry.
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+          headers:
+            RETRY-AFTER:
+              deprecated: false
+              schema:
+                type: integer
+                format: uint64
         '500':
           description: ''
           content:
@@ -3662,6 +4326,24 @@ components:
       enum:
       - directory
       - file
+    AgentFilesSource:
+      type: object
+      title: AgentFilesSource
+      description: Where a listing found the files of an agent.
+      required:
+      - kind
+      properties:
+        kind:
+          $ref: '#/components/schemas/AgentFilesSourceKind'
+        oplogIndex:
+          type: integer
+          format: uint64
+          description: The oplog index of the filesystem snapshot record, when the kind is `snapshot`.
+    AgentFilesSourceKind:
+      type: string
+      enum:
+      - live
+      - snapshot
     AgentFilter:
       type: object
       oneOf:
@@ -3946,6 +4628,96 @@ components:
       properties:
         parameters:
           $ref: '#/components/schemas/ExternalSchemaValue'
+    AgentLogLine:
+      type: object
+      title: AgentLogLine
+      description: |-
+        A write of an agent to stdout, stderr or `wasi:logging`, from one `Log` oplog entry. It has
+        the output and the invocation that wrote it, and not the attribution or the trace context
+        of the oplog entry, which need an oplog read.
+      required:
+      - oplogIndex
+      - timestamp
+      - level
+      - context
+      - message
+      properties:
+        oplogIndex:
+          type: integer
+          format: uint64
+        timestamp:
+          type: string
+          format: date-time
+        invocationId:
+          type: string
+          format: uuid
+        level:
+          $ref: '#/components/schemas/LogLevel'
+        context:
+          type: string
+        message:
+          type: string
+    AgentLogPage:
+      type: object
+      title: AgentLogPage
+      description: 'A page of an agent''s recorded output: its lines and the cursor of the next page.'
+      required:
+      - entries
+      - lastIndex
+      properties:
+        entries:
+          type: array
+          items:
+            $ref: '#/components/schemas/AgentLogPageEntry'
+        next:
+          $ref: '#/components/schemas/OplogCursor'
+        lastIndex:
+          type: integer
+          format: uint64
+          description: The last oplog index when the page was read.
+    AgentLogPageEntry:
+      type: object
+      description: |-
+        An item of a page of an agent's recorded output: a line, or a line that the page leaves
+        out because its `Log` oplog entry is too large.
+      oneOf:
+      - $ref: '#/components/schemas/AgentLogPageEntry_AgentLogLine'
+      - $ref: '#/components/schemas/AgentLogPageEntry_OmittedAgentLogLine'
+      discriminator:
+        propertyName: type
+        mapping:
+          Line: '#/components/schemas/AgentLogPageEntry_AgentLogLine'
+          Omitted: '#/components/schemas/AgentLogPageEntry_OmittedAgentLogLine'
+    AgentLogPageEntry_AgentLogLine:
+      description: |-
+        An item of a page of an agent's recorded output: a line, or a line that the page leaves
+        out because its `Log` oplog entry is too large.
+      allOf:
+      - type: object
+        required:
+        - type
+        properties:
+          type:
+            type: string
+            enum:
+            - Line
+            example: Line
+      - $ref: '#/components/schemas/AgentLogLine'
+    AgentLogPageEntry_OmittedAgentLogLine:
+      description: |-
+        An item of a page of an agent's recorded output: a line, or a line that the page leaves
+        out because its `Log` oplog entry is too large.
+      allOf:
+      - type: object
+        required:
+        - type
+        properties:
+          type:
+            type: string
+            enum:
+            - Omitted
+            example: Omitted
+      - $ref: '#/components/schemas/OmittedAgentLogLine'
     AgentMetadataDto:
       type: object
       title: AgentMetadataDto
@@ -5242,6 +6014,9 @@ components:
           allOf:
           - $ref: '#/components/schemas/CommandAnnotations'
           - nullable: true
+        prompt_hint:
+          type: string
+          nullable: true
     CommandHttp:
       type: object
       oneOf:
@@ -6583,8 +7358,11 @@ components:
       type: object
       title: GetFilesResponse
       required:
+      - source
       - nodes
       properties:
+        source:
+          $ref: '#/components/schemas/AgentFilesSource'
         nodes:
           type: array
           items:
@@ -6783,9 +7561,6 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/Ref'
-    InterruptResponse:
-      type: object
-      title: InterruptResponse
     Invocation:
       type: object
       title: Invocation
@@ -7151,7 +7926,6 @@ components:
       title: NativeToolDefinition
       required:
       - definition
-      - componentRevision
       - deploymentRevision
       properties:
         definition:
@@ -7169,9 +7943,6 @@ components:
       - toolName
       properties:
         agentId:
-          type: string
-          format: uuid
-        componentId:
           type: string
           format: uuid
         toolName:
@@ -7193,8 +7964,7 @@ components:
       type: object
       title: NativeToolInvocationRequest
       description: |-
-        Select exactly one target: `agentId` for an existing real owner, or `componentId`
-        for a fresh owner using that deployed component's baseline without constructing an agent.
+        Select an existing host with `agentId`, or omit it for a standalone declaration owner.
         Standalone component and host tools use durable owners. Input is required.
       required:
       - toolName
@@ -7202,9 +7972,6 @@ components:
       - mode
       properties:
         agentId:
-          type: string
-          format: uuid
-        componentId:
           type: string
           format: uuid
         toolName:
@@ -7233,7 +8000,6 @@ components:
       title: NativeToolInvocationResponse
       required:
       - invocationId
-      - agentId
       - idempotencyKey
       properties:
         invocationId:
@@ -7354,6 +8120,27 @@ components:
         unit:
           type: string
           nullable: true
+    OmittedAgentLogLine:
+      type: object
+      title: OmittedAgentLogLine
+      description: |-
+        A line that a page of recorded output leaves out because its encoded `Log` oplog entry is
+        larger than the limit of the server.
+      required:
+      - oplogIndex
+      - timestamp
+      - size
+      properties:
+        oplogIndex:
+          type: integer
+          format: uint64
+        timestamp:
+          type: string
+          format: date-time
+        size:
+          type: integer
+          format: uint64
+          description: The size of the encoded entry in bytes.
     OmittedOplogEntry:
       type: object
       title: OmittedOplogEntry
@@ -7406,8 +8193,8 @@ components:
         queryHash:
           type: string
           description: |-
-            The hash of the search query of the pages that gave the cursor, or empty for the pages of
-            an oplog read without a query. A read refuses a cursor of another query.
+            The hash of the incarnation of the agent and of the search query of the pages that gave
+            the cursor. A read refuses a cursor of another query or of another incarnation.
     OplogErrorKind:
       type: string
       enum:
@@ -7429,6 +8216,23 @@ components:
           type: integer
           format: uint64
         end:
+          type: integer
+          format: uint64
+    OplogRevisionScan:
+      type: object
+      title: OplogRevisionScan
+      description: |-
+        A point of a component revision scan of an oplog: the next entry that the scan reads, and the
+        component revision after the entries before it, which decodes that entry. A later scan of the
+        same oplog continues from the point. Its string form is `<index>-<revision>`.
+      required:
+      - nextOplogIndex
+      - componentRevision
+      properties:
+        nextOplogIndex:
+          type: integer
+          format: uint64
+        componentRevision:
           type: integer
           format: uint64
     OplogScan:
@@ -7897,6 +8701,28 @@ components:
           format: uuid
         authentication:
           $ref: '#/components/schemas/AccountAuthentication'
+    PublicAgentAncestors:
+      type: object
+      title: PublicAgentAncestors
+      description: |-
+        The invocations on one agent that an invocation descends from: one agent of its call-tree
+        ancestry.
+      required:
+      - agentId
+      - invocationIds
+      - agentWork
+      properties:
+        agentId:
+          type: string
+          format: uuid
+        invocationIds:
+          type: array
+          items:
+            type: string
+            format: uuid
+        agentWork:
+          type: boolean
+          description: A snapshot save, a snapshot load or one of their hooks of the agent is listed.
     PublicAgentEntity:
       type: object
       title: PublicAgentEntity
@@ -8470,6 +9296,9 @@ components:
       - $ref: '#/components/schemas/PublicOplogEntry_r#SecretStandInCreatedParams'
       - $ref: '#/components/schemas/PublicOplogEntry_r#RpcWaiterRegisteredParams'
       - $ref: '#/components/schemas/PublicOplogEntry_r#RpcWaitersWokenParams'
+      - $ref: '#/components/schemas/PublicOplogEntry_r#PeriodicSnapshotRejectionsParams'
+      - $ref: '#/components/schemas/PublicOplogEntry_r#SimulatedCrashParams'
+      - $ref: '#/components/schemas/PublicOplogEntry_r#ResumeRequestedParams'
       discriminator:
         propertyName: type
         mapping:
@@ -8536,6 +9365,9 @@ components:
           SecretStandInCreated: '#/components/schemas/PublicOplogEntry_r#SecretStandInCreatedParams'
           RpcWaiterRegistered: '#/components/schemas/PublicOplogEntry_r#RpcWaiterRegisteredParams'
           RpcWaitersWoken: '#/components/schemas/PublicOplogEntry_r#RpcWaitersWokenParams'
+          PeriodicSnapshotRejections: '#/components/schemas/PublicOplogEntry_r#PeriodicSnapshotRejectionsParams'
+          SimulatedCrash: '#/components/schemas/PublicOplogEntry_r#SimulatedCrashParams'
+          ResumeRequested: '#/components/schemas/PublicOplogEntry_r#ResumeRequestedParams'
     PublicOplogEntryAttribution:
       type: object
       oneOf:
@@ -8570,6 +9402,37 @@ components:
             - Entity
             example: Entity
       - $ref: '#/components/schemas/PublicEntityInvocationContext'
+    PublicOplogEntryRead:
+      type: object
+      title: PublicOplogEntryRead
+      description: |-
+        A single-entry oplog read. Without the component revision of the entry, the read scans the
+        oplog for it within its scan allowance.
+      required:
+      - revisionScan
+      - scan
+      properties:
+        entry:
+          description: The entry; absent when the scan for its component revision spent the allowance.
+          allOf:
+          - $ref: '#/components/schemas/PublicOplogEntryWithIndex'
+          - description: The entry; absent when the scan for its component revision spent the allowance.
+        revisionScan:
+          description: |-
+            The entry and the component revision that decodes it, or else the point where the scan
+            stopped. A later read of the same oplog continues the scan from the point, also a read of
+            a later entry.
+          allOf:
+          - $ref: '#/components/schemas/OplogRevisionScan'
+          - description: |-
+              The entry and the component revision that decodes it, or else the point where the scan
+              stopped. A later read of the same oplog continues the scan from the point, also a read of
+              a later entry.
+        scan:
+          description: The scan accounting of the read. `exhausted` is set when the read has no entry.
+          allOf:
+          - $ref: '#/components/schemas/OplogScan'
+          - description: The scan accounting of the read. `exhausted` is set when the read has no entry.
     PublicOplogEntryWithIndex:
       type: object
       title: PublicOplogEntryWithIndex
@@ -9053,6 +9916,18 @@ components:
             - PendingUpdate
             example: PendingUpdate
       - $ref: '#/components/schemas/r#PendingUpdateParams'
+    PublicOplogEntry_r#PeriodicSnapshotRejectionsParams:
+      allOf:
+      - type: object
+        required:
+        - type
+        properties:
+          type:
+            type: string
+            enum:
+            - PeriodicSnapshotRejections
+            example: PeriodicSnapshotRejections
+      - $ref: '#/components/schemas/r#PeriodicSnapshotRejectionsParams'
     PublicOplogEntry_r#PreCommitRemoteTransactionParams:
       allOf:
       - type: object
@@ -9113,6 +9988,18 @@ components:
             - Restart
             example: Restart
       - $ref: '#/components/schemas/r#RestartParams'
+    PublicOplogEntry_r#ResumeRequestedParams:
+      allOf:
+      - type: object
+        required:
+        - type
+        properties:
+          type:
+            type: string
+            enum:
+            - ResumeRequested
+            example: ResumeRequested
+      - $ref: '#/components/schemas/r#ResumeRequestedParams'
     PublicOplogEntry_r#ResumedParams:
       allOf:
       - type: object
@@ -9197,6 +10084,18 @@ components:
             - SetRetryPolicy
             example: SetRetryPolicy
       - $ref: '#/components/schemas/r#SetRetryPolicyParams'
+    PublicOplogEntry_r#SimulatedCrashParams:
+      allOf:
+      - type: object
+        required:
+        - type
+        properties:
+          type:
+            type: string
+            enum:
+            - SimulatedCrash
+            example: SimulatedCrash
+      - $ref: '#/components/schemas/r#SimulatedCrashParams'
     PublicOplogEntry_r#SnapshotConfirmedParams:
       allOf:
       - type: object
@@ -12143,6 +13042,9 @@ components:
             - ResourceExhausted
           value:
             type: string
+    SimulateCrashResponse:
+      type: object
+      title: SimulateCrashResponse
     SnapshotAssistedAutomaticUpdateParameters:
       type: object
       title: SnapshotAssistedAutomaticUpdateParameters
@@ -12706,12 +13608,15 @@ components:
       required:
       - timestamp
       - plugin
+      - requester
       properties:
         timestamp:
           type: string
           format: date-time
         plugin:
           $ref: '#/components/schemas/PluginInstallationDescription'
+        requester:
+          $ref: '#/components/schemas/PublicCaller'
     r#AgentInvocationFailedParams:
       type: object
       title: r#AgentInvocationFailedParams
@@ -12720,6 +13625,7 @@ components:
       - invocationId
       - error
       - startIndex
+      - awaitsSettlement
       properties:
         timestamp:
           type: string
@@ -12732,6 +13638,12 @@ components:
         startIndex:
           type: integer
           format: uint64
+        awaitsSettlement:
+          type: boolean
+          description: |-
+            An `AgentInvocationSettled` entry closes the invocation; when false, this entry
+            closes it, unless an entity body recorded it (entity attribution): such an entry
+            ends only that entity body.
     r#AgentInvocationFinishedParams:
       type: object
       title: r#AgentInvocationFinishedParams
@@ -12741,6 +13653,7 @@ components:
       - result
       - consumedFuel
       - componentRevision
+      - awaitsSettlement
       properties:
         timestamp:
           type: string
@@ -12758,6 +13671,11 @@ components:
         componentRevision:
           type: integer
           format: uint64
+        awaitsSettlement:
+          type: boolean
+          description: |-
+            An `AgentInvocationSettled` entry closes the invocation; when false, this entry
+            closes it.
     r#AgentInvocationReturnedParams:
       type: object
       title: r#AgentInvocationReturnedParams
@@ -12802,16 +13720,25 @@ components:
       title: r#AgentInvocationStartedParams
       required:
       - timestamp
+      - invocationId
       - invocation
       - walletPin
+      - ancestors
       properties:
         timestamp:
           type: string
           format: date-time
+        invocationId:
+          type: string
+          format: uuid
         invocation:
           $ref: '#/components/schemas/PublicAgentInvocation'
         walletPin:
           $ref: '#/components/schemas/PublicInvocationWalletPin'
+        ancestors:
+          type: array
+          items:
+            $ref: '#/components/schemas/PublicAgentAncestors'
     r#BeginRemoteTransactionParams:
       type: object
       title: r#BeginRemoteTransactionParams
@@ -12837,6 +13764,8 @@ components:
         invocationId:
           type: string
           format: uuid
+        requester:
+          $ref: '#/components/schemas/PublicCaller'
     r#CancelledParams:
       type: object
       title: r#CancelledParams
@@ -13201,12 +14130,15 @@ components:
       required:
       - timestamp
       - plugin
+      - requester
       properties:
         timestamp:
           type: string
           format: date-time
         plugin:
           $ref: '#/components/schemas/PluginInstallationDescription'
+        requester:
+          $ref: '#/components/schemas/PublicCaller'
     r#DropResourceParams:
       type: object
       title: r#DropResourceParams
@@ -13382,6 +14314,9 @@ components:
         timestamp:
           type: string
           format: date-time
+        invocationId:
+          type: string
+          format: uuid
         level:
           $ref: '#/components/schemas/LogLevel'
         context:
@@ -13441,6 +14376,7 @@ components:
       required:
       - timestamp
       - invocation
+      - ancestors
       properties:
         timestamp:
           type: string
@@ -13450,6 +14386,10 @@ components:
         notBefore:
           type: string
           format: date-time
+        ancestors:
+          type: array
+          items:
+            $ref: '#/components/schemas/PublicAgentAncestors'
     r#PendingUpdateParams:
       type: object
       title: r#PendingUpdateParams
@@ -13473,6 +14413,21 @@ components:
           format: uint64
         requester:
           $ref: '#/components/schemas/PublicCaller'
+    r#PeriodicSnapshotRejectionsParams:
+      type: object
+      title: r#PeriodicSnapshotRejectionsParams
+      required:
+      - timestamp
+      - indexes
+      properties:
+        timestamp:
+          type: string
+          format: date-time
+        indexes:
+          type: array
+          items:
+            type: integer
+            format: uint64
     r#PreCommitRemoteTransactionParams:
       type: object
       title: r#PreCommitRemoteTransactionParams
@@ -13531,6 +14486,18 @@ components:
         timestamp:
           type: string
           format: date-time
+    r#ResumeRequestedParams:
+      type: object
+      title: r#ResumeRequestedParams
+      required:
+      - timestamp
+      - requester
+      properties:
+        timestamp:
+          type: string
+          format: date-time
+        requester:
+          $ref: '#/components/schemas/PublicCaller'
     r#ResumedParams:
       type: object
       title: r#ResumedParams
@@ -13540,6 +14507,8 @@ components:
         timestamp:
           type: string
           format: date-time
+        requester:
+          $ref: '#/components/schemas/PublicCaller'
     r#RevertParams:
       type: object
       title: r#RevertParams
@@ -13547,6 +14516,7 @@ components:
       - timestamp
       - droppedRegion
       - restoredRevision
+      - requester
       properties:
         timestamp:
           type: string
@@ -13556,6 +14526,8 @@ components:
         restoredRevision:
           type: integer
           format: uint64
+        requester:
+          $ref: '#/components/schemas/PublicCaller'
     r#RolledBackRemoteTransactionParams:
       type: object
       title: r#RolledBackRemoteTransactionParams
@@ -13633,6 +14605,18 @@ components:
           $ref: '#/components/schemas/DurableInvocationId'
         policy:
           $ref: '#/components/schemas/PublicNamedRetryPolicy'
+    r#SimulatedCrashParams:
+      type: object
+      title: r#SimulatedCrashParams
+      required:
+      - timestamp
+      - requester
+      properties:
+        timestamp:
+          type: string
+          format: date-time
+        requester:
+          $ref: '#/components/schemas/PublicCaller'
     r#SnapshotConfirmedParams:
       type: object
       title: r#SnapshotConfirmedParams

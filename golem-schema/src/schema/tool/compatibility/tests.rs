@@ -44,6 +44,7 @@ fn tool(result: SchemaType) -> Tool {
                     }),
                     errors: vec![],
                     annotations: None,
+                    prompt_hint: None,
                 }),
             }],
         },

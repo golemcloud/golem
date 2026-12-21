@@ -25,6 +25,9 @@ use golem_api_grpc::proto::golem::workerexecutor::v1::{
 };
 use golem_common::model::card::AgentInvocationIdPattern;
 use golem_common::model::{AgentInvocationOutput, InvocationId};
+use golem_common::schema::conversion::FromSchema;
+use golem_common::schema::streaming::decode_recursive_stream_value;
+use golem_schema::schema::SchemaValueStream;
 
 /// What an authorized caller reaches: the invocation's owner, or no owner.
 enum HandleAccess<Ctx: WorkerCtx> {
@@ -39,6 +42,7 @@ impl<Ctx: WorkerCtx> DirectWorkerInvocationRpc<Ctx> {
         target: &OwnedAgentId,
         invocation_id: &golem_common::model::OwnedInvocationId,
         caller: &Caller,
+        ancestors: &golem_common::base_model::InvocationAncestors,
         operation: InvocationHandleOperation,
         auth: &AuthCtx,
     ) -> Result<InvocationHandleSuccess, WorkerExecutorError> {
@@ -60,7 +64,7 @@ impl<Ctx: WorkerCtx> DirectWorkerInvocationRpc<Ctx> {
             .await?
         {
             HandleAccess::Owner(worker) => {
-                let result = answer(&worker, target, key, caller, operation).await;
+                let result = answer(&worker, target, key, caller, ancestors, operation).await;
                 answer_after_deletion(&worker, result).await
             }
             HandleAccess::NotFound => Ok(not_found()),
@@ -82,7 +86,7 @@ impl<Ctx: WorkerCtx> DirectWorkerInvocationRpc<Ctx> {
         match Worker::get_exact_existing_suspended(self, target).await {
             Ok(worker) => {
                 prove_starter(&worker, key, caller, management_authorization).await?;
-                addresses_agent_invocations(&worker)?;
+                addresses_invocation(&worker, key)?;
                 Ok(HandleAccess::Owner(worker))
             }
             Err(WorkerExecutorError::AgentNotFound { .. }) => managed(management_authorization)
@@ -133,20 +137,34 @@ async fn prove_starter<Ctx: WorkerCtx, A>(
     }
 }
 
-/// A tool or oplog-processor owner has an agent-shaped address, so only the loaded owner shows
-/// that the ID does not name an agent invocation. The refusal waits for authority, as not-found
-/// does.
-fn addresses_agent_invocations<Ctx: WorkerCtx>(
+/// Validates the loaded owner after establishing authority. Processor owners have no public
+/// invocations; a standalone owner addresses only its accepted declaration invocation.
+fn addresses_invocation<Ctx: WorkerCtx>(
     worker: &Arc<Worker<Ctx>>,
+    key: &InvocationId,
 ) -> Result<(), WorkerExecutorError> {
-    if worker.get_initial_worker_metadata().owner_kind
-        == golem_common::model::agent::OwnerKind::ComponentAgent
-    {
-        Ok(())
-    } else {
-        Err(WorkerExecutorError::invalid_request(
-            "invocation handles address agent invocations",
-        ))
+    use golem_common::model::agent::OwnerKind;
+    let metadata = worker.get_initial_worker_metadata();
+    match metadata.owner_kind {
+        OwnerKind::ComponentAgent => Ok(()),
+        OwnerKind::StandaloneTool => {
+            let pin = metadata.standalone_tool.as_deref().ok_or_else(|| {
+                WorkerExecutorError::invalid_request("standalone invocation has no acceptance pin")
+            })?;
+            pin.validate_owner(
+                metadata.agent_id,
+                metadata.environment_id,
+                metadata.component_id,
+            )
+            .map_err(WorkerExecutorError::invalid_request)?;
+            if pin.invocation_id != *key {
+                return Err(WorkerExecutorError::invalid_request("Invocation not found"));
+            }
+            Ok(())
+        }
+        OwnerKind::OplogProcessor => Err(WorkerExecutorError::invalid_request(
+            "invocation handles do not address oplog processors",
+        )),
     }
 }
 
@@ -172,6 +190,7 @@ async fn answer<Ctx: WorkerCtx>(
     target: &OwnedAgentId,
     key: InvocationId,
     caller: &Caller,
+    ancestors: &golem_common::base_model::InvocationAncestors,
     operation: InvocationHandleOperation,
 ) -> Result<InvocationHandleSuccess, WorkerExecutorError> {
     let result = match worker.get_invocation(&key).await? {
@@ -180,8 +199,12 @@ async fn answer<Ctx: WorkerCtx>(
             InvocationHandleOperation::Status => invocation_handle_success::Result::Status(
                 InvocationLifecycleState::from(entry.state) as i32,
             ),
-            InvocationHandleOperation::Await => awaited(worker, target, key).await?,
-            InvocationHandleOperation::Cancel => cancelled(worker, key, entry.state).await?,
+            InvocationHandleOperation::Await => {
+                awaited(worker, target, key, entry.state, ancestors).await?
+            }
+            InvocationHandleOperation::Cancel => {
+                cancelled(worker, key, entry.state, caller).await?
+            }
             InvocationHandleOperation::RegisterWaiter => {
                 registered_waiter(worker, key, caller).await?
             }
@@ -193,80 +216,153 @@ async fn answer<Ctx: WorkerCtx>(
     })
 }
 
-/// Waits for the invocation's result.
+/// Waits for the invocation's result. An invocation that has not started is refused with
+/// `reentrant-call` when its wait would wait for an invocation of the awaiter's call tree, so it
+/// would never end; a started one is awaited whatever the call tree. The await is marked with its
+/// call tree before the check, so when the invocation starts to wait for that call tree after the
+/// check, the invocation loop refuses this await. The invocation stays pending for its other
+/// awaiters.
 async fn awaited<Ctx: WorkerCtx>(
     worker: &Arc<Worker<Ctx>>,
     target: &OwnedAgentId,
     key: InvocationId,
+    state: InvocationState,
+    ancestors: &golem_common::base_model::InvocationAncestors,
 ) -> Result<invocation_handle_success::Result, WorkerExecutorError> {
+    let mut awaiting = worker.await_invocation(key, ancestors);
+    let reentrant_call = || {
+        invocation_handle_success::Result::InvocationFailure(
+            WorkerExecutorError::reentrant_call(&target.agent_id).into(),
+        )
+    };
+    if matches!(state, InvocationState::Pending | InvocationState::Scheduled)
+        && worker.await_reenters(&key, ancestors).await?
+    {
+        return Ok(reentrant_call());
+    }
     let base = golem_api_grpc::proto::golem::worker::InvocationSessionResult {
         agent_id: Some(target.agent_id.into()),
         idempotency_key: Some(key.into()),
         agent_fingerprint: Some(worker.get_initial_worker_metadata().fingerprint.0.into()),
         ..Default::default()
     };
-    Ok(match worker.observe_invocation_result(&key).await? {
+    let observed = tokio::select! {
+        biased;
+        observed = worker.observe_invocation_result(&key) => observed?,
+        () = awaiting.refused() => return Ok(reentrant_call()),
+    };
+    Ok(match observed {
         Err(error) => invocation_handle_success::Result::InvocationFailure(error.into()),
         Ok(ObservedInvocationResult::NotFound) => not_found_result(),
-        Ok(ObservedInvocationResult::Invocation(output)) => {
-            invocation_handle_success::Result::Output(method_output(base, output)?)
+        Ok(ObservedInvocationResult::Invocation(mut output)) => {
+            output.component_revision = worker
+                .get_initial_worker_metadata()
+                .component_id
+                .and(output.component_revision);
+            invocation_handle_success::Result::Output(invocation_output(base, output)?)
         }
         Ok(ObservedInvocationResult::Session {
             value,
             component_revision,
-        }) => invocation_handle_success::Result::Output(
-            golem_api_grpc::proto::golem::worker::InvocationSessionResult {
-                new_stream_mappings: value.proto_mappings(),
-                result: Some(invocation_session_result::Result::MethodResult(value.value)),
-                component_revision: Some(component_revision.get()),
-                ..base
-            },
-        ),
+            external_tool,
+        }) => {
+            let mappings = value.proto_mappings();
+            let (result, mappings) = if external_tool {
+                let value = decode_recursive_stream_value(value.value, |_, _| {
+                    Ok(SchemaValueStream::from_host_endpoint(()))
+                })
+                .map_err(WorkerExecutorError::runtime)?;
+                let output = golem_common::model::tool::ToolInvocationOutput::from_value(&value)
+                    .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?;
+                let output = match output.outcome {
+                    Ok(value) => {
+                        golem_common::model::oplog::PublicExternalToolResult::Success(value)
+                    }
+                    Err(error) => {
+                        golem_common::model::oplog::PublicExternalToolResult::Failure(error)
+                    }
+                };
+                (
+                    invocation_session_result::Result::ToolResult(
+                        output.try_into().map_err(WorkerExecutorError::runtime)?,
+                    ),
+                    Vec::new(),
+                )
+            } else {
+                (
+                    invocation_session_result::Result::MethodResult(value.value),
+                    mappings,
+                )
+            };
+            invocation_handle_success::Result::Output(
+                golem_api_grpc::proto::golem::worker::InvocationSessionResult {
+                    new_stream_mappings: mappings,
+                    result: Some(result),
+                    component_revision: component_revision.map(|revision| revision.get()),
+                    ..base
+                },
+            )
+        }
     })
 }
 
-/// The recorded output of an agent method invocation.
-fn method_output(
+/// The recorded output of an agent method or standalone tool invocation.
+fn invocation_output(
     base: golem_api_grpc::proto::golem::worker::InvocationSessionResult,
     output: AgentInvocationOutput,
 ) -> Result<golem_api_grpc::proto::golem::worker::InvocationSessionResult, WorkerExecutorError> {
-    match output.result {
-        AgentInvocationResult::AgentMethod { output: value } => Ok(
-            golem_api_grpc::proto::golem::worker::InvocationSessionResult {
-                result: Some(invocation_session_result::Result::MethodResult(
-                    value.try_into().map_err(WorkerExecutorError::runtime)?,
-                )),
-                component_revision: output.component_revision.map(|revision| revision.get()),
-                fuel_consumed: output.consumed_fuel,
-                status: output.invocation_status.map(|status| {
-                    golem_api_grpc::proto::golem::worker::InvocationStatus::from(status) as i32
-                }),
-                oplog_index: output.oplog_index.map(u64::from),
-                background_failure: output
-                    .background_failure
-                    .map(|failure| WorkerExecutorError::from(failure).into()),
-                ..base
-            },
-        ),
-        _ => Err(WorkerExecutorError::invalid_request(
-            "invocation handle does not name an agent method",
-        )),
-    }
+    let result = match output.result {
+        AgentInvocationResult::AgentMethod { output: value } => {
+            invocation_session_result::Result::MethodResult(
+                value.try_into().map_err(WorkerExecutorError::runtime)?,
+            )
+        }
+        AgentInvocationResult::ExternalTool { result } => {
+            let result = match result {
+                Ok(value) => golem_common::model::oplog::PublicExternalToolResult::Success(value),
+                Err(error) => golem_common::model::oplog::PublicExternalToolResult::Failure(error),
+            };
+            invocation_session_result::Result::ToolResult(
+                result.try_into().map_err(WorkerExecutorError::runtime)?,
+            )
+        }
+        _ => {
+            return Err(WorkerExecutorError::invalid_request(
+                "invocation handle does not name an agent method or standalone tool",
+            ));
+        }
+    };
+    Ok(
+        golem_api_grpc::proto::golem::worker::InvocationSessionResult {
+            result: Some(result),
+            component_revision: output.component_revision.map(|revision| revision.get()),
+            fuel_consumed: output.consumed_fuel,
+            status: output.invocation_status.map(|status| {
+                golem_api_grpc::proto::golem::worker::InvocationStatus::from(status) as i32
+            }),
+            oplog_index: output.oplog_index.map(u64::from),
+            background_failure: output
+                .background_failure
+                .map(|failure| WorkerExecutorError::from(failure).into()),
+            ..base
+        },
+    )
 }
 
-/// Withdraws an invocation that has not started. A finished invocation is not cancelled, and a
-/// running one refuses the cancellation.
+/// Withdraws an invocation that has not started, with `caller` as the requester of the cancel. A
+/// finished invocation is not cancelled, and a running one refuses the cancellation.
 async fn cancelled<Ctx: WorkerCtx>(
     worker: &Arc<Worker<Ctx>>,
     key: InvocationId,
     state: InvocationState,
+    caller: &Caller,
 ) -> Result<invocation_handle_success::Result, WorkerExecutorError> {
     let cancelled = match state {
         InvocationState::Completed
         | InvocationState::Failed
         | InvocationState::Cancelled
         | InvocationState::BackgroundFailed => Ok(false),
-        _ => match worker.cancel_invocation(key).await? {
+        _ => match worker.cancel_invocation(key, Some(caller)).await? {
             CancelInvocationOutcome::Withdrawn => Ok(true),
             CancelInvocationOutcome::NotPending => Ok(false),
             CancelInvocationOutcome::Running => {

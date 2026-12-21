@@ -24,7 +24,7 @@ use crate::model::component::{
 use crate::model::language::GuestLanguage;
 use crate::model::masking::{
     Masked, MaskingConfig, is_sensitive_key, mask_json_secret_for_deploy_diff,
-    mask_secret_with_fingerprint,
+    mask_plugin_installation_parameters, mask_secret_with_fingerprint,
 };
 use crate::model::text_format::{
     Column, FieldsBuilder, MessageWithFields, NoTextOutput, TextOutput, format_id, format_main_id,
@@ -548,6 +548,8 @@ fn classify_environment_setup_entries<T: Clone + PartialEq>(
 pub struct DeploymentDisplayComponent {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub binary_hash: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub oplog_processor_config_hash: Option<diff::Hash>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub agents: BTreeMap<String, DeploymentDisplayAgentType>,
 }
@@ -736,6 +738,8 @@ pub struct DeploymentDisplayRemoteTool {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hash: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool: Option<ToolName>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub release_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
@@ -748,9 +752,19 @@ pub struct DeploymentDisplayRemoteTool {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub metadata_digest: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub provision: Option<diff::ToolProvision>,
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    pub bindings: BTreeMap<String, diff::EffectiveToolBinding>,
+    pub configuration: Option<DeploymentDisplayToolConfiguration>,
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub components: BTreeSet<String>,
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub agents: BTreeSet<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeploymentDisplayToolConfiguration {
+    pub provision: diff::ToolProvision,
+    pub binding: golem_common::model::tool::ToolBindingInput,
+    pub initial_permissions: golem_common::model::component::AgentTypeInitialPermissions,
 }
 
 impl DeploymentDisplay {
@@ -773,7 +787,7 @@ impl DeploymentDisplay {
                         index.clone(),
                         DeploymentDisplayMcpImport {
                             hash: import.hash()?,
-                            configuration: import.as_value().cloned(),
+                            configuration: import.as_value().map(|import| import.authored()),
                         },
                     ))
                 })
@@ -838,14 +852,16 @@ fn display_remote_tools(
                 tool_name.clone(),
                 DeploymentDisplayRemoteTool {
                     hash,
+                    tool: None,
                     release_id: None,
                     version: None,
                     source_digest: None,
                     owner_account: None,
                     metadata_version: None,
                     metadata_digest: None,
-                    provision: None,
-                    bindings: BTreeMap::new(),
+                    configuration: None,
+                    components: BTreeSet::new(),
+                    agents: BTreeSet::new(),
                 },
             ));
         };
@@ -857,43 +873,38 @@ fn display_remote_tools(
         )?);
         provision.env = display_env(ctx.masking, &provision.env);
         for plugin in &mut provision.plugins {
-            plugin.parameters = plugin
-                .parameters
-                .iter()
-                .map(|(key, value)| {
-                    (
-                        key.clone(),
-                        mask_sensitive_key_value_for_deploy_diff(ctx.masking, key, value),
-                    )
-                })
-                .collect();
+            mask_plugin_installation_parameters(
+                ctx.masking,
+                &mut plugin.parameters,
+                mask_secret_with_fingerprint,
+            );
         }
 
-        let bindings = remote_tool
-            .bindings
-            .iter()
-            .map(|(agent, binding)| {
-                let mut binding = binding.clone();
-                binding.parameters = NormalizedJsonValue(mask_json_secret_for_deploy_diff(
-                    ctx.masking,
-                    &binding.parameters,
-                )?);
-                Ok((agent.to_string(), binding))
-            })
-            .collect::<anyhow::Result<BTreeMap<_, _>>>()?;
+        let mut binding = remote_tool.binding.clone();
+        mask_tool_binding_for_deploy_diff(ctx.masking, &mut binding)?;
 
         Ok((
             tool_name.clone(),
             DeploymentDisplayRemoteTool {
                 hash,
+                tool: Some(remote_tool.tool.clone()),
                 release_id: Some(remote_tool.release_id.to_string()),
                 version: Some(remote_tool.version.clone()),
                 source_digest: Some(remote_tool.source_digest.to_string()),
                 owner_account: Some(remote_tool.owner_account_email.to_string()),
                 metadata_version: Some(remote_tool.metadata_version.clone()),
                 metadata_digest: Some(remote_tool.metadata_digest.to_string()),
-                provision: Some(provision),
-                bindings,
+                configuration: Some(DeploymentDisplayToolConfiguration {
+                    provision,
+                    binding,
+                    initial_permissions: remote_tool.initial_permissions.clone(),
+                }),
+                components: remote_tool
+                    .components
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect(),
+                agents: remote_tool.agents.iter().map(ToString::to_string).collect(),
             },
         ))
     })
@@ -931,6 +942,10 @@ fn display_components(
                 .and_then(|component| component.as_value());
 
             let binary_hash = component.map(|component| component.wasm_hash.to_string());
+            let oplog_processor_config_hash = component
+                .and_then(|component| component.oplog_processor_config.as_ref())
+                .map(diff::hash_from_serialized_value)
+                .transpose()?;
 
             let agents = agent_types
                 .iter()
@@ -947,6 +962,7 @@ fn display_components(
                 component_name.clone(),
                 DeploymentDisplayComponent {
                     binary_hash,
+                    oplog_processor_config_hash,
                     agents,
                 },
             ))
@@ -1102,16 +1118,12 @@ fn display_plugins(
         .plugins_by_installation_name
         .iter()
         .map(|(key, plugin)| {
-            let parameters = plugin
-                .parameters
-                .iter()
-                .map(|(key, value)| {
-                    (
-                        key.clone(),
-                        mask_sensitive_key_value_for_deploy_diff(masking, key, value),
-                    )
-                })
-                .collect();
+            let mut parameters = plugin.parameters.clone();
+            mask_plugin_installation_parameters(
+                masking,
+                &mut parameters,
+                mask_secret_with_fingerprint,
+            );
 
             (
                 key.clone(),
@@ -1660,6 +1672,9 @@ impl TextOutput for DeploymentDiff {
                             if diff.package_metadata_changed {
                                 logln("    - package metadata");
                             }
+                            if diff.oplog_processor_config_changed {
+                                logln("    - oplog processor config declaration");
+                            }
                             if !diff.agent_type_changes.is_empty() {
                                 logln("    - agent type declarations");
                                 for (agent_type, change) in &diff.agent_type_changes {
@@ -1996,29 +2011,32 @@ fn mask_deployment_diff_secrets(diff: &mut DeploymentDiff) -> anyhow::Result<()>
         remote_tool.provision.env =
             display_env(MaskingConfig::hide_secrets(), &remote_tool.provision.env);
         for plugin in &mut remote_tool.provision.plugins {
-            plugin.parameters = plugin
-                .parameters
-                .iter()
-                .map(|(key, value)| {
-                    (
-                        key.clone(),
-                        mask_sensitive_key_value_for_deploy_diff(
-                            MaskingConfig::hide_secrets(),
-                            key,
-                            value,
-                        ),
-                    )
-                })
-                .collect();
-        }
-        for binding in remote_tool.bindings.values_mut() {
-            binding.parameters = NormalizedJsonValue(mask_json_secret_for_deploy_diff(
+            mask_plugin_installation_parameters(
                 MaskingConfig::hide_secrets(),
-                &binding.parameters,
-            )?);
+                &mut plugin.parameters,
+                mask_secret_with_fingerprint,
+            );
         }
+        mask_tool_binding_for_deploy_diff(MaskingConfig::hide_secrets(), &mut remote_tool.binding)?;
     }
 
+    Ok(())
+}
+
+fn mask_tool_binding_for_deploy_diff(
+    masking: MaskingConfig,
+    binding: &mut golem_common::model::tool::ToolBindingInput,
+) -> anyhow::Result<()> {
+    binding.parameters = NormalizedJsonValue(mask_json_secret_for_deploy_diff(
+        masking,
+        &binding.parameters,
+    )?);
+    for middleware in binding.middleware.iter_mut().flatten() {
+        middleware.parameters = NormalizedJsonValue(mask_json_secret_for_deploy_diff(
+            masking,
+            &middleware.parameters,
+        )?);
+    }
     Ok(())
 }
 
@@ -2171,6 +2189,7 @@ pub struct DeployPlanView<'a> {
     pub tool_publications: &'a ToolPublicationPlan,
     pub environment_setup: Option<&'a EnvironmentSetupPlan>,
     pub upload_sizes: &'a UploadSizes,
+    pub deployment_version: Option<&'a str>,
 }
 
 #[derive(Serialize)]
@@ -2180,6 +2199,7 @@ struct DeployPlanFields<'a> {
     tool_publications: &'a ToolPublicationPlan,
     environment_setup: Option<&'a EnvironmentSetupDisplay>,
     upload_sizes: &'a UploadSizes,
+    deployment_version: Option<&'a str>,
 }
 
 impl Serialize for DeployPlanView<'_> {
@@ -2198,6 +2218,7 @@ impl Serialize for DeployPlanView<'_> {
             tool_publications: self.tool_publications,
             environment_setup: self.environment_setup.map(|setup| &setup.display),
             upload_sizes: self.upload_sizes,
+            deployment_version: self.deployment_version,
         }
         .serialize(serializer)
     }
@@ -2285,6 +2306,7 @@ impl StructuredOutput for DeployPlanView<'_> {
             tool_publications: self.tool_publications,
             environment_setup: self.environment_setup.map(|setup| &setup.display),
             upload_sizes: self.upload_sizes,
+            deployment_version: self.deployment_version,
         }
         .serialize(serializer)
     }

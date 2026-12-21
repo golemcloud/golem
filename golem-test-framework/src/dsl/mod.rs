@@ -42,7 +42,8 @@ use golem_common::model::card::owner::{EmptyOwnerPattern, PolymorphicEmptyOwnerP
 use golem_common::model::card::recipient::RecipientPattern;
 use golem_common::model::card::{
     NetworkResourcePattern, PolymorphicClassPermissionPattern, PolymorphicPermissionPattern,
-    ResourcePattern, parse_polymorphic_permission,
+    ResourcePattern, ToolPermissionMonomorphizationContext, default_tool_initial_permission_grants,
+    parse_polymorphic_permission,
 };
 use golem_common::model::component::{
     AgentFilePermissions, AgentTypeInitialPermissions, AgentTypeProvisionConfigCreation,
@@ -50,6 +51,7 @@ use golem_common::model::component::{
     ComponentRevision, ComponentUpdate, PluginComponentSource, PluginGrantSource,
     PluginInstallation, PluginInstallationSource, PluginPriority,
 };
+use golem_common::model::filesystem::FileReadSource;
 use golem_common::schema::{
     FromSchema, IntoSchema, SchemaValue, TypedSchemaValue, try_into_typed_schema_value,
 };
@@ -168,20 +170,28 @@ impl DeploymentBuilder {
         self
     }
 
-    /// Deploys the granted release as `request` describes. The hash input comes from the grant's
-    /// release and owner and from the request's provision and agent bindings. Panics when the
-    /// request has an environment binding or component bindings: the builder supports only agent
-    /// bindings.
+    /// Deploys the selected granted release with one shared declaration configuration and caller
+    /// reachability. Panics if the request selects a different release than the supplied grant.
     pub fn remote_tool(
         mut self,
         grant: &EnvironmentToolGrantWithDetails,
         request: RemoteToolDeployment,
     ) -> Self {
+        use golem_common::model::tool_release::ToolReleaseReference;
+        let selects_grant = match &request.release {
+            ToolReleaseReference::ById(reference) => reference.release_id == grant.release.id,
+            ToolReleaseReference::ByCoordinates(reference) => {
+                reference.account == grant.release_owner.email
+                    && reference.name == grant.release.name
+                    && reference.version == grant.release.version
+            }
+        };
         assert!(
-            request.environment_binding.is_none() && request.component_bindings.is_empty(),
-            "DeploymentBuilder::remote_tool supports only agent bindings"
+            selects_grant,
+            "Remote tool declaration must select the supplied granted release"
         );
         let hash_input = diff::RemoteToolDeployment {
+            tool: grant.release.name.clone(),
             release_id: grant.release.id,
             version: grant.release.version.clone(),
             source_digest: grant.release.source_digest,
@@ -189,28 +199,11 @@ impl DeploymentBuilder {
             owner_account_email: grant.release_owner.email.clone(),
             metadata_version: grant.release.metadata_version.clone(),
             metadata_digest: grant.release.metadata_digest,
-            provision: (&request.provision).into(),
-            component_bindings: BTreeMap::new(),
-            bindings: request
-                .agent_bindings
-                .iter()
-                .filter_map(|(agent, binding)| {
-                    diff::effective_tool_binding(None, Some(binding))
-                        .map(|(effective, _)| (agent.clone(), effective))
-                })
-                .collect(),
-            environment_middleware_binding: None,
-            component_middleware_bindings: BTreeMap::new(),
-            agent_middleware_bindings: request
-                .agent_bindings
-                .iter()
-                .map(|(agent, binding)| {
-                    (
-                        agent.clone(),
-                        diff::ToolMiddlewareBindingInput::from(binding),
-                    )
-                })
-                .collect(),
+            provision: (&request.configuration.provision).into(),
+            initial_permissions: request.configuration.initial_permissions.clone(),
+            binding: request.configuration.binding.clone(),
+            components: request.components.clone(),
+            agents: request.agents.clone(),
         };
         self.hash_input
             .remote_tools
@@ -275,6 +268,7 @@ pub fn component_update(current_revision: ComponentRevision) -> ComponentUpdate 
         package_metadata: None,
         component_provision_config: None,
         agent_types: None,
+        oplog_processor_config: None,
         agent_type_provision_config_updates: None,
         tools: None,
         tool_deployment_config_updates: None,
@@ -329,6 +323,27 @@ pub fn default_test_agent_initial_permissions(
     recipient: RecipientPattern,
 ) -> AgentTypeInitialPermissions {
     let mut permissions = default_agent_initial_permissions_without_card_grants(recipient.clone());
+    add_loopback_network_permissions(&mut permissions, recipient);
+    permissions
+}
+
+pub(crate) fn default_test_tool_initial_permissions(
+    context: &ToolPermissionMonomorphizationContext,
+) -> AgentTypeInitialPermissions {
+    let grants = default_tool_initial_permission_grants(context)
+        .into_iter()
+        .filter(|grant| !matches!(grant, PolymorphicPermissionPattern::Card(_)))
+        .collect();
+    let mut permissions =
+        AgentTypeInitialPermissions::from_patterns(grants, Vec::new(), Vec::new(), Vec::new());
+    add_loopback_network_permissions(&mut permissions, context.recipient());
+    permissions
+}
+
+fn add_loopback_network_permissions(
+    permissions: &mut AgentTypeInitialPermissions,
+    recipient: RecipientPattern,
+) {
     for loopback in ["127.0.0.1", "[::1]"] {
         permissions
             .lower_bound
@@ -343,7 +358,6 @@ pub fn default_test_agent_initial_permissions(
                 },
             ));
     }
-    permissions
 }
 
 pub(crate) fn default_agent_type_provision_config_creation_for_account(
@@ -813,6 +827,13 @@ pub trait TestDsl {
         query: &str,
     ) -> anyhow::Result<Vec<PublicOplogEntryWithIndex>>;
 
+    /// Reads every page of the agent's recorded output, its lines in oplog order. A line that a
+    /// page omits is read in full from the oplog.
+    async fn get_agent_log(
+        &self,
+        agent_id: &OwnedAgentId,
+    ) -> anyhow::Result<Vec<golem_common::model::oplog::AgentLogLine>>;
+
     async fn check_oplog_is_queryable(&self, agent_id: &OwnedAgentId) -> crate::Result<()> {
         let entries = self.get_oplog(agent_id, OplogIndex::INITIAL).await?;
 
@@ -843,19 +864,7 @@ pub trait TestDsl {
             .unwrap_or(OplogIndex::INITIAL))
     }
 
-    async fn interrupt_with_optional_recovery(
-        &self,
-        agent_id: &OwnedAgentId,
-        recover_immediately: bool,
-    ) -> anyhow::Result<()>;
-
-    async fn interrupt(&self, agent_id: &OwnedAgentId) -> anyhow::Result<()> {
-        self.interrupt_with_optional_recovery(agent_id, false).await
-    }
-
-    async fn simulated_crash(&self, agent_id: &OwnedAgentId) -> anyhow::Result<()> {
-        self.interrupt_with_optional_recovery(agent_id, true).await
-    }
+    async fn simulated_crash(&self, agent_id: &OwnedAgentId) -> anyhow::Result<()>;
 
     async fn resume(&self, agent_id: &OwnedAgentId, force: bool) -> anyhow::Result<()>;
 
@@ -1249,14 +1258,42 @@ pub trait TestDsl {
         idempotency_key: &golem_common::model::InvocationId,
     ) -> anyhow::Result<bool>;
 
+    /// Lists the node at `path` of the agent and gives where the listing found the files. Without
+    /// `latest`, an unloaded or failed agent lists its newest filesystem snapshot; with `latest`,
+    /// an agent that can run is loaded and lists its live files.
+    async fn list_files(
+        &self,
+        agent_id: &OwnedAgentId,
+        path: &str,
+        latest: bool,
+    ) -> anyhow::Result<(FileReadSource, Vec<AgentFileSystemNode>)>;
+
     async fn get_file_system_node(
         &self,
         agent_id: &OwnedAgentId,
         path: &str,
-    ) -> anyhow::Result<Vec<AgentFileSystemNode>>;
+    ) -> anyhow::Result<Vec<AgentFileSystemNode>> {
+        Ok(self.list_files(agent_id, path, false).await?.1)
+    }
 
-    async fn get_file_contents(&self, agent_id: &OwnedAgentId, path: &str)
-    -> anyhow::Result<Bytes>;
+    /// Reads the file at `path` of the agent and gives where the read found it. Without `latest`,
+    /// an unloaded agent gives the file of its newest filesystem snapshot; with `latest`, an agent
+    /// that can run is loaded and gives its live file. An agent that cannot run (failed, exited or
+    /// never-live) gives the file of its newest filesystem snapshot in both modes.
+    async fn read_file(
+        &self,
+        agent_id: &OwnedAgentId,
+        path: &str,
+        latest: bool,
+    ) -> anyhow::Result<(FileReadSource, Bytes)>;
+
+    async fn get_file_contents(
+        &self,
+        agent_id: &OwnedAgentId,
+        path: &str,
+    ) -> anyhow::Result<Bytes> {
+        Ok(self.read_file(agent_id, path, false).await?.1)
+    }
 
     /// Forks the agent at `oplog_index` into a new agent of the same type and environment.
     /// Golem issues the ID of the new agent.
@@ -1606,7 +1643,8 @@ impl<'a, Dsl: TestDsl + ?Sized> StoreComponentBuilder<'a, Dsl> {
         Ok(self)
     }
 
-    /// Makes a discovered tool available to one agent type with the default binding parameters.
+    /// Makes a discovered tool declaration available to one agent type with its shared default
+    /// binding parameters.
     pub fn with_tool_agent_binding(
         mut self,
         tool_name: &str,
@@ -2010,7 +2048,9 @@ pub fn worker_error_message(error: &WorkerExecutorError) -> String {
         } => format!("Agent {agent_id} has another key than the requested {requested_key}"),
         WorkerExecutorError::ShardingNotReady => "Sharing not ready".to_string(),
         error @ (WorkerExecutorError::InvocationCancelled
-        | WorkerExecutorError::CannotCancelRunningInvocation) => error.to_string(),
+        | WorkerExecutorError::CannotCancelRunningInvocation
+        | WorkerExecutorError::PendingBoundFull { .. }
+        | WorkerExecutorError::ReentrantCall { .. }) => error.to_string(),
         WorkerExecutorError::FileSystemError { reason, .. } => {
             format!("File system error: {}", reason)
         }

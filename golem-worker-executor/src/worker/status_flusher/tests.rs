@@ -82,20 +82,6 @@ impl MockWorkerService {
 
 #[async_trait]
 impl WorkerService for MockWorkerService {
-    async fn lookup_durable_stream_public_binding(
-        &self,
-        _owned_agent_id: &OwnedAgentId,
-        _agent_mode: AgentMode,
-        _fingerprint: golem_common::model::AgentFingerprint,
-        _route_scope: &str,
-        _public_session_id: &str,
-    ) -> Result<
-        Option<golem_common::model::DurableStreamPublicBinding>,
-        crate::durable_host::durable_stream::SessionError,
-    > {
-        unimplemented!()
-    }
-
     async fn get(
         &self,
         _owned_agent_id: &OwnedAgentId,
@@ -173,6 +159,14 @@ impl WorkerService for MockWorkerService {
             oplog_idx: status_value.oplog_idx,
         });
         Ok(status_value)
+    }
+    async fn read_cached_status(
+        &self,
+        _owned_agent_id: &OwnedAgentId,
+        _fingerprint: AgentFingerprint,
+        _agent_mode: AgentMode,
+    ) -> Result<Option<AgentStatusRecord>, WorkerExecutorError> {
+        Ok(None)
     }
     async fn read_status_checkpoint(
         &self,
@@ -362,6 +356,41 @@ async fn first_flush_uses_persisted_baseline_when_known() {
 
     assert_eq!(ws.previous_flags(), vec![true]);
     assert_eq!(ws.flushed_oplog_idxs(), vec![OplogIndex::from_u64(8)]);
+}
+
+/// After the archival removed the cached status, a forced flush at a lifecycle boundary writes
+/// nothing back, and the first write after the status changes again is a full one.
+#[test]
+async fn a_removed_cache_is_written_again_only_after_a_change_and_in_full() {
+    let ws = MockWorkerService::arc();
+    let queue = test_queue();
+    let (flusher, current, _) = make_flusher(false, true, ws.clone(), queue.clone());
+    current.store(Arc::new(status(AgentStatus::Idle, 1)));
+    flusher.mark_dirty();
+    queue.sweep().await;
+    assert_eq!(ws.previous_flags(), vec![false]);
+
+    let removed = std::sync::atomic::AtomicBool::new(false);
+    flusher
+        .remove_cached(async {
+            removed.store(true, Ordering::Release);
+            Ok::<(), ()>(())
+        })
+        .await
+        .unwrap();
+    assert!(removed.load(Ordering::Acquire));
+    flusher.flush(FlushReason::Forced).await.unwrap();
+    assert_eq!(ws.previous_flags(), vec![false], "nothing is written back");
+
+    current.store(Arc::new(status(AgentStatus::Running, 2)));
+    flusher.mark_dirty();
+    queue.sweep().await;
+    flusher.flush(FlushReason::Forced).await.unwrap();
+    assert_eq!(
+        ws.previous_flags(),
+        vec![false, false, true],
+        "the write after the change is a full one, and later writes are deltas again"
+    );
 }
 
 #[test]

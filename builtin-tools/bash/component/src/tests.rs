@@ -21,13 +21,14 @@ fn reflected_bash_commands_describe_their_purpose_and_constraints() {
         .iter()
         .find(|command| command.name == "run")
         .expect("bash has a run command");
-    assert!(run.doc.summary.contains("stdout, stderr, exit code"));
+    assert!(run.doc.summary.contains("stream its stdout and stderr"));
     for constraint in [
         "absolute",
         "do not persist between calls",
         "between 1 and 3600 seconds",
         "exit code 124",
         "exit code 130",
+        "as the script writes it",
     ] {
         assert!(run.doc.description.contains(constraint), "{constraint}");
     }
@@ -39,6 +40,26 @@ fn block_on<F: std::future::Future>(future: F) -> F::Output {
         .build()
         .unwrap()
         .block_on(future)
+}
+
+/// What a call returned, with the output it wrote.
+#[derive(Debug)]
+struct Collected {
+    exit_code: u8,
+    cwd: String,
+    stdout: String,
+    stderr: String,
+}
+
+async fn collect(cwd: &str, script: &str, timeout: u32) -> Result<Collected, BashError> {
+    let mut output = bash_shell::session::LineResult::default();
+    let result = run_script(cwd, script, timeout, None, &mut output).await?;
+    Ok(Collected {
+        exit_code: result.exit_code,
+        cwd: result.cwd,
+        stdout: String::from_utf8(output.stdout).unwrap(),
+        stderr: String::from_utf8(output.stderr).unwrap(),
+    })
 }
 
 #[test]
@@ -68,7 +89,7 @@ fn bad_cwds_are_rejected_before_the_script_runs() {
             format!("cwd {}: Not a directory", file.display()),
         ),
     ] {
-        match block_on(run_script(&cwd, &script, DEFAULT_TIMEOUT, None)) {
+        match block_on(collect(&cwd, &script, DEFAULT_TIMEOUT)) {
             Err(BashError::InvalidCwd { reason: got }) => assert_eq!(got, reason),
             other => panic!("{cwd:?}: {other:?}"),
         }
@@ -82,7 +103,7 @@ fn a_time_limit_outside_one_second_to_an_hour_is_rejected_before_the_script_runs
     let marker = std::env::temp_dir().join(format!("bash-tool-timeout-{}", std::process::id()));
     let script = format!("touch '{}'", marker.display());
     for timeout in [0, MAX_TIMEOUT + 1] {
-        match block_on(run_script("", &script, timeout, None)) {
+        match block_on(collect("", &script, timeout)) {
             Err(BashError::InvalidTimeout { reason }) => assert_eq!(
                 reason,
                 format!("timeout {timeout}: must be between 1 and 3600 seconds")
@@ -92,7 +113,7 @@ fn a_time_limit_outside_one_second_to_an_hour_is_rejected_before_the_script_runs
         assert!(!marker.exists(), "{timeout} ran the script");
     }
     assert_eq!(
-        block_on(run_script("", "exit 3", MAX_TIMEOUT, None))
+        block_on(collect("", "exit 3", MAX_TIMEOUT))
             .unwrap()
             .exit_code,
         3
@@ -102,12 +123,11 @@ fn a_time_limit_outside_one_second_to_an_hour_is_rejected_before_the_script_runs
 #[test]
 fn every_call_is_a_fresh_shell_that_starts_in_the_given_cwd() {
     block_on(async {
-        let first = run_script(
+        let first = collect(
             "",
             "cd /tmp; x=kept; f() { echo function; }; alias ll='echo alias'; set -o pipefail; \
              trap 'echo caught' ERR; set -- a b; pushd / >/dev/null; (exit 7)",
             DEFAULT_TIMEOUT,
-            None,
         )
         .await
         .unwrap();
@@ -115,13 +135,12 @@ fn every_call_is_a_fresh_shell_that_starts_in_the_given_cwd() {
         assert_eq!(first.cwd, "/");
         assert!(first.stderr.is_empty(), "{}", first.stderr);
 
-        let second = run_script(
+        let second = collect(
             "/tmp",
             "printf '[%s]' \"$?\" \"${x-unset}\" \"$#\" \"$PWD\" \"$(dirs)\"; \
              type f ll 2>/dev/null || printf '[none]'; [[ -o pipefail ]] || printf '[no-pipefail]'; \
              false",
             DEFAULT_TIMEOUT,
-            None,
         )
         .await
         .unwrap();
@@ -144,7 +163,7 @@ fn every_call_is_a_fresh_shell_that_starts_in_the_given_cwd() {
             "echo \"$(umask)\"",
             "trap 'coproc echo hidden' PIPE",
         ] {
-            let refused = run_script("", script, DEFAULT_TIMEOUT, None).await.unwrap();
+            let refused = collect("", script, DEFAULT_TIMEOUT).await.unwrap();
             assert_eq!(refused.exit_code, 2, "{script}: {}", refused.stderr);
             assert!(refused.stdout.is_empty(), "{script}: {}", refused.stdout);
         }
@@ -156,4 +175,43 @@ fn new_shell_pids_cover_the_documented_range() {
     assert_eq!(new_shell_pid(0), 1_000);
     assert_eq!(new_shell_pid(4_194_303 - 1_000), 4_194_303);
     assert_eq!(new_shell_pid(4_194_303 - 1_000 + 1), 1_000);
+}
+
+#[test]
+fn a_stdin_failure_behind_a_full_input_hangs_it_up() {
+    use futures::{FutureExt as _, StreamExt as _};
+    use std::io::Read as _;
+    // The first chunk fills the input, so the second waits for room that the shell, which reads
+    // nothing here, never makes; the failure right behind it must still hang the input up.
+    let stdin = futures::stream::iter([
+        Ok(vec![b'x'; 64 << 10]),
+        Ok(b"echo next\n".to_vec()),
+        Err("stdin failed"),
+    ])
+    .chain(futures::stream::pending());
+    let input = SessionInput::default();
+    assert!(pump(stdin, input.clone()).now_or_never().is_some());
+    // A hang-up drops what the shell has not read; a clean end would keep it.
+    assert_eq!(input.clone().read(&mut [0; 16]).unwrap(), 0);
+
+    // With one more chunk in front of the failure, the pump holds that chunk and reads no further
+    // until the shell makes room: the failure stays unseen, and the queued bytes stay readable.
+    let stdin = futures::stream::iter([
+        Ok(vec![b'x'; 64 << 10]),
+        Ok(b"echo next\n".to_vec()),
+        Ok(b"echo last\n".to_vec()),
+        Err("stdin failed"),
+    ])
+    .chain(futures::stream::pending());
+    let input = SessionInput::default();
+    let mut pumped = std::pin::pin!(pump(stdin, input.clone()));
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    assert!(pumped.poll_unpin(&mut cx).is_pending());
+    let mut queued = vec![0; 64 << 10];
+    assert_eq!(input.clone().read(&mut queued).unwrap(), 64 << 10);
+    assert!(queued.iter().all(|byte| *byte == b'x'));
+    // The room the shell made lets the pump reach the failure, which hangs the input up: the two
+    // lines behind the first chunk are dropped.
+    assert!(pumped.poll_unpin(&mut cx).is_ready());
+    assert_eq!(input.clone().read(&mut [0; 16]).unwrap(), 0);
 }

@@ -41,7 +41,7 @@ use crate::model::{
 
 #[derive(Clone, Debug, PartialEq, BinaryCodec)]
 pub struct AgentMetadata {
-    pub component_id: crate::model::component::ComponentId,
+    pub component_id: Option<crate::model::component::ComponentId>,
     pub agent_type_name: Option<crate::model::agent::AgentTypeName>,
     pub canonical_key: Option<String>,
     /// The canonical constructor parameter text of a component agent, without its type name.
@@ -954,6 +954,8 @@ pub struct UsableAutomaticSnapshot {
 #[derive(Clone, Debug, PartialEq, BinaryCodec)]
 #[desert(evolution())]
 pub struct AgentStatusRecord {
+    /// The agent's own ID, from its `Create` entry. `None` before the `Create` entry is folded.
+    pub agent_id: Option<crate::model::AgentId>,
     pub status: AgentStatus,
     pub last_error_kind: Option<crate::base_model::oplog::OplogErrorKind>,
     /// The time of the entry that established the current failed or exited state, including
@@ -1051,6 +1053,8 @@ pub struct AgentStatusRecord {
     /// when the last entry does not load or restore. A successful update clears it together with
     /// the last automatic snapshot entry.
     pub previous_usable_automatic_snapshot: Option<UsableAutomaticSnapshot>,
+    /// The last committed replacement of periodic snapshot rejections and its incarnation.
+    pub rejected_periodic_snapshots: Option<(AgentFingerprint, Vec<OplogIndex>)>,
     /// Completed external invocations since the last written `Snapshot` entry, including
     /// constructors, returned method errors and pre-execution rejections. Traps, entity-body
     /// failures and rejections after a user cancellation do not count.
@@ -1066,6 +1070,7 @@ pub struct AgentStatusRecord {
 impl Default for AgentStatusRecord {
     fn default() -> Self {
         AgentStatusRecord {
+            agent_id: None,
             status: AgentStatus::Idle,
             last_error_kind: None,
             terminal_failure_at: None,
@@ -1110,6 +1115,7 @@ impl Default for AgentStatusRecord {
             authoritative_snapshot: None,
             last_automatic_snapshot: None,
             previous_usable_automatic_snapshot: None,
+            rejected_periodic_snapshots: None,
             invocations_since_snapshot: 0,
             agent_mode: AgentMode::Durable,
         }
@@ -1475,95 +1481,6 @@ impl DurableStreamSessionStatus {
 }
 
 pub const DURABLE_STREAM_SESSION_RECENT_CAPACITY: usize = 128;
-
-#[derive(Clone, Debug, PartialEq, Eq, BinaryCodec)]
-pub enum DurableStreamPublicBinding {
-    Live {
-        session_key: InvocationId,
-        expiry_policy: crate::model::durable_stream::StreamSessionExpiryPolicy,
-        expiry_deadline_millis: Option<u64>,
-    },
-    Retired {
-        session_key: InvocationId,
-    },
-}
-
-impl DurableStreamPublicBinding {
-    pub fn fold(
-        current: Option<&Self>,
-        record: &crate::model::durable_stream::StreamSessionRecord,
-    ) -> Option<Self> {
-        use crate::model::durable_stream::StreamSessionRecord;
-
-        match record {
-            StreamSessionRecord::Attached(record) => match current {
-                None => Some(Self::Live {
-                    session_key: record.session_key,
-                    expiry_policy: record.acceptance.expiry_policy,
-                    expiry_deadline_millis: record.acceptance.expiry_deadline_millis,
-                }),
-                Some(Self::Retired { session_key }) if session_key != &record.session_key => {
-                    Some(Self::Live {
-                        session_key: record.session_key,
-                        expiry_policy: record.acceptance.expiry_policy,
-                        expiry_deadline_millis: record.acceptance.expiry_deadline_millis,
-                    })
-                }
-                Some(current) => Some(current.clone()),
-            },
-            StreamSessionRecord::ExportForkInitialized(record) => match current {
-                None => Some(Self::Live {
-                    session_key: record.session_key,
-                    expiry_policy: record.expiry_policy,
-                    expiry_deadline_millis: record.expiry_deadline_millis,
-                }),
-                Some(Self::Retired { session_key }) if session_key != &record.session_key => {
-                    Some(Self::Live {
-                        session_key: record.session_key,
-                        expiry_policy: record.expiry_policy,
-                        expiry_deadline_millis: record.expiry_deadline_millis,
-                    })
-                }
-                Some(current) => Some(current.clone()),
-            },
-            StreamSessionRecord::ExpiryRefreshed(record) => match current {
-                Some(Self::Live {
-                    session_key,
-                    expiry_policy,
-                    expiry_deadline_millis: Some(deadline),
-                }) if session_key == &record.session_key
-                    && *deadline == record.expected_deadline_millis
-                    && matches!(
-                        expiry_policy,
-                        crate::model::durable_stream::StreamSessionExpiryPolicy::Sliding { .. }
-                    ) =>
-                {
-                    Some(Self::Live {
-                        session_key: record.session_key,
-                        expiry_policy: *expiry_policy,
-                        expiry_deadline_millis: Some(record.deadline_millis),
-                    })
-                }
-                _ => current.cloned(),
-            },
-            StreamSessionRecord::Expired(record) => match current {
-                Some(Self::Live {
-                    session_key,
-                    expiry_deadline_millis: Some(deadline),
-                    ..
-                }) if session_key == &record.session_key
-                    && *deadline == record.expected_deadline_millis =>
-                {
-                    Some(Self::Retired {
-                        session_key: record.session_key,
-                    })
-                }
-                _ => current.cloned(),
-            },
-            _ => current.cloned(),
-        }
-    }
-}
 
 /// An oplog-derived index of unfinished sessions and a bounded set of recent completions.
 /// Values contain only oplog indices; canonical invocation and result payloads remain in the oplog.

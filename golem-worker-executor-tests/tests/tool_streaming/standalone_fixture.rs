@@ -27,9 +27,6 @@ use tokio_util::sync::CancellationToken;
 
 pub(super) const REJECTED_OPERATION_CUT: OplogIndex = OplogIndex::from_u64(2);
 pub(super) const ARCHIVE_LAST_INDEX: OplogIndex = OplogIndex::from_u64(100);
-pub(super) const INITIAL_FAILURE_RETENTION: Duration = Duration::from_secs(1);
-pub(super) const EXTENDED_FAILURE_RETENTION: Duration = Duration::from_secs(10);
-pub(super) const FAILURE_LOOKUP_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(IntoSchema)]
 pub(super) struct ToolValueInput {
@@ -72,11 +69,6 @@ impl ComponentService for BaselineOwnerComponentService {
         let metadata = self.inner.get_metadata(id, Some(revision)).await?;
         if metadata.component_name.0 == "virtual-native-policy" {
             self.owner_loads.fetch_add(1, Ordering::SeqCst);
-        }
-        if metadata.component_name.0 == "virtual-native-policy-failed" {
-            return Err(WorkerExecutorError::InvalidRequest {
-                details: "primary instantiation refused".into(),
-            });
         }
         let (component, _) = self.inner.get(engine, id, revision).await?;
         Ok((component, self.get_metadata(id, Some(revision)).await?))
@@ -169,12 +161,7 @@ impl BaselineToolDeployment {
             .get_mut(tool_name)
             .unwrap()
             .registration
-            .source = source.clone();
-        for bindings in deployment.tool_bindings.values_mut() {
-            if let Some(binding) = bindings.get_mut(tool_name) {
-                binding.source = source.clone();
-            }
-        }
+            .source = source;
         deployment
     }
 
@@ -206,7 +193,7 @@ impl BaselineToolDeployment {
             rust_provider_deployment(context.account_id, &provider_component, metadata.tools)
                 .bound_to("ToolStreamingCaller")
                 .build();
-        rebind_to_baseline(&mut deployment, component.id);
+        configure_standalone_declarations(&mut deployment);
         Ok(Self {
             provider: provider_component,
             component,
@@ -215,24 +202,29 @@ impl BaselineToolDeployment {
     }
 }
 
-pub(super) fn rebind_to_baseline(deployment: &mut ToolDeploymentState, component_id: ComponentId) {
-    let agent = ToolBindingOwner::AgentType {
-        agent_type_name: AgentTypeName("ToolStreamingCaller".into()),
-    };
-    let baseline = ToolBindingOwner::ComponentBaseline { component_id };
-    let mut bindings = deployment
-        .tool_bindings
-        .remove(&agent)
-        .expect("agent tool bindings");
-    for binding in bindings.values_mut() {
-        binding.owner = baseline.clone();
+/// Wires the nested RPC targets used by the standalone provider fixtures. Standalone entry
+/// points resolve declarations directly; caller reachability is only for hosted calls.
+pub(super) fn configure_standalone_declarations(deployment: &mut ToolDeploymentState) {
+    for (name, tool) in &mut deployment.registered_tools {
+        support::set_declaration_initial_permissions(
+            &mut tool.registration,
+            support::test_tool_initial_permissions(name.clone()),
+        );
     }
-    deployment.tool_bindings.insert(baseline.clone(), bindings);
-    if let Some(mut chains) = deployment.tool_middleware_chains.remove(&agent) {
-        for chain in chains.values_mut() {
-            chain.owner = baseline.clone();
+    for (name, targets) in [
+        ("streaming", &["streaming", "capable-streaming", "bash"][..]),
+        ("capable-streaming", &["capable-streaming"][..]),
+        ("native-streaming", &["native-durable-helper"][..]),
+    ] {
+        if let Some(tool) = deployment
+            .registered_tools
+            .get_mut(&ToolName::try_from(name).unwrap())
+        {
+            tool.registration.configuration.tools = targets
+                .iter()
+                .map(|target| ToolName::try_from(*target).unwrap())
+                .collect();
         }
-        deployment.tool_middleware_chains.insert(baseline, chains);
     }
 }
 
@@ -280,7 +272,7 @@ impl StandaloneFixture {
         discovery: Option<Arc<dyn EnvironmentStateService>>,
     ) -> anyhow::Result<StandaloneSetup> {
         let context = TestContext::new(last_unique_id);
-        let environment = Arc::new(TestEnvironmentStateService::default());
+        let environment = Arc::new(TestEnvironmentStateService::for_context(&context));
         let effect_gate = Arc::new(NativeOrderEffectGate::default());
         let NativeOrderHttpServer {
             port: http_port,
@@ -318,14 +310,17 @@ impl StandaloneFixture {
                     .wrap_scheduler_storage()(hold_retention_insert(inner))
                 }
             })),
-            wrap_component_service: Some(Arc::new(move |inner| {
-                Arc::new(BaselineOwnerComponentService {
-                    inner,
-                    owner_loads: loads.clone(),
-                    http_port,
-                    plugins: Default::default(),
-                    extra_env: checkpoint_env.clone(),
-                })
+            wrap_component_service: Some(Arc::new({
+                let checkpoint_env = checkpoint_env.clone();
+                move |inner| {
+                    Arc::new(BaselineOwnerComponentService {
+                        inner,
+                        owner_loads: loads.clone(),
+                        http_port,
+                        plugins: Default::default(),
+                        extra_env: checkpoint_env.clone(),
+                    })
+                }
             })),
             ..Default::default()
         }
@@ -333,16 +328,26 @@ impl StandaloneFixture {
         let executor = start_with_overrides(deps, &context, overrides.clone()).await?;
         let mut tools =
             BaselineToolDeployment::store(&executor, deps, &context, provider, caller).await?;
-        let baseline = ToolBindingOwner::ComponentBaseline {
-            component_id: tools.component.id,
-        };
+        for tool in tools.deployment.registered_tools.values_mut() {
+            tool.registration
+                .configuration
+                .provision
+                .env
+                .extend(checkpoint_env.clone());
+            tool.registration
+                .configuration
+                .provision
+                .env
+                .insert("NATIVE_ORDER_HTTP_PORT".into(), http_port.to_string());
+        }
         tools
             .deployment
-            .tool_bindings
-            .get_mut(&baseline)
-            .unwrap()
+            .registered_tools
             .get_mut(&ToolName::try_from("streaming").unwrap())
             .unwrap()
+            .registration
+            .configuration
+            .binding
             .filesystem_access = ToolFilesystemAccess::Allowed;
         environment.set_tool_deployment(
             context.default_environment_id,
@@ -368,24 +373,26 @@ impl StandaloneFixture {
         Ok(StandaloneSetup { fixture, executor })
     }
 
-    pub fn call(
+    pub async fn call(
         &self,
         executor: &TestWorkerExecutor,
         key: &str,
         value: &str,
     ) -> anyhow::Result<StandaloneToolCall> {
         let tool = ToolName::try_from("streaming").unwrap();
-        executor.standalone_tool(
-            &self.tools.component,
-            self.tools.deployment.registered_tools[&tool].type_id,
-            "streaming",
-            "no-stream",
-            &IdempotencyKey::new(key.into()),
-            ToolValueInput {
-                value: value.into(),
-            }
-            .into_typed_schema_value()?,
-        )
+        executor
+            .standalone_tool(
+                &self.tools.component,
+                self.tools.deployment.registered_tools[&tool].type_id,
+                "streaming",
+                "no-stream",
+                &IdempotencyKey::new(key.into()),
+                ToolValueInput {
+                    value: value.into(),
+                }
+                .into_typed_schema_value()?,
+            )
+            .await
     }
 }
 

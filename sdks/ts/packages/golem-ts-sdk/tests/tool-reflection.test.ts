@@ -45,6 +45,29 @@ function fixture(result: { readonly malformed?: boolean } = {}) {
 }
 
 describe('native tool reflection', () => {
+  it('reflects command-local prompt hints without inheritance or normalization', () => {
+    const definition = toolDefinition('hints')
+      .body((b) => b.promptHint('  Parent guidance.  '))
+      .command('plain', (c) =>
+        c
+          .body((b) => b)
+          .command('empty', (c) => c.body((b) => b.promptHint('')))
+          .command('hinted', (c) => c.body((b) => b.promptHint('Nested guidance.'))),
+      );
+    const tool = new ToolType(
+      {
+        lookupName: 'hints',
+        definition: encodeTool(getExtendedToolDefinition(definition)),
+        implementedBy: { uuid: { highBits: 0n, lowBits: 1n } },
+      },
+      { start: vi.fn() } as unknown as ToolClientRuntime,
+    );
+    expect(tool.client.command([]).promptHint).toBe('  Parent guidance.  ');
+    expect(tool.client.command(['plain']).promptHint).toBeUndefined();
+    expect(tool.client.command(['plain', 'empty']).promptHint).toBe('');
+    expect(tool.client.command(['plain', 'hinted']).promptHint).toBe('Nested guidance.');
+  });
+
   it('treats a default-true negatable flag as present when set to false', () => {
     const definition = toolDefinition('negatable-reflection').body((body) =>
       body
@@ -143,6 +166,32 @@ describe('native tool reflection', () => {
       tag: 'binary',
       bytes: new Uint8Array([1, 255]),
     });
+  });
+
+  it('exposes declared option and flag environment variables', () => {
+    const definition = toolDefinition('env-demo').body((body) =>
+      body
+        .positional('value', z.string())
+        .option('format', z.string(), { env: 'REPORT_FORMAT' })
+        .option('plain', z.string())
+        .flag('verbose', { env: 'REPORT_VERBOSE' }),
+    );
+    const command = new ToolType(
+      {
+        lookupName: 'env-demo',
+        definition: encodeTool(getExtendedToolDefinition(definition)),
+        implementedBy: { uuid: { highBits: 0n, lowBits: 1n } },
+      },
+      { start: vi.fn() } as unknown as ToolClientRuntime,
+    ).client.command([]);
+    expect(
+      command.arguments.map((argument) => [argument.kind, argument.name, argument.envVar]),
+    ).toEqual([
+      ['positional', 'value', undefined],
+      ['option', 'format', 'REPORT_FORMAT'],
+      ['option', 'plain', undefined],
+      ['flag', 'verbose', 'REPORT_VERBOSE'],
+    ]);
   });
 
   it('invokes with one authored option carrier for omitted and supplied inputs', async () => {

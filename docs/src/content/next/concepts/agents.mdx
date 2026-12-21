@@ -240,7 +240,7 @@ Agents share data only deliberately: by calling each other's methods, or through
 
 An agent handles one method call at a time, in order, so its code needs no locks. Other calls wait in the agent's queue. For parallel work, use more agents, such as one per user or per task.
 
-For long-running work, such as an agent loop that runs for minutes, a common design is to run the work in its own agent, started with a trigger call, and report progress through a stream or a read-only method, so the agent that users talk to stays responsive. `golem agent interrupt` pauses a running agent; the interrupted call continues when the agent is next used.
+For long-running work, such as an agent loop that runs for minutes, a common design is to run the work in its own agent, started with a trigger call, and report progress through a stream or a read-only method, so the agent that users talk to stays responsive.
 
 A method marked **read-only**, such as `getCount` above, can be answered from a cache: when a cached result exists, the call returns it without waiting in the queue; otherwise the method runs in the queue like any other call. Golem rejects outgoing HTTP, calls to other agents, and storage writes inside a read-only method. It does not stop the method from changing fields or files, so keep read-only methods free of side effects.
 

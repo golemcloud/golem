@@ -272,7 +272,10 @@ pub const AGENT_DELETE: &str = "Examples:
   golem-cli agent delete 'CounterAgent(\"my-counter\")'
 
   # Address an agent in a non-default environment
-  golem-cli agent delete 'staging/CounterAgent(\"my-counter\")'";
+  golem-cli agent delete 'staging/CounterAgent(\"my-counter\")'
+
+  # Skip the interactive confirmation, for example in a script
+  golem-cli agent delete --yes 'CounterAgent(\"my-counter\")'";
 
 pub const AGENT_LIST: &str = "Examples:
   # List all (durable) agents in the current environment
@@ -317,6 +320,17 @@ pub const AGENT_STREAM: &str = "Examples:
   # In structured formats, each stream event is emitted as a separate document
   golem-cli --format json agent stream 'CounterAgent(\"my-counter\")'";
 
+pub const AGENT_LOG: &str = "Examples:
+  # Print the recorded stdout / stderr / log output of an agent, also of a failed one
+  golem-cli agent log 'CounterAgent(\"my-counter\")'
+
+  # In structured formats, each recorded entry is emitted as a separate document
+  golem-cli --format json agent log 'CounterAgent(\"my-counter\")'
+
+  # Read one page as one `agent.log-page` document; pass its `cursor` back for the next one
+  golem-cli --format json agent log 'CounterAgent(\"my-counter\")' --page
+  golem-cli --format json agent log 'CounterAgent(\"my-counter\")' --page --cursor '<cursor-of-previous-page>'";
+
 pub const AGENT_UPDATE: &str = "Examples:
   # Update one agent in automatic mode (default), to the current deployed revision
   golem-cli agent update 'Counter(\"my-counter\")'
@@ -330,13 +344,6 @@ pub const AGENT_UPDATE: &str = "Examples:
   # Do not wake suspended agents; update applies on next wake-up
   golem-cli agent update 'Counter(\"my-counter\")' --disable-wakeup";
 
-pub const AGENT_INTERRUPT: &str = "Examples:
-  # Interrupt a running agent
-  golem-cli agent interrupt 'CounterAgent(\"my-counter\")'
-
-  # Address an agent in a non-default environment
-  golem-cli agent interrupt 'staging/CounterAgent(\"my-counter\")'";
-
 pub const AGENT_RESUME: &str = "Examples:
   # Resume an interrupted agent
   golem-cli agent resume 'CounterAgent(\"my-counter\")'
@@ -345,12 +352,15 @@ pub const AGENT_RESUME: &str = "Examples:
   golem-cli agent resume 'staging/CounterAgent(\"my-counter\")'";
 
 pub const AGENT_SIMULATE_CRASH: &str = "Examples:
-  # Simulate a crash on an agent (it recovers automatically)
+  # Simulate a crash on an agent (a durable agent recovers automatically)
   golem-cli agent simulate-crash 'CounterAgent(\"my-counter\")'
+
+  # Skip the interactive confirmation, for example in a script
+  golem-cli agent simulate-crash --yes 'CounterAgent(\"my-counter\")'
 
   # Useful test loop: invoke, crash, invoke again, verify state survived
   golem-cli agent invoke   'Counter(\"c1\")' increment
-  golem-cli agent simulate-crash 'Counter(\"c1\")'
+  golem-cli agent simulate-crash --yes 'Counter(\"c1\")'
   golem-cli agent invoke   'Counter(\"c1\")' get_value";
 
 pub const AGENT_OPLOG: &str = "Examples:
@@ -382,6 +392,29 @@ pub const AGENT_OPLOG: &str = "Examples:
 
   # Write the obfuscated report into an HTML viewer and open it
   golem-cli agent oplog 'CounterAgent(\"my-counter\")' --obfuscate --html report.html --open";
+
+pub const AGENT_TIMELINE: &str = "Examples:
+  # Show the first page of an agent's timeline
+  golem-cli agent timeline 'CounterAgent(\"my-counter\")'
+
+  # Show the next page, with the cursor of the previous one
+  golem-cli agent timeline 'CounterAgent(\"my-counter\")' --cursor '<cursor-of-previous-page>'
+
+  # Read one page as one `agent.timeline` document
+  golem-cli --format json agent timeline 'CounterAgent(\"my-counter\")'";
+
+pub const AGENT_DIFF: &str = "Examples:
+  # Compare two agents from the start, and show where they part
+  golem-cli agent diff 'CounterAgent(\"c1\")' 'CounterAgent(\"c2\")'
+
+  # Find where the recorded histories first differ, entry by entry
+  golem-cli agent diff 'CounterAgent(\"c1\")' 'CounterAgent(\"c2\")' --align entry
+
+  # Show the next page, with the cursor and the alignment of the previous one
+  golem-cli agent diff 'CounterAgent(\"c1\")' 'CounterAgent(\"c2\")' --align entry --cursor '<cursor-of-previous-page>'
+
+  # Read one page as one `agent.diff` document
+  golem-cli --format json agent diff 'CounterAgent(\"c1\")' 'CounterAgent(\"c2\")'";
 
 pub const AGENT_REVERT: &str = "Examples:
   # Undo the agent's last N invocations
@@ -415,6 +448,23 @@ pub const INVOCATION_LIST: &str = "Examples:
   # The next page, with the cursor printed by the previous one
   golem-cli invocation list --agent 'CounterAgent(\"my-counter\")' --cursor <CURSOR>";
 
+pub const INVOCATION_TIMELINE: &str = "Examples:
+  # Show the first page of the timeline of an invocation, by its ID as `invocation list` prints it
+  golem-cli invocation timeline '<AGENT ID>.<UUID>'
+
+  # Show the next page, with the cursor of the previous one
+  golem-cli invocation timeline '<AGENT ID>.<UUID>' --cursor '<cursor-of-previous-page>'";
+
+pub const INVOCATION_DIFF: &str = "Examples:
+  # Compare two runs of one method, by their IDs as `invocation list` prints them
+  golem-cli invocation diff '<AGENT ID>.<UUID>' '<AGENT ID>.<UUID>'
+
+  # Find where the recorded histories first differ, entry by entry
+  golem-cli invocation diff '<AGENT ID>.<UUID>' '<AGENT ID>.<UUID>' --align entry
+
+  # Show the next page, with the cursor and the alignment of the previous one
+  golem-cli invocation diff '<AGENT ID>.<UUID>' '<AGENT ID>.<UUID>' --align entry --cursor '<cursor-of-previous-page>'";
+
 pub const INVOCATION_CANCEL: &str = "Examples:
   # Cancel a still-pending invocation by its idempotency key
   golem-cli invocation cancel --agent 'CounterAgent(\"my-counter\")' --idempotency-key my-key-123
@@ -425,12 +475,22 @@ pub const INVOCATION_CANCEL: &str = "Examples:
   # Cancel by invocation ID
   golem-cli invocation cancel '<component UUID>/CounterAgent(\"my-counter\").<UUID>'";
 
+pub const INVOCATION_TRACE: &str = "Examples:
+  # Show the call tree below an invocation
+  golem-cli invocation trace '<agent ID>.<UUID>'
+
+  # Read at most 20 invocations of the tree
+  golem-cli invocation trace '<agent ID>.<UUID>' --max-nodes 20";
+
 pub const AGENT_FILES: &str = "Examples:
   # List the agent's root filesystem
   golem-cli agent files 'CounterAgent(\"c1\")'
 
   # List a specific directory
   golem-cli agent files 'CounterAgent(\"c1\")' /data
+
+  # Load an unloaded agent and list its live directory instead of its newest snapshot
+  golem-cli agent files 'CounterAgent(\"c1\")' /data --latest
 
   # Machine-readable output
   golem-cli agent files 'CounterAgent(\"c1\")' --format json";
@@ -444,6 +504,12 @@ pub const AGENT_FILE_CONTENTS: &str = "Examples:
 
   # Stream the raw file bytes to stdout
   golem-cli agent file-contents 'CounterAgent(\"c1\")' /data/log.txt --output -
+
+  # Load an unloaded agent and read its live file instead of its newest snapshot
+  golem-cli agent file-contents 'CounterAgent(\"c1\")' /data/log.txt --latest
+
+  # Read the file a*b.log by the escaped name that a listing gives
+  golem-cli agent file-contents 'CounterAgent(\"c1\")' '/data/a\\*b.log'
 
   # Machine-readable metadata about the saved file
   golem-cli --format json agent file-contents 'CounterAgent(\"c1\")' /data/log.txt --output ./log.txt";

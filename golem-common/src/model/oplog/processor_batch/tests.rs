@@ -16,7 +16,7 @@ use crate::base_model::caller::test_support::{account_principal, sample_caller, 
 use crate::base_model::caller::{Caller, Claims, Principal, UserPrincipal};
 use crate::base_model::component::PluginInstallationId;
 use crate::base_model::tool::ToolName;
-use crate::model::agent::{AgentMode, OwnerKind};
+use crate::model::agent::{AgentMode, OwnerKind, TypedAgentConfigEntry};
 use crate::model::card::{InvocationWalletPin, WalletVersionToken};
 use crate::model::component::{ComponentRevision, InstalledPlugin, PluginPriority};
 use crate::model::deployment::DeploymentRevision;
@@ -35,9 +35,10 @@ use crate::model::oplog::{
     HostRequestEntityInvocation, HostStreamKind, OplogEntry, OplogPayload, PayloadId,
     RawSnapshotData, StandaloneToolInvocation, UpdateDescription,
 };
+use crate::model::regions::OplogRegion;
 use crate::model::tool::{
-    CompiledToolBinding, ToolActivationSnapshot, ToolBindingOwner, ToolFilesystemAccess,
-    ToolProvisionConfig, ToolRegistration, ToolSource,
+    CompiledToolBinding, ToolActivationSnapshot, ToolBindingOwner, ToolDeclarationConfig,
+    ToolFilesystemAccess, ToolProvisionConfig, ToolRegistration, ToolSource,
 };
 use crate::model::tool_middleware::{
     CompiledToolMiddlewareChain, CompiledToolMiddlewareOccurrence, RegisteredToolMiddleware,
@@ -51,7 +52,7 @@ use crate::schema::IntoTypedSchemaValue;
 use crate::schema::graph::{SchemaGraph, TypedSchemaValue};
 use crate::schema::schema_type::SchemaType;
 use crate::schema::schema_value::SchemaValue;
-use crate::schema::tool::{CommandTree, Tool, ToolMiddleware, ToolMiddlewareScope};
+use crate::schema::tool::{CommandNode, CommandTree, Tool, ToolMiddleware, ToolMiddlewareScope};
 use prost::Message;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -122,36 +123,52 @@ fn method_payload(caller: Caller) -> StoredAgentInvocationPayload {
 /// The tool deployment that an external tool invocation pins.
 fn tool_activation() -> ToolActivationSnapshot {
     let source = ToolSource::Component {
-        component_id: Default::default(),
+        component_id: ComponentId(Uuid::from_u128(0xc0)),
         component_revision: ComponentRevision::INITIAL,
         component_name: "test:tool".try_into().unwrap(),
     };
     let tool_name = ToolName::try_from("grep").unwrap();
     ToolActivationSnapshot {
+        declaration_revision: crate::model::tool::ToolDeclarationRevision::INITIAL,
         registered_tool: ToolRegistration {
+            shell: false,
+            name: tool_name.clone(),
             deployment_revision: DeploymentRevision::INITIAL,
             release_id: None,
             definition: Tool {
                 version: "1.0.0".to_string(),
                 requires_filesystem: false,
                 http_mount: None,
-                commands: CommandTree { nodes: Vec::new() },
+                commands: CommandTree {
+                    nodes: vec![CommandNode {
+                        name: tool_name.to_string(),
+                        aliases: Vec::new(),
+                        doc: Default::default(),
+                        http: None,
+                        globals: Default::default(),
+                        subcommands: Vec::new(),
+                        body: None,
+                    }],
+                },
                 schema: SchemaGraph::empty(),
             },
-            provision: Default::default(),
+            configuration: ToolDeclarationConfig {
+                tools: Default::default(),
+                provision: Default::default(),
+                binding: Default::default(),
+                initial_permissions: Default::default(),
+            },
             source: source.clone(),
             owner_account_id: Default::default(),
             owner_account_email: "owner@example.com".into(),
             metadata_version: String::new(),
             metadata_digest: Default::default(),
-            component_bindings: Default::default(),
+            initial_card: None,
         },
         binding: CompiledToolBinding {
             deployment_revision: DeploymentRevision::INITIAL,
             release_id: None,
-            owner: ToolBindingOwner::AgentType {
-                agent_type_name: "Test".parse().unwrap(),
-            },
+            owner: ToolBindingOwner::Declaration,
             tool_name,
             version: "1.0.0".to_string(),
             metadata_version: String::new(),
@@ -206,6 +223,7 @@ where
 
 fn started(payload: OplogPayload<StoredAgentInvocationPayload>) -> OplogEntry {
     OplogEntry::AgentInvocationStarted {
+        ancestors: Default::default(),
         timestamp: Timestamp::now_utc().rounded(),
         invocation_id: Uuid::from_u128(0x1).into(),
         operation: Box::new(InvocationRequestOperation::AgentMethod {
@@ -228,6 +246,7 @@ fn started(payload: OplogPayload<StoredAgentInvocationPayload>) -> OplogEntry {
 
 fn pending(payload: OplogPayload<StoredAgentInvocationPayload>) -> OplogEntry {
     OplogEntry::PendingAgentInvocation {
+        ancestors: Default::default(),
         timestamp: Timestamp::now_utc().rounded(),
         not_before: None,
         invocation_id: Uuid::from_u128(0x2).into(),
@@ -238,6 +257,7 @@ fn pending(payload: OplogPayload<StoredAgentInvocationPayload>) -> OplogEntry {
         trace_id: TraceId::generate(),
         trace_states: Vec::new(),
         invocation_context: Vec::new(),
+        caller_waits: true,
     }
 }
 
@@ -302,6 +322,7 @@ fn create(caller: Caller) -> OplogEntry {
 /// creator and the caller of the tool.
 fn standalone_tool_create(caller: Caller) -> OplogEntry {
     let tool = StandaloneToolInvocation {
+        consumer: consumer_identity(),
         tool_name: ToolName::try_from("grep").unwrap(),
         command_path: vec!["search".to_string()],
         invocation_id: InvocationId(Uuid::from_u128(0x7)),
@@ -309,6 +330,139 @@ fn standalone_tool_create(caller: Caller) -> OplogEntry {
         activation: tool_activation(),
     };
     create_entry(caller, Some(Box::new(tool)))
+}
+
+fn consumer_identity() -> crate::model::environment::EnvironmentIdentity {
+    crate::model::environment::EnvironmentIdentity {
+        environment_id: EnvironmentId(Uuid::from_u128(0xe0)),
+        environment_name: "consumer".try_into().unwrap(),
+        application_id: Uuid::from_u128(0xa0).into(),
+        application_name: crate::model::application::ApplicationName("consumer-app".into()),
+        account_id: AccountId(Uuid::from_u128(0xacc0)),
+        account_email: crate::model::account::AccountEmail::new("consumer@example.com"),
+    }
+}
+
+#[test]
+fn standalone_create_preserves_componentless_host_and_consumer_identity() {
+    let mut activation = tool_activation();
+    let source = ToolSource::Host {
+        host_tool_id: "test-host".to_string().try_into().unwrap(),
+        implementation_version: "1".into(),
+    };
+    activation.binding.source = source.clone();
+    activation.registered_tool.source = source;
+    let consumer = consumer_identity();
+    let invocation = StandaloneToolInvocation {
+        consumer: consumer.clone(),
+        tool_name: "grep".try_into().unwrap(),
+        command_path: Vec::new(),
+        invocation_id: InvocationId(Uuid::from_u128(0x7)),
+        caller: Caller::entry(account_principal()),
+        activation,
+    };
+    let agent_id = AgentId::standalone_tool_invocation(
+        consumer.environment_id,
+        0x71u32.try_into().unwrap(),
+        invocation.invocation_id,
+    );
+    assert_eq!(invocation.executable_component(), None);
+    invocation
+        .validate_owner(agent_id, consumer.environment_id, None)
+        .unwrap();
+    let mut entry = create_entry(
+        invocation.caller.clone(),
+        Some(Box::new(invocation.clone())),
+    );
+    if let OplogEntry::Create { parameters, .. } = &mut entry {
+        parameters.component_id = None;
+        parameters.agent_id = agent_id;
+        parameters.component_size = 0;
+        parameters.initial_total_linear_memory_size = 0;
+    }
+    let bytes = crate::serialization::serialize(&entry).unwrap();
+    let restored: OplogEntry = crate::serialization::deserialize(&bytes).unwrap();
+    assert_eq!(restored, entry);
+    let proto: golem_api_grpc::proto::golem::worker::RawOplogEntry =
+        entry.clone().try_into().unwrap();
+    let restored: OplogEntry = proto.try_into().unwrap();
+    assert_eq!(restored, entry);
+    let OplogEntry::Create { parameters, .. } = restored else {
+        panic!("expected Create")
+    };
+    assert_eq!(parameters.component_id, None);
+    assert_eq!(parameters.created_by, consumer.account_id);
+    assert_eq!(parameters.standalone_tool.unwrap().consumer, consumer);
+}
+
+#[test]
+fn standalone_executable_identity_does_not_replace_consumer_identity() {
+    let invocation = StandaloneToolInvocation {
+        consumer: consumer_identity(),
+        tool_name: "grep".try_into().unwrap(),
+        command_path: Vec::new(),
+        invocation_id: InvocationId(Uuid::from_u128(0x7)),
+        caller: Caller::entry(account_principal()),
+        activation: tool_activation(),
+    };
+    let (component, _) = invocation.executable_component().unwrap();
+    let agent_id = AgentId::standalone_tool_invocation(
+        invocation.consumer.environment_id,
+        0x71u32.try_into().unwrap(),
+        invocation.invocation_id,
+    );
+    invocation
+        .validate_owner(
+            agent_id,
+            invocation.consumer.environment_id,
+            Some(component),
+        )
+        .unwrap();
+    assert_ne!(
+        invocation.consumer.account_id,
+        invocation.activation.registered_tool.owner_account_id
+    );
+    assert_ne!(
+        invocation.consumer.account_email,
+        invocation.activation.registered_tool.owner_account_email
+    );
+    assert!(
+        invocation
+            .validate_owner(agent_id, EnvironmentId::new(), Some(component))
+            .is_err()
+    );
+    assert!(
+        invocation
+            .validate_owner(agent_id, invocation.consumer.environment_id, None)
+            .is_err()
+    );
+    let mut component_attributed = invocation.clone();
+    component_attributed.activation.binding.owner = ToolBindingOwner::ComponentBaseline {
+        component_id: component,
+    };
+    assert!(
+        component_attributed
+            .validate_owner(
+                agent_id,
+                invocation.consumer.environment_id,
+                Some(component)
+            )
+            .is_err()
+    );
+    let mut different_source = invocation.clone();
+    different_source.activation.registered_tool.source = ToolSource::Host {
+        host_tool_id: "test-host".to_string().try_into().unwrap(),
+        implementation_version: "1".into(),
+    };
+    assert!(
+        different_source
+            .validate_owner(
+                agent_id,
+                invocation.consumer.environment_id,
+                Some(component)
+            )
+            .is_err()
+    );
 }
 
 fn create_entry(
@@ -323,7 +477,7 @@ fn create_entry(
     OplogEntry::Create {
         timestamp: Timestamp::now_utc().rounded(),
         parameters: Box::new(CreateParameters {
-            component_id: ComponentId(Uuid::from_u128(0xc0)),
+            component_id: Some(ComponentId(Uuid::from_u128(0xc0))),
             agent_type_name: None,
             canonical_key: None,
             constructor_parameters: None,
@@ -499,10 +653,13 @@ fn a_nested_batch_reaches_a_processor_without_the_installation_parameters() {
     let entry = started(serialized_inline(
         StoredAgentInvocationPayload::ProcessOplogEntries {
             account_id: AccountId(Uuid::from_u128(0xacc0)),
-            config: vec![(
-                "target".to_string(),
-                String::from_utf8(PARAMETER_MARKER.to_vec()).unwrap(),
-            )],
+            config: vec![TypedAgentConfigEntry {
+                path: vec!["target".to_string()],
+                value: String::from_utf8(PARAMETER_MARKER.to_vec())
+                    .unwrap()
+                    .into_typed_schema_value()
+                    .unwrap(),
+            }],
             metadata: guest_metadata(),
             first_entry_index: OplogIndex::INITIAL,
             entries: Vec::new(),
@@ -550,6 +707,75 @@ fn an_update_requester_reaches_a_processor_without_the_users_claims() {
         panic!("expected a pending update, got {received:?}")
     };
     assert_same_record(requester, &sample_caller_without_claims());
+}
+
+#[test]
+fn a_control_requester_reaches_a_processor_without_the_users_claims() {
+    let timestamp = Timestamp::now_utc().rounded();
+    let requester = Box::new(sample_caller());
+    let installation_id = PluginInstallationId(Uuid::from_u128(0x77));
+    let entries = [
+        OplogEntry::Resumed {
+            timestamp,
+            requester: Some(requester.clone()),
+        },
+        OplogEntry::CancelPendingInvocation {
+            timestamp,
+            invocation_id: InvocationId::new(),
+            requester: Some(requester.clone()),
+        },
+        OplogEntry::SimulatedCrash {
+            timestamp,
+            requester: requester.clone(),
+        },
+        OplogEntry::ResumeRequested {
+            timestamp,
+            requester: requester.clone(),
+        },
+        OplogEntry::Revert {
+            timestamp,
+            dropped_region: OplogRegion {
+                start: OplogIndex::from_u64(2),
+                end: OplogIndex::from_u64(3),
+            },
+            restored_revision: ComponentRevision::new(4).unwrap(),
+            requester: requester.clone(),
+        },
+        OplogEntry::ActivatePlugin {
+            timestamp,
+            installation_id,
+            requester: requester.clone(),
+        },
+        OplogEntry::DeactivatePlugin {
+            timestamp,
+            installation_id,
+            requester,
+        },
+    ];
+    for entry in entries {
+        assert!(holds_claims(&entry));
+
+        let received = entry.for_oplog_processor().unwrap();
+
+        assert!(!holds_claims(&received), "{received:?}");
+        let (OplogEntry::Resumed {
+            requester: Some(requester),
+            ..
+        }
+        | OplogEntry::CancelPendingInvocation {
+            requester: Some(requester),
+            ..
+        }
+        | OplogEntry::SimulatedCrash { requester, .. }
+        | OplogEntry::ResumeRequested { requester, .. }
+        | OplogEntry::Revert { requester, .. }
+        | OplogEntry::ActivatePlugin { requester, .. }
+        | OplogEntry::DeactivatePlugin { requester, .. }) = &received
+        else {
+            panic!("expected a control record, got {received:?}")
+        };
+        assert_same_record(requester, &sample_caller_without_claims());
+    }
 }
 
 #[test]
@@ -674,7 +900,7 @@ fn activation_with_pinned_processors(
     middleware: InstalledPlugin,
 ) -> ToolActivationSnapshot {
     let mut activation = tool_activation();
-    activation.registered_tool.provision = ToolProvisionConfig {
+    activation.registered_tool.configuration.provision = ToolProvisionConfig {
         plugins: vec![tool],
         env: BTreeMap::from([("LEVEL".to_string(), "debug".to_string())]),
         ..Default::default()
@@ -753,6 +979,7 @@ fn a_standalone_tool_reaches_a_processor_without_its_pinned_installation_paramet
     };
     // An account caller has no claims, so only the pinned parameters change the entries.
     let tool = StandaloneToolInvocation {
+        consumer: consumer_identity(),
         tool_name: ToolName::try_from("grep").unwrap(),
         command_path: vec!["search".to_string()],
         invocation_id: InvocationId(Uuid::from_u128(0x7)),
@@ -807,7 +1034,7 @@ fn a_standalone_tool_reaches_a_processor_without_its_pinned_installation_paramet
         assert_eq!(pinned.len(), 2);
         assert!(pinned.iter().all(|plugin| plugin.parameters.is_empty()));
         assert_eq!(
-            activation.registered_tool.provision.env,
+            activation.registered_tool.configuration.provision.env,
             BTreeMap::from([("LEVEL".to_string(), "debug".to_string())])
         );
     }
@@ -898,6 +1125,7 @@ fn every_carrier_of_a_tool_activation_reaches_a_processor_without_its_pinned_ins
             create_entry(
                 Caller::entry(account_principal()),
                 Some(Box::new(StandaloneToolInvocation {
+                    consumer: consumer_identity(),
                     tool_name: ToolName::try_from("grep").unwrap(),
                     command_path: vec!["search".to_string()],
                     invocation_id: InvocationId(Uuid::from_u128(0x7)),

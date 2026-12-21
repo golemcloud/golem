@@ -425,6 +425,7 @@ async fn invoke_with_non_existing_function(
     let rejected_key = InvocationId(uuid::Uuid::new_v4());
     let cancelled_key = InvocationId(uuid::Uuid::new_v4());
     let invocation = |key, method_name: &str| AgentInvocation::AgentMethod {
+        ancestors: Default::default(),
         idempotency_key: key,
         method_name: method_name.to_string(),
         allow_streams: false,
@@ -462,7 +463,9 @@ async fn invoke_with_non_existing_function(
             jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1),
         )
         .await?;
-    worker.cancel_invocation(cancelled_key).await?;
+    worker
+        .cancel_invocation(cancelled_key, Some(&Caller::anonymous()))
+        .await?;
 
     // The public ingress still returns a typed error for the same invalid method.
     let failure = executor

@@ -1,11 +1,12 @@
+use compat_leaf_tool_guest_client::{CompatInput, PresentedAdapterClient};
 use golem_rust::{agent_definition, agent_implementation};
 use manifest_probe_tool_guest_client::ManifestProbeClient;
-use compat_leaf_tool_guest_client::{CompatInput, PresentedAdapterClient};
 
 #[agent_definition]
 pub trait MiddlewareConformanceAgent {
     fn new(name: String) -> Self;
     async fn invoke(&self, value: String) -> String;
+    async fn invoke_isolated(&self, value: String) -> String;
     async fn invoke_compat(&self, value: String) -> String;
     fn effects(&self) -> String;
     fn clear_effects(&self);
@@ -21,6 +22,16 @@ impl MiddlewareConformanceAgent for MiddlewareConformanceAgentImpl {
 
     async fn invoke(&self, value: String) -> String {
         match ManifestProbeClient::new().apply(value).await {
+            Ok(value) => format!("ok:{value}"),
+            Err(error) => format!("err:{error:?}"),
+        }
+    }
+
+    async fn invoke_isolated(&self, value: String) -> String {
+        match isolated_probe_tool_guest_client::ManifestProbeClient::new()
+            .apply(value)
+            .await
+        {
             Ok(value) => format!("ok:{value}"),
             Err(error) => format!("err:{error:?}"),
         }
@@ -49,6 +60,7 @@ impl MiddlewareConformanceAgent for MiddlewareConformanceAgentImpl {
 pub trait AdapterConformanceAgent {
     fn new(name: String) -> Self;
     async fn invoke(&self, kept: String) -> String;
+    async fn invoke_probe(&self, value: String) -> String;
 }
 
 struct AdapterConformanceAgentImpl;
@@ -57,6 +69,13 @@ struct AdapterConformanceAgentImpl;
 impl AdapterConformanceAgent for AdapterConformanceAgentImpl {
     fn new(_name: String) -> Self {
         Self
+    }
+
+    async fn invoke_probe(&self, value: String) -> String {
+        match ManifestProbeClient::new().apply(value).await {
+            Ok(value) => format!("ok:{value}"),
+            Err(error) => format!("err:{error:?}"),
+        }
     }
 
     async fn invoke(&self, kept: String) -> String {

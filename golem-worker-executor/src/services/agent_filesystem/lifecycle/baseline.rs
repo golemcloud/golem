@@ -27,9 +27,9 @@ use std::ffi::OsStr;
 use std::time::Duration;
 
 /// The name of the directory that holds the copied tree in a capture directory.
-const TREE_DIRECTORY: &str = "tree";
+pub(super) const TREE_DIRECTORY: &str = "tree";
 /// The name of the file that holds the record in a capture directory.
-const RECORD_FILE: &str = "record.json";
+pub(super) const RECORD_FILE: &str = "record.json";
 
 /// Fills an empty host directory with the contents of a capture directory: `tree/` and the record.
 pub(crate) trait RestoreTree: Send {
@@ -370,16 +370,16 @@ impl std::error::Error for CaptureError {}
 
 /// The record of a capture, next to `tree/` in the capture directory.
 #[derive(serde::Serialize, serde::Deserialize)]
-struct CaptureRecord {
+pub(super) struct CaptureRecord {
     /// The initial-file declarations of the component revision, in path order.
-    initial_files: Box<[InitialAgentFile]>,
+    pub(super) initial_files: Box<[InitialAgentFile]>,
     /// The entity-provisioned file declarations, in path order.
-    provisioned_files: Box<[InitialAgentFile]>,
+    pub(super) provisioned_files: Box<[InitialAgentFile]>,
     /// The paths of the read-only files whose bytes the tree leaves out, in path order. A
     /// read-only declaration of the record is at each of these paths and gives the content.
-    left_out: Box<[Box<Path>]>,
+    pub(super) left_out: Box<[Box<Path>]>,
     /// The files with more than one name, as the copy found them.
-    link_groups: Box<[LinkGroup]>,
+    pub(super) link_groups: Box<[LinkGroup]>,
 }
 
 impl CaptureRecord {

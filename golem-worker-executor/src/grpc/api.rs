@@ -19,21 +19,22 @@ use super::{
     DeliverCardTransferResponse, DurableStreamAttachmentControlRequest,
     DurableStreamAttachmentControlResponse, DurableStreamRemoteError,
     DurableStreamSegmentReadRequest, DurableStreamSegmentReadResponse, ForkStreamSlotRequest,
-    ForkStreamSlotResponse, ForkWorkerRequest, ForkWorkerResponse, GetAgentWalletRequest,
-    GetAgentWalletResponse, GetFileContentsRequest, GetFileContentsResponse,
-    GetFileSystemNodeRequest, GetFileSystemNodeResponse, GetOplogEntryRequest,
-    GetOplogEntryResponse, GetOplogRequest, GetOplogResponse, GetRunningWorkersMetadataRequest,
-    GetRunningWorkersMetadataResponse, GetWorkersMetadataRequest, GetWorkersMetadataResponse,
-    HasAll, Instrument, InvocationRequest, OPLOG_ENTRY_CHUNK_SIZE, Pin, ProcessOplogEntriesRequest,
-    ProcessOplogEntriesResponse, ReadStreamSlotRequest, ReadStreamSlotResponse, Request,
-    ResolveRevertLastInvocationsRequest, ResolveRevertLastInvocationsResponse, Response,
-    ResponseResult, ResponseStream, RevertWorkerRequest, RevertWorkerResponse, SearchOplogRequest,
-    SearchOplogResponse, Status, Stream, StreamExt, UpdateWorkerRequest, UpdateWorkerResponse,
-    UsesAllDeps, WorkerCtx, WorkerExecutor, WorkerExecutorError, WorkerExecutorImpl,
-    deliver_card_transfer_response, durable_stream_attachment_control_response,
-    durable_stream_segment_read_response, extract_owned_agent_id, golem, invocation_session,
-    oplog_entry_frames, process_oplog_entries_response, proto_agent_id_string,
-    proto_promise_id_string, recorded_grpc_api_request, resolve_revert_last_invocations_response,
+    ForkStreamSlotResponse, ForkWorkerRequest, ForkWorkerResponse, GetAgentLogRequest,
+    GetAgentLogResponse, GetAgentWalletRequest, GetAgentWalletResponse, GetFileContentsRequest,
+    GetFileContentsResponse, GetFileSystemNodeRequest, GetFileSystemNodeResponse,
+    GetOplogEntryRequest, GetOplogEntryResponse, GetOplogRequest, GetOplogResponse,
+    GetRunningWorkersMetadataRequest, GetRunningWorkersMetadataResponse, GetWorkersMetadataRequest,
+    GetWorkersMetadataResponse, HasAll, Instrument, InvocationRequest, OPLOG_ENTRY_CHUNK_SIZE, Pin,
+    ProcessOplogEntriesRequest, ProcessOplogEntriesResponse, ReadStreamSlotRequest,
+    ReadStreamSlotResponse, Request, ResolveRevertLastInvocationsRequest,
+    ResolveRevertLastInvocationsResponse, Response, ResponseResult, ResponseStream,
+    RevertWorkerRequest, RevertWorkerResponse, SearchOplogRequest, SearchOplogResponse, Status,
+    Stream, StreamExt, UpdateWorkerRequest, UpdateWorkerResponse, UsesAllDeps, WorkerCtx,
+    WorkerExecutor, WorkerExecutorError, WorkerExecutorImpl, deliver_card_transfer_response,
+    durable_stream_attachment_control_response, durable_stream_segment_read_response,
+    extract_owned_agent_id, golem, invocation_session, oplog_entry_frames,
+    process_oplog_entries_response, proto_agent_id_string, proto_promise_id_string,
+    recorded_grpc_api_request, resolve_revert_last_invocations_response,
 };
 
 #[tonic::async_trait]
@@ -274,6 +275,45 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
         }
     }
 
+    async fn simulate_crash(
+        &self,
+        request: Request<golem::workerexecutor::v1::SimulateCrashRequest>,
+    ) -> Result<Response<golem::workerexecutor::v1::SimulateCrashResponse>, Status> {
+        let request = request.into_inner();
+        let record = recorded_grpc_api_request!(
+            "simulate_crash",
+            agent_id = proto_agent_id_string(&request.agent_id),
+        );
+
+        match self
+            .simulate_crash_internal(request)
+            .instrument(record.span.clone())
+            .await
+        {
+            Ok(_) => record.succeed(Ok(Response::new(
+                golem::workerexecutor::v1::SimulateCrashResponse {
+                    result: Some(
+                        golem::workerexecutor::v1::simulate_crash_response::Result::Success(
+                            golem_schema::proto::golem::common::Empty {},
+                        ),
+                    ),
+                },
+            ))),
+            Err(mut err) => record.fail(
+                Ok(Response::new(
+                    golem::workerexecutor::v1::SimulateCrashResponse {
+                        result: Some(
+                            golem::workerexecutor::v1::simulate_crash_response::Result::Failure(
+                                err.clone().into(),
+                            ),
+                        ),
+                    },
+                )),
+                &mut err,
+            ),
+        }
+    }
+
     async fn revoke_shards(
         &self,
         request: Request<golem::workerexecutor::v1::RevokeShardsRequest>,
@@ -362,16 +402,20 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
             .instrument(record.span.clone())
             .await;
         match result {
-            Ok((result, retained_start)) => record.succeed(Ok(Response::new(
-                golem::workerexecutor::v1::GetAgentMetadataResponse {
-                    result: Some(
-                        golem::workerexecutor::v1::get_agent_metadata_response::Result::Success(
-                            result,
+            Ok((result, retained_start, standalone_tool, standalone_tool_input)) => {
+                record.succeed(Ok(Response::new(
+                    golem::workerexecutor::v1::GetAgentMetadataResponse {
+                        result: Some(
+                            golem::workerexecutor::v1::get_agent_metadata_response::Result::Success(
+                                result,
+                            ),
                         ),
-                    ),
-                    retained_start: retained_start.map(|start| start.as_u64()),
-                },
-            ))),
+                        retained_start: retained_start.map(|start| start.as_u64()),
+                        standalone_tool,
+                        standalone_tool_input,
+                    },
+                )))
+            }
             Err(err @ WorkerExecutorError::AgentNotFound { .. }) => record.succeed(Ok(
                 Response::new(golem::workerexecutor::v1::GetAgentMetadataResponse {
                     result: Some(
@@ -380,6 +424,8 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
                         ),
                     ),
                     retained_start: None,
+                    standalone_tool: None,
+                    standalone_tool_input: None,
                 }),
             )),
             Err(mut err) => record.fail(
@@ -391,6 +437,8 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
                             ),
                         ),
                         retained_start: None,
+                        standalone_tool: None,
+                        standalone_tool_input: None,
                     },
                 )),
                 &mut err,
@@ -644,7 +692,8 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
 
         use golem::workerexecutor::v1::get_oplog_entry_response::Result as Frame;
         let stream: Self::GetOplogEntryStream = match result {
-            Ok((encoded, admission)) => record.succeed(Box::pin(oplog_entry_frames(
+            Ok((scan, encoded, admission)) => record.succeed(Box::pin(oplog_entry_frames(
+                scan,
                 encoded,
                 OPLOG_ENTRY_CHUNK_SIZE,
                 admission,
@@ -680,6 +729,35 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
                 Ok(Response::new(SearchOplogResponse {
                     result: Some(
                         golem::workerexecutor::v1::search_oplog_response::Result::Failure(
+                            err.clone().into(),
+                        ),
+                    ),
+                })),
+                &mut err,
+            ),
+        }
+    }
+
+    async fn get_agent_log(
+        &self,
+        request: Request<GetAgentLogRequest>,
+    ) -> Result<Response<GetAgentLogResponse>, Status> {
+        let request = request.into_inner();
+        let record = recorded_grpc_api_request!(
+            "get_agent_log",
+            agent_id = proto_agent_id_string(&request.agent_id),
+        );
+
+        let result = self
+            .get_agent_log_internal(request)
+            .instrument(record.span.clone())
+            .await;
+        match result {
+            Ok(response) => record.succeed(Ok(Response::new(response))),
+            Err(mut err) => record.fail(
+                Ok(Response::new(GetAgentLogResponse {
+                    result: Some(
+                        golem::workerexecutor::v1::get_agent_log_response::Result::Failure(
                             err.clone().into(),
                         ),
                     ),
@@ -986,6 +1064,7 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
                             err.clone().into(),
                         ),
                     ),
+                    source: None,
                 })),
                 &mut err,
             ),
@@ -1039,8 +1118,10 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
         use golem::workerexecutor::v1::get_file_contents_response::Result as Frame;
         let stream: Self::GetFileContentsStream = match result {
             Ok(Ok(response)) => {
+                let mut header = golem::worker::FileReadHead::from(response.head);
+                header.source = Some(response.source.into());
                 let head = futures::stream::iter([Ok(GetFileContentsResponse {
-                    result: Some(Frame::Header(response.head.into())),
+                    result: Some(Frame::Header(header)),
                 })]);
                 let body = response.body.map(|item| {
                     Ok(GetFileContentsResponse {
@@ -1278,7 +1359,10 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
             Err(error) => Err(error),
         };
         let result = match result {
-            Ok(Some(value)) => Outcome::Success(value.into()),
+            Ok(Some(value)) => match value.try_into() {
+                Ok(value) => Outcome::Success(value),
+                Err(error) => Outcome::Failure(error.into()),
+            },
             Ok(None) => Outcome::NotFound(golem_schema::proto::golem::common::Empty {}),
             Err(DurableStreamRemoteError::Other(error)) => Outcome::Failure(error.into()),
             Err(DurableStreamRemoteError::Unavailable) => {

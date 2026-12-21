@@ -121,6 +121,34 @@ fn catalog_operation_names_are_unique() {
 }
 
 #[test]
+fn agent_type_limit_has_its_own_target() {
+    let target = Target::AgentType(AgentTypeTarget {
+        environment_id: agent().environment_id,
+        agent_type: agent().agent_type,
+    });
+    let operation = Operation::new(
+        CatalogOperation::LimitAgentType,
+        vec![OperationPart::new(AgentVerb::Limit, Resource::None, target)],
+    )
+    .unwrap();
+    assert_eq!(round_trip_json(&operation), operation);
+    assert_eq!(round_trip_desert(&operation), operation);
+    assert_eq!(TargetKind::AgentType.designated_kind(), None);
+    assert!(
+        Operation::new(
+            CatalogOperation::LimitAgentType,
+            vec![OperationPart::new(
+                AgentVerb::Limit,
+                Resource::None,
+                Target::Agent(agent()),
+            )],
+        )
+        .is_err()
+    );
+    assert!(Operation::new(CatalogOperation::LimitAgent, operation.parts().to_vec()).is_err());
+}
+
+#[test]
 fn hosted_exec_checks_agent_exec_on_the_agent_first_and_tool_invoke_on_the_tool() {
     let shapes = CatalogOperation::HostedExec.parts();
     assert_eq!(
@@ -748,6 +776,7 @@ fn decisions_round_trip_through_json_and_desert() {
         Decision::Deny(Denial::Forbidden {
             missing_grant: None,
         }),
+        Decision::Deny(Denial::SelfTarget),
     ];
 
     for decision in decisions {

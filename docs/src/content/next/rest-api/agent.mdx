@@ -538,7 +538,7 @@ anything runs. The idempotency key comes from the `Idempotency-Key` header.
 }
 ```
 
-## Invoke a tool on an existing agent or a fresh component baseline owner
+## Invoke a tool declaration on an existing agent or as a standalone invocation
 
 Path|Method|Protected
 ---|---|---
@@ -551,7 +551,6 @@ require an attached invocation session rather than this scalar endpoint.
 ```json copy
 {
   "agentId": "bc309ecf-5f66-4057-93c5-6611cc9cb7b2",
-  "componentId": "616ccd92-d666-4180-8349-8d125b269fac",
   "toolName": "string",
   "commandPath": [
     "string"
@@ -683,7 +682,7 @@ require an attached invocation session rather than this scalar endpoint.
 }
 ```
 
-## Return the effective definition of a tool bound to an existing agent or component baseline.
+## Return the effective declaration of a standalone tool or a tool on an existing host agent.
 
 Path|Method|Protected
 ---|---|---
@@ -693,7 +692,6 @@ Path|Method|Protected
 ```json copy
 {
   "agentId": "bc309ecf-5f66-4057-93c5-6611cc9cb7b2",
-  "componentId": "616ccd92-d666-4180-8349-8d125b269fac",
   "toolName": "string"
 }
 ```
@@ -1164,7 +1162,8 @@ Path|Method|Protected
               "destructive": true,
               "idempotent": true,
               "open_world": true
-            }
+            },
+            "prompt_hint": "string"
           }
         }
       ]
@@ -1242,5 +1241,6 @@ Status Code|Description|Body
 413||`{"code":"string","error":"string"}`
 415||`{"code":"string","error":"string"}`
 422|A limit was exceeded, or the idempotency key was already used for a different request.|`{"code":"string","error":"string"}`
+429|The target cannot take the request now; a new try can succeed. When the target agent has too many pending invocations, the request was not accepted, and `Retry-After` gives the number of seconds to wait before the retry.|`{"code":"string","error":"string"}`
 500||`{"code":"string","error":"string","workerError":{"cause":"string","stderr":"string"}}`
 503|The audit record of the operation cannot be written; the operation did not run.|`{"code":"string","error":"string"}`

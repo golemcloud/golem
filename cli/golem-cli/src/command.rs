@@ -1202,9 +1202,32 @@ pub mod shared_args {
             long,
             value_name = "N",
             default_value_t = crate::oplog_export::export::DEFAULT_MAX_ENTRY_BYTES,
-            requires = "obfuscate"
+            requires = "export"
         )]
         pub max_entry_bytes: u64,
+        /// Follow the agent calls that the oplog records, up to DEPTH calls deep (1 without a
+        /// value). At each followed call, the export shows the invocation that the call started in
+        /// the callee, nested at the call. Without `--obfuscate`, the report shows the values in
+        /// clear.
+        #[arg(
+            long,
+            num_args = 0..=1,
+            default_missing_value = "1",
+            require_equals = true,
+            value_name = "DEPTH",
+            conflicts_with_all = ["html", "serve"],
+            hide = true
+        )]
+        pub follow_rpc: Option<u32>,
+        /// The largest number of agents that `--follow-rpc` exports, the root included. Default: 20.
+        #[arg(
+            long,
+            value_name = "N",
+            requires = "follow_rpc",
+            value_parser = clap::value_parser!(u32).range(1..=100),
+            hide = true
+        )]
+        pub max_agents: Option<u32>,
     }
 
     #[derive(Debug, Args)]
@@ -1382,7 +1405,6 @@ pub mod tool {
     use golem_common::base_model::tool_middleware_release::ToolMiddlewareReleaseId;
     use golem_common::base_model::tool_release::ToolReleaseId;
     use golem_common::model::IdempotencyKey;
-    use golem_common::model::component::ComponentName;
     use jiff::Timestamp;
 
     #[derive(Debug, Subcommand)]
@@ -1506,14 +1528,10 @@ pub mod tool {
     }
 
     #[derive(Debug, Args)]
-    #[command(group(ArgGroup::new("target").required(true).multiple(false).args(["agent", "component"])))]
     pub struct ToolInvokeArgs {
-        /// Existing agent
+        /// Existing agent to host the invocation; omit for a standalone invocation
         #[arg(long)]
         pub agent: Option<RawAgentId>,
-        /// Component used as the baseline of a standalone tool invocation
-        #[arg(long)]
-        pub component: Option<ComponentName>,
         /// Deployed tool name
         pub tool_name: ToolName,
         /// Tool subcommands, arguments and options after `--`; use `-- --help` for tool help
@@ -1681,7 +1699,8 @@ pub mod worker {
         AgentFunctionArgument, AgentFunctionName, AgentIdArgs, OplogExportArgs, OplogViewerArgs,
         PostDeployArgs, StreamArgs,
     };
-    use crate::model::agent::{AgentListCursor, AgentListMode, AgentUpdateMode};
+    use crate::model::agent::{AgentListCursor, AgentListMode, AgentUpdateMode, RawAgentId};
+    use crate::oplog_diff::{DiffAlignment, DiffCursor};
     use clap::{Subcommand, ValueEnum};
     use golem_common::model::IdempotencyKey;
     use golem_common::model::agent::AgentConfigEntryDto;
@@ -1907,6 +1926,34 @@ pub mod worker {
             #[command(flatten)]
             stream_args: StreamArgs,
         },
+        /// Read the agent's recorded output: its stdout, stderr and log channels as its oplog
+        /// recorded them, from the retained start of the oplog. The read never loads the agent,
+        /// so it also reads an unloaded or failed agent. Use `agent stream` to follow the live
+        /// output. Each entry names the invocation that wrote it: background work that an
+        /// invocation left running names that invocation, also when it writes after that
+        /// invocation ended and `agent stream` showed the write with another invocation or with
+        /// none. Structured
+        /// formats emit one `agent.log` document per recorded write or log record; with
+        /// `--page`, one `agent.log-page` document with one page of entries and the cursor of the
+        /// next page. An entry larger than an oplog page holds is shown as omitted, with its
+        /// oplog index; `agent oplog --from <index>` reads it.
+        #[command(after_help = crate::command_examples::AGENT_LOG)]
+        Log {
+            #[command(flatten)]
+            agent_id: AgentIdArgs,
+            /// Read one page of the recorded output and print it as one `agent.log-page`
+            /// document, with the `cursor` of the next page when the oplog has entries after the
+            /// page. A page ends early when the server's scan budget ends the read, so a page with
+            /// a cursor can have fewer entries, or none.
+            #[arg(long)]
+            page: bool,
+            /// The `cursor` of the previous page: reads the page after it. Pass it back unchanged.
+            /// A cursor of another read, such as `agent oplog`, or one past the end of the oplog,
+            /// is refused as stale (`STALE_CURSOR`). A cursor below the retained start of the
+            /// oplog is expired (`OPLOG_EXPIRED`).
+            #[arg(long, requires = "page")]
+            cursor: Option<OplogCursor>,
+        },
         /// Like stream, but for helping Bridge SDK-based REPLs. Shows the output of the
         /// invocation whose accepted ID, `<AGENT_ID>.<INVOCATION_ID>`, arrives as the first line
         /// of stdin, then exits.
@@ -1933,13 +1980,7 @@ pub mod worker {
             #[arg(long, default_value_t = false)]
             disable_wakeup: bool,
         },
-        /// Interrupts a running agent
-        #[command(after_help = crate::command_examples::AGENT_INTERRUPT)]
-        Interrupt {
-            #[command(flatten)]
-            agent_id: AgentIdArgs,
-        },
-        /// Resume an interrupted agent
+        /// Resume a suspended, interrupted or retrying agent
         #[command(after_help = crate::command_examples::AGENT_RESUME)]
         Resume {
             #[command(flatten)]
@@ -1947,7 +1988,9 @@ pub mod worker {
         },
         /// Simulates a crash on an agent for testing purposes.
         ///
-        /// The agent starts recovering and resuming immediately.
+        /// A durable agent recovers from its oplog and continues its running invocation. An
+        /// ephemeral agent cannot recover, so the invocation that it runs fails. Use `-Y/--yes` to
+        /// skip the interactive confirmation.
         #[command(after_help = crate::command_examples::AGENT_SIMULATE_CRASH)]
         SimulateCrash {
             #[command(flatten)]
@@ -1960,6 +2003,11 @@ pub mod worker {
         /// `agent.oplog-page` document with one page of entries and the cursor of the next page.
         /// With `--obfuscate`, structured formats emit one header document, one document per entry and one coverage document.
         #[command(after_help = crate::command_examples::AGENT_OPLOG)]
+        #[command(group(
+            clap::ArgGroup::new("export")
+                .args(["obfuscate", "follow_rpc"])
+                .multiple(true)
+        ))]
         Oplog {
             #[command(flatten)]
             agent_id: AgentIdArgs,
@@ -1978,23 +2026,23 @@ pub mod worker {
             /// Oplog pages omit an entry whose encoded form is larger than a server limit (1 MiB by
             /// default), for example an entry with a large snapshot, invocation input or host call
             /// response. By default the CLI reads each omitted entry in full.
-            #[arg(long, conflicts_with = "obfuscate")]
+            #[arg(long, conflicts_with_all = ["obfuscate", "follow_rpc"])]
             omit_payloads: bool,
             /// Show the verified claims of the users among the callers of each invocation. The
             /// server shows them only to a reader who may read the oplog. An obfuscated export
             /// never shows claims.
-            #[arg(long, conflicts_with = "obfuscate")]
+            #[arg(long, conflicts_with_all = ["obfuscate", "follow_rpc"])]
             show_claims: bool,
             /// Read one page of at most the HTTP batch size (50) entries and print it as one
             /// `agent.oplog-page` document, with the `cursor` of the next page when the oplog has
             /// entries after the page. A search page ends early when the server's scan budget ends
             /// the search, so a page with a cursor can have fewer entries, or none.
-            #[arg(long, conflicts_with_all = ["html", "serve", "obfuscate"])]
+            #[arg(long, conflicts_with_all = ["html", "serve", "obfuscate", "follow_rpc"])]
             page: bool,
             /// The `cursor` of the previous page: reads the page after it. Pass it back unchanged,
             /// with the same `--query`. The cursor is opaque; use `--from` to start at an oplog
-            /// index. A cursor of another query, or one past the end of the oplog, is refused as
-            /// stale (`STALE_CURSOR`). A cursor below the retained start of the oplog is expired
+            /// index. A cursor of another query or of another incarnation of the agent, or one
+            /// past the end of the oplog, is refused as stale (`STALE_CURSOR`). A cursor below the retained start of the oplog is expired
             /// (`OPLOG_EXPIRED`).
             #[arg(long, requires = "page")]
             cursor: Option<OplogCursor>,
@@ -2002,6 +2050,55 @@ pub mod worker {
             viewer: OplogViewerArgs,
             #[command(flatten)]
             export: OplogExportArgs,
+        },
+        /// Shows one page of the agent's timeline: its invocations, waits, outgoing calls,
+        /// controls with the principal that asked for each, and errors, in oplog order, each with
+        /// its timestamp and its invocation. The page has the `cursor` of the next page when the
+        /// oplog has entries after it. A page ends early when the server's scan budget ends the
+        /// search, so a page with a cursor can have fewer entries, or none. A page is also
+        /// `incomplete` when its scan budget ends before it finds the invocation of each entry;
+        /// its cursor then continues from the first entry that it did not show.
+        #[command(after_help = crate::command_examples::AGENT_TIMELINE)]
+        Timeline {
+            #[command(flatten)]
+            agent_id: AgentIdArgs,
+            /// The `cursor` of the previous page: reads the page after it. Pass it back
+            /// unchanged. A cursor of an earlier incarnation of the agent, which was deleted and
+            /// created again since, fails as not found. A cursor past the end of the oplog is
+            /// refused as stale (`STALE_CURSOR`), and one below the retained start of the oplog
+            /// is expired (`OPLOG_EXPIRED`).
+            #[arg(long)]
+            cursor: Option<crate::timeline::TimelineCursor>,
+        },
+        /// Shows one page of the diff of two agents: their oplogs aligned item by item from the
+        /// start, the length of their common part, and the items from the first position at
+        /// which they part, as pairs. Positions count items. Aligned by call (the default), an
+        /// item is a host call, from its `Start` to its `End`, or one other oplog entry. Aligned
+        /// by entry, each oplog entry is an item. Two items are the same when their kind, host
+        /// function, request and result are the same; their indexes, timestamps and IDs do not
+        /// count. A page reads one oplog page of each agent, and, aligned by call, at most one
+        /// more to find the end of an open call, and up to 32 single entries again for the
+        /// request body of an open HTTP `send`, each after one more read by its index when the
+        /// page has no cursor there, so a page with a cursor can have no pairs while
+        /// the common part goes on or a call stays open. The first page also reads the `Create`
+        /// entry of each agent. A page reads the start of an item by its index when it has no
+        /// cursor there, and the server scans the oplog for its component revision within one
+        /// scan budget for each operand on each page. When the budget ends first, the page is
+        /// `incomplete`, and its cursor continues the scan.
+        #[command(after_help = crate::command_examples::AGENT_DIFF)]
+        Diff {
+            #[arg(help = crate::command_glossary::AGENT_ID_SHORT)]
+            a: RawAgentId,
+            #[arg(help = crate::command_glossary::AGENT_ID_SHORT)]
+            b: RawAgentId,
+            #[arg(long, value_enum, default_value_t, help = crate::command_glossary::DIFF_ALIGN)]
+            align: DiffAlignment,
+            /// The `cursor` of the previous page: reads the page after it. Pass it back
+            /// unchanged, with the same agents and the same `--align`. A cursor holds the
+            /// incarnation of each agent that the first page read, so it fails as not found
+            /// (`AGENT_NOT_FOUND`) after either agent was deleted and created again.
+            #[arg(long, value_parser = crate::oplog_diff::DiffCursorParser)]
+            cursor: Option<Box<DiffCursor>>,
         },
         /// DESTRUCTIVE: Rewrites the agent's oplog by undoing recent operations. Reverted entries are lost. This action is irreversible. Use `-Y/--yes` to skip the interactive confirmation.
         #[command(after_help = crate::command_examples::AGENT_REVERT)]
@@ -2032,14 +2129,24 @@ pub mod worker {
         /// The path is resolved inside the agent's guest filesystem (the
         /// sandboxed filesystem visible to the agent's WASM component), NOT
         /// the host filesystem of the machine running the CLI.
+        ///
+        /// Each listed name is in its escaped form: `\\` for a backslash, `\*`
+        /// for an asterisk, `\n` and `\t`, and `\xNN` for each byte of another
+        /// control character or of a name that is not UTF-8.
         #[command(after_help = crate::command_examples::AGENT_FILES)]
         Files {
             #[command(flatten)]
             agent_id: AgentIdArgs,
             /// Absolute path inside the agent's guest filesystem (e.g. `/`,
-            /// `/data`). Always starts with `/`.
+            /// `/data`), in the escaped form of a listing. Always starts with `/`.
             #[arg(default_value = "/")]
             path: String,
+            /// List the live directory: load an unloaded agent that can run instead of listing
+            /// its newest filesystem snapshot. A failed, exited or never-live agent still lists
+            /// the directory of its newest snapshot, or gives AGENT_FILES_NOT_RECONSTRUCTIBLE
+            /// without one.
+            #[arg(long)]
+            latest: bool,
         },
         /// Get contents of a file in an agent.
         ///
@@ -2052,14 +2159,23 @@ pub mod worker {
             #[command(flatten)]
             agent_id: AgentIdArgs,
             /// Absolute path inside the agent's guest filesystem (e.g.
-            /// `/data/state.json`). Always starts with `/`.
+            /// `/data/state.json`), in the escaped form of a listing, such as
+            /// `/logs/a\*b.log` for the file `a*b.log`. Always starts with `/`.
             path: String,
             /// Local (host) path (including filename) to save the file contents
             /// to. Use `-` to write the raw bytes to stdout. If omitted, the file
-            /// is saved in the current directory using the guest file basename,
-            /// or output.bin if no basename is available.
+            /// is saved in the current directory under the escaped text after the
+            /// last `/` of PATH, on every OS: `/logs/a\*b.log` saves as
+            /// `a\*b.log`. On Windows a backslash separates paths, so a name with
+            /// one fails and needs `--output`. If PATH has no file name, the file
+            /// is saved as output.bin.
             #[arg(long)]
             output: Option<String>,
+            /// Read the live file: load an unloaded agent that can run instead of reading its
+            /// newest filesystem snapshot. A failed, exited or never-live agent still gives the
+            /// file of its newest snapshot, or AGENT_FILES_NOT_RECONSTRUCTIBLE without one.
+            #[arg(long)]
+            latest: bool,
         },
         /// Activate an oplog processor installation for a specific agent instance.
         ///
@@ -2765,6 +2881,7 @@ pub mod config {
 
 pub mod invocation {
     use crate::model::agent::RawAgentId;
+    use crate::oplog_diff::{DiffAlignment, DiffCursor};
     use clap::{Args, Subcommand, ValueEnum};
     use jiff::Timestamp;
 
@@ -2823,6 +2940,76 @@ pub mod invocation {
         Cancel {
             #[command(flatten)]
             selector: InvocationSelector,
+        },
+        /// Show the call tree below an invocation
+        ///
+        /// Follows the calls that the invocation made, and the calls that those made, through
+        /// the oplogs of the agents. Each agent needs `oplog : read`; an agent without it shows
+        /// as opaque. A tool that agent code calls shows as a node of the agent that hosts it.
+        #[command(after_help = crate::command_examples::INVOCATION_TRACE)]
+        Trace {
+            /// Invocation ID, `<agent ID>.<UUID>`.
+            /// It is resolved in the current environment; select another one with
+            /// `--environment`.
+            invocation_id: String,
+            /// The largest number of nodes in the tree, at most 1000
+            #[arg(long, default_value_t = 100, value_parser = clap::value_parser!(u32).range(1..=1000))]
+            max_nodes: u32,
+        },
+        /// Shows one page of the timeline of an agent's invocation: the entries of the agent's
+        /// timeline that belong to the invocation, in oplog order. The page has the `cursor` of
+        /// the next page when the oplog has entries after it; a page with a cursor can have
+        /// fewer entries, or none. A page is also `incomplete` when its scan budget ends before
+        /// it finds the invocation of each entry; its cursor then continues from the first entry
+        /// that it did not show.
+        #[command(after_help = crate::command_examples::INVOCATION_TIMELINE)]
+        Timeline {
+            /// Invocation ID, `<agent ID>.<UUID>`. It is resolved in the current environment;
+            /// select another one with `--environment`. The timeline of a standalone tool
+            /// invocation is not available yet.
+            invocation_id: String,
+            /// The `cursor` of the previous page: reads the page after it. Pass it back
+            /// unchanged. A cursor of an earlier incarnation of the agent fails as not found.
+            #[arg(long)]
+            cursor: Option<crate::timeline::TimelineCursor>,
+        },
+        /// Shows one page of the diff of two invocations: the items of each invocation, as
+        /// `invocation timeline` attributes them, aligned item by item from the first, with the
+        /// length of their common part and the items from the first position at which they
+        /// part, as pairs. Positions count items. Aligned by call (the default), an item is a
+        /// host call, from its `Start` to its `End`, or one other oplog entry. Aligned by entry,
+        /// each oplog entry is an item. Two items are the same when their kind, host function,
+        /// request and result are the same. A page reads one oplog page of each invocation's
+        /// agent, and, aligned by call, at most one more to find the end of an open call, and up
+        /// to 32 single entries again for the request body of an open HTTP `send`, each after one
+        /// more read by its index when the page has no cursor there, so a page
+        /// with a cursor can have no pairs while the common part goes on or a call stays open.
+        /// Until it finds the first entry of an invocation, a page also searches the oplog of its
+        /// agent for the invocation ID: at most twice on the first page, and once on a later page.
+        /// A page also reads, one entry at a time, each owner of a call that is not on its oplog
+        /// page, up to the start of the invocation, and the start of an invocation that the
+        /// search finds at the end of the oplog. The server scans the oplog for the component
+        /// revision of each such entry within one scan budget for each operand on each page. When
+        /// the budget ends first, the page is `incomplete`: it ends before the first item whose
+        /// owner it did not find, and its cursor continues the scan. The first page also reads
+        /// the `Create` entry of each agent.
+        #[command(after_help = crate::command_examples::INVOCATION_DIFF)]
+        Diff {
+            /// The first invocation ID, `<agent ID>.<UUID>`. Both are resolved in the current
+            /// environment; select another one with `--environment`. The diff of a standalone
+            /// tool invocation is not available yet.
+            a: String,
+            /// The second invocation ID, `<agent ID>.<UUID>`.
+            b: String,
+            #[arg(long, value_enum, default_value_t, help = crate::command_glossary::DIFF_ALIGN)]
+            align: DiffAlignment,
+            /// The `cursor` of the previous page: reads the page after it. Pass it back
+            /// unchanged, with the same invocations and the same `--align`; a cursor of other
+            /// invocations is refused. A cursor holds the incarnation of each agent that the
+            /// first page read, so it fails as not found (`AGENT_NOT_FOUND`) after either agent
+            /// was deleted and created again.
+            #[arg(long, value_parser = crate::oplog_diff::DiffCursorParser)]
+            cursor: Option<Box<DiffCursor>>,
         },
     }
 
@@ -3665,6 +3852,57 @@ mod test {
         assert_eq!(rust_dependency.len(), 2);
     }
 
+    /// A cursor that is not valid is refused without its text: a cursor is long and names where
+    /// the frames of a request body lie.
+    #[test]
+    fn a_diff_cursor_that_is_not_valid_is_refused_without_its_text() {
+        let given = "NOT_A_DIFF_CURSOR_GIVEN";
+        for command in ["agent", "invocation"] {
+            let error = GolemCliCommand::try_parse_from([
+                "golem", command, "diff", "a", "b", "--cursor", given,
+            ])
+            .expect_err("the cursor is not valid");
+            let text = error.to_string();
+            assert!(text.contains("Invalid diff cursor"), "{command}: {text}");
+            assert!(!text.contains(given), "{command}: {text}");
+        }
+    }
+
+    /// A valid cursor goes through `--cursor` of both diff commands with all its state.
+    #[test]
+    fn a_diff_cursor_that_is_valid_is_parsed_with_its_state() {
+        use crate::command::invocation::InvocationSubcommand;
+        use crate::oplog_diff::DiffCursor;
+        use std::str::FromStr;
+        let given = "entry.00000000-0000-0000-0000-0000000000f1.00000000-0000-0000-0000-0000000000f2.00000000-0000-0000-0000-00000000000a.n.5.4.f8.n.20.r.n.n.2:1,6:4.n.9-0.27=^21.n.n";
+        let expected = DiffCursor::from_str(given).unwrap();
+
+        let AgentSubcommand::Diff { cursor, .. } =
+            agent_subcommand(["diff", "a", "b", "--cursor", given])
+        else {
+            panic!("expected agent diff");
+        };
+        assert_eq!(cursor.as_deref(), Some(&expected));
+
+        let command = GolemCliCommand::try_parse_from([
+            "golem",
+            "invocation",
+            "diff",
+            "a",
+            "b",
+            "--cursor",
+            given,
+        ])
+        .unwrap_or_else(|error| panic!("{error}"));
+        let GolemCliSubcommand::Invocation {
+            subcommand: InvocationSubcommand::Diff { cursor, .. },
+        } = command.subcommand
+        else {
+            panic!("expected invocation diff");
+        };
+        assert_eq!(cursor.as_deref(), Some(&expected));
+    }
+
     #[test]
     fn agent_stream_ping_interval_rejects_zero_duration() {
         // A syntactically valid ISO-8601 zero would panic `tokio::time::interval`; it must
@@ -3749,6 +3987,124 @@ mod test {
     }
 
     #[test]
+    fn oplog_max_entry_bytes_with_follow_rpc_only() {
+        let export =
+            oplog_export_args(parse_oplog(&["--follow-rpc", "--max-entry-bytes", "1024"]).unwrap());
+        assert_eq!(export.follow_rpc, Some(1));
+        assert!(!export.obfuscate);
+        assert_eq!(export.max_entry_bytes, 1024);
+        let error = parse_oplog(&["--max-entry-bytes", "1024"]).unwrap_err();
+        assert_eq!(
+            error.kind(),
+            clap::error::ErrorKind::MissingRequiredArgument
+        );
+        assert!(parse_oplog(&["--max-entry-bytes", "1024", "--obfuscate"]).is_ok());
+        assert!(parse_oplog(&["--max-entry-bytes", "1024", "--obfuscate", "--follow-rpc"]).is_ok());
+    }
+
+    #[test]
+    fn oplog_omit_payloads_conflicts_with_follow_rpc() {
+        for flag in ["--omit-payloads", "--show-claims", "--page"] {
+            let error = parse_oplog(&[flag, "--follow-rpc"]).unwrap_err();
+            assert_eq!(
+                error.kind(),
+                clap::error::ErrorKind::ArgumentConflict,
+                "{flag}"
+            );
+        }
+    }
+
+    #[test]
+    fn oplog_keep_flags_need_obfuscate_with_follow_rpc() {
+        for flag in ["--keep-scalars", "--keep-shape", "--keep-error-text"] {
+            let error = parse_oplog(&["--follow-rpc", flag]).unwrap_err();
+            assert_eq!(
+                error.kind(),
+                clap::error::ErrorKind::MissingRequiredArgument,
+                "{flag}"
+            );
+            assert!(
+                parse_oplog(&["--follow-rpc", flag, "--obfuscate"]).is_ok(),
+                "{flag}"
+            );
+        }
+    }
+
+    #[test]
+    fn oplog_follow_rpc_conflicts_with_html_and_serve() {
+        for extra in [vec!["--html", "report.html"], vec!["--serve"]] {
+            for obfuscate in [false, true] {
+                let mut args = vec!["--follow-rpc"];
+                args.extend(extra.iter().copied());
+                if obfuscate {
+                    args.push("--obfuscate");
+                }
+                let error = parse_oplog(&args).unwrap_err();
+                assert_eq!(
+                    error.kind(),
+                    clap::error::ErrorKind::ArgumentConflict,
+                    "{args:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn oplog_follow_rpc_parses_depth() {
+        assert_eq!(
+            oplog_export_args(parse_oplog(&[]).unwrap()).follow_rpc,
+            None
+        );
+        assert_eq!(
+            oplog_export_args(parse_oplog(&["--follow-rpc"]).unwrap()).follow_rpc,
+            Some(1)
+        );
+        assert_eq!(
+            oplog_export_args(parse_oplog(&["--follow-rpc=3"]).unwrap()).follow_rpc,
+            Some(3)
+        );
+        let before_address = GolemCliCommand::try_parse_from([
+            "golem",
+            "agent",
+            "oplog",
+            "--follow-rpc",
+            "Agent(\"x\")",
+        ])
+        .unwrap();
+        match before_address.subcommand {
+            GolemCliSubcommand::Agent {
+                subcommand:
+                    crate::command::worker::AgentSubcommand::Oplog {
+                        agent_id, export, ..
+                    },
+            } => {
+                assert_eq!(export.follow_rpc, Some(1));
+                assert!(
+                    format!("{:?}", agent_id.agent_id).contains("Agent(\\\"x\\\")"),
+                    "{agent_id:?}"
+                );
+            }
+            _ => panic!("expected agent oplog"),
+        }
+        let export =
+            oplog_export_args(parse_oplog(&["--follow-rpc=2", "--max-agents", "100"]).unwrap());
+        assert_eq!(export.max_agents, Some(100));
+        for bad in ["0", "101"] {
+            let error = parse_oplog(&["--follow-rpc", "--max-agents", bad]).unwrap_err();
+            assert_eq!(
+                error.kind(),
+                clap::error::ErrorKind::ValueValidation,
+                "{bad}"
+            );
+        }
+        let error = parse_oplog(&["--max-agents", "5"]).unwrap_err();
+        assert_eq!(
+            error.kind(),
+            clap::error::ErrorKind::MissingRequiredArgument
+        );
+    }
+
+    #[test]
     fn oplog_omit_payloads_and_page_conflict_with_obfuscate() {
         for flag in ["--omit-payloads", "--page"] {
             let error = parse_oplog(&[flag, "--obfuscate"]).unwrap_err();
@@ -3762,10 +4118,12 @@ mod test {
     }
 
     #[test]
-    fn oplog_show_claims_conflicts_only_with_obfuscate() {
-        // An obfuscated export never shows claims.
-        let error = parse_oplog(&["--show-claims", "--obfuscate"]).unwrap_err();
-        assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
+    fn oplog_show_claims_conflicts_only_with_the_export() {
+        // An export never shows claims.
+        for export in ["--obfuscate", "--follow-rpc"] {
+            let error = parse_oplog(&["--show-claims", export]).unwrap_err();
+            assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
+        }
         // Every other output of the oplog takes the flag: the text and structured output, one
         // page, a search, the HTML export and the live viewer.
         for allowed in [
@@ -3867,14 +4225,14 @@ mod test {
 
     #[test]
     fn tool_invoke_enforces_live_io_argument_ownership() {
-        let base = [
-            "golem",
-            "tool",
-            "invoke",
-            "--component",
-            "example:component",
-            "native",
-        ];
+        let base = ["golem", "tool", "invoke", "native"];
+        assert!(GolemCliCommand::try_parse_from(base).is_ok());
+        assert!(
+            GolemCliCommand::try_parse_from(
+                base.into_iter().chain(["--component", "example:component"])
+            )
+            .is_err()
+        );
         for suffix in [
             &["--trigger", "--stdin", "-"][..],
             &["--trigger", "--stdout"][..],
@@ -3955,20 +4313,8 @@ mod test {
     #[test]
     fn tool_invoke_passes_tool_options_after_separator_unchanged() {
         let parsed = GolemCliCommand::try_parse_from([
-            "golem",
-            "tool",
-            "invoke",
-            "--component",
-            "example:component",
-            "--stdout",
-            "native",
-            "--",
-            "query",
-            "--stdout",
-            "--help",
-            "-vv",
-            "--",
-            "-file",
+            "golem", "tool", "invoke", "--stdout", "native", "--", "query", "--stdout", "--help",
+            "-vv", "--", "-file",
         ])
         .unwrap();
         let GolemCliSubcommand::Tool {
@@ -3983,16 +4329,8 @@ mod test {
             ["query", "--stdout", "--help", "-vv", "--", "-file"]
         );
         assert!(
-            GolemCliCommand::try_parse_from([
-                "golem",
-                "tool",
-                "invoke",
-                "--component",
-                "example:component",
-                "native",
-                "query",
-            ])
-            .is_err()
+            GolemCliCommand::try_parse_from(["golem", "tool", "invoke", "native", "query",])
+                .is_err()
         );
     }
 

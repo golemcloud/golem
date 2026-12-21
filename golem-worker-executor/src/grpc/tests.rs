@@ -16,38 +16,60 @@ use super::*;
 use golem::workerexecutor::v1::get_oplog_entry_response::Result as Frame;
 use test_r::test;
 
-async fn frame_chunks(encoded: Vec<u8>, chunk_size: usize) -> Vec<Vec<u8>> {
-    oplog_entry_frames(encoded, chunk_size, ())
-        .map(|frame| match frame.expect("frame").result {
+fn sample_scan() -> golem::workerexecutor::v1::OplogEntryScan {
+    golem::workerexecutor::v1::OplogEntryScan {
+        revision_scan: Some(golem::worker::OplogRevisionScan {
+            next_oplog_index: 7,
+            component_revision: 2,
+        }),
+        scan: None,
+    }
+}
+
+/// The frames of a read: the scan frame first, then the chunks.
+async fn frame_chunks(encoded: Option<Vec<u8>>, chunk_size: usize) -> Vec<Vec<u8>> {
+    let mut frames = oplog_entry_frames(sample_scan(), encoded, chunk_size, ())
+        .map(|frame| frame.expect("frame").result)
+        .collect::<Vec<_>>()
+        .await
+        .into_iter();
+    assert_eq!(frames.next(), Some(Some(Frame::Scan(sample_scan()))));
+    frames
+        .map(|frame| match frame {
             Some(Frame::Chunk(chunk)) => chunk,
             other => panic!("expected a chunk frame, got {other:?}"),
         })
         .collect()
-        .await
 }
 
 #[test]
 async fn oplog_entry_frames_split_the_encoded_entry_into_chunks_of_the_chunk_size() {
     let encoded: Vec<u8> = (0..=10u8).collect();
 
-    let chunks = frame_chunks(encoded.clone(), 4).await;
+    let chunks = frame_chunks(Some(encoded.clone()), 4).await;
     assert_eq!(
         chunks,
         vec![vec![0, 1, 2, 3], vec![4, 5, 6, 7], vec![8, 9, 10]]
     );
 
-    let chunks = frame_chunks(encoded[..8].to_vec(), 4).await;
+    let chunks = frame_chunks(Some(encoded[..8].to_vec()), 4).await;
     assert_eq!(chunks, vec![vec![0, 1, 2, 3], vec![4, 5, 6, 7]]);
 
-    assert!(frame_chunks(Vec::new(), 4).await.is_empty());
+    assert!(frame_chunks(None, 4).await.is_empty());
 }
 
 #[test]
 async fn oplog_entry_frames_hold_the_admission_until_the_stream_is_dropped() {
     let reads = Arc::new(Semaphore::new(1));
     let admission = reads.clone().acquire_owned().await.unwrap();
-    let mut frames = Box::pin(oplog_entry_frames(vec![0; 12], 4, admission));
+    let mut frames = Box::pin(oplog_entry_frames(
+        sample_scan(),
+        Some(vec![0; 12]),
+        4,
+        admission,
+    ));
 
+    assert!(frames.next().await.is_some());
     assert!(frames.next().await.is_some());
     assert_eq!(reads.available_permits(), 0);
 
@@ -119,6 +141,31 @@ mod caller_decoding {
         let caller = sample_caller();
         let decoded = extract_caller(&Some(caller.clone().into())).unwrap();
         assert_eq!(decoded, caller);
+    }
+
+    /// A route session delete names the caller of its route request: without one it is refused,
+    /// and with one its cancel records exactly that caller.
+    #[test]
+    fn export_stream_control_requires_its_caller() {
+        use crate::worker::durable_stream_slots::ExportStreamControlRequest;
+        use golem_api_grpc::proto::golem::workerexecutor::v1::ExportStreamControl;
+
+        let control = |caller: Option<Caller>| ExportStreamControl {
+            session: "session".to_string(),
+            slot: None,
+            expected_method: "DELETE".to_string(),
+            route_scope: "scope".to_string(),
+            caller: caller.map(Into::into),
+        };
+        let Err(error) = ExportStreamControlRequest::try_from(control(None)) else {
+            panic!("a route session delete without a caller was accepted");
+        };
+        assert!(error.to_string().contains("caller is missing"), "{error}");
+        let Ok(request) = ExportStreamControlRequest::try_from(control(Some(sample_caller())))
+        else {
+            panic!("a route session delete with a caller was refused");
+        };
+        assert_eq!(request.requester, sample_caller());
     }
 
     #[test]

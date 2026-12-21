@@ -257,7 +257,6 @@ catalog! {
     ListAgents("list-agents") => [(Verb::Agent(AgentVerb::View), None, [Environment])]
         rows ViewAgent,
     DeleteAgent("delete-agent") => [(Verb::Agent(AgentVerb::Delete), None, [Agent])],
-    InterruptAgent("interrupt-agent") => [(Verb::Agent(AgentVerb::Interrupt), None, [Agent])],
     ResumeAgent("resume-agent") => [(Verb::Agent(AgentVerb::Resume), None, [Agent])],
     UpdateAgentRevision("update-agent-revision") => [
         (Verb::Agent(AgentVerb::UpdateRevision), None, [Agent]),
@@ -556,6 +555,7 @@ catalog! {
     ReadAgentOutput("read-agent-output") => [
         (Verb::Invocation(InvocationVerb::Read), None, [Agent]),
     ],
+    LimitAgentType("limit-agent-type") => [(Verb::Agent(AgentVerb::Limit), None, [AgentType])],
 }
 
 /// One part of an operation: a verb, the resource it asks for, and the target it names. The class
