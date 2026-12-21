@@ -481,10 +481,8 @@ impl SshCommandHandler {
                     let owner = session.owner.clone();
                     let known = completions.clone();
                     tokio::spawn(async move {
-                        if let Ok(tools) = tool_handler.registered_tools(&owner).await {
-                            known.set_tools(tools.iter().filter_map(|tool| {
-                                tool.commands.nodes.first().map(|root| root.name.clone())
-                            }));
+                        if let Ok(names) = tool_handler.registered_tool_names(&owner).await {
+                            known.set_tools(names);
                         }
                     });
                 }
@@ -1187,9 +1185,10 @@ impl SshCommandHandler {
         }
     }
 
-    /// The name and summary of every tool registered in the agent's environment that bash on the
-    /// agent runs as a command. Only the agent's own code, such as this bash, is limited to the
-    /// tools bound to the agent: Golem describes any registered tool to an outside caller.
+    /// The declaration name and summary of every tool registered in the agent's environment that
+    /// bash on the agent runs as a command. Only the agent's own code, such as this bash, is
+    /// limited to the tools bound to the agent: Golem describes any registered tool to an outside
+    /// caller.
     async fn bound_tools(
         &self,
         session: &Session,
@@ -1198,13 +1197,12 @@ impl SshCommandHandler {
         let tool_handler = self.ctx.tool_handler();
         let loader = completions.clone();
         let (registered, commands) = tokio::join!(
-            tool_handler.registered_tools(&session.owner),
+            tool_handler.registered_tool_names(&session.owner),
             tokio::task::spawn_blocking(move || loader.load_commands()),
         );
         let commands = commands?.ok_or_else(|| anyhow!("the agent did not list its commands"))?;
         let mut names: Vec<String> = registered?
-            .iter()
-            .filter_map(|tool| tool.commands.nodes.first().map(|root| root.name.clone()))
+            .into_iter()
             .filter(|name| commands.contains(name))
             .collect();
         names.sort();

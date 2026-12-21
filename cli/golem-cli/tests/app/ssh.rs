@@ -1097,6 +1097,20 @@ async fn ssh_prompt_feels_like_a_shell() {
         session.expect_eof()
     })
     .await;
+
+    // A declaration that names a tool with another root command is listed by the declaration
+    // name, which is the command bash runs.
+    ctx.cli_interactive(["ssh", DENIED_FILES], move |session| {
+        session.set_expect_timeout(Some(Duration::from_secs(120)));
+        answer_cursor_query(session)?;
+        session.expect_str(MARKER)?;
+        enter(session, "tools")?;
+        session.expect_regex(r"  bash[^\r\n]*\r\n  fixture-denied[^\r\n]*\r\nRun `NAME --help`")?;
+        answer_cursor_query(session)?;
+        enter(session, "exit")?;
+        session.expect_eof()
+    })
+    .await;
 }
 
 // A stopped command is rebuilt as it ran. Each case stops a command on its own agent, and the
