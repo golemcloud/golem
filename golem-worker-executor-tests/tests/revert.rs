@@ -13,6 +13,8 @@
 // limitations under the License.
 
 use crate::Tracing;
+use crate::active_agents::{ComponentLoadGate, GatedComponentService};
+use anyhow::Context;
 use futures::StreamExt;
 use golem_api_grpc::proto::golem::workerexecutor::v1::{
     ResolveRevertLastInvocationsRequest, RevertWorkerRequest,
@@ -35,14 +37,16 @@ use golem_common::model::{ScheduleId, ScheduledAction, ShardAssignment, ShardId}
 use golem_common::serialization::{decode, deserialize, serialize};
 use golem_common::{agent_key, data_value};
 use golem_service_base::error::worker_executor::WorkerExecutorError;
-use golem_test_framework::dsl::SETTLE_TIMEOUT;
+use golem_test_framework::dsl::{GATE_TIMEOUT, SETTLE_TIMEOUT};
 use golem_test_framework::dsl::{TestDsl, UpdateCounts};
 use golem_test_framework::dsl::{poll_until, within};
 use golem_test_framework::oplog::{Count, OplogRules};
+use golem_worker_executor::services::UsesAllDeps;
 use golem_worker_executor::services::golem_config::OplogConfig;
 use golem_worker_executor::storage::indexed::sqlite::SqliteIndexedStorage;
 use golem_worker_executor::storage::indexed::{IndexedStorageLabelledApi, IndexedStorageNamespace};
 use golem_worker_executor::storage::scheduler::{ClaimedScheduledAction, SchedulerStorageError};
+use golem_worker_executor::worker::Worker;
 use golem_worker_executor_test_utils::assert_worker_error;
 use golem_worker_executor_test_utils::callers;
 use golem_worker_executor_test_utils::scheduler_storage_decorator::{
@@ -769,6 +773,193 @@ async fn the_scheduled_start_of_a_revert_does_not_resume_an_interrupted_agent(
     );
     let metadata = executor.get_worker_metadata(&worker_id).await?;
     assert_eq!(metadata.status, AgentStatus::Interrupted);
+    Ok(())
+}
+
+/// A revert request that the caller drops after the revert committed its cut still starts the
+/// agent, so the invocation that the cut left running finishes without another request.
+#[test]
+#[tracing::instrument]
+#[timeout("4m")]
+async fn a_dropped_revert_request_still_runs_the_cut_invocation_again(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let gate = Arc::new(ComponentLoadGate::new());
+    let executor = start_with_overrides(
+        deps,
+        &context,
+        TestExecutorOverrides {
+            wrap_component_service: Some(Arc::new({
+                let gate = gate.clone();
+                move |inner| {
+                    Arc::new(GatedComponentService {
+                        inner,
+                        gate: gate.clone(),
+                    })
+                }
+            })),
+            ..Default::default()
+        },
+    )
+    .await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_counters)
+        .store()
+        .await?;
+    let agent = agent_key!("Counter", "dropped-revert-request");
+    let agent_id = executor.start_agent(&component.id, agent.clone()).await?;
+    for _ in 0..2 {
+        executor
+            .invoke_and_await_agent(&component, &agent, "increment", data_value!())
+            .await?;
+    }
+    let (started, invocation_id) = executor
+        .get_oplog(&agent_id, OplogIndex::INITIAL)
+        .await?
+        .into_iter()
+        .rev()
+        .find_map(|entry| match entry.entry {
+            PublicOplogEntry::AgentInvocationStarted(params) => {
+                Some((entry.oplog_index, params.invocation_id))
+            }
+            _ => None,
+        })
+        .context("the second increment has no AgentInvocationStarted")?;
+    let services = executor
+        .active_agent(&agent_id)
+        .await
+        .context("the agent is loaded after its invocations")?
+        .primary()
+        .all()
+        .clone();
+
+    // The revert loads the component of the retained history while it commits the cut. The
+    // request is dropped there.
+    gate.arm();
+    let revert = tokio::spawn({
+        let agent_id = agent_id.clone();
+        async move {
+            Worker::revert(
+                &services,
+                &agent_id,
+                RevertWorkerTarget::RevertToOplogIndex(RevertToOplogIndex {
+                    last_oplog_index: started,
+                }),
+                None,
+                None,
+                callers::anonymous(),
+            )
+            .await
+        }
+    });
+    within(
+        GATE_TIMEOUT,
+        "the revert to load the retained component",
+        gate.entered(),
+    )
+    .await?;
+    revert.abort();
+    assert!(
+        revert.await.is_err_and(|error| error.is_cancelled()),
+        "the revert request must be dropped before the revert finishes"
+    );
+    gate.release();
+
+    executor
+        .wait_for_oplog(
+            &agent_id,
+            SETTLE_TIMEOUT,
+            "the cut invocation to finish again after the dropped revert request",
+            |oplog| {
+                oplog
+                    .iter()
+                    .skip_while(|entry| !matches!(entry.entry, PublicOplogEntry::Revert(_)))
+                    .any(|entry| {
+                        matches!(&entry.entry, PublicOplogEntry::AgentInvocationFinished(params)
+                            if params.invocation_id == invocation_id)
+                    })
+            },
+        )
+        .await?;
+    Ok(())
+}
+
+/// A revert to the end of a finished invocation leaves the agent `Idle` with nothing pending, so
+/// the revert schedules no start and does not load the agent.
+#[test]
+#[tracing::instrument]
+#[timeout("4m")]
+async fn a_revert_that_leaves_the_agent_idle_starts_nothing(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    // Only the gate's record of scheduled starts is used, so it does not hold claims.
+    let gate = Arc::new(StartPendingWorkGate::holding_claims());
+    gate.release_claims();
+    let executor = start_with_overrides(
+        deps,
+        &context,
+        TestExecutorOverrides {
+            wrap_scheduler_storage: Some(gate.clone().wrap_scheduler_storage()),
+            ..Default::default()
+        },
+    )
+    .await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_counters)
+        .store()
+        .await?;
+    let agent = agent_key!("Counter", "idle-after-revert");
+    let agent_id = executor.start_agent(&component.id, agent.clone()).await?;
+    executor
+        .invoke_and_await_agent(&component, &agent, "increment", data_value!())
+        .await?;
+    // The result is published before the invocation settles, so the cut waits for `Idle`.
+    executor
+        .wait_for_status(&agent_id, AgentStatus::Idle, SETTLE_TIMEOUT)
+        .await?;
+    let retained_index = executor.oplog_max_index(&agent_id).await?;
+    executor
+        .invoke_and_await_agent(&component, &agent, "increment", data_value!())
+        .await?;
+
+    executor
+        .revert(
+            &agent_id,
+            RevertWorkerTarget::RevertToOplogIndex(RevertToOplogIndex {
+                last_oplog_index: retained_index,
+            }),
+        )
+        .await?;
+
+    // A revert that starts the agent schedules its `StartPendingWork` before it returns.
+    assert!(
+        gate.scheduled.lock().unwrap().is_empty(),
+        "the revert must not schedule a start of an idle agent"
+    );
+    assert!(
+        !executor.worker_is_loaded(&agent_id).await,
+        "the revert must not load an idle agent"
+    );
+    let oplog = executor.get_oplog(&agent_id, OplogIndex::INITIAL).await?;
+    assert!(
+        matches!(
+            oplog.last().map(|entry| &entry.entry),
+            Some(PublicOplogEntry::Revert(_))
+        ),
+        "the revert must be the last entry"
+    );
+    assert_eq!(
+        executor.get_worker_metadata(&agent_id).await?.status,
+        AgentStatus::Idle
+    );
     Ok(())
 }
 

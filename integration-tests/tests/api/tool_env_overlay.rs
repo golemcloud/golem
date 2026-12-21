@@ -24,6 +24,7 @@ use golem_client::model::{
 };
 use golem_common::agent_key;
 use golem_common::base_model::api::error_code;
+use golem_common::model::agent::{OwnedAgentId, RevertToOplogIndex, RevertWorkerTarget};
 use golem_common::model::application::Application;
 use golem_common::model::auth::TokenSecret;
 use golem_common::model::environment::Environment;
@@ -31,7 +32,8 @@ use golem_common::model::invocation_session_public::{
     INVOCATION_SESSION_VERSION, PublicClientMessage, PublicErrorCode, PublicInvocationResult,
     PublicNativeToolTarget, PublicTypedValue,
 };
-use golem_common::model::{AgentId, IdempotencyKey};
+use golem_common::model::oplog::{OplogIndex, PublicOplogEntry};
+use golem_common::model::{AgentId, IdempotencyKey, OwnedInvocationId};
 use golem_common::schema::public_json::{
     PublicSchemaValueError, PublicStreamReferencePolicy, decode_public_schema_value,
     encode_public_schema_value,
@@ -45,6 +47,7 @@ use golem_test_framework::dsl::{TestDsl, TestDslExtended};
 use integration_tests::api_error::assert_api_error;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
+use std::time::Duration;
 use test_r::{inherit_test_dep, test, timeout};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::header::AUTHORIZATION;
@@ -54,6 +57,8 @@ inherit_test_dep!(EnvBasedTestDependencies);
 const PROBE: &str = "env-overlay-probe";
 const OBSERVE: &str = "observe";
 const OWNER_TERM: &str = "owner-term";
+/// How long a test waits for a reverted agent to finish the invocation that the cut keeps.
+const REVERT_RERUN_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(IntoSchema)]
 struct ProbeInput {}
@@ -344,5 +349,92 @@ async fn websocket_tool_env_overlay_reaches_hosted_body(
     };
     assert_eq!(session_observation(result)?, expected_session);
     assert_eq!(stored, expected_session);
+    Ok(())
+}
+
+#[test]
+#[timeout("4m")]
+#[tracing::instrument]
+async fn a_revert_inside_a_tool_invocation_runs_it_again_with_its_overlay(
+    deps: &EnvBasedTestDependencies,
+) -> anyhow::Result<()> {
+    let fixture = HostedProbe::deploy(deps).await?;
+    let HostedProbe {
+        user, env, agent, ..
+    } = &fixture;
+    let agent_id = OwnedAgentId::new(env.id, agent);
+    let client = deps.worker_service().agent_http_client(&user.token).await;
+    let input = ExternalTypedSchemaValue::try_from(empty_input()?).map_err(anyhow::Error::msg)?;
+    let response = client
+        .invoke_tool(
+            &env.id.0,
+            Some(&IdempotencyKey::fresh().value),
+            &NativeToolInvocationRequest {
+                agent_id: Some(agent.as_uuid()),
+                tool_name: PROBE.to_string(),
+                command_path: vec![OBSERVE.to_string()],
+                input: Some(input),
+                mode: NativeToolInvocationMode::Await,
+                schedule_at: None,
+                env_overlay: Some(overlay(&[("COLUMNS", "132")])),
+            },
+        )
+        .await?;
+    let invocation_id = response
+        .invocation_id
+        .parse::<OwnedInvocationId>()
+        .map_err(anyhow::Error::msg)?
+        .id();
+    let started = user
+        .get_oplog(&agent_id, OplogIndex::INITIAL)
+        .await?
+        .into_iter()
+        .find(|entry| {
+            matches!(&entry.entry, PublicOplogEntry::AgentInvocationStarted(params)
+                if params.invocation_id == invocation_id)
+        })
+        .ok_or_else(|| anyhow::anyhow!("the tool invocation has no AgentInvocationStarted"))?
+        .oplog_index;
+
+    // The cut keeps the start of the tool invocation and drops its body.
+    user.revert(
+        &agent_id,
+        RevertWorkerTarget::RevertToOplogIndex(RevertToOplogIndex {
+            last_oplog_index: started,
+        }),
+    )
+    .await?;
+
+    // The agent continues the surviving invocation without another request.
+    user.wait_for_oplog(
+        &agent_id,
+        REVERT_RERUN_TIMEOUT,
+        "the tool invocation to finish again after the revert",
+        |oplog| {
+            oplog
+                .iter()
+                .skip_while(|entry| !matches!(entry.entry, PublicOplogEntry::Revert(_)))
+                .any(|entry| {
+                    matches!(&entry.entry, PublicOplogEntry::AgentInvocationFinished(params)
+                        if params.invocation_id == invocation_id)
+                })
+        },
+    )
+    .await?;
+
+    // The run after the revert sees the overlay of the original request.
+    let expected = EnvOverlayObservation {
+        term: Some(OWNER_TERM.to_string()),
+        columns: Some("132".to_string()),
+        lines: None,
+        golem_agent_id: Some(agent.to_string()),
+    };
+    assert_eq!(rest_observation(response.result)?, expected);
+    assert_eq!(
+        fixture
+            .read_invocation(deps, &response.invocation_id)
+            .await?,
+        expected
+    );
     Ok(())
 }
