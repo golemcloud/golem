@@ -824,7 +824,8 @@ fn agent_get_text_output_shows_update_history() {
     use crate::model::text_format::MessageWithFields;
     use golem_common::model::OplogIndex;
     use golem_common::model::agent::{
-        AgentUpdateMode, FailedUpdate, PendingUpdate, SuccessfulUpdate, UpdateRecord,
+        AgentUpdateMode, FailedUpdate, PendingUpdate, SnapshotAssistedUpdateMetadata,
+        SuccessfulUpdate, UpdateRecord,
     };
     use golem_common::model::component::ComponentRevision;
 
@@ -836,12 +837,18 @@ fn agent_get_text_output_shows_update_history() {
             target_revision: ComponentRevision::new(2).unwrap(),
             pending_update_index: Some(OplogIndex::from_u64(5)),
             mode: AgentUpdateMode::Automatic,
-            snapshot_assisted_details: None,
+            snapshot_assisted_details: Some(SnapshotAssistedUpdateMetadata {
+                source_component_revision: ComponentRevision::new(1).unwrap(),
+                source_revision_start_index: OplogIndex::from_u64(2),
+                snapshot_index: OplogIndex::from_u64(3),
+                snapshot_revision: ComponentRevision::new(1).unwrap(),
+                filesystem_snapshot: Some("fs\x1b]0;title\x07".to_string()),
+            }),
         }),
         UpdateRecord::FailedUpdate(FailedUpdate {
             timestamp: "2024-01-02T00:00:00Z".parse().unwrap(),
             target_revision: ComponentRevision::new(3).unwrap(),
-            details: Some("replay diverged".to_string()),
+            details: Some("replay\x1b[2J\ndiverged".to_string()),
             pending_update_index: Some(OplogIndex::from_u64(9)),
             mode: AgentUpdateMode::Manual,
             snapshot_assisted_details: None,
@@ -874,8 +881,8 @@ fn agent_get_text_output_shows_update_history() {
     assert!(!history.ends_with('\n'), "{history:?}");
     let lines = history.lines().collect::<Vec<_>>();
     let expected = [
-        "Successful update to 2 [Automatic, request oplog index 5]",
-        "Failed update to 3: replay diverged [Manual, request oplog index 9]",
+        "Successful update to 2 [Automatic, request oplog index 5, source revision 1, source revision start index 2, snapshot 3 (revision 1), filesystem snapshot fs^[]0;title^G]",
+        "Failed update to 3: replay^[[2J^Jdiverged [Manual, request oplog index 9]",
         "Pending update to 4 [Automatic]",
     ];
     assert_eq!(lines.len(), expected.len(), "{history}");

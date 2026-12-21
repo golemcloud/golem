@@ -22,6 +22,7 @@ pub mod stream;
 
 use crate::agent_id_display::SourceLanguage;
 use crate::command::shared_args::StreamArgs;
+use crate::command_handler::ssh::look::shown;
 use crate::log::{LogColorize, logln};
 use crate::model::cli_output::StructuredOutput;
 use crate::model::component::{ComponentNameMatchKind, render_agent_constructor};
@@ -574,7 +575,7 @@ impl MessageWithFields for AgentGetView {
                     let filesystem_snapshot = details
                         .filesystem_snapshot
                         .as_ref()
-                        .map(|name| format!(", filesystem snapshot {name}"))
+                        .map(|name| format!(", filesystem snapshot {}", shown(name)))
                         .unwrap_or_default();
                     format!(
                         ", source revision {}, source revision start index {}, snapshot {} (revision {}){filesystem_snapshot}",
@@ -635,7 +636,7 @@ impl MessageWithFields for AgentGetView {
                             update
                                 .details
                                 .as_ref()
-                                .map(|details| format!(": {details}"))
+                                .map(|details| format!(": {}", shown(details)))
                                 .unwrap_or_default(),
                             update_diagnostics(
                                 &update.mode,
