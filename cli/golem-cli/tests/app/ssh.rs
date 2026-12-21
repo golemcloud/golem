@@ -5,6 +5,7 @@ use super::builtin_bash::{self, OWNER, invoke};
 use super::{CLOSED_OUTPUT_EXIT, InteractiveSession, Output, RawOutput, TestContext};
 use golem_cli::fs;
 use std::collections::HashMap;
+use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::Duration;
@@ -106,6 +107,20 @@ impl BlockingCli {
             String::from_utf8_lossy(&output.stderr)
         );
         Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    }
+
+    // Starts the CLI with a stdout that the caller reads while the CLI runs.
+    fn start(&self, args: &[&str]) -> anyhow::Result<std::process::Child> {
+        Ok(std::process::Command::new(&self.path)
+            .arg("--config-dir")
+            .arg(&self.config_dir)
+            .args(args)
+            .env_remove("GOLEM_BUILTIN_LOCAL_URL")
+            .envs(&self.env)
+            .current_dir(&self.working_dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .spawn()?)
     }
 }
 
@@ -545,6 +560,7 @@ async fn ssh_is_plain_for_an_ai_agent() {
     // Colours are on, as for a person at this terminal, and an AI agent is driving it.
     ctx.env_mut().remove("NO_COLOR");
     ctx.add_env_var("GOLEM_CLI_AGENT_HINTS", "1");
+    let other = BlockingCli::new(&ctx);
 
     ctx.cli_interactive(["ssh", OWNER], move |session| {
         session.set_expect_timeout(Some(Duration::from_secs(60)));
@@ -561,6 +577,21 @@ async fn ssh_is_plain_for_an_ai_agent() {
         ))?;
         enter(session, "cd /nowhere")?;
         session.expect_regex(&format!("^[^\x1b]*\\[1\\] {MARKER} "))?;
+
+        // `tools` asks bash for its command names. While another client's command keeps the
+        // agent busy, that question gets no answer in time. Once the agent is idle again, the
+        // next `tools` asks again, with no command run in between.
+        let mut busy = other.start(&["ssh", OWNER, "-c", "echo started; sleep 6"])?;
+        let mut busy_output = BufReader::new(busy.stdout.take().expect("stdout is piped"));
+        let mut started = String::new();
+        busy_output.read_line(&mut started)?;
+        anyhow::ensure!(started == "started\n", "the other client wrote {started:?}");
+        enter(session, "tools")?;
+        session.expect_str("the agent did not list its commands")?;
+        anyhow::ensure!(busy.wait()?.success(), "the other client's command failed");
+        enter(session, "tools")?;
+        session.expect_regex(r"  bash[^\r\n]*\r\n")?;
+        session.expect_str("Run `NAME --help`")?;
         enter(session, "exit")?;
         session.expect_eof()
     })

@@ -1195,6 +1195,14 @@ impl SshCommandHandler {
         completions: &Completions,
     ) -> anyhow::Result<Vec<(String, String)>> {
         let tool_handler = self.ctx.tool_handler();
+        // A helper script that got no answer in time marked the agent busy, and while it is
+        // marked the command names are not fetched. The agent may be ready again by now.
+        if completions.commands().is_none() && session.busy.load(Ordering::Relaxed) {
+            let (readiness, _, _) = self.agent_state(session).await;
+            if readiness == Readiness::Ready {
+                session.busy.store(false, Ordering::Relaxed);
+            }
+        }
         let loader = completions.clone();
         let (registered, commands) = tokio::join!(
             tool_handler.registered_tool_names(&session.owner),
