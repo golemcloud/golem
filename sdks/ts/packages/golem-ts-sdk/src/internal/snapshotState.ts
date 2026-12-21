@@ -6,6 +6,7 @@ const decimal = /^(?:0|-?[1-9][0-9]*)$/;
 /** Encode state only; the version envelope and binary parts retain their own formats. */
 export function encodeSnapshotState(
   value: unknown,
+  onOmit?: () => void,
   path = 'state',
   ancestors = new Set<object>(),
 ): unknown {
@@ -28,17 +29,32 @@ export function encodeSnapshotState(
   ancestors.add(value);
   let encoded: unknown;
   if (Array.isArray(value)) {
-    encoded = value.map((item, index) => encodeSnapshotState(item, `${path}.${index}`, ancestors));
+    encoded = value.map((item, index) =>
+      encodeSnapshotState(item, onOmit, `${path}.${index}`, ancestors),
+    );
   } else {
     const entries = Object.entries(value)
-      .filter(([, item]) => item !== undefined)
-      .map(([key, item]) => [key, encodeSnapshotState(item, `${path}.${key}`, ancestors)]);
+      .filter(([, item]) => {
+        if (item !== undefined) return true;
+        onOmit?.();
+        return false;
+      })
+      .map(([key, item]) => [key, encodeSnapshotState(item, onOmit, `${path}.${key}`, ancestors)]);
     encoded = Object.hasOwn(value, marker)
       ? { [marker]: ['object', entries] }
       : Object.fromEntries(entries);
   }
   ancestors.delete(value);
   return encoded;
+}
+
+/** Copy encoder-checked input without omitting keys before a validator can mutate it. */
+export function copySnapshotState(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(copySnapshotState);
+  if (value === null || typeof value !== 'object') return value;
+  return Object.fromEntries(
+    Object.entries(value).map(([key, item]) => [key, copySnapshotState(item)]),
+  );
 }
 
 export function decodeSnapshotState(value: unknown): unknown {
