@@ -31,7 +31,7 @@ use golem_common::model::oplog::PublicAgentInvocation;
 use golem_common::model::oplog::PublicOplogEntry;
 use golem_common::model::plugin_registration::PluginRegistrationId;
 use golem_common::model::{AgentStatus, OplogIndex};
-use golem_common::model::{ScheduleId, ScheduledAction, ShardId};
+use golem_common::model::{ScheduleId, ScheduledAction, ShardAssignment, ShardId};
 use golem_common::serialization::{decode, deserialize, serialize};
 use golem_common::{agent_key, data_value};
 use golem_service_base::error::worker_executor::WorkerExecutorError;
@@ -42,7 +42,7 @@ use golem_test_framework::oplog::{Count, OplogRules};
 use golem_worker_executor::services::golem_config::OplogConfig;
 use golem_worker_executor::storage::indexed::sqlite::SqliteIndexedStorage;
 use golem_worker_executor::storage::indexed::{IndexedStorageLabelledApi, IndexedStorageNamespace};
-use golem_worker_executor::storage::scheduler::SchedulerStorageError;
+use golem_worker_executor::storage::scheduler::{ClaimedScheduledAction, SchedulerStorageError};
 use golem_worker_executor_test_utils::assert_worker_error;
 use golem_worker_executor_test_utils::callers;
 use golem_worker_executor_test_utils::scheduler_storage_decorator::{
@@ -590,16 +590,48 @@ async fn the_scheduled_resume_of_a_revert_retries_a_failed_start(
     Ok(())
 }
 
-/// Signals each ack of a `StartPendingWork` action, which the scheduler writes once it has
-/// delivered the action.
-#[derive(Debug, Default)]
-struct StartPendingWorkAcks {
+/// Holds every claim of a due action until `release_claims`, so no scheduled action is
+/// delivered before it, and signals each ack of a `StartPendingWork` action, which the scheduler
+/// writes once it has delivered the action.
+#[derive(Debug)]
+struct StartPendingWorkGate {
+    claims_released: tokio::sync::watch::Sender<bool>,
     scheduled: std::sync::Mutex<Vec<ScheduleId>>,
     acked: tokio::sync::Notify,
 }
 
+impl StartPendingWorkGate {
+    fn holding_claims() -> Self {
+        Self {
+            claims_released: tokio::sync::watch::Sender::new(false),
+            scheduled: Default::default(),
+            acked: Default::default(),
+        }
+    }
+
+    fn release_claims(&self) {
+        self.claims_released.send_replace(true);
+    }
+}
+
 #[async_trait::async_trait]
-impl SchedulerStorageDecorator for StartPendingWorkAcks {
+impl SchedulerStorageDecorator for StartPendingWorkGate {
+    async fn claim_due(
+        &self,
+        inner: &InnerSchedulerStorage,
+        now: jiff::Timestamp,
+        assignment: &ShardAssignment,
+        limit: u32,
+        lease_ttl: std::time::Duration,
+    ) -> Result<Vec<ClaimedScheduledAction>, SchedulerStorageError> {
+        let mut released = self.claims_released.subscribe();
+        released
+            .wait_for(|released| *released)
+            .await
+            .expect("the gate outlives the scheduler");
+        inner.claim_due(now, assignment, limit, lease_ttl).await
+    }
+
     async fn insert(
         &self,
         inner: &InnerSchedulerStorage,
@@ -646,12 +678,12 @@ async fn the_scheduled_start_of_a_revert_does_not_resume_an_interrupted_agent(
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
     let outage = Arc::new(ComponentServiceOutage::default());
-    let acks = Arc::new(StartPendingWorkAcks::default());
+    let gate = Arc::new(StartPendingWorkGate::holding_claims());
     let executor = start_with_overrides(
         deps,
         &context,
         TestExecutorOverrides {
-            wrap_scheduler_storage: Some(acks.clone().wrap_scheduler_storage()),
+            wrap_scheduler_storage: Some(gate.clone().wrap_scheduler_storage()),
             ..TestExecutorOverrides::default().with_component_service_outage(&outage)
         },
     )
@@ -708,11 +740,14 @@ async fn the_scheduled_start_of_a_revert_does_not_resume_an_interrupted_agent(
     )
     .await?;
     outage.end();
+    // The scheduler claims no action before the interrupt returns, so the scheduled start runs
+    // after the interrupt committed.
     executor.interrupt(&worker_id).await?;
+    gate.release_claims();
     within(
         SETTLE_TIMEOUT * 2,
         "the scheduled start of the revert to be delivered",
-        acks.acked.notified(),
+        gate.acked.notified(),
     )
     .await?;
 
