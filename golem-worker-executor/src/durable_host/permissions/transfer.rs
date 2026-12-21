@@ -637,6 +637,30 @@ fn source_card_started_by_another_transfer(
     })
 }
 
+/// Why this transfer must not start from its concrete source card, if it must not: the install
+/// decision saw the card in the wallet and it left before the transfer was queued, or the card
+/// is not in the wallet and another transfer started transferring it. A transfer that already
+/// started keeps that outcome. Live admission and the repair of an incomplete call share it, so
+/// a recovered call cannot transfer a card that another transfer owns.
+fn refused_concrete_source(
+    progress: &SourceTransferProgress,
+    status: &AgentStatusRecord,
+    transfer_id: Uuid,
+    source_card_id: CardId,
+    source_in_wallet: bool,
+    in_wallet: bool,
+) -> Option<PermissionCardDeriveError> {
+    if progress.started || in_wallet {
+        return None;
+    }
+    if (source_in_wallet && !progress.queued)
+        || source_card_started_by_another_transfer(status, transfer_id, source_card_id)
+    {
+        return Some(source_card_left_wallet(source_card_id));
+    }
+    None
+}
+
 /// What the start of a source transfer under the owner's card-event boundary found.
 enum StartedTransfer {
     /// The transfer is started, by this call or earlier.
@@ -767,22 +791,17 @@ where
                 if progress.confirmed {
                     return Ok(Ok(StartedTransfer::Confirmed));
                 }
-                if concrete_source && !progress.started {
-                    let in_wallet = owner.snapshot().cards.contains_key(&source_card_id);
-                    if source_in_wallet && !progress.queued && !in_wallet {
-                        return Ok(Err(source_card_left_wallet(source_card_id)));
-                    }
-                    // An install decided after another install started transferring the card
-                    // did not see the card in the wallet; the other transfer's record refuses it.
-                    if !in_wallet
-                        && source_card_started_by_another_transfer(
-                            &status,
-                            transfer_id,
-                            source_card_id,
-                        )
-                    {
-                        return Ok(Err(source_card_left_wallet(source_card_id)));
-                    }
+                if concrete_source
+                    && let Some(refusal) = refused_concrete_source(
+                        &progress,
+                        &status,
+                        transfer_id,
+                        source_card_id,
+                        source_in_wallet,
+                        owner.snapshot().cards.contains_key(&source_card_id),
+                    )
+                {
+                    return Ok(Err(refusal));
                 }
                 if let Some(card) = derived.filter(|_| progress.derived_card.is_none()) {
                     owner
@@ -847,6 +866,26 @@ where
     } else {
         // A Store that is not live repairs the transfer of an incomplete call. It applies the
         // transfer to its own wallet copy and records the history the live run did not record.
+        let source_card_id = transfer.source_card.card_id();
+        let in_wallet = with_import_access(accessor, |mut access| {
+            access
+                .get()
+                .state
+                .agent_wallet_cards
+                .contains_key(&source_card_id)
+        });
+        if concrete_source
+            && let Some(refusal) = refused_concrete_source(
+                &progress,
+                &status,
+                transfer.transfer_id,
+                source_card_id,
+                source_in_wallet,
+                in_wallet,
+            )
+        {
+            return Ok(Err(refusal));
+        }
         if let Some(card) = derived {
             let mut context = AccessorContext::new(accessor, accessor.getter());
             commit_wallet_entry_initiation(
@@ -875,7 +914,6 @@ where
                 .await?;
         }
         if !progress.started {
-            let source_card_id = transfer.source_card.card_id();
             let generation = with_import_access(accessor, |mut access| {
                 let ctx = access.get();
                 if concrete_source
