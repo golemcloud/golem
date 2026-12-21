@@ -346,16 +346,18 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
                 }
                 Some(ParentInvocation::Invocation(parent)) => parent,
             };
+            // The tree starts at a constructor whatever the node limit, so the limit does not make
+            // that tree incomplete.
             let reason = if parent.agent_id().is_none() {
                 Some(CallTreeStopReason::StandaloneTool)
-            } else if path.len() + 2 > self.max_nodes {
-                // The tree has no room for the path, `current` and `parent`.
-                at_limit = true;
-                Some(CallTreeStopReason::Partial)
             } else if link.constructor
                 || parent == current
                 || path.iter().any(|(id, _, _)| *id == parent)
             {
+                Some(CallTreeStopReason::Partial)
+            } else if path.len() + 2 > self.max_nodes {
+                // The tree has no room for the path, `current` and `parent`.
+                at_limit = true;
                 Some(CallTreeStopReason::Partial)
             } else {
                 None
