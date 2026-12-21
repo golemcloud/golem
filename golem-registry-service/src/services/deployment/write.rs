@@ -17,10 +17,12 @@ use super::authorize_environment_permission;
 use super::deployment_context::DeploymentContext;
 use super::router_file_index::prepare_router_file_indexes;
 use crate::repo::deployment::DeploymentRepo;
+use crate::repo::model::card::CardRecord;
 use crate::repo::model::deployment::{
     DeployRepoError, DeploymentRevisionCreationRecord, PreparedAgentType,
 };
 use crate::services::agent_secret::{AgentSecretError, AgentSecretService};
+use crate::services::card::prepare_initial_card_for_minting;
 use crate::services::component::{ComponentError, ComponentService, ComponentWriteService};
 use crate::services::decision::{Decisions, environment_target};
 use crate::services::deployment::deploy_validation_error::format_validation_errors;
@@ -59,9 +61,8 @@ use golem_common::model::diff;
 use golem_common::model::environment::Environment;
 use golem_common::model::mcp_import::{McpImport, McpImportCredential};
 use golem_common::model::security_scheme::SecuritySchemeName;
-use golem_common::model::tool::{DEFAULT_TOOLS, RemoteToolDeployment};
+use golem_common::model::tool::{DEFAULT_TOOLS, ToolName, ToolSource};
 use golem_common::model::tool_middleware::compile::compile_tool_middleware_chains;
-use golem_common::model::tool_release::{ToolReleaseById, ToolReleaseReference};
 use golem_common::model::{
     deployment::{Deployment, DeploymentCreation},
     environment::EnvironmentId,
@@ -111,8 +112,8 @@ pub enum DeploymentWriteError {
         "A de-published tool middleware release must be restored explicitly before publication"
     )]
     ToolMiddlewareReleaseDePublishedConflict,
-    #[error("Ambient tool deployment for '{0}' does not match the server catalog")]
-    AmbientToolConflict(String),
+    #[error("Native tool declaration '{tool_name}' is invalid: {reason}")]
+    InvalidNativeToolDeclaration { tool_name: ToolName, reason: String },
     #[error("Duplicate remote tool name '{0}'")]
     DuplicateRemoteToolName(golem_common::model::tool::ToolName),
     #[error("Invalid processor installations for '{owner}': {reason}")]
@@ -144,7 +145,7 @@ impl SafeDisplay for DeploymentWriteError {
             Self::ToolReleaseDePublishedConflict => self.to_string(),
             Self::ToolMiddlewareReleaseImmutableConflict => self.to_string(),
             Self::ToolMiddlewareReleaseDePublishedConflict => self.to_string(),
-            Self::AmbientToolConflict(_) => self.to_string(),
+            Self::InvalidNativeToolDeclaration { .. } => self.to_string(),
             Self::DuplicateRemoteToolName(_) => self.to_string(),
             Self::InvalidProcessorInstallations { .. } => self.to_string(),
             Self::ToolPublication(inner) => inner.to_safe_string(),
@@ -286,7 +287,7 @@ impl DeploymentWriteService {
 
         let mut data = data;
 
-        let mcp_imports = data
+        let mut mcp_imports = data
             .mcp_imports
             .clone()
             .into_iter()
@@ -315,10 +316,52 @@ impl DeploymentWriteService {
             return Err(DeploymentWriteError::ConcurrentDeployment);
         };
 
+        let mut new_import_cards = HashMap::new();
+        if mcp_imports
+            .iter()
+            .any(|(_, import, _)| import.initial_card.is_some())
+        {
+            let previous = match &environment.current_deployment {
+                Some(current) => {
+                    self.deployment_repo
+                        .get_tool_deployment_state(
+                            environment_id.0,
+                            current.deployment_revision.into(),
+                        )
+                        .await?
+                }
+                None => None,
+            };
+            let previous_imports = previous
+                .as_ref()
+                .map(|state| {
+                    state
+                        .mcp_imports
+                        .iter()
+                        .map(|record| record.import_config.value().clone())
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            for (index, import, _) in &mut mcp_imports {
+                let new_card = prepare_mcp_import_initial_card(import, &previous_imports, auth)
+                    .map_err(|reason| {
+                        DeploymentWriteError::DeploymentValidationFailed(vec![
+                            DeployValidationError::InvalidMcpImport {
+                                index: *index,
+                                reason,
+                            },
+                        ])
+                    })?;
+                if let Some(card) = new_card {
+                    new_import_cards.insert(*index, card);
+                }
+            }
+        }
+
         if data
             .remote_tools
             .iter()
-            .any(|tool| !tool.provision.plugins.is_empty())
+            .any(|tool| !tool.configuration.provision.plugins.is_empty())
             || data
                 .remote_tool_middlewares
                 .iter()
@@ -347,9 +390,9 @@ impl DeploymentWriteService {
                 self.prepare_remote_processor_installations(
                     &environment,
                     tool.name.as_str(),
-                    &mut tool.provision.plugins,
+                    &mut tool.configuration.provision.plugins,
                     prior
-                        .map(|record| record.tool_provision_config.value().plugins.as_slice())
+                        .map(|record| record.configuration.value().provision.plugins.as_slice())
                         .unwrap_or_default(),
                     auth,
                 )
@@ -451,19 +494,8 @@ impl DeploymentWriteService {
                 ));
             }
         }
-        let ambient_catalog = self
-            .native_tool_catalog
-            .active()
-            .into_iter()
-            .map(|tool| (tool.release.name.clone(), tool))
-            .collect::<std::collections::BTreeMap<_, _>>();
-        let ordinary_remote_tools = data
+        let remote_tool_references = data
             .remote_tools
-            .iter()
-            .filter(|deployment| !ambient_catalog.contains_key(&deployment.name))
-            .cloned()
-            .collect::<Vec<_>>();
-        let remote_tool_references = ordinary_remote_tools
             .iter()
             .map(|deployment| deployment.release.clone())
             .collect::<Vec<_>>();
@@ -471,10 +503,43 @@ impl DeploymentWriteService {
             .environment_tool_grant_service
             .resolve_active_references_partial(&environment, &remote_tool_references, auth)
             .await?;
-        let mut remote_tools = ordinary_remote_tools
-            .into_iter()
+        let remote_tools = data
+            .remote_tools
+            .iter()
+            .cloned()
             .zip(resolved_remote_tools)
             .collect::<Vec<_>>();
+        let native_catalog = self.native_tool_catalog.active();
+        for (declaration, resolved) in &remote_tools {
+            let Some(resolved) = resolved else { continue };
+            let release = &resolved.release;
+            if !matches!(&release.source, ToolSource::Host { .. }) {
+                continue;
+            }
+            let Some(native) = native_catalog.iter().find(|native| {
+                native.release.source == release.source
+                    && native.release.metadata_version == release.metadata_version
+                    && native.release.metadata_digest == release.metadata_digest
+            }) else {
+                return Err(DeploymentWriteError::InvalidNativeToolDeclaration {
+                    tool_name: declaration.name.clone(),
+                    reason:
+                        "the pinned host implementation and metadata are not in the server catalog"
+                            .to_string(),
+                });
+            };
+            let requested = &declaration.configuration.binding.config_keys_readable;
+            if requested.intersection(&native.environment_binding.config_keys_readable)
+                != *requested
+            {
+                return Err(DeploymentWriteError::InvalidNativeToolDeclaration {
+                    tool_name: declaration.name.clone(),
+                    reason:
+                        "configKeysReadable exceeds the host implementation's readable config scope"
+                            .to_string(),
+                });
+            }
+        }
         let remote_middleware_references = data
             .remote_tool_middlewares
             .iter()
@@ -490,52 +555,25 @@ impl DeploymentWriteService {
             .cloned()
             .zip(resolved_remote_middlewares)
             .collect::<Vec<_>>();
-        for ambient in ambient_catalog.into_values() {
-            let requested = data
-                .remote_tools
-                .iter()
-                .find(|deployment| deployment.name == ambient.release.name);
-            let release = ambient.release;
-            let canonical = RemoteToolDeployment {
-                name: release.name.clone(),
-                release: ToolReleaseReference::ById(ToolReleaseById {
-                    release_id: release.id,
-                }),
-                provision: ambient.provision,
-                environment_binding: Some(ambient.environment_binding),
-                component_bindings: requested
-                    .map(|deployment| deployment.component_bindings.clone())
-                    .unwrap_or_default(),
-                agent_bindings: requested
-                    .map(|deployment| deployment.agent_bindings.clone())
-                    .unwrap_or_default(),
-            };
-            if let Some(requested) = requested
-                && (requested.release != canonical.release
-                    || diff::ToolProvision::from(&requested.provision)
-                        != diff::ToolProvision::from(&canonical.provision)
-                    || requested.environment_binding != canonical.environment_binding)
-            {
-                return Err(DeploymentWriteError::AmbientToolConflict(
-                    canonical.name.to_string(),
-                ));
-            }
-            remote_tools.push((
-                canonical,
-                Some(
-                    crate::services::environment_tool_grant::ResolvedGrantedToolRelease {
-                        owner: ambient.owner,
-                        release,
-                    },
-                ),
-            ));
-        }
-        let deployment_context = DeploymentContext::new(
+        let mut deployment_context = DeploymentContext::new(
             environment,
             components,
             http_api_deployments,
             mcp_deployments,
         )?;
+        // Only tool and middleware sources pin an executable revision.
+        for component in deployment_context.components.values().filter(|component| {
+            !component.metadata.tools().is_empty()
+                || !component.metadata.tool_middlewares().is_empty()
+        }) {
+            let revision = self
+                .component_service
+                .executable_revision(component)
+                .await?;
+            deployment_context
+                .executable_revisions
+                .insert(component.id, revision);
+        }
 
         let mut errors = Vec::new();
         let mut warnings: Vec<super::DeployValidationWarning> = Vec::new();
@@ -634,7 +672,7 @@ impl DeploymentWriteService {
                 &remote_middlewares,
                 &mut errors,
             );
-        let (mut environment_tool_bindings, mut agent_tool_binding_inputs) =
+        let (mut environment_tool_bindings, agent_tool_binding_inputs) =
             deployment_context.tool_middleware_binding_inputs(&data.remote_tools);
         // Component and remote-tool hashes already cover their base bindings. Only explicit
         // middleware overrides belong in the deployment-level identity; the merged maps below
@@ -642,7 +680,7 @@ impl DeploymentWriteService {
         let registered_tool_names: BTreeSet<golem_common::model::tool::ToolName> = compiled_tools
             .registered_tools
             .iter()
-            .filter_map(|tool| tool.definition.name()?.try_into().ok())
+            .map(|tool| tool.name.clone())
             .collect::<BTreeSet<_>>();
         for (tool_name, binding) in &data.environment_tool_middleware_bindings {
             if registered_tool_names.contains(tool_name) {
@@ -668,29 +706,13 @@ impl DeploymentWriteService {
             }
         }
         for (agent_type_name, bindings) in &data.agent_tool_middleware_bindings {
-            let target = agent_tool_binding_inputs
-                .entry(agent_type_name.clone())
-                .or_default();
-            for (tool_name, binding) in bindings {
-                if registered_tool_names.contains(tool_name) {
-                    errors.push(DeployValidationError::ToolMiddleware {
-                        middleware_name: None,
-                        agent_type_name: Some(agent_type_name.clone()),
-                        tool_name: Some(tool_name.clone()),
-                        message: "dynamic middleware bindings can only target MCP tools"
-                            .to_string(),
-                    });
-                    continue;
-                }
-                if target.insert(tool_name.clone(), binding.clone()).is_some() {
-                    errors.push(DeployValidationError::ToolMiddleware {
-                        middleware_name: None,
-                        agent_type_name: Some(agent_type_name.clone()),
-                        tool_name: Some(tool_name.clone()),
-                        message: "dynamic middleware binding duplicates a native tool binding"
-                            .to_string(),
-                    });
-                }
+            for tool_name in bindings.keys() {
+                errors.push(DeployValidationError::ToolMiddleware {
+                    middleware_name: None,
+                    agent_type_name: Some(agent_type_name.clone()),
+                    tool_name: Some(tool_name.clone()),
+                    message: "caller middleware cannot override a tool declaration; configure MCP middleware in the environment binding".into(),
+                });
             }
         }
         let mut compiled_middleware = compile_tool_middleware_chains(
@@ -744,19 +766,14 @@ impl DeploymentWriteService {
             next_deployment_revision,
             &security_schemes_map,
             &compiled_tools,
-            &compiled_middleware.chains,
+            &compiled_middleware.declaration_chains,
             &mut errors,
         );
 
         let registered_tools_by_name = compiled_tools
             .registered_tools
             .iter()
-            .filter_map(|tool| {
-                tool.definition
-                    .name()
-                    .and_then(|name| golem_common::model::tool::ToolName::try_from(name).ok())
-                    .map(|name| (name, tool.clone()))
-            })
+            .map(|tool| (tool.name.clone(), tool.clone()))
             .collect();
         let mut tool_releases = self.tool_release_service.prepare_publications(
             &deployment_context.environment,
@@ -809,7 +826,7 @@ impl DeploymentWriteService {
                 );
             }
         }
-        for chain in &mut compiled_middleware.chains {
+        for chain in compiled_middleware.declaration_chains.values_mut() {
             for occurrence in &mut chain.occurrences {
                 if let Some(id) =
                     middleware_release_ids.get(occurrence.middleware.definition.name.as_str())
@@ -830,11 +847,7 @@ impl DeploymentWriteService {
             })
             .collect::<HashMap<_, _>>();
         for tool in &mut compiled_tools.registered_tools {
-            if let Some(release_id) = tool
-                .definition
-                .name()
-                .and_then(|name| published_release_ids.get(name))
-            {
+            if let Some(release_id) = published_release_ids.get(tool.name.as_str()) {
                 tool.release_id = Some(*release_id);
             }
         }
@@ -843,6 +856,28 @@ impl DeploymentWriteService {
                 binding.release_id = Some(*release_id);
             }
         }
+
+        let previous_registered_tools = match &deployment_context.environment.current_deployment {
+            Some(current)
+                if compiled_tools
+                    .registered_tools
+                    .iter()
+                    .any(|tool| tool.configuration.initial_permissions != Default::default()) =>
+            {
+                self.deployment_repo
+                    .get_tool_deployment_state(environment_id.0, current.deployment_revision.into())
+                    .await?
+                    .map(|state| state.registered_tools)
+                    .unwrap_or_default()
+            }
+            _ => Vec::new(),
+        };
+        let new_tool_initial_cards = prepare_declaration_initial_cards(
+            &mut compiled_tools.registered_tools,
+            &previous_registered_tools,
+            auth,
+        )
+        .map_err(DeploymentWriteError::DeploymentValidationFailed)?;
 
         let (new_agent_secrets, updated_agent_secrets, replaced_agent_secrets) = deployment_context
             .deployment_agent_secret_creations_and_updates(
@@ -910,7 +945,7 @@ impl DeploymentWriteService {
         let registered_tool_names = compiled_tools
             .registered_tools
             .iter()
-            .filter_map(|tool| tool.definition.name().map(str::to_owned))
+            .map(|tool| tool.name.to_string())
             .collect::<Vec<_>>();
         // The name of a default tool is reserved: an MCP import must not supply a tool with a
         // name that a default tool has, when the deployment has a tool with that name. That
@@ -961,7 +996,7 @@ impl DeploymentWriteService {
         }
         warnings.extend(mcp_import_discovery.warnings);
 
-        let record = DeploymentRevisionCreationRecord::from_model(
+        let mut record = DeploymentRevisionCreationRecord::from_model(
             environment_id,
             next_deployment_revision,
             data.version,
@@ -984,7 +1019,7 @@ impl DeploymentWriteService {
             tool_releases,
             crate::repo::model::deployment::DeploymentMiddlewareCreationInput {
                 registered: registered_tool_middlewares,
-                chains: compiled_middleware.chains,
+                declaration_chains: compiled_middleware.declaration_chains,
                 releases: middleware_releases,
                 universal: data.universal_tool_middlewares,
                 compatibility_mode: deployment_context.environment.tool_compatibility_mode,
@@ -1004,6 +1039,12 @@ impl DeploymentWriteService {
             new_retry_policies,
             auth.actor_account_id(),
         )?;
+
+        for import in &mut record.mcp_imports {
+            import.new_initial_card =
+                new_import_cards.remove(&(import.deployment.import_index as u32));
+        }
+        record.new_tool_initial_cards = new_tool_initial_cards;
 
         let ext_revision = self
             .deployment_repo
@@ -1258,6 +1299,117 @@ impl DeploymentWriteService {
                     reason: error.to_safe_string(),
                 },
             })
+    }
+}
+
+fn prepare_mcp_import_initial_card(
+    import: &mut McpImport,
+    previous: &[McpImport],
+    auth: &AuthCtx,
+) -> Result<Option<CardRecord>, String> {
+    let Some(permissions) = &import.initial_card else {
+        return Ok(None);
+    };
+    if let Some(prior) = previous
+        .iter()
+        .find(|prior| prior.authored() == import.authored())
+    {
+        prior.validate_initial_card()?;
+        import.issued_initial_card = prior.issued_initial_card.clone();
+        return Ok(None);
+    }
+
+    let record = mint_initial_card(
+        permissions,
+        auth,
+        "create MCP import initial permission card",
+    )?;
+    import.issued_initial_card = Some(
+        record
+            .clone()
+            .try_into()
+            .map_err(|error: RepoError| error.to_safe_string())?,
+    );
+    Ok(Some(record))
+}
+
+/// Builds an initial card from authored permissions within the deployer's delegation. A system
+/// deployment has no delegation surface and mints the authored bounds as they are.
+fn mint_initial_card(
+    permissions: &golem_common::model::component::AgentTypeInitialPermissions,
+    auth: &AuthCtx,
+    action: &str,
+) -> Result<CardRecord, String> {
+    let card = if matches!(auth, AuthCtx::System) {
+        let card = permissions.to_polymorphic_card();
+        golem_common::model::card::permission_card_envelope(
+            &card.lower_positive,
+            &card.lower_negative,
+            &card.upper_positive,
+            &card.upper_negative,
+        )?;
+        card
+    } else {
+        let surface = auth
+            .delegation_surface_for_card_derivation(action)
+            .map_err(|error| error.to_safe_string())?;
+        prepare_initial_card_for_minting(permissions, surface)?
+    };
+    Ok(CardRecord::polymorphic_creation(card, None))
+}
+
+/// Gives each declaration that grants initial permissions its initial card. A declaration whose
+/// authored permissions match the previous deployment's declaration of the same name keeps that
+/// declaration's card; any other declaration gets a new card within the deployer's delegation.
+/// Returns the new cards by tool name.
+fn prepare_declaration_initial_cards(
+    tools: &mut [golem_common::model::tool::ToolRegistration],
+    previous: &[crate::repo::model::deployment::DeploymentRegisteredToolRecord],
+    auth: &AuthCtx,
+) -> Result<std::collections::BTreeMap<String, CardRecord>, Vec<DeployValidationError>> {
+    let mut new_cards = std::collections::BTreeMap::new();
+    let mut errors = Vec::new();
+    for tool in tools {
+        let permissions = &tool.configuration.initial_permissions;
+        if *permissions == Default::default() {
+            tool.initial_card = None;
+            continue;
+        }
+        if let Some(prior) = previous.iter().find(|prior| {
+            prior.tool_name == tool.name.as_str()
+                && prior.configuration.value().initial_permissions == *permissions
+                && prior.initial_card.is_some()
+        }) {
+            tool.initial_card = prior.initial_card.as_ref().map(|card| card.value().clone());
+            continue;
+        }
+        let issued = mint_initial_card(
+            permissions,
+            auth,
+            "create tool declaration initial permission card",
+        )
+        .and_then(|record| {
+            let card = record
+                .clone()
+                .try_into()
+                .map_err(|error: RepoError| error.to_safe_string())?;
+            Ok((record, card))
+        });
+        match issued {
+            Ok((record, card)) => {
+                tool.initial_card = Some(card);
+                new_cards.insert(tool.name.to_string(), record);
+            }
+            Err(reason) => errors.push(DeployValidationError::InvalidToolInitialPermissions {
+                tool_name: tool.name.clone(),
+                reason,
+            }),
+        }
+    }
+    if errors.is_empty() {
+        Ok(new_cards)
+    } else {
+        Err(errors)
     }
 }
 

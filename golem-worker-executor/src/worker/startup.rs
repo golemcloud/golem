@@ -662,26 +662,27 @@ impl WaitingWorker {
             // A host primary loads no module, so it takes no share of the component's module
             // charge; a zero-byte share would let a later Wasm owner of the component inherit
             // an empty charge.
-            let (mut memory_grant, component_charge) = if parent.is_host_primary() {
-                (
-                    parent
+            let (mut memory_grant, component_charge) =
+                if let Some(component_id) = requirement.component_id {
+                    let (grant, charge) = parent
                         .active_agents()
-                        .acquire_memory(memory_requirement)
-                        .await,
-                    None,
-                )
-            } else {
-                let (grant, charge) = parent
-                    .active_agents()
-                    .acquire_with_component_charge(
-                        memory_requirement,
-                        requirement.component_id,
-                        requirement.component_revision,
-                        requirement.module_bytes,
+                        .acquire_with_component_charge(
+                            memory_requirement,
+                            component_id,
+                            requirement.component_revision,
+                            requirement.module_bytes,
+                        )
+                        .await;
+                    (grant, Some(charge))
+                } else {
+                    (
+                        parent
+                            .active_agents()
+                            .acquire_memory(memory_requirement)
+                            .await,
+                        None,
                     )
-                    .await;
-                (grant, Some(charge))
-            };
+                };
             memory_grant.observe_release(&release_scope);
             crate::metrics::workers::record_worker_admission_wait(
                 AdmissionPhase::Memory,

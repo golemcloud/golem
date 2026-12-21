@@ -50,8 +50,7 @@ use golem_common::model::agent::AgentConfigEntryDto;
 use golem_common::model::agent::AgentUpdateMode;
 use golem_common::model::agent::RegisteredAgentType;
 use golem_common::model::agent::{
-    AgentConfigSource, AgentMode, AgentTypeName, InvocationFreshnessDisposition, OwnerKind,
-    ParsedAgentKey,
+    AgentConfigSource, AgentMode, AgentTypeName, InvocationFreshnessDisposition, ParsedAgentKey,
 };
 use golem_common::model::agent::{
     AgentMetadataDto, AgentTarget, ResolvedRevert, RevertWorkerTarget,
@@ -77,7 +76,7 @@ use golem_common::model::component::{
 };
 use golem_common::model::deployment::DeploymentRevision;
 use golem_common::model::entity::EnvOverlay;
-use golem_common::model::environment::{EnvironmentId, EnvironmentName};
+use golem_common::model::environment::{EnvironmentId, EnvironmentIdentity, EnvironmentName};
 use golem_common::model::filesystem::{
     FileByteSelection, FileReadError, FileReadHead, FileReadMode, FileReadSource,
     unescape_file_read_path, validate_file_read_path,
@@ -88,7 +87,9 @@ use golem_common::model::invocation_session_public::{
     PublicNativeToolTarget, PublicTypedValue,
 };
 use golem_common::model::oplog::OplogCursor;
-use golem_common::model::oplog::{OplogIndex, PublicOplogEntryWithIndex};
+use golem_common::model::oplog::{
+    OplogIndex, OplogRevisionScan, OplogScanAllowance, PublicOplogEntryRead,
+};
 use golem_common::model::tool::ToolName;
 use golem_common::model::type_id::TypeId;
 use golem_common::model::{
@@ -409,7 +410,7 @@ impl AgentPermission {
             }),
             Self::Filesystem(verb, resource) => {
                 PermissionTarget::Filesystem(ClassPermissionTarget {
-                    owner,
+                    owner: owner.into(),
                     verb: Some(*verb),
                     resource: resource.clone(),
                 })
@@ -461,25 +462,6 @@ fn list_agents(component: &Component) -> WorkerResult<Operation> {
         }),
     )
     .map_err(|error| WorkerServiceError::Internal(error.to_string()))
-}
-
-/// Today's check of a request to every agent of a component, such as describing its baseline
-/// tools.
-fn component_agents_check(
-    component: &Component,
-    verb: AgentVerb,
-    resource: AgentResourcePattern,
-) -> PermissionTarget {
-    PermissionTarget::Agent(ClassPermissionTarget {
-        owner: AgentOwnerPattern::ComponentAgents {
-            account: component.account_email.clone(),
-            application: component.application_name.clone(),
-            environment: component.environment_name.clone(),
-            component: component.component_name.clone(),
-        },
-        verb: Some(verb),
-        resource,
-    })
 }
 
 /// Where a management request comes from. Every caller states it; there is no default.
@@ -593,18 +575,6 @@ impl AgentAccess {
         match &self.invocation {
             Some(invocation) => request.with_invocation(invocation.clone()),
             None => request,
-        }
-    }
-
-    fn tool_invocation_method_name(&self) -> WorkerResult<Option<&str>> {
-        match self.permissions.as_slice() {
-            [AgentPermission::Agent(AgentVerb::Invoke, AgentResourcePattern::Any)] => Ok(None),
-            [AgentPermission::Agent(AgentVerb::Invoke, AgentResourcePattern::Method(name))] => {
-                Ok(Some(&name.0))
-            }
-            _ => Err(WorkerServiceError::Internal(
-                "fresh tool invocation requires invocation access".into(),
-            )),
         }
     }
 
@@ -1095,11 +1065,11 @@ pub struct StartedPublicAgentSession {
     pub schema: SchemaGraph,
     pub output_schema: Option<SchemaType>,
     pub agent_id: AgentId,
-    pub component_id: ComponentId,
+    pub component_id: Option<ComponentId>,
     pub application: ApplicationName,
     pub environment: EnvironmentName,
     pub target: SessionInvocationTarget,
-    pub component_revision: ComponentRevision,
+    pub component_revision: Option<ComponentRevision>,
 }
 
 pub struct PublicAgentSessionResume {
@@ -1397,43 +1367,29 @@ impl WorkerService {
         Ok(())
     }
 
-    /// Decides a standalone tool call that runs on a fresh owner agent: `tool : invoke` on the
-    /// tool, which today's check on the fresh owner answers.
+    /// Decides the exact consumer declaration, command and arguments of a standalone call.
     #[allow(clippy::too_many_arguments)]
     async fn authorize_fresh_tool_owner(
         &self,
         auth_ctx: &AuthCtx,
-        component: &Component,
-        owner_agent: AgentId,
-        tool_name: &str,
+        identity: &EnvironmentIdentity,
+        tool_name: &ToolName,
+        definition: &golem_common::schema::tool::Tool,
         command_path: &[String],
+        input: &TypedSchemaValue,
         access: &AgentAccess,
         surface: Surface,
     ) -> WorkerResult<()> {
-        if !access.is_lookup() {
-            let (operation, checks) =
-                golem_service_base::model::auth::tool_invocation::tool_invocation_authorization(
-                    component,
-                    owner_agent,
-                    ToolName::try_from(tool_name).map_err(WorkerServiceError::TypeChecker)?,
-                    command_path,
-                    access.tool_invocation_method_name()?,
-                )
+        use golem_service_base::model::auth::tool_invocation::{
+            tool_invocation, tool_invocation_authorization,
+        };
+        let invocation = tool_invocation(definition, command_path, input)
+            .map_err(WorkerServiceError::TypeChecker)?;
+        let (operation, checks) =
+            tool_invocation_authorization(identity, tool_name.clone(), &invocation)
                 .map_err(WorkerServiceError::TypeChecker)?;
-            self.decide(auth_ctx, access, operation, checks, surface)
-                .await
-                .map_err(AuthServiceError::Unauthorized)?;
-            return Ok(());
-        }
-        let owner = agent_owner(component, owner_agent, None);
-        let checks = access
-            .permissions
-            .iter()
-            .map(|permission| permission.target(owner.clone()))
-            .collect::<Vec<_>>();
-        checks
-            .iter()
-            .try_for_each(|check| auth_ctx.authorize_permission(check))
+        self.decide(auth_ctx, access, operation, checks, surface)
+            .await
             .map_err(AuthServiceError::Unauthorized)?;
         Ok(())
     }
@@ -1507,7 +1463,10 @@ impl WorkerService {
                 }
                 let component = self
                     .component_service
-                    .get_revision(existing.component_id, existing.metadata.component_revision)
+                    .get_revision(
+                        existing.agent_component_id()?,
+                        existing.metadata.component_revision,
+                    )
                     .await?;
                 let access = access(retained_start);
                 let agent = ManagedAgent {
@@ -2313,7 +2272,10 @@ impl WorkerService {
         for agent in found.agents {
             let component = self
                 .component_service
-                .get_revision(agent.component_id, agent.metadata.component_revision)
+                .get_revision(
+                    agent.agent_component_id()?,
+                    agent.metadata.component_revision,
+                )
                 .await?;
             if component_name.is_some_and(|name| name != component.component_name.0) {
                 continue;
@@ -2514,18 +2476,22 @@ impl WorkerService {
 
     /// Reads one oplog entry in full. Oplog pages omit the entries that are too large for them;
     /// this returns such an entry. `component_revision` is the revision that the page reported
-    /// for the omitted entry; without it, the executor scans the oplog for it. `claims`
-    /// reaches the executor only after the oplog read check.
+    /// for the omitted entry; without it, the executor scans the oplog for it from
+    /// `revision_scan`, or else from the retained start, within `allowance`, and gives no entry
+    /// when the scan spends the allowance. `claims` reaches the executor only after the oplog
+    /// read check.
     pub async fn get_oplog_entry(
         &self,
         agent_id: &OwnedAgentId,
         oplog_index: OplogIndex,
         component_revision: Option<ComponentRevision>,
+        revision_scan: Option<OplogRevisionScan>,
+        allowance: Option<OplogScanAllowance>,
         expected_fingerprint: Option<AgentFingerprint>,
         claims: ClaimVisibility,
         auth_ctx: AuthCtx,
         surface: Surface,
-    ) -> Result<PublicOplogEntryWithIndex, WorkerServiceError> {
+    ) -> Result<PublicOplogEntryRead, WorkerServiceError> {
         let agent = self
             .managed_agent(
                 agent_id,
@@ -2548,6 +2514,8 @@ impl WorkerService {
                 &agent_id.agent_id,
                 oplog_index,
                 component_revision,
+                revision_scan,
+                allowance,
                 claims,
                 agent_id.environment_id,
                 agent.metadata.fingerprint,
@@ -3786,8 +3754,22 @@ impl WorkerService {
         auth_ctx: AuthCtx,
         surface: Surface,
     ) -> WorkerResult<AgentInvocationOutput> {
-        let environment_id = start_environment_id(&start)?;
-        let AgentTarget::Id(agent_id) = start_target(&start)? else {
+        let agent_id = self
+            .prepare_invocation_lookup(&mut start, &auth_ctx, surface)
+            .await?;
+        self.worker_client
+            .invoke_agent_session_one_shot(&agent_id, start)
+            .await
+    }
+
+    async fn prepare_invocation_lookup(
+        &self,
+        start: &mut InvocationStart,
+        auth_ctx: &AuthCtx,
+        surface: Surface,
+    ) -> WorkerResult<AgentId> {
+        let environment_id = start_environment_id(start)?;
+        let AgentTarget::Id(agent_id) = start_target(start)? else {
             return Err(WorkerServiceError::TypeChecker(
                 "a lookup names the agent by its ID".to_string(),
             ));
@@ -3800,10 +3782,10 @@ impl WorkerService {
         let invocation_id =
             parse_final_invocation_id(&start.idempotency_key.as_ref().unwrap().value)?;
         let agent = self
-            .managed_agent(
-                &OwnedAgentId::new(environment_id, &agent_id),
-                None,
-                &auth_ctx,
+            .agent_for_invocation_read(
+                environment_id,
+                &agent_id,
+                auth_ctx,
                 &AgentAccess::on_invocation(
                     CatalogOperation::ReadInvocation,
                     invocation_id,
@@ -3812,18 +3794,28 @@ impl WorkerService {
                 surface,
             )
             .await?;
-        agent.routed().apply(&mut start);
+        if start
+            .expected_callee_fingerprint
+            .is_some_and(|fingerprint| {
+                AgentFingerprint(fingerprint.into()) != agent.metadata.fingerprint
+            })
+        {
+            return Err(WorkerServiceError::AgentNotFound(agent_id));
+        }
+        RoutedTarget::existing(agent_id, agent.metadata.agent_type_name.clone()).apply(start);
         start.mode = golem_api_grpc::proto::golem::worker::AgentInvocationMode::Lookup as i32;
+        if let Some(tool) = start.external_tool.as_mut() {
+            tool.admitted_activation = None;
+        }
         start.freshness_disposition =
             golem_api_grpc::proto::golem::worker::InvocationFreshnessDisposition::MayExist as i32;
         start
             .expected_callee_fingerprint
             .get_or_insert(agent.metadata.fingerprint.0.into());
-        start.component_owner_account_id = Some(agent.component.account_id.into());
-        start.auth_ctx = Some(auth_ctx.into());
-        self.worker_client
-            .invoke_agent_session_one_shot(&agent_id, start)
-            .await
+        start.component_owner_account_id = Some(agent.account_id.into());
+        start.caller = Some(self.rest_caller(auth_ctx).into());
+        start.auth_ctx = Some(auth_ctx.clone().into());
+        Ok(agent_id)
     }
 
     pub async fn invoke_agent_session(
@@ -3842,6 +3834,26 @@ impl WorkerService {
             return Err(WorkerServiceError::TypeChecker(
                 "lookup requires a final invocation key".into(),
             ));
+        }
+        if observation_only
+            && start
+                .external_tool
+                .as_ref()
+                .is_some_and(|tool| tool.fresh_owner)
+        {
+            let agent_id = self
+                .prepare_invocation_lookup(&mut start, &auth_ctx, surface)
+                .await?;
+            let request = stream::once(async move {
+                InvocationRequest {
+                    request: Some(invocation_request::Request::Start(start)),
+                }
+            })
+            .chain(tail);
+            return self
+                .worker_client
+                .invoke_agent_session(&agent_id, Box::pin(request))
+                .await;
         }
         let request_key = start
             .request_key
@@ -3868,16 +3880,29 @@ impl WorkerService {
             .as_ref()
             .is_some_and(|tool| tool.fresh_owner);
         let access = session_start_access(&start);
-        let (target, component) = if fresh_tool_owner {
+        let (target, component, owner_account_id) = if fresh_tool_owner {
+            if component_id.is_some() {
+                return Err(WorkerServiceError::TypeChecker(
+                    "standalone tools do not accept a component selector".into(),
+                ));
+            }
             let Some(tool) = start.external_tool.as_ref() else {
                 unreachable!("a fresh owner is an external tool's");
             };
-            let (target, component, command_path, final_key) = self
+            let input: TypedSchemaValue = tool
+                .input
+                .clone()
+                .ok_or_else(|| {
+                    WorkerServiceError::TypeChecker("external tool input is required".into())
+                })?
+                .try_into()
+                .map_err(WorkerServiceError::TypeChecker)?;
+            let (target, identity, command_path, final_key, admitted_activation) = self
                 .standalone_tool_target(
                     environment_id,
-                    component_id,
                     &tool.tool_name,
                     &tool.command_path,
+                    &input,
                     &request_key,
                     &access,
                     &auth_ctx,
@@ -3889,8 +3914,9 @@ impl WorkerService {
             }
             if let Some(tool) = start.external_tool.as_mut() {
                 tool.command_path = command_path;
+                tool.admitted_activation = Some(admitted_activation);
             }
-            (target, component)
+            (target, None, identity.account_id)
         } else {
             let constructor = start
                 .constructor
@@ -3898,18 +3924,21 @@ impl WorkerService {
                 .map(ParsedAgentKey::try_from)
                 .transpose()
                 .map_err(WorkerServiceError::TypeChecker)?;
-            self.resolve_requested_target(
-                environment_id,
-                start_target(&start)?,
-                constructor,
-                component_id,
-                trusted_internal_caller,
-                expected_fingerprint,
-                &auth_ctx,
-                access,
-                surface,
-            )
-            .await?
+            let (target, component) = self
+                .resolve_requested_target(
+                    environment_id,
+                    start_target(&start)?,
+                    constructor,
+                    component_id,
+                    trusted_internal_caller,
+                    expected_fingerprint,
+                    &auth_ctx,
+                    access,
+                    surface,
+                )
+                .await?;
+            let account_id = component.account_id;
+            (target, Some(component), account_id)
         };
         let mut freshness_disposition = if observation_only || !trusted_internal_caller {
             InvocationFreshnessDisposition::MayExist
@@ -3943,7 +3972,11 @@ impl WorkerService {
                 .unwrap_or_default();
             let fingerprint = self
                 .resolve_streaming_callee_fingerprint(
-                    &component,
+                    component.as_ref().ok_or_else(|| {
+                        WorkerServiceError::TypeChecker(
+                            "standalone tools cannot invoke agent methods".into(),
+                        )
+                    })?,
                     &target,
                     environment_variables,
                     config,
@@ -3965,7 +3998,7 @@ impl WorkerService {
         target.apply(&mut start);
         start.request_key = Some(request_key.into());
         start.environment_id = Some(environment_id.into());
-        start.component_owner_account_id = Some(component.account_id.into());
+        start.component_owner_account_id = Some(owner_account_id.into());
         start.freshness_disposition = proto_freshness_disposition(freshness_disposition);
         let request = stream::once(async move {
             InvocationRequest {
@@ -4291,14 +4324,14 @@ impl WorkerService {
             output_schema,
             agent_id: target.agent_id,
             standalone_tool: false,
-            component_id: invocation_component.id,
+            component_id: Some(invocation_component.id),
             application: app_name,
             environment: env_name,
             target: SessionInvocationTarget::Method {
                 agent_type: agent_type_name.0,
                 method: method_name,
             },
-            component_revision,
+            component_revision: Some(component_revision),
         })
     }
 
@@ -4322,7 +4355,12 @@ impl WorkerService {
     ) -> WorkerResult<(SchemaGraph, Option<SchemaType>)> {
         let component = self
             .component_service
-            .get_revision(ComponentId(identity.component_id), revision)
+            .get_revision(
+                ComponentId(identity.component_id.ok_or_else(|| {
+                    WorkerServiceError::Internal("method session has no component identity".into())
+                })?),
+                revision,
+            )
             .await?;
         let SessionInvocationTarget::Method { agent_type, method } = &identity.target else {
             return Err(WorkerServiceError::Internal(
@@ -4394,7 +4432,9 @@ impl WorkerService {
             )
             .into());
         }
-        let component_id = ComponentId(resume.identity.component_id);
+        let component_id = ComponentId(resume.identity.component_id.ok_or_else(|| {
+            WorkerServiceError::TypeChecker("method session has no component identity".into())
+        })?);
         let component = match resume.identity.component_revision {
             Some(revision) => self
                 .component_service
@@ -4475,11 +4515,11 @@ impl WorkerService {
             output_schema,
             agent_id,
             standalone_tool: false,
-            component_id,
+            component_id: Some(component_id),
             application: app_name,
             environment: env_name,
             target: resume.identity.target,
-            component_revision,
+            component_revision: Some(component_revision),
         })
     }
 
@@ -4523,34 +4563,42 @@ impl WorkerService {
         let env_name = EnvironmentName::try_from(start.environment)
             .map_err(WorkerServiceError::TypeChecker)?;
         let idempotency_key = IdempotencyKey::new(start.idempotency_key);
-        let (agent_id, component_id) = match start.target {
-            PublicNativeToolTarget::Agent { agent_id } => (Some(agent_id), None),
-            PublicNativeToolTarget::Component { component_id } => {
-                (None, Some(ComponentId(component_id)))
-            }
+        let agent_id = match start.target {
+            PublicNativeToolTarget::Agent { agent_id } => Some(agent_id),
+            PublicNativeToolTarget::Standalone {} => None,
         };
+        let input_schema = start.input.graph;
+        let value = decode_public_json_schema_value(
+            &input_schema,
+            &input_schema.root,
+            &start.input.value,
+            PublicStreamReferencePolicy::None,
+            |_, _| unreachable!("stream references are rejected by the public value codec"),
+        )?;
+        let typed_input = TypedSchemaValue::new(input_schema.clone(), value.clone());
         let (
             routed,
-            component,
+            consumer,
             expected_callee_fingerprint,
             fresh_owner,
             command_path,
             final_key,
             _,
+            admitted_activation,
         ) = self
             .tool_target(
                 start.environment_id,
                 agent_id,
-                component_id,
                 &request_key,
                 &start.tool_name,
                 &start.command_path,
+                &typed_input,
                 AgentVerb::Invoke,
                 &auth,
                 surface,
             )
             .await?;
-        if component.application_name != app_name || component.environment_name != env_name {
+        if consumer.application_name != app_name || consumer.environment_name != env_name {
             return Err(WorkerServiceError::TypeChecker(
                 "component is not deployed in the requested application and environment"
                     .to_string(),
@@ -4558,28 +4606,19 @@ impl WorkerService {
             .into());
         }
         let agent_id = routed.agent_id;
-        let component_id = component.id;
         let expected_callee_fingerprint =
             expected_callee_fingerprint.map(|fingerprint| fingerprint.0.into());
-        let input_schema = start.input.graph;
-        let input = decode_public_json_schema_value(
-            &input_schema,
-            &input_schema.root,
-            &start.input.value,
-            PublicStreamReferencePolicy::None,
-            |_, _| unreachable!("stream references are rejected by the public value codec"),
-        )?;
         let input = golem_schema::proto::golem::schema::TypedSchemaValue {
             graph: Some(input_schema.clone().into()),
-            value: Some(input.try_into().map_err(WorkerServiceError::TypeChecker)?),
+            value: Some(value.try_into().map_err(WorkerServiceError::TypeChecker)?),
         };
         let target = SessionInvocationTarget::ExternalTool {
             tool_name: start.tool_name.clone(),
             command_path: command_path.clone(),
         };
         let identity = SessionAgentIdentity {
-            component_id: component_id.0,
-            component_revision: Some(component.revision.get()),
+            component_id: None,
+            component_revision: None,
             agent_id,
             target: target.clone(),
         };
@@ -4599,9 +4638,9 @@ impl WorkerService {
             context: None,
             auth_ctx: Some(auth.into()),
             caller: Some(caller),
-            environment_id: Some(component.environment_id.into()),
+            environment_id: Some(consumer.environment_id.into()),
             config: Vec::new(),
-            component_owner_account_id: Some(component.account_id.into()),
+            component_owner_account_id: Some(consumer.account_id.into()),
             mode: golem_api_grpc::proto::golem::worker::AgentInvocationMode::Await as i32,
             schedule_at: None,
             freshness_disposition:
@@ -4625,6 +4664,7 @@ impl WorkerService {
                     .expected_deployment_revision
                     .map(DeploymentRevision::get),
                 env_overlay: start.env_overlay.into_iter().collect(),
+                admitted_activation,
             }),
         };
         routed.apply(&mut trusted_start);
@@ -4643,11 +4683,11 @@ impl WorkerService {
             output_schema: None,
             agent_id,
             standalone_tool: fresh_owner && agent_id.type_id().is_some(),
-            component_id,
+            component_id: None,
             application: app_name,
             environment: env_name,
             target,
-            component_revision: component.revision,
+            component_revision: None,
         })
     }
 
@@ -4662,52 +4702,55 @@ impl WorkerService {
             .map_err(WorkerServiceError::TypeChecker)?;
         let env_name = EnvironmentName::try_from(resume.session.environment.clone())
             .map_err(WorkerServiceError::TypeChecker)?;
-        let component_id = ComponentId(resume.identity.component_id);
-        let component_revision =
-            ComponentRevision::new(resume.identity.component_revision.ok_or_else(|| {
-                WorkerServiceError::TypeChecker("tool session has no selected revision".into())
-            })?)
-            .map_err(|error| WorkerServiceError::TypeChecker(error.to_string()))?;
-        let current_component = self
-            .component_service
-            .get_current_by_id_uncached(component_id)
-            .await
-            .map_err(WorkerServiceError::from)?;
-        if current_component.application_name != app_name
-            || current_component.environment_name != env_name
-        {
-            return Err(WorkerServiceError::TypeChecker(
-                "session target is no longer deployed in the requested environment".to_string(),
-            )
-            .into());
-        }
-        let component = self
-            .component_service
-            .get_revision(component_id, component_revision)
-            .await
-            .map_err(WorkerServiceError::from)?;
-        if component.application_name != app_name
-            || component.environment_name != env_name
-            || component.environment_id != resume.environment_id
-        {
-            return Err(WorkerServiceError::TypeChecker(
-                "session token environment does not own the pinned component".to_string(),
-            )
-            .into());
-        }
         let agent_id = resume.identity.agent_id;
-        let agent = self
-            .managed_agent(
-                &OwnedAgentId::new(component.environment_id, &agent_id),
-                None,
+        let existing = self
+            .worker_client
+            .get_metadata(&agent_id, resume.environment_id, false, auth.clone())
+            .await?;
+        let (consumer, standalone_tool) = if let Some(pin) = &existing.standalone_tool {
+            self.authorize_tool_resume(
+                &existing,
+                parse_final_invocation_id(&resume.session.idempotency_key)?,
+                AgentFingerprint(resume.session.callee_incarnation),
                 &auth,
-                &AgentAccess::unclassified([AgentPermission::Agent(
-                    AgentVerb::Invoke,
-                    AgentResourcePattern::Any,
-                )]),
                 surface,
             )
             .await?;
+            let SessionInvocationTarget::ExternalTool {
+                tool_name,
+                command_path,
+            } = &resume.identity.target
+            else {
+                return Err(WorkerServiceError::TypeChecker("not a tool session".into()).into());
+            };
+            if pin.tool_name.as_str() != tool_name || pin.command_path != *command_path {
+                return Err(WorkerServiceError::TypeChecker(
+                    "session does not match the accepted tool invocation".into(),
+                )
+                .into());
+            }
+            (pin.consumer.clone(), true)
+        } else {
+            let agent = self
+                .managed_agent(
+                    &OwnedAgentId::new(resume.environment_id, &agent_id),
+                    None,
+                    &auth,
+                    &AgentAccess::unclassified([AgentPermission::Agent(
+                        AgentVerb::Invoke,
+                        AgentResourcePattern::Any,
+                    )]),
+                    surface,
+                )
+                .await?;
+            (EnvironmentIdentity::from(&agent.component), false)
+        };
+        if consumer.application_name != app_name || consumer.environment_name != env_name {
+            return Err(WorkerServiceError::TypeChecker(
+                "session token does not name its consumer environment".into(),
+            )
+            .into());
+        }
         let caller: golem_api_grpc::proto::golem::component::Caller =
             self.rest_caller(&auth).into();
         let trusted_resume = ResumeAttach {
@@ -4717,7 +4760,7 @@ impl WorkerService {
                     .into(),
             ),
             agent_id: Some(agent_id.into()),
-            environment_id: Some(component.environment_id.into()),
+            environment_id: Some(consumer.environment_id.into()),
             attachment_id: Some(resume.session.attachment_id.into()),
             attempt_id: Some(resume.attempt_id.into()),
             expected_callee_fingerprint: Some(resume.session.callee_incarnation.into()),
@@ -4742,13 +4785,90 @@ impl WorkerService {
             schema: SchemaGraph::empty(),
             output_schema: None,
             agent_id,
-            standalone_tool: agent.metadata.owner_kind == OwnerKind::StandaloneTool,
-            component_id,
+            standalone_tool,
+            component_id: None,
             application: app_name,
             environment: env_name,
             target: resume.identity.target,
-            component_revision,
+            component_revision: None,
         })
+    }
+
+    async fn authorize_tool_resume(
+        &self,
+        existing: &crate::service::worker::ExistingAgent,
+        invocation_id: InvocationId,
+        fingerprint: AgentFingerprint,
+        auth: &AuthCtx,
+        surface: Surface,
+    ) -> WorkerResult<()> {
+        use golem_service_base::model::auth::tool_invocation::{
+            tool_invocation, tool_invocation_authorization,
+        };
+        let pin = existing.standalone_tool.as_ref().ok_or_else(|| {
+            WorkerServiceError::Internal("tool resume has no accepted pin".into())
+        })?;
+        pin.validate_owner(
+            existing.metadata.agent_id,
+            existing.metadata.environment_id,
+            existing.component_id,
+        )
+        .map_err(WorkerServiceError::Internal)?;
+        if invocation_id != pin.invocation_id || fingerprint != existing.metadata.fingerprint {
+            return Err(WorkerServiceError::AgentNotFound(
+                existing.metadata.agent_id,
+            ));
+        }
+        if !auth.is_system() && !pin.caller.is_same_starter(&self.rest_caller(auth)) {
+            return Err(AuthServiceError::Unauthorized(
+                AuthorizationError::SystemOnlyActionNotAllowed(
+                    "standalone tool reconnect requires the invocation starter".into(),
+                ),
+            )
+            .into());
+        }
+        // Resume and Takeover both grant attachment control. Neither is a read-only mode.
+        let accepted = self
+            .worker_client
+            .get_metadata_with_tool_input(
+                &existing.metadata.agent_id,
+                existing.metadata.environment_id,
+                false,
+                Some((fingerprint, invocation_id)),
+                auth.clone(),
+            )
+            .await?;
+        if accepted.metadata.fingerprint != fingerprint
+            || accepted.standalone_tool.as_ref() != Some(pin)
+        {
+            return Err(WorkerServiceError::AgentNotFound(
+                existing.metadata.agent_id,
+            ));
+        }
+        let input = accepted.standalone_tool_input.as_ref().ok_or_else(|| {
+            WorkerServiceError::Internal(
+                "tool resume has no accepted invocation input evidence".into(),
+            )
+        })?;
+        let actual = tool_invocation(
+            Self::tool_definition(&pin.activation),
+            &pin.command_path,
+            &input.input,
+        )
+        .map_err(WorkerServiceError::TypeChecker)?;
+        let (operation, checks) =
+            tool_invocation_authorization(&pin.consumer, pin.tool_name.clone(), &actual)
+                .map_err(WorkerServiceError::TypeChecker)?;
+        self.decide_with(
+            &self.audit,
+            auth,
+            self.entry_request(auth, operation),
+            checks,
+            surface,
+        )
+        .await
+        .map_err(AuthServiceError::Unauthorized)?;
+        Ok(())
     }
 
     pub async fn resume_agent_session(
@@ -4772,17 +4892,42 @@ impl WorkerService {
             })?
             .try_into()
             .map_err(WorkerServiceError::TypeChecker)?;
-        self.managed_agent(
-            &OwnedAgentId::new(environment_id, &agent_id),
-            None,
-            &auth,
-            &AgentAccess::unclassified([AgentPermission::Agent(
-                AgentVerb::Invoke,
-                AgentResourcePattern::Any,
-            )]),
-            surface,
-        )
-        .await?;
+        let existing = self
+            .worker_client
+            .get_metadata(&agent_id, environment_id, false, auth.clone())
+            .await?;
+        if existing.standalone_tool.is_some() {
+            let invocation_id = InvocationId(
+                resume
+                    .idempotency_key
+                    .ok_or_else(|| {
+                        WorkerServiceError::TypeChecker("resume invocation id not found".into())
+                    })?
+                    .into(),
+            );
+            let fingerprint = AgentFingerprint(
+                resume
+                    .expected_callee_fingerprint
+                    .ok_or_else(|| {
+                        WorkerServiceError::TypeChecker("resume fingerprint not found".into())
+                    })?
+                    .into(),
+            );
+            self.authorize_tool_resume(&existing, invocation_id, fingerprint, &auth, surface)
+                .await?;
+        } else {
+            self.managed_agent(
+                &OwnedAgentId::new(environment_id, &agent_id),
+                None,
+                &auth,
+                &AgentAccess::unclassified([AgentPermission::Agent(
+                    AgentVerb::Invoke,
+                    AgentResourcePattern::Any,
+                )]),
+                surface,
+            )
+            .await?;
+        }
         resume.auth_ctx = Some(auth.into());
         let request = stream::once(async move {
             InvocationRequest {
@@ -5132,37 +5277,6 @@ impl WorkerService {
         })
     }
 
-    /// Decides the description of a tool of `component`'s environment by name: `tool : view` on
-    /// the tool, which today's `view : *` on every agent of the component answers.
-    async fn authorize_component_tool(
-        &self,
-        auth: &AuthCtx,
-        component: &Component,
-        tool_name: &ToolName,
-        surface: Surface,
-    ) -> WorkerResult<()> {
-        let check = component_agents_check(component, AgentVerb::View, AgentResourcePattern::Any);
-        let operation = Operation::single(
-            CatalogOperation::ViewTool,
-            Resource::None,
-            DecisionTarget::Tool(ToolTarget {
-                environment_id: component.environment_id,
-                tool_name: tool_name.clone(),
-            }),
-        )
-        .map_err(|error| WorkerServiceError::Internal(error.to_string()))?;
-        self.decide_with(
-            &self.audit,
-            auth,
-            self.entry_request(auth, operation),
-            vec![vec![check].into()],
-            surface,
-        )
-        .await
-        .map_err(AuthServiceError::Unauthorized)?;
-        Ok(())
-    }
-
     async fn require_agent_address(
         &self,
         id: &OwnedAgentId,
@@ -5187,7 +5301,10 @@ impl WorkerService {
             Ok(existing) => {
                 let component = self
                     .component_service
-                    .get_revision(existing.component_id, existing.metadata.component_revision)
+                    .get_revision(
+                        existing.agent_component_id()?,
+                        existing.metadata.component_revision,
+                    )
                     .await?;
                 let agent = ManagedAgent {
                     agent_id: id.clone(),

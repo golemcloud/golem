@@ -432,12 +432,20 @@ async fn a_simulated_crash_writes_one_record_of_its_own_operation() {
     assert_eq!(records[0].outcome, AuditOutcome::Allowed);
 }
 
-/// May view every agent, which today's check of a tool description asks.
+/// May view every host agent.
 fn agent_viewer() -> AuthCtx {
     auth_ctx_with_permissions(vec![PermissionTarget::Agent(ClassPermissionTarget {
         owner: AgentOwnerPattern::AnyAgents,
         verb: Some(AgentVerb::View),
         resource: AgentResourcePattern::Any,
+    })])
+}
+
+fn tool_viewer() -> AuthCtx {
+    auth_ctx_with_permissions(vec![PermissionTarget::Tool(ClassPermissionTarget {
+        owner: golem_common::model::card::owner::ToolOwnerPattern::AnyTools,
+        verb: Some(golem_common::model::card::ToolVerb::View),
+        resource: golem_common::model::card::ToolResourcePattern::AnyInvocation,
     })])
 }
 
@@ -454,7 +462,7 @@ async fn describe_tool(
     harness: &RestHarness,
     tool_name: &str,
     agent_id: Option<AgentId>,
-    component_id: Option<ComponentId>,
+    _component_id: Option<ComponentId>,
     auth: AuthCtx,
 ) -> WorkerResult<NativeToolDefinition> {
     harness
@@ -463,7 +471,6 @@ async fn describe_tool(
             harness.environment_id,
             NativeToolDescribeRequest {
                 agent_id,
-                component_id,
                 tool_name: tool_name.into(),
             },
             auth,
@@ -479,7 +486,7 @@ async fn a_description_of_a_component_tool_writes_one_record_of_view_tool() {
     harness.worker_service.audit = audit_into(sink.clone());
     let component_id = Some(harness.component_id);
 
-    describe_weather(&harness, None, component_id, agent_viewer())
+    describe_weather(&harness, None, component_id, tool_viewer())
         .await
         .unwrap();
     let denied = describe_weather(
@@ -519,7 +526,7 @@ async fn a_description_of_a_component_tool_whose_record_cannot_be_written_descri
     let (mut harness, components) = tool_description_harness().await;
     harness.worker_service.audit = audit_into(TestAuditSink::failing());
 
-    let error = describe_weather(&harness, None, Some(harness.component_id), agent_viewer())
+    let error = describe_weather(&harness, None, Some(harness.component_id), tool_viewer())
         .await
         .unwrap_err();
 

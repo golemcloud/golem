@@ -22,21 +22,26 @@ use golem_common::model::agent_secret::{
 use golem_common::model::card::owner::EnvironmentOwnerPattern;
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::retry_policy::NamedRetryPolicy;
+use golem_common::model::{AgentStatus, OwnedAgentId};
+use golem_common::schema::FromSchema;
 use golem_common::{agent_key, data_value};
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_service_base::model::AgentDeploymentDetails;
 use golem_service_base::model::agent_secret::AgentSecret;
-use golem_test_framework::dsl::TestDsl;
+use golem_test_framework::dsl::{TestDsl, within};
+use golem_worker_executor::services::active_agents::memory_probe::{MemoryProbe, MemorySnapshot};
 use golem_worker_executor::services::environment_state::EnvironmentStateService;
+use golem_worker_executor::services::resource_limits::AtomicResourceEntry;
+use golem_worker_executor::worker::EvictionClass;
 use golem_worker_executor_test_utils::agent_deployments_service::TestEnvironmentStateService;
 use golem_worker_executor_test_utils::{
-    LastUniqueId, PrecompiledComponent, TestContext, TestExecutorOverrides,
-    WorkerExecutorTestDependencies, start_with_overrides,
+    LastUniqueId, PrecompiledComponent, SharedResourceLimits, TestContext, TestExecutorOverrides,
+    TestWorkerExecutor, WorkerExecutorTestDependencies, start_with_overrides,
 };
 use std::collections::HashMap;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use test_r::{inherit_test_dep, test, timeout};
 use tokio::sync::Notify;
 
@@ -183,4 +188,338 @@ async fn whole_attempt_deadline_includes_current_owner_lookup(
         "no attempt reaches the server after its deadline"
     );
     Ok(())
+}
+
+const EVICTION_SETTLE_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[derive(Debug, PartialEq, FromSchema)]
+enum ReadFailure {
+    Timeout,
+    Other { details: String },
+}
+
+#[derive(Debug, Default)]
+struct LaggingUsage {
+    pressure: Mutex<Option<Option<Instant>>>,
+}
+
+impl LaggingUsage {
+    fn press(&self) {
+        *self.pressure.lock().unwrap() = Some(None);
+    }
+
+    fn release_after(&self, delay: Duration) {
+        *self.pressure.lock().unwrap() = Some(Some(Instant::now() + delay));
+    }
+
+    fn relieve(&self) {
+        *self.pressure.lock().unwrap() = None;
+    }
+}
+
+#[derive(Debug)]
+struct LaggingProbe {
+    limit_bytes: u64,
+    usage: Arc<LaggingUsage>,
+}
+
+impl MemoryProbe for LaggingProbe {
+    fn snapshot(&self) -> MemorySnapshot {
+        let pressed = match *self.usage.pressure.lock().unwrap() {
+            None => false,
+            Some(None) => true,
+            Some(Some(release_at)) => Instant::now() < release_at,
+        };
+        MemorySnapshot {
+            limit_bytes: self.limit_bytes,
+            current_bytes: if pressed { self.limit_bytes } else { 0 },
+        }
+    }
+}
+
+async fn idle_victim(
+    executor: &TestWorkerExecutor,
+    component: &golem_common::model::component::ComponentDto,
+    name: &str,
+    url: &str,
+) -> anyhow::Result<OwnedAgentId> {
+    let agent = agent_key!("ExternalDurableStreams", name);
+    let id = executor.start_agent(&component.id, agent.clone()).await?;
+    executor
+        .invoke_and_await_agent(
+            component,
+            &agent,
+            "consume_json",
+            data_value!(url.to_string(), "-1", "catch-up", 0u32),
+        )
+        .await?;
+    executor
+        .wait_for_status(&id, AgentStatus::Idle, EVICTION_SETTLE_TIMEOUT)
+        .await?;
+    within(
+        EVICTION_SETTLE_TIMEOUT,
+        "idle victim becomes evictable",
+        async {
+            while executor.worker_eviction_class(&id).await != Some(EvictionClass::LoadedIdle) {
+                tokio::task::yield_now().await;
+            }
+        },
+    )
+    .await?;
+    assert!(executor.worker_is_loaded(&id).await);
+    Ok(id)
+}
+
+async fn read_under_pressure(
+    fixture: &StreamFixture,
+    usage: &LaggingUsage,
+    victim: &OwnedAgentId,
+    timeout_ms: u64,
+) -> anyhow::Result<Result<Vec<String>, ReadFailure>> {
+    usage.press();
+    let observe_eviction = async {
+        within(
+            EVICTION_SETTLE_TIMEOUT,
+            "admission evicts idle victim",
+            async {
+                while fixture.executor.worker_is_loaded(victim).await {
+                    tokio::task::yield_now().await;
+                }
+            },
+        )
+        .await?;
+        usage.release_after(Duration::from_millis(100));
+        anyhow::Ok(())
+    };
+    let read = async {
+        fixture
+            .executor
+            .invoke_and_await_agent(
+                &fixture.component,
+                &fixture.agent,
+                "consume_json_once",
+                data_value!(fixture.server.url.clone(), timeout_ms),
+            )
+            .await?
+            .into_typed::<Result<Vec<String>, ReadFailure>>()
+    };
+    let (observed, result) = tokio::join!(observe_eviction, read);
+    usage.relieve();
+    observed?;
+    result
+}
+
+#[test]
+#[timeout("120s")]
+async fn admission_wait_counts_against_the_attempt_deadline(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    _tracing: &Tracing,
+    #[tagged_as("external_durable_streams")] component: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    let server = Server::start(false).await?;
+    let context = TestContext::new(last_unique_id);
+    let usage = Arc::new(LaggingUsage::default());
+    let probe_usage = usage.clone();
+    let executor = start_with_overrides(
+        deps,
+        &context,
+        TestExecutorOverrides {
+            configure: Some(Arc::new(|config| {
+                config.memory.system_memory_override = Some(64 * 1024 * 1024 * 1024);
+            })),
+            create_memory_probe: Some(Arc::new(move |limit_bytes| {
+                Box::new(LaggingProbe {
+                    limit_bytes,
+                    usage: probe_usage.clone(),
+                })
+            })),
+            ..Default::default()
+        },
+    )
+    .await?;
+    let fixture = StreamFixture::with_executor(
+        server,
+        &context,
+        executor,
+        component,
+        agent_key!("ExternalDurableStreams", "admission-deadline"),
+    )
+    .await?;
+
+    let victim = idle_victim(
+        &fixture.executor,
+        &fixture.component,
+        "victim-a",
+        &fixture.server.url,
+    )
+    .await?;
+    let result = read_under_pressure(&fixture, &usage, &victim, 10_000).await?;
+    assert_eq!(
+        result,
+        Ok(vec![
+            "[7,3]".to_string(),
+            "9007199254740993".to_string(),
+            r#"{"a":false}"#.to_string()
+        ])
+    );
+    assert_eq!(fixture.server.peer.reads.load(Ordering::SeqCst), 1);
+
+    let victim = idle_victim(
+        &fixture.executor,
+        &fixture.component,
+        "victim-b",
+        &fixture.server.url,
+    )
+    .await?;
+    let result = read_under_pressure(&fixture, &usage, &victim, 30).await?;
+    assert_eq!(result, Err(ReadFailure::Timeout));
+    assert_eq!(
+        fixture.server.peer.reads.load(Ordering::SeqCst),
+        1,
+        "expired admission sends no request"
+    );
+    Ok(())
+}
+
+#[derive(Debug)]
+struct LateSnapshot {
+    limit_bytes: u64,
+    insufficient: bool,
+    armed: Arc<AtomicBool>,
+    late_polls: Arc<AtomicUsize>,
+}
+
+impl MemoryProbe for LateSnapshot {
+    fn snapshot(&self) -> MemorySnapshot {
+        let armed = self.armed.load(Ordering::Acquire);
+        if armed {
+            // Model one synchronous admission poll that returns after the attempt deadline.
+            // An async sleep would let timeout_at cancel admission before its result is ready.
+            std::thread::sleep(Duration::from_millis(80));
+            self.late_polls.fetch_add(1, Ordering::AcqRel);
+        }
+        MemorySnapshot {
+            limit_bytes: self.limit_bytes,
+            current_bytes: if armed && self.insufficient {
+                self.limit_bytes
+            } else {
+                0
+            },
+        }
+    }
+}
+
+async fn check_late_admission(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    component: &PrecompiledComponent,
+    insufficient: bool,
+) -> anyhow::Result<()> {
+    let server = Server::start(false).await?;
+    let context = TestContext::new(last_unique_id);
+    let armed = Arc::new(AtomicBool::new(false));
+    let late_polls = Arc::new(AtomicUsize::new(0));
+    let probe_armed = armed.clone();
+    let probe_polls = late_polls.clone();
+    let resources = Arc::new(AtomicResourceEntry::new_with_all_limits(
+        u64::MAX,
+        usize::MAX,
+        usize::MAX,
+        u64::MAX,
+        0,
+        u64::MAX,
+        7,
+        u64::MAX,
+        AtomicResourceEntry::UNLIMITED_CONCURRENT_AGENTS,
+        AtomicResourceEntry::UNLIMITED_OPLOG_WRITES_PER_SECOND,
+    ));
+    let executor = start_with_overrides(
+        deps,
+        &context,
+        TestExecutorOverrides {
+            configure: Some(Arc::new(|config| {
+                config.memory.system_memory_override = Some(64 * 1024 * 1024 * 1024);
+            })),
+            resource_limits: Some(Arc::new(SharedResourceLimits(resources.clone()))),
+            create_memory_probe: Some(Arc::new(move |limit_bytes| {
+                Box::new(LateSnapshot {
+                    limit_bytes,
+                    insufficient,
+                    armed: probe_armed.clone(),
+                    late_polls: probe_polls.clone(),
+                })
+            })),
+            ..Default::default()
+        },
+    )
+    .await?;
+    let fixture = StreamFixture::with_executor(
+        server,
+        &context,
+        executor,
+        component,
+        agent_key!("ExternalDurableStreams", "late-admission"),
+    )
+    .await?;
+    fixture
+        .executor
+        .invoke_and_await_agent(
+            &fixture.component,
+            &fixture.agent,
+            "consume_json",
+            data_value!(fixture.server.url.clone(), "-1", "catch-up", 0u32),
+        )
+        .await?;
+    assert!(fixture.executor.worker_is_loaded(&fixture.id).await);
+
+    armed.store(true, Ordering::Release);
+    let result = fixture
+        .executor
+        .invoke_and_await_agent(
+            &fixture.component,
+            &fixture.agent,
+            "consume_json_once",
+            data_value!(fixture.server.url.clone(), 20u64),
+        )
+        .await;
+    armed.store(false, Ordering::Release);
+
+    assert!(
+        late_polls.load(Ordering::Acquire) > 0,
+        "admission must complete a poll after the deadline"
+    );
+    assert_eq!(
+        result?.into_typed::<Result<Vec<String>, ReadFailure>>()?,
+        Err(ReadFailure::Timeout)
+    );
+    assert_eq!(
+        resources.remaining_http_calls(),
+        7,
+        "expired admission must not charge HTTP quota"
+    );
+    assert_eq!(fixture.server.peer.reads.load(Ordering::SeqCst), 0);
+    Ok(())
+}
+
+#[test]
+#[timeout("120s")]
+async fn late_admission_refusal_returns_timeout(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    _tracing: &Tracing,
+    #[tagged_as("external_durable_streams")] component: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    check_late_admission(last_unique_id, deps, component, true).await
+}
+
+#[test]
+#[timeout("120s")]
+async fn late_admission_grant_returns_timeout_before_quota(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    _tracing: &Tracing,
+    #[tagged_as("external_durable_streams")] component: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    check_late_admission(last_unique_id, deps, component, false).await
 }

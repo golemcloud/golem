@@ -9,7 +9,7 @@ use brush_core::{
 };
 
 use super::{
-    AgentIdentity, HUNG_UP, LineResult, Session, SessionInput, SessionOutput, prompt, stateless,
+    AgentIdentity, HUNG_UP, LIVE_CAPACITY, Session, SessionInput, SessionOutput, prompt, stateless,
 };
 
 /// The most text one command may hold. A longer command is refused and none of it runs.
@@ -47,11 +47,12 @@ impl Session {
     }
 
     /// Runs the session until its shell exits or its input ends: writes the prompt, reads a
-    /// command (with the continuation prompt for each further line it needs), runs it, and writes
-    /// its output. The command that runs reads what follows it on `input`. At the end of the
-    /// input the shell exits with the last command's status, after `exit` on stderr, as bash
-    /// does; when the input hung up, it exits as bash does on SIGHUP. Returns the status the
-    /// shell exits with.
+    /// command (with the continuation prompt for each further line it needs), and runs it, which
+    /// writes its output as it runs. The command that runs reads what follows it on `input`. At
+    /// the end of the input the shell exits with the last command's status, after `exit` on
+    /// stderr, as bash does; when the input hung up, it exits as bash does on SIGHUP. Returns the
+    /// status the shell exits with. Once a reader has gone, the session goes on without writing
+    /// to it, as bash does when its terminal has gone.
     ///
     /// A command longer than 1 MiB is refused with status 2. In a here-document's body the reader
     /// drops the body up to its delimiter and reads on, so no line of the refused command runs.
@@ -82,7 +83,7 @@ impl Session {
                         // The delimiter counts toward the limit.
                         if !refused && command.len() + line.len() > MAX_COMMAND_BYTES {
                             refused = true;
-                            output.stderr(TOO_LONG.as_bytes().to_vec()).await;
+                            let _ = output.stderr(TOO_LONG.as_bytes().to_vec()).await;
                         }
                         if refused {
                             // A refused body ends with its delimiter as one line, which the
@@ -100,11 +101,11 @@ impl Session {
                             // The body is dropped; the rest of the command is read to its end.
                             refused = true;
                             command.truncate(body.start);
-                            output.stderr(TOO_LONG.as_bytes().to_vec()).await;
+                            let _ = output.stderr(TOO_LONG.as_bytes().to_vec()).await;
                         }
                     }
                 } else if cut || command.len() + line.len() > MAX_COMMAND_BYTES {
-                    output.stderr(TOO_LONG.as_bytes().to_vec()).await;
+                    let _ = output.stderr(TOO_LONG.as_bytes().to_vec()).await;
                     self.shell.set_last_exit_status(REFUSED);
                     return self.exit(output).await;
                 } else {
@@ -138,16 +139,14 @@ impl Session {
                 self.trim_history();
                 let lines = command.lines().count().max(1);
                 // A line with no command runs nothing, so `$?` stays as it was.
-                let result = if empty {
-                    LineResult::default()
+                let exit_code = if empty {
+                    0
                 } else {
-                    self.run(&command).await
+                    self.run_with_output(&command, output).await
                 };
                 self.shell.increment_interactive_line_offset(lines);
-                output.stdout(result.stdout).await;
-                output.stderr(result.stderr).await;
                 if self.ended {
-                    return result.exit_code;
+                    return exit_code;
                 }
             }
             if at_end {
@@ -191,10 +190,7 @@ impl Session {
     /// output. Returns the status the shell exits with.
     async fn exit(&mut self, output: &mut impl SessionOutput) -> u8 {
         self.ended = true;
-        let result = self.run("").await;
-        output.stdout(result.stdout).await;
-        output.stderr(result.stderr).await;
-        result.exit_code
+        self.run_with_output("", output).await
     }
 
     /// Runs one command the session read, as `bash -i` runs it: an error ends the command, not the
@@ -243,17 +239,20 @@ impl Session {
         if !continuation && !self.shell.env().is_set("PS1") {
             let home = self.shell.env_str("HOME").map(|home| home.into_owned());
             let prompt = prompt::default_prompt(identity, self.cwd(), home.as_deref());
-            output.stdout(prompt.into_bytes()).await;
+            let _ = output.stdout(prompt.into_bytes()).await;
             return None;
         }
         let mut prompt = String::new();
-        let result = self.expand_prompt(continuation, &mut prompt).await;
-        output.stdout(result.stdout).await;
-        output.stderr(result.stderr).await;
+        let status = self.expand_prompt(continuation, &mut prompt, output).await;
         if self.ended {
-            return Some(result.exit_code);
+            return Some(status);
         }
-        output.stdout(prompt.into_bytes()).await;
+        // A prompt has no limit, but one write to the output has.
+        for piece in prompt.as_bytes().chunks(LIVE_CAPACITY) {
+            if output.stdout(piece.to_vec()).await.is_err() {
+                break;
+            }
+        }
         None
     }
 

@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::{load_app_errors, load_app_for_env, with_resolved_agent};
+use super::{load_app_errors, load_app_for_env, parse_component_name, with_resolved_agent};
 use crate::model::app::{
     Application, ToolName, selected_default_tools, unknown_default_tool_names,
 };
@@ -20,19 +20,12 @@ use crate::model::app_raw;
 use crate::model::cascade::property::Property;
 use golem_common::model::component::ComponentName;
 use golem_common::model::tool::ToolFilesystemAccess;
+use indexmap::IndexMap;
 use indoc::indoc;
 use pretty_assertions::assert_eq;
 use serde_json::json;
 use std::collections::BTreeSet;
 use test_r::test;
-
-fn default_bash_release() -> app_raw::RegistrySubject {
-    app_raw::RegistrySubject::ByCoordinates(app_raw::RegistrySubjectByCoordinates {
-        account: "builtin-tool-owner@golem.cloud".to_string(),
-        name: "bash".to_string(),
-        version: golem_common::model::tool::BUILTIN_BASH_TOOL_VERSION.to_string(),
-    })
-}
 
 fn deployed_releases(app: &Application) -> Vec<(String, app_raw::RegistrySubject)> {
     app.deployed_remote_release_references()
@@ -60,13 +53,14 @@ fn environment_filesystem_access(
         .map(|name| ToolName::try_from(*name).unwrap())
         .collect();
     app.deployed_environment_tool_bindings(&native_default_tools)
+        .unwrap()
         .into_iter()
         .map(|(name, binding)| (name, binding.filesystem_access))
         .collect()
 }
 
 #[test]
-fn default_tools_get_an_environment_binding_with_file_access() {
+fn default_tools_do_not_synthesize_environment_bindings() {
     let source = indoc! {r#"
         app: plain-app
         environments:
@@ -75,25 +69,23 @@ fn default_tools_get_an_environment_binding_with_file_access() {
     "#};
     let (app, _dir) = load_app_for_env(source, "local", &[]);
 
-    assert_eq!(
-        environment_filesystem_access(&app, &[]),
-        [("bash".to_string(), ToolFilesystemAccess::Allowed)]
-    );
+    assert!(environment_filesystem_access(&app, &[]).is_empty());
 }
 
 #[test]
-fn a_manifest_environment_binding_merges_over_the_default_tool_binding() {
+fn declaration_presets_own_tool_policy() {
     let source = indoc! {r#"
         app: plain-app
         environments:
           local:
             server: local
-            tools:
-              bash: {}
           restricted:
             server: local
-            tools:
-              bash:
+        tools:
+          bash:
+            filesystemAccess: allowed
+            presets:
+              app-env:restricted:
                 filesystemAccess: denied
     "#};
 
@@ -111,7 +103,7 @@ fn a_manifest_environment_binding_merges_over_the_default_tool_binding() {
 }
 
 #[test]
-fn a_default_tool_that_a_native_tool_replaces_gets_no_environment_binding_of_its_own() {
+fn a_native_default_does_not_replace_explicit_declaration_policy() {
     let source = indoc! {r#"
         app: plain-app
         environments:
@@ -119,26 +111,37 @@ fn a_default_tool_that_a_native_tool_replaces_gets_no_environment_binding_of_its
             server: local
           explicit:
             server: local
-            tools:
-              bash:
+        tools:
+          bash:
+            presets:
+              app-env:explicit:
                 secretKeysReadable: []
     "#};
 
     let (app, _dir) = load_app_for_env(source, "local", &[]);
-    assert_eq!(environment_filesystem_access(&app, &["bash"]), []);
+    assert_eq!(
+        environment_filesystem_access(&app, &["bash"]),
+        [("bash".into(), ToolFilesystemAccess::Unset)]
+    );
 
-    // The binding that the manifest gives stays readable: the deployment gives it to the
-    // agent types, because the server keeps its own environment binding for a native tool.
     let (app, _dir) = load_app_for_env(source, "explicit", &[]);
-    assert_eq!(environment_filesystem_access(&app, &["bash"]), []);
-    let manifest_binding = &app.environment_tool_bindings()["bash"];
+    assert_eq!(
+        environment_filesystem_access(&app, &["bash"]),
+        [("bash".into(), ToolFilesystemAccess::Unset)]
+    );
+    let bindings = app.environment_tool_bindings().unwrap();
+    let manifest_binding = &bindings["bash"];
     assert!(!manifest_binding.secret_keys_readable.is_empty());
     let (app, _dir) = load_app_for_env(source, "local", &[]);
-    assert!(app.environment_tool_bindings().is_empty());
+    assert!(
+        app.environment_tool_bindings().unwrap()["bash"]
+            .secret_keys_readable
+            .is_empty()
+    );
 }
 
 #[test]
-fn an_agent_binding_of_a_default_tool_needs_no_declaration() {
+fn caller_lists_do_not_own_declaration_policy() {
     let source = indoc! {r#"
         app: plain-app
         environments:
@@ -147,18 +150,16 @@ fn an_agent_binding_of_a_default_tool_needs_no_declaration() {
         components:
           app:main:
             componentWasm: main.wasm
+        tools:
+          bash:
+            filesystemAccess: allowed
         agents:
           Shell:
-            tools:
-              bash:
-                filesystemAccess: denied
+            tools: [bash]
     "#};
     let (app, _dir) = load_app_for_env(source, "local", &[]);
 
-    assert_eq!(
-        deployed_releases(&app),
-        [("bash".to_string(), default_bash_release())]
-    );
+    assert!(deployed_releases(&app).is_empty());
     assert_eq!(
         environment_filesystem_access(&app, &[]),
         [("bash".to_string(), ToolFilesystemAccess::Allowed)]
@@ -166,7 +167,7 @@ fn an_agent_binding_of_a_default_tool_needs_no_declaration() {
     with_resolved_agent(&app, "app:main", "Shell", |agent| {
         assert_eq!(
             agent.tool_bindings()["bash"].filesystem_access,
-            ToolFilesystemAccess::Denied
+            ToolFilesystemAccess::Unset
         );
     });
 }
@@ -188,11 +189,11 @@ fn default_tools_take_no_part_in_a_build() {
     assert_eq!(app.remote_release_references().count(), 0);
     assert!(!app.known_application_tool_names().contains("bash"));
     assert!(!app.requires_remote_release_bridge_metadata());
-    assert!(app.environment_tool_bindings().is_empty());
+    assert!(app.environment_tool_bindings().unwrap().is_empty());
 }
 
 #[test]
-fn a_deployment_declares_the_default_tools_that_the_environment_can_use() {
+fn a_deployment_registers_only_explicit_declarations() {
     let source = indoc! {r#"
         app: plain-app
         environments:
@@ -207,12 +208,12 @@ fn a_deployment_declares_the_default_tools_that_the_environment_can_use() {
     "#};
     let (app, _dir) = load_app_for_env(source, "local", &[]);
 
-    assert_eq!(deployed_tool_names(&app, &[]), ["bash", "search"]);
+    assert_eq!(deployed_tool_names(&app, &[]), ["search"]);
     assert_eq!(deployed_tool_names(&app, &["bash"]), ["search"]);
-    assert_eq!(deployed_tool_names(&app, &["search"]), ["bash", "search"]);
+    assert_eq!(deployed_tool_names(&app, &["search"]), ["search"]);
     assert!(
         app.resolve_remote_tool_provision(&ToolName::try_from("bash").unwrap())
-            .is_ok()
+            .is_err()
     );
 }
 
@@ -247,38 +248,44 @@ fn a_native_tool_of_the_server_takes_the_place_of_a_default_tool() {
 }
 
 #[test]
-fn default_tools_inherit_the_config_keys_and_secrets_of_the_agent() {
+fn an_unrestricted_declaration_preserves_omitted_key_scopes() {
     let source = indoc! {r#"
         app: plain-app
         environments:
           local:
             server: local
+        tools:
+          bash: {}
     "#};
 
     // A binding without a scope reads what its agent reads.
     let (app, _dir) = load_app_for_env(source, "local", &[]);
-    let bash = &app.deployed_environment_tool_bindings(&BTreeSet::new())["bash"];
+    let bindings = app
+        .deployed_environment_tool_bindings(&BTreeSet::new())
+        .unwrap();
+    let bash = &bindings["bash"];
     assert!(bash.config_keys_readable.is_empty());
     assert!(bash.secret_keys_readable.is_empty());
     assert!(bash.secret_keys_revealable.is_empty());
 }
 
 #[test]
-fn a_manifest_binding_limits_the_keys_of_a_default_tool_to_none_or_to_some() {
+fn declaration_environment_presets_limit_key_scopes() {
     let source = indoc! {r#"
         app: plain-app
         environments:
           none:
             server: local
-            tools:
-              bash:
+          some:
+            server: local
+        tools:
+          bash:
+            presets:
+              app-env:none:
                 configKeysReadable: []
                 secretKeysReadable: []
                 secretKeysRevealable: []
-          some:
-            server: local
-            tools:
-              bash:
+              app-env:some:
                 secretKeysReadable:
                   - credentials.github.token
     "#};
@@ -286,7 +293,10 @@ fn a_manifest_binding_limits_the_keys_of_a_default_tool_to_none_or_to_some() {
     let no_secrets = app_raw::ManifestSecretKeyScope::Keys(vec![]);
 
     let (app, _dir) = load_app_for_env(source, "none", &[]);
-    let bash = &app.deployed_environment_tool_bindings(&BTreeSet::new())["bash"];
+    let bindings = app
+        .deployed_environment_tool_bindings(&BTreeSet::new())
+        .unwrap();
+    let bash = &bindings["bash"];
     assert_eq!(bash.config_keys_readable, [no_config_keys]);
     assert_eq!(bash.secret_keys_readable, std::slice::from_ref(&no_secrets));
     assert_eq!(
@@ -296,7 +306,10 @@ fn a_manifest_binding_limits_the_keys_of_a_default_tool_to_none_or_to_some() {
 
     // A scope that the manifest does not write stays without a limit.
     let (app, _dir) = load_app_for_env(source, "some", &[]);
-    let bash = &app.deployed_environment_tool_bindings(&BTreeSet::new())["bash"];
+    let bindings = app
+        .deployed_environment_tool_bindings(&BTreeSet::new())
+        .unwrap();
+    let bash = &bindings["bash"];
     assert!(bash.config_keys_readable.is_empty());
     assert_eq!(
         bash.secret_keys_readable,
@@ -308,7 +321,7 @@ fn a_manifest_binding_limits_the_keys_of_a_default_tool_to_none_or_to_some() {
 }
 
 #[test]
-fn default_tools_are_added_when_the_manifest_declares_no_tools() {
+fn default_names_do_not_imply_releases() {
     let source = indoc! {r#"
         app: plain-app
         environments:
@@ -317,10 +330,7 @@ fn default_tools_are_added_when_the_manifest_declares_no_tools() {
     "#};
     let (app, _dir) = load_app_for_env(source, "local", &[]);
 
-    assert_eq!(
-        deployed_releases(&app),
-        [("bash".to_string(), default_bash_release())]
-    );
+    assert!(deployed_releases(&app).is_empty());
 }
 
 #[test]
@@ -344,8 +354,6 @@ fn default_tools_are_selected_per_environment() {
             server: local
             tools:
               defaults: [bash]
-              bash:
-                filesystemAccess: denied
     "#};
 
     let (app, _dir) = load_app_for_env(source, "local", &[]);
@@ -354,26 +362,14 @@ fn default_tools_are_selected_per_environment() {
 
     for environment in ["staging", "listed", "restricted"] {
         let (app, _dir) = load_app_for_env(source, environment, &[]);
-        assert_eq!(
-            deployed_releases(&app),
-            [("bash".to_string(), default_bash_release())],
-            "{environment}"
-        );
+        assert!(deployed_releases(&app).is_empty(), "{environment}");
     }
 
-    // The selection and the binding of a default tool are in one block. The selection is
-    // not a binding.
     let (app, _dir) = load_app_for_env(source, "restricted", &[]);
-    assert_eq!(
-        environment_filesystem_access(&app, &[]),
-        [("bash".to_string(), ToolFilesystemAccess::Denied)]
-    );
+    assert!(environment_filesystem_access(&app, &[]).is_empty());
     let (app, _dir) = load_app_for_env(source, "listed", &[]);
-    assert_eq!(
-        environment_filesystem_access(&app, &[]),
-        [("bash".to_string(), ToolFilesystemAccess::Allowed)]
-    );
-    assert!(app.environment_tool_bindings().is_empty());
+    assert!(environment_filesystem_access(&app, &[]).is_empty());
+    assert!(app.environment_tool_bindings().unwrap().is_empty());
 }
 
 #[test]
@@ -464,11 +460,14 @@ fn a_manifest_declaration_replaces_the_default_tool_of_the_same_name() {
             })
         )]
     );
-    assert_eq!(environment_filesystem_access(&app, &[]), []);
+    assert_eq!(
+        environment_filesystem_access(&app, &[]),
+        [("bash".to_string(), ToolFilesystemAccess::Unset)]
+    );
 }
 
 #[test]
-fn component_tool_defaults_are_preserved_and_overridden_per_agent() {
+fn component_tool_lists_are_replaced_per_agent_without_policy() {
     let source = indoc! { r#"
         app: hello-app
         environments:
@@ -477,60 +476,223 @@ fn component_tool_defaults_are_preserved_and_overridden_per_agent() {
             componentPresets: narrowed
         componentTemplates:
           defaults:
-            tools:
-              search:
-                parameters: { root: /template, depth: 2 }
-                secretKeysReadable: [shared, template]
+            tools: [search]
             presets:
               narrowed:
-                tools:
-                  search:
-                    parameters: { root: /component }
-                    secretKeysReadable: [shared, preset]
+                tools: [search, extra]
         components:
           app:main:
             templates: defaults
             componentWasm: dummy-component.wasm
-            tools:
-              extra: {}
+            tools: [extra]
         agents:
           first:
-            tools:
-              search:
-                parameters: { depth: 1 }
-                secretKeysReadable: [shared, agent]
+            tools: [search]
           second:
-            toolsMergeMode: replace
-            tools:
-              extra:
-                parameters: { own: true }
+            tools: []
     "# };
 
     let (app, _app_tmp_dir) = load_app_for_env(source, "local", &["narrowed"]);
     let component_name = ComponentName("app:main".to_string());
     let component = app.component(&component_name);
     let baseline = component.layer_properties().tool_bindings.value();
-    assert_eq!(baseline["search"].parameters["root"], json!("/component"));
-    assert_eq!(baseline["search"].parameters["depth"], json!(2));
-    assert_eq!(baseline["search"].secret_keys_readable.len(), 2);
+    assert_eq!(baseline.len(), 1);
     assert!(baseline.contains_key("extra"));
 
     with_resolved_agent(&app, "app:main", "first", |agent| {
         let bindings = agent.tool_bindings();
-        assert_eq!(bindings["search"].parameters["root"], json!("/component"));
-        assert_eq!(bindings["search"].parameters["depth"], json!(1));
-        assert_eq!(bindings["search"].secret_keys_readable.len(), 3);
-        assert!(bindings.contains_key("extra"));
+        assert_eq!(bindings.len(), 1);
+        assert!(bindings["search"].parameters.is_empty());
+        assert!(bindings["search"].secret_keys_readable.is_empty());
     });
     with_resolved_agent(&app, "app:main", "second", |agent| {
-        let bindings = agent.tool_bindings();
-        assert_eq!(bindings.len(), 1);
-        assert_eq!(bindings["extra"].parameters["own"], json!(true));
+        assert!(agent.tool_bindings().is_empty());
     });
 }
 
 #[test]
-fn agent_templates_apply_tool_operations_to_component_defaults() {
+fn initial_tool_defaults_are_inherited_only_until_a_list_replaces_them() {
+    for (environment_tools, component_tools, expected_component) in [
+        ("", "", vec!["bash"]),
+        ("tools: { defaults: [] }", "", vec![]),
+        ("tools: { defaults: [] }", "tools: [bash]", vec!["bash"]),
+        ("tools: { defaults: [bash] }", "tools: []", vec![]),
+        ("", "tools: [search]", vec!["search"]),
+    ] {
+        let source = format!(
+            "app: defaults-app\nenvironments:\n  local:\n    server: local\n    {environment_tools}\ncomponents:\n  app:main:\n    componentWasm: main.wasm\n    {component_tools}\nagents:\n  inherited: {{}}\n  empty:\n    tools: []\n  selected:\n    tools: [search]\n"
+        );
+        let (app, _dir) = load_app_for_env(&source, "local", &[]);
+        let component_name = parse_component_name("app:main");
+        assert_eq!(
+            app.component(&component_name)
+                .layer_properties()
+                .tool_bindings
+                .value()
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            expected_component,
+        );
+        with_resolved_agent(&app, "app:main", "inherited", |agent| {
+            assert_eq!(
+                agent
+                    .tool_bindings()
+                    .keys()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>(),
+                expected_component
+            );
+        });
+        with_resolved_agent(&app, "app:main", "empty", |agent| {
+            assert!(agent.tool_bindings().is_empty())
+        });
+        with_resolved_agent(&app, "app:main", "selected", |agent| {
+            assert_eq!(
+                agent
+                    .tool_bindings()
+                    .keys()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>(),
+                vec!["search"]
+            );
+        });
+        assert!(app.tool_declarations().is_empty());
+        assert_eq!(app.default_tool_release_references().count(), 0);
+    }
+}
+
+#[test]
+fn declaration_policy_and_initial_card_follow_environment_and_custom_presets() {
+    let source = indoc! {r#"
+        app: declaration-app
+        environments:
+          local:
+            server: local
+        components:
+          app:main:
+            componentWasm: main.wasm
+            config: { component: true }
+        tools:
+          search:
+            component: app:main
+            tool: guest-search
+            parameters: { root: /base, depth: 1 }
+            config: { declaration: true }
+            initialCard:
+              lowerBound:
+                positive: ["env(?agent) @ ?agent : read : BASE"]
+            presets:
+              app-env:local:
+                parameters: { depth: 2 }
+                config: { environment: true }
+              narrowed:
+                parametersMergeMode: replace
+                parameters: { selected: true }
+                config: { custom: true }
+                initialCard:
+                  lowerBound:
+                    positive: ["env(?agent) @ ?agent : read : CUSTOM"]
+    "#};
+    let (app, _dir) = load_app_for_env(source, "local", &["narrowed"]);
+    let name = ToolName::try_from("search").unwrap();
+    let binding = app.resolve_tool_binding(&name).unwrap();
+    assert_eq!(
+        binding.parameters,
+        IndexMap::<String, serde_json::Value>::from_iter([("selected".into(), json!(true))])
+    );
+    let provision = app
+        .resolve_tool_provision(&name, &parse_component_name("app:main"))
+        .unwrap();
+    assert_eq!(
+        provision.properties.config,
+        Some(json!({"component": true, "declaration": true, "environment": true, "custom": true}))
+    );
+    assert_eq!(
+        provision
+            .properties
+            .initial_card
+            .as_ref()
+            .unwrap()
+            .lower_bound
+            .positive,
+        vec!["env(?agent) @ ?agent : read : CUSTOM"]
+    );
+    let implicit = ToolName::try_from("implicit").unwrap();
+    assert!(
+        app.resolve_tool_binding(&implicit)
+            .unwrap()
+            .parameters
+            .is_empty()
+    );
+    assert_eq!(
+        app.resolve_tool_provision(&implicit, &parse_component_name("app:main"))
+            .unwrap()
+            .properties
+            .config,
+        None
+    );
+    assert!(app.resolve_remote_tool_provision(&implicit).is_err());
+}
+
+#[test]
+fn tool_declaration_materializes_inherited_and_replacement_initial_cards() {
+    let source = indoc! {r#"
+        app: declaration-app
+        environments:
+          local:
+            server: local
+        components:
+          app:provider:
+            componentWasm: provider.wasm
+            initialCard:
+              lowerBound:
+                positive: ["network() @ * : connect : inherited.example.com:443"]
+        tools:
+          inherited:
+            component: app:provider
+          empty:
+            component: app:provider
+            initialCard: {}
+          replaced:
+            component: app:provider
+            initialCard:
+              lowerBound:
+                positive: ["network() @ * : connect : replacement.example.com:443"]
+    "#};
+    let (app, _dir) = load_app_for_env(source, "local", &[]);
+    for (name, expected) in [
+        ("inherited", Some("inherited.example.com")),
+        ("empty", None),
+        ("replaced", Some("replacement.example.com")),
+    ] {
+        let name = ToolName::try_from(name).unwrap();
+        let provision = app
+            .resolve_tool_provision(&name, &parse_component_name("app:provider"))
+            .unwrap();
+        let permissions = crate::model::component::tool_initial_permission_from_manifest_card(
+            provision.properties.initial_card.as_ref(),
+            &golem_common::model::card::ToolPermissionMonomorphizationContext {
+                account: "consumer@example.com".into(),
+                application: golem_common::model::application::ApplicationName("consumer".into()),
+                environment: golem_common::model::environment::EnvironmentName("local".into()),
+                tool_name: name,
+            },
+        )
+        .unwrap();
+        let grants = &permissions.lower_bound.positive;
+        match expected {
+            Some(host) => {
+                assert_eq!(grants.len(), 1);
+                assert!(grants[0].render().unwrap().contains(host));
+            }
+            None => assert!(grants.is_empty()),
+        }
+    }
+}
+
+#[test]
+fn agent_template_lists_replace_component_lists_including_empty() {
     let source = indoc! { r#"
         app: hello-app
         environments:
@@ -538,24 +700,15 @@ fn agent_templates_apply_tool_operations_to_component_defaults() {
             server: local
         componentTemplates:
           remove-default:
-            toolsMergeMode: remove
-            tools:
-              search: {}
+            tools: [other]
           clear-defaults:
-            toolsMergeMode: replace
+            tools: []
           narrow:
-            tools:
-              search:
-                parameters: { depth: 7 }
-                secretKeysReadable: [shared, template]
+            tools: [search]
         components:
           app:main:
             componentWasm: dummy-component.wasm
-            tools:
-              search:
-                parameters: { root: /component, depth: 2 }
-                secretKeysReadable: [shared, component]
-              other: {}
+            tools: [search, other]
         agents:
           removing:
             templates: remove-default
@@ -574,9 +727,8 @@ fn agent_templates_apply_tool_operations_to_component_defaults() {
     });
     with_resolved_agent(&app, "app:main", "narrowing", |agent| {
         let binding = &agent.tool_bindings()["search"];
-        assert_eq!(binding.parameters["root"], json!("/component"));
-        assert_eq!(binding.parameters["depth"], json!(7));
-        assert_eq!(binding.secret_keys_readable.len(), 2);
-        assert!(agent.tool_bindings().contains_key("other"));
+        assert!(binding.parameters.is_empty());
+        assert!(binding.secret_keys_readable.is_empty());
+        assert!(!agent.tool_bindings().contains_key("other"));
     });
 }

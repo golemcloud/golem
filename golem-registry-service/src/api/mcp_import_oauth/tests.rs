@@ -13,8 +13,10 @@ use golem_common::model::mcp_import::{
     McpImportAuthInput, McpImportBasicAuth, McpImportDeployment, McpImportSource,
 };
 use golem_common::model::security_scheme::{Provider, SecuritySchemeCreation, SecuritySchemeName};
-use golem_common::model::tool::ToolBindingInput;
-use golem_common::model::tool_middleware::{CompiledToolMiddlewareChain, RegisteredToolMiddleware};
+use golem_common::model::tool::{ToolBindingInput, ToolName};
+use golem_common::model::tool_middleware::{
+    CompiledToolDeclarationMiddlewareChain, RegisteredToolMiddleware,
+};
 use golem_schema::Empty;
 use golem_service_base::clients::registry::{
     GrpcRegistryService, GrpcRegistryServiceConfig, RegistryService, RegistryServiceError,
@@ -28,6 +30,7 @@ use golem_service_support::config::{DbConfig, DbSqliteConfig};
 use poem::http::StatusCode;
 use poem::test::TestClient;
 use serde_json::json;
+use std::collections::BTreeMap;
 use test_r::{test, timeout};
 use tokio::task::JoinSet;
 
@@ -105,8 +108,9 @@ async fn operator_and_runtime_routes_authenticate_and_target_exact_import() {
     let mut writer = pool.with_rw("oauth-routes-test", "seed");
     writer.execute(sqlx::query("INSERT INTO deployment_revisions (environment_id,revision_id,version,hash,created_at,created_by) VALUES ($1,1,'v1',$2,$3,$4)")
         .bind(env.id.0).bind(vec![0_u8; 32]).bind(SqlDateTime::now()).bind(root.id.0)).await.unwrap();
-    writer.execute(sqlx::query("INSERT INTO deployment_tool_middleware_snapshots (environment_id,deployment_revision_id,registered_middlewares,compiled_chains,compatibility_mode) VALUES ($1,1,$2,$3,'strict-equality')")
-        .bind(env.id.0).bind(Blob::new(Vec::<RegisteredToolMiddleware>::new())).bind(Blob::new(Vec::<CompiledToolMiddlewareChain>::new()))).await.unwrap();
+    writer.execute(sqlx::query("INSERT INTO deployment_tool_middleware_snapshots (environment_id,deployment_revision_id,registered_middlewares,compatibility_mode,declaration_chains) VALUES ($1,1,$2,'strict-equality',$3)")
+        .bind(env.id.0).bind(Blob::new(Vec::<RegisteredToolMiddleware>::new()))
+        .bind(Blob::new(BTreeMap::<ToolName, CompiledToolDeclarationMiddlewareChain>::new()))).await.unwrap();
     let binding = ToolBindingInput::default();
     writer.execute(sqlx::query("INSERT INTO deployment_tool_middleware_bindings (environment_id,deployment_revision_id,scope,agent_type_name,tool_name,merge_mode,has_installations,config_keys_readable,secret_keys_readable,secret_keys_revealable) VALUES ($1,1,'universal','','',NULL,true,$2,$3,$4)")
         .bind(env.id.0).bind(Blob::new(binding.config_keys_readable)).bind(Blob::new(binding.secret_keys_readable)).bind(Blob::new(binding.secret_keys_revealable))).await.unwrap();
@@ -118,6 +122,7 @@ async fn operator_and_runtime_routes_authenticate_and_target_exact_import() {
         include: None,
         exclude: None,
         version: None,
+        initial_card: None,
     }
     .into_parts(env.id)
     .unwrap();
@@ -343,6 +348,7 @@ async fn operator_and_runtime_routes_authenticate_and_target_exact_import() {
             include: None,
             exclude: None,
             version: None,
+            initial_card: None,
         }
         .into_parts(env.id)
         .unwrap();

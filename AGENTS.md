@@ -150,6 +150,8 @@ For broad CLI integration test reruns, use `cargo make cli-integration-tests`. F
 
 Load the `testing` skill for detailed guidance on test filtering, debugging failures, test components, and timeouts.
 
+- Load `writing-executor-tests` before adding, refactoring or reviewing worker-executor tests, their test-utils helpers, or runtime hooks and instrumentation added for tests. It routes to the authoring rules in `golem-worker-executor-tests/tests/AGENTS.md`; running unchanged tests does not need the authoring skill.
+
 - For process-free TypeScript and Effect guest smoke tests, run `cargo make js-guest-tests` after building the SDK templates. It bundles fresh SDK sources before the Rust tests; do not commit generated bundles or maps. See `golem-js-guest-tests/README.md` for prerequisites, Rust-only iteration, coverage limits and Main validation ownership.
 
 ## Running Locally

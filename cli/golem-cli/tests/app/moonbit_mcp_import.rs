@@ -2,6 +2,7 @@ use crate::app::{TestContext, cmd, flag};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use golem_cli::{fs, versions};
+use golem_common::model::tool::BUILTIN_BASH_TOOL_VERSION as BASH_VERSION;
 use indoc::{formatdoc, indoc};
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
@@ -146,6 +147,9 @@ async fn moonbit_mcp_client_projects_contract_and_runs_imported_middleware() {
                 dir: middleware
                 templates: moonbit
             tools:
+              bash:
+                release: {{ account: builtin-tool-owner@golem.cloud, name: bash, version: "{BASH_VERSION}" }}
+                filesystemAccess: allowed
               middleware:
                 imported-audit:
                   component: moonbit-mcp-client:middleware

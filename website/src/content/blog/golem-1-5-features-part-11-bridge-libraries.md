@@ -1,5 +1,6 @@
 ---
 title: "Golem 1.5 features — Part 11: Bridge libraries"
+description: "Generate bridge libraries to call a deployed Golem application from code that runs outside the runtime."
 date: "2026-04-20T00:00:00Z"
 author: "Daniel Vigovszky"
 tags: ["Product Updates", "Engineering Articles"]

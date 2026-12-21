@@ -833,6 +833,7 @@ mod tests {
             result: None,
             errors: Vec::new(),
             annotations: None,
+            prompt_hint: None,
         }
     }
 

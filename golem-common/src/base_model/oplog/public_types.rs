@@ -482,6 +482,74 @@ pub struct OplogScan {
     pub exhausted: bool,
 }
 
+/// A point of a component revision scan of an oplog: the next entry that the scan reads, and the
+/// component revision after the entries before it, which decodes that entry. A later scan of the
+/// same oplog continues from the point. Its string form is `<index>-<revision>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "full", derive(poem_openapi::Object))]
+#[cfg_attr(feature = "full", oai(rename_all = "camelCase"))]
+#[serde(rename_all = "camelCase")]
+pub struct OplogRevisionScan {
+    pub next_oplog_index: OplogIndex,
+    pub component_revision: ComponentRevision,
+}
+
+impl Display for OplogRevisionScan {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        write!(f, "{}-{}", self.next_oplog_index, self.component_revision)
+    }
+}
+
+impl std::str::FromStr for OplogRevisionScan {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        let (index, revision) = value
+            .split_once('-')
+            .ok_or_else(|| "Invalid revision scan".to_string())?;
+        Ok(Self {
+            next_oplog_index: OplogIndex::from_u64(
+                index
+                    .parse()
+                    .map_err(|_| "Invalid index in the revision scan".to_string())?,
+            ),
+            component_revision: revision
+                .parse()
+                .map_err(|_| "Invalid component revision in the revision scan".to_string())?,
+        })
+    }
+}
+
+/// A single-entry oplog read. Without the component revision of the entry, the read scans the
+/// oplog for it within its scan allowance.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "full", derive(poem_openapi::Object))]
+#[cfg_attr(feature = "full", oai(rename_all = "camelCase"))]
+#[serde(rename_all = "camelCase")]
+pub struct PublicOplogEntryRead {
+    /// The entry; absent when the scan for its component revision spent the allowance.
+    pub entry: Option<PublicOplogEntryWithIndex>,
+    /// The entry and the component revision that decodes it, or else the point where the scan
+    /// stopped. A later read of the same oplog continues the scan from the point, also a read of
+    /// a later entry.
+    pub revision_scan: OplogRevisionScan,
+    /// The scan accounting of the read. `exhausted` is set when the read has no entry.
+    pub scan: OplogScan,
+}
+
+impl PublicOplogEntryRead {
+    /// The entry, or an error that names where the scan for its component revision stopped. A
+    /// read with the component revision of the entry always has the entry.
+    pub fn into_entry(self) -> Result<PublicOplogEntryWithIndex, String> {
+        self.entry.ok_or_else(|| {
+            format!(
+                "the scan for the component revision stopped at oplog index {}",
+                self.revision_scan.next_oplog_index
+            )
+        })
+    }
+}
+
 /// Parses the string form `<index>-<revision>-<query hash>` of `Display`.
 impl std::str::FromStr for OplogCursor {
     type Err = String;

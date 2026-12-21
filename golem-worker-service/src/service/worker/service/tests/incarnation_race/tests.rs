@@ -202,13 +202,20 @@ async fn read_with_recreation(read: Read, recreation: Recreation) -> Outcome {
                     &owned,
                     OplogIndex::INITIAL,
                     None,
+                    None,
+                    None,
                     Some(expected),
                     ClaimVisibility::Hidden,
                     auth.clone(),
                     Surface::Rest,
                 )
                 .await
-                .map(|entry| vec![PublicOplogPageEntry::Included(entry)]),
+                .map(|read| {
+                    read.entry
+                        .into_iter()
+                        .map(PublicOplogPageEntry::Included)
+                        .collect()
+                }),
             Read::Log => unreachable!("the recorded-output read returned above"),
         };
         entries.map(|entries| {

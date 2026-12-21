@@ -244,7 +244,7 @@ pub(super) async fn materialize_guest_tool_response<Ctx: WorkerCtx>(
     accessor.with(|mut access| {
         let ctx = access.data_mut().durable_ctx_mut();
         let activity = ctx.tail_work_tracker().activity();
-        let revision = ctx.component_metadata().revision;
+        let revision = ctx.require_component_metadata()?.revision;
         let output_tasks = ctx.schema_output_spawner()?;
         let captured = ctx.attribution.capture();
         let task = streams::MaterializeResponse {
@@ -485,14 +485,23 @@ pub(super) async fn invoke_tool_sidecar<Ctx: WorkerCtx>(
     let attribution = store.data().durable_ctx().attribution.clone();
     let invocation_key = store.data().durable_ctx().invocation_key();
     let mut result = match position.layer() {
-        golem_common::model::entity::EntityInvocationPlanLayer::Tool { .. } => {
+        golem_common::model::entity::EntityInvocationPlanLayer::Tool { activation } => {
+            let golem_common::model::entity::EntityActivationPolicy::Tool {
+                implementation_name,
+                ..
+            } = activation.policy()
+            else {
+                return Err(WorkerExecutorError::runtime(
+                    "tool layer has no implementation name",
+                ));
+            };
             let guest_tool_name = store
                 .data()
                 .durable_ctx()
                 .executable_component_metadata()
                 .and_then(|component| component.package_metadata.as_ref())
-                .and_then(|package| package.tool_guest_names.get(&tool_name))
-                .unwrap_or(&tool_name)
+                .and_then(|package| package.tool_guest_names.get(implementation_name))
+                .unwrap_or(implementation_name)
                 .to_string();
             let indices =
                 tool_guest_exports::GuestIndices::new(&instance_pre).map_err(|error| {

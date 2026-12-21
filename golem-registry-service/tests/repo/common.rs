@@ -69,12 +69,14 @@ use golem_common::model::json::NormalizedJsonValue;
 use golem_common::model::plan::PlanId;
 use golem_common::model::tool::{
     CompiledToolBinding, ConfigKeyScope, HostToolId, RegisteredTool, SecretKeyScope,
-    TOOL_METADATA_WIT_VERSION, ToolBindingInput, ToolBindingOwner, ToolDeploymentMetadata,
-    ToolFilesystemAccess, ToolName, ToolProvisionConfig, ToolRegistration, ToolSource,
+    TOOL_METADATA_WIT_VERSION, ToolBindingInput, ToolBindingOwner, ToolDeclarationConfig,
+    ToolDeploymentMetadata, ToolFilesystemAccess, ToolName, ToolProvisionConfig, ToolRegistration,
+    ToolSource,
 };
+use golem_common::model::tool_middleware::compile::compile_tool_middleware_chains;
 use golem_common::model::tool_middleware::{
-    CompiledToolMiddlewareChain, CompiledToolMiddlewareOccurrence, RegisteredToolMiddleware,
-    ToolMiddlewareInstallation, ToolMiddlewareMergeMode, ToolMiddlewareName, ToolMiddlewareSource,
+    CompiledToolMiddlewareOccurrence, RegisteredToolMiddleware, ToolMiddlewareInstallation,
+    ToolMiddlewareMergeMode, ToolMiddlewareName, ToolMiddlewareSource,
 };
 use golem_common::model::tool_middleware_release::{
     ToolMiddlewareReleaseId, tool_middleware_metadata_digest,
@@ -495,7 +497,7 @@ fn empty_deployment_creation(
         mcp_imports: vec![],
         tool_releases: vec![],
         registered_tool_middlewares: vec![],
-        tool_middleware_chains: vec![],
+        tool_declaration_middleware_chains: BTreeMap::new(),
         tool_middleware_releases: vec![],
         universal_tool_middlewares: vec![],
         tool_compatibility_mode: Default::default(),
@@ -509,6 +511,7 @@ fn empty_deployment_creation(
         created_resource_definitions: vec![],
         created_retry_policies: vec![],
         user_account_id,
+        new_tool_initial_cards: Default::default(),
     }
 }
 
@@ -6757,6 +6760,172 @@ pub async fn test_component_upload_reference_lifetime(deps: &Deps) {
     );
 }
 
+pub async fn test_component_executable_revision(deps: &Deps) {
+    use golem_common::model::component::{AgentTypeInitialPermissions, ComponentPackageMetadata};
+    use sqlx::types::Json;
+
+    let owner = deps.create_account().await;
+    let app = deps.create_application(owner.revision.account_id).await;
+    let env = deps.create_env(app.revision.application_id).await;
+    let binary_hash = SqlBlake3Hash::new(blake3::hash(b"executable"));
+    let other_binary_hash = SqlBlake3Hash::new(blake3::hash(b"other-executable"));
+    let package = ComponentPackageMetadata {
+        source: "registry.example/tools/search:1.0.0".into(),
+        package_digest: "sha256:package".into(),
+        layer_digest: "sha256:layer".into(),
+        tool_guest_names: BTreeMap::from([(
+            "search".try_into().unwrap(),
+            "guest-search".try_into().unwrap(),
+        )]),
+    };
+    let declaration = ToolDeploymentMetadata {
+        definition: make_test_tool("search", "1.0.0"),
+        configuration: ToolDeclarationConfig {
+            tools: Default::default(),
+            provision: ToolProvisionConfig::default(),
+            binding: ToolBindingInput::default(),
+            initial_permissions: Default::default(),
+        },
+        components: BTreeSet::new(),
+        agents: BTreeSet::new(),
+    };
+    let mut changed_declaration = declaration.clone();
+    changed_declaration.configuration.provision.config =
+        NormalizedJsonValue::new(serde_json::json!({"region": "west"}));
+    changed_declaration.configuration.binding.parameters =
+        NormalizedJsonValue::new(serde_json::json!({"limit": 17}));
+    changed_declaration.configuration.initial_permissions =
+        AgentTypeInitialPermissions::from_patterns(
+            vec![
+                golem_common::model::card::parse_polymorphic_permission(
+                    "filesystem(?agent) @ * : read : /docs/**",
+                )
+                .unwrap(),
+            ],
+            vec![],
+            vec![],
+            vec![],
+        );
+    changed_declaration
+        .components
+        .insert(golem_common::model::component::ComponentName(
+            "caller".into(),
+        ));
+    changed_declaration
+        .agents
+        .insert(AgentTypeName("SearchAgent".into()));
+    let metadata = |declaration| {
+        ComponentMetadata::from_parts_with_tools(
+            KnownExports::default(),
+            vec![],
+            vec![],
+            BTreeMap::new(),
+            BTreeMap::from([("search-alias".try_into().unwrap(), declaration)]),
+        )
+    };
+    let original_metadata = metadata(declaration);
+    let changed_metadata = metadata(changed_declaration);
+    let revision = ComponentRevisionRecord {
+        component_id: new_repo_uuid(),
+        revision_id: 0,
+        hash: SqlBlake3Hash::empty(),
+        audit: DeletableRevisionAuditFields::new(owner.revision.account_id),
+        size: 10.into(),
+        metadata: Blob::new(original_metadata.clone()),
+        object_store_key: "executable-revision".into(),
+        binary_hash: other_binary_hash,
+        package_metadata: Some(Json(package.clone())),
+    };
+    deps.component_repo
+        .create(
+            env.revision.environment_id,
+            "executable-revision",
+            revision.clone(),
+            vec![],
+        )
+        .await
+        .unwrap();
+    let other = deps
+        .component_repo
+        .create(
+            env.revision.environment_id,
+            "other-executable-revision",
+            ComponentRevisionRecord {
+                component_id: new_repo_uuid(),
+                binary_hash,
+                ..revision.clone()
+            },
+            vec![],
+        )
+        .await
+        .unwrap();
+
+    let mut changed_mapping = package.clone();
+    changed_mapping.tool_guest_names.insert(
+        "search".try_into().unwrap(),
+        "renamed-guest".try_into().unwrap(),
+    );
+    let mut changed_source = package.clone();
+    changed_source.source = "registry.example/tools/search:2.0.0".into();
+    let mut changed_package_digest = package.clone();
+    changed_package_digest.package_digest = "sha256:other-package".into();
+    let mut changed_layer_digest = package.clone();
+    changed_layer_digest.layer_digest = "sha256:other-layer".into();
+    let variants = [
+        (None, original_metadata.clone(), 1),
+        (Some(package.clone()), original_metadata.clone(), 2),
+        (Some(package.clone()), changed_metadata.clone(), 2),
+        (Some(changed_mapping), original_metadata.clone(), 4),
+        (Some(changed_source), original_metadata.clone(), 5),
+        (Some(changed_package_digest), original_metadata.clone(), 6),
+        (Some(changed_layer_digest), original_metadata.clone(), 7),
+        (None, changed_metadata.clone(), 1),
+        (Some(package), changed_metadata, 2),
+    ];
+    for (index, (package_metadata, metadata, expected)) in variants.into_iter().enumerate() {
+        let revision_id = index as i64 + 1;
+        deps.component_repo
+            .update(
+                ComponentRevisionRecord {
+                    revision_id,
+                    binary_hash,
+                    package_metadata: package_metadata.map(Json),
+                    metadata: Blob::new(metadata),
+                    ..revision.clone()
+                },
+                vec![],
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            deps.component_repo
+                .find_executable_revision(revision.component_id, revision_id)
+                .await
+                .unwrap(),
+            Some(expected),
+            "revision {revision_id}",
+        );
+    }
+    for (component_id, target, expected) in [
+        (revision.component_id, 0, Some(0)),
+        (revision.component_id, 1, Some(1)),
+        (revision.component_id, 2, Some(2)),
+        (other.revision.component_id, 0, Some(0)),
+        (revision.component_id, -1, None),
+        (revision.component_id, 10, None),
+        (new_repo_uuid(), 9, None),
+    ] {
+        assert_eq!(
+            deps.component_repo
+                .find_executable_revision(component_id, target)
+                .await
+                .unwrap(),
+            expected,
+            "component {component_id}, revision {target}",
+        );
+    }
+}
+
 pub async fn test_component_stage(deps: &Deps) {
     let user = deps.create_account().await;
     let app = deps.create_application(user.revision.account_id).await;
@@ -6880,10 +7049,14 @@ pub async fn test_component_stage(deps: &Deps) {
                         },
                         schema: SchemaGraph::empty(),
                     },
-                    provision: ToolProvisionConfig::default(),
-                    environment_binding: None,
-                    component_bindings: BTreeMap::new(),
-                    agent_bindings: BTreeMap::new(),
+                    configuration: ToolDeclarationConfig {
+                        tools: Default::default(),
+                        provision: ToolProvisionConfig::default(),
+                        binding: ToolBindingInput::default(),
+                        initial_permissions: Default::default(),
+                    },
+                    components: BTreeSet::new(),
+                    agents: BTreeSet::new(),
                 },
             )]),
         )),
@@ -7016,6 +7189,16 @@ pub async fn test_component_stage(deps: &Deps) {
     assert!(components[0].revision == revision_1);
     assert!(components[1].revision == other_component_revision_0);
 
+    for revision_id in [0, 1] {
+        assert_eq!(
+            deps.component_repo
+                .find_executable_revision(component_id, revision_id)
+                .await
+                .unwrap(),
+            Some(revision_id),
+        );
+    }
+
     let delete_with_old_revision = deps
         .component_repo
         .delete(user.revision.account_id, component_id, 1)
@@ -7053,6 +7236,16 @@ pub async fn test_component_stage(deps: &Deps) {
         assert_eq!(exact.latest_deletion_revision, Some(2));
     }
 
+    for revision_id in [0, 1, 2] {
+        assert_eq!(
+            deps.component_repo
+                .find_executable_revision(component_id, revision_id)
+                .await
+                .unwrap(),
+            None,
+        );
+    }
+
     let revision_after_delete = ComponentRevisionRecord {
         component_id: new_repo_uuid(),
         ..revision_0.clone()
@@ -7076,6 +7269,16 @@ pub async fn test_component_stage(deps: &Deps) {
     .unwrap();
     let_assert!(created_after_delete = created_after_delete);
     assert!(created_after_delete.revision == revision_after_delete);
+
+    for (revision_id, expected) in [(0, None), (1, None), (2, None), (3, Some(3))] {
+        assert_eq!(
+            deps.component_repo
+                .find_executable_revision(component_id, revision_id)
+                .await
+                .unwrap(),
+            expected,
+        );
+    }
 
     let services = environment_service_deps(deps);
     for (revision_id, deleted) in [(0, false), (1, false), (2, true), (3, false)] {
@@ -13674,7 +13877,7 @@ pub async fn test_http_agent_metadata_blob_roundtrip(deps: &Deps) {
                 agent_tool_bindings: vec![],
                 mcp_imports: vec![],
                 registered_tool_middlewares: vec![],
-                tool_middleware_chains: vec![],
+                tool_declaration_middleware_chains: BTreeMap::new(),
                 tool_middleware_releases: vec![],
                 universal_tool_middlewares: vec![],
                 tool_compatibility_mode: Default::default(),
@@ -13688,6 +13891,7 @@ pub async fn test_http_agent_metadata_blob_roundtrip(deps: &Deps) {
                 created_resource_definitions: vec![],
                 created_retry_policies: vec![],
                 user_account_id: owner.revision.account_id,
+                new_tool_initial_cards: Default::default(),
             },
             false,
         )
@@ -13773,6 +13977,8 @@ pub async fn test_component_delete_rejects_retained_source_references(deps: &Dep
         .create(
             ToolReleaseRecord::from_registered_tool(
                 &ToolRegistration {
+                    shell: false,
+                    name: ToolName::try_from("retained-release").unwrap(),
                     deployment_revision: DeploymentRevision::INITIAL,
                     release_id: None,
                     metadata_digest: golem_common::model::tool_release::tool_metadata_digest(
@@ -13781,14 +13987,19 @@ pub async fn test_component_delete_rejects_retained_source_references(deps: &Dep
                     )
                     .unwrap(),
                     definition: release_tool,
-                    provision: ToolProvisionConfig::default(),
-                    component_bindings: BTreeMap::new(),
+                    configuration: ToolDeclarationConfig {
+                        tools: Default::default(),
+                        provision: ToolProvisionConfig::default(),
+                        binding: ToolBindingInput::default(),
+                        initial_permissions: Default::default(),
+                    },
                     source: release_source,
                     owner_account_id: AccountId(owner_account_id),
                     owner_account_email: golem_common::model::account::AccountEmail::new(
                         owner.revision.email.clone(),
                     ),
                     metadata_version: TOOL_METADATA_WIT_VERSION.to_string(),
+                    initial_card: None,
                 },
                 true,
                 AccountId(owner_account_id),
@@ -13915,7 +14126,7 @@ pub async fn test_component_delete_rejects_retained_source_references(deps: &Dep
                 agent_tool_bindings: Vec::new(),
                 mcp_imports: Vec::new(),
                 registered_tool_middlewares: Vec::new(),
-                tool_middleware_chains: Vec::new(),
+                tool_declaration_middleware_chains: BTreeMap::new(),
                 tool_middleware_releases: Vec::new(),
                 universal_tool_middlewares: Vec::new(),
                 tool_compatibility_mode: Default::default(),
@@ -13929,6 +14140,7 @@ pub async fn test_component_delete_rejects_retained_source_references(deps: &Dep
                 created_resource_definitions: Vec::new(),
                 created_retry_policies: Vec::new(),
                 user_account_id: owner_account_id,
+                new_tool_initial_cards: Default::default(),
             },
             false,
         )
@@ -13988,11 +14200,17 @@ pub async fn test_tool_release_and_grant_repository_contracts(deps: &Deps) {
         component_name: golem_common::model::component::ComponentName(component_name.clone()),
     };
     let registered = ToolRegistration {
+        shell: false,
+        name: ToolName::try_from("phase-one-tool").unwrap(),
         deployment_revision: DeploymentRevision::INITIAL,
         release_id: None,
         definition: definition.clone(),
-        provision: ToolProvisionConfig::default(),
-        component_bindings: BTreeMap::new(),
+        configuration: ToolDeclarationConfig {
+            tools: Default::default(),
+            provision: ToolProvisionConfig::default(),
+            binding: ToolBindingInput::default(),
+            initial_permissions: Default::default(),
+        },
         source: component_source.clone(),
         owner_account_id: actor,
         owner_account_email: golem_common::model::account::AccountEmail::new(
@@ -14000,6 +14218,7 @@ pub async fn test_tool_release_and_grant_repository_contracts(deps: &Deps) {
         ),
         metadata_version: TOOL_METADATA_WIT_VERSION.to_string(),
         metadata_digest: Default::default(),
+        initial_card: None,
     };
     let component_record =
         ToolReleaseRecord::from_registered_tool(&registered, true, actor).unwrap();
@@ -15120,6 +15339,7 @@ pub async fn test_deployment_tool_snapshot_and_rollback(deps: &Deps) {
         include: (index == 0).then(Vec::new),
         exclude: None,
         version: None,
+        initial_card: None,
     };
 
     let deployment_creation = |deployment_revision_id: i64,
@@ -15137,6 +15357,8 @@ pub async fn test_deployment_tool_snapshot_and_rollback(deps: &Deps) {
         let mut registered_tools = tools
             .into_iter()
             .map(|definition| ToolRegistration {
+                shell: false,
+                name: ToolName::try_from(definition.name().unwrap()).unwrap(),
                 deployment_revision,
                 release_id: None,
                 metadata_digest: golem_common::model::tool_release::tool_metadata_digest(
@@ -15145,14 +15367,19 @@ pub async fn test_deployment_tool_snapshot_and_rollback(deps: &Deps) {
                 )
                 .unwrap(),
                 definition,
-                provision: ToolProvisionConfig::default(),
-                component_bindings: BTreeMap::new(),
+                configuration: ToolDeclarationConfig {
+                    tools: Default::default(),
+                    provision: ToolProvisionConfig::default(),
+                    binding: ToolBindingInput::default(),
+                    initial_permissions: Default::default(),
+                },
                 source: source.clone(),
                 owner_account_id: AccountId(owner_account_id),
                 owner_account_email: golem_common::model::account::AccountEmail::new(
                     owner_account_email.clone(),
                 ),
                 metadata_version: TOOL_METADATA_WIT_VERSION.to_string(),
+                initial_card: None,
             })
             .collect::<Vec<_>>();
         let tool_releases = published_tool
@@ -15283,7 +15510,7 @@ pub async fn test_deployment_tool_snapshot_and_rollback(deps: &Deps) {
         };
         let (
             registered_tool_middlewares,
-            tool_middleware_chains,
+            tool_declaration_middleware_chains,
             tool_middleware_releases,
             universal_tool_middlewares,
             published_tool_middlewares,
@@ -15390,33 +15617,31 @@ pub async fn test_deployment_tool_snapshot_and_rollback(deps: &Deps) {
                 ]),
             )]);
             let effective_definition = make_test_tool("alpha", "1.0.0");
-            let chain = CompiledToolMiddlewareChain {
-                deployment_revision,
-                owner: ToolBindingOwner::AgentType {
-                    agent_type_name: AgentTypeName(agent_type_name.clone()),
-                },
-                tool_name: alpha,
-                effective_definition: effective_definition.clone(),
-                occurrences: vec![CompiledToolMiddlewareOccurrence {
-                    middleware: published.clone(),
-                    parameters: TypedSchemaValue::new(
-                        published.definition.parameter_schema.clone(),
-                        SchemaValue::Record { fields: Vec::new() },
-                    ),
-                    provision: ToolProvisionConfig::default(),
-                    config_keys_readable: Default::default(),
-                    secret_keys_readable: SecretKeyScope::All,
-                    secret_keys_revealable: SecretKeyScope::All,
-                    filesystem_access: ToolFilesystemAccess::Allowed,
-                    expected_definition: None,
-                    presented_definition: None,
-                    next_effective_definition: effective_definition,
-                    compatibility: None,
-                }],
-            };
+            let chain =
+                golem_common::model::tool_middleware::CompiledToolDeclarationMiddlewareChain {
+                    deployment_revision,
+                    tool_name: alpha.clone(),
+                    effective_definition: effective_definition.clone(),
+                    occurrences: vec![CompiledToolMiddlewareOccurrence {
+                        middleware: published.clone(),
+                        parameters: TypedSchemaValue::new(
+                            published.definition.parameter_schema.clone(),
+                            SchemaValue::Record { fields: Vec::new() },
+                        ),
+                        provision: ToolProvisionConfig::default(),
+                        config_keys_readable: Default::default(),
+                        secret_keys_readable: SecretKeyScope::All,
+                        secret_keys_revealable: SecretKeyScope::All,
+                        filesystem_access: ToolFilesystemAccess::Allowed,
+                        expected_definition: None,
+                        presented_definition: None,
+                        next_effective_definition: effective_definition,
+                        compatibility: None,
+                    }],
+                };
             (
                 vec![published, remote],
-                vec![chain],
+                BTreeMap::from([(alpha, chain)]),
                 vec![published_release, remote_release],
                 universal,
                 vec![ToolMiddlewareName::try_from("audit-u").unwrap()],
@@ -15428,7 +15653,7 @@ pub async fn test_deployment_tool_snapshot_and_rollback(deps: &Deps) {
         } else {
             (
                 Vec::new(),
-                Vec::new(),
+                BTreeMap::new(),
                 Vec::new(),
                 Vec::new(),
                 Vec::new(),
@@ -15487,6 +15712,7 @@ pub async fn test_deployment_tool_snapshot_and_rollback(deps: &Deps) {
                                 import_config: Blob::new(import),
                             },
                             inline_credential: credential.map(Blob::new),
+                            new_initial_card: None,
                         }
                     })
                     .collect()
@@ -15494,7 +15720,7 @@ pub async fn test_deployment_tool_snapshot_and_rollback(deps: &Deps) {
                 Vec::new()
             },
             registered_tool_middlewares,
-            tool_middleware_chains,
+            tool_declaration_middleware_chains,
             tool_middleware_releases,
             universal_tool_middlewares,
             tool_compatibility_mode,
@@ -15508,6 +15734,7 @@ pub async fn test_deployment_tool_snapshot_and_rollback(deps: &Deps) {
             created_resource_definitions: Vec::new(),
             created_retry_policies: Vec::new(),
             user_account_id: owner_account_id,
+            new_tool_initial_cards: Default::default(),
         }
     };
 
@@ -15619,13 +15846,6 @@ pub async fn test_deployment_tool_snapshot_and_rollback(deps: &Deps) {
         );
     }
     assert_eq!(exact_first_state.deployment_revision.get(), 1);
-    let expected_agent_configuration = BTreeMap::from([(
-        AgentTypeName(agent_type_name.clone()),
-        expected_agent_middleware_bindings[&AgentTypeName(agent_type_name.clone())]
-            .iter()
-            .map(|(name, binding)| (name.clone(), binding.clone()))
-            .collect(),
-    )]);
     assert_eq!(
         exact_first_state.tool_middleware_configuration,
         golem_common::model::tool_middleware::ToolMiddlewareConfiguration {
@@ -15633,29 +15853,24 @@ pub async fn test_deployment_tool_snapshot_and_rollback(deps: &Deps) {
             compatibility_mode:
                 golem_common::schema::tool::compatibility::ToolCompatibilityMode::Nominal,
             environment_bindings: expected_environment_middleware_bindings.clone(),
-            agent_bindings: expected_agent_configuration,
         }
     );
     assert_eq!(
         exact_second_state.tool_middleware_configuration,
         golem_common::model::tool_middleware::ToolMiddlewareConfiguration::default()
     );
-    assert_eq!(
+    assert!(
         exact_first_state.tool_bindings[&ToolBindingOwner::AgentType {
             agent_type_name: agent_type.clone()
-        }][&alpha]
-            .parameters
-            .0,
-        serde_json::json!({ "revision": 1 })
+        }]
+            .contains(&alpha)
     );
     assert_eq!(exact_second_state.deployment_revision.get(), 2);
-    assert_eq!(
+    assert!(
         exact_second_state.tool_bindings[&ToolBindingOwner::AgentType {
             agent_type_name: agent_type.clone()
-        }][&alpha]
-            .parameters
-            .0,
-        serde_json::json!({ "revision": 2 })
+        }]
+            .contains(&alpha)
     );
     assert!(
         deps.full_deployment_repo
@@ -15874,19 +16089,16 @@ pub async fn test_deployment_tool_snapshot_and_rollback(deps: &Deps) {
         "2.0.0"
     );
     assert_eq!(
-        current.tool_bindings[&ToolBindingOwner::AgentType {
-            agent_type_name: AgentTypeName(agent_type_name.clone())
-        }][&ToolName::try_from("alpha").unwrap()]
+        current.registered_tools[&ToolName::try_from("alpha").unwrap()]
+            .registration
             .metadata_version,
         TOOL_METADATA_WIT_VERSION
     );
-    assert_eq!(
+    assert!(
         current.tool_bindings[&ToolBindingOwner::AgentType {
             agent_type_name: AgentTypeName(agent_type_name.clone())
-        }][&ToolName::try_from("alpha").unwrap()]
-            .parameters
-            .0,
-        serde_json::json!({ "revision": 2 })
+        }]
+            .contains(&ToolName::try_from("alpha").unwrap())
     );
 
     let updated_component_revision_id = component_revision_id + 1;
@@ -16021,20 +16233,23 @@ pub async fn test_deployment_tool_snapshot_and_rollback(deps: &Deps) {
         component_name: golem_common::model::component::ComponentName(component_name.clone()),
     };
     let mut remote_registered_tool = ToolRegistration {
+        shell: false,
+        name: ToolName::try_from("remote-search").unwrap(),
         deployment_revision: DeploymentRevision::try_from(4_i64).unwrap(),
         release_id: None,
         definition: remote_definition.clone(),
-        provision: ToolProvisionConfig {
-            config: NormalizedJsonValue::new(serde_json::json!({ "consumer": true })),
-            ..ToolProvisionConfig::default()
-        },
-        component_bindings: BTreeMap::from([(
-            golem_common::model::component::ComponentName("consumer".to_string()),
-            ToolBindingInput {
+        configuration: ToolDeclarationConfig {
+            tools: Default::default(),
+            provision: ToolProvisionConfig {
+                config: NormalizedJsonValue::new(serde_json::json!({ "consumer": true })),
+                ..ToolProvisionConfig::default()
+            },
+            binding: ToolBindingInput {
                 parameters: NormalizedJsonValue::new(serde_json::json!({ "baseline": "remote" })),
                 ..ToolBindingInput::default()
             },
-        )]),
+            initial_permissions: Default::default(),
+        },
         source: remote_source.clone(),
         owner_account_id: AccountId(owner_account_id),
         owner_account_email: golem_common::model::account::AccountEmail::new(
@@ -16046,6 +16261,7 @@ pub async fn test_deployment_tool_snapshot_and_rollback(deps: &Deps) {
             &remote_definition,
         )
         .unwrap(),
+        initial_card: None,
     };
     let remote_release = ToolReleaseRecord::from_registered_tool(
         &remote_registered_tool,
@@ -16717,11 +16933,17 @@ async fn type_id_deployment(
         },
     );
     let tool = ToolRegistration {
+        shell: false,
+        name: ToolName::try_from(name).unwrap(),
         deployment_revision: DeploymentRevision::try_from(revision).unwrap(),
         release_id: None,
-        definition: make_test_tool(name, "1.0.0"),
-        provision: ToolProvisionConfig::default(),
-        component_bindings: BTreeMap::new(),
+        definition: make_test_tool("implementation", "1.0.0"),
+        configuration: ToolDeclarationConfig {
+            tools: Default::default(),
+            provision: ToolProvisionConfig::default(),
+            binding: ToolBindingInput::default(),
+            initial_permissions: Default::default(),
+        },
         source: ToolSource::Component {
             component_id: ComponentId(agent.component_id),
             component_revision: ComponentRevision::try_from(agent.component_revision_id).unwrap(),
@@ -16736,9 +16958,10 @@ async fn type_id_deployment(
         metadata_version: TOOL_METADATA_WIT_VERSION.to_string(),
         metadata_digest: golem_common::model::tool_release::tool_metadata_digest(
             TOOL_METADATA_WIT_VERSION,
-            &make_test_tool(name, "1.0.0"),
+            &make_test_tool("implementation", "1.0.0"),
         )
         .unwrap(),
+        initial_card: None,
     };
     let mut creation = empty_deployment_creation(
         env.environment_id,
@@ -16754,6 +16977,358 @@ async fn type_id_deployment(
         None,
     )];
     creation
+}
+
+pub async fn test_tool_declaration_revisions(deps: &Deps) {
+    let env = setup_resolve_env(deps).await;
+    let mut initial_revisions = Vec::new();
+    for deployment_revision in 2..=5 {
+        let mut creation =
+            type_id_deployment(deps, &env, deployment_revision, "first-declaration").await;
+        creation.registered_agent_types.clear();
+        let mut first = creation.registered_tools.remove(0);
+        assert_eq!(first.tool_name, "first-declaration");
+        assert_eq!(first.tool_definition.value().name(), Some("implementation"));
+        let mut second = first.clone();
+        second.tool_name = "second-declaration".into();
+        let mut configuration = first.configuration.value().clone();
+        let middleware_definition = ToolMiddleware {
+            name: "declaration-middleware".into(),
+            version: "1.0.0".into(),
+            aliases: vec!["middleware-alias".into()],
+            doc: Doc::default(),
+            parameter_schema: SchemaGraph::empty(),
+            scope: ToolMiddlewareScope::Monomorphic(Box::new(
+                golem_common::schema::tool::MonomorphicToolMiddlewareScope {
+                    presented: make_test_tool("presentation", "1.0.0"),
+                    expected: Some(first.tool_definition.value().clone()),
+                },
+            )),
+        };
+        let middleware_pin = RegisteredToolMiddleware {
+            deployment_revision: DeploymentRevision::try_from(deployment_revision).unwrap(),
+            release_id: None,
+            metadata_digest: tool_middleware_metadata_digest(
+                TOOL_METADATA_WIT_VERSION,
+                &middleware_definition,
+            )
+            .unwrap(),
+            definition: middleware_definition,
+            provision: ToolProvisionConfig::default(),
+            source: ToolMiddlewareSource::Component {
+                component_id: ComponentId(first.component_id.unwrap()),
+                component_revision: ComponentRevision::try_from(
+                    first.component_revision_id.unwrap(),
+                )
+                .unwrap(),
+                component_name: golem_common::model::component::ComponentName(
+                    first.component_name.clone().unwrap(),
+                ),
+            },
+            owner_account_id: AccountId(first.owner_account_id),
+            owner_account_email: AccountEmail::new(first.owner_account_email.clone()),
+            metadata_version: TOOL_METADATA_WIT_VERSION.into(),
+        };
+        configuration.binding.middleware = Some(vec![ToolMiddlewareInstallation {
+            name: ToolMiddlewareName::try_from("middleware-alias").unwrap(),
+            version: Some("1.0.0".into()),
+            account: Some(AccountEmail::new(first.owner_account_email.clone())),
+            parameters: NormalizedJsonValue::new(serde_json::json!({})),
+            secret_keys_readable: None,
+            secret_keys_revealable: None,
+            filesystem_access: ToolFilesystemAccess::Unset,
+        }]);
+        let mut environment_middleware = middleware_pin.clone();
+        environment_middleware.definition.name = "environment-middleware".into();
+        environment_middleware.definition.aliases.clear();
+        environment_middleware.definition.scope = ToolMiddlewareScope::Universal;
+        environment_middleware.metadata_digest = tool_middleware_metadata_digest(
+            TOOL_METADATA_WIT_VERSION,
+            &environment_middleware.definition,
+        )
+        .unwrap();
+        creation.registered_tool_middlewares = vec![middleware_pin.clone(), environment_middleware];
+        if deployment_revision >= 3 {
+            creation.universal_tool_middlewares = vec![ToolMiddlewareInstallation {
+                name: ToolMiddlewareName::try_from("environment-middleware").unwrap(),
+                version: None,
+                account: None,
+                parameters: NormalizedJsonValue::new(serde_json::json!({})),
+                secret_keys_readable: None,
+                secret_keys_revealable: None,
+                filesystem_access: ToolFilesystemAccess::Unset,
+            }];
+        }
+        configuration.binding.parameters = NormalizedJsonValue::new(serde_json::json!({
+            "limit": if deployment_revision >= 4 { 20 } else { 10 }
+        }));
+        configuration.tools = BTreeSet::from([ToolName::try_from(if deployment_revision == 5 {
+            "nested-audit"
+        } else {
+            "nested-search"
+        })
+        .unwrap()]);
+        first.configuration = Blob::new(configuration);
+        creation.registered_tools = vec![first, second];
+        creation.environment_tool_middleware_bindings.insert(
+            ToolName::try_from("first-declaration").unwrap(),
+            ToolBindingInput {
+                config_keys_readable: ConfigKeyScope::Keys(BTreeSet::from([
+                    CanonicalAgentConfigPath(vec![format!("deployment-{deployment_revision}")]),
+                ])),
+                ..ToolBindingInput::default()
+            },
+        );
+        let declarations = creation
+            .registered_tools
+            .iter()
+            .map(|record| ToolRegistration {
+                shell: false,
+                name: ToolName::try_from(record.tool_name.as_str()).unwrap(),
+                deployment_revision: DeploymentRevision::try_from(deployment_revision).unwrap(),
+                release_id: record.tool_release_id.map(ToolReleaseId),
+                definition: record.tool_definition.value().clone(),
+                configuration: record.configuration.value().clone(),
+                source: ToolSource::Component {
+                    component_id: ComponentId(record.component_id.unwrap()),
+                    component_revision: ComponentRevision::try_from(
+                        record.component_revision_id.unwrap(),
+                    )
+                    .unwrap(),
+                    component_name: golem_common::model::component::ComponentName(
+                        record.component_name.clone().unwrap(),
+                    ),
+                },
+                owner_account_id: AccountId(record.owner_account_id),
+                owner_account_email: AccountEmail::new(record.owner_account_email.clone()),
+                metadata_version: record.metadata_version.clone(),
+                metadata_digest: record.metadata_digest.into(),
+                initial_card: None,
+            })
+            .collect::<Vec<_>>();
+        let compiled = compile_tool_middleware_chains(
+            DeploymentRevision::try_from(deployment_revision).unwrap(),
+            &declarations,
+            &[],
+            &creation.registered_tool_middlewares,
+            &creation.universal_tool_middlewares,
+            &creation.environment_tool_middleware_bindings,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            creation.tool_compatibility_mode,
+        );
+        assert!(compiled.errors.is_empty(), "{:?}", compiled.errors);
+        assert_eq!(compiled.declaration_chains.len(), 2);
+        let expected_chains = compiled.declaration_chains;
+        assert_eq!(
+            expected_chains[&ToolName::try_from("first-declaration").unwrap()]
+                .effective_definition
+                .name(),
+            Some("presentation")
+        );
+        assert_eq!(
+            expected_chains[&ToolName::try_from("first-declaration").unwrap()]
+                .occurrences
+                .len(),
+            if deployment_revision >= 3 { 2 } else { 1 }
+        );
+        assert_eq!(
+            expected_chains[&ToolName::try_from("second-declaration").unwrap()]
+                .occurrences
+                .len(),
+            usize::from(deployment_revision >= 3)
+        );
+        creation.tool_declaration_middleware_chains = expected_chains.clone();
+        deps.full_deployment_repo
+            .deploy_current(creation, false)
+            .await
+            .unwrap()
+            .signal_new_events_available(&deps.test_registry_change_notifier());
+        let rows = deps
+            .full_deployment_repo
+            .list_deployment_registered_tools(env.environment_id, deployment_revision)
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].tool_definition, rows[1].tool_definition);
+        assert_eq!(rows[0].declaration_middlewares.value().len(), 1);
+        assert_eq!(
+            rows[0].declaration_middlewares.value()[0].source,
+            middleware_pin.source
+        );
+        assert_eq!(
+            rows[0].declaration_middlewares.value()[0].definition.name,
+            "declaration-middleware"
+        );
+        assert!(rows[1].declaration_middlewares.value().is_empty());
+        assert_ne!(rows[0].type_id, rows[1].type_id);
+        let revisions = rows
+            .iter()
+            .map(|row| row.declaration_revision_id)
+            .collect::<Vec<_>>();
+        if deployment_revision == 2 {
+            initial_revisions = revisions;
+        } else if deployment_revision == 3 {
+            assert_eq!(
+                revisions, initial_revisions,
+                "unrelated deployment changes must reuse declarations"
+            );
+        } else {
+            assert_eq!(revisions[0], initial_revisions[0] + deployment_revision - 3);
+            assert_eq!(revisions[1], initial_revisions[1]);
+        }
+        let state: golem_common::model::tool::ToolDeploymentState = deps
+            .full_deployment_repo
+            .get_tool_deployment_state(env.environment_id, deployment_revision)
+            .await
+            .unwrap()
+            .unwrap()
+            .try_into()
+            .unwrap();
+        assert_eq!(
+            state.registered_tools.len(),
+            2,
+            "declarations with no callers must persist"
+        );
+        assert!(state.tool_bindings.is_empty());
+        assert_eq!(state.tool_declaration_middleware_chains, expected_chains);
+        let distributed: golem_api_grpc::proto::golem::registry::ToolDeploymentState =
+            state.clone().into();
+        let received: golem_common::model::tool::ToolDeploymentState =
+            distributed.try_into().unwrap();
+        assert_eq!(received.registered_tools, state.registered_tools);
+        assert_eq!(received.tool_declaration_middleware_chains, expected_chains);
+        assert_eq!(
+            state.tool_middleware_configuration.environment_bindings
+                [&ToolName::try_from("first-declaration").unwrap()]
+                .config_keys_readable,
+            ConfigKeyScope::Keys(BTreeSet::from([CanonicalAgentConfigPath(vec![format!(
+                "deployment-{deployment_revision}"
+            )]),]))
+        );
+    }
+    let old = deps
+        .full_deployment_repo
+        .get_tool_declaration_revision(
+            env.environment_id,
+            "first-declaration",
+            initial_revisions[0],
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        old.configuration.value().binding.parameters.0,
+        serde_json::json!({"limit": 10})
+    );
+    assert_eq!(
+        old.configuration.value().tools,
+        BTreeSet::from([ToolName::try_from("nested-search").unwrap()])
+    );
+    deps.full_deployment_repo
+        .set_current_deployment_current(env.owner_account_id, env.environment_id, 2)
+        .await
+        .unwrap()
+        .signal_new_events_available(&deps.test_registry_change_notifier());
+    let current = deps
+        .full_deployment_repo
+        .get_currently_deployed_revision(env.environment_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(current.revision_id, 2);
+    let restored = deps
+        .full_deployment_repo
+        .list_deployment_registered_tools(env.environment_id, current.revision_id)
+        .await
+        .unwrap();
+    assert_eq!(
+        restored
+            .iter()
+            .map(|row| row.declaration_revision_id)
+            .collect::<Vec<_>>(),
+        initial_revisions
+    );
+    assert!(
+        deps.full_deployment_repo
+            .get_tool_declaration_revision(
+                env.environment_id,
+                "first-declaration",
+                initial_revisions[0] + 1
+            )
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    let allocations = deps
+        .full_deployment_repo
+        .list_environment_type_ids(env.environment_id)
+        .await
+        .unwrap();
+    let mut failed = type_id_deployment(deps, &env, 6, "failed-declaration").await;
+    failed.registered_agent_types.clear();
+    // The second insert fails after the first declaration and its mapping were inserted.
+    let mut invalid = failed.registered_tools[0].clone();
+    invalid.tool_name = "invalid-declaration".into();
+    invalid.owner_account_id = new_repo_uuid();
+    failed.registered_tools.push(invalid);
+    assert!(
+        deps.full_deployment_repo
+            .deploy_current(failed, false)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        deps.full_deployment_repo
+            .list_environment_type_ids(env.environment_id)
+            .await
+            .unwrap(),
+        allocations
+    );
+    assert!(
+        deps.full_deployment_repo
+            .list_deployment_registered_tools(env.environment_id, 6)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    for name in ["failed-declaration", "invalid-declaration"] {
+        assert!(
+            deps.full_deployment_repo
+                .get_tool_declaration_revision(env.environment_id, name, 0)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+    let revision_count: (i64,) = match &deps.test_db {
+        TestDb::Postgres(pool) => pool
+            .with_ro("test", "declaration_count")
+            .fetch_one_as(
+                sqlx::query_as(
+                    "SELECT COUNT(*) FROM tool_declaration_revisions WHERE environment_id = $1",
+                )
+                .bind(env.environment_id),
+            )
+            .await
+            .unwrap(),
+        TestDb::Sqlite(pool) => pool
+            .with_ro("test", "declaration_count")
+            .fetch_one_as(
+                sqlx::query_as(
+                    "SELECT COUNT(*) FROM tool_declaration_revisions WHERE environment_id = $1",
+                )
+                .bind(env.environment_id),
+            )
+            .await
+            .unwrap(),
+    };
+    assert_eq!(
+        revision_count.0, 4,
+        "failed transactions must not leave orphan revisions"
+    );
 }
 
 pub async fn test_environment_type_ids_survive_removal_and_readdition(deps: &Deps) {
@@ -17163,8 +17738,11 @@ pub async fn test_environment_type_ids_rollback_and_environment_isolation(deps: 
 
 pub async fn test_environment_discovered_tool_type_ids(deps: &Deps) {
     let env = setup_resolve_env(deps).await;
+    use golem_common::model::environment::EnvironmentIdentity;
+    use golem_mcp_import::tool::{Limits, ProjectedTool};
+    use golem_schema::schema::render::json_value::from_untrusted_json_value;
     use golem_service_base::model::auth::tool_invocation::{
-        ImportedToolInvocation, ToolTypeIdAllocation,
+        ImportedToolInvocation, ToolTypeIdAllocation, tool_invocation,
     };
     let registered = deps
         .full_deployment_repo
@@ -17172,7 +17750,7 @@ pub async fn test_environment_discovered_tool_type_ids(deps: &Deps) {
         .await
         .unwrap()
         .remove(0);
-    let component = deps
+    let component: golem_service_base::model::component::Component = deps
         .component_repo
         .get_by_id_and_revision(registered.component_id, registered.component_revision_id)
         .await
@@ -17181,14 +17759,37 @@ pub async fn test_environment_discovered_tool_type_ids(deps: &Deps) {
         .record
         .try_into_model()
         .unwrap();
+    let identity = EnvironmentIdentity::from(&component);
+    let definition = ProjectedTool::new(
+        &serde_json::json!({
+            "name": "discovered-a",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"path": {"type": "string"}},
+                "required": ["path"],
+                "additionalProperties": false
+            }
+        }),
+        "discovered-a",
+        Limits::default(),
+    )
+    .unwrap()
+    .definition;
+    let graph = definition.canonical_input_record_schema(0).unwrap();
+    let value = from_untrusted_json_value(
+        &graph,
+        &graph.root,
+        &serde_json::json!({"path": "/workspace/discovered"}),
+    )
+    .unwrap();
+    let input = TypedSchemaValue::new(graph, value);
+    let actual = tool_invocation(&definition, &[], &input).unwrap();
     let invocation = |name: &str| ImportedToolInvocation {
         environment_id: EnvironmentId(env.environment_id),
-        component_id: component.id,
-        component_revision: component.revision,
         tool_name: ToolName::try_from(name).unwrap(),
         command_path: Vec::new(),
         unique: golem_common::model::InvocationId(Uuid::new_v4()),
-        method_name: None,
+        input: input.clone(),
     };
     let epoch = deps
         .full_deployment_repo
@@ -17202,13 +17803,15 @@ pub async fn test_environment_discovered_tool_type_ids(deps: &Deps) {
     let (first, second, deployed) = tokio::join!(
         deps.full_deployment_repo.allocate_imported_tool_type_id(
             &first_request,
-            &component,
+            &identity,
+            &actual,
             &AuthCtx::System,
             epoch,
         ),
         deps.full_deployment_repo.allocate_imported_tool_type_id(
             &second_request,
-            &component,
+            &identity,
+            &actual,
             &AuthCtx::System,
             epoch,
         ),
@@ -17224,7 +17827,13 @@ pub async fn test_environment_discovered_tool_type_ids(deps: &Deps) {
             other => panic!("unexpected allocation outcome: {other:?}"),
         }
         deps.full_deployment_repo
-            .allocate_imported_tool_type_id(request, &component, &AuthCtx::System, epoch + 1)
+            .allocate_imported_tool_type_id(
+                request,
+                &identity,
+                &actual,
+                &AuthCtx::System,
+                epoch + 1,
+            )
             .await
             .unwrap();
     }
@@ -17262,7 +17871,8 @@ pub async fn test_environment_discovered_tool_type_ids(deps: &Deps) {
         deps.full_deployment_repo
             .allocate_imported_tool_type_id(
                 &invocation("stale-snapshot"),
-                &component,
+                &identity,
+                &actual,
                 &AuthCtx::System,
                 epoch,
             )
@@ -17293,7 +17903,13 @@ pub async fn test_environment_discovered_tool_type_ids(deps: &Deps) {
     );
     for request in [&shared_request, &first_request] {
         deps.full_deployment_repo
-            .allocate_imported_tool_type_id(request, &component, &AuthCtx::System, epoch + 1)
+            .allocate_imported_tool_type_id(
+                request,
+                &identity,
+                &actual,
+                &AuthCtx::System,
+                epoch + 1,
+            )
             .await
             .unwrap();
     }
@@ -17313,7 +17929,13 @@ pub async fn test_environment_discovered_tool_type_ids(deps: &Deps) {
         .unwrap()
         .signal_new_events_available(&deps.test_registry_change_notifier());
     deps.full_deployment_repo
-        .allocate_imported_tool_type_id(&shared_request, &component, &AuthCtx::System, epoch + 2)
+        .allocate_imported_tool_type_id(
+            &shared_request,
+            &identity,
+            &actual,
+            &AuthCtx::System,
+            epoch + 2,
+        )
         .await
         .unwrap();
     assert_eq!(
@@ -17507,7 +18129,7 @@ async fn setup_resolve_env(deps: &Deps) -> ResolveTestEnv {
         agent_tool_bindings: vec![],
         mcp_imports: vec![],
         registered_tool_middlewares: Vec::new(),
-        tool_middleware_chains: Vec::new(),
+        tool_declaration_middleware_chains: BTreeMap::new(),
         tool_middleware_releases: Vec::new(),
         universal_tool_middlewares: Vec::new(),
         tool_compatibility_mode: Default::default(),
@@ -17521,6 +18143,7 @@ async fn setup_resolve_env(deps: &Deps) -> ResolveTestEnv {
         created_resource_definitions: vec![],
         created_retry_policies: vec![],
         user_account_id: owner_account_id,
+        new_tool_initial_cards: Default::default(),
     };
 
     deps.full_deployment_repo
@@ -18926,7 +19549,7 @@ pub async fn missing_security_retains_active_route_barrier(deps: &Deps) {
             mcp_imports: vec![],
             tool_releases: vec![],
             registered_tool_middlewares: vec![],
-            tool_middleware_chains: vec![],
+            tool_declaration_middleware_chains: BTreeMap::new(),
             tool_middleware_releases: vec![],
             universal_tool_middlewares: vec![],
             tool_compatibility_mode: Default::default(),
@@ -18940,6 +19563,7 @@ pub async fn missing_security_retains_active_route_barrier(deps: &Deps) {
             created_resource_definitions: vec![],
             created_retry_policies: vec![],
             user_account_id: owner.revision.account_id,
+            new_tool_initial_cards: Default::default(),
         },
         false,
     )

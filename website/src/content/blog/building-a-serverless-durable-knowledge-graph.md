@@ -1,5 +1,6 @@
 ---
 title: "Building a Serverless, Durable Knowledge Graph & GraphRAG Platform with Golem Cloud and Effect"
+description: "Explore a knowledge graph built with Effect and Golem Cloud and see how its two representations support GraphRAG queries."
 date: "2026-10-02"
 author: "Peter Kotula"
 tags: ["Industry Articles"]

@@ -59,6 +59,7 @@ pub(all) struct CommandBodyDef {
   result : ResultSpecDef?
   errors : Array[ErrorCaseDef]
   annotations : @toolCommon.CommandAnnotations?
+  prompt_hint : String?
 }
 
 ///|
@@ -395,6 +396,7 @@ fn CommandBodyDef::to_command_body(
     },
     errors,
     annotations: self.annotations,
+    prompt_hint: self.prompt_hint,
   }
 }
 

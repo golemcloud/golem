@@ -16,7 +16,8 @@ use golem_common::model::mcp_deployment::{
     McpDeploymentToolOptions,
 };
 use golem_common::model::tool::{
-    RemoteToolDeployment, SecretKeyScope, ToolFilesystemAccess, ToolProvisionConfig,
+    RemoteToolDeployment, SecretKeyScope, ToolDeclarationConfig, ToolFilesystemAccess,
+    ToolProvisionConfig,
 };
 use golem_common::model::tool_middleware::ToolMiddlewareMergeMode;
 use golem_common::model::tool_release::{
@@ -155,6 +156,7 @@ fn static_config_readiness_validates_agent_values_and_missing_values() {
         );
         let context = DeploymentContext {
             environment: test_environment(),
+            executable_revisions: test_executable_revisions(&[&component]),
             components: BTreeMap::from([(component.component_name.clone(), component)]),
             http_api_deployments: BTreeMap::new(),
             mcp_deployments: BTreeMap::new(),
@@ -217,6 +219,7 @@ fn http_context(agents: Vec<AgentTypeSchema>) -> DeploymentContext {
     };
     DeploymentContext {
         environment,
+        executable_revisions: BTreeMap::new(),
         components: BTreeMap::new(),
         http_api_deployments: BTreeMap::from([(domain, deployment)]),
         mcp_deployments: BTreeMap::new(),
@@ -1109,6 +1112,9 @@ async fn router_index_preparation_reuses_upload_hash_and_pins_policy() {
         (AgentTypeName("other".into()), provision(other_file)),
     ]));
     context
+        .executable_revisions
+        .insert(component.id, component.revision);
+    context
         .components
         .insert(component.component_name.clone(), component.clone());
     let mut errors = vec![];
@@ -1158,6 +1164,9 @@ async fn router_index_preparation_reuses_upload_hash_and_pins_policy() {
         .get_mut(&component.component_name)
         .unwrap()
         .revision = ComponentRevision::try_from(99u64).unwrap();
+    context
+        .executable_revisions
+        .insert(component.id, ComponentRevision::try_from(99u64).unwrap());
     assert!(prepare_router_file_indexes(&context, &mut routes).is_err());
     let mut provisions = component.metadata.agent_type_provision_configs().clone();
     provisions
@@ -1166,6 +1175,9 @@ async fn router_index_preparation_reuses_upload_hash_and_pins_policy() {
         .files[0]
         .path = AgentFilePath::from_abs_str("/public/bad\\name").unwrap();
     component.metadata = component.metadata.with_provision_configs(provisions);
+    context
+        .executable_revisions
+        .insert(component.id, component.revision);
     context
         .components
         .insert(component.component_name.clone(), component);
@@ -1683,6 +1695,7 @@ fn http_mounts_compile_only_when_selected_for_deployment() {
         let name = agent.type_name.clone();
         let mut context = DeploymentContext {
             environment: environment.clone(),
+            executable_revisions: BTreeMap::new(),
             components: BTreeMap::new(),
             http_api_deployments: BTreeMap::new(),
             mcp_deployments: BTreeMap::new(),
@@ -1838,6 +1851,7 @@ fn executable_test_tool(root: &str, command: &str) -> Tool {
         body,
     };
     let body = CommandBody {
+        prompt_hint: None,
         positionals: Positionals::default(),
         options: Vec::new(),
         flags: Vec::new(),
@@ -1870,13 +1884,9 @@ fn native_tool_component(name: &str, tool_name: &str, definition: Tool) -> Compo
             ToolName::try_from(tool_name).unwrap(),
             ToolDeploymentMetadata {
                 definition,
-                provision: ToolProvisionConfig::default(),
-                environment_binding: None,
-                component_bindings: BTreeMap::from([(
-                    ComponentName(name.to_string()),
-                    ToolBindingInput::default(),
-                )]),
-                agent_bindings: BTreeMap::new(),
+                configuration: test_tool_configuration(ToolBindingInput::default()),
+                components: BTreeSet::from([ComponentName(name.to_string())]),
+                agents: BTreeSet::new(),
             },
         )]),
     )
@@ -1898,6 +1908,44 @@ fn mcp_deployment(
         tools,
         created_at: jiff::Timestamp::now(),
     }
+}
+
+fn test_executable_revisions(
+    components: &[&Component],
+) -> BTreeMap<ComponentId, ComponentRevision> {
+    components
+        .iter()
+        .map(|component| (component.id, component.revision))
+        .collect()
+}
+
+fn test_mcp_declaration_chains(
+    context: &DeploymentContext,
+    tools: &CompiledTools,
+) -> BTreeMap<ToolName, golem_common::model::tool_middleware::CompiledToolDeclarationMiddlewareChain>
+{
+    let compiled = golem_common::model::tool_middleware::compile::compile_tool_middleware_chains(
+        golem_common::model::deployment::DeploymentRevision::INITIAL,
+        &tools.registered_tools,
+        &tools.agent_tool_bindings,
+        &[],
+        &[],
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        &context
+            .components
+            .values()
+            .map(|component| (component.id, component.component_name.clone()))
+            .collect(),
+        &BTreeMap::new(),
+        context.environment.tool_compatibility_mode,
+    );
+    assert!(compiled.errors.is_empty(), "{:?}", compiled.errors);
+    assert_eq!(
+        compiled.declaration_chains.len(),
+        tools.registered_tools.len()
+    );
+    compiled.declaration_chains
 }
 
 fn test_tool_component(name: &str, tools: BTreeMap<ToolName, ToolDeploymentMetadata>) -> Component {
@@ -1932,8 +1980,8 @@ fn test_tool_component(name: &str, tools: BTreeMap<ToolName, ToolDeploymentMetad
 
 fn test_remote_tool(
     name: &str,
-    environment_binding: Option<ToolBindingInput>,
-    agent_bindings: BTreeMap<AgentTypeName, ToolBindingInput>,
+    binding: ToolBindingInput,
+    agents: BTreeSet<AgentTypeName>,
 ) -> (RemoteToolDeployment, Option<ResolvedGrantedToolRelease>) {
     let name = ToolName::try_from(name).unwrap();
     let owner_account_id = AccountId::new();
@@ -1970,13 +2018,16 @@ fn test_remote_tool(
         RemoteToolDeployment {
             name,
             release: ToolReleaseReference::ById(ToolReleaseById { release_id }),
-            provision: ToolProvisionConfig {
-                config: NormalizedJsonValue::new(json!({ "consumer": true })),
-                ..ToolProvisionConfig::default()
+            configuration: ToolDeclarationConfig {
+                tools: Default::default(),
+                provision: ToolProvisionConfig {
+                    config: NormalizedJsonValue::new(json!({ "consumer": true })),
+                    ..ToolProvisionConfig::default()
+                },
+                ..test_tool_configuration(binding)
             },
-            environment_binding,
-            component_bindings: BTreeMap::new(),
-            agent_bindings,
+            components: BTreeSet::new(),
+            agents,
         },
         Some(ResolvedGrantedToolRelease {
             release,
@@ -1989,33 +2040,25 @@ fn test_remote_tool(
     )
 }
 
-fn invalid_component_bindings() -> BTreeMap<ComponentName, ToolBindingInput> {
-    BTreeMap::from([
-        (
-            ComponentName("wrong-version".to_string()),
-            ToolBindingInput {
-                version: Some("2.0.0".to_string()),
-                ..ToolBindingInput::default()
-            },
-        ),
-        (
-            ComponentName("wrong-account".to_string()),
-            ToolBindingInput {
-                account: Some(AccountEmail::new("other@example.com")),
-                ..ToolBindingInput::default()
-            },
-        ),
-        (
-            ComponentName("nonobject-parameters".to_string()),
-            ToolBindingInput {
-                parameters: NormalizedJsonValue::new(json!(["not", "an", "object"])),
-                ..ToolBindingInput::default()
-            },
-        ),
-    ])
+fn test_tool_configuration(binding: ToolBindingInput) -> ToolDeclarationConfig {
+    ToolDeclarationConfig {
+        tools: Default::default(),
+        provision: ToolProvisionConfig::default(),
+        binding,
+        initial_permissions: Default::default(),
+    }
 }
 
-fn assert_component_binding_errors(errors: &[DeployValidationError]) {
+fn invalid_declaration_binding() -> ToolBindingInput {
+    ToolBindingInput {
+        version: Some("2.0.0".to_string()),
+        account: Some(AccountEmail::new("other@example.com")),
+        parameters: NormalizedJsonValue::new(json!(["not", "an", "object"])),
+        ..ToolBindingInput::default()
+    }
+}
+
+fn assert_declaration_binding_errors(errors: &[DeployValidationError]) {
     assert_eq!(errors.len(), 3);
     assert!(errors.iter().any(|error| matches!(
         error,
@@ -2093,6 +2136,7 @@ fn compile_test_mcp() -> (CompiledMcp, Vec<RegisteredAgentTypeSchema>) {
     };
     let context = DeploymentContext {
         environment,
+        executable_revisions: BTreeMap::new(),
         components: BTreeMap::new(),
         http_api_deployments: BTreeMap::new(),
         mcp_deployments: BTreeMap::from([(domain, mcp_deployment)]),
@@ -2111,7 +2155,7 @@ fn compile_test_mcp() -> (CompiledMcp, Vec<RegisteredAgentTypeSchema>) {
             registered_tools: Vec::new(),
             agent_tool_bindings: Vec::new(),
         },
-        &[],
+        &BTreeMap::new(),
         &mut errors,
     );
 
@@ -2156,6 +2200,7 @@ fn compile_mcp_rejects_a_domain_that_also_has_an_http_api_deployment() {
             ),
         ]),
         environment,
+        executable_revisions: BTreeMap::new(),
         components: BTreeMap::new(),
         registered_agent_types: HashMap::from([(agent_name, agent)]),
     };
@@ -2168,7 +2213,7 @@ fn compile_mcp_rejects_a_domain_that_also_has_an_http_api_deployment() {
             registered_tools: Vec::new(),
             agent_tool_bindings: Vec::new(),
         },
-        &[],
+        &BTreeMap::new(),
         &mut errors,
     );
 
@@ -2240,7 +2285,6 @@ fn routers_do_not_contribute_mcp_capabilities_or_security_schemes() {
         BTreeMap::from([(
             ToolName::try_from("tool").unwrap(),
             McpDeploymentToolOptions {
-                owner_component: component.component_name.clone(),
                 security_scheme: Some(tool_scheme.clone()),
                 include: None,
                 exclude: None,
@@ -2249,6 +2293,7 @@ fn routers_do_not_contribute_mcp_capabilities_or_security_schemes() {
     );
     let context = DeploymentContext {
         environment,
+        executable_revisions: test_executable_revisions(&[&component]),
         components: BTreeMap::from([(component.component_name.clone(), component)]),
         http_api_deployments: BTreeMap::new(),
         mcp_deployments: BTreeMap::from([
@@ -2274,7 +2319,7 @@ fn routers_do_not_contribute_mcp_capabilities_or_security_schemes() {
             ),
         ]),
         &tools,
-        &[],
+        &test_mcp_declaration_chains(&context, &tools),
         &mut errors,
     );
 
@@ -2306,23 +2351,34 @@ fn compile_mcp_mixes_agents_and_native_tools_and_persists_pinned_definition() {
         implemented_by: agent.implemented_by.clone(),
     };
     let definition = executable_test_tool("foo", "bar");
-    let component = native_tool_component("owner", "foo", definition.clone());
+    let component = test_tool_component(
+        "owner",
+        BTreeMap::from([(
+            ToolName::try_from("renamed").unwrap(),
+            ToolDeploymentMetadata {
+                definition: definition.clone(),
+                configuration: test_tool_configuration(ToolBindingInput::default()),
+                components: BTreeSet::new(),
+                agents: BTreeSet::new(),
+            },
+        )]),
+    );
     let deployment = mcp_deployment(
         environment.id,
         "mixed.example.com",
         BTreeMap::from([(agent_name.clone(), McpDeploymentAgentOptions::default())]),
         BTreeMap::from([(
-            ToolName::try_from("foo").unwrap(),
+            ToolName::try_from("renamed").unwrap(),
             McpDeploymentToolOptions {
-                owner_component: component.component_name.clone(),
                 security_scheme: None,
                 include: None,
                 exclude: None,
             },
         )]),
     );
-    let context = DeploymentContext {
+    let mut context = DeploymentContext {
         environment,
+        executable_revisions: test_executable_revisions(&[&component]),
         components: BTreeMap::from([(component.component_name.clone(), component.clone())]),
         http_api_deployments: BTreeMap::new(),
         mcp_deployments: BTreeMap::from([(deployment.domain.clone(), deployment)]),
@@ -2334,12 +2390,14 @@ fn compile_mcp_mixes_agents_and_native_tools_and_persists_pinned_definition() {
         &mut errors,
         &mut Vec::new(),
     );
+    assert!(tools.agent_tool_bindings.is_empty());
+    let chains = test_mcp_declaration_chains(&context, &tools);
     let compiled = context.compile_mcp_deployments(
         AccountId::new(),
         golem_common::model::deployment::DeploymentRevision::INITIAL,
         &HashMap::new(),
         &tools,
-        &[],
+        &chains,
         &mut errors,
     );
 
@@ -2347,8 +2405,8 @@ fn compile_mcp_mixes_agents_and_native_tools_and_persists_pinned_definition() {
     assert_eq!(compiled.len(), 1);
     assert_eq!(compiled[0].registered_agent_types.len(), 1);
     assert_eq!(compiled[0].tools.len(), 1);
-    assert_eq!(compiled[0].tools[0].mcp_name, "foo_bar");
-    assert_eq!(compiled[0].tools[0].owner_component_id, component.id);
+    assert_eq!(compiled[0].tools[0].mcp_name, "renamed_bar");
+    assert_eq!(compiled[0].tools[0].tool_name.as_str(), "renamed");
     assert_eq!(compiled[0].tools[0].definition, definition);
 
     let record = DeploymentCompiledMcpRecord::from_model(compiled.into_iter().next().unwrap());
@@ -2360,41 +2418,84 @@ fn compile_mcp_mixes_agents_and_native_tools_and_persists_pinned_definition() {
     .unwrap();
     assert_eq!(restored.registered_agent_types, vec![expected_agent]);
     assert_eq!(restored.tools.len(), 1);
-    assert_eq!(restored.tools[0].owner_component_id, component.id);
+    assert_eq!(restored.tools[0].mcp_name, "renamed_bar");
+    assert_eq!(restored.tools[0].tool_name.as_str(), "renamed");
     assert_eq!(restored.tools[0].definition, definition);
 
     let presented = executable_test_tool("foo", "wrapped");
-    let chain = golem_common::model::tool_middleware::CompiledToolMiddlewareChain {
+    let chain = golem_common::model::tool_middleware::CompiledToolDeclarationMiddlewareChain {
         deployment_revision: golem_common::model::deployment::DeploymentRevision::INITIAL,
-        owner: ToolBindingOwner::ComponentBaseline {
-            component_id: component.id,
-        },
-        tool_name: ToolName::try_from("foo").unwrap(),
+        tool_name: ToolName::try_from("renamed").unwrap(),
         effective_definition: presented.clone(),
         occurrences: Vec::new(),
     };
-    let other_owner = golem_common::model::tool_middleware::CompiledToolMiddlewareChain {
-        owner: ToolBindingOwner::ComponentBaseline {
-            component_id: ComponentId::new(),
-        },
-        effective_definition: executable_test_tool("foo", "wrong-owner"),
-        ..chain.clone()
-    };
+    let other_declaration =
+        golem_common::model::tool_middleware::CompiledToolDeclarationMiddlewareChain {
+            tool_name: ToolName::try_from("foo").unwrap(),
+            effective_definition: executable_test_tool("foo", "wrong-declaration"),
+            ..chain.clone()
+        };
     let compiled = context.compile_mcp_deployments(
         AccountId::new(),
         golem_common::model::deployment::DeploymentRevision::INITIAL,
         &HashMap::new(),
         &tools,
-        &[other_owner, chain],
+        &BTreeMap::from([
+            (other_declaration.tool_name.clone(), other_declaration),
+            (chain.tool_name.clone(), chain),
+        ]),
         &mut errors,
     );
     assert!(errors.is_empty(), "{errors:?}");
-    assert_eq!(compiled[0].tools[0].mcp_name, "foo_wrapped");
+    assert_eq!(compiled[0].tools[0].mcp_name, "renamed_wrapped");
     assert_eq!(compiled[0].tools[0].definition, presented);
+
+    let mut missing_chain_errors = Vec::new();
+    let compiled = context.compile_mcp_deployments(
+        AccountId::new(),
+        golem_common::model::deployment::DeploymentRevision::INITIAL,
+        &HashMap::new(),
+        &tools,
+        &BTreeMap::new(),
+        &mut missing_chain_errors,
+    );
+    assert!(compiled[0].tools.is_empty());
+    assert!(
+        missing_chain_errors.iter().any(|error| matches!(error,
+            DeployValidationError::McpDeploymentInvalidTool { tool_name, .. }
+                if tool_name.as_str() == "renamed"
+        )),
+        "{missing_chain_errors:?}"
+    );
+
+    let deployment = context.mcp_deployments.values_mut().next().unwrap();
+    let options = deployment
+        .tools
+        .remove(&ToolName::try_from("renamed").unwrap())
+        .unwrap();
+    deployment
+        .tools
+        .insert(ToolName::try_from("foo").unwrap(), options);
+    let compiled = context.compile_mcp_deployments(
+        AccountId::new(),
+        golem_common::model::deployment::DeploymentRevision::INITIAL,
+        &HashMap::new(),
+        &tools,
+        &chains,
+        &mut errors,
+    );
+    assert!(compiled[0].tools.is_empty());
+    assert!(
+        errors.iter().any(|error| matches!(error,
+            DeployValidationError::McpDeploymentInvalidTool { tool_name, error, .. }
+                if tool_name.as_str() == "foo" && error.contains("declaration is missing")
+        )),
+        "{errors:?}"
+    );
 }
 
 #[test]
-fn compile_mcp_rejects_empty_invalid_owner_binding_and_include_exclude() {
+fn compile_mcp_rejects_empty_missing_declaration_and_include_exclude_but_exports_unbound() {
     let environment = test_environment();
     let definition = executable_test_tool("foo", "bar");
     let unbound = test_tool_component(
@@ -2403,15 +2504,13 @@ fn compile_mcp_rejects_empty_invalid_owner_binding_and_include_exclude() {
             ToolName::try_from("foo").unwrap(),
             ToolDeploymentMetadata {
                 definition,
-                provision: ToolProvisionConfig::default(),
-                environment_binding: None,
-                component_bindings: BTreeMap::new(),
-                agent_bindings: BTreeMap::new(),
+                configuration: test_tool_configuration(ToolBindingInput::default()),
+                components: BTreeSet::new(),
+                agents: BTreeSet::new(),
             },
         )]),
     );
-    let options = |owner: &str, both: bool| McpDeploymentToolOptions {
-        owner_component: ComponentName(owner.to_string()),
+    let options = |both: bool| McpDeploymentToolOptions {
         security_scheme: None,
         include: both.then(|| vec!["bar".to_string()]),
         exclude: both.then(|| vec!["bar".to_string()]),
@@ -2425,31 +2524,26 @@ fn compile_mcp_rejects_empty_invalid_owner_binding_and_include_exclude() {
         ),
         mcp_deployment(
             environment.id,
-            "owner.example.com",
+            "missing.example.com",
             BTreeMap::new(),
-            BTreeMap::from([(
-                ToolName::try_from("foo").unwrap(),
-                options("missing", false),
-            )]),
+            BTreeMap::from([(ToolName::try_from("missing").unwrap(), options(false))]),
         ),
         mcp_deployment(
             environment.id,
-            "binding.example.com",
+            "unbound.example.com",
             BTreeMap::new(),
-            BTreeMap::from([(
-                ToolName::try_from("foo").unwrap(),
-                options("unbound", false),
-            )]),
+            BTreeMap::from([(ToolName::try_from("foo").unwrap(), options(false))]),
         ),
         mcp_deployment(
             environment.id,
             "filters.example.com",
             BTreeMap::new(),
-            BTreeMap::from([(ToolName::try_from("foo").unwrap(), options("unbound", true))]),
+            BTreeMap::from([(ToolName::try_from("foo").unwrap(), options(true))]),
         ),
     ];
     let context = DeploymentContext {
         environment,
+        executable_revisions: test_executable_revisions(&[&unbound]),
         components: BTreeMap::from([(unbound.component_name.clone(), unbound)]),
         http_api_deployments: BTreeMap::new(),
         mcp_deployments: deployments
@@ -2464,12 +2558,14 @@ fn compile_mcp_rejects_empty_invalid_owner_binding_and_include_exclude() {
         &mut errors,
         &mut Vec::new(),
     );
-    context.compile_mcp_deployments(
+    assert!(tools.agent_tool_bindings.is_empty());
+    assert!(errors.is_empty(), "{errors:?}");
+    let compiled = context.compile_mcp_deployments(
         AccountId::new(),
         golem_common::model::deployment::DeploymentRevision::INITIAL,
         &HashMap::new(),
         &tools,
-        &[],
+        &test_mcp_declaration_chains(&context, &tools),
         &mut errors,
     );
 
@@ -2478,11 +2574,14 @@ fn compile_mcp_rejects_empty_invalid_owner_binding_and_include_exclude() {
             .iter()
             .any(|e| matches!(e, DeployValidationError::McpDeploymentEmpty { .. }))
     );
-    for message in [
-        "owner component",
-        "effective component-baseline binding",
-        "mutually exclusive",
-    ] {
+    assert_eq!(compiled.len(), 1);
+    assert_eq!(
+        compiled[0].domain,
+        Domain("unbound.example.com".to_string())
+    );
+    assert_eq!(compiled[0].tools.len(), 1);
+    assert_eq!(compiled[0].tools[0].mcp_name, "foo_bar");
+    for message in ["declaration is missing", "mutually exclusive"] {
         assert!(errors.iter().any(|e| matches!(e, DeployValidationError::McpDeploymentInvalidTool { error, .. } if error.contains(message))), "missing {message}: {errors:?}");
     }
 }
@@ -2494,8 +2593,7 @@ fn compile_mcp_rejects_cross_tool_normalized_name_collision_and_auth_conflict() 
     let second = native_tool_component("second", "foo", executable_test_tool("foo", "bar-baz"));
     let scheme_a = SecuritySchemeName("scheme-a".to_string());
     let scheme_b = SecuritySchemeName("scheme-b".to_string());
-    let tool_options = |component: &Component, security_scheme| McpDeploymentToolOptions {
-        owner_component: component.component_name.clone(),
+    let tool_options = |security_scheme| McpDeploymentToolOptions {
         security_scheme,
         include: None,
         exclude: None,
@@ -2507,16 +2605,17 @@ fn compile_mcp_rejects_cross_tool_normalized_name_collision_and_auth_conflict() 
         BTreeMap::from([
             (
                 ToolName::try_from("foo-bar").unwrap(),
-                tool_options(&first, Some(scheme_a)),
+                tool_options(Some(scheme_a)),
             ),
             (
                 ToolName::try_from("foo").unwrap(),
-                tool_options(&second, Some(scheme_b)),
+                tool_options(Some(scheme_b)),
             ),
         ]),
     );
     let context = DeploymentContext {
         environment,
+        executable_revisions: test_executable_revisions(&[&first, &second]),
         components: BTreeMap::from([
             (first.component_name.clone(), first),
             (second.component_name.clone(), second),
@@ -2536,7 +2635,7 @@ fn compile_mcp_rejects_cross_tool_normalized_name_collision_and_auth_conflict() 
         golem_common::model::deployment::DeploymentRevision::INITIAL,
         &HashMap::new(),
         &tools,
-        &[],
+        &test_mcp_declaration_chains(&context, &tools),
         &mut errors,
     );
 
@@ -2557,8 +2656,7 @@ fn compile_mcp_names_the_alias_in_a_cross_tool_name_collision() {
     aliased.commands.nodes[1].aliases = vec!["bar-baz".to_string()];
     let first = native_tool_component("first", "foo", aliased);
     let second = native_tool_component("second", "foo-bar", executable_test_tool("foo-bar", "baz"));
-    let tool_options = |component: &Component| McpDeploymentToolOptions {
-        owner_component: component.component_name.clone(),
+    let tool_options = || McpDeploymentToolOptions {
         security_scheme: None,
         include: None,
         exclude: None,
@@ -2568,15 +2666,13 @@ fn compile_mcp_names_the_alias_in_a_cross_tool_name_collision() {
         "alias-collision.example.com",
         BTreeMap::new(),
         BTreeMap::from([
-            (ToolName::try_from("foo").unwrap(), tool_options(&first)),
-            (
-                ToolName::try_from("foo-bar").unwrap(),
-                tool_options(&second),
-            ),
+            (ToolName::try_from("foo").unwrap(), tool_options()),
+            (ToolName::try_from("foo-bar").unwrap(), tool_options()),
         ]),
     );
     let context = DeploymentContext {
         environment,
+        executable_revisions: test_executable_revisions(&[&first, &second]),
         components: BTreeMap::from([
             (first.component_name.clone(), first),
             (second.component_name.clone(), second),
@@ -2596,7 +2692,7 @@ fn compile_mcp_names_the_alias_in_a_cross_tool_name_collision() {
         golem_common::model::deployment::DeploymentRevision::INITIAL,
         &HashMap::new(),
         &tools,
-        &[],
+        &test_mcp_declaration_chains(&context, &tools),
         &mut errors,
     );
 
@@ -2618,8 +2714,7 @@ fn compile_mcp_names_the_owning_tool_of_a_root_alias_in_a_cross_tool_name_collis
     aliased.commands.nodes[0].aliases = vec!["search".to_string()];
     let first = native_tool_component("first", "grep", aliased);
     let second = native_tool_component("second", "search", executable_test_tool("search", "run"));
-    let tool_options = |component: &Component| McpDeploymentToolOptions {
-        owner_component: component.component_name.clone(),
+    let tool_options = || McpDeploymentToolOptions {
         security_scheme: None,
         include: None,
         exclude: None,
@@ -2629,12 +2724,13 @@ fn compile_mcp_names_the_owning_tool_of_a_root_alias_in_a_cross_tool_name_collis
         "root-alias-collision.example.com",
         BTreeMap::new(),
         BTreeMap::from([
-            (ToolName::try_from("grep").unwrap(), tool_options(&first)),
-            (ToolName::try_from("search").unwrap(), tool_options(&second)),
+            (ToolName::try_from("grep").unwrap(), tool_options()),
+            (ToolName::try_from("search").unwrap(), tool_options()),
         ]),
     );
     let context = DeploymentContext {
         environment,
+        executable_revisions: test_executable_revisions(&[&first, &second]),
         components: BTreeMap::from([
             (first.component_name.clone(), first),
             (second.component_name.clone(), second),
@@ -2654,7 +2750,7 @@ fn compile_mcp_names_the_owning_tool_of_a_root_alias_in_a_cross_tool_name_collis
         golem_common::model::deployment::DeploymentRevision::INITIAL,
         &HashMap::new(),
         &tools,
-        &[],
+        &test_mcp_declaration_chains(&context, &tools),
         &mut errors,
     );
 
@@ -2670,30 +2766,197 @@ fn compile_mcp_names_the_owning_tool_of_a_root_alias_in_a_cross_tool_name_collis
 }
 
 #[test]
+fn compile_tools_pins_executable_revision_without_reusing_old_declaration_metadata() {
+    use golem_common::model::tool_middleware::ToolMiddlewareDeploymentMetadata;
+    use golem_common::schema::tool::{ToolMiddleware, ToolMiddlewareScope};
+
+    let (agent_a_name, agent_a) = test_registered_agent_type("AgentA");
+    let (agent_b_name, agent_b) = test_registered_agent_type("AgentB");
+    let tool_name = ToolName::try_from("grep").unwrap();
+    let middleware_name = ToolMiddlewareName::try_from("audit").unwrap();
+    let old_consumer = test_tool_component("old-consumer", BTreeMap::new());
+    let current_consumer = test_tool_component("current-consumer", BTreeMap::new());
+    let mut provider = test_tool_component("tools", BTreeMap::new());
+    let executable_revision = provider.revision;
+    let metadata =
+        |root: &str, agent: &AgentTypeName, consumer: &Component| ToolDeploymentMetadata {
+            definition: test_tool("grep"),
+            configuration: test_tool_configuration(ToolBindingInput {
+                parameters: NormalizedJsonValue::new(json!({"root": root})),
+                ..ToolBindingInput::default()
+            }),
+            components: BTreeSet::from([consumer.component_name.clone()]),
+            agents: BTreeSet::from([agent.clone()]),
+        };
+    let middleware = |level: &str| ToolMiddlewareDeploymentMetadata {
+        definition: ToolMiddleware {
+            name: "audit".to_string(),
+            version: "1.0.0".to_string(),
+            aliases: Vec::new(),
+            doc: Doc::default(),
+            parameter_schema: SchemaGraph::empty(),
+            scope: ToolMiddlewareScope::Universal,
+        },
+        provision: ToolProvisionConfig {
+            config: NormalizedJsonValue::new(json!({"level": level})),
+            ..ToolProvisionConfig::default()
+        },
+    };
+    provider.metadata = ComponentMetadata::from_parts_with_tools_and_middlewares(
+        KnownExports {
+            tool_guest_interface: Some("golem:tool/guest@0.1.0".to_string()),
+            tool_middleware_guest_interface: Some(
+                "golem:tool/tool-middleware-guest@0.1.0".to_string(),
+            ),
+            ..KnownExports::default()
+        },
+        Vec::new(),
+        Vec::new(),
+        BTreeMap::new(),
+        BTreeMap::from([(
+            tool_name.clone(),
+            metadata("/old", &agent_a_name, &old_consumer),
+        )]),
+        BTreeMap::from([(middleware_name.clone(), middleware("info"))]),
+    );
+    let mut context = DeploymentContext {
+        environment: test_environment(),
+        executable_revisions: test_executable_revisions(&[
+            &provider,
+            &old_consumer,
+            &current_consumer,
+        ]),
+        components: BTreeMap::from([
+            (provider.component_name.clone(), provider.clone()),
+            (old_consumer.component_name.clone(), old_consumer.clone()),
+            (
+                current_consumer.component_name.clone(),
+                current_consumer.clone(),
+            ),
+        ]),
+        http_api_deployments: BTreeMap::new(),
+        mcp_deployments: BTreeMap::new(),
+        registered_agent_types: HashMap::from([
+            (agent_a_name.clone(), agent_a),
+            (agent_b_name.clone(), agent_b),
+        ]),
+    };
+    let mut errors = Vec::new();
+    let original = context.compile_tools(
+        golem_common::model::deployment::DeploymentRevision::INITIAL,
+        &mut errors,
+        &mut Vec::new(),
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(original.registered_tools.len(), 1);
+
+    let mut current_metadata = metadata("/current", &agent_b_name, &current_consumer);
+    current_metadata.configuration.provision.config =
+        NormalizedJsonValue::new(json!({"updated": true}));
+    provider.revision = ComponentRevision::try_from(7u64).unwrap();
+    provider.metadata = provider
+        .metadata
+        .with_tools(BTreeMap::from([(
+            tool_name.clone(),
+            current_metadata.clone(),
+        )]))
+        .with_tool_middlewares(BTreeMap::from([(middleware_name, middleware("debug"))]));
+    context
+        .components
+        .insert(provider.component_name.clone(), provider.clone());
+    assert_ne!(provider.revision, executable_revision);
+    assert_eq!(
+        context.executable_revisions[&provider.id],
+        executable_revision
+    );
+
+    let compiled = context.compile_tools(
+        golem_common::model::deployment::DeploymentRevision::INITIAL,
+        &mut errors,
+        &mut Vec::new(),
+    );
+    let middlewares = context.collect_tool_middleware_registrations(
+        golem_common::model::deployment::DeploymentRevision::INITIAL,
+        &[],
+        &mut errors,
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(compiled.registered_tools.len(), 1);
+    let registration = &compiled.registered_tools[0];
+    assert_eq!(registration.source, original.registered_tools[0].source);
+    assert_eq!(
+        registration.source,
+        ToolSource::Component {
+            component_id: provider.id,
+            component_revision: executable_revision,
+            component_name: provider.component_name.clone(),
+        }
+    );
+    assert_eq!(registration.configuration, current_metadata.configuration);
+    assert_ne!(
+        registration.configuration,
+        original.registered_tools[0].configuration
+    );
+    assert_eq!(compiled.agent_tool_bindings.len(), 2);
+    let owners = compiled
+        .agent_tool_bindings
+        .iter()
+        .map(|binding| {
+            assert_eq!(binding.source, registration.source);
+            assert_eq!(
+                binding.parameters,
+                current_metadata.configuration.binding.parameters
+            );
+            assert_eq!(binding.tool_name, tool_name);
+            binding.owner.clone()
+        })
+        .collect::<Vec<_>>();
+    assert!(owners.contains(&ToolBindingOwner::AgentType {
+        agent_type_name: agent_b_name
+    }));
+    assert!(owners.contains(&ToolBindingOwner::ComponentBaseline {
+        component_id: current_consumer.id
+    }));
+    assert!(!owners.contains(&ToolBindingOwner::AgentType {
+        agent_type_name: agent_a_name
+    }));
+    assert!(!owners.contains(&ToolBindingOwner::ComponentBaseline {
+        component_id: old_consumer.id
+    }));
+    assert_eq!(middlewares.len(), 1);
+    assert_eq!(
+        middlewares[0].source,
+        ToolMiddlewareSource::Component {
+            component_id: provider.id,
+            component_revision: executable_revision,
+            component_name: provider.component_name,
+        }
+    );
+    assert_eq!(middlewares[0].provision, middleware("debug").provision);
+}
+
+#[test]
 fn compile_tools_registers_unbound_tool_without_agent_bindings() {
     let tool_name = ToolName::try_from("grep").unwrap();
-    let component_bindings = BTreeMap::from([(
-        ComponentName("consumer".to_string()),
-        ToolBindingInput {
-            parameters: NormalizedJsonValue::new(json!({ "scope": "component" })),
-            ..ToolBindingInput::default()
-        },
-    )]);
+    let configuration = test_tool_configuration(ToolBindingInput {
+        parameters: NormalizedJsonValue::new(json!({ "scope": "declaration" })),
+        ..ToolBindingInput::default()
+    });
     let component = test_tool_component(
         "tools",
         BTreeMap::from([(
             tool_name.clone(),
             ToolDeploymentMetadata {
                 definition: test_tool(tool_name.as_str()),
-                provision: ToolProvisionConfig::default(),
-                environment_binding: None,
-                component_bindings: component_bindings.clone(),
-                agent_bindings: BTreeMap::new(),
+                configuration: configuration.clone(),
+                components: BTreeSet::new(),
+                agents: BTreeSet::new(),
             },
         )]),
     );
     let context = DeploymentContext {
         environment: test_environment(),
+        executable_revisions: test_executable_revisions(&[&component]),
         components: BTreeMap::from([(component.component_name.clone(), component)]),
         http_api_deployments: BTreeMap::new(),
         mcp_deployments: BTreeMap::new(),
@@ -2712,10 +2975,7 @@ fn compile_tools_registers_unbound_tool_without_agent_bindings() {
     assert!(warnings.is_empty());
     assert_eq!(compiled.registered_tools.len(), 1);
     assert_eq!(compiled.registered_tools[0].definition.name(), Some("grep"));
-    assert_eq!(
-        compiled.registered_tools[0].component_bindings,
-        component_bindings
-    );
+    assert_eq!(compiled.registered_tools[0].configuration, configuration);
     assert!(compiled.agent_tool_bindings.is_empty());
 }
 
@@ -2734,17 +2994,17 @@ fn compile_tools_rejects_uuid_names_for_every_source() {
                     tool_name.clone(),
                     ToolDeploymentMetadata {
                         definition: test_tool(name),
-                        provision: ToolProvisionConfig::default(),
-                        environment_binding: None,
-                        component_bindings: BTreeMap::new(),
-                        agent_bindings: BTreeMap::new(),
+                        configuration: test_tool_configuration(ToolBindingInput::default()),
+                        components: BTreeSet::new(),
+                        agents: BTreeSet::new(),
                     },
                 )]),
             );
             let remote_tools = if source == "component" {
                 Vec::new()
             } else {
-                let mut remote = test_remote_tool(name, None, BTreeMap::new());
+                let mut remote =
+                    test_remote_tool(name, ToolBindingInput::default(), BTreeSet::new());
                 if source == "host" {
                     remote.1.as_mut().unwrap().release.source = ToolSource::Host {
                         host_tool_id: golem_common::model::tool::HostToolId::try_from(
@@ -2758,6 +3018,11 @@ fn compile_tools_rejects_uuid_names_for_every_source() {
             };
             let context = DeploymentContext {
                 environment: test_environment(),
+                executable_revisions: if source == "component" {
+                    test_executable_revisions(&[&component])
+                } else {
+                    BTreeMap::new()
+                },
                 components: if source == "component" {
                     BTreeMap::from([(component.component_name.clone(), component)])
                 } else {
@@ -2791,7 +3056,7 @@ fn compile_tools_rejects_uuid_names_for_every_source() {
 }
 
 #[test]
-fn compile_tools_validates_local_component_bindings_without_agent_bindings() {
+fn compile_tools_validates_unreachable_local_declaration() {
     let tool_name = ToolName::try_from("grep").unwrap();
     let component = test_tool_component(
         "tools",
@@ -2799,15 +3064,15 @@ fn compile_tools_validates_local_component_bindings_without_agent_bindings() {
             tool_name.clone(),
             ToolDeploymentMetadata {
                 definition: test_tool(tool_name.as_str()),
-                provision: ToolProvisionConfig::default(),
-                environment_binding: None,
-                component_bindings: invalid_component_bindings(),
-                agent_bindings: BTreeMap::new(),
+                configuration: test_tool_configuration(invalid_declaration_binding()),
+                components: BTreeSet::new(),
+                agents: BTreeSet::new(),
             },
         )]),
     );
     let context = DeploymentContext {
         environment: test_environment(),
+        executable_revisions: test_executable_revisions(&[&component]),
         components: BTreeMap::from([(component.component_name.clone(), component)]),
         http_api_deployments: BTreeMap::new(),
         mcp_deployments: BTreeMap::new(),
@@ -2821,9 +3086,8 @@ fn compile_tools_validates_local_component_bindings_without_agent_bindings() {
         &mut Vec::new(),
     );
 
-    assert_component_binding_errors(&errors);
-    assert_eq!(compiled.registered_tools.len(), 1);
-    assert!(compiled.registered_tools[0].component_bindings.is_empty());
+    assert_declaration_binding_errors(&errors);
+    assert!(compiled.registered_tools.is_empty());
     assert!(compiled.agent_tool_bindings.is_empty());
 }
 
@@ -2833,28 +3097,21 @@ fn compile_tools_registers_remote_source_with_consumer_provision_and_bindings() 
     let (agent_b_name, agent_b) = test_registered_agent_type("AgentB");
     let mut remote = test_remote_tool(
         "grep",
-        Some(ToolBindingInput {
-            parameters: NormalizedJsonValue::new(json!({ "scope": "environment" })),
-            ..ToolBindingInput::default()
-        }),
-        BTreeMap::from([(
-            agent_a_name.clone(),
-            ToolBindingInput {
-                parameters: NormalizedJsonValue::new(json!({ "scope": "agent" })),
-                ..ToolBindingInput::default()
-            },
-        )]),
-    );
-    let baseline_component = test_tool_component("baseline", BTreeMap::new());
-    remote.0.component_bindings.insert(
-        baseline_component.component_name.clone(),
         ToolBindingInput {
-            parameters: NormalizedJsonValue::new(json!({ "scope": "component" })),
+            parameters: NormalizedJsonValue::new(json!({ "scope": "declaration" })),
             ..ToolBindingInput::default()
         },
+        BTreeSet::from([agent_a_name.clone(), agent_b_name.clone()]),
     );
+    let baseline_component = test_tool_component("baseline", BTreeMap::new());
+    remote
+        .0
+        .components
+        .insert(baseline_component.component_name.clone());
+    remote.0.name = ToolName::try_from("search").unwrap();
     let context = DeploymentContext {
         environment: test_environment(),
+        executable_revisions: test_executable_revisions(&[&baseline_component]),
         components: BTreeMap::from([(
             baseline_component.component_name.clone(),
             baseline_component.clone(),
@@ -2885,7 +3142,9 @@ fn compile_tools_registers_remote_source_with_consumer_provision_and_bindings() 
         Some(remote.1.as_ref().unwrap().release.id)
     );
     assert_eq!(registered.source, remote.1.as_ref().unwrap().release.source);
-    assert_eq!(registered.provision, remote.0.provision);
+    assert_eq!(registered.configuration, remote.0.configuration);
+    assert_eq!(registered.name, remote.0.name);
+    assert_eq!(registered.definition.name(), Some("grep"));
     assert_eq!(
         registered.owner_account_email.as_str(),
         "publisher@example.com"
@@ -2898,11 +3157,11 @@ fn compile_tools_registers_remote_source_with_consumer_provision_and_bindings() 
             ToolBindingOwner::AgentType { agent_type_name } => {
                 Some((agent_type_name.clone(), binding.parameters.0.clone()))
             }
-            ToolBindingOwner::ComponentBaseline { .. } => None,
+            ToolBindingOwner::ComponentBaseline { .. } | ToolBindingOwner::Declaration => None,
         })
         .collect::<BTreeMap<_, _>>();
-    assert_eq!(bindings[&agent_a_name], json!({ "scope": "agent" }));
-    assert_eq!(bindings[&agent_b_name], json!({ "scope": "environment" }));
+    assert_eq!(bindings[&agent_a_name], json!({ "scope": "declaration" }));
+    assert_eq!(bindings[&agent_b_name], bindings[&agent_a_name]);
     let baseline = compiled
         .agent_tool_bindings
         .iter()
@@ -2913,9 +3172,15 @@ fn compile_tools_registers_remote_source_with_consumer_provision_and_bindings() 
                 }
         })
         .unwrap();
-    assert_eq!(baseline.parameters.0, json!({ "scope": "component" }));
+    assert_eq!(baseline.parameters.0, bindings[&agent_a_name]);
+    assert!(
+        compiled
+            .agent_tool_bindings
+            .iter()
+            .all(|binding| binding.tool_name == remote.0.name)
+    );
 
-    let unbound = test_remote_tool("git", None, BTreeMap::new());
+    let unbound = test_remote_tool("git", ToolBindingInput::default(), BTreeSet::new());
     let compiled = context.compile_tools_with_remote(
         golem_common::model::deployment::DeploymentRevision::INITIAL,
         &[unbound],
@@ -2931,13 +3196,18 @@ fn compile_tools_marks_only_the_builtin_bash_release_as_the_shell() {
     let (agent_name, agent) = test_registered_agent_type("AgentA");
     let context = DeploymentContext {
         environment: test_environment(),
+        executable_revisions: BTreeMap::new(),
         components: BTreeMap::new(),
         http_api_deployments: BTreeMap::new(),
         mcp_deployments: BTreeMap::new(),
-        registered_agent_types: HashMap::from([(agent_name, agent)]),
+        registered_agent_types: HashMap::from([(agent_name.clone(), agent)]),
     };
     let release = |name: &str, origin: ToolReleaseOrigin| {
-        let mut remote = test_remote_tool(name, Some(ToolBindingInput::default()), BTreeMap::new());
+        let mut remote = test_remote_tool(
+            name,
+            ToolBindingInput::default(),
+            BTreeSet::from([agent_name.clone()]),
+        );
         let resolved = remote.1.as_mut().unwrap();
         resolved.release.origin = origin;
         if origin == ToolReleaseOrigin::ProtectedSystem {
@@ -2972,11 +3242,11 @@ fn compile_tools_marks_only_the_builtin_bash_release_as_the_shell() {
 }
 
 #[test]
-fn compile_tools_validates_remote_component_bindings_without_agent_bindings() {
-    let mut remote = test_remote_tool("grep", None, BTreeMap::new());
-    remote.0.component_bindings = invalid_component_bindings();
+fn compile_tools_validates_unreachable_remote_declaration() {
+    let remote = test_remote_tool("grep", invalid_declaration_binding(), BTreeSet::new());
     let context = DeploymentContext {
         environment: test_environment(),
+        executable_revisions: BTreeMap::new(),
         components: BTreeMap::new(),
         http_api_deployments: BTreeMap::new(),
         mcp_deployments: BTreeMap::new(),
@@ -2991,10 +3261,77 @@ fn compile_tools_validates_remote_component_bindings_without_agent_bindings() {
         &mut Vec::new(),
     );
 
-    assert_component_binding_errors(&errors);
-    assert_eq!(compiled.registered_tools.len(), 1);
-    assert!(compiled.registered_tools[0].component_bindings.is_empty());
+    assert_declaration_binding_errors(&errors);
+    assert!(compiled.registered_tools.is_empty());
     assert!(compiled.agent_tool_bindings.is_empty());
+}
+
+#[test]
+fn compile_tools_checks_original_release_integrity_for_aliases() {
+    let mut original = test_remote_tool("grep", ToolBindingInput::default(), BTreeSet::new());
+    original.0.name = ToolName::try_from("search").unwrap();
+    let context = DeploymentContext {
+        environment: test_environment(),
+        executable_revisions: BTreeMap::new(),
+        components: BTreeMap::new(),
+        http_api_deployments: BTreeMap::new(),
+        mcp_deployments: BTreeMap::new(),
+        registered_agent_types: HashMap::new(),
+    };
+    for corruption in ["none", "name", "version", "metadata-version", "digest"] {
+        let mut remote = original.clone();
+        let release = &mut remote.1.as_mut().unwrap().release;
+        match corruption {
+            "none" => {}
+            "name" => release.name = ToolName::try_from("git").unwrap(),
+            "version" => release.version = "2.0.0".to_string(),
+            "metadata-version" => release.metadata_version = "unsupported".to_string(),
+            "digest" => release.metadata_digest = diff::Hash::empty(),
+            _ => unreachable!(),
+        }
+        let mut errors = Vec::new();
+        let compiled = context.compile_tools_with_remote(
+            golem_common::model::deployment::DeploymentRevision::INITIAL,
+            &[remote],
+            &mut errors,
+            &mut Vec::new(),
+        );
+        if corruption == "none" {
+            assert!(errors.is_empty(), "{errors:?}");
+            assert_eq!(compiled.registered_tools.len(), 1);
+            let registration = &compiled.registered_tools[0];
+            let release = &original.1.as_ref().unwrap().release;
+            assert_eq!(registration.name, original.0.name);
+            assert_eq!(registration.definition, release.definition);
+            assert_eq!(registration.metadata_digest, release.metadata_digest);
+            assert_eq!(registration.source, release.source);
+            assert!(compiled.agent_tool_bindings.is_empty());
+        } else {
+            assert!(compiled.registered_tools.is_empty(), "{corruption}");
+            assert!(
+                errors.iter().any(|error| match corruption {
+                    "name" => matches!(
+                        error,
+                        DeployValidationError::RemoteToolDefinitionNameMismatch { .. }
+                    ),
+                    "version" => matches!(
+                        error,
+                        DeployValidationError::RemoteToolVersionMismatch { .. }
+                    ),
+                    "metadata-version" => matches!(
+                        error,
+                        DeployValidationError::RemoteToolUnsupportedMetadataVersion { .. }
+                    ),
+                    "digest" => matches!(
+                        error,
+                        DeployValidationError::RemoteToolMetadataDigestMismatch { .. }
+                    ),
+                    _ => false,
+                }),
+                "{corruption}: {errors:?}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -3065,18 +3402,16 @@ fn compile_tools_enforces_filesystem_requirements_for_every_source_and_owner() {
                     filesystem_access: access,
                     ..ToolBindingInput::default()
                 };
-                let (agent_bindings, component_bindings) = match owner {
-                    Owner::Agent => (
-                        BTreeMap::from([(agent_name.clone(), binding)]),
-                        BTreeMap::new(),
-                    ),
+                let (agents, components) = match owner {
+                    Owner::Agent => (BTreeSet::from([agent_name.clone()]), BTreeSet::new()),
                     Owner::ComponentBaseline => (
-                        BTreeMap::new(),
-                        BTreeMap::from([(consumer.component_name.clone(), binding)]),
+                        BTreeSet::new(),
+                        BTreeSet::from([consumer.component_name.clone()]),
                     ),
                 };
                 let context = DeploymentContext {
                     environment: test_environment(),
+                    executable_revisions: test_executable_revisions(&[&consumer]),
                     components: BTreeMap::from([(consumer.component_name.clone(), consumer)]),
                     http_api_deployments: BTreeMap::new(),
                     mcp_deployments: BTreeMap::new(),
@@ -3095,17 +3430,23 @@ fn compile_tools_enforces_filesystem_requirements_for_every_source_and_owner() {
                                 tool_name,
                                 ToolDeploymentMetadata {
                                     definition,
-                                    provision: ToolProvisionConfig {
-                                        files: with_files.then(file).into_iter().collect(),
-                                        ..ToolProvisionConfig::default()
+                                    configuration: ToolDeclarationConfig {
+                                        tools: Default::default(),
+                                        provision: ToolProvisionConfig {
+                                            files: with_files.then(file).into_iter().collect(),
+                                            ..ToolProvisionConfig::default()
+                                        },
+                                        ..test_tool_configuration(binding)
                                     },
-                                    environment_binding: None,
-                                    component_bindings,
-                                    agent_bindings,
+                                    components,
+                                    agents,
                                 },
                             )]),
                         );
                         let mut context = context;
+                        context
+                            .executable_revisions
+                            .insert(provider.id, provider.revision);
                         context
                             .components
                             .insert(provider.component_name.clone(), provider);
@@ -3116,9 +3457,10 @@ fn compile_tools_enforces_filesystem_requirements_for_every_source_and_owner() {
                         );
                     }
                     Source::Remote => {
-                        let mut remote = test_remote_tool("grep", None, agent_bindings);
-                        remote.0.component_bindings = component_bindings;
-                        remote.0.provision.files = with_files.then(file).into_iter().collect();
+                        let mut remote = test_remote_tool("grep", binding, agents);
+                        remote.0.components = components;
+                        remote.0.configuration.provision.files =
+                            with_files.then(file).into_iter().collect();
                         let release = &mut remote.1.as_mut().unwrap().release;
                         release.definition.requires_filesystem = requires_filesystem;
                         release.metadata_digest =
@@ -3156,31 +3498,27 @@ fn compile_tools_enforces_filesystem_requirements_for_every_source_and_owner() {
 }
 
 #[test]
-fn zero_agent_remote_component_binding_hash_uses_effective_binding_and_matches_cli() {
+fn zero_agent_remote_declaration_hash_uses_shared_configuration_and_matches_cli() {
     let component = test_tool_component("consumer", BTreeMap::new());
     let context = DeploymentContext {
         environment: test_environment(),
+        executable_revisions: test_executable_revisions(&[&component]),
         components: BTreeMap::from([(component.component_name.clone(), component.clone())]),
         http_api_deployments: BTreeMap::new(),
         mcp_deployments: BTreeMap::new(),
         registered_agent_types: HashMap::new(),
     };
-    let hash = |parameters, readable| {
-        let environment_binding = ToolBindingInput {
+    let source = test_remote_tool("grep", ToolBindingInput::default(), BTreeSet::new());
+    let hash = |parameters, readable: SecretKeyScope| {
+        let binding = ToolBindingInput {
             parameters: NormalizedJsonValue::new(parameters),
+            secret_keys_revealable: readable.clone(),
             secret_keys_readable: readable,
             ..ToolBindingInput::default()
         };
-        let component_binding = ToolBindingInput {
-            parameters: NormalizedJsonValue::new(json!({ "component": true })),
-            ..ToolBindingInput::default()
-        };
-        let mut remote =
-            test_remote_tool("grep", Some(environment_binding.clone()), BTreeMap::new());
-        remote
-            .0
-            .component_bindings
-            .insert(component.component_name.clone(), component_binding.clone());
+        let mut remote = source.clone();
+        remote.0.configuration.binding = binding.clone();
+        remote.0.components.insert(component.component_name.clone());
         let mut errors = Vec::new();
         let compiled = context.compile_tools_with_remote(
             golem_common::model::deployment::DeploymentRevision::INITIAL,
@@ -3200,20 +3538,13 @@ fn zero_agent_remote_component_binding_hash_uses_effective_binding_and_matches_c
                 &[],
                 &[],
                 Default::default(),
-                &BTreeMap::from([(
-                    ToolName::try_from("grep").unwrap(),
-                    environment_binding.clone(),
-                )]),
+                &BTreeMap::from([(ToolName::try_from("grep").unwrap(), binding.clone())]),
                 &BTreeMap::new(),
                 &BTreeMap::new(),
                 &BTreeMap::new(),
             )
             .unwrap();
         let release = &remote.1.as_ref().unwrap().release;
-        let effective =
-            diff::effective_tool_binding(Some(&environment_binding), Some(&component_binding))
-                .unwrap()
-                .0;
         let cli_hash = diff::Deployment {
             components: BTreeMap::from([(
                 component.component_name.0.clone(),
@@ -3222,6 +3553,7 @@ fn zero_agent_remote_component_binding_hash_uses_effective_binding_and_matches_c
             remote_tools: BTreeMap::from([(
                 "grep".to_string(),
                 diff::RemoteToolDeployment {
+                    tool: release.name.clone(),
                     release_id: release.id,
                     version: release.version.clone(),
                     source_digest: golem_common::model::tool_release::tool_source_digest(
@@ -3231,18 +3563,11 @@ fn zero_agent_remote_component_binding_hash_uses_effective_binding_and_matches_c
                     owner_account_email: remote.1.as_ref().unwrap().owner.email.clone(),
                     metadata_version: release.metadata_version.clone(),
                     metadata_digest: release.metadata_digest,
-                    provision: (&remote.0.provision).into(),
-                    component_bindings: BTreeMap::from([(
-                        component.component_name.0.clone(),
-                        effective,
-                    )]),
-                    bindings: BTreeMap::new(),
-                    environment_middleware_binding: Some((&environment_binding).into()),
-                    component_middleware_bindings: BTreeMap::from([(
-                        component.component_name.0.clone(),
-                        (&component_binding).into(),
-                    )]),
-                    agent_middleware_bindings: BTreeMap::new(),
+                    provision: (&remote.0.configuration.provision).into(),
+                    initial_permissions: remote.0.configuration.initial_permissions.clone(),
+                    binding,
+                    components: remote.0.components.clone(),
+                    agents: BTreeSet::new(),
                 }
                 .into(),
             )]),
@@ -3277,26 +3602,28 @@ fn compile_tools_accumulates_remote_collisions_and_unavailable_references() {
             grep.clone(),
             ToolDeploymentMetadata {
                 definition: test_tool(grep.as_str()),
-                provision: ToolProvisionConfig::default(),
-                environment_binding: None,
-                component_bindings: BTreeMap::new(),
-                agent_bindings: BTreeMap::new(),
+                configuration: test_tool_configuration(ToolBindingInput::default()),
+                components: BTreeSet::new(),
+                agents: BTreeSet::new(),
             },
         )]),
     );
-    let mut unavailable_a = test_remote_tool("missing-a", None, BTreeMap::new());
+    let mut unavailable_a =
+        test_remote_tool("missing-a", ToolBindingInput::default(), BTreeSet::new());
     unavailable_a.1 = None;
-    let mut unavailable_b = test_remote_tool("missing-b", None, BTreeMap::new());
+    let mut unavailable_b =
+        test_remote_tool("missing-b", ToolBindingInput::default(), BTreeSet::new());
     unavailable_b.1 = None;
     let remote_tools = vec![
-        test_remote_tool("grep", None, BTreeMap::new()),
-        test_remote_tool("git", None, BTreeMap::new()),
-        test_remote_tool("git", None, BTreeMap::new()),
+        test_remote_tool("grep", ToolBindingInput::default(), BTreeSet::new()),
+        test_remote_tool("git", ToolBindingInput::default(), BTreeSet::new()),
+        test_remote_tool("git", ToolBindingInput::default(), BTreeSet::new()),
         unavailable_a,
         unavailable_b,
     ];
     let context = DeploymentContext {
         environment: test_environment(),
+        executable_revisions: test_executable_revisions(&[&local]),
         components: BTreeMap::from([(local.component_name.clone(), local)]),
         http_api_deployments: BTreeMap::new(),
         mcp_deployments: BTreeMap::new(),
@@ -3329,7 +3656,7 @@ fn compile_tools_accumulates_remote_collisions_and_unavailable_references() {
 }
 
 #[test]
-fn compile_tools_inherits_environment_tools_and_adds_agent_tools() {
+fn compile_tools_projects_only_explicit_reachability() {
     let grep = ToolName::try_from("grep").unwrap();
     let git = ToolName::try_from("git").unwrap();
     let (agent_a_name, agent_a) = test_registered_agent_type("AgentA");
@@ -3341,35 +3668,31 @@ fn compile_tools_inherits_environment_tools_and_adds_agent_tools() {
                 grep.clone(),
                 ToolDeploymentMetadata {
                     definition: test_tool(grep.as_str()),
-                    provision: ToolProvisionConfig::default(),
-                    environment_binding: Some(ToolBindingInput::default()),
-                    component_bindings: BTreeMap::new(),
-                    agent_bindings: BTreeMap::new(),
+                    configuration: test_tool_configuration(ToolBindingInput::default()),
+                    components: BTreeSet::new(),
+                    agents: BTreeSet::from([agent_a_name.clone()]),
                 },
             ),
             (
                 git.clone(),
                 ToolDeploymentMetadata {
                     definition: test_tool(git.as_str()),
-                    provision: ToolProvisionConfig::default(),
-                    environment_binding: None,
-                    component_bindings: BTreeMap::new(),
-                    agent_bindings: BTreeMap::from([(
-                        agent_a_name.clone(),
-                        ToolBindingInput::default(),
-                    )]),
+                    configuration: test_tool_configuration(ToolBindingInput::default()),
+                    components: BTreeSet::new(),
+                    agents: BTreeSet::from([agent_a_name.clone()]),
                 },
             ),
         ]),
     );
     let context = DeploymentContext {
         environment: test_environment(),
+        executable_revisions: test_executable_revisions(&[&component]),
         components: BTreeMap::from([(component.component_name.clone(), component)]),
         http_api_deployments: BTreeMap::new(),
         mcp_deployments: BTreeMap::new(),
         registered_agent_types: HashMap::from([
             (agent_a_name.clone(), agent_a),
-            (agent_b_name.clone(), agent_b),
+            (agent_b_name, agent_b),
         ]),
     };
     let mut errors = Vec::new();
@@ -3387,7 +3710,7 @@ fn compile_tools_inherits_environment_tools_and_adds_agent_tools() {
             ToolBindingOwner::AgentType { agent_type_name } => {
                 Some((agent_type_name.clone(), binding.tool_name.clone()))
             }
-            ToolBindingOwner::ComponentBaseline { .. } => None,
+            ToolBindingOwner::ComponentBaseline { .. } | ToolBindingOwner::Declaration => None,
         })
         .collect::<BTreeSet<_>>();
 
@@ -3396,16 +3719,12 @@ fn compile_tools_inherits_environment_tools_and_adds_agent_tools() {
     assert_eq!(compiled.registered_tools.len(), 2);
     assert_eq!(
         bindings,
-        BTreeSet::from([
-            (agent_a_name.clone(), grep.clone()),
-            (agent_a_name, git),
-            (agent_b_name, grep),
-        ])
+        BTreeSet::from([(agent_a_name.clone(), grep), (agent_a_name, git),])
     );
 }
 
 #[test]
-fn compile_tools_rejects_explicit_prepend_on_local_environment_binding() {
+fn compile_tools_accepts_prepend_on_local_declaration() {
     let tool_name = ToolName::try_from("grep").unwrap();
     let (agent_name, agent_type) = test_registered_agent_type("AgentA");
     let component = test_tool_component(
@@ -3414,24 +3733,18 @@ fn compile_tools_rejects_explicit_prepend_on_local_environment_binding() {
             tool_name.clone(),
             ToolDeploymentMetadata {
                 definition: test_tool(tool_name.as_str()),
-                provision: ToolProvisionConfig::default(),
-                environment_binding: Some(ToolBindingInput {
+                configuration: test_tool_configuration(ToolBindingInput {
                     middleware_merge_mode: Some(ToolMiddlewareMergeMode::Prepend),
                     ..ToolBindingInput::default()
                 }),
-                component_bindings: BTreeMap::new(),
-                agent_bindings: BTreeMap::from([(
-                    agent_name.clone(),
-                    ToolBindingInput {
-                        middleware_merge_mode: Some(ToolMiddlewareMergeMode::Prepend),
-                        ..ToolBindingInput::default()
-                    },
-                )]),
+                components: BTreeSet::new(),
+                agents: BTreeSet::from([agent_name.clone()]),
             },
         )]),
     );
     let context = DeploymentContext {
         environment: test_environment(),
+        executable_revisions: test_executable_revisions(&[&component]),
         components: BTreeMap::from([(component.component_name.clone(), component)]),
         http_api_deployments: BTreeMap::new(),
         mcp_deployments: BTreeMap::new(),
@@ -3445,14 +3758,7 @@ fn compile_tools_rejects_explicit_prepend_on_local_environment_binding() {
         &mut Vec::new(),
     );
 
-    assert_eq!(
-        errors,
-        vec![
-            DeployValidationError::ToolBindingEnvironmentMiddlewareMergeMode {
-                tool_name: tool_name.clone(),
-            }
-        ]
-    );
+    assert!(errors.is_empty(), "{errors:?}");
     assert_eq!(compiled.registered_tools.len(), 1);
     assert_eq!(compiled.agent_tool_bindings.len(), 1);
     assert_eq!(
@@ -3465,25 +3771,20 @@ fn compile_tools_rejects_explicit_prepend_on_local_environment_binding() {
 }
 
 #[test]
-fn compile_tools_rejects_explicit_prepend_on_remote_environment_binding() {
+fn compile_tools_accepts_prepend_on_remote_declaration() {
     let tool_name = ToolName::try_from("grep").unwrap();
     let (agent_name, agent_type) = test_registered_agent_type("AgentA");
     let remote = test_remote_tool(
         tool_name.as_str(),
-        Some(ToolBindingInput {
+        ToolBindingInput {
             middleware_merge_mode: Some(ToolMiddlewareMergeMode::Prepend),
             ..ToolBindingInput::default()
-        }),
-        BTreeMap::from([(
-            agent_name.clone(),
-            ToolBindingInput {
-                middleware_merge_mode: Some(ToolMiddlewareMergeMode::Prepend),
-                ..ToolBindingInput::default()
-            },
-        )]),
+        },
+        BTreeSet::from([agent_name.clone()]),
     );
     let context = DeploymentContext {
         environment: test_environment(),
+        executable_revisions: BTreeMap::new(),
         components: BTreeMap::new(),
         http_api_deployments: BTreeMap::new(),
         mcp_deployments: BTreeMap::new(),
@@ -3498,14 +3799,7 @@ fn compile_tools_rejects_explicit_prepend_on_remote_environment_binding() {
         &mut Vec::new(),
     );
 
-    assert_eq!(
-        errors,
-        vec![
-            DeployValidationError::ToolBindingEnvironmentMiddlewareMergeMode {
-                tool_name: tool_name.clone(),
-            }
-        ]
-    );
+    assert!(errors.is_empty(), "{errors:?}");
     assert_eq!(compiled.registered_tools.len(), 1);
     assert_eq!(compiled.agent_tool_bindings.len(), 1);
     assert_eq!(
@@ -3518,7 +3812,7 @@ fn compile_tools_rejects_explicit_prepend_on_remote_environment_binding() {
 }
 
 #[test]
-fn compile_tools_accumulates_independent_binding_errors() {
+fn compile_tools_validates_shared_policy_once() {
     let tool_name = ToolName::try_from("grep").unwrap();
     let (agent_name, agent_type) = test_registered_agent_type("AgentA");
     let invalid_binding = ToolBindingInput {
@@ -3536,15 +3830,15 @@ fn compile_tools_accumulates_independent_binding_errors() {
             tool_name.clone(),
             ToolDeploymentMetadata {
                 definition: test_tool(tool_name.as_str()),
-                provision: ToolProvisionConfig::default(),
-                environment_binding: Some(invalid_binding.clone()),
-                component_bindings: BTreeMap::new(),
-                agent_bindings: BTreeMap::from([(agent_name.clone(), invalid_binding)]),
+                configuration: test_tool_configuration(invalid_binding),
+                components: BTreeSet::from([ComponentName("tools".to_string())]),
+                agents: BTreeSet::from([agent_name.clone()]),
             },
         )]),
     );
     let context = DeploymentContext {
         environment: test_environment(),
+        executable_revisions: test_executable_revisions(&[&component]),
         components: BTreeMap::from([(component.component_name.clone(), component)]),
         http_api_deployments: BTreeMap::new(),
         mcp_deployments: BTreeMap::new(),
@@ -3559,7 +3853,7 @@ fn compile_tools_accumulates_independent_binding_errors() {
         &mut warnings,
     );
 
-    assert_eq!(compiled.registered_tools.len(), 1);
+    assert!(compiled.registered_tools.is_empty());
     assert!(compiled.agent_tool_bindings.is_empty());
     assert!(warnings.is_empty());
     assert_eq!(
@@ -3570,7 +3864,7 @@ fn compile_tools_accumulates_independent_binding_errors() {
                 DeployValidationError::ToolBindingVersionMismatch { .. }
             ))
             .count(),
-        2
+        1
     );
     assert_eq!(
         errors
@@ -3580,7 +3874,7 @@ fn compile_tools_accumulates_independent_binding_errors() {
                 DeployValidationError::ToolBindingAccountMismatch { .. }
             ))
             .count(),
-        2
+        1
     );
     assert_eq!(
         errors
@@ -3590,7 +3884,7 @@ fn compile_tools_accumulates_independent_binding_errors() {
                 DeployValidationError::ToolBindingParametersMustBeObject { .. }
             ))
             .count(),
-        2
+        1
     );
 }
 
@@ -3613,15 +3907,15 @@ fn compile_tools_accumulates_binding_errors_for_unknown_agent() {
             tool_name,
             ToolDeploymentMetadata {
                 definition: test_tool("grep"),
-                provision: ToolProvisionConfig::default(),
-                environment_binding: None,
-                component_bindings: BTreeMap::new(),
-                agent_bindings: BTreeMap::from([(unknown_agent, invalid_binding)]),
+                configuration: test_tool_configuration(invalid_binding),
+                components: BTreeSet::new(),
+                agents: BTreeSet::from([unknown_agent]),
             },
         )]),
     );
     let context = DeploymentContext {
         environment: test_environment(),
+        executable_revisions: test_executable_revisions(&[&component]),
         components: BTreeMap::from([(component.component_name.clone(), component)]),
         http_api_deployments: BTreeMap::new(),
         mcp_deployments: BTreeMap::new(),
@@ -3660,10 +3954,9 @@ fn compile_tools_rejects_duplicate_implementations() {
     let tool_name = ToolName::try_from("grep").unwrap();
     let metadata = ToolDeploymentMetadata {
         definition: test_tool(tool_name.as_str()),
-        provision: ToolProvisionConfig::default(),
-        environment_binding: None,
-        component_bindings: BTreeMap::new(),
-        agent_bindings: BTreeMap::new(),
+        configuration: test_tool_configuration(ToolBindingInput::default()),
+        components: BTreeSet::new(),
+        agents: BTreeSet::new(),
     };
     let first = test_tool_component(
         "tools-a",
@@ -3672,6 +3965,7 @@ fn compile_tools_rejects_duplicate_implementations() {
     let second = test_tool_component("tools-b", BTreeMap::from([(tool_name.clone(), metadata)]));
     let context = DeploymentContext {
         environment: test_environment(),
+        executable_revisions: test_executable_revisions(&[&first, &second]),
         components: BTreeMap::from([
             (first.component_name.clone(), first),
             (second.component_name.clone(), second),
@@ -3704,22 +3998,11 @@ fn compile_tools_rejects_duplicate_implementations() {
 #[test]
 fn compile_tools_accumulates_binding_errors_for_duplicate_implementations() {
     let tool_name = ToolName::try_from("grep").unwrap();
-    let unknown_agent = AgentTypeName("MissingAgent".to_string());
-    let invalid_binding = ToolBindingInput {
-        version: Some("2.0.0".to_string()),
-        parameters: NormalizedJsonValue::new(json!(["not", "an", "object"])),
-        account: Some(AccountEmail::new("other@example.com")),
-        config_keys_readable: Default::default(),
-        secret_keys_readable: SecretKeyScope::All,
-        secret_keys_revealable: SecretKeyScope::All,
-        ..ToolBindingInput::default()
-    };
     let metadata = ToolDeploymentMetadata {
-        definition: test_tool(tool_name.as_str()),
-        provision: ToolProvisionConfig::default(),
-        environment_binding: None,
-        component_bindings: BTreeMap::new(),
-        agent_bindings: BTreeMap::from([(unknown_agent, invalid_binding)]),
+        definition: test_tool("grep"),
+        configuration: test_tool_configuration(invalid_declaration_binding()),
+        components: BTreeSet::new(),
+        agents: BTreeSet::from([AgentTypeName("MissingAgent".to_string())]),
     };
     let first = test_tool_component(
         "tools-a",
@@ -3728,6 +4011,7 @@ fn compile_tools_accumulates_binding_errors_for_duplicate_implementations() {
     let second = test_tool_component("tools-b", BTreeMap::from([(tool_name, metadata)]));
     let context = DeploymentContext {
         environment: test_environment(),
+        executable_revisions: test_executable_revisions(&[&first, &second]),
         components: BTreeMap::from([
             (first.component_name.clone(), first),
             (second.component_name.clone(), second),
@@ -3737,14 +4021,13 @@ fn compile_tools_accumulates_binding_errors_for_duplicate_implementations() {
         registered_agent_types: HashMap::new(),
     };
     let mut errors = Vec::new();
-    let mut warnings = Vec::new();
-
-    context.compile_tools(
+    let compiled = context.compile_tools(
         golem_common::model::deployment::DeploymentRevision::INITIAL,
         &mut errors,
-        &mut warnings,
+        &mut Vec::new(),
     );
-
+    assert!(compiled.registered_tools.is_empty());
+    assert!(compiled.agent_tool_bindings.is_empty());
     assert!(errors.iter().any(|error| matches!(
         error,
         DeployValidationError::DuplicateToolImplementation { .. }
@@ -3769,33 +4052,111 @@ fn compile_tools_accumulates_binding_errors_for_duplicate_implementations() {
 }
 
 #[test]
-fn compile_tools_accumulates_binding_errors_for_name_mismatched_definition() {
-    let tool_name = ToolName::try_from("grep").unwrap();
-    let unknown_agent = AgentTypeName("MissingAgent".to_string());
-    let invalid_binding = ToolBindingInput {
-        version: Some("2.0.0".to_string()),
-        parameters: NormalizedJsonValue::new(json!(["not", "an", "object"])),
-        account: Some(AccountEmail::new("other@example.com")),
-        config_keys_readable: Default::default(),
-        secret_keys_readable: SecretKeyScope::All,
-        secret_keys_revealable: SecretKeyScope::All,
+fn compile_tools_keeps_distinct_declarations_of_one_local_source() {
+    let (agent_name, agent) = test_registered_agent_type("AgentA");
+    let first_name = ToolName::try_from("search-a").unwrap();
+    let second_name = ToolName::try_from("search-b").unwrap();
+    let definition = test_tool("grep");
+    let mut first = test_tool_configuration(ToolBindingInput {
+        parameters: NormalizedJsonValue::new(json!({"root": "/a"})),
         ..ToolBindingInput::default()
+    });
+    first.provision.config = NormalizedJsonValue::new(json!({"level": "info"}));
+    first.initial_permissions = serde_json::from_value(json!({
+        "lowerBound": {"positive": ["filesystem(?agent) @ * : read : /a/**"], "negative": []},
+        "upperBound": {"positive": [], "negative": []}
+    }))
+    .unwrap();
+    let mut second = test_tool_configuration(ToolBindingInput {
+        parameters: NormalizedJsonValue::new(json!({"root": "/b"})),
+        ..ToolBindingInput::default()
+    });
+    second.provision.config = NormalizedJsonValue::new(json!({"level": "debug"}));
+    let metadata = |configuration| ToolDeploymentMetadata {
+        definition: definition.clone(),
+        configuration,
+        components: BTreeSet::new(),
+        agents: BTreeSet::from([agent_name.clone()]),
     };
     let component = test_tool_component(
         "tools",
+        BTreeMap::from([
+            (
+                first_name.clone(),
+                ToolDeploymentMetadata {
+                    components: BTreeSet::from([ComponentName("tools".to_string())]),
+                    ..metadata(first.clone())
+                },
+            ),
+            (second_name.clone(), metadata(second.clone())),
+        ]),
+    );
+    let context = DeploymentContext {
+        environment: test_environment(),
+        executable_revisions: test_executable_revisions(&[&component]),
+        components: BTreeMap::from([(component.component_name.clone(), component)]),
+        http_api_deployments: BTreeMap::new(),
+        mcp_deployments: BTreeMap::new(),
+        registered_agent_types: HashMap::from([(agent_name, agent)]),
+    };
+    let mut errors = Vec::new();
+    let mut warnings = Vec::new();
+
+    let compiled = context.compile_tools(
+        golem_common::model::deployment::DeploymentRevision::INITIAL,
+        &mut errors,
+        &mut warnings,
+    );
+
+    assert!(errors.is_empty(), "{errors:?}");
+    assert!(warnings.is_empty());
+    let registrations = compiled
+        .registered_tools
+        .iter()
+        .map(|tool| (tool.name.clone(), tool))
+        .collect::<BTreeMap<_, _>>();
+    assert_eq!(registrations.len(), 2);
+    first.tools = BTreeSet::from([first_name.clone()]);
+    second.tools = BTreeSet::from([first_name.clone()]);
+    assert_eq!(registrations[&first_name].configuration, first);
+    assert_eq!(registrations[&second_name].configuration, second);
+    assert_eq!(
+        registrations[&first_name].source,
+        registrations[&second_name].source
+    );
+    assert_eq!(
+        registrations[&first_name].metadata_digest,
+        registrations[&second_name].metadata_digest
+    );
+    assert_eq!(registrations[&first_name].definition, definition);
+    assert_eq!(registrations[&second_name].definition, definition);
+    let bindings = compiled
+        .agent_tool_bindings
+        .iter()
+        .map(|binding| (binding.tool_name.clone(), binding.parameters.clone()))
+        .collect::<BTreeMap<_, _>>();
+    assert_eq!(bindings[&first_name], first.binding.parameters);
+    assert_eq!(bindings[&second_name], second.binding.parameters);
+}
+
+#[test]
+fn compile_tools_preserves_local_alias_identity_and_original_definition() {
+    let tool_name = ToolName::try_from("grep").unwrap();
+    let component = test_tool_component(
+        "tools",
         BTreeMap::from([(
-            tool_name,
+            tool_name.clone(),
             ToolDeploymentMetadata {
                 definition: test_tool("git"),
-                provision: ToolProvisionConfig::default(),
-                environment_binding: None,
-                component_bindings: BTreeMap::new(),
-                agent_bindings: BTreeMap::from([(unknown_agent, invalid_binding)]),
+                configuration: test_tool_configuration(ToolBindingInput::default()),
+                components: BTreeSet::from([ComponentName("tools".to_string())]),
+                agents: BTreeSet::new(),
             },
         )]),
     );
     let context = DeploymentContext {
         environment: test_environment(),
+        executable_revisions: test_executable_revisions(&[&component]),
         components: BTreeMap::from([(component.component_name.clone(), component)]),
         http_api_deployments: BTreeMap::new(),
         mcp_deployments: BTreeMap::new(),
@@ -3804,44 +4165,28 @@ fn compile_tools_accumulates_binding_errors_for_name_mismatched_definition() {
     let mut errors = Vec::new();
     let mut warnings = Vec::new();
 
-    context.compile_tools(
+    let compiled = context.compile_tools(
         golem_common::model::deployment::DeploymentRevision::INITIAL,
         &mut errors,
         &mut warnings,
     );
 
-    assert!(errors.iter().any(|error| matches!(
-        error,
-        DeployValidationError::ToolDefinitionNameMismatch { .. }
-    )));
-    assert!(
-        errors
-            .iter()
-            .any(|error| matches!(error, DeployValidationError::ToolBindingUnknownAgent { .. }))
-    );
-    assert!(errors.iter().any(|error| matches!(
-        error,
-        DeployValidationError::ToolBindingVersionMismatch { .. }
-    )));
-    assert!(errors.iter().any(|error| matches!(
-        error,
-        DeployValidationError::ToolBindingAccountMismatch { .. }
-    )));
-    assert!(errors.iter().any(|error| matches!(
-        error,
-        DeployValidationError::ToolBindingParametersMustBeObject { .. }
-    )));
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(compiled.registered_tools.len(), 1);
+    assert_eq!(compiled.registered_tools[0].name, tool_name);
+    assert_eq!(compiled.registered_tools[0].definition, test_tool("git"));
+    assert_eq!(compiled.agent_tool_bindings.len(), 1);
+    assert_eq!(compiled.agent_tool_bindings[0].tool_name, tool_name);
 }
 
 #[test]
-fn compile_tool_binding_merges_parameters_and_narrows_revealable_secrets() {
+fn compile_tools_normalizes_shared_revealable_scope_before_owner_projection() {
     let readable_path = CanonicalAgentSecretPath(vec!["readable".to_string()]);
     let dropped_path = CanonicalAgentSecretPath(vec!["dropped".to_string()]);
-    let environment = ToolBindingInput {
+    let input = ToolBindingInput {
         version: None,
         parameters: NormalizedJsonValue::new(json!({
-            "nested": { "environment": true },
-            "environment": true
+            "nested": { "declaration": true }
         })),
         account: None,
         config_keys_readable: Default::default(),
@@ -3852,70 +4197,66 @@ fn compile_tool_binding_merges_parameters_and_narrows_revealable_secrets() {
         ])),
         ..ToolBindingInput::default()
     };
-    let agent = ToolBindingInput {
-        version: None,
-        parameters: NormalizedJsonValue::new(json!({
-            "nested": { "agent": true },
-            "agent": true
-        })),
-        account: None,
-        config_keys_readable: Default::default(),
-        secret_keys_readable: SecretKeyScope::All,
-        secret_keys_revealable: SecretKeyScope::All,
-        ..ToolBindingInput::default()
+    let (agent_a_name, agent_a) = test_registered_agent_type("AgentA");
+    let (agent_b_name, agent_b) = test_registered_agent_type("AgentB");
+    let component = test_tool_component(
+        "tools",
+        BTreeMap::from([(
+            ToolName::try_from("grep").unwrap(),
+            ToolDeploymentMetadata {
+                definition: test_tool("grep"),
+                configuration: test_tool_configuration(input.clone()),
+                components: BTreeSet::from([ComponentName("tools".to_string())]),
+                agents: BTreeSet::from([agent_a_name.clone(), agent_b_name.clone()]),
+            },
+        )]),
+    );
+    let context = DeploymentContext {
+        environment: test_environment(),
+        executable_revisions: test_executable_revisions(&[&component]),
+        components: BTreeMap::from([(component.component_name.clone(), component)]),
+        http_api_deployments: BTreeMap::new(),
+        mcp_deployments: BTreeMap::new(),
+        registered_agent_types: HashMap::from([(agent_a_name, agent_a), (agent_b_name, agent_b)]),
     };
-    let component = test_tool_component("tools", BTreeMap::new());
-    let source = ToolSource::Component {
-        component_id: component.id,
-        component_revision: component.revision,
-        component_name: component.component_name.clone(),
-    };
+    let mut errors = Vec::new();
     let mut warnings = Vec::new();
 
-    let binding = compile_tool_binding(
+    let compiled = context.compile_tools(
         golem_common::model::deployment::DeploymentRevision::INITIAL,
-        ToolBindingOwner::AgentType {
-            agent_type_name: AgentTypeName("AgentA".to_string()),
-        },
-        &ToolName::try_from("grep").unwrap(),
-        Some(&environment),
-        Some(&agent),
-        None,
-        component.account_id,
-        &component.account_email,
-        source,
-        "1.0.0",
-        TOOL_METADATA_WIT_VERSION,
-        Default::default(),
-        false,
+        &mut errors,
         &mut warnings,
-    )
-    .unwrap();
-
-    assert_eq!(
-        binding.parameters.0,
-        json!({
-            "nested": { "agent": true },
-            "environment": true,
-            "agent": true
-        })
     );
+
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(compiled.registered_tools.len(), 1);
+    let normalized = &compiled.registered_tools[0].configuration.binding;
+    assert_eq!(normalized.parameters, input.parameters);
     assert_eq!(
-        binding.secret_keys_readable,
+        normalized.secret_keys_readable,
         SecretKeyScope::Keys(BTreeSet::from([readable_path.clone()]))
     );
     assert_eq!(
-        binding.secret_keys_revealable,
+        normalized.secret_keys_revealable,
         SecretKeyScope::Keys(BTreeSet::from([readable_path]))
     );
-    assert!(matches!(
-        warnings.as_slice(),
-        [
-            crate::services::deployment::DeployValidationWarning::ToolRevealableSecretKeysDropped(
-                _
-            )
-        ]
-    ));
+    assert_eq!(compiled.agent_tool_bindings.len(), 3);
+    for binding in compiled.agent_tool_bindings {
+        assert_eq!(binding.parameters, normalized.parameters);
+        assert_eq!(
+            binding.secret_keys_readable,
+            normalized.secret_keys_readable
+        );
+        assert_eq!(
+            binding.secret_keys_revealable,
+            normalized.secret_keys_revealable
+        );
+        assert_eq!(
+            binding.config_keys_readable,
+            normalized.config_keys_readable
+        );
+        assert_eq!(binding.filesystem_access, normalized.filesystem_access);
+    }
 }
 
 #[test]
@@ -3978,6 +4319,7 @@ fn non_secret_config_declaration_is_rejected() {
     );
     let context = DeploymentContext {
         environment: test_environment(),
+        executable_revisions: BTreeMap::new(),
         components: BTreeMap::new(),
         http_api_deployments: BTreeMap::new(),
         mcp_deployments: BTreeMap::new(),
@@ -4104,6 +4446,7 @@ fn missing_secret_is_rejected_if_any_declaration_requires_it() {
             .collect();
         let context = DeploymentContext {
             environment: test_environment(),
+            executable_revisions: BTreeMap::new(),
             components: BTreeMap::new(),
             http_api_deployments: BTreeMap::new(),
             mcp_deployments: BTreeMap::new(),
@@ -4161,6 +4504,7 @@ fn optional_secret_default_creation_stores_plaintext_inner_schema_not_option_sch
     );
     let context = DeploymentContext {
         environment: test_environment(),
+        executable_revisions: BTreeMap::new(),
         components: BTreeMap::new(),
         http_api_deployments: BTreeMap::new(),
         mcp_deployments: BTreeMap::new(),
@@ -4225,6 +4569,7 @@ fn optional_secret_declaration_accepts_existing_stored_plaintext_schema() {
     );
     let context = DeploymentContext {
         environment: test_environment(),
+        executable_revisions: BTreeMap::new(),
         components: BTreeMap::new(),
         http_api_deployments: BTreeMap::new(),
         mcp_deployments: BTreeMap::new(),
@@ -4295,7 +4640,6 @@ fn compile_mcp_checks_reserved_arguments_only_on_exported_commands() {
             BTreeMap::from([(
                 ToolName::try_from("foo").unwrap(),
                 McpDeploymentToolOptions {
-                    owner_component: component.component_name.clone(),
                     security_scheme: None,
                     include: None,
                     exclude,
@@ -4304,6 +4648,7 @@ fn compile_mcp_checks_reserved_arguments_only_on_exported_commands() {
         );
         let context = DeploymentContext {
             environment: environment.clone(),
+            executable_revisions: test_executable_revisions(&[&component]),
             components: BTreeMap::from([(component.component_name.clone(), component.clone())]),
             http_api_deployments: BTreeMap::new(),
             mcp_deployments: BTreeMap::from([(deployment.domain.clone(), deployment)]),
@@ -4320,7 +4665,7 @@ fn compile_mcp_checks_reserved_arguments_only_on_exported_commands() {
             golem_common::model::deployment::DeploymentRevision::INITIAL,
             &HashMap::new(),
             &tools,
-            &[],
+            &test_mcp_declaration_chains(&context, &tools),
             &mut errors,
         );
         (compiled, errors)

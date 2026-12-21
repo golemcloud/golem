@@ -1,4 +1,4 @@
-# Logging from a MoonBit Agent
+# Logging from a MoonBit Actor
 
 The MoonBit SDK provides a high-level `@logging` module (from `golemcloud/golem_sdk/logging`) built on top of `wasi:logging/logging`. It supports named loggers, log levels, and global level filtering.
 
@@ -78,20 +78,20 @@ MoonBit's `println` also works and is captured as stdout:
 println("stdout message")
 ```
 
-This appears in `golem agent stream` output but lacks log levels and context. Prefer `@logging` for structured, filterable logging.
+This appears in `golem actor stream` output but lacks log levels and context. Prefer `@logging` for structured, filterable logging.
 
 ## Viewing Logs
 
-Stream live agent output:
+Stream live actor output:
 
 ```shell
-golem agent stream '<agent-id>'
+golem actor stream '<actor-id>'
 ```
 
 Or during an invocation:
 
 ```shell
-golem agent invoke '<agent-id>' '<method>' [args]
+golem actor invoke '<actor-id>' '<method>' [args]
 ```
 
 ## Key Points
@@ -99,5 +99,5 @@ golem agent invoke '<agent-id>' '<method>' [args]
 - **No initialization needed** — the `@logging` package is ready to use out of the box
 - **`@logging` is pre-imported** in the template `moon.pkg` as `"golemcloud/golem_sdk/logging" @logging`
 - Named loggers via `@logging.with_name(...)` provide scoped context strings
-- Logs are recorded in the **oplog** and visible via `golem agent stream` and `golem agent invoke`
+- Logs are recorded in the **oplog** and visible via `golem actor stream` and `golem actor invoke`
 - Logging is a **side effect** — during replay (crash recovery), log calls from replayed operations are skipped

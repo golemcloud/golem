@@ -61,13 +61,13 @@ remote outcome before repeating business work. Storage outages remain infrastruc
     )
     ```
 
-    This constructs a lazy Effect that rejects non-2xx responses and parses the JSON body. Return it from an agent method, or evaluate it with `yield* request` inside `Effect.gen`. For schema validation, authentication, and streaming, see [Making outgoing HTTP requests (Effect)](/v1.6/how-to-guides/effect/golem-make-http-request-effect).
+    This constructs a lazy Effect that rejects non-2xx responses and parses the JSON body. Return it from an actor method, or evaluate it with `yield* request` inside `Effect.gen`. For schema validation, authentication, and streaming, see [Making outgoing HTTP requests (Effect)](/v1.6/how-to-guides/effect/golem-make-http-request-effect).
 </Tabs.Tab>
 
 <Tabs.Tab>
     Use `golem_rust::http` for outgoing WASI HTTP p3 requests. It reexports standard HTTP request and response types; no separate HTTP client crate is needed.
 
-    For example, inside an async agent method:
+    For example, inside an async actor method:
 
     ```rust
     use golem_rust::http::{self, Request};
@@ -93,7 +93,7 @@ remote outcome before repeating business work. Storage outages remain infrastruc
 
     Use `.body(Vec::new())` for an empty GET request. Set authentication with an ordinary `Authorization` header, for example `.header("Authorization", format!("Bearer {token}"))`; obtain the token from configuration and do not log it.
 
-    `send` accepts `Request<Vec<u8>>` and returns `Result<Response, Error>`. It does not reject unsuccessful HTTP status codes, retry requests, or follow redirects automatically. Inspect `response.status()` and `response.headers()` before consuming the response. Handle request construction, transport, body reading, and decoding errors in your agent's error type rather than panicking in production code.
+    `send` accepts `Request<Vec<u8>>` and returns `Result<Response, Error>`. It does not reject unsuccessful HTTP status codes, retry requests, or follow redirects automatically. Inspect `response.status()` and `response.headers()` before consuming the response. Handle request construction, transport, body reading, and decoding errors in your actor's error type rather than panicking in production code.
 
     Choose `http::response_bytes(response)` for `bytes::Bytes`, `http::response_text(response)` for `String`, or `http::response_json::<T>(response)` for a deserialized value. Each helper is async, returns a `Result`, and consumes the whole response. The JSON helper requires the SDK's `json` feature, enabled by default.
 
@@ -324,7 +324,7 @@ remote outcome before repeating business work. Storage outages remain infrastruc
     slog.Info("Body", "data", data)
     ```
 
-    Raw sockets (`net.Dial`) are not available in Go agents; outgoing HTTP goes through `net/http`.
+    Raw sockets (`net.Dial`) are not available in Go actors; outgoing HTTP goes through `net/http`.
 </Tabs.Tab>
 </Tabs>
 

@@ -1,23 +1,23 @@
-# Annotating Agents and Methods (TypeScript)
+# Annotating Actors and Methods (TypeScript)
 
 ## Overview
 
-Golem agents can annotate the agent and its methods with human-readable metadata. This metadata drives AI/LLM tool discovery — agents with annotations can be used as tools by LLM-based systems. In the TypeScript SDK the annotations are plain fields on the `defineAgent(...)` spec and on each `method(...)`.
+Golem actors can annotate the actor and its methods with human-readable metadata. This metadata drives AI/LLM tool discovery — actors with annotations can be used as tools by LLM-based systems. In the TypeScript SDK the annotations are plain fields on the `defineActor(...)` spec and on each `method(...)`.
 
 ## Annotations
 
 - **`promptHint`** — a short instruction telling an LLM *when* to call this method
-- **`description`** — a longer explanation of what the agent or method does, its parameters, and return value
+- **`description`** — a longer explanation of what the actor or method does, its parameters, and return value
 
-## Agent-Level Annotations
+## Actor-Level Annotations
 
-To describe the agent itself (its overall purpose), set `description` (and optionally `promptHint`) as top-level fields on the `defineAgent(...)` spec:
+To describe the actor itself (its overall purpose), set `description` (and optionally `promptHint`) as top-level fields on the `defineActor(...)` spec:
 
 ```typescript
 import { z } from 'zod';
-import { defineAgent, method, http } from '@golemcloud/golem-ts-sdk';
+import { defineActor, method, http } from '@golemcloud/golem-ts-sdk';
 
-export const ProfileAgent = defineAgent({
+export const ProfileAgent = defineActor({
     name: 'ProfileAgent',
     description: 'Handles user profile management and preferences',
     id: { userId: z.string() },
@@ -32,9 +32,9 @@ Set `description` and `promptHint` inside the `method({...})` call for each meth
 
 ```typescript
 import { z } from 'zod';
-import { defineAgent, method, http } from '@golemcloud/golem-ts-sdk';
+import { defineActor, method, http } from '@golemcloud/golem-ts-sdk';
 
-export const InventoryAgent = defineAgent({
+export const InventoryAgent = defineActor({
     name: 'InventoryAgent',
     description: 'Manages product inventory for a warehouse',
     id: { warehouseId: z.string() },
@@ -66,7 +66,7 @@ export const InventoryAgent = defineAgent({
 
 ## Guidelines
 
-- `description` on the **agent** spec describes the agent's overall purpose for LLM discovery
+- `description` on the **actor** spec describes the actor's overall purpose for LLM discovery
 - `promptHint` on a **method** should be a natural-language instruction an LLM can match against a user request
 - `description` on a **method** should document behavior, edge cases, and expected inputs/outputs
 - All of these fields are optional — omit them for internal methods not intended for LLM discovery

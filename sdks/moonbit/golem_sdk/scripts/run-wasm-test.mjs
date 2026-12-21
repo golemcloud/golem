@@ -891,6 +891,16 @@ for (const imported of WebAssembly.Module.imports(module)) {
   }
   if (
     imported.kind === "function" &&
+    imported.module === "golem:tool/underlying@0.1.0"
+  ) {
+    importObject[imported.module] ??= {}
+    importObject[imported.module][imported.name] = () => {
+      throw new Error(`unexpected live import in SDK state test: ${imported.name}`)
+    }
+    continue
+  }
+  if (
+    imported.kind === "function" &&
     imported.module === "golem:tool/host@0.1.0"
   ) {
     importObject[imported.module] ??= {}

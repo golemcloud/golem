@@ -11,7 +11,6 @@ use golem_common::model::agent::{
 use golem_common::model::agent_secret::{AgentSecretId, CanonicalAgentSecretPath};
 use golem_common::model::application::{ApplicationId, ApplicationName};
 use golem_common::model::auth::TokenSecret;
-use golem_common::model::card::owner::EnvironmentOwnerPattern;
 use golem_common::model::component::{
     AgentFilePath, AgentFilePermissions, ComponentId, ComponentName, ComponentRevision,
     InitialAgentFile,
@@ -22,15 +21,14 @@ use golem_common::model::entity::{
     EntityActivationPolicy, EntityActivationSource, EntityInvocationPlanLayer, ExecutableTarget,
     FilesystemCapability,
 };
-use golem_common::model::environment::EnvironmentId;
+use golem_common::model::environment::{EnvironmentId, EnvironmentIdentity};
 use golem_common::model::json::NormalizedJsonValue;
 use golem_common::model::quota::{ResourceDefinition, ResourceDefinitionId, ResourceName};
 use golem_common::model::tool::{
-    CompiledToolBinding, ConfigKeyScope, HostToolId, RegisteredTool, SecretKeyScope,
-    ToolBindingInput, ToolBindingOwner, ToolDeploymentState, ToolFilesystemAccess, ToolName,
-    ToolProvisionConfig, ToolSource,
+    ConfigKeyScope, HostToolId, RegisteredTool, SecretKeyScope, ToolBindingInput, ToolBindingOwner,
+    ToolDeploymentState, ToolFilesystemAccess, ToolName, ToolProvisionConfig, ToolSource,
 };
-use golem_common::model::tool_middleware::CompiledToolMiddlewareChain;
+use golem_common::model::tool_middleware::CompiledToolDeclarationMiddlewareChain;
 use golem_common::model::tool_middleware::{
     CompiledToolMiddlewareOccurrence, RegisteredToolMiddleware, ToolMiddlewareInstallation,
     ToolMiddlewareName, ToolMiddlewareSource,
@@ -50,13 +48,13 @@ use golem_service_base::model::auth::AuthCtx;
 use golem_service_base::model::component::Component;
 use golem_service_base::model::environment::EnvironmentState;
 use golem_service_base::model::{AccountResourceLimits, ResourceLimits};
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 use test_r::{test, timeout};
 
 #[test]
-fn mcp_binding_scopes_intersect_environment_and_agent_authority() {
+fn mcp_binding_scopes_use_environment_authority_and_bound_reveal_to_readable() {
     use golem_common::model::agent_config::CanonicalAgentConfigPath;
     use golem_common::model::tool::{ConfigKeyScope, ToolBindingInput};
     let config = |names: &[&str]| {
@@ -81,40 +79,28 @@ fn mcp_binding_scopes_intersect_environment_and_agent_authority() {
         secret_keys_revealable: secrets(&["shared", "unreadable"]),
         ..Default::default()
     };
-    let agent = ToolBindingInput {
-        config_keys_readable: config(&["shared", "agent"]),
-        secret_keys_readable: secrets(&["shared", "agent"]),
-        secret_keys_revealable: secrets(&["agent", "unreadable"]),
-        ..Default::default()
-    };
     assert_eq!(
-        super::mcp_binding_scopes(Some(&environment), Some(&agent)),
-        (config(&["shared"]), secrets(&["shared"]), secrets(&[]),)
+        super::mcp_binding_scopes(Some(&environment)),
+        (
+            config(&["shared", "environment"]),
+            secrets(&["shared", "environment"]),
+            secrets(&["shared"]),
+        )
     );
     let middleware_only = ToolBindingInput {
         middleware: Some(vec![]),
         ..Default::default()
     };
-    for owner in [None, Some(&middleware_only)] {
-        assert_eq!(
-            super::mcp_binding_scopes(Some(&environment), owner),
-            (
-                config(&["shared", "environment"]),
-                secrets(&["shared", "environment"]),
-                secrets(&["shared"]),
-            )
-        );
-    }
     assert_eq!(
-        super::mcp_binding_scopes(None, Some(&agent)),
+        super::mcp_binding_scopes(Some(&middleware_only)),
         (
-            config(&["shared", "agent"]),
-            secrets(&["shared", "agent"]),
-            secrets(&["agent"]),
+            ConfigKeyScope::All,
+            SecretKeyScope::All,
+            SecretKeyScope::All
         )
     );
     assert_eq!(
-        super::mcp_binding_scopes(None, None),
+        super::mcp_binding_scopes(None),
         (config(&[]), secrets(&[]), secrets(&[]))
     );
 }
@@ -125,8 +111,11 @@ fn registered_tool(
     type_id: u32,
 ) -> RegisteredTool {
     RegisteredTool {
+        declaration_revision: golem_common::model::tool::ToolDeclarationRevision::INITIAL,
         type_id: golem_common::model::type_id::TypeId::try_from(type_id).unwrap(),
         registration: golem_common::model::tool::ToolRegistration {
+            shell: false,
+            name: ToolName::try_from(name).unwrap(),
             deployment_revision,
             release_id: None,
             definition: Tool {
@@ -146,7 +135,16 @@ fn registered_tool(
                 },
                 schema: SchemaGraph::empty(),
             },
-            provision: ToolProvisionConfig::default(),
+            configuration: golem_common::model::tool::ToolDeclarationConfig {
+                tools: Default::default(),
+                provision: ToolProvisionConfig::default(),
+                binding: ToolBindingInput {
+                    secret_keys_readable: SecretKeyScope::All,
+                    secret_keys_revealable: SecretKeyScope::All,
+                    ..Default::default()
+                },
+                initial_permissions: Default::default(),
+            },
             source: ToolSource::Component {
                 component_id: ComponentId::new(),
                 component_revision: ComponentRevision::try_from(1_u64).unwrap(),
@@ -156,34 +154,8 @@ fn registered_tool(
             owner_account_email: AccountEmail::new("owner@example.com"),
             metadata_version: "0.1.0".to_string(),
             metadata_digest: Default::default(),
-            component_bindings: BTreeMap::new(),
+            initial_card: None,
         },
-    }
-}
-
-fn binding(
-    agent_type: &AgentTypeName,
-    tool_name: &ToolName,
-    registered_tool: &RegisteredTool,
-) -> CompiledToolBinding {
-    let registered_tool = &registered_tool.registration;
-    CompiledToolBinding {
-        deployment_revision: registered_tool.deployment_revision,
-        release_id: registered_tool.release_id,
-        owner: agent_owner(agent_type),
-        tool_name: tool_name.clone(),
-        version: registered_tool.definition.version.clone(),
-        metadata_version: registered_tool.metadata_version.clone(),
-        metadata_digest: registered_tool.metadata_digest,
-        account_id: registered_tool.owner_account_id,
-        account_email: registered_tool.owner_account_email.clone(),
-        parameters: NormalizedJsonValue::new(serde_json::json!({})),
-        config_keys_readable: Default::default(),
-        secret_keys_readable: SecretKeyScope::All,
-        secret_keys_revealable: SecretKeyScope::All,
-        filesystem_access: ToolFilesystemAccess::Unset,
-        source: registered_tool.source.clone(),
-        shell: false,
     }
 }
 
@@ -197,32 +169,41 @@ fn deployment_state() -> (ToolDeploymentState, AgentTypeName, AgentTypeName) {
     let alpha = registered_tool(alpha_name.as_str(), deployment_revision, 1);
     let beta = registered_tool(beta_name.as_str(), deployment_revision, 2);
     let unbound = registered_tool(unbound_name.as_str(), deployment_revision, 3);
+    let registered_tools = BTreeMap::from([
+        (alpha_name.clone(), alpha.clone()),
+        (beta_name.clone(), beta.clone()),
+        (unbound_name, unbound),
+    ]);
+    let tool_declaration_middleware_chains = registered_tools
+        .iter()
+        .map(|(name, tool)| {
+            (
+                name.clone(),
+                CompiledToolDeclarationMiddlewareChain {
+                    deployment_revision,
+                    tool_name: name.clone(),
+                    effective_definition: tool.registration.definition.clone(),
+                    occurrences: Vec::new(),
+                },
+            )
+        })
+        .collect();
 
     (
         ToolDeploymentState {
             deployment_revision,
-            registered_tools: BTreeMap::from([
-                (alpha_name.clone(), alpha.clone()),
-                (beta_name.clone(), beta.clone()),
-                (unbound_name, unbound),
-            ]),
+            registered_tools,
             tool_bindings: BTreeMap::from([
                 (
                     agent_owner(&agent_a),
-                    BTreeMap::from([
-                        (alpha_name.clone(), binding(&agent_a, &alpha_name, &alpha)),
-                        (beta_name.clone(), binding(&agent_a, &beta_name, &beta)),
-                    ]),
+                    BTreeSet::from([alpha_name.clone(), beta_name.clone()]),
                 ),
-                (
-                    agent_owner(&agent_b),
-                    BTreeMap::from([(beta_name.clone(), binding(&agent_b, &beta_name, &beta))]),
-                ),
+                (agent_owner(&agent_b), BTreeSet::from([beta_name.clone()])),
             ]),
             mcp_imports: Vec::new(),
             tool_middleware_configuration: Default::default(),
             registered_tool_middlewares: BTreeMap::new(),
-            tool_middleware_chains: BTreeMap::new(),
+            tool_declaration_middleware_chains,
         },
         agent_a,
         agent_b,
@@ -256,7 +237,7 @@ fn empty_deployment(revision: DeploymentRevision) -> ToolDeploymentState {
         mcp_imports: Vec::new(),
         tool_middleware_configuration: Default::default(),
         registered_tool_middlewares: BTreeMap::new(),
-        tool_middleware_chains: BTreeMap::new(),
+        tool_declaration_middleware_chains: BTreeMap::new(),
     }
 }
 
@@ -343,6 +324,19 @@ fn dynamic_admission_compiles_projected_metadata_and_rejects_changed_upstream_co
     let secret_key = CanonicalAgentSecretPath(vec!["allowed".to_string()]);
     let mut deployment = empty_deployment(revision);
     deployment
+        .mcp_imports
+        .push(golem_common::model::mcp_import::McpImport {
+            url: "https://upstream.example/mcp".into(),
+            auth: None,
+            security_scheme: None,
+            prefix: None,
+            include: None,
+            exclude: None,
+            version: None,
+            initial_card: None,
+            issued_initial_card: None,
+        });
+    deployment
         .registered_tool_middlewares
         .insert(middleware_name, middleware);
     deployment
@@ -351,27 +345,12 @@ fn dynamic_admission_compiles_projected_metadata_and_rejects_changed_upstream_co
         .insert(
             tool_name.clone(),
             ToolBindingInput {
-                config_keys_readable: ConfigKeyScope::All,
-                secret_keys_readable: SecretKeyScope::All,
-                secret_keys_revealable: SecretKeyScope::All,
+                config_keys_readable: ConfigKeyScope::Keys([config_key.clone()].into()),
+                secret_keys_readable: SecretKeyScope::Keys([secret_key.clone()].into()),
+                secret_keys_revealable: SecretKeyScope::Keys([secret_key.clone()].into()),
                 middleware: Some(vec![installation]),
                 ..Default::default()
             },
-        );
-    deployment
-        .tool_middleware_configuration
-        .agent_bindings
-        .insert(
-            agent.clone(),
-            BTreeMap::from([(
-                tool_name.clone(),
-                ToolBindingInput {
-                    config_keys_readable: ConfigKeyScope::Keys([config_key].into()),
-                    secret_keys_readable: SecretKeyScope::Keys([secret_key.clone()].into()),
-                    secret_keys_revealable: SecretKeyScope::Keys([secret_key].into()),
-                    ..Default::default()
-                },
-            )]),
         );
     let component = Component {
         id: ComponentId::new(),
@@ -403,7 +382,7 @@ fn dynamic_admission_compiles_projected_metadata_and_rejects_changed_upstream_co
         "2025-06-18".to_string(),
         projected.clone(),
         &deployment,
-        &component,
+        &EnvironmentIdentity::from(&component),
         &owner,
     )
     .unwrap();
@@ -415,6 +394,18 @@ fn dynamic_admission_compiles_projected_metadata_and_rejects_changed_upstream_co
     assert_eq!(chain.effective_definition.name(), Some("presented-search"));
     assert_eq!(chain.occurrences.len(), 1);
     let occurrence = &chain.occurrences[0];
+    assert_eq!(
+        activation.binding().config_keys_readable,
+        ConfigKeyScope::Keys([config_key].into())
+    );
+    assert_eq!(
+        activation.binding().secret_keys_readable,
+        SecretKeyScope::Keys([secret_key.clone()].into())
+    );
+    assert_eq!(
+        activation.binding().secret_keys_revealable,
+        SecretKeyScope::Keys([secret_key].into())
+    );
     assert_eq!(
         occurrence.config_keys_readable,
         activation.binding().config_keys_readable
@@ -448,7 +439,7 @@ fn dynamic_admission_compiles_projected_metadata_and_rejects_changed_upstream_co
         "2025-06-18".to_string(),
         changed,
         &deployment,
-        &component,
+        &EnvironmentIdentity::from(&component),
         &owner,
     )
     .unwrap_err();
@@ -467,6 +458,12 @@ fn dynamic_admission_compiles_projected_metadata_and_rejects_changed_upstream_co
 fn accepted_tool_activation_snapshot_round_trip_preserves_binding_identity() {
     let (mut deployment, agent, _) = deployment_state();
     let tool_name = ToolName::try_from("alpha").unwrap();
+    deployment
+        .registered_tools
+        .get_mut(&tool_name)
+        .unwrap()
+        .declaration_revision =
+        golem_common::model::tool::ToolDeclarationRevision::try_from(7_u64).unwrap();
     let middleware_name = ToolMiddlewareName::try_from("audit").unwrap();
     let middleware = RegisteredToolMiddleware {
         deployment_revision: deployment.deployment_revision,
@@ -495,37 +492,32 @@ fn accepted_tool_activation_snapshot_round_trip_preserves_binding_identity() {
         .registration
         .definition
         .clone();
-    let owner = agent_owner(&agent);
     deployment
         .registered_tool_middlewares
         .insert(middleware_name, middleware.clone());
-    deployment.tool_middleware_chains.insert(
-        owner.clone(),
-        BTreeMap::from([(
-            tool_name.clone(),
-            CompiledToolMiddlewareChain {
-                deployment_revision: deployment.deployment_revision,
-                owner,
-                tool_name: tool_name.clone(),
-                effective_definition: effective_definition.clone(),
-                occurrences: vec![CompiledToolMiddlewareOccurrence {
-                    middleware,
-                    parameters: TypedSchemaValue::new(
-                        middleware_parameter_schema,
-                        SchemaValue::Record { fields: Vec::new() },
-                    ),
-                    provision: ToolProvisionConfig::default(),
-                    config_keys_readable: Default::default(),
-                    secret_keys_readable: SecretKeyScope::All,
-                    secret_keys_revealable: SecretKeyScope::All,
-                    filesystem_access: ToolFilesystemAccess::Unset,
-                    expected_definition: None,
-                    presented_definition: None,
-                    next_effective_definition: effective_definition,
-                    compatibility: None,
-                }],
-            },
-        )]),
+    deployment.tool_declaration_middleware_chains.insert(
+        tool_name.clone(),
+        CompiledToolDeclarationMiddlewareChain {
+            deployment_revision: deployment.deployment_revision,
+            tool_name: tool_name.clone(),
+            effective_definition: effective_definition.clone(),
+            occurrences: vec![CompiledToolMiddlewareOccurrence {
+                middleware,
+                parameters: TypedSchemaValue::new(
+                    middleware_parameter_schema,
+                    SchemaValue::Record { fields: Vec::new() },
+                ),
+                provision: ToolProvisionConfig::default(),
+                config_keys_readable: Default::default(),
+                secret_keys_readable: SecretKeyScope::All,
+                secret_keys_revealable: SecretKeyScope::All,
+                filesystem_access: ToolFilesystemAccess::Unset,
+                expected_definition: None,
+                presented_definition: None,
+                next_effective_definition: effective_definition,
+                compatibility: None,
+            }],
+        },
     );
     let activation = ready_activation(&deployment, &agent, &tool_name);
     let expected_revision = activation.binding().deployment_revision;
@@ -538,6 +530,10 @@ fn accepted_tool_activation_snapshot_round_trip_preserves_binding_identity() {
     assert_eq!(decoded, activation);
     assert_eq!(decoded.binding().deployment_revision, expected_revision);
     assert_eq!(decoded.binding().metadata_digest, expected_metadata_digest);
+    assert_eq!(
+        decoded.declaration_revision,
+        deployment.registered_tools[&tool_name].declaration_revision
+    );
     assert_eq!(decoded.middleware_chain().unwrap().occurrences.len(), 1);
 
     let invalid_policy_is_rejected = |deployment: &ToolDeploymentState| {
@@ -547,32 +543,89 @@ fn accepted_tool_activation_snapshot_round_trip_preserves_binding_identity() {
         ));
     };
 
-    let mut excessive_readable = deployment.clone();
-    let binding = excessive_readable
-        .tool_bindings
-        .get_mut(&agent_owner(&agent))
-        .unwrap()
+    let mut missing_chain = deployment.clone();
+    missing_chain
+        .tool_declaration_middleware_chains
+        .remove(&tool_name);
+    invalid_policy_is_rejected(&missing_chain);
+
+    let mut wrong_chain_revision = deployment.clone();
+    wrong_chain_revision
+        .tool_declaration_middleware_chains
         .get_mut(&tool_name)
-        .unwrap();
+        .unwrap()
+        .deployment_revision = DeploymentRevision::try_from(2_u64).unwrap();
+    invalid_policy_is_rejected(&wrong_chain_revision);
+
+    let mut wrong_chain_name = deployment.clone();
+    wrong_chain_name
+        .tool_declaration_middleware_chains
+        .get_mut(&tool_name)
+        .unwrap()
+        .tool_name = ToolName::try_from("other").unwrap();
+    invalid_policy_is_rejected(&wrong_chain_name);
+
+    let mut missing_middleware = deployment.clone();
+    missing_middleware.registered_tool_middlewares.clear();
+    invalid_policy_is_rejected(&missing_middleware);
+
+    let mut wrong_middleware_revision = deployment.clone();
+    wrong_middleware_revision
+        .tool_declaration_middleware_chains
+        .get_mut(&tool_name)
+        .unwrap()
+        .occurrences[0]
+        .middleware
+        .deployment_revision = DeploymentRevision::try_from(2_u64).unwrap();
+    invalid_policy_is_rejected(&wrong_middleware_revision);
+
+    let mut wrong_middleware_metadata = deployment.clone();
+    wrong_middleware_metadata
+        .tool_declaration_middleware_chains
+        .get_mut(&tool_name)
+        .unwrap()
+        .occurrences[0]
+        .middleware
+        .metadata_version = "different-metadata".to_string();
+    invalid_policy_is_rejected(&wrong_middleware_metadata);
+
+    let mut invalid_declaration_scope = deployment.clone();
+    invalid_declaration_scope
+        .registered_tools
+        .get_mut(&tool_name)
+        .unwrap()
+        .registration
+        .configuration
+        .binding
+        .secret_keys_readable = SecretKeyScope::Keys(Default::default());
+    invalid_policy_is_rejected(&invalid_declaration_scope);
+
+    let mut excessive_readable = deployment.clone();
+    let binding = &mut excessive_readable
+        .registered_tools
+        .get_mut(&tool_name)
+        .unwrap()
+        .registration
+        .configuration
+        .binding;
     binding.secret_keys_readable = SecretKeyScope::Keys(Default::default());
     binding.secret_keys_revealable = SecretKeyScope::Keys(Default::default());
     invalid_policy_is_rejected(&excessive_readable);
 
     let mut excessive_revealable = deployment.clone();
     excessive_revealable
-        .tool_bindings
-        .get_mut(&agent_owner(&agent))
-        .unwrap()
+        .registered_tools
         .get_mut(&tool_name)
         .unwrap()
+        .registration
+        .configuration
+        .binding
         .secret_keys_revealable = SecretKeyScope::Keys(Default::default());
     invalid_policy_is_rejected(&excessive_revealable);
 
     let mut revealable_outside_readable = deployment;
     revealable_outside_readable
-        .tool_middleware_chains
-        .get_mut(&agent_owner(&agent))
-        .unwrap()
+        .tool_declaration_middleware_chains
         .get_mut(&tool_name)
         .unwrap()
         .occurrences[0]
@@ -632,11 +685,9 @@ fn component_baseline_binding_is_independent_from_agent_bindings() {
     let alpha = ToolName::try_from("alpha").unwrap();
     let beta = ToolName::try_from("beta").unwrap();
     let component_id = ComponentId::new();
-    let mut baseline_binding = deployment.tool_bindings[&agent_owner(&agent_a)][&alpha].clone();
-    baseline_binding.owner = ToolBindingOwner::ComponentBaseline { component_id };
     deployment.tool_bindings.insert(
-        baseline_binding.owner.clone(),
-        BTreeMap::from([(alpha.clone(), baseline_binding)]),
+        ToolBindingOwner::ComponentBaseline { component_id },
+        BTreeSet::from([alpha.clone()]),
     );
     let snapshot = ToolDiscoverySnapshot::from(deployment.clone());
     let baseline_owner = ToolBindingOwner::ComponentBaseline { component_id };
@@ -664,7 +715,7 @@ fn component_baseline_binding_is_independent_from_agent_bindings() {
 }
 
 #[test]
-fn discovery_projects_effective_definition_per_agent_binding() {
+fn discovery_projects_the_same_declaration_definition_for_every_caller() {
     let (mut deployment, agent_a, agent_b) = deployment_state();
     let beta = ToolName::try_from("beta").unwrap();
     let mut presented_a = deployment.registered_tools[&beta]
@@ -672,36 +723,24 @@ fn discovery_projects_effective_definition_per_agent_binding() {
         .definition
         .clone();
     presented_a.commands.nodes[0].name = "adapter-a".to_string();
-    let mut presented_b = presented_a.clone();
-    presented_b.commands.nodes[0].name = "adapter-b".to_string();
-    deployment.tool_middleware_chains = BTreeMap::from([
-        (
-            agent_owner(&agent_a),
-            BTreeMap::from([(
-                beta.clone(),
-                CompiledToolMiddlewareChain {
-                    deployment_revision: deployment.deployment_revision,
-                    owner: agent_owner(&agent_a),
-                    tool_name: beta.clone(),
-                    effective_definition: presented_a,
-                    occurrences: Vec::new(),
-                },
-            )]),
-        ),
-        (
-            agent_owner(&agent_b),
-            BTreeMap::from([(
-                beta.clone(),
-                CompiledToolMiddlewareChain {
-                    deployment_revision: deployment.deployment_revision,
-                    owner: agent_owner(&agent_b),
-                    tool_name: beta.clone(),
-                    effective_definition: presented_b,
-                    occurrences: Vec::new(),
-                },
-            )]),
-        ),
-    ]);
+    deployment.tool_declaration_middleware_chains.insert(
+        beta.clone(),
+        CompiledToolDeclarationMiddlewareChain {
+            deployment_revision: deployment.deployment_revision,
+            tool_name: beta.clone(),
+            effective_definition: presented_a,
+            occurrences: Vec::new(),
+        },
+    );
+
+    let activation_a = ready_activation(&deployment, &agent_a, &beta);
+    let activation_b = ready_activation(&deployment, &agent_b, &beta);
+    let chain_a = activation_a.middleware_chain().unwrap();
+    let chain_b = activation_b.middleware_chain().unwrap();
+    assert_eq!(chain_a.effective_definition, chain_b.effective_definition);
+    assert_eq!(chain_a.occurrences, chain_b.occurrences);
+    assert_eq!(chain_a.owner, agent_owner(&agent_a));
+    assert_eq!(chain_b.owner, agent_owner(&agent_b));
 
     let snapshot = ToolDiscoverySnapshot::from(deployment);
     let for_a = get_accessible_tool_from_snapshot(Some(&snapshot), &agent_owner(&agent_a), &beta)
@@ -713,7 +752,7 @@ fn discovery_projects_effective_definition_per_agent_binding() {
     assert_eq!(for_a.lookup_name, "beta");
     assert_eq!(for_b.lookup_name, "beta");
     assert_eq!(for_a.definition.name(), Some("adapter-a"));
-    assert_eq!(for_b.definition.name(), Some("adapter-b"));
+    assert_eq!(for_b.definition, for_a.definition);
     assert_eq!(for_a.implemented_by, for_b.implemented_by);
 }
 
@@ -789,6 +828,9 @@ fn dangling_binding_is_a_permanent_integrity_error() {
     let (mut deployment, agent_a, _) = deployment_state();
     let beta = ToolName::try_from("beta").unwrap();
     deployment.registered_tools.remove(&beta);
+    let activation_error =
+        get_tool_activation_from_deployment(Some(&deployment), &agent_owner(&agent_a), &beta)
+            .unwrap_err();
     let snapshot = ToolDiscoverySnapshot::from(deployment);
 
     let list_error =
@@ -803,6 +845,7 @@ fn dangling_binding_is_a_permanent_integrity_error() {
     );
     assert_eq!(list_error.to_string(), expected_message);
     assert_eq!(get_error.to_string(), expected_message);
+    assert_eq!(activation_error.to_string(), expected_message);
     assert!(matches!(
         list_error,
         ToolDiscoveryError::InconsistentSnapshot { .. }
@@ -842,7 +885,8 @@ fn component_dispatch_uses_one_pinned_consumer_snapshot() {
     assert_eq!(
         entity.policy(),
         &EntityActivationPolicy::Tool {
-            provision: registered.provision,
+            implementation_name: ToolName::try_from(registered.definition.name().unwrap()).unwrap(),
+            provision: registered.configuration.provision,
             binding: Box::new(binding),
             mcp_import: None,
         }
@@ -860,26 +904,24 @@ fn host_dispatch_preserves_exact_handler_and_consumer_policy() {
         host_tool_id: host_tool_id.clone(),
         implementation_version: implementation_version.clone(),
     };
-    registered.registration.provision.env.insert(
+    registered.registration.configuration.provision.env.insert(
         "CONSUMER_CONFIGURATION".to_string(),
         "preserved".to_string(),
     );
-    let binding = deployment
-        .tool_bindings
-        .get_mut(&agent_owner(&agent_a))
-        .unwrap()
-        .get_mut(&alpha)
-        .unwrap();
-    binding.source = registered.registration.source.clone();
+    let binding = &mut registered.registration.configuration.binding;
     binding.parameters = NormalizedJsonValue::new(serde_json::json!({
         "consumer": "parameters"
     }));
     binding.filesystem_access = ToolFilesystemAccess::Allowed;
-    let expected_provision = registered.registration.provision.clone();
-    let expected_binding = binding.clone();
+    let expected_provision = registered.registration.configuration.provision.clone();
     let expected_revision = deployment.deployment_revision;
 
     let activation = ready_activation(&deployment, &agent_a, &alpha);
+    let expected_binding = activation.binding().clone();
+    assert_eq!(
+        expected_binding.parameters,
+        NormalizedJsonValue::new(serde_json::json!({"consumer": "parameters"}))
+    );
     let plan = activation.runtime_plan().unwrap();
     let EntityInvocationPlanLayer::Tool {
         activation: planned_leaf,
@@ -905,6 +947,7 @@ fn host_dispatch_preserves_exact_handler_and_consumer_policy() {
     assert_eq!(
         planned_leaf.policy(),
         &EntityActivationPolicy::Tool {
+            implementation_name: alpha,
             provision: expected_provision,
             binding: Box::new(expected_binding),
             mcp_import: None,
@@ -917,11 +960,12 @@ fn activation_lookup_uses_explicit_filesystem_verdict() {
     let (mut deployment, agent_a, _) = deployment_state();
     let alpha = ToolName::try_from("alpha").unwrap();
     deployment
-        .tool_bindings
-        .get_mut(&agent_owner(&agent_a))
-        .unwrap()
+        .registered_tools
         .get_mut(&alpha)
         .unwrap()
+        .registration
+        .configuration
+        .binding
         .filesystem_access = ToolFilesystemAccess::Allowed;
 
     let activation = ready_activation(&deployment, &agent_a, &alpha);
@@ -1003,17 +1047,18 @@ fn activation_enforces_requirement_and_propagates_capability_for_every_owner() {
             } else {
                 agent_owner(&agent_a)
             };
-            let mut compiled_binding =
-                deployment.tool_bindings[&agent_owner(&agent_a)][&alpha].clone();
-            compiled_binding.owner = owner.clone();
-            compiled_binding.filesystem_access = access;
-            deployment.tool_bindings.insert(
-                owner.clone(),
-                BTreeMap::from([(alpha.clone(), compiled_binding)]),
-            );
+            deployment
+                .tool_bindings
+                .insert(owner.clone(), BTreeSet::from([alpha.clone()]));
             let registered = deployment.registered_tools.get_mut(&alpha).unwrap();
+            registered
+                .registration
+                .configuration
+                .binding
+                .filesystem_access = access;
             registered.registration.definition.requires_filesystem = requires_filesystem;
-            registered.registration.provision.files = with_files.then(file).into_iter().collect();
+            registered.registration.configuration.provision.files =
+                with_files.then(file).into_iter().collect();
 
             let result = get_tool_activation_from_deployment(Some(&deployment), &owner, &alpha);
             match expected {
@@ -1058,6 +1103,131 @@ fn activation_lookup_distinguishes_not_registered_from_not_bound() {
         get_tool_activation_from_deployment(None, &agent_owner(&agent_a), &unbound).unwrap(),
         ToolActivationOutcome::NotRegistered
     );
+
+    let operator = ToolBindingOwner::ComponentBaseline {
+        component_id: ComponentId::new(),
+    };
+    let activation = deployment
+        .declaration_activation(&unbound, &operator)
+        .unwrap()
+        .unwrap();
+    assert_eq!(activation.registered_tool().name, unbound);
+    assert_eq!(activation.binding().owner, operator);
+    assert_eq!(
+        activation.declaration_revision,
+        deployment.registered_tools[&unbound].declaration_revision
+    );
+    assert!(activation.runtime_plan().is_ok());
+    assert!(
+        deployment
+            .declaration_activation(&missing, &operator)
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn callers_share_declaration_configuration_and_aliases_keep_independent_configuration() {
+    let (mut deployment, agent_a, agent_b) = deployment_state();
+    let beta = ToolName::try_from("beta").unwrap();
+    let alias_name = ToolName::try_from("beta-alias").unwrap();
+    let parameters = NormalizedJsonValue::new(serde_json::json!({"region": "shared"}));
+    let declaration = deployment.registered_tools.get_mut(&beta).unwrap();
+    declaration.declaration_revision =
+        golem_common::model::tool::ToolDeclarationRevision::try_from(7_u64).unwrap();
+    declaration.registration.configuration.binding.parameters = parameters.clone();
+    declaration
+        .registration
+        .configuration
+        .binding
+        .filesystem_access = ToolFilesystemAccess::Allowed;
+    declaration
+        .registration
+        .configuration
+        .provision
+        .env
+        .insert("REGION".into(), "shared".into());
+    let mut alias = declaration.clone();
+    alias.registration.name = alias_name.clone();
+    let alias_parameters = NormalizedJsonValue::new(serde_json::json!({"region": "alias"}));
+    alias.registration.configuration.binding.parameters = alias_parameters.clone();
+    alias
+        .registration
+        .configuration
+        .provision
+        .env
+        .insert("REGION".into(), "alias".into());
+    alias.registration.configuration.binding.filesystem_access = ToolFilesystemAccess::Denied;
+    deployment.tool_declaration_middleware_chains.insert(
+        alias_name.clone(),
+        CompiledToolDeclarationMiddlewareChain {
+            deployment_revision: deployment.deployment_revision,
+            tool_name: alias_name.clone(),
+            effective_definition: alias.registration.definition.clone(),
+            occurrences: Vec::new(),
+        },
+    );
+    deployment
+        .tool_bindings
+        .get_mut(&agent_owner(&agent_a))
+        .unwrap()
+        .insert(alias_name.clone());
+    deployment
+        .registered_tools
+        .insert(alias_name.clone(), alias);
+    let for_a = ready_activation(&deployment, &agent_a, &beta);
+    let for_b = ready_activation(&deployment, &agent_b, &beta);
+    for activation in [&for_a, &for_b] {
+        assert_eq!(activation.binding().parameters, parameters);
+        assert_eq!(
+            activation.binding().filesystem_access,
+            ToolFilesystemAccess::Allowed
+        );
+        assert_eq!(activation.filesystem(), FilesystemCapability::Capable);
+        assert_eq!(
+            activation.registered_tool().configuration.provision.env["REGION"],
+            "shared"
+        );
+        assert_eq!(
+            activation.declaration_revision,
+            deployment.registered_tools[&beta].declaration_revision
+        );
+    }
+    assert_eq!(for_a.binding().owner, agent_owner(&agent_a));
+    assert_eq!(for_b.binding().owner, agent_owner(&agent_b));
+    let mut binding_b = for_b.binding().clone();
+    binding_b.owner = agent_owner(&agent_a);
+    assert_eq!(for_a.binding(), &binding_b);
+    assert_eq!(for_a.registered_tool(), for_b.registered_tool());
+    let alias = ready_activation(&deployment, &agent_a, &alias_name);
+    assert_eq!(
+        alias.registered_tool().definition,
+        for_a.registered_tool().definition
+    );
+    assert_eq!(
+        alias.registered_tool().source,
+        for_a.registered_tool().source
+    );
+    assert_eq!(alias.binding().parameters, alias_parameters);
+    assert_eq!(
+        alias.registered_tool().configuration.provision.env["REGION"],
+        "alias"
+    );
+    assert_eq!(alias.filesystem(), FilesystemCapability::Incapable);
+    let plan = alias.runtime_plan().unwrap();
+    let EntityInvocationPlanLayer::Tool { activation } = plan.layer(0).unwrap() else {
+        panic!("alias must produce a tool leaf")
+    };
+    let EntityActivationPolicy::Tool {
+        implementation_name,
+        binding,
+        ..
+    } = activation.policy()
+    else {
+        panic!("alias must preserve the tool policy")
+    };
+    assert_eq!(implementation_name, &beta);
+    assert_eq!(binding.tool_name, alias_name);
 }
 
 #[test]
@@ -1065,17 +1235,19 @@ fn activation_lookup_rejects_files_with_explicit_filesystem_denial() {
     let (mut deployment, agent_a, _) = deployment_state();
     let alpha = ToolName::try_from("alpha").unwrap();
     deployment
-        .tool_bindings
-        .get_mut(&agent_owner(&agent_a))
-        .unwrap()
+        .registered_tools
         .get_mut(&alpha)
         .unwrap()
+        .registration
+        .configuration
+        .binding
         .filesystem_access = ToolFilesystemAccess::Denied;
     deployment
         .registered_tools
         .get_mut(&alpha)
         .unwrap()
         .registration
+        .configuration
         .provision
         .files
         .push(InitialAgentFile {
@@ -1095,15 +1267,33 @@ fn activation_lookup_rejects_files_with_explicit_filesystem_denial() {
 }
 
 #[test]
-fn activation_lookup_rejects_cross_revision_pairs() {
+fn activation_lookup_requires_canonical_chain_even_without_middleware() {
+    let (mut deployment, agent, _) = deployment_state();
+    let alpha = ToolName::try_from("alpha").unwrap();
+    assert!(
+        ready_activation(&deployment, &agent, &alpha)
+            .middleware_chain()
+            .unwrap()
+            .occurrences
+            .is_empty()
+    );
+    deployment.tool_declaration_middleware_chains.remove(&alpha);
+
+    assert!(matches!(
+        get_tool_activation_from_deployment(Some(&deployment), &agent_owner(&agent), &alpha),
+        Err(ToolDiscoveryError::InconsistentSnapshot { .. })
+    ));
+}
+
+#[test]
+fn activation_lookup_rejects_registration_from_another_deployment() {
     let (mut deployment, agent_a, _) = deployment_state();
     let alpha = ToolName::try_from("alpha").unwrap();
     deployment
-        .tool_bindings
-        .get_mut(&agent_owner(&agent_a))
-        .unwrap()
+        .registered_tools
         .get_mut(&alpha)
         .unwrap()
+        .registration
         .deployment_revision = DeploymentRevision::try_from(2_u64).unwrap();
 
     let error =
@@ -1117,67 +1307,82 @@ fn activation_lookup_rejects_cross_revision_pairs() {
 }
 
 #[test]
-fn activation_lookup_rejects_binding_owner_mismatch() {
-    let (mut deployment, agent_a, agent_b) = deployment_state();
+fn activation_lookup_rejects_registration_under_another_declaration_name() {
+    let (mut deployment, agent, _) = deployment_state();
     let alpha = ToolName::try_from("alpha").unwrap();
     deployment
-        .tool_bindings
-        .get_mut(&agent_owner(&agent_a))
-        .unwrap()
+        .registered_tools
         .get_mut(&alpha)
         .unwrap()
-        .owner = agent_owner(&agent_b);
-
+        .registration
+        .name = ToolName::try_from("other").unwrap();
     assert!(matches!(
-        get_tool_activation_from_deployment(Some(&deployment), &agent_owner(&agent_a), &alpha),
+        get_tool_activation_from_deployment(Some(&deployment), &agent_owner(&agent), &alpha),
         Err(ToolDiscoveryError::InconsistentSnapshot { .. })
     ));
 }
 
 #[test]
-fn activation_lookup_rejects_mismatched_release_identity() {
+fn activation_lookup_uses_the_caller_identity() {
+    let (deployment, agent_a, _) = deployment_state();
+    let alpha = ToolName::try_from("alpha").unwrap();
+
+    assert_eq!(
+        ready_activation(&deployment, &agent_a, &alpha)
+            .binding()
+            .owner,
+        agent_owner(&agent_a)
+    );
+}
+
+#[test]
+fn activation_lookup_uses_declaration_release_identity() {
     let (mut deployment, agent_a, _) = deployment_state();
     let alpha = ToolName::try_from("alpha").unwrap();
     deployment
-        .tool_bindings
-        .get_mut(&agent_owner(&agent_a))
-        .unwrap()
+        .registered_tools
         .get_mut(&alpha)
         .unwrap()
+        .registration
         .release_id = Some(golem_common::model::tool_release::ToolReleaseId::new());
 
-    assert!(matches!(
-        get_tool_activation_from_deployment(Some(&deployment), &agent_owner(&agent_a), &alpha),
-        Err(ToolDiscoveryError::InconsistentSnapshot { .. })
-    ));
+    assert_eq!(
+        ready_activation(&deployment, &agent_a, &alpha)
+            .binding()
+            .release_id,
+        deployment.registered_tools[&alpha].registration.release_id
+    );
 }
 
 #[test]
-fn activation_lookup_rejects_mismatched_metadata_digest() {
+fn activation_lookup_uses_declaration_metadata_digest() {
     let (mut deployment, agent_a, _) = deployment_state();
     let alpha = ToolName::try_from("alpha").unwrap();
     let registered = &deployment.registered_tools[&alpha];
-    let mismatched_digest = golem_common::model::tool_release::tool_metadata_digest(
+    let digest = golem_common::model::tool_release::tool_metadata_digest(
         "other-metadata-version",
         &registered.registration.definition,
     )
     .unwrap();
     deployment
-        .tool_bindings
-        .get_mut(&agent_owner(&agent_a))
-        .unwrap()
+        .registered_tools
         .get_mut(&alpha)
         .unwrap()
-        .metadata_digest = mismatched_digest;
+        .registration
+        .metadata_digest = digest;
 
-    assert!(matches!(
-        get_tool_activation_from_deployment(Some(&deployment), &agent_owner(&agent_a), &alpha),
-        Err(ToolDiscoveryError::InconsistentSnapshot { .. })
-    ));
+    assert_eq!(
+        ready_activation(&deployment, &agent_a, &alpha)
+            .binding()
+            .metadata_digest,
+        deployment.registered_tools[&alpha]
+            .registration
+            .metadata_digest
+    );
 }
 
 #[test]
-fn activation_lookup_rejects_registration_under_the_wrong_name() {
+fn activation_lookup_accepts_definition_name_different_from_declaration_name() {
     let (mut deployment, agent_a, _) = deployment_state();
     let alpha = ToolName::try_from("alpha").unwrap();
     deployment
@@ -1190,14 +1395,12 @@ fn activation_lookup_rejects_registration_under_the_wrong_name() {
         .nodes[0]
         .name = "other".to_string();
 
-    let error =
-        get_tool_activation_from_deployment(Some(&deployment), &agent_owner(&agent_a), &alpha)
-            .unwrap_err();
-
-    assert!(matches!(
-        error,
-        ToolDiscoveryError::InconsistentSnapshot { .. }
-    ));
+    let activation = ready_activation(&deployment, &agent_a, &alpha);
+    assert_eq!(activation.registered_tool().name, alpha);
+    assert_eq!(
+        activation.registered_tool().definition.name(),
+        Some("other")
+    );
 }
 
 #[test]
@@ -1377,29 +1580,40 @@ async fn environment_owner_lookup_is_uncached_and_never_falls_back() {
     let service = registry.service();
     let id = EnvironmentId::new();
     let foreign = EnvironmentId::new();
-    let owner = |environment: &str| EnvironmentOwnerPattern::Environment {
-        account: "owner@example.com".into(),
-        application: "app".try_into().unwrap(),
-        environment: environment.try_into().unwrap(),
+    let identity = |environment_id, environment: &str| EnvironmentIdentity {
+        environment_id,
+        account_id: AccountId(uuid::Uuid::from_u128(91)),
+        account_email: "owner@example.com".into(),
+        application_id: ApplicationId(uuid::Uuid::from_u128(92)),
+        application_name: "app".try_into().unwrap(),
+        environment_name: environment.try_into().unwrap(),
     };
-    registry.owners.lock().unwrap().insert(id, owner("old"));
     registry
         .owners
         .lock()
         .unwrap()
-        .insert(foreign, owner("foreign"));
+        .insert(id, identity(id, "old"));
+    registry
+        .owners
+        .lock()
+        .unwrap()
+        .insert(foreign, identity(foreign, "foreign"));
     assert_eq!(
         service.get_environment_owner(id).await.unwrap(),
-        Some(owner("old"))
+        Some(identity(id, "old").owner_pattern())
     );
-    registry.owners.lock().unwrap().insert(id, owner("new"));
+    registry
+        .owners
+        .lock()
+        .unwrap()
+        .insert(id, identity(id, "new"));
     assert_eq!(
         service.get_environment_owner(id).await.unwrap(),
-        Some(owner("new"))
+        Some(identity(id, "new").owner_pattern())
     );
     assert_eq!(
         service.get_environment_owner(foreign).await.unwrap(),
-        Some(owner("foreign"))
+        Some(identity(foreign, "foreign").owner_pattern())
     );
     registry.owners.lock().unwrap().remove(&id);
     assert_eq!(service.get_environment_owner(id).await.unwrap(), None);
@@ -1413,7 +1627,7 @@ async fn environment_owner_lookup_is_uncached_and_never_falls_back() {
     assert!(service.get_environment_owner(foreign).await.is_err());
     assert_eq!(
         service.get_environment_owner(foreign).await.unwrap(),
-        Some(owner("foreign"))
+        Some(identity(foreign, "foreign").owner_pattern())
     );
     assert_eq!(
         *registry.owner_calls.lock().unwrap(),
@@ -1423,11 +1637,12 @@ async fn environment_owner_lookup_is_uncached_and_never_falls_back() {
 
 #[derive(Default)]
 struct MockRegistryService {
-    owners: std::sync::Mutex<HashMap<EnvironmentId, EnvironmentOwnerPattern>>,
+    owners: std::sync::Mutex<HashMap<EnvironmentId, EnvironmentIdentity>>,
     owner_errors: std::sync::Mutex<VecDeque<RegistryServiceError>>,
     owner_calls: std::sync::Mutex<Vec<EnvironmentId>>,
     exact: std::sync::Mutex<HashMap<ExactKey, VecDeque<DeploymentResponse>>>,
     live: std::sync::Mutex<HashMap<LiveKey, Option<ToolDeploymentState>>>,
+    current: std::sync::Mutex<HashMap<EnvironmentId, ToolDeploymentState>>,
     mcp_observation: std::sync::Mutex<
         Option<
             Result<
@@ -1476,7 +1691,7 @@ impl RegistryService for MockRegistryService {
     async fn get_environment_owner(
         &self,
         environment_id: EnvironmentId,
-    ) -> Result<EnvironmentOwnerPattern, RegistryServiceError> {
+    ) -> Result<EnvironmentIdentity, RegistryServiceError> {
         self.owner_calls.lock().unwrap().push(environment_id);
         if let Some(error) = self.owner_errors.lock().unwrap().pop_front() {
             return Err(error);
@@ -1649,7 +1864,7 @@ impl RegistryService for MockRegistryService {
     }
     async fn get_current_environment_state(
         &self,
-        _: EnvironmentId,
+        environment_id: EnvironmentId,
     ) -> Result<EnvironmentState, RegistryServiceError> {
         let gate = self.environment_gate.lock().unwrap().clone();
         if let Some((started, release)) = gate {
@@ -1667,7 +1882,7 @@ impl RegistryService for MockRegistryService {
             )]),
             agent_secrets: HashMap::new(),
             retry_policies: Vec::new(),
-            tool_deployment: None,
+            tool_deployment: self.current.lock().unwrap().get(&environment_id).cloned(),
         })
     }
     async fn get_agent_secret_revision(
@@ -1842,8 +2057,223 @@ async fn exact_revision_service_rejects_a_response_for_another_revision() {
 }
 
 #[test]
+#[timeout("30s")]
+async fn accepted_parent_retains_nested_names_but_fresh_callee_uses_current_declaration() {
+    let registry = Arc::new(MockRegistryService::default());
+    let service = registry.service();
+    let consumer = EnvironmentIdentity {
+        environment_id: EnvironmentId::new(),
+        application_id: ApplicationId::new(),
+        account_id: AccountId::new(),
+        account_email: AccountEmail::new("consumer@example.com"),
+        application_name: ApplicationName("app".into()),
+        environment_name: "test".try_into().unwrap(),
+    };
+    let auth = AuthCtx::system();
+    let parent_name = ToolName::try_from("alpha").unwrap();
+    let callee_name = ToolName::try_from("beta").unwrap();
+    let replacement_name = ToolName::try_from("unbound").unwrap();
+    let (mut original, _, _) = deployment_state();
+    original
+        .registered_tools
+        .get_mut(&parent_name)
+        .unwrap()
+        .registration
+        .configuration
+        .tools = BTreeSet::from([callee_name.clone()]);
+    registry
+        .current
+        .lock()
+        .unwrap()
+        .insert(consumer.environment_id, original.clone());
+    let original_state = service
+        .get_current_tool_deployment_state(consumer.environment_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let (_, ToolActivationOutcome::Ready(parent)) = service
+        .resolve_fresh_tool_activation(&original_state, &consumer, &parent_name, &auth)
+        .await
+        .unwrap()
+    else {
+        panic!("parent activation missing")
+    };
+    let recorded_parent = golem_common::serialization::serialize(&*parent).unwrap();
+
+    let mut current = original.clone();
+    let current_revision = DeploymentRevision::try_from(2_u64).unwrap();
+    current.deployment_revision = current_revision;
+    for registered in current.registered_tools.values_mut() {
+        registered.registration.deployment_revision = current_revision;
+    }
+    for chain in current.tool_declaration_middleware_chains.values_mut() {
+        chain.deployment_revision = current_revision;
+    }
+    current
+        .registered_tools
+        .get_mut(&parent_name)
+        .unwrap()
+        .registration
+        .configuration
+        .tools = BTreeSet::from([replacement_name.clone()]);
+    let callee = current.registered_tools.get_mut(&callee_name).unwrap();
+    callee.declaration_revision =
+        golem_common::model::tool::ToolDeclarationRevision::try_from(9_u64).unwrap();
+    let current_source = ToolSource::Host {
+        host_tool_id: HostToolId::try_from("current-beta".to_string()).unwrap(),
+        implementation_version: "2".to_string(),
+    };
+    callee.registration.source = current_source.clone();
+    let current_parameters = NormalizedJsonValue::new(serde_json::json!({"deployment": "current"}));
+    callee.registration.configuration.binding.parameters = current_parameters.clone();
+    registry
+        .current
+        .lock()
+        .unwrap()
+        .insert(consumer.environment_id, current);
+    service
+        .invalidate_environment(consumer.environment_id)
+        .await;
+    let current_state = service
+        .get_current_tool_deployment_state(consumer.environment_id)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let accepted_parent: ToolActivationSnapshot =
+        golem_common::serialization::deserialize(&recorded_parent).unwrap();
+    assert_eq!(
+        accepted_parent.registered_tool().configuration.tools,
+        BTreeSet::from([callee_name.clone()])
+    );
+    assert_eq!(
+        accepted_parent.binding().deployment_revision,
+        original.deployment_revision
+    );
+    assert_eq!(
+        current_state.registered_tools[&parent_name]
+            .registration
+            .configuration
+            .tools,
+        BTreeSet::from([replacement_name])
+    );
+    let nested_name = accepted_parent
+        .registered_tool()
+        .configuration
+        .tools
+        .iter()
+        .next()
+        .unwrap();
+    let (_, ToolActivationOutcome::Ready(callee)) = service
+        .resolve_fresh_tool_activation(&current_state, &consumer, nested_name, &auth)
+        .await
+        .unwrap()
+    else {
+        panic!("callee activation missing")
+    };
+    assert_eq!(callee.binding().deployment_revision, current_revision);
+    assert_eq!(
+        callee.declaration_revision,
+        golem_common::model::tool::ToolDeclarationRevision::try_from(9_u64).unwrap()
+    );
+    assert_eq!(callee.registered_tool().source, current_source);
+    assert_eq!(callee.binding().parameters, current_parameters);
+    assert_ne!(
+        callee.registered_tool().source,
+        original.registered_tools[&callee_name].registration.source
+    );
+}
+
+#[test]
+async fn admitted_start_resolves_at_its_revision_while_current_cache_is_stale() {
+    let registry = Arc::new(MockRegistryService::default());
+    let service = registry.service();
+    let consumer = EnvironmentIdentity {
+        environment_id: EnvironmentId::new(),
+        application_id: ApplicationId::new(),
+        account_id: AccountId::new(),
+        account_email: AccountEmail::new("consumer@example.com"),
+        application_name: ApplicationName("app".into()),
+        environment_name: "test".try_into().unwrap(),
+    };
+    let auth = AuthCtx::system();
+    let tool_name = ToolName::try_from("beta").unwrap();
+    let (original, _, _) = deployment_state();
+    registry
+        .current
+        .lock()
+        .unwrap()
+        .insert(consumer.environment_id, original.clone());
+    let stale = service
+        .get_current_tool_deployment_state(consumer.environment_id)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let mut current = original.clone();
+    let current_revision = DeploymentRevision::try_from(2_u64).unwrap();
+    current.deployment_revision = current_revision;
+    for registered in current.registered_tools.values_mut() {
+        registered.registration.deployment_revision = current_revision;
+    }
+    for chain in current.tool_declaration_middleware_chains.values_mut() {
+        chain.deployment_revision = current_revision;
+    }
+    registry
+        .current
+        .lock()
+        .unwrap()
+        .insert(consumer.environment_id, current.clone());
+    registry.script_exact(
+        (consumer.environment_id, current_revision),
+        [Ok(Some(current.clone()))],
+    );
+    let (_, ToolActivationOutcome::Ready(admitted)) = service
+        .resolve_fresh_tool_activation(&current, &consumer, &tool_name, &auth)
+        .await
+        .unwrap()
+    else {
+        panic!("admitted activation missing")
+    };
+
+    let cached = service
+        .get_current_tool_deployment_state(consumer.environment_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(cached.deployment_revision, stale.deployment_revision);
+    let (_, ToolActivationOutcome::Ready(from_stale)) = service
+        .resolve_fresh_tool_activation(&cached, &consumer, &tool_name, &auth)
+        .await
+        .unwrap()
+    else {
+        panic!("stale activation missing")
+    };
+    assert_ne!(from_stale, admitted);
+
+    let pinned = service
+        .get_tool_deployment_state_at_revision(
+            consumer.environment_id,
+            admitted.registered_tool().deployment_revision,
+        )
+        .await
+        .unwrap();
+    let (_, ToolActivationOutcome::Ready(from_pinned)) = service
+        .resolve_fresh_tool_activation(&pinned, &consumer, &tool_name, &auth)
+        .await
+        .unwrap()
+    else {
+        panic!("pinned activation missing")
+    };
+    assert_eq!(from_pinned, admitted);
+    assert_eq!(
+        registry.exact_calls.lock().unwrap().as_slice(),
+        &[(consumer.environment_id, current_revision)]
+    );
+}
+
+#[test]
 async fn fresh_tool_admission_pins_native_and_dynamic_registry_identity() {
-    use golem_common::model::component_metadata::ComponentMetadata;
     use golem_common::model::environment::EnvironmentName;
     use golem_common::model::mcp_import::{McpImport, McpImportSource};
     use golem_mcp_import::tool::{Limits, ProjectedTool};
@@ -1851,25 +2281,15 @@ async fn fresh_tool_admission_pins_native_and_dynamic_registry_identity() {
 
     let registry = Arc::new(MockRegistryService::default());
     let service = registry.service();
-    let component = Component {
-        id: ComponentId::new(),
-        revision: ComponentRevision::INITIAL,
+    let consumer = EnvironmentIdentity {
         environment_id: EnvironmentId::new(),
-        component_name: ComponentName("baseline".into()),
-        hash: Default::default(),
         application_id: ApplicationId::new(),
         account_id: AccountId::new(),
-        account_email: AccountEmail::new("baseline@example.com"),
+        account_email: AccountEmail::new("consumer@example.com"),
         application_name: ApplicationName("app".into()),
         environment_name: EnvironmentName::try_from("test").unwrap(),
-        component_size: 0,
-        metadata: ComponentMetadata::default(),
-        created_at: jiff::Timestamp::now(),
-        wasm_hash: Default::default(),
-        package_metadata: None,
-        object_store_key: String::new(),
     };
-    let (mut deployment, agent, _) = deployment_state();
+    let (mut deployment, _, _) = deployment_state();
     let name = ToolName::try_from("alpha").unwrap();
     let native = ToolSource::Host {
         host_tool_id: HostToolId::try_from("native".to_string()).unwrap(),
@@ -1881,14 +2301,6 @@ async fn fresh_tool_admission_pins_native_and_dynamic_registry_identity() {
         .unwrap()
         .registration
         .source = native.clone();
-    let mut bound = deployment.tool_bindings[&agent_owner(&agent)][&name].clone();
-    bound.owner = ToolBindingOwner::ComponentBaseline {
-        component_id: component.id,
-    };
-    bound.source = native.clone();
-    deployment
-        .tool_bindings
-        .insert(bound.owner.clone(), BTreeMap::from([(name.clone(), bound)]));
     deployment.mcp_imports.push(McpImport {
         url: "https://upstream.example/mcp".into(),
         auth: None,
@@ -1897,10 +2309,12 @@ async fn fresh_tool_admission_pins_native_and_dynamic_registry_identity() {
         include: None,
         exclude: None,
         version: None,
+        initial_card: None,
+        issued_initial_card: None,
     });
     let auth = AuthCtx::system();
     let (type_id, activation) = service
-        .resolve_fresh_tool_activation(&deployment, &component, &name, &auth)
+        .resolve_fresh_tool_activation(&deployment, &consumer, &name, &auth)
         .await
         .unwrap();
     assert_eq!(type_id, deployment.registered_tools[&name].type_id);
@@ -1909,18 +2323,14 @@ async fn fresh_tool_admission_pins_native_and_dynamic_registry_identity() {
     };
     assert_eq!(activation.registered_tool.source, native);
     assert!(registry.mcp_auth.lock().unwrap().is_empty());
-    deployment
-        .tool_bindings
-        .remove(&ToolBindingOwner::ComponentBaseline {
-            component_id: component.id,
-        });
+    deployment.tool_bindings.clear();
     assert!(matches!(
         service
-            .resolve_fresh_tool_activation(&deployment, &component, &name, &auth)
+            .resolve_fresh_tool_activation(&deployment, &consumer, &name, &auth)
             .await
             .unwrap()
             .1,
-        ToolActivationOutcome::NotBound
+        ToolActivationOutcome::Ready(_)
     ));
     assert!(registry.mcp_auth.lock().unwrap().is_empty());
 
@@ -1930,7 +2340,7 @@ async fn fresh_tool_admission_pins_native_and_dynamic_registry_identity() {
     }), "alpha", Limits::default()).unwrap();
     *registry.mcp_observation.lock().unwrap() = Some(Ok(McpImportObservation {
         source: McpImportSource {
-            environment_id: component.environment_id,
+            environment_id: consumer.environment_id,
             deployment_revision: deployment.deployment_revision,
             import_index: 0,
             upstream_tool_name: String::new(),
@@ -1942,21 +2352,16 @@ async fn fresh_tool_admission_pins_native_and_dynamic_registry_identity() {
     let stable_id = 77u32.try_into().unwrap();
     *registry.tool_type_id.lock().unwrap() = Some(stable_id);
     let (type_id, activation) = service
-        .resolve_fresh_tool_activation(&deployment, &component, &name, &auth)
+        .resolve_fresh_tool_activation(&deployment, &consumer, &name, &auth)
         .await
         .unwrap();
     assert_eq!(type_id, stable_id);
     let ToolActivationOutcome::Ready(activation) = activation else {
         panic!("MCP activation missing")
     };
-    assert_eq!(activation.binding.account_id, component.account_id);
-    assert_eq!(activation.binding.account_email, component.account_email);
-    assert_eq!(
-        activation.binding.owner,
-        ToolBindingOwner::ComponentBaseline {
-            component_id: component.id
-        }
-    );
+    assert_eq!(activation.binding.account_id, consumer.account_id);
+    assert_eq!(activation.binding.account_email, consumer.account_email);
+    assert_eq!(activation.binding.owner, ToolBindingOwner::Declaration);
     assert_eq!(
         activation.mcp_import.unwrap().source.upstream_tool_name,
         "remote"
@@ -1965,7 +2370,7 @@ async fn fresh_tool_admission_pins_native_and_dynamic_registry_identity() {
     *registry.tool_type_id.lock().unwrap() = None;
     assert!(
         service
-            .resolve_fresh_tool_activation(&deployment, &component, &name, &auth)
+            .resolve_fresh_tool_activation(&deployment, &consumer, &name, &auth)
             .await
             .is_err()
     );
@@ -1973,7 +2378,7 @@ async fn fresh_tool_admission_pins_native_and_dynamic_registry_identity() {
         Some(Err(RegistryServiceError::Unauthorized("denied".into())));
     assert!(matches!(
         service
-            .resolve_fresh_tool_activation(&deployment, &component, &name, &auth)
+            .resolve_fresh_tool_activation(&deployment, &consumer, &name, &auth)
             .await,
         Err(ToolDiscoveryError::Mcp(RegistryServiceError::Unauthorized(
             _

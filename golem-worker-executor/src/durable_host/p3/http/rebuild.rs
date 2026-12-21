@@ -17,7 +17,7 @@ use super::request_body::{
     DurableRequestBody, DurableRequestBodyDrainOutcome, RecordedRequestBodyTerminal,
     RequestBodyRecovery, recorded_request_body_replay, scan_recorded_request_body_frames,
 };
-use super::send::HttpResendAccess;
+use super::send::{HttpResendAccess, recheck_recorded_values};
 use crate::durable_host::concurrent::{Cancellable, DurableAccess, DurableCallSession};
 use crate::durable_host::p3::{DurableP3, durable_worker_ctx, wasi_http_view};
 use crate::workerctx::WorkerCtx;
@@ -420,6 +420,18 @@ pub async fn resend_recorded_request<Ctx: WorkerCtx, U: Send + 'static>(
         }
     };
 
+    // Re-decided only now that the resend is about to send: the sender's current authority, the
+    // recorded revisions' destinations and their values (5.3 Rule 24, 5.4 Rule 6). The guest
+    // already holds the response head, so a refusal ends the body and sends nothing.
+    let secrets = match recheck_recorded_values::<Ctx, U>(accessor, &head).await {
+        Ok(Ok(values)) => values,
+        Ok(Err(refusal)) => {
+            return ResendOutcome::Refused(format!(
+                "the recorded secret substitution was refused: {refusal:?}"
+            ));
+        }
+        Err(error) => return ResendOutcome::RecoveryRequired(error),
+    };
     let pool = accessor.with(|mut access| {
         durable_worker_ctx::<Ctx, U>(access.data_mut())
             .http_hooks
@@ -428,7 +440,7 @@ pub async fn resend_recorded_request<Ctx: WorkerCtx, U: Send + 'static>(
     });
     let converted =
         accessor.rebuilt_transport_request(&head, &rebuild.injected_headers, extra_headers, body);
-    let (http_request, options) = match converted {
+    let (mut http_request, options) = match converted {
         Ok(converted) => converted,
         Err(error) => {
             return match error.downcast_ref() {
@@ -439,6 +451,11 @@ pub async fn resend_recorded_request<Ctx: WorkerCtx, U: Send + 'static>(
             };
         }
     };
+    if !secrets.is_empty()
+        && let Err(error) = secrets.substitute_head(&mut http_request)
+    {
+        return ResendOutcome::Failed(error.error_code());
+    }
     let http_request =
         http_request.map(|body| body.map_err(wasmtime_wasi_http::Error::from).boxed_unsync());
 
@@ -469,9 +486,12 @@ pub async fn resend_recorded_request<Ctx: WorkerCtx, U: Send + 'static>(
                     .http_hooks
                     .clone()
             });
+            let body_secrets = secrets.clone();
             let response = response.map(|body| {
-                body.map_err(move |error| hooks.transport_error_to_p3(&error))
-                    .boxed_unsync()
+                body.map_err(move |error| {
+                    body_secrets.redact_error(hooks.transport_error_to_p3(&error))
+                })
+                .boxed_unsync()
             });
             let io = Box::into_pin(io);
             let io_task = tokio::task::spawn(async move {
@@ -483,10 +503,11 @@ pub async fn resend_recorded_request<Ctx: WorkerCtx, U: Send + 'static>(
                 io_guard: AbortOnDropIoTask(io_task, recovery),
             }
         }
-        Err(error) => ResendOutcome::Failed(
-            accessor
-                .with(|mut access| wasi_http_view::<Ctx, U>(access.data_mut()).error_to_p3(&error)),
-        ),
+        Err(error) => {
+            ResendOutcome::Failed(secrets.redact_error(accessor.with(|mut access| {
+                wasi_http_view::<Ctx, U>(access.data_mut()).error_to_p3(&error)
+            })))
+        }
     }
 }
 

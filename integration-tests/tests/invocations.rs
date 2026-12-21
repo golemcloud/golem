@@ -150,13 +150,12 @@ async fn standalone_tool_invocations_survive_service_restart_and_keep_caller_sco
         tool_deployment_config_updates: Some(BTreeMap::from([(
             "streaming".try_into().unwrap(),
             ToolDeploymentConfigUpdate {
+                tool: None,
                 provision: None,
-                environment_binding: Default::default(),
-                component_bindings: Some(BTreeMap::from([(
-                    caller.component_name.clone(),
-                    Default::default(),
-                )])),
-                agent_bindings: None,
+                binding: Some(Default::default()),
+                initial_permissions: None,
+                components: Some([caller.component_name.clone()].into()),
+                agents: None,
             },
         )])),
         ..component_update(component.revision)
@@ -187,6 +186,7 @@ async fn standalone_tool_invocations_survive_service_restart_and_keep_caller_sco
             format!("component({prefix}/*) @ {grantee} : view : *"),
             format!("agent({prefix}/*/*) @ {grantee} : view : *"),
             format!("agent({prefix}/*/*) @ {grantee} : invoke : *"),
+            format!("tool({prefix}/streaming) @ {grantee} : invoke : *"),
         ],
     )
     .await?;
@@ -212,7 +212,6 @@ async fn standalone_tool_invocations_survive_service_restart_and_keep_caller_sco
                 .header("Idempotency-Key", "shared-key")
                 .json(&json!({
                     "agentId": hosted.then_some(agent.agent_id),
-                    "componentId": (!hosted).then_some(caller.id),
                     "toolName": "streaming", "commandPath": ["no-stream"],
                     "input": input, "mode": "await",
                 }))
@@ -369,7 +368,8 @@ async fn verify_invocation_history_after_tool_removal(
     agent_id: Uuid,
 ) -> anyhow::Result<()> {
     service.restart().await;
-    // Tool removed after acceptance → get/cancel/full-key lookup work; partial lookup stays invalid.
+    // Full-key history survives removal. Partial standalone lookup hides removed declarations;
+    // an authorized agent lookup can explain that the command is required.
     assert_eq!(
         client
             .get_invocation(&environment_id, id, None)
@@ -408,8 +408,12 @@ async fn verify_invocation_history_after_tool_removal(
                     "shared-key",
                 )
                 .await,
-            400,
-            error_code::TYPE_CHECKER_ERROR,
+            if owner.is_some() { 400 } else { 404 },
+            if owner.is_some() {
+                error_code::TYPE_CHECKER_ERROR
+            } else {
+                error_code::INVOCATION_NOT_FOUND
+            },
         );
     }
     Ok(())

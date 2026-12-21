@@ -412,6 +412,133 @@ async fn accounting_reset_joins_prior_commit_without_blocking_a_new_store() {
     join.await.unwrap();
 }
 
+/// How long a reconciliation may take once nothing that it waits for is held.
+const RECONCILIATION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Recovery reconciles while it holds the Store, so nothing polls the replaying accessor futures
+/// that called before it. Recovery must finish although those callers stay unpolled.
+#[test]
+async fn owned_reconciliation_finishes_while_earlier_callers_are_not_polled() {
+    use tokio::sync::oneshot;
+
+    let accounting = Arc::new(residency::MemoryAccounting::default());
+    let owner_tasks = tasks::WorkerTasks::default();
+    let fence = tasks::RuntimeAppendTasks::default();
+    let tracker = accounting_tracker(80, 40);
+    let (baseline_entered, baseline_enqueued) = oneshot::channel();
+    let (baseline_done, baseline_receipt) = oneshot::channel();
+    let mut baseline = Box::pin(accounting.reconcile_on_owned_task(
+        &owner_tasks,
+        &fence,
+        &tracker,
+        false,
+        move |bytes| {
+            baseline_entered.send(bytes).unwrap();
+            baseline_receipt
+        },
+    ));
+    assert!(futures::poll!(&mut baseline).is_pending());
+    assert_eq!(
+        baseline_enqueued.await.unwrap(),
+        40,
+        "the baseline holds the commit mutex until its commit is acknowledged"
+    );
+    let mut accessor =
+        Box::pin(
+            accounting.reconcile_on_owned_task(&owner_tasks, &fence, &tracker, false, |_| {
+                panic!("the baseline was enqueued twice")
+            }),
+        );
+    assert!(futures::poll!(&mut accessor).is_pending());
+
+    let recovery =
+        accounting.reconcile_on_owned_task(&owner_tasks, &fence, &tracker, false, |_| {
+            panic!("the baseline was enqueued twice")
+        });
+    baseline_done.send(Ok(())).unwrap();
+
+    tokio::time::timeout(RECONCILIATION_TIMEOUT, recovery)
+        .await
+        .expect("recovery finishes while the earlier callers are not polled")
+        .unwrap();
+    accessor.await.unwrap();
+    baseline.await.unwrap();
+}
+
+/// A reconciliation whose caller was dropped with its Store can enqueue its baseline later. The
+/// next Store seals the old append fence before it commits the oplog and fixes its replay
+/// horizon, so the seal must wait until that late baseline is committed.
+#[test]
+async fn sealing_the_append_fence_waits_for_a_reconciliation_whose_caller_was_dropped() {
+    use tokio::sync::oneshot;
+
+    let accounting = Arc::new(residency::MemoryAccounting::default());
+    let owner_tasks = tasks::WorkerTasks::default();
+    let fence = tasks::RuntimeAppendTasks::default();
+    let tracker = accounting_tracker(80, 40);
+    let (first_entered, first_enqueued) = oneshot::channel();
+    let (first_done, first_receipt) = oneshot::channel();
+    let mut first = Box::pin(accounting.reconcile_on_owned_task(
+        &owner_tasks,
+        &fence,
+        &tracker,
+        false,
+        move |_| {
+            first_entered.send(()).unwrap();
+            first_receipt
+        },
+    ));
+    assert!(futures::poll!(&mut first).is_pending());
+    first_enqueued.await.unwrap();
+    tracker.grow(3, Instant::now());
+    let (reset_entered, reset_enqueued) = oneshot::channel();
+    let (reset_done, reset_receipt) = oneshot::channel();
+    let mut reset = Box::pin(accounting.reconcile_on_owned_task(
+        &owner_tasks,
+        &fence,
+        &tracker,
+        true,
+        move |bytes| {
+            reset_entered.send(bytes).unwrap();
+            reset_receipt
+        },
+    ));
+    assert!(futures::poll!(&mut reset).is_pending());
+    drop(reset);
+
+    let mut sealed = Box::pin(fence.seal_and_wait());
+    assert!(futures::poll!(&mut sealed).is_pending());
+    first_done.send(Ok(())).unwrap();
+
+    assert_eq!(
+        reset_enqueued.await.unwrap(),
+        43,
+        "the reset of a dropped caller still enqueues its baseline"
+    );
+    assert!(
+        futures::poll!(&mut sealed).is_pending(),
+        "the seal waits until the late baseline is committed"
+    );
+    reset_done.send(Ok(())).unwrap();
+    tokio::time::timeout(RECONCILIATION_TIMEOUT, sealed)
+        .await
+        .expect("the seal ends once the late baseline is committed");
+    assert!(
+        matches!(
+            accounting
+                .reconcile_on_owned_task(&owner_tasks, &fence, &tracker, false, |_| panic!(
+                    "a sealed fence admitted a reconciliation"
+                ))
+                .await,
+            Err(WorkerExecutorError::Interrupted {
+                kind: InterruptKind::Restart
+            })
+        ),
+        "a Store whose fence is sealed reconciles nothing"
+    );
+    first.await.unwrap();
+}
+
 /// A terminal entry of an interrupt that an archive layer did not store fails the waiters
 /// with the cause. Only a fence is a lost shard, whose waiters are sent to the new owner.
 #[test]
@@ -2503,7 +2630,7 @@ fn create_intent_records_the_kind_and_only_the_key_that_identifies_the_create() 
     let context = InvocationContextStack::fresh();
     let component_id = ComponentId(Uuid::from_u128(1));
     let keyed = NewOwner {
-        component_id,
+        component_id: Some(component_id),
         constructor: None,
         keyed: true,
         standalone_tool: None,

@@ -11,11 +11,11 @@ Database setup must be idempotent because it also runs before a saved image is r
 
 ```typescript
 import { Effect, Schema } from "effect"
-import { defineAgent, method, Snapshot } from "@golemcloud/effect-golem"
+import { defineActor, method, Snapshot } from "@golemcloud/effect-golem"
 import { SqliteClient } from "@golemcloud/effect-golem/sqlite"
 import type { SqliteClient as SqliteClientType } from "@golemcloud/effect-golem/sqlite"
 
-const NotesAgent = defineAgent({
+const NotesAgent = defineActor({
   name: "NotesAgent",
   id: { name: Schema.String },
   snapshotting: Snapshot.define({
@@ -65,7 +65,7 @@ is open, so commit or roll back before a handler completes.
 
 ## File-backed database
 
-Use an absolute path to store the database in the agent filesystem:
+Use an absolute path to store the database in the actor filesystem:
 
 ```typescript
 const sql = yield* SqliteClient.make({ filename: "/data/agent.db" })
@@ -77,12 +77,12 @@ the same file are not supported.
 ## Resource and runtime limits
 
 - `:memory:` databases, temporary tables, query results, and SQLite caches consume WebAssembly
-  linear memory and count toward the account's per-agent memory limit.
-- Database files, journals, and other SQLite files count toward the per-agent filesystem limit.
+  linear memory and count toward the account's per-actor memory limit.
+- Database files, journals, and other SQLite files count toward the per-actor filesystem limit.
   Inspect the effective values with `golem account limits show`; do not assume a fixed cloud limit.
 - Keep temporary storage in memory. Temporary files are not supported.
 - Do not use `journal_mode=TRUNCATE`. Avoid `journal_mode=PERSIST` with attached databases.
 - Native loadable extensions are unavailable, and database paths are limited to 512 bytes.
 
-Use an external relational database when data must be queried across agents, exceed one agent's
-memory or disk allowance, or be managed independently of the agent lifecycle.
+Use an external relational database when data must be queried across actors, exceed one actor's
+memory or disk allowance, or be managed independently of the actor lifecycle.

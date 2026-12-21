@@ -131,7 +131,10 @@ impl<Ctx: WorkerCtx> DeferredPrimaryFailure<Ctx> {
                 TrapType::Error { error, .. } => {
                     return Err(WorkerExecutorError::PreviousInvocationFailed {
                         error,
-                        stderr: worker.event_service().get_last_invocation_errors(),
+                        stderr: match &self.settlement.key {
+                            Some(key) => worker.event_service().get_invocation_errors(key),
+                            None => worker.event_service().get_last_invocation_errors(),
+                        },
                     });
                 }
                 TrapType::Interrupt(_) => {}
@@ -1530,7 +1533,7 @@ impl<Ctx: WorkerCtx> InvocationHooks for DurableWorkerCtx<Ctx> {
             let selected_preparation = self
                 .public_state
                 .worker()
-                .selected_method_preparation(&invocation, input, &self.state.component_metadata)
+                .selected_method_preparation(&invocation, input, self.component_metadata())
                 .await?;
             let (idempotency_key, _, _, ancestors) = invocation.into_parts();
             let _boundary = self.lock_synchronized_card_event_boundary().await?;

@@ -14,11 +14,26 @@
 
 use super::AgentDeploymentDetails;
 use super::agent_secret::AgentSecret;
+use super::component::Component;
 use golem_common::model::agent::AgentTypeName;
 use golem_common::model::agent_secret::CanonicalAgentSecretPath;
+use golem_common::model::environment::EnvironmentIdentity;
 use golem_common::model::retry_policy::NamedRetryPolicy;
 use golem_common::model::tool::ToolDeploymentState;
 use std::collections::HashMap;
+
+impl From<&Component> for EnvironmentIdentity {
+    fn from(component: &Component) -> Self {
+        Self {
+            environment_id: component.environment_id,
+            account_id: component.account_id,
+            account_email: component.account_email.clone(),
+            application_id: component.application_id,
+            application_name: component.application_name.clone(),
+            environment_name: component.environment_name.clone(),
+        }
+    }
+}
 
 // The current, mutable state of the environment.
 // The different fields in this struct are not guaranteed to come from the same snapshot.
@@ -90,6 +105,45 @@ mod tests {
     use test_r::test;
 
     #[test]
+    fn component_consumer_identity_contains_only_environment_ownership() {
+        use golem_common::model::account::{AccountEmail, AccountId};
+        use golem_common::model::application::{ApplicationId, ApplicationName};
+        use golem_common::model::component::{ComponentId, ComponentName, ComponentRevision};
+        use golem_common::model::environment::{EnvironmentId, EnvironmentName};
+
+        let expected = EnvironmentIdentity {
+            environment_id: EnvironmentId::new(),
+            account_id: AccountId::new(),
+            account_email: AccountEmail::new("owner@example.com"),
+            application_id: ApplicationId::new(),
+            application_name: ApplicationName("application".into()),
+            environment_name: EnvironmentName("production".into()),
+        };
+        let mut component = Component {
+            id: ComponentId::new(),
+            revision: ComponentRevision::INITIAL,
+            environment_id: expected.environment_id,
+            component_name: ComponentName("host".into()),
+            hash: Default::default(),
+            application_id: expected.application_id,
+            account_id: expected.account_id,
+            account_email: expected.account_email.clone(),
+            application_name: expected.application_name.clone(),
+            environment_name: expected.environment_name.clone(),
+            component_size: 0,
+            metadata: Default::default(),
+            created_at: jiff::Timestamp::now(),
+            wasm_hash: Default::default(),
+            package_metadata: None,
+            object_store_key: String::new(),
+        };
+        assert_eq!(EnvironmentIdentity::from(&component), expected);
+        component.id = ComponentId::new();
+        component.component_name = ComponentName("another-host".into());
+        assert_eq!(EnvironmentIdentity::from(&component), expected);
+    }
+
+    #[test]
     fn environment_state_proto_roundtrip_preserves_tool_snapshot() {
         let tool_deployment = ToolDeploymentState {
             deployment_revision: DeploymentRevision::try_from(3_u64).unwrap(),
@@ -97,7 +151,7 @@ mod tests {
             tool_bindings: BTreeMap::new(),
             mcp_imports: Vec::new(),
             registered_tool_middlewares: BTreeMap::new(),
-            tool_middleware_chains: BTreeMap::new(),
+            tool_declaration_middleware_chains: BTreeMap::new(),
             tool_middleware_configuration: Default::default(),
         };
         let state = EnvironmentState {

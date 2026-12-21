@@ -1,27 +1,41 @@
-use golem_common::model::account::{AccountEmail, AccountSummary};
+use golem_common::model::account::AccountSummary;
+use golem_common::model::agent::AgentTypeName;
+use golem_common::model::agent_config::CanonicalAgentConfigPath;
 use golem_common::model::application::{ApplicationCreation, ApplicationName};
 use golem_common::model::component::{
-    AgentTypeInitialPermissions, AgentTypeProvisionConfigCreation, ComponentCreation, ComponentName,
+    AgentTypeProvisionConfigCreation, ComponentCreation, ComponentName, ComponentUpdate,
+    ToolDeploymentConfigCreation, ToolDeploymentConfigUpdate, ToolProvisionConfigCreation,
+    ToolProvisionConfigUpdate,
 };
-use golem_common::model::deployment::{DeploymentCreation, DeploymentVersion};
-use golem_common::model::diff::{Hash, Hashable};
-use golem_common::model::environment::{EnvironmentCreation, EnvironmentName};
-use golem_common::model::json::NormalizedJsonValue;
+use golem_common::model::deployment::{
+    DeploymentCreation, DeploymentPlan, DeploymentRevision, DeploymentVersion,
+};
+use golem_common::model::diff::{self, Hashable};
+use golem_common::model::environment::{Environment, EnvironmentCreation, EnvironmentName};
+use golem_common::model::environment_tool_grant::EnvironmentToolGrantCreation;
 use golem_common::model::tool::{
-    ConfigKeyScope, SecretKeyScope, ToolBindingInput, ToolName, ToolProvisionConfig,
+    ConfigKeyScope, RemoteToolDeployment, ToolBindingInput, ToolBindingOwner,
+    ToolDeclarationConfig, ToolName, ToolProvisionConfig, ToolRegistration, ToolSource,
 };
-use golem_common::model::tool_middleware::ToolMiddlewareMergeMode;
-use golem_common::model::tool_release::{ToolReleaseById, ToolReleaseReference};
+use golem_common::model::tool_middleware::{ToolMiddlewareInstallation, ToolMiddlewareMergeMode};
+use golem_common::model::tool_release::{
+    SystemToolAvailability, ToolRelease, ToolReleaseById, ToolReleaseOrigin, ToolReleaseReference,
+    tool_source_digest,
+};
 use golem_component_host::extraction::extract_component_metadata_from_bytes;
 use golem_registry_service::bootstrap::Services;
 use golem_registry_service::config::{
-    ComponentCompilationConfig, LoginConfig, PrecreatedAccount, RegistryServiceConfig,
+    ComponentCompilationConfig, LoginConfig, RegistryServiceConfig,
 };
-use golem_registry_service::services::deployment::DeploymentWriteError;
+use golem_registry_service::repo::deployment::{DbDeploymentRepo, DeploymentRepo};
+use golem_registry_service::services::deployment::{DeployValidationError, DeploymentWriteError};
 use golem_registry_service::services::native_tool_catalog::NativeToolDescriptor;
+use golem_registry_service::services::tool_release::ToolReleaseError;
 use golem_schema::Empty;
 use golem_service_base::config::BlobStorageConfig;
+use golem_service_base::db::sqlite::SqlitePool;
 use golem_service_base::model::auth::AuthCtx;
+use golem_service_base::model::component::Component;
 use golem_service_support::config::{DbConfig, DbSqliteConfig};
 use std::collections::{BTreeMap, BTreeSet};
 use test_r::{test, timeout};
@@ -44,475 +58,893 @@ fn registry_native_fixture_matches_executor_registration() {
     );
 }
 
+struct NativeFixture {
+    services: Services,
+    environment: Environment,
+    caller: Component,
+    agent: AgentTypeName,
+    release: ToolRelease,
+    release_owner: AccountSummary,
+    auth: AuthCtx,
+    _directory: tempfile::TempDir,
+    _tasks: JoinSet<anyhow::Result<()>>,
+}
+
+impl NativeFixture {
+    async fn new() -> Self {
+        let directory = tempfile::tempdir().unwrap();
+        let config = RegistryServiceConfig {
+            db: DbConfig::Sqlite(DbSqliteConfig {
+                database: directory
+                    .path()
+                    .join("registry.db")
+                    .to_string_lossy()
+                    .into_owned(),
+                max_connections: 4,
+                foreign_keys: true,
+            }),
+            login: LoginConfig::Disabled(Empty {}),
+            blob_storage: BlobStorageConfig::default_in_memory(),
+            component_compilation: ComponentCompilationConfig::Disabled(Empty {}),
+            ..Default::default()
+        };
+        let owner = &config.initial_accounts["builtin_tool_owner"];
+        let consumer = &config.initial_accounts["root"];
+        let mut tasks = JoinSet::new();
+        let services = Services::new_without_component_builtins(&config, &mut tasks)
+            .await
+            .unwrap();
+        let auth = services
+            .auth_service
+            .authenticate_token(consumer.token.clone().unwrap())
+            .await
+            .unwrap();
+        let release_owner = AccountSummary {
+            id: owner.id,
+            name: owner.name.clone(),
+            email: owner.email.clone(),
+        };
+        services
+            .native_tool_catalog
+            .provision(
+                vec![test_native_descriptor(
+                    &"native-durable-helper".parse().unwrap(),
+                    "1.0.0",
+                )],
+                release_owner.clone(),
+                &services.tool_release_service,
+            )
+            .await
+            .unwrap();
+        let release = services.native_tool_catalog.active().remove(0).release;
+        let app = services
+            .application_service
+            .create(
+                consumer.id,
+                ApplicationCreation {
+                    name: ApplicationName("native-consumer".into()),
+                },
+                &auth,
+            )
+            .await
+            .unwrap();
+        let environment = services
+            .environment_service
+            .create(
+                app.id,
+                EnvironmentCreation {
+                    name: EnvironmentName("native-tests".into()),
+                    compatibility_check: false,
+                    tool_compatibility_mode: Default::default(),
+                    version_check: false,
+                    security_overrides: false,
+                },
+                &auth,
+            )
+            .await
+            .unwrap();
+        let wasm = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../test-components/golem_it_tool_streaming_rust_caller_release.wasm"
+        ))
+        .expect("build the tool-streaming caller before running this test");
+        let metadata = extract_component_metadata_from_bytes(&wasm, true, true)
+            .await
+            .unwrap();
+        let agent_type = metadata
+            .agent_types
+            .into_iter()
+            .find(|agent| agent.type_name.0 == "ToolStreamingCaller")
+            .expect("the real caller component must export ToolStreamingCaller");
+        let agent = agent_type.type_name.clone();
+        let caller = services
+            .component_write_service
+            .create(
+                environment.id,
+                ComponentCreation {
+                    oplog_processor_config: None,
+                    package_metadata: None,
+                    component_name: ComponentName("golem-it:tool-streaming-rust-caller".into()),
+                    component_provision_config: Default::default(),
+                    agent_types: vec![agent_type],
+                    agent_type_provision_configs: BTreeMap::from([(
+                        agent.clone(),
+                        AgentTypeProvisionConfigCreation {
+                            initial_permissions: Default::default(),
+                            env: BTreeMap::new(),
+                            config: vec![],
+                            plugin_installations: vec![],
+                            files: BTreeMap::new(),
+                        },
+                    )]),
+                    tools: vec![],
+                    tool_deployment_configs: BTreeMap::new(),
+                    tool_middlewares: vec![],
+                    tool_middleware_provision_configs: BTreeMap::new(),
+                },
+                wasm,
+                None,
+                &auth,
+            )
+            .await
+            .unwrap();
+        Self {
+            services,
+            environment,
+            caller,
+            agent,
+            release,
+            release_owner,
+            auth,
+            _directory: directory,
+            _tasks: tasks,
+        }
+    }
+
+    async fn plan(&self) -> DeploymentPlan {
+        self.services
+            .deployment_service
+            .get_current_deployment_plan(self.environment.id, &self.auth)
+            .await
+            .unwrap()
+    }
+
+    async fn grant(&self) {
+        let granted = self
+            .services
+            .environment_tool_grant_service
+            .create(
+                self.environment.id,
+                EnvironmentToolGrantCreation {
+                    release: ToolReleaseReference::ById(ToolReleaseById {
+                        release_id: self.release.id,
+                    }),
+                    automatic: false,
+                },
+                &self.auth,
+            )
+            .await
+            .unwrap();
+        assert!(!granted.grant.protected);
+        assert!(!granted.grant.automatic);
+        assert_eq!(granted.grant.tool_release_id, self.release.id);
+    }
+
+    fn declaration(&self, name: &str, marker: &str) -> RemoteToolDeployment {
+        RemoteToolDeployment {
+            name: name.parse().unwrap(),
+            release: ToolReleaseReference::ById(ToolReleaseById {
+                release_id: self.release.id,
+            }),
+            configuration: ToolDeclarationConfig {
+                tools: Default::default(),
+                provision: ToolProvisionConfig {
+                    config: serde_json::json!({"marker": marker}).into(),
+                    env: BTreeMap::from([("OWNER_MARKER".into(), marker.into())]),
+                    ..Default::default()
+                },
+                binding: ToolBindingInput {
+                    parameters: serde_json::json!({"marker": marker}).into(),
+                    config_keys_readable: readable_scope("allowed"),
+                    ..Default::default()
+                },
+                initial_permissions: Default::default(),
+            },
+            agents: BTreeSet::from([self.agent.clone()]),
+            components: BTreeSet::from([self.caller.component_name.clone()]),
+        }
+    }
+
+    fn request(
+        &self,
+        plan: &DeploymentPlan,
+        declarations: Vec<RemoteToolDeployment>,
+        version: &str,
+    ) -> DeploymentCreation {
+        let mut target = plan.to_diffable();
+        target.remote_tools.clear();
+        for declaration in &declarations {
+            target.remote_tools.insert(
+                declaration.name.to_string(),
+                diff::RemoteToolDeployment {
+                    tool: self.release.definition.name().unwrap().parse().unwrap(),
+                    release_id: self.release.id,
+                    version: self.release.version.clone(),
+                    source_digest: tool_source_digest(&self.release.source),
+                    owner_account_id: self.release.owner_account_id,
+                    owner_account_email: self.release_owner.email.clone(),
+                    metadata_version: self.release.metadata_version.clone(),
+                    metadata_digest: self.release.metadata_digest,
+                    provision: (&declaration.configuration.provision).into(),
+                    initial_permissions: declaration.configuration.initial_permissions.clone(),
+                    binding: declaration.configuration.binding.clone(),
+                    agents: declaration.agents.clone(),
+                    components: declaration.components.clone(),
+                }
+                .into(),
+            );
+        }
+        DeploymentCreation {
+            current_revision: plan.current_revision,
+            expected_deployment_hash: target.hash().unwrap(),
+            version: DeploymentVersion(version.into()),
+            remote_tools: declarations,
+            mcp_imports: vec![],
+            publish_tools: vec![],
+            publish_tool_middlewares: vec![],
+            remote_tool_middlewares: vec![],
+            universal_tool_middlewares: vec![],
+            environment_tool_middleware_bindings: BTreeMap::new(),
+            agent_tool_middleware_bindings: BTreeMap::new(),
+            agent_secret_defaults: vec![],
+            quota_resource_defaults: vec![],
+            retry_policy_defaults: vec![],
+            replace_incompatible_agent_secrets: false,
+        }
+    }
+}
+
 #[test]
 #[timeout("120s")]
-async fn ambient_catalog_is_compiled_into_first_deployment_and_stale_plan_is_rejected() {
-    let temp_dir = tempfile::tempdir().unwrap();
-    let config = RegistryServiceConfig {
-        db: DbConfig::Sqlite(DbSqliteConfig {
-            database: temp_dir
-                .path()
-                .join("registry.db")
-                .to_string_lossy()
-                .into_owned(),
-            max_connections: 4,
-            foreign_keys: true,
-        }),
-        login: LoginConfig::Disabled(Empty {}),
-        blob_storage: BlobStorageConfig::default_in_memory(),
-        component_compilation: ComponentCompilationConfig::Disabled(Empty {}),
-        ..Default::default()
+async fn native_release_requires_explicit_environment_grant_and_declaration() {
+    let fixture = NativeFixture::new().await;
+    assert!(fixture.release.immutable);
+    assert_eq!(fixture.release.origin, ToolReleaseOrigin::ProtectedSystem);
+    assert_eq!(
+        fixture.release.system_availability,
+        Some(SystemToolAvailability::Grantable)
+    );
+    assert!(
+        fixture
+            .services
+            .environment_tool_grant_service
+            .list_in_environment(fixture.environment.id, &fixture.auth)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    let plan = fixture.plan().await;
+    let omitted = fixture
+        .services
+        .deployment_write_service
+        .create_deployment(
+            fixture.environment.id,
+            fixture.request(&plan, vec![], "omitted"),
+            &fixture.auth,
+        )
+        .await
+        .unwrap();
+    let state = fixture
+        .services
+        .deployment_service
+        .get_tool_deployment_state_at_revision(fixture.environment.id, omitted.revision)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(state.registered_tools.is_empty());
+    assert!(state.tool_bindings.is_empty());
+
+    let plan = fixture.plan().await;
+    for name in [fixture.release.name.as_str(), "native-alias"] {
+        let declaration = fixture.declaration(name, "ungranted");
+        let error = fixture
+            .services
+            .deployment_write_service
+            .create_deployment(
+                fixture.environment.id,
+                fixture.request(&plan, vec![declaration.clone()], "ungranted"),
+                &fixture.auth,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, DeploymentWriteError::DeploymentValidationFailed(errors)
+            if errors.iter().any(|error| matches!(error,
+                DeployValidationError::RemoteToolUnavailable { tool_name } if tool_name == &declaration.name
+            )))
+        );
+    }
+    fixture.grant().await;
+    let unchanged = fixture
+        .services
+        .deployment_write_service
+        .create_deployment(
+            fixture.environment.id,
+            fixture.request(&plan, vec![], "granted-but-omitted"),
+            &fixture.auth,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(unchanged, DeploymentWriteError::NoOpDeployment));
+    let state = fixture
+        .services
+        .deployment_service
+        .get_tool_deployment_state_at_revision(fixture.environment.id, omitted.revision)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(state.registered_tools.is_empty());
+    assert!(state.tool_bindings.is_empty());
+    assert_eq!(
+        fixture
+            .services
+            .environment_tool_grant_service
+            .list_in_environment(fixture.environment.id, &fixture.auth)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[test]
+#[timeout("120s")]
+async fn native_aliases_pin_one_implementation_with_shared_declaration_configuration() {
+    let fixture = NativeFixture::new().await;
+    fixture.grant().await;
+    let plan = fixture.plan().await;
+    let first = fixture.declaration("native-first", "first");
+    let mut second = fixture.declaration("native-second", "second");
+    second.configuration.initial_permissions = serde_json::from_value(serde_json::json!({
+        "lowerBound": {"positive": ["filesystem(?agent) @ * : read : /native-cache/**"], "negative": []},
+        "upperBound": {"positive": ["filesystem(?agent) @ * : read : /native-cache/**"], "negative": []}
+    })).unwrap();
+    let duplicate = fixture
+        .services
+        .deployment_write_service
+        .create_deployment(
+            fixture.environment.id,
+            fixture.request(&plan, vec![first.clone(), first.clone()], "duplicate"),
+            &fixture.auth,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(duplicate, DeploymentWriteError::DuplicateRemoteToolName(name) if name == first.name)
+    );
+
+    for agent_scope in [false, true] {
+        let mut request = fixture.request(&plan, vec![first.clone()], "dynamic-policy");
+        let binding = ToolBindingInput {
+            middleware: Some(vec![]),
+            middleware_merge_mode: Some(ToolMiddlewareMergeMode::Replace),
+            ..Default::default()
+        };
+        if agent_scope {
+            request.agent_tool_middleware_bindings.insert(
+                fixture.agent.clone(),
+                BTreeMap::from([(first.name.clone(), binding)]),
+            );
+        } else {
+            request
+                .environment_tool_middleware_bindings
+                .insert(first.name.clone(), binding);
+        }
+        let error = fixture
+            .services
+            .deployment_write_service
+            .create_deployment(fixture.environment.id, request, &fixture.auth)
+            .await
+            .unwrap_err();
+        let expected_message = if agent_scope {
+            "caller middleware cannot override a tool declaration; configure MCP middleware in the environment binding"
+        } else {
+            "dynamic middleware bindings can only target MCP tools"
+        };
+        assert!(
+            matches!(error, DeploymentWriteError::DeploymentValidationFailed(errors)
+            if errors.iter().any(|error| matches!(error, DeployValidationError::ToolMiddleware { tool_name: Some(name), message, .. }
+                if name == &first.name && message == expected_message)))
+        );
+    }
+
+    let request = fixture.request(&plan, vec![first.clone(), second.clone()], "aliases");
+    let expected_hash = request.expected_deployment_hash;
+    let deployment = fixture
+        .services
+        .deployment_write_service
+        .create_deployment(fixture.environment.id, request, &fixture.auth)
+        .await
+        .unwrap();
+    assert_eq!(deployment.deployment_hash, expected_hash);
+    let state = fixture
+        .services
+        .deployment_service
+        .get_tool_deployment_state_at_revision(fixture.environment.id, deployment.revision)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(state.registered_tools.len(), 2);
+    for declaration in [&first, &second] {
+        let registered = &state.registered_tools[&declaration.name].registration;
+        assert_eq!(registered.name, declaration.name);
+        assert_eq!(registered.release_id, Some(fixture.release.id));
+        assert_eq!(registered.source, fixture.release.source);
+        assert_eq!(registered.definition, fixture.release.definition);
+        assert_eq!(registered.metadata_digest, fixture.release.metadata_digest);
+        assert_eq!(registered.configuration, declaration.configuration);
+        for owner in [
+            ToolBindingOwner::AgentType {
+                agent_type_name: fixture.agent.clone(),
+            },
+            ToolBindingOwner::ComponentBaseline {
+                component_id: fixture.caller.id,
+            },
+        ] {
+            assert!(state.tool_bindings[&owner].contains(&declaration.name));
+        }
+    }
+    assert_ne!(
+        state.registered_tools[&first.name].type_id,
+        state.registered_tools[&second.name].type_id
+    );
+    let summary = fixture
+        .services
+        .deployment_service
+        .get_deployment_summary(fixture.environment.id, deployment.revision, &fixture.auth)
+        .await
+        .unwrap();
+    assert_eq!(summary.to_diffable().hash().unwrap(), expected_hash);
+
+    let plan = fixture.plan().await;
+    let mut edited = first.clone();
+    edited.configuration.binding.middleware = Some(vec![]);
+    let middleware_edit = fixture.request(
+        &plan,
+        vec![edited.clone(), second.clone()],
+        "middleware-edit",
+    );
+    assert_ne!(middleware_edit.expected_deployment_hash, expected_hash);
+    edited.configuration.initial_permissions = second.configuration.initial_permissions.clone();
+    let card_edit = fixture.request(&plan, vec![edited, second], "card-edit");
+    assert_ne!(
+        card_edit.expected_deployment_hash,
+        middleware_edit.expected_deployment_hash
+    );
+    let edited_deployment = fixture
+        .services
+        .deployment_write_service
+        .create_deployment(fixture.environment.id, card_edit.clone(), &fixture.auth)
+        .await
+        .unwrap();
+    assert_eq!(
+        edited_deployment.deployment_hash,
+        card_edit.expected_deployment_hash
+    );
+}
+
+#[test]
+#[timeout("120s")]
+async fn native_granted_release_must_match_the_active_host_catalog() {
+    let fixture = NativeFixture::new().await;
+    fixture.grant().await;
+    let plan = fixture.plan().await;
+    let declaration = fixture.declaration("native-alias", "stale");
+    let request = fixture.request(&plan, vec![declaration.clone()], "stale-catalog");
+    fixture
+        .services
+        .native_tool_catalog
+        .provision(
+            vec![test_native_descriptor(&fixture.release.name, "2.0.0")],
+            fixture.release_owner.clone(),
+            &fixture.services.tool_release_service,
+        )
+        .await
+        .unwrap();
+    let error = fixture
+        .services
+        .deployment_write_service
+        .create_deployment(fixture.environment.id, request, &fixture.auth)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, DeploymentWriteError::InvalidNativeToolDeclaration { tool_name, reason }
+        if tool_name == declaration.name && reason == "the pinned host implementation and metadata are not in the server catalog")
+    );
+}
+
+#[test]
+#[timeout("120s")]
+async fn native_config_read_ceiling_cannot_be_widened_by_an_alias() {
+    let fixture = NativeFixture::new().await;
+    fixture.grant().await;
+    let plan = fixture.plan().await;
+    for scope in [ConfigKeyScope::All, readable_scope("outside")] {
+        let mut declaration = fixture.declaration("native-alias", "ceiling");
+        declaration.configuration.binding.config_keys_readable = scope;
+        let error = fixture
+            .services
+            .deployment_write_service
+            .create_deployment(
+                fixture.environment.id,
+                fixture.request(&plan, vec![declaration.clone()], "widened"),
+                &fixture.auth,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, DeploymentWriteError::InvalidNativeToolDeclaration { tool_name, reason }
+            if tool_name == declaration.name && reason == "configKeysReadable exceeds the host implementation's readable config scope")
+        );
+    }
+}
+
+#[test]
+#[timeout("120s")]
+async fn direct_publication_rejects_local_alias_with_unchanged_definition() {
+    let fixture = NativeFixture::new().await;
+    let original_name: ToolName = fixture.release.definition.name().unwrap().parse().unwrap();
+    let registration = ToolRegistration {
+        shell: false,
+        name: original_name.clone(),
+        deployment_revision: DeploymentRevision::INITIAL,
+        release_id: None,
+        definition: fixture.release.definition.clone(),
+        configuration: ToolDeclarationConfig {
+            tools: Default::default(),
+            provision: ToolProvisionConfig::default(),
+            binding: ToolBindingInput::default(),
+            initial_permissions: Default::default(),
+        },
+        source: ToolSource::Component {
+            component_id: fixture.caller.id,
+            component_revision: fixture.caller.revision,
+            component_name: fixture.caller.component_name.clone(),
+        },
+        owner_account_id: fixture.caller.account_id,
+        owner_account_email: fixture.caller.account_email.clone(),
+        metadata_version: fixture.release.metadata_version.clone(),
+        metadata_digest: fixture.release.metadata_digest,
+        initial_card: None,
     };
-    let owner = config.initial_accounts["builtin_tool_owner"].clone();
-    let consumer = config.initial_accounts["root"].id;
-    let mut join_set = JoinSet::new();
-    let services = Services::new_without_component_builtins(&config, &mut join_set)
-        .await
-        .unwrap();
-    let auth = AuthCtx::system();
-    let user_auth = services
-        .auth_service
-        .authenticate_token(config.initial_accounts["root"].token.clone().unwrap())
-        .await
-        .unwrap();
-    let tool_name = ToolName::try_from("native-durable-helper").unwrap();
-
-    provision_test_native(&services, &owner, &tool_name, "1.0.0").await;
-    let app = services
-        .application_service
-        .create(
-            consumer,
-            ApplicationCreation {
-                name: ApplicationName("ambient-consumer".into()),
-            },
-            &auth,
+    let records = fixture
+        .services
+        .tool_release_service
+        .prepare_publications(
+            &fixture.environment,
+            &BTreeMap::from([(original_name.clone(), registration.clone())]),
+            std::slice::from_ref(&original_name),
+            &fixture.auth,
         )
-        .await
         .unwrap();
-    let env = services
-        .environment_service
-        .create(
-            app.id,
-            EnvironmentCreation {
-                name: EnvironmentName("empty".into()),
-                compatibility_check: false,
-                tool_compatibility_mode: Default::default(),
-                version_check: false,
-                security_overrides: false,
-            },
-            &auth,
-        )
-        .await
-        .unwrap();
+    assert_eq!(records.len(), 1);
+    let record = &records[0];
+    assert_eq!(record.tool_name, original_name.as_str());
+    assert_eq!(record.tool_definition.value(), &registration.definition);
+    assert_eq!(record.owner_account_id, fixture.caller.account_id.0);
+    assert_eq!(record.component_id, Some(fixture.caller.id.0));
+    assert_eq!(
+        record.component_revision,
+        Some(fixture.caller.revision.into())
+    );
+    assert_eq!(
+        record.component_name.as_deref(),
+        Some(fixture.caller.component_name.0.as_str())
+    );
+    assert!(record.host_tool_id.is_none());
 
-    let caller_wasm = std::fs::read(concat!(
+    let alias: ToolName = "local-publication-alias".parse().unwrap();
+    let mut aliased = registration;
+    aliased.name = alias.clone();
+    assert_eq!(aliased.definition.name(), Some(original_name.as_str()));
+    let error = fixture
+        .services
+        .tool_release_service
+        .prepare_publications(
+            &fixture.environment,
+            &BTreeMap::from([(alias.clone(), aliased)]),
+            std::slice::from_ref(&alias),
+            &fixture.auth,
+        )
+        .unwrap_err();
+    assert!(matches!(error, ToolReleaseError::PublicationToolNotFound(name) if name == alias));
+}
+
+#[test]
+#[timeout("120s")]
+async fn local_declaration_revisions_ignore_caller_edits_and_isolate_configuration() {
+    let fixture = NativeFixture::new().await;
+    let pool = SqlitePool::configured(&DbSqliteConfig {
+        database: fixture
+            ._directory
+            .path()
+            .join("registry.db")
+            .to_string_lossy()
+            .into_owned(),
+        max_connections: 1,
+        foreign_keys: true,
+    })
+    .await
+    .unwrap();
+    let deployment_repo = DbDeploymentRepo::new(pool);
+    let middleware_wasm = std::fs::read(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../test-components/",
-        "golem_it_tool_streaming_rust_caller_release.wasm"
+        "/../test-components/golem_it_tool_streaming_rust_middleware_release.wasm"
     ))
-    .expect("build the tool-streaming caller before running this test");
-    let metadata = extract_component_metadata_from_bytes(&caller_wasm, true, true)
+    .expect("build the tool-streaming middleware before running this test");
+    let middleware_name: golem_common::model::tool_middleware::ToolMiddlewareName =
+        "streaming-universal-pass-through".parse().unwrap();
+    let middleware = extract_component_metadata_from_bytes(&middleware_wasm, true, true)
         .await
+        .unwrap()
+        .tool_middlewares
+        .into_iter()
+        .find(|middleware| middleware.name == "streaming-universal-pass-through")
         .unwrap();
-    let caller_agent = metadata
-        .agent_types
-        .iter()
-        .find(|agent| agent.type_name.0 == "ToolStreamingCaller")
-        .cloned()
-        .expect("the real caller component must export ToolStreamingCaller");
-    let caller_agent_name = caller_agent.type_name.clone();
-    let caller_component_name = ComponentName("golem-it:tool-streaming-rust-caller".into());
-    services
+    fixture
+        .services
         .component_write_service
         .create(
-            env.id,
+            fixture.environment.id,
             ComponentCreation {
                 package_metadata: None,
-                component_name: caller_component_name.clone(),
+                component_name: ComponentName("golem-it:tool-streaming-rust-middleware".into()),
                 component_provision_config: Default::default(),
-                agent_types: vec![caller_agent],
+                agent_types: vec![],
                 oplog_processor_config: None,
-                agent_type_provision_configs: BTreeMap::from([(
-                    caller_agent_name.clone(),
-                    AgentTypeProvisionConfigCreation {
-                        initial_permissions: AgentTypeInitialPermissions::default(),
+                agent_type_provision_configs: BTreeMap::new(),
+                tools: vec![],
+                tool_deployment_configs: BTreeMap::new(),
+                tool_middlewares: vec![middleware],
+                tool_middleware_provision_configs: BTreeMap::from([(
+                    middleware_name.clone(),
+                    ToolProvisionConfigCreation {
+                        config: serde_json::json!({}).into(),
                         env: BTreeMap::new(),
-                        config: vec![],
                         plugin_installations: vec![],
                         files: BTreeMap::new(),
                     },
                 )]),
-                tools: vec![],
-                tool_deployment_configs: BTreeMap::new(),
+            },
+            middleware_wasm,
+            None,
+            &fixture.auth,
+        )
+        .await
+        .unwrap();
+    let wasm = std::fs::read(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../test-components/golem_it_tool_streaming_rust_provider_release.wasm"
+    ))
+    .expect("build the tool-streaming provider before running this test");
+    let metadata = extract_component_metadata_from_bytes(&wasm, true, true)
+        .await
+        .unwrap();
+    let definition = metadata
+        .tools
+        .into_iter()
+        .find(|tool| tool.name() == Some("return-boundary-probe"))
+        .expect("the real provider must export return-boundary-probe");
+    let first: ToolName = "probe-first".parse().unwrap();
+    let second: ToolName = "probe-second".parse().unwrap();
+    let mut provider = fixture
+        .services
+        .component_write_service
+        .create(
+            fixture.environment.id,
+            ComponentCreation {
+                oplog_processor_config: None,
+                package_metadata: None,
+                component_name: ComponentName("golem-it:tool-streaming-rust-provider".into()),
+                component_provision_config: Default::default(),
+                agent_types: vec![],
+                agent_type_provision_configs: BTreeMap::new(),
+                tools: vec![definition],
+                tool_deployment_configs: [first.clone(), second.clone()]
+                    .into_iter()
+                    .map(|name| {
+                        (
+                            name,
+                            ToolDeploymentConfigCreation {
+                                tool: "return-boundary-probe".parse().unwrap(),
+                                provision: ToolProvisionConfigCreation {
+                                    config: serde_json::json!({}).into(),
+                                    env: BTreeMap::new(),
+                                    plugin_installations: vec![],
+                                    files: BTreeMap::new(),
+                                },
+                                binding: ToolBindingInput {
+                                    middleware: Some(vec![ToolMiddlewareInstallation {
+                                        name: middleware_name.clone(),
+                                        version: None,
+                                        parameters: serde_json::json!({}).into(),
+                                        account: None,
+                                        secret_keys_readable: None,
+                                        secret_keys_revealable: None,
+                                        filesystem_access: Default::default(),
+                                    }]),
+                                    ..Default::default()
+                                },
+                                initial_permissions: Default::default(),
+                                components: BTreeSet::new(),
+                                agents: BTreeSet::from([fixture.agent.clone()]),
+                            },
+                        )
+                    })
+                    .collect(),
                 tool_middlewares: vec![],
                 tool_middleware_provision_configs: BTreeMap::new(),
             },
-            caller_wasm,
+            wasm,
             None,
-            &user_auth,
+            &fixture.auth,
         )
         .await
         .unwrap();
-
-    let stale_plan = services
-        .deployment_service
-        .get_current_deployment_plan(env.id, &auth)
-        .await
-        .unwrap();
-    assert_eq!(stale_plan.components.len(), 1);
-    assert_eq!(stale_plan.ambient_tools.len(), 1);
-    assert_eq!(
-        stale_plan.ambient_tools[0]
-            .environment_binding
-            .config_keys_readable,
-        ConfigKeyScope::Keys(BTreeSet::new())
-    );
-    let stale_request = ambient_deployment_request(
-        &stale_plan,
-        std::slice::from_ref(&caller_agent_name),
-        &BTreeMap::new(),
-        &BTreeMap::new(),
-    );
-
-    provision_test_native(&services, &owner, &tool_name, "2.0.0").await;
-    let stale = services
-        .deployment_write_service
-        .create_deployment(
-            env.id,
-            DeploymentCreation {
-                mcp_imports: Vec::new(),
-                current_revision: stale_plan.current_revision,
-                expected_deployment_hash: stale_request.0,
-                version: DeploymentVersion("stale".into()),
-                publish_tools: vec![],
-                remote_tools: stale_request.1,
-                publish_tool_middlewares: vec![],
-                remote_tool_middlewares: vec![],
-                universal_tool_middlewares: vec![],
-                environment_tool_middleware_bindings: BTreeMap::new(),
-                agent_tool_middleware_bindings: BTreeMap::new(),
-                agent_secret_defaults: vec![],
-                quota_resource_defaults: vec![],
-                retry_policy_defaults: vec![],
-                replace_incompatible_agent_secrets: false,
-            },
-            &auth,
-        )
-        .await;
-    assert!(
-        stale.is_err(),
-        "a plan from an older ambient catalog must be rejected"
-    );
-
-    let plan = services
-        .deployment_service
-        .get_current_deployment_plan(env.id, &auth)
-        .await
-        .unwrap();
-    let empty_scope = ConfigKeyScope::Keys(BTreeSet::new());
-    let agent_overrides = BTreeMap::from([(
-        caller_agent_name.clone(),
-        ToolBindingInput {
-            config_keys_readable: empty_scope.clone(),
-            ..Default::default()
-        },
-    )]);
-    let component_overrides = BTreeMap::from([(
-        caller_component_name,
-        ToolBindingInput {
-            config_keys_readable: empty_scope,
-            secret_keys_readable: SecretKeyScope::Keys(BTreeSet::new()),
-            ..Default::default()
-        },
-    )]);
-    let request = ambient_deployment_request(
-        &plan,
-        std::slice::from_ref(&caller_agent_name),
-        &agent_overrides,
-        &component_overrides,
-    );
-    assert_eq!(request.1[0].component_bindings, component_overrides);
-    let mut remote_tools = request.1;
-    remote_tools[0].provision.config =
-        NormalizedJsonValue::new(serde_json::json!({"spoofed": true}));
-    remote_tools[0].provision.env = BTreeMap::from([("SPOOFED".into(), "yes".into())]);
-    remote_tools[0].environment_binding = Some(ToolBindingInput {
-        version: Some("spoofed-version".into()),
-        parameters: NormalizedJsonValue::new(serde_json::json!({"spoofed": true})),
-        account: Some(AccountEmail::new("spoofed@example.com")),
-        ..Default::default()
-    });
-    let error = services
-        .deployment_write_service
-        .create_deployment(
-            env.id,
-            DeploymentCreation {
-                mcp_imports: Vec::new(),
-                current_revision: plan.current_revision,
-                expected_deployment_hash: request.0,
-                version: DeploymentVersion("first".into()),
-                publish_tools: vec![],
-                remote_tools,
-                publish_tool_middlewares: vec![],
-                remote_tool_middlewares: vec![],
-                universal_tool_middlewares: vec![],
-                environment_tool_middleware_bindings: BTreeMap::new(),
-                agent_tool_middleware_bindings: BTreeMap::new(),
-                agent_secret_defaults: vec![],
-                quota_resource_defaults: vec![],
-                retry_policy_defaults: vec![],
-                replace_incompatible_agent_secrets: false,
-            },
-            &auth,
-        )
-        .await
-        .unwrap_err();
-    assert!(matches!(
-        error,
-        DeploymentWriteError::AmbientToolConflict(_)
-    ));
-
-    let canonical_request = ambient_deployment_request(
-        &plan,
-        std::slice::from_ref(&caller_agent_name),
-        &agent_overrides,
-        &component_overrides,
-    );
-    let mut duplicate_remote_tools = canonical_request.1.clone();
-    let mut conflicting_duplicate = duplicate_remote_tools[0].clone();
-    conflicting_duplicate.provision.config =
-        NormalizedJsonValue::new(serde_json::json!({"spoofed": true}));
-    duplicate_remote_tools.push(conflicting_duplicate);
-    let error = services
-        .deployment_write_service
-        .create_deployment(
-            env.id,
-            DeploymentCreation {
-                mcp_imports: Vec::new(),
-                current_revision: plan.current_revision,
-                expected_deployment_hash: canonical_request.0,
-                version: DeploymentVersion("duplicate".into()),
-                publish_tools: vec![],
-                remote_tools: duplicate_remote_tools,
-                publish_tool_middlewares: vec![],
-                remote_tool_middlewares: vec![],
-                universal_tool_middlewares: vec![],
-                environment_tool_middleware_bindings: BTreeMap::new(),
-                agent_tool_middleware_bindings: BTreeMap::new(),
-                agent_secret_defaults: vec![],
-                quota_resource_defaults: vec![],
-                retry_policy_defaults: vec![],
-                replace_incompatible_agent_secrets: false,
-            },
-            &auth,
-        )
-        .await
-        .unwrap_err();
-    assert!(matches!(
-        error,
-        DeploymentWriteError::DuplicateRemoteToolName(name) if name == tool_name
-    ));
-
-    let dynamic_binding = ToolBindingInput {
-        middleware: Some(Vec::new()),
-        middleware_merge_mode: Some(ToolMiddlewareMergeMode::Replace),
-        ..Default::default()
-    };
-    let error = services
-        .deployment_write_service
-        .create_deployment(
-            env.id,
-            DeploymentCreation {
-                mcp_imports: Vec::new(),
-                current_revision: plan.current_revision,
-                expected_deployment_hash: canonical_request.0,
-                version: DeploymentVersion("dynamic-agent-native".into()),
-                publish_tools: vec![],
-                remote_tools: vec![],
-                publish_tool_middlewares: vec![],
-                remote_tool_middlewares: vec![],
-                universal_tool_middlewares: vec![],
-                environment_tool_middleware_bindings: BTreeMap::new(),
-                agent_tool_middleware_bindings: BTreeMap::from([(
-                    caller_agent_name.clone(),
-                    BTreeMap::from([(tool_name.clone(), dynamic_binding.clone())]),
-                )]),
-                agent_secret_defaults: vec![],
-                quota_resource_defaults: vec![],
-                retry_policy_defaults: vec![],
-                replace_incompatible_agent_secrets: false,
-            },
-            &auth,
-        )
-        .await
-        .unwrap_err();
-    assert!(matches!(
-        error,
-        DeploymentWriteError::DeploymentValidationFailed(errors)
-            if errors.iter().any(|error| matches!(
-                error,
-                golem_registry_service::services::deployment::DeployValidationError::ToolMiddleware {
-                    agent_type_name: Some(agent_type),
-                    tool_name: Some(name),
-                    message,
-                    ..
-                } if agent_type == &caller_agent_name && name == &tool_name
-                    && message == "dynamic middleware bindings can only target MCP tools"
-            ))
-    ));
-
-    let error = services
-        .deployment_write_service
-        .create_deployment(
-            env.id,
-            DeploymentCreation {
-                mcp_imports: Vec::new(),
-                current_revision: plan.current_revision,
-                expected_deployment_hash: canonical_request.0,
-                version: DeploymentVersion("dynamic-environment-native".into()),
-                publish_tools: vec![],
-                remote_tools: vec![],
-                publish_tool_middlewares: vec![],
-                remote_tool_middlewares: vec![],
-                universal_tool_middlewares: vec![],
-                environment_tool_middleware_bindings: BTreeMap::from([(
-                    tool_name.clone(),
-                    dynamic_binding,
-                )]),
-                agent_tool_middleware_bindings: BTreeMap::new(),
-                agent_secret_defaults: vec![],
-                quota_resource_defaults: vec![],
-                retry_policy_defaults: vec![],
-                replace_incompatible_agent_secrets: false,
-            },
-            &auth,
-        )
-        .await
-        .unwrap_err();
-    assert!(matches!(
-        error,
-        DeploymentWriteError::DeploymentValidationFailed(errors)
-            if errors.iter().any(|error| matches!(
-                error,
-                golem_registry_service::services::deployment::DeployValidationError::ToolMiddleware {
-                    agent_type_name: None,
-                    tool_name: Some(name),
-                    message,
-                    ..
-                } if name == &tool_name
-                    && message == "dynamic middleware bindings can only target MCP tools"
-            ))
-    ));
-
-    let first_deployment = services
-        .deployment_write_service
-        .create_deployment(
-            env.id,
-            DeploymentCreation {
-                mcp_imports: Vec::new(),
-                current_revision: plan.current_revision,
-                expected_deployment_hash: canonical_request.0,
-                version: DeploymentVersion("first".into()),
-                publish_tools: vec![],
-                remote_tools: canonical_request.1,
-                publish_tool_middlewares: vec![],
-                remote_tool_middlewares: vec![],
-                universal_tool_middlewares: vec![],
-                environment_tool_middleware_bindings: BTreeMap::new(),
-                agent_tool_middleware_bindings: BTreeMap::new(),
-                agent_secret_defaults: vec![],
-                quota_resource_defaults: vec![],
-                retry_policy_defaults: vec![],
-                replace_incompatible_agent_secrets: false,
-            },
-            &auth,
-        )
-        .await
-        .unwrap();
-
-    let next_plan = services
-        .deployment_service
-        .get_current_deployment_plan(env.id, &auth)
-        .await
-        .unwrap();
-    assert_eq!(next_plan.deployment_hash, first_deployment.deployment_hash);
-    let first_remote_hash = next_plan.remote_tools[0].hash;
-    let changed_agent_overrides = BTreeMap::from([(
-        caller_agent_name.clone(),
-        ToolBindingInput {
-            config_keys_readable: ConfigKeyScope::Keys(BTreeSet::new()),
-            middleware: Some(Vec::new()),
-            middleware_merge_mode: Some(ToolMiddlewareMergeMode::Replace),
-            ..Default::default()
-        },
-    )]);
-    let changed_request = ambient_deployment_request(
-        &next_plan,
-        std::slice::from_ref(&caller_agent_name),
-        &changed_agent_overrides,
-        &component_overrides,
-    );
-    assert_ne!(changed_request.0, first_deployment.deployment_hash);
-
-    let changed_deployment = services
-        .deployment_write_service
-        .create_deployment(
-            env.id,
-            DeploymentCreation {
-                mcp_imports: Vec::new(),
-                current_revision: next_plan.current_revision,
-                expected_deployment_hash: changed_request.0,
-                version: DeploymentVersion("middleware-binding-changed".into()),
-                publish_tools: vec![],
-                remote_tools: changed_request.1,
-                publish_tool_middlewares: vec![],
-                remote_tool_middlewares: vec![],
-                universal_tool_middlewares: vec![],
-                environment_tool_middleware_bindings: BTreeMap::new(),
-                agent_tool_middleware_bindings: BTreeMap::new(),
-                agent_secret_defaults: vec![],
-                quota_resource_defaults: vec![],
-                retry_policy_defaults: vec![],
-                replace_incompatible_agent_secrets: false,
-            },
-            &auth,
-        )
-        .await
-        .unwrap();
-    assert_eq!(changed_deployment.deployment_hash, changed_request.0);
-
-    let changed_summary = services
-        .deployment_service
-        .get_deployment_summary(env.id, changed_deployment.revision, &auth)
-        .await
-        .unwrap();
-    assert_eq!(changed_summary.deployment_hash, changed_request.0);
-    assert_eq!(
-        changed_summary.to_diffable().hash().unwrap(),
-        changed_request.0
-    );
-    assert_ne!(changed_summary.remote_tools[0].hash, first_remote_hash);
+    let executable_revision = provider.revision;
+    let mut initial = None;
+    for phase in ["initial", "callers", "configuration"] {
+        if phase != "initial" {
+            let update = |name: &ToolName| ToolDeploymentConfigUpdate {
+                tool: None,
+                provision: (phase == "configuration" && name == &first).then(|| {
+                    ToolProvisionConfigUpdate {
+                        config: None,
+                        env: Some(BTreeMap::from([("MARKER".into(), "changed".into())])),
+                        plugin_updates: vec![],
+                        files_to_add_or_update: BTreeMap::new(),
+                        files_to_remove: vec![],
+                        file_permission_updates: BTreeMap::new(),
+                    }
+                }),
+                binding: None,
+                initial_permissions: None,
+                components: None,
+                agents: (name == &first).then(BTreeSet::new),
+            };
+            provider = fixture
+                .services
+                .component_write_service
+                .update(
+                    provider.id,
+                    ComponentUpdate {
+                        oplog_processor_config: None,
+                        current_revision: provider.revision,
+                        package_metadata: None,
+                        component_provision_config: None,
+                        agent_types: None,
+                        agent_type_provision_config_updates: None,
+                        tools: None,
+                        tool_deployment_config_updates: Some(BTreeMap::from([
+                            (first.clone(), update(&first)),
+                            (second.clone(), update(&second)),
+                        ])),
+                        tool_middlewares: None,
+                        tool_middleware_provision_config_updates: None,
+                        allow_incompatible_config: false,
+                    },
+                    None,
+                    None,
+                    &fixture.auth,
+                )
+                .await
+                .unwrap();
+            assert!(provider.revision > executable_revision);
+        }
+        let plan = fixture.plan().await;
+        let mut request = fixture.request(&plan, vec![], phase);
+        let mut target = plan.to_diffable();
+        target
+            .published_tool_middlewares
+            .insert(middleware_name.to_string());
+        request.expected_deployment_hash = target.hash().unwrap();
+        request.publish_tool_middlewares = vec![middleware_name.clone()];
+        let deployment = fixture
+            .services
+            .deployment_write_service
+            .create_deployment(fixture.environment.id, request, &fixture.auth)
+            .await
+            .unwrap();
+        let state = fixture
+            .services
+            .deployment_service
+            .get_tool_deployment_state_at_revision(fixture.environment.id, deployment.revision)
+            .await
+            .unwrap()
+            .unwrap();
+        let wire: golem_api_grpc::proto::golem::registry::ToolDeploymentState =
+            state.clone().into();
+        let roundtrip = golem_common::model::tool::ToolDeploymentState::try_from(wire).unwrap();
+        assert_eq!(roundtrip, state);
+        let published_middleware = &state.registered_tool_middlewares[&middleware_name];
+        assert!(published_middleware.release_id.is_some());
+        for name in [&first, &second] {
+            let chain = &state.tool_declaration_middleware_chains[name];
+            assert_eq!(chain.occurrences.len(), 1);
+            assert_eq!(&chain.occurrences[0].middleware, published_middleware);
+            let record = deployment_repo
+                .get_tool_declaration_revision(
+                    fixture.environment.id.0,
+                    name.as_str(),
+                    state.registered_tools[name].declaration_revision.into(),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(record.declaration_middlewares.value().len(), 1);
+            assert_eq!(
+                record.declaration_middlewares.value()[0].release_id,
+                published_middleware.release_id
+            );
+        }
+        let first_registration = &state.registered_tools[&first].registration;
+        let second_registration = &state.registered_tools[&second].registration;
+        for registration in [first_registration, second_registration] {
+            assert_eq!(
+                registration.source,
+                ToolSource::Component {
+                    component_id: provider.id,
+                    component_revision: executable_revision,
+                    component_name: provider.component_name.clone(),
+                }
+            );
+            assert!(
+                state
+                    .tool_declaration_middleware_chains
+                    .contains_key(&registration.name)
+            );
+        }
+        let owner = ToolBindingOwner::AgentType {
+            agent_type_name: fixture.agent.clone(),
+        };
+        assert!(state.tool_bindings[&owner].contains(&second));
+        assert_eq!(
+            state.tool_bindings[&owner].contains(&first),
+            phase == "initial"
+        );
+        if let Some((first_initial, second_initial)) = &initial {
+            assert_eq!(
+                state.registered_tools[&second].declaration_revision,
+                *second_initial
+            );
+            if phase == "callers" {
+                assert_eq!(
+                    state.registered_tools[&first].declaration_revision,
+                    *first_initial
+                );
+            } else {
+                assert_ne!(
+                    state.registered_tools[&first].declaration_revision,
+                    *first_initial
+                );
+                assert_eq!(
+                    first_registration.configuration.provision.env["MARKER"],
+                    "changed"
+                );
+                assert!(second_registration.configuration.provision.env.is_empty());
+            }
+        } else {
+            initial = Some((
+                state.registered_tools[&first].declaration_revision,
+                state.registered_tools[&second].declaration_revision,
+            ));
+        }
+    }
 }
 
-async fn provision_test_native(
-    services: &Services,
-    owner: &PrecreatedAccount,
-    name: &ToolName,
-    version: &str,
-) {
-    services
-        .native_tool_catalog
-        .provision(
-            vec![test_native_descriptor(name, version)],
-            AccountSummary {
-                id: owner.id,
-                name: owner.name.clone(),
-                email: owner.email.clone(),
-            },
-            &services.tool_release_service,
-        )
-        .await
-        .unwrap();
+fn readable_scope(key: &str) -> ConfigKeyScope {
+    ConfigKeyScope::Keys(BTreeSet::from([CanonicalAgentConfigPath(vec![key.into()])]))
 }
 
 fn test_native_descriptor(name: &ToolName, version: &str) -> NativeToolDescriptor {
@@ -532,44 +964,146 @@ fn test_native_descriptor(name: &ToolName, version: &str) -> NativeToolDescripto
         release_name: name.clone(),
         provision: ToolProvisionConfig::default(),
         environment_binding: ToolBindingInput {
-            config_keys_readable: ConfigKeyScope::Keys(BTreeSet::new()),
+            config_keys_readable: readable_scope("allowed"),
             ..Default::default()
         },
     }
 }
 
-fn ambient_deployment_request(
-    plan: &golem_common::model::deployment::DeploymentPlan,
-    agent_types: &[golem_common::model::agent::AgentTypeName],
-    agent_overrides: &BTreeMap<golem_common::model::agent::AgentTypeName, ToolBindingInput>,
-    component_overrides: &BTreeMap<ComponentName, ToolBindingInput>,
-) -> (Hash, Vec<golem_common::model::tool::RemoteToolDeployment>) {
-    let mut target = plan.to_diffable();
-    let remote_tools = plan
-        .ambient_tools
-        .iter()
-        .map(|ambient| {
-            target.remote_tools.insert(
-                ambient.name.to_string(),
-                ambient
-                    .to_diffable(
-                        agent_types.iter().cloned(),
-                        agent_overrides,
-                        component_overrides,
-                    )
-                    .into(),
-            );
-            golem_common::model::tool::RemoteToolDeployment {
-                name: ambient.name.clone(),
-                release: ToolReleaseReference::ById(ToolReleaseById {
-                    release_id: ambient.release_id,
-                }),
-                provision: ambient.provision.clone(),
-                environment_binding: Some(ambient.environment_binding.clone()),
-                component_bindings: component_overrides.clone(),
-                agent_bindings: agent_overrides.clone(),
-            }
-        })
-        .collect::<Vec<_>>();
-    (target.hash().unwrap(), remote_tools)
+#[test]
+#[timeout("120s")]
+async fn declaration_initial_card_is_issued_within_the_deployer_delegation() {
+    use golem_common::model::card::{
+        DelegationCard, DelegationSurface, StoredCard, parse_polymorphic_permission,
+        permission_card_envelope,
+    };
+    use golem_common::model::component::AgentTypeInitialPermissions;
+    use golem_registry_service::repo::card::{CardRepo, DbCardRepo};
+    use golem_registry_service::repo::model::card::CardRecord;
+
+    let fixture = NativeFixture::new().await;
+    fixture.grant().await;
+    let pool = SqlitePool::configured(&DbSqliteConfig {
+        database: fixture
+            ._directory
+            .path()
+            .join("registry.db")
+            .to_string_lossy()
+            .into_owned(),
+        max_connections: 1,
+        foreign_keys: true,
+    })
+    .await
+    .unwrap();
+    let cards = DbCardRepo::new(pool);
+    let permissions = AgentTypeInitialPermissions::from_patterns(
+        vec![
+            parse_polymorphic_permission("network() @ * : connect : declared.example.com:443")
+                .unwrap(),
+        ],
+        vec![],
+        vec![],
+        vec![],
+    );
+    let parent = permissions.to_polymorphic_card();
+    let parent_id = parent.card_id;
+    let envelope = permission_card_envelope(&parent.lower_positive, &[], &[], &[]).unwrap();
+    cards
+        .create(CardRecord::polymorphic_creation(parent, None))
+        .await
+        .unwrap();
+    let delegation = DelegationSurface {
+        cards: vec![DelegationCard {
+            source_card_id: Some(parent_id),
+            lower_positive: envelope.lower_positive,
+            lower_negative: vec![],
+            upper_positive: vec![],
+            upper_negative: vec![],
+        }],
+    };
+    let AuthCtx::User(mut user) = fixture.auth.clone() else {
+        unreachable!()
+    };
+    let mut declaration = fixture.declaration("delegated-card", "delegated");
+    declaration.configuration.initial_permissions = permissions;
+    let deploy = |declaration: RemoteToolDeployment, auth: AuthCtx, version: &'static str| {
+        let fixture = &fixture;
+        async move {
+            let plan = fixture.plan().await;
+            fixture
+                .services
+                .deployment_write_service
+                .create_deployment(
+                    fixture.environment.id,
+                    fixture.request(&plan, vec![declaration], version),
+                    &auth,
+                )
+                .await
+        }
+    };
+
+    user.delegation_surface = Some(DelegationSurface::default());
+    let denied = deploy(declaration.clone(), AuthCtx::User(user.clone()), "denied").await;
+    assert!(
+        matches!(
+            &denied,
+            Err(DeploymentWriteError::DeploymentValidationFailed(errors))
+                if errors.iter().any(|error| matches!(
+                    error,
+                    DeployValidationError::InvalidToolInitialPermissions { tool_name, .. }
+                        if tool_name == &declaration.name
+                ))
+        ),
+        "{denied:?}"
+    );
+
+    user.delegation_surface = Some(delegation);
+    let issued_deployment = deploy(declaration.clone(), AuthCtx::User(user.clone()), "issued")
+        .await
+        .unwrap();
+    let state_at = |revision| {
+        fixture
+            .services
+            .deployment_service
+            .get_tool_deployment_state_at_revision(fixture.environment.id, revision)
+    };
+    let state = state_at(issued_deployment.revision).await.unwrap().unwrap();
+    let registered = &state.registered_tools[&declaration.name];
+    let issued = registered.registration.initial_card.clone().unwrap();
+    assert_eq!(issued.parent_ids, [parent_id]);
+    assert!(!issued.system_card);
+    assert_eq!(
+        cards
+            .get(issued.card_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .data
+            .value()
+            .card,
+        StoredCard::Polymorphic(issued.clone())
+    );
+
+    // A declaration whose initial permissions did not change keeps its card, even for a
+    // deployer without a delegation surface.
+    user.delegation_surface = None;
+    let mut reconfigured = declaration.clone();
+    reconfigured.configuration.binding.parameters =
+        serde_json::json!({"marker": "reconfigured"}).into();
+    let redeployed = deploy(reconfigured, AuthCtx::User(user.clone()), "reconfigured")
+        .await
+        .unwrap();
+    let state = state_at(redeployed.revision).await.unwrap().unwrap();
+    let kept = &state.registered_tools[&declaration.name];
+    assert_ne!(kept.declaration_revision, registered.declaration_revision);
+    assert_eq!(kept.registration.initial_card.as_ref(), Some(&issued));
+
+    let revoked = fixture
+        .services
+        .card_service
+        .revoke_card(parent_id, &AuthCtx::System)
+        .await
+        .unwrap();
+    assert!(revoked.contains(&issued.card_id));
+    assert!(cards.get(issued.card_id).await.unwrap().is_none());
 }

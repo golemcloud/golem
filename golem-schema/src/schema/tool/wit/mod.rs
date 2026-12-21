@@ -595,6 +595,7 @@ fn encode_command_body(
             .map(|e| encode_error_case(enc, e))
             .collect::<Result<Vec<_>, _>>()?,
         annotations: b.annotations.as_ref().map(wire::CommandAnnotations::from),
+        prompt_hint: b.prompt_hint.clone(),
     })
 }
 
@@ -811,6 +812,7 @@ fn decode_command_body(
             .map(|e| decode_error_case(dec, e))
             .collect::<Result<Vec<_>, _>>()?,
         annotations: b.annotations.as_ref().map(CommandAnnotations::from),
+        prompt_hint: b.prompt_hint.clone(),
     })
 }
 

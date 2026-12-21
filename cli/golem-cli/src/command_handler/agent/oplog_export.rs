@@ -139,7 +139,7 @@ impl OplogReads for RestOplogReads {
         expected_fingerprint: Option<Uuid>,
     ) -> Result<PublicOplogEntryWithIndex, ReadError> {
         let clients = self.ctx.golem_clients().await.map_err(read_failed)?;
-        Ok(clients
+        clients
             .worker
             .get_oplog_entry(
                 &self.environment_id.0,
@@ -149,10 +149,16 @@ impl OplogReads for RestOplogReads {
                 // An export never asks for claims.
                 None,
                 expected_fingerprint.as_ref(),
+                // The component revision of the omission saves the server a scan.
+                None,
+                None,
+                None,
             )
             .await
             .map_service_error()
-            .map_err(read_failed)?)
+            .map_err(read_failed)?
+            .into_entry()
+            .map_err(|error| read_failed(anyhow::Error::msg(error)))
     }
 }
 

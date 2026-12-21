@@ -770,15 +770,6 @@ fn unknown_default_tool_names<'a>(
     }
 }
 
-/// A tool that the CLI declares by itself for every deployment of the selected environment.
-#[derive(Clone, Debug)]
-struct DefaultTool {
-    declaration: WithSource<app_raw::ToolDeclaration>,
-    /// The binding of the tool for the environment: the binding that each default tool has,
-    /// with the binding that the manifest gives the tool over it.
-    environment_binding: ToolBindingState,
-}
-
 #[derive(Clone, Debug)]
 pub struct WithSource<T> {
     pub source: PathBuf,
@@ -877,8 +868,8 @@ pub struct Application {
     agents: BTreeMap<AgentTypeName, WithSource<app_raw::Agent>>,
     pub(crate) package_agent_defaults: BTreeMap<AgentTypeName, WithSource<PackageAgentDefaults>>,
     tool_declarations: BTreeMap<ToolName, WithSource<app_raw::ToolDeclaration>>,
-    // Kept apart from `tool_declarations`: a build does not see the default tools.
-    default_tools: BTreeMap<ToolName, DefaultTool>,
+    // Default names initialize caller lists but never declare implementations.
+    default_tools: BTreeSet<ToolName>,
     tool_middleware_declarations:
         BTreeMap<ToolMiddlewareName, WithSource<app_raw::ToolMiddlewareDeclaration>>,
     tool_releases: BTreeMap<EnvironmentName, WithSource<IndexMap<String, app_raw::PublishTool>>>,
@@ -1133,39 +1124,20 @@ impl Application {
         &self.tool_middleware_declarations
     }
 
-    /// The environment-level tool bindings that the manifest gives for the selected environment.
-    pub fn environment_tool_bindings(&self) -> BTreeMap<String, ToolBindingState> {
-        self.selected_environment()
-            .tools
-            .iter()
-            .flat_map(|tools| &tools.bindings)
-            .map(|(name, binding)| {
-                (
-                    name.clone(),
-                    ToolBindingState::from_binding(binding.clone()),
-                )
-            })
+    /// Declaration-owned bindings, without caller reachability or ambient tool policy.
+    pub fn environment_tool_bindings(&self) -> anyhow::Result<BTreeMap<String, ToolBindingState>> {
+        self.tool_declarations
+            .keys()
+            .map(|name| Ok((name.to_string(), self.resolve_tool_binding(name)?)))
             .collect()
     }
 
-    /// Environment-level tool bindings of a deployment: the binding of each default tool, with
-    /// the bindings that the manifest gives merged over them. A default tool that a native tool
-    /// of the server replaces gets no binding here: the server keeps its own environment binding
-    /// for a native tool, and the deployment gives the binding of the manifest
-    /// (`environment_tool_bindings`) to the agent types.
+    /// Declaration-owned bindings; native defaults do not synthesize bindings.
     pub fn deployed_environment_tool_bindings(
         &self,
-        native_default_tools: &BTreeSet<ToolName>,
-    ) -> BTreeMap<String, ToolBindingState> {
-        let mut bindings = self.environment_tool_bindings();
-        for (name, tool) in &self.default_tools {
-            if native_default_tools.contains(name) {
-                bindings.remove(name.as_str());
-            } else {
-                bindings.insert(name.to_string(), tool.environment_binding.clone());
-            }
-        }
-        bindings
+        _native_default_tools: &BTreeSet<ToolName>,
+    ) -> anyhow::Result<BTreeMap<String, ToolBindingState>> {
+        self.environment_tool_bindings()
     }
 
     pub fn universal_tool_middleware(&self) -> Result<Vec<ToolMiddlewareInstallation>, String> {
@@ -1222,34 +1194,26 @@ impl Application {
             })
     }
 
-    /// The default tools of the selected environment, with the release of each.
+    /// Default tool names never imply registry releases.
     pub fn default_tool_release_references(
         &self,
     ) -> impl Iterator<Item = (&ToolName, &app_raw::RegistrySubject)> {
-        self.default_tools.iter().filter_map(|(name, tool)| {
-            tool.declaration
-                .value
-                .release
-                .as_ref()
-                .map(|release| (name, release))
-        })
+        std::iter::empty()
     }
 
-    /// The default tools that the deployment leaves to the server, because the server has a
-    /// native tool with the same name.
+    /// Initial default names that also name native tools, without declaring implementations.
     pub fn default_tools_with_a_native_tool(
         &self,
         native_tool_names: &BTreeSet<ToolName>,
     ) -> BTreeSet<ToolName> {
         self.default_tools
-            .keys()
+            .iter()
             .filter(|name| native_tool_names.contains(*name))
             .cloned()
             .collect()
     }
 
-    /// Remote releases that a deployment uses: the releases that the manifest declares, and the
-    /// default tools.
+    /// Only explicit declarations contribute remote releases.
     pub fn deployed_remote_release_references(
         &self,
     ) -> impl Iterator<Item = (&ToolName, &app_raw::RegistrySubject)> {
@@ -1257,20 +1221,12 @@ impl Application {
             .chain(self.default_tool_release_references())
     }
 
-    /// Tool declarations of a deployment: those of the manifest, and the default tools except
-    /// the ones that a native tool of the server replaces.
+    /// Only explicit declarations register tools in a deployment.
     pub fn deployed_tool_declarations(
         &self,
-        native_default_tools: &BTreeSet<ToolName>,
+        _native_default_tools: &BTreeSet<ToolName>,
     ) -> BTreeMap<ToolName, WithSource<app_raw::ToolDeclaration>> {
-        let mut declarations = self.tool_declarations.clone();
-        declarations.extend(
-            self.default_tools
-                .iter()
-                .filter(|(name, _)| !native_default_tools.contains(*name))
-                .map(|(name, tool)| (name.clone(), tool.declaration.clone())),
-        );
-        declarations
+        self.tool_declarations.clone()
     }
 
     pub fn remote_release_reference(&self, name: &ToolName) -> Option<&app_raw::RegistrySubject> {
@@ -1595,7 +1551,6 @@ impl Application {
                     plugins: Some(template_layer_props.properties.plugins.value().clone()),
                     files_merge_mode: None,
                     files: None,
-                    tools_merge_mode: None,
                     tools: None,
                 };
 
@@ -1705,6 +1660,37 @@ impl Application {
         self.resolve_tool_provision_with_component(tool_name, Some(component_name), None)
     }
 
+    pub fn resolve_tool_binding(&self, tool_name: &ToolName) -> anyhow::Result<ToolBindingState> {
+        let Some(declaration) = self.tool_declarations.get(tool_name) else {
+            return Ok(ToolBindingState::from_binding(Default::default()));
+        };
+        let mut binding = ToolBindingState::from_binding(declaration.value.binding.clone());
+        let presets = PartitionedPresets::for_tool(declaration.value.presets.clone());
+        if let Some(environment) = presets.env_presets.get(&self.environment_name().0) {
+            binding.apply(environment.binding.clone());
+        }
+        let selected = self
+            .component_preset_selector
+            .presets
+            .iter()
+            .filter_map(|name| presets.custom_presets.get(&name.0))
+            .collect::<Vec<_>>();
+        if selected.is_empty() {
+            if let Some(default) = presets
+                .default_custom_preset
+                .as_ref()
+                .and_then(|name| presets.custom_presets.get(name))
+            {
+                binding.apply(default.binding.clone());
+            }
+        } else {
+            for preset in selected {
+                binding.apply(preset.binding.clone());
+            }
+        }
+        Ok(binding)
+    }
+
     pub fn resolve_remote_tool_provision(
         &self,
         tool_name: &ToolName,
@@ -1727,6 +1713,9 @@ impl Application {
             declaration.source.clone(),
             app_raw::ToolDeclaration {
                 component: declaration.value.component.clone(),
+                tool: None,
+                binding: Default::default(),
+                initial_card: None,
                 release: None,
                 templates: declaration.value.templates.clone(),
                 config: properties.config,
@@ -1752,14 +1741,22 @@ impl Application {
         component_name: Option<&ComponentName>,
         declaration_override: Option<&WithSource<app_raw::ToolDeclaration>>,
     ) -> anyhow::Result<ResolvedToolProvision> {
+        let implicit_declaration = component_name.map(|_| {
+            WithSource::new(
+                self.application_name.source.clone(),
+                app_raw::ToolDeclaration::default(),
+            )
+        });
         let declaration = declaration_override
             .or_else(|| self.tool_declarations.get(tool_name))
-            .or_else(|| {
-                self.default_tools
-                    .get(tool_name)
-                    .map(|tool| &tool.declaration)
-            })
+            .or(implicit_declaration.as_ref())
             .with_context(|| format!("Tool '{}' is not declared", tool_name))?;
+        let component_name =
+            if declaration_override.is_none() && !self.tool_declarations.contains_key(tool_name) {
+                None
+            } else {
+                component_name
+            };
         let mut source_path = vec!["tools".to_owned()];
         if declaration_override.is_some() {
             source_path.push("middleware".into());
@@ -1861,9 +1858,7 @@ impl Application {
             })
             .map_err(|error| anyhow!(error.to_string()))?;
 
-        let presets = PartitionedPresets::new(declaration.value.presets.clone(), |preset| {
-            (preset.default, preset.into_tool_layer_properties())
-        });
+        let presets = PartitionedPresets::for_tool(declaration.value.presets.clone());
         let environment_id = ToolLayerId::ToolEnvironmentPresets(tool_name.clone());
         store
             .add_layer(ToolLayer {
@@ -2204,6 +2199,14 @@ impl PartitionedPresets<ComponentLayerInput> {
                 preset.default,
                 preset.into_component_layer_properties().into(),
             )
+        })
+    }
+}
+
+impl PartitionedPresets<app_raw::ToolLayerProperties> {
+    fn for_tool(presets: IndexMap<String, app_raw::ToolPreset>) -> Self {
+        Self::new(presets, |preset| {
+            (preset.default, preset.into_tool_layer_properties())
         })
     }
 }
@@ -3077,7 +3080,6 @@ impl<'a> Component<'a> {
             plugins: Some(self.layer_properties().plugins.value().clone()),
             files_merge_mode: None,
             files: None,
-            tools_merge_mode: None,
             tools: None,
         }
     }
@@ -3139,7 +3141,7 @@ pub struct ComponentLayerProperties {
 #[derive(Clone, Debug, Serialize)]
 struct ComponentLayerInput {
     properties: ComponentLayerProperties,
-    tool_bindings_layer: Option<(MapMergeMode, IndexMap<String, app_raw::ToolBinding>)>,
+    tool_bindings_layer: Option<Vec<String>>,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -3153,14 +3155,7 @@ pub struct ResolvedComponentLayers {
 
 impl From<app_raw::ComponentLayerProperties> for ComponentLayerInput {
     fn from(value: app_raw::ComponentLayerProperties) -> Self {
-        let tool_bindings_layer = (value.agent_properties.tools.is_some()
-            || value.agent_properties.tools_merge_mode.is_some())
-        .then(|| {
-            (
-                value.agent_properties.tools_merge_mode.unwrap_or_default(),
-                value.agent_properties.tools.unwrap_or_default(),
-            )
-        });
+        let tool_bindings_layer = value.agent_properties.tools;
         let properties = ComponentLayerProperties {
             applied_layers: vec![],
             guest_language: value.guest_language.into(),
@@ -3394,6 +3389,8 @@ impl ToolLayerInput {
         Self {
             config_layers: resolved.config_layers.clone(),
             properties: app_raw::ToolLayerProperties {
+                binding: Default::default(),
+                initial_card: properties.initial_card.value().clone(),
                 config: properties.config.value().clone(),
                 env_merge_mode: None,
                 env: Some(properties.env.value().clone()),
@@ -3490,6 +3487,10 @@ impl Layer for ToolLayer {
 
         for layer in property_layers_to_apply {
             let properties = &layer.properties;
+            value.binding.apply(properties.binding.clone());
+            value
+                .initial_card
+                .apply_layer(id, selection, properties.initial_card.clone());
             for config in &layer.config_layers {
                 let mut config = config.clone();
                 if config.origin.layer.is_empty() {
@@ -3537,6 +3538,8 @@ pub struct ToolLayerProperties {
         skip_serializing_if = "Vec::is_empty"
     )]
     pub applied_layers: Vec<(ToolLayerId, Option<String>)>,
+    pub binding: ToolBindingState,
+    initial_card: OptionalProperty<ToolLayer, app_raw::ManifestInitialCard>,
     config: JsonProperty<ToolLayer>,
     env: MapProperty<ToolLayer, String, String>,
     plugins: VecProperty<ToolLayer, app_raw::PluginInstallation>,
@@ -3552,6 +3555,7 @@ pub struct ResolvedToolLayers {
 
 impl ToolLayerProperties {
     pub fn compact_traces(&mut self) {
+        self.initial_card.compact_trace();
         self.config.compact_trace();
         self.env.compact_trace();
         self.plugins.compact_trace();
@@ -3584,6 +3588,8 @@ impl ToolLayerProperties {
 
 #[derive(Clone, Debug)]
 pub struct ToolProvisionProperties {
+    pub binding: ToolBindingState,
+    pub initial_card: Option<app_raw::ManifestInitialCard>,
     pub config: Option<JsonValue>,
     pub env: BTreeMap<String, String>,
     pub plugins: Vec<app_raw::PluginInstallation>,
@@ -3600,6 +3606,8 @@ pub struct ProvisionFile {
 impl ToolProvisionProperties {
     fn from_resolved(properties: &ToolLayerProperties) -> Self {
         Self {
+            binding: properties.binding.clone(),
+            initial_card: properties.initial_card.value().clone(),
             config: properties.config.value().clone(),
             env: properties
                 .env
@@ -3885,14 +3893,11 @@ impl Layer for AgentLayer {
                     },
                 ),
             );
-            value.tool_bindings.apply_layer(
-                id,
-                selection,
-                (
-                    properties.tools_merge_mode.unwrap_or_default(),
-                    properties.tools.clone().unwrap_or_default(),
-                ),
-            );
+            if let Some(names) = &properties.tools {
+                value
+                    .tool_bindings
+                    .apply_layer(id, selection, names.clone());
+            }
         }
 
         Ok(())

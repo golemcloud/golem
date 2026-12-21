@@ -589,6 +589,11 @@ async fn test_component_stage(deps: &Deps) {
 }
 
 #[test]
+async fn test_component_executable_revision(deps: &Deps) {
+    crate::repo::common::test_component_executable_revision(deps).await;
+}
+
+#[test]
 async fn test_http_agent_metadata_blob_roundtrip(deps: &Deps) {
     crate::repo::common::test_http_agent_metadata_blob_roundtrip(deps).await;
 }
@@ -918,6 +923,11 @@ async fn test_tool_release_and_grant_repository_contracts(deps: &Deps) {
 #[test]
 async fn test_tool_middleware_release_and_grant_repository_contracts(deps: &Deps) {
     crate::repo::common::test_tool_middleware_release_and_grant_repository_contracts(deps).await;
+}
+
+#[test]
+async fn test_tool_declaration_revisions(deps: &Deps) {
+    crate::repo::common::test_tool_declaration_revisions(deps).await;
 }
 
 #[test]

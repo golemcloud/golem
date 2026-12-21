@@ -242,7 +242,7 @@ mod tests {
         let component_id = ComponentId::new();
         AgentMetadata {
             standalone_tool: None,
-            component_id,
+            component_id: Some(component_id),
             agent_type_name: None,
             canonical_key: None,
             agent_id: AgentId::from_parts(7, 1),

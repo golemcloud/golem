@@ -67,7 +67,7 @@ var _ = Compat.Handle(invv2.Show, func(ctx *tool.MiddlewareContext[golem.Unit], 
 })
 ```
 
-An adapter must handle every command of the tool it presents; a missing one is a definition error. The wrapped tool can be one this component defines, or a tool client (`tool.DefineToolClient`, see [`golem-call-tool-go`](/v1.6/how-to-guides/go/golem-call-tool-go)).
+An adapter must handle every command of the tool it presents; a missing one is a definition error. The wrapped tool can be one this component defines, or a tool client (`tool.DefineFunctionClient`, see [calling a command-line function](/v1.6/how-to-guides/go/golem-call-tool-go)).
 
 ## Universal Middleware
 
@@ -98,7 +98,7 @@ var _ = Audit.Handle(func(ctx *tool.UniversalMiddlewareContext[AuditParams]) (go
 - `ctx.Input().WithJSON(newArgs)` rewrites the arguments before `Next`; read and build values with `v.JSON()`, `golem.DecodeTypedValue[T]` and `golem.EncodeTypedValue`.
 - `ctx.Start(input)` returns the running invocation, for rewriting an output; one not taken passes through to `ctx.Stdout()` / `ctx.Stderr()`.
 - A failure beneath is a `*tool.CallError`; return it to pass it on unchanged.
-- `reflection.ToolOf(ctx.Metadata())` describes the wrapped tool (commands, arguments, results and errors), as in [`golem-call-tool-go`](/v1.6/how-to-guides/go/golem-call-tool-go).
+- `reflection.ToolOf(ctx.Metadata())` describes the wrapped tool (commands, arguments, results and errors), as in [calling a command-line function](/v1.6/how-to-guides/go/golem-call-tool-go).
 
 ## Install
 
@@ -132,6 +132,6 @@ Parameter keys are the canonical field names (`MaxAdjust` → `maxAdjust`).
 ### Related Guides
 | Guide | Description |
 |-------|--------------|
-| [`golem-define-tool-go`](/v1.6/how-to-guides/go/golem-define-tool-go) | Defining the tools a middleware wraps |
-| [`golem-call-tool-go`](/v1.6/how-to-guides/go/golem-call-tool-go) | Calling a tool through its middleware chain |
+| [Defining a command-line function](/v1.6/how-to-guides/go/golem-define-tool-go) | Defining the tools a middleware wraps |
+| [Calling a command-line function](/v1.6/how-to-guides/go/golem-call-tool-go) | Calling a tool through its middleware chain |
 | [`golem-edit-manifest`](/v1.6/how-to-guides/common/golem-edit-manifest) | Tool bindings and middleware installation |

@@ -265,6 +265,7 @@ impl OplogService for OplogFixtureService {
             .unwrap()
             .remove(&(id.agent_id, index));
         if let Some(gate) = gate {
+            tracing::debug!(agent_id = %id, %index, count, "Waiting at oplog service read gate");
             let _ = gate.entered_tx.send(());
             let _ = gate.release_rx.await;
         }

@@ -33,6 +33,10 @@ async fn constructor_config_is_retained_on_auto_update_and_replays_after_restart
     let first_manifest = formatdoc! {r#"
         manifestVersion: {version}
         app: moonbit-config
+        tools:
+          bash:
+            release: {{ account: builtin-tool-owner@golem.cloud, name: bash, version: "{bash_version}" }}
+            filesystemAccess: allowed
         environments:
           local:
             server: local
@@ -48,7 +52,7 @@ async fn constructor_config_is_retained_on_auto_update_and_replays_after_restart
           ConfiguredAgent:
             config:
               label: {{ $config: label }}
-    "#, version = versions::sdk::MANIFEST};
+    "#, version = versions::sdk::MANIFEST, bash_version = golem_common::model::tool::BUILTIN_BASH_TOOL_VERSION};
     fs::write_str(&manifest, &first_manifest).unwrap();
     let package = ctx.cwd_path_join("moon.pkg");
     fs::write_str(

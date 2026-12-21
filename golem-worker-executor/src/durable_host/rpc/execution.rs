@@ -785,7 +785,7 @@ where
                 let ctx = access.get();
                 (
                     ctx.state.environment_state_service.clone(),
-                    ctx.owner_component_metadata().environment_id,
+                    ctx.owner_environment_identity().environment_id,
                 )
             });
             match secret_hold_targets_for_value(environments.as_ref(), environment_id, value).await

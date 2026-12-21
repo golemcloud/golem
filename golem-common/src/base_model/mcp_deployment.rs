@@ -13,7 +13,6 @@
 // limitations under the License.
 
 use crate::base_model::agent::AgentTypeName;
-use crate::base_model::component::ComponentName;
 use crate::base_model::diff;
 use crate::base_model::domain_registration::Domain;
 use crate::base_model::environment::EnvironmentId;
@@ -36,7 +35,6 @@ declare_structs! {
 
     #[cfg_attr(feature = "full", derive(desert_rust::BinaryCodec))]
     pub struct McpDeploymentToolOptions {
-        pub owner_component: ComponentName,
         pub security_scheme: Option<SecuritySchemeName>,
         pub include: Option<Vec<String>>,
         pub exclude: Option<Vec<String>>,
