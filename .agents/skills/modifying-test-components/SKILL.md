@@ -5,27 +5,23 @@ description: Builds or modifies selected test WASM components in test-components
 
 # Modifying Test Components
 
-Test WASMs are normally generated, gitignored artifacts. Build only what the selected tests need; `test-components/build-components.sh` is authoritative for normal Rust, TypeScript, benchmark membership and CI chunking.
+Build only the Wasm files the selected tests need. Start with the test-r discovery report described in **Test Components** in `testing`. A file can exist and still need a rebuild after its SDK, bindings or inherited CLI template changed.
 
 ## Find the Dependency and Build Path
 
-1. Read the component's `AGENTS.md` when present and inspect its `golem.yaml`, `Cargo.toml`, or `package.json`.
-2. Locate consumers with exact artifact/component-name searches in `integration-tests/`, `golem-worker-executor/`, and `golem-test-framework/`.
-3. Locate SDK dependencies recursively without relying on a one-directory glob:
-   `rg -n -g 'Cargo.toml' -g 'package.json' -g 'golem.yaml' 'golem-rust|golem-ts-sdk' test-components/`.
-   Do not classify by language from directory names alone.
-4. Check membership in the arrays at the top of `test-components/build-components.sh`. Use its group/chunk commands for listed applications or the component-specific instructions for an unlisted fixture.
+Read the selected app's `AGENTS.md` and manifest when present. If the report cannot identify one producer, trace the expected export through the manifest's copy rules and inherited templates. One app can produce several exports. Check its SDK dependencies in the manifests rather than inferring the language from its name.
 
 For listed applications, ensure either `golem` or `golem-cli` exists. The script honors `GOLEM_CLI`; otherwise it checks the resolved Cargo target directory's debug and release binaries, then PATH, preferring `golem` within each location. Build with `cargo build -p golem --bin golem` or `cargo build -p golem-cli --bin golem-cli` when needed. Do not hardcode `target/`.
 
-All mutating `golem build` commands require `--yes`. Normal release Rust builds are orchestrated by:
+After SDK and binding setup, use the application directory from `list-apps` for each selected app. For example, to build only the v2 update target:
 
 ```shell
 cd test-components
-./build-components.sh rust       # or rust-N / ts / ts-N / benchmarks
+bash build-components.sh list-apps
+bash build-components.sh --app agent-updates-v2
 ```
 
-The script builds release Rust artifacts, runs each copy command, and handles TS presets. For one component, follow its current manifest/AGENTS command and verify the copied top-level `test-components/*.wasm`, not merely an intermediate `golem-temp` file.
+`--app` uses the group's build and copy steps. Keep benchmarks, retention fixtures and tracked Wasms on their dedicated paths. For an unlisted app follow its own build instructions. All mutating `golem build` commands require `--yes`. Verify the copied top-level `test-components/*.wasm`, not just an intermediate `golem-temp` file.
 
 ## Keep Automatic Migrations
 
