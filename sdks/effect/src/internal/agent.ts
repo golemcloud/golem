@@ -42,6 +42,7 @@ import { SelfAgentId } from "../SelfAgentId.js"
 import {
   compileSnapshot,
   createSnapshot,
+  snapshottingToWit,
   InvalidSnapshotError,
   SnapshotDatabaseHasAttachmentsError,
   SnapshotDatabaseMissingPartError,
@@ -308,7 +309,9 @@ export type AgentImpl<
               ) => Readonly<Record<DBs[number], import("../Snapshot.js").AttachableDatabase>>
             }
           }
-      : { readonly snapshot: StateStrategy<C, State, F, S> })
+      : S extends import("../Snapshot.js").RuntimeImageSnapshotDef
+        ? { readonly snapshot?: never }
+        : { readonly snapshot: StateStrategy<C, State, F, S> })
 
 type StateStrategy<
   C extends MethodParams,
@@ -901,20 +904,23 @@ export const registerAgent = <
           ),
         )
       }
-      const cs = yield* compileSnapshot(metadata.name, metadata.snapshotting)
-      if (
-        cs.kind === "multipart" &&
-        (typeof impl.snapshot?.save !== "function" || typeof impl.snapshot?.restore !== "function")
-      ) {
-        return yield* Effect.fail(
-          new InvalidSnapshotError(
-            `agent '${metadata.name}' multipart snapshot requires save and restore strategies`,
-          ),
-        )
+      const def = metadata.snapshotting
+      if (def._tag !== "RuntimeImageSnapshotDef") {
+        const cs = yield* compileSnapshot(metadata.name, def)
+        if (
+          cs.kind === "multipart" &&
+          (typeof impl.snapshot?.save !== "function" ||
+            typeof impl.snapshot?.restore !== "function")
+        ) {
+          return yield* Effect.fail(
+            new InvalidSnapshotError(
+              `agent '${metadata.name}' multipart snapshot requires save and restore strategies`,
+            ),
+          )
+        }
+        compiledSnapshot = cs
       }
-      compiledSnapshot = cs
-      // No kind: the server default decides what a periodic snapshot holds.
-      snapshotting = { tag: "enabled", val: { trigger: cs.witConfig } }
+      snapshotting = { tag: "enabled", val: yield* snapshottingToWit(metadata.name, def) }
     }
 
     let a2a: AgentCommon.A2aDetails | undefined
@@ -1512,7 +1518,9 @@ export const dispatchSaveSnapshot = async (): Promise<ApiHost.Snapshot> => {
     const compiled = registry.get(agent.name)!
     if (compiled.compiledSnapshot === null || agent.snapshot === null) {
       throw new Error(
-        `agent '${agent.name}' did not declare a snapshot definition; the host should not be calling save`,
+        compiled.metadata.snapshotting?._tag === "RuntimeImageSnapshotDef"
+          ? `agent '${agent.name}' takes runtime image snapshots and has no snapshot strategy to save its state`
+          : `agent '${agent.name}' did not declare a snapshot definition; the host should not be calling save`,
       )
     }
     const snap = agent.snapshot
@@ -1594,7 +1602,11 @@ export const dispatchLoadSnapshot = async (
     )
   }
   if (compiled.compiledSnapshot === null) {
-    throw new Error(`load-snapshot: agent '${agentTypeName}' did not declare a snapshot definition`)
+    throw new Error(
+      compiled.metadata.snapshotting?._tag === "RuntimeImageSnapshotDef"
+        ? `load-snapshot: agent '${agentTypeName}' takes runtime image snapshots and has no snapshot strategy to restore its state`
+        : `load-snapshot: agent '${agentTypeName}' did not declare a snapshot definition`,
+    )
   }
 
   // 2. Decode the envelope.

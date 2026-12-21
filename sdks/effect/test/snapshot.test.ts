@@ -290,6 +290,60 @@ describe("snapshotting", () => {
     }),
   )
 
+  it.effect("passes a declared snapshot kind to AgentType metadata", () =>
+    Effect.gen(function* () {
+      defineAgent({
+        name: "RuntimeImageOnlyAgent",
+        id: {},
+        snapshotting: Snapshot.runtimeImage({ policy: Snapshot.policy.everyN(4) }),
+        methods: { ping: method({ input: {}, success: Schema.Void }) },
+      }).implement({ init: () => Effect.void, methods: () => ({ ping: () => Effect.void }) })
+      defineAgent({
+        name: "RuntimeImageAutoAgent",
+        id: {},
+        snapshotting: Snapshot.define({
+          schema: Schema.Struct({ count: Schema.Number }),
+          policy: Snapshot.policy.periodic(Duration.seconds(2)),
+          kind: "runtime-image",
+        }),
+        methods: { ping: method({ input: {}, success: Schema.Void }) },
+      }).implement({
+        init: () => Effect.succeed({ count: 0 }),
+        methods: () => ({ ping: () => Effect.void }),
+      })
+      defineAgent({
+        name: "ApplicationCustomAgent",
+        id: {},
+        snapshotting: Snapshot.custom({ policy: Snapshot.policy.default, kind: "application" }),
+        methods: { ping: method({ input: {}, success: Schema.Void }) },
+      }).implement({
+        init: () => Effect.succeed(new Uint8Array(new ArrayBuffer(0))),
+        methods: () => ({ ping: () => Effect.void }),
+        snapshot: {
+          save: (state) => Effect.succeed(state),
+          restore: (saved) => Effect.succeed(new Uint8Array(saved)),
+        },
+      })
+      const types = yield* Effect.sync(() => guest.discoverAgentTypes())
+      const snapshotting = (name: string) => types.find((t) => t.typeName === name)!.snapshotting
+      expect(snapshotting("RuntimeImageOnlyAgent")).toEqual({
+        tag: "enabled",
+        val: { trigger: { tag: "every-n-invocation", val: 4 }, kind: "runtime-image" },
+      })
+      expect(snapshotting("RuntimeImageAutoAgent")).toEqual({
+        tag: "enabled",
+        val: { trigger: { tag: "periodic", val: 2_000_000_000n }, kind: "runtime-image" },
+      })
+      expect(snapshotting("ApplicationCustomAgent")).toEqual({
+        tag: "enabled",
+        val: { trigger: { tag: "default" }, kind: "application" },
+      })
+      const unset = snapshotting("AutoSnapshotCounter")
+      if (unset.tag !== "enabled") throw new Error("expected enabled snapshotting")
+      expect("kind" in unset.val).toBe(false)
+    }),
+  )
+
   it.effect("agents without `snapshot` keep snapshotting=disabled (regression)", () =>
     Effect.gen(function* () {
       const NoSnapAgent = defineAgent({
@@ -330,6 +384,25 @@ describe("snapshotting", () => {
     expect((caught as { val?: string } | undefined)?.val).toContain(
       "agent 'EphemeralSnapshotAgent' is ephemeral and declares snapshotting, but ephemeral " +
         "agents take no snapshots. Remove the snapshotting option or make the agent durable.",
+    )
+  })
+
+  it("validates the policy of a runtime image definition", async () => {
+    defineAgent({
+      name: "RuntimeImageBadPolicyAgent",
+      id: {},
+      snapshotting: Snapshot.runtimeImage({ policy: Snapshot.policy.everyN(0) }),
+      methods: { ping: method({ input: {}, success: Schema.Void }) },
+    }).implement({ init: () => Effect.void, methods: () => ({ ping: () => Effect.void }) })
+
+    let caught: unknown
+    try {
+      await guest.discoverAgentTypes()
+    } catch (e) {
+      caught = e
+    }
+    expect((caught as { val?: string } | undefined)?.val).toContain(
+      "agent 'RuntimeImageBadPolicyAgent' snapshot: snapshot policy 'everyN' must be a positive integer",
     )
   })
 
