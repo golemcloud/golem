@@ -1130,7 +1130,7 @@ mod tests {
             for (index, (part, verb)) in operation.parts().iter().zip(verbs).enumerate() {
                 let check = deployment::environment_check(&environment, verb);
                 assert!(
-                    check_belongs_to_part(part.verb, &check),
+                    check_belongs_to_part(name, part.verb, &check),
                     "{}: part {index} does not take today's {verb:?} check",
                     name.name()
                 );
@@ -1145,7 +1145,7 @@ mod tests {
             let operation = operation.unwrap_or_else(|error| panic!("{site}: {error}"));
             for part in operation.parts() {
                 assert!(
-                    check_belongs_to_part(part.verb, &check),
+                    check_belongs_to_part(operation.name(), part.verb, &check),
                     "{site}: {check:?} is not a check of {:?}",
                     part.verb
                 );

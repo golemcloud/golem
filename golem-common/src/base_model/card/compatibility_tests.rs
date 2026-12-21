@@ -525,10 +525,12 @@ fn a_check_that_does_not_belong_to_the_part_is_refused() {
         &[vec![check("agent", "delete", "")].into()]
     )));
     assert!(!check_belongs_to_part(
+        CatalogOperation::InvokeAgent,
         v2::Verb::Agent(v2::AgentVerb::Invoke),
         &check("agent", "delete", "")
     ));
     assert!(check_belongs_to_part(
+        CatalogOperation::InvokeAgent,
         v2::Verb::Agent(v2::AgentVerb::Invoke),
         &check("agent", "invoke", "increment")
     ));
@@ -646,10 +648,12 @@ fn an_alternative_names_only_the_cards_that_allowed_it() {
 fn a_simulated_crash_is_answered_by_todays_simulate_crash() {
     let simulate_crash = v2::Verb::Agent(v2::AgentVerb::SimulateCrash);
     assert!(check_belongs_to_part(
+        CatalogOperation::SimulateCrash,
         simulate_crash,
         &check("agent", "simulate-crash", "")
     ));
     assert!(!check_belongs_to_part(
+        CatalogOperation::SimulateCrash,
         simulate_crash,
         &check("agent", "resume", "")
     ));
@@ -675,15 +679,33 @@ fn todays_simulate_crash_verb_has_the_place_of_interrupt() {
 #[test]
 fn a_tool_view_is_answered_by_todays_agent_view() {
     let view = v2::Verb::Tool(v2::ToolVerb::View);
-    assert!(check_belongs_to_part(view, &check("agent", "view", "*")));
-    assert!(!check_belongs_to_part(view, &check("agent", "invoke", "*")));
+    let hosted = CatalogOperation::ViewHostedTool;
+    assert!(check_belongs_to_part(
+        hosted,
+        view,
+        &check("agent", "view", "*")
+    ));
+    assert!(!check_belongs_to_part(
+        hosted,
+        view,
+        &check("agent", "invoke", "*")
+    ));
 }
 
 #[test]
 fn an_invocation_read_is_answered_by_todays_agent_view() {
     let read = v2::Verb::Invocation(v2::InvocationVerb::Read);
-    assert!(check_belongs_to_part(read, &check("agent", "view", "*")));
-    assert!(!check_belongs_to_part(read, &check("agent", "invoke", "*")));
+    let invocation = CatalogOperation::ReadInvocation;
+    assert!(check_belongs_to_part(
+        invocation,
+        read,
+        &check("agent", "view", "*")
+    ));
+    assert!(!check_belongs_to_part(
+        invocation,
+        read,
+        &check("agent", "invoke", "*")
+    ));
 }
 
 /// Today's view check of an environment shows that the caller may see the environment, not that
@@ -727,4 +749,228 @@ fn scope_view_checks_alone_allow_only_a_scope_view_or_a_listing() {
         CatalogOperation::ListComponents,
         vec![view]
     )));
+}
+
+/// The caller holds every verb of every class that these operations check, so only the rule of
+/// the part can refuse.
+fn every_management_verb() -> EffectiveSurface {
+    surface(
+        &[
+            "environment(acme/shop/prod) @ acme : * : *",
+            "environment.http-api-deployment(acme/shop/prod) @ acme : * : *",
+            "environment.retry-policy(acme/shop/prod) @ acme : * : *",
+            "environment.security-scheme(acme/shop/prod) @ acme : * : *",
+            "environment.domain-registration(acme/shop/prod) @ acme : * : *",
+            "component(acme/shop/prod/shop) @ acme : * : *",
+            "account.permission-share(acme) @ acme : * : *",
+        ],
+        &[],
+        &[],
+    )
+}
+
+/// Whether `every_management_verb` allows `name` on `target` with `resource`, from `checks`.
+fn allows(name: CatalogOperation, resource: Resource, target: Target, checks: &[&str]) -> bool {
+    let checks = checks.iter().map(|text| grant(text).to_target()).collect();
+    is_allowed(&decide_with_checks(
+        &every_management_verb(),
+        &Operation::single(name, resource, target).unwrap(),
+        &[PartChecks::Checks(checks)],
+    ))
+}
+
+fn prod() -> v2::EnvironmentTarget {
+    v2::EnvironmentTarget {
+        account_id: crate::base_model::account::AccountId(Uuid::from_u128(1)),
+        application_id: crate::base_model::application::ApplicationId(Uuid::from_u128(2)),
+        environment_id: EnvironmentId(Uuid::from_u128(0xe1)),
+    }
+}
+
+const ENVIRONMENT_VIEW: &str = "environment(acme/shop/prod) @ acme : view : *";
+
+/// A view check shows that the caller may see a resource, not that it may change it. A part that
+/// changes a resource is refused when all of its checks are view checks, also when one of them is
+/// the view of the resource itself. A view part keeps its view checks.
+#[test]
+fn view_checks_alone_do_not_allow_a_change() {
+    let component = || {
+        Target::Component(v2::ComponentTarget {
+            environment: prod(),
+            component_name: crate::base_model::component::ComponentName("shop".to_string()),
+        })
+    };
+    let component_view = "component(acme/shop/prod/shop) @ acme : view : *";
+    assert!(!allows(
+        CatalogOperation::UpdateComponent,
+        Resource::None,
+        component(),
+        &[ENVIRONMENT_VIEW, component_view]
+    ));
+    assert!(allows(
+        CatalogOperation::UpdateComponent,
+        Resource::None,
+        component(),
+        &[
+            ENVIRONMENT_VIEW,
+            component_view,
+            "component(acme/shop/prod/shop) @ acme : update : *"
+        ]
+    ));
+    assert!(allows(
+        CatalogOperation::ViewComponent,
+        Resource::None,
+        component(),
+        &[ENVIRONMENT_VIEW, component_view]
+    ));
+
+    let account = || {
+        Target::Account(v2::AccountTarget {
+            account_id: crate::base_model::account::AccountId(Uuid::from_u128(1)),
+        })
+    };
+    let share = || Resource::Name("team-access".to_string());
+    let share_view = "account.permission-share(acme) @ acme : view : team-access";
+    assert!(!allows(
+        CatalogOperation::DeletePermissionShare,
+        share(),
+        account(),
+        &[share_view]
+    ));
+    assert!(allows(
+        CatalogOperation::DeletePermissionShare,
+        share(),
+        account(),
+        &[
+            share_view,
+            "account.permission-share(acme) @ acme : delete : team-access"
+        ]
+    ));
+
+    let domain = || Resource::Name("api.acme.dev".to_string());
+    let deployment_view = "environment.http-api-deployment(acme/shop/prod) @ acme : view : *";
+    assert!(!allows(
+        CatalogOperation::UpdateHttpApiDeployment,
+        domain(),
+        Target::Environment(prod()),
+        &[deployment_view]
+    ));
+    assert!(allows(
+        CatalogOperation::UpdateHttpApiDeployment,
+        domain(),
+        Target::Environment(prod()),
+        &[
+            deployment_view,
+            "environment.http-api-deployment(acme/shop/prod) @ acme : update : *"
+        ]
+    ));
+}
+
+/// The deployed classes merge into the environment, so every change of a deployed resource is the
+/// part `environment : deploy`. Only the operation shows which class and verb today's code checks:
+/// the part takes that check, and not the check of another class, another verb, or the
+/// environment's own deploy.
+#[test]
+fn a_change_of_a_deployed_resource_takes_only_the_check_of_its_class_and_verb() {
+    let create = |checks: &[&str]| {
+        allows(
+            CatalogOperation::CreateHttpApiDeployment,
+            Resource::Name("api.acme.dev".to_string()),
+            Target::Environment(prod()),
+            checks,
+        )
+    };
+    let registration_view = "environment.domain-registration(acme/shop/prod) @ acme : view : *";
+    assert!(create(&[
+        ENVIRONMENT_VIEW,
+        "environment.http-api-deployment(acme/shop/prod) @ acme : create : *",
+        registration_view
+    ]));
+    assert!(!create(&[
+        ENVIRONMENT_VIEW,
+        "environment.http-api-deployment(acme/shop/prod) @ acme : delete : *",
+        registration_view
+    ]));
+    assert!(!create(&[
+        ENVIRONMENT_VIEW,
+        "environment.retry-policy(acme/shop/prod) @ acme : create : *"
+    ]));
+    assert!(!create(&[
+        ENVIRONMENT_VIEW,
+        "environment(acme/shop/prod) @ acme : deploy : *"
+    ]));
+
+    let scheme = || Resource::Name("github".to_string());
+    assert!(allows(
+        CatalogOperation::ManageMcpOauth,
+        scheme(),
+        Target::Environment(prod()),
+        &["environment.security-scheme(acme/shop/prod) @ acme : update : *"]
+    ));
+    assert!(!allows(
+        CatalogOperation::ManageMcpOauth,
+        scheme(),
+        Target::Environment(prod()),
+        &["environment.retry-policy(acme/shop/prod) @ acme : update : *"]
+    ));
+
+    let deploy = |checks: &[&str]| {
+        allows(
+            CatalogOperation::DeployEnvironment,
+            Resource::None,
+            Target::Environment(prod()),
+            checks,
+        )
+    };
+    assert!(deploy(&[
+        ENVIRONMENT_VIEW,
+        "environment(acme/shop/prod) @ acme : deploy : *"
+    ]));
+    assert!(!deploy(&[
+        ENVIRONMENT_VIEW,
+        "environment.retry-policy(acme/shop/prod) @ acme : create : *"
+    ]));
+}
+
+/// A read of one deployed resource is the part `environment : view-deployment`, which is also the
+/// environment's own view of its deployments. The read needs the view of its own class: the
+/// environment's views, or the view of another class, do not allow it. A listing decides its rows
+/// on their own, so it keeps the environment's view.
+#[test]
+fn a_read_of_a_deployed_resource_needs_the_view_of_its_class() {
+    let read = |checks: &[&str]| {
+        allows(
+            CatalogOperation::ViewRetryPolicy,
+            Resource::Name("fast".to_string()),
+            Target::Environment(prod()),
+            checks,
+        )
+    };
+    assert!(read(&[
+        "environment.retry-policy(acme/shop/prod) @ acme : view : *"
+    ]));
+    assert!(!read(&[ENVIRONMENT_VIEW]));
+    assert!(!read(&[
+        ENVIRONMENT_VIEW,
+        "environment(acme/shop/prod) @ acme : view-deployment : *"
+    ]));
+    assert!(!read(&[
+        "environment.http-api-deployment(acme/shop/prod) @ acme : view : *"
+    ]));
+
+    assert!(allows(
+        CatalogOperation::ListRetryPolicies,
+        Resource::All,
+        Target::Environment(prod()),
+        &[ENVIRONMENT_VIEW]
+    ));
+    assert!(allows(
+        CatalogOperation::ListEnvironmentDeployments,
+        Resource::None,
+        Target::Environment(prod()),
+        &[
+            ENVIRONMENT_VIEW,
+            "environment(acme/shop/prod) @ acme : view-deployment : *"
+        ]
+    ));
 }

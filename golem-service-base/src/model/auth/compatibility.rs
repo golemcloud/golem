@@ -77,8 +77,9 @@ impl<'a> CompatibilityAuthorizer<'a> {
     /// caller that passes a share's view by its owner but not its change gets the change's
     /// refusal, as today. Call sites return it, so that a denial keeps today's response.
     pub fn todays_error(&self, request: &AuthorizationRequest) -> AuthorizationError {
+        let operation = request.operation.name();
         let refusal = |verb, check: &PermissionTarget| {
-            if !check_belongs_to_part(verb, check) {
+            if !check_belongs_to_part(operation, verb, check) {
                 Err(AuthorizationError::PermissionNotAllowed(Box::new(
                     check.clone(),
                 )))
@@ -105,8 +106,9 @@ impl<'a> CompatibilityAuthorizer<'a> {
                 }
             }
         }
-        // Reached only when a part's check list is empty, a management part has only the view
-        // checks of its scopes, or the checks do not match the parts, which no call site does.
+        // Reached only when a part's check list is empty, a management part has only view checks
+        // that cannot show it, a part on a deployed resource has no check of its class, or the
+        // checks do not match the parts, which no call site does.
         AuthorizationError::SystemOnlyActionNotAllowed(request.operation.name().to_string())
     }
 
@@ -148,7 +150,7 @@ impl Authorizer for CompatibilityAuthorizer<'_> {
                 };
                 self.row_checks
                     .get(target)
-                    .is_some_and(|checks| checks_allow(surface, part.verb, checks))
+                    .is_some_and(|checks| checks_allow(surface, row.name(), part.verb, checks))
             })
             .collect()
     }
@@ -167,7 +169,9 @@ impl Authorizer for CompatibilityAuthorizer<'_> {
             agent_types: self
                 .type_checks
                 .iter()
-                .filter(|(_, checks)| checks_allow(surface, part.verb, checks))
+                .filter(|(_, checks)| {
+                    checks_allow(surface, request.operation.name(), part.verb, checks)
+                })
                 .map(|(agent_type, _)| agent_type.clone())
                 .collect(),
             ..Scope::default()

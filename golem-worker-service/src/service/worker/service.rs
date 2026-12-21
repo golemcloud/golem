@@ -16738,7 +16738,11 @@ mod tests {
             assert!(!part_checks.is_empty(), "{site}: a part without a check");
             for check in part_checks {
                 assert!(
-                    golem_common::model::card::check_belongs_to_part(part.verb, check),
+                    golem_common::model::card::check_belongs_to_part(
+                        operation.name(),
+                        part.verb,
+                        check
+                    ),
                     "{site}: {check:?} is not a check of {:?}",
                     part.verb
                 );

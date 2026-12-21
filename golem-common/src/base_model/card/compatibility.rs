@@ -27,7 +27,8 @@ use super::{
     SystemVerb, ToolVerb,
 };
 use crate::base_model::authority::{
-    self as decision, Decision, Denial, GrantorCard, Grantors, Operation, OperationPart, Verb,
+    self as decision, CatalogOperation, Decision, Denial, GrantorCard, Grantors, Operation,
+    OperationPart, Verb,
 };
 
 /// Today's card checks for one part of an operation.
@@ -57,7 +58,10 @@ impl From<Vec<PermissionTarget>> for PartChecks {
 /// (`check_belongs_to_part`) and `surface` allows it. A management part of an operation that is
 /// not a listing also needs a check besides today's view checks of its scopes, unless the part is
 /// the view of a scope itself: those checks show that the caller may see where the part acts,
-/// not that it may do the part. A part that today's code does not check
+/// not that it may do the part. A management part that changes a resource also needs a check
+/// that is not a view check: a view check shows that the caller may see the resource, not that
+/// it may change it. A part of an operation on one deployed resource also needs a check of that
+/// resource's class. A part that today's code does not check
 /// (`PartChecks::NotCheckedToday`) is allowed. The operation is allowed when every part is
 /// allowed; otherwise the denial is the denial of the first part that fails, in the operation's
 /// order. An error inside the evaluation, an empty check list, or a check list that does not
@@ -74,16 +78,16 @@ pub fn decide_with_checks(
         }));
     }
 
-    let listing = operation.name().row_operation().is_some();
+    let name = operation.name();
     let mut cards: Vec<CardId> = Vec::new();
     for (part, part_checks) in parts.iter().zip(checks) {
         let allowing = match part_checks {
             PartChecks::Checks(part_checks) => {
-                allowing_part_cards(surface, part.verb, part_checks, listing)
+                allowing_part_cards(surface, name, part.verb, part_checks)
             }
             PartChecks::NotCheckedToday => continue,
             PartChecks::AnyChecks(alternatives) => {
-                first_allowing_alternative(surface, part.verb, alternatives, listing)
+                first_allowing_alternative(surface, name, part.verb, alternatives)
             }
         };
         match allowing {
@@ -120,11 +124,24 @@ pub fn exec_check(owner: AgentOwnerPattern) -> PermissionTarget {
     })
 }
 
-/// Whether `check` is a card check that today's code makes for an operation part with `verb`.
-/// It keeps a call site from answering one operation with the check of another.
-pub fn check_belongs_to_part(verb: Verb, check: &PermissionTarget) -> bool {
+/// Whether `check` is a card check that today's code makes for the part with `verb` of
+/// `operation`. It keeps a call site from answering one operation with the check of another. A
+/// check of a deployed resource belongs only to an operation on one resource of its class: its
+/// own verb, or the view that today's code checks first.
+pub fn check_belongs_to_part(
+    operation: CatalogOperation,
+    verb: Verb,
+    check: &PermissionTarget,
+) -> bool {
     use PermissionTarget as Check;
 
+    if let Some((class, checked)) = deployed_check(check) {
+        return deployed_operation(operation).is_some_and(|(own_class, own_verb)| {
+            class == own_class
+                && checked
+                    .is_some_and(|checked| checked == own_verb || checked == DeployedVerb::View)
+        });
+    }
     if is_management(verb) && (is_scope_view_gate(check) || management_check(verb, check)) {
         return true;
     }
@@ -192,7 +209,11 @@ pub fn check_belongs_to_part(verb: Verb, check: &PermissionTarget) -> bool {
         }
         (Verb::Environment(verb), Check::Environment(check)) => match verb {
             decision::EnvironmentVerb::Create => check.verb == Some(EnvironmentVerb::Create),
-            decision::EnvironmentVerb::Deploy => check.verb == Some(EnvironmentVerb::Deploy),
+            // A change of a deployed resource is checked today on its own class, not as a deploy.
+            decision::EnvironmentVerb::Deploy => {
+                check.verb == Some(EnvironmentVerb::Deploy)
+                    && deployed_operation(operation).is_none()
+            }
             _ => false,
         },
         (
@@ -246,6 +267,69 @@ fn is_scope_view(verb: Verb) -> bool {
     )
 }
 
+/// Whether a management part with `verb` only reads: the view of a scope, of a resource in it,
+/// of a plan, usage, tokens or reports, or the inspection of a card.
+fn is_view(verb: Verb) -> bool {
+    use decision::AccountVerb as Account;
+    use decision::EnvironmentVerb as Env;
+    is_scope_view(verb)
+        || matches!(
+            verb,
+            Verb::Account(
+                Account::ViewPlan
+                    | Account::ViewApiTokens
+                    | Account::ViewAccountCountsReport
+                    | Account::ViewAccountSummariesReport
+                    | Account::ViewInstallation
+            ) | Verb::AccountUsage(decision::AccountUsageVerb::View)
+                | Verb::AccountPermissionShare(decision::AccountPermissionShareVerb::View)
+                | Verb::Environment(Env::ViewDeploymentPlan | Env::ViewAgentTypes | Env::ViewTools)
+                | Verb::EnvironmentDomainRegistration(
+                    decision::EnvironmentDomainRegistrationVerb::View
+                )
+                | Verb::Component(decision::ComponentVerb::View)
+                | Verb::Quota(decision::QuotaVerb::View)
+                | Verb::Secret(decision::SecretVerb::View)
+                | Verb::Card(decision::CardVerb::Inspect)
+        )
+}
+
+/// Whether `check` only lets the caller see something: today's view of a scope, of a resource
+/// in it, of a plan, usage or tokens, or the inspection of a card.
+fn is_view_check(check: &PermissionTarget) -> bool {
+    use PermissionTarget as Check;
+    is_scope_view_gate(check)
+        || deployed_check(check).is_some_and(|(_, verb)| verb == Some(DeployedVerb::View))
+        || match check {
+            Check::Account(check) => check.verb == Some(AccountVerb::ViewPlan),
+            Check::AccountUsage(check) => check.verb == Some(AccountUsageVerb::View),
+            Check::AccountPermissionShare(check) => {
+                check.verb == Some(AccountPermissionShareVerb::View)
+            }
+            Check::AccountToken(check) => check.verb == Some(AccountTokenVerb::View),
+            Check::Environment(check) => matches!(
+                check.verb,
+                Some(
+                    EnvironmentVerb::ViewDeploymentPlan
+                        | EnvironmentVerb::ViewAgentTypes
+                        | EnvironmentVerb::ViewTools
+                )
+            ),
+            Check::EnvironmentDomainRegistration(check) => {
+                check.verb == Some(EnvironmentDomainRegistrationVerb::View)
+            }
+            Check::EnvironmentResourceDefinition(check) => {
+                check.verb == Some(EnvironmentResourceDefinitionVerb::View)
+            }
+            Check::EnvironmentAgentSecret(check) => {
+                check.verb == Some(EnvironmentAgentSecretVerb::View)
+            }
+            Check::Component(check) => check.verb == Some(ComponentVerb::View),
+            Check::Card(check) => check.verb == Some(CardVerb::Inspect),
+            _ => false,
+        }
+}
+
 /// Today's view check of the account, application, environment or deployment that holds the
 /// target of a management part. Today's code checks it first, when it reads that parent, and the
 /// part's decision checks it in the same place.
@@ -263,8 +347,9 @@ fn is_scope_view_gate(check: &PermissionTarget) -> bool {
 }
 
 /// Whether `check` is today's check of a management part with `verb`, apart from the view checks
-/// of its scopes. A mutation also accepts the view check of its own resource, which today's
-/// code makes first, so that a caller that may not see the resource finds nothing.
+/// of its scopes and the checks of a deployed resource. A mutation also accepts the view check of
+/// its own resource, which today's code makes first, so that a caller that may not see the
+/// resource finds nothing.
 fn management_check(verb: Verb, check: &PermissionTarget) -> bool {
     use PermissionTarget as Check;
     use decision::EnvironmentVerb as Env;
@@ -319,47 +404,11 @@ fn management_check(verb: Verb, check: &PermissionTarget) -> bool {
             Env::ViewTools => check.verb == Some(EnvironmentVerb::ViewTools),
             _ => false,
         },
-        // The deployed resource classes of today merge into the environment: their reads are
-        // `view-deployment`, and their changes `deploy`.
-        (Verb::Environment(Env::ViewDeployment), check) => matches!(
-            check,
-            Check::EnvironmentHttpApiDeployment(ClassPermissionTarget {
-                verb: Some(EnvironmentHttpApiDeploymentVerb::View),
-                ..
-            }) | Check::EnvironmentMcpDeployment(ClassPermissionTarget {
-                verb: Some(EnvironmentMcpDeploymentVerb::View),
-                ..
-            }) | Check::EnvironmentRetryPolicy(ClassPermissionTarget {
-                verb: Some(EnvironmentRetryPolicyVerb::View),
-                ..
-            }) | Check::EnvironmentSecurityScheme(ClassPermissionTarget {
-                verb: Some(EnvironmentSecuritySchemeVerb::View),
-                ..
-            })
-        ),
-        (Verb::Environment(Env::Deploy), check) => match check {
-            Check::EnvironmentHttpApiDeployment(check) => !matches!(
-                check.verb,
-                None | Some(EnvironmentHttpApiDeploymentVerb::Restore)
-            ),
-            Check::EnvironmentMcpDeployment(check) => !matches!(
-                check.verb,
-                None | Some(EnvironmentMcpDeploymentVerb::Restore)
-            ),
-            Check::EnvironmentRetryPolicy(check) => {
-                !matches!(check.verb, None | Some(EnvironmentRetryPolicyVerb::Restore))
-            }
-            Check::EnvironmentSecurityScheme(check) => !matches!(
-                check.verb,
-                None | Some(EnvironmentSecuritySchemeVerb::Restore)
-            ),
-            // A deployment on a domain reads the domain's registration, behind today's view
-            // check of the registration.
-            Check::EnvironmentDomainRegistration(check) => {
-                check.verb == Some(EnvironmentDomainRegistrationVerb::View)
-            }
-            _ => false,
-        },
+        // A deployment on a domain reads the domain's registration, behind today's view check of
+        // the registration.
+        (Verb::Environment(Env::Deploy), Check::EnvironmentDomainRegistration(check)) => {
+            check.verb == Some(EnvironmentDomainRegistrationVerb::View)
+        }
         (
             Verb::EnvironmentDomainRegistration(part),
             Check::EnvironmentDomainRegistration(check),
@@ -410,6 +459,93 @@ fn management_check(verb: Verb, check: &PermissionTarget) -> bool {
     }
 }
 
+/// A class of today's deployed resources. These classes merge into the environment: a read of
+/// one resource is the part `environment : view-deployment`, and a change of one is the part
+/// `environment : deploy`, so only the operation shows the class.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DeployedClass {
+    HttpApiDeployment,
+    McpDeployment,
+    RetryPolicy,
+    SecurityScheme,
+}
+
+/// A verb of a deployed resource that an operation checks today.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DeployedVerb {
+    View,
+    Create,
+    Update,
+    Delete,
+}
+
+/// The class and verb of `check` when it is a check of a deployed resource. A check without a
+/// verb, or of `restore`, has no verb here: no operation checks it today.
+fn deployed_check(check: &PermissionTarget) -> Option<(DeployedClass, Option<DeployedVerb>)> {
+    macro_rules! verb {
+        ($verb:expr, $verbs:ident) => {
+            match $verb {
+                Some($verbs::View) => Some(DeployedVerb::View),
+                Some($verbs::Create) => Some(DeployedVerb::Create),
+                Some($verbs::Update) => Some(DeployedVerb::Update),
+                Some($verbs::Delete) => Some(DeployedVerb::Delete),
+                Some($verbs::Restore) | None => None,
+            }
+        };
+    }
+    use PermissionTarget as Check;
+    Some(match check {
+        Check::EnvironmentHttpApiDeployment(check) => (
+            DeployedClass::HttpApiDeployment,
+            verb!(check.verb, EnvironmentHttpApiDeploymentVerb),
+        ),
+        Check::EnvironmentMcpDeployment(check) => (
+            DeployedClass::McpDeployment,
+            verb!(check.verb, EnvironmentMcpDeploymentVerb),
+        ),
+        Check::EnvironmentRetryPolicy(check) => (
+            DeployedClass::RetryPolicy,
+            verb!(check.verb, EnvironmentRetryPolicyVerb),
+        ),
+        Check::EnvironmentSecurityScheme(check) => (
+            DeployedClass::SecurityScheme,
+            verb!(check.verb, EnvironmentSecuritySchemeVerb),
+        ),
+        _ => return None,
+    })
+}
+
+/// The class of the deployed resource that `operation` acts on, and the verb that today's code
+/// checks on it, or `None` for an operation that does not act on one deployed resource.
+fn deployed_operation(operation: CatalogOperation) -> Option<(DeployedClass, DeployedVerb)> {
+    use CatalogOperation as Op;
+    use DeployedClass::*;
+    Some(match operation {
+        Op::ViewHttpApiDeployment | Op::ViewHttpApiDeploymentRevision => {
+            (HttpApiDeployment, DeployedVerb::View)
+        }
+        Op::CreateHttpApiDeployment => (HttpApiDeployment, DeployedVerb::Create),
+        Op::UpdateHttpApiDeployment => (HttpApiDeployment, DeployedVerb::Update),
+        Op::DeleteHttpApiDeployment => (HttpApiDeployment, DeployedVerb::Delete),
+        Op::ViewMcpDeployment | Op::ViewMcpDeploymentRevision => {
+            (McpDeployment, DeployedVerb::View)
+        }
+        Op::CreateMcpDeployment => (McpDeployment, DeployedVerb::Create),
+        Op::UpdateMcpDeployment => (McpDeployment, DeployedVerb::Update),
+        Op::DeleteMcpDeployment => (McpDeployment, DeployedVerb::Delete),
+        Op::ViewRetryPolicy => (RetryPolicy, DeployedVerb::View),
+        Op::CreateRetryPolicy => (RetryPolicy, DeployedVerb::Create),
+        Op::UpdateRetryPolicy => (RetryPolicy, DeployedVerb::Update),
+        Op::DeleteRetryPolicy => (RetryPolicy, DeployedVerb::Delete),
+        Op::ViewSecurityScheme => (SecurityScheme, DeployedVerb::View),
+        Op::CreateSecurityScheme => (SecurityScheme, DeployedVerb::Create),
+        // The OAuth administration of a security scheme is checked today as its update.
+        Op::UpdateSecurityScheme | Op::ManageMcpOauth => (SecurityScheme, DeployedVerb::Update),
+        Op::DeleteSecurityScheme => (SecurityScheme, DeployedVerb::Delete),
+        _ => return None,
+    })
+}
+
 /// Today's agent verb for an agent part.
 fn agent_verb(verb: decision::AgentVerb) -> Option<AgentVerb> {
     use decision::AgentVerb as Part;
@@ -442,10 +578,19 @@ fn secret_verb(verb: decision::SecretVerb) -> Option<EnvironmentAgentSecretVerb>
     }
 }
 
-/// Whether today's `checks` allow a part with `verb`, as `decide_with_checks` decides one part.
-/// Listings use it for each row and for each agent type, which have no operation of their own.
-pub fn checks_allow(surface: &EffectiveSurface, verb: Verb, checks: &[PermissionTarget]) -> bool {
-    matches!(allowing_cards(surface, verb, checks), Ok(Some(_)))
+/// Whether today's `checks` allow the part with `verb` of `operation`, as `decide_with_checks`
+/// decides one part. Listings use it for each row and for each agent type, which have no
+/// decision of their own.
+pub fn checks_allow(
+    surface: &EffectiveSurface,
+    operation: CatalogOperation,
+    verb: Verb,
+    checks: &[PermissionTarget],
+) -> bool {
+    matches!(
+        allowing_cards(surface, operation, verb, checks),
+        Ok(Some(_))
+    )
 }
 
 /// The cards of the first of `alternatives` that allows a part with `verb`, or `None` when no
@@ -453,42 +598,49 @@ pub fn checks_allow(surface: &EffectiveSurface, verb: Verb, checks: &[Permission
 /// next one is tried, as today's code tries it.
 fn first_allowing_alternative(
     surface: &EffectiveSurface,
+    operation: CatalogOperation,
     verb: Verb,
     alternatives: &[Vec<PermissionTarget>],
-    listing: bool,
 ) -> Result<Option<Vec<CardId>>, CardAlgebraError> {
     for alternative in alternatives {
-        if let Ok(Some(cards)) = allowing_part_cards(surface, verb, alternative, listing) {
+        if let Ok(Some(cards)) = allowing_part_cards(surface, operation, verb, alternative) {
             return Ok(Some(cards));
         }
     }
     Ok(None)
 }
 
-/// The cards that allow a part with `verb` of an operation, as [`allowing_cards`] finds them,
-/// or `None` when the part is a management part of an operation that is not a listing, and
-/// `checks` are only today's view checks of its scopes, unless the part is the view of a scope
-/// itself.
+/// The cards that allow the part with `verb` of `operation`, as [`allowing_cards`] finds them,
+/// or `None` when `checks` cannot show that the caller may do the part:
+/// - a management part of an operation that is not a listing, other than the view of a scope,
+///   whose checks are only today's view checks of its scopes;
+/// - a management part that changes a resource, whose checks are only view checks;
+/// - a part of an operation on one deployed resource, without a check of that resource's class.
 fn allowing_part_cards(
     surface: &EffectiveSurface,
+    operation: CatalogOperation,
     verb: Verb,
     checks: &[PermissionTarget],
-    listing: bool,
 ) -> Result<Option<Vec<CardId>>, CardAlgebraError> {
-    if is_management(verb)
+    let listing = operation.row_operation().is_some();
+    let only_scope_views = is_management(verb)
         && !listing
         && !is_scope_view(verb)
-        && checks.iter().all(is_scope_view_gate)
-    {
+        && checks.iter().all(is_scope_view_gate);
+    let only_views = is_management(verb) && !is_view(verb) && checks.iter().all(is_view_check);
+    let without_own_class = deployed_operation(operation).is_some()
+        && !checks.iter().any(|check| deployed_check(check).is_some());
+    if only_scope_views || only_views || without_own_class {
         return Ok(None);
     }
-    allowing_cards(surface, verb, checks)
+    allowing_cards(surface, operation, verb, checks)
 }
 
 /// The cards that allow every check of a part with `verb`, or `None` when the part has no check,
 /// or one check does not belong to the part or is not allowed.
 fn allowing_cards(
     surface: &EffectiveSurface,
+    operation: CatalogOperation,
     verb: Verb,
     checks: &[PermissionTarget],
 ) -> Result<Option<Vec<CardId>>, CardAlgebraError> {
@@ -497,7 +649,7 @@ fn allowing_cards(
     }
     let mut cards = Vec::new();
     for check in checks {
-        if !check_belongs_to_part(verb, check) || !surface.authorize(check)? {
+        if !check_belongs_to_part(operation, verb, check) || !surface.authorize(check)? {
             return Ok(None);
         }
         cards.extend(allowing_card(surface, check)?);
