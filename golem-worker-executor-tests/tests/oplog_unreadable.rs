@@ -18,7 +18,7 @@
 //! that hits it follows a commit whose caller already took the acknowledgement.
 
 use crate::Tracing;
-use crate::hot_update::{FlakyComponentService, Outage};
+use crate::hot_update::{FAILED_REFUSAL, FlakyComponentService, Outage};
 
 use bytes::Bytes;
 use futures::stream::BoxStream;
@@ -930,7 +930,7 @@ async fn a_corrupt_archive_after_an_early_commit_receipt_fails_the_agent(
             matches!(
                 error.downcast_ref::<WorkerExecutorError>(),
                 Some(WorkerExecutorError::InvalidRequest { details })
-                    if details == "Cannot manually update a failed worker. Use revert or an automatic update to recover it"
+                    if details == FAILED_REFUSAL
             ),
             "{error:?}"
         );

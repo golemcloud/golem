@@ -400,7 +400,7 @@ async fn wait_for_update_counts(
 /// How long a terminal-update test waits for one step, such as a gate or a status.
 const TERMINAL_STEP_TIMEOUT: Duration = Duration::from_secs(10);
 /// The refusal of a manual update of a failed agent.
-const FAILED_REFUSAL: &str =
+pub(crate) const FAILED_REFUSAL: &str =
     "Cannot manually update a failed worker. Use revert or an automatic update to recover it";
 /// The refusal of a manual update of an exited agent.
 const EXITED_REFUSAL: &str = "Cannot update an exited worker";
