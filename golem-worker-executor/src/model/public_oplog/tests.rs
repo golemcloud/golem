@@ -5818,6 +5818,7 @@ async fn control_records_public_forms_show_the_requester() {
             timestamp: at,
             invocation_id: cancelled,
             requester: Some(Box::new(requester.clone())),
+            removal_reason: None,
         },
         OplogEntry::Revert {
             timestamp: at,
