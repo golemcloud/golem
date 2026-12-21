@@ -1282,6 +1282,7 @@ mod tests {
             generations.invalidate(EnvironmentId::new());
         }
         let trigger = EnvironmentId::new();
+        assert!(generations.is_current(trigger, fetched_before));
         let fetched_before_reset = generations.current();
         generations.invalidate(trigger);
         assert!(!generations.is_current(trigger, fetched_before_reset));
