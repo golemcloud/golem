@@ -908,6 +908,101 @@ fn tool_provision_files_retain_their_defining_manifest_source() {
     assert_eq!(resolved.properties.files[0].source, template_source);
     assert_eq!(resolved.properties.files[1].source, component_source);
     assert_eq!(resolved.properties.files[2].source, root);
+
+    let component_name = parse_component_name("app:main");
+    let component = app.component(&component_name);
+    let sources = component
+        .files()
+        .iter()
+        .map(|file| file.source.as_url().to_file_path().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        sources,
+        [
+            template_source.parent().unwrap().join("template.txt"),
+            component_source.parent().unwrap().join("component.txt"),
+        ]
+    );
+}
+
+#[test]
+fn agent_files_retain_each_layer_source_and_merge_order() {
+    for mode in ["append", "prepend", "replace"] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("golem.yaml");
+        let template = dir.path().join("templates/golem.yaml");
+        let agent_template = dir.path().join("agent-template/golem.yaml");
+        let component = dir.path().join("components/golem.yaml");
+        let agent_source = dir.path().join("agents/golem.yaml");
+        for path in [&template, &agent_template, &component, &agent_source] {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+        }
+        fs::write(
+            &root,
+            "app: provenance\nenvironments:\n  local:\n    server: local\n",
+        )
+        .unwrap();
+        fs::write(&template, "componentTemplates:\n  base:\n    files:\n    - sourcePath: shared.txt\n      targetPath: /template.txt\n").unwrap();
+        fs::write(&agent_template, "componentTemplates:\n  agent-base:\n    files:\n    - sourcePath: shared.txt\n      targetPath: /agent-template.txt\n").unwrap();
+        fs::write(&component, "components:\n  app:main:\n    templates: base\n    dir: build\n    componentWasm: main.wasm\n    files:\n    - sourcePath: shared.txt\n      targetPath: /component.txt\n").unwrap();
+        fs::write(&agent_source, format!(
+            "agents:\n  Reader:\n    templates: agent-base\n    files:\n    - sourcePath: shared.txt\n      targetPath: /agent.txt\n    presets:\n      app-env:local:\n        filesMergeMode: prepend\n        files:\n        - sourcePath: environment.txt\n          targetPath: /environment.txt\n      debug:\n        filesMergeMode: {mode}\n        files:\n        - sourcePath: debug.txt\n          targetPath: /debug.txt\n"
+        )).unwrap();
+        let declarations = [
+            (&template, "shared.txt", "template bytes"),
+            (&component, "shared.txt", "component bytes"),
+            (&agent_template, "shared.txt", "agent template bytes"),
+            (&agent_source, "shared.txt", "agent bytes"),
+            (&agent_source, "environment.txt", "environment bytes"),
+            (&agent_source, "debug.txt", "debug bytes"),
+        ];
+        for (source, file, bytes) in declarations {
+            fs::write(source.parent().unwrap().join(file), bytes).unwrap();
+        }
+        let raw_apps = [&root, &template, &agent_template, &component, &agent_source]
+            .into_iter()
+            .map(|source| app_raw::ApplicationWithSource::from_yaml_file(source).unwrap())
+            .collect::<Vec<_>>();
+        let preload = Application::preload_from_raw_apps(&raw_apps)
+            .into_product()
+            .0
+            .unwrap();
+        let (app, _, errors) = Application::from_raw_apps(
+            dir.path().into(),
+            preload.application_name,
+            preload.environments,
+            preload.local_server,
+            selector("local", &["debug"]),
+            raw_apps,
+        )
+        .into_product();
+        assert!(errors.is_empty(), "{errors:?}");
+        let app = app.unwrap();
+        let name = parse_component_name("app:main");
+        assert_eq!(
+            app.component(&name).component_dir(),
+            component.parent().unwrap().join("build")
+        );
+        with_resolved_agent(&app, "app:main", "Reader", |agent| {
+            let expected = match mode {
+                "append" => vec![4, 0, 1, 2, 3, 5],
+                "prepend" => vec![5, 4, 0, 1, 2, 3],
+                "replace" => vec![5],
+                _ => unreachable!(),
+            };
+            assert_eq!(agent.files().len(), expected.len());
+            for (file, index) in agent.files().iter().zip(expected) {
+                let (source, path, bytes) = declarations[index];
+                assert_eq!(&file.source, source);
+                assert_eq!(file.file.source_path, path);
+                assert_eq!(
+                    fs::read_to_string(file.source.parent().unwrap().join(&file.file.source_path))
+                        .unwrap(),
+                    bytes
+                );
+            }
+        });
+    }
 }
 
 #[test]

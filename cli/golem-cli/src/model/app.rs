@@ -80,8 +80,15 @@ pub struct BuildConfig {
     pub skip_up_to_date_checks: bool,
     pub skip_check: bool,
     pub steps_filter: HashSet<AppBuildStep>,
+    pub size_report: Option<BuildSizeReport>,
     pub custom_bridge_sdk_target: Option<CustomBridgeSdkTarget>,
     pub repl_bridge_sdk_target: Option<CustomBridgeSdkTarget>,
+}
+
+#[derive(Clone, Debug)]
+pub enum BuildSizeReport {
+    Raw,
+    RawAndGzip,
 }
 
 impl BuildConfig {
@@ -96,6 +103,15 @@ impl BuildConfig {
 
     pub fn with_skip_check(mut self, skip_check: bool) -> Self {
         self.skip_check = skip_check;
+        self
+    }
+
+    pub fn with_size_report(mut self, include_gzip: bool) -> Self {
+        self.size_report = Some(if include_gzip {
+            BuildSizeReport::RawAndGzip
+        } else {
+            BuildSizeReport::Raw
+        });
         self
     }
 
@@ -862,8 +878,10 @@ pub struct Application {
     application_name: WithSource<ApplicationName>,
     environments: BTreeMap<EnvironmentName, app_raw::Environment>,
     environment_sources: BTreeMap<EnvironmentName, PathBuf>,
+    deployment_domain_local_server: Option<WithSource<app_raw::LocalServer>>,
     component_preset_selector: ComponentPresetSelector,
     all_sources: BTreeSet<PathBuf>,
+    declaration_sources: BTreeMap<Vec<String>, PathBuf>,
     components: BTreeMap<ComponentName, WithSource<(ComponentProperties, ResolvedComponentLayers)>>,
     agents: BTreeMap<AgentTypeName, WithSource<app_raw::Agent>>,
     pub(crate) package_agent_defaults: BTreeMap<AgentTypeName, WithSource<PackageAgentDefaults>>,
@@ -976,6 +994,12 @@ impl Application {
             .unwrap_or(&self.app_root_dir)
     }
 
+    pub(crate) fn is_editable_manifest(&self, source: &Path) -> bool {
+        self.all_sources.contains(source)
+            && !self.development_roots.contains_key(source)
+            && !source.starts_with(self.absolute_on_demand_common_dir())
+    }
+
     pub fn preload_from_raw_apps(
         apps: &[app_raw::ApplicationWithSource],
     ) -> ValidatedResult<ApplicationPreload> {
@@ -1061,6 +1085,55 @@ impl Application {
 
     pub fn all_sources(&self) -> &BTreeSet<PathBuf> {
         &self.all_sources
+    }
+
+    pub(crate) fn manifest_declaration_source(
+        &self,
+        section: &str,
+        entries: &serde_yaml::Value,
+    ) -> anyhow::Result<Option<&Path>> {
+        let path = Self::manifest_declaration_path(section, entries)?;
+        Ok(self.declaration_sources.get(&path).map(PathBuf::as_path))
+    }
+
+    fn manifest_declaration_path(
+        section: &str,
+        entries: &serde_yaml::Value,
+    ) -> anyhow::Result<Vec<String>> {
+        let mut path = vec![section.to_string()];
+        if !app_raw::NAMED_DECLARATION_SECTIONS.contains(&section)
+            && !app_raw::NESTED_DECLARATION_GROUPS
+                .iter()
+                .any(|(candidate, _)| *candidate == section)
+        {
+            return Ok(path);
+        }
+        let Some((name, value)) = entries.as_mapping().and_then(|map| map.iter().next()) else {
+            return Ok(path);
+        };
+        let name = name.as_str().context("Expected a declaration name")?;
+        path.push(name.to_string());
+        if app_raw::NESTED_DECLARATION_GROUPS.contains(&(section, None))
+            || app_raw::NESTED_DECLARATION_GROUPS.contains(&(section, Some(name)))
+        {
+            let (key, _) = value
+                .as_mapping()
+                .and_then(|map| map.iter().next())
+                .context("Expected a declaration group")?;
+            path.push(
+                key.as_str()
+                    .context("Expected a declaration group name")?
+                    .to_string(),
+            );
+        }
+        Ok(path)
+    }
+
+    pub(crate) fn set_package_tool_selector_sources(&mut self, sources: Vec<WithSource<String>>) {
+        for WithSource { source, value } in sources {
+            self.declaration_sources
+                .insert(vec!["tools".into(), value], source);
+        }
     }
 
     pub fn component_count(&self) -> usize {
@@ -1951,20 +2024,40 @@ impl Application {
         Path::new(TEMP_DIR)
     }
 
+    pub(crate) fn absolute_temp_dir(&self) -> PathBuf {
+        self.app_root_dir().join(self.temp_dir())
+    }
+
+    pub(crate) fn absolute_on_demand_common_dir(&self) -> PathBuf {
+        fs::absolute_lexical_path_from_base_dir(&Self::on_demand_common_dir(), self.app_root_dir())
+    }
+
+    pub(crate) fn operation_lock_path(&self) -> PathBuf {
+        Self::operation_lock_path_for(self.app_root_dir())
+    }
+
+    pub(crate) fn operation_lock_path_for(app_root: &Path) -> PathBuf {
+        app_root.join(TEMP_DIR).join("operation.lock")
+    }
+
+    pub(crate) fn package_preparation_dir(app_root: &Path) -> PathBuf {
+        app_root.join(TEMP_DIR).join("package-unpack")
+    }
+
+    pub(crate) fn task_result_marker_dir_for(app_root: &Path) -> PathBuf {
+        app_root.join(TEMP_DIR).join("task-results")
+    }
+
     pub fn build_size_history(&self) -> PathBuf {
-        self.app_root_dir()
-            .join(self.temp_dir())
-            .join("build-sizes.json")
+        self.absolute_temp_dir().join("build-sizes.json")
     }
 
     pub fn build_size_cache_dir(&self) -> PathBuf {
-        self.app_root_dir()
-            .join(self.temp_dir())
-            .join("build-size-cache")
+        self.absolute_temp_dir().join("build-size-cache")
     }
 
     pub fn task_result_marker_dir(&self) -> PathBuf {
-        self.temp_dir().join("task-results")
+        Self::task_result_marker_dir_for(Path::new(""))
     }
 
     pub fn deployment_agent_secret_defaults(
@@ -2123,6 +2216,56 @@ impl Application {
         environment: &EnvironmentName,
     ) -> Option<&BTreeMap<Domain, WithSource<HttpApiDeploymentDeployProperties>>> {
         self.http_api_deployments.get(environment)
+    }
+
+    pub(crate) fn http_api_deployment_for(
+        &self,
+        validation: &mut ValidationBuilder,
+        environment: &EnvironmentName,
+        deployment: &app_raw::HttpApiDeployment,
+        source: &Path,
+    ) -> anyhow::Result<Option<app_raw::HttpApiDeployment>> {
+        let Some(deployments) = self.http_api_deployments(environment) else {
+            return Ok(None);
+        };
+        let mut resolve_domain = |declaration: &app_raw::HttpApiDeployment, source: &Path| {
+            app_builder::resolve_http_api_domain(
+                validation,
+                declaration,
+                environment,
+                self.environments.get(environment),
+                self.deployment_domain_local_server.as_ref(),
+                source,
+            )
+        };
+        let Some(domain) = resolve_domain(deployment, source) else {
+            return Ok(None);
+        };
+        let Some(existing) = deployments.get(&domain) else {
+            return Ok(None);
+        };
+
+        let raw = app_raw::ApplicationWithSource::from_yaml_file(&existing.source)?;
+        for declaration in raw
+            .application
+            .http_api
+            .into_iter()
+            .flat_map(|mut api| api.deployments.shift_remove(environment))
+            .flatten()
+        {
+            let Some(existing_domain) = resolve_domain(&declaration, &existing.source) else {
+                return Ok(None);
+            };
+            if existing_domain == domain {
+                return Ok(Some(declaration));
+            }
+        }
+
+        Err(anyhow!(
+            "Cannot find HTTP deployment {} in {}",
+            domain.0,
+            existing.source.display()
+        ))
     }
 
     pub fn mcp_deployments(
@@ -4076,14 +4219,17 @@ pub struct ComponentProperties {
 impl ComponentProperties {
     fn from_merged(
         validation: &mut ValidationBuilder,
-        source: &Path,
         dir: Option<PathBuf>,
         component_dir: PathBuf,
-        merged: &ComponentLayerProperties,
+        merged: &ResolvedComponentLayers,
         node_http_routers: Option<IndexMap<String, NodeHttpRouter>>,
     ) -> Self {
-        let files =
-            InitialComponentFile::from_raw_vec(validation, source, merged.files.value().clone());
+        let files = merged
+            .provision_files()
+            .into_iter()
+            .filter_map(|file| InitialComponentFile::from_raw(validation, &file.source, file.file))
+            .collect();
+        let merged = &merged.properties;
         let plugins = merged.plugins.value().clone();
 
         let routers = node_http_routers.unwrap_or_default();
@@ -4306,17 +4452,6 @@ impl InitialComponentFile {
                 permissions: file.permissions.unwrap_or(AgentFilePermissions::ReadOnly),
             },
         })
-    }
-
-    pub fn from_raw_vec(
-        validation: &mut ValidationBuilder,
-        source: &Path,
-        files: Vec<app_raw::InitialComponentFile>,
-    ) -> Vec<Self> {
-        files
-            .into_iter()
-            .filter_map(|file| InitialComponentFile::from_raw(validation, source, file))
-            .collect::<Vec<_>>()
     }
 }
 

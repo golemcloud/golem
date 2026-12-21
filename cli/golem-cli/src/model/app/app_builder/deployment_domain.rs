@@ -21,7 +21,7 @@ use golem_common::model::environment::EnvironmentName;
 use golem_common::model::http_api_deployment::HttpApiDeploymentScheme;
 use std::path::Path;
 
-pub(super) fn resolve_http_api_domain(
+pub(in crate::model::app) fn resolve_http_api_domain(
     validation: &mut ValidationBuilder,
     deployment: &app_raw::HttpApiDeployment,
     environment_name: &EnvironmentName,
