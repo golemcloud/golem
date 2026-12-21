@@ -433,6 +433,7 @@ pub fn native_tool_implementation_impl(
     _attrs: TokenStream,
     item: TokenStream,
     native: &syn::Ident,
+    function_invoker: bool,
 ) -> TokenStream {
     let mut item_impl = syn::parse_macro_input!(item as ItemImpl);
     let Some((_, trait_path, _)) = &item_impl.trait_ else {
@@ -478,11 +479,20 @@ pub fn native_tool_implementation_impl(
         .collect::<String>();
     let wrapper = format_ident!("__GolemNativeToolInvoker{identity}");
     let canonical = syn::Ident::new("golem_native_tool", Span::call_site());
-    let function_invoker = fresh_internal_ident(
-        &item_impl.to_token_stream(),
-        "native_function_invoker",
-        Span::call_site(),
-    );
+    // Only the function spelling adds this inherent method, so an existing tool implementation
+    // keeps compiling next to a user method of the same name in another impl block.
+    let function_invoker = function_invoker.then(|| {
+        let name = fresh_internal_ident(
+            &item_impl.to_token_stream(),
+            "native_function_invoker",
+            Span::call_site(),
+        );
+        quote! {
+            pub fn #name(self) -> impl golem_native_tool::NativeToolInvoker<#context_ty, golem_native_tool::HostError> {
+                self.native_tool_invoker()
+            }
+        }
+    });
     let generics = &item_impl.generics;
     let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
     let generated = quote! {
@@ -501,9 +511,7 @@ pub fn native_tool_implementation_impl(
             pub fn native_tool_invoker(self) -> impl golem_native_tool::NativeToolInvoker<#context_ty, golem_native_tool::HostError> {
                 #wrapper::new(self)
             }
-            pub fn #function_invoker(self) -> impl golem_native_tool::NativeToolInvoker<#context_ty, golem_native_tool::HostError> {
-                self.native_tool_invoker()
-            }
+            #function_invoker
         }
     };
     resolve_generated_sdk_paths(

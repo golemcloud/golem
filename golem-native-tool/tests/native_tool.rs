@@ -104,6 +104,38 @@ native_stream_fixture!(
     NativeFunctionOutput
 );
 
+mod tool_spelling_with_inherent_function_invoker {
+    use super::*;
+
+    #[tool_definition]
+    trait Search<Ctx: Send> {
+        fn find(&self, context: &mut Ctx, query: String) -> String;
+    }
+
+    pub struct Implementation;
+
+    impl Implementation {
+        pub fn native_function_invoker(&self) -> &'static str {
+            "user method"
+        }
+    }
+
+    #[tool_implementation]
+    impl Search<()> for Implementation {
+        fn find(&self, _context: &mut (), query: String) -> String {
+            query
+        }
+    }
+}
+
+#[test]
+fn tool_spelling_leaves_inherent_function_invoker_to_the_user() {
+    use tool_spelling_with_inherent_function_invoker::Implementation;
+    assert_eq!(Implementation.native_function_invoker(), "user method");
+    let metadata = Implementation.native_tool_invoker().metadata();
+    assert!(metadata.command_index_by_path(&["find".into()]).is_some());
+}
+
 #[test]
 async fn native_function_handles_preserve_metadata_injection_and_user_methods() {
     assert_eq!(original_streams::call_user_handler(), "user handler");

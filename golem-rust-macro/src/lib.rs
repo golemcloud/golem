@@ -142,7 +142,7 @@ pub fn native_tool_definition(attr: TokenStream, item: TokenStream) -> TokenStre
 #[cfg(not(test))]
 #[proc_macro_attribute]
 pub fn native_tool_implementation(attr: TokenStream, item: TokenStream) -> TokenStream {
-    tool::native::native_tool_implementation_impl(attr, item, &get_native_tool_crate_ident())
+    tool::native::native_tool_implementation_impl(attr, item, &get_native_tool_crate_ident(), false)
 }
 
 fn get_native_tool_crate_ident() -> syn::Ident {
@@ -223,7 +223,7 @@ pub fn native_function_definition(attr: TokenStream, item: TokenStream) -> Token
 #[cfg(not(test))]
 #[proc_macro_attribute]
 pub fn native_function_implementation(attr: TokenStream, item: TokenStream) -> TokenStream {
-    native_tool_implementation(attr, item)
+    tool::native::native_tool_implementation_impl(attr, item, &get_native_tool_crate_ident(), true)
 }
 
 #[cfg(not(test))]
