@@ -1264,10 +1264,11 @@ async fn issue_while_installing(
         // other body waits in the card service. Its derivation must reach the guest only after
         // the other derivation's End: otherwise that delivery is recorded before the other
         // derivation ends, and replay then cannot end that derivation while the restart below
-        // holds this body at its audit lookup. The derivation returns to the guest only after
-        // its audit commits, so holding that commit, with the audit's position already
-        // assigned, lets the other derivation append its End first. Holding the body's
-        // completion afterwards keeps the body's End after the other audit.
+        // holds this body at its audit lookup. The other derivation's audit must follow that
+        // delivery. Holding the commit of this audit, with its position already assigned, lets
+        // the other derivation reserve its End first. Holding that End's receipt keeps the other
+        // derivation from its audit until this body has observed its result, which the hold of
+        // this body's completion signals. The body's End then follows the other audit.
         let mut second_audit_commit = executor
             .gate_before_next_oplog_commit(&worker.agent_id, is_card_derived)
             .await;
@@ -1297,8 +1298,14 @@ async fn issue_while_installing(
             first_end,
         )
         .await??;
-        release_first_end.send(()).unwrap();
         second_audit_commit.release();
+        within(
+            CALL_TIMEOUT,
+            "the completion of the second issuer body",
+            second_completion.entered(),
+        )
+        .await?;
+        release_first_end.send(()).unwrap();
         let agent_id = &worker.agent_id;
         poll_until(
             CALL_TIMEOUT,
@@ -1315,12 +1322,6 @@ async fn issue_while_installing(
                     },
                 )
             },
-        )
-        .await?;
-        within(
-            CALL_TIMEOUT,
-            "the completion of the second issuer body",
-            second_completion.entered(),
         )
         .await?;
         second_completion.release();
