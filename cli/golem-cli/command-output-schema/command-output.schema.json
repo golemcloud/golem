@@ -73,6 +73,9 @@
       "$ref": "#/definitions/invocation.timeline"
     },
     {
+      "$ref": "#/definitions/invocation.diff"
+    },
+    {
       "$ref": "#/definitions/agent.create"
     },
     {
@@ -131,6 +134,9 @@
     },
     {
       "$ref": "#/definitions/agent.timeline"
+    },
+    {
+      "$ref": "#/definitions/agent.diff"
     },
     {
       "$ref": "#/definitions/agent.processor-toggle"
@@ -2102,6 +2108,201 @@
         "error": { "type": "string" }
       },
       "additionalProperties": false
+    },
+    "agent.diff": {
+      "type": "object",
+      "description": "One page of the diff of two agents, emitted by `golem agent diff`: the length of the common part of their oplogs, aligned item by item from the start, and the items from the first position at which they part, as pairs. `alignment` names what an item is. Aligned by call (the default), an item is a host call, from its `Start` to the `End` or `Cancelled` that ends it, or one other oplog entry, and positions count calls and other entries: the worker records the delivery of a completion and the ends of concurrent calls in an order that the guest does not decide. Aligned by call, the diff does not show that the guest saw the same execution: the delivery of the results of two calls in another order does not make a pair, and replay keeps the delivery order, so a guest that waits for the first result can take another branch. Aligned by entry, every oplog entry is an item, also an `End`, a `Cancelled`, a delivery of a completion and a frame of a request body, and the diff also reports orders that differ only in recording, such as an `End` before or after the delivery of another call's completion. A page reads one oplog page of each agent, and, aligned by call, at most one more oplog page of each to find the end of an open call, and up to 32 single entries of each again for the request body of an open HTTP `send`, each after one more read by its index when the page has no cursor there, so a page can have no pairs and still have a cursor while the common part goes on, or while a call stays open. The first page also reads the `Create` entry of each agent. A page reads the start of an item by its index when it has no cursor there, and the server scans the oplog for its component revision within one scan budget for each operand on each page; when the budget ends first, the page is `incomplete`.",
+      "x-golem-output-mode": "single",
+      "x-golem-command": "agent diff",
+      "required": ["$type", "alignment", "common", "pairs"],
+      "properties": {
+        "$type": { "const": "agent.diff" },
+        "alignment": {
+          "type": "string",
+          "enum": ["entry", "call"],
+          "description": "How the diff aligns the operands, as `--align` selects it, and so what `common` and `position` count: oplog entries (`entry`), or calls and the other entries (`call`)."
+        },
+        "common": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "The length of the common part: the number of positions, from the start, at which both agents have the same item."
+        },
+        "pairs": { "type": "array", "items": { "$ref": "#/definitions/DiffPair" } },
+        "notCompared": {
+          "type": "array",
+          "items": { "$ref": "#/definitions/DiffNotCompared" },
+          "description": "The positions of the common part on this page at which the diff did not compare all of the items, such as the request body of a send that the oplog does not show complete. Absent when there are none."
+        },
+        "cursor": {
+          "type": "string",
+          "description": "The cursor of the next page, present when an agent has items after this page or the page is incomplete. Pass it back unchanged as `--cursor`, with the same agents and the same `--align`; a cursor of the other alignment is refused. The cursor holds the incarnation of each agent that the first page read: after either agent was deleted and created again, it fails with `AGENT_NOT_FOUND`; start again without `--cursor`. It also holds where the scan of each agent goes on, and what the earlier pages found about the owners of the items that the next page reads again."
+        },
+        "incomplete": {
+          "type": "boolean",
+          "description": "Present and true when the scan budget of the page ended before the page found where an operand starts or the invocation of each of its items. The page ends before the first such item, so it can have no pairs, and the cursor continues the scan where it stopped."
+        }
+      },
+      "additionalProperties": false
+    },
+    "invocation.diff": {
+      "type": "object",
+      "description": "One page of the diff of two invocations, emitted by `golem invocation diff`: the length of the common part of their items, aligned item by item from the first, and the items from the first position at which they part, as pairs. `alignment` names what an item is. Aligned by call (the default), an item is a host call, from its `Start` to the `End` or `Cancelled` that ends it, or one other oplog entry, and positions count calls and other entries: the worker records the delivery of a completion and the ends of concurrent calls in an order that the guest does not decide. Aligned by call, the diff does not show that the guest saw the same execution: the delivery of the results of two calls in another order does not make a pair, and replay keeps the delivery order, so a guest that waits for the first result can take another branch. Aligned by entry, every oplog entry is an item, also an `End`, a `Cancelled`, a delivery of a completion and a frame of a request body, and the diff also reports orders that differ only in recording, such as an `End` before or after the delivery of another call's completion. A page reads one oplog page of each invocation's agent, and, aligned by call, at most one more oplog page of each to find the end of an open call, and up to 32 single entries of each again for the request body of an open HTTP `send`, each after one more read by its index when the page has no cursor there, so a page can have no pairs and still have a cursor while the common part goes on, or while a call stays open. Until it finds the first entry of an invocation, a page also searches the oplog of its agent for the invocation ID: at most twice on the first page, and once on a later page. A page also reads, one entry at a time, each owner of a call that is not on its oplog page, up to the start of the invocation, and the start of an invocation that the search finds at the end of the oplog. The server scans the oplog for the component revision of each such entry within one scan budget for each operand on each page; when the budget ends first, the page is `incomplete`. The first page also reads the `Create` entry of each agent.",
+      "x-golem-output-mode": "single",
+      "x-golem-command": "invocation diff",
+      "required": ["$type", "alignment", "common", "pairs"],
+      "properties": {
+        "$type": { "const": "invocation.diff" },
+        "alignment": {
+          "type": "string",
+          "enum": ["entry", "call"],
+          "description": "How the diff aligns the operands, as `--align` selects it, and so what `common` and `position` count: oplog entries (`entry`), or calls and the other entries (`call`)."
+        },
+        "common": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "The length of the common part: the number of positions, from the first item, at which both invocations have the same item."
+        },
+        "pairs": { "type": "array", "items": { "$ref": "#/definitions/DiffPair" } },
+        "notCompared": {
+          "type": "array",
+          "items": { "$ref": "#/definitions/DiffNotCompared" },
+          "description": "The positions of the common part on this page at which the diff did not compare all of the items, such as the request body of a send that the oplog does not show complete. Absent when there are none."
+        },
+        "cursor": {
+          "type": "string",
+          "description": "The cursor of the next page, present when an invocation has items after this page or the page is incomplete. Pass it back unchanged as `--cursor`, with the same invocations and the same `--align`; a cursor of the other alignment or of other invocations is refused. The cursor holds the incarnation of each agent that the first page read: after either agent was deleted and created again, it fails with `AGENT_NOT_FOUND`; start again without `--cursor`. It also holds where the scan of each agent goes on, and what the earlier pages found about the owners of the items that the next page reads again."
+        },
+        "incomplete": {
+          "type": "boolean",
+          "description": "Present and true when the scan budget of the page ended before the page found where an operand starts or the invocation of each of its items. The page ends before the first such item, so it can have no pairs, and the cursor continues the scan where it stopped."
+        }
+      },
+      "additionalProperties": false
+    },
+    "DiffPair": {
+      "type": "object",
+      "description": "The items of both operands at one position of a diff.",
+      "required": ["position", "a", "b"],
+      "properties": {
+        "position": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "The position, counted in items from 1 at the first item of each operand, in the unit that `alignment` names."
+        },
+        "a": {
+          "oneOf": [{ "$ref": "#/definitions/DiffEntry" }, { "type": "null" }],
+          "description": "The item of the first operand; null when it has no item at the position."
+        },
+        "b": {
+          "oneOf": [{ "$ref": "#/definitions/DiffEntry" }, { "type": "null" }],
+          "description": "The item of the second operand; null when it has no item at the position."
+        }
+      },
+      "additionalProperties": false
+    },
+    "DiffEntry": {
+      "type": "object",
+      "description": "What a diff compares of an item: its kind, host function, request, result, request body and, aligned by entry, the call that an entry ends or continues (`startOffset`). Two items are the same when these are the same. Aligned by call, an item is a host call or one other oplog entry; the completion hints of a call do not count, and the frames of the request body of a `send` count as its `requestBody`, whatever the worker cut them into. Aligned by entry, an item is one oplog entry.",
+      "required": ["oplogIndex", "kind"],
+      "properties": {
+        "oplogIndex": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "The index of the entry, or of the `Start` of a call."
+        },
+        "endIndex": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "The index of the `End` or `Cancelled` that ends a call; absent while the call is open and for an item that is not a call."
+        },
+        "kind": {
+          "type": "string",
+          "description": "The type of the oplog entry, as the `type` field of `agent.oplog` spells it. Aligned by call, the kind of a call is the kind of the entry that ends it, or `Start` while it is open."
+        },
+        "function": {
+          "type": "string",
+          "description": "The host function of a call, or the operation of an invocation step."
+        },
+        "request": {
+          "$ref": "#/definitions/TypedSchemaValue",
+          "description": "The request of a host call, the input of an invocation, or, aligned by entry, the payload of a frame of a request body."
+        },
+        "result": {
+          "oneOf": [
+            { "$ref": "#/definitions/TypedSchemaValue" },
+            { "$ref": "#/definitions/PublicAgentInvocationResult" },
+            { "type": "string" }
+          ],
+          "description": "The result of a host call or of an invocation, the error of a failure, or what a recorded read or log line holds. Aligned by entry, an `End` or `Cancelled` holds the result of its call."
+        },
+        "startOffset": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Aligned by entry, the call of an entry that ends or continues a call, such as an `End`, a delivery of a completion or a frame of a request body: the distance in items back to the `Start` of the call. Two such entries of other calls differ in it. In an agent diff every entry is an item, so it is the distance in oplog indexes. In an invocation diff it counts only the items of the invocation, so the entries of other invocations and of the agent do not count. Absent when `callCompared` is false."
+        },
+        "callCompared": {
+          "type": "boolean",
+          "const": false,
+          "description": "Aligned by entry in an invocation diff, present and false for an entry of a call whose position the diff no longer knows: the diff keeps the positions of at most 64 calls of each operand whose entries can still come, and a call leaves at the delivery or discard of its completion, or when it is the oldest of 64 and another call starts. Such an entry has no `startOffset`, and its call differs from no other call."
+        },
+        "requestBody": {
+          "$ref": "#/definitions/DiffRequestBody",
+          "description": "Aligned by call, the request body of an HTTP `send`, from the frames under its `Start` before its `End`. Two compared bodies compare by all their bytes, trailers and terminal frame; the output shows only their length and digests. A body that the oplog does not show complete, such as the body of a send that failed, has only `compared: false`, and differs from no other body."
+        }
+      },
+      "additionalProperties": false
+    },
+    "DiffNotCompared": {
+      "type": "object",
+      "description": "A position of the common part at which the diff did not compare all of the items of both operands: a request body that the diff could not compare, or, aligned by entry, a call whose position the diff no longer knows (`callCompared`).",
+      "required": ["position", "a", "b"],
+      "properties": {
+        "position": { "type": "integer", "minimum": 1, "description": "The position, counted in items from 1." },
+        "a": { "type": "integer", "minimum": 0, "description": "The oplog index of the item of the first operand." },
+        "b": { "type": "integer", "minimum": 0, "description": "The oplog index of the item of the second operand." }
+      },
+      "additionalProperties": false
+    },
+    "DiffRequestBody": {
+      "description": "The request body of an HTTP `send`, as a diff shows it. The diff compares a body only when the oplog shows it complete: the result of the send says that its recording was complete at its `End`, and the frames before the `End` hold its terminal frame and every byte, and its bytes after the last full SHA-256 block come from at most 16 frames. A compared body has its length and digests; a body that the diff did not compare differs from no other body.",
+      "oneOf": [
+        {
+          "type": "object",
+          "required": ["compared", "length", "sha256", "trailersSha256"],
+          "properties": {
+            "compared": {
+              "const": true
+            },
+            "length": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "The length of the body in bytes."
+            },
+            "sha256": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$",
+              "description": "The SHA-256 of the bytes of the body, merged from its `Data` frames by offset, in hexadecimal."
+            },
+            "trailersSha256": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$",
+              "description": "A SHA-256 over the first trailers of the body and its terminal frame, in hexadecimal."
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": ["compared"],
+          "properties": {
+            "compared": {
+              "const": false,
+              "description": "The oplog does not show the body complete, so the diff did not compare it."
+            }
+          },
+          "additionalProperties": false
+        }
+      ]
     },
     "agent.create": {
       "type": "object",
@@ -13061,6 +13262,10 @@
       "rustType": "InvocationTimelineView"
     },
     {
+      "type": "invocation.diff",
+      "rustType": "InvocationDiffView"
+    },
+    {
       "type": "agent.create",
       "rustType": "AgentCreateView"
     },
@@ -13139,6 +13344,10 @@
     {
       "type": "agent.timeline",
       "rustType": "AgentTimelineView"
+    },
+    {
+      "type": "agent.diff",
+      "rustType": "AgentDiffView"
     },
     {
       "type": "agent.processor-toggle",
