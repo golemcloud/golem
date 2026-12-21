@@ -41,6 +41,10 @@ var ReadTruncated = Agent.Method[golem.Unit, string]("read-truncated", golem.Des
 // reports whether the request failed.
 var PostFailingBody = Agent.Method[golem.Unit, string]("post-failing-body", golem.Description("POST a body whose reader fails midway and return the request error, or the response"))
 
+// InvalidHeader sends a GET with a header name that wasi:http rejects, and
+// reports the request error.
+var InvalidHeader = Agent.Method[golem.Unit, string]("invalid-header", golem.Description("GET the PORT endpoint with an invalid header name and return the request error, or the response"))
+
 var RunParallel = Agent.Method[RunParallelIn, []string]("run-parallel", golem.Description("POST n requests from n goroutines at once, each tagged with its X-Test id, and return the bodies in id order"))
 
 type SpanContextIn struct {

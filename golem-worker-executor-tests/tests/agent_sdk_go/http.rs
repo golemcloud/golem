@@ -590,3 +590,100 @@ async fn go_http_failing_request_body_fails_the_request(
     assert_eq!(complete_uploads.load(Ordering::SeqCst), 0);
     Ok(())
 }
+
+/// The host function that observes a request's transmission future.
+const BODY_TRANSMISSION: &str = "http::types::request::body-transmission";
+
+/// The Go transport never reads a request's transmission future: it drops it once `send` has
+/// taken the request, and drops the request headers itself when one of them is rejected.
+/// Dropping an unread transmission future must record nothing, so a successful request, a
+/// failed `send` and a rejected header leave no `body-transmission` call in the oplog, and a
+/// restart replays all three without divergence or a repeated request.
+///
+/// The oplog is what this test can observe. That the component's handle tables are empty at
+/// idle was shown with a resource survey of the Wasmtime handle tables, which no test can read.
+#[test]
+#[tracing::instrument]
+#[timeout("2m")]
+async fn go_http_unread_transmission_records_nothing_and_replays(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    _tracing: &Tracing,
+    #[tagged_as("agent_sdk_go")] agent_sdk_go: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    let test = ExecutorTest::start(deps, last_unique_id, agent_sdk_go).await?;
+
+    let gets = Arc::new(AtomicUsize::new(0));
+    let gets_in_server = gets.clone();
+    let server = raw_http_server(move |received| {
+        if received.starts_with(b"GET ") {
+            gets_in_server.fetch_add(1, Ordering::SeqCst);
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_vec()
+        } else {
+            Vec::new()
+        }
+    })
+    .await?;
+
+    let http = go_agent(
+        &test,
+        "HttpAgent",
+        "go-http-unread-transmission-1",
+        server.env(),
+    )
+    .await?;
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = test;
+
+    let succeeded = executor
+        .invoke_and_await_typed::<String>(&component, &http.key, "callback", data_value!("a"))
+        .await?;
+    let send_failed = executor
+        .invoke_and_await_typed::<String>(&component, &http.key, "post-failing-body", data_value!())
+        .await?;
+    let header_rejected = executor
+        .invoke_and_await_typed::<String>(&component, &http.key, "invalid-header", data_value!())
+        .await?;
+    let live = executor.get_oplog(&http.id, OplogIndex::INITIAL).await?;
+
+    let executor = executor.restart(Teardown::Drop).await?;
+
+    // A fresh invocation replays the three calls above before it runs live.
+    let after_replay = executor
+        .invoke_and_await_typed::<String>(&component, &http.key, "callback", data_value!("b"))
+        .await?;
+    let replayed = executor.get_oplog(&http.id, OplogIndex::INITIAL).await?;
+    executor.check_oplog_is_queryable(&http.id).await?;
+
+    drop(executor);
+    drop(server);
+
+    // The three outcomes the transport reports.
+    assert_eq!(succeeded, "ok");
+    assert!(send_failed.starts_with("request error: "), "{send_failed}");
+    assert!(
+        header_rejected.starts_with("request error: ")
+            && header_rejected.contains("golem/http: invalid header \"bad header\""),
+        "{header_rejected}"
+    );
+
+    // Replay serves the recorded success and sends nothing again: only the live GETs arrive.
+    assert_eq!(after_replay, "ok");
+    assert_eq!(gets.load(Ordering::SeqCst), 2);
+
+    // No unread transmission future opened a durable call, live or after the replay.
+    assert!(
+        live.starts_of(BODY_TRANSMISSION).is_empty(),
+        "{}",
+        live.describe()
+    );
+    assert!(
+        replayed.starts_of(BODY_TRANSMISSION).is_empty(),
+        "{}",
+        replayed.describe()
+    );
+    Ok(())
+}
