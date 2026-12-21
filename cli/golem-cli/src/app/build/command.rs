@@ -156,7 +156,7 @@ async fn execute_preinitialize_js(
                 let source = std::fs::read_to_string(&js_module)
                     .with_context(|| format!("Failed to read JS module from {js_module}"))?;
                 fs::create_dir_all(fs::parent_or_err(output.as_std_path())?)?;
-                let result = golem_common::javascript::preinitialize_js(
+                let result = golem_component_host::javascript::preinitialize_js(
                     component_name,
                     &input,
                     &output,

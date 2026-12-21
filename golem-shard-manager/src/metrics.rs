@@ -23,7 +23,7 @@
 //! The lease expiry counter is the one view of an executor that stopped renewing which does not
 //! depend on that executor still answering a scrape.
 
-use golem_common::metrics::catalog;
+use golem_service_support::metrics::catalog;
 use prometheus::{Gauge, IntCounter};
 use std::sync::LazyLock;
 

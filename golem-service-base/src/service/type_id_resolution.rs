@@ -13,11 +13,13 @@
 // limitations under the License.
 
 use crate::clients::registry::{RegistryService, RegistryServiceError};
-use golem_common::cache::{BackgroundEvictionMode, Cache, FullCacheEvictionMode, SimpleCache};
 use golem_common::model::agent::RegisteredAgentTypeImplementer;
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::tool::ToolName;
 use golem_common::model::type_id::{TypeId, TypeIdKind};
+use golem_service_support::cache::{
+    BackgroundEvictionMode, Cache, FullCacheEvictionMode, SimpleCache,
+};
 use std::collections::HashMap;
 use std::hash::Hash;
 use std::sync::atomic::{AtomicU64, Ordering};

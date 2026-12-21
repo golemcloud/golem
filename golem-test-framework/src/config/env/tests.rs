@@ -20,8 +20,8 @@ use super::{
 };
 use crate::components::rdb::borrowed_sqlite::BorrowedSqliteRdb;
 use crate::config::{EnvBasedTestDependenciesConfig, TestDependencies, TestServiceInputs};
-use golem_common::config::{DbConfig, env_config_provider, server_settings};
 use golem_common::model::plan::PlanId;
+use golem_service_support::config::{DbConfig, env_config_provider, server_settings};
 use std::fs;
 use std::path::PathBuf;
 use tempfile::TempDir;
@@ -146,7 +146,7 @@ fn supported_settings_prepare_isolated_service_inputs() {
 fn supported_settings_prepare_postgres_and_redis_inputs() {
     use crate::components::rdb::PostgresInfo;
     use crate::components::rdb::provided_postgres::ProvidedPostgresRdb;
-    use golem_common::config::RedisConfig;
+    use golem_service_support::config::RedisConfig;
 
     figment::Jail::expect_with(|jail| {
         jail.clear_env();

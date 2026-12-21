@@ -17,15 +17,14 @@ use crate::model::oplog::payload::{
     HostResponseNetworkDnsResolve, HostResponseP3SocketsResolveName,
     HostResponseP3SocketsUdpConnect, HostResponseP3SocketsUdpSend, HostResponseSocketsResolveName,
 };
+use crate::model::oplog::types::SerializableSocketErrorCode;
 use crate::model::oplog::types::{SerializableP3IpNameLookupError, SerializableP3SocketErrorCode};
-use wasmtime_wasi::p2::SocketError;
-use wasmtime_wasi::p2::bindings::sockets::network::ErrorCode;
 
 pub fn resolve_name<R>(_request: &R, _denial: &str) -> HostResponseSocketsResolveName {
     HostResponseSocketsResolveName {
-        result: Err(SerializableSocketError::from(SocketError::from(
-            ErrorCode::AccessDenied,
-        ))),
+        result: Err(SerializableSocketError::ErrorCode(
+            SerializableSocketErrorCode::AccessDenied,
+        )),
     }
 }
 

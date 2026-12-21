@@ -18,9 +18,11 @@ use crate::custom_api::oidc::session_store::SessionStore;
 use crate::ingress::PublicOrigin;
 use crate::mcp::McpRequest;
 use crate::mcp::serving::StatelessServing;
-use golem_common::cache::{BackgroundEvictionMode, Cache, FullCacheEvictionMode, SimpleCache};
 use golem_service_base::custom_api::SecuritySchemeDetails;
 use golem_service_base::mcp::CompiledMcp;
+use golem_service_support::cache::{
+    BackgroundEvictionMode, Cache, FullCacheEvictionMode, SimpleCache,
+};
 use openidconnect::{AuthorizationCode, CsrfToken, Nonce, Scope};
 use poem::http;
 use poem::{Endpoint, IntoResponse, Middleware, Request, Response, Result, Route};

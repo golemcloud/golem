@@ -20,9 +20,11 @@ use crate::storage::indexed::sqlite::SqliteIndexedStorage;
 use crate::storage::{MULTI_SQLITE_CACHED_DATABASES, MULTI_SQLITE_IDLE_DATABASE_TTL};
 use async_trait::async_trait;
 use bytes::Bytes;
-use golem_common::cache::{BackgroundEvictionMode, Cache, FullCacheEvictionMode, SimpleCache};
-use golem_common::config::DbSqliteConfig;
 use golem_common::model::{OwnedAgentId, ShardEpoch};
+use golem_service_support::cache::{
+    BackgroundEvictionMode, Cache, FullCacheEvictionMode, SimpleCache,
+};
+use golem_service_support::config::DbSqliteConfig;
 use std::collections::{HashMap, HashSet};
 use std::fmt::{Debug, Formatter};
 use std::future::Future;
@@ -651,7 +653,7 @@ impl MultiSqliteIndexedStorage {
             complete: false,
         };
         if let Some(storage) = self.root.cache.get(&db).await {
-            golem_common::metrics::caching::record_cache_hit("multi-sqlite-indexed");
+            golem_service_support::metrics::caching::record_cache_hit("multi-sqlite-indexed");
             let result = operation(storage).await;
             if result.is_err() {
                 // A replacement waits for this generation to retire; do not wait under a shared lease.
@@ -705,7 +707,9 @@ impl MultiSqliteIndexedStorage {
                 }
                 let storage = match cached {
                     Some(storage) => {
-                        golem_common::metrics::caching::record_cache_hit("multi-sqlite-indexed");
+                        golem_service_support::metrics::caching::record_cache_hit(
+                            "multi-sqlite-indexed",
+                        );
                         storage
                     }
                     None => {

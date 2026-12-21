@@ -34,13 +34,13 @@ use crate::mcp::{McpOnlyEndpoint, make_mcp_endpoint};
 use crate::public_endpoint::PublicEndpoint;
 use crate::service::registry_event_subscriber::WorkerServiceRegistryInvalidationHandler;
 use anyhow::{Context, anyhow};
-use golem_common::poem::{
-    CliClientInfoMiddleware, HttpMetrics, LazyEndpointExt, OpenTelemetryTracing, PrometheusExporter,
-};
 use golem_service_base::body_limit::RequestBodyLimit;
 use golem_service_base::clients::registry::{GrpcRegistryService, RegistryService};
 use golem_service_base::http_server;
 use golem_service_base::model::auth::with_json_auth_errors;
+use golem_service_support::poem::{
+    CliClientInfoMiddleware, HttpMetrics, LazyEndpointExt, OpenTelemetryTracing, PrometheusExporter,
+};
 use opentelemetry_sdk::trace::SdkTracer;
 use poem::endpoint::BoxEndpoint;
 use poem::listener::Acceptor;

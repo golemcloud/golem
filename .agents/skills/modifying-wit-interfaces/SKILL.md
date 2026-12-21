@@ -46,7 +46,7 @@ the following section are the exception.
 
 | Target | WIT deps copied |
 |--------|----------------|
-| `golem-common/wit/deps/` | clocks, golem-1.x, golem-core-v2, golem-agent, golem-secrets, golem-tool |
+| `golem-component-host/wit/deps/` | clocks, golem-1.x, golem-core-v2, golem-agent, golem-secrets, golem-tool |
 | `cli/golem-cli/wit/deps/` | clocks, golem-1.x, golem-core-v2, golem-agent, logging |
 | `sdks/rust/golem-rust/wit/deps/` | **all** root deps |
 | `sdks/ts/wit/deps/` | **all** root deps |
@@ -54,7 +54,7 @@ the following section are the exception.
 | `sdks/moonbit/golem_sdk/wit/deps/` | **all** root deps |
 | `sdks/go/golem/wit/deps/` | **all** root deps |
 
-The exact copy lists live in the `wit-golem-common`, `wit-golem-cli`, and
+The exact copy lists live in the `wit-golem-component-host`, `wit-golem-cli`, and
 `wit-sdks` tasks in `Makefile.toml`.
 
 ### Copies NOT covered by `cargo make wit` (sync by hand)
@@ -73,7 +73,7 @@ copies via its `golem-schema.wit` world, so both must match their root source ex
 `cargo make wit`, copy each changed file into `golem-schema` and verify it with `diff -q`.
 
 Note also that `golem-quota` is copied only to the SDKs (via the `wit-sdks`
-glob), not to `golem-common` or `cli/golem-cli`.
+glob), not to `golem-component-host` or `cli/golem-cli`.
 
 ## Modifying an Existing WIT Interface
 
@@ -105,7 +105,7 @@ changed; they are shown together so neither `golem-schema` exception is missed.
 ```shell
 cargo make wit
 git status --short -- \
-  golem-common/wit/deps golem-schema/wit/deps cli/golem-cli/wit/deps \
+  golem-component-host/wit/deps golem-schema/wit/deps cli/golem-cli/wit/deps \
   sdks/rust/golem-rust/wit/deps sdks/ts/wit/deps \
   sdks/scala/wit/deps sdks/moonbit/golem_sdk/wit/deps
 ```
@@ -129,7 +129,7 @@ truth — there is no `deps.toml` and nothing is fetched.
 
 Edit `Makefile.toml` so the new package is mirrored where it's needed. The
 `wit-sdks` task mirrors **all** root deps to every SDK automatically, but the
-`wit-golem-common` and `wit-golem-cli` tasks mirror an explicit subset — add a
+`wit-golem-component-host` and `wit-golem-cli` tasks mirror an explicit subset — add a
 `wit/deps/<package> <target>/wit/deps/<package>` source/target pair to the
 `dir-mirror` args there if those crates need it.
 
@@ -148,10 +148,10 @@ WIT changes can have wide-reaching effects:
 | What changed | What needs rebuilding |
 |---|---|
 | Core interfaces (`golem-1.x`, `golem-core-v2`) | `golem-schema`, services, SDKs, and test components |
-| Agent interfaces (`golem-agent`) | golem-common, CLI, SDKs, agent test components |
-| `clocks` | golem-common, CLI, and SDKs that import the changed definitions |
-| `golem-secrets` | golem-common and SDKs that import the changed definitions |
-| `golem-tool` | `golem-schema`, golem-common, and SDKs that import the changed definitions |
+| Agent interfaces (`golem-agent`) | golem-component-host, CLI, SDKs, agent test components |
+| `clocks` | golem-component-host, CLI, and SDKs that import the changed definitions |
+| `golem-secrets` | golem-component-host and SDKs that import the changed definitions |
+| `golem-tool` | `golem-schema`, golem-component-host, and SDKs that import the changed definitions |
 | `logging` | CLI and SDKs that import the changed definitions |
 | Other package under `wit/deps/` | All four synchronized SDK inputs; rebuild SDK bindings/components that import it |
 | Host interface (`host.wit`) | Worker executor, services |

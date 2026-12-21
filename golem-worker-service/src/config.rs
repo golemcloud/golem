@@ -13,12 +13,8 @@
 // limitations under the License.
 
 use golem_common::SafeDisplay;
-use golem_common::config::RedisConfig;
-use golem_common::config::{ConfigExample, ConfigLoader, HasConfigExamples};
-use golem_common::config::{DbPostgresConfig, DbSqliteConfig};
 use golem_common::model::RetryConfig;
 use golem_common::model::base64::Base64;
-use golem_common::tracing::TracingConfig;
 use golem_service_base::clients::registry::GrpcRegistryServiceConfig;
 use golem_service_base::clients::shard_manager::GrpcShardManagerConfig;
 use golem_service_base::config::{AuditConfig, BlobStorageConfig};
@@ -26,6 +22,10 @@ use golem_service_base::grpc::client::GrpcClientConfig;
 use golem_service_base::grpc::server::GrpcServerTlsConfig;
 use golem_service_base::http_server::HttpServerConfig;
 use golem_service_base::service::routing_table::RoutingTableConfig;
+use golem_service_support::config::RedisConfig;
+use golem_service_support::config::{ConfigExample, ConfigLoader, HasConfigExamples};
+use golem_service_support::config::{DbPostgresConfig, DbSqliteConfig};
+use golem_service_support::tracing::TracingConfig;
 use ipnet::IpNet;
 use poem::web::websocket::WebSocketConfig;
 use serde::{Deserialize, Serialize};

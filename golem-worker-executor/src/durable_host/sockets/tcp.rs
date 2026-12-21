@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::wasi_oplog::sockets as wire;
 use bytes::Bytes;
 use wasmtime::component::Resource;
 
@@ -179,13 +180,11 @@ fn p2_code(code: &SerializableP3SocketErrorCode) -> ErrorCode {
     }
 }
 
-/// Splits a native socket error into its recorded error code; anything else traps.
-fn recorded_error(error: SocketError) -> wasmtime::Result<SerializableSocketError> {
-    Ok(SerializableSocketError::from_result(Ok(error.downcast()?)))
-}
-
 fn recorded_code(error: &SerializableSocketError) -> Option<ErrorCode> {
-    SocketError::from(error.clone()).downcast().ok()
+    match error {
+        SerializableSocketError::ErrorCode(code) => Some(wire::replay_socket_code(*code)),
+        SerializableSocketError::Generic(_) => None,
+    }
 }
 
 /// The entry of a P2 TCP socket. A socket from native `accept` has no entry until its first use.
@@ -202,11 +201,11 @@ fn tcp_entry<Ctx: WorkerCtx>(
             entry.local_address =
                 HostTcpSocket::local_address(&mut view, Resource::new_borrow(rep))
                     .ok()
-                    .map(Into::into);
+                    .map(wire::record_address);
             entry.remote_address =
                 HostTcpSocket::remote_address(&mut view, Resource::new_borrow(rep))
                     .ok()
-                    .map(Into::into);
+                    .map(wire::record_address);
             entry.native_bound = entry.local_address.is_some();
             entry.phase = if entry.remote_address.is_some() {
                 SocketPhase::Connected
@@ -272,13 +271,15 @@ impl<Ctx: WorkerCtx> HostTcpSocket for DurableWorkerCtx<Ctx> {
         let response = DurableCallSession::<SocketsTcpStartBind, NotCancellable>::invoke(
             self,
             HostRequestSocketsTcpBind {
-                local_address: local_address.into(),
+                local_address: wire::record_address(local_address),
             },
             DurableFunctionType::WriteLocal,
             async |ctx| -> wasmtime::Result<_> {
                 if let Some(code) = reconstructed_state_error(tcp_entry(ctx, rep)?, false) {
                     return Ok(HostResponseSocketsTcpBind {
-                        result: Err(SerializableSocketError::from_result(Ok(code))),
+                        result: Err(SerializableSocketError::ErrorCode(
+                            wire::record_socket_code(code),
+                        )),
                     });
                 }
                 let mut wasi = ctx.as_wasi_view();
@@ -290,11 +291,11 @@ impl<Ctx: WorkerCtx> HostTcpSocket for DurableWorkerCtx<Ctx> {
                             bound_live = true;
                             match HostTcpSocket::local_address(&mut view, Resource::new_borrow(rep))
                             {
-                                Ok(address) => Ok(address.into()),
-                                Err(error) => Err(recorded_error(error)?),
+                                Ok(address) => Ok(wire::record_address(address)),
+                                Err(error) => Err(wire::record_transport_error(error)?),
                             }
                         }
-                        Err(error) => Err(recorded_error(error)?),
+                        Err(error) => Err(wire::record_transport_error(error)?),
                     };
                 Ok(HostResponseSocketsTcpBind { result })
             },
@@ -310,7 +311,7 @@ impl<Ctx: WorkerCtx> HostTcpSocket for DurableWorkerCtx<Ctx> {
                 entry.bind_pending = true;
                 Ok(())
             }
-            Err(error) => Err(error.into()),
+            Err(error) => Err(wire::replay_socket_error(error)),
         }
     }
 
@@ -349,13 +350,15 @@ impl<Ctx: WorkerCtx> HostTcpSocket for DurableWorkerCtx<Ctx> {
         let response = DurableCallSession::<SocketsTcpStartConnect, NotCancellable>::invoke(
             self,
             HostRequestSocketsTcpConnect {
-                remote_address: remote_address.into(),
+                remote_address: wire::record_address(remote_address),
             },
             DurableFunctionType::WriteLocal,
             async |ctx| -> wasmtime::Result<_> {
                 if let Some(code) = reconstructed_state_error(tcp_entry(ctx, rep)?, true) {
                     return Ok(HostResponseSocketsTcpStartConnect {
-                        result: Err(SerializableSocketError::from_result(Ok(code))),
+                        result: Err(SerializableSocketError::ErrorCode(
+                            wire::record_socket_code(code),
+                        )),
                     });
                 }
                 // A connect that executes now reaches the peer: a never-live owner refuses it
@@ -375,7 +378,7 @@ impl<Ctx: WorkerCtx> HostTcpSocket for DurableWorkerCtx<Ctx> {
                         connect_live = true;
                         Ok(())
                     }
-                    Err(error) => Err(recorded_error(error)?),
+                    Err(error) => Err(wire::record_transport_error(error)?),
                 };
                 Ok(HostResponseSocketsTcpStartConnect { result })
             },
@@ -386,11 +389,11 @@ impl<Ctx: WorkerCtx> HostTcpSocket for DurableWorkerCtx<Ctx> {
             Ok(()) => {
                 let entry = tcp_entry(self, rep).map_err(SocketError::trap)?;
                 entry.phase = SocketPhase::Connecting;
-                entry.remote_address = Some(remote_address.into());
+                entry.remote_address = Some(wire::record_address(remote_address));
                 entry.native_connect = connect_live;
                 Ok(())
             }
-            Err(error) => Err(error.into()),
+            Err(error) => Err(wire::replay_socket_error(error)),
         }
     }
 
@@ -415,7 +418,9 @@ impl<Ctx: WorkerCtx> HostTcpSocket for DurableWorkerCtx<Ctx> {
                 if entry.phase == SocketPhase::Connecting && !entry.native_connect {
                     // The native connect started in a Store that is gone.
                     return Ok(HostResponseSocketsTcpFinishConnect {
-                        result: Err(SerializableSocketError::from_result(Ok(P2_CONNECTION_LOST))),
+                        result: Err(SerializableSocketError::ErrorCode(
+                            wire::record_socket_code(P2_CONNECTION_LOST),
+                        )),
                     });
                 }
                 let mut wasi = ctx.as_wasi_view();
@@ -427,23 +432,23 @@ impl<Ctx: WorkerCtx> HostTcpSocket for DurableWorkerCtx<Ctx> {
                         match (local, remote) {
                             (Ok(local), Some(remote)) => {
                                 native_streams = Some(streams);
-                                Ok((local.into(), remote))
+                                Ok((wire::record_address(local), remote))
                             }
                             (local, _) => {
                                 // The connection is gone before the guest got its streams.
                                 ctx.table().delete(streams.0)?;
                                 ctx.table().delete(streams.1)?;
                                 let error = match local {
-                                    Err(error) => recorded_error(error)?,
-                                    Ok(_) => {
-                                        SerializableSocketError::from_result(Ok(P2_CONNECTION_LOST))
-                                    }
+                                    Err(error) => wire::record_transport_error(error)?,
+                                    Ok(_) => SerializableSocketError::ErrorCode(
+                                        wire::record_socket_code(P2_CONNECTION_LOST),
+                                    ),
                                 };
                                 Err(error)
                             }
                         }
                     }
-                    Err(error) => Err(recorded_error(error)?),
+                    Err(error) => Err(wire::record_transport_error(error)?),
                 };
                 Ok(HostResponseSocketsTcpFinishConnect { result })
             },
@@ -492,7 +497,7 @@ impl<Ctx: WorkerCtx> HostTcpSocket for DurableWorkerCtx<Ctx> {
                         SocketPhase::Closed(closed_code(code.unwrap_or(ErrorCode::Unknown)));
                     entry.native_connect = false;
                 }
-                Err(error.into())
+                Err(wire::replay_socket_error(error))
             }
         }
     }
@@ -538,7 +543,7 @@ impl<Ctx: WorkerCtx> HostTcpSocket for DurableWorkerCtx<Ctx> {
             _ => entry
                 .local_address
                 .clone()
-                .map(Into::into)
+                .map(wire::replay_address)
                 .ok_or_else(|| ErrorCode::InvalidState.into()),
         }
     }
@@ -554,7 +559,7 @@ impl<Ctx: WorkerCtx> HostTcpSocket for DurableWorkerCtx<Ctx> {
             SocketPhase::Connected | SocketPhase::Lost => entry
                 .remote_address
                 .clone()
-                .map(Into::into)
+                .map(wire::replay_address)
                 .ok_or_else(|| ErrorCode::InvalidState.into()),
             _ => Err(ErrorCode::InvalidState.into()),
         }

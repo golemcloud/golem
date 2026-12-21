@@ -17,6 +17,7 @@ use golem_common::model::InvocationId;
 use golem_common::model::caller::Caller;
 
 use crate::model::ExecutionStatus;
+use crate::read_only_lock;
 use crate::services::component::ComponentService;
 use crate::services::golem_config::GolemConfig;
 use crate::services::oplog::UnreadableOplog;
@@ -73,7 +74,6 @@ use golem_common::model::{
     InvocationEnd, InvocationOperation, InvocationRequestRef, InvocationResultMembership,
     InvocationResultPosition, RunningInvocation, RunningPhase,
 };
-use golem_common::read_only_lock;
 use golem_common::resource_runtime::ResourceTypeId;
 use golem_common::schema::IntoTypedSchemaValue;
 use golem_common::schema::SchemaValue;

@@ -257,6 +257,7 @@ use crate::workerctx::{
 use anyhow::anyhow;
 use async_trait::async_trait;
 
+use crate::resource_runtime::{ResourceStore, Uri};
 pub(crate) use concurrent::{CallReplayOutcome, DurableCallSession, NotCancellable};
 pub use durability::*;
 use golem_common::base_model::oplog::QueuedCardEvent;
@@ -298,8 +299,7 @@ use golem_common::model::{
     Timestamp,
 };
 use golem_common::model::{PredicateValue, RetryPolicyState, RetryProperties};
-use golem_common::resource_runtime::Uri;
-use golem_common::resource_runtime::{ResourceStore, ResourceTypeId};
+use golem_common::resource_runtime::ResourceTypeId;
 use golem_service_base::error::worker_executor::{GolemSpecificWasmTrap, WorkerExecutorError};
 use golem_service_base::model::component::Component;
 use golem_service_base::model::{

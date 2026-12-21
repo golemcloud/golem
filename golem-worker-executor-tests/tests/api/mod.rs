@@ -23,7 +23,6 @@ use axum::routing::get;
 
 use fred::types::Expiration;
 use golem_api_grpc::proto::golem::worker::log_event;
-use golem_common::config::RedisConfig;
 use golem_common::model::account::{AccountEmail, AccountId};
 use golem_common::model::account_usage::{AccountUsagePeriod, MonthlyUsageMode};
 use golem_common::model::agent::{
@@ -43,10 +42,10 @@ use golem_common::model::{
     AgentFilter, AgentFingerprint, AgentId, AgentStatus, FilterComparator, IdempotencyKey,
     InvocationId, OwnedAgentId, PromiseId, RetryConfig, ScanCursor, StringFilterComparator,
 };
-use golem_common::redis::RedisPool;
 use golem_common::schema::SchemaValue;
 use golem_common::schema::schema_value::{ResultValuePayload, VariantValuePayload};
 use golem_common::{agent_key, data_value};
+use golem_redis::RedisPool;
 use golem_service_base::clients::registry::{
     RegistryService, RegistryServiceError, ResourceUsageUpdate,
 };
@@ -60,6 +59,7 @@ use golem_service_base::model::{AccountResourceLimits, MonthlyResourcePolicy};
 use golem_service_base::service::compiled_component::DefaultCompiledComponentService;
 use golem_service_base::storage::blob::fs::FileSystemBlobStorage;
 use golem_service_base::storage::blob::{BlobStorage, BlobStorageNamespace};
+use golem_service_support::config::RedisConfig;
 use golem_test_framework::dsl::TestDsl;
 use golem_test_framework::dsl::{
     AgentResult, count_agent_invocation_pair_since, drain_connection, stdout_event_matching,

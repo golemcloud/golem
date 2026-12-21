@@ -20,10 +20,10 @@ use crate::storage::keyvalue::{
 use async_trait::async_trait;
 use bytes::Bytes;
 use futures::FutureExt;
-use golem_common::metrics::db::record_db_serialized_size;
 use golem_service_base::db::postgres::PostgresPool;
 use golem_service_base::db::{Pool, PoolApi};
 use golem_service_base::migration::{IncludedMigrationsDir, Migrations};
+use golem_service_support::metrics::db::record_db_serialized_size;
 use include_dir::include_dir;
 use sqlx::{Postgres, QueryBuilder};
 use std::sync::Arc;

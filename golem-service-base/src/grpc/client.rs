@@ -20,8 +20,8 @@ use futures::future::{BoxFuture, Shared};
 use golem_common::SafeDisplay;
 use golem_common::model::RetryConfig;
 use golem_common::model::base64::Base64;
-use golem_common::retries::RetryState;
 use golem_schema::Empty;
+use golem_service_support::retries::RetryState;
 use http::Uri;
 use scc::hash_map::Entry;
 use serde::{Deserialize, Serialize};
@@ -585,7 +585,7 @@ struct Connections<T: Clone> {
     /// Test-only seam: awaited between a connection being established and the
     /// retirement check below it, so a test can retire one in that window
     /// rather than race to. Same pattern as `Cache::evict_interleave` in
-    /// `golem-common/src/cache.rs`.
+    /// `golem-service-support/src/cache/mod.rs`.
     #[cfg(test)]
     interleave: Arc<std::sync::Mutex<Option<ConnectInterleaveHook>>>,
 }

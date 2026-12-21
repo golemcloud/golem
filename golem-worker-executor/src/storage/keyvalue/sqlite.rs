@@ -18,11 +18,11 @@ use crate::storage::keyvalue::{
 };
 use async_trait::async_trait;
 use bytes::Bytes;
-use golem_common::config::DbSqliteConfig;
-use golem_common::metrics::db::record_db_serialized_size;
 use golem_service_base::db::sqlite::SqlitePool;
 use golem_service_base::db::{DBValue, LabelledPoolApi, LabelledPoolTransaction, PoolApi};
 use golem_service_base::migration::{IncludedMigrationsDir, Migrations};
+use golem_service_support::config::DbSqliteConfig;
+use golem_service_support::metrics::db::record_db_serialized_size;
 use include_dir::include_dir;
 use std::collections::HashMap;
 use std::sync::Arc;

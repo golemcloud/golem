@@ -187,7 +187,7 @@ pub fn encode_graph(graph: &SchemaGraph) -> Result<wire::SchemaGraph, EncodeErro
 /// Used by the agent-layer conversions, where one agent type carries a single
 /// `schema-graph` whose `defs` are shared and whose constructor / method /
 /// config schema roots are `type-node-index` values into that same graph (see
-/// [`crate::schema::agent::wit`]).
+/// `golem_component_host::agent`).
 ///
 /// Seed the builder with the agent's named definitions via [`GraphEncoder::new`],
 /// then call [`GraphEncoder::encode_type`] for each inline root type (collecting

@@ -14,7 +14,7 @@
 
 use super::{TestContext, cmd, flag};
 use crate::workspace_path;
-use golem_common::model::agent::extraction::ExtractedComponentMetadata;
+use golem_common::model::agent::ExtractedComponentMetadata;
 use golem_common::schema::tool::{
     Constraint, FlagShape, FlagSpec, OptionShape, OptionSpec, Ref, Repetition, Tool,
 };

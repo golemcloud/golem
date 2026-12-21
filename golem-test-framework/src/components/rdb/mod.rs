@@ -14,7 +14,7 @@
 
 use async_trait::async_trait;
 use clap::Args;
-use golem_common::config::{DbConfig, DbPostgresConfig, DbSqliteConfig};
+use golem_service_support::config::{DbConfig, DbPostgresConfig, DbSqliteConfig};
 use sqlx::ConnectOptions;
 use sqlx::mysql::MySqlConnectOptions;
 use sqlx::postgres::PgConnectOptions;

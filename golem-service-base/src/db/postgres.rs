@@ -15,8 +15,10 @@
 use crate::repo::RepoError;
 use anyhow::anyhow;
 use async_trait::async_trait;
-use golem_common::config::DbPostgresConfig;
-use golem_common::metrics::db::{record_db_failure, record_db_success, record_db_transaction};
+use golem_service_support::config::DbPostgresConfig;
+use golem_service_support::metrics::db::{
+    record_db_failure, record_db_success, record_db_transaction,
+};
 use sqlx::migrate::MigrationSource;
 use sqlx::postgres::{PgArguments, PgPoolOptions, PgQueryResult, PgRow};
 use sqlx::query::{Query, QueryAs};
@@ -103,7 +105,7 @@ impl PostgresPool {
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             interval.tick().await;
-            golem_common::metrics::db::set_db_pool_stats(
+            golem_service_support::metrics::db::set_db_pool_stats(
                 "postgres",
                 svc_name,
                 self.pool.size(),
@@ -214,7 +216,7 @@ impl super::LabelledPoolTransaction for PostgresLabelledTransaction {
             api_name = api_name,
             "DB transaction rollback",
         );
-        golem_common::metrics::db::record_db_rollback("postgres", svc_name, api_name);
+        golem_service_support::metrics::db::record_db_rollback("postgres", svc_name, api_name);
         let result = self.tx.rollback().await;
         record_db_transaction("postgres", svc_name, api_name, start.elapsed());
         PostgresLabelledApi::record(svc_name, api_name, start, result)

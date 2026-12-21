@@ -23,11 +23,11 @@ use tokio_util::sync::CancellationToken;
 use tonic::{Status, Streaming};
 use tracing::{Instrument, Level, error};
 
-use golem_common::metrics::api::{
+use golem_service_support::metrics::api::{
     record_closed_grpc_api_active_stream, record_new_grpc_api_active_stream,
 };
-use golem_common::related_span;
-use golem_common::tracing::TraceOrigin;
+use golem_service_support::related_span;
+use golem_service_support::tracing::TraceOrigin;
 
 pub struct WorkerStream<T> {
     receiver: mpsc::Receiver<Result<T, Status>>,

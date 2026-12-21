@@ -1450,7 +1450,7 @@ pub struct LocalServer {
     #[serde(
         skip_serializing_if = "Option::is_none",
         default,
-        with = "golem_common::config::byte_size::optional"
+        with = "golem_service_support::config::byte_size::optional"
     )]
     pub system_memory_override: Option<std::num::NonZeroU64>,
     #[serde(skip_serializing_if = "Option::is_none", default)]

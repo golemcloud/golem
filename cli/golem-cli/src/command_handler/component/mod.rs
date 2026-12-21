@@ -66,7 +66,6 @@ use anyhow::{Context as AnyhowContext, anyhow, bail};
 use futures_util::future::OptionFuture;
 use golem_client::api::ComponentClient;
 use golem_client::model::{ComponentCreation, ComponentDto};
-use golem_common::cache::SimpleCache;
 use golem_common::model::account::AccountEmail;
 use golem_common::model::agent::AgentFileContentHash;
 use golem_common::model::agent::{AgentConfigSource, AgentTypeName};
@@ -94,6 +93,7 @@ use golem_common::schema::config::{ConfigCatalogSources, ConfigOrigin};
 use golem_common::schema::tool::Tool;
 use golem_common::schema::tool::validation::{validate_tool, validate_tool_middleware};
 use golem_package::PluginSource;
+use golem_service_support::cache::SimpleCache;
 use itertools::Itertools;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
@@ -1842,7 +1842,7 @@ impl ComponentCommandHandler {
         &self,
         app_ctx: &crate::app::context::ApplicationContext,
         component_name: &ComponentName,
-        extracted_metadata: golem_common::model::agent::extraction::ExtractedComponentMetadata,
+        extracted_metadata: golem_common::model::agent::ExtractedComponentMetadata,
         resolved_agents: &crate::model::app::Agents,
         deploy: bool,
     ) -> anyhow::Result<ComponentDeployProperties> {

@@ -29,12 +29,12 @@ use self::config::RegistryServiceConfig;
 use self::services::builtin_artifact::BuiltinArtifactShutdown;
 use self::startup::StartupProgress;
 use anyhow::Context;
-use golem_common::poem::{
-    CliClientInfoMiddleware, LazyEndpointExt, OpenTelemetryTracing, PrometheusExporter,
-};
 use golem_service_base::body_limit::RequestBodyLimit;
 use golem_service_base::http_server;
 use golem_service_base::model::auth::with_json_auth_errors;
+use golem_service_support::poem::{
+    CliClientInfoMiddleware, LazyEndpointExt, OpenTelemetryTracing, PrometheusExporter,
+};
 use opentelemetry_sdk::trace::SdkTracer;
 use poem::endpoint::BoxEndpoint;
 use poem::listener::Acceptor;
