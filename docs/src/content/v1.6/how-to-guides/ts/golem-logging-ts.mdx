@@ -1,6 +1,6 @@
-# Logging from a TypeScript Agent
+# Logging from a TypeScript Actor
 
-TypeScript agents log using the standard `console` API. Golem captures stdout and stderr and streams them to `golem agent stream` and `golem agent invoke` output.
+TypeScript actors log using the standard `console` API. Golem captures stdout and stderr and streams them to `golem actor stream` and `golem actor invoke` output.
 
 ## Quick Start
 
@@ -46,16 +46,16 @@ console.info(`[${agentName}] counter incremented to ${this.count}`);
 
 ## Viewing Logs
 
-Stream live agent output (stdout and stderr):
+Stream live actor output (stdout and stderr):
 
 ```shell
-golem agent stream '<agent-id>'
+golem actor stream '<actor-id>'
 ```
 
 Or during an invocation:
 
 ```shell
-golem agent invoke '<agent-id>' '<method>' [args]
+golem actor invoke '<actor-id>' '<method>' [args]
 # Logs stream automatically; use --no-stream to suppress
 ```
 
@@ -63,6 +63,6 @@ golem agent invoke '<agent-id>' '<method>' [args]
 
 - **No setup needed** — `console` is available globally in the QuickJS runtime
 - Golem captures both **stdout** (`console.log`, `console.info`, `console.debug`) and **stderr** (`console.warn`, `console.error`) streams
-- Logs are recorded in the **oplog** and visible via `golem agent stream` and `golem agent invoke`
+- Logs are recorded in the **oplog** and visible via `golem actor stream` and `golem actor invoke`
 - Logging is a **side effect** — during replay (crash recovery), log output from replayed operations is skipped; only new invocations produce log output
 - The TypeScript SDK does not currently expose a direct `wasi:logging/logging` binding — use `console` methods for all logging needs

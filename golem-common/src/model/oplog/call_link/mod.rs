@@ -358,6 +358,7 @@ pub fn invocation_links(invocation: &PublicAgentInvocation) -> Vec<AgentLink> {
         PublicAgentInvocation::AgentInitialization(params) => &params.caller,
         PublicAgentInvocation::AgentMethodInvocation(params) => &params.caller,
         PublicAgentInvocation::ExternalTool(params) => &params.caller,
+        PublicAgentInvocation::WebhookDelivery(params) => &params.caller,
         // Golem starts these invocations itself.
         PublicAgentInvocation::SaveSnapshot(_)
         | PublicAgentInvocation::LoadSnapshot(_)

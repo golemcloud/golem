@@ -152,6 +152,7 @@ impl ProviderInvoker for WorkerProviderInvoker {
                 Caller::anonymous().into(),
                 None,
                 None,
+                None,
                 false,
             )
             .await

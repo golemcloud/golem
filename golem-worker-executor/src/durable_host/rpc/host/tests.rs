@@ -98,6 +98,7 @@ fn component() -> Component {
 #[test]
 fn rpc_reference_reconstructs_the_schema_and_recorded_ownership() {
     let component = component();
+    let owner = crate::test_tools::consumer_identity(component.environment_id);
     let registered = RegisteredAgentType {
         type_id: 29u32.try_into().unwrap(),
         agent_type: component
@@ -116,12 +117,12 @@ fn rpc_reference_reconstructs_the_schema_and_recorded_ownership() {
     let reference = RpcAgentTypeReference::from(&registered);
     let bytes = desert_rust::serialize_to_byte_vec(&reference).unwrap();
     let recorded = desert_rust::deserialize(&bytes).unwrap();
-    let remote = RemoteAgentType::from_reference(recorded, &component, &component).unwrap();
+    let remote = RemoteAgentType::from_reference(recorded, &component, &owner).unwrap();
     assert_eq!(
         remote.registered, registered,
         "mutable metadata must not replace the recorded ownership"
     );
-    let expected = RemoteAgentType::new(registered, &component, &component).unwrap();
+    let expected = RemoteAgentType::new(registered, &component, &owner).unwrap();
     assert_eq!(remote.owner, expected.owner);
     assert_eq!(
         *remote.method_streams,
@@ -133,7 +134,7 @@ fn rpc_reference_reconstructs_the_schema_and_recorded_ownership() {
         ..reference
     };
     assert!(
-        RemoteAgentType::from_reference(absent, &component, &component).is_err(),
+        RemoteAgentType::from_reference(absent, &component, &owner).is_err(),
         "a missing recorded type must not fall back to another type"
     );
 }

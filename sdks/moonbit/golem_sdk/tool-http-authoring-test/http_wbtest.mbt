@@ -101,3 +101,51 @@ test "generated tool descriptors preserve HTTP declarations and graft override" 
     ),
   )
 }
+
+///|
+test "generated command metadata preserves hints without inheritance and env annotations" {
+  let report = __golem_tool_def_Report().to_tool()
+  let nodes = report.commands.nodes
+  assert_true(nodes[0].body is None)
+  assert_eq(
+    nodes[1].body.unwrap().prompt_hint,
+    Some("Generate a \"report\".\nUse a narrow scope. "),
+  )
+  assert_eq(nodes[2].body.unwrap().prompt_hint, None)
+  assert_eq(nodes[3].body.unwrap().prompt_hint, Some(""))
+  assert_eq(
+    nodes[4].body.unwrap().prompt_hint,
+    Some("Purge only the selected record."),
+  )
+  let retained = __golem_tool_def_Retained().to_tool()
+  assert_eq(retained.commands.nodes[1].body.unwrap().prompt_hint, Some(""))
+  assert_eq(
+    retained.commands.nodes[2].body.unwrap().prompt_hint,
+    Some("Purge only the selected record."),
+  )
+  let env = __golem_tool_def_EnvHints().to_tool()
+  let root = env.commands.nodes[0]
+  assert_eq(root.body.unwrap().prompt_hint, Some("Root hint"))
+  assert_eq(root.globals.options[0].env_var, Some("GLOBAL_OPTION"))
+  assert_eq(root.globals.flags[0].env_var, Some("GLOBAL_FLAG"))
+  let body = env.commands.nodes[1].body.unwrap()
+  assert_eq(body.prompt_hint, None)
+  assert_eq(body.options.map(option => option.env_var), [
+    Some("SCALAR"),
+    Some("REPEATED"),
+    Some("MAPPING"),
+  ])
+  assert_eq(body.flags.map(flag => flag.env_var), [Some("FLAG"), Some("COUNT")])
+  let roundtrip = @tool.ToolDef::from_wire(env).to_tool()
+  assert_eq(
+    roundtrip.commands.nodes[0].body.unwrap().prompt_hint,
+    Some("Root hint"),
+  )
+  assert_eq(roundtrip.commands.nodes[1].body.unwrap().prompt_hint, None)
+  assert_eq(
+    roundtrip.commands.nodes[1].body.unwrap().options.map(option => {
+      option.env_var
+    }),
+    body.options.map(option => option.env_var),
+  )
+}

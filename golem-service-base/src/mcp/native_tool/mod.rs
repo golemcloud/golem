@@ -13,7 +13,6 @@
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use golem_common::base_model::component::{ComponentId, ComponentName};
 use golem_common::base_model::tool::ToolName;
 use golem_common::schema::tool::canonical::CanonicalSurfaceRef;
 use golem_common::schema::tool::validation::validate_tool;
@@ -122,8 +121,6 @@ pub fn check_reserved_arguments(
 pub struct CompiledMcpToolExport {
     pub mcp_name: String,
     pub description: String,
-    pub owner_component_id: ComponentId,
-    pub owner_component_name: ComponentName,
     pub tool_name: ToolName,
     pub command_path: Vec<String>,
     /// The root name, as declared, that projects to the first part of `mcp_name`: the tool name
@@ -425,8 +422,6 @@ fn projected_constraints(
 /// The reserved-argument check runs at most once on each selected command, and on no other
 /// command.
 pub fn compile_native_tool_exports(
-    owner_component_id: ComponentId,
-    owner_component_name: ComponentName,
     tool_name: ToolName,
     definition: &Tool,
     include: Option<&[String]>,
@@ -441,9 +436,6 @@ pub fn compile_native_tool_exports(
             .collect::<Vec<_>>()
             .join("; ")
     })?;
-    if definition.name() != Some(tool_name.as_str()) {
-        return Err("registered tool name does not match its root command".to_string());
-    }
     let includes = compile_patterns(include)?;
     let excludes = compile_patterns(exclude)?;
     let filter_includes = include.is_some();
@@ -544,8 +536,6 @@ pub fn compile_native_tool_exports(
                             canonical.join(" ")
                         )
                     },
-                    owner_component_id,
-                    owner_component_name: owner_component_name.clone(),
                     tool_name: tool_name.clone(),
                     command_path: canonical.clone(),
                     mcp_root_name: root_name.to_string(),

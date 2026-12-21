@@ -135,6 +135,7 @@ before (value) { let mut value = value; value.redact_host_managed_values_for_ext
         invocation_id: invocation_id.0.into(),
         invocation: invocation.try_into()?,
         wallet_pin: public_invocation_wallet_pin_to_wit(wallet_pin),
+        ancestors: public_agent_ancestors_to_wit(ancestors),
     } }
     AgentInvocationReturned { record AgentInvocationReturnedParams => AgentInvocationReturnedParameters {
         timestamp: timestamp.into(),
@@ -191,6 +192,7 @@ before (value) { let mut value = value; value.redact_host_managed_values_for_ext
         timestamp: timestamp.into(),
         not_before: not_before.map(Into::into),
         invocation: invocation.try_into()?,
+        ancestors: public_agent_ancestors_to_wit(ancestors),
     } }
     PendingUpdate { record PendingUpdateParams => PendingUpdateParameters {
         timestamp: timestamp.into(),
@@ -290,6 +292,7 @@ before (value) { let mut value = value; value.redact_host_managed_values_for_ext
         timestamp: timestamp.into(),
         invocation_id: invocation_id.0.into(),
         requester: requester.map(public_caller_to_wit),
+        removal_reason: removal_reason.map(Into::into),
     } }
     BeginRemoteTransaction { record BeginRemoteTransactionParams => BeginRemoteTransactionParameters {
         timestamp: timestamp.into(),
@@ -488,6 +491,34 @@ before (value) { let mut value = value; value.redact_host_managed_values_for_ext
         timestamp: timestamp.into(),
         requester: public_caller_to_wit(requester),
     } }
+    WebhookCreated { record WebhookCreatedParams => WebhookCreatedParameters {
+        timestamp: timestamp.into(),
+        number: number,
+        kind: kind.into(),
+        options: options.into(),
+        creation_card_id: creation_card_id.map(card_id_to_wit),
+    } }
+    PromiseCreated { record PromiseCreatedParams => PromiseCreatedParameters {
+        timestamp: timestamp.into(),
+        number: number,
+        schema: encode_graph(&schema).map_err(|error| error.to_string())?,
+        creating_invocation_id: creating_invocation_id.0.into(),
+        creation_card_id: creation_card_id.map(card_id_to_wit),
+    } }
+    WebhookClosed { record WebhookClosedParams => WebhookClosedParameters {
+        timestamp: timestamp.into(),
+        number: number,
+    } }
+    PromiseCompleted { record PromiseCompletedParams => PromiseCompletedParameters {
+        timestamp: timestamp.into(),
+        number: number,
+        value: encode_public_typed_schema_value(value)?,
+    } }
+    WebhookGate { record WebhookGateParams => WebhookGateParameters {
+        timestamp: timestamp.into(),
+        number: number,
+        open: open,
+    } }
 });
 
 /// The WIT form of a public caller. The WIT user record has no claims, so a guest never gets them,
@@ -636,6 +667,15 @@ impl TryFrom<PublicAgentInvocation> for oplog::AgentInvocation {
                 target_revision: target_revision.into(),
                 requester: public_caller_to_wit(requester),
             }),
+            PublicAgentInvocation::WebhookDelivery(params) => {
+                Self::WebhookDelivery(oplog::WebhookDeliveryParameters {
+                    invocation_id: params.invocation_id.0.into(),
+                    webhook_number: params.webhook_number,
+                    accepted_at: params.accepted_at.into(),
+                    request: params.request.into(),
+                    caller: public_caller_to_wit(params.caller),
+                })
+            }
         })
     }
 }

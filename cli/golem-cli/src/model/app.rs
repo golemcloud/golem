@@ -80,8 +80,15 @@ pub struct BuildConfig {
     pub skip_up_to_date_checks: bool,
     pub skip_check: bool,
     pub steps_filter: HashSet<AppBuildStep>,
+    pub size_report: Option<BuildSizeReport>,
     pub custom_bridge_sdk_target: Option<CustomBridgeSdkTarget>,
     pub repl_bridge_sdk_target: Option<CustomBridgeSdkTarget>,
+}
+
+#[derive(Clone, Debug)]
+pub enum BuildSizeReport {
+    Raw,
+    RawAndGzip,
 }
 
 impl BuildConfig {
@@ -96,6 +103,15 @@ impl BuildConfig {
 
     pub fn with_skip_check(mut self, skip_check: bool) -> Self {
         self.skip_check = skip_check;
+        self
+    }
+
+    pub fn with_size_report(mut self, include_gzip: bool) -> Self {
+        self.size_report = Some(if include_gzip {
+            BuildSizeReport::RawAndGzip
+        } else {
+            BuildSizeReport::Raw
+        });
         self
     }
 
@@ -770,15 +786,6 @@ fn unknown_default_tool_names<'a>(
     }
 }
 
-/// A tool that the CLI declares by itself for every deployment of the selected environment.
-#[derive(Clone, Debug)]
-struct DefaultTool {
-    declaration: WithSource<app_raw::ToolDeclaration>,
-    /// The binding of the tool for the environment: the binding that each default tool has,
-    /// with the binding that the manifest gives the tool over it.
-    environment_binding: ToolBindingState,
-}
-
 #[derive(Clone, Debug)]
 pub struct WithSource<T> {
     pub source: PathBuf,
@@ -871,14 +878,16 @@ pub struct Application {
     application_name: WithSource<ApplicationName>,
     environments: BTreeMap<EnvironmentName, app_raw::Environment>,
     environment_sources: BTreeMap<EnvironmentName, PathBuf>,
+    deployment_domain_local_server: Option<WithSource<app_raw::LocalServer>>,
     component_preset_selector: ComponentPresetSelector,
     all_sources: BTreeSet<PathBuf>,
+    declaration_sources: BTreeMap<Vec<String>, PathBuf>,
     components: BTreeMap<ComponentName, WithSource<(ComponentProperties, ResolvedComponentLayers)>>,
     agents: BTreeMap<AgentTypeName, WithSource<app_raw::Agent>>,
     pub(crate) package_agent_defaults: BTreeMap<AgentTypeName, WithSource<PackageAgentDefaults>>,
     tool_declarations: BTreeMap<ToolName, WithSource<app_raw::ToolDeclaration>>,
-    // Kept apart from `tool_declarations`: a build does not see the default tools.
-    default_tools: BTreeMap<ToolName, DefaultTool>,
+    // Default names initialize caller lists but never declare implementations.
+    default_tools: BTreeSet<ToolName>,
     tool_middleware_declarations:
         BTreeMap<ToolMiddlewareName, WithSource<app_raw::ToolMiddlewareDeclaration>>,
     tool_releases: BTreeMap<EnvironmentName, WithSource<IndexMap<String, app_raw::PublishTool>>>,
@@ -985,6 +994,12 @@ impl Application {
             .unwrap_or(&self.app_root_dir)
     }
 
+    pub(crate) fn is_editable_manifest(&self, source: &Path) -> bool {
+        self.all_sources.contains(source)
+            && !self.development_roots.contains_key(source)
+            && !source.starts_with(self.absolute_on_demand_common_dir())
+    }
+
     pub fn preload_from_raw_apps(
         apps: &[app_raw::ApplicationWithSource],
     ) -> ValidatedResult<ApplicationPreload> {
@@ -1072,6 +1087,55 @@ impl Application {
         &self.all_sources
     }
 
+    pub(crate) fn manifest_declaration_source(
+        &self,
+        section: &str,
+        entries: &serde_yaml::Value,
+    ) -> anyhow::Result<Option<&Path>> {
+        let path = Self::manifest_declaration_path(section, entries)?;
+        Ok(self.declaration_sources.get(&path).map(PathBuf::as_path))
+    }
+
+    fn manifest_declaration_path(
+        section: &str,
+        entries: &serde_yaml::Value,
+    ) -> anyhow::Result<Vec<String>> {
+        let mut path = vec![section.to_string()];
+        if !app_raw::NAMED_DECLARATION_SECTIONS.contains(&section)
+            && !app_raw::NESTED_DECLARATION_GROUPS
+                .iter()
+                .any(|(candidate, _)| *candidate == section)
+        {
+            return Ok(path);
+        }
+        let Some((name, value)) = entries.as_mapping().and_then(|map| map.iter().next()) else {
+            return Ok(path);
+        };
+        let name = name.as_str().context("Expected a declaration name")?;
+        path.push(name.to_string());
+        if app_raw::NESTED_DECLARATION_GROUPS.contains(&(section, None))
+            || app_raw::NESTED_DECLARATION_GROUPS.contains(&(section, Some(name)))
+        {
+            let (key, _) = value
+                .as_mapping()
+                .and_then(|map| map.iter().next())
+                .context("Expected a declaration group")?;
+            path.push(
+                key.as_str()
+                    .context("Expected a declaration group name")?
+                    .to_string(),
+            );
+        }
+        Ok(path)
+    }
+
+    pub(crate) fn set_package_tool_selector_sources(&mut self, sources: Vec<WithSource<String>>) {
+        for WithSource { source, value } in sources {
+            self.declaration_sources
+                .insert(vec!["tools".into(), value], source);
+        }
+    }
+
     pub fn component_count(&self) -> usize {
         self.components.len()
     }
@@ -1133,39 +1197,20 @@ impl Application {
         &self.tool_middleware_declarations
     }
 
-    /// The environment-level tool bindings that the manifest gives for the selected environment.
-    pub fn environment_tool_bindings(&self) -> BTreeMap<String, ToolBindingState> {
-        self.selected_environment()
-            .tools
-            .iter()
-            .flat_map(|tools| &tools.bindings)
-            .map(|(name, binding)| {
-                (
-                    name.clone(),
-                    ToolBindingState::from_binding(binding.clone()),
-                )
-            })
+    /// Declaration-owned bindings, without caller reachability or ambient tool policy.
+    pub fn environment_tool_bindings(&self) -> anyhow::Result<BTreeMap<String, ToolBindingState>> {
+        self.tool_declarations
+            .keys()
+            .map(|name| Ok((name.to_string(), self.resolve_tool_binding(name)?)))
             .collect()
     }
 
-    /// Environment-level tool bindings of a deployment: the binding of each default tool, with
-    /// the bindings that the manifest gives merged over them. A default tool that a native tool
-    /// of the server replaces gets no binding here: the server keeps its own environment binding
-    /// for a native tool, and the deployment gives the binding of the manifest
-    /// (`environment_tool_bindings`) to the agent types.
+    /// Declaration-owned bindings; native defaults do not synthesize bindings.
     pub fn deployed_environment_tool_bindings(
         &self,
-        native_default_tools: &BTreeSet<ToolName>,
-    ) -> BTreeMap<String, ToolBindingState> {
-        let mut bindings = self.environment_tool_bindings();
-        for (name, tool) in &self.default_tools {
-            if native_default_tools.contains(name) {
-                bindings.remove(name.as_str());
-            } else {
-                bindings.insert(name.to_string(), tool.environment_binding.clone());
-            }
-        }
-        bindings
+        _native_default_tools: &BTreeSet<ToolName>,
+    ) -> anyhow::Result<BTreeMap<String, ToolBindingState>> {
+        self.environment_tool_bindings()
     }
 
     pub fn universal_tool_middleware(&self) -> Result<Vec<ToolMiddlewareInstallation>, String> {
@@ -1222,34 +1267,26 @@ impl Application {
             })
     }
 
-    /// The default tools of the selected environment, with the release of each.
+    /// Default tool names never imply registry releases.
     pub fn default_tool_release_references(
         &self,
     ) -> impl Iterator<Item = (&ToolName, &app_raw::RegistrySubject)> {
-        self.default_tools.iter().filter_map(|(name, tool)| {
-            tool.declaration
-                .value
-                .release
-                .as_ref()
-                .map(|release| (name, release))
-        })
+        std::iter::empty()
     }
 
-    /// The default tools that the deployment leaves to the server, because the server has a
-    /// native tool with the same name.
+    /// Initial default names that also name native tools, without declaring implementations.
     pub fn default_tools_with_a_native_tool(
         &self,
         native_tool_names: &BTreeSet<ToolName>,
     ) -> BTreeSet<ToolName> {
         self.default_tools
-            .keys()
+            .iter()
             .filter(|name| native_tool_names.contains(*name))
             .cloned()
             .collect()
     }
 
-    /// Remote releases that a deployment uses: the releases that the manifest declares, and the
-    /// default tools.
+    /// Only explicit declarations contribute remote releases.
     pub fn deployed_remote_release_references(
         &self,
     ) -> impl Iterator<Item = (&ToolName, &app_raw::RegistrySubject)> {
@@ -1257,20 +1294,12 @@ impl Application {
             .chain(self.default_tool_release_references())
     }
 
-    /// Tool declarations of a deployment: those of the manifest, and the default tools except
-    /// the ones that a native tool of the server replaces.
+    /// Only explicit declarations register tools in a deployment.
     pub fn deployed_tool_declarations(
         &self,
-        native_default_tools: &BTreeSet<ToolName>,
+        _native_default_tools: &BTreeSet<ToolName>,
     ) -> BTreeMap<ToolName, WithSource<app_raw::ToolDeclaration>> {
-        let mut declarations = self.tool_declarations.clone();
-        declarations.extend(
-            self.default_tools
-                .iter()
-                .filter(|(name, _)| !native_default_tools.contains(*name))
-                .map(|(name, tool)| (name.clone(), tool.declaration.clone())),
-        );
-        declarations
+        self.tool_declarations.clone()
     }
 
     pub fn remote_release_reference(&self, name: &ToolName) -> Option<&app_raw::RegistrySubject> {
@@ -1595,7 +1624,6 @@ impl Application {
                     plugins: Some(template_layer_props.properties.plugins.value().clone()),
                     files_merge_mode: None,
                     files: None,
-                    tools_merge_mode: None,
                     tools: None,
                 };
 
@@ -1703,6 +1731,37 @@ impl Application {
         self.resolve_tool_provision_with_component(tool_name, Some(component_name), None)
     }
 
+    pub fn resolve_tool_binding(&self, tool_name: &ToolName) -> anyhow::Result<ToolBindingState> {
+        let Some(declaration) = self.tool_declarations.get(tool_name) else {
+            return Ok(ToolBindingState::from_binding(Default::default()));
+        };
+        let mut binding = ToolBindingState::from_binding(declaration.value.binding.clone());
+        let presets = PartitionedToolPresets::new(declaration.value.presets.clone());
+        if let Some(environment) = presets.env_presets.get(&self.environment_name().0) {
+            binding.apply(environment.binding.clone());
+        }
+        let selected = self
+            .component_preset_selector
+            .presets
+            .iter()
+            .filter_map(|name| presets.custom_presets.get(&name.0))
+            .collect::<Vec<_>>();
+        if selected.is_empty() {
+            if let Some(default) = presets
+                .default_custom_preset
+                .as_ref()
+                .and_then(|name| presets.custom_presets.get(name))
+            {
+                binding.apply(default.binding.clone());
+            }
+        } else {
+            for preset in selected {
+                binding.apply(preset.binding.clone());
+            }
+        }
+        Ok(binding)
+    }
+
     pub fn resolve_remote_tool_provision(
         &self,
         tool_name: &ToolName,
@@ -1725,6 +1784,9 @@ impl Application {
             declaration.source.clone(),
             app_raw::ToolDeclaration {
                 component: declaration.value.component.clone(),
+                tool: None,
+                binding: Default::default(),
+                initial_card: None,
                 release: None,
                 templates: declaration.value.templates.clone(),
                 config: properties.config,
@@ -1750,14 +1812,22 @@ impl Application {
         component_name: Option<&ComponentName>,
         declaration_override: Option<&WithSource<app_raw::ToolDeclaration>>,
     ) -> anyhow::Result<ResolvedToolProvision> {
+        let implicit_declaration = component_name.map(|_| {
+            WithSource::new(
+                self.application_name.source.clone(),
+                app_raw::ToolDeclaration::default(),
+            )
+        });
         let declaration = declaration_override
             .or_else(|| self.tool_declarations.get(tool_name))
-            .or_else(|| {
-                self.default_tools
-                    .get(tool_name)
-                    .map(|tool| &tool.declaration)
-            })
+            .or(implicit_declaration.as_ref())
             .with_context(|| format!("Tool '{}' is not declared", tool_name))?;
+        let component_name =
+            if declaration_override.is_none() && !self.tool_declarations.contains_key(tool_name) {
+                None
+            } else {
+                component_name
+            };
         let mut source_path = vec!["tools".to_owned()];
         if declaration_override.is_some() {
             source_path.push("middleware".into());
@@ -1952,20 +2022,40 @@ impl Application {
         Path::new(TEMP_DIR)
     }
 
+    pub(crate) fn absolute_temp_dir(&self) -> PathBuf {
+        self.app_root_dir().join(self.temp_dir())
+    }
+
+    pub(crate) fn absolute_on_demand_common_dir(&self) -> PathBuf {
+        fs::absolute_lexical_path_from_base_dir(&Self::on_demand_common_dir(), self.app_root_dir())
+    }
+
+    pub(crate) fn operation_lock_path(&self) -> PathBuf {
+        Self::operation_lock_path_for(self.app_root_dir())
+    }
+
+    pub(crate) fn operation_lock_path_for(app_root: &Path) -> PathBuf {
+        app_root.join(TEMP_DIR).join("operation.lock")
+    }
+
+    pub(crate) fn package_preparation_dir(app_root: &Path) -> PathBuf {
+        app_root.join(TEMP_DIR).join("package-unpack")
+    }
+
+    pub(crate) fn task_result_marker_dir_for(app_root: &Path) -> PathBuf {
+        app_root.join(TEMP_DIR).join("task-results")
+    }
+
     pub fn build_size_history(&self) -> PathBuf {
-        self.app_root_dir()
-            .join(self.temp_dir())
-            .join("build-sizes.json")
+        self.absolute_temp_dir().join("build-sizes.json")
     }
 
     pub fn build_size_cache_dir(&self) -> PathBuf {
-        self.app_root_dir()
-            .join(self.temp_dir())
-            .join("build-size-cache")
+        self.absolute_temp_dir().join("build-size-cache")
     }
 
     pub fn task_result_marker_dir(&self) -> PathBuf {
-        self.temp_dir().join("task-results")
+        Self::task_result_marker_dir_for(Path::new(""))
     }
 
     pub fn deployment_agent_secret_defaults(
@@ -2124,6 +2214,56 @@ impl Application {
         environment: &EnvironmentName,
     ) -> Option<&BTreeMap<Domain, WithSource<HttpApiDeploymentDeployProperties>>> {
         self.http_api_deployments.get(environment)
+    }
+
+    pub(crate) fn http_api_deployment_for(
+        &self,
+        validation: &mut ValidationBuilder,
+        environment: &EnvironmentName,
+        deployment: &app_raw::HttpApiDeployment,
+        source: &Path,
+    ) -> anyhow::Result<Option<app_raw::HttpApiDeployment>> {
+        let Some(deployments) = self.http_api_deployments(environment) else {
+            return Ok(None);
+        };
+        let mut resolve_domain = |declaration: &app_raw::HttpApiDeployment, source: &Path| {
+            app_builder::resolve_http_api_domain(
+                validation,
+                declaration,
+                environment,
+                self.environments.get(environment),
+                self.deployment_domain_local_server.as_ref(),
+                source,
+            )
+        };
+        let Some(domain) = resolve_domain(deployment, source) else {
+            return Ok(None);
+        };
+        let Some(existing) = deployments.get(&domain) else {
+            return Ok(None);
+        };
+
+        let raw = app_raw::ApplicationWithSource::from_yaml_file(&existing.source)?;
+        for declaration in raw
+            .application
+            .http_api
+            .into_iter()
+            .flat_map(|mut api| api.deployments.shift_remove(environment))
+            .flatten()
+        {
+            let Some(existing_domain) = resolve_domain(&declaration, &existing.source) else {
+                return Ok(None);
+            };
+            if existing_domain == domain {
+                return Ok(Some(declaration));
+            }
+        }
+
+        Err(anyhow!(
+            "Cannot find HTTP deployment {} in {}",
+            domain.0,
+            existing.source.display()
+        ))
     }
 
     pub fn mcp_deployments(
@@ -3128,7 +3268,6 @@ impl<'a> Component<'a> {
             plugins: Some(self.layer_properties().plugins.value().clone()),
             files_merge_mode: None,
             files: None,
-            tools_merge_mode: None,
             tools: None,
         }
     }
@@ -3190,7 +3329,7 @@ pub struct ComponentLayerProperties {
 #[derive(Clone, Debug, Serialize)]
 struct ComponentLayerInput {
     properties: ComponentLayerProperties,
-    tool_bindings_layer: Option<(MapMergeMode, IndexMap<String, app_raw::ToolBinding>)>,
+    tool_bindings_layer: Option<Vec<String>>,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -3204,14 +3343,7 @@ pub struct ResolvedComponentLayers {
 
 impl From<app_raw::ComponentLayerProperties> for ComponentLayerInput {
     fn from(value: app_raw::ComponentLayerProperties) -> Self {
-        let tool_bindings_layer = (value.agent_properties.tools.is_some()
-            || value.agent_properties.tools_merge_mode.is_some())
-        .then(|| {
-            (
-                value.agent_properties.tools_merge_mode.unwrap_or_default(),
-                value.agent_properties.tools.unwrap_or_default(),
-            )
-        });
+        let tool_bindings_layer = value.agent_properties.tools;
         let properties = ComponentLayerProperties {
             applied_layers: vec![],
             guest_language: value.guest_language.into(),
@@ -3445,6 +3577,8 @@ impl ToolLayerInput {
         Self {
             config_layers: resolved.config_layers.clone(),
             properties: app_raw::ToolLayerProperties {
+                binding: Default::default(),
+                initial_card: properties.initial_card.value().clone(),
                 config: properties.config.value().clone(),
                 env_merge_mode: None,
                 env: Some(properties.env.value().clone()),
@@ -3549,6 +3683,10 @@ impl Layer for ToolLayer {
 
         for layer in property_layers_to_apply {
             let properties = &layer.properties;
+            value.binding.apply(properties.binding.clone());
+            value
+                .initial_card
+                .apply_layer(id, selection, properties.initial_card.clone());
             for config in &layer.config_layers {
                 let mut config = config.clone();
                 if config.origin.layer.is_empty() {
@@ -3596,6 +3734,8 @@ pub struct ToolLayerProperties {
         skip_serializing_if = "Vec::is_empty"
     )]
     pub applied_layers: Vec<(ToolLayerId, Option<String>)>,
+    pub binding: ToolBindingState,
+    initial_card: OptionalProperty<ToolLayer, app_raw::ManifestInitialCard>,
     config: JsonProperty<ToolLayer>,
     env: MapProperty<ToolLayer, String, String>,
     plugins: VecProperty<ToolLayer, app_raw::PluginInstallation>,
@@ -3611,6 +3751,7 @@ pub struct ResolvedToolLayers {
 
 impl ToolLayerProperties {
     pub fn compact_traces(&mut self) {
+        self.initial_card.compact_trace();
         self.config.compact_trace();
         self.env.compact_trace();
         self.plugins.compact_trace();
@@ -3643,6 +3784,8 @@ impl ToolLayerProperties {
 
 #[derive(Clone, Debug)]
 pub struct ToolProvisionProperties {
+    pub binding: ToolBindingState,
+    pub initial_card: Option<app_raw::ManifestInitialCard>,
     pub config: Option<JsonValue>,
     pub env: BTreeMap<String, String>,
     pub plugins: Vec<app_raw::PluginInstallation>,
@@ -3659,6 +3802,8 @@ pub struct ProvisionFile {
 impl ToolProvisionProperties {
     fn from_resolved(properties: &ToolLayerProperties) -> Self {
         Self {
+            binding: properties.binding.clone(),
+            initial_card: properties.initial_card.value().clone(),
             config: properties.config.value().clone(),
             env: properties
                 .env
@@ -3952,14 +4097,11 @@ impl Layer for AgentLayer {
                     },
                 ),
             );
-            value.tool_bindings.apply_layer(
-                id,
-                selection,
-                (
-                    properties.tools_merge_mode.unwrap_or_default(),
-                    properties.tools.clone().unwrap_or_default(),
-                ),
-            );
+            if let Some(names) = &properties.tools {
+                value
+                    .tool_bindings
+                    .apply_layer(id, selection, names.clone());
+            }
         }
 
         Ok(())
@@ -4138,14 +4280,17 @@ pub struct ComponentProperties {
 impl ComponentProperties {
     fn from_merged(
         validation: &mut ValidationBuilder,
-        source: &Path,
         dir: Option<PathBuf>,
         component_dir: PathBuf,
-        merged: &ComponentLayerProperties,
+        merged: &ResolvedComponentLayers,
         node_http_routers: Option<IndexMap<String, NodeHttpRouter>>,
     ) -> Self {
-        let files =
-            InitialComponentFile::from_raw_vec(validation, source, merged.files.value().clone());
+        let files = merged
+            .provision_files()
+            .into_iter()
+            .filter_map(|file| InitialComponentFile::from_raw(validation, &file.source, file.file))
+            .collect();
+        let merged = &merged.properties;
         let plugins = merged.plugins.value().clone();
 
         let routers = node_http_routers.unwrap_or_default();
@@ -4369,17 +4514,6 @@ impl InitialComponentFile {
             },
         })
     }
-
-    pub fn from_raw_vec(
-        validation: &mut ValidationBuilder,
-        source: &Path,
-        files: Vec<app_raw::InitialComponentFile>,
-    ) -> Vec<Self> {
-        files
-            .into_iter()
-            .filter_map(|file| InitialComponentFile::from_raw(validation, source, file))
-            .collect::<Vec<_>>()
-    }
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -4488,8 +4622,8 @@ mod app_builder {
     use super::ResourceDefinitionCreation;
     use super::ResourceName;
     use super::{
-        DefaultTool, ToolEntityPath, ToolName, ToolValidationCode, ToolValidationIssue,
-        ToolValidationPhase, add_tool_issues, multiple_template_paths_error,
+        ToolEntityPath, ToolName, ToolValidationCode, ToolValidationIssue, ToolValidationPhase,
+        add_tool_issues, multiple_template_paths_error,
     };
     use crate::app::edit;
     use crate::fuzzy::FuzzySearch;
@@ -4520,7 +4654,7 @@ mod app_builder {
         HttpApiDeploymentAgentOptions, HttpApiDeploymentAgentSecurity, HttpApiDeploymentCreation,
         HttpApiDeploymentScheme, SecuritySchemeAgentSecurity, TestSessionHeaderAgentSecurity,
     };
-    use golem_common::model::tool::{BUILTIN_TOOL_OWNER_ACCOUNT_EMAIL, DEFAULT_TOOLS};
+    use golem_common::model::tool::DEFAULT_TOOLS;
     use golem_common::model::tool_middleware::ToolMiddlewareName;
     use golem_common::schema::config::{ConfigCatalogSources, ConfigOrigin};
     use indexmap::IndexMap;
@@ -4578,6 +4712,29 @@ mod app_builder {
     }
 
     impl UniqueSourceCheckedEntityKey {
+        fn manifest_path(&self) -> Vec<&str> {
+            match self {
+                Self::App => vec!["app"],
+                Self::Include => vec!["includes"],
+                Self::CustomCommand(name) => vec!["customCommands", name],
+                Self::Template(name) => vec!["componentTemplates", name],
+                Self::Component(name) => vec!["components", name.as_str()],
+                Self::Agent(name) => vec!["agents", &name.0],
+                Self::Tool(name) => vec!["tools", name.as_str()],
+                Self::ToolMiddleware(name) => vec!["tools", "middleware", name.as_str()],
+                Self::Environment(name) => vec!["environments", &name.0],
+                Self::ToolReleases(name) => vec!["toolReleases", &name.0],
+                Self::ToolMiddlewareReleases(name) => vec!["toolMiddlewareReleases", &name.0],
+                Self::SecretDefaults(name) => vec!["secretDefaults", &name.0],
+                Self::RetryPolicyDefaults(name) => vec!["retryPolicyDefaults", &name.0],
+                Self::ResourceDefaults(name) => vec!["resourceDefaults", &name.0],
+                Self::McpImports(name) => vec!["mcp", "imports", &name.0],
+                Self::Bridge => vec!["bridge"],
+                Self::LocalServer => vec!["localServer"],
+                Self::Version => vec!["version"],
+            }
+        }
+
         fn entity_kind(&self) -> &'static str {
             let property = "Property";
             match self {
@@ -4678,7 +4835,7 @@ mod app_builder {
         }
     }
 
-    fn resolve_http_api_domain(
+    pub(super) fn resolve_http_api_domain(
         validation: &mut ValidationBuilder,
         deployment: &app_raw::HttpApiDeployment,
         environment_name: &EnvironmentName,
@@ -4921,7 +5078,7 @@ mod app_builder {
             BTreeMap<ComponentName, WithSource<(ComponentProperties, ResolvedComponentLayers)>>,
         agents: BTreeMap<AgentTypeName, WithSource<app_raw::Agent>>,
         tool_declarations: BTreeMap<ToolName, WithSource<app_raw::ToolDeclaration>>,
-        default_tools: BTreeMap<ToolName, DefaultTool>,
+        default_tools: BTreeSet<ToolName>,
         tool_middleware_declarations:
             BTreeMap<ToolMiddlewareName, WithSource<app_raw::ToolMiddlewareDeclaration>>,
         tool_releases:
@@ -4954,6 +5111,7 @@ mod app_builder {
 
         all_sources: BTreeSet<PathBuf>,
         environment_sources: BTreeMap<EnvironmentName, PathBuf>,
+        declaration_sources: BTreeMap<Vec<String>, PathBuf>,
         entity_sources: HashMap<UniqueSourceCheckedEntityKey, Vec<PathBuf>>,
     }
 
@@ -5030,9 +5188,13 @@ mod app_builder {
                 development_roots: builder.development_roots,
                 environments,
                 environment_sources: builder.environment_sources,
+                deployment_domain_local_server: builder
+                    .deployment_domain_local_server
+                    .or(builder.local_server),
                 component_preset_selector: component_presets,
                 application_name,
                 all_sources: builder.all_sources,
+                declaration_sources: builder.declaration_sources,
                 components: builder.components,
                 agents: builder.agents,
                 package_agent_defaults: BTreeMap::new(),
@@ -5066,6 +5228,8 @@ mod app_builder {
             for app in apps {
                 builder.add_raw_app_preload_only(&mut validation, app);
             }
+
+            builder.validate_unique_sources(&mut validation);
 
             if builder.default_environment_names.len() > 1 {
                 validation.add_error(format!(
@@ -5113,9 +5277,7 @@ mod app_builder {
             })
         }
 
-        /// Declares the default tools as releases of the built-in tool owner and gives each an
-        /// environment-level binding that limits no config key and no secret, unless the selected
-        /// environment turns them off. A tool that the manifest declares is never replaced.
+        /// Selects initial caller names without declaring or registering tools.
         fn add_default_tools(&mut self, selected_environment: &EnvironmentName) {
             let Some(environment) = self.environments.get(selected_environment) else {
                 return;
@@ -5125,56 +5287,25 @@ mod app_builder {
                 environment_tools.and_then(|tools| tools.defaults.as_ref()),
                 DEFAULT_TOOLS,
             );
-            let source = self
-                .environment_sources
-                .get(selected_environment)
-                .cloned()
-                .unwrap_or_default();
             for default_tool in default_tools {
                 let tool_name = ToolName::try_from(default_tool.name)
                     .expect("default tool names are valid tool names");
-                if self.tool_declarations.contains_key(&tool_name) {
-                    continue;
-                }
-                // A binding without scopes reads the config keys and secrets that its agent
-                // reads.
-                let mut environment_binding =
-                    super::ToolBindingState::from_binding(app_raw::ToolBinding {
-                        filesystem_access: Some(default_tool.filesystem_access),
-                        ..Default::default()
-                    });
-                if let Some(binding) =
-                    environment_tools.and_then(|tools| tools.bindings.get(default_tool.name))
-                {
-                    environment_binding.apply(binding.clone());
-                }
-                self.default_tools.insert(
-                    tool_name,
-                    DefaultTool {
-                        declaration: WithSource::new(
-                            source.clone(),
-                            app_raw::ToolDeclaration {
-                                release: Some(app_raw::RegistrySubject::ByCoordinates(
-                                    app_raw::RegistrySubjectByCoordinates {
-                                        account: BUILTIN_TOOL_OWNER_ACCOUNT_EMAIL.to_string(),
-                                        name: default_tool.name.to_string(),
-                                        version: default_tool.version.to_string(),
-                                    },
-                                )),
-                                ..Default::default()
-                            },
-                        ),
-                        environment_binding,
-                    },
-                );
+                self.default_tools.insert(tool_name);
             }
         }
 
         fn add_entity_source(&mut self, key: UniqueSourceCheckedEntityKey, source: &Path) -> bool {
+            self.add_declaration_source(&key.manifest_path(), source);
             let sources = self.entity_sources.entry(key).or_default();
             let is_first = sources.is_empty();
             sources.push(source.to_path_buf());
             is_first
+        }
+
+        fn add_declaration_source(&mut self, path: &[&str], source: &Path) {
+            self.declaration_sources
+                .entry(path.iter().map(|part| (*part).to_string()).collect())
+                .or_insert_with(|| source.to_path_buf());
         }
 
         fn add_raw_app(
@@ -5186,13 +5317,34 @@ mod app_builder {
                 vec![("source", app.source.to_string_lossy().to_string())],
                 |validation| {
                     let app_source_dir = fs::parent_or_err(&app.source).expect("Failed to get parent");
-                    self.all_sources.insert(app.source.clone());
+                    if !app.package_source {
+                        self.all_sources.insert(app.source.clone());
+                    }
                     if let Some(root) = app.development_root {
                         self.development_roots.insert(app.source.clone(), root);
                     }
 
+                    for (key, present) in [
+                        (UniqueSourceCheckedEntityKey::App, app.application.app.is_some()),
+                        (UniqueSourceCheckedEntityKey::LocalServer, app.application.local_server.is_some()),
+                        (UniqueSourceCheckedEntityKey::Version, app.application.version.is_some()),
+                    ] {
+                        if present {
+                            self.add_declaration_source(&key.manifest_path(), &app.source);
+                        }
+                    }
+                    if app.application.package.is_some() {
+                        self.add_declaration_source(&["package"], &app.source);
+                    }
+                    for name in app.application.packages.keys() {
+                        self.add_declaration_source(&["packages", name], &app.source);
+                    }
                     for environment_name in app.application.environments.keys() {
                         if let Ok(environment_name) = environment_name.parse::<EnvironmentName>() {
+                            self.add_declaration_source(
+                                &UniqueSourceCheckedEntityKey::Environment(environment_name.clone()).manifest_path(),
+                                &app.source,
+                            );
                             self.environment_sources
                                 .entry(environment_name)
                                 .or_insert_with(|| app.source.clone());
@@ -5462,7 +5614,6 @@ mod app_builder {
                                     }))
                                     .collect();
                                 let tools = mcp_deployment.tools.into_iter().map(|(k, v)| (k, crate::model::mcp::McpDeploymentToolOptions {
-                                    owner_component: v.owner_component,
                                     security_scheme: v.security_scheme,
                                     include: v.include,
                                     exclude: v.exclude,
@@ -5508,6 +5659,9 @@ mod app_builder {
                     }
 
                     for (environment, catalog) in app.application.config {
+                        for name in catalog.entries().keys() {
+                            self.add_declaration_source(&["config", &environment.0, name], &app.source);
+                        }
                         let origin = ConfigOrigin {
                             file: app.source.clone(),
                             path: vec!["config".into(), environment.0.clone()],
@@ -5586,7 +5740,7 @@ mod app_builder {
 
                     if let Some(bridge) = app.application.bridge
                         && self
-                            .add_entity_source(UniqueSourceCheckedEntityKey::Bridge, app_source_dir)
+                            .add_entity_source(UniqueSourceCheckedEntityKey::Bridge, &app.source)
                         {
                             self.bridge_sdks = WithSource::new(
                                 app_source_dir.to_path_buf(),
@@ -5983,12 +6137,7 @@ mod app_builder {
                 let Some(tools) = &environment.tools else {
                     continue;
                 };
-                for installation in tools.middleware.iter().chain(
-                    tools
-                        .bindings
-                        .values()
-                        .flat_map(|binding| binding.middleware.iter().flatten()),
-                ) {
+                for installation in &tools.middleware {
                     match installation.clone().into_common() {
                         Ok(installation) if !self.tool_middleware_declarations.contains_key(&installation.name) => validation.add_error(format!(
                             "Environment {environment_name} references undeclared tool middleware {}",
@@ -6013,6 +6162,11 @@ mod app_builder {
                 }
             }
             for (tool_name, declaration) in &self.tool_declarations {
+                if declaration.value.tool.is_some() && declaration.value.component.is_none() {
+                    validation.add_error(format!(
+                        "Tool {tool_name} specifies `tool` without `component`"
+                    ));
+                }
                 if declaration.value.component.is_some() && declaration.value.release.is_some() {
                     issues.push(ToolValidationIssue::error(
                         ToolValidationPhase::LocalResolution,
@@ -6037,30 +6191,16 @@ mod app_builder {
                     ));
                 }
 
-                if let Some(release) = &declaration.value.release {
-                    if let app_raw::RegistrySubject::ByCoordinates(reference) = release
-                        && reference.name != tool_name.as_str()
-                    {
-                        issues.push(ToolValidationIssue::error(
-                            ToolValidationPhase::DeclarationDiscoveryIdentity,
-                            ToolValidationCode::InvalidName,
-                            ToolEntityPath::tool(tool_name, "tools.release.name"),
-                            Some(declaration.source.clone()),
-                            format!(
-                                "Remote tool declaration references published tool {}, but the declaration key must match the published tool name",
-                                reference.name
-                            ),
-                        ));
-                    }
-                    if let Err(error) = release.to_release_reference() {
-                        issues.push(ToolValidationIssue::error(
-                            ToolValidationPhase::DeclarationDiscoveryIdentity,
-                            ToolValidationCode::InvalidDeclaration,
-                            ToolEntityPath::tool(tool_name, "tools.release"),
-                            Some(declaration.source.clone()),
-                            format!("Invalid release reference: {error}"),
-                        ));
-                    }
+                if let Some(release) = &declaration.value.release
+                    && let Err(error) = release.to_release_reference()
+                {
+                    issues.push(ToolValidationIssue::error(
+                        ToolValidationPhase::DeclarationDiscoveryIdentity,
+                        ToolValidationCode::InvalidDeclaration,
+                        ToolEntityPath::tool(tool_name, "tools.release"),
+                        Some(declaration.source.clone()),
+                        format!("Invalid release reference: {error}"),
+                    ));
                 }
             }
 
@@ -6346,7 +6486,11 @@ mod app_builder {
                 component_presets,
                 &ctx,
             ) {
-                Ok(component_layer_properties) => {
+                Ok(mut component_layer_properties) => {
+                    component_layer_properties
+                        .properties
+                        .tool_bindings
+                        .initialize(self.default_tools.iter().map(ToString::to_string).collect());
                     if component_layer_properties
                         .properties
                         .node_http_routers
@@ -6363,10 +6507,9 @@ mod app_builder {
                         component_layer_properties.validated_node_http_routers(validation);
                     let component_properties = ComponentProperties::from_merged(
                         validation,
-                        &source,
                         dir,
                         component_dir,
-                        &component_layer_properties.properties,
+                        &component_layer_properties,
                         node_http_routers,
                     );
                     Self::validate_unique_file_targets(validation, &component_properties);
@@ -6890,6 +7033,7 @@ mod test {
         ConfigFieldKind, ConfigFieldSchema, ConfigOrigin, ConfigSchema,
     };
     use golem_common::schema::{NamedFieldType, SchemaGraph, SchemaType, SchemaValue};
+    use indexmap::IndexMap;
     use indoc::indoc;
     use itertools::Itertools;
     use pretty_assertions::assert_eq;
@@ -8052,6 +8196,103 @@ mod test {
         assert_eq!(resolved.properties.files[0].source, template_source);
         assert_eq!(resolved.properties.files[1].source, component_source);
         assert_eq!(resolved.properties.files[2].source, root);
+
+        let component_name = parse_component_name("app:main");
+        let component = app.component(&component_name);
+        let sources = component
+            .files()
+            .iter()
+            .map(|file| file.source.as_url().to_file_path().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            sources,
+            [
+                template_source.parent().unwrap().join("template.txt"),
+                component_source.parent().unwrap().join("component.txt"),
+            ]
+        );
+    }
+
+    #[test]
+    fn agent_files_retain_each_layer_source_and_merge_order() {
+        for mode in ["append", "prepend", "replace"] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("golem.yaml");
+            let template = dir.path().join("templates/golem.yaml");
+            let agent_template = dir.path().join("agent-template/golem.yaml");
+            let component = dir.path().join("components/golem.yaml");
+            let agent_source = dir.path().join("agents/golem.yaml");
+            for path in [&template, &agent_template, &component, &agent_source] {
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+            }
+            fs::write(
+                &root,
+                "app: provenance\nenvironments:\n  local:\n    server: local\n",
+            )
+            .unwrap();
+            fs::write(&template, "componentTemplates:\n  base:\n    files:\n    - sourcePath: shared.txt\n      targetPath: /template.txt\n").unwrap();
+            fs::write(&agent_template, "componentTemplates:\n  agent-base:\n    files:\n    - sourcePath: shared.txt\n      targetPath: /agent-template.txt\n").unwrap();
+            fs::write(&component, "components:\n  app:main:\n    templates: base\n    dir: build\n    componentWasm: main.wasm\n    files:\n    - sourcePath: shared.txt\n      targetPath: /component.txt\n").unwrap();
+            fs::write(&agent_source, format!(
+                "agents:\n  Reader:\n    templates: agent-base\n    files:\n    - sourcePath: shared.txt\n      targetPath: /agent.txt\n    presets:\n      app-env:local:\n        filesMergeMode: prepend\n        files:\n        - sourcePath: environment.txt\n          targetPath: /environment.txt\n      debug:\n        filesMergeMode: {mode}\n        files:\n        - sourcePath: debug.txt\n          targetPath: /debug.txt\n"
+            )).unwrap();
+            let declarations = [
+                (&template, "shared.txt", "template bytes"),
+                (&component, "shared.txt", "component bytes"),
+                (&agent_template, "shared.txt", "agent template bytes"),
+                (&agent_source, "shared.txt", "agent bytes"),
+                (&agent_source, "environment.txt", "environment bytes"),
+                (&agent_source, "debug.txt", "debug bytes"),
+            ];
+            for (source, file, bytes) in declarations {
+                fs::write(source.parent().unwrap().join(file), bytes).unwrap();
+            }
+            let raw_apps = [&root, &template, &agent_template, &component, &agent_source]
+                .into_iter()
+                .map(|source| app_raw::ApplicationWithSource::from_yaml_file(source).unwrap())
+                .collect::<Vec<_>>();
+            let preload = Application::preload_from_raw_apps(&raw_apps)
+                .into_product()
+                .0
+                .unwrap();
+            let (app, _, errors) = Application::from_raw_apps(
+                dir.path().into(),
+                preload.application_name,
+                preload.environments,
+                preload.local_server,
+                selector("local", &["debug"]),
+                raw_apps,
+            )
+            .into_product();
+            assert!(errors.is_empty(), "{errors:?}");
+            let app = app.unwrap();
+            let name = parse_component_name("app:main");
+            assert_eq!(
+                app.component(&name).component_dir(),
+                component.parent().unwrap().join("build")
+            );
+            with_resolved_agent(&app, "app:main", "Reader", |agent| {
+                let expected = match mode {
+                    "append" => vec![4, 0, 1, 2, 3, 5],
+                    "prepend" => vec![5, 4, 0, 1, 2, 3],
+                    "replace" => vec![5],
+                    _ => unreachable!(),
+                };
+                assert_eq!(agent.files().len(), expected.len());
+                for (file, index) in agent.files().iter().zip(expected) {
+                    let (source, path, bytes) = declarations[index];
+                    assert_eq!(&file.source, source);
+                    assert_eq!(file.file.source_path, path);
+                    assert_eq!(
+                        fs::read_to_string(
+                            file.source.parent().unwrap().join(&file.file.source_path)
+                        )
+                        .unwrap(),
+                        bytes
+                    );
+                }
+            });
+        }
     }
 
     #[test]
@@ -9117,14 +9358,6 @@ bridge:
         ));
     }
 
-    fn default_bash_release() -> app_raw::RegistrySubject {
-        app_raw::RegistrySubject::ByCoordinates(app_raw::RegistrySubjectByCoordinates {
-            account: "builtin-tool-owner@golem.cloud".to_string(),
-            name: "bash".to_string(),
-            version: golem_common::model::tool::BUILTIN_BASH_TOOL_VERSION.to_string(),
-        })
-    }
-
     fn deployed_releases(app: &Application) -> Vec<(String, app_raw::RegistrySubject)> {
         app.deployed_remote_release_references()
             .map(|(name, release)| (name.to_string(), release.clone()))
@@ -9151,13 +9384,14 @@ bridge:
             .map(|name| ToolName::try_from(*name).unwrap())
             .collect();
         app.deployed_environment_tool_bindings(&native_default_tools)
+            .unwrap()
             .into_iter()
             .map(|(name, binding)| (name, binding.filesystem_access))
             .collect()
     }
 
     #[test]
-    fn default_tools_get_an_environment_binding_with_file_access() {
+    fn default_tools_do_not_synthesize_environment_bindings() {
         let source = indoc! {r#"
             app: plain-app
             environments:
@@ -9166,25 +9400,23 @@ bridge:
         "#};
         let (app, _dir) = load_app_for_env(source, "local", &[]);
 
-        assert_eq!(
-            environment_filesystem_access(&app, &[]),
-            [("bash".to_string(), ToolFilesystemAccess::Allowed)]
-        );
+        assert!(environment_filesystem_access(&app, &[]).is_empty());
     }
 
     #[test]
-    fn a_manifest_environment_binding_merges_over_the_default_tool_binding() {
+    fn declaration_presets_own_tool_policy() {
         let source = indoc! {r#"
             app: plain-app
             environments:
               local:
                 server: local
-                tools:
-                  bash: {}
               restricted:
                 server: local
-                tools:
-                  bash:
+            tools:
+              bash:
+                filesystemAccess: allowed
+                presets:
+                  app-env:restricted:
                     filesystemAccess: denied
         "#};
 
@@ -9202,7 +9434,7 @@ bridge:
     }
 
     #[test]
-    fn a_default_tool_that_a_native_tool_replaces_gets_no_environment_binding_of_its_own() {
+    fn a_native_default_does_not_replace_explicit_declaration_policy() {
         let source = indoc! {r#"
             app: plain-app
             environments:
@@ -9210,26 +9442,37 @@ bridge:
                 server: local
               explicit:
                 server: local
-                tools:
-                  bash:
+            tools:
+              bash:
+                presets:
+                  app-env:explicit:
                     secretKeysReadable: []
         "#};
 
         let (app, _dir) = load_app_for_env(source, "local", &[]);
-        assert_eq!(environment_filesystem_access(&app, &["bash"]), []);
+        assert_eq!(
+            environment_filesystem_access(&app, &["bash"]),
+            [("bash".into(), ToolFilesystemAccess::Unset)]
+        );
 
-        // The binding that the manifest gives stays readable: the deployment gives it to the
-        // agent types, because the server keeps its own environment binding for a native tool.
         let (app, _dir) = load_app_for_env(source, "explicit", &[]);
-        assert_eq!(environment_filesystem_access(&app, &["bash"]), []);
-        let manifest_binding = &app.environment_tool_bindings()["bash"];
+        assert_eq!(
+            environment_filesystem_access(&app, &["bash"]),
+            [("bash".into(), ToolFilesystemAccess::Unset)]
+        );
+        let bindings = app.environment_tool_bindings().unwrap();
+        let manifest_binding = &bindings["bash"];
         assert!(!manifest_binding.secret_keys_readable.is_empty());
         let (app, _dir) = load_app_for_env(source, "local", &[]);
-        assert!(app.environment_tool_bindings().is_empty());
+        assert!(
+            app.environment_tool_bindings().unwrap()["bash"]
+                .secret_keys_readable
+                .is_empty()
+        );
     }
 
     #[test]
-    fn an_agent_binding_of_a_default_tool_needs_no_declaration() {
+    fn caller_lists_do_not_own_declaration_policy() {
         let source = indoc! {r#"
             app: plain-app
             environments:
@@ -9238,18 +9481,16 @@ bridge:
             components:
               app:main:
                 componentWasm: main.wasm
+            tools:
+              bash:
+                filesystemAccess: allowed
             agents:
               Shell:
-                tools:
-                  bash:
-                    filesystemAccess: denied
+                tools: [bash]
         "#};
         let (app, _dir) = load_app_for_env(source, "local", &[]);
 
-        assert_eq!(
-            deployed_releases(&app),
-            [("bash".to_string(), default_bash_release())]
-        );
+        assert!(deployed_releases(&app).is_empty());
         assert_eq!(
             environment_filesystem_access(&app, &[]),
             [("bash".to_string(), ToolFilesystemAccess::Allowed)]
@@ -9257,7 +9498,7 @@ bridge:
         with_resolved_agent(&app, "app:main", "Shell", |agent| {
             assert_eq!(
                 agent.tool_bindings()["bash"].filesystem_access,
-                ToolFilesystemAccess::Denied
+                ToolFilesystemAccess::Unset
             );
         });
     }
@@ -9279,11 +9520,11 @@ bridge:
         assert_eq!(app.remote_release_references().count(), 0);
         assert!(!app.known_application_tool_names().contains("bash"));
         assert!(!app.requires_remote_release_bridge_metadata());
-        assert!(app.environment_tool_bindings().is_empty());
+        assert!(app.environment_tool_bindings().unwrap().is_empty());
     }
 
     #[test]
-    fn a_deployment_declares_the_default_tools_that_the_environment_can_use() {
+    fn a_deployment_registers_only_explicit_declarations() {
         let source = indoc! {r#"
             app: plain-app
             environments:
@@ -9298,12 +9539,12 @@ bridge:
         "#};
         let (app, _dir) = load_app_for_env(source, "local", &[]);
 
-        assert_eq!(deployed_tool_names(&app, &[]), ["bash", "search"]);
+        assert_eq!(deployed_tool_names(&app, &[]), ["search"]);
         assert_eq!(deployed_tool_names(&app, &["bash"]), ["search"]);
-        assert_eq!(deployed_tool_names(&app, &["search"]), ["bash", "search"]);
+        assert_eq!(deployed_tool_names(&app, &["search"]), ["search"]);
         assert!(
             app.resolve_remote_tool_provision(&ToolName::try_from("bash").unwrap())
-                .is_ok()
+                .is_err()
         );
     }
 
@@ -9338,38 +9579,44 @@ bridge:
     }
 
     #[test]
-    fn default_tools_inherit_the_config_keys_and_secrets_of_the_agent() {
+    fn an_unrestricted_declaration_preserves_omitted_key_scopes() {
         let source = indoc! {r#"
             app: plain-app
             environments:
               local:
                 server: local
+            tools:
+              bash: {}
         "#};
 
         // A binding without a scope reads what its agent reads.
         let (app, _dir) = load_app_for_env(source, "local", &[]);
-        let bash = &app.deployed_environment_tool_bindings(&BTreeSet::new())["bash"];
+        let bindings = app
+            .deployed_environment_tool_bindings(&BTreeSet::new())
+            .unwrap();
+        let bash = &bindings["bash"];
         assert!(bash.config_keys_readable.is_empty());
         assert!(bash.secret_keys_readable.is_empty());
         assert!(bash.secret_keys_revealable.is_empty());
     }
 
     #[test]
-    fn a_manifest_binding_limits_the_keys_of_a_default_tool_to_none_or_to_some() {
+    fn declaration_environment_presets_limit_key_scopes() {
         let source = indoc! {r#"
             app: plain-app
             environments:
               none:
                 server: local
-                tools:
-                  bash:
+              some:
+                server: local
+            tools:
+              bash:
+                presets:
+                  app-env:none:
                     configKeysReadable: []
                     secretKeysReadable: []
                     secretKeysRevealable: []
-              some:
-                server: local
-                tools:
-                  bash:
+                  app-env:some:
                     secretKeysReadable:
                       - credentials.github.token
         "#};
@@ -9377,7 +9624,10 @@ bridge:
         let no_secrets = app_raw::ManifestSecretKeyScope::Keys(vec![]);
 
         let (app, _dir) = load_app_for_env(source, "none", &[]);
-        let bash = &app.deployed_environment_tool_bindings(&BTreeSet::new())["bash"];
+        let bindings = app
+            .deployed_environment_tool_bindings(&BTreeSet::new())
+            .unwrap();
+        let bash = &bindings["bash"];
         assert_eq!(bash.config_keys_readable, [no_config_keys]);
         assert_eq!(bash.secret_keys_readable, std::slice::from_ref(&no_secrets));
         assert_eq!(
@@ -9387,7 +9637,10 @@ bridge:
 
         // A scope that the manifest does not write stays without a limit.
         let (app, _dir) = load_app_for_env(source, "some", &[]);
-        let bash = &app.deployed_environment_tool_bindings(&BTreeSet::new())["bash"];
+        let bindings = app
+            .deployed_environment_tool_bindings(&BTreeSet::new())
+            .unwrap();
+        let bash = &bindings["bash"];
         assert!(bash.config_keys_readable.is_empty());
         assert_eq!(
             bash.secret_keys_readable,
@@ -9399,7 +9652,7 @@ bridge:
     }
 
     #[test]
-    fn default_tools_are_added_when_the_manifest_declares_no_tools() {
+    fn default_names_do_not_imply_releases() {
         let source = indoc! {r#"
             app: plain-app
             environments:
@@ -9408,10 +9661,7 @@ bridge:
         "#};
         let (app, _dir) = load_app_for_env(source, "local", &[]);
 
-        assert_eq!(
-            deployed_releases(&app),
-            [("bash".to_string(), default_bash_release())]
-        );
+        assert!(deployed_releases(&app).is_empty());
     }
 
     #[test]
@@ -9435,8 +9685,6 @@ bridge:
                 server: local
                 tools:
                   defaults: [bash]
-                  bash:
-                    filesystemAccess: denied
         "#};
 
         let (app, _dir) = load_app_for_env(source, "local", &[]);
@@ -9445,26 +9693,14 @@ bridge:
 
         for environment in ["staging", "listed", "restricted"] {
             let (app, _dir) = load_app_for_env(source, environment, &[]);
-            assert_eq!(
-                deployed_releases(&app),
-                [("bash".to_string(), default_bash_release())],
-                "{environment}"
-            );
+            assert!(deployed_releases(&app).is_empty(), "{environment}");
         }
 
-        // The selection and the binding of a default tool are in one block. The selection is
-        // not a binding.
         let (app, _dir) = load_app_for_env(source, "restricted", &[]);
-        assert_eq!(
-            environment_filesystem_access(&app, &[]),
-            [("bash".to_string(), ToolFilesystemAccess::Denied)]
-        );
+        assert!(environment_filesystem_access(&app, &[]).is_empty());
         let (app, _dir) = load_app_for_env(source, "listed", &[]);
-        assert_eq!(
-            environment_filesystem_access(&app, &[]),
-            [("bash".to_string(), ToolFilesystemAccess::Allowed)]
-        );
-        assert!(app.environment_tool_bindings().is_empty());
+        assert!(environment_filesystem_access(&app, &[]).is_empty());
+        assert!(app.environment_tool_bindings().unwrap().is_empty());
     }
 
     #[test]
@@ -9554,7 +9790,10 @@ bridge:
                 })
             )]
         );
-        assert_eq!(environment_filesystem_access(&app, &[]), []);
+        assert_eq!(
+            environment_filesystem_access(&app, &[]),
+            [("bash".to_string(), ToolFilesystemAccess::Unset)]
+        );
     }
 
     #[test]
@@ -9726,7 +9965,6 @@ bridge:
         "# });
 
         for expected in [
-            "declaration key must match",
             "cannot publish remote tool",
             "publishes undeclared tool",
             "name-only dependency",
@@ -9738,7 +9976,6 @@ bridge:
         }
 
         for expected_code in [
-            "InvalidName",
             "InvalidProvision",
             "MissingDeclaration",
             "InvalidDeclaration",
@@ -9842,6 +10079,31 @@ bridge:
                 "missing {expected:?} in {error:?}"
             );
         }
+    }
+
+    #[test]
+    fn remote_release_declaration_alias_preserves_published_identity() {
+        let (app, _dir) = load_app_for_env(
+            indoc! {r#"
+            app: release-alias
+            environments:
+              local: { server: local }
+            tools:
+              report-west:
+                release:
+                  account: publisher@example.com
+                  name: report
+                  version: "1.0.0"
+        "#},
+            "local",
+            &[],
+        );
+        let alias = ToolName::try_from("report-west").unwrap();
+        let reference = app.remote_release_reference(&alias).unwrap();
+        assert!(
+            matches!(reference, app_raw::RegistrySubject::ByCoordinates(reference) if reference.name == "report")
+        );
+        assert_eq!(app.remote_release_references().next().unwrap().0, &alias);
     }
 
     #[test]
@@ -10800,7 +11062,7 @@ bridge:
     }
 
     #[test]
-    fn component_tool_defaults_are_preserved_and_overridden_per_agent() {
+    fn component_tool_lists_are_replaced_per_agent_without_policy() {
         let source = indoc! { r#"
             app: hello-app
             environments:
@@ -10809,60 +11071,227 @@ bridge:
                 componentPresets: narrowed
             componentTemplates:
               defaults:
-                tools:
-                  search:
-                    parameters: { root: /template, depth: 2 }
-                    secretKeysReadable: [shared, template]
+                tools: [search]
                 presets:
                   narrowed:
-                    tools:
-                      search:
-                        parameters: { root: /component }
-                        secretKeysReadable: [shared, preset]
+                    tools: [search, extra]
             components:
               app:main:
                 templates: defaults
                 componentWasm: dummy-component.wasm
-                tools:
-                  extra: {}
+                tools: [extra]
             agents:
               first:
-                tools:
-                  search:
-                    parameters: { depth: 1 }
-                    secretKeysReadable: [shared, agent]
+                tools: [search]
               second:
-                toolsMergeMode: replace
-                tools:
-                  extra:
-                    parameters: { own: true }
+                tools: []
         "# };
 
         let (app, _app_tmp_dir) = load_app_for_env(source, "local", &["narrowed"]);
         let component_name = ComponentName("app:main".to_string());
         let component = app.component(&component_name);
         let baseline = component.layer_properties().tool_bindings.value();
-        assert_eq!(baseline["search"].parameters["root"], json!("/component"));
-        assert_eq!(baseline["search"].parameters["depth"], json!(2));
-        assert_eq!(baseline["search"].secret_keys_readable.len(), 2);
+        assert_eq!(baseline.len(), 1);
         assert!(baseline.contains_key("extra"));
 
         with_resolved_agent(&app, "app:main", "first", |agent| {
             let bindings = agent.tool_bindings();
-            assert_eq!(bindings["search"].parameters["root"], json!("/component"));
-            assert_eq!(bindings["search"].parameters["depth"], json!(1));
-            assert_eq!(bindings["search"].secret_keys_readable.len(), 3);
-            assert!(bindings.contains_key("extra"));
+            assert_eq!(bindings.len(), 1);
+            assert!(bindings["search"].parameters.is_empty());
+            assert!(bindings["search"].secret_keys_readable.is_empty());
         });
         with_resolved_agent(&app, "app:main", "second", |agent| {
-            let bindings = agent.tool_bindings();
-            assert_eq!(bindings.len(), 1);
-            assert_eq!(bindings["extra"].parameters["own"], json!(true));
+            assert!(agent.tool_bindings().is_empty());
         });
     }
 
     #[test]
-    fn agent_templates_apply_tool_operations_to_component_defaults() {
+    fn initial_tool_defaults_are_inherited_only_until_a_list_replaces_them() {
+        for (environment_tools, component_tools, expected_component) in [
+            ("", "", vec!["bash"]),
+            ("tools: { defaults: [] }", "", vec![]),
+            ("tools: { defaults: [] }", "tools: [bash]", vec!["bash"]),
+            ("tools: { defaults: [bash] }", "tools: []", vec![]),
+            ("", "tools: [search]", vec!["search"]),
+        ] {
+            let source = format!(
+                "app: defaults-app\nenvironments:\n  local:\n    server: local\n    {environment_tools}\ncomponents:\n  app:main:\n    componentWasm: main.wasm\n    {component_tools}\nagents:\n  inherited: {{}}\n  empty:\n    tools: []\n  selected:\n    tools: [search]\n"
+            );
+            let (app, _dir) = load_app_for_env(&source, "local", &[]);
+            let component_name = parse_component_name("app:main");
+            assert_eq!(
+                app.component(&component_name)
+                    .layer_properties()
+                    .tool_bindings
+                    .value()
+                    .keys()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>(),
+                expected_component,
+            );
+            with_resolved_agent(&app, "app:main", "inherited", |agent| {
+                assert_eq!(
+                    agent
+                        .tool_bindings()
+                        .keys()
+                        .map(String::as_str)
+                        .collect::<Vec<_>>(),
+                    expected_component
+                );
+            });
+            with_resolved_agent(&app, "app:main", "empty", |agent| {
+                assert!(agent.tool_bindings().is_empty())
+            });
+            with_resolved_agent(&app, "app:main", "selected", |agent| {
+                assert_eq!(
+                    agent
+                        .tool_bindings()
+                        .keys()
+                        .map(String::as_str)
+                        .collect::<Vec<_>>(),
+                    vec!["search"]
+                );
+            });
+            assert!(app.tool_declarations().is_empty());
+            assert_eq!(app.default_tool_release_references().count(), 0);
+        }
+    }
+
+    #[test]
+    fn declaration_policy_and_initial_card_follow_environment_and_custom_presets() {
+        let source = indoc! {r#"
+            app: declaration-app
+            environments:
+              local:
+                server: local
+            components:
+              app:main:
+                componentWasm: main.wasm
+                config: { component: true }
+            tools:
+              search:
+                component: app:main
+                tool: guest-search
+                parameters: { root: /base, depth: 1 }
+                config: { declaration: true }
+                initialCard:
+                  lowerBound:
+                    positive: ["env(?agent) @ ?agent : read : BASE"]
+                presets:
+                  app-env:local:
+                    parameters: { depth: 2 }
+                    config: { environment: true }
+                  narrowed:
+                    parametersMergeMode: replace
+                    parameters: { selected: true }
+                    config: { custom: true }
+                    initialCard:
+                      lowerBound:
+                        positive: ["env(?agent) @ ?agent : read : CUSTOM"]
+        "#};
+        let (app, _dir) = load_app_for_env(source, "local", &["narrowed"]);
+        let name = ToolName::try_from("search").unwrap();
+        let binding = app.resolve_tool_binding(&name).unwrap();
+        assert_eq!(
+            binding.parameters,
+            IndexMap::<String, serde_json::Value>::from_iter([("selected".into(), json!(true))])
+        );
+        let provision = app
+            .resolve_tool_provision(&name, &parse_component_name("app:main"))
+            .unwrap();
+        assert_eq!(
+            provision.properties.config,
+            Some(
+                json!({"component": true, "declaration": true, "environment": true, "custom": true})
+            )
+        );
+        assert_eq!(
+            provision
+                .properties
+                .initial_card
+                .as_ref()
+                .unwrap()
+                .lower_bound
+                .positive,
+            vec!["env(?agent) @ ?agent : read : CUSTOM"]
+        );
+        let implicit = ToolName::try_from("implicit").unwrap();
+        assert!(
+            app.resolve_tool_binding(&implicit)
+                .unwrap()
+                .parameters
+                .is_empty()
+        );
+        assert_eq!(
+            app.resolve_tool_provision(&implicit, &parse_component_name("app:main"))
+                .unwrap()
+                .properties
+                .config,
+            None
+        );
+        assert!(app.resolve_remote_tool_provision(&implicit).is_err());
+    }
+
+    #[test]
+    fn tool_declaration_materializes_inherited_and_replacement_initial_cards() {
+        let source = indoc! {r#"
+            app: declaration-app
+            environments:
+              local:
+                server: local
+            components:
+              app:provider:
+                componentWasm: provider.wasm
+                initialCard:
+                  lowerBound:
+                    positive: ["network() @ * : connect : inherited.example.com:443"]
+            tools:
+              inherited:
+                component: app:provider
+              empty:
+                component: app:provider
+                initialCard: {}
+              replaced:
+                component: app:provider
+                initialCard:
+                  lowerBound:
+                    positive: ["network() @ * : connect : replacement.example.com:443"]
+        "#};
+        let (app, _dir) = load_app_for_env(source, "local", &[]);
+        for (name, expected) in [
+            ("inherited", Some("inherited.example.com")),
+            ("empty", None),
+            ("replaced", Some("replacement.example.com")),
+        ] {
+            let name = ToolName::try_from(name).unwrap();
+            let provision = app
+                .resolve_tool_provision(&name, &parse_component_name("app:provider"))
+                .unwrap();
+            let permissions = crate::model::component::tool_initial_permission_from_manifest_card(
+                provision.properties.initial_card.as_ref(),
+                &golem_common::model::card::ToolPermissionMonomorphizationContext {
+                    account: "consumer@example.com".into(),
+                    application: golem_common::model::application::ApplicationName(
+                        "consumer".into(),
+                    ),
+                    environment: golem_common::model::environment::EnvironmentName("local".into()),
+                    tool_name: name,
+                },
+            )
+            .unwrap();
+            let grants = &permissions.lower_bound.positive;
+            match expected {
+                Some(host) => {
+                    assert_eq!(grants.len(), 1);
+                    assert!(grants[0].render().unwrap().contains(host));
+                }
+                None => assert!(grants.is_empty()),
+            }
+        }
+    }
+
+    #[test]
+    fn agent_template_lists_replace_component_lists_including_empty() {
         let source = indoc! { r#"
             app: hello-app
             environments:
@@ -10870,24 +11299,15 @@ bridge:
                 server: local
             componentTemplates:
               remove-default:
-                toolsMergeMode: remove
-                tools:
-                  search: {}
+                tools: [other]
               clear-defaults:
-                toolsMergeMode: replace
+                tools: []
               narrow:
-                tools:
-                  search:
-                    parameters: { depth: 7 }
-                    secretKeysReadable: [shared, template]
+                tools: [search]
             components:
               app:main:
                 componentWasm: dummy-component.wasm
-                tools:
-                  search:
-                    parameters: { root: /component, depth: 2 }
-                    secretKeysReadable: [shared, component]
-                  other: {}
+                tools: [search, other]
             agents:
               removing:
                 templates: remove-default
@@ -10906,10 +11326,9 @@ bridge:
         });
         with_resolved_agent(&app, "app:main", "narrowing", |agent| {
             let binding = &agent.tool_bindings()["search"];
-            assert_eq!(binding.parameters["root"], json!("/component"));
-            assert_eq!(binding.parameters["depth"], json!(7));
-            assert_eq!(binding.secret_keys_readable.len(), 2);
-            assert!(agent.tool_bindings().contains_key("other"));
+            assert!(binding.parameters.is_empty());
+            assert!(binding.secret_keys_readable.is_empty());
+            assert!(!agent.tool_bindings().contains_key("other"));
         });
     }
 
@@ -11942,6 +12361,84 @@ bridge:
         assert!(warns.is_empty(), "\n{}", warns.join("\n\n"));
         assert!(errors.is_empty(), "\n{}", errors.join("\n\n"));
         (app.unwrap(), tmp_dir)
+    }
+
+    fn assert_preload_rejects_duplicate_sources(declaration: &str, entity: &str) {
+        for included_name in ["a.yaml", "z.yaml"] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("golem.yaml");
+            let included = dir.path().join(included_name);
+            fs::write(
+                &root,
+                "app: primary\nenvironments:\n  local:\n    server: local\n",
+            )
+            .unwrap();
+            fs::write(&included, declaration).unwrap();
+            let sources = BTreeSet::from([root.clone(), included.clone()]);
+            let raw_apps = sources
+                .iter()
+                .map(|source| app_raw::ApplicationWithSource::from_yaml_file(source).unwrap())
+                .collect::<Vec<_>>();
+            let (preload, warnings, errors) =
+                Application::preload_from_raw_apps(&raw_apps).into_product();
+            assert!(preload.is_none(), "Duplicate {entity} was accepted");
+            assert!(warnings.is_empty(), "{warnings:?}");
+            assert_eq!(errors.len(), 1, "{errors:?}");
+            for expected in [
+                entity,
+                "multiple sources",
+                root.to_str().unwrap(),
+                included.to_str().unwrap(),
+            ] {
+                assert!(errors[0].contains(expected), "{errors:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn preload_rejects_duplicate_app_sources_in_either_filename_order() {
+        assert_preload_rejects_duplicate_sources("app: shadow\n", "app");
+    }
+
+    #[test]
+    fn preload_rejects_duplicate_environment_sources_in_either_filename_order() {
+        assert_preload_rejects_duplicate_sources(
+            "environments:\n  local:\n    server: cloud\n",
+            "Environment",
+        );
+    }
+
+    #[test]
+    fn preload_merges_distinct_environment_sources_in_either_filename_order() {
+        for included_name in ["a.yaml", "z.yaml"] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("golem.yaml");
+            let included = dir.path().join(included_name);
+            fs::write(
+                &root,
+                "app: primary\nenvironments:\n  local:\n    server: local\n",
+            )
+            .unwrap();
+            fs::write(&included, "environments:\n  remote:\n    server: cloud\n").unwrap();
+            let raw_apps = BTreeSet::from([root, included])
+                .iter()
+                .map(|source| app_raw::ApplicationWithSource::from_yaml_file(source).unwrap())
+                .collect::<Vec<_>>();
+            let (preload, warnings, errors) =
+                Application::preload_from_raw_apps(&raw_apps).into_product();
+            assert!(warnings.is_empty(), "{warnings:?}");
+            assert!(errors.is_empty(), "{errors:?}");
+            let preload = preload.unwrap();
+            assert_eq!(preload.application_name.value.0, "primary");
+            assert_eq!(
+                preload
+                    .environments
+                    .keys()
+                    .map(|name| name.0.as_str())
+                    .collect::<Vec<_>>(),
+                ["local", "remote"]
+            );
+        }
     }
 
     #[test]

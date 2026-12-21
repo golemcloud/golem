@@ -1,5 +1,6 @@
 ---
 title: "New Online Golem Session: Deploying Auction App on Golem Cloud"
+description: "Take the auction app from a collection of separate workers to a deployment on Golem Cloud in this online session."
 date: "2023-08-21"
 # date sourced from Meetup event id 295631075 dated Friday Aug 25 2023 11:00 AM PT (https://www.meetup.com/zio-meetup-sf/events/295631075/) referenced in the post as "This Friday"; post estimated published Mon Aug 21 2023 (the Monday before the Friday event)
 author: "Golem Cloud"

@@ -736,8 +736,17 @@ mod tests {
         frames.send(Ok(event(3))).unwrap();
         harness.until(|h| !h.freshness.is_current()).await;
         harness.connection().await;
+        // When event 1 is applied before event 3 arrives, the loop renews through event 1 first.
+        let reopened = loop {
+            match harness.request().await {
+                RegistrySubscriptionRequest::Renew {
+                    applied_event_id, ..
+                } => assert_eq!(applied_event_id, 1),
+                open => break open,
+            }
+        };
         assert_eq!(
-            harness.request().await,
+            reopened,
             RegistrySubscriptionRequest::Open {
                 last_applied_event_id: Some(1)
             }

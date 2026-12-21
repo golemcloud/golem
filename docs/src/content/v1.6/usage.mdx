@@ -1,13 +1,34 @@
-import { Cards } from "nextra/components"
+# Deploy an application
 
-# Usage
+An **application** is the project in `golem.yaml`. Each **component** packages code as WebAssembly. An **environment** selects the server and configuration. A deployment installs a revision in one environment. You can have multiple revisions of a component in use while you update existing actors.
 
-Learn about deploying, invoking and debugging agents, using the command line interface and more.
+## Choose a target
 
-<Cards num={1}>
-  <Cards.Card title="Deployment" href="deploy" />
-  <Cards.Card title="Invoke" href="invoke" />
-  <Cards.Card title="Debug" href="debug" />
-  <Cards.Card title="Operate" href="/v1.6/operate/architecture" />
-  <Cards.Card title="CLI" href="cli" />
-</Cards>
+- **Local development.** Run `golem server run`, then deploy from your project directory. Try [the spending tracker](/v1.6/spending-tracker) first.
+- **Managed hosting.** Follow the [Golem Cloud guide](/v1.6/deploy/golem-cloud) to sign in, select an environment and expose a route.
+- **Your infrastructure.** [Install the runtime](/v1.6/deploy) and set up [an environment](/v1.6/cli/envs_and_profiles) for the running server.
+
+## Check the plan
+
+From an app with a local environment, run the following. Inspect the target, routes, components and permissions before confirming.
+
+```shell copy
+golem deploy -L --plan
+golem deploy -L
+golem component list -L
+```
+
+A coding agent can run the same steps. Give its account access to [one environment](/v1.6/cli/permissions#scope-a-builder-to-one-environment) and keep the authority to expand permissions under separate control. A token authenticates the builder. The [manifest](/v1.6/app-manifest) sets initial runtime permissions. The app checks who can see each customer’s data.
+
+## Update without losing data
+
+Start with one actor. Record its state and current revision with a read method and `golem actor get`. Deploy the new code. For example, the [spending tracker](/v1.6/spending-tracker#add-a-monthly-budget) stores transactions in a household actor. After you deploy the budget change, run these commands from that project to update the existing demo household.
+
+```shell copy
+golem actor update -L 'Household("demo")' auto --await
+golem actor get -L 'Household("demo")'
+```
+
+Check the revision and read the total again. If an automatic update fails, inspect [the log](/v1.6/debug) for the first mismatched operation or result. The previous revision continues serving that actor. See [update modes](/v1.6/develop/updating) before updating more instances.
+
+**Reset and redeploy-actors discard actor state.** Use [component updates](/v1.6/cli/components) when you need to keep it.

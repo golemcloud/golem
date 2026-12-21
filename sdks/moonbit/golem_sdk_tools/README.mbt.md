@@ -52,7 +52,7 @@ component does not define. It auto-adds only the required imports to the target 
 | `#derive.agent("ephemeral")` | struct | Marks an agent as ephemeral (stateless) |
 | `#derive.golem_schema` | struct, enum | Generates serialization impls; `inline=true` emits a unit-case enum directly at each use site |
 | `#derive.multimodal` | enum | Generates `@multimodal.MultimodalModality` trait impl |
-| `#derive.prompt_hint("...")` | method | Adds a prompt hint to the method definition |
+| `#derive.prompt_hint("...")` | agent or tool method | Adds a prompt hint to the method or command body; not allowed on tool subtree declarations |
 | `#derive.tool(...)` | empty struct | Defines a tool and optional wire name/version/aliases |
 | `#derive.tool_middleware(...)` | empty struct | Defines monomorphic middleware over same-package presented/expected tool shapes |
 | `#derive.universal_tool_middleware(...)` | async free function | Defines universal middleware over opaque runtime carriers |

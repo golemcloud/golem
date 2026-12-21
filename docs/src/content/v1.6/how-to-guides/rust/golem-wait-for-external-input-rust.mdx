@@ -2,7 +2,7 @@
 
 ## Overview
 
-A **Golem promise** lets an agent suspend its execution until an external event completes it. The agent creates a promise, passes the promise ID to an external system (another agent, a webhook, a UI, an HTTP API call), and then awaits the result. The Golem runtime durably suspends the agent — consuming no resources — until the promise is fulfilled.
+A **Golem promise** lets an actor suspend its execution until an external event completes it. The actor creates a promise, passes the promise ID to an external system (another actor, a webhook, a UI, an HTTP API call), and then awaits the result. The Golem runtime durably suspends the actor — consuming no resources — until the promise is fulfilled.
 
 ## API
 
@@ -51,7 +51,7 @@ let promise_id = create_promise();
 let data: Vec<u8> = await_promise(&promise_id).await;
 ```
 
-### 3. Complete a Promise from Another Agent
+### 3. Complete a Promise from Another Actor
 
 ```rust
 complete_promise(&promise_id, b"done");
@@ -61,7 +61,7 @@ complete_promise_json(&promise_id, MyResponse { status: "approved".into() }).unw
 
 ## PromiseId Structure
 
-A `PromiseId` contains an `agent_id` and an `oplog_idx`. To let an external system complete the promise via the Golem REST API, the agent must expose both fields. The external caller then sends:
+A `PromiseId` contains an `agent_id` and an `oplog_idx`. To let an external system complete the promise via the Golem REST API, the actor must expose both fields. The external caller then sends:
 
 ```
 POST /v1/components/{component_id}/workers/{agent_name}/complete
@@ -74,7 +74,7 @@ Content-Type: application/json
 
 ```rust
 use golem_rust::{
-    agent_definition, agent_implementation, endpoint,
+    actor_definition, actor_implementation, endpoint,
     create_promise, PromiseId,
 };
 use golem_rust::json::await_promise_json;
@@ -86,7 +86,7 @@ enum Decision {
     Rejected,
 }
 
-#[agent_definition(mount = "/workflows")]
+#[actor_definition(mount = "/workflows")]
 pub trait WorkflowAgent {
     fn new(name: String) -> Self;
 
@@ -97,7 +97,7 @@ struct WorkflowAgentImpl {
     name: String,
 }
 
-#[agent_implementation]
+#[actor_implementation]
 impl WorkflowAgent for WorkflowAgentImpl {
     fn new(name: String) -> Self {
         Self { name }
@@ -109,7 +109,7 @@ impl WorkflowAgent for WorkflowAgentImpl {
         let promise_id = create_promise();
 
         // 2. Pass promise_id.oplog_idx to an external system (e.g. via RPC, HTTP, etc.)
-        // The agent is now durably suspended.
+        // The actor is now durably suspended.
 
         // 3. Wait for external completion
         let decision: Decision = await_promise_json(&promise_id)
@@ -129,5 +129,5 @@ impl WorkflowAgent for WorkflowAgentImpl {
 
 - **Human-in-the-loop**: Pause a workflow until a human approves or rejects
 - **Webhook callbacks**: Wait for an external HTTP callback to arrive
-- **Inter-agent synchronization**: One agent creates a promise, another completes it
+- **Synchronization between actors**: One actor creates a promise, another completes it
 - **External event ingestion**: Suspend until an IoT sensor, payment gateway, or third-party API sends a signal

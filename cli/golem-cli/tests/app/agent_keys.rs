@@ -49,6 +49,11 @@ async fn deploy_app(ctx: &mut TestContext) {
 
             app: {APP_NAME}
 
+            tools:
+              bash:
+                release: {{ account: builtin-tool-owner@golem.cloud, name: bash, version: "{bash_version}" }}
+                filesystemAccess: allowed
+
             environments:
               local:
                 server: local
@@ -65,7 +70,7 @@ async fn deploy_app(ctx: &mut TestContext) {
               CounterAgent:
                 config:
                   mark: ''
-        "#, MANIFEST_VERSION = versions::sdk::MANIFEST },
+        "#, MANIFEST_VERSION = versions::sdk::MANIFEST, bash_version = golem_common::model::tool::BUILTIN_BASH_TOOL_VERSION },
     )
     .unwrap();
 

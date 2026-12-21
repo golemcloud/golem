@@ -97,28 +97,30 @@ Tool middleware is a transformation from tool to tool, enforced by the host on e
 
 ### The standard toolkit
 
-Golem 1.6 ships a set of built-in tools: `bash`, `read-file`, `write-file`, `edit-file`, `ls`, `grep`, `git`, `node`, `npm`, `npx`, `tsc`, and `web-fetch`, plus a `path-policy` middleware for the filesystem tools. The `bash` tool runs a bash-compatible shell in-process, inside the sandbox, and the JavaScript tools run Node-compatible code, npm, and the TypeScript compiler without leaving Golem. The `git` tool works on local repositories today; clone, fetch, and push come next. Built-in tools are pinned to exact versions and configured per agent in the manifest:
+Golem 1.6 ships a set of built-in tools: `bash`, `read-file`, `write-file`, `edit-file`, `ls`, `grep`, `git`, `node`, `npm`, `npx`, `tsc`, and `web-fetch`, plus a `path-policy` middleware for the filesystem tools. The `bash` tool runs a bash-compatible shell in-process, inside the sandbox, and the JavaScript tools run Node-compatible code, npm, and the TypeScript compiler without leaving Golem. The `git` tool works on local repositories today; clone, fetch, and push come next. Built-in tools are pinned and configured in top-level declarations. Caller lists select names only:
 
 ```yaml
 tools:
   edit-file:
     release: { account: builtin-tool-owner@golem.cloud, name: edit-file, version: 0.4.1 }
+    filesystemAccess: allowed
   npm:
     release: { account: builtin-tool-owner@golem.cloud, name: npm, version: 10.9.9+golem.2 }
+    filesystemAccess: allowed
   middleware:
     path-policy:
       release: { account: builtin-tool-owner@golem.cloud, name: path-policy, version: 0.1.1 }
 
 agents:
   ReportAgent:
-    tools:
-      edit-file: { filesystemAccess: allowed }
-      npm: { filesystemAccess: allowed }
+    tools: [edit-file, npm]
 ```
 
 ### Tool publishing
 
-Agents stay custom to each deployment, but the tools they use increasingly trade across organizational boundaries. You can now publish a tool as an immutable release and grant it to other environments and other accounts, which consume it by exact version. Tools can also be invoked directly, on an existing agent or on a fresh ephemeral one, through the REST API or `golem tool invoke`.
+Agents stay custom to each deployment, but the tools they use increasingly trade across organizational boundaries. You can now publish a tool as an immutable release and grant it to other environments and other accounts, which consume it by exact version. Tools can also be invoked directly, standalone or hosted on an existing agent, through the REST API or `golem tool invoke`. Omit `agentId` for a standalone REST invocation; no component selector is needed.
+
+Caller lists inherit on omission and replace inherited reachability, including defaults, when explicitly set. `tools: []` selects no tools. Templates and presets follow the same rule. Default Bash reachability still requires an explicit `tools.bash.release` pinned to `builtin-tool-owner@golem.cloud`, `bash`, `0.3.2`, with `filesystemAccess: allowed` on the consumer declaration. The CLI never supplies an implicit release. Declarations own tool-specific `parameters`, implementation component `config`, middleware, `initialCard`, and filesystem and key scopes; callers cannot override them.
 
 ### MCP, both directions
 

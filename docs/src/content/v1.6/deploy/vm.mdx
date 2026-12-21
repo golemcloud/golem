@@ -108,7 +108,7 @@ In mode 2, the database provider backs up the state. In mode 1, the state is in 
 
 ## All-in-one image with Docker Compose
 
-This setup runs [modes 1 and 2](/v1.6/deploy/server) from the [`golemservices/golem` image](/v1.6/deploy/server#container-image), with Caddy in front. The [`single-node` example](https://github.com/golemcloud/golem/tree/main/docker-examples/single-node) contains the Compose file, the Caddyfile and the script that writes the environment file.
+This setup runs [modes 1 and 2](/v1.6/deploy/server) from the [`golemservices/golem` image](/v1.6/deploy/server#container-image), with Caddy in front. The [`single-node` example](https://github.com/golemcloud/golem/tree/v1.6.5/docker-examples/single-node) contains the Compose file, the Caddyfile and the script that writes the environment file.
 
 <Steps>
 
@@ -119,7 +119,7 @@ Install [Docker Engine](https://docs.docker.com/engine/install/) with Docker Com
 ```shell filename="Terminal" copy
 mkdir golem && cd golem
 for f in compose.yaml Caddyfile .env.example generate-env.sh; do
-  curl -fsSLO https://raw.githubusercontent.com/golemcloud/golem/main/docker-examples/single-node/$f
+  curl -fsSLO https://raw.githubusercontent.com/golemcloud/golem/v1.6.5/docker-examples/single-node/$f
 done
 chmod +x generate-env.sh
 cp .env.example .env
@@ -127,7 +127,7 @@ cp .env.example .env
 
 ### Write the configuration
 
-Set the image version and the host names in `.env`. The example uses `v1.6.0`, including the `v`. Then write the secrets, the bucket and, for mode 2, the database to `golem.env`, and add the credentials of the bucket:
+Set the image version and the host names in `.env`. Set `GOLEM_IMAGE_VERSION=v1.6.5` to override the example’s default. Then write the secrets, the bucket and, for mode 2, the database to `golem.env`, and add the credentials of the bucket:
 
 ```shell filename="Terminal" copy
 umask 077
@@ -143,7 +143,7 @@ Compose reads `golem.env` in raw format, so it does not expand dollar signs in p
 In mode 1, you can set `GOLEM_LITESTREAM=true` and `GOLEM_LITESTREAM_REPLICA_URL` in `.env` to replicate the SQLite databases to the bucket. Litestream is off by default, and a VM whose disk is reliable and backed up does not need it: it is for disks that are ephemeral or belong to one host. Turn it on from the first start of a new volume. See [Litestream](/v1.6/deploy/server#litestream).
 
 <Callout type="warning">
-  Litestream is backup and restore for one server, not high availability. Exactly one container may write to a replica URL: two containers on the same replica corrupt it. Replication is asynchronous, about once a second, so losing the disk can lose the newest oplog writes, and agents then replay from an earlier point and may run side effects again. Litestream replicates only the SQLite databases, so the blobs must be in S3. It does not replicate the cache of the built-in plugins and tools either, so a restore onto a new disk downloads them again and needs HTTPS connections to GitHub. At startup, the image restores only the databases that are missing from the disk, so a restart with its data restores nothing. For production durability, use the managed Postgres mode. See [Litestream limits](/v1.6/deploy/server#litestream-limits).
+  Litestream is backup and restore for one server, not high availability. Exactly one container may write to a replica URL: two containers on the same replica corrupt it. Replication is asynchronous, about once a second, so losing the disk can lose the newest oplog writes, and actors then replay from an earlier point and may run side effects again. Litestream replicates only the SQLite databases, so the blobs must be in S3. It does not replicate the cache of the built-in plugins and tools either, so a restore onto a new disk downloads them again and needs HTTPS connections to GitHub. At startup, the image restores only the databases that are missing from the disk, so a restart with its data restores nothing. For production durability, use the managed Postgres mode. See [Litestream limits](/v1.6/deploy/server#litestream-limits).
 </Callout>
 
 ### Start the server
@@ -172,19 +172,19 @@ Create a Postgres database whose user can create schemas, and an S3 bucket. The 
 
 ### Download the example
 
-Install [Docker Engine](https://docs.docker.com/engine/install/) with the Compose plugin, and download the [`production-cluster` example](https://github.com/golemcloud/golem/tree/main/docker-examples/production-cluster):
+Install [Docker Engine](https://docs.docker.com/engine/install/) with the Compose plugin, and download the [`production-cluster` example](https://github.com/golemcloud/golem/tree/v1.6.5/docker-examples/production-cluster):
 
 ```shell filename="Terminal" copy
 mkdir golem && cd golem
 for f in compose.yaml Caddyfile .env.example; do
-  curl -fsSLO https://raw.githubusercontent.com/golemcloud/golem/main/docker-examples/production-cluster/$f
+  curl -fsSLO https://raw.githubusercontent.com/golemcloud/golem/v1.6.5/docker-examples/production-cluster/$f
 done
 cp .env.example .env
 ```
 
 ### Fill in `.env`
 
-Set the image version, the host names, the secrets, the database and the bucket in `.env`. Generate each token with `openssl rand -hex 32` and each key with `openssl rand -base64 32`. For an S3-compatible service other than AWS S3, also uncomment the endpoint lines in `compose.yaml`.
+Set `GOLEM_IMAGES_VERSION=v1.6.5` in `.env` along with the host names, secrets, database and bucket. Generate each token with `openssl rand -hex 32` and each key with `openssl rand -base64 32`. For an S3-compatible service other than AWS S3, also uncomment the endpoint lines in `compose.yaml`.
 
 ### Start the cluster
 
@@ -204,7 +204,7 @@ The shard manager logs the address of each executor that registers: the address 
 - The registry service keeps its built-in artifact cache in the `builtin_artifacts` volume at `/app/builtin-artifacts`.
 - The shard manager runs as one replica in Postgres mode. `docker compose up` stops its old container before it starts the new one.
 - `WORKER_EXECUTOR_REPLICAS` sets the number of executors. Change it and run `docker compose up -d` again to scale.
-- The `default` plan has no per-agent disk limit, because the executors keep agent files in temporary directories. See [Plans](/v1.6/deploy/cluster#plans).
+- The `default` plan has no per-actor disk limit, because the executors keep actor files in temporary directories. See [Plans](/v1.6/deploy/cluster#plans).
 
 To upgrade, change `GOLEM_IMAGES_VERSION` and run `docker compose up -d`.
 

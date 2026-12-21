@@ -19,6 +19,8 @@ pub(crate) mod public_types;
 mod replay_divergence;
 pub mod secret;
 
+#[cfg(feature = "full")]
+use crate::base_model::InvocationAncestors;
 use crate::base_model::agent::{AgentMode, AgentTypeName, OwnerKind};
 use crate::base_model::caller::PublicCaller;
 use crate::base_model::component::ComponentRevision;
@@ -28,6 +30,7 @@ use crate::base_model::durable_stream::{
 };
 use crate::base_model::environment::EnvironmentId;
 use crate::base_model::regions::OplogRegion;
+use crate::base_model::webhook::{PendingInvocationRemovalReason, WebhookKind, WebhookOptions};
 use crate::base_model::{
     AgentFingerprint, AgentId, InvocationId, OplogIndex, Timestamp, TransactionId,
 };
@@ -36,7 +39,7 @@ use crate::model::account::AccountId;
 use crate::model::card::{CardHolder, InvocationWalletPin, StoredCard};
 use crate::model::card::{CardId, PublicCardHolder, PublicInvocationWalletPin};
 use crate::oplog_entry;
-use crate::schema::TypedSchemaValue;
+use crate::schema::{SchemaGraph, TypedSchemaValue};
 pub use public_types::*;
 pub use replay_divergence::*;
 use serde::{Deserialize, Serialize};
@@ -206,11 +209,13 @@ oplog_entry! {
             trace_states: Vec<String>,
             invocation_context: Vec<SpanData>,
             wallet_pin: Box<InvocationWalletPin>,
+            ancestors: Box<InvocationAncestors>,
         }
         public {
             invocation_id: InvocationId,
             invocation: PublicAgentInvocation,
             wallet_pin: PublicInvocationWalletPin,
+            ancestors: Vec<PublicAgentAncestors>,
         }
     },
     /// The export of a method whose result type contains streams returned, before its drain ended.
@@ -379,10 +384,13 @@ oplog_entry! {
             trace_id: TraceId,
             trace_states: Vec<String>,
             invocation_context: Vec<SpanData>,
+            ancestors: Box<InvocationAncestors>,
+            caller_waits: bool,
         }
         public {
             invocation: PublicAgentInvocation,
             not_before: Option<Timestamp>,
+            ancestors: Vec<PublicAgentAncestors>,
         }
     },
     /// An update request arrived and will be applied as soon the worker restarts
@@ -607,7 +615,9 @@ oplog_entry! {
         }
     },
     /// Removes a pending invocation from the invocation queue. `requester` is who asked for the
-    /// cancel; a withdrawal that no one asked for, such as internal cleanup, has none.
+    /// cancel; a withdrawal that no one asked for, such as internal cleanup, has none. A removal
+    /// reason is present only when Golem removed a webhook delivery; an ordinary cancellation or
+    /// rejection has none.
     CancelPendingInvocation {
         hint: true
         wit_raw_type: "raw-cancel-pending-invocation-parameters"
@@ -615,10 +625,12 @@ oplog_entry! {
         raw {
             invocation_id: InvocationId,
             requester: Option<Box<Caller>>,
+            removal_reason: Option<PendingInvocationRemovalReason>,
         }
         public {
             invocation_id: InvocationId,
             requester: Option<PublicCaller>,
+            removal_reason: Option<PendingInvocationRemovalReason>,
         }
     },
     /// Marks the beginning of a remote transaction
@@ -1268,6 +1280,87 @@ oplog_entry! {
         }
         public {
             requester: PublicCaller,
+        }
+    },
+    /// Creates the webhook `number` of the owner. The webhook is open until a `WebhookClosed`
+    /// entry closes it, and a one-shot webhook is used by its first accepted request.
+    WebhookCreated {
+        hint: true
+        wit_raw_type: "raw-webhook-created-parameters"
+        wit_public_type: "webhook-created-parameters"
+        raw {
+            number: u64,
+            kind: WebhookKind,
+            options: Box<WebhookOptions>,
+            /// The card that gives its creator `send` on the webhook.
+            creation_card: Option<Box<StoredCard>>,
+        }
+        public {
+            number: u64,
+            kind: WebhookKind,
+            options: WebhookOptions,
+            creation_card_id: Option<CardId>,
+        }
+    },
+    /// Creates the promise `number` of the owner, with the schema of its value. The promise
+    /// belongs to the owner; the invocation that created it is recorded for information only.
+    PromiseCreated {
+        hint: true
+        wit_raw_type: "raw-promise-created-parameters"
+        wit_public_type: "promise-created-parameters"
+        raw {
+            number: u64,
+            schema: payload::OplogPayload<SchemaGraph>,
+            creating_invocation_id: InvocationId,
+            /// The card that gives its creator `send` on the promise.
+            creation_card: Option<Box<StoredCard>>,
+        }
+        public {
+            number: u64,
+            schema: SchemaGraph,
+            creating_invocation_id: InvocationId,
+            creation_card_id: Option<CardId>,
+        }
+    },
+    /// Closes the webhook `number`: it accepts no more requests.
+    WebhookClosed {
+        hint: true
+        wit_raw_type: "webhook-closed-parameters"
+        wit_public_type: "webhook-closed-parameters"
+        raw {
+            number: u64,
+        }
+        public {
+            number: u64,
+        }
+    },
+    /// The value sent to the promise `number`. Only the first send to a promise is accepted.
+    PromiseCompleted {
+        hint: true
+        wit_raw_type: "raw-promise-completed-parameters"
+        wit_public_type: "promise-completed-parameters"
+        raw {
+            number: u64,
+            value: payload::OplogPayload<TypedSchemaValue>,
+        }
+        public {
+            number: u64,
+            value: TypedSchemaValue,
+        }
+    },
+    /// Opens or closes the gate of the webhook `number`. While the gate is closed, the next
+    /// delivery of the webhook stays pending.
+    WebhookGate {
+        hint: true
+        wit_raw_type: "webhook-gate-parameters"
+        wit_public_type: "webhook-gate-parameters"
+        raw {
+            number: u64,
+            open: bool,
+        }
+        public {
+            number: u64,
+            open: bool,
         }
     }
 }

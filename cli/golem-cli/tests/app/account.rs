@@ -554,6 +554,11 @@ async fn account_usage_reports_sparse_allocated_memory(_tracing: &Tracing) {
 
             app: memory-billing
 
+            tools:
+              bash:
+                release: {{ account: builtin-tool-owner@golem.cloud, name: bash, version: "{bash_version}" }}
+                filesystemAccess: allowed
+
             environments:
               local:
                 server: local
@@ -562,7 +567,7 @@ async fn account_usage_reports_sparse_allocated_memory(_tracing: &Tracing) {
             components:
               memory-billing:rust-main:
                 templates: rust
-        "#, MANIFEST_VERSION = versions::sdk::MANIFEST},
+        "#, MANIFEST_VERSION = versions::sdk::MANIFEST, bash_version = golem_common::model::tool::BUILTIN_BASH_TOOL_VERSION},
     )
     .unwrap();
     fs::write_str(

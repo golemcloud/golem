@@ -217,6 +217,7 @@ impl ProjectedTool {
                     globals: Globals::default(),
                     subcommands: Vec::new(),
                     body: Some(CommandBody {
+                        prompt_hint: None,
                         positionals: Positionals::default(),
                         options,
                         flags: Vec::new(),

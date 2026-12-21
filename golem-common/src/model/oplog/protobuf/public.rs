@@ -267,6 +267,7 @@ impl TryFrom<golem_api_grpc::proto::golem::worker::OplogEntry> for PublicOplogEn
                             .wallet_pin
                             .ok_or("Missing wallet_pin field")?,
                     )?,
+                    ancestors: public_ancestors_from_proto(agent_invocation_started.ancestors)?,
                 }),
             ),
             oplog_entry::Entry::AgentInvocationReturned(p) => {
@@ -387,6 +388,7 @@ impl TryFrom<golem_api_grpc::proto::golem::worker::OplogEntry> for PublicOplogEn
                         .invocation
                         .ok_or("Missing invocation field")?
                         .try_into()?,
+                    ancestors: public_ancestors_from_proto(pending_worker_invocation.ancestors)?,
                 }),
             ),
             oplog_entry::Entry::PendingUpdate(pending_update) => {
@@ -600,6 +602,10 @@ impl TryFrom<golem_api_grpc::proto::golem::worker::OplogEntry> for PublicOplogEn
                         .ok_or("Missing invocation_id field")?
                         .into(),
                     requester: cancel.requester.map(TryInto::try_into).transpose()?,
+                    removal_reason: cancel
+                        .removal_reason
+                        .map(super::raw::removal_reason_from_proto)
+                        .transpose()?,
                 }),
             ),
             oplog_entry::Entry::BeginRemoteTransaction(value) => Ok(
@@ -710,6 +716,58 @@ impl TryFrom<golem_api_grpc::proto::golem::worker::OplogEntry> for PublicOplogEn
                     },
                 ))
             }
+            oplog_entry::Entry::WebhookCreated(value) => {
+                let options = value.options.ok_or("Missing options field")?;
+                Ok(PublicOplogEntry::WebhookCreated(
+                    crate::model::oplog::public_oplog_entry::WebhookCreatedParams {
+                        timestamp: value.timestamp.ok_or("Missing timestamp field")?.into(),
+                        number: value.number,
+                        kind: webhook_kind_from_proto(value.kind)?,
+                        options: crate::model::webhook::WebhookOptions {
+                            methods: options.methods,
+                            max_body_bytes: options.max_body_bytes,
+                            buffered_count: options.buffered_count,
+                        },
+                        creation_card_id: value
+                            .creation_card_id
+                            .map(|id| crate::model::card::CardId(id.into())),
+                    },
+                ))
+            }
+            oplog_entry::Entry::PromiseCreated(value) => Ok(PublicOplogEntry::PromiseCreated(
+                crate::model::oplog::public_oplog_entry::PromiseCreatedParams {
+                    timestamp: value.timestamp.ok_or("Missing timestamp field")?.into(),
+                    number: value.number,
+                    schema: value.schema.ok_or("Missing schema field")?.try_into()?,
+                    creating_invocation_id: value
+                        .creating_invocation_id
+                        .ok_or("Missing creating_invocation_id field")?
+                        .into(),
+                    creation_card_id: value
+                        .creation_card_id
+                        .map(|id| crate::model::card::CardId(id.into())),
+                },
+            )),
+            oplog_entry::Entry::WebhookClosed(value) => Ok(PublicOplogEntry::WebhookClosed(
+                crate::model::oplog::public_oplog_entry::WebhookClosedParams {
+                    timestamp: value.timestamp.ok_or("Missing timestamp field")?.into(),
+                    number: value.number,
+                },
+            )),
+            oplog_entry::Entry::PromiseCompleted(value) => Ok(PublicOplogEntry::PromiseCompleted(
+                crate::model::oplog::public_oplog_entry::PromiseCompletedParams {
+                    timestamp: value.timestamp.ok_or("Missing timestamp field")?.into(),
+                    number: value.number,
+                    value: value.value.ok_or("Missing value field")?.try_into()?,
+                },
+            )),
+            oplog_entry::Entry::WebhookGate(value) => Ok(PublicOplogEntry::WebhookGate(
+                crate::model::oplog::public_oplog_entry::WebhookGateParams {
+                    timestamp: value.timestamp.ok_or("Missing timestamp field")?.into(),
+                    number: value.number,
+                    open: value.open,
+                },
+            )),
             oplog_entry::Entry::SpanClosed(value) => {
                 Ok(PublicOplogEntry::SpanClosed(SpanClosedParams {
                     timestamp: value.timestamp.ok_or("Missing timestamp field")?.into(),
@@ -1074,6 +1132,9 @@ impl TryFrom<PublicOplogEntry> for golem_api_grpc::proto::golem::worker::OplogEn
                             wallet_pin: Some(public_invocation_wallet_pin_to_proto(
                                 agent_invocation_started.wallet_pin,
                             )),
+                            ancestors: public_ancestors_to_proto(
+                                agent_invocation_started.ancestors,
+                            ),
                         },
                     )),
                 }
@@ -1202,6 +1263,9 @@ impl TryFrom<PublicOplogEntry> for golem_api_grpc::proto::golem::worker::OplogEn
                             not_before: pending_worker_invocation.not_before.map(Into::into),
                             timestamp: Some(pending_worker_invocation.timestamp.into()),
                             invocation: Some(pending_worker_invocation.invocation.try_into()?),
+                            ancestors: public_ancestors_to_proto(
+                                pending_worker_invocation.ancestors,
+                            ),
                         },
                     )),
                 }
@@ -1412,6 +1476,9 @@ impl TryFrom<PublicOplogEntry> for golem_api_grpc::proto::golem::worker::OplogEn
                             timestamp: Some(cancel.timestamp.into()),
                             invocation_id: Some(cancel.invocation_id.into()),
                             requester: cancel.requester.map(Into::into),
+                            removal_reason: cancel.removal_reason.map(|reason| {
+                                super::raw::removal_reason_to_proto(reason) as i32
+                            }),
                         },
                     )),
                 }
@@ -1556,6 +1623,68 @@ impl TryFrom<PublicOplogEntry> for golem_api_grpc::proto::golem::worker::OplogEn
                         golem_api_grpc::proto::golem::worker::SecretStandInCreatedParameters {
                             timestamp: Some(params.timestamp.into()),
                             secret: params.secret,
+                        },
+                    )),
+                }
+            }
+            PublicOplogEntry::WebhookCreated(params) => {
+                golem_api_grpc::proto::golem::worker::OplogEntry {
+                    entry: Some(oplog_entry::Entry::WebhookCreated(
+                        golem_api_grpc::proto::golem::worker::WebhookCreatedParameters {
+                            timestamp: Some(params.timestamp.into()),
+                            number: params.number,
+                            kind: webhook_kind_to_proto(params.kind) as i32,
+                            options: Some(golem_api_grpc::proto::golem::worker::WebhookOptions {
+                                methods: params.options.methods,
+                                max_body_bytes: params.options.max_body_bytes,
+                                buffered_count: params.options.buffered_count,
+                            }),
+                            creation_card_id: params.creation_card_id.map(|id| id.0.into()),
+                        },
+                    )),
+                }
+            }
+            PublicOplogEntry::PromiseCreated(params) => {
+                golem_api_grpc::proto::golem::worker::OplogEntry {
+                    entry: Some(oplog_entry::Entry::PromiseCreated(
+                        golem_api_grpc::proto::golem::worker::PromiseCreatedParameters {
+                            timestamp: Some(params.timestamp.into()),
+                            number: params.number,
+                            schema: Some(params.schema.into()),
+                            creating_invocation_id: Some(params.creating_invocation_id.into()),
+                            creation_card_id: params.creation_card_id.map(|id| id.0.into()),
+                        },
+                    )),
+                }
+            }
+            PublicOplogEntry::WebhookClosed(params) => {
+                golem_api_grpc::proto::golem::worker::OplogEntry {
+                    entry: Some(oplog_entry::Entry::WebhookClosed(
+                        golem_api_grpc::proto::golem::worker::WebhookNumberParameters {
+                            timestamp: Some(params.timestamp.into()),
+                            number: params.number,
+                        },
+                    )),
+                }
+            }
+            PublicOplogEntry::PromiseCompleted(params) => {
+                golem_api_grpc::proto::golem::worker::OplogEntry {
+                    entry: Some(oplog_entry::Entry::PromiseCompleted(
+                        golem_api_grpc::proto::golem::worker::PromiseCompletedParameters {
+                            timestamp: Some(params.timestamp.into()),
+                            number: params.number,
+                            value: Some(params.value.try_into()?),
+                        },
+                    )),
+                }
+            }
+            PublicOplogEntry::WebhookGate(params) => {
+                golem_api_grpc::proto::golem::worker::OplogEntry {
+                    entry: Some(oplog_entry::Entry::WebhookGate(
+                        golem_api_grpc::proto::golem::worker::WebhookGateParameters {
+                            timestamp: Some(params.timestamp.into()),
+                            number: params.number,
+                            open: params.open,
                         },
                     )),
                 }
@@ -2457,6 +2586,7 @@ impl TryFrom<PublicOplogEntry> for OplogEnrichmentEntry {
                     timestamp: p.timestamp,
                     invocation_id: p.invocation_id,
                     requester: None,
+                    removal_reason: p.removal_reason,
                 })
             }
             PublicOplogEntry::CancelPendingInvocation(_) => Err(
@@ -2560,6 +2690,46 @@ impl TryFrom<PublicOplogEntry> for OplogEnrichmentEntry {
             PublicOplogEntry::SecretStandInCreated(_) => {
                 Err("Converting a public secret stand-in to a raw mapping is not supported".into())
             }
+            PublicOplogEntry::WebhookCreated(p) => match p.creation_card_id {
+                None => Ok(OplogEntry::WebhookCreated {
+                    timestamp: p.timestamp,
+                    number: p.number,
+                    kind: p.kind,
+                    options: Box::new(p.options),
+                    creation_card: None,
+                }),
+                Some(_) => Err(
+                    "Converting a public webhook creation card to a raw card is not supported"
+                        .into(),
+                ),
+            },
+            PublicOplogEntry::PromiseCreated(p) => match p.creation_card_id {
+                None => Ok(OplogEntry::PromiseCreated {
+                    timestamp: p.timestamp,
+                    number: p.number,
+                    schema: OplogPayload::Inline(Box::new(p.schema)),
+                    creating_invocation_id: p.creating_invocation_id,
+                    creation_card: None,
+                }),
+                Some(_) => Err(
+                    "Converting a public promise creation card to a raw card is not supported"
+                        .into(),
+                ),
+            },
+            PublicOplogEntry::WebhookClosed(p) => Ok(OplogEntry::WebhookClosed {
+                timestamp: p.timestamp,
+                number: p.number,
+            }),
+            PublicOplogEntry::PromiseCompleted(p) => Ok(OplogEntry::PromiseCompleted {
+                timestamp: p.timestamp,
+                number: p.number,
+                value: OplogPayload::Inline(Box::new(p.value)),
+            }),
+            PublicOplogEntry::WebhookGate(p) => Ok(OplogEntry::WebhookGate {
+                timestamp: p.timestamp,
+                number: p.number,
+                open: p.open,
+            }),
             PublicOplogEntry::SpanClosed(p) => Ok(OplogEntry::SpanClosed {
                 timestamp: p.timestamp,
                 entity_parent_start_index: None,
@@ -2708,4 +2878,65 @@ impl TryFrom<PublicOplogEntry> for OplogEnrichmentEntry {
             }
         }.map(Self::Other)
     }
+}
+
+fn webhook_kind_to_proto(
+    kind: crate::model::webhook::WebhookKind,
+) -> golem_api_grpc::proto::golem::worker::WebhookKind {
+    use crate::model::webhook::WebhookKind as Kind;
+    use golem_api_grpc::proto::golem::worker::WebhookKind as Proto;
+    match kind {
+        Kind::OneShot => Proto::OneShot,
+        Kind::Multishot => Proto::Multishot,
+    }
+}
+
+fn webhook_kind_from_proto(kind: i32) -> Result<crate::model::webhook::WebhookKind, String> {
+    use crate::model::webhook::WebhookKind as Kind;
+    use golem_api_grpc::proto::golem::worker::WebhookKind as Proto;
+    match Proto::try_from(kind).map_err(|error| format!("Invalid webhook kind: {error}"))? {
+        Proto::OneShot => Ok(Kind::OneShot),
+        Proto::Multishot => Ok(Kind::Multishot),
+    }
+}
+
+fn public_ancestors_to_proto(
+    ancestors: Vec<crate::base_model::oplog::PublicAgentAncestors>,
+) -> Vec<golem_api_grpc::proto::golem::worker::PublicAgentAncestors> {
+    ancestors
+        .into_iter()
+        .map(
+            |agent| golem_api_grpc::proto::golem::worker::PublicAgentAncestors {
+                agent_id: Some(agent.agent_id.into()),
+                invocation_ids: agent
+                    .invocation_ids
+                    .into_iter()
+                    .map(|id| id.0.into())
+                    .collect(),
+                agent_work: agent.agent_work,
+            },
+        )
+        .collect()
+}
+
+fn public_ancestors_from_proto(
+    ancestors: Vec<golem_api_grpc::proto::golem::worker::PublicAgentAncestors>,
+) -> Result<Vec<crate::base_model::oplog::PublicAgentAncestors>, String> {
+    ancestors
+        .into_iter()
+        .map(|agent| {
+            Ok(crate::base_model::oplog::PublicAgentAncestors {
+                agent_id: agent
+                    .agent_id
+                    .ok_or("Missing agent_id in ancestors")?
+                    .try_into()?,
+                invocation_ids: agent
+                    .invocation_ids
+                    .into_iter()
+                    .map(|id| crate::base_model::InvocationId(id.into()))
+                    .collect(),
+                agent_work: agent.agent_work,
+            })
+        })
+        .collect()
 }

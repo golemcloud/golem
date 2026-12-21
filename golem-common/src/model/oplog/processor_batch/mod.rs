@@ -141,7 +141,12 @@ fn hide_from_oplog_processor(entry: &mut OplogEntry) -> Result<bool, String> {
         | OplogEntry::PeriodicSnapshotRejections { .. }
         | OplogEntry::SpanClosed { .. }
         | OplogEntry::RpcWaiterRegistered { .. }
-        | OplogEntry::RpcWaitersWoken { .. } => Ok(false),
+        | OplogEntry::RpcWaitersWoken { .. }
+        | OplogEntry::WebhookCreated { .. }
+        | OplogEntry::PromiseCreated { .. }
+        | OplogEntry::WebhookClosed { .. }
+        | OplogEntry::PromiseCompleted { .. }
+        | OplogEntry::WebhookGate { .. } => Ok(false),
     }
 }
 
@@ -189,8 +194,8 @@ fn remove_pinned_installation_parameters(activation: &mut ToolActivationSnapshot
             ]
         });
     let mut changed = false;
-    for plugins in
-        std::iter::once(&mut activation.registered_tool.provision.plugins).chain(middleware)
+    for plugins in std::iter::once(&mut activation.registered_tool.configuration.provision.plugins)
+        .chain(middleware)
     {
         for plugin in plugins
             .iter_mut()
@@ -215,7 +220,10 @@ fn remove_claims_from_invocation(
         StoredAgentInvocationPayload::AgentInitialization { caller, .. }
         | StoredAgentInvocationPayload::AgentMethod { caller, .. }
         | StoredAgentInvocationPayload::LoadSnapshot { caller, .. }
-        | StoredAgentInvocationPayload::SaveSnapshot { caller } => Ok(caller.remove_claims()),
+        | StoredAgentInvocationPayload::SaveSnapshot { caller }
+        | StoredAgentInvocationPayload::WebhookDelivery { caller, .. } => {
+            Ok(caller.remove_claims())
+        }
         // An external tool invocation stores the tool's activation, as a standalone tool's `create`
         // entry does.
         StoredAgentInvocationPayload::ExternalTool {

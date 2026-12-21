@@ -145,6 +145,12 @@ pub trait ComponentRepo: Send + Sync {
         revision_id: i64,
     ) -> RepoResult<Option<ComponentExactRevisionRecord>>;
 
+    async fn find_executable_revision(
+        &self,
+        component_id: Uuid,
+        staged_revision: i64,
+    ) -> RepoResult<Option<i64>>;
+
     async fn list_staged(
         &self,
         environment_id: Uuid,
@@ -353,6 +359,17 @@ impl<Repo: ComponentRepo> ComponentRepo for LoggedComponentRepo<Repo> {
         self.repo
             .get_by_id_and_revision(component_id, revision_id)
             .instrument(Self::span_id_and_revision(component_id, revision_id))
+            .await
+    }
+
+    async fn find_executable_revision(
+        &self,
+        component_id: Uuid,
+        staged_revision: i64,
+    ) -> RepoResult<Option<i64>> {
+        self.repo
+            .find_executable_revision(component_id, staged_revision)
+            .instrument(Self::span_id_and_revision(component_id, staged_revision))
             .await
     }
 
@@ -738,7 +755,7 @@ impl ComponentRepo for DbComponentRepo<PostgresPool> {
                                 WHERE component_id = $1
                                 UNION ALL
                                 SELECT component_id
-                                FROM deployment_registered_tools
+                                FROM tool_declaration_revisions
                                 WHERE component_id = $1
                                 LIMIT 1
                             "#})
@@ -1142,6 +1159,50 @@ impl ComponentRepo for DbComponentRepo<PostgresPool> {
             Some(revision) => Ok(Some(revision)),
             None => Ok(None),
         }
+    }
+
+    async fn find_executable_revision(
+        &self,
+        component_id: Uuid,
+        staged_revision: i64,
+    ) -> RepoResult<Option<i64>> {
+        // The earliest live revision with the staged revision's Wasm and package metadata.
+        // PostgreSQL compares the JSONB values structurally. SQLite compares the stored JSON
+        // text, which one serializer writes with a fixed field order, sorted `BTreeMap` keys and
+        // an omitted empty map, so both backends agree with typed equality.
+        let revision: Option<(i64,)> = self
+            .with_ro("find_executable_revision")
+            .fetch_optional_as(
+                sqlx::query_as(indoc! { r#"
+                    SELECT cr.revision_id
+                    FROM component_revisions staged
+                    JOIN component_revisions cr
+                        ON cr.component_id = staged.component_id
+                        AND cr.binary_hash = staged.binary_hash
+                        AND cr.revision_id <= staged.revision_id
+                    WHERE staged.component_id = $1
+                        AND staged.revision_id = $2
+                        AND NOT staged.deleted
+                        AND NOT cr.deleted
+                        AND cr.package_metadata IS NOT DISTINCT FROM staged.package_metadata
+                        AND cr.revision_id > COALESCE(
+                            (
+                                SELECT MAX(deleted_cr.revision_id)
+                                FROM component_revisions deleted_cr
+                                WHERE deleted_cr.component_id = staged.component_id
+                                    AND deleted_cr.deleted
+                            ),
+                            -1
+                        )
+                    ORDER BY cr.revision_id
+                    LIMIT 1
+                "#})
+                .bind(component_id)
+                .bind(staged_revision),
+            )
+            .await?;
+
+        Ok(revision.map(|(revision,)| revision))
     }
 
     async fn list_initial_permission_card_ids_by_account(

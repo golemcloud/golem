@@ -34,7 +34,7 @@ In a new Railway project, add a **Bucket**. Its credentials are the variables `B
 Run the [`generate-env.sh` script](/v1.6/deploy/server#environment-file) with Railway's variable references as values, so that the variables follow the bucket:
 
 ```shell filename="Terminal" copy
-curl -fsSLO https://raw.githubusercontent.com/golemcloud/golem/main/docker-examples/single-node/generate-env.sh
+curl -fsSLO https://raw.githubusercontent.com/golemcloud/golem/v1.6.5/docker-examples/single-node/generate-env.sh
 chmod +x generate-env.sh
 umask 077
 GOLEM_S3_BUCKET='${{Bucket.BUCKET}}' \
@@ -67,7 +67,7 @@ In the service's networking settings, generate a Railway-provided domain or add 
 
 ### Deploy an application
 
-Connect the service to the Docker image `golemservices/golem:v1.6.0`. This starts the deployment. Wait for `/healthcheck` on your management domain to return 200, then deploy an application with the admin token. See [Connect the CLI](/v1.6/deploy/server#connect-the-cli).
+Connect the service to the Docker image `golemservices/golem:v1.6.5`. This starts the deployment. Wait for `/healthcheck` on your management domain to return 200, then deploy an application with the admin token. See [Connect the CLI](/v1.6/deploy/server#connect-the-cli).
 
 </Steps>
 
@@ -80,7 +80,7 @@ To restore after the loss of the volume, remove the active deployment and wait u
 </Callout>
 
 <Callout type="warning">
-  Litestream is off by default; turn it on from the first start of a new volume. This guide turns it on because the platform's volumes belong to one host and a daily backup can lose up to a day of state; with a reliable persistent volume, it is not needed. Litestream is backup and restore for one server, not high availability. Exactly one container may write to a replica URL: two containers on the same replica corrupt it. Replication is asynchronous, about once a second, so losing the volume can lose the newest oplog writes, and agents then replay from an earlier point and may run side effects again. Litestream replicates only the SQLite databases, so the blobs must be in S3. It does not replicate the cache of the built-in plugins and tools either, so a restore onto a new volume downloads them again and needs HTTPS connections to GitHub. At startup, the image restores only the databases that are missing from the volume, so a restart with its data restores nothing. For production durability, use the managed Postgres mode. See [Litestream limits](/v1.6/deploy/server#litestream-limits).
+  Litestream is off by default; turn it on from the first start of a new volume. This guide turns it on because the platform's volumes belong to one host and a daily backup can lose up to a day of state; with a reliable persistent volume, it is not needed. Litestream is backup and restore for one server, not high availability. Exactly one container may write to a replica URL: two containers on the same replica corrupt it. Replication is asynchronous, about once a second, so losing the volume can lose the newest oplog writes, and actors then replay from an earlier point and may run side effects again. Litestream replicates only the SQLite databases, so the blobs must be in S3. It does not replicate the cache of the built-in plugins and tools either, so a restore onto a new volume downloads them again and needs HTTPS connections to GitHub. At startup, the image restores only the databases that are missing from the volume, so a restart with its data restores nothing. For production durability, use the managed Postgres mode. See [Litestream limits](/v1.6/deploy/server#litestream-limits).
 </Callout>
 
 ## Managed Postgres
@@ -107,20 +107,20 @@ EOF
 
 Set the management host to your generated domain, and configure `PORT=9881` and `RAILWAY_RUN_UID=0` as in the single-node steps. Leave out the Litestream variables: the state is in Postgres. The script configures all six stores, including the gateway session store, so no Redis service is needed. Changing these variables on a SQLite deployment does not copy its state to Postgres.
 
-**Keep the volume at `/var/lib/golem`**: it makes Railway stop the old deployment before it starts the new one. The volume holds caches, not the authoritative state. If it is lost, stop the Golem deployment, replace the volume without an intermediate deployment, and redeploy with the same Postgres, bucket and secrets. The server downloads the built-in artifacts again and recovers the application and agent state from Postgres and the bucket. Do not replace or delete the Postgres volume during this procedure.
+**Keep the volume at `/var/lib/golem`**: it makes Railway stop the old deployment before it starts the new one. The volume holds caches, not the authoritative state. If it is lost, stop the Golem deployment, replace the volume without an intermediate deployment, and redeploy with the same Postgres, bucket and secrets. The server downloads the built-in artifacts again and recovers the application and actor state from Postgres and the bucket. Do not replace or delete the Postgres volume during this procedure.
 
 For backups of the database, see Railway's [point-in-time recovery](https://docs.railway.com/volumes/point-in-time-recovery). A server or database restart is not a backup restore test.
 
 ### Test a Postgres backup restore
 
 1. Enable point-in-time recovery in the Postgres service's **Backups** tab. Railway creates a separate archive bucket and redeploys Postgres. Wait for the first base backup to finish. The restore window starts with that backup, not when the database was created.
-2. Create known agent state and record a UTC recovery time. After that time, change the state again. Keep both expected states so that the test can distinguish recovery to the selected time from recovery to the latest state.
+2. Create known actor state and record a UTC recovery time. After that time, change the state again. Keep both expected states so that the test can distinguish recovery to the selected time from recovery to the latest state.
 3. Restore to the selected time in the Backups tab. Railway creates a separate Postgres service and volume; it does not replace the source database. Wait for the restored database to finish recovery and accept connections.
 4. Stop the Golem deployment and verify that it has stopped. Prevent automatic deployments while changing its variables. Point **all six stores** at the restored Postgres service, including the shard-manager, indexed and gateway session stores. Update their host, port, database, user and password references together. Keep the Golem volume, blob bucket and secrets unchanged; do not generate new secrets for this test.
-5. Redeploy Golem and wait for its management health check. Read the agent state and compare it with the state at the recovery time. Verify that the later changes are absent, and make a new invocation that writes state. Restart the restored database and Golem, and verify that this new write is still present.
+5. Redeploy Golem and wait for its management health check. Read the actor state and compare it with the state at the recovery time. Verify that the later changes are absent, and make a new invocation that writes state. Restart the restored database and Golem, and verify that this new write is still present.
 6. For a test, stop Golem again, restore all six stores' original database references, and redeploy. Verify the source state before deleting the temporary database and its volume. For a real cutover, keep the restored database and enable PITR on it: Railway restores a database without archiving enabled.
 
-Restore the stores together so that the shard-manager epochs and indexed-storage fencing records come from the same point in time. Do not clear fencing records to make an agent writable; see [storage recovery precautions](/v1.6/operate/shard-manager#restore-shard-manager-state-carefully). Keep the blobs required by the restored database. Database recovery does not undo external side effects.
+Restore the stores together so that the shard-manager epochs and indexed-storage fencing records come from the same point in time. Do not clear fencing records to make an actor writable; see [storage recovery precautions](/v1.6/operate/shard-manager#restore-shard-manager-state-carefully). Keep the blobs required by the restored database. Database recovery does not undo external side effects.
 
 ## Fixed cluster
 

@@ -29,6 +29,7 @@ pub fn denied_rpc_request(
         method_name,
         input: SchemaValue::Tuple { elements: vec![] },
         logical_streaming_origin: None,
+        ancestors: Default::default(),
         remote_agent_type: None,
         remote_agent_parameters: None,
         scope_card: None,

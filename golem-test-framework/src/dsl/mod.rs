@@ -42,7 +42,8 @@ use golem_common::model::card::owner::{EmptyOwnerPattern, PolymorphicEmptyOwnerP
 use golem_common::model::card::recipient::RecipientPattern;
 use golem_common::model::card::{
     NetworkResourcePattern, PolymorphicClassPermissionPattern, PolymorphicPermissionPattern,
-    ResourcePattern, parse_polymorphic_permission,
+    ResourcePattern, ToolPermissionMonomorphizationContext, default_tool_initial_permission_grants,
+    parse_polymorphic_permission,
 };
 use golem_common::model::component::{
     AgentFilePermissions, AgentTypeInitialPermissions, AgentTypeProvisionConfigCreation,
@@ -169,20 +170,28 @@ impl DeploymentBuilder {
         self
     }
 
-    /// Deploys the granted release as `request` describes. The hash input comes from the grant's
-    /// release and owner and from the request's provision and agent bindings. Panics when the
-    /// request has an environment binding or component bindings: the builder supports only agent
-    /// bindings.
+    /// Deploys the selected granted release with one shared declaration configuration and caller
+    /// reachability. Panics if the request selects a different release than the supplied grant.
     pub fn remote_tool(
         mut self,
         grant: &EnvironmentToolGrantWithDetails,
         request: RemoteToolDeployment,
     ) -> Self {
+        use golem_common::model::tool_release::ToolReleaseReference;
+        let selects_grant = match &request.release {
+            ToolReleaseReference::ById(reference) => reference.release_id == grant.release.id,
+            ToolReleaseReference::ByCoordinates(reference) => {
+                reference.account == grant.release_owner.email
+                    && reference.name == grant.release.name
+                    && reference.version == grant.release.version
+            }
+        };
         assert!(
-            request.environment_binding.is_none() && request.component_bindings.is_empty(),
-            "DeploymentBuilder::remote_tool supports only agent bindings"
+            selects_grant,
+            "Remote tool declaration must select the supplied granted release"
         );
         let hash_input = diff::RemoteToolDeployment {
+            tool: grant.release.name.clone(),
             release_id: grant.release.id,
             version: grant.release.version.clone(),
             source_digest: grant.release.source_digest,
@@ -190,28 +199,11 @@ impl DeploymentBuilder {
             owner_account_email: grant.release_owner.email.clone(),
             metadata_version: grant.release.metadata_version.clone(),
             metadata_digest: grant.release.metadata_digest,
-            provision: (&request.provision).into(),
-            component_bindings: BTreeMap::new(),
-            bindings: request
-                .agent_bindings
-                .iter()
-                .filter_map(|(agent, binding)| {
-                    diff::effective_tool_binding(None, Some(binding))
-                        .map(|(effective, _)| (agent.clone(), effective))
-                })
-                .collect(),
-            environment_middleware_binding: None,
-            component_middleware_bindings: BTreeMap::new(),
-            agent_middleware_bindings: request
-                .agent_bindings
-                .iter()
-                .map(|(agent, binding)| {
-                    (
-                        agent.clone(),
-                        diff::ToolMiddlewareBindingInput::from(binding),
-                    )
-                })
-                .collect(),
+            provision: (&request.configuration.provision).into(),
+            initial_permissions: request.configuration.initial_permissions.clone(),
+            binding: request.configuration.binding.clone(),
+            components: request.components.clone(),
+            agents: request.agents.clone(),
         };
         self.hash_input
             .remote_tools
@@ -331,6 +323,27 @@ pub fn default_test_agent_initial_permissions(
     recipient: RecipientPattern,
 ) -> AgentTypeInitialPermissions {
     let mut permissions = default_agent_initial_permissions_without_card_grants(recipient.clone());
+    add_loopback_network_permissions(&mut permissions, recipient);
+    permissions
+}
+
+pub(crate) fn default_test_tool_initial_permissions(
+    context: &ToolPermissionMonomorphizationContext,
+) -> AgentTypeInitialPermissions {
+    let grants = default_tool_initial_permission_grants(context)
+        .into_iter()
+        .filter(|grant| !matches!(grant, PolymorphicPermissionPattern::Card(_)))
+        .collect();
+    let mut permissions =
+        AgentTypeInitialPermissions::from_patterns(grants, Vec::new(), Vec::new(), Vec::new());
+    add_loopback_network_permissions(&mut permissions, context.recipient());
+    permissions
+}
+
+fn add_loopback_network_permissions(
+    permissions: &mut AgentTypeInitialPermissions,
+    recipient: RecipientPattern,
+) {
     for loopback in ["127.0.0.1", "[::1]"] {
         permissions
             .lower_bound
@@ -345,7 +358,6 @@ pub fn default_test_agent_initial_permissions(
                 },
             ));
     }
-    permissions
 }
 
 pub(crate) fn default_agent_type_provision_config_creation_for_account(
@@ -1631,7 +1643,8 @@ impl<'a, Dsl: TestDsl + ?Sized> StoreComponentBuilder<'a, Dsl> {
         Ok(self)
     }
 
-    /// Makes a discovered tool available to one agent type with the default binding parameters.
+    /// Makes a discovered tool declaration available to one agent type with its shared default
+    /// binding parameters.
     pub fn with_tool_agent_binding(
         mut self,
         tool_name: &str,
@@ -2035,7 +2048,9 @@ pub fn worker_error_message(error: &WorkerExecutorError) -> String {
         } => format!("Agent {agent_id} has another key than the requested {requested_key}"),
         WorkerExecutorError::ShardingNotReady => "Sharing not ready".to_string(),
         error @ (WorkerExecutorError::InvocationCancelled
-        | WorkerExecutorError::CannotCancelRunningInvocation) => error.to_string(),
+        | WorkerExecutorError::CannotCancelRunningInvocation
+        | WorkerExecutorError::PendingBoundFull { .. }
+        | WorkerExecutorError::ReentrantCall { .. }) => error.to_string(),
         WorkerExecutorError::FileSystemError { reason, .. } => {
             format!("File system error: {}", reason)
         }

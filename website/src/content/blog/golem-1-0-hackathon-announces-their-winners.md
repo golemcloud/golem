@@ -1,5 +1,6 @@
 ---
 title: "Golem 1.0 Hackathon Announces Their Winners"
+description: "Meet the winners of the August 2024 Golem 1.0 Hackathon and explore what they built during the event."
 date: "2024-08-31"
 author: "Golem Cloud"
 tags: ["Announcements"]

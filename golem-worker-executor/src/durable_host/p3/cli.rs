@@ -373,8 +373,7 @@ async fn emit_stdio_event_access<Ctx: WorkerCtx, U: 'static>(
         (
             event,
             ctx.owner_component_metadata()
-                .metadata
-                .has_oplog_processor(),
+                .is_some_and(|component| component.metadata.has_oplog_processor()),
             ctx.owned_agent_id.clone(),
             ctx.public_state.clone(),
             ctx.state.replay_state.clone(),

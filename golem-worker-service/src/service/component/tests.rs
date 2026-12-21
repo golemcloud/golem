@@ -35,16 +35,22 @@ pub(crate) fn tool_deployment_state(
 ) -> golem_common::model::tool::ToolDeploymentState {
     use golem_common::model::deployment::DeploymentRevision;
     use golem_common::model::tool::{
-        CompiledToolBinding, RegisteredTool, SecretKeyScope, ToolDeploymentState, ToolName,
-        ToolProvisionConfig, ToolRegistration, ToolSource,
+        RegisteredTool, ToolDeploymentState, ToolName, ToolProvisionConfig, ToolRegistration,
+        ToolSource,
     };
     let tool_name = ToolName::try_from(tool_name).unwrap();
     let registration = ToolRegistration {
+        name: tool_name.clone(),
         deployment_revision: DeploymentRevision::INITIAL,
+        shell: false,
         release_id: None,
         definition: definition.clone(),
-        provision: ToolProvisionConfig::default(),
-        component_bindings: std::collections::BTreeMap::new(),
+        configuration: golem_common::model::tool::ToolDeclarationConfig {
+            tools: Default::default(),
+            provision: ToolProvisionConfig::default(),
+            binding: Default::default(),
+            initial_permissions: Default::default(),
+        },
         source: ToolSource::Component {
             component_id: component.id,
             component_revision: component.revision,
@@ -54,41 +60,18 @@ pub(crate) fn tool_deployment_state(
         owner_account_email: component.account_email.clone(),
         metadata_version: "0.1.0".into(),
         metadata_digest: Default::default(),
+        initial_card: None,
     };
     let tool_bindings = owners
         .into_iter()
-        .map(|owner| {
-            let binding = CompiledToolBinding {
-                deployment_revision: DeploymentRevision::INITIAL,
-                release_id: None,
-                owner: owner.clone(),
-                tool_name: tool_name.clone(),
-                version: definition.version.clone(),
-                metadata_version: registration.metadata_version.clone(),
-                metadata_digest: Default::default(),
-                account_id: component.account_id,
-                account_email: component.account_email.clone(),
-                parameters: golem_common::base_model::json::NormalizedJsonValue::new(
-                    serde_json::json!({}),
-                ),
-                config_keys_readable: Default::default(),
-                secret_keys_readable: SecretKeyScope::All,
-                secret_keys_revealable: SecretKeyScope::All,
-                filesystem_access: Default::default(),
-                source: registration.source.clone(),
-                shell: false,
-            };
-            (
-                owner,
-                std::collections::BTreeMap::from([(tool_name.clone(), binding)]),
-            )
-        })
+        .map(|owner| (owner, std::collections::BTreeSet::from([tool_name.clone()])))
         .collect();
     ToolDeploymentState {
         deployment_revision: DeploymentRevision::INITIAL,
         registered_tools: std::collections::BTreeMap::from([(
-            tool_name,
+            tool_name.clone(),
             RegisteredTool {
+                declaration_revision: golem_common::model::tool::ToolDeclarationRevision::INITIAL,
                 type_id: golem_common::model::type_id::TypeId::try_from(1_u32).unwrap(),
                 registration,
             },
@@ -96,7 +79,15 @@ pub(crate) fn tool_deployment_state(
         tool_bindings,
         mcp_imports: Vec::new(),
         registered_tool_middlewares: std::collections::BTreeMap::new(),
-        tool_middleware_chains: std::collections::BTreeMap::new(),
+        tool_declaration_middleware_chains: std::collections::BTreeMap::from([(
+            tool_name.clone(),
+            golem_common::model::tool_middleware::CompiledToolDeclarationMiddlewareChain {
+                deployment_revision: DeploymentRevision::INITIAL,
+                tool_name,
+                effective_definition: definition,
+                occurrences: vec![],
+            },
+        )]),
         tool_middleware_configuration: Default::default(),
     }
 }
@@ -215,6 +206,17 @@ pub(crate) fn component() -> Component {
 
 #[async_trait]
 impl RegistryService for TestRegistry {
+    async fn get_environment_owner(
+        &self,
+        environment_id: EnvironmentId,
+    ) -> Result<golem_common::model::environment::EnvironmentIdentity, RegistryServiceError> {
+        self.revisions
+            .iter()
+            .find(|component| component.environment_id == environment_id)
+            .map(golem_common::model::environment::EnvironmentIdentity::from)
+            .ok_or_else(|| RegistryServiceError::NotFound("environment".into()))
+    }
+
     async fn resolve_tool_type_id(
         &self,
         _: EnvironmentId,
@@ -463,7 +465,12 @@ impl RegistryService for TestRegistry {
         &self,
         _: EnvironmentId,
     ) -> Result<EnvironmentState, RegistryServiceError> {
-        unimplemented!()
+        Ok(EnvironmentState {
+            agent_deployment_details: HashMap::new(),
+            agent_secrets: HashMap::new(),
+            retry_policies: vec![],
+            tool_deployment: self.deployed_tools.lock().unwrap().clone(),
+        })
     }
     async fn get_resource_definition_by_id(
         &self,

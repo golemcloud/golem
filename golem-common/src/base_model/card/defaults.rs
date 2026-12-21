@@ -26,12 +26,35 @@ use super::{
     SecretResourcePattern, ToolResourcePattern,
 };
 
+pub fn default_tool_initial_permission_grants(
+    context: &super::ToolPermissionMonomorphizationContext,
+) -> Vec<PolymorphicPermissionPattern> {
+    let mut grants = default_agent_initial_permission_grants(context.recipient());
+    grants.retain(|grant| {
+        !matches!(
+            grant,
+            PolymorphicPermissionPattern::Env(_)
+                | PolymorphicPermissionPattern::Oplog(_)
+                | PolymorphicPermissionPattern::Config(_)
+                | PolymorphicPermissionPattern::Component(_)
+        )
+    });
+    for grant in &mut grants {
+        if let PolymorphicPermissionPattern::Filesystem(pattern) = grant {
+            pattern.owner = super::owner::PolymorphicFilesystemOwnerPattern::Tool(
+                PolymorphicToolOwnerPattern::Concrete(context.owner_pattern()),
+            );
+        }
+    }
+    grants
+}
+
 pub fn default_agent_initial_permission_grants(
     recipient: RecipientPattern,
 ) -> Vec<PolymorphicPermissionPattern> {
     vec![
         PolymorphicPermissionPattern::Filesystem(PolymorphicClassPermissionPattern {
-            owner: PolymorphicAgentOwnerPattern::Agent,
+            owner: PolymorphicAgentOwnerPattern::Agent.into(),
             recipient: recipient.clone(),
             verb: None,
             resource: FilesystemResourcePattern::any(),

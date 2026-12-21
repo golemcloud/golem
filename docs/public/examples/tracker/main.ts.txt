@@ -1,0 +1,91 @@
+import { readFileSync } from 'node:fs';
+import { defineActor, defineHttpRouter, method } from '@golemcloud/golem-ts-sdk';
+import { z } from 'zod';
+
+const Household = defineActor({
+  name: 'Household',
+  id: { name: z.string() },
+  methods: {
+    importStatement: method({ input: { month: z.string() }, returns: z.void() }),
+    summary: method({ input: {}, returns: z.string() }),
+    upload: method({ input: {}, returns: z.string() }),
+    report: method({ input: {}, returns: z.string() }),
+  },
+});
+
+export const household = Household.implement({
+  init: () => ({ rows: new Map<string, number[]>() }),
+  methods: {
+    importStatement({ month }) {
+      if (this.rows.has(month)) return;
+      const csv = readFileSync('/statements/sample.csv', 'utf8');
+      for (const line of csv.trim().split('\n')) {
+        const [label, ...values] = line.split(',');
+        if (label === month) this.rows.set(month, values.map(Number));
+      }
+    },
+    summary() {
+      const october = this.rows.get('October');
+      const total = october?.reduce((sum, amount) => sum + amount, 0) ?? 0;
+      return JSON.stringify({ months: [...this.rows.keys()], october, total });
+    },
+    async upload() {
+      try {
+        const response = await fetch('http://127.0.0.1:8181/upload', {
+          method: 'POST', body: 'synthetic data',
+        });
+        return response.status.toString();
+      } catch (error) {
+        return String(error);
+      }
+    },
+    async report() {
+      try {
+        const rate = await (await fetch('http://127.0.0.1:8182/rate')).text();
+        console.log('Rate recorded', rate);
+        await new Promise(resolve => setTimeout(resolve, 30000));
+        return rate;
+      } catch (error) {
+        return String(error);
+      }
+    },
+  },
+});
+
+const html = `<!doctype html><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1"><title>Spending tracker</title>
+<style>body{font:18px system-ui;margin:8vh auto;max-width:36rem;padding:1rem}
+button{padding:.6rem;margin:.2rem}strong{font-size:2rem}</style>
+<h1>Household spending</h1>
+<p>Import a sample statement</p>
+<button>August</button><button>September</button><button>October</button>
+<p id="history"></p><h2>October</h2><p id="items"></p><strong id="total"></strong>
+<script>
+async function refresh(month) {
+  if (month) {
+    const result = await fetch('/', { method: 'POST', body: month });
+    if (!result.ok) throw new Error('Import failed');
+  }
+  const data = await (await fetch('/summary')).json();
+  document.querySelector('#history').textContent = 'Imported: ' + data.months.join(', ');
+  document.querySelector('#items').textContent = (data.october || []).map((amount, i) =>
+    ['Groceries','Travel','Home','Other'][i] + ' $' + amount).join(' · ');
+  document.querySelector('#total').textContent = '$' + data.total;
+}
+for (const button of document.querySelectorAll('button')) {
+  button.onclick = () => refresh(button.textContent).catch(alert);
+}
+refresh().catch(alert);
+</script>`;
+
+export const dashboard = defineHttpRouter('Dashboard').mount('/').implement(async request => {
+  const account = Household.client.get({ name: 'demo' });
+  if (request.method === 'POST') {
+    await account.importStatement({ month: await request.text() });
+    return new Response(null, { status: 204 });
+  }
+  if (new URL(request.url).pathname === '/summary') {
+    return new Response(await account.summary(), { headers: { 'content-type': 'application/json' } });
+  }
+  return new Response(html, { headers: { 'content-type': 'text/html; charset=utf-8' } });
+});

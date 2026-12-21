@@ -111,6 +111,14 @@ impl WorkerService for RecordingWorkerService {
         Ok(status_value)
     }
 
+    async fn read_cached_status(
+        &self,
+        _owned_agent_id: &OwnedAgentId,
+        _fingerprint: AgentFingerprint,
+        _agent_mode: AgentMode,
+    ) -> Result<Option<AgentStatusRecord>, WorkerExecutorError> {
+        Ok(None)
+    }
     async fn read_status_checkpoint(
         &self,
         _owned_agent_id: &OwnedAgentId,
@@ -140,6 +148,14 @@ impl WorkerService for RecordingWorkerService {
         _owned_agent_id: &OwnedAgentId,
         _fingerprint: AgentFingerprint,
         _status_value: &AgentStatusRecord,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+
+    async fn track_for_assignment_recovery(
+        &self,
+        _owned_agent_id: &OwnedAgentId,
+        _fingerprint: AgentFingerprint,
     ) -> Result<(), String> {
         Ok(())
     }

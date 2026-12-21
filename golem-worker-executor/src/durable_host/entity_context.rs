@@ -14,6 +14,7 @@
 
 use super::*;
 use crate::workerctx::EntityCallIdentity;
+use golem_common::base_model::InvocationAncestors;
 use golem_common::model::caller::{Caller, Principal};
 
 impl PrimaryInvocationBody {
@@ -156,7 +157,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
 
     /// Installs the caller of the export call the invocation loop runs, and keeps it for the tasks
     /// of the invocation that outlive it (see [`outgoing_caller::InvocationCallers`]). Removing it
-    /// also removes the tool that a running middleware layer wraps.
+    /// also removes the tool that a running middleware layer wraps and the call-tree ancestry.
     pub(crate) fn set_invocation_caller(&mut self, caller: Option<Caller>) {
         if let Some(caller) = &caller {
             let state = &mut self.state;
@@ -171,11 +172,13 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                 });
             }
         }
-        let state = self.state.loop_invocation_state_mut();
-        if caller.is_none() {
-            state.middleware_wrapped_tool = None;
-        }
-        state.caller = caller;
+        self.state.loop_invocation_state_mut().set_caller(caller);
+    }
+
+    /// Installs the call-tree ancestry of the running export call. It goes with the caller:
+    /// clearing the caller clears it, so agent-level work never inherits an invocation's map.
+    pub(crate) fn set_invocation_ancestors(&mut self, ancestors: InvocationAncestors) {
+        self.state.loop_invocation_state_mut().ancestors = ancestors;
     }
 
     /// Removes the caller of the invocation `key` when the loop ends its call, together with the
@@ -184,8 +187,20 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
     /// its caller.
     pub(crate) fn clear_invocation_caller(&mut self, key: attribution::InvocationKey) {
         if let Some(state) = self.state.invocations.own_mut(Some(key)) {
-            state.caller = None;
-            state.middleware_wrapped_tool = None;
+            state.set_caller(None);
+        }
+    }
+
+    /// The ancestry that an outgoing call of the invocation this host call is attributed to
+    /// carries to its target. A tool body's call carries what its owner invocation's calls
+    /// carry: the owner invocation's ancestry with the owner and that invocation added.
+    pub(crate) fn outgoing_ancestors(&self) -> InvocationAncestors {
+        match &self.entity_invocation_scope {
+            Some(scope) => scope.outgoing_ancestors().clone(),
+            None => self
+                .state
+                .invocation_state()
+                .outgoing_ancestors(*self.agent_id()),
         }
     }
 

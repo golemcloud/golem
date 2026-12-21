@@ -78,7 +78,7 @@ impl<Ctx: WorkerCtx> InvocationLoop<Ctx> {
                     self.stop_startup_retired().await;
                     return StartupStep::Stop;
                 }
-                if ts < *self.parent.last_resume_request.lock().await {
+                if self.parent.resumed_since(ts).await {
                     debug!(
                         "Suspend during instantiation ignored because there was a resume request since it"
                     );
@@ -94,6 +94,7 @@ impl<Ctx: WorkerCtx> InvocationLoop<Ctx> {
                         ),
                     )
                     .await;
+                    self.restart_if_resumed_since(ts).await;
                     StartupStep::Stop
                 }
             }

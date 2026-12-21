@@ -16,9 +16,13 @@
 //! stays, and the calling agent or tool is the immediate caller. The built-in shell never
 //! appears as a caller.
 
+use super::external_tool_stdio::{
+    ExternalToolSession, StdinClose, start_external_tool_command, stdin_close_request,
+    stdout_of_a_successful_run,
+};
 use super::support::{
     CALLER_AGENT_TYPE, RESTART_CALL_TIMEOUT, RustMiddleware, StreamEvidence, extracted_metadata,
-    merge_deployment, set_filesystem_access,
+    merge_deployment, reach_awaiting_promise, set_filesystem_access,
 };
 use super::*;
 use async_trait::async_trait;
@@ -39,7 +43,7 @@ use golem_common::model::oplog::{
 use golem_common::model::{AgentId, AgentInvocation, OwnedInvocationId};
 use golem_common::schema::NamedFieldType;
 use golem_service_base::model::auth::AuthCtx;
-use golem_test_framework::dsl::{AgentResult, poll_until};
+use golem_test_framework::dsl::{AgentResult, GATE_TIMEOUT, WorkerLogEventStream, poll_until};
 use golem_test_framework::oplog::OplogView;
 use golem_worker_executor::services::rpc::{Rpc, RpcDemand, RpcError};
 use golem_worker_executor::worker::target::ResolvedTarget;
@@ -357,11 +361,12 @@ impl Rpc for HoldReportAnswerRpc {
         &self,
         invocation_id: &OwnedInvocationId,
         caller: &Caller,
+        ancestors: &golem_common::base_model::InvocationAncestors,
         operation: InvocationHandleOperation,
         auth: &AuthCtx,
     ) -> Result<InvocationHandleSuccess, WorkerExecutorError> {
         self.inner
-            .invocation_handle(invocation_id, caller, operation, auth)
+            .invocation_handle(invocation_id, caller, ancestors, operation, auth)
             .await
     }
 
@@ -397,6 +402,7 @@ impl Rpc for HoldReportAnswerRpc {
         self_env: &[(String, String)],
         self_stack: InvocationContextStack,
         caller: &Caller,
+        ancestors: &golem_common::base_model::InvocationAncestors,
         config: Vec<AgentConfigEntryDto>,
         auth_ctx: &AuthCtx,
         idempotency_key: IdempotencyKey,
@@ -410,6 +416,7 @@ impl Rpc for HoldReportAnswerRpc {
                 self_env,
                 self_stack,
                 caller,
+                ancestors,
                 config,
                 auth_ctx,
                 idempotency_key,
@@ -427,6 +434,7 @@ impl Rpc for HoldReportAnswerRpc {
         self_env: &[(String, String)],
         self_stack: InvocationContextStack,
         caller: &Caller,
+        ancestors: &golem_common::base_model::InvocationAncestors,
         config: Vec<AgentConfigEntryDto>,
         auth_ctx: &AuthCtx,
         idempotency_key: Option<IdempotencyKey>,
@@ -442,6 +450,7 @@ impl Rpc for HoldReportAnswerRpc {
                 self_env,
                 self_stack,
                 caller,
+                ancestors,
                 config,
                 auth_ctx,
                 idempotency_key,
@@ -463,6 +472,7 @@ impl Rpc for HoldReportAnswerRpc {
         self_env: &[(String, String)],
         self_stack: InvocationContextStack,
         caller: &Caller,
+        ancestors: &golem_common::base_model::InvocationAncestors,
         config: Vec<AgentConfigEntryDto>,
         auth_ctx: &AuthCtx,
         scope_card: Option<ScopeCard>,
@@ -486,6 +496,7 @@ impl Rpc for HoldReportAnswerRpc {
                 self_env,
                 self_stack,
                 caller,
+                ancestors,
                 config,
                 auth_ctx,
                 scope_card,
@@ -511,6 +522,7 @@ impl Rpc for HoldReportAnswerRpc {
         self_env: &[(String, String)],
         self_stack: InvocationContextStack,
         caller: &Caller,
+        ancestors: &golem_common::base_model::InvocationAncestors,
         config: Vec<AgentConfigEntryDto>,
         auth_ctx: &AuthCtx,
     ) -> Result<(), RpcError> {
@@ -527,6 +539,7 @@ impl Rpc for HoldReportAnswerRpc {
                 self_env,
                 self_stack,
                 caller,
+                ancestors,
                 config,
                 auth_ctx,
             )
@@ -769,6 +782,84 @@ async fn a_command_of_an_agents_shell_is_a_call_of_the_agent(
     Ok(())
 }
 
+/// What one `bash run` call wrote to each stream, and its exit code.
+#[derive(Debug, FromSchema)]
+struct BashOutput {
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    exit_code: u8,
+}
+
+/// Agent A runs `bash`, and `bash` runs tool T, which writes a first piece to stdout and to
+/// stderr and then waits at a gate: A has both pieces while T waits. Once the gate opens, A has
+/// every byte of both streams, unchanged, and the status of T.
+#[test]
+#[timeout("3m")]
+async fn a_command_of_an_agents_shell_streams_its_output_to_the_agent_as_it_writes_it(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("tool_streaming_rust_provider")] streaming: &PrecompiledComponent,
+    #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
+    #[tagged_as("bash")] bash: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    // The pieces that the `live-gate` mode of T writes before its gate: no newline, one ends
+    // inside a colour escape, and the other in a byte that is not UTF-8.
+    const FIRST_STDOUT: &[u8] = b"\x1b[3";
+    const FIRST_STDERR: &[u8] = b"warn \xff";
+
+    let harness = ChainHarness::start(last_unique_id, deps, streaming, caller, bash).await?;
+    let mut checkpoints = PromiseCheckpointServer::start().await?;
+    let agent_id = agent_key!(CALLER_AGENT_TYPE, "live-shell");
+    let worker = harness
+        .executor
+        .start_agent_with(
+            &harness.caller_component.id,
+            agent_id.clone(),
+            checkpoints.agent_env("PROVIDER"),
+            Vec::new(),
+        )
+        .await?;
+    let mut output = harness
+        .executor
+        .make_worker_log_event_stream(&worker)
+        .await?;
+    let call = harness.executor.spawn_invoke_and_await(
+        &harness.caller_component,
+        &agent_id,
+        "run_bash_live",
+        data_value!("streaming dual-reconstruct live-gate"),
+    );
+
+    let gate = reach_awaiting_promise(
+        &mut checkpoints,
+        &harness.executor,
+        &worker.agent_id,
+        "bash-live-first",
+    )
+    .await?;
+    // A logs what has arrived after each chunk. The gate stays closed until A has both pieces,
+    // so output held back until T ends never shows this line.
+    output
+        .wait_for_stdout(
+            &format!("bash so far: stdout={FIRST_STDOUT:?} stderr={FIRST_STDERR:?}\n"),
+            GATE_TIMEOUT,
+        )
+        .await?;
+    harness
+        .executor
+        .complete_promise_at(&worker, gate.oplog_index)
+        .await?;
+
+    let ran: BashOutput = call.await??.into_typed()?;
+    assert_eq!(ran.stdout, b"\x1b[31mred\x1b[0m \xfe\n");
+    // The stderr of T comes first, then what bash writes about the call: the error's name and
+    // its payload as JSON, where a `u64` is a string.
+    assert_eq!(ran.stderr, b"warn \xff\ntool error: declared: \"0\"\n");
+    assert_eq!(ran.exit_code, 7, "the status of the error that T declares");
+    Ok(())
+}
+
 /// Tool T runs `bash`, and `bash` runs tool T again: the inner T sees the outer T as the
 /// immediate caller, not the agent that hosts both.
 #[test]
@@ -807,7 +898,8 @@ async fn a_command_of_a_shell_started_on_an_agent_is_a_call_of_the_agent(
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let harness = ChainHarness::start(last_unique_id, deps, streaming, caller, bash).await?;
-    let user = callers::account(AccountId::new());
+    // The live session calls as the account of the test context.
+    let user = callers::account(harness.context.account_id);
     let a = harness
         .executor
         .start_agent(
@@ -815,7 +907,6 @@ async fn a_command_of_a_shell_started_on_an_agent_is_a_call_of_the_agent(
             agent_key!(CALLER_AGENT_TYPE, "ssh-a"),
         )
         .await?;
-    let fingerprint = harness.executor.get_worker_metadata(&a).await?.fingerprint;
     let input = TypedSchemaValue::new(
         SchemaGraph::anonymous(SchemaType::record(
             // The canonical input of `bash run`: the positional script, then the options.
@@ -840,44 +931,30 @@ async fn a_command_of_a_shell_started_on_an_agent_is_a_call_of_the_agent(
             ],
         },
     );
-    let output = harness
-        .executor
-        .invoke_external_tool(
-            &a.agent_id,
-            fingerprint,
-            IdempotencyKey::fresh(),
-            ToolName::try_from("bash").unwrap(),
-            vec!["run".to_string()],
-            input,
-            InvocationContextStack::fresh(),
-            user.clone(),
-            None,
-        )
+    // `bash run` streams its stdout and stderr, so the call attaches both, as `golem ssh` does.
+    let ExternalToolSession {
+        sender,
+        mut responses,
+        accepted,
+    } = start_external_tool_command(
+        &harness.executor,
+        &harness.context,
+        &a.agent_id,
+        "bash",
+        "run",
+        input,
+        true,
+    )
+    .await?;
+    sender
+        .send(stdin_close_request(&accepted, StdinClose::End))
         .await?;
-    let AgentInvocationResult::ExternalTool { result } = output.result else {
-        anyhow::bail!("expected an external tool result, got {output:?}");
-    };
-    let result = result
-        .map_err(|error| anyhow::anyhow!("bash failed: {error:?}"))?
-        .result
-        .expect("bash returns its output");
-    let SchemaValue::Record { fields } = result.into_parts().1 else {
-        anyhow::bail!("bash returns a record");
-    };
-    let [
-        SchemaValue::String(stdout),
-        SchemaValue::String(stderr),
-        SchemaValue::U8(0),
-        _,
-    ] = fields.as_slice()
-    else {
-        anyhow::bail!("bash failed: {fields:?}");
-    };
-    assert!(stderr.is_empty(), "{stderr}");
+    // Both output streams arrive here; a clean run writes nothing to stderr.
+    let output = stdout_of_a_successful_run(&mut responses, "the bash run").await?;
     let a_principal = harness.agent_principal(&a).await?;
     assert_eq!(
-        stdout,
-        &callers::caller_text(&with_immediate(&user, a_principal))
+        String::from_utf8(output)?,
+        callers::caller_text(&with_immediate(&user, a_principal))
     );
     Ok(())
 }

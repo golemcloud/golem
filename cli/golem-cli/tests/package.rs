@@ -66,7 +66,7 @@ async fn install_oci_refuses_authentication_over_loopback_http() -> anyhow::Resu
     fs::write(
         root.join("golem.yaml"),
         format!(
-            "manifestVersion: {}\napp: installer\n",
+            "manifestVersion: {}\napp: installer\nenvironments:\n  local: {{ server: local }}\n",
             versions::sdk::MANIFEST
         ),
     )?;
@@ -116,6 +116,8 @@ async fn install_url_pins_digest_and_cold_build_rejects_replacement() {
     .unwrap();
     let archive = root.join("package.tar");
     let digest = write_install_fixture(&archive, "remote", wat::parse_str("(component)").unwrap());
+    let requests = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let server_requests = requests.clone();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/package.tar", listener.local_addr().unwrap());
     assert_cli_error(
@@ -130,7 +132,11 @@ async fn install_url_pins_digest_and_cold_build_rejects_replacement() {
             "/package.tar",
             axum::routing::get(move || {
                 let archive = archive.clone();
-                async move { fs::read(archive).unwrap() }
+                let requests = server_requests.clone();
+                async move {
+                    requests.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    fs::read(archive).unwrap()
+                }
             }),
         );
         async move { axum::serve(listener, serve).await.unwrap() }
@@ -151,7 +157,61 @@ async fn install_url_pins_digest_and_cold_build_rejects_replacement() {
         pins["packages"]["remote"]["digest"].as_str(),
         Some(digest.as_str())
     );
+    assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 1);
+    let cache = root.join("isolated-config/package-cache");
+    if cache.exists() {
+        fs::remove_dir_all(&cache).unwrap();
+    }
+    let manifest = fs::read(root.join("golem.yaml")).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        fs::create_dir_all(&cache).unwrap();
+        fs::set_permissions(&cache, fs::Permissions::from_mode(0o555)).unwrap();
+        let result = run_cli(root, &["build", "--step", "check"]).await;
+        fs::set_permissions(&cache, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(!result.status.success());
+        assert!(String::from_utf8_lossy(&result.stderr).contains("Can't open operation lock"));
+        assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(fs::read(root.join("golem.yaml")).unwrap(), manifest);
+        assert_eq!(fs::read(root.join("golem.lock")).unwrap(), lock);
+        assert!(!root.join("golem-temp/package-unpack").exists());
+    }
+    cli(root, &["build", "--step", "check"]).await;
+    assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 2);
+    assert_eq!(fs::read(root.join("golem.yaml")).unwrap(), manifest);
+    assert_eq!(fs::read(root.join("golem.lock")).unwrap(), lock);
+    assert!(!root.join("golem-temp/package-unpack").exists());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let entries = fs::read_dir(&cache)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect::<Vec<_>>();
+        for entry in &entries {
+            fs::set_permissions(entry, fs::Permissions::from_mode(0o444)).unwrap();
+        }
+        fs::set_permissions(&cache, fs::Permissions::from_mode(0o555)).unwrap();
+        let result = run_cli(root, &["build", "--step", "check"]).await;
+        fs::set_permissions(&cache, fs::Permissions::from_mode(0o755)).unwrap();
+        for entry in &entries {
+            fs::set_permissions(entry, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(fs::read(root.join("golem.yaml")).unwrap(), manifest);
+        assert_eq!(fs::read(root.join("golem.lock")).unwrap(), lock);
+        assert!(!root.join("golem-temp/package-unpack").exists());
+    }
     assert_eq!(cli(root, &["build"]).await["built"], true);
+    assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 2);
 
     let replacement = write_install_fixture(
         &root.join("package.tar"),
@@ -160,11 +220,10 @@ async fn install_url_pins_digest_and_cold_build_rejects_replacement() {
     );
     assert_ne!(digest, replacement);
     assert_eq!(cli(root, &["build"]).await["built"], true);
-    let cache = root.join("isolated-config/package-cache");
     fs::remove_dir_all(&cache).unwrap();
     assert_cli_error(root, &["build"], "Package digest mismatch").await;
     assert_eq!(fs::read(root.join("golem.lock")).unwrap(), lock);
-    assert!(!cache.exists());
+    assert!(!cache.join(digest.strip_prefix("sha256:").unwrap()).exists());
     server.abort();
 }
 
@@ -223,6 +282,7 @@ async fn install_oci_cold_build_fetches_the_pinned_manifest_after_tag_moves() ->
     fs::remove_file(archive)?;
     let cache = root.join("isolated-config/package-cache");
     fs::remove_dir_all(&cache)?;
+    fs::remove_dir_all(root.join("golem-temp/package-unpack"))?;
     let before = registry.stderr_to_vec().await?;
     assert_eq!(cli(root, &["build"]).await["built"], true);
     let after = registry.stderr_to_vec().await?;
@@ -240,6 +300,7 @@ async fn install_oci_cold_build_fetches_the_pinned_manifest_after_tag_moves() ->
 
     registry.stop().await?;
     fs::remove_dir_all(cache)?;
+    fs::remove_dir_all(root.join("golem-temp/package-unpack"))?;
     let failed = run_cli(root, &["build"]).await;
     let output = format!(
         "{}{}",
@@ -380,7 +441,7 @@ async fn install_oci_reports_signers_without_changing_the_lock() -> anyhow::Resu
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
     let manifest = format!(
-        "manifestVersion: {}\napp: installer\n",
+        "manifestVersion: {}\napp: installer\nenvironments:\n  local: {{ server: local }}\n",
         versions::sdk::MANIFEST
     );
     let unverifiable =
@@ -501,56 +562,397 @@ pub(crate) async fn push_package(reference: &str, archive: &[u8]) -> anyhow::Res
 }
 
 #[test]
-#[timeout("45s")]
+#[timeout("90s")]
 async fn install_file_package_builds_without_instantiating_and_keeps_lock_read_only() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let manifest = format!(
-        "# keep me\nmanifestVersion: {}\napp: installer # keep me too\nenvironments:\n  local: {{ server: local }}\n",
+        "# keep me\nmanifestVersion: {}\napp: installer # keep me too\npackage: {{ name: installer, version: 1.2.3 }}\nenvironments:\n  local: {{ server: local }}\n",
         versions::sdk::MANIFEST
     );
     fs::write(root.join("golem.yaml"), &manifest).unwrap();
+    fs::create_dir(root.join("packages")).unwrap();
+    let invocation_dir = root.join("invocation");
+    fs::create_dir(&invocation_dir).unwrap();
     for (name, instruction) in [("traps", "unreachable"), ("loops", "(loop br 0)")] {
         let wasm = wat::parse_str(format!(
             "(component (core module $m (func $start {instruction}) (start $start)) (core instance (instantiate $m)))"
         )).unwrap();
-        let tar = format!("{name}.tar");
+        let tar = format!("packages/{name}.tar");
         let digest = write_install_fixture(&root.join(&tar), name, wasm);
-        let result = run_cli(root, &["install", &format!("./{tar}")]).await;
+        let source = format!("../{tar}");
+        let args = if name == "traps" {
+            vec!["--app-manifest-path", "../golem.yaml", "install", &source]
+        } else {
+            vec!["install", &source]
+        };
+        if name == "traps" {
+            let without_environment = format!(
+                "manifestVersion: {}\napp: installer\n",
+                versions::sdk::MANIFEST
+            );
+            fs::write(root.join("golem.yaml"), &without_environment).unwrap();
+            assert_cli_error(
+                &invocation_dir,
+                &args,
+                "At least one environment has to be defined!",
+            )
+            .await;
+            assert_eq!(
+                fs::read_to_string(root.join("golem.yaml")).unwrap(),
+                without_environment
+            );
+            assert!(!root.join("golem.lock").exists());
+            fs::write(root.join("golem.yaml"), &manifest).unwrap();
+        }
+        let result = run_cli(&invocation_dir, &args).await;
         assert!(
             result.status.success(),
             "{}",
             String::from_utf8_lossy(&result.stderr)
         );
+        assert!(!invocation_dir.join("golem.lock").exists());
+        let installed: Value = serde_json::from_slice(&result.stdout).unwrap();
+        assert_eq!(
+            installed,
+            serde_json::json!({"$type": "package.install", "name": name, "version": "1.2.3", "digest": digest})
+        );
+        let quiet = run_cli(root, &["--quiet", "install", &format!("./{tar}")]).await;
+        assert!(quiet.status.success());
+        assert!(
+            quiet.stderr.is_empty(),
+            "Quiet install diagnostics: {}",
+            String::from_utf8_lossy(&quiet.stderr)
+        );
+        assert_eq!(
+            serde_json::from_slice::<Value>(&quiet.stdout).unwrap(),
+            installed
+        );
         let edited = fs::read_to_string(root.join("golem.yaml")).unwrap();
         assert!(edited.contains("# keep me\n") && edited.contains("# keep me too\n"));
         assert!(edited.contains("packages:") && edited.contains(&digest));
+        let pins: serde_yaml::Value = serde_yaml::from_str(&edited).unwrap();
+        assert_eq!(pins["packages"][name]["source"].as_str().unwrap(), tar);
+        if name == "traps" {
+            let lock = fs::read(root.join("golem.lock")).unwrap();
+            fs::write(root.join("golem.yaml"), &manifest).unwrap();
+            assert_cli_error(
+                root,
+                &["--yes", "build", "--step", "check"],
+                "no manifest entry",
+            )
+            .await;
+            assert_eq!(
+                fs::read_to_string(root.join("golem.yaml")).unwrap(),
+                manifest
+            );
+            assert_eq!(fs::read(root.join("golem.lock")).unwrap(), lock);
+            assert_eq!(
+                cli(root, &["--environment", "local", "install", &tar]).await,
+                installed
+            );
+        }
     }
     let lock = fs::read(root.join("golem.lock")).unwrap();
-    assert_eq!(cli(root, &["build"]).await["built"], true);
+    let pinned_manifest = fs::read(root.join("golem.yaml")).unwrap();
+    let unpack = root.join("golem-temp/package-unpack");
+    assert!(
+        !unpack.exists(),
+        "Loading pins must not allocate package roots"
+    );
+    for args in [
+        vec!["build", "--step", "check"],
+        vec!["--yes", "build", "--step", "check"],
+    ] {
+        let checked = run_cli(root, &args).await;
+        assert!(
+            checked.status.success(),
+            "{}",
+            String::from_utf8_lossy(&checked.stderr)
+        );
+        assert!(!unpack.exists(), "Check must not materialize packages");
+        assert_eq!(fs::read(root.join("golem.yaml")).unwrap(), pinned_manifest);
+        assert_eq!(fs::read(root.join("golem.lock")).unwrap(), lock);
+        let dump = format!(
+            "{}{}",
+            String::from_utf8_lossy(&checked.stderr),
+            String::from_utf8_lossy(&checked.stdout)
+        );
+        assert!(!dump.contains("package inputs:"));
+        assert!(dump.contains("no executable build plan was constructed"));
+        assert!(!dump.contains("operation: PackageAssets"));
+    }
+    let dry_run = cli(root, &["publish", "--dry-run"]).await;
+    assert!(!root.join("golem-package.tar").exists());
+    assert_eq!(cli(root, &["package", "pack"]).await, dry_run);
+    let repacked = package::read(Cursor::new(
+        fs::read(root.join("golem-package.tar")).unwrap(),
+    ))
+    .unwrap();
+    assert_eq!(repacked.config().components.len(), 2);
+    assert_eq!(dry_run["digest"], repacked.digest());
+    assert_eq!(fs::read(root.join("golem.yaml")).unwrap(), pinned_manifest);
     assert_eq!(fs::read(root.join("golem.lock")).unwrap(), lock);
+    let prepared = fs::read_dir(&unpack)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| {
+            path.file_name()
+                .unwrap()
+                .as_encoded_bytes()
+                .starts_with(b"root-")
+        })
+        .unwrap();
+    let wasm = fs::read_dir(prepared.join("traps/wasm"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let original_wasm = fs::read(&wasm).unwrap();
+    let modified = fs::metadata(&wasm).unwrap().modified().unwrap();
+    for _ in 0..2 {
+        let built = run_cli(root, &["build"]).await;
+        assert!(
+            built.status.success(),
+            "{}",
+            String::from_utf8_lossy(&built.stderr)
+        );
+        assert_eq!(
+            serde_json::from_slice::<Value>(&built.stdout).unwrap()["built"],
+            true
+        );
+        assert!(String::from_utf8_lossy(&built.stderr).contains("Up-to-date"));
+        assert_eq!(fs::metadata(&wasm).unwrap().modified().unwrap(), modified);
+        assert_eq!(fs::read(&wasm).unwrap(), original_wasm);
+    }
+    assert_eq!(fs::read(root.join("golem.lock")).unwrap(), lock);
+    let installed_pins: serde_yaml::Value = serde_yaml::from_slice(&lock).unwrap();
+    let digest = installed_pins["packages"]["traps"]["digest"]
+        .as_str()
+        .unwrap();
+    let archive = root
+        .join("isolated-config/package-cache")
+        .join(digest.strip_prefix("sha256:").unwrap());
+    let archive_bytes = fs::read(&archive).unwrap();
+    let markers = || {
+        fs::read_dir(root.join("golem-temp/task-results"))
+            .unwrap()
+            .map(|entry| {
+                let path = entry.unwrap().path();
+                let bytes = fs::read(&path).unwrap();
+                let modified = fs::metadata(&path).unwrap().modified().unwrap();
+                (path, (bytes, modified))
+            })
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let original_markers = markers();
+    // Cache-only recovery must leave the valid extraction untouched.
+    for corrupt in [false, true] {
+        if corrupt {
+            fs::write(&archive, b"partial archive").unwrap();
+        } else {
+            fs::remove_file(&archive).unwrap();
+        }
+        assert_eq!(cli(root, &["build"]).await["built"], true);
+        assert_eq!(fs::read(&archive).unwrap(), archive_bytes);
+        assert_eq!(fs::metadata(&wasm).unwrap().modified().unwrap(), modified);
+        assert_eq!(fs::read(&wasm).unwrap(), original_wasm);
+        assert_eq!(markers(), original_markers);
+    }
+    assert!(
+        prepared.exists(),
+        "Prepared outputs persist beyond the command"
+    );
+    let mut changed_wasm = original_wasm.clone();
+    changed_wasm[0] ^= 1;
+    fs::write(&wasm, changed_wasm).unwrap();
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&wasm)
+        .unwrap()
+        .set_modified(modified)
+        .unwrap();
+    assert_eq!(cli(root, &["build"]).await["built"], true);
+    assert_eq!(fs::read(&wasm).unwrap(), original_wasm);
+    fs::write(&wasm, b"corrupt").unwrap();
+    let check = run_cli(root, &["--yes", "build", "--step", "check"]).await;
+    assert!(check.status.success());
+    assert!(
+        String::from_utf8_lossy(&check.stderr).contains("no executable build plan was constructed")
+    );
+    assert_eq!(fs::read(&wasm).unwrap(), b"corrupt");
+    assert_eq!(cli(root, &["build"]).await["built"], true);
+    assert_eq!(fs::read(&wasm).unwrap(), original_wasm);
+    for output in [wasm.clone(), prepared.join("package-manifest.json")] {
+        fs::remove_file(&output).unwrap();
+        let check = run_cli(root, &["--yes", "build", "--step", "check"]).await;
+        assert!(check.status.success());
+        assert!(
+            String::from_utf8_lossy(&check.stderr)
+                .contains("no executable build plan was constructed")
+        );
+        assert!(!output.exists(), "Check must not repair package outputs");
+        assert_eq!(cli(root, &["build"]).await["built"], true);
+        assert!(output.exists());
+        assert_eq!(fs::read(&wasm).unwrap(), original_wasm);
+    }
+    let unexpected = prepared.join("unexpected.txt");
+    fs::write(&unexpected, b"not part of the verified package").unwrap();
+    let check = run_cli(root, &["--yes", "build", "--step", "check"]).await;
+    assert!(check.status.success());
+    assert!(
+        String::from_utf8_lossy(&check.stderr).contains("no executable build plan was constructed")
+    );
+    assert!(unexpected.exists(), "Check must not repair package outputs");
+    assert_eq!(cli(root, &["build"]).await["built"], true);
+    assert!(!unexpected.exists());
 
     let other = tempfile::tempdir().unwrap();
+    let manifest_with_packages = fs::read_to_string(root.join("golem.yaml")).unwrap();
+    fs::create_dir(other.path().join("packages")).unwrap();
+    for file in [
+        "golem.yaml",
+        "golem.lock",
+        "packages/loops.tar",
+        "packages/traps.tar",
+    ] {
+        fs::copy(root.join(file), other.path().join(file)).unwrap();
+    }
+    assert_eq!(cli(other.path(), &["build"]).await["built"], true);
+    assert_eq!(cli(other.path(), &["clean"]).await["cleaned"], true);
+    fs::remove_dir_all(other.path().join("isolated-config/package-cache")).unwrap();
     write_install_fixture(
-        &root.join("traps.tar"),
+        &other.path().join("packages/traps.tar"),
         "traps",
         b"different bytes".to_vec(),
     );
-    let manifest_with_packages = fs::read_to_string(root.join("golem.yaml")).unwrap();
-    for file in ["golem.yaml", "golem.lock", "loops.tar", "traps.tar"] {
-        fs::copy(root.join(file), other.path().join(file)).unwrap();
-    }
     assert_cli_error(other.path(), &["build"], "digest").await;
+    assert_eq!(cli(other.path(), &["clean"]).await["cleaned"], true);
+    assert!(!other.path().join("golem-temp/package-unpack").exists());
+    assert!(other.path().join("golem-temp/operation.lock").is_file());
 
+    let mut changed: serde_yaml::Value = serde_yaml::from_str(&manifest_with_packages).unwrap();
+    changed["packages"]["traps"]["version"] = serde_yaml::Value::String("2.0.0".into());
     fs::write(
         root.join("golem.yaml"),
-        manifest_with_packages.replacen("1.2.3", "2.0.0", 1),
+        serde_yaml::to_string(&changed).unwrap(),
     )
     .unwrap();
     for command in ["build", "deploy"] {
         assert_cli_error(root, &[command], "golem install").await;
         assert_eq!(fs::read(root.join("golem.lock")).unwrap(), lock);
     }
+}
+
+#[test]
+#[timeout("45s")]
+async fn package_stages_reuse_the_prepared_snapshot() {
+    for change in ["archives", "formatting"] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let wasm = wat::parse_str("(component)").unwrap();
+        fs::write(root.join("seed.wasm"), &wasm).unwrap();
+        write_install_fixture(&root.join("sample.tar"), "sample", wasm);
+        let manifest = serde_json::json!({
+            "manifestVersion": versions::sdk::MANIFEST,
+            "app": "package-stages",
+            "environments": {"local": {"server": "local"}},
+            "components": {
+                "app:a": {"componentWasm": "a.wasm", "build": [{"command": format!("node mutate.cjs {change}")}]},
+                "app:z": {"componentWasm": "z.wasm", "build": [{"command": "node -e \"require('node:fs').copyFileSync('seed.wasm', 'z.wasm'); require('node:fs').writeFileSync('reached', 'z')\""}]}
+            }
+        });
+        fs::write(
+            root.join("golem.yaml"),
+            serde_yaml::to_string(&manifest).unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            root.join("mutate.cjs"),
+            r#"
+const fs = require('node:fs');
+switch (process.argv[2]) {
+    case 'archives':
+        fs.unlinkSync('sample.tar');
+        fs.rmSync('isolated-config/package-cache', {recursive: true});
+        break;
+    case 'formatting': fs.appendFileSync('golem.yaml', '\n# changed\n'); break;
+}
+fs.copyFileSync('seed.wasm', 'a.wasm');
+"#,
+        )
+        .unwrap();
+        cli(root, &["install", "sample.tar"]).await;
+        let output = if change == "formatting" {
+            let manifest = root.join("golem.yaml");
+            fs::write(
+                &manifest,
+                format!(
+                    "# $schema: https://schema.golem.cloud/app/golem/1.5.0/golem.schema.json\n{}",
+                    fs::read_to_string(&manifest).unwrap()
+                ),
+            )
+            .unwrap();
+            let output = run_cli(root, &["--yes", "build"]).await;
+            assert!(
+                !fs::read_to_string(manifest)
+                    .unwrap()
+                    .contains("/1.5.0/golem.schema.json")
+            );
+            output
+        } else {
+            run_cli(root, &["build", "--step", "build"]).await
+        };
+        let text = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{change}: {text}");
+        assert_eq!(
+            fs::read(root.join("a.wasm")).unwrap(),
+            fs::read(root.join("seed.wasm")).unwrap()
+        );
+        assert!(root.join("reached").exists(), "{change}: {text}");
+        assert_eq!(
+            fs::read(root.join("z.wasm")).unwrap(),
+            fs::read(root.join("seed.wasm")).unwrap()
+        );
+        if change == "archives" {
+            assert_cli_error(root, &["build", "--step", "check"], "Cannot fetch").await;
+        }
+    }
+}
+
+#[test]
+#[timeout("45s")]
+async fn bridge_only_build_accepts_prebuilt_dependency_cycles() {
+    let project = tempfile::tempdir().unwrap();
+    let root = project.path();
+    let fixtures = crate::workspace_path().join("test-components");
+    fs::write(
+        root.join("golem.yaml"),
+        format!(
+            "manifestVersion: 2.0.0\napp: prebuilt-cycle\nenvironments:\n  local: {{server: local}}\ncomponents:\n  app:first:\n    componentWasm: '{}'\n    dependencies: {{tools: ['app:second/chain-probe']}}\n  app:second:\n    componentWasm: '{}'\n    dependencies: {{agents: ['app:first/Counter']}}\nbridge:\n  rust:\n    internal:\n      agents: [Counter]\n      outputDir: clients\n",
+            fixtures.join("it_agent_counters_release.wasm").display(),
+            fixtures.join("golem_it_tool_runtime_bypass_provider_release.wasm").display(),
+        ),
+    )
+    .unwrap();
+    for step in ["check", "build"] {
+        assert_cli_error(
+            root,
+            &["--yes", "build", "--step", step, "--step", "gen-bridge"],
+            "cycle",
+        )
+        .await;
+        assert!(!root.join("clients").exists());
+    }
+    assert_eq!(
+        cli(root, &["--yes", "build", "--step", "gen-bridge"]).await["built"],
+        true
+    );
+    assert!(
+        root.join("clients/counter-guest-client/Cargo.toml")
+            .is_file()
+    );
 }
 
 async fn assert_cli_error(dir: &Path, args: &[&str], expected: &str) {
@@ -564,6 +966,159 @@ async fn assert_cli_error(dir: &Path, args: &[&str], expected: &str) {
         !result.status.success() && output.contains(expected),
         "{args:?}: {output}"
     );
+}
+
+#[test]
+#[timeout("45s")]
+async fn application_operations_reject_contention_and_clean_preserves_the_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(root.join("golem.yaml"), format!(
+        "manifestVersion: {}\napp: application-lock\nenvironments:\n  local: {{ server: local }}\ncomponents:\n  local:hold:\n    componentWasm: local.wasm\n    build:\n      - command: node hold.cjs\n", versions::sdk::MANIFEST)).unwrap();
+    let wasm = wat::parse_str("(component)").unwrap();
+    fs::write(root.join("local.wasm"), &wasm).unwrap();
+    write_install_fixture(&root.join("installed.tar"), "installed", wasm);
+    cli(root, &["install", "./installed.tar"]).await;
+    fs::write(
+        root.join("hold.cjs"),
+        r#"
+const fs = require('node:fs');
+const path = require('node:path');
+const slot = process.env.PACKAGE_TEST_SLOT;
+const parent = 'golem-temp/package-unpack';
+const roots = fs.readdirSync(parent).filter(name => name.startsWith('root-'));
+if (roots.length !== 1) throw new Error('Expected exactly one shared package root');
+const root = path.join(parent, roots[0]);
+const wasmDir = path.join(root, 'installed/wasm');
+const wasm = fs.readFileSync(path.join(wasmDir, fs.readdirSync(wasmDir)[0]));
+if (wasm[0] !== 0 || wasm[1] !== 97) throw new Error('Missing package Wasm');
+fs.writeFileSync(slot + '.ready', root);
+const timer = setInterval(() => {
+  if (fs.existsSync(slot + '.release')) {
+    clearInterval(timer);
+    clearTimeout(deadline);
+  }
+}, 10);
+const deadline = setTimeout(() => { throw new Error('Timed out waiting for release'); }, 20000);
+"#,
+    )
+    .unwrap();
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(root.join("golem-temp/operation.lock"))
+        .unwrap();
+    lock.lock().unwrap();
+    let help = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        run_cli(root, &["--help"]),
+    )
+    .await
+    .expect("Reading manifests for help must not acquire the operation lock");
+    assert!(
+        help.status.success(),
+        "{}",
+        String::from_utf8_lossy(&help.stderr)
+    );
+    let trace = cli(root, &["component", "manifest-trace", "local:hold"]).await;
+    assert_eq!(trace["manifestOnly"], true);
+    assert_cli_error(
+        root,
+        &["component", "manifest-trace", "--build"],
+        "operation lock",
+    )
+    .await;
+    drop(lock);
+    let mut children = Vec::new();
+    for slot in ["first", "second"] {
+        let child = Command::new(env!("CARGO_BIN_EXE_golem-cli"))
+            .kill_on_drop(true)
+            .current_dir(root)
+            .env("PACKAGE_TEST_SLOT", slot)
+            .arg("--config-dir")
+            .arg(root.join("isolated-config"))
+            .args(["--yes", "build", "--step", "build"])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        children.push((slot, child));
+        if slot == "second" {
+            break;
+        }
+        let child = &mut children.last_mut().unwrap().1;
+        tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            while !root.join(format!("{slot}.ready")).exists() {
+                if child.try_wait().unwrap().is_some() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("The build must read package assets before waiting");
+        if !root.join(format!("{slot}.ready")).exists() {
+            let (_, child) = children.pop().unwrap();
+            let output = child.wait_with_output().await.unwrap();
+            panic!(
+                "Build exited before reading package assets: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        assert_cli_error(root, &["clean"], "operation lock").await;
+    }
+    let shared = fs::read_to_string(root.join("first.ready")).unwrap();
+    let (_, rejected) = children.pop().unwrap();
+    let rejected = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        rejected.wait_with_output(),
+    )
+    .await
+    .expect("The overlapping build must fail immediately")
+    .unwrap();
+    assert!(!rejected.status.success());
+    let rejection = format!(
+        "{}{}",
+        String::from_utf8_lossy(&rejected.stdout),
+        String::from_utf8_lossy(&rejected.stderr)
+    );
+    assert!(rejection.contains("operation lock"), "{rejection}");
+    let help = run_cli(root, &["build", "--help"]).await;
+    assert!(
+        help.status.success(),
+        "Help must not wait on the application lock"
+    );
+    assert!(!root.join("second.ready").exists());
+    assert!(root.join(&shared).exists());
+    for (slot, child) in children {
+        tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            while !root.join(format!("{slot}.ready")).exists() {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("The first build must retain its prepared package root");
+        assert_eq!(
+            fs::read_to_string(root.join(format!("{slot}.ready"))).unwrap(),
+            shared
+        );
+        fs::write(root.join(format!("{slot}.release")), b"release").unwrap();
+        let result = child.wait_with_output().await.unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert!(root.join(&shared).exists());
+    }
+    fs::remove_file(root.join("installed.tar")).unwrap();
+    fs::remove_dir_all(root.join("isolated-config/package-cache")).unwrap();
+    fs::write(root.join("golem-temp/keep.txt"), b"common output").unwrap();
+    assert_eq!(cli(root, &["clean", "local:hold"]).await["cleaned"], true);
+    assert!(root.join(&shared).exists());
+    assert!(root.join("golem-temp/keep.txt").exists());
+    assert_eq!(cli(root, &["clean"]).await["cleaned"], true);
+    assert!(!root.join(&shared).exists());
 }
 
 #[test]
@@ -733,6 +1288,112 @@ async fn development_package_build_uses_its_typescript_dependencies() {
         consumer
             .join("golem-temp/agents/editable_guest.dynamic.wasm")
             .is_file()
+    );
+    let installed_lock = producer.join("node_modules/.package-lock.json");
+    let modified = fs::metadata(&installed_lock).unwrap().modified().unwrap();
+    let result = run_cli_with_env(&consumer, &["build", "--yes"], &env).await;
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert_eq!(
+        fs::metadata(&installed_lock).unwrap().modified().unwrap(),
+        modified
+    );
+
+    write_install_fixture(
+        &consumer.join("installed.tar"),
+        "installed",
+        wat::parse_str("(component)").unwrap(),
+    );
+    cli(&consumer, &["install", "./installed.tar"]).await;
+    let producer_manifest = fs::read(&manifest).unwrap();
+    let result = run_cli_with_env(
+        &consumer,
+        &[
+            "new",
+            ".",
+            "--template",
+            "ts",
+            "--component-name",
+            "consumer:main",
+            "--yes",
+        ],
+        &env,
+    )
+    .await;
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let consumer_manifest = fs::read(consumer.join("golem.yaml")).unwrap();
+    for (component, directory) in [
+        ("editable:guest", "editable-guest"),
+        ("pkg:installed", "pkg-installed"),
+    ] {
+        fs::create_dir(consumer.join(directory)).unwrap();
+        let result = run_cli_with_env(
+            &consumer,
+            &[
+                "new",
+                ".",
+                "--template",
+                "ts",
+                "--component-name",
+                component,
+                "--yes",
+            ],
+            &env,
+        )
+        .await;
+        assert!(!result.status.success());
+        assert!(
+            String::from_utf8_lossy(&result.stderr)
+                .contains("not editable in the selected application")
+        );
+        assert!(String::from_utf8_lossy(&result.stderr).contains("package's source application"));
+    }
+    assert_eq!(fs::read(&manifest).unwrap(), producer_manifest);
+    assert_eq!(
+        fs::read(consumer.join("golem.yaml")).unwrap(),
+        consumer_manifest
+    );
+
+    let result = run_cli_with_env(
+        &producer,
+        &[
+            "new",
+            ".",
+            "--template",
+            "ts/json",
+            "--component-name",
+            "editable:guest",
+            "--yes",
+        ],
+        &env,
+    )
+    .await;
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(producer.join("src/task-agent.ts").is_file());
+    let updated: serde_yaml::Value = serde_yaml::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+    assert_eq!(updated["package"]["name"], "editable");
+    assert_eq!(updated["package"]["version"], "1.0.0");
+    assert!(
+        updated["httpApi"]["deployments"]["local"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .any(|deployment| deployment["agents"]["TaskAgent"].is_mapping())
+    );
+    assert_eq!(
+        fs::read(consumer.join("golem.yaml")).unwrap(),
+        consumer_manifest
     );
 }
 
@@ -1091,6 +1752,14 @@ async fn installed_component_config_keeps_package_origins_without_agent_provisio
         local["origin"]["path"],
         json!(["agents", "BarAgent", "config", "settings", "overridden"])
     );
+    fs::remove_file(root.join("remote.tar")).unwrap();
+    fs::remove_dir_all(root.join("isolated-config/package-cache")).unwrap();
+    let clean = run_cli(root, &["clean"]).await;
+    assert!(
+        clean.status.success(),
+        "{}",
+        String::from_utf8_lossy(&clean.stderr)
+    );
 }
 
 #[test]
@@ -1113,6 +1782,12 @@ components:
   app:tool:
     componentWasm: tool.wasm
 tools:
+  bash:
+    release:
+      account: {bash_account}
+      name: bash
+      version: "{bash_version}"
+    filesystemAccess: allowed
   permission-probe: {{}}
   validation-probe: {{}}
   chain-probe:
@@ -1120,7 +1795,9 @@ tools:
     plugins:
     - {plugin}
 "#,
-                versions::sdk::MANIFEST
+                versions::sdk::MANIFEST,
+                bash_account = golem_common::model::tool::BUILTIN_TOOL_OWNER_ACCOUNT_EMAIL,
+                bash_version = golem_common::model::tool::BUILTIN_BASH_TOOL_VERSION,
             ),
         )
         .unwrap();
@@ -1155,6 +1832,7 @@ includes:
 - settings/golem.yaml
 environments:
   local:
+    componentPresets: debug
     server:
       url: http://{}
       auth:
@@ -1163,11 +1841,19 @@ environments:
 components:
   app:agent:
     componentWasm: agent.wasm
+    files:
+    - sourcePath: ./component.txt
+      targetPath: /component.txt
   app:tool:
     componentWasm: tool.wasm
 tools:
+  bash:
+    release:
+      account: {bash_account}
+      name: bash
+      version: "{bash_version}"
+    filesystemAccess: allowed
   permission-probe: {{}}
-  validation-probe: {{}}
   chain-probe:
     component: app:tool
     files:
@@ -1177,23 +1863,40 @@ tools:
       example: ./not-an-input.txt
 "#,
         versions::sdk::MANIFEST,
-        endpoint.local_addr().unwrap()
+        endpoint.local_addr().unwrap(),
+        bash_account = golem_common::model::tool::BUILTIN_TOOL_OWNER_ACCOUNT_EMAIL,
+        bash_version = golem_common::model::tool::BUILTIN_BASH_TOOL_VERSION,
     );
     let source = crate::workspace_path()
         .join("test-components/golem_it_tool_runtime_bypass_provider_release.wasm");
     let mut results = Vec::new();
-    for _ in 0..2 {
+    for iteration in 0..2 {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join("golem.yaml"), &manifest).unwrap();
         let settings = dir.path().join("settings");
         fs::create_dir(&settings).unwrap();
         let agent_manifest = format!(
-            "manifestVersion: {}\nagents:\n  PackageFileAgent:\n    config:\n      file: ./sample.txt\n      text: ./sample.txt\n",
+            "manifestVersion: {}\nagents:\n  PackageFileAgent:\n    config:\n      file: ./sample.txt\n      text: ./sample.txt\n    files:\n    - sourcePath: ./agent.txt\n      targetPath: /agent.txt\n    presets:\n      app-env:local:\n        files:\n        - sourcePath: ./environment.txt\n          targetPath: /environment.txt\n      debug:\n        files:\n        - sourcePath: ./debug.txt\n          targetPath: /debug.txt\n",
             versions::sdk::MANIFEST
         );
         fs::write(settings.join("golem.yaml"), &agent_manifest).unwrap();
         fs::write(settings.join("sample.txt"), "from the declaring manifest\n").unwrap();
         fs::write(dir.path().join("sample.txt"), "from the app root\n").unwrap();
+        fs::write(
+            dir.path().join("component.txt"),
+            "component initial bytes\n",
+        )
+        .unwrap();
+        for (file, bytes) in [
+            ("agent.txt", "agent initial bytes\n"),
+            ("environment.txt", "environment initial bytes\n"),
+            ("debug.txt", "preset initial bytes\n"),
+        ] {
+            fs::write(settings.join(file), bytes).unwrap();
+            if iteration == 0 {
+                fs::write(dir.path().join(file), "wrong component-directory bytes\n").unwrap();
+            }
+        }
         fs::write(dir.path().join("hello world.txt"), "portable file\n").unwrap();
         fs::copy(
             crate::workspace_path().join("test-components/it_agent_counters_release.wasm"),
@@ -1252,6 +1955,36 @@ tools:
             panic!("Only the declared File should be captured")
         };
         assert_eq!(file.path, ["file"]);
+        assert_eq!(
+            package.blob(&file.digest),
+            Some(&b"from the declaring manifest\n"[..])
+        );
+        let files = defaults.files.as_ref().unwrap();
+        let expected = std::collections::BTreeMap::from([
+            ("/component.txt", "component initial bytes\n"),
+            ("/agent.txt", "agent initial bytes\n"),
+            ("/environment.txt", "environment initial bytes\n"),
+            ("/debug.txt", "preset initial bytes\n"),
+        ]);
+        assert_eq!(files.entries.len(), expected.len());
+        let mut archive = tar::Archive::new(package.blob(&files.layer).unwrap());
+        let contents = archive
+            .entries()
+            .unwrap()
+            .map(|entry| {
+                let mut entry = entry.unwrap();
+                let path = entry.path().unwrap().to_string_lossy().into_owned();
+                let mut bytes = Vec::new();
+                std::io::Read::read_to_end(&mut entry, &mut bytes).unwrap();
+                (path, bytes)
+            })
+            .collect::<std::collections::BTreeMap<_, _>>();
+        for (path, file) in &files.entries {
+            assert_eq!(
+                contents[path],
+                expected[file.target.as_abs_str()].as_bytes()
+            );
+        }
         let default = package.blob(&file.digest).unwrap();
         assert_eq!(default, b"from the declaring manifest\n");
         if results.is_empty() {
@@ -1289,6 +2022,13 @@ tools:
                 .tools
                 .iter()
                 .any(|tool| tool.name() == Some("chain-probe"))
+        );
+        assert!(
+            component
+                .tools
+                .keys()
+                .any(|tool| tool.as_str() == "validation-probe"),
+            "an export without a top-level declaration is packed as an implicit declaration"
         );
         let provision = component.tools.values().next().unwrap();
         assert_eq!(

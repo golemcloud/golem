@@ -400,6 +400,7 @@ declare module 'golem:tool/common@0.1.0' {
     result?: ResultSpec;
     errors: ErrorCase[];
     annotations?: CommandAnnotations;
+    promptHint?: string;
   };
   /**
    * A command may dispatch to subcommands, run its own body, or both.

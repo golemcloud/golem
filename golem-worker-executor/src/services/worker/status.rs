@@ -59,6 +59,14 @@ pub(super) const STATUS_SOURCE_CARD_TRANSFER_PREFIX: &str = "ts:";
 pub(super) fn status_source_card_transfer_field(transfer_id: &uuid::Uuid) -> String {
     format!("{STATUS_SOURCE_CARD_TRANSFER_PREFIX}{transfer_id}")
 }
+/// Prefix for the fields of the open and draining webhooks (`wh:{number}` -> webhook record).
+pub(super) const STATUS_WEBHOOK_PREFIX: &str = "wh:";
+/// Prefix for the fields of the open promises (`pr:{number}` -> promise record).
+pub(super) const STATUS_PROMISE_PREFIX: &str = "pr:";
+/// Prefix for the fields of the queued webhook deliveries (`wd:{invocation_id}` -> delivery).
+pub(super) const STATUS_WEBHOOK_DELIVERY_PREFIX: &str = "wd:";
+/// Hash field holding the recent finished webhooks and promises. Written only when they change.
+pub(super) const STATUS_FINISHED_TARGETS_FIELD: &str = "finished-targets";
 /// Moves the separately persisted fields out of `status`, leaving the small `core` that is
 /// serialized into the `core` field. Uses `mem::take`/`mem::replace`, so it does not clone the
 /// potentially large updates, regions, or transfer index.
@@ -77,15 +85,21 @@ pub(super) fn split_status(status: &mut AgentStatusRecord) -> SplitStatusParts {
         component_revision_switches: std::mem::take(&mut status.component_revision_switches),
         skipped_regions: std::mem::replace(&mut status.skipped_regions, DeletedRegions::new()),
         deleted_regions: std::mem::replace(&mut status.deleted_regions, DeletedRegions::new()),
+        webhooks: std::mem::take(&mut status.webhooks),
+        promises: std::mem::take(&mut status.promises),
+        webhook_deliveries: std::mem::take(&mut status.webhook_deliveries),
+        finished_targets: std::mem::take(&mut status.finished_targets),
     }
 }
 
 pub(super) fn status_core(status: &AgentStatusRecord) -> AgentStatusRecord {
     AgentStatusRecord {
+        agent_id: status.agent_id,
         status: status.status,
         last_error_kind: status.last_error_kind,
         terminal_failure_at: status.terminal_failure_at,
         terminal_failure_index: status.terminal_failure_index,
+        suspend_index: status.suspend_index,
         skipped_regions: DeletedRegions::new(),
         overridden_retry_config: status.overridden_retry_config.clone(),
         pending_invocations: status.pending_invocations.clone(),
@@ -129,6 +143,12 @@ pub(super) fn status_core(status: &AgentStatusRecord) -> AgentStatusRecord {
         invocations_since_snapshot: status.invocations_since_snapshot,
         agent_mode: status.agent_mode,
         export_fork_admissions: status.export_fork_admissions.clone(),
+        webhooks: BTreeMap::new(),
+        promises: BTreeMap::new(),
+        webhook_deliveries: BTreeMap::new(),
+        finished_targets: FinishedTargets::default(),
+        latest_promise_send: status.latest_promise_send,
+        next_webhook_or_promise_number: status.next_webhook_or_promise_number,
     }
 }
 
@@ -276,6 +296,41 @@ pub(super) fn compute_status_field_writes(
         ));
     }
 
+    write_keyed_fields(
+        previous.map(|previous| &previous.webhooks),
+        &parts.webhooks,
+        existing_split_fields,
+        STATUS_WEBHOOK_PREFIX,
+        &mut sets,
+        &mut dels,
+    )?;
+    write_keyed_fields(
+        previous.map(|previous| &previous.promises),
+        &parts.promises,
+        existing_split_fields,
+        STATUS_PROMISE_PREFIX,
+        &mut sets,
+        &mut dels,
+    )?;
+    write_keyed_fields(
+        previous.map(|previous| &previous.webhook_deliveries),
+        &parts.webhook_deliveries,
+        existing_split_fields,
+        STATUS_WEBHOOK_DELIVERY_PREFIX,
+        &mut sets,
+        &mut dels,
+    )?;
+    let finished_targets_changed = match previous {
+        Some(previous) => previous.finished_targets != parts.finished_targets,
+        None => true,
+    };
+    if finished_targets_changed {
+        sets.push((
+            STATUS_FINISHED_TARGETS_FIELD.to_string(),
+            serialize(&parts.finished_targets)?,
+        ));
+    }
+
     write_card_transfer_fields(
         previous.map(|previous| &previous.received_card_transfers),
         &parts.received_card_transfers,
@@ -330,6 +385,45 @@ fn write_entity_replay_fields<K: Ord + Clone, V: Clone + PartialEq + BinarySeria
         for old in existing {
             if old.starts_with(prefix) && !fields.contains(old) {
                 dels.push(old.clone());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Adds the writes of one field per entry of `current`: a delta against `previous` when it is
+/// given, otherwise every entry, and a delete of each stale `prefix` field.
+fn write_keyed_fields<K: Ord + std::fmt::Display, V: PartialEq + BinarySerializer>(
+    previous: Option<&BTreeMap<K, V>>,
+    current: &BTreeMap<K, V>,
+    existing_split_fields: &[String],
+    prefix: &str,
+    sets: &mut Vec<(String, Vec<u8>)>,
+    dels: &mut Vec<String>,
+) -> Result<(), String> {
+    let field = |key: &K| format!("{prefix}{key}");
+    match previous {
+        Some(previous) => {
+            for (key, value) in current {
+                if previous.get(key) != Some(value) {
+                    sets.push((field(key), serialize(value)?));
+                }
+            }
+            for key in previous.keys() {
+                if !current.contains_key(key) {
+                    dels.push(field(key));
+                }
+            }
+        }
+        None => {
+            let fields: HashSet<String> = current.keys().map(field).collect();
+            for (key, value) in current {
+                sets.push((field(key), serialize(value)?));
+            }
+            for existing in existing_split_fields {
+                if existing.starts_with(prefix) && !fields.contains(existing) {
+                    dels.push(existing.clone());
+                }
             }
         }
     }
@@ -392,6 +486,10 @@ pub(super) fn reassemble_cached_status(
     let mut has_entity_replay_progress = false;
     let mut resolved_name_links: Option<golem_common::model::agent::ResolvedNames> = None;
     let mut followed_lookups: Option<golem_common::model::agent::FollowedLookups> = None;
+    let mut webhooks = BTreeMap::new();
+    let mut promises = BTreeMap::new();
+    let mut webhook_deliveries = BTreeMap::new();
+    let mut finished_targets: Option<FinishedTargets> = None;
 
     for (name, bytes) in fields {
         if name == STATUS_CORE_FIELD {
@@ -441,6 +539,23 @@ pub(super) fn reassemble_cached_status(
                 ),
                 decode::<()>(&bytes).ok()?,
             );
+        } else if let Some(number) = name.strip_prefix(STATUS_WEBHOOK_PREFIX) {
+            webhooks.insert(
+                number.parse::<u64>().ok()?,
+                decode::<WebhookRecord>(&bytes).ok()?,
+            );
+        } else if let Some(number) = name.strip_prefix(STATUS_PROMISE_PREFIX) {
+            promises.insert(
+                number.parse::<u64>().ok()?,
+                decode::<PromiseRecord>(&bytes).ok()?,
+            );
+        } else if let Some(invocation_id) = name.strip_prefix(STATUS_WEBHOOK_DELIVERY_PREFIX) {
+            webhook_deliveries.insert(
+                invocation_id.parse::<InvocationId>().ok()?,
+                decode::<QueuedWebhookDelivery>(&bytes).ok()?,
+            );
+        } else if name == STATUS_FINISHED_TARGETS_FIELD {
+            finished_targets = Some(decode::<FinishedTargets>(&bytes).ok()?);
         } else if let Some(transfer_id) = name.strip_prefix(STATUS_RECEIVED_CARD_TRANSFER_PREFIX) {
             let transfer_id = uuid::Uuid::parse_str(transfer_id).ok()?;
             let state = decode::<ReceivedCardTransferState>(&bytes).ok()?;
@@ -474,6 +589,10 @@ pub(super) fn reassemble_cached_status(
     }
     status.received_card_transfers = received_card_transfers;
     status.source_card_transfers = source_card_transfers;
+    status.webhooks = webhooks;
+    status.promises = promises;
+    status.webhook_deliveries = webhook_deliveries;
+    status.finished_targets = finished_targets?;
     Some(status)
 }
 
@@ -503,25 +622,6 @@ impl DefaultWorkerService {
             owned_agent_id: owned_agent_id.clone(),
             fingerprint,
         }
-    }
-
-    /// Reads the cached `AgentStatusRecord` for `owned_agent_id`, if any, reassembling it from the
-    /// split hash fields (`core`, `membership`, `regions`, `updates`, `tr:{transfer_id}`,
-    /// `ts:{transfer_id}`). Returns `None` if the `core` field is missing (cache miss) or any
-    /// field cannot be deserialized in the current format (treated as a cache miss).
-    ///
-    /// `agent_mode` is `#[transient]` and not part of `core`, so the returned record carries the
-    /// `Durable` deserialization default; callers must restore it from the authoritative source.
-    pub(super) async fn read_cached_status(
-        &self,
-        owned_agent_id: &OwnedAgentId,
-        fingerprint: AgentFingerprint,
-    ) -> Result<Option<AgentStatusRecord>, WorkerExecutorError> {
-        self.read_split_status(
-            owned_agent_id,
-            Self::status_namespace(owned_agent_id, fingerprint),
-        )
-        .await
     }
 
     /// Reads a split status record (live cache or checkpoint) from `namespace`, reassembling it
@@ -709,6 +809,10 @@ impl DefaultWorkerService {
         reassembled.source_card_transfers = parts.source_card_transfers;
         reassembled.entity_replay_progress = parts.entity_replay_progress;
         reassembled.resolved_names = parts.resolved_names;
+        reassembled.webhooks = parts.webhooks;
+        reassembled.promises = parts.promises;
+        reassembled.webhook_deliveries = parts.webhook_deliveries;
+        reassembled.finished_targets = parts.finished_targets;
         Ok(reassembled)
     }
 

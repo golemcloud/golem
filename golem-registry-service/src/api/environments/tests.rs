@@ -309,7 +309,8 @@ mod stored_invalid_binding_name {
     use golem_common::model::environment::{EnvironmentCreation, EnvironmentName};
     use golem_common::model::json::NormalizedJsonValue;
     use golem_common::model::tool::{
-        ToolBindingInput, ToolDeploymentMetadata, ToolName, ToolProvisionConfig,
+        ToolBindingInput, ToolDeclarationConfig, ToolDeploymentMetadata, ToolName,
+        ToolProvisionConfig,
     };
     use golem_common::model::tool_middleware::{ToolMiddlewareInstallation, ToolMiddlewareName};
     use golem_common::schema::SchemaGraph;
@@ -354,6 +355,7 @@ mod stored_invalid_binding_name {
             body,
         };
         let body = CommandBody {
+            prompt_hint: None,
             positionals: Positionals::default(),
             options: Vec::new(),
             flags: Vec::new(),
@@ -423,18 +425,14 @@ mod stored_invalid_binding_name {
                 ToolName::try_from("probe").unwrap(),
                 ToolDeploymentMetadata {
                     definition: probe_tool(),
-                    provision: ToolProvisionConfig {
-                        config: NormalizedJsonValue::new(json!({})),
-                        env: BTreeMap::new(),
-                        plugins: Vec::new(),
-                        files: Vec::new(),
-                    },
-                    environment_binding: None,
-                    component_bindings: BTreeMap::from([(
-                        ComponentName("absent-component".into()),
+                    configuration: ToolDeclarationConfig {
+                        tools: Default::default(),
+                        provision: ToolProvisionConfig::default(),
                         binding,
-                    )]),
-                    agent_bindings: BTreeMap::new(),
+                        initial_permissions: Default::default(),
+                    },
+                    components: [ComponentName("absent-component".into())].into(),
+                    agents: Default::default(),
                 },
             )]),
         )
@@ -576,9 +574,17 @@ mod stored_invalid_binding_name {
             .unwrap();
         assert_eq!(
             stored.metadata.tools()[&ToolName::try_from("probe").unwrap()]
-                .component_bindings
+                .configuration
+                .binding
+                .middleware
+                .as_ref()
+                .unwrap()
                 .len(),
             1
+        );
+        assert_eq!(
+            stored.metadata.tools()[&ToolName::try_from("probe").unwrap()].components,
+            std::collections::BTreeSet::from([ComponentName("absent-component".into())])
         );
 
         services
@@ -596,10 +602,12 @@ mod stored_invalid_binding_name {
                     tool_deployment_config_updates: Some(BTreeMap::from([(
                         ToolName::try_from("probe").unwrap(),
                         ToolDeploymentConfigUpdate {
+                            tool: None,
                             provision: None,
-                            environment_binding: Default::default(),
-                            component_bindings: Some(BTreeMap::new()),
-                            agent_bindings: None,
+                            binding: Some(ToolBindingInput::default()),
+                            initial_permissions: None,
+                            components: Some(Default::default()),
+                            agents: None,
                         },
                     )])),
                     tool_middlewares: None,
@@ -619,7 +627,14 @@ mod stored_invalid_binding_name {
             .unwrap();
         assert!(
             updated.metadata.tools()[&ToolName::try_from("probe").unwrap()]
-                .component_bindings
+                .configuration
+                .binding
+                .middleware
+                .is_none()
+        );
+        assert!(
+            updated.metadata.tools()[&ToolName::try_from("probe").unwrap()]
+                .components
                 .is_empty()
         );
         api.get(format!("/v1/components/{}", component.id))

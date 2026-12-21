@@ -1,0 +1,28 @@
+--- a/src/main.ts
++++ b/src/main.ts
+@@ -10,2 +10,3 @@
+     summary: method({ input: {}, returns: z.string() }),
++    setBudget: method({ input: { amount: z.number() }, returns: z.void() }),
+     upload: method({ input: {}, returns: z.string() }),
+@@ -16,3 +17,3 @@
+ export const household = Household.implement({
+-  init: () => ({ rows: new Map<string, number[]>() }),
++  init: () => ({ rows: new Map<string, number[]>(), budget: undefined as number | undefined }),
+   methods: {
+@@ -26,2 +27,5 @@
+     },
++    setBudget({ amount }) {
++      this.budget = amount;
++    },
+     summary() {
+@@ -29,3 +33,3 @@
+       const total = october?.reduce((sum, amount) => sum + amount, 0) ?? 0;
+-      return JSON.stringify({ months: [...this.rows.keys()], october, total });
++      return JSON.stringify({ months: [...this.rows.keys()], october, total, budget: this.budget });
+     },
+@@ -72,3 +76,4 @@
+     ['Groceries','Travel','Home','Other'][i] + ' $' + amount).join(' · ');
+-  document.querySelector('#total').textContent = '$' + data.total;
++  document.querySelector('#total').textContent = '$' + data.total +
++    (data.budget === undefined ? '' : ' spent · $' + (data.budget - data.total) + ' left');
+ }

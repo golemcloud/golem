@@ -106,6 +106,7 @@ export interface ExtendedGlobals {
 }
 
 export interface ExtendedCommandBody {
+  readonly promptHint?: string;
   readonly positionals: ExtendedPositionals;
   readonly options: readonly ExtendedOptionSpec[];
   readonly flags: readonly FlagSpec[];

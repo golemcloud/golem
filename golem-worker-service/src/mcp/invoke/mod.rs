@@ -21,6 +21,42 @@ pub mod resource;
 pub(crate) mod test_support;
 pub mod tool;
 
+use crate::service::worker::WorkerServiceError;
+use golem_service_base::error::worker_executor::WorkerExecutorError;
+use rmcp::model::{ErrorCode, ErrorData};
+
+/// The JSON-RPC server error code of a request that the target agent's pending bound refused.
+/// Streamable HTTP answers every JSON-RPC message with one HTTP status, so the delay is in the
+/// error's `data` instead of a `Retry-After` header.
+const TOO_MANY_PENDING_INVOCATIONS: ErrorCode = ErrorCode(-32029);
+
+/// The MCP error for a failed agent invocation. A refusal by the target's pending bound is a
+/// typed error that names when to retry; any other failure is an internal error.
+fn invocation_error(context: &str, error: WorkerServiceError) -> ErrorData {
+    let mut cause = &error;
+    while let WorkerServiceError::AcceptedInvocation { source, .. } = cause {
+        cause = source;
+    }
+    if let WorkerServiceError::GolemError(
+        pending @ WorkerExecutorError::PendingBoundFull {
+            retry_after_seconds,
+            ..
+        },
+    ) = cause
+    {
+        return ErrorData::new(
+            TOO_MANY_PENDING_INVOCATIONS,
+            pending.to_string(),
+            Some(serde_json::json!({
+                "code": golem_common::base_model::api::error_code::TOO_MANY_PENDING_INVOCATIONS,
+                "retryAfterSeconds": retry_after_seconds,
+            })),
+        );
+    }
+    tracing::error!("{context}: {error:?}");
+    ErrorData::internal_error(format!("{context}: {error:?}"), None)
+}
+
 use golem_common::schema::agent::{FieldSource, InputSchema};
 use golem_common::schema::canonical;
 use golem_common::schema::graph::{SchemaGraph, TypedSchemaValue};
@@ -213,5 +249,40 @@ mod codec_tests {
                 }],
             }
         );
+    }
+}
+
+#[cfg(test)]
+mod invocation_error_tests {
+    use super::*;
+    use golem_common::model::AgentId;
+    use test_r::test;
+
+    /// A refusal by the target's pending bound, also when the worker service wraps it with the
+    /// accepted invocation, is the typed MCP error with the delay in its data; any other failure
+    /// stays an internal error.
+    #[test]
+    fn a_pending_bound_refusal_is_a_typed_error_with_its_delay() {
+        let full = WorkerServiceError::GolemError(WorkerExecutorError::PendingBoundFull {
+            agent_id: AgentId::from_parts(7, 3),
+            retry_after_seconds: 6,
+        });
+
+        let error = invocation_error("Failed to invoke worker", full);
+
+        assert_eq!(error.code, TOO_MANY_PENDING_INVOCATIONS);
+        assert_eq!(
+            error.data,
+            Some(serde_json::json!({
+                "code": "TOO_MANY_PENDING_INVOCATIONS",
+                "retryAfterSeconds": 6,
+            }))
+        );
+
+        let other = invocation_error(
+            "Failed to invoke worker",
+            WorkerServiceError::Internal("boom".to_string()),
+        );
+        assert_eq!(other.code, ErrorCode::INTERNAL_ERROR);
     }
 }

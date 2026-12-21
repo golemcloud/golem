@@ -131,7 +131,10 @@ impl<Ctx: WorkerCtx> DeferredPrimaryFailure<Ctx> {
                 TrapType::Error { error, .. } => {
                     return Err(WorkerExecutorError::PreviousInvocationFailed {
                         error,
-                        stderr: worker.event_service().get_last_invocation_errors(),
+                        stderr: match &self.settlement.key {
+                            Some(key) => worker.event_service().get_invocation_errors(key),
+                            None => worker.event_service().get_last_invocation_errors(),
+                        },
                     });
                 }
                 TrapType::Interrupt(_) => {}
@@ -322,7 +325,7 @@ impl<Ctx: WorkerCtx> InvocationFailureSettlement<Ctx> {
             let rejection_recorded = self
                 .oplog
                 .add_pair(
-                    OplogEntry::cancel_pending_invocation(*idempotency_key, None),
+                    OplogEntry::cancel_pending_invocation(*idempotency_key, None, None),
                     Box::new({
                         let error = error.clone();
                         let retry_policy_state = retry_policy_state.clone();
@@ -385,7 +388,7 @@ impl<Ctx: WorkerCtx> InvocationFailureSettlement<Ctx> {
             TrapType::Exit => Some(OplogEntry::exited()),
             TrapType::Error { .. } if rejection_persisted => None,
             TrapType::Error { .. } if rejection => {
-                failed_invocation.map(|key| OplogEntry::cancel_pending_invocation(key, None))
+                failed_invocation.map(|key| OplogEntry::cancel_pending_invocation(key, None, None))
             }
             TrapType::Error {
                 error, retry_from, ..
@@ -966,6 +969,10 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                 ..
             } => Some(RetryDecision::None),
             TrapType::Error {
+                error: AgentError::ReentrantCall(_),
+                ..
+            } => Some(RetryDecision::None),
+            TrapType::Error {
                 error: AgentError::StackOverflow,
                 ..
             } => Some(RetryDecision::None),
@@ -1039,6 +1046,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             AgentError::EphemeralCannotSuspend(_) => "ephemeral-cannot-suspend",
             AgentError::ReadOnlyViolation(_) => "read-only-violation",
             AgentError::PermissionDenied(_) => "permission-denied",
+            AgentError::ReentrantCall(_) => "reentrant-call",
         }
     }
 
@@ -1525,9 +1533,9 @@ impl<Ctx: WorkerCtx> InvocationHooks for DurableWorkerCtx<Ctx> {
             let selected_preparation = self
                 .public_state
                 .worker()
-                .selected_method_preparation(&invocation, input, &self.state.component_metadata)
+                .selected_method_preparation(&invocation, input, self.component_metadata())
                 .await?;
-            let (idempotency_key, _, _) = invocation.into_parts();
+            let (idempotency_key, _, _, ancestors) = invocation.into_parts();
             let _boundary = self.lock_synchronized_card_event_boundary().await?;
             let wallet = self.state.owner_wallet.snapshot();
             let start_index = self
@@ -1546,6 +1554,7 @@ impl<Ctx: WorkerCtx> InvocationHooks for DurableWorkerCtx<Ctx> {
                         pinned_card_ids: wallet.cards.keys().copied().collect(),
                         scope_card_id: scope_card.map(|card| card.scope_card_id),
                     },
+                    ancestors,
                     selected_preparation,
                 )
                 .await?;

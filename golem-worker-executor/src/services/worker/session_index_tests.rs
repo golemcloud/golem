@@ -122,7 +122,9 @@ fn create_entry(
     OplogEntry::create(Box::new(golem_common::model::oplog::CreateParameters {
         standalone_tool: None,
         agent_id: id.agent_id,
-        component_id: golem_common::model::component::ComponentId(uuid::Uuid::nil()),
+        component_id: Some(golem_common::model::component::ComponentId(
+            uuid::Uuid::nil(),
+        )),
         agent_type_name: None,
         canonical_key: None,
         owner_kind: golem_common::model::agent::OwnerKind::ComponentAgent,
@@ -1266,6 +1268,15 @@ impl WorkerService for ScriptedCoverage {
         unimplemented!()
     }
 
+    async fn read_cached_status(
+        &self,
+        _owned_agent_id: &OwnedAgentId,
+        _fingerprint: AgentFingerprint,
+        _agent_mode: AgentMode,
+    ) -> Result<Option<golem_common::model::AgentStatusRecord>, WorkerExecutorError> {
+        unimplemented!()
+    }
+
     async fn read_status_checkpoint(
         &self,
         _owned_agent_id: &OwnedAgentId,
@@ -1290,6 +1301,14 @@ impl WorkerService for ScriptedCoverage {
         _owned_agent_id: &OwnedAgentId,
         _fingerprint: AgentFingerprint,
         _status_value: &golem_common::model::AgentStatusRecord,
+    ) -> Result<(), String> {
+        unimplemented!()
+    }
+
+    async fn track_for_assignment_recovery(
+        &self,
+        _owned_agent_id: &OwnedAgentId,
+        _fingerprint: AgentFingerprint,
     ) -> Result<(), String> {
         unimplemented!()
     }
@@ -1517,7 +1536,9 @@ fn agent_metadata_with_identity(
     AgentMetadata {
         standalone_tool: None,
         agent_id: id.agent_id,
-        component_id: golem_common::model::component::ComponentId(uuid::Uuid::nil()),
+        component_id: Some(golem_common::model::component::ComponentId(
+            uuid::Uuid::nil(),
+        )),
         agent_type_name: None,
         canonical_key: None,
         owner_kind: golem_common::model::agent::OwnerKind::ComponentAgent,
@@ -2484,6 +2505,8 @@ async fn append_pending_invocation(oplog: &dyn Oplog, key: &InvocationId) -> Opl
             TraceId::generate(),
             Vec::new(),
             Vec::new(),
+            Default::default(),
+            true,
         ))
         .await
         .expect("oplog write")

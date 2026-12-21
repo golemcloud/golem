@@ -108,6 +108,21 @@ pub(super) async fn resolve_install_target_context<Ctx: WorkerCtx>(
                 "install target agent {target} does not exist"
             ))
         })?;
+    if target_metadata.initial_worker_metadata.owner_kind
+        != golem_common::model::agent::OwnerKind::ComponentAgent
+    {
+        return Err(permissions_types::PermissionError::InvalidRecipient(
+            "install-card target must be a component agent".to_string(),
+        ));
+    }
+    let component_id = target_metadata
+        .initial_worker_metadata
+        .component_id
+        .ok_or_else(|| {
+            permissions_types::PermissionError::InvalidRecipient(format!(
+                "install target agent {target} has no component"
+            ))
+        })?;
     let target_revision = Some(&target_metadata).map(|metadata| {
         metadata
             .last_known_status
@@ -123,10 +138,7 @@ pub(super) async fn resolve_install_target_context<Ctx: WorkerCtx>(
     let component = ctx
         .state
         .component_service
-        .get_metadata(
-            target_metadata.initial_worker_metadata.component_id,
-            target_revision,
-        )
+        .get_metadata(component_id, target_revision)
         .await
         .map_err(|error| {
             permissions_types::PermissionError::NotPermitted(format!(

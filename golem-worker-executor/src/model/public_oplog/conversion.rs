@@ -292,7 +292,7 @@ impl PublicOplogEntryOps for PublicOplogEntry {
         components: Arc<dyn ComponentService>,
         owned_agent_id: &OwnedAgentId,
         agent_mode: AgentMode,
-        owner_component_id: ComponentId,
+        owner_component_id: impl Into<Option<ComponentId>> + Send,
         owner_kind: OwnerKind,
         agent_type_name: Option<&AgentTypeName>,
         component_revision: ComponentRevision,
@@ -301,7 +301,10 @@ impl PublicOplogEntryOps for PublicOplogEntry {
         expected_request_window: Option<&RangeInclusive<OplogIndex>>,
         access: &mut A,
     ) -> Result<Self, PublicEntryError> {
+        let owner_component_id = owner_component_id.into();
         let standalone = owner_kind == OwnerKind::StandaloneTool;
+        let require_component_id =
+            || owner_component_id.ok_or_else(|| "entry requires a component owner".to_string());
         let value = match value {
             golem_common::model::oplog::OplogEnrichmentEntry::CreateProjection {
                 timestamp,
@@ -335,19 +338,28 @@ impl PublicOplogEntryOps for PublicOplogEntry {
                         }
                     }
                 }
-                let metadata = components
-                    .get_metadata(owner_component_id, Some(component_revision))
-                    .await
-                    .map_err(|err| err.to_string())?;
-
+                let metadata = if standalone {
+                    None
+                } else {
+                    Some(
+                        components
+                            .get_metadata(require_component_id()?, Some(component_revision))
+                            .await
+                            .map_err(|err| err.to_string())?,
+                    )
+                };
                 let plugins = if standalone {
                     pinned_plugins
                         .ok_or_else(|| "standalone owner has no activation".to_string())?
+                        .to_vec()
                 } else {
                     metadata
+                        .as_ref()
+                        .ok_or_else(|| "component owner has no metadata".to_string())?
                         .metadata
                         .owner_plugins(owner_kind, agent_type_name)
                         .unwrap_or_default()
+                        .to_vec()
                 };
                 let initial_plugins = plugins
                     .iter()
@@ -359,8 +371,14 @@ impl PublicOplogEntryOps for PublicOplogEntry {
                 let local_agent_config = local_agent_config
                     .into_iter()
                     .map(|lac| {
-                        let typed =
-                            lac.enrich_with_type(&metadata.metadata, owner_kind, agent_type_name)?;
+                        let typed = lac.enrich_with_type(
+                            &metadata
+                                .as_ref()
+                                .ok_or("standalone owner cannot have agent config")?
+                                .metadata,
+                            owner_kind,
+                            agent_type_name,
+                        )?;
                         Ok::<_, String>(PublicTypedAgentConfigEntry {
                             path: typed.path,
                             value: typed.value,
@@ -545,6 +563,7 @@ impl PublicOplogEntryOps for PublicOplogEntry {
                 trace_states,
                 invocation_context,
                 wallet_pin,
+                ancestors,
             } => {
                 let invocation_payload = oplog_service
                     .download_payload(owned_agent_id, agent_mode, payload)
@@ -563,6 +582,7 @@ impl PublicOplogEntryOps for PublicOplogEntry {
                     idempotency_key,
                     invocation_payload,
                     invocation_context_stack,
+                    (*ancestors).clone(),
                 );
                 let public_invocation = agent_invocation_to_public(
                     components.clone(),
@@ -583,6 +603,7 @@ impl PublicOplogEntryOps for PublicOplogEntry {
                             wallet_token: wallet_pin.wallet_token,
                             scope_card_id: wallet_pin.scope_card_id,
                         },
+                        ancestors: ancestors.to_public(),
                     },
                 ))
             }
@@ -745,6 +766,8 @@ impl PublicOplogEntryOps for PublicOplogEntry {
                 trace_id,
                 trace_states,
                 invocation_context,
+                ancestors,
+                caller_waits: _,
             } => {
                 let invocation_payload = oplog_service
                     .download_payload(owned_agent_id, agent_mode, payload)
@@ -763,6 +786,7 @@ impl PublicOplogEntryOps for PublicOplogEntry {
                     idempotency_key,
                     invocation_payload,
                     invocation_context_stack,
+                    (*ancestors).clone(),
                 );
                 let public_invocation = agent_invocation_to_public(
                     components.clone(),
@@ -779,6 +803,7 @@ impl PublicOplogEntryOps for PublicOplogEntry {
                         timestamp,
                         not_before,
                         invocation: public_invocation,
+                        ancestors: ancestors.to_public(),
                     },
                 ))
             }
@@ -835,7 +860,7 @@ impl PublicOplogEntryOps for PublicOplogEntry {
                 bootstrap,
             } => {
                 let metadata = components
-                    .get_metadata(owner_component_id, Some(target_revision))
+                    .get_metadata(require_component_id()?, Some(target_revision))
                     .await
                     .map_err(|err| err.to_string())?;
 
@@ -974,21 +999,25 @@ impl PublicOplogEntryOps for PublicOplogEntry {
                 installation_id,
                 requester,
             } => {
-                let metadata = components
-                    .get_metadata(owner_component_id, Some(component_revision))
-                    .await
-                    .map_err(|err| err.to_string())?;
-
-                let plugin_installation = metadata
-                    .metadata
-                    .owner_plugins(owner_kind, agent_type_name)
-                    .and_then(|plugins| {
-                        plugins
-                            .iter()
-                            .find(|p| p.installation_id == installation_id)
-                    })
-                    .cloned()
-                    .ok_or("plugin not found in metadata".to_string())?;
+                let plugin_installation = if standalone {
+                    pinned_plugins
+                        .ok_or_else(|| "standalone owner has no activation".to_string())?
+                        .iter()
+                        .find(|p| p.installation_id == installation_id)
+                        .cloned()
+                } else {
+                    components
+                        .get_metadata(require_component_id()?, Some(component_revision))
+                        .await
+                        .map_err(|err| err.to_string())?
+                        .metadata
+                        .owner_plugins(owner_kind, agent_type_name)
+                        .unwrap_or_default()
+                        .iter()
+                        .find(|p| p.installation_id == installation_id)
+                        .cloned()
+                }
+                .ok_or("plugin not found in metadata".to_string())?;
 
                 let desc = make_plugin_installation_description(plugin_installation);
                 Ok(PublicOplogEntry::ActivatePlugin(ActivatePluginParams {
@@ -1002,21 +1031,25 @@ impl PublicOplogEntryOps for PublicOplogEntry {
                 installation_id,
                 requester,
             } => {
-                let metadata = components
-                    .get_metadata(owner_component_id, Some(component_revision))
-                    .await
-                    .map_err(|err| err.to_string())?;
-
-                let plugin_installation = metadata
-                    .metadata
-                    .owner_plugins(owner_kind, agent_type_name)
-                    .and_then(|plugins| {
-                        plugins
-                            .iter()
-                            .find(|p| p.installation_id == installation_id)
-                    })
-                    .cloned()
-                    .ok_or("plugin not found in metadata".to_string())?;
+                let plugin_installation = if standalone {
+                    pinned_plugins
+                        .ok_or_else(|| "standalone owner has no activation".to_string())?
+                        .iter()
+                        .find(|p| p.installation_id == installation_id)
+                        .cloned()
+                } else {
+                    components
+                        .get_metadata(require_component_id()?, Some(component_revision))
+                        .await
+                        .map_err(|err| err.to_string())?
+                        .metadata
+                        .owner_plugins(owner_kind, agent_type_name)
+                        .unwrap_or_default()
+                        .iter()
+                        .find(|p| p.installation_id == installation_id)
+                        .cloned()
+                }
+                .ok_or("plugin not found in metadata".to_string())?;
 
                 let desc = make_plugin_installation_description(plugin_installation);
                 Ok(PublicOplogEntry::DeactivatePlugin(DeactivatePluginParams {
@@ -1054,11 +1087,13 @@ impl PublicOplogEntryOps for PublicOplogEntry {
                 timestamp,
                 invocation_id,
                 requester,
+                removal_reason,
             } => Ok(PublicOplogEntry::CancelPendingInvocation(
                 CancelPendingInvocationParams {
                     timestamp,
                     invocation_id,
                     requester: requester.map(|requester| PublicCaller::new(&requester, claims)),
+                    removal_reason,
                 },
             )),
             OplogEntry::BeginRemoteTransaction {
@@ -1198,7 +1233,7 @@ impl PublicOplogEntryOps for PublicOplogEntry {
                         .cloned()
                 } else {
                     components
-                        .get_metadata(owner_component_id, Some(source_component_revision))
+                        .get_metadata(require_component_id()?, Some(source_component_revision))
                         .await
                         .map_err(|err| err.to_string())?
                         .metadata
@@ -1434,6 +1469,72 @@ impl PublicOplogEntryOps for PublicOplogEntry {
                     secret: format!("‹secret {}›", mapping.path.join(".")),
                 }),
             ),
+            OplogEntry::WebhookCreated {
+                timestamp,
+                number,
+                kind,
+                options,
+                creation_card,
+            } => Ok(PublicOplogEntry::WebhookCreated(WebhookCreatedParams {
+                timestamp,
+                number,
+                kind,
+                options: *options,
+                creation_card_id: creation_card.map(|card| card.card_id()),
+            })),
+            OplogEntry::PromiseCreated {
+                timestamp,
+                number,
+                schema,
+                creating_invocation_id,
+                creation_card,
+            } => {
+                let schema = oplog_service
+                    .download_payload(owned_agent_id, agent_mode, schema)
+                    .await
+                    .map_err(|error| {
+                        PublicEntryError::unreadable(owned_agent_id, oplog_index, error)
+                    })?;
+                Ok(PublicOplogEntry::PromiseCreated(PromiseCreatedParams {
+                    timestamp,
+                    number,
+                    schema,
+                    creating_invocation_id,
+                    creation_card_id: creation_card.map(|card| card.card_id()),
+                }))
+            }
+            OplogEntry::WebhookClosed { timestamp, number } => {
+                Ok(PublicOplogEntry::WebhookClosed(WebhookClosedParams {
+                    timestamp,
+                    number,
+                }))
+            }
+            OplogEntry::PromiseCompleted {
+                timestamp,
+                number,
+                value,
+            } => {
+                let value = oplog_service
+                    .download_payload(owned_agent_id, agent_mode, value)
+                    .await
+                    .map_err(|error| {
+                        PublicEntryError::unreadable(owned_agent_id, oplog_index, error)
+                    })?;
+                Ok(PublicOplogEntry::PromiseCompleted(PromiseCompletedParams {
+                    timestamp,
+                    number,
+                    value,
+                }))
+            }
+            OplogEntry::WebhookGate {
+                timestamp,
+                number,
+                open,
+            } => Ok(PublicOplogEntry::WebhookGate(WebhookGateParams {
+                timestamp,
+                number,
+                open,
+            })),
             OplogEntry::CardDerived {
                 timestamp,
                 card,

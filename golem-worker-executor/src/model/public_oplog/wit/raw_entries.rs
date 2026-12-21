@@ -135,6 +135,7 @@ before (value) {}
                         trace_states: params.trace_states,
                         invocation_context,
                         wallet_pin: Box::new(invocation_wallet_pin_from_wit(params.wallet_pin)?),
+                        ancestors: Box::new(invocation_ancestors_from_wit(params.ancestors)),
                     })
                 } }
     AgentInvocationReturned { record (params) {
@@ -218,6 +219,8 @@ before (value) {}
                         trace_id,
                         trace_states: params.trace_states,
                         invocation_context,
+                        ancestors: Box::new(invocation_ancestors_from_wit(params.ancestors)),
+                        caller_waits: params.caller_waits,
                     })
                 } }
     PendingUpdate { record (params) {
@@ -371,6 +374,7 @@ before (value) {}
         timestamp: timestamp_from_datetime(params.timestamp),
         invocation_id: uuid::Uuid::from(params.invocation_id).into(),
         requester: optional_requester_from_wit(params.requester.as_deref())?,
+        removal_reason: params.removal_reason.map(Into::into),
     } }
     BeginRemoteTransaction { record (params) {
         timestamp: timestamp_from_datetime(params.timestamp),
@@ -600,6 +604,42 @@ before (value) {}
         timestamp: timestamp_from_datetime(params.timestamp),
         requester: Box::new(requester_from_wit(&params.requester)?),
     } }
+    WebhookCreated { record (params) {
+        timestamp: timestamp_from_datetime(params.timestamp),
+        number: params.number,
+        kind: params.kind.into(),
+        options: Box::new(params.options.into()),
+        creation_card: params
+        .creation_card
+        .map(|card| serde_json::from_slice(&card))
+        .transpose()
+        .map_err(|err| err.to_string())?,
+    } }
+    PromiseCreated { record (params) {
+        timestamp: timestamp_from_datetime(params.timestamp),
+        number: params.number,
+        schema: oplog_payload_from_wit(params.schema),
+        creating_invocation_id: uuid::Uuid::from(params.creating_invocation_id).into(),
+        creation_card: params
+        .creation_card
+        .map(|card| serde_json::from_slice(&card))
+        .transpose()
+        .map_err(|err| err.to_string())?,
+    } }
+    WebhookClosed { record (params) {
+        timestamp: timestamp_from_datetime(params.timestamp),
+        number: params.number,
+    } }
+    PromiseCompleted { record (params) {
+        timestamp: timestamp_from_datetime(params.timestamp),
+        number: params.number,
+        value: oplog_payload_from_wit(params.value),
+    } }
+    WebhookGate { record (params) {
+        timestamp: timestamp_from_datetime(params.timestamp),
+        number: params.number,
+        open: params.open,
+    } }
 });
 
 golem_common::oplog_entry_metadata!(generate_entry_conversion;
@@ -721,6 +761,7 @@ before (value) {}
         trace_states: trace_states,
         invocation_context: invocation_context.into_iter().map(|s| s.into()).collect(),
         wallet_pin: invocation_wallet_pin_to_wit(*wallet_pin),
+        ancestors: invocation_ancestors_to_wit(&ancestors),
     } }
     AgentInvocationReturned { record () => RawAgentInvocationReturnedParameters {
         timestamp: timestamp.into(),
@@ -776,6 +817,8 @@ before (value) {}
         trace_id: trace_id.to_string(),
         trace_states: trace_states,
         invocation_context: invocation_context.into_iter().map(|s| s.into()).collect(),
+        ancestors: invocation_ancestors_to_wit(&ancestors),
+        caller_waits: caller_waits,
     } }
     PendingUpdate { record () => RawPendingUpdateParameters {
         timestamp: timestamp.into(),
@@ -877,6 +920,7 @@ before (value) {}
         timestamp: timestamp.into(),
         invocation_id: invocation_id.0.into(),
         requester: optional_requester_to_wit(&requester)?,
+        removal_reason: removal_reason.map(Into::into),
     } }
     BeginRemoteTransaction { record () => RawBeginRemoteTransactionParameters {
         timestamp: timestamp.into(),
@@ -1098,5 +1142,39 @@ before (value) {}
     ResumeRequested { record () => RawResumeRequestedParameters {
         timestamp: timestamp.into(),
         requester: requester_to_wit(&requester)?,
+    } }
+    WebhookCreated { record () => RawWebhookCreatedParameters {
+        timestamp: timestamp.into(),
+        number: number,
+        kind: kind.into(),
+        options: (*options).into(),
+        creation_card: creation_card
+        .map(|card| serde_json::to_vec(&card))
+        .transpose()
+        .map_err(|err| err.to_string())?,
+    } }
+    PromiseCreated { record () => RawPromiseCreatedParameters {
+        timestamp: timestamp.into(),
+        number: number,
+        schema: oplog_payload_to_wit(schema)?,
+        creating_invocation_id: creating_invocation_id.0.into(),
+        creation_card: creation_card
+        .map(|card| serde_json::to_vec(&card))
+        .transpose()
+        .map_err(|err| err.to_string())?,
+    } }
+    WebhookClosed { record () => WebhookClosedParameters {
+        timestamp: timestamp.into(),
+        number: number,
+    } }
+    PromiseCompleted { record () => RawPromiseCompletedParameters {
+        timestamp: timestamp.into(),
+        number: number,
+        value: oplog_payload_to_wit(value)?,
+    } }
+    WebhookGate { record () => WebhookGateParameters {
+        timestamp: timestamp.into(),
+        number: number,
+        open: open,
     } }
 });

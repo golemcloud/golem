@@ -222,7 +222,8 @@ private[macros] class ToolDefinitionAssembler(val core: ToolMacroCore) {
           result = $resultExpr,
           errors = $errorsExpr,
           annotations = ${ Expr(m.annotations) },
-          positionalPlan = ${ Expr.ofList(c.plan.map(planExpr(_, m))) }
+          positionalPlan = ${ Expr.ofList(c.plan.map(planExpr(_, m))) },
+          promptHint = ${ Expr(m.promptHint) }
         )
       )
     }

@@ -127,6 +127,7 @@ async fn durable_native_stdin_memory_quota_preserves_accepted_session(
             fresh_owner: false,
             expected_deployment_revision: None,
             env_overlay: Default::default(),
+            admitted_activation: None,
         },
         executor.auth_ctx(),
     )

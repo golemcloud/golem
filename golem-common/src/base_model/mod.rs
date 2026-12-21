@@ -71,14 +71,15 @@ pub mod tool_middleware_release;
 pub mod tool_release;
 pub mod type_id;
 pub mod volume;
+pub mod webhook;
 pub mod worker;
 pub mod worker_filter;
 
 pub use durable_stream::*;
 pub use interrupt::InterruptKind;
 pub use invocation_id::{
-    IdempotencyScope, InvocationOwner, InvocationRequestKey, OwnedInvocationId,
-    StandaloneToolInvocation,
+    AncestorInvocation, IdempotencyScope, InvocationAncestors, InvocationOwner,
+    InvocationRequestKey, OwnedInvocationId, StandaloneToolInvocation,
 };
 pub use worker_filter::*;
 
@@ -94,6 +95,7 @@ use uuid::{Uuid, uuid};
 declare_structs! {
     pub struct VersionInfo {
         pub version: String,
+        pub server_id: String,
     }
 }
 

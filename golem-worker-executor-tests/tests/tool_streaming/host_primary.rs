@@ -16,6 +16,8 @@ use super::builtin_tools_and_generated_clients::NativePrimaryDisposalGate;
 use super::standalone_fixture::BaselineOwnerComponentService;
 use super::support::{ToolCallerFixture, native_streaming_definition};
 use super::*;
+use golem_common::model::card::{StoredCard, parse_polymorphic_permission};
+use golem_common::model::component::AgentTypeInitialPermissions;
 use golem_common::model::durable_stream::StreamConsumerObservation;
 use golem_common::model::oplog::host_functions::HostFunctionName;
 use golem_common::model::oplog::payload::OplogPayload;
@@ -30,8 +32,10 @@ use golem_common::schema::IntoSchema;
 use golem_test_framework::dsl::invocation_session::resume_attach;
 use golem_test_framework::local_http::{LocalHttpServer, RawHttpServer, read_request_headers};
 use golem_test_framework::oplog::{Count, OplogRules, OplogView};
+use golem_worker_executor::services::card::CardRevokeResult;
 use golem_worker_executor::services::oplog::OplogReadError;
 use golem_worker_executor::services::resource_limits::{AtomicResourceEntry, ResourceLimits};
+use golem_worker_executor_test_utils::EmulatedRegistryService;
 use golem_worker_executor_test_utils::SharedResourceLimits;
 use golem_worker_executor_test_utils::StoredOplogView;
 use golem_worker_executor_test_utils::Teardown;
@@ -43,6 +47,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const REFUSED_INPUT: &str = "missing oplog entries in range [901079..=901080]";
 const REFUSED_STATUS: &str = "missing oplog entries in range [901077..=901078]";
+const IMPORT_PARENT_LIFETIME_SECS: i64 = 40;
 
 #[derive(IntoSchema)]
 struct ScratchInput {
@@ -69,6 +74,121 @@ struct NativeReplayEvidence {
     completed: InvocationSummary,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ImportedAuthority {
+    Intrinsic,
+    IntrinsicWithRegistryCard,
+    Issued,
+    UnrelatedDestination,
+    RevokeParent,
+    ExpireParent,
+}
+
+#[test]
+#[tracing::instrument]
+#[timeout("3m")]
+async fn standalone_imported_mcp_live_wallet_keeps_intrinsic_and_rechecks_registry_cards(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("tool_streaming_rust_provider")] provider: &PrecompiledComponent,
+    #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    standalone_imported_mcp_reconstruction(
+        last_unique_id,
+        deps,
+        provider,
+        caller,
+        false,
+        ImportedAuthority::IntrinsicWithRegistryCard,
+    )
+    .await
+}
+
+#[test]
+#[tracing::instrument]
+#[timeout("3m")]
+async fn standalone_imported_mcp_issued_card_replays_offline_with_its_identity_and_parents(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("tool_streaming_rust_provider")] provider: &PrecompiledComponent,
+    #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    standalone_imported_mcp_reconstruction(
+        last_unique_id,
+        deps,
+        provider,
+        caller,
+        false,
+        ImportedAuthority::Issued,
+    )
+    .await
+}
+
+#[test]
+#[tracing::instrument]
+#[timeout("3m")]
+async fn standalone_imported_mcp_issued_card_denies_an_unrelated_destination(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("tool_streaming_rust_provider")] provider: &PrecompiledComponent,
+    #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    standalone_imported_mcp_reconstruction(
+        last_unique_id,
+        deps,
+        provider,
+        caller,
+        false,
+        ImportedAuthority::UnrelatedDestination,
+    )
+    .await
+}
+
+#[test]
+#[tracing::instrument]
+#[timeout("3m")]
+async fn standalone_imported_mcp_parent_revocation_denies_the_active_retry_and_a_fresh_invocation(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("tool_streaming_rust_provider")] provider: &PrecompiledComponent,
+    #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    standalone_imported_mcp_reconstruction(
+        last_unique_id,
+        deps,
+        provider,
+        caller,
+        true,
+        ImportedAuthority::RevokeParent,
+    )
+    .await
+}
+
+#[test]
+#[tracing::instrument]
+#[timeout("3m")]
+async fn standalone_imported_mcp_parent_expiry_denies_the_active_retry_and_a_fresh_invocation(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("tool_streaming_rust_provider")] provider: &PrecompiledComponent,
+    #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    standalone_imported_mcp_reconstruction(
+        last_unique_id,
+        deps,
+        provider,
+        caller,
+        true,
+        ImportedAuthority::ExpireParent,
+    )
+    .await
+}
+
 #[test]
 #[tracing::instrument]
 #[timeout("3m")]
@@ -79,7 +199,15 @@ async fn standalone_imported_mcp_replays_committed_result_without_discovery_or_p
     #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    standalone_imported_mcp_reconstruction(last_unique_id, deps, provider, caller, false).await
+    standalone_imported_mcp_reconstruction(
+        last_unique_id,
+        deps,
+        provider,
+        caller,
+        false,
+        ImportedAuthority::Intrinsic,
+    )
+    .await
 }
 
 #[test]
@@ -92,7 +220,15 @@ async fn standalone_imported_mcp_repairs_an_ambiguous_call_with_the_same_durable
     #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    standalone_imported_mcp_reconstruction(last_unique_id, deps, provider, caller, true).await
+    standalone_imported_mcp_reconstruction(
+        last_unique_id,
+        deps,
+        provider,
+        caller,
+        true,
+        ImportedAuthority::Intrinsic,
+    )
+    .await
 }
 
 async fn standalone_imported_mcp_reconstruction(
@@ -101,6 +237,7 @@ async fn standalone_imported_mcp_reconstruction(
     provider: &PrecompiledComponent,
     caller: &PrecompiledComponent,
     incomplete_call: bool,
+    authority: ImportedAuthority,
 ) -> anyhow::Result<()> {
     let requests = Arc::new(std::sync::Mutex::new(Vec::<(Value, String)>::new()));
     let effects = Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
@@ -135,35 +272,126 @@ async fn standalone_imported_mcp_reconstruction(
                     first_effect.notify_one();
                     release_first.notified().await;
                 }
-                axum::Json(json!({
-                    "jsonrpc": "2.0",
-                    "id": body["id"],
-                    "result": {
-                        "content": [],
-                        "structuredContent": {"evidence": "leaf(standalone-17)"}
-                    }
-                }))
+                if matches!(
+                    authority,
+                    ImportedAuthority::RevokeParent | ImportedAuthority::ExpireParent
+                ) {
+                    return (http::StatusCode::SERVICE_UNAVAILABLE, axum::Json(json!({})));
+                }
+                (
+                    http::StatusCode::OK,
+                    axum::Json(json!({
+                        "jsonrpc": "2.0",
+                        "id": body["id"],
+                        "result": {
+                            "content": [],
+                            "structuredContent": {"evidence": "leaf(standalone-17)"}
+                        }
+                    })),
+                )
             }
         }
     });
     let server = LocalHttpServer::serve(Router::new().route("/mcp", handler)).await?;
-    let StandaloneSetup { fixture, executor } =
-        StandaloneFixture::start(last_unique_id, deps, provider, caller).await?;
+    let StandaloneSetup {
+        mut fixture,
+        executor,
+    } = StandaloneFixture::start(last_unique_id, deps, provider, caller).await?;
+    let registry = EmulatedRegistryService::start().await?;
+    drop(executor);
+    fixture.overrides = if authority == ImportedAuthority::IntrinsicWithRegistryCard {
+        fixture.overrides.with_registry_invalidations(&registry)
+    } else {
+        fixture.overrides.with_registry(&registry)
+    };
+    let executor = start_with_overrides(deps, &fixture.context, fixture.overrides.clone()).await?;
+    // A second listening destination makes an accidental intrinsic grant observable as I/O.
+    let unrelated_effects = Arc::new(AtomicUsize::new(0));
+    let unrelated = LocalHttpServer::serve(Router::new().route(
+        "/mcp",
+        post({
+            let effects = unrelated_effects.clone();
+            move || {
+                effects.fetch_add(1, Ordering::SeqCst);
+                async { http::StatusCode::INTERNAL_SERVER_ERROR }
+            }
+        }),
+    ))
+    .await?;
+    let permissions = AgentTypeInitialPermissions::from_patterns(
+        vec![
+            parse_polymorphic_permission(&format!(
+                "network() @ * : connect : 127.0.0.1:{}",
+                server.port()
+            ))
+            .map_err(anyhow::Error::msg)?,
+        ],
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+    );
+    let mut parent = permissions.to_polymorphic_card();
+    parent.system_card = false;
+    if authority == ImportedAuthority::ExpireParent {
+        let now = jiff::Timestamp::from_second(jiff::Timestamp::now().as_second())?;
+        parent.expires_at =
+            Some(now + jiff::SignedDuration::from_secs(IMPORT_PARENT_LIFETIME_SECS));
+    }
+    let mut issued = permissions.to_polymorphic_card();
+    issued.system_card = false;
+    issued.parent_ids = vec![parent.card_id];
+    issued.expires_at = parent.expires_at;
+    let explicit = matches!(
+        authority,
+        ImportedAuthority::Issued
+            | ImportedAuthority::UnrelatedDestination
+            | ImportedAuthority::RevokeParent
+            | ImportedAuthority::ExpireParent
+    );
+    if explicit || authority == ImportedAuthority::IntrinsicWithRegistryCard {
+        registry.add_card(StoredCard::Polymorphic(parent.clone()));
+        registry.add_card(StoredCard::Polymorphic(issued.clone()));
+    }
+    if matches!(
+        authority,
+        ImportedAuthority::RevokeParent | ImportedAuthority::ExpireParent
+    ) {
+        fixture
+            .environment
+            .set_retry_policies(vec![NamedRetryPolicy {
+                name: "mcp-transient".into(),
+                priority: 100,
+                predicate: Predicate::PropEq {
+                    property: "error-type".into(),
+                    value: PredicateValue::Text("transient".into()),
+                },
+                policy: RetryPolicy::CountBox {
+                    max_retries: 1,
+                    inner: Box::new(RetryPolicy::Immediate),
+                },
+            }]);
+    }
     let tool = ToolName::try_from("remote-probe").unwrap();
     let type_id = TypeId::try_from(17_u32).unwrap();
     let mut deployment = fixture.tools.deployment.clone();
     deployment.deployment_revision = 2_u64.try_into().unwrap();
     deployment.registered_tools.clear();
     deployment.tool_bindings.clear();
-    deployment.tool_middleware_chains.clear();
+    deployment.tool_declaration_middleware_chains.clear();
     deployment.mcp_imports = vec![McpImport {
-        url: server.url("/mcp"),
+        url: if authority == ImportedAuthority::UnrelatedDestination {
+            unrelated.url("/mcp")
+        } else {
+            server.url("/mcp")
+        },
         auth: None,
         security_scheme: None,
         prefix: None,
         include: None,
         exclude: None,
         version: None,
+        initial_card: explicit.then_some(permissions),
+        issued_initial_card: explicit.then_some(issued.clone()),
     }];
     let source = McpImportSource {
         environment_id: fixture.context.default_environment_id,
@@ -218,26 +446,51 @@ async fn standalone_imported_mcp_reconstruction(
         fixture.tools.component.revision,
         Some(deployment),
     );
-    let mut call = executor.standalone_tool(
-        &fixture.tools.component,
-        type_id,
-        "remote-probe",
-        "",
-        &IdempotencyKey::fresh(),
-        ToolValueInput {
-            value: "standalone-17".into(),
-        }
-        .into_typed_schema_value()?,
-    )?;
+    let mut call = executor
+        .standalone_tool(
+            &fixture.tools.component,
+            type_id,
+            "remote-probe",
+            "",
+            &IdempotencyKey::fresh(),
+            ToolValueInput {
+                value: "standalone-17".into(),
+            }
+            .into_typed_schema_value()?,
+        )
+        .await?;
     call.request
         .external_tool
         .as_mut()
         .unwrap()
         .command_path
         .clear();
-    let mut success = (!incomplete_call)
-        .then(|| executor.gate_next_agent_invocation_success(&call.owned.agent_id));
+    let mut success = (!incomplete_call
+        && !matches!(
+            authority,
+            ImportedAuthority::UnrelatedDestination | ImportedAuthority::IntrinsicWithRegistryCard
+        ))
+    .then(|| executor.gate_next_agent_invocation_success(&call.owned.agent_id));
     let session = call.attach(&executor).await?;
+    if authority == ImportedAuthority::UnrelatedDestination {
+        assert_imported_mcp_denied(session.result().await?)?;
+        let pin = standalone_middleware::accepted_activation(&executor, &call.owned).await?;
+        assert_eq!(pin.mcp_import.unwrap().issued_initial_card, Some(issued));
+        assert_eq!(requests.lock().unwrap().len(), 0);
+        assert_eq!(effects.lock().unwrap().len(), 0);
+        assert_eq!(unrelated_effects.load(Ordering::SeqCst), 0);
+        assert_eq!(fixture.owner_loads(), 0);
+        let history = executor.get_oplog(&call.owned, OplogIndex::INITIAL).await?;
+        assert_eq!(history.starts_of("golem::tool::mcp::call").len(), 1);
+        OplogShape::of(&history).assert_settled();
+        return Ok(());
+    }
+    let mut session = Some(session);
+    let completed_result = if authority == ImportedAuthority::IntrinsicWithRegistryCard {
+        Some(session.take().unwrap().result().await?)
+    } else {
+        None
+    };
     if let Some(success) = success.as_mut() {
         within(
             SETTLE_TIMEOUT,
@@ -245,7 +498,7 @@ async fn standalone_imported_mcp_reconstruction(
             success.entered(),
         )
         .await?;
-    } else {
+    } else if completed_result.is_none() {
         within(
             SETTLE_TIMEOUT,
             "the upstream MCP effect to commit",
@@ -268,6 +521,24 @@ async fn standalone_imported_mcp_reconstruction(
     let import = standalone.activation.mcp_import.as_ref().unwrap();
     assert_eq!(import.source, credential_source);
     assert!(!import.projected_tool.is_empty());
+    assert_eq!(
+        import.issued_initial_card,
+        explicit.then_some(issued.clone())
+    );
+    if authority == ImportedAuthority::ExpireParent {
+        let pinned = import.issued_initial_card.as_ref().unwrap();
+        assert_eq!(pinned.parent_ids, vec![parent.card_id]);
+        assert_eq!(pinned.expires_at, parent.expires_at);
+        assert!(
+            pinned
+                .expires_at
+                .is_some_and(|expiry| expiry > jiff::Timestamp::now())
+        );
+    }
+    assert_eq!(
+        executor.tracked_card_ids().await.contains(&issued.card_id),
+        explicit
+    );
     let pin = standalone_middleware::accepted_activation(&executor, &call.owned).await?;
     assert_eq!(pin, standalone.activation);
     let oplog = executor.get_oplog(&call.owned, OplogIndex::INITIAL).await?;
@@ -280,12 +551,209 @@ async fn standalone_imported_mcp_reconstruction(
     );
     assert_eq!(
         oplog.count_of(|entry| matches!(entry, PublicOplogEntry::AgentInvocationFinished(_))),
-        0
+        usize::from(completed_result.is_some())
     );
     assert_eq!(requests.lock().unwrap().len(), 1);
     assert_eq!(fixture.owner_loads(), 0);
-    assert_eq!(fixture.environment.mcp_observation_requests().len(), 1);
+    // Admission and the executor's Create each resolve the observation once.
+    assert_eq!(fixture.environment.mcp_observation_requests().len(), 2);
     assert_eq!(fixture.environment.mcp_credential_requests().len(), 1);
+
+    if authority == ImportedAuthority::IntrinsicWithRegistryCard {
+        let active = executor
+            .active_agent(&call.owned)
+            .await
+            .ok_or_else(|| anyhow::anyhow!("the preterminal standalone owner is not active"))?;
+        let intrinsic = within(
+            SETTLE_TIMEOUT,
+            "the intrinsic standalone wallet read",
+            active.primary().get_wallet_cards(),
+        )
+        .await??;
+        assert_eq!(intrinsic.len(), 1);
+        executor
+            .queue_card_install(
+                &call.owned.agent_id,
+                StoredCard::Polymorphic(issued.clone()),
+            )
+            .await?;
+        let mixed = within(
+            SETTLE_TIMEOUT,
+            "the mixed standalone wallet read",
+            active.primary().get_wallet_cards(),
+        )
+        .await??;
+        assert_eq!(mixed.len(), 2);
+        assert!(intrinsic.iter().all(|card| mixed.contains(card)));
+        assert!(mixed.iter().any(|card| card.card_id() == issued.card_id));
+
+        // Revoke through an independent client so the owner's live cache stays populated.
+        // Only the production reload handler flushes that cache and queues revocations.
+        let revoker = TestExecutorOverrides::default().with_registry(&registry);
+        let revoker = revoker.create_card_service.as_ref().unwrap()();
+        assert!(matches!(
+            revoker.revoke_card(issued.card_id).await?,
+            CardRevokeResult::Revoked(_)
+        ));
+        assert!(registry.is_revoked(issued.card_id));
+        let cached = within(
+            SETTLE_TIMEOUT,
+            "the cached mixed standalone wallet read",
+            active.primary().get_wallet_cards(),
+        )
+        .await??;
+        assert_eq!(cached, mixed);
+        within(
+            SETTLE_TIMEOUT,
+            "the real registry invalidation subscription",
+            async {
+                while registry.invalidation_subscriber_count() == 0 {
+                    tokio::task::yield_now().await;
+                }
+            },
+        )
+        .await?;
+        let checks_before_reload = registry.check_requests().len();
+        registry.require_reload()?;
+        let refreshed = within(SETTLE_TIMEOUT, "reload authority recovery", async {
+            loop {
+                let wallet = active.primary().get_wallet_cards().await?;
+                if wallet == intrinsic
+                    && !executor.tracked_card_ids().await.contains(&issued.card_id)
+                {
+                    break Ok::<_, anyhow::Error>(wallet);
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await??;
+        assert_eq!(refreshed, intrinsic);
+        assert!(
+            !refreshed
+                .iter()
+                .any(|card| card.card_id() == issued.card_id)
+        );
+        let checks = registry.check_requests();
+        assert!(
+            checks[checks_before_reload..]
+                .iter()
+                .any(|ids| ids.contains(&issued.card_id))
+        );
+        assert!(
+            checks
+                .iter()
+                .flatten()
+                .all(|id| *id != intrinsic[0].card_id())
+        );
+        let history = executor.stored_oplog(&call.owned.agent_id).await;
+        assert!(history.iter().any(|entry| matches!(entry,
+            OplogEntry::CardRevokedCascade { revoked_card_ids, .. }
+                if revoked_card_ids.contains(&issued.card_id))));
+    }
+
+    if matches!(
+        authority,
+        ImportedAuthority::RevokeParent | ImportedAuthority::ExpireParent
+    ) {
+        if authority == ImportedAuthority::RevokeParent {
+            // Deliver the registry's cascade through the existing worker ingress.
+            let cards = fixture.overrides.create_card_service.as_ref().unwrap()();
+            let CardRevokeResult::Revoked(revoked) = cards.revoke_card(parent.card_id).await?
+            else {
+                anyhow::bail!("the registered parent must be revocable");
+            };
+            assert!(revoked.contains(&issued.card_id));
+            assert!(registry.is_revoked(issued.card_id));
+            for card_id in revoked {
+                executor
+                    .queue_card_revocation(&call.owned.agent_id, card_id)
+                    .await?;
+            }
+        } else {
+            let expiry = parent.expires_at.unwrap();
+            while jiff::Timestamp::now() < expiry {
+                tokio::time::sleep(
+                    (expiry - jiff::Timestamp::now())
+                        .try_into()
+                        .unwrap_or_default(),
+                )
+                .await;
+            }
+            assert!(!registry.is_revoked(parent.card_id));
+            assert!(!registry.is_revoked(issued.card_id));
+        }
+        release_first.notify_one();
+        let result = session.take().unwrap().result().await?;
+        assert_imported_mcp_denied(result.clone())?;
+        assert_eq!(
+            requests.lock().unwrap().len(),
+            1,
+            "the active retry must lose network authority before dispatch"
+        );
+        assert_eq!(fixture.environment.mcp_credential_requests().len(), 2);
+        assert_eq!(effects.lock().unwrap().len(), 1);
+        let history = executor.stored_oplog(&call.owned.agent_id).await;
+        if authority == ImportedAuthority::RevokeParent {
+            assert!(history.iter().any(|entry| matches!(entry,
+                OplogEntry::CardRevokedCascade { revoked_card_ids, .. }
+                    if revoked_card_ids.contains(&issued.card_id))));
+        } else {
+            assert!(history.iter().any(|entry| matches!(entry,
+                OplogEntry::CardExpired { card_id, .. } if *card_id == issued.card_id)));
+            assert!(
+                !history
+                    .iter()
+                    .any(|entry| matches!(entry, OplogEntry::CardRevokedCascade { .. }))
+            );
+        }
+        assert!(!executor.tracked_card_ids().await.contains(&issued.card_id));
+
+        // Keep the deployment's issued card unchanged. A new owner must not turn the retained
+        // projection into an intrinsic card, even with a fresh card-service cache.
+        let executor = executor.restart(Teardown::Drop).await?;
+        let mut fresh = executor
+            .standalone_tool(
+                &fixture.tools.component,
+                type_id,
+                "remote-probe",
+                "",
+                &IdempotencyKey::fresh(),
+                ToolValueInput {
+                    value: "standalone-17".into(),
+                }
+                .into_typed_schema_value()?,
+            )
+            .await?;
+        fresh
+            .request
+            .external_tool
+            .as_mut()
+            .unwrap()
+            .command_path
+            .clear();
+        let fresh_result = fresh.result(&executor).await?;
+        assert_imported_mcp_denied(fresh_result.clone())?;
+        assert_ne!(fresh.owned, call.owned);
+        let pin = standalone_middleware::accepted_activation(&executor, &fresh.owned).await?;
+        assert_eq!(pin.mcp_import.unwrap().issued_initial_card, Some(issued));
+        let history = executor
+            .get_oplog(&fresh.owned, OplogIndex::INITIAL)
+            .await?;
+        OplogShape::of(&history).assert_settled();
+        assert_eq!(requests.lock().unwrap().len(), 1);
+        assert_eq!(effects.lock().unwrap().len(), 1);
+        drop(server);
+        fixture.environment.clear_mcp_credentials();
+        let executor = executor.restart(Teardown::Drop).await?;
+        assert_eq!(call.result(&executor).await?, result);
+        assert_eq!(fresh.result(&executor).await?, fresh_result);
+        assert_eq!(requests.lock().unwrap().len(), 1);
+        assert_eq!(fixture.owner_loads(), 0);
+        let history = executor.get_oplog(&call.owned, OplogIndex::INITIAL).await?;
+        assert_eq!(history.starts_of("golem::tool::mcp::call").len(), 1);
+        OplogShape::of(&history).assert_settled();
+        return Ok(());
+    }
 
     let mut server = Some(server);
     fixture.environment.clear_mcp_observations();
@@ -293,21 +761,33 @@ async fn standalone_imported_mcp_reconstruction(
         fixture.environment.clear_mcp_credentials();
         drop(server.take());
     }
+    if authority == ImportedAuthority::Issued {
+        let cards = fixture.overrides.create_card_service.as_ref().unwrap()();
+        assert!(matches!(
+            cards.revoke_card(parent.card_id).await?,
+            CardRevokeResult::Revoked(_)
+        ));
+        assert!(registry.is_revoked(issued.card_id));
+    }
     fixture.environment.set_tool_deployment(
         fixture.context.default_environment_id,
         fixture.tools.component.id,
         fixture.tools.component.revision,
         None,
     );
-    let stopped = executor
-        .signal_simulated_crash(&call.owned.agent_id)
-        .await?;
-    if let Some(success) = success.as_mut() {
-        success.abort_as_restart();
-    }
-    stopped.await?;
-    release_first.notify_one();
-    let result = session.result().await?;
+    let result = if let Some(result) = completed_result {
+        result
+    } else {
+        let stopped = executor
+            .signal_simulated_crash(&call.owned.agent_id)
+            .await?;
+        if let Some(success) = success.as_mut() {
+            success.abort_as_restart();
+        }
+        stopped.await?;
+        release_first.notify_one();
+        session.take().unwrap().result().await?
+    };
     let Some(invocation_session_result::Result::ToolResult(value)) = result.result.clone() else {
         anyhow::bail!("expected a tool result: {result:?}");
     };
@@ -338,7 +818,7 @@ async fn standalone_imported_mcp_reconstruction(
     }
     assert_eq!(effects.lock().unwrap().len(), 1);
     assert_eq!(fixture.owner_loads(), 0);
-    assert_eq!(fixture.environment.mcp_observation_requests().len(), 1);
+    assert_eq!(fixture.environment.mcp_observation_requests().len(), 2);
     assert_eq!(
         fixture.environment.mcp_credential_requests().len(),
         if incomplete_call { 2 } else { 1 }
@@ -350,6 +830,24 @@ async fn standalone_imported_mcp_reconstruction(
     assert_eq!(
         oplog.count_of(|entry| matches!(entry, PublicOplogEntry::AgentInvocationFinished(_))),
         1
+    );
+    assert!(oplog.snapshot_indexes().is_empty());
+    assert_eq!(unrelated_effects.load(Ordering::SeqCst), 0);
+    OplogShape::of(&oplog).assert_settled();
+    Ok(())
+}
+
+fn assert_imported_mcp_denied(result: InvocationSessionResult) -> anyhow::Result<()> {
+    let Some(invocation_session_result::Result::ToolResult(result)) = result.result else {
+        anyhow::bail!("missing imported MCP denial");
+    };
+    let result = PublicExternalToolResult::try_from(result).map_err(anyhow::Error::msg)?;
+    assert!(
+        matches!(
+            result,
+            PublicExternalToolResult::Failure(SerializableToolRpcError::Denied(_))
+        ),
+        "expected a typed network denial: {result:?}"
     );
     Ok(())
 }
@@ -365,7 +863,7 @@ async fn standalone_native_stdin_infrastructure_failure_survives_late_restart(
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
-    let environment = Arc::new(TestEnvironmentStateService::default());
+    let environment = Arc::new(TestEnvironmentStateService::for_context(&context));
     let loads = Arc::new(AtomicUsize::new(0));
     let observed = loads.clone();
     let mut streaming = native_streaming_tool_metadata();
@@ -397,7 +895,7 @@ async fn standalone_native_stdin_infrastructure_failure_survives_late_restart(
         streaming,
         native_test_tool_metadata(),
     );
-    standalone_fixture::rebind_to_baseline(&mut deployment, tools.component.id);
+    standalone_fixture::configure_standalone_declarations(&mut deployment);
     let type_id =
         deployment.registered_tools[&ToolName::try_from("native-streaming").unwrap()].type_id;
     environment.set_tool_deployment(
@@ -406,17 +904,19 @@ async fn standalone_native_stdin_infrastructure_failure_survives_late_restart(
         tools.component.revision,
         Some(deployment),
     );
-    let mut call = executor.standalone_tool(
-        &tools.component,
-        type_id,
-        "native-streaming",
-        "run",
-        &IdempotencyKey::fresh(),
-        ToolModeInput {
-            mode: "echo".into(),
-        }
-        .into_typed_schema_value()?,
-    )?;
+    let mut call = executor
+        .standalone_tool(
+            &tools.component,
+            type_id,
+            "native-streaming",
+            "run",
+            &IdempotencyKey::fresh(),
+            ToolModeInput {
+                mode: "echo".into(),
+            }
+            .into_typed_schema_value()?,
+        )
+        .await?;
     let request = call.request.external_tool.as_mut().unwrap();
     request.stdin = true;
     request.stdout = true;
@@ -619,7 +1119,7 @@ async fn native_termination(
         )
     };
     let context = TestContext::new(last_unique_id);
-    let environment = Arc::new(TestEnvironmentStateService::default());
+    let environment = Arc::new(TestEnvironmentStateService::for_context(&context));
     let loads = Arc::new(AtomicUsize::new(0));
     let observed = loads.clone();
     let mut streaming = native_streaming_tool_metadata();
@@ -651,7 +1151,7 @@ async fn native_termination(
         streaming,
         native_test_tool_metadata(),
     );
-    standalone_fixture::rebind_to_baseline(&mut deployment, tools.component.id);
+    standalone_fixture::configure_standalone_declarations(&mut deployment);
     let tool = ToolName::try_from("native-streaming").unwrap();
     let type_id = deployment.registered_tools[&tool].type_id;
     environment.set_tool_deployment(
@@ -660,17 +1160,19 @@ async fn native_termination(
         tools.component.revision,
         Some(deployment),
     );
-    let mut call = executor.standalone_tool(
-        &tools.component,
-        type_id,
-        "native-streaming",
-        "run",
-        &IdempotencyKey::fresh(),
-        ToolModeInput {
-            mode: "wait-cancel".into(),
-        }
-        .into_typed_schema_value()?,
-    )?;
+    let mut call = executor
+        .standalone_tool(
+            &tools.component,
+            type_id,
+            "native-streaming",
+            "run",
+            &IdempotencyKey::fresh(),
+            ToolModeInput {
+                mode: "wait-cancel".into(),
+            }
+            .into_typed_schema_value()?,
+        )
+        .await?;
     call.request.external_tool.as_mut().unwrap().stdout = true;
     let mut responses = executor.open_session(call.request.clone()).await?;
     let accepted = responses.message().await?.expect("acceptance");
@@ -948,12 +1450,17 @@ async fn standalone_native_scratch_is_isolated_and_rebuilt_for_concurrent_owners
         native_streaming_tool_metadata(),
         native_test_tool_metadata(),
     );
-    standalone_fixture::rebind_to_baseline(&mut deployment, fixture.tools.component.id);
+    standalone_fixture::configure_standalone_declarations(&mut deployment);
     let tool = ToolName::try_from("native-durable-helper").unwrap();
     let type_id = deployment.registered_tools[&tool].type_id;
-    for bindings in deployment.tool_bindings.values_mut() {
-        bindings.get_mut(&tool).unwrap().filesystem_access = ToolFilesystemAccess::Allowed;
-    }
+    deployment
+        .registered_tools
+        .get_mut(&tool)
+        .unwrap()
+        .registration
+        .configuration
+        .binding
+        .filesystem_access = ToolFilesystemAccess::Allowed;
     fixture.environment.set_tool_deployment(
         fixture.context.default_environment_id,
         fixture.tools.component.id,
@@ -973,17 +1480,19 @@ async fn standalone_native_scratch_is_isolated_and_rebuilt_for_concurrent_owners
     let mut gates = Vec::new();
     let mut sessions = Vec::new();
     for value in values {
-        let call = executor.standalone_tool(
-            &fixture.tools.component,
-            type_id,
-            "native-durable-helper",
-            "scratch",
-            &IdempotencyKey::fresh(),
-            ScratchInput {
-                value: value.into(),
-            }
-            .into_typed_schema_value()?,
-        )?;
+        let call = executor
+            .standalone_tool(
+                &fixture.tools.component,
+                type_id,
+                "native-durable-helper",
+                "scratch",
+                &IdempotencyKey::fresh(),
+                ScratchInput {
+                    value: value.into(),
+                }
+                .into_typed_schema_value()?,
+            )
+            .await?;
         gates.push(executor.gate_next_agent_invocation_success(&call.owned.agent_id));
         sessions.push(call.attach(&executor).await?);
         calls.push(call);
@@ -1087,8 +1596,28 @@ async fn standalone_native_scratch_is_isolated_and_rebuilt_for_concurrent_owners
         2,
         "recovery rebuilds the files but does not repeat the recorded native effect"
     );
-    for (session, value) in sessions.into_iter().zip(values) {
+    for ((session, value), call) in sessions.into_iter().zip(values).zip(&calls) {
         let result = session.result().await?;
+        let handle = crate::invocation_reads::handle_request(
+            &executor,
+            &call.owned,
+            &Caller::entry(callers::tool_principal(
+                call.owned.environment_id,
+                tool.as_str(),
+            )),
+            call.invocation_id,
+            golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleOperation::Await,
+            &golem_service_base::model::auth::AuthCtx::System,
+        )
+        .await?;
+        let golem_api_grpc::proto::golem::workerexecutor::v1::invocation_handle_response::Result::Success(handle) = handle else {
+            anyhow::bail!("native scratch handle failed: {handle:?}");
+        };
+        let Some(golem_api_grpc::proto::golem::workerexecutor::v1::invocation_handle_success::Result::Output(output)) = handle.result else {
+            anyhow::bail!("native scratch handle returned no output");
+        };
+        assert_eq!(output.result, result.result);
+        assert_eq!(output.component_revision, None);
         let Some(invocation_session_result::Result::ToolResult(result)) = result.result else {
             anyhow::bail!("expected native scratch result");
         };
@@ -1225,7 +1754,7 @@ async fn native_http_crash(
         native_streaming_tool_metadata(),
         native_test_tool_metadata(),
     );
-    standalone_fixture::rebind_to_baseline(&mut deployment, fixture.tools.component.id);
+    standalone_fixture::configure_standalone_declarations(&mut deployment);
     let type_id =
         deployment.registered_tools[&ToolName::try_from("native-durable-helper").unwrap()].type_id;
     fixture.environment.set_tool_deployment(
@@ -1239,17 +1768,19 @@ async fn native_http_crash(
         config.oplog.max_operations_before_commit = u64::MAX;
     }));
     let executor = start_with_overrides(deps, &fixture.context, fixture.overrides.clone()).await?;
-    let call = executor.standalone_tool(
-        &fixture.tools.component,
-        type_id,
-        "native-durable-helper",
-        "head",
-        &IdempotencyKey::fresh(),
-        HeadInput {
-            uri: server.url("/native-effect"),
-        }
-        .into_typed_schema_value()?,
-    )?;
+    let call = executor
+        .standalone_tool(
+            &fixture.tools.component,
+            type_id,
+            "native-durable-helper",
+            "head",
+            &IdempotencyKey::fresh(),
+            HeadInput {
+                uri: server.url("/native-effect"),
+            }
+            .into_typed_schema_value()?,
+        )
+        .await?;
     let mut before_start = if window == "before-start" {
         Some(
             executor
@@ -1453,7 +1984,7 @@ async fn native_helper_setup(
         native_streaming_tool_metadata(),
         native_test_tool_metadata(),
     );
-    standalone_fixture::rebind_to_baseline(&mut deployment, fixture.tools.component.id);
+    standalone_fixture::configure_standalone_declarations(&mut deployment);
     fixture.environment.set_tool_deployment(
         fixture.context.default_environment_id,
         fixture.tools.component.id,
@@ -1552,21 +2083,23 @@ async fn native_custom_recovery(
     }).await?;
     let StandaloneSetup { fixture, executor } =
         native_helper_setup(last_unique_id, deps, provider, caller).await?;
-    let call = executor.standalone_tool(
-        &fixture.tools.component,
-        TypeId::try_from(2_u32).unwrap(),
-        "native-durable-helper",
-        if http_child {
-            "http-then-receipt"
-        } else {
-            "custom-receipt"
-        },
-        &IdempotencyKey::fresh(),
-        HeadInput {
-            uri: format!("http://127.0.0.1:{}/receipt", server.port()),
-        }
-        .into_typed_schema_value()?,
-    )?;
+    let call = executor
+        .standalone_tool(
+            &fixture.tools.component,
+            TypeId::try_from(2_u32).unwrap(),
+            "native-durable-helper",
+            if http_child {
+                "http-then-receipt"
+            } else {
+                "custom-receipt"
+            },
+            &IdempotencyKey::fresh(),
+            HeadInput {
+                uri: format!("http://127.0.0.1:{}/receipt", server.port()),
+            }
+            .into_typed_schema_value()?,
+        )
+        .await?;
     let mut success =
         completed.then(|| executor.gate_next_agent_invocation_success(&call.owned.agent_id));
     let session = call.attach(&executor).await?;
@@ -1703,7 +2236,7 @@ async fn native_filesystem_rights(
             native_streaming_tool_metadata(),
             native_test_tool_metadata(),
         );
-        standalone_fixture::rebind_to_baseline(&mut deployment, fixture.tools.component.id);
+        standalone_fixture::configure_standalone_declarations(&mut deployment);
         super::support::set_tool_filesystem_access(
             &mut deployment,
             "native-durable-helper",
@@ -1716,14 +2249,16 @@ async fn native_filesystem_rights(
             Some(deployment),
         );
     }
-    let call = executor.standalone_tool(
-        &fixture.tools.component,
-        TypeId::try_from(2_u32).unwrap(),
-        "native-durable-helper",
-        "filesystem-rights",
-        &IdempotencyKey::fresh(),
-        EmptyInput {}.into_typed_schema_value()?,
-    )?;
+    let call = executor
+        .standalone_tool(
+            &fixture.tools.component,
+            TypeId::try_from(2_u32).unwrap(),
+            "native-durable-helper",
+            "filesystem-rights",
+            &IdempotencyKey::fresh(),
+            EmptyInput {}.into_typed_schema_value()?,
+        )
+        .await?;
     let mut success = executor.gate_next_agent_invocation_success(&call.owned.agent_id);
     let session = call.attach(&executor).await?;
     within(
@@ -1809,12 +2344,14 @@ async fn native_filesystem_shares_order_with_overlapping_guest_invocations_and_r
         native_streaming_tool_metadata(),
         native_test_tool_metadata(),
     );
-    for bindings in deployment.tool_bindings.values_mut() {
-        bindings
-            .get_mut(&ToolName::try_from("native-streaming").unwrap())
-            .unwrap()
-            .filesystem_access = ToolFilesystemAccess::Allowed;
-    }
+    deployment
+        .registered_tools
+        .get_mut(&ToolName::try_from("native-streaming").unwrap())
+        .unwrap()
+        .registration
+        .configuration
+        .binding
+        .filesystem_access = ToolFilesystemAccess::Allowed;
     fixture.deploy(deployment);
     let agent = agent_key!("ConcurrentStreamingCaller", "native-file-overlap");
     let owner = fixture
@@ -1928,17 +2465,19 @@ async fn standalone_native_http_cancel_keeps_context_usable_and_replays_a_bodyle
     }).await?;
     let StandaloneSetup { fixture, executor } =
         native_helper_setup(last_unique_id, deps, provider, caller).await?;
-    let call = executor.standalone_tool(
-        &fixture.tools.component,
-        TypeId::try_from(2_u32).unwrap(),
-        "native-durable-helper",
-        "cancel-http",
-        &IdempotencyKey::fresh(),
-        HeadInput {
-            uri: format!("http://127.0.0.1:{}", server.port()),
-        }
-        .into_typed_schema_value()?,
-    )?;
+    let call = executor
+        .standalone_tool(
+            &fixture.tools.component,
+            TypeId::try_from(2_u32).unwrap(),
+            "native-durable-helper",
+            "cancel-http",
+            &IdempotencyKey::fresh(),
+            HeadInput {
+                uri: format!("http://127.0.0.1:{}", server.port()),
+            }
+            .into_typed_schema_value()?,
+        )
+        .await?;
     let mut success = executor.gate_next_agent_invocation_success(&call.owned.agent_id);
     let session = call.attach(&executor).await?;
     within(
@@ -2050,18 +2589,20 @@ async fn native_http_status_retry(
                 inner: Box::new(RetryPolicy::Immediate),
             },
         }]);
-    let call = executor.standalone_tool(
-        &fixture.tools.component,
-        TypeId::try_from(2_u32).unwrap(),
-        "native-durable-helper",
-        "exchange",
-        &IdempotencyKey::fresh(),
-        ExchangeInput {
-            uri: server.url("/retry"),
-            body: "retry-body/17/not-empty".into(),
-        }
-        .into_typed_schema_value()?,
-    )?;
+    let call = executor
+        .standalone_tool(
+            &fixture.tools.component,
+            TypeId::try_from(2_u32).unwrap(),
+            "native-durable-helper",
+            "exchange",
+            &IdempotencyKey::fresh(),
+            ExchangeInput {
+                uri: server.url("/retry"),
+                body: "retry-body/17/not-empty".into(),
+            }
+            .into_typed_schema_value()?,
+        )
+        .await?;
     let result = call.result(&executor).await?;
     let Some(invocation_session_result::Result::ToolResult(result)) = result.result else {
         anyhow::bail!("missing retry result");
@@ -2152,22 +2693,24 @@ async fn standalone_native_http_transport_retry_and_exhaustion_preserve_the_requ
             },
         }]);
     for exhausted in [false, true] {
-        let call = executor.standalone_tool(
-            &fixture.tools.component,
-            TypeId::try_from(2_u32).unwrap(),
-            "native-durable-helper",
-            "exchange",
-            &IdempotencyKey::fresh(),
-            ExchangeInput {
-                uri: format!(
-                    "http://127.0.0.1:{}/{}",
-                    server.port(),
-                    if exhausted { "exhaust" } else { "recover" }
-                ),
-                body: "transport-body/731/not-empty".into(),
-            }
-            .into_typed_schema_value()?,
-        )?;
+        let call = executor
+            .standalone_tool(
+                &fixture.tools.component,
+                TypeId::try_from(2_u32).unwrap(),
+                "native-durable-helper",
+                "exchange",
+                &IdempotencyKey::fresh(),
+                ExchangeInput {
+                    uri: format!(
+                        "http://127.0.0.1:{}/{}",
+                        server.port(),
+                        if exhausted { "exhaust" } else { "recover" }
+                    ),
+                    body: "transport-body/731/not-empty".into(),
+                }
+                .into_typed_schema_value()?,
+            )
+            .await?;
         let result = call.result(&executor).await?;
         let Some(invocation_session_result::Result::ToolResult(result)) = result.result else {
             anyhow::bail!("missing native transport result");
@@ -2288,18 +2831,20 @@ async fn native_http_body_recovery(
         native_helper_setup(last_unique_id, deps, provider, caller).await?;
     let type_id = golem_common::model::type_id::TypeId::try_from(2_u32).unwrap();
     let request_body = "request/17/unequal-payload".repeat(4000);
-    let call = executor.standalone_tool(
-        &fixture.tools.component,
-        type_id,
-        "native-durable-helper",
-        "exchange",
-        &IdempotencyKey::fresh(),
-        ExchangeInput {
-            uri: server.url("/exchange"),
-            body: request_body.clone(),
-        }
-        .into_typed_schema_value()?,
-    )?;
+    let call = executor
+        .standalone_tool(
+            &fixture.tools.component,
+            type_id,
+            "native-durable-helper",
+            "exchange",
+            &IdempotencyKey::fresh(),
+            ExchangeInput {
+                uri: server.url("/exchange"),
+                body: request_body.clone(),
+            }
+            .into_typed_schema_value()?,
+        )
+        .await?;
     let mut success =
         (!partial).then(|| executor.gate_next_agent_invocation_success(&call.owned.agent_id));
     let session = call.attach(&executor).await?;
@@ -2415,14 +2960,16 @@ async fn binding_memory_over_the_agent_limit_refuses_only_the_wasm_primary(
     drop(executor);
     fixture.overrides.resource_limits = agent_memory_limit_below_any_module();
     let executor = start_with_overrides(deps, &fixture.context, fixture.overrides.clone()).await?;
-    let call = executor.standalone_tool(
-        &fixture.tools.component,
-        TypeId::try_from(2_u32).unwrap(),
-        "native-durable-helper",
-        "touch",
-        &IdempotencyKey::fresh(),
-        EmptyInput {}.into_typed_schema_value()?,
-    )?;
+    let call = executor
+        .standalone_tool(
+            &fixture.tools.component,
+            TypeId::try_from(2_u32).unwrap(),
+            "native-durable-helper",
+            "touch",
+            &IdempotencyKey::fresh(),
+            EmptyInput {}.into_typed_schema_value()?,
+        )
+        .await?;
     let result = within(
         SETTLE_TIMEOUT,
         "the host tool under the agent memory limit",
@@ -2446,7 +2993,9 @@ async fn binding_memory_over_the_agent_limit_refuses_only_the_wasm_primary(
     drop(executor);
     fixture.overrides.resource_limits = agent_memory_limit_below_any_module();
     let executor = start_with_overrides(deps, &fixture.context, fixture.overrides.clone()).await?;
-    let call = fixture.call(&executor, "wasm-over-the-memory-limit", "value")?;
+    let call = fixture
+        .call(&executor, "wasm-over-the-memory-limit", "value")
+        .await?;
     let refused = within(
         SETTLE_TIMEOUT,
         "the Wasm tool under the agent memory limit",
@@ -2506,18 +3055,20 @@ async fn standalone_native_http_body_over_the_limit_fails_the_same_way_after_rec
     let StandaloneSetup { fixture, executor } =
         native_helper_setup(last_unique_id, deps, provider, caller).await?;
     let type_id = golem_common::model::type_id::TypeId::try_from(2_u32).unwrap();
-    let call = executor.standalone_tool(
-        &fixture.tools.component,
-        type_id,
-        "native-durable-helper",
-        "bounded-exchange",
-        &IdempotencyKey::fresh(),
-        BoundedExchangeInput {
-            uri: server.url("/large"),
-            max_body_bytes: LIMIT,
-        }
-        .into_typed_schema_value()?,
-    )?;
+    let call = executor
+        .standalone_tool(
+            &fixture.tools.component,
+            type_id,
+            "native-durable-helper",
+            "bounded-exchange",
+            &IdempotencyKey::fresh(),
+            BoundedExchangeInput {
+                uri: server.url("/large"),
+                max_body_bytes: LIMIT,
+            }
+            .into_typed_schema_value()?,
+        )
+        .await?;
     let mut success = executor.gate_next_agent_invocation_success(&call.owned.agent_id);
     let session = call.attach(&executor).await?;
     within(
@@ -2579,7 +3130,7 @@ async fn standalone_native_tool_replays_without_loading_a_primary_component(
         native_streaming_tool_metadata(),
         native_test_tool_metadata(),
     );
-    standalone_fixture::rebind_to_baseline(&mut deployment, fixture.tools.component.id);
+    standalone_fixture::configure_standalone_declarations(&mut deployment);
     let tool = ToolName::try_from("native-durable-helper").unwrap();
     let type_id = deployment.registered_tools[&tool].type_id;
     fixture.environment.set_tool_deployment(
@@ -2596,14 +3147,16 @@ async fn standalone_native_tool_replays_without_loading_a_primary_component(
             };
     }));
     let executor = start_with_overrides(deps, &fixture.context, fixture.overrides.clone()).await?;
-    let call = executor.standalone_tool(
-        &fixture.tools.component,
-        type_id,
-        "native-durable-helper",
-        "touch",
-        &IdempotencyKey::fresh(),
-        EmptyInput {}.into_typed_schema_value()?,
-    )?;
+    let call = executor
+        .standalone_tool(
+            &fixture.tools.component,
+            type_id,
+            "native-durable-helper",
+            "touch",
+            &IdempotencyKey::fresh(),
+            EmptyInput {}.into_typed_schema_value()?,
+        )
+        .await?;
     let mut success = executor.gate_next_agent_invocation_success(&call.owned.agent_id);
     let session = call.attach(&executor).await?;
     within(
@@ -2782,14 +3335,16 @@ async fn verify_native_replay_and_cancellation(
     );
     OplogShape::of(&replayed).assert_settled();
 
-    let mut pending = executor.standalone_tool(
-        &fixture.tools.component,
-        type_id,
-        "native-durable-helper",
-        "touch",
-        &IdempotencyKey::fresh(),
-        EmptyInput {}.into_typed_schema_value()?,
-    )?;
+    let mut pending = executor
+        .standalone_tool(
+            &fixture.tools.component,
+            type_id,
+            "native-durable-helper",
+            "touch",
+            &IdempotencyKey::fresh(),
+            EmptyInput {}.into_typed_schema_value()?,
+        )
+        .await?;
     pending.request.mode = ProtoInvocationMode::Schedule as i32;
     let due = jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1);
     pending.request.schedule_at = Some(prost_types::Timestamp {
@@ -2799,8 +3354,12 @@ async fn verify_native_replay_and_cancellation(
     executor
         .invoke_agent_session(pending.request.clone())
         .await?;
+    // Only the starter of a standalone invocation may cancel it.
     assert!(
         executor
+            .as_requester(golem_worker_executor_test_utils::callers::account(
+                fixture.context.account_id,
+            ))
             .cancel_invocation(&pending.owned, &pending.invocation_id)
             .await?
     );

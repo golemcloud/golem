@@ -52,7 +52,10 @@ use fields::calculate_source_card_transfers;
 use fields::calculate_total_linear_memory_size;
 use fields::calculate_update_fields;
 use fields::collect_resources;
-pub(crate) use fields::{InvocationRequests, fold_invocation_result_entries};
+pub(crate) use fields::{
+    InvocationRequests, OpenWebhooksAndPromises, fold_finished_webhooks_and_promises,
+    fold_invocation_result_entries,
+};
 pub use reconstruction::calculate_last_known_status;
 pub use reconstruction::calculate_last_known_status_for_existing_worker;
 pub use reconstruction::calculate_last_known_status_with_checkpoint;
@@ -63,6 +66,7 @@ pub(super) use reconstruction::fold_committed_status;
 use reconstruction::hydrate_initial_pending_evidence;
 pub(crate) use reconstruction::hydrate_lookup_payloads;
 pub(crate) use reconstruction::hydrate_stream_session_payloads;
+pub(crate) use reconstruction::latest_agent_status;
 pub(crate) use reconstruction::skipped_regions_at;
 pub use reconstruction::try_fold_status_from;
 #[cfg(test)]
@@ -143,6 +147,30 @@ pub(crate) fn decoding_revision_at(
         .rev()
         .find(|(switch, _)| *switch < index)
         .map(|(_, revision)| *revision)
+}
+
+/// The component revision to decode the entry at `index` with: [`decoding_revision_at`] in
+/// `status`, or else `create_revision`, the revision of the `Create` entry. It reads no oplog
+/// entry.
+pub(crate) fn component_revision_at(
+    status: &AgentStatusRecord,
+    create_revision: ComponentRevision,
+    index: OplogIndex,
+) -> ComponentRevision {
+    decoding_revision_at(status, index).unwrap_or(create_revision)
+}
+
+/// The component revision to decode the entry at `index` with, from a cached status:
+/// [`component_revision_at`] when `status` covers the entries before `index`, and `None`
+/// otherwise. A status that ends earlier misses the revision switches between its end and
+/// `index`, so the reader must scan the oplog instead.
+pub(crate) fn cached_component_revision_at(
+    status: &AgentStatusRecord,
+    create_revision: ComponentRevision,
+    index: OplogIndex,
+) -> Option<ComponentRevision> {
+    (status.oplog_idx >= index.previous())
+        .then(|| component_revision_at(status, create_revision, index))
 }
 
 // update a worker status with new entries. Returns None if the status cannot be calculated from the new entries alone and needs to be recalculated from the beginning.
@@ -273,9 +301,21 @@ fn update_status_with_precomputed_regions(
     let deleted_regions = &deleted;
     let skipped_regions = &skipped;
     let requests = InvocationRequests::of_status(&last_known);
+    let webhooks_and_promises = fields::WebhookAndPromiseFields {
+        webhooks: last_known.webhooks,
+        promises: last_known.promises,
+        webhook_deliveries: last_known.webhook_deliveries,
+        finished: last_known.finished_targets,
+        latest_promise_send: last_known.latest_promise_send,
+        next_number: last_known.next_webhook_or_promise_number,
+        evicts: agent_mode == AgentMode::Durable,
+        open_changed: false,
+    }
+    .fold(&new_entries, deleted_regions);
     let mut invocations_since_snapshot = last_known.invocations_since_snapshot;
     let mut terminal_failure_at = last_known.terminal_failure_at;
     let mut terminal_failure_index = last_known.terminal_failure_index;
+    let mut suspend_index = last_known.suspend_index;
     let (invocation_results, requests, running_after) = calculate_invocation_results(
         last_known.invocation_results,
         requests,
@@ -297,10 +337,22 @@ fn update_status_with_precomputed_regions(
             &new_entries,
             &mut terminal_failure_at,
             &mut terminal_failure_index,
+            &mut suspend_index,
         );
 
-    let pending_invocations =
-        calculate_pending_invocations(last_known.pending_invocations, steps, &new_entries);
+    let agent_id = new_entries
+        .values()
+        .find_map(|entry| match entry {
+            OplogEntry::Create { parameters, .. } => Some(parameters.agent_id),
+            _ => None,
+        })
+        .or(last_known.agent_id);
+    let pending_invocations = calculate_pending_invocations(
+        last_known.pending_invocations,
+        agent_id.as_ref(),
+        steps,
+        &new_entries,
+    );
     let pending_card_events =
         calculate_pending_card_events(last_known.pending_card_events, &new_entries);
     let received_card_transfers =
@@ -476,6 +528,7 @@ fn update_status_with_precomputed_regions(
     }));
 
     Ok(AgentStatusRecord {
+        agent_id,
         oplog_idx: new_entries
             .keys()
             .max()
@@ -498,6 +551,7 @@ fn update_status_with_precomputed_regions(
         last_error_kind,
         terminal_failure_at,
         terminal_failure_index,
+        suspend_index,
         overridden_retry_config,
         pending_invocations,
         pending_card_events,
@@ -520,6 +574,12 @@ fn update_status_with_precomputed_regions(
         pending_durable_stream_cancellations,
         running: requests.running,
         rpc_waiters,
+        webhooks: webhooks_and_promises.webhooks,
+        promises: webhooks_and_promises.promises,
+        webhook_deliveries: webhooks_and_promises.webhook_deliveries,
+        finished_targets: webhooks_and_promises.finished,
+        latest_promise_send: webhooks_and_promises.latest_promise_send,
+        next_webhook_or_promise_number: webhooks_and_promises.next_number,
         withdrawn_again: requests.withdrawn_again,
         component_revision,
         component_size,

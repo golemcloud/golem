@@ -23,7 +23,7 @@ pub trait SecretHandleAgent {
     fn secret_handles(&self, additional: Vec<GuestSecretHandle>) -> Vec<GuestSecretHandle>;
 }
 
-async fn probe_secrets(providers: &str) -> Result<Vec<String>, String> {
+async fn provider_handles(providers: &str) -> Result<Vec<GuestSecretHandle>, String> {
     let mut handles = Vec::new();
     for provider in providers.split(',') {
         let id = Uuid::parse_str(provider).map_err(|error| error.to_string())?;
@@ -35,6 +35,11 @@ async fn probe_secrets(providers: &str) -> Result<Vec<String>, String> {
             .map_err(|error| format!("{error:?}"))?
             .value;
     }
+    Ok(handles)
+}
+
+async fn probe_secrets(providers: &str) -> Result<Vec<String>, String> {
+    let handles = provider_handles(providers).await?;
     let expected = encode_schema_graph(
         &golem_rust::schema::try_into_schema_graph::<String>()
             .map_err(|error| error.to_string())?,
@@ -53,6 +58,70 @@ async fn probe_secrets(providers: &str) -> Result<Vec<String>, String> {
             String::from_value(&value).map_err(|error| error.to_string())
         })
         .collect()
+}
+
+/// Disguises the first provider handle and sends a GET to each comma-separated URL with the
+/// stand-in in an `x-api-key` header, as an operator-authorized processor invocation. Returns
+/// each status or failure.
+async fn probe_egress(
+    providers: &str,
+    urls: &str,
+) -> Result<Vec<Result<u16, ProbeFailure>>, String> {
+    let handle = provider_handles(providers)
+        .await?
+        .into_iter()
+        .next()
+        .ok_or_else(|| "no secret provider handle".to_string())?;
+    let secret = handle
+        .take()
+        .ok_or_else(|| "secret handle was transferred".to_string())?;
+    let stand_in = golem_rust::bindings::golem::secrets::disguise::disguise(&secret)
+        .await
+        .map_err(|error| format!("disguise:{error:?}"))?;
+    let mut results = Vec::new();
+    for url in urls.split(',') {
+        results.push(send_http_get(url, "x-api-key", &stand_in).await);
+    }
+    Ok(results)
+}
+
+const EGRESS_AUTH_PREFIX: &str = "golem-egress-auth: ";
+
+/// Why one probe request failed.
+#[derive(serde::Serialize)]
+enum ProbeFailure {
+    /// Golem refused the request's stand-in; `kind` is the egress-auth kind.
+    EgressAuth { kind: String },
+    /// Any other error, as its debug text.
+    Other { error: String },
+}
+
+async fn send_http_get(url: &str, header: &str, value: &str) -> Result<u16, ProbeFailure> {
+    let other = |error: String| ProbeFailure::Other { error };
+    let headers = types::Fields::from_list(&[(header.to_string(), value.as_bytes().to_vec())])
+        .map_err(|err| other(format!("invalid headers: {err:?}")))?;
+    let (trailers_tx, trailers_rx) = wit_future::new(|| Ok(None));
+    let (request, transmit) = types::Request::new(headers, None, trailers_rx, None);
+    request.set_method(&types::Method::Get).unwrap();
+    set_request_uri(&request, url).map_err(other)?;
+    let (send_result, _, _) = futures::join!(
+        async { client::send(request).await },
+        async { transmit.await },
+        async { trailers_tx.write(Ok(None)).await }
+    );
+    let response = send_result.map_err(|error| match &error {
+        types::ErrorCode::InternalError(Some(text)) if text.starts_with(EGRESS_AUTH_PREFIX) => {
+            ProbeFailure::EgressAuth {
+                kind: text[EGRESS_AUTH_PREFIX.len()..]
+                    .split(": ")
+                    .next()
+                    .unwrap_or_default()
+                    .to_string(),
+            }
+        }
+        _ => other(format!("{error:?}")),
+    })?;
+    Ok(response.get_status_code())
 }
 
 /// Per-batch delivery record posted to the callback URL.
@@ -76,6 +145,7 @@ struct BatchCallback {
     /// The caller that the processor runs this batch as
     caller: CallerRecord,
     secret_probe: Option<Result<Vec<String>, String>>,
+    egress_probe: Option<Result<Vec<Result<u16, ProbeFailure>>, String>>,
     settings: Option<Settings>,
     initializer_config_denied: bool,
 }
@@ -210,6 +280,8 @@ struct ProcessorConfig {
     callback_url: Option<String>,
     #[config_schema(rename = "secret-provider")]
     secret_provider: Option<String>,
+    #[config_schema(rename = "egress-probe-url")]
+    egress_probe_url: Option<String>,
     #[config_schema(default = r#"{"batchLimit":11,"labels":["rust-default"]}"#)]
     settings: Option<Settings>,
 }
@@ -251,13 +323,15 @@ impl OplogProcessorGuest for OplogProcessorComponent {
         let ProcessorConfig {
             callback_url,
             secret_provider,
+            egress_probe_url,
             settings,
         } = Config::new()
             .get()
             .map_err(|error| format!("failed reading processor config: {error:?}"))?;
-        let secret_probe = match secret_provider {
-            Some(providers) => Some(probe_secrets(&providers).await),
-            None => None,
+        let (secret_probe, egress_probe) = match (secret_provider, egress_probe_url) {
+            (Some(providers), Some(urls)) => (None, Some(probe_egress(&providers, &urls).await)),
+            (Some(providers), None) => (Some(probe_secrets(&providers).await), None),
+            (None, _) => (None, None),
         };
 
         let account_id = Uuid::from_u64_pair(
@@ -343,6 +417,10 @@ impl OplogProcessorGuest for OplogProcessorComponent {
                         caller_roles(&process_params.caller),
                     ),
                     AgentInvocation::ManualUpdate(_) => ("manual-update".to_string(), None),
+                    AgentInvocation::WebhookDelivery(delivery_params) => (
+                        "webhook-delivery".to_string(),
+                        caller_roles(&delivery_params.caller),
+                    ),
                 };
                 CURRENT_INVOCATIONS.with(|ci| {
                     ci.borrow_mut().insert(
@@ -400,6 +478,7 @@ impl OplogProcessorGuest for OplogProcessorComponent {
                     immediate: caller.immediate.into(),
                 },
                 secret_probe,
+                egress_probe,
                 settings,
                 initializer_config_denied: INITIALIZER_CONFIG_DENIED.get(),
             };

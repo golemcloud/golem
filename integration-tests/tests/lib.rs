@@ -24,12 +24,14 @@ mod gol40_chunk_g_environment_resolution_acceptance;
 mod invocation_context;
 mod invocations;
 mod metrics_catalog;
+mod oplog_diff;
 mod otlp_plugin;
 mod owner_environment_resolution;
 mod permissions;
 mod plugins;
 mod quota;
 mod rich_types;
+mod timeline;
 mod worker;
 
 #[cfg(unix)]

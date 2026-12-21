@@ -453,7 +453,7 @@ In an LLM loop, the harness, which in Golem is ordinary agent code, reads each b
 
 Every call to a component tool (one compiled to WebAssembly, as opposed to an imported MCP tool) runs in a **fresh, isolated WebAssembly instance**, owned by the calling agent and destroyed when the call ends. No memory survives between calls, and no instance is shared between agents. While it runs, a tool's own effects, such as its HTTP requests, clock reads, and random numbers, are journaled in the calling agent's oplog just like the agent's own, so a call interrupted by a crash is replayed in a new instance through its recorded steps and then continues from where it stopped.
 
-When the agent's **binding** for the tool, its entry under the agent type's `tools:` in the manifest, allows it with `filesystemAccess: allowed`, that instance works directly on the **calling agent's own filesystem**: not a copy, the same disk. Without that setting, a tool never touches the agent's disk, and `filesystemAccess: denied` keeps it that way even when a broader binding would allow it. The tool declares that it needs a filesystem (`requiresFilesystem`), and the binding decides whether it gets the agent's. This is what makes a coding agent possible: the agent writes a file, calls `tsc`, and reads the compiled output.
+When the top-level **declaration** for the tool sets `filesystemAccess: allowed`, that instance works directly on the **calling agent's own filesystem**: not a copy, the same disk. `filesystemAccess: denied` prevents that sharing. The tool declares that it needs a filesystem (`requiresFilesystem`); the consumer declaration supplies the policy, and the caller's `tools` list selects only declaration names. This is what makes a coding agent possible: the agent writes a file, calls `tsc`, and reads the compiled output.
 
 ```typescript
 // TscClient: a typed client for the built-in `tsc` tool
@@ -474,18 +474,19 @@ Here is exactly what a tool call shares with its agent:
 
 ![What a tool call shares with CodingAgent("acme", "u-17"): never its memory; its filesystem only with filesystemAccess; its cards, narrowed; environment variables, filtered by cards; config and secrets, limited to listed keys; and every effect the tool performs is recorded in the agent's oplog](/blog-images/whats-this-golem-cloud-thing-about-05-tool-sharing.webp)
 
-A tool acts with the calling agent's cards, narrowed by its binding. It can reach the network only if its component imports networking, and only where the agent's cards allow. A binding can narrow what a tool gets; it can never widen it. The effective capability is always an intersection, never a union.
+A tool's declaration policy can narrow the calling agent's authority. It can reach the network only if its component imports networking, and only where permissions allow. Caller reachability does not grant authority. The effective capability is always an intersection, never a union.
 
-Secrets are narrowed per binding: each lists which secrets the tool may read and which it may reveal in plaintext:
+Secrets are narrowed per declaration: each lists which secrets the tool may read and which it may reveal in plaintext:
 
 ```yaml
+tools:
+  search:
+    secretKeysReadable: "*"
+    secretKeysRevealable:
+      - credentials.search.token
 agents:
   SupportAgent:
-    tools:
-      search:
-        secretKeysReadable: "*"
-        secretKeysRevealable:
-          - credentials.search.token
+    tools: [search]
 ```
 
 ### The built-in toolkit
@@ -505,19 +506,21 @@ Golem 1.6 ships a standard toolkit, every piece of it compiled to WebAssembly an
 
 So `npm install` and `tsc` run inside a WebAssembly sandbox, on the agent's durable disk, under the agent's permissions, with every call journaled. No container, no VM.
 
-Nothing is bound automatically. You pin an exact release and bind it per agent:
+Pin an exact release in each declaration. Environment defaults supply Bash reachability, but never an implicit release. An explicit caller list replaces inherited reachability, including defaults; omission inherits and `tools: []` selects none. Templates and presets follow the same rule:
 
 ```yaml
 tools:
   bash:
-    release: { account: builtin-tool-owner@golem.cloud, name: bash, version: "0.2.1" }
+    release: { account: builtin-tool-owner@golem.cloud, name: bash, version: "0.3.2" }
+    filesystemAccess: allowed
+    secretKeysRevealable: []
   tsc:
     release: { account: builtin-tool-owner@golem.cloud, name: tsc, version: "5.9.2+golem.6" }
+    filesystemAccess: allowed
+    secretKeysRevealable: []
 agents:
   CodingAgent:
-    tools:
-      bash: { filesystemAccess: allowed, secretKeysRevealable: [] }
-      tsc: { filesystemAccess: allowed, secretKeysRevealable: [] }
+    tools: [bash, tsc]
 ```
 
 Each `bash` call starts a fresh shell. Only the working directory carries over, when the caller passes back the `cwd` the previous call returned; `golem ssh` does this for you.
@@ -526,7 +529,7 @@ Each `bash` call starts a fresh shell. Only the working directory carries over, 
 
 ### Middleware the agent cannot touch
 
-**Middleware** is a transformation from tool to tool, enforced by the host on every call. The operator configures it in the manifest; agent code cannot list it, reorder it, remove it, or call around it. Environment-wide middleware runs first, then per-tool middleware, then the tool. Each middleware installation lists its own readable and revealable secrets, just like a binding.
+**Middleware** is a transformation from tool to tool, enforced by the host on every call. The operator configures it in the manifest; agent code cannot list it, reorder it, remove it, or call around it. Environment-wide middleware runs first, then declaration-owned per-tool middleware, then the tool. Each middleware installation lists its own readable and revealable secrets. Caller lists cannot override the chain.
 
 ```typescript
 import { ToolInvokeError } from "@golemcloud/golem-ts-sdk";
@@ -607,7 +610,7 @@ In words: this agent may read anything under `/data` on its own disk. `?agent` s
 network() @ ?agent : connect : api.partner.com:443
 secret(acme/shop/prod) @ acme/shop/prod/acme:cart-svc/CartAgent : reveal : cart.api-key
 agent(?env/acme:payment-svc/PaymentAgent(*)) @ ?agent : invoke : charge
-tool(?component/grep) @ ?agent : invoke : *
+tool(?env/grep) @ ?agent : invoke : *
 ```
 
 Filesystem grants match path segments (`*` is one segment, `**` any depth). Network grants match host and port. Tool grants match the tool, and can go down to the exact command, flags, and arguments.
@@ -622,7 +625,7 @@ Every derivation can only narrow its parent. An agent can cut a smaller card for
 
 ### Opaque secrets and a free audit trail
 
-A secret is a handle. An agent can hold it and pass it to a tool or service integration without ever seeing the plaintext. Revealing it requires an explicit `reveal` grant, and every reveal is audited. Golem does not inject secrets into ordinary HTTP requests, so sending a key in a header needs `reveal`. The agent's card decides whether the harness may reveal its model key, and each binding's `secretKeysRevealable` narrows what a tool may reveal: a binding that omits it passes on every secret the agent may reveal, so give tools that run generated code `secretKeysRevealable: []` and they get none. Once revealed, plaintext is ordinary data: a key placed in a request header is journaled with that request, so treat access to the oplog like access to the secret.
+A secret is a handle. An agent can hold it and pass it to a tool or service integration without ever seeing the plaintext. Revealing it requires an explicit `reveal` grant, and every reveal is audited. Golem does not inject secrets into ordinary HTTP requests, so sending a key in a header needs `reveal`. The agent's card decides whether the harness may reveal its model key. Set `secretKeysRevealable: []` on declarations of tools that run generated code to prevent those tools from revealing secrets. Once revealed, plaintext is ordinary data: a key placed in a request header is journaled with that request, so treat access to the oplog like access to the secret.
 
 Every card event, from derivation, installation, and revocation to each denial, is journaled in the oplog. When an agent recovers, replay reproduces the same authorization decisions. The audit trail of who could do what, and when, comes for free.
 
@@ -642,20 +645,20 @@ The rule that generalizes is a **filesystem** rule. Tools act with the calling a
 tools:
   fs:
     component: acme:fs-tools
+    filesystemAccess: allowed
 agents:
   CodingAgent:
-    tools:
-      fs: { filesystemAccess: allowed }
+    tools: [fs]
     initialCard:
       lowerBound:
         positive:
-          - 'tool(?component/fs) @ ?agent : invoke : *'
+          - 'tool(?env/fs) @ ?agent : invoke : *'
           - 'filesystem(?agent) @ ?agent : read : /workspace/**'
           - 'filesystem(?agent) @ ?agent : list : /workspace/**'
           - 'filesystem(?agent) @ ?agent : stat : /workspace/**'
           - 'filesystem(?agent) @ ?agent : delete : /workspace/*'
         negative:
-          - 'tool(?component/fs) @ ?agent : invoke : rm "/" --recursive --force'
+          - 'tool(?env/fs) @ ?agent : invoke : rm "/" --recursive --force'
 ```
 
 Now `fs rm ./notes.txt`, run in `/workspace`, passes both checks. `fs rm -rf /` is rejected before the tool even starts, by the exact negative grant; the canonical form spells flags out in full, so `-rf` and `--recursive --force` meet the same veto. And every variation, `rm -r /`, `rm /etc/passwd`, a `bash` script that calls `rm`, fails at the filesystem layer, because nothing outside `/workspace/*` is deletable.
@@ -664,7 +667,7 @@ Two precise points. Tool-argument grants are **exact matches** on the canonical 
 
 ### Prompt injection and the lethal trifecta
 
-The *lethal trifecta* is private data, untrusted input, and a way to send data out. Put all three in one agent and a prompt injection can exfiltrate your data. Cards remove legs of the trifecta structurally. A card with no network egress, or with egress only to `api.partner.com:443`, leaves nowhere to phone home but the hosts you named. A tool bound with `secretKeysRevealable: []` never sees your API key, even when the harness that calls it uses that key. An upper-bound negative caps the agent even if it is later handed more cards.
+The *lethal trifecta* is private data, untrusted input, and a way to send data out. Put all three in one agent and a prompt injection can exfiltrate your data. Cards remove legs of the trifecta structurally. A card with no network egress, or with egress only to `api.partner.com:443`, leaves nowhere to phone home but the hosts you named. A declaration with `secretKeysRevealable: []` cannot reveal your API key, even when the harness that calls it uses that key. An upper-bound negative caps the agent even if it is later handed more cards.
 
 To be precise about what this buys: **a card bounds the blast radius, not the behavior.** An agent can still misuse authority it legitimately holds. That is why irreversible effects deserve approval, and why approval gates belong in middleware.
 
@@ -951,8 +954,8 @@ The prevailing view in agent architecture is to decouple the brain from the hand
 
 | The goal | On Golem |
 |---|---|
-| Model-written code runs apart from the harness | Every tool call is its own sandbox, a fresh WebAssembly instance that never sees the harness's memory and shares the agent's disk only when its binding allows. Keep what the harness must trust in memory, or on paths where the agent's card grants no write or delete, a rule every tool inherits; bind a tool with `filesystemAccess: denied` when it needs no disk, and use `path-policy` to narrow the file tools further |
-| Credentials stay away from generated code | `reveal` narrowed per binding to where it is needed: the harness can use its model key while the tools that run generated code never see it; the harness is code you wrote, and the model sees the key only if your code puts it in a prompt |
+| Model-written code runs apart from the harness | Every tool call is its own sandbox, a fresh WebAssembly instance that never sees the harness's memory and shares the agent's disk only when its declaration allows. Keep what the harness must trust in memory, or on paths where permissions grant no write or delete; set `filesystemAccess: denied` on a declaration when it needs no disk, and use `path-policy` to narrow the file tools further |
+| Credentials stay away from generated code | `reveal` narrowed per declaration to where it is needed: the harness can use its model key while the tools that run generated code cannot reveal it; the harness is code you wrote, and the model sees the key only if your code puts it in a prompt |
 | The harness survives a crashed sandbox, and sandboxes are cattle | Execution, not just disk, survives: any agent is rebuilt on any node from its oplog, and an interrupted tool call is finished once, as that same call |
 | Harness and workspace stay consistent | One journaled unit holds both; there is no second system to sync |
 | Guardrails out of the agent's reach | Host-enforced middleware; cards narrowed per agent, tool binding, and derived card |
@@ -1008,6 +1011,6 @@ Every project created by `golem new` includes an `AGENTS.md` and a set of skills
 
 That's the whole idea. You write the agent as ordinary code, and Golem makes it durable, isolated, governed, and reachable, along with the tools it uses and the things it ships.
 
-Start with the five-minute counter, crash it, and watch it come back. Then create an app with `--template ts/human-in-the-loop`, restart the server while its workflow waits for approval, and approve it afterward through the template's `HumanAgent`. Then ask your coding agent to add a tool (the bundled skills know how), and give its agent an `initialCard` like the one above. To feel the capstone today, bind `bash`, `npm`, and `tsc` to an agent with `filesystemAccess: allowed`, `golem ssh` into it, and run `npm install csv-parse` there.
+Start with the five-minute counter, crash it, and watch it come back. Then create an app with `--template ts/human-in-the-loop`, restart the server while its workflow waits for approval, and approve it afterward through the template's `HumanAgent`. Then ask your coding agent to add a tool (the bundled skills know how), and give its agent an `initialCard` like the one above. To feel the capstone today, declare pinned `bash`, `npm`, and `tsc` releases with `filesystemAccess: allowed`, select their names in the agent's `tools` list, `golem ssh` into it, and run `npm install csv-parse` there.
 
 Go deeper at [learn.golem.cloud](https://learn.golem.cloud). The agent at the start of this post died at step 7 and paid for steps 1 to 6 again. On Golem, it resumes at step 7.

@@ -254,6 +254,7 @@ type CommandSpec struct {
 type commandSettings struct {
 	http             *toolCommon.CommandHttp
 	doc              toolDoc
+	promptHint       *string
 	aliases          []string
 	annotations      *toolCommon.CommandAnnotations
 	resultDoc        string
@@ -385,6 +386,9 @@ func (s *CommandSpec) Doc(summary string) { s.settings.doc.summary = summary }
 
 // Description sets the command's longer description.
 func (s *CommandSpec) Description(text string) { s.settings.doc.description = text }
+
+// PromptHint sets the command's hint for AI callers deciding when to use it.
+func (s *CommandSpec) PromptHint(text string) { s.settings.promptHint = &text }
 
 // Example adds a usage example to the command's documentation.
 func (s *CommandSpec) Example(title, body string) {

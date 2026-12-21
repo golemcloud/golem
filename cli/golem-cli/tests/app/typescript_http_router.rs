@@ -40,6 +40,10 @@ async fn test_node_http_listen_only_deployed() {
             formatdoc! {r#"
             manifestVersion: {version}
             app: auto-http
+            tools:
+              bash:
+                release: {{ account: builtin-tool-owner@golem.cloud, name: bash, version: "{bash_version}" }}
+                filesystemAccess: allowed
             environments:
               local:
                 server: local
@@ -59,7 +63,7 @@ async fn test_node_http_listen_only_deployed() {
                     scheme: http
                     agents:
                       AutoWeb: {{}}
-        "#, version = versions::sdk::MANIFEST},
+        "#, version = versions::sdk::MANIFEST, bash_version = golem_common::model::tool::BUILTIN_BASH_TOOL_VERSION},
         )
         .unwrap();
         assert!(ctx.cli([cmd::DEPLOY, flag::YES]).await.success_or_dump());
@@ -115,6 +119,10 @@ async fn test_ts_http_router_deployed() {
         formatdoc! {r#"
         manifestVersion: {version}
         app: http-routers
+        tools:
+          bash:
+            release: {{ account: builtin-tool-owner@golem.cloud, name: bash, version: "{bash_version}" }}
+            filesystemAccess: allowed
         environments:
           local:
             server: local
@@ -140,7 +148,7 @@ async fn test_ts_http_router_deployed() {
                   StaticRouter: {{}}
                   ProviderRouter: {{}}
                   Files: {{}}
-    "#, version = versions::sdk::MANIFEST},
+    "#, version = versions::sdk::MANIFEST, bash_version = golem_common::model::tool::BUILTIN_BASH_TOOL_VERSION},
     )
     .unwrap();
     assert!(ctx.cli([cmd::DEPLOY, flag::YES]).await.success_or_dump());
@@ -299,6 +307,10 @@ async fn test_node_http_router_deployed() {
         formatdoc! {r#"
         manifestVersion: {version}
         app: node-http
+        tools:
+          bash:
+            release: {{ account: builtin-tool-owner@golem.cloud, name: bash, version: "{bash_version}" }}
+            filesystemAccess: allowed
         environments:
           local:
             server: local
@@ -314,7 +326,7 @@ async fn test_node_http_router_deployed() {
                 agents:
                   Web: {{}}
                   Checks: {{}}
-        "#, version = versions::sdk::MANIFEST},
+        "#, version = versions::sdk::MANIFEST, bash_version = golem_common::model::tool::BUILTIN_BASH_TOOL_VERSION},
     )
     .unwrap();
     assert!(ctx.cli([cmd::DEPLOY, flag::YES]).await.success_or_dump());
