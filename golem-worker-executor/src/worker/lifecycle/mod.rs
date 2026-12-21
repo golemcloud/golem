@@ -33,6 +33,10 @@ use golem_common::model::{
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use tracing::{debug, info, warn};
 
+/// How long the scheduled resume of a revert waits before it retries the start that the revert
+/// runs at once.
+const REVERT_START_RETRY_DELAY: jiff::SignedDuration = jiff::SignedDuration::from_secs(10);
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum UpdateMode {
     Automatic,
@@ -137,20 +141,6 @@ fn never_live_update_decision(status: &AgentStatus, disable_wakeup: bool) -> Upd
         _ if disable_wakeup => UpdateDecision::Queue,
         _ => UpdateDecision::QueueAndStart,
     }
-}
-
-/// Whether the history after a revert leaves work that only a start runs: a due pending
-/// invocation or a pending update, or an invocation that is running or retrying at the cut. This
-/// is the rule of assignment recovery, except that an `Idle` agent without due work stays
-/// unloaded. An `Interrupted` agent waits for a resume, and a never-live agent starts only for a
-/// pending update.
-fn should_start_after_revert(status: &AgentStatusRecord, now: Timestamp) -> bool {
-    if status.never_live {
-        return !status.pending_updates.is_empty();
-    }
-    status.status != AgentStatus::Interrupted
-        && (matches!(status.status, AgentStatus::Running | AgentStatus::Retrying)
-            || status.has_pending_work(now))
 }
 
 pub(super) fn has_duplicate_pending_update(
@@ -666,32 +656,64 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             .await
     }
 
-    /// Called by a revert that stopped and retired this generation, also when it rejected the
-    /// cut. Only the invocation loop runs durable pending work, so the generation that replaces
-    /// this one is started when the history after the revert leaves work for it.
-    async fn start_after_revert(self: Arc<Self>) {
-        if self.agent_mode() != AgentMode::Durable {
-            return;
-        }
-        let worker = match self.unretired_generation().await {
-            Ok(worker) => worker,
-            Err(error) => {
-                debug!(%error, "No generation to start after the revert");
-                return;
+    /// Called by a revert after it retired this generation, when the status after the revert
+    /// leaves work that only a start runs (`AgentStatusRecord::needs_start`). Only the invocation
+    /// loop runs durable pending work, so the generation that replaces this one must start.
+    ///
+    /// A scheduled resume of this incarnation is committed first. It retries the start when the
+    /// start request fails, for example when the successor cannot be loaded, or when the executor
+    /// stops before the start. The start itself runs
+    /// in the background, so the revert does not wait for a cold load, and it cancels the
+    /// scheduled resume once the start is decided.
+    async fn start_after_revert(self: &Arc<Self>) {
+        let scheduler = self.deps.scheduler_service();
+        let retry = scheduler
+            .schedule(
+                jiff::Timestamp::now() + REVERT_START_RETRY_DELAY,
+                golem_common::model::ScheduledAction::Resume {
+                    agent_created_by: self.initial_worker_metadata.created_by,
+                    owned_agent_id: self.owned_agent_id.clone(),
+                    target_worker_fingerprint: self.initial_worker_metadata.fingerprint,
+                },
+            )
+            .await;
+        let retired = self.clone();
+        tokio::spawn(async move {
+            let mut successor = None;
+            let started = async {
+                let worker = retired.clone().unretired_generation().await?;
+                successor = Some(worker.clone());
+                if worker
+                    .try_get_last_known_status()
+                    .await?
+                    .needs_start(Timestamp::now_utc())
+                {
+                    Self::start_if_needed(worker).await?;
+                }
+                Ok::<_, WorkerExecutorError>(())
             }
-        };
-        let status = match worker.try_get_last_known_status().await {
-            Ok(status) => status,
-            Err(error) => {
-                debug!(%error, "Failed to read the status after the revert");
+            .await;
+            let Err(error) = started else {
+                scheduler.cancel(retry).await;
                 return;
+            };
+            // A deletion, a lost shard or a later revert of the successor decides the start
+            // instead; only another failure leaves the scheduled resume to retry it.
+            let decided_elsewhere = match &successor {
+                _ if matches!(error, WorkerExecutorError::AgentNotFound { .. }) => true,
+                Some(worker) => {
+                    worker.owner_retirement_requested.is_cancelled()
+                        || worker.deletion_owns_retirement().await
+                }
+                None => retired.retired_for_lost_shard(),
+            };
+            if decided_elsewhere {
+                debug!(%error, "A later lifecycle change decides the start after the revert");
+                scheduler.cancel(retry).await;
+            } else {
+                warn!(%error, "Failed to start a reverted worker; the scheduled resume retries it");
             }
-        };
-        if should_start_after_revert(&status, Timestamp::now_utc())
-            && let Err(error) = Self::start_if_needed(worker).await
-        {
-            warn!(%error, "Failed to start a reverted worker with work to run");
-        }
+        });
     }
 
     pub async fn resolve_revert_last_invocations<T>(
@@ -991,73 +1013,6 @@ mod tests {
             resume_decision(&AgentStatus::Failed, Some(OplogErrorKind::Recovery), true),
             ResumeDecision::ForceStart
         );
-    }
-
-    #[test]
-    fn start_after_revert_policy_covers_every_status_and_kind_of_work() {
-        let now = Timestamp::from(10_000);
-        let invocation = |not_before| golem_common::model::PendingInvocationRef {
-            timestamp: Timestamp::from(1_000),
-            not_before,
-            oplog_index: OplogIndex::from_u64(4),
-            idempotency_key: None,
-            manual_update_target_revision: None,
-            operation: None,
-            ancestors_here: Default::default(),
-            caller_waits: false,
-        };
-        let update = PendingUpdateRef {
-            timestamp: Timestamp::from(1_000),
-            oplog_index: OplogIndex::from_u64(5),
-            admission_index: OplogIndex::from_u64(5),
-            target_revision: ComponentRevision::new(2).unwrap(),
-            kind: PendingUpdateKind::Automatic,
-        };
-        let status = |agent_status: &AgentStatus, never_live, due, not_due, pending_update| {
-            let mut status = AgentStatusRecord {
-                status: *agent_status,
-                never_live,
-                ..Default::default()
-            };
-            if due {
-                status.pending_invocations.push(invocation(None));
-            }
-            if not_due {
-                status
-                    .pending_invocations
-                    .push(invocation(Some(Timestamp::from(20_000))));
-            }
-            if pending_update {
-                status.pending_updates.push_back(update.clone());
-            }
-            status
-        };
-        // Running, Idle, Suspended, Interrupted, Retrying, Failed, Exited, Sandboxed
-        let without_work = [true, false, false, false, true, false, false, false];
-        let with_due_work = [true, true, true, false, true, true, true, true];
-
-        for ((agent_status, without_work), with_due_work) in
-            STATUSES.iter().zip(without_work).zip(with_due_work)
-        {
-            let check = |never_live, due, not_due, pending_update, expected| {
-                assert_eq!(
-                    should_start_after_revert(
-                        &status(agent_status, never_live, due, not_due, pending_update),
-                        now
-                    ),
-                    expected,
-                    "{agent_status:?}, never live {never_live}, due invocation {due}, \
-                     invocation not due {not_due}, pending update {pending_update}"
-                );
-            };
-            check(false, false, false, false, without_work);
-            check(false, false, true, false, without_work);
-            check(false, true, false, false, with_due_work);
-            check(false, false, false, true, with_due_work);
-            check(true, false, false, false, false);
-            check(true, true, false, false, false);
-            check(true, false, false, true, true);
-        }
     }
 
     #[test]
@@ -1697,7 +1652,17 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             {
                 return Err(WorkerExecutorError::runtime("Worker owner is retiring"));
             }
+            // A rejected cut restores execution only when this revert stopped it. The instance
+            // lock covers the cancel, so no start can begin between the check and the cancel.
+            let instance_guard = worker.lock_non_stopping_worker().await;
+            let stopped_execution = !matches!(
+                instance_guard.state(),
+                WorkerInstance::Unloaded { .. }
+                    | WorkerInstance::Inactive(_)
+                    | WorkerInstance::CleanupFailed(_)
+            );
             worker.owner_retirement_requested.cancel();
+            drop(instance_guard);
             worker.set_interrupting(InterruptKind::Restart).await?;
             worker.durable_stream_producer.fence();
             let forwarding = downcast_oplog::<ForwardingOplog>(&worker.oplog);
@@ -1735,6 +1700,15 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 .append_revert(last_oplog_index, number_of_invocations, requester)
                 .await;
             drop(instance_guard);
+            let needs_start = worker.agent_mode() == AgentMode::Durable
+                && (result.is_ok() || stopped_execution)
+                && match worker.state_actor.try_status().await {
+                    Ok(status) => status.needs_start(Timestamp::now_utc()),
+                    Err(error) => {
+                        debug!(%error, "No status to decide the start after the revert");
+                        false
+                    }
+                };
 
             // Even rejected cuts retire this shell. A subsequent request reconstructs its
             // producer and status, while the open oplog generation remains reusable.
@@ -1744,7 +1718,9 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             *cleanup = OwnerCleanupState::Retired;
             let result = result.map(|reverted| revert_hold.delete_snapshots(reverted));
             drop(cleanup);
-            worker.start_after_revert().await;
+            if needs_start {
+                worker.start_after_revert().await;
+            }
             result
         })
         .await
@@ -1760,7 +1736,8 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     /// stale. Entries appended after the resolution that neither start nor drop an invocation keep
     /// the cut, such as the settlement of the last invocation; the revert then applies. When the
     /// last `Revert` of the stopped oplog already drops everything after `last_oplog_index` and no
-    /// invocation started after it, a revert to the same cut already applied, such as an earlier
+    /// invocation that was queued after it has started, a revert to the same cut already applied
+    /// (an invocation that the revert left pending may have started since), such as an earlier
     /// dispatch of the same resolution (a repaired guest call or a retried request): it succeeds
     /// without writing, and returns the snapshot names that the applied revert made unused, in
     /// case that dispatch stopped before it deleted them.
@@ -1782,6 +1759,10 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             .read_exact(OplogIndex::INITIAL, region_end.as_u64())
             .await?;
         if let Some(number_of_invocations) = number_of_invocations {
+            // An invocation that the revert left pending and that started after it is progress
+            // of the applied revert, not a new request: only an invocation whose
+            // `PendingAgentInvocation` follows the `Revert` makes the resolution stale.
+            let mut started_after = std::collections::HashSet::new();
             let applied_region = entries
                 .values()
                 .rev()
@@ -1790,7 +1771,15 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                         (dropped_region.start == last_oplog_index.next())
                             .then(|| dropped_region.clone()),
                     ),
-                    OplogEntry::AgentInvocationStarted { .. } => Some(None),
+                    OplogEntry::AgentInvocationStarted { invocation_id, .. } => {
+                        started_after.insert(*invocation_id);
+                        None
+                    }
+                    OplogEntry::PendingAgentInvocation { invocation_id, .. }
+                        if started_after.contains(invocation_id) =>
+                    {
+                        Some(None)
+                    }
                     _ => None,
                 })
                 .flatten();

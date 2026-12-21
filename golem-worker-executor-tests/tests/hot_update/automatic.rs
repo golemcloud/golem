@@ -230,7 +230,8 @@ async fn auto_update_on_unloaded_idle_agent_completes_without_an_invocation(
 }
 
 /// With `disable_wakeup`, an automatic update of an idle agent that the executor has not loaded
-/// stays pending and does not start the agent.
+/// stays pending and does not start the agent. A rejected revert did not stop execution, so it
+/// does not start the agent either.
 #[test]
 #[timeout("120s")]
 async fn auto_update_with_disable_wakeup_keeps_unloaded_idle_agent_pending(
@@ -244,6 +245,20 @@ async fn auto_update_with_disable_wakeup_keeps_unloaded_idle_agent_pending(
         worker_id,
         target_revision,
     } = request_update_of_unloaded_idle_agent(last_unique_id, deps, agent_update_v1, true).await?;
+
+    let rejected = executor
+        .revert(
+            &worker_id,
+            RevertWorkerTarget::RevertToOplogIndex(RevertToOplogIndex {
+                last_oplog_index: golem_common::model::OplogIndex::from_u64(1_000_000),
+            }),
+        )
+        .await
+        .expect_err("a cut after the end of the oplog is rejected");
+    assert!(
+        format!("{rejected:#}").contains("Revert must retain an earlier oplog prefix"),
+        "unexpected revert error: {rejected:#}"
+    );
 
     tokio::time::sleep(NO_WAKEUP_WINDOW).await;
     let metadata = executor.get_worker_metadata(&worker_id).await?;

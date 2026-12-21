@@ -186,17 +186,25 @@ replay tail with the anchor open and settles it live. A revert of the last N inv
 resolved to a cut before it stops the agent; after the stop, `append_revert` recomputes the cut
 from the stopped oplog, skipping regions that earlier reverts dropped, and rejects the revert as
 stale unless it equals the authorized one. A repeated dispatch of a resolution that already
-applied (the last `Revert` drops everything after the cut, and no invocation started after it)
-succeeds without writing.
+applied (the last `Revert` drops everything after the cut, and no invocation that was queued
+after it has started) succeeds without writing. An invocation that was queued before the `Revert`
+and started after it is progress of the applied revert, not a new request.
 
 A revert stops and retires the generation, also when it then rejects the cut, and only the
 invocation loop runs durable pending work. So after the retirement the revert starts the
-generation that replaces it when the history after the revert leaves work for it
-(`should_start_after_revert`): a due pending invocation or a pending update, or an invocation
-that is running or retrying at the cut. This is the rule of assignment recovery, except that an
-`Idle` agent without due work stays unloaded. It does not start an ephemeral agent, an
-`Interrupted` agent, or a never-live agent without a pending update. A revert refused before it
-stops the agent starts nothing.
+generation that replaces it when the status after the revert leaves work for it
+(`AgentStatusRecord::needs_start`): a due pending invocation or a pending update, or an
+invocation that is running or retrying at the cut. Assignment recovery uses the same rule and
+also restarts an `Idle` agent without due work. A revert does not start an ephemeral agent, an
+`Interrupted` agent, or a never-live agent without a pending update. A rejected cut starts the
+agent only when the revert stopped execution that was active or starting, so an unloaded agent
+stays unloaded. A revert refused before it stops the agent starts nothing.
+
+The revert does not wait for the start. It first schedules a `ScheduledAction::Resume` of the
+incarnation, then starts the successor in a background task and cancels the scheduled resume
+once the start request is decided. When that request fails, for example because the
+successor's component metadata cannot be loaded, the scheduled resume retries the start. A deletion, a lost shard or a later revert decides the start instead, and the task logs
+that at debug level.
 
 ## Never-live agents
 

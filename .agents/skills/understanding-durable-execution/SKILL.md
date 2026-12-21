@@ -478,11 +478,13 @@ holds non-durable in-memory work. A `WarmRunnable` eviction starts the worker ag
 task (`stop_if_evictable_with_outcome`): the callers of its pending invocations already started it
 and only wait, and the start waits for memory admission. A revert also unloads the agent: it
 stops and retires the generation, and keeps pending the invocations that its dropped region did not
-start (`calculate_pending_invocations`). After the retirement, also of a rejected cut, the revert
-starts the replacing generation when that work is due (`should_start_after_revert`: a due pending
-invocation, a pending update, or a retained running or retrying invocation; never an ephemeral or
-`Interrupted` agent, and a never-live agent only for a pending update). A revert refused before
-it stops the agent starts nothing. Test: `revert_runs_the_invocations_it_leaves_pending`.
+start (`calculate_pending_invocations`). After the retirement the revert starts the replacing
+generation when that work is due (`AgentStatusRecord::needs_start`, shared with assignment
+recovery: a due pending invocation, a pending update, or a retained running or retrying
+invocation; never an ephemeral or `Interrupted` agent, and a never-live agent only for a pending
+update). A rejected cut starts it only when the revert stopped active execution. The start runs in
+the background behind a scheduled `Resume` that retries a failed start request. A revert refused before it
+stops the agent starts nothing. Test: `revert_runs_the_invocations_it_leaves_pending`.
 Ephemeral agents are fail-stop:
 `reconstructed_ephemeral` rebuilds only for observation and result lookup, "but the instance must
 never be started again" (`worker/mod.rs`, `INACTIVE_EPHEMERAL_AGENT_ERROR`). "Started" is durable:
@@ -4333,8 +4335,9 @@ the count against newer target history. The count skips the regions that earlier
 entries dropped, both when the cut is resolved and when `append_revert` recomputes it from the
 stopped oplog; a revert whose recomputed cut differs from the resolved one is stale. A dispatch
 of a resolution that an earlier dispatch already applied (the last `Revert` drops everything
-after the resolved cut, and no invocation started after it) succeeds without writing, so a
-repaired or retried revert reports the revert it applied. Resolution failures use the same
+after the resolved cut, and no invocation that was queued after it has started) succeeds without
+writing, so a repaired or retried revert reports the revert it applied. An invocation that the
+revert left pending and that started after it does not make the dispatch stale. Resolution failures use the same
 immutable rejected-call path as permission refusals: `Start.denial` freezes the error and `End`
 returns it. Recovery of either a completed failure or a rejected `Start` without `End` never
 resolves the target again or dispatches the revert.
