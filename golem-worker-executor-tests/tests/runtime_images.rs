@@ -21,8 +21,8 @@ use golem_common::model::account::AccountId;
 use golem_common::model::agent::{AgentConfigEntryDto, SnapshotKind};
 use golem_common::model::component::ComponentDto;
 use golem_common::model::oplog::{
-    OplogEntry, OplogIndex, PublicOplogEntry, PublicOplogEntryWithIndex, PublicSnapshotState,
-    RuntimeImageBase, SnapshotState,
+    OplogEntry, OplogIndex, PublicAgentInvocation, PublicOplogEntry, PublicOplogEntryWithIndex,
+    PublicSnapshotState, RuntimeImageBase, SnapshotState,
 };
 use golem_common::model::{AgentEvent, AgentStatus};
 use golem_common::{agent_key, data_value};
@@ -43,6 +43,10 @@ inherit_test_dep!(WorkerExecutorTestDependencies);
 inherit_test_dep!(LastUniqueId);
 inherit_test_dep!(
     #[tagged_as("agent_sdk_rust")]
+    PrecompiledComponent
+);
+inherit_test_dep!(
+    #[tagged_as("snapshot_decline")]
     PrecompiledComponent
 );
 inherit_test_dep!(Tracing);
@@ -357,5 +361,106 @@ async fn an_image_whose_bytes_do_not_match_its_digest_falls_back_to_the_image_be
     let status = status(&executor, &fixture.component, &agent_id).await?;
     assert_eq!(status.value, 2);
     assert_eq!(status.load_calls_now, 0);
+    Ok(())
+}
+
+/// An agent that holds both ends of a Component Model stream at idle cannot be imaged: the
+/// capture declines, so no record is written while it holds the stream, and the next interval
+/// after it drops the stream captures again. A restart restores that image.
+#[test]
+#[timeout("120s")]
+#[tracing::instrument]
+async fn an_agent_holding_a_stream_at_idle_declines_the_capture_until_it_drops_it(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("snapshot_decline")] snapshot_decline: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let executor = start_with_overrides(
+        deps,
+        &context,
+        TestExecutorOverrides::configured(|config| {
+            config.oplog.default_snapshotting = EVERY_SECOND_INVOCATION;
+            config.oplog.default_snapshot_kind = SnapshotKind::RuntimeImage;
+        }),
+    )
+    .await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, snapshot_decline)
+        .store()
+        .await?;
+    let agent_id = agent_key!("SnapshotDecline");
+    let worker_id = executor.keyed_agent_id(component.environment_id, &agent_id)?;
+    let call = async |method: &str| -> anyhow::Result<u32> {
+        executor
+            .invoke_and_await_typed::<u32>(&component, &agent_id, method, data_value!())
+            .await
+    };
+
+    assert_eq!(call("increment").await?, 1);
+    assert_eq!(call("increment").await?, 2);
+    executor
+        .wait_for_oplog(
+            &worker_id,
+            SNAPSHOT_TIMEOUT,
+            "the full runtime image after the second invocation",
+            |oplog| image_records(oplog).len() == 1,
+        )
+        .await?;
+    // The fourth and the fifth invocation end while the agent holds the stream, so both
+    // intervals decline.
+    assert_eq!(call("hold").await?, 2);
+    assert_eq!(call("increment").await?, 3);
+    assert_eq!(call("increment").await?, 4);
+    assert_eq!(call("release").await?, 4);
+    let oplog = executor
+        .wait_for_oplog(
+            &worker_id,
+            SNAPSHOT_TIMEOUT,
+            "the runtime image after the agent drops the stream",
+            |oplog| image_records(oplog).len() == 2,
+        )
+        .await?;
+    let started = |method: &str| {
+        oplog
+            .iter()
+            .find_map(|entry| match &entry.entry {
+                PublicOplogEntry::AgentInvocationStarted(params) => match &params.invocation {
+                    PublicAgentInvocation::AgentMethodInvocation(invocation)
+                        if invocation.method_name == method =>
+                    {
+                        Some(entry.oplog_index)
+                    }
+                    _ => None,
+                },
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("the oplog has the {method} invocation"))
+    };
+    let images = image_records(&oplog);
+    assert!(
+        images[0].0 < started("hold"),
+        "the first image is from before the hold"
+    );
+    assert!(
+        images[1].0 > started("release"),
+        "no image is written while the agent holds the stream: {images:?}"
+    );
+
+    let executor = executor.restart(Teardown::Drop).await?;
+    let mut events = executor.capture_output(&worker_id).await?;
+    executor.resume(&worker_id, false).await?;
+    assert_eq!(
+        snapshot_recovery_succeeded(&mut events).await,
+        images[1].0,
+        "the start restores the image after the release"
+    );
+    assert_eq!(
+        executor
+            .invoke_and_await_typed::<u32>(&component, &agent_id, "get", data_value!())
+            .await?,
+        4
+    );
     Ok(())
 }
