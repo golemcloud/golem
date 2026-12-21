@@ -4332,11 +4332,17 @@ writing, so a repaired or retried revert reports the revert it applied.
 A failed count resolution of a new guest call is a refusal. Only a caller that may revert the
 target at any cutoff (`AgentResourcePattern::Any`) sees its error text; every other caller gets
 `PermissionDenied`. The worker service makes the same check for a target whose agent type is
-deployed. A missing target whose ID names no deployed agent type has no owner to check, so the
-guest import denies every caller, while the worker service reports `AgentNotFound`. A denied
-request records no resolved cut, so for a caller without that permission missing targets and
-insufficient history leave the same result, `Start` and `End` as an existing target denied by
-authorization. The rejected-call path freezes the error in `Start.denial` and returns it in
+deployed. The owner of an existing target is the component of its `Create` entry, and the owner
+of a missing target is the component that implements its agent type now. So after an agent type
+moves to another component, a caller whose grant covers only the new component sees the error
+text for a missing target but `PermissionDenied` for an agent that the old component created;
+the worker service renders both as not found. Two kinds of target have no owner to check, so
+the guest import denies every caller: a missing target whose ID names no deployed agent type,
+where the worker service reports `AgentNotFound`, and an agent without a component, such as a
+standalone tool with a host source, which the worker service refuses as a standalone tool. A
+denied request records no resolved cut, so for a caller without that permission missing targets
+and insufficient history leave the same result, `Start` and `End` as an existing target denied
+by authorization. The rejected-call path freezes the error in `Start.denial` and returns it in
 `End`. Recovery preserves that recorded result, including historical missing-target backend
 errors. It never resolves the target again or dispatches the rejected revert, even when the
 recorded `Start` has no `End`.

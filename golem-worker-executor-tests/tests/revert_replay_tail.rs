@@ -24,7 +24,7 @@ use golem_common::model::oplog::payload::{
 use golem_common::model::oplog::{
     OplogEntry, PublicAgentInvocationResult, PublicOplogEntry, PublicOplogEntryWithIndex,
 };
-use golem_common::model::{AgentStatus, OplogIndex, OwnedAgentId};
+use golem_common::model::{AgentId, AgentStatus, OplogIndex, OwnedAgentId, RESERVED_TYPE_TAG};
 use golem_common::schema::FromSchema;
 use golem_common::serialization::{decode, serialize};
 use golem_common::{agent_key, data_value};
@@ -98,15 +98,24 @@ async fn revert_last_invocations_hides_target_existence(
         });
     }
 
-    // None of these grants lets the caller revert the targets at every cutoff. Every test
-    // component implements `GolemHostApi`, so the owner of a missing ID can be any of them,
-    // also the caller's own component. So the caller with a grant for its own component asks
-    // only about the existing targets.
+    // None of these grants lets the caller revert the targets at every cutoff. The grant for
+    // every verb with an empty resource also covers `revert`, but only at the empty resource,
+    // so it fails the check at any cutoff that follows a failed resolution.
+    //
+    // The owner of an existing agent is the component that created it, and the owner of a
+    // missing ID is a component that implements its agent type now. Every test component
+    // implements `GolemHostApi`, so that owner can be the caller's own component. So the
+    // caller with a grant for its own component asks only about the existing targets.
     let callers = [
         ("no-revert-grant", Vec::new(), &targets[..]),
         (
             "view-only",
             vec!["agent(?env/*/*) @ * : view : *".to_string()],
+            &targets[..],
+        ),
+        (
+            "empty-resource-grant",
+            vec!["agent(?env/*/*) @ * : * : ".to_string()],
             &targets[..],
         ),
         (
@@ -253,6 +262,51 @@ async fn revert_last_invocations_hides_target_existence(
         insufficient.oplog_before,
         "a failed resolution must not change the target"
     );
+
+    // The default card may revert every agent of the environment, so it shows the resolution
+    // error for a missing ID of a deployed agent type. A missing ID whose tag names no
+    // deployed agent type has no owner, so the same caller is refused.
+    let default_caller = agent_key!("GolemHostApi", "default-card");
+    executor
+        .start_agent(&component.id, default_caller.clone())
+        .await?;
+    let missing = &targets[0];
+    let result = executor
+        .invoke_and_await_agent(
+            &component,
+            &default_caller,
+            "revert_last_invocations_result",
+            data_value!(missing.agent_id.agent_id, 4u64),
+        )
+        .await?
+        .into_typed::<Result<(), String>>()?;
+    assert_eq!(
+        result,
+        Err(format!(
+            "AgentOperationError::BackendError({:?})",
+            format!("agent {} does not exist", missing.agent_id)
+        )),
+        "the default card must show the resolution error for a deployed agent type"
+    );
+    for ownerless in [
+        AgentId::from_parts(RESERVED_TYPE_TAG, 1),
+        AgentId::from_parts(u32::MAX, 1),
+    ] {
+        let result = executor
+            .invoke_and_await_agent(
+                &component,
+                &default_caller,
+                "revert_last_invocations_result",
+                data_value!(ownerless, 4u64),
+            )
+            .await?
+            .into_typed::<Result<(), String>>()?;
+        assert_eq!(
+            result,
+            Err("AgentOperationError::PermissionDenied".to_string()),
+            "a missing ID whose tag names no deployed agent type has no owner: {ownerless}"
+        );
+    }
     Ok(())
 }
 
