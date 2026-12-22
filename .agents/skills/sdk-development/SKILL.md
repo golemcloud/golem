@@ -73,8 +73,9 @@ cargo clippy -p <affected-sdk-crate> --all-targets -- -Dwarnings
 - pnpm (managed via `packageManager` field)
 - `wasm32-wasip2`: `rustup target add wasm32-wasip2` (the Preview 3 wrapper still builds through
   this Rust target)
-- `wasm-rquickjs-cli`: `cargo install --locked wasm-rquickjs-cli@<VERSION>` (check
-  `wasm-rquickjs-version` in `.github/actions/setup-main-validation/action.yml`)
+- `wasm-rquickjs-cli`: the `wasm-rquickjs-version` in `.github/actions/setup-main-validation/action.yml`.
+  For a version, `cargo install --locked wasm-rquickjs-cli@<VERSION>`; for a git revision,
+  `cargo install --locked --git https://github.com/golemcloud/wasm-rquickjs --rev <REVISION> wasm-rquickjs-cli`
 
 ### Packages
 
