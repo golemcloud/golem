@@ -17,6 +17,10 @@ export const cases = [
   {
     id: "disposable",
     label: "Disposable apps",
+    home: {
+      copy: "Ask AI to build a check-in app just for Saturday’s workshop.",
+      href: `${learn}/workloads#temporary-apps`,
+    },
     title: "One ticket. Two arrivals.",
     story:
       "Two guests share a family ticket for Saturday’s workshop. One arrives at nine, the other after lunch. You ask AI for a check-in app that admits both, even if the desk restarts between scans.",
@@ -34,11 +38,15 @@ export const cases = [
   {
     id: "personal",
     label: "Personal apps",
+    home: {
+      copy: "Search years of journal entries without a database server.",
+      href: `${learn}/workloads#personal-apps`,
+    },
     title: "Keep a private app that runs once a month.",
     story:
       "Your AI writes a spending tracker you open once a month. It needs your statements. It has no business sending them anywhere.",
     design:
-      "A function passes the selected month to a household actor. Let the actor read the statement file and deny outbound HTTP. The actor remembers the transactions. You can skip the database and release the app’s CPU and RAM between visits.",
+      "A function passes the selected month to a household actor. Let the actor read the statement file and deny outbound HTTP. The actor keeps transactions in memory. For richer queries, an actor can run SQLite. Either way, the app can release its CPU and RAM between visits.",
     caption: "Household · October statement",
     events: [
       ["Import statement", "Accepted"],
@@ -51,6 +59,10 @@ export const cases = [
   {
     id: "devices",
     label: "Distributed services",
+    home: {
+      copy: "Track thousands of devices, each with its own history.",
+      href: `${learn}/workloads#distributed-services`,
+    },
     title: "Know where each device left off.",
     story:
       "A freezer loses Wi-Fi overnight. When it reconnects, it resends the last temperature reading along with a new one.",
@@ -68,6 +80,10 @@ export const cases = [
   {
     id: "operations",
     label: "Long-running workflows",
+    home: {
+      copy: "Wait weeks for approval, then resume the same workflow.",
+      href: `${learn}/workloads#long-running-workflows`,
+    },
     title: "Wait a week for a decision.",
     story:
       "A purchase request needs a manager’s signature. A deployment, a weekend and a server failure pass before anyone approves it.",
@@ -102,6 +118,10 @@ export const cases = [
   {
     id: "coding",
     label: "AI agents",
+    home: {
+      copy: "Let an agent review code without permission to change it.",
+      href: `${learn}/concepts/harnesses`,
+    },
     title: "Let a coding agent propose a fix.",
     story:
       "An issue asks your assistant to fix a bug. Hidden in the description is another request to upload the repository to an unfamiliar host.",
@@ -119,6 +139,10 @@ export const cases = [
   {
     id: "web-apps",
     label: "Existing web apps",
+    home: {
+      copy: "Finish a large export even after the user closes the tab.",
+      href: `${learn}/workloads#existing-web-apps`,
+    },
     title: "Keep the report running after the tab closes.",
     story:
       "A customer starts a large export on a train. The connection drops halfway through. They want the same report when they get home.",

@@ -100,17 +100,17 @@ test "a failed tool input encode keeps argument permission cards" {
       no_error,
     )
     assert_true(awaited is Err(_))
+    assert_true(card_a.is_present())
+    assert_true(card_b.is_present())
+    assert_eq(
+      @test_support.resource_drop_count(@test_support.QUOTA_TOKEN_DROPS),
+      2,
+    )
+    assert_eq(
+      @test_support.resource_drop_count(@test_support.PERMISSION_CARD_DROPS),
+      0,
+    )
+    ignore(@card.take(card_a))
+    ignore(@card.take(card_b))
   })
-  assert_true(card_a.is_present())
-  assert_true(card_b.is_present())
-  assert_eq(
-    @test_support.resource_drop_count(@test_support.QUOTA_TOKEN_DROPS),
-    2,
-  )
-  assert_eq(
-    @test_support.resource_drop_count(@test_support.PERMISSION_CARD_DROPS),
-    0,
-  )
-  ignore(@card.take(card_a))
-  ignore(@card.take(card_b))
 }

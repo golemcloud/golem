@@ -20,18 +20,20 @@ impl Receiver for ReceiverImpl {
 
 async fn lend_persistent_card(card: &PermissionCard) {
     ReceiverClient::upsert("target".to_string())
+        .await
         .with_scope_card(card)
         .call()
         .await;
 }
 
-fn default_persistent_card(card: &PermissionCard) {
-    let mut client = ReceiverClient::upsert("target".to_string());
+async fn default_persistent_card(card: &PermissionCard) {
+    let mut client = ReceiverClient::upsert("target".to_string()).await;
     client.set_default_scope_card(card);
 }
 
-fn scope_card_view_has_no_trigger(card: &ScopeCard) {
+async fn scope_card_view_has_no_trigger(card: &ScopeCard) {
     ReceiverClient::upsert("target".to_string())
+        .await
         .with_scope_card(card)
         .trigger_call();
 }

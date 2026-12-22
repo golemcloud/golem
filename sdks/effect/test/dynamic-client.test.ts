@@ -17,7 +17,7 @@ const tree: CoreTypes.SchemaValueTree = { root: 0, valueNodes: [] }
 
 const hostLayer = (mode: AgentCommon.AgentMode | "missing" = "durable") =>
   Layer.succeed(AgentHostClient, {
-    getAgentTypeByAgentId: () =>
+    getAgentTypeByAgentId: async () =>
       mode === "missing" ? undefined : { agentType: { typeName: "Agent", mode } },
   } as never)
 

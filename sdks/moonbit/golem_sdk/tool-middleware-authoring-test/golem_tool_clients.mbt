@@ -26,6 +26,88 @@ pub fn PresentedClient::drop(self : PresentedClient) -> Unit {
 
 ///|
 ///
+pub fn PresentedClient::get_unit_invocation(
+  _self : PresentedClient,
+  id : @rpc.InvocationId,
+) -> @rpc.Invocation[Result[Unit, @tool.ToolError[@tool.NoToolError]]] {
+  @tool.get_invocation(id, fn(_, _) { None }, @tool.decode_wire_result_empty)
+}
+
+///|
+///
+pub async fn PresentedClient::trigger_unit(
+  self : PresentedClient,
+) -> Result[
+  @rpc.Invocation[Result[Unit, @tool.ToolError[@tool.NoToolError]]],
+  @tool.ToolError[@tool.NoToolError],
+] {
+  let __golem_values : Array[&@schema.IntoWire] = []
+  let __golem_schema = @schema.WireTypeEncoder::new()
+  let __golem_root = __golem_schema.push(@types.RecordType([])) catch {
+    error => {
+      @schema.rollback_wire_fields(__golem_values)
+      return Err(@tool.tool_protocol_error(repr(error)))
+    }
+  }
+  let __golem_value = @schema.into_wire_record_async(__golem_values) catch {
+    error => return Err(@tool.tool_protocol_error(repr(error)))
+  }
+  let __golem_input : @types.TypedSchemaValue = {
+    graph: {
+      type_nodes: __golem_schema.nodes,
+      defs: __golem_schema.defs,
+      root: __golem_root,
+    },
+    value: __golem_value,
+  }
+  self.client.trigger_wire(
+    ["unit"],
+    __golem_input,
+    None,
+    fn(_, _) { None },
+    @tool.decode_wire_result_empty,
+  )
+}
+
+///|
+///
+pub async fn PresentedClient::schedule_unit(
+  self : PresentedClient,
+  __golem_scheduled_at : @systemClock.Instant,
+) -> Result[
+  @rpc.Invocation[Result[Unit, @tool.ToolError[@tool.NoToolError]]],
+  @tool.ToolError[@tool.NoToolError],
+] {
+  let __golem_values : Array[&@schema.IntoWire] = []
+  let __golem_schema = @schema.WireTypeEncoder::new()
+  let __golem_root = __golem_schema.push(@types.RecordType([])) catch {
+    error => {
+      @schema.rollback_wire_fields(__golem_values)
+      return Err(@tool.tool_protocol_error(repr(error)))
+    }
+  }
+  let __golem_value = @schema.into_wire_record_async(__golem_values) catch {
+    error => return Err(@tool.tool_protocol_error(repr(error)))
+  }
+  let __golem_input : @types.TypedSchemaValue = {
+    graph: {
+      type_nodes: __golem_schema.nodes,
+      defs: __golem_schema.defs,
+      root: __golem_root,
+    },
+    value: __golem_value,
+  }
+  self.client.schedule_wire(
+    __golem_scheduled_at,
+    ["unit"],
+    __golem_input,
+    fn(_, _) { None },
+    @tool.decode_wire_result_empty,
+  )
+}
+
+///|
+///
 pub async fn PresentedClient::unit(
   self : PresentedClient,
 ) -> Result[Unit, @tool.ToolError[@tool.NoToolError]] {
@@ -55,6 +137,114 @@ pub async fn PresentedClient::unit(
     Err(__golem_error) => Err(__golem_error)
     Ok(__golem_result) => @tool.decode_wire_result_empty(__golem_result)
   }
+}
+
+///|
+///
+pub fn PresentedClient::get_value_invocation(
+  _self : PresentedClient,
+  id : @rpc.InvocationId,
+) -> @rpc.Invocation[Result[Int32, @tool.ToolError[@tool.NoToolError]]] {
+  @tool.get_invocation(id, fn(_, _) { None }, @tool.decode_wire_result_value)
+}
+
+///|
+///
+pub async fn PresentedClient::trigger_value(
+  self : PresentedClient,
+  value : String,
+) -> Result[
+  @rpc.Invocation[Result[Int32, @tool.ToolError[@tool.NoToolError]]],
+  @tool.ToolError[@tool.NoToolError],
+] {
+  let __golem_values : Array[&@schema.IntoWire] = []
+  __golem_values.push(value)
+  let __golem_schema = @schema.WireTypeEncoder::new()
+  let __golem_root = __golem_schema.push(
+    @types.RecordType([
+      {
+        name: "value",
+        body: @tool.wire_tool_type(
+          __golem_schema,
+          (@schema.TypeTag::{ } : @schema.TypeTag[String]),
+        ).index,
+        metadata: @schema.empty_wire_metadata(),
+      },
+    ]),
+  ) catch {
+    error => {
+      @schema.rollback_wire_fields(__golem_values)
+      return Err(@tool.tool_protocol_error(repr(error)))
+    }
+  }
+  let __golem_value = @schema.into_wire_record_async(__golem_values) catch {
+    error => return Err(@tool.tool_protocol_error(repr(error)))
+  }
+  let __golem_input : @types.TypedSchemaValue = {
+    graph: {
+      type_nodes: __golem_schema.nodes,
+      defs: __golem_schema.defs,
+      root: __golem_root,
+    },
+    value: __golem_value,
+  }
+  self.client.trigger_wire(
+    ["value"],
+    __golem_input,
+    None,
+    fn(_, _) { None },
+    @tool.decode_wire_result_value,
+  )
+}
+
+///|
+///
+pub async fn PresentedClient::schedule_value(
+  self : PresentedClient,
+  __golem_scheduled_at : @systemClock.Instant,
+  value : String,
+) -> Result[
+  @rpc.Invocation[Result[Int32, @tool.ToolError[@tool.NoToolError]]],
+  @tool.ToolError[@tool.NoToolError],
+] {
+  let __golem_values : Array[&@schema.IntoWire] = []
+  __golem_values.push(value)
+  let __golem_schema = @schema.WireTypeEncoder::new()
+  let __golem_root = __golem_schema.push(
+    @types.RecordType([
+      {
+        name: "value",
+        body: @tool.wire_tool_type(
+          __golem_schema,
+          (@schema.TypeTag::{ } : @schema.TypeTag[String]),
+        ).index,
+        metadata: @schema.empty_wire_metadata(),
+      },
+    ]),
+  ) catch {
+    error => {
+      @schema.rollback_wire_fields(__golem_values)
+      return Err(@tool.tool_protocol_error(repr(error)))
+    }
+  }
+  let __golem_value = @schema.into_wire_record_async(__golem_values) catch {
+    error => return Err(@tool.tool_protocol_error(repr(error)))
+  }
+  let __golem_input : @types.TypedSchemaValue = {
+    graph: {
+      type_nodes: __golem_schema.nodes,
+      defs: __golem_schema.defs,
+      root: __golem_root,
+    },
+    value: __golem_value,
+  }
+  self.client.schedule_wire(
+    __golem_scheduled_at,
+    ["value"],
+    __golem_input,
+    fn(_, _) { None },
+    @tool.decode_wire_result_value,
+  )
 }
 
 ///|
@@ -105,6 +295,114 @@ pub async fn PresentedClient::value(
 
 ///|
 ///
+pub fn PresentedClient::get_retry_invocation(
+  _self : PresentedClient,
+  id : @rpc.InvocationId,
+) -> @rpc.Invocation[Result[Int32, @tool.ToolError[@tool.NoToolError]]] {
+  @tool.get_invocation(id, fn(_, _) { None }, @tool.decode_wire_result_value)
+}
+
+///|
+///
+pub async fn PresentedClient::trigger_retry(
+  self : PresentedClient,
+  value : String,
+) -> Result[
+  @rpc.Invocation[Result[Int32, @tool.ToolError[@tool.NoToolError]]],
+  @tool.ToolError[@tool.NoToolError],
+] {
+  let __golem_values : Array[&@schema.IntoWire] = []
+  __golem_values.push(value)
+  let __golem_schema = @schema.WireTypeEncoder::new()
+  let __golem_root = __golem_schema.push(
+    @types.RecordType([
+      {
+        name: "value",
+        body: @tool.wire_tool_type(
+          __golem_schema,
+          (@schema.TypeTag::{ } : @schema.TypeTag[String]),
+        ).index,
+        metadata: @schema.empty_wire_metadata(),
+      },
+    ]),
+  ) catch {
+    error => {
+      @schema.rollback_wire_fields(__golem_values)
+      return Err(@tool.tool_protocol_error(repr(error)))
+    }
+  }
+  let __golem_value = @schema.into_wire_record_async(__golem_values) catch {
+    error => return Err(@tool.tool_protocol_error(repr(error)))
+  }
+  let __golem_input : @types.TypedSchemaValue = {
+    graph: {
+      type_nodes: __golem_schema.nodes,
+      defs: __golem_schema.defs,
+      root: __golem_root,
+    },
+    value: __golem_value,
+  }
+  self.client.trigger_wire(
+    ["retry"],
+    __golem_input,
+    None,
+    fn(_, _) { None },
+    @tool.decode_wire_result_value,
+  )
+}
+
+///|
+///
+pub async fn PresentedClient::schedule_retry(
+  self : PresentedClient,
+  __golem_scheduled_at : @systemClock.Instant,
+  value : String,
+) -> Result[
+  @rpc.Invocation[Result[Int32, @tool.ToolError[@tool.NoToolError]]],
+  @tool.ToolError[@tool.NoToolError],
+] {
+  let __golem_values : Array[&@schema.IntoWire] = []
+  __golem_values.push(value)
+  let __golem_schema = @schema.WireTypeEncoder::new()
+  let __golem_root = __golem_schema.push(
+    @types.RecordType([
+      {
+        name: "value",
+        body: @tool.wire_tool_type(
+          __golem_schema,
+          (@schema.TypeTag::{ } : @schema.TypeTag[String]),
+        ).index,
+        metadata: @schema.empty_wire_metadata(),
+      },
+    ]),
+  ) catch {
+    error => {
+      @schema.rollback_wire_fields(__golem_values)
+      return Err(@tool.tool_protocol_error(repr(error)))
+    }
+  }
+  let __golem_value = @schema.into_wire_record_async(__golem_values) catch {
+    error => return Err(@tool.tool_protocol_error(repr(error)))
+  }
+  let __golem_input : @types.TypedSchemaValue = {
+    graph: {
+      type_nodes: __golem_schema.nodes,
+      defs: __golem_schema.defs,
+      root: __golem_root,
+    },
+    value: __golem_value,
+  }
+  self.client.schedule_wire(
+    __golem_scheduled_at,
+    ["retry"],
+    __golem_input,
+    fn(_, _) { None },
+    @tool.decode_wire_result_value,
+  )
+}
+
+///|
+///
 pub async fn PresentedClient::retry(
   self : PresentedClient,
   value : String,
@@ -151,7 +449,89 @@ pub async fn PresentedClient::retry(
 
 ///|
 ///
-pub fn PresentedClient::stdout(
+pub fn PresentedClient::get_stdout_invocation(
+  _self : PresentedClient,
+  id : @rpc.InvocationId,
+) -> @rpc.Invocation[Result[Unit, @tool.ToolError[@tool.NoToolError]]] {
+  @tool.get_invocation(id, fn(_, _) { None }, @tool.decode_wire_result_empty)
+}
+
+///|
+///
+pub async fn PresentedClient::trigger_stdout(
+  self : PresentedClient,
+) -> Result[
+  @rpc.Invocation[Result[Unit, @tool.ToolError[@tool.NoToolError]]],
+  @tool.ToolError[@tool.NoToolError],
+] {
+  let __golem_values : Array[&@schema.IntoWire] = []
+  let __golem_schema = @schema.WireTypeEncoder::new()
+  let __golem_root = __golem_schema.push(@types.RecordType([])) catch {
+    error => {
+      @schema.rollback_wire_fields(__golem_values)
+      return Err(@tool.tool_protocol_error(repr(error)))
+    }
+  }
+  let __golem_value = @schema.into_wire_record_async(__golem_values) catch {
+    error => return Err(@tool.tool_protocol_error(repr(error)))
+  }
+  let __golem_input : @types.TypedSchemaValue = {
+    graph: {
+      type_nodes: __golem_schema.nodes,
+      defs: __golem_schema.defs,
+      root: __golem_root,
+    },
+    value: __golem_value,
+  }
+  self.client.trigger_wire(
+    ["stdout"],
+    __golem_input,
+    None,
+    fn(_, _) { None },
+    @tool.decode_wire_result_empty,
+  )
+}
+
+///|
+///
+pub async fn PresentedClient::schedule_stdout(
+  self : PresentedClient,
+  __golem_scheduled_at : @systemClock.Instant,
+) -> Result[
+  @rpc.Invocation[Result[Unit, @tool.ToolError[@tool.NoToolError]]],
+  @tool.ToolError[@tool.NoToolError],
+] {
+  let __golem_values : Array[&@schema.IntoWire] = []
+  let __golem_schema = @schema.WireTypeEncoder::new()
+  let __golem_root = __golem_schema.push(@types.RecordType([])) catch {
+    error => {
+      @schema.rollback_wire_fields(__golem_values)
+      return Err(@tool.tool_protocol_error(repr(error)))
+    }
+  }
+  let __golem_value = @schema.into_wire_record_async(__golem_values) catch {
+    error => return Err(@tool.tool_protocol_error(repr(error)))
+  }
+  let __golem_input : @types.TypedSchemaValue = {
+    graph: {
+      type_nodes: __golem_schema.nodes,
+      defs: __golem_schema.defs,
+      root: __golem_root,
+    },
+    value: __golem_value,
+  }
+  self.client.schedule_wire(
+    __golem_scheduled_at,
+    ["stdout"],
+    __golem_input,
+    fn(_, _) { None },
+    @tool.decode_wire_result_empty,
+  )
+}
+
+///|
+///
+pub async fn PresentedClient::stdout(
   self : PresentedClient,
 ) -> Result[
   @tool.TypedToolInvocation[Unit, @tool.NoToolError],
@@ -165,7 +545,7 @@ pub fn PresentedClient::stdout(
       return Err(@tool.tool_protocol_error(repr(error)))
     }
   }
-  let __golem_value = @schema.into_wire_record(__golem_values) catch {
+  let __golem_value = @schema.into_wire_record_async(__golem_values) catch {
     error => return Err(@tool.tool_protocol_error(repr(error)))
   }
   let __golem_input : @types.TypedSchemaValue = {
@@ -190,7 +570,89 @@ pub fn PresentedClient::stdout(
 
 ///|
 ///
-pub fn PresentedClient::abandon_stdout(
+pub fn PresentedClient::get_abandon_stdout_invocation(
+  _self : PresentedClient,
+  id : @rpc.InvocationId,
+) -> @rpc.Invocation[Result[Unit, @tool.ToolError[@tool.NoToolError]]] {
+  @tool.get_invocation(id, fn(_, _) { None }, @tool.decode_wire_result_empty)
+}
+
+///|
+///
+pub async fn PresentedClient::trigger_abandon_stdout(
+  self : PresentedClient,
+) -> Result[
+  @rpc.Invocation[Result[Unit, @tool.ToolError[@tool.NoToolError]]],
+  @tool.ToolError[@tool.NoToolError],
+] {
+  let __golem_values : Array[&@schema.IntoWire] = []
+  let __golem_schema = @schema.WireTypeEncoder::new()
+  let __golem_root = __golem_schema.push(@types.RecordType([])) catch {
+    error => {
+      @schema.rollback_wire_fields(__golem_values)
+      return Err(@tool.tool_protocol_error(repr(error)))
+    }
+  }
+  let __golem_value = @schema.into_wire_record_async(__golem_values) catch {
+    error => return Err(@tool.tool_protocol_error(repr(error)))
+  }
+  let __golem_input : @types.TypedSchemaValue = {
+    graph: {
+      type_nodes: __golem_schema.nodes,
+      defs: __golem_schema.defs,
+      root: __golem_root,
+    },
+    value: __golem_value,
+  }
+  self.client.trigger_wire(
+    ["abandon-stdout"],
+    __golem_input,
+    None,
+    fn(_, _) { None },
+    @tool.decode_wire_result_empty,
+  )
+}
+
+///|
+///
+pub async fn PresentedClient::schedule_abandon_stdout(
+  self : PresentedClient,
+  __golem_scheduled_at : @systemClock.Instant,
+) -> Result[
+  @rpc.Invocation[Result[Unit, @tool.ToolError[@tool.NoToolError]]],
+  @tool.ToolError[@tool.NoToolError],
+] {
+  let __golem_values : Array[&@schema.IntoWire] = []
+  let __golem_schema = @schema.WireTypeEncoder::new()
+  let __golem_root = __golem_schema.push(@types.RecordType([])) catch {
+    error => {
+      @schema.rollback_wire_fields(__golem_values)
+      return Err(@tool.tool_protocol_error(repr(error)))
+    }
+  }
+  let __golem_value = @schema.into_wire_record_async(__golem_values) catch {
+    error => return Err(@tool.tool_protocol_error(repr(error)))
+  }
+  let __golem_input : @types.TypedSchemaValue = {
+    graph: {
+      type_nodes: __golem_schema.nodes,
+      defs: __golem_schema.defs,
+      root: __golem_root,
+    },
+    value: __golem_value,
+  }
+  self.client.schedule_wire(
+    __golem_scheduled_at,
+    ["abandon-stdout"],
+    __golem_input,
+    fn(_, _) { None },
+    @tool.decode_wire_result_empty,
+  )
+}
+
+///|
+///
+pub async fn PresentedClient::abandon_stdout(
   self : PresentedClient,
 ) -> Result[
   @tool.TypedToolInvocation[Unit, @tool.NoToolError],
@@ -204,7 +666,7 @@ pub fn PresentedClient::abandon_stdout(
       return Err(@tool.tool_protocol_error(repr(error)))
     }
   }
-  let __golem_value = @schema.into_wire_record(__golem_values) catch {
+  let __golem_value = @schema.into_wire_record_async(__golem_values) catch {
     error => return Err(@tool.tool_protocol_error(repr(error)))
   }
   let __golem_input : @types.TypedSchemaValue = {
@@ -232,7 +694,115 @@ pub fn PresentedClient::abandon_stdout(
 
 ///|
 ///
-pub fn PresentedClient::value_stdout(
+pub fn PresentedClient::get_value_stdout_invocation(
+  _self : PresentedClient,
+  id : @rpc.InvocationId,
+) -> @rpc.Invocation[Result[Int32, @tool.ToolError[@tool.NoToolError]]] {
+  @tool.get_invocation(id, fn(_, _) { None }, @tool.decode_wire_result_value)
+}
+
+///|
+///
+pub async fn PresentedClient::trigger_value_stdout(
+  self : PresentedClient,
+  value : String,
+) -> Result[
+  @rpc.Invocation[Result[Int32, @tool.ToolError[@tool.NoToolError]]],
+  @tool.ToolError[@tool.NoToolError],
+] {
+  let __golem_values : Array[&@schema.IntoWire] = []
+  __golem_values.push(value)
+  let __golem_schema = @schema.WireTypeEncoder::new()
+  let __golem_root = __golem_schema.push(
+    @types.RecordType([
+      {
+        name: "value",
+        body: @tool.wire_tool_type(
+          __golem_schema,
+          (@schema.TypeTag::{ } : @schema.TypeTag[String]),
+        ).index,
+        metadata: @schema.empty_wire_metadata(),
+      },
+    ]),
+  ) catch {
+    error => {
+      @schema.rollback_wire_fields(__golem_values)
+      return Err(@tool.tool_protocol_error(repr(error)))
+    }
+  }
+  let __golem_value = @schema.into_wire_record_async(__golem_values) catch {
+    error => return Err(@tool.tool_protocol_error(repr(error)))
+  }
+  let __golem_input : @types.TypedSchemaValue = {
+    graph: {
+      type_nodes: __golem_schema.nodes,
+      defs: __golem_schema.defs,
+      root: __golem_root,
+    },
+    value: __golem_value,
+  }
+  self.client.trigger_wire(
+    ["value-stdout"],
+    __golem_input,
+    None,
+    fn(_, _) { None },
+    @tool.decode_wire_result_value,
+  )
+}
+
+///|
+///
+pub async fn PresentedClient::schedule_value_stdout(
+  self : PresentedClient,
+  __golem_scheduled_at : @systemClock.Instant,
+  value : String,
+) -> Result[
+  @rpc.Invocation[Result[Int32, @tool.ToolError[@tool.NoToolError]]],
+  @tool.ToolError[@tool.NoToolError],
+] {
+  let __golem_values : Array[&@schema.IntoWire] = []
+  __golem_values.push(value)
+  let __golem_schema = @schema.WireTypeEncoder::new()
+  let __golem_root = __golem_schema.push(
+    @types.RecordType([
+      {
+        name: "value",
+        body: @tool.wire_tool_type(
+          __golem_schema,
+          (@schema.TypeTag::{ } : @schema.TypeTag[String]),
+        ).index,
+        metadata: @schema.empty_wire_metadata(),
+      },
+    ]),
+  ) catch {
+    error => {
+      @schema.rollback_wire_fields(__golem_values)
+      return Err(@tool.tool_protocol_error(repr(error)))
+    }
+  }
+  let __golem_value = @schema.into_wire_record_async(__golem_values) catch {
+    error => return Err(@tool.tool_protocol_error(repr(error)))
+  }
+  let __golem_input : @types.TypedSchemaValue = {
+    graph: {
+      type_nodes: __golem_schema.nodes,
+      defs: __golem_schema.defs,
+      root: __golem_root,
+    },
+    value: __golem_value,
+  }
+  self.client.schedule_wire(
+    __golem_scheduled_at,
+    ["value-stdout"],
+    __golem_input,
+    fn(_, _) { None },
+    @tool.decode_wire_result_value,
+  )
+}
+
+///|
+///
+pub async fn PresentedClient::value_stdout(
   self : PresentedClient,
   value : String,
 ) -> Result[
@@ -259,7 +829,7 @@ pub fn PresentedClient::value_stdout(
       return Err(@tool.tool_protocol_error(repr(error)))
     }
   }
-  let __golem_value = @schema.into_wire_record(__golem_values) catch {
+  let __golem_value = @schema.into_wire_record_async(__golem_values) catch {
     error => return Err(@tool.tool_protocol_error(repr(error)))
   }
   let __golem_input : @types.TypedSchemaValue = {
@@ -287,7 +857,81 @@ pub fn PresentedClient::value_stdout(
 
 ///|
 ///
-pub fn PresentedClient::io(
+pub fn PresentedClient::get_io_invocation(
+  _self : PresentedClient,
+  id : @rpc.InvocationId,
+) -> @rpc.Invocation[Result[String, @tool.ToolError[RunError]]] {
+  @tool.get_invocation(
+    id,
+    fn(__golem_name, __golem_value) {
+      match __golem_name {
+        "broken" => {
+          let __golem_payload : String = @schema.from_wire(__golem_value.value) catch {
+            error => return Some(Err(repr(error)))
+          }
+          Some(Ok(Broken(__golem_payload)))
+        }
+        _ => None
+      }
+    },
+    @tool.decode_wire_result_value,
+  )
+}
+
+///|
+///
+pub async fn PresentedClient::trigger_io(
+  self : PresentedClient,
+  input : @asyncCore.Stream[Byte],
+) -> Result[
+  @rpc.Invocation[Result[String, @tool.ToolError[RunError]]],
+  @tool.ToolError[RunError],
+] {
+  let __golem_values : Array[&@schema.IntoWire] = []
+  let __golem_schema = @schema.WireTypeEncoder::new()
+  let __golem_root = __golem_schema.push(@types.RecordType([])) catch {
+    error => {
+      @schema.rollback_wire_fields(__golem_values)
+      input.drop_sync()
+      return Err(@tool.tool_protocol_error(repr(error)))
+    }
+  }
+  let __golem_value = try {
+    errdefer input.drop_sync()
+    @schema.into_wire_record_async(__golem_values)
+  } catch {
+    error => return Err(@tool.tool_protocol_error(repr(error)))
+  }
+  let __golem_input : @types.TypedSchemaValue = {
+    graph: {
+      type_nodes: __golem_schema.nodes,
+      defs: __golem_schema.defs,
+      root: __golem_root,
+    },
+    value: __golem_value,
+  }
+  self.client.trigger_wire(
+    ["io"],
+    __golem_input,
+    Some(input),
+    fn(__golem_name, __golem_value) {
+      match __golem_name {
+        "broken" => {
+          let __golem_payload : String = @schema.from_wire(__golem_value.value) catch {
+            error => return Some(Err(repr(error)))
+          }
+          Some(Ok(Broken(__golem_payload)))
+        }
+        _ => None
+      }
+    },
+    @tool.decode_wire_result_value,
+  )
+}
+
+///|
+///
+pub async fn PresentedClient::io(
   self : PresentedClient,
   input : @asyncCore.Stream[Byte],
 ) -> Result[
@@ -305,7 +949,7 @@ pub fn PresentedClient::io(
   }
   let __golem_value = try {
     errdefer input.drop_sync()
-    @schema.into_wire_record(__golem_values)
+    @schema.into_wire_record_async(__golem_values)
   } catch {
     error => return Err(@tool.tool_protocol_error(repr(error)))
   }
@@ -362,6 +1006,130 @@ pub fn PresentedClient::admin(
   let __golem_prefix : Array[&@schema.IntoWire] = []
   __golem_prefix.push(verbose)
   { client: self.client, prefix: __golem_prefix, }
+}
+
+///|
+///
+pub fn PresentedAdminClient::get_run_invocation(
+  _self : PresentedAdminClient,
+  id : @rpc.InvocationId,
+) -> @rpc.Invocation[Result[String, @tool.ToolError[@tool.NoToolError]]] {
+  @tool.get_invocation(id, fn(_, _) { None }, @tool.decode_wire_result_value)
+}
+
+///|
+///
+pub async fn PresentedAdminClient::trigger_run(
+  self : PresentedAdminClient,
+  name : String,
+) -> Result[
+  @rpc.Invocation[Result[String, @tool.ToolError[@tool.NoToolError]]],
+  @tool.ToolError[@tool.NoToolError],
+] {
+  let __golem_values : Array[&@schema.IntoWire] = self.prefix.copy()
+  __golem_values.push(name)
+  let __golem_schema = @schema.WireTypeEncoder::new()
+  let __golem_root = __golem_schema.push(
+    @types.RecordType([
+      {
+        name: "verbose",
+        body: @tool.wire_tool_type(
+          __golem_schema,
+          (@schema.TypeTag::{ } : @schema.TypeTag[Bool]),
+        ).index,
+        metadata: @schema.empty_wire_metadata(),
+      },
+      {
+        name: "name",
+        body: @tool.wire_tool_type(
+          __golem_schema,
+          (@schema.TypeTag::{ } : @schema.TypeTag[String]),
+        ).index,
+        metadata: @schema.empty_wire_metadata(),
+      },
+    ]),
+  ) catch {
+    error => {
+      @schema.rollback_wire_fields(__golem_values)
+      return Err(@tool.tool_protocol_error(repr(error)))
+    }
+  }
+  let __golem_value = @schema.into_wire_record_async(__golem_values) catch {
+    error => return Err(@tool.tool_protocol_error(repr(error)))
+  }
+  let __golem_input : @types.TypedSchemaValue = {
+    graph: {
+      type_nodes: __golem_schema.nodes,
+      defs: __golem_schema.defs,
+      root: __golem_root,
+    },
+    value: __golem_value,
+  }
+  self.client.trigger_wire(
+    ["admin", "run"],
+    __golem_input,
+    None,
+    fn(_, _) { None },
+    @tool.decode_wire_result_value,
+  )
+}
+
+///|
+///
+pub async fn PresentedAdminClient::schedule_run(
+  self : PresentedAdminClient,
+  __golem_scheduled_at : @systemClock.Instant,
+  name : String,
+) -> Result[
+  @rpc.Invocation[Result[String, @tool.ToolError[@tool.NoToolError]]],
+  @tool.ToolError[@tool.NoToolError],
+] {
+  let __golem_values : Array[&@schema.IntoWire] = self.prefix.copy()
+  __golem_values.push(name)
+  let __golem_schema = @schema.WireTypeEncoder::new()
+  let __golem_root = __golem_schema.push(
+    @types.RecordType([
+      {
+        name: "verbose",
+        body: @tool.wire_tool_type(
+          __golem_schema,
+          (@schema.TypeTag::{ } : @schema.TypeTag[Bool]),
+        ).index,
+        metadata: @schema.empty_wire_metadata(),
+      },
+      {
+        name: "name",
+        body: @tool.wire_tool_type(
+          __golem_schema,
+          (@schema.TypeTag::{ } : @schema.TypeTag[String]),
+        ).index,
+        metadata: @schema.empty_wire_metadata(),
+      },
+    ]),
+  ) catch {
+    error => {
+      @schema.rollback_wire_fields(__golem_values)
+      return Err(@tool.tool_protocol_error(repr(error)))
+    }
+  }
+  let __golem_value = @schema.into_wire_record_async(__golem_values) catch {
+    error => return Err(@tool.tool_protocol_error(repr(error)))
+  }
+  let __golem_input : @types.TypedSchemaValue = {
+    graph: {
+      type_nodes: __golem_schema.nodes,
+      defs: __golem_schema.defs,
+      root: __golem_root,
+    },
+    value: __golem_value,
+  }
+  self.client.schedule_wire(
+    __golem_scheduled_at,
+    ["admin", "run"],
+    __golem_input,
+    fn(_, _) { None },
+    @tool.decode_wire_result_value,
+  )
 }
 
 ///|
@@ -443,6 +1211,114 @@ pub fn StorageClient::new_for(name : String) -> StorageClient {
 ///
 pub fn StorageClient::drop(self : StorageClient) -> Unit {
   self.client.drop()
+}
+
+///|
+///
+pub fn StorageClient::get_fetch_invocation(
+  _self : StorageClient,
+  id : @rpc.InvocationId,
+) -> @rpc.Invocation[Result[String, @tool.ToolError[@tool.NoToolError]]] {
+  @tool.get_invocation(id, fn(_, _) { None }, @tool.decode_wire_result_value)
+}
+
+///|
+///
+pub async fn StorageClient::trigger_fetch(
+  self : StorageClient,
+  key : String,
+) -> Result[
+  @rpc.Invocation[Result[String, @tool.ToolError[@tool.NoToolError]]],
+  @tool.ToolError[@tool.NoToolError],
+] {
+  let __golem_values : Array[&@schema.IntoWire] = []
+  __golem_values.push(key)
+  let __golem_schema = @schema.WireTypeEncoder::new()
+  let __golem_root = __golem_schema.push(
+    @types.RecordType([
+      {
+        name: "key",
+        body: @tool.wire_tool_type(
+          __golem_schema,
+          (@schema.TypeTag::{ } : @schema.TypeTag[String]),
+        ).index,
+        metadata: @schema.empty_wire_metadata(),
+      },
+    ]),
+  ) catch {
+    error => {
+      @schema.rollback_wire_fields(__golem_values)
+      return Err(@tool.tool_protocol_error(repr(error)))
+    }
+  }
+  let __golem_value = @schema.into_wire_record_async(__golem_values) catch {
+    error => return Err(@tool.tool_protocol_error(repr(error)))
+  }
+  let __golem_input : @types.TypedSchemaValue = {
+    graph: {
+      type_nodes: __golem_schema.nodes,
+      defs: __golem_schema.defs,
+      root: __golem_root,
+    },
+    value: __golem_value,
+  }
+  self.client.trigger_wire(
+    ["fetch"],
+    __golem_input,
+    None,
+    fn(_, _) { None },
+    @tool.decode_wire_result_value,
+  )
+}
+
+///|
+///
+pub async fn StorageClient::schedule_fetch(
+  self : StorageClient,
+  __golem_scheduled_at : @systemClock.Instant,
+  key : String,
+) -> Result[
+  @rpc.Invocation[Result[String, @tool.ToolError[@tool.NoToolError]]],
+  @tool.ToolError[@tool.NoToolError],
+] {
+  let __golem_values : Array[&@schema.IntoWire] = []
+  __golem_values.push(key)
+  let __golem_schema = @schema.WireTypeEncoder::new()
+  let __golem_root = __golem_schema.push(
+    @types.RecordType([
+      {
+        name: "key",
+        body: @tool.wire_tool_type(
+          __golem_schema,
+          (@schema.TypeTag::{ } : @schema.TypeTag[String]),
+        ).index,
+        metadata: @schema.empty_wire_metadata(),
+      },
+    ]),
+  ) catch {
+    error => {
+      @schema.rollback_wire_fields(__golem_values)
+      return Err(@tool.tool_protocol_error(repr(error)))
+    }
+  }
+  let __golem_value = @schema.into_wire_record_async(__golem_values) catch {
+    error => return Err(@tool.tool_protocol_error(repr(error)))
+  }
+  let __golem_input : @types.TypedSchemaValue = {
+    graph: {
+      type_nodes: __golem_schema.nodes,
+      defs: __golem_schema.defs,
+      root: __golem_root,
+    },
+    value: __golem_value,
+  }
+  self.client.schedule_wire(
+    __golem_scheduled_at,
+    ["fetch"],
+    __golem_input,
+    fn(_, _) { None },
+    @tool.decode_wire_result_value,
+  )
 }
 
 ///|

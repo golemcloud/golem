@@ -109,7 +109,7 @@ Then manage it via the CLI:
 golem secret create apiKey --type string --value "sk-..."
 ```
 
-Access it inside a handler with `this.config.apiKey.get()` — a secret field surfaces as a lazy `Secret<string>` handle; call `.get()` to reveal the current value.
+Access it inside a handler with `await this.config.apiKey.get()` — a secret field surfaces as a lazy `Secret<string>` handle; `.get()` returns a `Promise<string>` of the current value.
 
 ## Complete Actor Example
 
@@ -132,8 +132,8 @@ export const ChatAgent = defineAgent({
 
 export const ChatAgentImpl = ChatAgent.implement({
   // `init` receives a context with `id`, `config` and `caller`.
-  init: ({ id, config }) => {
-    const client = new OpenAI({ apiKey: config.apiKey.get() });
+  init: async ({ id, config }) => {
+    const client = new OpenAI({ apiKey: await config.apiKey.get() });
     const messages: OpenAI.ChatCompletionMessageParam[] = [
       { role: 'system', content: `You are a helpful assistant for chat '${id.chatName}'` },
     ];

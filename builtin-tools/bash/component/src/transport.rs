@@ -24,7 +24,7 @@ pub(super) async fn invoke(
                 log::warn!("{}: stdin attachment limit exceeded", call.path.join(" "));
                 return Ok(failure(1, "stdin attachment limit exceeded"));
             }
-            let (writer, source, watcher) = host::create_stdin();
+            let (writer, source, watcher) = host::create_stdin().await;
             // No native read is outstanding: the finite pump owns the bytes.
             drop(watcher);
             (Some((writer, bytes)), Some(source))
@@ -32,14 +32,14 @@ pub(super) async fn invoke(
         None => (None, None),
     };
     let (stdout_target, reader) = if call.stdout {
-        let (target, reader) = host::create_output();
+        let (target, reader) = host::create_output().await;
         (Some(target), Some(reader))
     } else {
         (None, None)
     };
     // Attached only when the tool declares stderr: the host rejects an undeclared attachment.
     let (stderr_target, error_reader) = if call.stderr {
-        let (target, reader) = host::create_output();
+        let (target, reader) = host::create_output().await;
         (Some(target), Some(reader))
     } else {
         (None, None)

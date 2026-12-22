@@ -179,7 +179,8 @@ async fn persistent_rate_limit(
         parameters.policy,
         parameters.limit,
         parameters.window_milliseconds,
-    );
+    )
+    .await;
     let admission = backend
         .admit(
             principal_key(context.caller().original()),

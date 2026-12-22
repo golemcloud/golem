@@ -8,7 +8,7 @@ Use the Effect SDK's MySQL adapter. It implements Effect's SQL client API over t
 
 ```typescript
 import { Effect, Schema } from "effect";
-import { SqlClient } from "effect/unstable/sql";
+import { SqlClient } from "effect/sql";
 import { method } from "@golemcloud/effect-golem";
 import { MySql, MySqlClient } from "@golemcloud/effect-golem/mysql";
 ```
@@ -38,7 +38,7 @@ const findNote = (noteId: number) =>
 const runnable = findNote(1).pipe(Effect.provide(MySqlLive));
 ```
 
-`SqlSchema`, `SqlResolver`, and `Migrator` from `effect/unstable/sql` use this same service for
+`SqlSchema`, `SqlResolver`, and `Migrator` from `effect/sql` use this same service for
 schema decoding, batching, and migrations. Keep `MySql` imports only for MySQL-specific rich
 parameter values or dialect behavior.
 
@@ -234,7 +234,7 @@ Nested `withTransaction` calls use savepoints. Do not invent public `begin`, `co
 
 - Import the adapter from `@golemcloud/effect-golem/mysql`, not a native Node driver.
 - Prefer repository code that consumes `SqlClient.SqlClient`; provide it with `MySqlClient.layer`.
-- Use `SqlSchema`, `SqlResolver`, and `Migrator` from `effect/unstable/sql` with the same adapter
+- Use `SqlSchema`, `SqlResolver`, and `Migrator` from `effect/sql` with the same adapter
   layer when their schema, batching, or migration behavior is needed.
 - Return Effects from actor handlers; do not replace them with `async` functions.
 - Reuse one `MySqlClient` per implemented actor instance.

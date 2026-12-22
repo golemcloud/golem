@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { z } from 'zod/v4';
-import { ToolRpc, createStdin } from 'golem:tool/host@0.1.0';
+import { ToolRpc, createOutput, createStdin } from 'golem:tool/host@0.1.0';
 import { Invocation as HostInvocation } from 'golem:agent/host@2.0.0';
 import type { InvocationOutput, InvocationOwner } from 'golem:core/types@2.0.0';
 import { toolDefinition, getExtendedToolDefinition } from '../src/tool';
@@ -348,6 +348,25 @@ describe('tool invocation handles and native calls', () => {
     completed.cancel();
     expect(await completed.settledResult).toBe(terminal);
     expect(takeDroppedImports()).toBe(0);
+  });
+
+  it('a failed attachment creation releases the input and the endpoints opened before it', async () => {
+    const stdout = { [Symbol.dispose]: vi.fn() };
+    const resource = { [Symbol.dispose]: vi.fn() };
+    const input = text('unused');
+    input.value = { root: 0, valueNodes: [{ tag: 'secret-value', val: resource as never }] };
+    const invokeAndAwait = vi.fn();
+    vi.mocked(ToolRpc).mockImplementationOnce(function () {
+      return { invokeAndAwait } as never;
+    });
+    vi.mocked(createOutput)
+      .mockResolvedValueOnce([stdout, {}] as never)
+      .mockRejectedValueOnce(new Error('no stderr'));
+    const started = createToolClientTransport('probe').start([], input, undefined, true, true);
+    expect(await started.settledResult).toMatchObject({ status: 'rejected' });
+    expect(invokeAndAwait).not.toHaveBeenCalled();
+    expect(stdout[Symbol.dispose]).toHaveBeenCalledOnce();
+    expect(resource[Symbol.dispose]).toHaveBeenCalledOnce();
   });
 
   it('can cancel before the first import without calling the host', async () => {

@@ -210,6 +210,11 @@ fn outcome_summary(
                 }
                 ToolInvokeError::ProtocolError(_) => ("protocol-error", None),
                 ToolInvokeError::Denied(_) => ("denied", None),
+                ToolInvokeError::NotFound(_) => ("not-found", None),
+                ToolInvokeError::Conflict(_) => ("conflict", None),
+                ToolInvokeError::CannotCancelRunning(_) => ("cannot-cancel-running", None),
+                ToolInvokeError::ReentrantCall(_) => ("reentrant-call", None),
+                ToolInvokeError::RemoteAgent(_) => ("remote-agent", None),
                 ToolInvokeError::InternalError(_) => ("internal-error", None),
                 ToolInvokeError::Cancelled => ("cancelled", None),
                 ToolInvokeError::ResourceExhausted(_) => ("resource-exhausted", None),

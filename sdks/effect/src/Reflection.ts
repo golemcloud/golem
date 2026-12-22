@@ -599,7 +599,7 @@ export const getAllAgentTypes: Effect.Effect<
   AgentHostClient
 > = Effect.gen(function* () {
   const host = yield* AgentHostClient
-  const registrations = yield* Effect.try({
+  const registrations = yield* Effect.tryPromise({
     try: () => host.getAllAgentTypes(),
     catch: (cause) => new ReflectionHostError(cause),
   })
@@ -619,7 +619,7 @@ export const getAgentType = (
 > =>
   Effect.gen(function* () {
     const host = yield* AgentHostClient
-    const found = yield* Effect.try({
+    const found = yield* Effect.tryPromise({
       try: () => host.getAgentType(name),
       catch: (cause) => new ReflectionHostError(cause),
     })
@@ -647,7 +647,7 @@ export const getAgentTypeByAgentId = (
 > =>
   Effect.gen(function* () {
     const host = yield* AgentHostClient
-    const found = yield* Effect.try({
+    const found = yield* Effect.tryPromise({
       try: () => host.getAgentTypeByAgentId(agentIdToWit(id)),
       catch: (cause) => new ReflectionHostError(cause),
     })

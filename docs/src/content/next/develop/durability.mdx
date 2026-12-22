@@ -218,7 +218,7 @@ not a transaction commit for external services, and it does not undo any effect.
     <Tabs.Tab>
         ```typescript
         import { oplogCommit } from '@golemcloud/golem-ts-sdk';
-        oplogCommit(3);
+        await oplogCommit(3);
         ```
     </Tabs.Tab>
     <Tabs.Tab>
@@ -230,13 +230,13 @@ not a transaction commit for external services, and it does not undo any effect.
     <Tabs.Tab>
         ```rust
         use golem_rust::oplog_commit;
-        oplog_commit(3);
+        oplog_commit(3).await;
         ```
     </Tabs.Tab>
     <Tabs.Tab>
         ```scala
         import golem.HostApi
-        HostApi.oplogCommit(3)
+        HostApi.oplogCommit(3) // Future[Unit]
         ```
     </Tabs.Tab>
     <Tabs.Tab>

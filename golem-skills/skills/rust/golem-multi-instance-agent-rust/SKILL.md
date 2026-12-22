@@ -36,9 +36,9 @@ a durable actor type:
 
 | Method | Description |
 |--------|-------------|
-| `upsert(params...)` | Connect to the **keyed** actor of the parameters, and create it when it is missing |
+| `upsert(params...)` | `async`: connect to the **keyed** actor of the parameters, and create it when it is missing |
 | `create(params..., options)` | `async`: create an actor and return after its initialization. Without `keyed`, the new actor has no key and a new actor ID |
-| `get_by_id(&agent_id)` | Connect to the existing actor with this ID. Never creates the actor |
+| `get_by_id(&agent_id)` | `async`: connect to the existing actor with this ID. Never creates the actor |
 | `agent_id()` | `async`: the actor ID of the actor the client connects to |
 
 `create` takes a `golem_rust::CreateOptions`:
@@ -65,7 +65,7 @@ pub trait Counter {
 // --- In another actor, using the generated CounterClient: ---
 
 // Keyed: always the same actor for the same name
-let counter = CounterClient::upsert("shared".to_string());
+let counter = CounterClient::upsert("shared".to_string()).await;
 
 // New actors without a key: each call creates a brand new independent instance
 let first = CounterClient::create("shared".to_string(), Default::default()).await?;
@@ -76,7 +76,7 @@ let second = CounterClient::create("shared".to_string(), Default::default()).awa
 let id: golem_rust::AgentId = first.agent_id().await?;
 
 // Reconnect to the existing actor by its ID
-let same_as_first = CounterClient::get_by_id(&id)?;
+let same_as_first = CounterClient::get_by_id(&id).await?;
 ```
 
 `create`, `get_by_id` and `agent_id` return `Result<_, golem_rust::GolemReflectError>`, so call

@@ -552,6 +552,14 @@ pub enum ScheduledAction {
         owned_agent_id: OwnedAgentId,
         fingerprint: AgentFingerprint,
     },
+    /// Starts the agent only when its status leaves work that only a start runs
+    /// (`AgentStatusRecord::needs_start`), so it never resumes an interrupted agent. A revert
+    /// schedules it to retry the start of the agent after the revert. Delivery requires the
+    /// existing incarnation identified by `target_worker_fingerprint`.
+    StartPendingWork {
+        owned_agent_id: OwnedAgentId,
+        target_worker_fingerprint: AgentFingerprint,
+    },
 }
 
 impl ScheduledAction {
@@ -568,7 +576,8 @@ impl ScheduledAction {
             | ScheduledAction::ExpireDurableStreamSession { owned_agent_id, .. } => {
                 owned_agent_id.clone()
             }
-            ScheduledAction::Resume { owned_agent_id, .. } => owned_agent_id.clone(),
+            ScheduledAction::Resume { owned_agent_id, .. }
+            | ScheduledAction::StartPendingWork { owned_agent_id, .. } => owned_agent_id.clone(),
         }
     }
 }
@@ -596,6 +605,9 @@ impl Display for ScheduledAction {
             ScheduledAction::Resume { owned_agent_id, .. } => write!(f, "resume[{owned_agent_id}]"),
             ScheduledAction::DeleteFinishedInvocation { owned_agent_id, .. } => {
                 write!(f, "delete-finished-invocation[{owned_agent_id}]")
+            }
+            ScheduledAction::StartPendingWork { owned_agent_id, .. } => {
+                write!(f, "start-pending-work[{owned_agent_id}]")
             }
         }
     }

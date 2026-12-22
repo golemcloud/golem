@@ -20,11 +20,11 @@ import {
   readDurableJsonStream,
 } from '@golemcloud/golem-ts-sdk';
 
-const writer = createDurableJsonWriter(z.string(), { url });
+const writer = await createDurableJsonWriter(z.string(), { url });
 await writer.append(['first', 'second']);
 await writer.close();
 
-for await (const value of readDurableJsonStream(z.string(), {
+for await (const value of await readDurableJsonStream(z.string(), {
   url,
   offset: '-1',
   live: 'long-poll',
@@ -61,10 +61,11 @@ let mut writer = DurableStreamWriter::new(
     url.clone(),
     "application/json",
     WriteOptions::default(),
-)?;
+)
+.await?;
 writer.append_json(&["first", "second"], true).await?;
 
-let mut reader = ExternalDurableStream::<String>::json(url, ReadOptions::default());
+let mut reader = ExternalDurableStream::<String>::json(url, ReadOptions::default()).await;
 while let Some(value) = reader.next().await? {
     println!("{value}");
 }
@@ -80,11 +81,10 @@ import scala.concurrent.ExecutionContext
 given ExecutionContext = ExecutionContext.parasitic
 
 val producer = DurableStreams.newProducer()
-val writer = DurableStreams.jsonWriter[String](url, producer)
-
 for {
-  _ <- writer.append(Vector("first", "second"), close = true)
-  values = DurableStreams.json[String](url, DurableStreamReadOptions())
+  writer <- DurableStreams.jsonWriter[String](url, producer)
+  _      <- writer.append(Vector("first", "second"), close = true)
+  values <- DurableStreams.json[String](url, DurableStreamReadOptions())
 } yield values
 ```
 

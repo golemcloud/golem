@@ -571,6 +571,7 @@ async fn typescript_compilation_cache() -> anyhow::Result<()> {
             sources: Some(&sources),
             engine_config: Some(&engine_config),
             cache_config: Some(&cache_config),
+            strip_core_names: false,
         },
     )
     .await?

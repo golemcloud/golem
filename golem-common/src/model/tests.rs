@@ -2184,6 +2184,75 @@ fn agent_status_record_has_pending_work_is_false_without_pending_queues() {
 }
 
 #[test]
+fn needs_start_covers_every_status_and_kind_of_work() {
+    let now = Timestamp::from(10_000);
+    let invocation = |not_before| PendingInvocationRef {
+        ancestors_here: Default::default(),
+        timestamp: Timestamp::from(1_000),
+        not_before,
+        oplog_index: OplogIndex::from_u64(4),
+        idempotency_key: Some(InvocationId::new()),
+        manual_update_target_revision: None,
+        operation: None,
+        caller_waits: false,
+    };
+    let status = |agent_status, never_live, due, not_due, pending_update| {
+        let mut status = AgentStatusRecord {
+            status: agent_status,
+            never_live,
+            ..Default::default()
+        };
+        if due {
+            status.pending_invocations.push(invocation(None));
+        }
+        if not_due {
+            status
+                .pending_invocations
+                .push(invocation(Some(Timestamp::from(20_000))));
+        }
+        if pending_update {
+            status.pending_updates.push_back(PendingUpdateRef {
+                timestamp: Timestamp::from(1_000),
+                oplog_index: OplogIndex::from_u64(5),
+                admission_index: OplogIndex::from_u64(5),
+                target_revision: ComponentRevision::INITIAL,
+                kind: PendingUpdateKind::Automatic,
+            });
+        }
+        status
+    };
+    // (status, without work, with due work)
+    let cases = [
+        (AgentStatus::Running, true, true),
+        (AgentStatus::Idle, false, true),
+        (AgentStatus::Suspended, false, true),
+        (AgentStatus::Interrupted, false, false),
+        (AgentStatus::Retrying, true, true),
+        (AgentStatus::Failed, false, true),
+        (AgentStatus::Exited, false, true),
+        (AgentStatus::Sandboxed, false, true),
+    ];
+
+    for (agent_status, without_work, with_due_work) in cases {
+        let check = |never_live, due, not_due, pending_update, expected| {
+            assert_eq!(
+                status(agent_status, never_live, due, not_due, pending_update).needs_start(now),
+                expected,
+                "{agent_status:?}, never live {never_live}, due invocation {due}, \
+                 invocation not due {not_due}, pending update {pending_update}"
+            );
+        };
+        check(false, false, false, false, without_work);
+        check(false, false, true, false, without_work);
+        check(false, true, false, false, with_due_work);
+        check(false, false, false, true, with_due_work);
+        check(true, false, false, false, false);
+        check(true, true, false, false, false);
+        check(true, false, false, true, true);
+    }
+}
+
+#[test]
 fn derived_idempotency_key() {
     let base1 = IdempotencyKey::fresh();
     let base2 = IdempotencyKey::fresh();

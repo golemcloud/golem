@@ -110,6 +110,7 @@ withScopeCard(scopeCard: base.ScopeCard | undefined): {class} {{ return new {cla
             "agentId",
             "scopeCard",
             "withScopeCard",
+            "then",
         ]);
         for (method, plan) in inner.agent_type.methods.iter().zip(&inner.plan.methods) {
             let member = naming.fresh(inner.to_js_ident(&method.name));

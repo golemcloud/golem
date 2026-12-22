@@ -1926,6 +1926,19 @@ impl AgentStatusRecord {
                     .is_some_and(|key| self.webhook_deliveries.contains_key(&key))
         }) || !self.pending_updates.is_empty()
     }
+
+    /// Whether an unloaded agent has work that only a start runs: pending work that a recovery
+    /// starts it for (`has_pending_work_to_recover`), a pending update, or an invocation that is
+    /// running or retrying. An `Interrupted` agent waits for a resume, and a never-live agent
+    /// starts only for a pending update.
+    pub fn needs_start(&self, now: Timestamp) -> bool {
+        if self.never_live {
+            return !self.pending_updates.is_empty();
+        }
+        self.status != AgentStatus::Interrupted
+            && (matches!(self.status, AgentStatus::Running | AgentStatus::Retrying)
+                || self.has_pending_work_to_recover(now))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, BinaryCodec)]

@@ -1458,13 +1458,13 @@ pub async fn start_tool_invocation<T: 'static, E: 'static>(
         .map_err(|error| protocol_error(format!("failed to encode tool input: {error}")))?;
     let stdin = stdin.map(pump_tool_stdin);
     let (stdout_target, stdout) = if attach_stdout {
-        let (target, stream) = agentic_host_api::create_output();
+        let (target, stream) = agentic_host_api::create_output().await;
         (Some(target), Some(stream))
     } else {
         (None, None)
     };
     let (stderr_target, stderr) = if attach_stderr {
-        let (target, stream) = agentic_host_api::create_output();
+        let (target, stream) = agentic_host_api::create_output().await;
         (Some(target), Some(stream))
     } else {
         (None, None)
@@ -1573,13 +1573,13 @@ pub async fn start_tool_invocation_direct_input<T: 'static, E: 'static>(
 ) -> Result<ToolInvocation<T, E>, ToolError<E>> {
     let stdin = stdin.map(pump_tool_stdin);
     let (stdout_target, stdout) = if attach_stdout {
-        let (target, stream) = agentic_host_api::create_output();
+        let (target, stream) = agentic_host_api::create_output().await;
         (Some(target), Some(stream))
     } else {
         (None, None)
     };
     let (stderr_target, stderr) = if attach_stderr {
-        let (target, stream) = agentic_host_api::create_output();
+        let (target, stream) = agentic_host_api::create_output().await;
         (Some(target), Some(stream))
     } else {
         (None, None)

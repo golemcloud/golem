@@ -1,20 +1,24 @@
 import { Callout } from "nextra/components"
 
-# Permissions
+# Isolation and permissions
 
-A spending tracker needs to read a statement. What happens if its code tries to send that statement to another site? Golem checks the destination before the request leaves the runtime. With no grant for that connection, the upload fails and the denial appears in the execution log. [Prove it with dummy data](/v1.6/spending-tracker#prove-golem-blocks-the-upload).
-
-**Set explicit permissions before running untrusted code.** The default card is broad. Grant the required file access and use a [wallet upper bound](/v1.6/develop/cards) to limit which connections any card can authorize. Keep the policy under the control of someone authorized to set it. This also protects an [AI harness](/v1.6/concepts/harnesses) when prompt injection causes a model to request a forbidden action.
-
-Check the [default tool bindings](/v1.6/app-manifest#default-tools) separately. By default the CLI binds `bash` to actors. Callers with permission to invoke an actor can use that shell to access its files and environment variables. If the app needs no shell, set `tools.defaults: []` on the target environment and check the deployment plan for other bindings.
-
-For a workshop check-in app, allow the ticket actor to read the event’s ticket list. Deny outbound HTTP for the router and actor. An authenticated scanner should receive just the admission result. A network rule cannot prevent a handler from including private data in an allowed response. [Test the ticket rules](/v1.6/workloads#temporary-apps) and review the response separately.
+Each actor and function invocation has private memory. Golem checks access to resources outside the application code, even when a coding agent wrote it or a model chose the action. **The defaults are broad. Set explicit permissions before running untrusted code.**
 
 ## Three decisions
 
-- **Who can deploy?** Scope the [builder’s account](/v1.6/cli/permissions#scope-a-builder-to-one-environment) to the environment it needs. Review changes to the manifest and grants before deployment.
-- **What can the code do?** Give each actor type and router its own permission card. A component tool acts under the calling actor’s authority, narrowed by its binding.
-- **Whose data may a visitor read?** [Authenticate the visitor](/v1.6/invoke/making-custom-apis/authentication) and check which household the visitor belongs to before allowing access to its statements. Knowing the ID alone proves nothing.
+- **Who can deploy?** Limit the [builder’s account](/v1.6/cli/permissions#scope-a-builder-to-one-environment) to the environment it needs. Review changes to the manifest and grants before deployment.
+- **What can the code do?** Give each actor type and router its own permission card. A bound component tool acts under the calling actor’s authority, narrowed by its binding.
+- **Whose data may a visitor read?** [Authenticate the visitor](/v1.6/invoke/making-custom-apis/authentication) and check access to the requested record before calling the actor. Knowing its ID proves nothing. See [login and access checks](/v1.6/concepts/artifacts#login).
+
+## Limit what code can send
+
+Allow only the connections the app needs. Use a [wallet upper bound](/v1.6/develop/cards) to keep other cards from expanding network access. If a prompt tricks an [AI harness](/v1.6/concepts/harnesses) into requesting a blocked destination, Golem can deny the connection before it leaves the runtime. [Test an upload denial with sample data](/v1.6/spending-tracker#prove-golem-blocks-the-upload).
+
+For a test with your own app, use synthetic data and a receiver you control. Check that an authorized client can reach it first. Then run the restricted code. Verify the denial in the [operation log](/v1.6/debug#getting-an-actors-oplog) and check that the receiver saw no upload.
+
+Review the data returned to callers too. A network rule cannot stop a handler from including private information in an allowed response. [Test access with two accounts](/v1.6/workloads#personal-apps).
+
+Check the [default tool bindings](/v1.6/app-manifest#default-tools) separately. The CLI binds `bash` to actors by default. Callers with permission to invoke an actor can use that shell to access its files and environment variables. If the app needs no shell, set `tools.defaults: []` on the target environment and check the deployment plan for other bindings.
 
 ## How a permission check works
 
@@ -22,7 +26,7 @@ Cards are capabilities: unforgeable values that only the Golem runtime can creat
 
 If no card allows the operation, Golem denies it before it happens and records the denial in the actor's oplog. Each method invocation records which cards it used, so when Golem recovers an actor after a failure, it makes the same permission decisions as the original run. An actor with no cards can compute and return results, but cannot touch files, the network, secrets, other actors, or tools.
 
-Tools act with the calling actor's cards, so a card that limits file deletion also limits a `bash` script that the actor runs through the `bash` tool.
+Bound component tools act with the calling actor’s cards, so a card that limits file deletion also limits a `bash` script that the actor runs through the `bash` tool.
 
 ## Grants
 
@@ -140,13 +144,13 @@ Secrets are passed to actors as opaque handles. An actor can pass a handle to a 
 
 ## What permissions do not cover
 
-Permissions decide what an actor may do, not which users may call it. Checking that the signed-in user may access a particular actor is application logic, described in [Artifacts](/v1.6/concepts/artifacts#login).
+Permissions decide what an actor may do, not which users may call it. Checking that the signed-in user may access a particular actor is application logic, described in [Serving applications](/v1.6/concepts/artifacts#login).
 
 Permissions limit how much damage an actor can do; they do not judge whether an actor's intentions are good. An actor can still misuse permissions it legitimately holds. For irreversible operations, such as payments or deletions, add an approval step in [tool middleware](/v1.6/concepts/tools#middleware), which the actor cannot bypass.
 
 ## Next
 
-[Durable execution](/v1.6/concepts/durable-execution) explains how Golem recovers work using recorded results.
+[Durable execution](/v1.6/concepts/durable-execution) explains which results survive a failure and when an external request can repeat.
 
 Related guides:
 

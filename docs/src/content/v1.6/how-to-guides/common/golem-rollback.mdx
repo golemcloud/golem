@@ -2,18 +2,18 @@
 
 ## Overview
 
-A bad release changed the cancellation rules for new bookings. Restore an earlier deployment revision to put the old rules back into effect for new bookings. Golem reactivates the saved components and HTTP API configuration without rebuilding or uploading code.
+Restore a previous deployment when you want new actors to use earlier code. Golem reactivates the saved components and HTTP API configuration for the whole environment without rebuilding or uploading code.
 
-**Existing actors keep their code and data by default.** A booking created during the bad release still uses that release. Check those bookings separately. Rolling back cannot undo a refund or recall an email.
+**Existing actors keep their code and data by default.** An actor created during a faulty release still runs that code. Check those actors separately before deciding whether to [update them](/v1.6/develop/updating). A rollback cannot undo external effects such as a payment.
 
 ## Rollback by Revision
+
+Choose a deployment revision from the target environment’s history. This number identifies the deployment as a whole. Each component has its own revision number. Run the first command, check the environment and diff, then run the second command to apply the change.
 
 ```shell
 golem deploy --revision <REVISION_NUMBER> --plan
 golem deploy --revision <REVISION_NUMBER>
 ```
-
-Check the environment and diff before applying the change. In a test environment, create a new booking and compare its component revision with the restored one using `golem actor get`. Check an existing booking too. The revision must exist in the environment's deployment history.
 
 If the specified revision is not found, the CLI prints an error and lists all available deployments with their revision numbers and versions.
 
@@ -24,6 +24,17 @@ golem deploy --version <VERSION_STRING>
 ```
 
 Looks up the deployment whose version label matches `<VERSION_STRING>` and rolls back to that revision. If multiple deployments share the same version string, the CLI reports an error and asks you to use `--revision` instead.
+
+## Verify a rollback
+
+In a test environment, select a component that changed between the two deployments. Before rolling back, record an existing actor’s revision and a known value. After restoring the deployment, create a fresh actor of the same type with an unused ID.
+
+| Check | Expected result for a rollback without post-deploy actions |
+| --- | --- |
+| `golem actor get <NEW_ACTOR_ID>` | The new actor uses the component revision in the restored deployment. |
+| `golem actor get <EXISTING_ACTOR_ID>` | The existing actor still runs its original component revision. |
+| Read the known value from the existing actor | The rollback preserved its data. |
+| Call an HTTP route that changed | The route follows the restored API configuration. |
 
 ## How Rollback Works
 

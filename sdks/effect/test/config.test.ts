@@ -25,7 +25,7 @@ const secretsLayer = (
   Layer.succeed(
     SecretsClient,
     SecretsClient.of({
-      reveal,
+      reveal: async (secret, expected) => reveal(secret, expected),
       id: () => ({}) as never,
       metadata: () => ({}) as never,
     }),

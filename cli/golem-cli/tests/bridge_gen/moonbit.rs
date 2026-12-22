@@ -973,7 +973,7 @@ fn guest_mode_emits_native_agent_client_and_exact_config_graph() {
     ));
     assert!(source.contains("@rpc.AgentClient::get_by_id(\"ConfiguredCounter\", agent_id)"));
     assert!(source.contains(
-        "pub fn ConfiguredCounterClient::get_by_id(agent_id : @schema.AgentId) -> ConfiguredCounterClient raise {"
+        "pub async fn ConfiguredCounterClient::get_by_id(agent_id : @schema.AgentId) -> ConfiguredCounterClient raise {"
     ));
     assert!(source.contains("pub async fn[T] ConfiguredCounterClient::scoped("));
     assert!(source.contains("let client = ConfiguredCounterClient::upsert("));
@@ -1352,7 +1352,7 @@ fn guest_mode_consumers_cannot_forge_or_serialize_permission_cards() {
     );
     assert_rejected(
         permissions,
-        r#"pub fn scope(card : @permissions.PolymorphicPermissionCard) -> @permissions.ScopeCard raise {
+        r#"pub async fn scope(card : @permissions.PolymorphicPermissionCard) -> @permissions.ScopeCard {
   @permissions.derive_scope([], @permissions.Bounds::new(), scope_parents=[card])
 }
 "#,
@@ -1410,7 +1410,7 @@ fn guest_mode_consumers_cannot_forge_or_serialize_permission_cards() {
     );
     assert_rejected(
         "  \"golemcloud/golem_sdk/permissions\",\n  \"card-holder-guest-client/client\" @client,",
-        r#"pub fn attach(card : @permissions.PermissionCard) -> Unit {
+        r#"pub async fn attach(card : @permissions.PermissionCard) -> Unit {
   @client.CardHolderClient::upsert().set_default_scope_card(Some(card))
 }
 "#,
@@ -1571,7 +1571,9 @@ fn ephemeral_guest_client_offers_only_upsert() {
     let source = std::fs::read_to_string(guest.path().join("client/client.mbt")).unwrap();
 
     assert!(
-        source.contains("pub fn EphemeralAgentClient::upsert() -> EphemeralAgentClient raise {")
+        source.contains(
+            "pub async fn EphemeralAgentClient::upsert() -> EphemeralAgentClient raise {"
+        )
     );
     assert!(source.contains("@rpc.AgentClient::upsert(\"EphemeralAgent\", constructor_input)"));
     assert!(!source.contains("EphemeralAgentClient::create("));
@@ -3393,6 +3395,37 @@ async fn accepted_streaming_invocation_recovers_with_takeover() {
     let window = "Within(10000)";
     const STABLE: &str = "5000";
     for (mode, expected_error, reconnect, stable) in [
+        ("output-mapping-replay", "", window, STABLE),
+        (
+            "mapping-channel-rebound",
+            "stream-conflict: stream channel rebound",
+            window,
+            STABLE,
+        ),
+        (
+            "mapping-token-rebound",
+            "stream-conflict: stream token received two channels",
+            window,
+            STABLE,
+        ),
+        (
+            "mapping-direction-rebound",
+            "stream-conflict: stream channel rebound",
+            window,
+            STABLE,
+        ),
+        (
+            "mapping-duplicate",
+            "invalid-channel: duplicate channel mapping",
+            window,
+            STABLE,
+        ),
+        (
+            "input-registration-rebound",
+            "stream-conflict: input stream token rebound",
+            window,
+            STABLE,
+        ),
         ("success", "", window, STABLE),
         ("success-id", "", window, STABLE),
         ("success-key-known", "", window, STABLE),

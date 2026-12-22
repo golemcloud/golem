@@ -1,10 +1,16 @@
 # What you can build
 
-A busy service can give each cart or device its own [actor](/v1.6/concepts/agents). A one-day app might need just a [function](/v1.6/concepts/tools) per request and one actor per ticket. The cost of keeping each app available matters as much as the traffic it can serve.
+Decide which requests need to share state and which can run independently. Use a [function](/v1.6/concepts/tools) for each independent request and an [actor](/v1.6/concepts/agents) for each piece of state that must survive between calls. The cost of keeping each app available matters as much as the traffic it can serve.
 
 ## Temporary apps
 
-Two guests share a ticket to Saturday’s workshop. A request handler checks the scanner’s credentials and calls the actor for that event and ticket. Keep the count and the scan IDs in the actor. Here is the admission rule in pseudocode.
+A one-day app can keep its data between visits without a dedicated database. When the event ends, you can take the app offline and decide separately how long to keep the records.
+
+### Example — admit two guests per ticket
+
+At a workshop, one ticket admits two people who may arrive separately. A staff member scans the ticket at the door for each person. Each scan asks the app whether to admit one guest.
+
+A request handler checks the scanner’s credentials and calls the actor for that event and ticket. Assign a unique ID to each physical scan and keep that ID across network retries. The actor stores the admission number for each accepted scan. Its method follows this rule.
 
 ```text
 admit(scanId):
@@ -14,32 +20,40 @@ admit(scanId):
   return accepted[scanId]
 ```
 
-1. Scan at nine. Expect admission 1. Retry with the same scan ID after a lost response. Expect 1 again. Count each admission only once at the door.
-2. The handler exits. At noon Golem can [unload the actor](/v1.6/concepts/agent-lifecycle#active-and-suspended). The count survives in stored history without a separate database.
-3. After lunch, use a new scan ID. Expect admission 2. A third distinct scan is denied. The actor serializes competing requests for the last place.
+1. Scan a ticket for the first guest. Expect admission 1. If the response is lost, repeat the request with the same scan ID. Expect the same admission number. Count it only once at the door.
+2. Between arrivals, Golem can [unload the actor](/v1.6/concepts/agent-lifecycle#active-and-suspended). The ticket still has one admission left.
+3. Scan the same ticket for the second guest with a new scan ID. Expect admission 2. A third distinct scan is denied. The actor serializes competing requests for the last place.
 
-Use a unique ID for each physical scan and keep it across retries. Give the app access to the event’s ticket list and [deny unnecessary outbound connections](/v1.6/concepts/permissions). After the event, [remove the public route](/v1.6/deploy/golem-cloud#take-the-route-offline). Decide separately whether to retain the records or delete them.
+Give the app access to the event’s ticket list and [deny unnecessary outbound connections](/v1.6/concepts/permissions). Return only the admission decision and number to the scanner. After the event, [remove the public route](/v1.6/deploy/golem-cloud#take-the-route-offline).
 
 ## Personal apps
 
-In the [spending tracker](/v1.6/spending-tracker), the router always calls the demo household. Before serving customers, protect the page **and** its API with [sign-in](/v1.6/invoke/making-custom-apis/authentication). Resolve membership from trusted application data before creating the actor client.
+An app for one person can keep that person’s data in a single actor. When no one is using it, the app can [release its compute](/v1.6/concepts/agent-lifecycle#active-and-suspended). If the app is reachable over the internet, protect both the page and its API with [sign-in](/v1.6/invoke/making-custom-apis/authentication), even if it has only one user.
+
+A private journal can keep entries in the owner’s actor. For searches by date and tag, use [SQLite inside the actor](/v1.6/concepts/state-and-storage#sql-inside-an-actor). Save an entry, let the actor unload, then repeat the search. The entry should still appear, with no separate database server to run.
+
+### Check access before calling an actor
+
+When you add users, check which records the signed-in user may access. Resolve membership from trusted data before creating the actor client. For example, a private dashboard might have one actor per account.
 
 ```text
-loadReport(signedInUser, requestedHousehold):
-  if requestedHousehold is absent from memberships(signedInUser):
+loadReport(signedInUser, requestedAccount):
+  if requestedAccount is absent from memberships(signedInUser):
     return forbidden
-  return household(requestedHousehold).summary()
+  return account(requestedAccount).summary()
 ```
 
-Give Alice and Bob different households. Log in as Bob and request Alice’s URL directly. Expect a rejection before the actor call, even if Bob knows Alice’s ID. Repeat the test against the import route.
+Give Alice and Bob separate accounts. Log in as Bob and request Alice’s report URL directly. The app should reject the request before calling the actor, even if Bob knows Alice’s ID. Repeat the test for routes that change data. The [local spending tracker](/v1.6/spending-tracker) uses one fixed actor and has no sign-in. Add these checks before exposing a similar app online.
 
-Use separate actors when customers share code and deployment policy. Choose separate applications or environments for independent permissions, configuration and release schedules. A single deployment can also serve [actors on different revisions](/v1.6/develop/updating). An idle dashboard can [give up active compute](/v1.6/concepts/agent-lifecycle) between visits.
+### Choose what to deploy together
+
+Use separate actors when customers share code and deployment policy. Choose separate applications or environments for independent permissions, configuration and release schedules. A single deployment can also serve [actors on different revisions](/v1.6/develop/updating).
 
 ### Many independent apps
 
 A calendar, a journal and a dashboard can each have their own deployment. Give a coding agent access to [one test environment](/v1.6/cli/permissions#scope-a-builder-to-one-environment). Review its plan, deploy the calendar and make a change there. Check the journal’s revision and data before and after. A calendar release should leave both unchanged.
 
-When all requests finish and all actors unload, an app can reach zero compute. Only the calendar needs to wake when you open it. Stored history and shared infrastructure remain. [Measure a suspension and return](/v1.6/spending-tracker#leave-and-return) before estimating costs.
+When all requests finish and all actors unload, an app can reach zero compute. Opening one app leaves the others idle. Stored history and shared infrastructure remain. [Measure a suspension and return](/v1.6/spending-tracker#leave-and-return) before estimating costs.
 
 ## Distributed services
 

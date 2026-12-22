@@ -4,7 +4,10 @@ import { ExecutionPath } from "@/components/execution-path"
 
 Golem is an application cloud. You write methods and functions in a supported language, compile them into WebAssembly components and deploy them together. Golem runs your code in isolation, keeps durable state and checks access to resources. One binary includes the [Golem CLI and local server](/v1.6/quickstart#before-you-start). You build your app with the toolchain for your language.
 
-A **function** handles a request and exits. An **actor** keeps state and can resume a method after a crash. In a [workshop app](/v1.6/workloads#temporary-apps), the function handles a scan. The actor remembers how many guests used that ticket, even if the server disappeared between visits. Many small apps can use actor memory and files as their only application storage.
+The [programming model](/v1.6/concepts) has two building blocks. Golem isolates both in WebAssembly sandboxes and enforces the [permissions you set](/v1.6/concepts/permissions).
+
+- A **[stateful actor](/v1.6/concepts/agents)** has methods, private memory and a filesystem. It keeps state between calls and can resume interrupted work. You can give it tools, including a [shell](/v1.6/cli/ssh).
+- A **[stateless function](/v1.6/concepts/tools)** handles one job. Each call starts with fresh memory. A function can invoke an actor’s methods when it needs state that lasts.
 
 ## A request, end to end
 
@@ -12,34 +15,36 @@ The [spending tracker](/v1.6/spending-tracker) is a browser app for one demo hou
 
 <ExecutionPath steps={[
   ["Browser", "POST October"],
-  ["Request handler", "Call the household"],
-  ["Household actor", "Read and store the row"],
+  ["Request handler", "Invoke importStatement"],
+  ["Household actor", "Save October’s data"],
 ]} />
 
 1. The [router](/v1.6/invoke/making-custom-apis/http-routers) selects a request handler. This [function](/v1.6/concepts/tools) starts with fresh memory for each request.
 2. The handler calls the `importStatement` **method** on the demo household’s [actor](/v1.6/concepts/agents). The actor reads October’s row from the file and stores the amounts in memory. If October is already present, the method skips the import.
 3. The browser requests `/summary`. Another handler calls the same actor to get the list of months and the October total. The history is still there when you reopen the dashboard.
 
-The sample’s [permissions](/v1.6/concepts/permissions) let the household read statements and block outbound HTTP. Set explicit limits before running untrusted code. Golem’s default permissions are broad.
-
-In the [recovery exercise](/v1.6/spending-tracker#optional-exercise--interrupt-a-report), you allow access to a local exchange rate service. If the server fails after Golem records the rate, the actor [resumes the report](/v1.6/concepts/durable-execution) with that value. An external request still in flight can repeat.
+The sample lets the actor read a file and blocks outbound HTTP. [Try a blocked upload](/v1.6/spending-tracker#prove-golem-blocks-the-upload) to check the policy. In the [recovery exercise](/v1.6/spending-tracker#optional-exercise--interrupt-a-report), you allow one local service and interrupt a report after the actor records its reply. Golem reuses the reply when the actor resumes. An external request still in flight can repeat.
 
 ## Where the data lives
 
 | Need | Start with |
 | --- | --- |
-| One household’s transactions and totals | Actor memory. Golem uses the execution log to rebuild state. |
+| State that one actor owns | Actor memory. Golem [restores the state](/v1.6/concepts/durable-execution#recovery) after a restart. |
 | Uploaded files or generated reports | [Private files](/v1.6/develop/agent-filesystem) belonging to the actor. |
-| Filtering and joins within one household | [Embedded SQLite](/v1.6/develop/embedded-databases) in TypeScript, Effect or Rust. |
-| Queries across households or data owned by another service | A [shared database](/v1.6/develop/rdbms). |
+| Filtering and joins within one actor | [Embedded SQLite](/v1.6/develop/embedded-databases) in TypeScript, Effect or Rust. |
+| Queries across actors or data owned by another service | A [shared database](/v1.6/develop/rdbms). |
 
-An idle actor can [scale to zero](/v1.6/concepts/agent-lifecycle). The runtime unloads it, retains its history and files, and restores it on demand. Storage and any infrastructure you operate still consume resources.
+Start with [who owns the data](/v1.6/concepts/state-and-storage). If one actor can answer the queries, even SQL can run without a separate database server. When the last function finishes and all idle actors unload, the app can [scale to zero compute](/v1.6/concepts/agent-lifecycle#active-and-suspended). Golem retains actor state and restores it on demand. Storage and any infrastructure you operate still consume resources.
+
+## Where background work runs
+
+A request can [start a background job](/v1.6/concepts/communication#run-a-background-job) on another actor and return before the job finishes. Calls to a busy actor [wait their turn](/v1.6/concepts/communication#when-you-need-a-queue). You can also [schedule a call](/v1.6/concepts/communication#schedule-a-call) for later or [wait for approval](/v1.6/concepts/communication#waiting-for-people-and-external-events) inside a durable method.
 
 ## What you deploy
 
-The **application** is the unit you ship. Its [manifest](/v1.6/app-manifest) describes components, how they connect, permissions and HTTP deployments. An **environment** selects a server and configuration. A **deployment** records a revision of the app in that environment. New actors start on the deployed code. Updating an existing actor is a [separate choice](/v1.6/usage).
+An [application](/v1.6/concepts/applications-environments-deployments) is the unit you ship. Its [manifest](/v1.6/app-manifest) describes components, how they connect, permissions and HTTP deployments. An **environment** selects a server and configuration. A **deployment** records a revision of the app in that environment. New actors start on the deployed code. Updating an existing actor is a [separate choice](/v1.6/usage).
 
-You can also build a [harness](/v1.6/concepts/harnesses) that runs a model loop inside an actor. A coding agent that builds and deploys your app is a separate client. Control what that client can deploy, what deployed code can access and which signed-in users can read each household.
+You can also build a [harness](/v1.6/concepts/harnesses) that runs a model loop inside an actor. A coding agent that builds and deploys your app is a separate client. Control what that client can deploy, what deployed code can access and which records each signed-in user may read.
 
 ## Where Golem runs
 

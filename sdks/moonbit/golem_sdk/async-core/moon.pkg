@@ -15,10 +15,8 @@ import {
 // END generated backend
 
 // BEGIN generated backend
+
 options(
-  targets: {
-    "async_poll.mbt": ["wasm"],
-    "async_poll_gc.mbt": ["wasm-gc"],
-  },
+  targets: { "async_poll.mbt": [ "wasm" ], "async_poll_gc.mbt": [ "wasm-gc" ] },
 )
 // END generated backend

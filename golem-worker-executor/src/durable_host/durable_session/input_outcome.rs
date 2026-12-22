@@ -136,6 +136,7 @@ impl StreamSession {
             }
             let boundaries = recorded.get_or_insert_with(|| ConsumerObservations {
                 original_index,
+                original: None,
                 boundaries: Vec::new(),
             });
             if boundaries.original_index != original_index {
@@ -313,7 +314,7 @@ mod tests {
                 });
                 assert!(matches!(
                     input.receive_value(None).await.unwrap(),
-                    Some(DurableInputEvent::Item(SchemaValue::U8(1)))
+                    Some(DurableInputEvent::Item(SchemaValue::U8(1), ..))
                 ));
                 assert!(matches!(
                     completion.try_recv(),

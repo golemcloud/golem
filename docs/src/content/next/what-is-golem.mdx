@@ -5,13 +5,29 @@ import { ThemedImage } from "@/components/themed-image"
 
 Golem is an application cloud. Its runtime serves HTTP requests, enforces permissions and recovers interrupted work. You can run Golem locally with one binary, host it on your own infrastructure or use Golem Cloud, the managed service.
 
-Build an app from actors and functions. For example, a function handles a request to add an item to a shopping cart. The cart’s actor remembers the items between requests, even across a server restart. This development version uses the name *agent* for an actor in its interfaces and examples.
+The [programming model](/next/concepts) combines **stateful actors** and **stateless functions**. A function can handle a request to add an item to a cart. The cart’s actor remembers the items between requests. Golem isolates each actor and each function invocation in a WebAssembly sandbox. When all actors unload and functions finish, [app compute can reach zero](/next/concepts/agent-lifecycle). The cart survives in storage.
 
 ## Where Golem fits
 
-For a workshop, one actor per ticket can remember the first guest until the second arrives. Golem can release the idle actor’s compute and restore it later. The app can keep the count without running a separate database.
+An application defines which methods to run and which data to keep. Golem runs those methods, isolates each actor’s state and enforces access to files and services.
 
-For an AI assistant, an actor can store the conversation and run the model loop. Golem records completed operations so the loop can resume after a crash. Permission cards limit which files and services the code can access.
+## What you don't have to build
+
+| Need | Start with |
+| --- | --- |
+| Keep state or query it with SQL | [Actor memory, files or embedded SQLite](/next/concepts/state-and-storage) without a separate database server |
+| Serialize updates to one record by default | [Calls to the same actor](/next/concepts/agents#one-invocation-at-a-time) |
+| Finish a task after the browser closes | [A background job](/next/concepts/communication#run-a-background-job) on another actor |
+| Resume after a crash | [Durable execution](/next/concepts/durable-execution) with recorded results |
+| Wait for approval | [A promise or webhook](/next/concepts/communication#waiting-for-people-and-external-events) |
+| Limit what generated code can do | [Sandboxed functions](/next/concepts/tools) with [runtime permissions](/next/concepts/permissions) |
+| Serve a web app | [HTTP endpoints, files and streams](/next/concepts/artifacts) in one [deployment](/next/concepts/applications-environments-deployments) |
+
+Use a shared database when other applications need to query the same records. Golem can call external services within the permissions you grant.
+
+## Running an AI assistant
+
+An AI assistant can keep the conversation and its [model loop](/next/concepts/harnesses) in an actor. Golem records completed operations so the loop can resume after a crash. Permission cards limit which files and services the code can access.
 
 Here’s how the parts of an AI assistant fit together.
 
@@ -35,11 +51,11 @@ Agent frameworks such as LangChain, the Vercel AI SDK, or Mastra provide the age
 
 ## What Golem provides
 
-**Actors with identity.** An actor type is a class with state and methods. Each actor is addressed by its type and constructor arguments, such as `ReportAgent("acme", "q3")`, and Golem creates it the first time it is called. Every later call with the same arguments reaches the same actor and its state. See [Actors](/next/concepts/agents).
+**Actors with identity.** A [keyed actor](/next/concepts/agents#actor-identity) has a key based on its type and constructor arguments. Repeated calls to that actor reach the same state. You can also create independent actors with generated IDs.
 
-**Durable execution.** Golem records every interaction an actor has with the outside world, such as HTTP requests, model calls, calls to other actors, function calls, and clock reads, in a per-actor log called the **oplog**. After a failure, Golem rebuilds the actor by re-running its code against that log, so the actor ends up with the same memory and files and continues where it stopped. You write no checkpoints, step wrappers, or retry logic. Every function call executes exactly once. Actor-to-actor calls execute exactly once. Completed model calls are recovered from the oplog rather than requested again. Requests to external services carry an automatic idempotency key, so a request that was in flight during a failure can be sent again safely to services that support such keys. See [Durable execution](/next/concepts/durable-execution).
+**Durable execution.** Each durable actor has an operation log, or **oplog**. During [recovery](/next/concepts/durable-execution#recovery), Golem can restore a snapshot and replay the remaining history. A recorded reply replaces a live call. An external request still in flight can repeat. Use a service that honors idempotency keys for payments and other irreversible changes.
 
-**Functions.** A Golem function is a typed command, such as `bash`, `npm install`, or `tsc`, that runs in its own WebAssembly sandbox and can work on the calling actor's filesystem. Your agent loop offers these functions to the model like any other function-calling tool, and Golem runs each call in a sandbox with the actor's permissions. An actor can write code, install packages, compile, and run the result without a separate container or VM. See [Functions](/next/concepts/tools).
+**Functions.** A [stateless function](/next/concepts/tools) can handle an independent request. An actor can also invoke a command such as `bash` or `tsc` in a fresh sandbox. The command can work on permitted files without access to the actor’s private memory.
 
 **Permissions.** An actor can only do what its **permission cards** allow: which hosts it may connect to, which files it may delete, which secrets it may read, which functions and actors it may call. Golem checks the cards on every operation, so a prompt or generated code cannot grant itself more access. See [Permissions](/next/concepts/permissions).
 
@@ -49,15 +65,15 @@ Agent frameworks such as LangChain, the Vercel AI SDK, or Mastra provide the age
 
 ## A request, end to end
 
-A signed-in user asks a reporting application for a quarterly report:
+A reporting application requires sign-in and uses a keyed actor for each company and quarter. A user requests a report.
 
 1. The browser sends `POST /reports/acme/q3`. Golem checks the user's login before any actor code runs.
-2. The request reaches `ReportAgent("acme", "q3")`, which Golem creates on first use.
+2. The app checks that the user can read reports for this company. The authorized request reaches `ReportAgent("acme", "q3")`, which the application creates or looks up by company and quarter.
 3. The actor's loop calls a model and runs the `web-fetch` and `write-file` functions. The actor's permission card allows network access only to the model provider and the company's data API, and the functions write into the actor's own filesystem.
 4. The actor waits for a manager's approval. While it waits, Golem unloads it from memory. The wait survives restarts and redeployments.
-5. After approval, the actor serves the report over HTTP and streams progress to the browser. If the page reloads, the stream resumes.
+5. After approval, the actor serves the report over HTTP and streams progress to the browser. The browser saves the stream offset so it can resume after a reload.
 
-If a server fails at any step, Golem rebuilds the actor on another server from its oplog. Model calls that already completed are not made again, and no function call runs twice.
+If a server fails after the actor records the model’s reply, recovery reuses it. Code can run again as Golem restores the actor’s memory and files.
 
 <ThemedImage
   lightSrc="/images/getting-started/one-request-light.webp"
@@ -68,34 +84,16 @@ If a server fails at any step, Golem rebuilds the actor on another server from i
   height={1024}
 />
 
-## What you don't have to build
-
-| Requirement | Typical approach without Golem | With Golem |
-|---|---|---|
-| Resume an agent after a crash | Save progress to a database and write recovery jobs | Automatic, from the oplog |
-| Avoid repeating model and tool calls on retry | Idempotency tables and per-step wrappers | Recorded results are reused |
-| Hand work between agents reliably | A message queue and deduplication | Typed calls that execute exactly once |
-| Wait days for a human approval | Persist workflow state and handle callbacks | `await` a promise or webhook |
-| Run generated code safely | A container or VM sandbox, plus file syncing | Sandboxed functions on the actor's filesystem |
-| Limit what an agent can do | Checks in application code, rules in prompts | Permission cards enforced by the runtime |
-| Show results to users | A separate web server, file hosting, and stream buffering | HTTP endpoints, files, and streams from the same deployment |
-
 ## When to use Golem
 
-Golem is a good fit when agents:
-
-- run for longer than a single request, or must not lose work when something fails,
-- call tools, especially tools that run code or change files,
-- wait for people or external events,
-- need enforced limits on network, file, secret, and tool access,
-- serve results to users through an API or an interactive web front-end backed by the agents.
+Golem fits applications that keep state across requests, wait for events, run code with limited permissions or need to recover interrupted work. One actor per document lets collaborators share changes. One actor per job lets independent jobs run in parallel. Both can release compute while idle.
 
 Many useful agents write and run small programs for their users, even when the users never see code: a support agent that writes a script to reconcile an account, or an analyst agent that installs an npm package, transforms a spreadsheet, and publishes the result as a web page. These agents can run entirely inside Golem: the model loop, a shell, file editing, `npm`, `npx`, the TypeScript compiler, and Node.js-compatible execution all run in the runtime, on the actor's durable filesystem. Golem can host a complete coding agent this way. The same mechanisms support simpler agents, such as chat assistants, report generators, and approval workflows.
 
 Know these boundaries before you start:
 
 - TypeScript actors run on a WebAssembly JavaScript runtime based on QuickJS, not on Node.js. Most npm packages work; packages with native addons do not. Rust, MoonBit, and Go actors compile directly to WebAssembly.
-- Functions that need native binaries, Python, Docker, or a full browser run on a remote sandbox or VM that the actor calls. Golem records those calls, not the remote machine's state.
+- The [built-in Python function](/next/concepts/tools#built-in-functions) runs RustPython. For native extensions, Docker or a full browser, call a remote sandbox or VM. Golem records those calls, not the remote machine's state.
 - There is no Python SDK. Python programs can call Golem actors over the REST API, MCP, or HTTP endpoints.
 
 ## Where Golem runs
@@ -114,6 +112,6 @@ Golem has SDKs for TypeScript, Effect (TypeScript), Rust, Scala, MoonBit, and Go
 
 <Cards num={3}>
   <Cards.Card title="Quickstart: crash an actor and watch it recover" href="/next/quickstart" />
-  <Cards.Card title="Concepts: start with Actors" href="/next/concepts/agents" />
+  <Cards.Card title="Explore the programming model" href="/next/concepts" />
   <Cards.Card title="How Golem compares" href="/next/comparison" />
 </Cards>

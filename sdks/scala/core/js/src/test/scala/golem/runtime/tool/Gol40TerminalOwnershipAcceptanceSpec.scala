@@ -88,7 +88,11 @@ object Gol40TerminalOwnershipAcceptanceSpec extends ZIOSpecDefault {
       (target.asInstanceOf[ToolHostApi.RawToolOutput], stream.asInstanceOf[ToolHostApi.RawByteStream])
     }
     val started =
-      new JsWireToolRpcTransport(rpc.asInstanceOf[ToolHostApi.RawToolRpc], _ => encoded.future, () => output())
+      new JsWireToolRpcTransport(
+        rpc.asInstanceOf[ToolHostApi.RawToolRpc],
+        _ => encoded.future,
+        () => Future.successful(output())
+      )
         .start(Nil, input, None, stdout = true, stderr = true)
         .toOption
         .get

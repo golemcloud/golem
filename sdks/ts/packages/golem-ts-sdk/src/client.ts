@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Wasm-RPC clients attached to agent definitions. `def.client.upsert(id)` returns a
+// Wasm-RPC clients attached to agent definitions. `def.client.upsert(id)` resolves to a
 // typed proxy that calls a remote agent declared with the same definition. The wire encoding
 // is built from the LOCAL def's `SchemaCodec`s — the same codecs the exported
 // component uses to decode (see runtime.ts `invoke`) — so the two sides are
@@ -162,15 +162,23 @@ export interface RemoteAgentIdAccessor {
 }
 
 /**
+ * The client property of an agent method. A method named `then` is exposed as `then_`, so that
+ * awaiting a client does not call the remote method; its invocations still name `then`.
+ */
+export type RemoteClientMethodName<K> = K extends 'then' ? 'then_' : K;
+
+/**
  * A typed remote client: one async method per declared method on the def. A durable client also
  * has `agentId()`, so a durable agent type cannot declare a method named `agentId`. Its `actorId()`
- * is the same function, unless the agent type declares a method named `actorId`.
+ * is the same function, unless the agent type declares a method named `actorId`. A method named
+ * `then` is exposed as `then_` (see {@link RemoteClientMethodName}), so an agent type cannot
+ * declare both `then` and `then_`.
  */
 export type RemoteClient<
   Methods extends MethodsRecord,
   Mode extends 'durable' | 'ephemeral' = 'durable',
 > = {
-  [K in keyof Methods]: Mode extends 'ephemeral'
+  [K in keyof Methods as RemoteClientMethodName<K>]: Mode extends 'ephemeral'
     ? EphemeralRemoteMethodFor<Methods[K]>
     : DurableRemoteMethodFor<Methods[K]>;
 } & (Mode extends 'ephemeral'
@@ -231,12 +239,12 @@ export interface RemoteClientFactory<
    * self-calls reentrant or bypass method permissions. A different client type throws
    * an error. Replay preserves the recorded incarnation.
    */
-  bindSelf(options?: RemoteClientOptions): RemoteClient<Methods>;
+  bindSelf(options?: RemoteClientOptions): Promise<RemoteClient<Methods>>;
   /**
    * Address the keyed agent of these constructor parameters, and create it when it is missing.
    * Host failures throw a {@link RemoteCallError}.
    */
-  upsert(id: InferRecord<Id>, options?: RemoteClientOptions): RemoteClient<Methods>;
+  upsert(id: InferRecord<Id>, options?: RemoteClientOptions): Promise<RemoteClient<Methods>>;
   /**
    * Create an agent, and resolve after its initialization. With `keyed`, it is the keyed agent of
    * these constructor parameters, and an existing one rejects with a `conflict`
@@ -250,7 +258,7 @@ export interface RemoteClientFactory<
    * Address the existing agent with this ID. Never creates the agent: an unknown ID, or the ID of
    * an agent of another type, throws a `not-found` {@link RemoteCallError}.
    */
-  getById(agentId: AgentId, options?: RemoteClientOptions): RemoteClient<Methods>;
+  getById(agentId: AgentId, options?: RemoteClientOptions): Promise<RemoteClient<Methods>>;
 }
 
 /** Creates logical ephemeral clients whose final identity is allocated per invocation. */
@@ -259,7 +267,10 @@ export interface EphemeralRemoteClientFactory<Id extends IdRecord, Methods exten
    * Create a logical client; each invocation runs on a new one-shot instance whose identity the
    * invocation returns. Host failures throw a {@link RemoteCallError}.
    */
-  upsert(id: InferRecord<Id>, options?: RemoteClientOptions): RemoteClient<Methods, 'ephemeral'>;
+  upsert(
+    id: InferRecord<Id>,
+    options?: RemoteClientOptions,
+  ): Promise<RemoteClient<Methods, 'ephemeral'>>;
 }
 
 export type FullAgentClientFactory<
@@ -355,10 +366,12 @@ function defineAgentClientImpl(spec: {
     );
   }
   const methodCodecs = compileRemoteMethods(spec.methods);
+  const clientNameError = remoteClientNameError(methodCodecs, 'durable');
   return Object.freeze({
     methods: spec.methods,
-    getById: (agentId: AgentId, options?: RemoteClientOptions) => {
-      const registered = getAgentTypeByAgentId(AgentId.toWit(agentId));
+    getById: async (agentId: AgentId, options?: RemoteClientOptions) => {
+      if (clientNameError !== undefined) throw new TypeError(clientNameError);
+      const registered = await getAgentTypeByAgentId(AgentId.toWit(agentId));
       if (registered === undefined) {
         throw new RemoteCallError(`Failed to connect to remote agent ${agentId.toString()}`, {
           tag: 'not-found',
@@ -374,7 +387,7 @@ function defineAgentClientImpl(spec: {
       return createRemoteClient<MethodsRecord, 'durable'>(
         methodCodecs,
         'durable',
-        getRemoteAgentById(registered.agentType.typeName, agentId),
+        await getRemoteAgentById(registered.agentType.typeName, agentId),
         options,
       );
     },
@@ -551,7 +564,7 @@ function createRemoteClient<Methods extends MethodsRecord, Mode extends 'durable
         throw streamingMethodNotAwaitedError(`Remote agent ${remote.target}.${method.name}`);
       }
     };
-    client[method.name] = Object.assign(methodFn, {
+    client[method.name === 'then' ? 'then_' : method.name] = Object.assign(methodFn, {
       trigger: async (input: Record<string, unknown> = {}) => {
         rejectStreaming();
         return direct
@@ -573,11 +586,6 @@ function createRemoteClient<Methods extends MethodsRecord, Mode extends 'durable
     });
   }
   if (mode !== 'ephemeral') {
-    if (Object.prototype.hasOwnProperty.call(client, 'agentId')) {
-      throw new TypeError(
-        "A durable agent client cannot have a method named 'agentId'; the client's agentId() returns the agent ID",
-      );
-    }
     client.agentId = () => remote.agentId();
     if (!Object.prototype.hasOwnProperty.call(client, 'actorId')) {
       client.actorId = client.agentId;
@@ -585,6 +593,24 @@ function createRemoteClient<Methods extends MethodsRecord, Mode extends 'durable
     }
   }
   return client as RemoteClient<Methods, Mode>;
+}
+
+/**
+ * The reason why the method names of an agent type cannot form a remote client, or `undefined`.
+ * The client factories check it before they create, look up or bind an agent.
+ */
+function remoteClientNameError(
+  methodCodecs: CompiledRemoteMethod[],
+  mode: 'durable' | 'ephemeral',
+): string | undefined {
+  const names = new Set(methodCodecs.map((method) => method.name));
+  if (names.has('then') && names.has('then_')) {
+    return "A remote client cannot have methods named both 'then' and 'then_'; the client exposes 'then' as 'then_'";
+  }
+  if (mode !== 'ephemeral' && names.has('agentId')) {
+    return "A durable agent client cannot have a method named 'agentId'; the client's agentId() returns the agent ID";
+  }
+  return undefined;
 }
 
 /** @internal Build the typed-client surface attached to a definition. */
@@ -607,18 +633,24 @@ export function buildAgentClientSurface<
     codec: compileSchema((def.id as Id)[k]),
   }));
   const methodCodecs = compileRemoteMethods(def.methods);
+  const clientNameError = remoteClientNameError(methodCodecs, def.mode);
+  const checkClientNames = () => {
+    if (clientNameError !== undefined) throw new TypeError(clientNameError);
+  };
 
   const configTree = compileConfigTree(def.config);
 
   const encodeId = (id: InferRecord<Id>) => encodeRecord(idCodecs, id as Record<string, unknown>);
 
-  const upsert = (id: InferRecord<Id>, options?: RemoteClientOptions) =>
-    createRemoteClient<Methods, Mode>(
+  const upsert = async (id: InferRecord<Id>, options?: RemoteClientOptions) => {
+    checkClientNames();
+    return createRemoteClient<Methods, Mode>(
       methodCodecs,
       def.mode,
-      upsertRemoteAgent(def.name, encodeId(id)),
+      await upsertRemoteAgent(def.name, encodeId(id)),
       options,
     );
+  };
 
   let client;
   if (def.mode === 'ephemeral') {
@@ -627,9 +659,13 @@ export function buildAgentClientSurface<
     const durableClient = (remote: RemoteAgentHandle, options?: RemoteClientOptions) =>
       createRemoteClient<Methods, 'durable'>(methodCodecs, 'durable', remote, options);
     client = {
-      bindSelf: (options) => durableClient(bindSelfRemoteAgent(def.name), options),
-      upsert: (id, options) => upsert(id, options) as RemoteClient<Methods>,
+      bindSelf: async (options) => {
+        checkClientNames();
+        return durableClient(await bindSelfRemoteAgent(def.name), options);
+      },
+      upsert: (id, options) => upsert(id, options) as Promise<RemoteClient<Methods>>,
       create: async (id, options = {}) => {
+        checkClientNames();
         const config = options.config
           ? encodeConfigOverrides(configTree, options.config as Record<string, unknown>)
           : [];
@@ -640,7 +676,10 @@ export function buildAgentClientSurface<
         });
         return durableClient(remote, options);
       },
-      getById: (agentId, options) => durableClient(getRemoteAgentById(def.name, agentId), options),
+      getById: async (agentId, options) => {
+        checkClientNames();
+        return durableClient(await getRemoteAgentById(def.name, agentId), options);
+      },
     } as RemoteClientFactory<Id, Methods, Config>;
   }
 

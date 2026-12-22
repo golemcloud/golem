@@ -61,6 +61,10 @@ const (
 	CallResourceExhausted   = tool.CallResourceExhausted
 	CallProtocolError       = tool.CallProtocolError
 	CallInternalError       = tool.CallInternalError
+	CallConflict            = tool.CallConflict
+	CallCannotCancelRunning = tool.CallCannotCancelRunning
+	CallRemoteAgentError    = tool.CallRemoteAgentError
+	CallReentrantCall       = tool.CallReentrantCall
 	UsageError              = tool.UsageError
 	RuntimeError            = tool.RuntimeError
 )

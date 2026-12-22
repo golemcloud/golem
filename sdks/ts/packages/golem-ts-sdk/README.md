@@ -521,9 +521,9 @@ Typed inputs use the schema library's normal optional-field syntax. Canonical re
 ```ts
 import { getReflectedAgentType, isRemoteCallError } from '@golemcloud/golem-ts-sdk';
 
-const type = getReflectedAgentType('Counter');
+const type = await getReflectedAgentType('Counter');
 if (!type || type.mode !== 'durable') throw new Error('Counter is unavailable');
-const client = type.client.upsert({ name: 'main' });
+const client = await type.client.upsert({ name: 'main' });
 const add = client.method('add');
 
 try {
@@ -552,8 +552,8 @@ whose method spec decodes the result. Invocation metadata is only part of awaite
 
 ## Runtime tool reflection
 
-Use `reflection.getToolType(name)` or `reflection.getAllToolTypes()` to discover tools visible to
-the calling component. A `ToolType` is an immutable metadata snapshot. Resolve command names or
+Await `reflection.getToolType(name)` or `reflection.getAllToolTypes()` to discover tools visible
+to the calling component. A `ToolType` is an immutable metadata snapshot. Resolve command names or
 aliases with `tool.client.command(path)`; the returned command exposes its canonical `path`,
 ordered arguments, input schema, result schema, and child commands. Namespace commands appear in
 the tree but cannot be invoked until a command body is selected.
@@ -561,7 +561,7 @@ the tree but cannot be invoked until a command body is selected.
 ```ts
 import { reflection } from '@golemcloud/golem-ts-sdk';
 
-const tool = reflection.getToolType('weather');
+const tool = await reflection.getToolType('weather');
 if (tool) {
   const forecast = tool.client.command(['forecast']);
   const result = await forecast.invokeJson({ city: 'Budapest' });
@@ -627,22 +627,22 @@ import {
 } from '@golemcloud/golem-ts-sdk';
 
 const url = 'https://streams.example/events';
-const events = readDurableJsonStream(s.u32(), { url, offset: '-1', live: 'sse' });
+const events = await readDurableJsonStream(s.u32(), { url, offset: '-1', live: 'sse' });
 for await (const event of events) {
   if (event === 42) break;
 }
 
-const writer = createDurableJsonWriter(s.u32(), { url, producerId: 'my-producer' });
+const writer = await createDurableJsonWriter(s.u32(), { url, producerId: 'my-producer' });
 await writer.append([11, 23]);
 await writer.append([47], { close: true }); // one atomic append-and-close
 
-const bytes = readDurableByteStream({ url: 'https://streams.example/bytes' });
-const byteWriter = createDurableByteWriter({ url: 'https://streams.example/other-bytes' });
+const bytes = await readDurableByteStream({ url: 'https://streams.example/bytes' });
+const byteWriter = await createDurableByteWriter({ url: 'https://streams.example/other-bytes' });
 await byteWriter.append(new Uint8Array([3, 241, 27]));
 await byteWriter.close(); // close-only consumes a producer sequence too
 ```
 
-Readers return ordinary `AgentStream<T>` values. Byte readers yield individual `number` bytes for
+Readers resolve to ordinary `AgentStream<T>` values. Byte readers yield individual `number` bytes for
 `s.stream(s.u8())`; external append boundaries are not message boundaries. They can be forwarded
 as native method inputs or outputs, including nested streams, with the ownership, failure and
 backpressure rules above. A reader retains one complete batch and an index; it drains that batch
@@ -661,8 +661,8 @@ returns one complete value; the host supplies the outer batch array. An array-va
 therefore stays one message, rather than being flattened. For example, an unquoted u64 stream:
 
 ```ts
-const integers = readDurableJsonStream(s.u64(), { url, decode: (text) => BigInt(text) });
-const integerWriter = createDurableJsonWriter(s.u64(), {
+const integers = await readDurableJsonStream(s.u64(), { url, decode: (text) => BigInt(text) });
+const integerWriter = await createDurableJsonWriter(s.u64(), {
   url,
   encode: (value) => value.toString(),
 });

@@ -48,7 +48,7 @@ impl UpdateTest for UpdateTestImpl {
             Ok("exit") => std::process::exit(1),
             Ok("read-key") => {
                 let bucket = Bucket::open_bucket("snapshot-load").unwrap();
-                let _ = get(&bucket, &last.to_string()).unwrap();
+                let _ = get(&bucket, last.to_string()).await.unwrap();
             }
             _ => {}
         }
@@ -94,7 +94,9 @@ impl KeyValueLoadTest for KeyValueLoadTestImpl {
                 .map_err(|_| "Invalid snapshot".to_string())?,
         );
         let bucket = Bucket::open_bucket("snapshot-load").map_err(|error| format!("{error:?}"))?;
-        get(&bucket, &last.to_string()).map_err(|error| format!("{error:?}"))?;
+        get(&bucket, last.to_string())
+            .await
+            .map_err(|error| format!("{error:?}"))?;
         Ok(Self { last })
     }
 }
