@@ -1050,6 +1050,29 @@ describe('snapshot — typed state', () => {
     );
   });
 
+  it('rejects typed omission when the validator reuses its output object', async () => {
+    const output = { tag: undefined, text: '' };
+    const state = z
+      .object({ tag: z.undefined().optional(), text: z.string() })
+      .transform((input) => {
+        output.text = Object.hasOwn(input, 'tag') ? input.text : 'fallback';
+        return output;
+      });
+    const name = 'ReusedTypedOutput';
+    defineAgent({
+      name,
+      id: { name: z.string() },
+      snapshotting: { state },
+      methods: {},
+    }).implement({
+      init: () => ({ tag: undefined, text: 'keep me' }),
+      methods: {},
+    });
+    await expect((await initiate(name)).saveSnapshot()).rejects.toContain(
+      'the restored state differs',
+    );
+  });
+
   it.each(['absent', 'defined'])(
     'validates once per typed save when the optional field is %s',
     async (tag) => {

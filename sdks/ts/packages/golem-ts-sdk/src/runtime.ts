@@ -1031,12 +1031,13 @@ class ResolvedAgentImpl {
 
     const stateJson = JSON.stringify(encodedState);
     if (omitted && !this.customSnapshot && !this.reg.snapshotStateCodec) {
+      const comparisonState = copySnapshotState(state);
       const restored = await validateSnapshotState(
         this.reg.snapshotStateSchema,
         decodeSnapshotState(JSON.parse(stateJson)),
       );
       encodeSnapshotState(restored);
-      const difference = valueDifference(state, restored, []);
+      const difference = valueDifference(comparisonState, restored, []);
       if (difference !== undefined) {
         throw `snapshot state does not match its declared schema: the restored state differs at ${difference}`;
       }
