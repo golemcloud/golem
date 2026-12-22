@@ -1,8 +1,35 @@
 import { Tabs } from "@/components/tabs"
 
-# Actor communication
+# Actor calls, jobs and waits
 
-Actors work together by calling each other's methods through typed clients. An actor can also wait for something outside Golem, such as a person's approval or a webhook from a payment provider, and programs outside Golem can call actors directly. Golem delivers these calls reliably, so an application needs no message queue, job scheduler, or callback service between its actors.
+Use an actor method when work must survive a restart. A function can call the actor that owns a record, and an actor can call a function for an isolated task. Between actors, choose a call based on **when you need the result**.
+
+| Goal | Use |
+| --- | --- |
+| Get a result before continuing | [Await a method](#calling-another-actor) |
+| Let the caller continue while work runs | [Trigger a background job](#run-a-background-job) |
+| Start at a future time | [Schedule a call](#schedule-a-call) |
+| Continue when a person or system replies | [Wait on a promise](#waiting-for-people-and-external-events) |
+
+## Run a background job
+
+To generate a report after the browser closes, have the app assign a report ID and use it to identify the report actor. A request handler can **trigger** the actor’s method and return the report ID. The app chooses this ID independently of the call to Golem.
+
+**Check it.** Start a long report and close the tab after receiving the ID. Reopen the app and request that report. The handler should check the visitor’s access and return the finished file when it’s ready.
+
+A long job can keep later calls waiting in the actor’s queue. For progress while the method runs, use [a stream](#streaming) or have the job send updates to a separate actor.
+
+## Schedule a call
+
+An actor can schedule a method on another actor for a future time. Golem retains the scheduled call, so you can let the caller unload without running a separate scheduler.
+
+For example, schedule a counter’s `increment` method for one minute from now. Start with a fresh counter at zero. Let the call stand. After the scheduled method completes, read the counter and expect one. To test recovery, restart the local server with the same data directory before the call is due.
+
+For a recurring job, schedule the next run from the current one. To give a request a deadline, schedule a call on a **different** actor that can complete the waiting actor’s promise. Scheduling a second method on the waiting actor itself can leave it queued behind the wait.
+
+## When you need a queue
+
+Golem queues calls for each actor. If you need custom priorities, store pending jobs in fields or [embedded SQLite](/v1.6/concepts/state-and-storage) and write a method to choose the next job. For independent consumers outside Golem, a shared broker may be a better fit.
 
 ## Calling another actor
 
@@ -15,6 +42,10 @@ A call can be made in three ways:
 | Await | Waits for the result |
 | Trigger | Sends the call and continues without waiting |
 | Schedule | Sends the call to run at a given time, and gets a token to cancel it |
+
+### SDK examples
+
+These excerpts show three alternatives for sending a draft to a reviewer. The scheduled example also demonstrates cancellation. To let that call run, omit the cancellation and keep the target available.
 
 <Tabs items={["TypeScript", "Effect TypeScript", "Rust", "Scala", "MoonBit", "Go"]} storageKey="nextra-tabs-language-sdk">
   <Tabs.Tab>
@@ -193,7 +224,8 @@ let decision = @json.parse(payload.text())
 // Excerpt: ReportAgent waits for a manager's approval
 webhook := golem.NewWebhook[Decision]()
 sendApprovalEmail(webhook.URL()) // your own function
-decision := webhook.MustAwait()  // the actor is suspended here; the JSON body is decoded as Decision
+// Wait for approval and decode the JSON body as Decision.
+decision := webhook.MustAwait()
 ```
   </Tabs.Tab>
 </Tabs>
@@ -221,7 +253,7 @@ An actor can list the actor types and tools available to it, read their method s
 
 ## Next
 
-[Apps, APIs, files and streams](/v1.6/concepts/artifacts): how actors serve APIs, web front-ends, files, and streams.
+[Serving applications](/v1.6/concepts/artifacts) covers HTTP endpoints, web pages, files and streams.
 
 Related guides:
 

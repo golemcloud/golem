@@ -1,6 +1,16 @@
-# Actor lifecycle and scale to zero
+# Scaling and scale to zero
 
-A durable actor can keep its state across server restarts, deployments and long periods of inactivity. Golem can release its CPU and memory between calls and restore it when work arrives.
+An application scales out when independent requests can run in parallel. A busy app can have thousands of active actors. Between visits the same app can need no running VM.
+
+## Scaling
+
+A stateless function starts fresh for each invocation. Independent calls can run concurrently. For stateful work, choose a separate actor for each independent owner. Two accounts can update in parallel. Two updates to one account take turns.
+
+Golem distributes actors across servers in shards. One server at a time runs a given actor. Adding servers gives you room for more actors but cannot split a single busy actor’s queue. See [Architecture](/v1.6/operate/architecture).
+
+## Actor lifecycle
+
+The actor’s identity lasts longer than any one running instance. Golem can release its memory and restore its state when work arrives.
 
 ## Created on first call
 
@@ -12,9 +22,13 @@ While an actor processes calls, it is loaded in memory. Calls that arrive while 
 
 When Golem unloads the actor, its VM uses zero CPU and RAM. This is how app compute can **scale to zero** between visits. Files and history still occupy storage. Your server and any shared database can still cost money. See [resource metering](/v1.6/operate/resource_metering).
 
-The same history that lets Golem recover from a failure lets it release compute deliberately. Once the last function finishes and all actors unload, the app needs no running VM. The shared runtime still runs.
+The same history that lets Golem recover from a failure lets it release compute deliberately. Once the last function finishes and all actors unload, the app needs no running VM. If you host Golem, you still run its server. With [Golem Cloud](/v1.6/deploy/golem-cloud), we run the servers. Check the Developer Preview terms and limits before deploying.
 
 [Measure a suspension and return](/v1.6/spending-tracker#leave-and-return) with a local sample app. Unloading preserves actor state. [Deleting an actor](/v1.6/cli/agents#deleting-actors) discards its files and execution history.
+
+An [embedded SQLite database](/v1.6/concepts/state-and-storage#sql-inside-an-actor) runs inside its actor. It needs no separate process when the actor unloads. An external database has its own lifecycle.
+
+**Check what went idle.** Record a value with an actor method. Inspect the actor’s status and memory use without repeatedly invoking it. An idle status alone does not prove that Golem has released memory. After the actor unloads, call the same actor again to read the value. Use a method without caching because a [cached result](/v1.6/develop/read-only-methods) can return without waking the actor.
 
 ## Recovered after failures
 
@@ -54,13 +68,11 @@ A maintainer with access can [investigate a failed call](/v1.6/debug) using the 
 
 Golem enforces limits that you define, such as model tokens per hour, API calls, or concurrent connections, as named resources per environment. When a limit is reached, Golem rejects the request, pauses the actor until capacity returns, or stops the actor, depending on the policy you choose. A harness can reserve an estimated cost before a model call and commit the actual usage afterwards, so a runaway loop stops at its budget.
 
-## Scaling
 
-Each actor processes one call at a time, so an application scales by having more actors. Golem distributes actors across servers in shards and routes every call to the server that owns the actor. When servers join or leave, actors move and are rebuilt from their oplogs, and Golem guarantees that only one server at a time runs a given actor. See [Architecture](/v1.6/operate/architecture).
 
 ## Next
 
-[Actor communication](/v1.6/concepts/communication) shows how actors call each other and wait for external events.
+[Actor calls, jobs and waits](/v1.6/concepts/communication) shows how to start work, schedule it or wait for an event.
 
 Related guides:
 

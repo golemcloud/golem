@@ -1,11 +1,21 @@
 import { Callout } from "nextra/components"
 import { ThemedImage } from "@/components/themed-image"
 
-# Permissions
+# Isolation and permissions
 
-Golem decides what each actor may do with **permission cards**. A card lists operations the actor is allowed to perform, such as connecting to a host, reading a directory, revealing a secret, or calling a function. Golem checks the actor's cards before every such operation, so an actor can do exactly what its cards allow, regardless of what its code, its prompt, or a model's output asks for.
+Each actor and function invocation has private memory. Golem checks permissions in the host when the code asks to use a resource. A prompt is no substitute for a permission check. **The default actor card is broad. Set explicit limits before running untrusted code.**
 
-This matters for AI agents because they act on text from users, documents, and web pages, and that text can steer a model. An instruction in a prompt such as "never delete files outside the workspace" is not a security boundary. A card that does not grant delete permission outside the workspace is.
+## Three decisions
+
+- **Who can deploy?** Give a coding agent access only to the [environments it needs](/next/cli/permissions). Check changes to grants and application configuration before deploying.
+- **What can the code do?** Set permissions for the actor or router. A bound component function acts under its calling actor’s authority, narrowed by its declaration.
+- **Whose data may the caller read?** [Authenticate visitors](/next/invoke/making-custom-apis/authentication) and check their access to the selected record. A valid actor key alone is no proof of access. See [login and access checks](/next/concepts/artifacts#login).
+
+## Limit what code can send
+
+Give a test actor permission to read a synthetic file. Restrict its outbound network grants and check that no other card restores the connection you want to block. Point an upload at a test receiver you control. Confirm the receiver is reachable from a permitted client.
+
+Run the actor. Expect a successful read and a denied connection. Inspect the [operation log](/next/debug) for the denial and verify no upload reached the receiver. Also check the response sent to the caller. A network restriction cannot prevent disclosure in an allowed response.
 
 ## How a permission check works
 
@@ -22,7 +32,7 @@ Cards are capabilities: unforgeable values that only the Golem runtime can creat
 
 If no card allows the operation, Golem denies it before it happens and records the denial in the actor's oplog. Each method invocation records which cards it used, so when Golem recovers an actor after a failure, it makes the same permission decisions as the original run. An actor with no cards can compute and return results, but cannot touch files, the network, secrets, other actors, or functions.
 
-Functions act with the calling actor's cards, so a card that limits file deletion also limits a `bash` script that the actor runs through the `bash` function.
+Bound component functions act with the calling actor’s cards, so a card that limits file deletion also limits a `bash` script that the actor runs through the `bash` function.
 
 ## Grants
 
@@ -150,13 +160,13 @@ Secrets are passed to actors as opaque handles. An actor can pass a handle to a 
 
 ## What permissions do not cover
 
-Permissions decide what an actor may do, not which users may call it. Checking that the signed-in user may access a particular actor is application logic, described in [Artifacts](/next/concepts/artifacts#login).
+Permissions decide what an actor may do, not which users may call it. Checking that the signed-in user may access a particular actor is application logic, described in [Serving applications](/next/concepts/artifacts#login).
 
 Permissions limit how much damage an actor can do; they do not judge whether an actor's intentions are good. An actor can still misuse permissions it legitimately holds. For irreversible operations, such as payments or deletions, add an approval step in [function middleware](/next/concepts/tools#middleware), which the actor cannot bypass.
 
 ## Next
 
-[Actor communication](/next/concepts/communication): how actors call each other and wait for people and external events.
+[Durable execution](/next/concepts/durable-execution) explains which results survive a failure and when an external request can repeat.
 
 Related guides:
 

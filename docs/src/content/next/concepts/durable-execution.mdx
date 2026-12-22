@@ -4,9 +4,9 @@ import { ThemedImage } from "@/components/themed-image"
 
 # Durable execution
 
-Durable execution means that a running program survives failures: if the process or server running it dies, the program continues where it stopped, with the same state, and does not repeat work it already finished. In Golem, every actor is durable by default. You write ordinary code; Golem provides the durability.
+A durable actor can resume a method after the server running it fails. Golem reuses the results it has recorded. If the actor made six model calls and recorded all six replies, it can continue with the seventh call without paying for the first six again.
 
-Consider an agent loop that makes twelve model calls and runs a function after each. If the server crashes during step 7, an ordinary process loses everything and starts over, paying for six model calls again and re-running six functions. A Golem actor resumes at step 7.
+**Recovery and a new request are different.** If a browser loses a reply and sends another HTTP request, the handler starts fresh. Pass the same operation ID to the same actor and have it check that ID before applying a change twice. A request to an external service that was still in flight can also repeat.
 
 ## The oplog
 
@@ -165,13 +165,11 @@ Every model response and every function result goes into the oplog. If the serve
 
 ## Recovery
 
-When an actor's process is lost, Golem starts a fresh instance of the actor's code, on the same server or another one, and re-runs it against the oplog:
+Golem restores an actor’s state and resumes its work after a crash, a server restart, a move between servers or a period of inactivity. The actor keeps its identity even when the runtime creates a fresh WebAssembly instance.
 
-- Each interaction already recorded in the oplog returns its recorded result instead of being performed again. The model is not called a second time, and the reviewer actor is not asked again.
-- Ordinary computation and local file operations run again, which rebuilds the actor's variables, call stack, and files exactly as they were.
-- When the replay reaches the end of the log, the actor continues live from where it stopped.
-
-The same mechanism handles a crash, a server restart, an actor moving to another server, and an idle actor being unloaded from memory and loaded again later.
+1. **Restore a starting point.** Golem can load a usable [snapshot](/next/develop/snapshotting). A successful update can establish a snapshot that later recovery requires. Without a snapshot baseline, replay starts at the beginning of the log.
+2. **Replay the remaining history.** The actor runs its code again for that part of the log. Recorded host results replace live calls. Computation and local file operations reconstruct memory, the call stack and files.
+3. **Continue the method.** When replay reaches the end of the recorded history, the actor resumes live execution.
 
 The following example shows recovery in the middle of a method. `OrderAgent("order-42")` charges a payment over HTTP and then asks `InventoryAgent` to reserve stock. The server crashes while the reservation call is in progress.
 
@@ -192,14 +190,14 @@ During recovery, the payment response comes from the oplog, so the customer is n
 |---|---|
 | Method invocation | Executes exactly once per idempotency key. Repeating a call with the same key returns the recorded result. |
 | Call to another actor | Actor-to-actor calls execute exactly once. Retries and recovery reuse the same key, and the target runs the call once. |
-| [Golem function](/next/concepts/tools) call | Every function call executes exactly once. A call interrupted by a failure is completed as the same call, not started again. |
-| Model call | Completed model calls are recovered from the oplog rather than requested again. A model call still in flight during a failure is sent again, like any HTTP request. |
-| Outgoing HTTP request, from an actor or a function | A request that completed is answered from the oplog. A request in flight during a failure is sent again with the same `idempotency-key` header, which Golem adds automatically. |
-| Your own code | Re-runs during recovery to rebuild memory and files, using recorded results for clocks, random numbers, and all external interactions. |
+| [Function bound to a durable actor](/next/concepts/tools) call | An interrupted call resumes as the same logical operation. Golem can replay the function’s code to reconstruct its state. External requests follow the HTTP rules below. |
+| Model call | Golem reuses recorded model responses. A model call still in flight during a failure is sent again, like any HTTP request. |
+| Outgoing HTTP request, from an actor or a bound function | Golem reuses a recorded response. A request in flight during a failure is sent again with the same `idempotency-key` header, which Golem adds automatically. |
+| Your own code | Runs again for the portion of history being replayed, using recorded results for clocks, random numbers and external interactions. |
 
-These guarantees have two scopes. A call between actors, or from an actor to a Golem function, executes exactly once, including everything it does inside Golem: its computation, its files, and its own calls to actors and functions. An HTTP request that an actor or a function sends to a service outside Golem is a separate operation with its own row in the table above.
+Exactly-once execution applies to the logical call inside Golem. Replay can run the underlying code again to reconstruct memory and files. An HTTP request that an actor or bound function sends outside Golem is a separate operation.
 
-Golem's control ends at the network boundary. When a request was in flight during a failure, Golem cannot know whether the remote service received it, so it sends the request again with the same idempotency key. Services that honor the `idempotency-key` header process it once.
+Golem's control ends at the network boundary. When a request was in flight during a failure, Golem cannot know whether the remote service received it. A retry uses the same idempotency key. Services that honor the `idempotency-key` header process it once.
 
 ## Retries
 
@@ -207,13 +205,13 @@ Golem retries transient failures automatically, such as network errors and inter
 
 ## Snapshots, updates, and transactions
 
-- **Snapshots** are optional. Without them, recovery replays the actor's history from the beginning: recorded results are reused rather than performed again, but the actor's own code runs again. For actors with long histories, an actor type can save snapshots of its state, and recovery then loads the latest snapshot and replays only the entries after it. The oplog remains the source of truth.
-- **Updates** move existing actors to new code. Golem replays the actor's history against the new code and keeps the actor on the old version if they disagree. This is the one place where code must agree with recorded history; within one version, Golem records every nondeterministic input, so you follow no determinism rules. See [Actor lifecycle](/next/concepts/agent-lifecycle).
+- **Snapshots** can shorten replay. Recovery can start from a saved state and replay the entries after it. A successful update can make a snapshot necessary for later recovery.
+- **Updates** can use automatic replay or a [manual snapshot](/next/develop/updating#manual-snapshot-based-update). A manual update loads the saved state into the new code without replaying the earlier history.
 - **Transactions** use SDK sagas for business-level rollback. Sagas compensate successful steps in reverse order. A retry starts another guest-code attempt and appends new calls; it does not erase recorded effects.
 
 ## Next
 
-[Functions](/next/concepts/tools): how actors run shell commands, compilers, and other functions inside Golem.
+[State and storage](/next/concepts/state-and-storage) helps you choose between memory, files, embedded SQL and shared services.
 
 Related guides:
 

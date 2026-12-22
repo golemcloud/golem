@@ -30,6 +30,8 @@ Give the app access to the event’s ticket list and [deny unnecessary outbound 
 
 An app for one person can keep that person’s data in a single actor. When no one is using it, the app can [release its compute](/v1.6/concepts/agent-lifecycle#active-and-suspended). If the app is reachable over the internet, protect both the page and its API with [sign-in](/v1.6/invoke/making-custom-apis/authentication), even if it has only one user.
 
+A private journal can keep entries in the owner’s actor. For searches by date and tag, use [SQLite inside the actor](/v1.6/concepts/state-and-storage#sql-inside-an-actor). Save an entry, let the actor unload, then repeat the search. The entry should still appear, with no separate database server to run.
+
 ### Check access before calling an actor
 
 When you add users, check which records the signed-in user may access. Resolve membership from trusted data before creating the actor client. For example, a private dashboard might have one actor per account.
