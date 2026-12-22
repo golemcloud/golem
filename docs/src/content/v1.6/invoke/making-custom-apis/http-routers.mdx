@@ -46,7 +46,7 @@ import {
   HttpRouter as Routes,
   HttpServerRequest,
   HttpServerResponse,
-} from "effect/unstable/http"
+} from "effect/http"
 import { Http, HttpRouter } from "@golemcloud/effect-golem"
 
 const routes = Routes.add("POST", "/", Effect.gen(function* () {
@@ -813,10 +813,10 @@ that builds the handler. This separate `CatalogRouter` serves `GET /catalog/item
 
 ```typescript
 import { Effect, FileSystem, Layer, Path, Schema } from "effect"
-import { Etag, HttpPlatform, HttpRouter as Routes } from "effect/unstable/http"
+import { Etag, HttpPlatform, HttpRouter as Routes } from "effect/http"
 import {
   HttpApi, HttpApiBuilder, HttpApiEndpoint, HttpApiGroup, OpenApi,
-} from "effect/unstable/httpapi"
+} from "effect/http-api"
 import { Http, HttpRouter } from "@golemcloud/effect-golem"
 
 const Api = HttpApi.make("Catalog").add(
