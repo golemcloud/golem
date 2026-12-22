@@ -485,6 +485,7 @@ pub(crate) mod replay_divergence_test_values {
             expected_use: 1,
             last_credit: 0,
             last_credit_at: jiff::Timestamp::UNIX_EPOCH,
+            transfer_id: None,
         });
         let permission_card = SchemaValue::PermissionCard(PermissionCardValuePayload {
             card_id: uuid::Uuid::nil(),

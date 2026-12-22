@@ -108,6 +108,7 @@ export const agentType = (): PathSegment => ({ tag: 'system-variable', val: 'age
 
 /** `{agent-version}` — runtime-injected by the host. */
 export const agentVersion = (): PathSegment => ({ tag: 'system-variable', val: 'agent-version' });
+export { agentType as actorType, agentVersion as actorVersion };
 
 /** A path: either a `{var}`-template string or an array of segment builders. */
 export type PathInput = string | readonly PathSegment[];

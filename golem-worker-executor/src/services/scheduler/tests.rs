@@ -459,6 +459,7 @@ impl SchedulerWorkerAccess for ActiveWorkerAccessMock {
         let kind = match delivery {
             ExactExistingDelivery::WakeInvocation(_) => "wake_invocation",
             ExactExistingDelivery::Resume => "resume",
+            ExactExistingDelivery::StartPendingWork => "start_pending_work",
             ExactExistingDelivery::CompletePromise(id) => {
                 self.promise_service
                     .complete_without_wakeup(owned_agent_id.environment_id, id, vec![])

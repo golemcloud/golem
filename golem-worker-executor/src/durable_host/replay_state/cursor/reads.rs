@@ -210,11 +210,19 @@ impl CursorTx<'_> {
             if let BoundaryRead::ToleratingAbandoned {
                 settlement_after: Some(anchor),
             } = boundary
-                && self.cursor.settled_after(anchor, None).is_some()
             {
-                // The walk ends at a settlement; the entries after it belong to the next
-                // invocation.
-                return Ok(None);
+                let invocation_id = self.overlapping_invocations().then(|| {
+                    self.st
+                        .owners
+                        .open_invocation_at(anchor)
+                        .expect("settlement walks require an open invocation anchor")
+                        .id()
+                });
+                // A sibling's settlement does not end this invocation's retained work.
+                // Serial history still stops at any settlement for foreign-owner validation.
+                if self.cursor.settled_after(anchor, invocation_id).is_some() {
+                    return Ok(None);
+                }
             }
 
             if self.cursor.at_replay_tail() {
@@ -395,7 +403,7 @@ impl CursorTx<'_> {
                 continue;
             }
 
-            if self.attach_retained_terminal(read_idx, &entry)? {
+            if self.is_new_retained_terminal(read_idx, &entry)? {
                 // The `End`/`Cancelled` of a retained, still-unclaimed `Start`: keep it with the
                 // `Start` for the owner's later claim and keep draining. Like an awaited terminal
                 // it is never handed to a positional reader; like the retained `Start` it does
@@ -533,6 +541,39 @@ impl CursorTx<'_> {
         }
         self.head_invocation(*index, head)
             .is_some_and(|owner| Some(owner) != reader && self.st.owners.can_still_consume(owner))
+    }
+
+    /// Whether the runtime-card audit wait of the persist `Start` at `start` leaves the entry at
+    /// the head for its consumer and waits. A retained task commits the audit after the persist
+    /// `End`, so an invocation record (`AgentInvocationStarted`, `Returned`, `Finished`,
+    /// `Settled` or `Failed`), which the replay driver consumes, or a record of another open
+    /// invocation that can still consume it, may come between them.
+    pub(in crate::durable_host::replay_state) fn audit_wait_leaves_head(
+        &self,
+        start: OplogIndex,
+    ) -> bool {
+        let Some((_, head)) = self.st.replay_buffer.front() else {
+            return false;
+        };
+        if matches!(
+            head,
+            OplogEntry::AgentInvocationStarted { .. }
+                | OplogEntry::AgentInvocationReturned { .. }
+                | OplogEntry::AgentInvocationFinished { .. }
+                | OplogEntry::AgentInvocationSettled { .. }
+                | OplogEntry::AgentInvocationFailed { .. }
+        ) {
+            return true;
+        }
+        let reader = self
+            .st
+            .owners
+            .owner(start)
+            .and_then(|owner| match owner.invocation {
+                InvocationOwner::Anchor(anchor) => Some(anchor),
+                InvocationOwner::AgentLevel => None,
+            });
+        self.head_waits_for_another_invocation(reader)
     }
 
     /// The agent invocation that consumes `head`, recorded at `index`, as far as its recorded

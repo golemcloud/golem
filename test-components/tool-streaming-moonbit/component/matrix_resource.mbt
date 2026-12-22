@@ -30,7 +30,7 @@ fn MatrixSecret::load(key : Array[String]) -> MatrixSecret {
 }
 
 ///|
-fn MatrixSecret::reveals_expected(self : MatrixSecret) -> Bool {
+async fn MatrixSecret::reveals_expected(self : MatrixSecret) -> Bool {
   let raw = match self.handle.with_handle(raw => raw) {
     Some(raw) => raw
     None => abort("matrix secret was already transferred")
@@ -132,9 +132,11 @@ fn MatrixQuotaToken::new() -> MatrixQuotaToken {
 }
 
 ///|
-fn MatrixQuotaToken::reserve_and_commit_one(self : MatrixQuotaToken) -> Bool {
+async fn MatrixQuotaToken::reserve_and_commit_one(
+  self : MatrixQuotaToken,
+) -> Bool {
   let result = match
-    self.handle.with_handle(raw => @quotaRaw.reserve(raw, 1UL)) {
+    self.handle.with_handle_async(async fn(raw) { @quotaRaw.reserve(raw, 1UL) }) {
     Some(result) => result
     None => abort("matrix quota token was already transferred")
   }
@@ -311,7 +313,7 @@ fn matrix_resource_principal(context : @tool.InvocationContext) -> String {
 }
 
 ///|
-pub fn MatrixResourceSecret::exchange(
+pub async fn MatrixResourceSecret::exchange(
   secret : MatrixSecret,
   context : @tool.InvocationContext,
 ) -> SecretExchange {
@@ -325,7 +327,7 @@ pub fn MatrixResourceSecret::exchange(
 }
 
 ///|
-pub fn MatrixResourceQuota::exchange(
+pub async fn MatrixResourceQuota::exchange(
   token : MatrixQuotaToken,
   context : @tool.InvocationContext,
 ) -> QuotaExchange {
@@ -339,7 +341,7 @@ pub fn MatrixResourceQuota::exchange(
 }
 
 ///|
-pub fn MatrixResourcePermissions::exchange(
+pub async fn MatrixResourcePermissions::exchange(
   card : @permissions.PermissionCard,
   context : @tool.InvocationContext,
 ) -> PermissionExchange {
@@ -512,8 +514,7 @@ pub async fn MoonBitResourceToolStreamingCaller::matrix_permission_observation(
     issued.card.drop()
     abort("matrix permission issuer was not Rust")
   }
-  guard issued.principal != "" &&
-    issued.ownerAgentId == self_agent_id_text() else {
+  guard issued.principal != "" && issued.ownerAgentId == self_agent_id_text() else {
     issued.card.drop()
     abort("matrix permission issuer returned invalid identity evidence")
   }
@@ -556,14 +557,38 @@ pub async fn MoonBitResourceToolStreamingCaller::matrix_typed_stream_observation
   let client = MatrixResourceClient::new()
   let typed_client = client.typed()
   defer typed_client.drop()
+  let typed_values = @asyncCore.with_task_group(group => {
+    let first = group.spawn(() => {
+      transform_typed_values(typed_client, [2U, 5U, 9U])
+    })
+    let second = group.spawn(() => {
+      transform_typed_values(typed_client, [1U, 4U])
+    })
+    let first_values = first.wait()
+    guard first_values == [7U, 16U, 28U] else {
+      abort("first concurrent typed transform changed its values")
+    }
+    guard second.wait() == [4U, 13U] else {
+      abort("second concurrent typed transform changed its values")
+    }
+    first_values
+  })
+  { ..empty_matrix_resource_observation(), typedValues: typed_values, }
+}
+
+///|
+async fn transform_typed_values(
+  client : MatrixResourceTypedClient,
+  values : Array[UInt32],
+) -> Array[UInt32] {
   let input : @schema.AgentStream[UInt32] = @schema.AgentStream::produce(async fn(
     writer,
   ) {
-    guard writer.write_all([2U, 5U, 9U]) is Accepted else {
+    guard writer.write_all(values) is Accepted else {
       abort("matrix typed input was dropped")
     }
   })
-  let output = match typed_client.transform(input) {
+  let output = match client.transform(input) {
     Ok(value) => value
     Err(_) => abort("matrix typed transform failed")
   }
@@ -577,7 +602,7 @@ pub async fn MoonBitResourceToolStreamingCaller::matrix_typed_stream_observation
       },
     )
   }
-  { ..empty_matrix_resource_observation(), typedValues: typed_values, }
+  typed_values
 }
 
 ///|

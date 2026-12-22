@@ -269,7 +269,17 @@ impl DurableStreamStore {
         producer: &AgentId,
         oplog_index: OplogIndex,
     ) -> Result<StreamSessionRecord, StreamStoreError> {
-        let OplogEntry::StreamSession { record, .. } = oplog.read(oplog_index).await? else {
+        Self::decode_session_record(oplog, producer, oplog_index, oplog.read(oplog_index).await?)
+            .await
+    }
+
+    pub(crate) async fn decode_session_record(
+        oplog: &dyn Oplog,
+        producer: &AgentId,
+        oplog_index: OplogIndex,
+        entry: OplogEntry,
+    ) -> Result<StreamSessionRecord, StreamStoreError> {
+        let OplogEntry::StreamSession { record, .. } = entry else {
             return Err(StreamStoreError::CorruptHistory(
                 "session metadata points at a non-session record".into(),
             ));

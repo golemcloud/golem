@@ -25,8 +25,31 @@ object InvocationIdSpec extends ZIOSpecDefault {
   private val agentId = AgentId(UUID.fromString("0a1b2c3d-4e5f-8a6b-9c7d-0e1f2a3b4c5d"))
 
   def spec = suite("InvocationIdSpec")(
+    test("round-trips a standalone tool owner and normalizes only UUID hex") {
+      val id = InvocationId(InvocationId.Owner.Tool("search-tool"), uuid)
+      assertTrue(
+        id.toString == s"tool:search-tool.$uuid",
+        InvocationId.parse(s"tool:search-tool.${uuid.toString.toUpperCase}") == Right(id),
+        InvocationId.parse(s"search-tool.$uuid").isLeft,
+        InvocationId.parse(s"tool:Search-tool.$uuid").isLeft,
+        InvocationId.parse(s"tool:search--tool.$uuid").isLeft,
+        InvocationId.parse(s"tool:search.tool.$uuid").isLeft,
+        InvocationId.parse(s"tool:search-tool.not-a-uuid").isLeft
+      )
+    },
+    test("UUID-shaped tool names retain the tool discriminator") {
+      val name = "aa1b2c3d-4e5f-8a6b-9c7d-0e1f2a3b4c5d"
+      val id   = InvocationId(InvocationId.Owner.Tool(name), uuid)
+      assertTrue(
+        id.toString == s"tool:$name.$uuid",
+        InvocationId.parse(id.toString) == Right(id),
+        InvocationId.parse(s"$name.$uuid") == Right(
+          InvocationId(InvocationId.Owner.Agent(AgentId.parse(name).toOption.get), uuid)
+        )
+      )
+    },
     test("round-trips the <agent-id>.<uuid> text form") {
-      val id   = InvocationId(agentId, uuid)
+      val id   = InvocationId(InvocationId.Owner.Agent(agentId), uuid)
       val text = id.toString
       assertTrue(
         text == "0a1b2c3d-4e5f-8a6b-9c7d-0e1f2a3b4c5d.12345678-9abc-4def-8123-456789abcdef",
@@ -58,7 +81,7 @@ object InvocationIdSpec extends ZIOSpecDefault {
     test("accepts upper-case UUID hex and normalizes it to lower case") {
       val parsed = InvocationId.parse("0A1B2C3D-4E5F-8A6B-9C7D-0E1F2A3B4C5D.12345678-9ABC-4DEF-8123-456789ABCDEF")
       assertTrue(
-        parsed == Right(InvocationId(agentId, uuid)),
+        parsed == Right(InvocationId(InvocationId.Owner.Agent(agentId), uuid)),
         parsed.map(_.toString) == Right("0a1b2c3d-4e5f-8a6b-9c7d-0e1f2a3b4c5d.12345678-9abc-4def-8123-456789abcdef")
       )
     },

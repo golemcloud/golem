@@ -55,13 +55,13 @@ pub trait HookEffect {
     fn set(&mut self, value: u64) -> u64;
     fn value(&self) -> u64;
     /// Creates a promise that the load hook of the effect `complete-promise` completes.
-    fn prepare_promise(&mut self) -> PromiseId;
+    async fn prepare_promise(&mut self) -> PromiseId;
     /// Sends an HTTP request to the peer at `port` and returns the response status.
     async fn call_http(&self) -> u64;
     /// Calls `wait_forever` on the peer agent `HookEffect("rpc-peer", port)`.
     async fn call_rpc_wait(&self);
     /// Awaits a promise that nothing completes.
-    fn wait_forever(&self);
+    async fn wait_forever(&self);
 }
 
 pub struct HookEffectImpl {
@@ -89,13 +89,15 @@ async fn http_get(port: u16) -> Result<(), String> {
 /// Calls the peer agent `HookEffect("rpc-peer", port)`, so each test has its own peer.
 async fn rpc_get(port: u16) -> u64 {
     HookEffectClient::upsert("rpc-peer".to_string(), port)
+        .await
         .value()
         .await
 }
 
 /// The agent's own ID, from its metadata.
-fn own_agent_id() -> Result<String, String> {
+async fn own_agent_id() -> Result<String, String> {
     Ok(golem_rust::get_self_metadata()
+        .await
         .map_err(|error| format!("self metadata: {error:?}"))?
         .agent_id
         .uuid
@@ -111,7 +113,7 @@ impl HookEffectImpl {
                 rpc_get(port).await;
             }
             "create-promise" => {
-                golem_rust::create_promise();
+                golem_rust::create_promise().await;
             }
             "complete-promise" => {
                 let promise = state
@@ -119,10 +121,11 @@ impl HookEffectImpl {
                     .as_ref()
                     .ok_or("no promise to complete")?
                     .into();
-                golem_rust::complete_promise(&promise, b"from the load hook");
+                golem_rust::complete_promise(&promise, b"from the load hook").await;
             }
             "card" => {
                 permissions::derive_from_wallet(&Bounds::default(), None)
+                    .await
                     .map_err(|error| format!("{error:?}"))?;
             }
             "tcp" => {
@@ -194,8 +197,8 @@ impl HookEffect for HookEffectImpl {
         self.state.value
     }
 
-    fn prepare_promise(&mut self) -> PromiseId {
-        let promise = golem_rust::create_promise();
+    async fn prepare_promise(&mut self) -> PromiseId {
+        let promise = golem_rust::create_promise().await;
         self.state.promise = Some((&promise).into());
         promise
     }
@@ -209,17 +212,18 @@ impl HookEffect for HookEffectImpl {
 
     async fn call_rpc_wait(&self) {
         HookEffectClient::upsert("rpc-peer".to_string(), self.state.port)
+            .await
             .wait_forever()
             .await;
     }
 
-    fn wait_forever(&self) {
-        golem_rust::blocking_await_promise(&golem_rust::create_promise());
+    async fn wait_forever(&self) {
+        golem_rust::blocking_await_promise(&golem_rust::create_promise().await);
     }
 
     async fn save_snapshot(&self) -> Result<Vec<u8>, String> {
         let mut state = serde_json::to_value(&self.state).map_err(|error| error.to_string())?;
-        state["saved_by"] = own_agent_id()?.into();
+        state["saved_by"] = own_agent_id().await?.into();
         serde_json::to_vec(&state).map_err(|error| error.to_string())
     }
 
@@ -229,7 +233,7 @@ impl HookEffect for HookEffectImpl {
     ) -> Result<Self, String> {
         let mut state: HookState =
             serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
-        if state.saved_by != own_agent_id()? {
+        if state.saved_by != own_agent_id().await? {
             Self::load_effect(&mut state).await?;
         }
         Ok(Self { state })

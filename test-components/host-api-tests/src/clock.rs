@@ -18,7 +18,7 @@ async fn race_p3_sleeps_impl(secs: Vec<u64>) -> u64 {
 }
 
 async fn race_promise_and_p3_sleep_impl(secs: u64) -> String {
-    let promise_id = golem_rust::create_promise();
+    let promise_id = golem_rust::create_promise().await;
     let promise = async {
         golem_rust::await_promise(&promise_id).await;
         "promise".to_string()

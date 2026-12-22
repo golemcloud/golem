@@ -7,10 +7,13 @@ use golem_rust::agentic::{
     register_agent_initiator, register_agent_type,
 };
 use golem_rust::golem_agentic::golem::agent::common::{
-    AgentError, AgentMode, AgentType, AgentTypeKind, Snapshotting,
+    AgentMode, AgentType, AgentTypeKind, Snapshotting,
 };
 use golem_rust::golem_agentic::golem::agent::host::WasmRpc;
-use golem_rust::schema::wit::{direct, wire::SchemaValueTree};
+use golem_rust::schema::wit::{
+    direct,
+    wire::{AgentError, SchemaValueTree},
+};
 
 struct MethodFailure {
     count: i64,
@@ -93,12 +96,13 @@ impl ExclusiveAgent for MethodFailure {
         input.finish().map_err(custom_error)?;
         if method_name == "fail_stream_after_dropping_rpc" {
             let rpc = WasmRpc::upsert(
-                self.type_name,
+                self.type_name.to_string(),
                 golem_rust::encode_schema_value(&SchemaValue::Record {
                     fields: vec![SchemaValue::String("rpc-target".into())],
                 })
                 .map_err(custom_error)?,
             )
+            .await
             .map_err(|error| custom_error(format!("{error:?}")))?;
             let input = golem_rust::encode_schema_value(&SchemaValue::Record { fields: vec![] })
                 .map_err(custom_error)?;

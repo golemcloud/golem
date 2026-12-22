@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use crate::Tracing;
+use crate::rpc::guest_invocation_handles::RpcCallOutcome;
 use anyhow::anyhow;
 use async_trait::async_trait;
 use axum::Router;
@@ -103,7 +104,7 @@ use tracing::Instrument;
 
 mod create_crash_window;
 mod gc_timed_cleanup;
-mod guest_invocation_handles;
+pub(crate) mod guest_invocation_handles;
 mod held_response_restart;
 mod hint_before_rpc_start;
 mod input_gc;
@@ -12207,12 +12208,10 @@ async fn cancel_pending_triggered_rpc_withdraws_it(
             "cancel_pending_trigger",
             data_value!(target_name, promise.clone()),
         )
-        .await?;
-    // `(true, RpcCallOutcome::Cancelled { .. })`
+        .await?
+        .into_typed::<(bool, RpcCallOutcome)>()?;
     assert!(
-        matches!(result.value(), Some(SchemaValue::Tuple { elements })
-            if matches!(elements.as_slice(), [SchemaValue::Bool(true), SchemaValue::Variant(outcome)]
-                if outcome.case == 6)),
+        matches!(result, (true, RpcCallOutcome::Cancelled { .. })),
         "{result:?}"
     );
 
@@ -13376,6 +13375,20 @@ async fn guest_get_by_id_of_another_environments_or_a_deleted_agent_is_not_found
     executor.delete_worker(&deleted).await?;
     let result = get_child_by_id(&deleted).await?;
     assert!(result.starts_with("RemoteNotFound"), "{result}");
+    assert!(executor.get_worker_metadata_opt(&deleted).await?.is_none());
+
+    // The next invocation after a restart replays both recorded not-found lookups first.
+    let executor = executor.restart(Teardown::Drop).await?;
+    let result = executor
+        .invoke_and_await_agent(
+            &component,
+            &parent,
+            "get_child_by_id",
+            data_value!(live.agent_id.as_uuid()),
+        )
+        .await?
+        .into_typed::<String>()?;
+    assert_eq!(result, "found", "the parent replays its not-found lookups");
     assert!(executor.get_worker_metadata_opt(&deleted).await?.is_none());
     Ok(())
 }

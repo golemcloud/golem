@@ -1,19 +1,19 @@
 package golem:agent@2.0.0;
 
 interface host {
-    use golem:core/types@2.0.0.{agent-id, promise-id, schema-graph, schema-value-tree, permission-card, invocation-id};
+    use golem:core/types@2.0.0.{agent-id, promise-id, schema-graph, schema-value-tree, permission-card, invocation-id, invocation-output, rpc-error};
     use wasi:clocks/system-clock@0.3.0.{instant as datetime};
-    use common.{agent-error, agent-type, registered-agent-type, typed-agent-config-value};
+    use common.{agent-type, registered-agent-type, typed-agent-config-value};
 
     /// Gets all the registered agent types
-    get-all-agent-types: func() -> list<registered-agent-type>;
+    get-all-agent-types: async func() -> list<registered-agent-type>;
 
     /// Get a specific registered agent type by name
-    get-agent-type: func(agent-type-name: string) -> option<registered-agent-type>;
+    get-agent-type: async func(agent-type-name: string) -> option<registered-agent-type>;
 
     /// Gets the deployed agent type that the type tag of an agent ID names. Returns `none`
     /// when no deployed agent type has that tag.
-    get-agent-type-by-agent-id: func(agent-id: agent-id) -> option<registered-agent-type>;
+    get-agent-type-by-agent-id: async func(agent-id: agent-id) -> option<registered-agent-type>;
 
     /// Creates a webhook that can be used to integrate with webhook driven apis.
     /// When the created url is called with a post request, the provided promise-id is completed with the body of the post request.
@@ -27,37 +27,13 @@ interface host {
       internal-error(string),
     }
 
-    create-webhook: func(promise-id: promise-id) -> result<string, webhook-error>;
-
-    /// Possible failures of an RPC call
-    variant rpc-error {
-      /// Protocol level error
-      protocol-error(string),
-      /// Access denied
-      denied(string),
-      /// Target agent or function not found
-      not-found(string),
-      /// Internal error on the remote side
-      remote-internal-error(string),
-      /// The remote endpoint returned an agent-domain error
-      remote-agent-error(agent-error),
-      /// A keyed create found an agent that already has the key, or the agent at the ID
-      /// that a key derives has another key
-      conflict(string),
-      /// The awaited invocation was cancelled before it started
-      cancelled(string),
-      /// A cancellation found the invocation already running
-      cannot-cancel-running(string),
-      /// The call would wait for an invocation of its target that the call itself descends
-      /// from, so it would never run. The call was not accepted, or was ended before it started
-      reentrant-call(string)
-    }
+    create-webhook: async func(promise-id: promise-id) -> result<string, webhook-error>;
 
     /// Gets the ID of the keyed agent of the given type and constructor parameters, or
     /// `none` when no such agent exists. Never creates the agent.
     ///
     /// `input` is a value tree whose root encodes the constructor's parameter list.
-    lookup-agent-id: func(agent-type-name: string, input: schema-value-tree) -> result<option<agent-id>, rpc-error>;
+    lookup-agent-id: async func(agent-type-name: string, input: schema-value-tree) -> result<option<agent-id>, rpc-error>;
 
     /// Options of `wasm-rpc.create`
     record create-options {
@@ -125,11 +101,11 @@ interface host {
       ///
       /// `constructor` is a value tree whose root encodes the target agent
       /// constructor's parameter list.
-      upsert: static func(agent-type-name: string, %constructor: schema-value-tree) -> result<wasm-rpc, rpc-error>;
+      upsert: static async func(agent-type-name: string, %constructor: schema-value-tree) -> result<wasm-rpc, rpc-error>;
 
       /// Creates an RPC client connecting to the existing agent with the given ID. Never
       /// creates the agent. Fails with `not-found` when no agent of the given type has the ID.
-      get-by-id: static func(agent-type-name: string, agent-id: agent-id) -> result<wasm-rpc, rpc-error>;
+      get-by-id: static async func(agent-type-name: string, agent-id: agent-id) -> result<wasm-rpc, rpc-error>;
 
       /// Creates a durable agent of the given type, and returns after its successful
       /// initialization. The creation is durable: replay returns the same agent.
@@ -156,7 +132,7 @@ interface host {
       /// Scheduled work runs after construction finishes. Method calls still require method authority.
       /// Typed clients must validate the returned agent type. The returned ID and
       /// connection preserve the recorded incarnation during replay.
-      bind-self: static func() -> result<tuple<agent-id, wasm-rpc>, rpc-error>;
+      bind-self: static async func() -> result<tuple<agent-id, wasm-rpc>, rpc-error>;
 
       /// Invokes a remote method with the given parameters, and awaits the result.
       ///
@@ -177,7 +153,7 @@ interface host {
       schedule: async func(scheduled-time: datetime, method-name: string, input: schema-value-tree) -> result<invocation, rpc-error>;
     }
 
-    /// The handle of an accepted invocation of an agent method, addressed by its ID.
+    /// The handle of an accepted agent or tool invocation, addressed by its ID.
     ///
     /// The ID only locates the invocation: every operation is authorized on the target,
     /// which answers the invocation's recorded immediate caller or a caller with the
@@ -194,9 +170,10 @@ interface host {
       /// agent or the invocation no longer exists.
       status: async func() -> result<invocation-status, rpc-error>;
       /// Awaits the result of the invocation, without starting, resuming or resubmitting it.
-      /// The result is `none` for a `unit` output and `some(value)` for a `single` output.
+      /// An agent result is `none` for a `unit` output and `some(value)` for a `single`
+      /// output. A tool result retains its schema and any declared error payload.
       /// Fails with `cancelled` when the invocation was cancelled before it started.
-      %await: async func() -> result<option<schema-value-tree>, rpc-error>;
+      %await: async func() -> result<invocation-output, rpc-error>;
       /// Withdraws the invocation if it has not started yet, and returns `true`.
       /// Returns `false` when the invocation already finished or was already cancelled,
       /// and fails with `cannot-cancel-running` when it is running. A cancel that the

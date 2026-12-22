@@ -1,13 +1,13 @@
 ---
 name: golem-configure-api-domain
-description: "Configuring HTTP API domain deployments and security schemes in golem.yaml. Use when the user asks to deploy agents to a domain, configure API domains, set up authentication/security schemes (OIDC), or manage the httpApi section of the application manifest."
+description: "Configuring HTTP API domain deployments and security schemes in golem.yaml. Use when the user asks to deploy actors (agents) to a domain, configure API domains, set up authentication/security schemes (OIDC), or manage the httpApi section of the application manifest."
 ---
 
 # Configuring HTTP API Domain Deployments
 
 ## Overview
 
-After adding HTTP mounts and endpoints to agents in code, you must configure an HTTP API deployment in `golem.yaml` so Golem knows which agents to expose and on which domain. This skill covers the `httpApi` manifest section, security scheme setup, and the auto-generated OpenAPI specification.
+After adding HTTP mounts and endpoints to actors in code, you must configure an HTTP API deployment in `golem.yaml` so Golem knows which actors to expose and on which domain. This skill covers the `httpApi` manifest section, security scheme setup, and the auto-generated OpenAPI specification.
 
 ## Adding a Domain Deployment
 
@@ -31,7 +31,7 @@ httpApi:
   - `subdomain`: a single DNS label (lowercase letters, digits, and hyphens only — no dots, port, or URL scheme) resolved through the target environment server. Local HTTP API deployments resolve to `<subdomain>.localhost:9006` by default, or `<subdomain>.localhost:<customRequestPort>` when `localServer.customRequestPort` is set to a stable nonzero port. Cloud HTTP API deployments resolve to `<subdomain>.apps.golem.cloud`.
   - `domain`: a full domain such as `api.example.com` for custom registered domains or custom server environments.
   - `scheme` (optional): the public scheme (`http` or `https`) advertised in OpenAPI. It defaults to `http` for built-in local and implicit local environments and to `https` for built-in cloud environments. An explicit value overrides these defaults. Custom server environments must set it explicitly; Golem does not infer it from the server management URL. This field does not configure the HTTP listener.
-  - `agents`: a map of agent type names (PascalCase) to their deployment options
+  - `agents`: a map of actor type names (PascalCase) to their deployment options
   - `webhookUrl` (optional): path prefix for webhook callbacks; defaults to `/webhooks/`
 
 Define exactly one of `subdomain` or `domain` on each deployment. Prefer `subdomain` for built-in `server: local` and `server: cloud` environments. Use `domain` when you need a full custom domain. `subdomain` cannot be used with custom server environments — those must use `domain`.
@@ -40,9 +40,9 @@ Do not use `localServer.customRequestPort: 0` in the manifest. Port `0` is only 
 
 `<subdomain>.localhost` resolves only on the machine running the local server. The HTTP API listener defaults to `worker_service.bind_address = "127.0.0.1"`, independently of `localServer.routerAddr`. External access requires a reachable `domain`, an appropriate worker-service bind address, and network access rules; DNS alone is insufficient. Replace all well-known default secrets before exposing **any listener**, including only the HTTP API listener: the server rejects a non-loopback listener while well-known secrets remain configured. Changing the worker-service bind address also exposes its unauthenticated internal gRPC listener: restrict that listener with a firewall and keep other internal services on loopback. See `golem-local-dev-server` for configuration details.
 
-### Agent Options
+### Actor Options
 
-Each agent entry accepts these optional fields:
+Each actor entry accepts these optional fields:
 
 ```yaml
 agents:
@@ -53,9 +53,9 @@ agents:
     testSessionHeaderName: X-Test-Auth   # Use a test header for development
 ```
 
-- `securityScheme`: name of a pre-configured security scheme (see below) — use this when the agent has `auth: true`
+- `securityScheme`: name of a pre-configured security scheme (see below) — use this when the actor has `auth: true`
 - `testSessionHeaderName`: header name for test/development authentication — provides a simple way to pass identity without a real OIDC flow
-- Only one of `securityScheme` or `testSessionHeaderName` can be set per agent
+- Only one of `securityScheme` or `testSessionHeaderName` can be set per actor
 
 ## Security Schemes
 
@@ -105,7 +105,7 @@ golem api security-scheme delete my-oidc         # Delete
 
 ### Referencing in golem.yaml
 
-After creating a security scheme, reference it by name in the agent deployment options:
+After creating a security scheme, reference it by name in the actor deployment options:
 
 ```yaml
 httpApi:
@@ -187,7 +187,7 @@ environments:
 
 ## Webhook URL
 
-If agents use webhooks, configure the webhook path prefix:
+If actors use webhooks, configure the webhook path prefix:
 
 ```yaml
 httpApi:
@@ -199,7 +199,7 @@ httpApi:
         WebhookAgent: {}
 ```
 
-The deployment domain comes from `subdomain` or `domain`. The `webhookUrl` path prefix is combined with the agent's `webhookSuffix` (defined in code) and the generated webhook ID to form the full callback URL, such as `http://my-app.localhost:9006/my-custom-webhooks/order-hooks/<id>`.
+The deployment domain comes from `subdomain` or `domain`. The `webhookUrl` path prefix is combined with the actor's `webhookSuffix` (defined in code) and the generated webhook ID to form the full callback URL, such as `http://my-app.localhost:9006/my-custom-webhooks/order-hooks/<id>`.
 
 ## Deploying
 
@@ -207,8 +207,8 @@ After configuring `golem.yaml`, deploy. Always use `--yes` to avoid interactive 
 
 ```shell
 golem deploy --yes                     # Deploy all components and HTTP API
-golem deploy --yes --reset             # Deploy and delete all previously created agents
-golem deploy --yes --update-agents auto # Deploy and update running agents
+golem deploy --yes --reset             # Deploy and delete all previously created actors
+golem deploy --yes --update-actors auto # Deploy and update running actors
 ```
 
 ## Auto-Generated OpenAPI
@@ -219,7 +219,7 @@ Golem automatically serves an OpenAPI specification at `/openapi.yaml` on each d
 curl http://my-app.localhost:9006/openapi.yaml
 ```
 
-This specification includes all endpoints from all agents deployed to that domain, with proper path parameters, request/response schemas, and CORS metadata.
+This specification includes all endpoints from all actors deployed to that domain, with proper path parameters, request/response schemas, and CORS metadata.
 
 ## Complete Example
 
@@ -251,8 +251,8 @@ environments:
 
 ## Key Constraints
 
-- Agent type names in `golem.yaml` use **PascalCase** (matching the class/trait name in code)
-- Each agent entry can have at most one of `securityScheme` or `testSessionHeaderName`
+- Actor type names in `golem.yaml` use **PascalCase** (matching the class/trait name in code)
+- Each actor entry can have at most one of `securityScheme` or `testSessionHeaderName`
 - Security schemes must be created via `golem api security-scheme create` before they can be referenced
 - The resolved domain must be unique per environment
 - After changing `golem.yaml`, run `golem deploy --yes` to apply changes

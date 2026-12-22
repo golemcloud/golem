@@ -137,7 +137,7 @@ fn accepted<U: Send + 'static, Ctx: WorkerCtx>(
         finish_span_in_memory(ctx, span_id)?;
         Ok(match response.result {
             Ok(id) => Ok(ctx.table().push(InvocationEntry { id })?),
-            Err(error) => Err(InternalRpcError::from(error).into()),
+            Err(error) => Err(InternalRpcError::from(error).into_wit(ctx)),
         })
     })
 }

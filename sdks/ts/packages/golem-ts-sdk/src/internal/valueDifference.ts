@@ -17,17 +17,19 @@ import { PrincipalRef } from '../caller';
 /**
  * The path of the first difference between a value and the value that its
  * codec gives back, or `undefined` when they are equal. `PrincipalRef` values
- * compare with `equals`, and `-0` equals `0`, as snapshot JSON keeps no sign of
- * zero. Map entries compare by position, because the codec keeps their order. A
- * key whose value is `undefined` counts as an absent key.
+ * compare with `equals`, and `-0` equals `0` unless `preserveZeroSign` is set,
+ * as snapshot JSON keeps no sign of zero. Map entries compare by position,
+ * because the codec keeps their order. A key whose value is `undefined` counts
+ * as an absent key.
  */
 export function valueDifference(
   saved: unknown,
   restored: unknown,
   path: readonly (string | number)[],
+  preserveZeroSign = false,
 ): string | undefined {
   const here = () => (path.length === 0 ? 'the root' : path.join('.'));
-  if (Object.is(saved, restored) || saved === restored) return undefined;
+  if (Object.is(saved, restored) || (!preserveZeroSign && saved === restored)) return undefined;
   if (
     saved === null ||
     restored === null ||
@@ -46,8 +48,18 @@ export function valueDifference(
     if (left.length !== right.length) return here();
     for (let index = 0; index < left.length; index++) {
       const nested =
-        valueDifference(left[index][0], right[index][0], [...path, index, 'key']) ??
-        valueDifference(left[index][1], right[index][1], [...path, index, 'value']);
+        valueDifference(
+          left[index][0],
+          right[index][0],
+          [...path, index, 'key'],
+          preserveZeroSign,
+        ) ??
+        valueDifference(
+          left[index][1],
+          right[index][1],
+          [...path, index, 'value'],
+          preserveZeroSign,
+        );
       if (nested !== undefined) return nested;
     }
     return undefined;
@@ -57,20 +69,21 @@ export function valueDifference(
     const right = restored as ArrayLike<unknown>;
     if (left.length !== right.length) return here();
     for (let index = 0; index < left.length; index++) {
-      const nested = valueDifference(left[index], right[index], [...path, index]);
+      const nested = valueDifference(left[index], right[index], [...path, index], preserveZeroSign);
       if (nested !== undefined) return nested;
     }
     return undefined;
   }
   const left = saved as Record<string, unknown>;
   const right = restored as Record<string, unknown>;
-  const keys = new Set(
-    [...Object.keys(left), ...Object.keys(right)].filter(
-      (key) => left[key] !== undefined || right[key] !== undefined,
-    ),
-  );
+  const keys = new Set([...Object.keys(left), ...Object.keys(right)]);
   for (const key of keys) {
-    const nested = valueDifference(left[key], right[key], [...path, key]);
+    const nested = valueDifference(
+      Object.hasOwn(left, key) ? left[key] : undefined,
+      Object.hasOwn(right, key) ? right[key] : undefined,
+      [...path, key],
+      preserveZeroSign,
+    );
     if (nested !== undefined) return nested;
   }
   return undefined;

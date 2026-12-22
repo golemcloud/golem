@@ -41,7 +41,9 @@ final case class CreateAgentRequest(
  * An agent and the incarnation of it that a create, upsert or lookup reached.
  * `agentFingerprint` identifies the incarnation.
  */
-final case class AgentReference(agentId: AgentId, agentFingerprint: String)
+final case class AgentReference(agentId: AgentId, agentFingerprint: String) {
+  def actorId: AgentId = agentId
+}
 
 /**
  * Body of a `POST /v1/runtime/envs/{env}/agent-types/{type}/invoke` request.
@@ -67,7 +69,9 @@ final case class AgentInvocationResult(
   idempotencyKey: String,
   result: Option[SchemaValue],
   componentRevision: Option[BigInt]
-)
+) {
+  def actorId: AgentId = agentId
+}
 
 /**
  * A resolved agent: everything a generated `XRemote` needs to issue method
@@ -95,8 +99,12 @@ final case class ResolvedAgent(
     )
 }
 
-final case class InvocationResult[+A](agentId: AgentId, idempotencyKey: String, value: A)
-final case class InvocationReceipt(agentId: AgentId, idempotencyKey: String)
+final case class InvocationResult[+A](agentId: AgentId, idempotencyKey: String, value: A) {
+  def actorId: AgentId = agentId
+}
+final case class InvocationReceipt(agentId: AgentId, idempotencyKey: String) {
+  def actorId: AgentId = agentId
+}
 
 /**
  * JSON (de)serialization of the bridge REST protocol. The wire shapes mirror

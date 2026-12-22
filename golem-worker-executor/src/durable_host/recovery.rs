@@ -1576,14 +1576,38 @@ impl<Ctx: WorkerCtx> ExternalOperations<Ctx> for DurableWorkerCtx<Ctx> {
             };
 
             // TODO: there is probably a race here between assignment changing and a suspended worker getting woken up.
-            if should_restart_after_shard_assignment_change(&latest_worker_status) {
+            let maintain_sessions = !latest_worker_status.never_live
+                && (latest_worker_status.has_pending_stream_session_completion()
+                    || !latest_worker_status
+                        .pending_durable_stream_cancellations
+                        .is_empty());
+            let restart = should_restart_after_shard_assignment_change(&latest_worker_status)
+                && !(maintain_sessions
+                    && matches!(
+                        latest_worker_status.status,
+                        AgentStatus::Failed | AgentStatus::Exited
+                    )
+                    && latest_worker_status.pending_updates.is_empty());
+            if restart || maintain_sessions {
                 let expected_fingerprint = worker.initial_worker_metadata.fingerprint;
-                let activation = Worker::get_existing_running_with_fingerprint(
-                    this,
-                    &owned_agent_id,
-                    expected_fingerprint,
-                )
-                .await;
+                let activation = if restart {
+                    Worker::get_existing_running_with_fingerprint(
+                        this,
+                        &owned_agent_id,
+                        expected_fingerprint,
+                    )
+                    .await
+                } else {
+                    // Acquisition starts protocol maintenance without reviving an interrupted,
+                    // failed or exited guest.
+                    this.active_agents()
+                        .get_existing_with_fingerprint(
+                            this,
+                            &owned_agent_id,
+                            Some(expected_fingerprint),
+                        )
+                        .await
+                };
                 match activation {
                     Ok(_) => {}
                     Err(error @ WorkerExecutorError::AgentNotFound { .. }) => {
@@ -1725,16 +1749,10 @@ fn is_failed_oplog(error: &WorkerExecutorError) -> bool {
 pub(in crate::durable_host) fn should_restart_after_shard_assignment_change(
     status: &AgentStatusRecord,
 ) -> bool {
-    // A never-live agent restarts only for a pending update, also when its folded status is
-    // `Interrupted`.
-    if status.never_live {
-        return !status.pending_updates.is_empty();
-    }
-    status.status != AgentStatus::Interrupted
-        && (matches!(
-            status.status,
-            AgentStatus::Running | AgentStatus::Idle | AgentStatus::Retrying
-        ) || status.has_pending_work_to_recover(golem_common::model::Timestamp::now_utc()))
+    // Assignment recovery also restarts an `Idle` agent without due work, which a revert leaves
+    // unloaded.
+    status.needs_start(golem_common::model::Timestamp::now_utc())
+        || (!status.never_live && status.status == AgentStatus::Idle)
 }
 
 pub(in crate::durable_host) fn should_replay_invocation(

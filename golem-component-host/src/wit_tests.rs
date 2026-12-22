@@ -258,6 +258,7 @@ fn sample_snapshot() -> QuotaTokenValuePayload {
         expected_use: 1000,
         last_credit: -5,
         last_credit_at: JiffTimestamp::new(1_700_000_000, 0).unwrap(),
+        transfer_id: Some(uuid::Uuid::from_u128(17)),
     }
 }
 
@@ -904,9 +905,9 @@ fn tool_wit_uses_directional_started_stream_contract() {
         std::fs::read_to_string(workspace_root.join("wit/deps/golem-core-v2/golem-core-v2.wit"))
             .expect("failed to read canonical core WIT");
     let rpc_error = core
-        .split_once("variant tool-rpc-error {")
+        .split_once("variant rpc-error {")
         .and_then(|(_, rest)| rest.split_once("\n    }").map(|(body, _)| body))
-        .expect("core WIT must define tool-rpc-error");
+        .expect("core WIT must define rpc-error");
 
     assert!(common.contains(
         "record invocation-result {\n    %result: option<typed-schema-value>,\n    stdout:  option<stream<u8>>,\n    stderr:  option<stream<u8>>,\n  }"
@@ -926,7 +927,7 @@ fn tool_wit_uses_directional_started_stream_contract() {
     }
 
     for required in [
-        "use golem:core/types@2.0.0.{typed-schema-value, component-id, tool-rpc-error};",
+        "use golem:core/types@2.0.0.{typed-schema-value, component-id, rpc-error};",
         "use streams.{byte-stream-failure, byte-stream-item, byte-stream-close-cause, stream-write-error};",
         "create-stdin: func() -> tuple<\n    own<tool-stdin-writer>,\n    own<tool-stdin>,\n    own<tool-stdin-closed>\n  >;",
         "create-output: func() -> tuple<own<tool-output>, stream<byte-stream-item>>;",
@@ -935,17 +936,17 @@ fn tool_wit_uses_directional_started_stream_contract() {
         "stdin:        option<own<tool-stdin>>",
         "stdout:       option<own<tool-output>>",
         "stderr:       option<own<tool-output>>",
-        "invoke: func(",
-        "async-invoke-and-await: func(",
-        "get: async func() -> result<invocation-result, tool-rpc-error>;",
-        "get-invoke-results: async func(\n    futures: list<borrow<future-invoke-result>>,\n  ) -> list<result<invocation-result, tool-rpc-error>>;",
+        "trigger: async func(",
+        "schedule: async func(",
+        "use golem:agent/host@2.0.0.{invocation};",
+        ") -> result<invocation, rpc-error>;",
     ] {
         assert!(
             host.contains(required),
             "missing host WIT contract: {required}"
         );
     }
-    assert!(rpc_error.contains("cancelled,"));
+    assert!(rpc_error.contains("cancelled(string)"));
     assert!(rpc_error.contains("resource-exhausted(string)"));
     assert!(!host.contains("option<stream<u8>>"));
 
@@ -1028,7 +1029,7 @@ fn agent_error_reject_decoder_drains_secret_handle() {
     ))
     .expect("encode valid typed");
     let secret = resolver.secret_handle();
-    let wire_err = crate::agent::wire::AgentError::CustomError(wire::TypedSchemaValue {
+    let wire_err = wire::AgentError::CustomError(wire::TypedSchemaValue {
         graph: valid.graph,
         value: wire::SchemaValueTree {
             value_nodes: vec![wire::SchemaValueNode::SecretValue(secret)],

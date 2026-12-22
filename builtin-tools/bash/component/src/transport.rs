@@ -1,36 +1,9 @@
 use super::{CommandOutput, Invocation, MAX_STDIN_ATTACHMENT_BYTES, failure};
 use bash_shell::commands::OutputWriter;
 use futures::{FutureExt, io::AsyncWriteExt};
-use golem_rust::{
-    bindings::golem::tool::{host, streams},
-    schema::wit::wire::ToolRpcError,
-};
+use golem_rust::bindings::golem::tool::{host, streams};
 
 type OutputReader = wit_bindgen::StreamReader<Result<Vec<u8>, streams::ByteStreamFailure>>;
-
-/// Cancels an accepted tool operation if its caller disappears before the result arrives, for
-/// example when `kill` or the end of a `run` terminates the shell process that started it, or
-/// when the shell can no longer write the tool's output.
-struct CancelOnDrop(Option<host::FutureInvokeResult>);
-
-impl CancelOnDrop {
-    async fn get(mut self) -> Result<host::InvocationResult, ToolRpcError> {
-        let result = match &self.0 {
-            Some(future) => future.get().await,
-            None => unreachable!("the guard holds its future until completion"),
-        };
-        self.0 = None;
-        result
-    }
-}
-
-impl Drop for CancelOnDrop {
-    fn drop(&mut self) {
-        if let Some(future) = self.0.take() {
-            future.cancel();
-        }
-    }
-}
 
 /// Runs one bound command and writes its declared output to the shell's `stdout` and `stderr`
 /// as each chunk arrives. A write that fails cancels the call and returns the write's error.
@@ -51,7 +24,7 @@ pub(super) async fn invoke(
                 log::warn!("{}: stdin attachment limit exceeded", call.path.join(" "));
                 return Ok(failure(1, "stdin attachment limit exceeded"));
             }
-            let (writer, source, watcher) = host::create_stdin();
+            let (writer, source, watcher) = host::create_stdin().await;
             // No native read is outstanding: the finite pump owns the bytes.
             drop(watcher);
             (Some((writer, bytes)), Some(source))
@@ -59,14 +32,14 @@ pub(super) async fn invoke(
         None => (None, None),
     };
     let (stdout_target, reader) = if call.stdout {
-        let (target, reader) = host::create_output();
+        let (target, reader) = host::create_output().await;
         (Some(target), Some(reader))
     } else {
         (None, None)
     };
     // Attached only when the tool declares stderr: the host rejects an undeclared attachment.
     let (stderr_target, error_reader) = if call.stderr {
-        let (target, reader) = host::create_output();
+        let (target, reader) = host::create_output().await;
         (Some(target), Some(reader))
     } else {
         (None, None)
@@ -84,14 +57,13 @@ pub(super) async fn invoke(
     // the provider once its buffer fills. A failed write ends the join, and dropping the terminal
     // wait cancels the call.
     let (terminal, pumped, stdout_failure, stderr_failure) = futures::try_join!(
-        CancelOnDrop(Some(rpc.async_invoke_and_await(
-            &call.path,
+        rpc.invoke_and_await(
+            call.path.clone(),
             input,
             stdin,
             stdout_target,
             stderr_target
-        )))
-        .get()
+        )
         .map(Ok),
         pump.map(Ok),
         forward(reader, stdout),

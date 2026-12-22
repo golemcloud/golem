@@ -69,5 +69,6 @@ pub mod proto {
     }
 }
 
+pub use model::AgentId as ActorId;
 pub use model::*;
 pub use schema::*;

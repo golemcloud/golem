@@ -28,8 +28,8 @@ use crate::model::{FailureProvenance, TrapType};
 use crate::preview2::exports::golem::agent::guest as guest_exports;
 use crate::preview2::exports::golem::api1_5_0::load_snapshot as load_snapshot_exports;
 use crate::preview2::exports::golem::api1_5_0::save_snapshot as save_snapshot_exports;
+use crate::preview2::golem_api_1_x;
 use crate::preview2::oplog_processor_plugin::exports::golem::api1_5_0::oplog_processor as oplog_processor_exports;
-use crate::preview2::{golem_agent, golem_api_1_x};
 use crate::services::HasWorker;
 use crate::services::oplog::UnreadableOplog;
 use crate::workerctx::{PublicWorkerIo, ResultRecordedAt, WorkerCtx};
@@ -3459,8 +3459,8 @@ enum ExportKind {
 
 /// What the export task of an invocation in flight sends when the export returns.
 enum ExportOutput {
-    Initialize(Result<(), golem_agent::common::AgentError>),
-    Invoke(Result<Option<core_wire::SchemaValueTree>, golem_agent::common::AgentError>),
+    Initialize(Result<(), core_wire::AgentError>),
+    Invoke(Result<Option<core_wire::SchemaValueTree>, core_wire::AgentError>),
     ExternalTool(crate::durable_host::tool::ToolInvokeResponse),
 }
 
@@ -3535,13 +3535,15 @@ impl InFlightExport {
                 wire_err,
             ),
             (ExportOutput::Invoke(Ok(invoke_output)), ExportKind::Invoke { expected_output }) => {
-                decode_invoke_output(store, invoke_output).and_then(|output| {
-                    validate_invoke_output(display_name, &expected_output, &output)?;
-                    Ok(InvokeResult::Succeeded {
-                        consumed_fuel,
-                        result: Box::new(AgentInvocationResult::AgentMethod { output }),
+                decode_invoke_output(store, invoke_output)
+                    .await
+                    .and_then(|output| {
+                        validate_invoke_output(display_name, &expected_output, &output)?;
+                        Ok(InvokeResult::Succeeded {
+                            consumed_fuel,
+                            result: Box::new(AgentInvocationResult::AgentMethod { output }),
+                        })
                     })
-                })
             }
             (ExportOutput::Invoke(Ok(_)), ExportKind::Initialize | ExportKind::ExternalTool) => {
                 unreachable!("only an agent method's task sends a method's result")
@@ -3902,7 +3904,7 @@ async fn dispatch_call<Ctx: WorkerCtx>(
                 finish_invocation_and_get_fuel_consumption(store, display_name).await?;
             match result {
                 Ok(Ok(Ok(invoke_output))) => {
-                    let output = decode_invoke_output(store, invoke_output)?;
+                    let output = decode_invoke_output(store, invoke_output).await?;
                     validate_invoke_output(display_name, &expected_output, &output)?;
                     Ok(InvokeResult::Succeeded {
                         consumed_fuel,
@@ -4160,6 +4162,8 @@ pub(crate) async fn invoke_result_from_trap<Ctx: WorkerCtx>(
     if let Some(error) = replay_divergence_from_trap(&err, store.data().is_live()) {
         return Err(error);
     }
+    crate::durable_host::quota::schedule_quota_retry_for_trap(store.data().durable_ctx(), &err)
+        .await;
     let mut result = InvokeResult::from_error::<Ctx>(consumed_fuel, &err, retry_from, agent_mode);
     if let InvokeResult::Failed {
         error: OplogAgentError::DeterministicTrap(trap),
@@ -4230,7 +4234,7 @@ fn invoke_result_from_agent_error<Ctx: WorkerCtx>(
     store: &mut StoreContextMut<'_, Ctx>,
     kind: golem_common::model::agent::AgentInvocationKind,
     consumed_fuel: u64,
-    wire_err: golem_agent::common::AgentError,
+    wire_err: core_wire::AgentError,
 ) -> Result<InvokeResult, WorkerExecutorError> {
     let agent_error =
         decode_agent_error_rejecting_quota_with(wire_err, store.data_mut().durable_ctx_mut())
@@ -4264,7 +4268,7 @@ fn invoke_result_from_agent_error<Ctx: WorkerCtx>(
 /// A `none` result (the declared `unit` output) is represented by the
 /// canonical empty tuple, matching the `unit` projection used on the caller
 /// side ([`schema_value_to_wire_output`](crate::durable_host::rpc)).
-fn decode_invoke_output<Ctx: WorkerCtx>(
+async fn decode_invoke_output<Ctx: WorkerCtx>(
     store: &mut StoreContextMut<'_, Ctx>,
     output: Option<core_wire::SchemaValueTree>,
 ) -> Result<SchemaValue, WorkerExecutorError> {
@@ -4277,6 +4281,11 @@ fn decode_invoke_output<Ctx: WorkerCtx>(
         // sessions materialize stream handles before the invocation result is
         // committed.
         Some(tree) => {
+            store
+                .data_mut()
+                .durable_ctx_mut()
+                .await_quota_snapshots(&tree)
+                .await;
             let output =
                 decode_value_with(tree, store.data_mut().durable_ctx_mut()).map_err(|e| {
                     WorkerExecutorError::runtime(format!(
@@ -4831,7 +4840,7 @@ fn materialize_call<Ctx: WorkerCtx>(
             ..
         } => {
             let input = {
-                let mut resolver = StoreValueResolver::new(store);
+                let mut resolver = StoreValueResolver::for_invocation_input(store);
                 encode_value_with_streams(&input, &mut resolver).map_err(|e| {
                     WorkerExecutorError::runtime(format!(
                         "Failed to encode agent method input: {e}"

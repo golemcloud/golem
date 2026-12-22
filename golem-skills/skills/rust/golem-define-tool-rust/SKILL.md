@@ -1,9 +1,9 @@
 ---
 name: golem-define-tool-rust
-description: "Defines and implements a typed Golem tool in Rust. Use when creating a tool provider, command schema, or callable tool component."
+description: "Defines and implements a typed Golem function (tool) in Rust. Use when creating a function provider, command schema, or callable function component."
 ---
 
-# Define a Golem tool in Rust
+# Define a Golem function in Rust
 
 Declare the public command surface with `#[tool_definition]`, then implement it with
 `#[tool_implementation]`. The macro generates metadata, guest exports, and a typed client.
@@ -29,11 +29,11 @@ impl Echo for EchoImpl {
 Use `IntoSchema` and `FromSchema` for custom inputs, outputs, and error payload types. For a
 declared command error in `Result<T, E>`, derive `golem_rust::ToolError` on `E` and annotate its
 variants with `#[tool_error(...)]`. Keep the definition and implementation in provider source;
-never edit macro-generated bindings. A tool component can provide tools without defining an agent.
+never edit macro-generated bindings. A function component can provide functions without defining an actor.
 
 ## Prompt hints and environment defaults
 
-Put `#[prompt("Use this command to report status.")]` on the tool trait method. The hint belongs only to that command body; it does not inherit from a parent or apply to siblings. Bodyless subtree methods cannot carry a hint. Omission differs from `#[prompt("")]`. This is discovery metadata, not MCP prompt serving.
+Put `#[prompt("Use this command to report status.")]` on the function trait method. The hint belongs only to that command body; it does not inherit from a parent or apply to siblings. Bodyless subtree methods cannot carry a hint. Omission differs from `#[prompt("")]`. This is discovery metadata, not MCP prompt serving.
 
 Declare option fallback with `#[arg(cwd = "option", env = "PWD", default = "/")]` on the method, and global flag fallback with `#[arg(verbose = "global", kind = "flag", env = "VERBOSE")]`. These annotations declare environment fallback metadata. For command-line parsing with a supplied call environment, an explicit argument wins over the named variable, which wins over the declared default. The metadata does not read host environment variables or make Bash forward exported variables; Bash integration is not yet implemented. Typed clients and MCP do not supply a shell environment.
 
@@ -51,6 +51,6 @@ This declares `GET /reports/status/{id}`. Use `#[endpoint(prefix = "/admin")]` o
 
 Endpoint arguments include `route_id = "status"`, `headers("X-Token" = "token")`, `response_headers("X-Result" = "ready")`, `mode = "plain"`, and `durable_streams(...)`. Query templates such as `/status/{id}?format={format}` bind declared inputs. Durable Streams options accept `input("stdin", name = "upload", content_type = "text/plain")`, `output("stdout", name = "download")`, `max_concurrent_readers_per_stream`, and `max_append_requests_per_second_per_stream`.
 
-Path bindings require scalar inputs; query/header sources reject body-only complex values. GET, HEAD and DELETE implicitly bind remaining eligible inputs from query parameters. Mount and prefix captures must name globals in scope at that node. Plain stdin routes cannot leave required inputs in the JSON body. Tools reject agent auth/CORS/system variables and platform-managed response headers.
+Path bindings require scalar inputs; query/header sources reject body-only complex values. GET, HEAD and DELETE implicitly bind remaining eligible inputs from query parameters. Mount and prefix captures must name globals in scope at that node. Plain stdin routes cannot leave required inputs in the JSON body. Functions reject actor auth/CORS/system variables and platform-managed response headers.
 
 Omitted mode means `durableStreams` when the command is non-idempotent and declares any standard stream, otherwise `plain`. Only the command's own annotation controls idempotence; explicit mode wins. Default route IDs use the dot-separated canonical command path. HTTP declarations do not change CLI/MCP invocation compatibility or implement serving.

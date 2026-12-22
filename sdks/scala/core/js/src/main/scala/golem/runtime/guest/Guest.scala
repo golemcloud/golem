@@ -17,7 +17,7 @@
 package golem.runtime.guest
 
 import golem.host.{SchemaWireInterop, ToolWireInterop}
-import golem.host.js.{JsAgentId, JsSnapshot, LegacySnapshotPrincipal}
+import golem.host.js.{JsSnapshot, LegacySnapshotPrincipal}
 import golem.host.js.schema.{
   JsAgentError,
   JsMetadataEnvelope,
@@ -31,7 +31,6 @@ import golem.host.js.schema.{
 import golem.host.js.tool.{JsInvocationResult, JsTool}
 import golem.config.ConfigHolder
 import golem.runtime.autowire.AgentRegistry
-import golem.runtime.rpc.host.AgentHostApi
 import golem.runtime.tool.{JsToolInputStream, JsToolOutputStream, ToolRegistry}
 import golem.schema.AgentStreamOwnership
 import golem.tool.{ToolInputStream, ToolOutputStream}
@@ -529,29 +528,46 @@ object Guest {
       if (!js.isUndefined(resolved)) {
         js.Promise.reject(customError("Agent is already initialized in this container"))
       } else {
-        val self          = AgentHostApi.getSelfMetadata()
-        val agentId       = JsAgentId.toAgentId(self.agentId)
-        val agentTypeName = self.agentTypeName.getOrElse("")
-        AgentRegistry.get(agentTypeName) match {
-          case None                                        => js.Promise.reject(invalidType(s"Invalid agent '$agentTypeName'"))
-          case Some(defn) if defn.snapshotHandlers.isEmpty =>
-            js.Promise.reject(customError(s"Agent '$agentTypeName' has no snapshot handlers"))
-          case Some(defn) =>
-            decodeSnapshotPayload(fromUint8Array(snapshot.payload), snapshot.mimeType) match {
-              case Left(error)       => js.Promise.reject(error)
-              case Right(agentState) =>
-                FutureInterop.toPromise(
-                  FutureInterop
-                    .fromPromise(
-                      defn.restoreAny(agentState, agentId, constructorInput)
-                    )
-                    .map { restored =>
-                      val newResolved = Resolved(defn, restored.instance)
-                      restored.config.foreach(ConfigHolder.set)
-                      resolved = newResolved
-                      ()
+        val env = golem.wasi.Environment.getEnvironment()
+        (env.get("GOLEM_AGENT_ID"), env.get("GOLEM_AGENT_TYPE")) match {
+          case (None, _) =>
+            js.Promise.reject(
+              customError(
+                "GOLEM_AGENT_ID is not readable: the agent's permission card must allow env(?agent) @ ?agent : read : GOLEM_AGENT_ID"
+              )
+            )
+          case (_, None) =>
+            js.Promise.reject(
+              customError(
+                "GOLEM_AGENT_TYPE is not readable: the agent's permission card must allow env(?agent) @ ?agent : read : GOLEM_AGENT_TYPE"
+              )
+            )
+          case (Some(agentIdText), Some(agentTypeName)) =>
+            golem.AgentId.parse(agentIdText) match {
+              case Left(error)    => js.Promise.reject(customError(s"Invalid GOLEM_AGENT_ID: $error"))
+              case Right(agentId) =>
+                AgentRegistry.get(agentTypeName) match {
+                  case None                                        => js.Promise.reject(invalidType(s"Invalid agent '$agentTypeName'"))
+                  case Some(defn) if defn.snapshotHandlers.isEmpty =>
+                    js.Promise.reject(customError(s"Agent '$agentTypeName' has no snapshot handlers"))
+                  case Some(defn) =>
+                    decodeSnapshotPayload(fromUint8Array(snapshot.payload), snapshot.mimeType) match {
+                      case Left(error)       => js.Promise.reject(error)
+                      case Right(agentState) =>
+                        FutureInterop.toPromise(
+                          FutureInterop
+                            .fromPromise(
+                              defn.restoreAny(agentState, agentId, constructorInput)
+                            )
+                            .map { restored =>
+                              val newResolved = Resolved(defn, restored.instance)
+                              restored.config.foreach(ConfigHolder.set)
+                              resolved = newResolved
+                              ()
+                            }
+                        )
                     }
-                )
+                }
             }
         }
       }

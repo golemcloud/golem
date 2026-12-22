@@ -133,4 +133,6 @@ object SchemaBuilder {
    */
   def mergeAgentGraphs(graphs: List[SchemaGraph]): MergedAgentGraph =
     MergedAgentGraph(mergeGraphDefs(graphs), graphs.map(_.root))
+
+  def mergeActorGraphs(graphs: List[SchemaGraph]): MergedAgentGraph = mergeAgentGraphs(graphs)
 }

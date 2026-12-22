@@ -310,6 +310,10 @@ impl TestOplog {
         std::mem::take(&mut *self.read_ranges.lock().unwrap())
     }
 
+    pub(crate) fn point_read_count(&self) -> u64 {
+        self.point_reads.load(Ordering::Relaxed)
+    }
+
     /// Makes the point reads of `indices` fail as a storage that did not answer, until the next
     /// call replaces the set.
     pub(crate) fn make_reads_unavailable(&self, indices: impl IntoIterator<Item = OplogIndex>) {

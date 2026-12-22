@@ -48,6 +48,7 @@ pub enum RpcCallOutcome {
     NotFound { details: String },
     ProtocolError { details: String },
     RemoteInternalError { details: String },
+    ResourceExhausted { details: String },
     Conflict { details: String },
     Cancelled { details: String },
     CannotCancelRunning { details: String },
@@ -56,11 +57,26 @@ pub enum RpcCallOutcome {
 
 #[derive(Debug, Clone, PartialEq, FromSchema)]
 pub enum HandleAnswer {
-    Status { status: String },
-    Value { value: u64 },
+    Status {
+        status: String,
+    },
+    Value {
+        value: u64,
+    },
     Unit,
-    Cancel { withdrawn: bool },
-    Error { error: RpcCallOutcome },
+    Cancel {
+        withdrawn: bool,
+    },
+    Error {
+        error: RpcCallOutcome,
+    },
+    RemoteToolError {
+        details: String,
+    },
+    ToolPayload {
+        error: Option<String>,
+        secret_id: Vec<u8>,
+    },
 }
 
 impl HandleAnswer {
@@ -383,6 +399,247 @@ fn started_invocation_ids(oplog: &[PublicOplogEntryWithIndex], method: &str) -> 
             _ => None,
         })
         .collect()
+}
+
+/// Substitutes only the remote terminal, after the real target authorizes the handle.
+struct ToolHandleTerminal {
+    target: Mutex<Option<OwnedInvocationId>>,
+    terminal: golem_common::model::oplog::PublicExternalToolResult,
+    await_calls: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait]
+impl RpcDecorator for ToolHandleTerminal {
+    async fn invocation_handle(
+        &self,
+        inner: &dyn golem_worker_executor::services::rpc::Rpc,
+        id: &OwnedInvocationId,
+        caller: &Caller,
+        ancestors: &golem_common::base_model::InvocationAncestors,
+        operation: golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleOperation,
+        auth: &AuthCtx,
+    ) -> Result<
+        golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleSuccess,
+        WorkerExecutorError,
+    > {
+        use golem_api_grpc::proto::golem::workerexecutor::v1::{
+            InvocationHandleOperation, invocation_handle_success,
+        };
+        let mut result = inner
+            .invocation_handle(id, caller, ancestors, operation, auth)
+            .await?;
+        if operation == InvocationHandleOperation::Await
+            && self.target.lock().unwrap().as_ref() == Some(id)
+        {
+            self.await_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let Some(invocation_handle_success::Result::Output(output)) = &mut result.result else {
+                panic!("the real handle must authorize and return its result: {result:?}");
+            };
+            output.result = Some(invocation_session_result::Result::ToolResult(
+                self.terminal.clone().try_into().unwrap(),
+            ));
+        }
+        Ok(result)
+    }
+}
+
+#[test]
+#[timeout("5m")]
+async fn handle_await_authorizes_secrets_in_tool_successes_and_declared_errors(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_rpc_rust")] fixture: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    use crate::scope_cards::{ScopeCardAuthority, configure_scope_card_root, scope_card_overrides};
+    use golem_common::model::card::owner::EnvironmentOwnerPattern;
+    use golem_common::model::card::parse_polymorphic_permission;
+    use golem_common::model::oplog::payload::types::SerializableInvocationOutput;
+    use golem_common::model::oplog::types::{
+        SerializableCustomToolError, SerializableRpcError, SerializableToolError,
+        SerializableToolInvocationResult, SerializableToolRpcError,
+    };
+    use golem_common::model::oplog::{
+        HostResponseGolemRpcInvocationAwait, PublicExternalToolResult,
+    };
+    use golem_common::schema::schema_value::SecretOwner;
+    use golem_common::schema::{SchemaGraph, SchemaType, SecretSpec, SecretValuePayload};
+    use golem_worker_executor_test_utils::agent_deployments_service::TestEnvironmentStateService;
+
+    for allowed in [false, true] {
+        for declared_error in [false, true] {
+            let context = TestContext::new(last_unique_id);
+            let authority = Arc::new(ScopeCardAuthority::default());
+            let environments = Arc::new(TestEnvironmentStateService::default());
+            let secret_environment = EnvironmentId::new();
+            let secret_id = uuid::Uuid::new_v4();
+            environments.set_environment_owner(
+                secret_environment,
+                EnvironmentOwnerPattern::Environment {
+                    account: "test@golem".into(),
+                    application: "secret-app".try_into().unwrap(),
+                    environment: "secret-env".try_into().unwrap(),
+                },
+            );
+            let secret = TypedSchemaValue::new(
+                SchemaGraph::anonymous(SchemaType::tuple(vec![SchemaType::secret(SecretSpec {
+                    inner: Box::new(SchemaType::string()),
+                    category: None,
+                })])),
+                SchemaValue::Tuple {
+                    elements: vec![SchemaValue::Secret(SecretValuePayload {
+                        secret_id,
+                        environment_id: secret_environment.0.into(),
+                        owner: SecretOwner::Environment,
+                        config_key: Some(vec!["secretPath".into()]),
+                        resolved_at: jiff::Timestamp::now(),
+                        category: None,
+                    })],
+                },
+            );
+            let terminal = if declared_error {
+                PublicExternalToolResult::Failure(SerializableToolRpcError::RemoteToolError(
+                    Box::new(SerializableToolError::CustomError(Box::new(
+                        SerializableCustomToolError {
+                            name: "missing-credential".into(),
+                            payload: secret,
+                        },
+                    ))),
+                ))
+            } else {
+                PublicExternalToolResult::Success(SerializableToolInvocationResult {
+                    result: Some(Box::new(secret)),
+                })
+            };
+            let decorator = Arc::new(ToolHandleTerminal {
+                target: Mutex::new(None),
+                terminal: terminal.clone(),
+                await_calls: std::sync::atomic::AtomicUsize::new(0),
+            });
+            let mut overrides =
+                scope_card_overrides(&authority).with_environment_state(&environments);
+            overrides.wrap_rpc = Some(decorator.clone().wrap_rpc());
+            let executor = start_with_overrides(deps, &context, overrides).await?;
+            let mut component = executor
+                .component_dep(&context.default_environment_id, fixture)
+                .unique()
+                .without_default_host_permissions("HandleProbe")
+                .grant(
+                    "HandleProbe",
+                    [parse_polymorphic_permission(
+                        "agent(?component/RpcBlockingCounter(*)) @ * : invoke : *",
+                    )?],
+                );
+            if allowed {
+                component = component.grant(
+                    "HandleProbe",
+                    [parse_polymorphic_permission(
+                        "secret(test@golem/secret-app/secret-env) @ * : hold : secretPath",
+                    )?],
+                );
+            }
+            let component = component.store().await?;
+            let probe = agent_key!("HandleProbe", "tool-secret-observer");
+            configure_scope_card_root(&authority, &component, &probe)?;
+            let owner = executor.start_agent(&component.id, probe.clone()).await?;
+            let f = Fixture {
+                executor,
+                component,
+            };
+            let id: String = f
+                .call(
+                    &probe,
+                    "trigger_inc_by",
+                    data_value!("tool-secret-target", 19_u64),
+                )
+                .await?;
+            *decorator.target.lock().unwrap() = Some(id.parse().map_err(anyhow::Error::msg)?);
+            let answer: HandleAnswer = f
+                .call(&probe, "await_value", data_value!(id.clone()))
+                .await?;
+            if allowed && declared_error {
+                assert!(
+                    matches!(answer, HandleAnswer::RemoteToolError { .. }),
+                    "{answer:?}"
+                );
+            } else if allowed {
+                assert!(
+                    matches!(
+                        answer,
+                        HandleAnswer::Error {
+                            error: RpcCallOutcome::ProtocolError { .. }
+                        }
+                    ),
+                    "{answer:?}"
+                );
+            } else {
+                assert!(answer.is_denied(), "{answer:?}");
+            }
+            let answer: HandleAnswer = f
+                .call(&probe, "await_tool_payload", data_value!(id.clone()))
+                .await?;
+            if allowed {
+                assert_eq!(
+                    answer,
+                    HandleAnswer::ToolPayload {
+                        error: declared_error.then(|| "missing-credential".into()),
+                        secret_id: secret_id.as_bytes().to_vec(),
+                    }
+                );
+            } else {
+                assert!(answer.is_denied(), "{answer:?}");
+            }
+            let oplog = f.oplog(&owner).await?;
+            let starts = starts_of(&oplog, HANDLE_AWAIT);
+            assert_eq!(starts.len(), 2);
+            let response = oplog
+                .iter()
+                .find_map(|entry| match &entry.entry {
+                    PublicOplogEntry::End(end) if end.start_index == starts[0] => {
+                        end.response.as_ref()
+                    }
+                    _ => None,
+                })
+                .expect("the host records the await terminal before delivery");
+            let response = HostResponseGolemRpcInvocationAwait::from_value(response.value())?;
+            if allowed {
+                let expected = match terminal {
+                    PublicExternalToolResult::Success(value) => {
+                        Ok(SerializableInvocationOutput::Tool(value))
+                    }
+                    PublicExternalToolResult::Failure(
+                        SerializableToolRpcError::RemoteToolError(error),
+                    ) => Err(SerializableRpcError::RemoteToolError { error }),
+                    PublicExternalToolResult::Failure(error) => {
+                        panic!("unexpected terminal: {error:?}")
+                    }
+                };
+                assert_eq!(response.result, expected);
+            } else {
+                assert!(
+                    matches!(response.result, Err(SerializableRpcError::Denied { .. })),
+                    "{response:?}"
+                );
+            }
+            assert!(oplog.iter().any(|entry| matches!(&entry.entry,
+                PublicOplogEntry::CompletionDelivered(delivery) if delivery.start_index == starts[0]
+            )), "the recorded result must reach the guest");
+            let mut overrides =
+                scope_card_overrides(&authority).with_environment_state(&environments);
+            overrides.wrap_rpc = Some(decorator.clone().wrap_rpc());
+            let f = f.restart(deps, &context, overrides).await?;
+            let _: Option<String> = f.call(&probe, "kept", data_value!()).await?;
+            assert_eq!(
+                decorator
+                    .await_calls
+                    .load(std::sync::atomic::Ordering::SeqCst),
+                2,
+                "completed replay must rebuild secret handles without querying the target again"
+            );
+        }
+    }
+    Ok(())
 }
 
 pub fn started(oplog: &[PublicOplogEntryWithIndex], method: &str) -> Vec<OplogIndex> {

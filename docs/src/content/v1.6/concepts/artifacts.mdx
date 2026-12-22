@@ -1,16 +1,16 @@
 import { Callout } from "nextra/components"
 import { Tabs } from "@/components/tabs"
 
-# Serve apps, APIs, files and streams
+# Serving applications
 
 A browser can load a dashboard, call a method and watch a report finish through one Golem deployment. Start with the interface you need.
 
 | What the user needs | What to expose |
 | --- | --- |
 | A UI and its assets | [Static files on a router](/v1.6/invoke/making-custom-apis/http-routers) or a request handler that returns HTML |
-| An operation on one actor, such as reading a household’s balance | An HTTP endpoint on an actor method |
-| A report that changes as work proceeds | A live file from the actor’s filesystem |
-| Progress after reconnecting | A [durable stream](/v1.6/invoke/making-custom-apis/durable-streams) with a saved position |
+| An operation on one actor, such as reading a counter’s value | An HTTP endpoint on an actor method |
+| A finished report | A live file from the actor’s filesystem |
+| Progress while work runs or after reconnecting | A [durable stream](/v1.6/invoke/making-custom-apis/durable-streams) with a saved position |
 
 [Build a complete dashboard](/v1.6/spending-tracker) or [connect an existing app](#keeping-an-existing-web-app).
 
@@ -112,7 +112,9 @@ Path, query, and header parameters map to method inputs, and return values map t
 
 ## HTTP routers
 
-When an application needs full control over HTTP, for example to serve an existing web framework or handle streaming uploads, it can define an **HTTP router**. A router's handler receives a standard Fetch `Request` and returns a `Response`:
+Use an HTTP router for independent requests, a custom API or a streaming upload. A handler can answer directly or call the actor that owns the data. A direct HTTP endpoint on an actor is simpler when the URL already identifies the actor and method.
+
+The examples below return the body sent to an echo route. Send two different messages to the deployed route. Each response should contain only that request’s message. For a complete project, see [HTTP routers and files](/v1.6/invoke/making-custom-apis/http-routers).
 
 <Tabs items={["TypeScript", "Effect TypeScript", "Rust", "Scala", "MoonBit", "Go"]} storageKey="nextra-tabs-language-sdk">
   <Tabs.Tab>
@@ -222,13 +224,17 @@ A durable actor serves files from its own current filesystem, such as a page it 
 
 Content that no actor produces, such as a fixed front-end bundle shipped with the application, can instead be deployed as a router's static files, served without running any actor and revalidated with an `ETag`; see [HTTP routers and files](/v1.6/invoke/making-custom-apis/http-routers).
 
+For a private report, route the request through a handler that [checks the visitor’s access](#login) before returning the file. Leave the direct live-file route unmounted. A check inside the method that wrote the file cannot guard a later download.
+
 ## Cached read-only responses
 
-Methods marked read-only can be answered from a cache without loading the actor. On a `GET` endpoint, the response carries an `ETag`, and a client that already has the current version gets `304 Not Modified`.
+Methods marked read-only can be answered from a cache without loading the actor. On a cacheable `GET` endpoint, the response carries an `ETag`, and a client that already has the current version gets `304 Not Modified`.
+
+**By default, callers share cached responses** for the same method and input on an actor. If the result depends on the visitor, use [per-principal caching](/v1.6/develop/read-only-methods#per-principal-caching) or disable caching. To check the caller against actor state on every request, choose [`no-cache`](/v1.6/develop/read-only-methods#cache-policies). The response uses `no-store` without an `ETag`. Read-only methods cannot make outbound HTTP calls. If an access check needs an external service, use a regular method or request handler.
 
 ## Streams that survive reconnects
 
-A method that returns a stream, mounted on an HTTP endpoint, is served using the **Durable Streams** protocol, an open HTTP protocol for resumable streams. The stream belongs to the actor, not to the HTTP connection, so a browser tab that reloads continues from the last position it read. Existing Durable Streams clients work with these endpoints.
+A method that returns a stream, mounted on an HTTP endpoint, is served using the **Durable Streams** protocol, an open HTTP protocol for resumable streams. The stream belongs to the actor, not to the HTTP connection, so a client can resume after a reload. Save the `Stream-Next-Offset` returned by each read and [send it with the next request](/v1.6/invoke/making-custom-apis/durable-streams). Existing Durable Streams clients work with these endpoints.
 
 ## Login
 
@@ -240,6 +246,8 @@ Endpoints can require authentication. A single-page app can sign users in with t
   authenticated caller (the principal) and check it against the application's access rules.
 </Callout>
 
+**Check with two accounts.** Sign in as the owner and read a private report. Sign in as a different user and request the same URL. The second user should see neither the report nor a cached copy. Repeat for any direct download URL.
+
 ## Keeping an existing web app
 
 You do not have to serve your front-end from Golem. An existing application, such as a Next.js app, can call actors from its server through a client library generated for its language or through the REST API, and keep its own UI and hosting.
@@ -250,7 +258,7 @@ The same actor can be reached from a browser, an MCP client, the CLI, a generate
 
 ## Next
 
-[Build an AI harness](/v1.6/concepts/harnesses) shows how to run a model loop inside an actor.
+[Applications and deployments](/v1.6/concepts/applications-environments-deployments) explains which actors run new code after a release.
 
 Related guides:
 

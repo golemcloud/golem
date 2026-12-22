@@ -147,6 +147,10 @@ describe("Bridge", () => {
     return Effect.scoped(
       Effect.gen(function* () {
         const handle = yield* unresolved
+        expect(handle.actorId).toBe(handle.agentId)
+        expect(Object.getOwnPropertyDescriptor(handle, "actorId")?.enumerable).toBe(false)
+        expect({ ...handle }).not.toHaveProperty("actorId")
+        expect(JSON.parse(JSON.stringify(handle))).not.toHaveProperty("actorId")
         expect(connects).toBe(1)
         const fiber = yield* Effect.forkChild(
           handle.invokeAndAwait("wait", { tag: "record", fields: [] }, (value) => value),

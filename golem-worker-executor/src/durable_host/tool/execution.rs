@@ -15,14 +15,12 @@
 use super::ToolAccess;
 use super::{
     AcceptedToolCall, Accessor, Arc, AsContextMut, AtomicBool, AttachmentMemory, DurableWorkerCtx,
-    EntityCallMode, EntityInvocationDescriptor, FutureInvokeResultEntry, FutureToolInvokeGet,
-    FutureToolInvokeState, HasActiveAgents, HasSelf, HasWorker, InterruptKind,
-    InvocationExecutionMode, InvocationResult, Mutex, Notify, Ordering, OwnedToolEndpoints,
+    EntityCallMode, EntityInvocationDescriptor, FutureToolInvokeGet, HasActiveAgents, HasSelf,
+    HasWorker, InterruptKind, InvocationExecutionMode, Mutex, Notify, Ordering, OwnedToolEndpoints,
     Resource, SerializableToolRpcError, ToolBodyStdin, ToolCallStdin, ToolCaller, ToolExecution,
     ToolExecutionGetGuard, ToolExecutionState, ToolInvokeResponse, ToolOutputEntry,
-    ToolOutputWriterEntry, ToolRpcError, WorkerCtx, WorkerExecutorError,
-    admit_tool_response_secret_holds, anyhow, durability, materialize_output_writer, oneshot,
-    operation, project_tool_response, register_tool_admission,
+    ToolOutputWriterEntry, WorkerCtx, WorkerExecutorError, anyhow, durability,
+    materialize_output_writer, oneshot, operation, register_tool_admission,
 };
 use super::{Future, execute_accepted_tool_call};
 
@@ -137,55 +135,51 @@ pub(crate) async fn settle_tool_children_owned(
     Ok(())
 }
 
-pub(super) async fn get_tool_invoke_results<U, Ctx>(
-    accessor: &Accessor<U, HasSelf<DurableWorkerCtx<Ctx>>>,
-    futures: &[Resource<FutureInvokeResultEntry>],
-) -> anyhow::Result<Vec<Result<InvocationResult, ToolRpcError>>>
-where
-    U: Send + 'static,
-    Ctx: WorkerCtx,
-{
-    let plans = accessor.with(|mut access| -> anyhow::Result<Vec<_>> {
-        futures
-            .iter()
-            .map(|future| {
-                let entry = access.get().table().get(future)?;
-                Ok(match &entry.state {
-                    FutureToolInvokeState::Ready(response) => {
-                        FutureToolInvokeGet::Ready(response.clone())
-                    }
-                    FutureToolInvokeState::Active(execution) => execution.get_plan(),
-                })
-            })
-            .collect()
-    })?;
+pub(super) type ToolResultCall = crate::durable_host::concurrent::DurableCallSession<
+    golem_common::model::oplog::host_functions::GolemToolAwaitInvokeResults,
+    crate::durable_host::concurrent::Cancellable,
+>;
 
-    get_tool_invoke_plans(accessor, plans).await
+/// Owns the observer while its host future waits for tool results. Guest cancellation must
+/// resolve a replaying observer asynchronously; abandoning the whole Store must not cancel it.
+struct ToolResultWait<'a, U: Send + 'static, Ctx: WorkerCtx> {
+    call: Option<ToolResultCall>,
+    accessor: &'a Accessor<U, HasSelf<DurableWorkerCtx<Ctx>>>,
+    attribution: crate::durable_host::attribution::CapturedAttribution,
+    teardown: crate::durable_host::concurrent::TeardownProbe,
+    tool_trap_disposal: Arc<AtomicBool>,
 }
 
-pub(super) async fn get_tool_invoke_plans<U, Ctx>(
-    accessor: &Accessor<U, HasSelf<DurableWorkerCtx<Ctx>>>,
-    plans: Vec<FutureToolInvokeGet>,
-) -> anyhow::Result<Vec<Result<InvocationResult, ToolRpcError>>>
-where
-    U: Send + 'static,
-    Ctx: WorkerCtx,
-{
-    observe_tool_invoke_plans(accessor, plans, async |responses| {
-        let mut projected = Vec::with_capacity(responses.len());
-        for response in responses {
-            let response = admit_tool_response_secret_holds(
-                accessor,
-                response,
-                crate::durable_host::concurrent::InvocationIdSource::GuestImport,
-                None,
-            )
-            .await?;
-            projected.push(project_tool_response(accessor, response));
+impl<U: Send + 'static, Ctx: WorkerCtx> Drop for ToolResultWait<'_, U, Ctx> {
+    fn drop(&mut self) {
+        let Some(call) = self.call.take() else {
+            return;
+        };
+        if call.is_live()
+            || self.teardown.is_tearing_down()
+            || self.tool_trap_disposal.load(Ordering::Acquire)
+            || std::thread::panicking()
+        {
+            return;
         }
-        Ok(projected)
-    })
-    .await
+        let attribution = self.attribution.clone();
+        let teardown = self.teardown.clone();
+        let tool_trap_disposal = self.tool_trap_disposal.clone();
+        self.accessor
+            .spawn(async move |accessor| {
+                attribution
+                    .run(async move {
+                        if teardown.is_tearing_down() || tool_trap_disposal.load(Ordering::Acquire)
+                        {
+                            return Ok(());
+                        }
+                        drop(call.start_tool_observer_replay_owned(accessor, accessor.getter())?);
+                        Ok(())
+                    })
+                    .await
+            })
+            .expect("tool result observer cancellation must spawn in its host scope");
+    }
 }
 
 /// Awaits accepted tool results as one guest-facing durable call and finishes them with
@@ -193,11 +187,15 @@ where
 /// received that result: a body terminal is selected by host tasks whose timing replay does not
 /// reproduce. This call records the guest's receipt as its own `CompletionDelivered` marker, so
 /// live and replay release the result at the same guest boundary. `finish` may make durable
-/// calls; they complete before the delivery, which stays the tail operation.
+/// calls under the supplied host-internal owner; they must not register their own guest
+/// delivery observer. The outer delivery stays the tail operation.
 pub(super) async fn observe_tool_invoke_plans<U, Ctx, R>(
     accessor: &Accessor<U, HasSelf<DurableWorkerCtx<Ctx>>>,
     plans: Vec<FutureToolInvokeGet>,
-    finish: impl AsyncFnOnce(Vec<ToolInvokeResponse>) -> anyhow::Result<R>,
+    finish: impl AsyncFnOnce(
+        Vec<ToolInvokeResponse>,
+        Option<(&ToolResultCall, bool)>,
+    ) -> anyhow::Result<R>,
 ) -> anyhow::Result<R>
 where
     U: Send + 'static,
@@ -224,20 +222,39 @@ where
         || accessor.with(|mut access| access.get().state.durability_is_suppressed())
     {
         let responses = await_tool_invoke_plans(accessor, plans).await?;
-        return finish(responses).await;
+        return finish(responses, None).await;
     }
     let request = HostRequestGolemToolAwaitInvokeResults { invocations };
     let expected: HostRequest = request.clone().into();
-    let mut call =
+    let call =
         DurableCallSession::<GolemToolAwaitInvokeResults, Cancellable>::start_access_with_options(
             accessor,
             accessor.getter(),
             DurableFunctionType::ReadLocal,
-            AccessClaimOptions::default(),
+            AccessClaimOptions {
+                host_internal_calls: true,
+                ..Default::default()
+            },
             request,
         )
         .await?;
-    if !call.is_live() {
+    let (attribution, tool_trap_disposal) =
+        crate::durable_host::attribution::with_import_access(accessor, |mut access| {
+            let ctx = access.get();
+            (ctx.attribution.capture(), ctx.tool_trap_disposal.clone())
+        });
+    let mut wait = ToolResultWait {
+        teardown: call.teardown_probe(),
+        call: Some(call),
+        accessor,
+        attribution,
+        tool_trap_disposal,
+    };
+    let completed: anyhow::Result<bool> = async {
+        let call = wait.call.as_ref().unwrap();
+        if call.is_live() {
+            return Ok(false);
+        }
         let start = call.start_index();
         let oplog = accessor.with(|mut access| access.get().state.oplog.clone());
         let OplogEntry::Start {
@@ -245,22 +262,30 @@ where
             ..
         } = oplog.read(start).await.map_err(WorkerExecutorError::from)?
         else {
-            return Err(call.trap(anyhow!("tool result await has no recorded request")));
+            return Err(anyhow!("tool result await has no recorded request"));
         };
         let recorded = oplog
             .download_payload(recorded)
             .await
             .map_err(anyhow::Error::msg)?;
         if recorded != expected {
-            return Err(call.trap(anyhow!(
+            return Err(anyhow!(
                 "tool result await awaits different invocations at {start}"
-            )));
+            ));
         }
+        let replay = accessor.with(|mut access| access.get().state.replay_state.clone());
+        Ok(replay.has_visible_terminal(start).await?)
     }
+    .await;
+    let completed = match completed {
+        Ok(completed) => completed,
+        Err(error) => return Err(wait.call.take().unwrap().trap(error)),
+    };
     let output = match await_tool_invoke_plans(accessor, plans).await {
-        Ok(responses) => finish(responses).await,
+        Ok(responses) => finish(responses, Some((wait.call.as_ref().unwrap(), completed))).await,
         Err(error) => Err(error),
     };
+    let mut call = wait.call.take().unwrap();
     let output = match output {
         Ok(output) => output,
         Err(error) => return Err(call.trap(error)),
@@ -268,7 +293,8 @@ where
     let delivery = 'delivery: {
         if !call.is_live() {
             match call
-                .replay_access_deferred(accessor, accessor.getter())
+                .start_tool_observer_replay_owned(accessor, accessor.getter())?
+                .wait()
                 .await?
             {
                 DeferredCallReplayOutcome::Replayed(_, delivery) => break 'delivery delivery,
@@ -577,9 +603,64 @@ async fn drive_tool_finalization<T: Send + 'static>(
 
 pub async fn spawn_tool_execution<Ctx: WorkerCtx>(
     accessor: &impl ToolAccess<Ctx>,
+    accepted: AcceptedToolCall,
+    stdout: Option<Resource<ToolOutputEntry>>,
+    stderr: Option<Resource<ToolOutputEntry>>,
+) -> anyhow::Result<Arc<ToolExecution>> {
+    spawn_tool_execution_with_transfer(accessor, accepted, stdout, stderr, |_| {}).await
+}
+
+/// The synchronous import owns cancellation until its result is returned. Future-resource
+/// gets are only observers and must not acquire this ownership.
+pub(super) struct SynchronousToolExecution {
+    execution: Option<Arc<ToolExecution>>,
+    teardown: Arc<dyn Fn() -> bool + Send + Sync>,
+}
+
+impl SynchronousToolExecution {
+    pub(super) fn disarm(mut self) {
+        self.execution.take();
+    }
+}
+
+impl Drop for SynchronousToolExecution {
+    fn drop(&mut self) {
+        if !(self.teardown)()
+            && let Some(execution) = self.execution.take()
+        {
+            execution.cancel();
+        }
+    }
+}
+
+pub(super) async fn spawn_synchronous_tool_execution<Ctx: WorkerCtx>(
+    accessor: &impl ToolAccess<Ctx>,
+    accepted: AcceptedToolCall,
+    stdout: Option<Resource<ToolOutputEntry>>,
+    stderr: Option<Resource<ToolOutputEntry>>,
+) -> anyhow::Result<(Arc<ToolExecution>, SynchronousToolExecution)> {
+    let teardown = accessor.with_tool(|mut access| access.get().stream_runtime_teardown_probe());
+    let mut cancellation = None;
+    let execution =
+        spawn_tool_execution_with_transfer(accessor, accepted, stdout, stderr, |execution| {
+            cancellation = Some(SynchronousToolExecution {
+                execution: Some(execution.clone()),
+                teardown,
+            });
+        })
+        .await?;
+    Ok((
+        execution,
+        cancellation.expect("execution ownership transferred"),
+    ))
+}
+
+async fn spawn_tool_execution_with_transfer<Ctx: WorkerCtx>(
+    accessor: &impl ToolAccess<Ctx>,
     mut accepted: AcceptedToolCall,
     stdout: Option<Resource<ToolOutputEntry>>,
     stderr: Option<Resource<ToolOutputEntry>>,
+    transferred: impl FnOnce(&Arc<ToolExecution>),
 ) -> anyhow::Result<Arc<ToolExecution>> {
     register_tool_admission(accessor, &mut accepted)?;
     let caller = ToolCaller::capture(accessor)?;
@@ -695,6 +776,7 @@ pub async fn spawn_tool_execution<Ctx: WorkerCtx>(
         owned_execution.complete(result);
     });
     accessor.retain_supervisor_join(supervisor);
+    transferred(&execution);
     if let Some(ready) = completed_supervisor_ready
         && ready.await.is_err()
     {

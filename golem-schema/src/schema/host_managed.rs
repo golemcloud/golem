@@ -738,6 +738,7 @@ mod tests {
             expected_use: 1,
             last_credit: 0,
             last_credit_at: Timestamp::UNIX_EPOCH,
+            transfer_id: None,
         })
     }
 

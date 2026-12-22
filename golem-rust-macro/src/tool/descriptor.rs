@@ -2978,8 +2978,11 @@ fn is_injected_context_type(ty: &Type) -> bool {
     let segments = segments.iter().map(String::as_str).collect::<Vec<_>>();
     matches!(
         segments.as_slice(),
-        ["golem_rust", "agentic" | "tool", "InvocationContext"]
-            | ["golem_native_tool" | "crate", "Caller"]
+        [
+            "golem_rust",
+            "agentic" | "tool" | "actor" | "function",
+            "InvocationContext"
+        ] | ["golem_native_tool" | "crate", "Caller"]
     )
 }
 

@@ -62,6 +62,10 @@ class AgentTypeRegistryImpl {
     return this.cachedAgents;
   }
 
+  getRegisteredActors(): AgentType[] {
+    return this.getRegisteredAgents();
+  }
+
   get(agentClassName: AgentClassName): AgentType | undefined {
     return this.registry.get(agentClassName.value);
   }

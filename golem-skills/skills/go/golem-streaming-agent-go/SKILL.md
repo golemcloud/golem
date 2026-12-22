@@ -1,11 +1,11 @@
 ---
 name: golem-streaming-agent-go
-description: "Declares, implements, and calls streaming Go agent methods. Use for golem.AgentStream input or output, nested streams, ProduceStream, back-pressure, cancellation, forwarding, generated guest clients, or CLI streaming in a Go Golem project."
+description: "Declares, implements, and calls streaming Go actor (agent) methods. Use for golem.AgentStream input or output, nested streams, ProduceStream, back-pressure, cancellation, forwarding, generated guest clients, or CLI streaming in a Go Golem project."
 ---
 
-# Streaming Agent Methods in Go
+# Streaming Actor Methods in Go
 
-A `golem.AgentStream[T]` is a sequence of values streamed between agents. It is an ordinary schema value: a method input field, a result, a struct field, an `Option`, a slice element, or the item of another stream.
+A `golem.AgentStream[T]` is a sequence of values streamed between actors. It is an ordinary schema value: a method input field, a result, a struct field, an `Option`, a slice element, or the item of another stream.
 
 ```go
 package pipe
@@ -78,7 +78,7 @@ agent.Handle(pipe.Doubled, func(_ *golem.Context[state], in pipe.ValuesIn) golem
 
 ## Forward
 
-Return or pass on an unread stream to move its endpoint; no items pass through this agent:
+Return or pass on an unread stream to move its endpoint; no items pass through this actor:
 
 ```go
 agent.Handle(pipe.Forward, func(_ *golem.Context[state], in pipe.ValuesIn) golem.AgentStream[int32] {
@@ -126,7 +126,7 @@ The external Go client generated for `bridge.go.external` (see `golem-call-from-
 
 ## CLI and HTTP
 
-`golem agent invoke` accepts `-` as the value of exactly one direct stream parameter to read it from stdin, one value per line (`--stdin-format raw` for a direct byte stream). Streamed results are printed as they arrive; `--stdout-format raw` writes a direct byte stream as bytes. Ctrl-C detaches without cancelling the durable invocation; `--save-session` and `--resume-session` reconnect.
+`golem actor invoke` accepts `-` as the value of exactly one direct stream parameter to read it from stdin, one value per line (`--stdin-format raw` for a direct byte stream). Streamed results are printed as they arrive; `--stdout-format raw` writes a direct byte stream as bytes. Ctrl-C detaches without cancelling the durable invocation; `--save-session` and `--resume-session` reconnect.
 
 Over HTTP, a stream-bearing endpoint is served through the Durable Streams protocol (see `golem-durable-streams-go`). MCP does not expose methods with streams; add a bounded, stream-free method for MCP callers.
 
@@ -136,4 +136,4 @@ Over HTTP, a stream-bearing endpoint is served through the Durable Streams proto
 |-------|--------------|
 | `golem-durable-streams-go` | Exposing stream-bearing methods over HTTP |
 | `golem-call-another-agent-go` | Typed RPC and generated guest clients |
-| `golem-invoke-agent-go` | Invoking agents from the CLI |
+| `golem-invoke-agent-go` | Invoking actors from the CLI |

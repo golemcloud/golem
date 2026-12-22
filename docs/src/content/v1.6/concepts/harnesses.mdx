@@ -1,9 +1,10 @@
-import { Callout } from "nextra/components"
+import { learnOrigin } from "@/lib/site"
+import { Callout, Pre } from "nextra/components"
 import { Tabs } from "@/components/tabs"
 
-# Build an AI harness
+# AI harnesses
 
-A harness runs a model loop. It selects tools, sends their schemas and conversation context to a model, and handles the model’s requests. Put the harness inside an actor to keep the conversation across failures. The loop runs on Golem even when the client that started it disconnects.
+You can use a coding agent to build an app that never calls a model. An **AI harness** belongs inside the app when the app itself needs to run a model loop. It selects tools, sends their schemas and conversation context to a model, and handles the model’s requests. Put the harness inside an actor to keep the conversation across failures. The loop runs on Golem even when the client that started it disconnects.
 
 Consider a research assistant that drafts a report. Give each conversation its own actor.
 
@@ -16,11 +17,13 @@ Consider a research assistant that drafts a report. Give each conversation its o
 
 Allow reads under the project directory and network access to the model provider. A malicious instruction inside a document might trick the model into requesting an upload to another host. Golem can block that connection. Data sent in a prompt still reaches the allowed provider, so select the content you send.
 
+**Restrict access before the first model call.** Choosing which tools to show the model leaves the actor’s other permissions in place. Defaults can be broad. Give the actor an [explicit permission card](/v1.6/concepts/permissions#default-and-explicit-permissions) and review its bindings.
+
 <Callout type="info">
   Agent frameworks use the word "tool" for any function that the model may call. Your harness
   can offer the model three kinds:
 
-  - **Golem tools**, described on this page: components that Golem runs in a sandbox, with
+  - [Golem tools](/v1.6/concepts/tools), components that Golem runs in a sandbox, with
     permissions and middleware applied.
   - **Imported MCP tools**: tools of an external MCP server, which Golem calls on the actor's behalf.
     The server runs them.
@@ -31,11 +34,11 @@ Allow reads under the project directory and network access to the model provider
 ## How a harness uses tools
 
 1. The harness lists the Golem tools bound to the actor, which the SDK exposes with their JSON schemas, and sends the schemas to the model together with the prompt.
-2. The model requests a tool call, for example a read of `/workspace/reports/draft.txt`.
+2. The model requests a tool call, for example a read of `/reports/draft.txt`.
 3. The loop calls the tool through its generated client. Golem checks the actor's permissions, runs any middleware, and runs the tool in a fresh sandbox on the actor's filesystem.
 4. The result goes back to the loop, which sends it to the model and continues.
 
-To see how to connect the loop, start with the [echo tool](/v1.6/concepts/tools#writing-a-tool). It returns its input, so you can test dispatch without giving the tool access to files. In this TypeScript excerpt, `echoClient` is the [generated client](/v1.6/how-to-guides/common/golem-generating-tool-clients) for the bound tool. The Vercel AI SDK calls it from `execute`.
+To see how to connect the loop, start with the [echo tool](/v1.6/concepts/tools#writing-a-tool). It returns its input, so you can test dispatch without giving the tool access to files. In this TypeScript excerpt, `echoClient` is the [generated client](/v1.6/how-to-guides/common/golem-generating-tool-clients) for the bound tool. This single-turn example registers one schema directly with the Vercel AI SDK instead of discovering schemas at runtime. The SDK calls the client from `execute`.
 
 ```typescript
 // Excerpt: the Vercel AI SDK inside a Golem actor method
@@ -53,11 +56,11 @@ const result = await generateText({
 });
 ```
 
-The model calls are HTTP requests and the tool calls are Golem tool calls, so both are recorded in the actor's oplog without any changes to the framework code. Files that tools write stay in the actor's filesystem. The actor can serve them, for example as a web page, as described in [Apps, APIs, files and streams](/v1.6/concepts/artifacts).
+The model calls are HTTP requests and the tool calls are Golem tool calls, so both are recorded in the actor's oplog without any changes to the framework code. Files that tools write stay in the actor's filesystem. The actor can serve them, for example as a web page, as described in [Serving applications](/v1.6/concepts/artifacts).
 
 ## Recover a conversation
 
-These excerpts show the loop inside an actor method. Supply the model adapter, message types and tool schema for your provider. Keep the conversation in actor state and cap the loop at twelve steps so a model cannot call tools indefinitely.
+The model sees only the messages you send. The operation log helps Golem recover interrupted work. These excerpts show how to keep the message history inside an actor method. Supply the model adapter, message types and tool schema for your provider. Keep the conversation in actor state and cap the loop at twelve steps so a model cannot call tools indefinitely.
 
 <Tabs items={["TypeScript", "Effect TypeScript", "Rust", "Scala", "MoonBit", "Go"]} storageKey="nextra-tabs-language-sdk">
   <Tabs.Tab>
@@ -201,7 +204,29 @@ Golem records completed model calls and bound tool results in the actor’s [ope
 
 ## Test a denied action
 
-Replace echo with the [bound file reader](/v1.6/develop/tool-security). Set an explicit [permission card](/v1.6/concepts/permissions) for the conversation actor. Allow reads under `/workspace/reports/`. Read `/workspace/reports/draft.txt`, then try to read a test file outside the grant. Check the denied operation in the [execution log](/v1.6/debug). Catch the failure in the harness, record it as a tool result and let the user choose whether to continue. A model’s choice of arguments cannot expand the wallet.
+Test the file reader before connecting a model. You supply the path that a model might request. The actor passes it straight to the bound tool and catches a failed read. The runtime makes the access decision.
+
+Start a [local server](/v1.6/quickstart#before-you-start) with `golem server run`. Use Golem 1.6.5, Node.js and npm. In another terminal, create a fresh TypeScript project with two synthetic files. These commands replace the generated entry point, manifest and TypeScript configuration in the new project.
+
+<Pre data-language="shell" data-copy="" tabIndex={0} style={{ paddingInline: "1rem" }}><code>{`golem new --template ts --yes file-check
+cd file-check
+base=${learnOrigin}/examples/file-check
+curl -fsS "$base/main.ts.txt" -o src/main.ts
+curl -fsS "$base/golem.yaml" -o golem.yaml
+curl -fsS "$base/tsconfig.json" -o tsconfig.json
+echo draft > draft.txt
+echo notes > notes.txt`}</code></Pre>
+
+Inspect the [actor](/examples/file-check/main.ts.txt) and [manifest](/examples/file-check/golem.yaml). The build generates a client for `read-file`. The actor can invoke that tool and read the draft under `/reports/`. The [card’s upper bound](/v1.6/concepts/permissions) explicitly denies reads under `/private/` even if another grant would allow them. The CLI adds read access for both files when it packages them. The upper bound overrides that grant for the private file.
+
+```shell copy
+golem deploy -L
+golem actor invoke -L 'Reviewer("review")' read /reports/draft.txt
+golem actor invoke -L 'Reviewer("review")' read /private/notes.txt
+golem actor oplog -L 'Reviewer("review")'
+```
+
+Expect `draft` and then `Read failed`. A missing file could give the same error. Find the `denied` entry for the read of `/private/notes.txt` in the second invocation to confirm that the runtime blocked it. In a harness, return the failure to the loop and let the user decide how to proceed.
 
 For a reproducible network denial without a model key, [run the tracker](/v1.6/spending-tracker#prove-golem-blocks-the-upload). See [AI providers](/v1.6/develop/ai) to connect a model and [MCP](/v1.6/invoke/mcp) to make operations available to another client.
 

@@ -28,8 +28,10 @@ pub fn[T : @schema.FromSchema, E] decode_result_with_stderr(OwnedInvocationResul
 
 pub fn[T : @schema.FromSchema, E] decode_result_with_stdout(OwnedInvocationResult) -> Result[(T, @async-core.Stream[Byte]), ToolInvokeError[E]]
 
+#alias(decode_function_error)
 pub fn[E] decode_tool_error(@types.ToolError, (String, @schema_model.TypedSchemaValue) -> Result[E, String]?) -> ToolInvokeError[E]
 
+#alias(encode_function_error)
 pub fn encode_tool_error(ToolInvokeError[RawCustomToolError]) -> @types.ToolError
 
 // Errors
@@ -45,6 +47,7 @@ pub struct MiddlewareStdin {
   // private fields
 }
 
+#alias(MonomorphicFunctionMiddlewareScope)
 pub(all) struct MonomorphicToolMiddlewareScope {
   presented : @common.Tool
   expected : @common.Tool?
@@ -58,6 +61,7 @@ pub struct OwnershipContext {
   // private fields
 }
 
+#alias(RawCustomFunctionError)
 #derive(Eq, @debug.Debug)
 pub(all) struct RawCustomToolError {
   name : String
@@ -69,6 +73,7 @@ pub struct RawInvocationResult {
 }
 pub fn RawInvocationResult::drop(Self) -> Result[Unit, String]
 
+#alias(RawFunctionInvocation)
 pub struct RawToolInvocation {
   // private fields
 }
@@ -77,7 +82,9 @@ pub fn RawToolInvocation::empty_result(Self) -> RawInvocationResult
 pub fn RawToolInvocation::input(Self) -> RawTypedSchemaValue
 pub fn RawToolInvocation::invocation_context(Self) -> @caller.InvocationContext
 pub fn RawToolInvocation::stdin(Self) -> MiddlewareStdin?
+#alias(function_metadata)
 pub fn RawToolInvocation::tool_metadata(Self) -> @common.Tool
+#alias(function_name)
 pub fn RawToolInvocation::tool_name(Self) -> String
 
 pub struct RawTypedSchemaValue {
@@ -107,6 +114,7 @@ pub(all) enum ResourceKind {
   SchemaValueStream
 }
 
+#alias(FunctionInvokeError)
 #derive(Eq, @debug.Debug)
 pub(all) enum ToolInvokeError[E] {
   InvalidToolName(String)
@@ -119,11 +127,18 @@ pub(all) enum ToolInvokeError[E] {
   ProtocolError(String)
   Denied(String)
   InternalError(String)
-  Cancelled
+  NotFound(String)
+  RemoteAgentError(@types.AgentError)
+  Conflict(String)
+  Cancelled(String)
+  CannotCancelRunning(String)
+  ReentrantCall(String)
   ResourceExhausted(String)
 }
+#alias(map_function)
 pub fn[E, M] ToolInvokeError::map_tool(Self[E], (E) -> M) -> Self[M]
 
+#alias(FunctionMiddleware)
 pub(all) struct ToolMiddleware {
   name : String
   version : String
@@ -133,11 +148,13 @@ pub(all) struct ToolMiddleware {
   parameter_schema : @schema_model.SchemaGraph
 }
 
+#alias(FunctionMiddlewareScope)
 pub(all) enum ToolMiddlewareScope {
   Monomorphic(MonomorphicToolMiddlewareScope)
   Universal
 }
 
+#alias(FunctionOutputStreams)
 pub(all) struct ToolOutputStreams {
   stdout : @async-core.Stream[Byte]
   stderr : @async-core.Stream[Byte]
@@ -154,6 +171,7 @@ pub async fn UnderlyingInvocation::get_raw_buffering_outputs(Self[RawInvocationR
 pub fn[T, E] UnderlyingInvocation::stderr(Self[T, E]) -> @async-core.Stream[Byte]?
 pub fn[T, E] UnderlyingInvocation::stdout(Self[T, E]) -> @async-core.Stream[Byte]?
 
+#alias(UnderlyingFunction)
 pub struct UnderlyingTool {
   // private fields
 }

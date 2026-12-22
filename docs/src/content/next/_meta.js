@@ -8,7 +8,7 @@ export default {
   quickstart: "Quickstart",
   "migrating-from-1-6": "Migrating from 1.6",
   concepts: {
-    title: "Concepts",
+    title: "Programming model",
   },
   "-- Evaluate": {
     type: "separator",

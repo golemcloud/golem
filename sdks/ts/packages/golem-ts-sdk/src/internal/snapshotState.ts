@@ -2,10 +2,12 @@ import { SnapshotError } from '../snapshot';
 
 const marker = '$golemSnapshot';
 const decimal = /^(?:0|-?[1-9][0-9]*)$/;
+const arrayIndex = /^(?:0|[1-9][0-9]*)$/;
 
 /** Encode state only; the version envelope and binary parts retain their own formats. */
 export function encodeSnapshotState(
   value: unknown,
+  onOmit?: () => void,
   path = 'state',
   ancestors = new Set<object>(),
 ): unknown {
@@ -28,18 +30,74 @@ export function encodeSnapshotState(
   ancestors.add(value);
   let encoded: unknown;
   if (Array.isArray(value)) {
-    encoded = value.map((item, index) => encodeSnapshotState(item, `${path}.${index}`, ancestors));
+    encoded = value.map((item, index) =>
+      encodeSnapshotState(item, onOmit, `${path}.${index}`, ancestors),
+    );
   } else {
-    const entries = Object.entries(value).map(([key, item]) => [
-      key,
-      encodeSnapshotState(item, `${path}.${key}`, ancestors),
-    ]);
+    const entries = Object.entries(value)
+      .filter(([, item]) => {
+        if (item !== undefined) return true;
+        onOmit?.();
+        return false;
+      })
+      .map(([key, item]) => [key, encodeSnapshotState(item, onOmit, `${path}.${key}`, ancestors)]);
     encoded = Object.hasOwn(value, marker)
       ? { [marker]: ['object', entries] }
       : Object.fromEntries(entries);
   }
   ancestors.delete(value);
   return encoded;
+}
+
+/** Copy acyclic encoder-checked input, keeping aliases and undefined keys for validation. */
+export function copySnapshotState(
+  value: unknown,
+  validation?: 'input' | 'output',
+  path = 'state',
+  copies = new WeakMap<object, unknown>(),
+): unknown {
+  if (value === null || typeof value !== 'object') return value;
+  const existing = copies.get(value);
+  if (existing !== undefined) return existing;
+  if (validation) {
+    if (validation === 'output' && !Object.isExtensible(value)) {
+      throw `Snapshot ${path} is non-extensible; return extensible schema output for omission validation.`;
+    }
+    const frozen = Object.isFrozen(value);
+    const sealed = Object.isSealed(value);
+    for (const key of Reflect.ownKeys(value)) {
+      const arrayLength = Array.isArray(value) && key === 'length';
+      if (
+        !arrayLength &&
+        (typeof key === 'symbol' ||
+          !Object.prototype.propertyIsEnumerable.call(value, key) ||
+          (Array.isArray(value) && (!arrayIndex.test(key) || Number(key) >= value.length)))
+      ) {
+        throw `Snapshot ${path}.${String(key)} cannot be copied without losing properties; use plain enumerable object properties and array elements.`;
+      }
+      const descriptor = Object.getOwnPropertyDescriptor(value, key)!;
+      if (
+        !('value' in descriptor) ||
+        descriptor.writable !== !frozen ||
+        descriptor.configurable !== (!arrayLength && !sealed)
+      ) {
+        throw `Snapshot ${path}.${String(key)} has a descriptor the snapshot copy cannot preserve; use writable, configurable data properties.`;
+      }
+    }
+  }
+  const copy = Array.isArray(value)
+    ? value.map((item, index) => copySnapshotState(item, validation, `${path}.${index}`, copies))
+    : Object.fromEntries(
+        Object.entries(value).map(([key, item]) => [
+          key,
+          copySnapshotState(item, validation, `${path}.${key}`, copies),
+        ]),
+      );
+  copies.set(value, copy);
+  if (Object.isFrozen(value)) Object.freeze(copy);
+  else if (Object.isSealed(value)) Object.seal(copy);
+  else if (!Object.isExtensible(value)) Object.preventExtensions(copy);
+  return copy;
 }
 
 export function decodeSnapshotState(value: unknown): unknown {

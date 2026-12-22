@@ -21,6 +21,8 @@ import golem.host.js._
 import scala.scalajs.js
 import scala.scalajs.js.annotation.JSImport
 import scala.scalajs.js.typedarray.Uint8Array
+import scala.concurrent.Future
+import golem.concurrent.Implicits.global
 
 /**
  * Scala.js facade for WASI keyvalue (`wasi:keyvalue@0.1.0`).
@@ -38,16 +40,16 @@ import scala.scalajs.js.typedarray.Uint8Array
  *   resource incoming-value { incoming-value-consume-sync: func() -> result<list<u8>, error>; ... }
  *
  *   // wasi:keyvalue/eventual@0.1.0
- *   get: func(bucket, key) -> result<option<incoming-value>, error>
- *   set: func(bucket, key, outgoing-value) -> result<_, error>
- *   delete: func(bucket, key) -> result<_, error>
- *   exists: func(bucket, key) -> result<bool, error>
+ *   get: async func(bucket, key) -> result<option<incoming-value>, error>
+ *   set: async func(bucket, key, outgoing-value) -> result<_, error>
+ *   delete: async func(bucket, key) -> result<_, error>
+ *   exists: async func(bucket, key) -> result<bool, error>
  *
  *   // wasi:keyvalue/eventual-batch@0.1.0
- *   get-many: func(bucket, keys) -> result<list<option<incoming-value>>, error>
- *   keys: func(bucket) -> result<list<key>, error>
- *   set-many: func(bucket, key-values) -> result<_, error>
- *   delete-many: func(bucket, keys) -> result<_, error>
+ *   get-many: async func(bucket, keys) -> result<list<option<incoming-value>>, error>
+ *   keys: async func(bucket) -> result<list<key>, error>
+ *   set-many: async func(bucket, key-values) -> result<_, error>
+ *   delete-many: async func(bucket, keys) -> result<_, error>
  * }}}
  */
 object KeyValue {
@@ -57,19 +59,19 @@ object KeyValue {
   @js.native
   @JSImport("wasi:keyvalue/eventual@0.1.0", JSImport.Namespace)
   private object EventualModule extends js.Object {
-    def get(bucket: js.Any, key: String): js.Any              = js.native
-    def set(bucket: js.Any, key: String, value: js.Any): Unit = js.native
-    def delete_(bucket: js.Any, key: String): Unit            = js.native
-    def exists(bucket: js.Any, key: String): Boolean          = js.native
+    def get(bucket: js.Any, key: String): js.Promise[js.Any]              = js.native
+    def set(bucket: js.Any, key: String, value: js.Any): js.Promise[Unit] = js.native
+    def delete_(bucket: js.Any, key: String): js.Promise[Unit]            = js.native
+    def exists(bucket: js.Any, key: String): js.Promise[Boolean]          = js.native
   }
 
   @js.native
   @JSImport("wasi:keyvalue/eventual-batch@0.1.0", JSImport.Namespace)
   private object EventualBatchModule extends js.Object {
-    def getMany(bucket: js.Any, keys: js.Array[String]): js.Array[js.Any] = js.native
-    def keys(bucket: js.Any): js.Array[String]                            = js.native
-    def setMany(bucket: js.Any, keyValues: js.Array[js.Any]): Unit        = js.native
-    def deleteMany(bucket: js.Any, keys: js.Array[String]): Unit          = js.native
+    def getMany(bucket: js.Any, keys: js.Array[String]): js.Promise[js.Array[js.Any]] = js.native
+    def keys(bucket: js.Any): js.Promise[js.Array[String]]                            = js.native
+    def setMany(bucket: js.Any, keyValues: js.Array[js.Any]): js.Promise[Unit]        = js.native
+    def deleteMany(bucket: js.Any, keys: js.Array[String]): js.Promise[Unit]          = js.native
   }
 
   @js.native
@@ -96,40 +98,42 @@ object KeyValue {
 
   final class Bucket private[KeyValue] (private[golem] val underlying: js.Any) {
 
-    def get(key: String): Option[Array[Byte]] = {
-      val result = EventualModule.get(underlying, key)
-      if (js.isUndefined(result) || result == null) None
-      else {
-        val iv = new IncomingValue(result.asInstanceOf[JsKvIncomingValue])
-        Some(iv.consumeSync())
+    def get(key: String): Future[Option[Array[Byte]]] =
+      EventualModule.get(underlying, key).toFuture.map { result =>
+        if (js.isUndefined(result) || result == null) None
+        else {
+          val iv = new IncomingValue(result.asInstanceOf[JsKvIncomingValue])
+          Some(iv.consumeSync())
+        }
       }
-    }
 
-    def set(key: String, value: Array[Byte]): Unit = {
+    def set(key: String, value: Array[Byte]): Future[Unit] = {
       val ov = OutgoingValue.create()
       ov.writeSync(value)
-      EventualModule.set(underlying, key, ov.underlying)
+      EventualModule.set(underlying, key, ov.underlying).toFuture
     }
 
-    def delete(key: String): Unit =
-      EventualModule.delete_(underlying, key)
+    def delete(key: String): Future[Unit] =
+      EventualModule.delete_(underlying, key).toFuture
 
-    def exists(key: String): Boolean =
-      EventualModule.exists(underlying, key)
+    def exists(key: String): Future[Boolean] =
+      EventualModule.exists(underlying, key).toFuture
 
-    def keys(): List[String] =
-      EventualBatchModule.keys(underlying).toList
+    def keys(): Future[List[String]] =
+      EventualBatchModule.keys(underlying).toFuture.map(_.toList)
 
-    def getMany(keys: List[String]): List[Option[Array[Byte]]] = {
+    def getMany(keys: List[String]): Future[List[Option[Array[Byte]]]] = {
       val arr = js.Array(keys: _*)
-      EventualBatchModule.getMany(underlying, arr).toList.map { result =>
-        if (js.isUndefined(result) || result == null) None
-        else Some(new IncomingValue(result.asInstanceOf[JsKvIncomingValue]).consumeSync())
+      EventualBatchModule.getMany(underlying, arr).toFuture.map { values =>
+        values.toList.map { result =>
+          if (js.isUndefined(result) || result == null) None
+          else Some(new IncomingValue(result.asInstanceOf[JsKvIncomingValue]).consumeSync())
+        }
       }
     }
 
-    def deleteMany(keys: List[String]): Unit =
-      EventualBatchModule.deleteMany(underlying, js.Array(keys: _*))
+    def deleteMany(keys: List[String]): Future[Unit] =
+      EventualBatchModule.deleteMany(underlying, js.Array(keys: _*)).toFuture
   }
 
   object Bucket {

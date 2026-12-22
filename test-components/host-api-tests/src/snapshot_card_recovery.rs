@@ -48,16 +48,20 @@ mod raw {
         CardId::new(Uuid::from(id.uuid))
     }
 
-    pub fn id(card: &Card) -> CardId {
-        card_id(types::id(card))
+    pub async fn id(card: &Card) -> CardId {
+        card_id(types::id(card).await)
     }
 
-    pub fn parents(card: &Card) -> Vec<CardId> {
-        types::parents(card).into_iter().map(card_id).collect()
+    pub async fn parents(card: &Card) -> Vec<CardId> {
+        types::parents(card)
+            .await
+            .into_iter()
+            .map(card_id)
+            .collect()
     }
 
-    pub fn view(card: &Card) -> Result<types::CardView, PermissionError> {
-        inspect::inspect_card(card)
+    pub async fn view(card: &Card) -> Result<types::CardView, PermissionError> {
+        inspect::inspect_card(card).await
     }
 
     pub fn is_inspect_grant(grant: &types::PatternGrant) -> bool {
@@ -66,8 +70,9 @@ mod raw {
 
     /// The cards of the caller's wallet with the kind that `self-wallet`
     /// labels each with: `concrete`, `template` or `scope`.
-    pub fn labelled_wallet() -> Vec<(&'static str, Card)> {
+    pub async fn labelled_wallet() -> Vec<(&'static str, Card)> {
         wallet::self_wallet()
+            .await
             .into_iter()
             .map(|card| match card {
                 WalletCard::Concrete(card) => ("concrete", card),
@@ -77,21 +82,23 @@ mod raw {
             .collect()
     }
 
-    fn wallet_cards() -> impl Iterator<Item = Card> {
-        labelled_wallet().into_iter().map(|(_, card)| card)
+    async fn wallet_cards() -> impl Iterator<Item = Card> {
+        labelled_wallet().await.into_iter().map(|(_, card)| card)
     }
 
     /// The caller's initial card, which is the root of every card derived
     /// from the wallet.
-    pub fn template() -> Card {
+    pub async fn template() -> Card {
         labelled_wallet()
+            .await
             .into_iter()
             .find_map(|(kind, card)| (kind == "template").then_some(card))
             .expect("scope-card test parent is not installed")
     }
 
-    fn inspect_grant(card: &Card) -> types::PatternGrant {
+    async fn inspect_grant(card: &Card) -> types::PatternGrant {
         view(card)
+            .await
             .expect("failed to inspect parent card")
             .lower_positive
             .into_iter()
@@ -99,84 +106,134 @@ mod raw {
             .expect("parent card does not grant card inspection")
     }
 
-    pub fn derive_scope_card() -> Card {
-        let parent = template();
-        let grant = inspect_grant(&parent);
-        derive::derive_scope(&[&parent], &[grant], &[], &[], &[])
-            .expect("scope-card derivation failed")
+    pub async fn derive_scope_card() -> Card {
+        let parent = template().await;
+        let grant = inspect_grant(&parent).await;
+        derive::derive_scope(
+            vec![&parent],
+            vec![grant],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        )
+        .await
+        .expect("scope-card derivation failed")
     }
 
-    pub fn derive_scope(parents: &[&Card]) -> Result<Card, PermissionError> {
-        derive::derive_scope(parents, &[], &[], &[], &[])
+    pub async fn derive_scope(parents: &[&Card]) -> Result<Card, PermissionError> {
+        derive::derive_scope(
+            parents.to_vec(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        )
+        .await
     }
 
-    pub fn derive_from_wallet() -> Card {
-        let grant = inspect_grant(&template());
+    pub async fn derive_from_wallet() -> Card {
+        let grant = inspect_grant(&template().await).await;
         concrete(
-            derive::derive_from_wallet(&[grant], &[], &[], &[], None)
+            derive::derive_from_wallet(vec![grant], Vec::new(), Vec::new(), Vec::new(), None)
+                .await
                 .expect("wallet card derivation failed"),
         )
     }
 
-    pub fn derive_child(parent: &Card) -> Card {
-        let grant = inspect_grant(parent);
+    pub async fn derive_child(parent: &Card) -> Card {
+        let grant = inspect_grant(parent).await;
         concrete(
-            derive::derive(parent, &[grant], &[], &[], &[], None)
-                .expect("persistent card derivation failed"),
+            derive::derive(
+                parent,
+                vec![grant],
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                None,
+            )
+            .await
+            .expect("persistent card derivation failed"),
         )
     }
 
     /// Derives a child of `parent` that retains its card inspection only for `recipient`.
-    pub fn derive_child_for_recipient(parent: &Card, recipient: &str) -> Card {
+    pub async fn derive_child_for_recipient(parent: &Card, recipient: &str) -> Card {
         let grant = types::PatternGrant {
             recipient: recipient.to_string(),
-            ..inspect_grant(parent)
+            ..inspect_grant(parent).await
         };
         concrete(
-            derive::derive(parent, &[grant], &[], &[], &[], None)
-                .expect("recipient-restricted card derivation failed"),
+            derive::derive(
+                parent,
+                vec![grant],
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                None,
+            )
+            .await
+            .expect("recipient-restricted card derivation failed"),
         )
     }
 
-    pub fn install(card: Card, agent_id: golem_rust::AgentId) -> Result<(), PermissionError> {
-        wallet::install_card(card, types::Holder::Agent((&agent_id).into()))
+    pub async fn install(card: Card, agent_id: golem_rust::AgentId) -> Result<(), PermissionError> {
+        wallet::install_card(card, types::Holder::Agent((&agent_id).into())).await
     }
 
-    pub fn revoke(card: Card) -> Result<u32, PermissionError> {
-        revoke::revoke_card(card)
+    pub async fn revoke(card: Card) -> Result<u32, PermissionError> {
+        revoke::revoke_card(card).await
     }
 
     /// Derives a child of `parent` that retains its card inspection and lives for `lifespan`, an
     /// ISO-8601 duration.
-    pub fn derive_child_with_lifespan(parent: &Card, lifespan: Option<String>) -> Card {
-        let grant = inspect_grant(parent);
+    pub async fn derive_child_with_lifespan(parent: &Card, lifespan: Option<String>) -> Card {
+        let grant = inspect_grant(parent).await;
         let lifespan = lifespan.map(|iso_8601| types::Duration { iso_8601 });
         concrete(
-            derive::derive(parent, &[grant], &[], &[], &[], lifespan.as_ref())
-                .expect("persistent card derivation failed"),
+            derive::derive(
+                parent,
+                vec![grant],
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                lifespan,
+            )
+            .await
+            .expect("persistent card derivation failed"),
         )
     }
 
     /// Derives a card from the wallet that grants exactly `grants` in its lower bound.
-    pub fn derive_from_wallet_granting(
+    pub async fn derive_from_wallet_granting(
         grants: &[types::PatternGrant],
     ) -> Result<Card, PermissionError> {
-        derive::derive_from_wallet(grants, &[], &[], &[], None).map(concrete)
+        derive::derive_from_wallet(grants.to_vec(), Vec::new(), Vec::new(), Vec::new(), None)
+            .await
+            .map(concrete)
     }
 
     /// Derives a child of `parent` that retains none of its grants.
-    pub fn try_derive_empty_child(parent: &Card) -> Result<Card, PermissionError> {
-        try_derive_empty_child_with_lifespan(parent, None)
+    pub async fn try_derive_empty_child(parent: &Card) -> Result<Card, PermissionError> {
+        try_derive_empty_child_with_lifespan(parent, None).await
     }
 
     /// Derives a child of `parent` that retains none of its grants and lives for `lifespan`, an
     /// ISO-8601 duration.
-    pub fn try_derive_empty_child_with_lifespan(
+    pub async fn try_derive_empty_child_with_lifespan(
         parent: &Card,
         lifespan: Option<String>,
     ) -> Result<Card, PermissionError> {
         let lifespan = lifespan.map(|iso_8601| types::Duration { iso_8601 });
-        derive::derive(parent, &[], &[], &[], &[], lifespan.as_ref()).map(concrete)
+        derive::derive(
+            parent,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            lifespan,
+        )
+        .await
+        .map(concrete)
     }
 
     pub fn error_kind(error: &PermissionError) -> &'static str {
@@ -204,22 +261,32 @@ mod raw {
         }
     }
 
-    pub fn wallet_card(card_id: &CardId) -> Option<Card> {
-        wallet_cards().find(|card| &id(card) == card_id)
+    pub async fn wallet_card(card_id: &CardId) -> Option<Card> {
+        for card in wallet_cards().await {
+            if &id(&card).await == card_id {
+                return Some(card);
+            }
+        }
+        None
     }
 
     /// The wallet cards derived from `root`, such as a scope card lent to
     /// this invocation by an agent whose initial card is `root`.
-    pub fn children_of(root: &CardId) -> Vec<Card> {
-        wallet_cards()
-            .filter(|card| parents(card).contains(root))
-            .collect()
+    pub async fn children_of(root: &CardId) -> Vec<Card> {
+        let mut children = Vec::new();
+        for card in wallet_cards().await {
+            if parents(&card).await.contains(root) {
+                children.push(card);
+            }
+        }
+        children
     }
 }
 
 /// The agent's initial card, a template card.
-fn parent_card() -> PolymorphicPermissionCard {
+async fn parent_card() -> PolymorphicPermissionCard {
     permissions::wallet()
+        .await
         .into_iter()
         .find_map(|card| match card {
             WalletCard::Template(card) => Some(card),
@@ -232,8 +299,9 @@ fn is_inspect_grant(grant: &PatternGrant) -> bool {
     grant.class == "card" && grant.verb == "inspect" && grant.resource_id == "*"
 }
 
-fn retained_inspect_grant(card: &PolymorphicPermissionCard) -> PatternGrant {
+async fn retained_inspect_grant(card: &PolymorphicPermissionCard) -> PatternGrant {
     card.inspect()
+        .await
         .expect("failed to inspect parent card")
         .lower_positive
         .into_iter()
@@ -248,18 +316,20 @@ fn lower_positive(grant: PatternGrant) -> Bounds {
     }
 }
 
-fn derive_scope_card() -> ScopeCard {
-    let parent = parent_card();
-    let grant = retained_inspect_grant(&parent);
+async fn derive_scope_card() -> ScopeCard {
+    let parent = parent_card().await;
+    let grant = retained_inspect_grant(&parent).await;
     permissions::derive_scope(&[(&parent).into()], &lower_positive(grant))
+        .await
         .expect("scope-card derivation failed")
 }
 
-fn derive_persistent_card_from_wallet() -> PermissionCard {
-    let parent = parent_card();
-    let grant = retained_inspect_grant(&parent);
+async fn derive_persistent_card_from_wallet() -> PermissionCard {
+    let parent = parent_card().await;
+    let grant = retained_inspect_grant(&parent).await;
     let permissions::PersistentCard::Concrete(card) =
         permissions::derive_from_wallet(&lower_positive(grant), None)
+            .await
             .expect("wallet card derivation failed")
     else {
         panic!("expected a concrete card");
@@ -267,10 +337,13 @@ fn derive_persistent_card_from_wallet() -> PermissionCard {
     card
 }
 
-fn wallet_card(card_id: &permissions::CardId) -> Option<WalletCard> {
-    permissions::wallet()
-        .into_iter()
-        .find(|card| &card.id() == card_id)
+async fn wallet_card(card_id: &permissions::CardId) -> Option<WalletCard> {
+    for card in permissions::wallet().await {
+        if &card.id().await == card_id {
+            return Some(card);
+        }
+    }
+    None
 }
 
 fn agent_holder(agent_id: AgentId) -> Holder {
@@ -280,19 +353,22 @@ fn agent_holder(agent_id: AgentId) -> Holder {
 /// Observes the scope card `scope_card_id` in this agent's wallet: whether
 /// it is present, names `root_card_id` as its parent, and grants only card
 /// inspection.
-fn scope_card_observation(scope_card_id: &CardId, root_card_id: &CardId) -> (bool, bool, bool) {
-    let Some(card) = raw::wallet_card(scope_card_id) else {
+async fn scope_card_observation(
+    scope_card_id: &CardId,
+    root_card_id: &CardId,
+) -> (bool, bool, bool) {
+    let Some(card) = raw::wallet_card(scope_card_id).await else {
         return (false, false, false);
     };
     (
         true,
-        raw::parents(&card).contains(root_card_id),
-        grants_only_inspection(&card),
+        raw::parents(&card).await.contains(root_card_id),
+        grants_only_inspection(&card).await,
     )
 }
 
-fn grants_only_inspection(card: &raw::Card) -> bool {
-    raw::view(card).is_ok_and(|view| {
+async fn grants_only_inspection(card: &raw::Card) -> bool {
+    raw::view(card).await.is_ok_and(|view| {
         view.lower_positive.len() == 1
             && raw::is_inspect_grant(&view.lower_positive[0])
             && view.lower_negative.is_empty()
@@ -304,16 +380,24 @@ fn grants_only_inspection(card: &raw::Card) -> bool {
 /// Observes a scope card lent to this invocation by an agent whose initial
 /// card is `root_card_id`: whether this agent's wallet lists it, whether it
 /// grants only card inspection, and its id.
-fn lent_scope_card_observation(root_card_id: &CardId) -> (bool, bool, Option<CardId>) {
-    match raw::children_of(root_card_id).first() {
-        Some(card) => (true, grants_only_inspection(card), Some(raw::id(card))),
+async fn lent_scope_card_observation(root_card_id: &CardId) -> (bool, bool, Option<CardId>) {
+    match raw::children_of(root_card_id).await.first() {
+        Some(card) => (
+            true,
+            grants_only_inspection(card).await,
+            Some(raw::id(card).await),
+        ),
         None => (false, false, None),
     }
 }
 
-fn scope_card_rpc(target: String) -> WasmRpc {
-    WasmRpc::upsert("ScopeCardAgent", encode_parameters(vec![target.to_value()]))
-        .expect("failed to create the RPC client")
+async fn scope_card_rpc(target: String) -> WasmRpc {
+    WasmRpc::upsert(
+        "ScopeCardAgent".into(),
+        encode_parameters(vec![target.to_value()]),
+    )
+    .await
+    .expect("failed to create the RPC client")
 }
 
 fn decode_scope_observation(
@@ -343,13 +427,17 @@ pub trait ScopeCardAgent {
 
     async fn persistent_scope_is_denied(&self, target: String) -> bool;
 
-    fn inspect_scope(&self, scope_card_id: CardId, root_card_id: CardId) -> (bool, bool, bool);
+    async fn inspect_scope(
+        &self,
+        scope_card_id: CardId,
+        root_card_id: CardId,
+    ) -> (bool, bool, bool);
 
     /// Observes a scope card lent to this invocation by an agent whose
     /// initial card is `root_card_id`; see [`lent_scope_card_observation`].
-    fn inspect_lent_scope(&self, root_card_id: CardId) -> (bool, bool, Option<CardId>);
+    async fn inspect_lent_scope(&self, root_card_id: CardId) -> (bool, bool, Option<CardId>);
 
-    fn create_release_promise(&self) -> PromiseId;
+    async fn create_release_promise(&self) -> PromiseId;
 
     async fn await_release(&self, release: PromiseId) -> bool;
 
@@ -360,7 +448,7 @@ pub trait ScopeCardAgent {
         release: PromiseId,
     ) -> (bool, bool);
 
-    fn derive_and_install_chain(
+    async fn derive_and_install_chain(
         &self,
         caller_agent_id: AgentId,
         target_agent_id: AgentId,
@@ -380,19 +468,19 @@ pub trait ScopeCardAgent {
         release: PromiseId,
     ) -> Vec<String>;
 
-    fn derive_from_wallet_denial(&self) -> Option<String>;
+    async fn derive_from_wallet_denial(&self) -> Option<String>;
 
-    fn wallet_card_count(&self) -> u32;
+    async fn wallet_card_count(&self) -> u32;
 
     /// Reads the wallet `reads` times with no other host call between the
     /// reads, keeps the card count of each read in agent state and returns
     /// them.
-    fn remember_wallet_card_counts(&self, reads: u32) -> Vec<u64>;
+    async fn remember_wallet_card_counts(&self, reads: u32) -> Vec<u64>;
 
     /// Reads the wallet version `reads` times with no other host call between
     /// the reads, keeps the generation of each read in agent state and returns
     /// them.
-    fn remember_wallet_generations(&self, reads: u32) -> Vec<u64>;
+    async fn remember_wallet_generations(&self, reads: u32) -> Vec<u64>;
 
     /// The observations kept by the last `remember_wallet_*` call.
     fn remembered_wallet_observations(&self) -> Vec<u64>;
@@ -401,7 +489,7 @@ pub trait ScopeCardAgent {
     /// state: `ok`, or the kind of the permission error. Between the two calls the agent only logs
     /// `CARD_DECISION_GAP_MARKER`, so no recorded entry separates the two calls. `install-card`
     /// inspects and then installs cards restricted to a foreign recipient on `target_agent_id`.
-    fn remember_card_decisions_around_gap(
+    async fn remember_card_decisions_around_gap(
         &self,
         operation: String,
         target_agent_id: AgentId,
@@ -410,11 +498,11 @@ pub trait ScopeCardAgent {
     /// The outcomes kept by the last `remember_card_decisions_around_gap` call.
     fn remembered_card_decisions(&self) -> Vec<String>;
 
-    fn authorize_repeatedly(&self, repetitions: u32) -> bool;
+    async fn authorize_repeatedly(&self, repetitions: u32) -> bool;
 
-    fn inspect_repeatedly(&self, repetitions: u32) -> bool;
+    async fn inspect_repeatedly(&self, repetitions: u32) -> bool;
 
-    fn revoke_card_by_id(&self, card_id: CardId) -> u32;
+    async fn revoke_card_by_id(&self, card_id: CardId) -> u32;
 
     async fn revoke_card_after_promise_is_denied(
         &self,
@@ -422,7 +510,7 @@ pub trait ScopeCardAgent {
         release: PromiseId,
     ) -> bool;
 
-    fn has_card(&self, card_id: CardId) -> bool;
+    async fn has_card(&self, card_id: CardId) -> bool;
 
     /// Runs the shared permission-card scenario through the typed API and
     /// returns each named check with its outcome.
@@ -435,7 +523,7 @@ pub trait ScopeCardAgent {
     ) -> Vec<(String, bool)>;
 
     /// Uses a card after it was moved out by decoding; must trap.
-    fn use_moved_card(&self) -> String;
+    async fn use_moved_card(&self) -> String;
 
     /// Derives a scope card, keeps it in agent state together with a client
     /// whose default scope card it is, and returns whether a call through
@@ -461,14 +549,21 @@ pub trait ScopeCardAgent {
     /// The id of a scope card lent by an agent whose initial card is
     /// `root_card_id`, if the wallet lists it, and the value of [`LENT_ENV`]
     /// visible to this agent.
-    fn lent_scope_observation(&self, root_card_id: CardId) -> (Option<CardId>, Option<String>);
+    async fn lent_scope_observation(
+        &self,
+        root_card_id: CardId,
+    ) -> (Option<CardId>, Option<String>);
 
     /// Lends a scope card to a `SealedScopeAgent` target, which lists it;
     /// see `SealedScopeAgent::observe_lent_scope`.
     async fn lend_scope_to_observer(&self, target: String) -> (bool, bool);
 
+    /// Lends a scope card to a `SharedScopeAgent` target, which lists it;
+    /// see `SharedScopeAgent::observe_lent_scope`.
+    async fn lend_scope_to_shared_observer(&self, target: String) -> (bool, bool);
+
     /// This agent's wallet; see [`labelled_wallet`].
-    fn labelled_wallet(&self) -> LabelledWallet;
+    async fn labelled_wallet(&self) -> LabelledWallet;
 
     /// Lends a scope card derived from this agent's initial card to the
     /// `ScopeCardAgent` `target` and returns the target's
@@ -485,6 +580,13 @@ pub trait ScopeCardAgent {
     /// method returns. Background work that becomes ready only when the method
     /// returns lists it again, and keeps what it saw in agent state.
     async fn observe_lent_scope_around_return(&self, root_card_id: CardId) -> Option<CardId>;
+
+    async fn upsert_before_return(
+        &self,
+        witness: String,
+        begin: PromiseId,
+        discard: PromiseId,
+    ) -> Option<Result<(), String>>;
 
     /// What the background work of each `observe_lent_scope_around_return`
     /// listed after its method returned.
@@ -548,32 +650,32 @@ pub trait ScopeCardAgent {
 
     /// Whether the typed wallet lists a scope card lent to this invocation,
     /// and the expiry of that scope card.
-    fn lent_scope_expiry(&self) -> (bool, Option<Expiry>);
+    async fn lent_scope_expiry(&self) -> (bool, Option<Expiry>);
 
     /// Derives a card from the wallet and a child of it that lives for `child_lifespan`, an
     /// ISO-8601 duration, and keeps both handles in agent state. Returns the ids of the parent
     /// and the child.
-    fn keep_derived_cards(&self, child_lifespan: Option<String>) -> (CardId, CardId);
+    async fn keep_derived_cards(&self, child_lifespan: Option<String>) -> (CardId, CardId);
 
     /// Revokes the kept parent card and returns the number of revoked cards.
-    fn revoke_kept_parent(&self) -> u32;
+    async fn revoke_kept_parent(&self) -> u32;
 
     /// Uses the kept child as `inspect-card` and as the parent of `derive`, and returns the
     /// outcome of each: `ok`, or the kind of the permission error.
-    fn use_kept_child(&self) -> Vec<String>;
+    async fn use_kept_child(&self) -> Vec<String>;
 
     /// Installs the kept child on `target_agent_id` and returns the outcome.
-    fn install_kept_child(&self, target_agent_id: AgentId) -> String;
+    async fn install_kept_child(&self, target_agent_id: AgentId) -> String;
 
     /// The id of the kept child, read through the `id` accessor.
-    fn kept_child_id(&self) -> CardId;
+    async fn kept_child_id(&self) -> CardId;
 
     /// Derives a child of the kept child that lives for `lifespan`, an ISO-8601 duration, and
     /// returns the outcome.
-    fn derive_from_kept_child(&self, lifespan: Option<String>) -> String;
+    async fn derive_from_kept_child(&self, lifespan: Option<String>) -> String;
 
     /// Derives a child of the wallet card `card_id` and returns the outcome.
-    fn derive_from_wallet_card(&self, card_id: CardId) -> String;
+    async fn derive_from_wallet_card(&self, card_id: CardId) -> String;
 
     /// Derives a card from the wallet and sends it to the `ScopeCardAgent` `target`, which
     /// uses it; returns the outcomes that `use_received_card` reports.
@@ -581,15 +683,15 @@ pub trait ScopeCardAgent {
 
     /// Uses a received card as `inspect` and as the parent of `derive`, and returns the outcome
     /// of each.
-    fn use_received_card(&self, card: PermissionCard) -> Vec<String>;
+    async fn use_received_card(&self, card: PermissionCard) -> Vec<String>;
 
-    fn derive_and_install_template(
+    async fn derive_and_install_template(
         &self,
         target_agent_id: AgentId,
         source: String,
     ) -> (CardId, CardId, Vec<(String, bool)>);
 
-    fn installed_template_grants(&self) -> Vec<(CardId, Vec<CardId>, String)>;
+    async fn installed_template_grants(&self) -> Vec<(CardId, Vec<CardId>, String)>;
 
     /// Lends a scope card derived from this agent's initial card to the `SharedScopeAgent`
     /// `target`'s `hold_lent_scope`, and returns when that method returns.
@@ -600,7 +702,7 @@ pub trait ScopeCardAgent {
 #[derive(Default)]
 struct KeptCards {
     parent: Option<raw::Card>,
-    child: Option<raw::Card>,
+    child: Option<Rc<raw::Card>>,
 }
 
 fn typed_outcome<T>(result: &Result<T, PermissionError>) -> String {
@@ -621,12 +723,17 @@ type LabelledWallet = (Vec<(String, CardId, Vec<CardId>)>, Vec<String>);
 /// A card expiry as seconds and nanoseconds since the Unix epoch.
 type Expiry = (i64, u32);
 
-fn labelled_wallet() -> LabelledWallet {
-    let listed = raw::labelled_wallet()
-        .into_iter()
-        .map(|(kind, card)| (kind.to_string(), raw::id(&card), raw::parents(&card)))
-        .collect();
+async fn labelled_wallet() -> LabelledWallet {
+    let mut listed = Vec::new();
+    for (kind, card) in raw::labelled_wallet().await {
+        listed.push((
+            kind.to_string(),
+            raw::id(&card).await,
+            raw::parents(&card).await,
+        ));
+    }
     let typed_kinds = permissions::wallet()
+        .await
         .iter()
         .map(|card| {
             match card {
@@ -680,8 +787,9 @@ type HandleChecks = Vec<(String, bool)>;
 
 /// Lends `card` to the `ScopeCardAgent` `witness` on a raw awaited call.
 async fn lend_to_witness(witness: &str, card: &raw::Card) -> Result<(), RpcError> {
-    let card_id = raw::id(card);
+    let card_id = raw::id(card).await;
     scope_card_rpc(witness.to_string())
+        .await
         .invoke_and_await(
             "inspect_scope".to_string(),
             encode_parameters(vec![card_id.to_value(), card_id.to_value()]),
@@ -720,6 +828,29 @@ impl ReturnGate {
     }
 }
 
+/// Makes the card operation `decide` twice. Between the two calls it only logs
+/// `CARD_DECISION_GAP_MARKER`, so no recorded entry separates the two calls.
+async fn card_decisions_around_gap(mut decide: impl AsyncFnMut() -> String) -> Vec<String> {
+    let first = decide().await;
+    golem_rust::bindings::wasi::logging::logging::log(
+        golem_rust::bindings::wasi::logging::logging::Level::Info,
+        "",
+        CARD_DECISION_GAP_MARKER,
+    );
+    let second = decide().await;
+    vec![first, second]
+}
+
+impl ScopeCardAgentImpl {
+    fn kept_child(&self) -> Rc<raw::Card> {
+        self.kept_cards
+            .borrow()
+            .child
+            .clone()
+            .expect("no kept child card")
+    }
+}
+
 /// A recipient that no agent of the test environment matches, so installing a card restricted to
 /// it on any agent is a recipient mismatch.
 const CARD_DECISION_FOREIGN_RECIPIENT: &str = "nobody@example.com/*/*/*/*";
@@ -742,10 +873,11 @@ impl ScopeCardAgent for ScopeCardAgentImpl {
     }
 
     async fn invoke_and_await_scope(&self, target: String) -> (bool, bool, bool, CardId) {
-        let scope_card = raw::derive_scope_card();
-        let scope_card_id = raw::id(&scope_card);
-        let root_card_id = raw::id(&raw::template());
+        let scope_card = raw::derive_scope_card().await;
+        let scope_card_id = raw::id(&scope_card).await;
+        let root_card_id = raw::id(&raw::template().await).await;
         let invocation = scope_card_rpc(target)
+            .await
             .invoke_and_await(
                 "inspect_scope".to_string(),
                 encode_parameters(vec![scope_card_id.to_value(), root_card_id.to_value()]),
@@ -766,10 +898,11 @@ impl ScopeCardAgent for ScopeCardAgentImpl {
         target: String,
         release: PromiseId,
     ) -> (bool, bool, CardId) {
-        let scope_card = raw::derive_scope_card();
-        let scope_card_id = raw::id(&scope_card);
-        let root_card_id = raw::id(&raw::template());
+        let scope_card = raw::derive_scope_card().await;
+        let scope_card_id = raw::id(&scope_card).await;
+        let root_card_id = raw::id(&raw::template().await).await;
         let invocation = scope_card_rpc(target)
+            .await
             .invoke_and_await(
                 "inspect_scope_after_promise".to_string(),
                 encode_parameters(vec![
@@ -797,16 +930,17 @@ impl ScopeCardAgent for ScopeCardAgentImpl {
         target: String,
         repetitions: u32,
     ) -> bool {
-        let scope_card = derive_scope_card();
-        let mut client = ScopeCardAgentClient::upsert(target);
+        let scope_card = derive_scope_card().await;
+        let mut client = ScopeCardAgentClient::upsert(target).await;
         client.set_default_scope_card(&scope_card);
         client.inspect_repeatedly(repetitions).await
     }
 
     async fn persistent_scope_is_denied(&self, target: String) -> bool {
-        let parent = raw::template();
+        let parent = raw::template().await;
         matches!(
             scope_card_rpc(target)
+                .await
                 .invoke_and_await(
                     "inspect_scope".to_string(),
                     encode_parameters(vec![]),
@@ -817,16 +951,20 @@ impl ScopeCardAgent for ScopeCardAgentImpl {
         )
     }
 
-    fn inspect_scope(&self, scope_card_id: CardId, root_card_id: CardId) -> (bool, bool, bool) {
-        scope_card_observation(&scope_card_id, &root_card_id)
+    async fn inspect_scope(
+        &self,
+        scope_card_id: CardId,
+        root_card_id: CardId,
+    ) -> (bool, bool, bool) {
+        scope_card_observation(&scope_card_id, &root_card_id).await
     }
 
-    fn inspect_lent_scope(&self, root_card_id: CardId) -> (bool, bool, Option<CardId>) {
-        lent_scope_card_observation(&root_card_id)
+    async fn inspect_lent_scope(&self, root_card_id: CardId) -> (bool, bool, Option<CardId>) {
+        lent_scope_card_observation(&root_card_id).await
     }
 
-    fn create_release_promise(&self) -> PromiseId {
-        create_promise()
+    async fn create_release_promise(&self) -> PromiseId {
+        create_promise().await
     }
 
     async fn await_release(&self, release: PromiseId) -> bool {
@@ -840,23 +978,31 @@ impl ScopeCardAgent for ScopeCardAgentImpl {
         root_card_id: CardId,
         release: PromiseId,
     ) -> (bool, bool) {
-        let before = scope_card_observation(&scope_card_id, &root_card_id).0;
+        let before = scope_card_observation(&scope_card_id, &root_card_id)
+            .await
+            .0;
         await_promise(&release).await;
-        let after = scope_card_observation(&scope_card_id, &root_card_id).0;
+        let after = scope_card_observation(&scope_card_id, &root_card_id)
+            .await
+            .0;
         (before, after)
     }
 
-    fn derive_and_install_chain(
+    async fn derive_and_install_chain(
         &self,
         caller_agent_id: AgentId,
         target_agent_id: AgentId,
     ) -> (CardId, CardId) {
-        let parent = raw::derive_from_wallet();
-        let child = raw::derive_child(&parent);
-        let parent_id = raw::id(&parent);
-        let child_id = raw::id(&child);
-        raw::install(child, target_agent_id).expect("failed to install derived card");
-        raw::install(parent, caller_agent_id).expect("failed to install parent card");
+        let parent = raw::derive_from_wallet().await;
+        let child = raw::derive_child(&parent).await;
+        let parent_id = raw::id(&parent).await;
+        let child_id = raw::id(&child).await;
+        raw::install(child, target_agent_id)
+            .await
+            .expect("failed to install derived card");
+        raw::install(parent, caller_agent_id)
+            .await
+            .expect("failed to install parent card");
         (parent_id, child_id)
     }
 
@@ -865,16 +1011,18 @@ impl ScopeCardAgent for ScopeCardAgentImpl {
         target_agent_id: AgentId,
         release: PromiseId,
     ) -> CardId {
-        let card = raw::derive_from_wallet();
-        let id = raw::id(&card);
+        let card = raw::derive_from_wallet().await;
+        let id = raw::id(&card).await;
         await_promise(&release).await;
-        raw::install(card, target_agent_id).expect("failed to install replayed card");
+        raw::install(card, target_agent_id)
+            .await
+            .expect("failed to install replayed card");
         id
     }
 
     async fn derive_before_promise(&self, release: PromiseId) -> CardId {
-        let card = raw::derive_from_wallet();
-        let id = raw::id(&card);
+        let card = raw::derive_from_wallet().await;
+        let id = raw::id(&card).await;
         await_promise(&release).await;
         id
     }
@@ -886,23 +1034,28 @@ impl ScopeCardAgent for ScopeCardAgentImpl {
     ) -> Vec<String> {
         let grant =
             |resource: &str| PatternGrant::new("tool", owner.clone(), "*", "invoke", resource);
-        let parent = parent_card();
+        let parent = parent_card().await;
         let bounds = Bounds {
             lower_positive: vec![grant(". -p=**")],
             lower_negative: vec![grant(". -p=/private/**")],
             upper_positive: vec![grant(". -p=**")],
             upper_negative: vec![grant(". -p=/private/**")],
         };
-        let concrete_parent =
-            permissions::derive_from_wallet(&lower_positive(grant("*")), None).unwrap();
-        let explicit = concrete_parent.derive(&bounds, None).unwrap();
-        let wallet = permissions::derive_from_wallet(&bounds, None).unwrap();
-        let scope = permissions::derive_scope(&[(&parent).into()], &bounds).unwrap();
+        let concrete_parent = permissions::derive_from_wallet(&lower_positive(grant("*")), None)
+            .await
+            .unwrap();
+        let explicit = concrete_parent.derive(&bounds, None).await.unwrap();
+        let wallet = permissions::derive_from_wallet(&bounds, None)
+            .await
+            .unwrap();
+        let scope = permissions::derive_scope(&[(&parent).into()], &bounds)
+            .await
+            .unwrap();
         let mut resources = Vec::new();
         for view in [
-            explicit.inspect().unwrap(),
-            wallet.inspect().unwrap(),
-            scope.inspect().unwrap(),
+            explicit.inspect().await.unwrap(),
+            wallet.inspect().await.unwrap(),
+            scope.inspect().await.unwrap(),
         ] {
             for grants in [
                 view.lower_positive,
@@ -917,29 +1070,32 @@ impl ScopeCardAgent for ScopeCardAgentImpl {
         resources
     }
 
-    fn derive_from_wallet_denial(&self) -> Option<String> {
+    async fn derive_from_wallet_denial(&self) -> Option<String> {
         let grant = PatternGrant::new("card", "*", "*", "inspect", "*");
         permissions::derive_from_wallet(&lower_positive(grant), None)
+            .await
             .err()
             .map(|error| format!("{error:?}"))
     }
 
-    fn wallet_card_count(&self) -> u32 {
-        permissions::wallet().len() as u32
+    async fn wallet_card_count(&self) -> u32 {
+        permissions::wallet().await.len() as u32
     }
 
-    fn remember_wallet_card_counts(&self, reads: u32) -> Vec<u64> {
-        let counts = (0..reads)
-            .map(|_| permissions::wallet().len() as u64)
-            .collect::<Vec<_>>();
+    async fn remember_wallet_card_counts(&self, reads: u32) -> Vec<u64> {
+        let mut counts = Vec::new();
+        for _ in 0..reads {
+            counts.push(permissions::wallet().await.len() as u64);
+        }
         *self.wallet_observations.borrow_mut() = counts.clone();
         counts
     }
 
-    fn remember_wallet_generations(&self, reads: u32) -> Vec<u64> {
-        let generations = (0..reads)
-            .map(|_| permissions::wallet_version().generation)
-            .collect::<Vec<_>>();
+    async fn remember_wallet_generations(&self, reads: u32) -> Vec<u64> {
+        let mut generations = Vec::new();
+        for _ in 0..reads {
+            generations.push(permissions::wallet_version().await.generation);
+        }
         *self.wallet_observations.borrow_mut() = generations.clone();
         generations
     }
@@ -948,23 +1104,29 @@ impl ScopeCardAgent for ScopeCardAgentImpl {
         self.wallet_observations.borrow().clone()
     }
 
-    fn remember_card_decisions_around_gap(
+    async fn remember_card_decisions_around_gap(
         &self,
         operation: String,
         target_agent_id: AgentId,
     ) -> Vec<String> {
-        let mut decide: Box<dyn FnMut() -> String> = match operation.as_str() {
+        let outcomes = match operation.as_str() {
             "derive-scope" => {
-                let scope = raw::derive_scope_card();
-                Box::new(move || raw::outcome(&raw::derive_scope(&[&scope])))
+                let scope = raw::derive_scope_card().await;
+                card_decisions_around_gap(async || {
+                    raw::outcome(&raw::derive_scope(&[&scope]).await)
+                })
+                .await
             }
             "inspect-card" => {
-                let template = raw::template();
-                Box::new(move || raw::outcome(&raw::view(&template)))
+                let template = raw::template().await;
+                card_decisions_around_gap(async || raw::outcome(&raw::view(&template).await)).await
             }
             "derive" => {
-                let template = raw::template();
-                Box::new(move || raw::outcome(&raw::try_derive_empty_child(&template)))
+                let template = raw::template().await;
+                card_decisions_around_gap(async || {
+                    raw::outcome(&raw::try_derive_empty_child(&template).await)
+                })
+                .await
             }
             "derive-from-wallet" => {
                 let grants = ["inspect", "derive"].map(|verb| raw::PatternGrant {
@@ -974,32 +1136,32 @@ impl ScopeCardAgent for ScopeCardAgentImpl {
                     verb: verb.to_string(),
                     resource_id: "*".to_string(),
                 });
-                Box::new(move || raw::outcome(&raw::derive_from_wallet_granting(&grants)))
+                card_decisions_around_gap(async || {
+                    raw::outcome(&raw::derive_from_wallet_granting(&grants).await)
+                })
+                .await
             }
             "install-card" => {
-                let template = raw::template();
+                let template = raw::template().await;
                 let mut cards = vec![
-                    raw::derive_child_for_recipient(&template, CARD_DECISION_FOREIGN_RECIPIENT),
-                    raw::derive_child_for_recipient(&template, CARD_DECISION_FOREIGN_RECIPIENT),
+                    raw::derive_child_for_recipient(&template, CARD_DECISION_FOREIGN_RECIPIENT)
+                        .await,
+                    raw::derive_child_for_recipient(&template, CARD_DECISION_FOREIGN_RECIPIENT)
+                        .await,
                 ];
-                Box::new(move || {
+                card_decisions_around_gap(async || {
                     let card = cards.remove(0);
                     // The inspection applies a pending card event at its authority boundary,
                     // before any recorded entry of this call.
-                    raw::view(&card).expect("failed to inspect the card to install");
-                    raw::outcome(&raw::install(card, target_agent_id.clone()))
+                    raw::view(&card)
+                        .await
+                        .expect("failed to inspect the card to install");
+                    raw::outcome(&raw::install(card, target_agent_id.clone()).await)
                 })
+                .await
             }
             operation => panic!("unknown card operation {operation}"),
         };
-        let first = decide();
-        golem_rust::bindings::wasi::logging::logging::log(
-            golem_rust::bindings::wasi::logging::logging::Level::Info,
-            "",
-            CARD_DECISION_GAP_MARKER,
-        );
-        let second = decide();
-        let outcomes = vec![first, second];
         *self.card_decisions.borrow_mut() = outcomes.clone();
         outcomes
     }
@@ -1008,23 +1170,39 @@ impl ScopeCardAgent for ScopeCardAgentImpl {
         self.card_decisions.borrow().clone()
     }
 
-    fn authorize_repeatedly(&self, repetitions: u32) -> bool {
-        let parent = parent_card();
-        let grant = retained_inspect_grant(&parent);
-        (0..repetitions).all(|_| {
-            parent.inspect().is_ok()
-                && permissions::derive_from_wallet(&lower_positive(grant.clone()), None).is_ok()
-        })
+    async fn authorize_repeatedly(&self, repetitions: u32) -> bool {
+        let parent = parent_card().await;
+        let grant = retained_inspect_grant(&parent).await;
+        for _ in 0..repetitions {
+            if parent.inspect().await.is_err()
+                || permissions::derive_from_wallet(&lower_positive(grant.clone()), None)
+                    .await
+                    .is_err()
+            {
+                return false;
+            }
+        }
+        true
     }
 
-    fn inspect_repeatedly(&self, repetitions: u32) -> bool {
-        let parent = parent_card();
-        (0..repetitions).all(|_| parent.inspect().is_ok())
+    async fn inspect_repeatedly(&self, repetitions: u32) -> bool {
+        let parent = parent_card().await;
+        for _ in 0..repetitions {
+            if parent.inspect().await.is_err() {
+                return false;
+            }
+        }
+        true
     }
 
-    fn revoke_card_by_id(&self, card_id: CardId) -> u32 {
-        raw::revoke(raw::wallet_card(&card_id).expect("card to revoke is not installed"))
-            .expect("card revocation failed")
+    async fn revoke_card_by_id(&self, card_id: CardId) -> u32 {
+        raw::revoke(
+            raw::wallet_card(&card_id)
+                .await
+                .expect("card to revoke is not installed"),
+        )
+        .await
+        .expect("card revocation failed")
     }
 
     async fn revoke_card_after_promise_is_denied(
@@ -1032,16 +1210,18 @@ impl ScopeCardAgent for ScopeCardAgentImpl {
         card_id: CardId,
         release: PromiseId,
     ) -> bool {
-        let card = raw::wallet_card(&card_id).expect("card to revoke is not installed");
+        let card = raw::wallet_card(&card_id)
+            .await
+            .expect("card to revoke is not installed");
         await_promise(&release).await;
-        raw::revoke(card).is_err()
+        raw::revoke(card).await.is_err()
     }
 
-    fn has_card(&self, card_id: CardId) -> bool {
-        raw::wallet_card(&card_id).is_some()
+    async fn has_card(&self, card_id: CardId) -> bool {
+        raw::wallet_card(&card_id).await.is_some()
     }
 
-    fn derive_and_install_template(
+    async fn derive_and_install_template(
         &self,
         target_agent_id: AgentId,
         source: String,
@@ -1056,31 +1236,49 @@ impl ScopeCardAgent for ScopeCardAgentImpl {
         let bounds = [grant("?agent", "GOL905")];
         let parent = if source == "concrete" {
             let raw::types::PersistentCard::Concrete(card) = raw::derive::derive_from_wallet(
-                &[grant("*/*/*/*/*", "GOL905")],
-                &[],
-                &[],
-                &[],
+                vec![grant("*/*/*/*/*", "GOL905")],
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
                 None,
             )
+            .await
             .expect("concrete parent derivation failed") else {
                 panic!("expected concrete parent");
             };
             card
         } else {
-            raw::template()
+            raw::template().await
         };
-        let parent_id = raw::id(&parent);
+        let parent_id = raw::id(&parent).await;
         let child = if source == "wallet" {
-            raw::derive::derive_from_wallet(&bounds, &[], &[], &[], None)
+            raw::derive::derive_from_wallet(
+                bounds.to_vec(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                None,
+            )
+            .await
         } else {
-            raw::derive::derive(&parent, &bounds, &[], &[], &[], None)
+            raw::derive::derive(
+                &parent,
+                bounds.to_vec(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                None,
+            )
+            .await
         }
         .expect("template derivation failed");
         let raw::types::PersistentCard::Template(child) = child else {
             panic!("persistent slots must select a template");
         };
-        let child_id = raw::id(&child);
-        let inspected = raw::view(&child).unwrap();
+        let child_id = raw::id(&child).await;
+        let inspected = raw::view(&child).await.unwrap();
+        let child_parents = raw::parents(&child).await;
+        let template = raw::template().await;
         let mut checks = vec![
             (
                 "inspection preserves the slot before installation".to_string(),
@@ -1093,12 +1291,19 @@ impl ScopeCardAgent for ScopeCardAgentImpl {
             ),
             (
                 "the template retains its parent".to_string(),
-                raw::parents(&child) == vec![parent_id.clone()],
+                child_parents == vec![parent_id.clone()],
             ),
             (
                 "scope derivation rejects slots".to_string(),
                 matches!(
-                    raw::derive::derive_scope(&[&raw::template()], &bounds, &[], &[], &[]),
+                    raw::derive::derive_scope(
+                        vec![&template],
+                        bounds.to_vec(),
+                        Vec::new(),
+                        Vec::new(),
+                        Vec::new()
+                    )
+                    .await,
                     Err(raw::PermissionError::InvalidPattern(_))
                 ),
             ),
@@ -1107,50 +1312,65 @@ impl ScopeCardAgent for ScopeCardAgentImpl {
         checks.push((
             "an overbroad universal envelope is refused".to_string(),
             matches!(
-                raw::derive::derive(&parent, &broader, &[], &[], &[], None),
+                raw::derive::derive(
+                    &parent,
+                    broader.to_vec(),
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    None
+                )
+                .await,
                 Err(raw::PermissionError::LowerBoundTooBroad(_))
             ),
         ));
+        let template = raw::template().await;
         checks.push((
             "a template parent is checked in the caller scope".to_string(),
             matches!(
                 raw::derive::derive(
-                    &raw::template(),
-                    &[grant("?agent", "GOL905_SCOPED")],
-                    &[],
-                    &[],
-                    &[],
+                    &template,
+                    vec![grant("?agent", "GOL905_SCOPED")],
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
                     None
-                ),
+                )
+                .await,
                 Err(raw::PermissionError::LowerBoundTooBroad(_))
             ),
         ));
-        raw::install(child, target_agent_id).expect("template installation failed");
+        raw::install(child, target_agent_id)
+            .await
+            .expect("template installation failed");
         (parent_id, child_id, checks)
     }
 
-    fn installed_template_grants(&self) -> Vec<(CardId, Vec<CardId>, String)> {
-        let mut grants = raw::labelled_wallet()
-            .into_iter()
-            .filter_map(|(kind, card)| {
-                if kind != "concrete" {
-                    return None;
-                }
-                let grant = raw::view(&card)
-                    .unwrap()
-                    .lower_positive
-                    .into_iter()
-                    .find(|grant| grant.class == "env" && grant.resource_id == "GOL905")?;
-                Some((raw::id(&card), raw::parents(&card), grant.owner))
-            })
-            .collect::<Vec<_>>();
+    async fn installed_template_grants(&self) -> Vec<(CardId, Vec<CardId>, String)> {
+        let mut grants = Vec::new();
+        for (kind, card) in raw::labelled_wallet().await {
+            if kind != "concrete" {
+                continue;
+            }
+            let Some(grant) = raw::view(&card)
+                .await
+                .unwrap()
+                .lower_positive
+                .into_iter()
+                .find(|grant| grant.class == "env" && grant.resource_id == "GOL905")
+            else {
+                continue;
+            };
+            grants.push((raw::id(&card).await, raw::parents(&card).await, grant.owner));
+        }
         grants.sort_by_key(|(id, _, _)| id.uuid);
         grants
     }
 
     async fn lend_scope_to_shared(&self, target: String, witness: String, release: PromiseId) {
-        let scope_card = derive_scope_card();
+        let scope_card = derive_scope_card().await;
         SharedScopeAgentClient::upsert(target)
+            .await
             .with_scope_card(&scope_card)
             .hold_lent_scope(witness, release)
             .await
@@ -1165,14 +1385,15 @@ impl ScopeCardAgent for ScopeCardAgentImpl {
     ) -> Vec<(String, bool)> {
         let mut checks = Vec::new();
         let mut check = |name: &str, passed: bool| checks.push((name.to_string(), passed));
-        let template = parent_card();
-        let grant = retained_inspect_grant(&template);
-        let target = ScopeCardAgentClient::upsert(target_name);
+        let template = parent_card().await;
+        let grant = retained_inspect_grant(&template).await;
+        let target = ScopeCardAgentClient::upsert(target_name).await;
 
         let card = permissions::derive_from_wallet(&lower_positive(grant.clone()), None)
+            .await
             .expect("wallet derivation failed");
-        let card_id = card.id();
-        let view = card.inspect().expect("inspection failed");
+        let card_id = card.id().await;
+        let view = card.inspect().await.expect("inspection failed");
         check(
             "inspect returns the requested grants",
             view.lower_positive == vec![grant.clone()]
@@ -1182,42 +1403,49 @@ impl ScopeCardAgent for ScopeCardAgentImpl {
         );
         check(
             "a card without lifespan has no expiry",
-            card.expires_at().is_none(),
+            card.expires_at().await.is_none(),
         );
         check(
             "a wallet-derived card names its wallet parent",
-            card.parents() == vec![template.id()],
+            card.parents().await == vec![template.id().await],
         );
 
         let lifespan = Lifespan::try_from(Duration::from_secs(3600)).unwrap();
         let child = card
             .derive(&lower_positive(grant.clone()), Some(&lifespan))
+            .await
             .expect("child derivation failed");
         check(
             "a child with lifespan has an expiry",
-            child.expires_at().is_some(),
+            child.expires_at().await.is_some(),
         );
         check(
             "a child names its parent",
-            child.parents() == vec![card_id.clone()],
+            child.parents().await == vec![card_id.clone()],
         );
-        let template_child = template.derive(&lower_positive(grant.clone()), None);
-        check(
-            "the wallet's template card derives a resolved child",
-            template_child.as_ref().is_ok_and(|child| {
-                child.parents() == vec![template.id()]
+        let template_child = template.derive(&lower_positive(grant.clone()), None).await;
+        let template_child_resolved = match &template_child {
+            Ok(child) => {
+                child.parents().await == vec![template.id().await]
                     && child
                         .inspect()
+                        .await
                         .is_ok_and(|view| view.lower_positive == vec![grant.clone()])
-            }),
+            }
+            Err(_) => false,
+        };
+        check(
+            "the wallet's template card derives a resolved child",
+            template_child_resolved,
         );
 
         let scope =
             permissions::derive_scope(&[(&template).into()], &lower_positive(grant.clone()))
+                .await
                 .expect("scope derivation failed");
         let (present, inspect_matches, scope_id) = target
             .with_scope_card(&scope)
-            .inspect_lent_scope(raw::id(&raw::template()))
+            .inspect_lent_scope(raw::id(&raw::template().await).await)
             .await;
         check(
             "the callee observes the per-call scope card",
@@ -1234,17 +1462,19 @@ impl ScopeCardAgent for ScopeCardAgentImpl {
         let target_cards = target.wallet_card_count().await;
         child
             .install(&agent_holder(target_agent_id.clone()))
+            .await
             .expect("install failed");
         check(
             "the target holds the installed card",
             target.wallet_card_count().await == target_cards + 1,
         );
         card.install(&agent_holder(caller_agent_id))
+            .await
             .expect("self install failed");
-        let Some(WalletCard::Concrete(installed)) = wallet_card(&card_id) else {
+        let Some(WalletCard::Concrete(installed)) = wallet_card(&card_id).await else {
             panic!("the installed card is missing from the wallet or is not concrete");
         };
-        let revoked = installed.revoke();
+        let revoked = installed.revoke().await;
         check("revoke cuts the card and its child", revoked == Ok(2));
         check(
             "the target loses the revoked child",
@@ -1252,7 +1482,7 @@ impl ScopeCardAgent for ScopeCardAgentImpl {
         );
         check(
             "the caller loses the revoked card",
-            wallet_card(&card_id).is_none(),
+            wallet_card(&card_id).await.is_none(),
         );
 
         let broader = PatternGrant {
@@ -1262,7 +1492,7 @@ impl ScopeCardAgent for ScopeCardAgentImpl {
         check(
             "a lower bound beyond the wallet is too broad",
             matches!(
-                permissions::derive_from_wallet(&lower_positive(broader), None),
+                permissions::derive_from_wallet(&lower_positive(broader), None).await,
                 Err(PermissionError::LowerBoundTooBroad(_))
             ),
         );
@@ -1273,8 +1503,9 @@ impl ScopeCardAgent for ScopeCardAgentImpl {
             }),
             None,
         )
+        .await
         .expect("mismatched-recipient derivation failed");
-        let mismatch = mismatched.install(&agent_holder(target_agent_id));
+        let mismatch = mismatched.install(&agent_holder(target_agent_id)).await;
         check(
             "installing on a non-recipient agent is a recipient mismatch",
             matches!(mismatch, Err(PermissionError::InstallRecipientMismatch(_))),
@@ -1284,28 +1515,31 @@ impl ScopeCardAgent for ScopeCardAgentImpl {
     }
 
     async fn keep_scope_card(&self, target: String) -> bool {
-        let scope_card = derive_scope_card();
-        let root_card_id = raw::id(&raw::template());
+        let scope_card = derive_scope_card().await;
+        let root_card_id = raw::id(&raw::template().await).await;
         let target_id = ScopeCardAgentClient::upsert(target)
+            .await
             .agent_id()
             .await
             .expect("failed to get the scope-card agent ID");
         let mut client = ScopeCardInspectorClient::get_by_id(&target_id)
+            .await
             .expect("failed to bind the scope-card inspector");
         client.set_default_scope_card(&scope_card);
         let observed = client
             .inspect_lent_scope(root_card_id.clone())
             .await
             .map(|invocation| invocation.value);
-        *self.kept_scope_card.borrow_mut() = Some(KeptScopeCard {
-            raw_scope_card: raw::derive_scope_card(),
+        let kept = KeptScopeCard {
+            raw_scope_card: raw::derive_scope_card().await,
             root_card_id,
-            id: scope_card.id(),
-            parents: scope_card.parents(),
-            expires_at: scope_card.expires_at(),
+            id: scope_card.id().await,
+            parents: scope_card.parents().await,
+            expires_at: scope_card.expires_at().await,
             scope_card,
             client,
-        });
+        };
+        *self.kept_scope_card.borrow_mut() = Some(kept);
         matches!(observed, Ok((true, true, Some(_))))
     }
 
@@ -1324,18 +1558,18 @@ impl ScopeCardAgent for ScopeCardAgentImpl {
             .take()
             .expect("no scope card was kept");
         let mut checks = Vec::new();
-        checks.push(("id is unchanged".to_string(), scope_card.id() == id));
+        checks.push(("id is unchanged".to_string(), scope_card.id().await == id));
         checks.push((
             "parents are unchanged".to_string(),
-            scope_card.parents() == parents,
+            scope_card.parents().await == parents,
         ));
         checks.push((
             "expiry is unchanged".to_string(),
-            scope_card.expires_at() == expires_at,
+            scope_card.expires_at().await == expires_at,
         ));
         checks.push((
             "inspect still works".to_string(),
-            scope_card.inspect().is_ok(),
+            scope_card.inspect().await.is_ok(),
         ));
         checks.push((
             "the stale default scope card is denied".to_string(),
@@ -1354,14 +1588,16 @@ impl ScopeCardAgent for ScopeCardAgentImpl {
                 Err(GolemReflectError::Denied(_))
             ),
         ));
+        let raw_scope_card_id = raw::id(&raw_scope_card).await;
         checks.push((
             "a stale scope card on a raw synchronous call is denied".to_string(),
             matches!(
                 scope_card_rpc(target)
+                    .await
                     .invoke_and_await(
                         "inspect_scope".to_string(),
                         encode_parameters(vec![
-                            raw::id(&raw_scope_card).to_value(),
+                            raw_scope_card_id.to_value(),
                             root_card_id.to_value()
                         ]),
                         Some(&raw_scope_card),
@@ -1373,7 +1609,7 @@ impl ScopeCardAgent for ScopeCardAgentImpl {
         checks.push((
             "a stale scope card is not permitted as a scope parent".to_string(),
             matches!(
-                permissions::derive_scope(&[(&scope_card).into()], &Bounds::default()),
+                permissions::derive_scope(&[(&scope_card).into()], &Bounds::default()).await,
                 Err(PermissionError::NotPermitted(_))
             ),
         ));
@@ -1393,16 +1629,18 @@ impl ScopeCardAgent for ScopeCardAgentImpl {
         sealed: bool,
         env_owner: String,
     ) -> (Option<CardId>, Option<String>, bool, CardId) {
-        let parent = parent_card();
+        let parent = parent_card().await;
         let template_grant = parent
             .inspect()
+            .await
             .expect("failed to inspect parent card")
             .lower_positive
             .into_iter()
             .find(|grant| grant.class == "env" && grant.resource_id == LENT_ENV)
             .expect("parent card does not grant the lent environment variable");
         let slot_grant_is_invalid = matches!(
-            permissions::derive_scope(&[(&parent).into()], &lower_positive(template_grant.clone())),
+            permissions::derive_scope(&[(&parent).into()], &lower_positive(template_grant.clone()))
+                .await,
             Err(PermissionError::InvalidPattern(_))
         );
         let grant = PatternGrant {
@@ -1410,15 +1648,18 @@ impl ScopeCardAgent for ScopeCardAgentImpl {
             ..template_grant
         };
         let scope_card = permissions::derive_scope(&[(&parent).into()], &lower_positive(grant))
+            .await
             .expect("scope-card derivation failed");
-        let root_card_id = raw::id(&raw::template());
+        let root_card_id = raw::id(&raw::template().await).await;
         let (listed, value) = if sealed {
             SealedScopeAgentClient::upsert(target)
+                .await
                 .with_scope_card(&scope_card)
                 .lent_scope_observation(root_card_id.clone())
                 .await
         } else {
             ScopeCardAgentClient::upsert(target)
+                .await
                 .with_scope_card(&scope_card)
                 .lent_scope_observation(root_card_id.clone())
                 .await
@@ -1426,35 +1667,53 @@ impl ScopeCardAgent for ScopeCardAgentImpl {
         (listed, value, slot_grant_is_invalid, root_card_id)
     }
 
-    fn lent_scope_observation(&self, root_card_id: CardId) -> (Option<CardId>, Option<String>) {
-        lent_scope_observation(&root_card_id)
+    async fn lent_scope_observation(
+        &self,
+        root_card_id: CardId,
+    ) -> (Option<CardId>, Option<String>) {
+        lent_scope_observation(&root_card_id).await
     }
 
     async fn lend_scope_to_observer(&self, target: String) -> (bool, bool) {
-        let scope_card = derive_scope_card();
+        let scope_card = derive_scope_card().await;
+        let root_card_id = raw::id(&raw::template().await).await;
         SealedScopeAgentClient::upsert(target)
+            .await
             .with_scope_card(&scope_card)
-            .observe_lent_scope(raw::id(&raw::template()))
+            .observe_lent_scope(root_card_id)
             .await
     }
 
-    fn labelled_wallet(&self) -> LabelledWallet {
-        labelled_wallet()
+    async fn lend_scope_to_shared_observer(&self, target: String) -> (bool, bool) {
+        let scope_card = derive_scope_card().await;
+        let root_card_id = raw::id(&raw::template().await).await;
+        SharedScopeAgentClient::upsert(target)
+            .await
+            .with_scope_card(&scope_card)
+            .observe_lent_scope(root_card_id)
+            .await
+    }
+
+    async fn labelled_wallet(&self) -> LabelledWallet {
+        labelled_wallet().await
     }
 
     async fn lend_scope_to_wallet_lister(&self, target: String) -> LabelledWallet {
-        let scope_card = derive_scope_card();
+        let scope_card = derive_scope_card().await;
         ScopeCardAgentClient::upsert(target)
+            .await
             .with_scope_card(&scope_card)
             .labelled_wallet()
             .await
     }
 
     async fn lend_scope_around_return(&self, target: String) -> Option<CardId> {
-        let scope_card = derive_scope_card();
+        let scope_card = derive_scope_card().await;
+        let root_card_id = raw::id(&raw::template().await).await;
         ScopeCardAgentClient::upsert(target)
+            .await
             .with_scope_card(&scope_card)
-            .observe_lent_scope_around_return(raw::id(&raw::template()))
+            .observe_lent_scope_around_return(root_card_id)
             .await
     }
 
@@ -1465,12 +1724,39 @@ impl ScopeCardAgent for ScopeCardAgentImpl {
         let background_returned = returned.clone();
         spawn_local(async move {
             background_returned.opened().await;
-            let listed = lent_scope_card_observation(&background_root).2;
+            let listed = lent_scope_card_observation(&background_root).await.2;
             after_return.borrow_mut().push(listed);
         });
-        let listed = lent_scope_card_observation(&root_card_id).2;
+        let listed = lent_scope_card_observation(&root_card_id).await.2;
         returned.open();
         listed
+    }
+
+    async fn upsert_before_return(
+        &self,
+        witness: String,
+        begin: PromiseId,
+        discard: PromiseId,
+    ) -> Option<Result<(), String>> {
+        use futures_concurrency::future::Race;
+        println!("waiting to begin scoped upsert");
+        await_promise(&begin).await;
+        let upsert = async {
+            Some(
+                WasmRpc::upsert(
+                    "GolemHostApi".to_string(),
+                    encode_parameters(vec![SchemaValue::String(witness)]),
+                )
+                .await
+                .map(|_| ())
+                .map_err(|error| format!("{error:?}")),
+            )
+        };
+        let discard = async {
+            await_promise(&discard).await;
+            None
+        };
+        (upsert, discard).race().await
     }
 
     fn lent_scope_observations_after_return(&self) -> Vec<Option<CardId>> {
@@ -1482,8 +1768,9 @@ impl ScopeCardAgent for ScopeCardAgentImpl {
         target: String,
         witness: String,
     ) -> Vec<(String, bool)> {
-        let scope_card = derive_scope_card();
+        let scope_card = derive_scope_card().await;
         ScopeCardAgentClient::upsert(target)
+            .await
             .with_scope_card(&scope_card)
             .use_lent_scope_handles_around_return(witness)
             .await
@@ -1491,10 +1778,11 @@ impl ScopeCardAgent for ScopeCardAgentImpl {
 
     async fn use_lent_scope_handles_around_return(&self, witness: String) -> Vec<(String, bool)> {
         let lent = raw::labelled_wallet()
+            .await
             .into_iter()
             .find_map(|(kind, card)| (kind == "scope").then_some(card))
             .expect("the lent scope card is not listed");
-        let derived = raw::derive_scope(&[&lent]);
+        let derived = raw::derive_scope(&[&lent]).await;
         let lent_lendable = lend_to_witness(&witness, &lent).await.is_ok();
         let derived_lendable = match &derived {
             Ok(derived) => lend_to_witness(&witness, derived).await.is_ok(),
@@ -1520,13 +1808,13 @@ impl ScopeCardAgent for ScopeCardAgentImpl {
         let after_return = self.lent_handle_checks_after_return.clone();
         spawn_local(async move {
             background_returned.opened().await;
-            let own = raw::derive_scope_card();
+            let own = raw::derive_scope_card().await;
             let lent_denied = matches!(
                 lend_to_witness(&witness, &lent).await,
                 Err(RpcError::Denied(_))
             );
             let derive_refused = matches!(
-                raw::derive_scope(&[&lent]),
+                raw::derive_scope(&[&lent]).await,
                 Err(raw::PermissionError::NotPermitted(_))
             );
             let derived_denied = matches!(
@@ -1566,25 +1854,27 @@ impl ScopeCardAgent for ScopeCardAgentImpl {
         witness_release: PromiseId,
         root_expiry: Expiry,
     ) -> PromiseId {
-        let template = parent_card();
-        let grant = retained_inspect_grant(&template);
-        let expiring = permissions::wallet()
-            .into_iter()
-            .find_map(|card| match card {
-                WalletCard::Concrete(card)
-                    if card.expires_at().map(expiry) == Some(root_expiry) =>
-                {
-                    Some(card)
-                }
-                _ => None,
-            })
-            .expect("no concrete wallet card expires at the requested root expiry");
+        let template = parent_card().await;
+        let grant = retained_inspect_grant(&template).await;
+        let mut expiring = None;
+        for card in permissions::wallet().await {
+            if let WalletCard::Concrete(card) = card
+                && card.expires_at().await.map(expiry) == Some(root_expiry)
+            {
+                expiring = Some(card);
+                break;
+            }
+        }
+        let expiring =
+            expiring.expect("no concrete wallet card expires at the requested root expiry");
         let scope_card = permissions::derive_scope(
             &[(&expiring).into(), (&template).into()],
             &lower_positive(grant),
         )
+        .await
         .expect("scope-card derivation failed");
         ScopeCardAgentClient::upsert(target)
+            .await
             .with_scope_card(&scope_card)
             .hold_lent_scope_through_drain(witness, witness_release)
             .await
@@ -1595,8 +1885,8 @@ impl ScopeCardAgent for ScopeCardAgentImpl {
         witness: String,
         witness_release: PromiseId,
     ) -> PromiseId {
-        let template = raw::template();
-        let release = create_promise();
+        let template = raw::template().await;
+        let release = create_promise().await;
         let background_release = release.clone();
         let returned = ReturnGate::default();
         let background_returned = returned.clone();
@@ -1604,6 +1894,7 @@ impl ScopeCardAgent for ScopeCardAgentImpl {
             background_returned.opened().await;
             await_promise(&background_release).await;
             scope_card_rpc(witness)
+                .await
                 .invoke_and_await(
                     "await_release".to_string(),
                     encode_parameters(vec![witness_release.to_value()]),
@@ -1611,7 +1902,9 @@ impl ScopeCardAgent for ScopeCardAgentImpl {
                 )
                 .await
                 .expect("waiting for the witness release failed");
-            raw::view(&template).expect("inspecting the initial card failed");
+            raw::view(&template)
+                .await
+                .expect("inspecting the initial card failed");
         });
         returned.open();
         release
@@ -1622,125 +1915,135 @@ impl ScopeCardAgent for ScopeCardAgentImpl {
         target: String,
         parent_expiries: Vec<Expiry>,
     ) -> (Option<Expiry>, Option<Expiry>, (bool, Option<Expiry>)) {
-        let template = parent_card();
-        let grant = retained_inspect_grant(&template);
+        let template = parent_card().await;
+        let grant = retained_inspect_grant(&template).await;
         let mut concrete = permissions::wallet()
+            .await
             .into_iter()
             .filter_map(|card| match card {
                 WalletCard::Concrete(card) => Some(card),
                 _ => None,
             })
             .collect::<Vec<_>>();
-        let expiring = parent_expiries
-            .iter()
-            .map(|wanted| {
-                let position = concrete
-                    .iter()
-                    .position(|card| card.expires_at().map(expiry) == Some(*wanted))
-                    .expect("no concrete wallet card expires at a requested parent expiry");
-                concrete.swap_remove(position)
-            })
-            .collect::<Vec<_>>();
+        let mut expiring = Vec::new();
+        for wanted in &parent_expiries {
+            let mut position = None;
+            for (index, card) in concrete.iter().enumerate() {
+                if card.expires_at().await.map(expiry) == Some(*wanted) {
+                    position = Some(index);
+                    break;
+                }
+            }
+            let position =
+                position.expect("no concrete wallet card expires at a requested parent expiry");
+            expiring.push(concrete.swap_remove(position));
+        }
         let earliest = parent_expiries.iter().copied().min();
         let mut parents = expiring.iter().map(Into::into).collect::<Vec<_>>();
         parents.push((&template).into());
         let scope_card = permissions::derive_scope(&parents, &lower_positive(grant))
+            .await
             .expect("scope-card derivation failed");
         let lent = ScopeCardAgentClient::upsert(target)
+            .await
             .with_scope_card(&scope_card)
             .lent_scope_expiry()
             .await;
-        (earliest, scope_card.expires_at().map(expiry), lent)
+        (earliest, scope_card.expires_at().await.map(expiry), lent)
     }
 
-    fn lent_scope_expiry(&self) -> (bool, Option<Expiry>) {
+    async fn lent_scope_expiry(&self) -> (bool, Option<Expiry>) {
         let scope_card = permissions::wallet()
+            .await
             .into_iter()
             .find_map(|card| match card {
                 WalletCard::Scope(card) => Some(card),
                 _ => None,
             });
         match scope_card {
-            Some(scope_card) => (true, scope_card.expires_at().map(expiry)),
+            Some(scope_card) => (true, scope_card.expires_at().await.map(expiry)),
             None => (false, None),
         }
     }
 
-    fn keep_derived_cards(&self, child_lifespan: Option<String>) -> (CardId, CardId) {
-        let parent = raw::derive_from_wallet();
-        let child = raw::derive_child_with_lifespan(&parent, child_lifespan);
-        let ids = (raw::id(&parent), raw::id(&child));
+    async fn keep_derived_cards(&self, child_lifespan: Option<String>) -> (CardId, CardId) {
+        let parent = raw::derive_from_wallet().await;
+        let child = raw::derive_child_with_lifespan(&parent, child_lifespan).await;
+        let ids = (raw::id(&parent).await, raw::id(&child).await);
         *self.kept_cards.borrow_mut() = KeptCards {
             parent: Some(parent),
-            child: Some(child),
+            child: Some(Rc::new(child)),
         };
         ids
     }
 
-    fn revoke_kept_parent(&self) -> u32 {
+    async fn revoke_kept_parent(&self) -> u32 {
         let parent = self
             .kept_cards
             .borrow_mut()
             .parent
             .take()
             .expect("no kept parent card");
-        raw::revoke(parent).expect("failed to revoke the kept parent card")
+        raw::revoke(parent)
+            .await
+            .expect("failed to revoke the kept parent card")
     }
 
-    fn use_kept_child(&self) -> Vec<String> {
-        let kept = self.kept_cards.borrow();
-        let child = kept.child.as_ref().expect("no kept child card");
+    async fn use_kept_child(&self) -> Vec<String> {
+        let child = self.kept_child();
         vec![
-            raw::outcome(&raw::view(child)),
-            raw::outcome(&raw::try_derive_empty_child(child)),
+            raw::outcome(&raw::view(&child).await),
+            raw::outcome(&raw::try_derive_empty_child(&child).await),
         ]
     }
 
-    fn derive_from_kept_child(&self, lifespan: Option<String>) -> String {
-        let kept = self.kept_cards.borrow();
-        let child = kept.child.as_ref().expect("no kept child card");
-        raw::outcome(&raw::try_derive_empty_child_with_lifespan(child, lifespan))
+    async fn derive_from_kept_child(&self, lifespan: Option<String>) -> String {
+        let child = self.kept_child();
+        raw::outcome(&raw::try_derive_empty_child_with_lifespan(&child, lifespan).await)
     }
 
-    fn derive_from_wallet_card(&self, card_id: CardId) -> String {
-        let parent = raw::wallet_card(&card_id).expect("the parent card is not in the wallet");
-        raw::outcome(&raw::try_derive_empty_child(&parent))
+    async fn derive_from_wallet_card(&self, card_id: CardId) -> String {
+        let parent = raw::wallet_card(&card_id)
+            .await
+            .expect("the parent card is not in the wallet");
+        raw::outcome(&raw::try_derive_empty_child(&parent).await)
     }
 
-    fn install_kept_child(&self, target_agent_id: AgentId) -> String {
+    async fn install_kept_child(&self, target_agent_id: AgentId) -> String {
         let child = self
             .kept_cards
             .borrow_mut()
             .child
             .take()
             .expect("no kept child card");
-        raw::outcome(&raw::install(child, target_agent_id))
+        let child = Rc::into_inner(child).expect("the kept child card is still borrowed");
+        raw::outcome(&raw::install(child, target_agent_id).await)
     }
 
-    fn kept_child_id(&self) -> CardId {
-        let kept = self.kept_cards.borrow();
-        raw::id(kept.child.as_ref().expect("no kept child card"))
+    async fn kept_child_id(&self) -> CardId {
+        raw::id(&self.kept_child()).await
     }
 
     async fn send_derived_card(&self, target: String) -> Vec<String> {
-        let card = derive_persistent_card_from_wallet();
+        let card = derive_persistent_card_from_wallet().await;
         ScopeCardAgentClient::upsert(target)
+            .await
             .use_received_card(card)
             .await
     }
 
-    fn use_received_card(&self, card: PermissionCard) -> Vec<String> {
+    async fn use_received_card(&self, card: PermissionCard) -> Vec<String> {
         vec![
-            typed_outcome(&card.inspect()),
-            typed_outcome(&card.derive(&Bounds::default(), None)),
+            typed_outcome(&card.inspect().await),
+            typed_outcome(&card.derive(&Bounds::default(), None).await),
         ]
     }
 
-    fn use_moved_card(&self) -> String {
-        let card = derive_persistent_card_from_wallet();
+    async fn use_moved_card(&self) -> String {
+        let card = derive_persistent_card_from_wallet().await;
         // Decoding takes the handle out of `card`, as sending it to another agent does.
         let _decoded = PermissionCard::from_value(&card.to_value()).expect("card decodes");
-        format!("{:?}", card.id())
+        format!("{:?}", card.id().await)
     }
 }
 
@@ -1750,8 +2053,11 @@ const LENT_ENV: &str = "LENT_ENV";
 
 /// Reads the environment through the host on every call; the std
 /// environment is read once and cached by the guest.
-fn lent_scope_observation(root_card_id: &CardId) -> (Option<CardId>, Option<String>) {
-    let listed = raw::children_of(root_card_id).first().map(raw::id);
+async fn lent_scope_observation(root_card_id: &CardId) -> (Option<CardId>, Option<String>) {
+    let listed = match raw::children_of(root_card_id).await.first() {
+        Some(card) => Some(raw::id(card).await),
+        None => None,
+    };
     let value = golem_rust::wasip3::cli::environment::get_environment()
         .into_iter()
         .find(|(name, _)| name == LENT_ENV)
@@ -1768,12 +2074,15 @@ pub trait SealedScopeAgent {
     /// The id of a scope card lent by an agent whose initial card is
     /// `root_card_id`, if the wallet lists it, and the value of [`LENT_ENV`]
     /// visible to this agent.
-    fn lent_scope_observation(&self, root_card_id: CardId) -> (Option<CardId>, Option<String>);
+    async fn lent_scope_observation(
+        &self,
+        root_card_id: CardId,
+    ) -> (Option<CardId>, Option<String>);
 
     /// Whether the wallet lists a scope card lent by an agent whose initial
     /// card is `root_card_id`, and whether every such handle is refused as a
     /// `derive-scope` parent.
-    fn observe_lent_scope(&self, root_card_id: CardId) -> (bool, bool);
+    async fn observe_lent_scope(&self, root_card_id: CardId) -> (bool, bool);
 }
 
 pub struct SealedScopeAgentImpl {
@@ -1786,20 +2095,33 @@ impl SealedScopeAgent for SealedScopeAgentImpl {
         Self { _name: name }
     }
 
-    fn lent_scope_observation(&self, root_card_id: CardId) -> (Option<CardId>, Option<String>) {
-        lent_scope_observation(&root_card_id)
+    async fn lent_scope_observation(
+        &self,
+        root_card_id: CardId,
+    ) -> (Option<CardId>, Option<String>) {
+        lent_scope_observation(&root_card_id).await
     }
 
-    fn observe_lent_scope(&self, root_card_id: CardId) -> (bool, bool) {
-        let listed = raw::children_of(&root_card_id);
-        let parent_refused = listed.iter().all(|card| {
-            matches!(
-                raw::derive_scope(&[card]),
-                Err(raw::PermissionError::NotPermitted(_))
-            )
-        });
-        (!listed.is_empty(), parent_refused)
+    async fn observe_lent_scope(&self, root_card_id: CardId) -> (bool, bool) {
+        observe_lent_scope(&root_card_id).await
     }
+}
+
+/// Whether the wallet lists a scope card lent by an agent whose initial card is `root_card_id`,
+/// and whether every such handle is refused as a `derive-scope` parent.
+async fn observe_lent_scope(root_card_id: &CardId) -> (bool, bool) {
+    let listed = raw::children_of(root_card_id).await;
+    let mut parent_refused = true;
+    for card in &listed {
+        if !matches!(
+            raw::derive_scope(&[card]).await,
+            Err(raw::PermissionError::NotPermitted(_))
+        ) {
+            parent_refused = false;
+            break;
+        }
+    }
+    (!listed.is_empty(), parent_refused)
 }
 
 /// An agent with `serial = false` that keeps the handle of a scope card lent to one invocation in
@@ -1809,7 +2131,7 @@ pub trait SharedScopeAgent {
     fn new(name: String) -> Self;
 
     /// Creates the promise that `hold_lent_scope` waits for.
-    fn create_release(&self) -> PromiseId;
+    async fn create_release(&self) -> PromiseId;
 
     /// Keeps the handle of the scope card lent to this invocation in the agent value, then uses
     /// it towards the `ScopeCardAgent` `witness`: before an await, after waiting for `release`,
@@ -1819,6 +2141,11 @@ pub trait SharedScopeAgent {
 
     /// Whether the agent value holds a lent scope-card handle.
     fn holds_lent_scope(&self) -> bool;
+
+    /// Whether the wallet lists a scope card lent by an agent whose initial
+    /// card is `root_card_id`, and whether every such handle is refused as a
+    /// `derive-scope` parent.
+    async fn observe_lent_scope(&self, root_card_id: CardId) -> (bool, bool);
 
     /// Uses the kept handle towards `witness`, and as a derivation parent, from this invocation.
     /// Keeps the named checks in the agent value and returns them.
@@ -1856,7 +2183,7 @@ async fn handle_refused(witness: &str, card: &raw::Card) -> HandleChecks {
         (
             "deriving from the held card is not permitted".to_string(),
             matches!(
-                raw::derive_scope(&[card]),
+                raw::derive_scope(&[card]).await,
                 Err(raw::PermissionError::NotPermitted(_))
             ),
         ),
@@ -1874,13 +2201,14 @@ impl SharedScopeAgent for SharedScopeAgentImpl {
         }
     }
 
-    fn create_release(&self) -> PromiseId {
-        create_promise()
+    async fn create_release(&self) -> PromiseId {
+        create_promise().await
     }
 
     async fn hold_lent_scope(&self, witness: String, release: PromiseId) {
         let lent = Rc::new(
             raw::labelled_wallet()
+                .await
                 .into_iter()
                 .find_map(|(kind, card)| (kind == "scope").then_some(card))
                 .expect("the lent scope card is not listed"),
@@ -1933,6 +2261,10 @@ impl SharedScopeAgent for SharedScopeAgentImpl {
         self.held.borrow().is_some()
     }
 
+    async fn observe_lent_scope(&self, root_card_id: CardId) -> (bool, bool) {
+        observe_lent_scope(&root_card_id).await
+    }
+
     async fn use_held_scope(&self, witness: String) -> HandleChecks {
         let held = self
             .held
@@ -1957,7 +2289,7 @@ impl SharedScopeAgent for SharedScopeAgentImpl {
 pub trait EphemeralScopeCardAgent {
     fn new(name: String) -> Self;
 
-    fn revoke_card_by_id(&self, card_id: CardId) -> u32;
+    async fn revoke_card_by_id(&self, card_id: CardId) -> u32;
 }
 
 pub struct EphemeralScopeCardAgentImpl {
@@ -1970,8 +2302,13 @@ impl EphemeralScopeCardAgent for EphemeralScopeCardAgentImpl {
         Self { _name: name }
     }
 
-    fn revoke_card_by_id(&self, card_id: CardId) -> u32 {
-        raw::revoke(raw::wallet_card(&card_id).expect("card to revoke is not installed"))
-            .expect("card revocation failed")
+    async fn revoke_card_by_id(&self, card_id: CardId) -> u32 {
+        raw::revoke(
+            raw::wallet_card(&card_id)
+                .await
+                .expect("card to revoke is not installed"),
+        )
+        .await
+        .expect("card revocation failed")
     }
 }

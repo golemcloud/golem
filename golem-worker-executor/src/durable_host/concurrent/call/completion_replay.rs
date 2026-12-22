@@ -14,6 +14,12 @@
 
 use super::*;
 use golem_common::model::entity::OwnerRuntime;
+
+enum DeferredReplayResolution<Pair: HostPayloadPair, P: DropPolicy> {
+    Resolved(Box<DeferredCallReplayOutcome<Pair, P>>),
+    Cancelled(state::ParkedReplay<P>),
+}
+
 impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
     /// Replays a call: drive the cursor until the call resolves, decode its response, then close the
     /// durable scope / commit via `end_durable_function`.
@@ -40,7 +46,7 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
         let (replay, pending_call) = self.take_replay_call()?.begin_resolution();
         let (replay_state, oplog) = access.with_ctx(|ctx| {
             if let Some(hook) = ctx.replay_admission_hook() {
-                hook.before_direct_replay_wait(Pair::FQFN, self.start_idx);
+                hook.before_replay_wait(Pair::FQFN, self.start_idx);
             }
             (ctx.state.replay_state.clone(), ctx.state.oplog.clone())
         });
@@ -314,6 +320,14 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
                     let _parked_call = pending_call.park_undelivered();
                     return park_undelivered_forever().await;
                 }
+                // A replayed resource can outlive the Store's transition to live. Its
+                // incomplete drop must not wait for another invocation after publication.
+                let drop_activity = if store.with(|mut access| get_ctx(access.data_mut()).is_live())
+                {
+                    None
+                } else {
+                    drop_activity
+                };
                 if let Some(activity) = drop_activity {
                     let (rejected, primary) = store.with(|mut access| {
                         let ctx = get_ctx(access.data_mut());
@@ -642,10 +656,64 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
     }
 
     async fn replay_deferred_to<Ctx: WorkerCtx>(
-        mut self,
+        self,
         access: &mut impl DurableContext<Ctx>,
         destination: AccessResultDestination,
     ) -> Result<DeferredCallReplayOutcome<Pair, P>, WorkerExecutorError> {
+        access.with_ctx(|ctx| {
+            if let Some(hook) = ctx.replay_admission_hook() {
+                hook.before_replay_wait(Pair::FQFN, self.start_idx);
+            }
+        });
+        match self.resolve_deferred_to(access, destination).await? {
+            DeferredReplayResolution::Resolved(outcome) => Ok(*outcome),
+            DeferredReplayResolution::Cancelled(parked) => {
+                let _parked_call = parked;
+                park_undelivered_forever().await
+            }
+        }
+    }
+
+    /// Resolves an owned guest admission even after its observer disappears. A recorded
+    /// cancellation retains its parked scope until abandonment; an End keeps its delivery token.
+    pub(crate) async fn replay_access_deferred_owned<T, D, Ctx>(
+        self,
+        store: &Accessor<T, D>,
+        get_ctx: fn(&mut T) -> &mut DurableWorkerCtx<Ctx>,
+        abandoned: impl Future<Output = ()>,
+    ) -> Result<Option<DeferredCallReplayOutcome<Pair, P>>, WorkerExecutorError>
+    where
+        T: 'static,
+        D: HasData + ?Sized,
+        Ctx: WorkerCtx,
+    {
+        match self
+            .resolve_deferred_to(
+                &mut AccessorContext::new(store, get_ctx),
+                AccessResultDestination::Guest,
+            )
+            .await?
+        {
+            DeferredReplayResolution::Resolved(outcome) => match *outcome {
+                DeferredCallReplayOutcome::Incomplete(mut call) => {
+                    call.wait_recorded_retry_backoff(store, get_ctx).await?;
+                    Ok(Some(DeferredCallReplayOutcome::Incomplete(call)))
+                }
+                outcome => Ok(Some(outcome)),
+            },
+            DeferredReplayResolution::Cancelled(parked) => {
+                let _parked_call = parked;
+                abandoned.await;
+                Ok(None)
+            }
+        }
+    }
+
+    async fn resolve_deferred_to<Ctx: WorkerCtx>(
+        mut self,
+        access: &mut impl DurableContext<Ctx>,
+        destination: AccessResultDestination,
+    ) -> Result<DeferredReplayResolution<Pair, P>, WorkerExecutorError> {
         self.reproduce_refusal_for_claimed_start(access).await?;
         let function_type = self.retry.function_type().clone();
         let (replay_state, oplog, completion_marker_recorder) = access.with_ctx(|ctx| {
@@ -673,17 +741,19 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
                 // The delivery token is constructed only after the fallible decode / scope close
                 // succeeded: a token dropped on the error path would log a spurious
                 // unconsumed-token warning.
-                Ok(DeferredCallReplayOutcome::Replayed(
-                    response,
-                    CompletionDelivery::replay_delivered(
-                        disposition,
-                        self.start_idx,
-                        completion_marker_recorder,
-                        self.trap_context(),
-                        self.cleanup_sink.clone(),
-                        self.teardown_probe(),
+                Ok(DeferredReplayResolution::Resolved(Box::new(
+                    DeferredCallReplayOutcome::Replayed(
+                        response,
+                        CompletionDelivery::replay_delivered(
+                            disposition,
+                            self.start_idx,
+                            completion_marker_recorder,
+                            self.trap_context(),
+                            self.cleanup_sink.clone(),
+                            self.teardown_probe(),
+                        ),
                     ),
-                ))
+                )))
             }
             ReplayedResolution::Undelivered(UndeliveredTerminal::CompletionDiscarded {
                 end_idx,
@@ -710,10 +780,12 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
                 .await?;
                 access.finish_scope(function_type).await?;
                 // As above, the token is constructed only after the fallible operations.
-                Ok(DeferredCallReplayOutcome::Replayed(
-                    response,
-                    CompletionDelivery::replay_discarded(),
-                ))
+                Ok(DeferredReplayResolution::Resolved(Box::new(
+                    DeferredCallReplayOutcome::Replayed(
+                        response,
+                        CompletionDelivery::replay_discarded(),
+                    ),
+                )))
             }
             ReplayedResolution::Undelivered(
                 terminal @ UndeliveredTerminal::CancelledWithoutPartial { .. },
@@ -724,8 +796,9 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
                 // deferred to this handle's `Drop`. See [`Self::replay_access`] for why the
                 // scope close must not happen before the park.
                 terminal.log_parking();
-                let _parked_call = pending_call.park_undelivered();
-                park_undelivered_forever().await
+                Ok(DeferredReplayResolution::Cancelled(
+                    pending_call.park_undelivered(),
+                ))
             }
             ReplayedResolution::Incomplete => {
                 if destination == AccessResultDestination::Guest
@@ -769,9 +842,13 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
                         .complete_deferred_drained(access, response, span_finished)
                         .await
                         .map_err(|error| error.source)?;
-                    return Ok(DeferredCallReplayOutcome::Replayed(response, delivery));
+                    return Ok(DeferredReplayResolution::Resolved(Box::new(
+                        DeferredCallReplayOutcome::Replayed(response, delivery),
+                    )));
                 }
-                Ok(DeferredCallReplayOutcome::Incomplete(self))
+                Ok(DeferredReplayResolution::Resolved(Box::new(
+                    DeferredCallReplayOutcome::Incomplete(self),
+                )))
             }
         }
     }
@@ -878,24 +955,6 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
         .await
     }
 
-    /// Replays a call whose protocol requires a recorded terminal rather than live repair.
-    pub async fn replay_expecting_completion<Ctx: WorkerCtx>(
-        self,
-        ctx: &mut DurableWorkerCtx<Ctx>,
-    ) -> Result<Pair::Resp, WorkerExecutorError> {
-        match self.replay(ctx).await? {
-            CallReplayOutcome::Replayed(response) => Ok(response),
-            CallReplayOutcome::Incomplete(mut handle) => {
-                handle.abandon_for_trap();
-                Err(WorkerExecutorError::unexpected_oplog_entry(
-                    handle.start_idx,
-                    "End or Cancelled",
-                    "an incomplete non-re-executable durable call".to_string(),
-                ))
-            }
-        }
-    }
-
     /// Replays a recorded response or completes the original incomplete call with a typed
     /// failure. This grants no permission to repeat the external effect.
     pub async fn replay_or_persist_failure<Ctx: WorkerCtx>(
@@ -955,7 +1014,7 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
     /// call before it ran, so the repair completes the `Start` with the denied response and does
     /// not run the operation. A `Start` that opens a span gets the span transition that closes it
     /// as denied, as the live denial does. `None` when the `Start` records no denial.
-    async fn recorded_denied_response<Ctx: WorkerCtx>(
+    pub(super) async fn recorded_denied_response<Ctx: WorkerCtx>(
         &mut self,
         access: &mut impl DurableContext<Ctx>,
     ) -> Result<
@@ -1285,7 +1344,7 @@ pub(in crate::durable_host::concurrent) fn classify_replay_resolution(
 }
 
 /// Decodes a replayed delivery's recorded payload into the call's typed response.
-async fn decode_replayed_payload<Pair: HostPayloadPair>(
+pub(super) async fn decode_replayed_payload<Pair: HostPayloadPair>(
     oplog: &Arc<dyn Oplog>,
     start_idx: OplogIndex,
     payload: ReplayedPayload,

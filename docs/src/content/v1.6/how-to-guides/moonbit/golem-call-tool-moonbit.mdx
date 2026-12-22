@@ -9,12 +9,12 @@ tool to the MoonBit component's `dependencies.tools` and configure its runtime
 binding separately. `golem build` automatically generates the client without an
 explicit bridge selection. Add the generated module as a local dependency, then import
 `"bash-tool-guest-client/client" @bash` in the consumer's `moon.pkg`.
-Call the built-in `bash` release `0.2.1` inside an async actor method:
+Call the built-in `bash` release `0.3.3` inside an async actor method:
 
 ```moonbit
 let client = @bash.BashClient::new()
 defer client.drop()
-match client.run("printf 'hello\\n'", "", 600U) {
+match client.run("printf 'hello\\n'", "", 600U, None) {
   Ok(result) => result.stdout
   Err(_) => "bash failed"
 }

@@ -3,11 +3,15 @@ use crate::durable_host::concurrent::HistoricalReconstruction;
 use crate::durable_host::tail_work::TailActivity;
 
 impl ReplayState {
-    /// Drives ordinary replay until the post-call audit is reached. Sibling event consumption
-    /// does not own the audit receipt; a later call from this Store cannot replace a missing audit.
+    /// Drives ordinary replay until the post-call audit of the persist `Start` at `start` is
+    /// reached. Sibling event consumption does not own the audit receipt; a later call from this
+    /// Store cannot replace a missing audit. An invocation record, or a record that another open
+    /// invocation can still consume, between the persist `End` and the audit is left for its
+    /// consumer.
     pub(crate) async fn await_card_derivation(
         &self,
         card: CardId,
+        start: OplogIndex,
         parent: Option<OplogIndex>,
     ) -> Result<(), WorkerExecutorError> {
         loop {
@@ -32,7 +36,8 @@ impl ReplayState {
                             }
                             tx.check_parked_positional_read(cursor::PositionalReader::Ordinary)
                                 .await?;
-                            if tx.blocked_on_completion_delivery {
+                            if tx.blocked_on_completion_delivery || tx.audit_wait_leaves_head(start)
+                            {
                                 return Ok(false);
                             }
                             let same_store = match (parent, tx.buffered_head_owner()) {
