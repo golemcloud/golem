@@ -1,6 +1,6 @@
 import { describe, expect, it, beforeEach } from "@effect/vitest"
 import { vi } from "vitest"
-import { Deferred, Effect, Exit, Fiber, Schedule, Schema, SchemaGetter } from "effect"
+import { Deferred, Effect, Exit, Fiber, Schedule, Scheduler, Schema, SchemaGetter } from "effect"
 import { Activity, DurableDeferred, DurableQueue, Workflow } from "effect/workflow"
 import { __resetAgents } from "../src/Agent.js"
 import * as GolemWorkflow from "../src/GolemWorkflow.js"
@@ -347,6 +347,92 @@ describe("GolemWorkflow", () => {
       const third = yield* attach(3)
       yield* Fiber.interrupt(third)
       releases[2]!(busy)
+    }).pipe(Effect.provide(GolemWorkflow.layer), Effect.provide(HostLive)),
+  )
+
+  it.effect("keeps the watch of a new caller that attaches while an old watch stops", () =>
+    Effect.gen(function* () {
+      const Remote = Workflow.make("RemoteReplaced", {
+        payload: { id: Schema.String },
+        success: Schema.String,
+        idempotencyKey: ({ id }) => id,
+      })
+      GolemWorkflow.implement(Remote, () => Effect.never)
+      __setLookupAgentIdImpl(() => ({ uuid: { highBits: 0x2n, lowBits: 0x4n } }))
+      const pending: Array<(response: RpcResponse) => void> = []
+      __setRpcResponder(({ methodName }) =>
+        methodName === "run"
+          ? { tag: "ok", val: schemaValueToWit(v.string(JSON.stringify({ _tag: "Suspended" }))) }
+          : new Promise<RpcResponse>((resolve) => pending.push(resolve)),
+      )
+      const tick = (ms = 5) =>
+        Effect.promise(() => new Promise((resolve) => setTimeout(resolve, ms)))
+      const busy: RpcResponse = { tag: "ok", val: schemaValueToWit(v.enum(2)) }
+      const complete: RpcResponse = { tag: "ok", val: schemaValueToWit(v.enum(0)) }
+
+      // A scheduler that holds the old watch after each step, so that the test chooses the step
+      // after which a new caller attaches.
+      const test = yield* Effect.fiber
+      let stepping = false
+      let capture = false
+      const held: Array<() => void> = []
+      const base = new Scheduler.MixedScheduler()
+      const stepped: Scheduler.Scheduler = {
+        executionMode: "async",
+        shouldYield: (fiber) => {
+          if (stepping && fiber !== test) return (capture = true)
+          return base.shouldYield(fiber)
+        },
+        makeDispatcher: () => {
+          const dispatcher = base.makeDispatcher()
+          return {
+            scheduleTask: (task, priority) => {
+              if (!capture) return dispatcher.scheduleTask(task, priority)
+              capture = false
+              held.push(task)
+            },
+            flush: () => dispatcher.flush(),
+          }
+        },
+      }
+
+      const scenario = (steps: number) =>
+        Effect.gen(function* () {
+          const execute = Effect.forkChild(Remote.execute({ id: `a${steps}` }))
+          const first = yield* execute
+          yield* Effect.promise(() =>
+            vi.waitFor(() => expect(pending).toHaveLength(1), { interval: 1 }),
+          )
+          yield* Fiber.interrupt(first)
+          stepping = true
+          pending.shift()!(busy)
+          let taken = 0
+          for (let wait = 0; taken < steps && wait < 20; ) {
+            if (held.length === 0) {
+              yield* tick(1)
+              wait++
+              continue
+            }
+            held.shift()!()
+            taken++
+          }
+          stepping = false
+          const second = yield* execute
+          yield* tick()
+          held.splice(0).forEach((task) => task())
+          yield* tick()
+          const third = yield* execute
+          yield* tick()
+          // The second and the third caller wait through one watch: at most one call is open.
+          expect(pending.length, `after ${steps} steps`).toBeLessThanOrEqual(1)
+          yield* Fiber.interruptAll([second, third])
+          pending.splice(0).forEach((release) => release(complete))
+          yield* tick()
+          // The old watch ended before the chosen step, so every step was tried.
+          return taken < steps
+        }).pipe(Effect.provideService(Scheduler.Scheduler, stepped))
+
+      for (let steps = 0; !(yield* scenario(steps)); steps++);
     }).pipe(Effect.provide(GolemWorkflow.layer), Effect.provide(HostLive)),
   )
 })
