@@ -590,7 +590,7 @@ async fn the_scheduled_resume_of_a_revert_retries_a_failed_start(
     Ok(())
 }
 
-/// Holds every claim of a due action until `release_claims`, so no scheduled action is
+/// Claims no due action until `release_claims`, so no scheduled action is
 /// delivered before it, and signals each ack of a `StartPendingWork` action, which the scheduler
 /// writes once it has delivered the action.
 #[derive(Debug)]
@@ -624,11 +624,11 @@ impl SchedulerStorageDecorator for StartPendingWorkGate {
         limit: u32,
         lease_ttl: std::time::Duration,
     ) -> Result<Vec<ClaimedScheduledAction>, SchedulerStorageError> {
-        let mut released = self.claims_released.subscribe();
-        released
-            .wait_for(|released| *released)
-            .await
-            .expect("the gate outlives the scheduler");
+        // A closed gate claims nothing instead of waiting, so a tick still ends and the scheduler
+        // can stop when the test fails before it releases the claims.
+        if !*self.claims_released.borrow() {
+            return Ok(Vec::new());
+        }
         inner.claim_due(now, assignment, limit, lease_ttl).await
     }
 
