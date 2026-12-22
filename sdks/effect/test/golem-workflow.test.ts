@@ -129,6 +129,32 @@ describe("GolemWorkflow runner", () => {
     expect(steps).toEqual(["reserve", "release"])
   })
 
+  it("starts no new activity after an interrupt that arrives during an activity", async () => {
+    const steps: Array<string> = []
+    const Interrupted = Workflow.make("InterruptedDuringActivity", {
+      payload: { id: Schema.String },
+      idempotencyKey: ({ id }) => id,
+    })
+    GolemWorkflow.implement(Interrupted, () =>
+      Effect.gen(function* () {
+        yield* Activity.make({
+          name: "reserve",
+          execute: Effect.sync(() => {
+            steps.push("reserve")
+            interrupted = true
+          }),
+        }).pipe(Interrupted.withCompensation(() => Effect.sync(() => void steps.push("release"))))
+        yield* Activity.make({
+          name: "charge",
+          execute: Effect.sync(() => void steps.push("charge")),
+        })
+      }),
+    )
+    await start("InterruptedDuringActivity")
+    expect(await run()).toMatchObject({ _tag: "Complete", exit: { _tag: "Failure" } })
+    expect(steps).toEqual(["reserve", "release"])
+  })
+
   it.each([
     ["safe", []],
     ["unsafe", ["release"]],

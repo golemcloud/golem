@@ -756,6 +756,26 @@ const InterruptUnsafeWorkflow = Workflow.make("ConfInterruptUnsafe", {
 
 GolemWorkflow.implement(InterruptUnsafeWorkflow, () => DurableDeferred.await(InterruptGate))
 
+const InterruptActivityWorkflow = Workflow.make("ConfInterruptActivity", {
+  payload: { id: Schema.String, fails: Schema.Boolean },
+  idempotencyKey: ({ id }) => id,
+}).annotate(Workflow.SuspendOnFailure, true)
+
+GolemWorkflow.implement(InterruptActivityWorkflow, ({ id, fails }) =>
+  Effect.gen(function* () {
+    yield* Activity.make({
+      name: "first",
+      execute: flagsOf(id)
+        .set("first", true)
+        .pipe(
+          Effect.andThen(Effect.orDie(waitFlag(id, "release"))),
+          Effect.andThen(fails ? Effect.die("boom") : Effect.void),
+        ),
+    })
+    yield* Activity.make({ name: "second", execute: flagsOf(id).set("second", true) })
+  }),
+)
+
 const InterruptCompletingWorkflow = Workflow.make("ConfInterruptCompleting", {
   payload: { id: Schema.String },
   success: Schema.String,
@@ -1738,6 +1758,29 @@ const scenarios = {
       })
       yield* expectInterrupted(yield* pollUntil(InterruptUnsafeWorkflow, executionId, "Complete"))
     }),
+
+  // Golem: an interrupt that arrives while an activity runs starts no other activity, also when
+  // the activity then fails and `SuspendOnFailure` suspends the run.
+  "interrupt-during-activity": (id: string) =>
+    Effect.forEach(
+      [false, true],
+      (fails) =>
+        Effect.gen(function* () {
+          const scope = `${id}-${fails}`
+          const executionId = yield* InterruptActivityWorkflow.execute(
+            { id: scope, fails },
+            { discard: true },
+          )
+          yield* waitFlag(scope, "first")
+          yield* InterruptActivityWorkflow.interrupt(executionId)
+          yield* flagsOf(scope).set("release", true)
+          yield* expectInterrupted(
+            yield* pollUntil(InterruptActivityWorkflow, executionId, "Complete"),
+          )
+          yield* expectEqual(yield* flagsOf(scope).get("second"), null, `second, fails=${fails}`)
+        }),
+      { discard: true },
+    ),
 
   // Golem: `interrupt` lets a run that completes without suspending keep its result, and
   // `interruptUnsafe` does not, as in Effect 4.2.1's in-memory engine.

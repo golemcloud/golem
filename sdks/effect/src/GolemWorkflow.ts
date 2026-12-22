@@ -176,6 +176,7 @@ const makeSpecs = (tag: string) => ({
         input: { name: Schema.String, exit: Schema.String },
         success: Schema.Void,
       }),
+      // Marks the execution started, and returns whether an interrupt is pending.
       begin: method({ input: {}, success: Schema.Boolean }),
       interrupt: method({ input: {}, success: Schema.Void }),
       interruptUnsafe: method({ input: {}, success: Schema.Void }),
@@ -331,9 +332,20 @@ const makeEngine = (
           const cached = runner.activities.get(key)
           if (cached) return cached
           const instance = yield* WorkflowEngine.WorkflowInstance
-          // With an interrupt pending, the body runs only to rebuild its compensations. The
-          // compensations themselves run with `interrupted` set.
-          if (runner.interruptRequested && !instance.interrupted) return new Workflow.Suspended({})
+          // As in Effect's engines, no new activity starts while an interrupt is pending: the body
+          // runs only to rebuild its compensations, which themselves run with `interrupted` set.
+          // The interrupt may have arrived during this run, so ask the control agent.
+          if (!instance.interrupted) {
+            if (!runner.interruptRequested) {
+              const interrupted = yield* run(
+                Effect.flatMap(controlOf(instance.workflow._tag, instance.executionId), (control) =>
+                  control.begin({}),
+                ),
+              )
+              if (interrupted) runner.interruptRequested = true
+            }
+            if (runner.interruptRequested) return new Workflow.Suspended({})
+          }
           const activityInstance = WorkflowEngine.WorkflowInstance.initial(
             instance.workflow,
             instance.executionId,
@@ -737,26 +749,23 @@ export const implement = <
               ),
         )
       // As in Effect's engines, an interrupt of an execution that was never started, or that
-      // completed, does nothing. A suspended execution runs again, so that it can record the
-      // interrupt.
+      // completed, does nothing. Golem runs `resume` after the runner's current invocation, so a
+      // run that suspends without learning of the interrupt runs again and records it.
       const interrupt = () =>
         Effect.suspend(() => {
           if (!state.started || state.interrupted) return Effect.void
-          const suspended =
-            state.result !== undefined && JSON.parse(state.result)._tag === "Suspended"
-          if (state.result !== undefined && !suspended) return Effect.void
+          if (state.result !== undefined && JSON.parse(state.result)._tag === "Complete")
+            return Effect.void
           state.interrupted = true
           const waiters = Array.from(state.waiters.values(), (set) => Array.from(set)).flat()
           state.waiters.clear()
           return complete(waiters, InterruptSignal).pipe(
             Effect.andThen(
-              suspended
-                ? Effect.scoped(
-                    Effect.flatMap(runnerOf(workflow._tag, state.executionId), (r) =>
-                      r.resume.trigger({}),
-                    ),
-                  ).pipe(Effect.orDie)
-                : Effect.void,
+              Effect.scoped(
+                Effect.flatMap(runnerOf(workflow._tag, state.executionId), (r) =>
+                  r.resume.trigger({}),
+                ),
+              ).pipe(Effect.orDie),
             ),
           )
         })
