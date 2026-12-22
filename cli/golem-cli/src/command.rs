@@ -2976,10 +2976,10 @@ pub mod invocation {
         /// Show the call tree below an invocation
         ///
         /// Follows the calls that the invocation made, and the calls that those made, through
-        /// the oplogs of the agents. Each agent needs `oplog : read`; an agent without it shows
-        /// as opaque. A tool that agent code calls shows as a node of the agent that hosts it.
-        /// With `--from-root`, the trace first follows the parent of each invocation up to the
-        /// root of the tree, and shows the whole tree from there.
+        /// the oplogs of the actors. Each actor needs `oplog : read`; an actor without it shows
+        /// as opaque. A function that actor code calls shows as a node of the actor that hosts
+        /// it. With `--from-root`, the trace first follows the parent of each invocation up to
+        /// the root of the tree, and shows the whole tree from there.
         #[command(after_help = crate::command_examples::INVOCATION_TRACE)]
         Trace {
             /// Invocation ID, `<agent ID>.<UUID>`.
@@ -2987,7 +2987,8 @@ pub mod invocation {
             /// `--environment`.
             invocation_id: String,
             /// The largest number of nodes in the tree, at most 1000. With `--from-root`, an
-            /// awaited tool that holds a call on the path to the traced invocation does not count
+            /// awaited function that holds a call on the path to the traced invocation does not
+            /// count
             #[arg(long, default_value_t = 100, value_parser = clap::value_parser!(u32).range(1..=1000))]
             max_nodes: u32,
             /// Start the tree at the root above the invocation: the invocation that no other
