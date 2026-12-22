@@ -535,6 +535,8 @@ where
         };
         first = baseline.oplog_idx.next();
     }
+    // The chunks leave the deadlines of their schedules unordered; one sort covers all of them.
+    baseline.pending_invocations.order_deadlines();
     Ok(Some(baseline))
 }
 
@@ -624,6 +626,8 @@ where
         )?;
         first = baseline.oplog_idx.next();
     }
+    // The chunks leave the deadlines of their schedules unordered; one sort covers all of them.
+    baseline.pending_invocations.order_deadlines();
     Ok(Some(baseline))
 }
 

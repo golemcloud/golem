@@ -182,15 +182,22 @@ pub fn update_status_with_new_entries(
     // TODO: changing the retry policy will cause inconsistencies when reading existing oplogs.
     default_retry_policy: &RetryConfig,
 ) -> Result<Option<AgentStatusRecord>, String> {
-    update_status_with_new_entries_internal(
+    let mut status = update_status_with_new_entries_internal(
         agent_mode,
         last_known,
         new_entries,
         default_retry_policy,
         true,
-    )
+    )?;
+    if let Some(status) = &mut status {
+        status.pending_invocations.order_deadlines();
+    }
+    Ok(status)
 }
 
+/// Folds like [`update_status_with_new_entries`], but leaves the deadlines of the pending
+/// invocations as the fold's batch left them, so that a fold of many chunks in turn orders them
+/// once, after its last chunk.
 fn update_status_with_new_entries_internal(
     agent_mode: AgentMode,
     mut last_known: AgentStatusRecord,

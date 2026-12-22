@@ -1393,10 +1393,68 @@ pub struct PendingInvocations {
 struct PendingSummary {
     /// Entries without a deadline, not counting manual updates.
     unscheduled: usize,
-    /// The deadlines of the scheduled entries, not counting manual updates, in ascending order.
-    deadlines: Vec<Timestamp>,
+    /// The deadlines of the scheduled entries, not counting manual updates.
+    deadlines: Deadlines,
     /// Entries whose call tree lists an invocation of their own agent.
     listing_own_agent: usize,
+}
+
+/// The deadlines of the scheduled entries. They are in ascending order, except after a
+/// [`PendingBatch`] that added some, until [`PendingInvocations::order_deadlines`].
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Deadlines {
+    values: Vec<Timestamp>,
+    unordered: bool,
+}
+
+impl Deadlines {
+    fn insert(&mut self, deadline: Timestamp) {
+        if self.unordered {
+            self.values.push(deadline);
+        } else {
+            let at = self.values.partition_point(|other| *other <= deadline);
+            self.values.insert(at, deadline);
+        }
+    }
+
+    fn push_unordered(&mut self, deadline: Timestamp) {
+        self.unordered |= self.values.last().is_some_and(|last| *last > deadline);
+        self.values.push(deadline);
+    }
+
+    fn remove(&mut self, deadline: Timestamp) {
+        if self.unordered {
+            let at = self.values.iter().position(|other| *other == deadline);
+            debug_assert!(at.is_some(), "removed a deadline the summary does not hold");
+            if let Some(at) = at {
+                self.values.swap_remove(at);
+            }
+        } else {
+            let at = self.values.partition_point(|other| *other < deadline);
+            debug_assert_eq!(self.values.get(at), Some(&deadline));
+            self.values.remove(at);
+        }
+    }
+
+    /// Sorts the deadlines when a batch left them unordered. The stable sort finds the runs that
+    /// are already in order, such as the deadlines before the batch, and merges them.
+    fn order(&mut self) {
+        if std::mem::take(&mut self.unordered) {
+            self.values.sort();
+        }
+    }
+
+    /// How many deadlines are at or before `now`.
+    fn due(&self, now: Timestamp) -> usize {
+        if self.unordered {
+            self.values
+                .iter()
+                .filter(|deadline| **deadline <= now)
+                .count()
+        } else {
+            self.values.partition_point(|deadline| *deadline <= now)
+        }
+    }
 }
 
 impl PendingSummary {
@@ -1405,48 +1463,41 @@ impl PendingSummary {
     fn of(list: &[PendingInvocationRef]) -> Self {
         let mut summary = Self::default();
         for pending in list {
-            if !pending.is_manual_update() {
-                match pending.not_before {
-                    None => summary.unscheduled += 1,
-                    Some(deadline) => summary.deadlines.push(deadline),
-                }
-            }
-            if !pending.ancestors_here.is_empty() {
-                summary.listing_own_agent += 1;
+            if let Some(deadline) = summary.count(pending, true) {
+                summary.deadlines.push_unordered(deadline);
             }
         }
-        summary.deadlines.sort_unstable();
+        summary.deadlines.order();
         summary
     }
 
-    fn add(&mut self, pending: &PendingInvocationRef) {
-        if !pending.is_manual_update() {
-            match pending.not_before {
-                None => self.unscheduled += 1,
-                Some(deadline) => {
-                    let at = self.deadlines.partition_point(|other| *other <= deadline);
-                    self.deadlines.insert(at, deadline);
-                }
-            }
-        }
+    /// Counts `pending` into the totals, or out of them when `counted` is false, and gives its
+    /// deadline, which the caller adds to or removes from the deadlines.
+    fn count(&mut self, pending: &PendingInvocationRef, counted: bool) -> Option<Timestamp> {
+        let change = |total: &mut usize| {
+            if counted { *total += 1 } else { *total -= 1 }
+        };
         if !pending.ancestors_here.is_empty() {
-            self.listing_own_agent += 1;
+            change(&mut self.listing_own_agent);
+        }
+        if pending.is_manual_update() {
+            return None;
+        }
+        if pending.not_before.is_none() {
+            change(&mut self.unscheduled);
+        }
+        pending.not_before
+    }
+
+    fn add(&mut self, pending: &PendingInvocationRef) {
+        if let Some(deadline) = self.count(pending, true) {
+            self.deadlines.insert(deadline);
         }
     }
 
     fn remove(&mut self, pending: &PendingInvocationRef) {
-        if !pending.is_manual_update() {
-            match pending.not_before {
-                None => self.unscheduled -= 1,
-                Some(deadline) => {
-                    let at = self.deadlines.partition_point(|other| *other < deadline);
-                    debug_assert_eq!(self.deadlines.get(at), Some(&deadline));
-                    self.deadlines.remove(at);
-                }
-            }
-        }
-        if !pending.ancestors_here.is_empty() {
-            self.listing_own_agent -= 1;
+        if let Some(deadline) = self.count(pending, false) {
+            self.deadlines.remove(deadline);
         }
     }
 }
@@ -1479,12 +1530,19 @@ impl PendingInvocations {
         self.summary = PendingSummary::default();
     }
 
-    /// Applies `change` to the plain list, then builds the summary again with one sort of the
-    /// deadlines. For a change that pushes many scheduled entries, such as a fold of an oplog
-    /// region: each [`Self::push`] inserts its deadline in order and shifts the later ones.
-    pub fn rebuild(&mut self, change: impl FnOnce(&mut Vec<PendingInvocationRef>)) {
-        change(&mut self.list);
-        self.summary = PendingSummary::of(&self.list);
+    /// Applies `change` through a [`PendingBatch`], which appends the deadlines of the entries it
+    /// pushes without an ordered insertion. For a change that pushes many scheduled entries,
+    /// such as a fold of an oplog region: each [`Self::push`] inserts its deadline in order and
+    /// shifts the later ones. The deadlines stay unordered until [`Self::order_deadlines`], so a
+    /// reconstruction that folds many regions in turn sorts them once, after the last region.
+    pub fn batch(&mut self, change: impl FnOnce(&mut PendingBatch<'_>)) {
+        change(&mut PendingBatch { pending: self });
+    }
+
+    /// Puts the deadlines in order after a [`Self::batch`]. Every answer is correct without it,
+    /// but [`Self::due_count_reaches`] scans unordered deadlines.
+    pub fn order_deadlines(&mut self) {
+        self.summary.deadlines.order();
     }
 
     /// The pending invocation `key`.
@@ -1501,14 +1559,33 @@ impl PendingInvocations {
             deadlines,
             ..
         } = &self.summary;
-        *unscheduled >= bound
-            || *unscheduled + deadlines.partition_point(|deadline| *deadline <= now) >= bound
+        *unscheduled >= bound || *unscheduled + deadlines.due(now) >= bound
     }
 
     /// Whether an entry's call tree lists an invocation of its own agent. Only such an entry can
     /// wait for its own call tree.
     pub fn any_lists_own_agent(&self) -> bool {
         self.summary.listing_own_agent > 0
+    }
+}
+
+/// A change of [`PendingInvocations`] that appends the deadlines of the entries it pushes
+/// without an ordered insertion. It keeps the counts of the summary up to date.
+pub struct PendingBatch<'a> {
+    pending: &'a mut PendingInvocations,
+}
+
+impl PendingBatch<'_> {
+    pub fn push(&mut self, pending: PendingInvocationRef) {
+        let PendingInvocations { list, summary } = &mut *self.pending;
+        if let Some(deadline) = summary.count(&pending, true) {
+            summary.deadlines.push_unordered(deadline);
+        }
+        list.push(pending);
+    }
+
+    pub fn retain(&mut self, keep: impl FnMut(&PendingInvocationRef) -> bool) {
+        self.pending.retain(keep)
     }
 }
 
@@ -2072,21 +2149,42 @@ mod pending_invocations_tests {
         Remove(usize),
         RetainScheduledAfter(u64),
         Clear,
+        /// Pushes and retains through one [`PendingInvocations::batch`].
+        Batch(Vec<Change>),
+        Order,
+    }
+
+    fn push() -> impl Strategy<Value = Change> {
+        (proptest::option::of(0..8u64), any::<bool>(), any::<bool>()).prop_map(
+            |(not_before, manual_update, lists_own_agent)| Change::Push {
+                not_before,
+                manual_update,
+                lists_own_agent,
+            },
+        )
     }
 
     fn change() -> impl Strategy<Value = Change> {
         prop_oneof![
-            6 => (proptest::option::of(0..8u64), any::<bool>(), any::<bool>()).prop_map(
-                |(not_before, manual_update, lists_own_agent)| Change::Push {
-                    not_before,
-                    manual_update,
-                    lists_own_agent,
-                }
-            ),
+            6 => push(),
             2 => any::<usize>().prop_map(Change::Remove),
             1 => (0..8u64).prop_map(Change::RetainScheduledAfter),
             1 => Just(Change::Clear),
+            2 => proptest::collection::vec(
+                prop_oneof![4 => push(), 1 => (0..8u64).prop_map(Change::RetainScheduledAfter)],
+                0..12,
+            )
+            .prop_map(Change::Batch),
+            1 => Just(Change::Order),
         ]
+    }
+
+    fn scheduled_after(deadline: u64) -> impl Fn(&PendingInvocationRef) -> bool {
+        move |entry| {
+            entry
+                .not_before
+                .is_none_or(|at| at > Timestamp::from(deadline))
+        }
     }
 
     fn entry(
@@ -2116,27 +2214,50 @@ mod pending_invocations_tests {
     }
 
     proptest! {
-        /// The summary answers every question as a scan of the list does, after every change.
+        /// The summary answers every question as a scan of the list does, after every change,
+        /// with its deadlines in order or left unordered by a batch.
         /// Equal deadlines and a deadline at exactly `now` are frequent, so an off-by-one at the
         /// deadline or a removal of the wrong deadline shows.
         #[test]
         fn the_summary_agrees_with_a_scan_of_the_list(changes in proptest::collection::vec(change(), 0..64)) {
             let mut pending = PendingInvocations::default();
-            for (index, change) in (2..).zip(changes) {
+            let mut indexes = 2..;
+            for change in changes {
                 match change {
-                    Change::Push { not_before, manual_update, lists_own_agent } => {
-                        pending.push(entry(index, not_before, manual_update, lists_own_agent))
-                    }
+                    Change::Push { not_before, manual_update, lists_own_agent } => pending.push(
+                        entry(indexes.next().unwrap(), not_before, manual_update, lists_own_agent),
+                    ),
                     Change::Remove(at) if !pending.is_empty() => {
                         pending.remove(at % pending.len());
                     }
                     Change::Remove(_) => {}
-                    Change::RetainScheduledAfter(deadline) => pending.retain(|entry| {
-                        entry.not_before.is_none_or(|at| at > Timestamp::from(deadline))
-                    }),
+                    Change::RetainScheduledAfter(deadline) => {
+                        pending.retain(scheduled_after(deadline))
+                    }
                     Change::Clear => pending.clear(),
+                    Change::Batch(changes) => pending.batch(|batch| {
+                        for change in changes {
+                            match change {
+                                Change::Push { not_before, manual_update, lists_own_agent } => {
+                                    batch.push(entry(
+                                        indexes.next().unwrap(),
+                                        not_before,
+                                        manual_update,
+                                        lists_own_agent,
+                                    ))
+                                }
+                                Change::RetainScheduledAfter(deadline) => {
+                                    batch.retain(scheduled_after(deadline))
+                                }
+                                _ => unreachable!("a batch only pushes and retains"),
+                            }
+                        }
+                    }),
+                    Change::Order => pending.order_deadlines(),
                 }
-                prop_assert_eq!(&pending.summary, &PendingSummary::of(&pending));
+                let mut ordered = pending.clone();
+                ordered.order_deadlines();
+                prop_assert_eq!(&ordered.summary, &PendingSummary::of(&pending));
                 for now in 0..9u64 {
                     let now = Timestamp::from(now);
                     let due = pending

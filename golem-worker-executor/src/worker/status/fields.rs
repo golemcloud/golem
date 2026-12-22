@@ -1,6 +1,7 @@
 use super::*;
 use golem_common::base_model::oplog::QueuedCardEventTransfer;
 use golem_common::model::InvocationRequestOperation;
+use golem_common::model::agent::PendingBatch;
 use golem_common::model::agent::RpcWaiter;
 use golem_common::model::agent::{
     FinishedTarget, FinishedTargetRecord, FinishedTargets, PromiseRecord, PromiseState,
@@ -53,8 +54,9 @@ pub(super) fn calculate_pending_invocations(
     entries: &BTreeMap<OplogIndex, OplogEntry>,
 ) -> PendingInvocations {
     // A fold of a long region, such as a status computed from the whole oplog, can push a
-    // backlog of schedules in descending order of their deadlines. One sort of the deadlines at
-    // the end costs less than an ordered insertion for each.
+    // backlog of schedules in descending order of their deadlines. A batch appends them, and the
+    // caller orders the deadlines once after its last region, which costs less than an ordered
+    // insertion for each.
     let mut schedules = entries.values().filter(|entry| {
         matches!(
             entry,
@@ -66,7 +68,7 @@ pub(super) fn calculate_pending_invocations(
     });
     let mut result = initial;
     if schedules.nth(1).is_some() {
-        result.rebuild(|list| fold_pending_invocations(list, agent_id, steps, entries));
+        result.batch(|batch| fold_pending_invocations(batch, agent_id, steps, entries));
     } else {
         fold_pending_invocations(&mut result, agent_id, steps, entries);
     }
@@ -79,13 +81,13 @@ trait PendingList {
     fn retain(&mut self, keep: impl FnMut(&PendingInvocationRef) -> bool);
 }
 
-impl PendingList for Vec<PendingInvocationRef> {
+impl PendingList for PendingBatch<'_> {
     fn push(&mut self, pending: PendingInvocationRef) {
-        Vec::push(self, pending)
+        PendingBatch::push(self, pending)
     }
 
     fn retain(&mut self, keep: impl FnMut(&PendingInvocationRef) -> bool) {
-        Vec::retain(self, keep)
+        PendingBatch::retain(self, keep)
     }
 }
 

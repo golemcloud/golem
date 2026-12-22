@@ -1713,7 +1713,8 @@ fn the_never_live_mark_survives_folds_and_reports_sandboxed_over_the_folded_stat
 }
 
 /// A status computed from a region with a backlog of schedules, in descending order of their
-/// deadlines, counts the due invocations as one that folds the same entries one at a time.
+/// deadlines, counts the due invocations as one that folds the same entries one at a time or in
+/// small chunks.
 #[test]
 fn a_region_of_schedules_in_descending_order_counts_the_due_invocations() {
     let retry = RetryConfig::default();
@@ -1745,20 +1746,33 @@ fn a_region_of_schedules_in_descending_order_counts_the_due_invocations() {
         &retry,
     )
     .unwrap();
-    let one_by_one = entries
-        .into_iter()
-        .fold(AgentStatusRecord::default(), |status, entry| {
-            update_status_with_new_entries(
-                AgentMode::Durable,
-                status,
-                BTreeMap::from([entry]),
-                &retry,
-            )
-            .unwrap()
-        });
+    // Chunks fold the way a reconstruction reads the oplog: each chunk with two schedules
+    // appends their deadlines unordered, and only the reconstruction orders them, after its
+    // last chunk. The status answers the same before and after that.
+    let in_chunks = |size: usize| {
+        let entries = entries.clone().into_iter().collect::<Vec<_>>();
+        entries
+            .chunks(size)
+            .fold(AgentStatusRecord::default(), |status, chunk| {
+                super::update_status_with_new_entries_internal(
+                    AgentMode::Durable,
+                    status,
+                    chunk.iter().cloned().collect(),
+                    &retry,
+                    true,
+                )
+                .unwrap()
+                .unwrap()
+            })
+    };
+    let mut folds = (1..=4).map(in_chunks).collect::<Vec<_>>();
+    folds.extend(folds.clone().into_iter().map(|mut status| {
+        status.pending_invocations.order_deadlines();
+        status
+    }));
 
     for (now, due) in [(50, 1), (100, 2), (550, 6), (999, 10), (1_000, 11)] {
-        for status in [&at_once, &one_by_one] {
+        for status in std::iter::once(&at_once).chain(&folds) {
             let pending = &status.pending_invocations;
             assert!(
                 pending.due_count_reaches(due, Timestamp::from(now)),
