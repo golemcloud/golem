@@ -833,7 +833,7 @@ class ResolvedAgentImpl {
       let state: unknown = omitted
         ? await validateSnapshotState(
             this.reg.multipartSnapshotSchema,
-            copySnapshotState(saved.state, true),
+            copySnapshotState(saved.state, 'input'),
           )
         : undefined;
       if (omitted) {
@@ -843,7 +843,7 @@ class ResolvedAgentImpl {
         } catch {
           throw 'snapshot state does not match its declared schema: the schema output cannot be compared after omitting undefined fields; leave undefined keys out of the saved input or return plain schema output';
         }
-        state = copySnapshotState(state, true, 'schema output');
+        state = copySnapshotState(state, 'output', 'schema output');
       }
       let restored: unknown = await validateSnapshotState(
         this.reg.multipartSnapshotSchema,
@@ -856,7 +856,7 @@ class ResolvedAgentImpl {
         } catch {
           throw 'snapshot state does not match its declared schema: the schema output cannot be compared after omitting undefined fields; leave undefined keys out of the saved input or return plain schema output';
         }
-        restored = copySnapshotState(restored, true, 'schema output');
+        restored = copySnapshotState(restored, 'output', 'schema output');
         if (!deepEqual(state, restored)) {
           throw 'snapshot state does not match its declared schema: the restored state differs';
         }

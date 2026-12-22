@@ -52,33 +52,45 @@ export function encodeSnapshotState(
 /** Copy acyclic encoder-checked input, keeping aliases and undefined keys for validation. */
 export function copySnapshotState(
   value: unknown,
-  rejectUncopied = false,
+  validation?: 'input' | 'output',
   path = 'state',
   copies = new WeakMap<object, unknown>(),
 ): unknown {
   if (value === null || typeof value !== 'object') return value;
   const existing = copies.get(value);
   if (existing !== undefined) return existing;
-  if (rejectUncopied) {
+  if (validation) {
+    if (validation === 'output' && !Object.isExtensible(value)) {
+      throw `Snapshot ${path} is non-extensible; return extensible schema output for omission validation.`;
+    }
+    const frozen = Object.isFrozen(value);
+    const sealed = Object.isSealed(value);
     for (const key of Reflect.ownKeys(value)) {
-      if (Array.isArray(value) && key === 'length') continue;
+      const arrayLength = Array.isArray(value) && key === 'length';
       if (
-        typeof key === 'symbol' ||
-        !Object.prototype.propertyIsEnumerable.call(value, key) ||
-        (Array.isArray(value) && (!arrayIndex.test(key) || Number(key) >= value.length))
+        !arrayLength &&
+        (typeof key === 'symbol' ||
+          !Object.prototype.propertyIsEnumerable.call(value, key) ||
+          (Array.isArray(value) && (!arrayIndex.test(key) || Number(key) >= value.length)))
       ) {
         throw `Snapshot ${path}.${String(key)} cannot be copied without losing properties; use plain enumerable object properties and array elements.`;
+      }
+      const descriptor = Object.getOwnPropertyDescriptor(value, key)!;
+      if (
+        !('value' in descriptor) ||
+        descriptor.writable !== !frozen ||
+        descriptor.configurable !== (!arrayLength && !sealed)
+      ) {
+        throw `Snapshot ${path}.${String(key)} has a descriptor the snapshot copy cannot preserve; use writable, configurable data properties.`;
       }
     }
   }
   const copy = Array.isArray(value)
-    ? value.map((item, index) =>
-        copySnapshotState(item, rejectUncopied, `${path}.${index}`, copies),
-      )
+    ? value.map((item, index) => copySnapshotState(item, validation, `${path}.${index}`, copies))
     : Object.fromEntries(
         Object.entries(value).map(([key, item]) => [
           key,
-          copySnapshotState(item, rejectUncopied, `${path}.${key}`, copies),
+          copySnapshotState(item, validation, `${path}.${key}`, copies),
         ]),
       );
   copies.set(value, copy);
