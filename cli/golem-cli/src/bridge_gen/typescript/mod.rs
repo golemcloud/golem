@@ -93,7 +93,8 @@ const TS_BRIDGE_PACKAGE_NAME: &str = "@golemcloud/golem-ts-bridge";
 const TS_SDK_PACKAGE_NAME: &str = "@golemcloud/golem-ts-sdk";
 const CREATE_DOC: &str = "Creates an agent, and resolves after its initialization. With `keyed`, it creates the keyed agent of the constructor parameters, and rejects with a `conflict` error when that agent exists; otherwise the new agent has no key and a new ID. `config` overrides local configuration values, and `env` adds environment variables to the ones the manifest defines.";
 const GET_BY_ID_DOC: &str = "Connects to the existing agent with the ID. It never creates the agent: an unknown ID, or the ID of an agent of another type, throws a `not-found` error.";
-/// The instance members of an external client that agent methods must not shadow.
+/// The instance members of an external client that agent methods must not shadow. `then` is
+/// reserved because the async factories resolve to the client, which must not be a thenable.
 pub(crate) const EXTERNAL_MEMBER_NAMES: &[&str] = &[
     "parameters",
     "publicParameters",
@@ -101,6 +102,7 @@ pub(crate) const EXTERNAL_MEMBER_NAMES: &[&str] = &[
     "__getConfig",
     "__getPublicTarget",
     "agentId",
+    "then",
 ];
 pub(crate) const MULTIMODAL_INPUT_NAME: &str = "multimodalInput";
 /// Guest-mode shape of a bare `text` value; the same shape as the external
@@ -789,7 +791,14 @@ impl TypeScriptBridgeGenerator {
     fn generate_guest_ts_class(&self, writer: &mut TsWriter) -> anyhow::Result<()> {
         let class_name = &self.agent_type.type_name.0;
         let mut member_naming = ParameterNaming::new();
-        member_naming.reserve_many(["resolved", "scopeCard", "withScopeCard", "constructor"]);
+        // The async factories resolve to the client, which must not be a thenable.
+        member_naming.reserve_many([
+            "resolved",
+            "scopeCard",
+            "withScopeCard",
+            "constructor",
+            "then",
+        ]);
         if self.agent_type.mode == AgentMode::Durable {
             member_naming.reserve("agentId");
         }
@@ -868,7 +877,7 @@ impl TypeScriptBridgeGenerator {
             },
             self.agent_type.constructor.description
         ));
-        let mut method = writer.begin_static_method("upsert");
+        let mut method = writer.begin_static_async_method("upsert");
         self.write_parameter_list(&mut method, &self.agent_type.constructor.input_schema)?;
         method.result(class_name);
         method.write_line(format!("const {constructor_payload}: base.SchemaValue = "));
@@ -878,7 +887,7 @@ impl TypeScriptBridgeGenerator {
             MULTIMODAL_INPUT_NAME,
         )?;
         method.write_line(format!(
-            "const {resolved} = base.upsertRemoteAgent({type_name}, {constructor_payload});"
+            "const {resolved} = await base.upsertRemoteAgent({type_name}, {constructor_payload});"
         ));
         method.write_line(format!("return new {class_name}({resolved});"));
         drop(method);
@@ -928,11 +937,11 @@ impl TypeScriptBridgeGenerator {
         drop(method);
 
         writer.write_doc(GET_BY_ID_DOC);
-        let mut method = writer.begin_static_method("getById");
+        let mut method = writer.begin_static_async_method("getById");
         method.param("agentId", "Parameters<typeof base.getRemoteAgentById>[1]");
         method.result(class_name);
         method.write_line(format!(
-            "return new {class_name}(base.getRemoteAgentById({type_name}, agentId));"
+            "return new {class_name}(await base.getRemoteAgentById({type_name}, agentId));"
         ));
         Ok(())
     }

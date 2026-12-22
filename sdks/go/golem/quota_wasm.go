@@ -28,7 +28,9 @@ func hostNewQuotaToken(resourceName string, expectedUse uint64) QuotaToken {
 }
 
 func (t QuotaToken) hostReserve(amount uint64) (*Reservation, error) {
-	res := quota.Reserve(t.handle(), amount)
+	h, release := t.borrow()
+	defer release()
+	res := quota.Reserve(h, amount)
 	if res.Tag() == witTypes.ResultErr {
 		failed := &FailedReservation{EstimatedWait: None[time.Duration]()}
 		if wait := res.Err().EstimatedWaitNanos; wait.IsSome() {
@@ -41,11 +43,20 @@ func (t QuotaToken) hostReserve(amount uint64) (*Reservation, error) {
 }
 
 func (t QuotaToken) hostSplit(childExpectedUse uint64) QuotaToken {
-	return QuotaToken{st: &quotaTokenState{h: quota.Split(t.handle(), childExpectedUse)}}
+	h, release := t.borrow()
+	defer release()
+	return QuotaToken{st: &quotaTokenState{h: quota.Split(h, childExpectedUse)}}
 }
 
 func (t QuotaToken) hostMerge(other QuotaToken) {
-	h := other.handle()
-	other.st.h = nil
-	quota.Merge(t.handle(), h)
+	if t.st == other.st {
+		panic("cannot merge a quota token with itself")
+	}
+	receiver, release := t.borrow()
+	defer release()
+	h, err := other.take()
+	if err != nil {
+		panic(err)
+	}
+	quota.Merge(receiver, h)
 }

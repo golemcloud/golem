@@ -12,25 +12,25 @@ import {
 // Values
 pub async fn await_promise(@types.PromiseId) -> Bytes
 
-pub fn complete_promise(@types.PromiseId, Bytes) -> Bool
+pub async fn complete_promise(@types.PromiseId, Bytes) -> Bool
 
-pub fn create_promise() -> @types.PromiseId
+pub async fn create_promise() -> @types.PromiseId
 
 pub fn[Request : @schema.IntoSchema, Response : @schema.IntoSchema + @schema.FromSchema] durable(String, String, DurableFunctionType, Request, forced_commit? : Bool, () -> Response) -> Response raise
 
 pub async fn[Request : @schema.IntoSchema, Response : @schema.IntoSchema + @schema.FromSchema] durable_async(String, String, DurableFunctionType, Request, forced_commit? : Bool, async () -> Response) -> Response
 
-pub fn fork() -> @host.ForkResult
+pub async fn fork() -> @host.ForkResult
 
 #alias(fork_actor)
-pub fn fork_agent(@schema.AgentId, UInt64) -> @schema.AgentId
+pub async fn fork_agent(@schema.AgentId, UInt64) -> @schema.AgentId
 
 pub fn generate_idempotency_key() -> @schema.Uuid
 
 pub fn generate_idempotency_key_string() -> String
 
 #alias(get_actor_metadata)
-pub fn get_agent_metadata(@schema.AgentId) -> @host.AgentMetadata?
+pub async fn get_agent_metadata(@schema.AgentId) -> @host.AgentMetadata?
 
 #alias(get_actors)
 pub fn get_agents(String, @host.AgentAnyFilter?, Bool) -> AgentsPager
@@ -41,22 +41,22 @@ pub fn get_retry_policies() -> Array[@retry.NamedRetryPolicy]
 
 pub fn get_retry_policy_by_name(String) -> @retry.NamedRetryPolicy?
 
-pub fn get_self_metadata() -> @host.AgentMetadata
+pub async fn get_self_metadata() -> @host.AgentMetadata
 
 pub fn next_retry_delay(@retry.RetryPolicy?, FixedArray[Byte], UInt64, String, String, Array[(String, @retry.PredicateValue)]) -> Result[@retry.RetryDecision, String]
 
-pub fn oplog_commit(Byte) -> Unit
+pub async fn oplog_commit(Byte) -> Unit
 
 pub fn remove_retry_policy(String) -> Unit
 
-pub fn resolve_component_id(String) -> @types.ComponentId?
+pub async fn resolve_component_id(String) -> @types.ComponentId?
 
 pub fn resolve_retry_policy(String, String, Array[(String, @retry.PredicateValue)]) -> Result[@retry.RetryPolicy?, String]
 
 pub async fn[T, E] retry_local(@retry.RetryPolicy, async () -> Result[T, E], properties? : (E) -> Array[(String, @retry.PredicateValue)]) -> Result[T, E]
 
 #alias(revert_actor)
-pub fn revert_agent(@schema.AgentId, @host.RevertAgentTarget) -> Unit
+pub async fn revert_agent(@schema.AgentId, @host.RevertAgentTarget) -> Unit
 
 pub fn set_named_policy(NamedPolicy) -> Unit raise RetryBuilderError
 
@@ -65,7 +65,7 @@ pub fn set_retry_policy(@retry.NamedRetryPolicy) -> Unit
 pub fn trap(String) -> Unit
 
 #alias(update_actor)
-pub fn update_agent(@schema.AgentId, UInt64, @host.UpdateMode) -> Unit
+pub async fn update_agent(@schema.AgentId, UInt64, @host.UpdateMode) -> Unit
 
 pub fn use_named_policy(NamedPolicy) -> RetryPolicyGuard raise RetryBuilderError
 
@@ -97,9 +97,9 @@ pub suberror RetryBuilderError {
 pub(all) struct AgentsPager {
   // private fields
 }
-pub fn AgentsPager::collect_all(Self) -> Array[@host.AgentMetadata]
+pub async fn AgentsPager::collect_all(Self) -> Array[@host.AgentMetadata]
 pub fn AgentsPager::drop(Self) -> Unit
-pub fn AgentsPager::next_page(Self) -> Array[@host.AgentMetadata]?
+pub async fn AgentsPager::next_page(Self) -> Array[@host.AgentMetadata]?
 
 #derive(Eq, @debug.Debug)
 pub(all) enum DurableFunctionType {

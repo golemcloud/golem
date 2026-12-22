@@ -107,7 +107,8 @@ enum BoundaryRead {
     /// abandoned durable-call records (see [`AbandonedStarts`]). With `settlement_after`, the
     /// anchor of an invocation that records its result at the export's return, the walk goes to
     /// the `AgentInvocationSettled` of that invocation after its background work ended: it stops
-    /// once the cursor recorded an `AgentInvocationSettled` after the anchor, and a body that can
+    /// once the cursor passed its settlement (any settlement in serial history, which rejects a
+    /// foreign settlement), and a body that can
     /// still claim a retained `Start` keeps the delivery marker of that `Start` at the head.
     /// Without it the walk goes to the terminal of an invocation.
     ToleratingAbandoned {

@@ -764,8 +764,8 @@ pub struct ResolvedWorkerData<Ctx: WorkerCtx> {
     /// Set while a snapshot load or save of the agent, with its hooks, runs. A call that its
     /// call tree makes on the agent then waits for that work, which waits for the call.
     agent_work_window: Arc<AtomicBool>,
-    /// The invocations of the running Store that wait in a synchronous import that waits for
-    /// another agent, such as `upsert` waiting for the constructor of the agent it creates.
+    /// The invocations of the running Store that wait in an import that waits for another
+    /// agent, such as `upsert` waiting for the constructor of the agent it creates.
     held_invocations: Arc<invocation_loop::HeldInvocations>,
     /// The `await()` calls on invocation handles that wait for pending invocations of the agent,
     /// with the call tree of each awaiter.
@@ -1048,9 +1048,9 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         self.agent_work_window.load(Ordering::Acquire)
     }
 
-    /// Marks `invocation` as waiting in a synchronous import until the returned guard drops.
-    /// Admission refuses a call that descends from it with `reentrant-call`: the invocation's
-    /// Store runs nothing else until the import returns, so such a call would never start.
+    /// Marks `invocation` as waiting in an import until the returned guard drops. Admission
+    /// refuses a call that descends from it with `reentrant-call`: the invocation does not
+    /// progress until the import returns, so such a call would never start.
     pub(crate) fn hold_invocation(
         &self,
         invocation: InvocationId,

@@ -236,10 +236,10 @@ object MultipartSnapshotSpec extends ZIOSpecDefault {
           .selectDynamic("globalThis")
           .updateDynamic("__golemScalaTestHost")(
             js.Dynamic.literal(
-              "getSelfMetadata" -> (() =>
-                js.Dynamic.literal(
-                  "agentId"       -> golem.host.js.JsAgentId.fromAgentId(agentId),
-                  "agentTypeName" -> "multipart-index"
+              "getEnvironment" -> (() =>
+                js.Array(
+                  js.Array("GOLEM_AGENT_ID", agentId.toString),
+                  js.Array("GOLEM_AGENT_TYPE", "multipart-index")
                 )
               )
             )

@@ -22,10 +22,10 @@ fn encode_constructor(
 /// Connects through the host `upsert`: the keyed agent of the constructor
 /// value, created when it is missing, or a one-shot instance per invocation
 /// for an ephemeral type.
-fn Transport::upsert(
+async fn Transport::upsert(
   type_name : String,
   constructor_value : @model.SchemaValue,
-) -> Transport raise ReflectError {
+) -> Transport {
   let input = encode_constructor(constructor_value)
   match @agentHost.WasmRpc::upsert(type_name, input) {
     Ok(raw) => Transport::new(raw)
@@ -35,10 +35,10 @@ fn Transport::upsert(
 
 ///|
 /// Connects to the existing agent with the given ID; never creates one.
-fn Transport::get_by_id(
+async fn Transport::get_by_id(
   type_name : String,
   agent_id : @schema.AgentId,
-) -> Transport raise ReflectError {
+) -> Transport {
   match @agentHost.WasmRpc::get_by_id(type_name, agent_id.to_wit()) {
     Ok(raw) => Transport::new(raw)
     Err(error) => raise rpc_error(error)

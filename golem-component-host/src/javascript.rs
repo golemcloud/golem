@@ -67,6 +67,7 @@ pub async fn preinitialize_js(
             sources: Some(&sources),
             engine_config: Some(&engine_config),
             cache_config: cache_config.as_ref(),
+            strip_core_names: false,
         },
     )
     .await;

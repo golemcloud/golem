@@ -88,10 +88,10 @@ export function createToolClientTransport(
     getInvocation: (id) => HostInvocation.get(id.toWit()),
     async accept(commandPath, input, stdin, at) {
       let transferred = false;
-      let endpoints: ReturnType<typeof createStdin> | undefined;
+      let endpoints: Awaited<ReturnType<typeof createStdin>> | undefined;
       try {
         rpc ??= reflected ? ToolRpc.create(toolName) : new ToolRpc(toolName);
-        endpoints = stdin === undefined || at !== undefined ? undefined : createStdin();
+        endpoints = stdin === undefined || at !== undefined ? undefined : await createStdin();
         if (endpoints) void pumpToolStdin(stdin!, endpoints[0], endpoints[2]);
         transferred = true;
         return at
@@ -112,125 +112,174 @@ export function createToolClientTransport(
     },
     start(commandPath, input, stdin, withStdout, withStderr) {
       rpc ??= reflected ? ToolRpc.create(toolName) : new ToolRpc(toolName);
-      const inputEndpoints = stdin === undefined ? undefined : createStdin();
-      const stdoutEndpoints = withStdout ? createOutput() : undefined;
-      const stderrEndpoints = withStderr ? createOutput() : undefined;
+      // The endpoints are host calls; the outputs and result wait for them. A cancel before
+      // the invocation starts aborts the import directly, so the host is never called.
       const controller = new AbortController();
-      const result = Promise.resolve().then(async () => {
-        if (controller.signal.aborted) {
-          for (const endpoint of [
-            inputEndpoints?.[1],
-            stdoutEndpoints?.[0],
-            stderrEndpoints?.[0],
-          ]) {
-            try {
-              (endpoint as { [Symbol.dispose]?: () => void } | undefined)?.[Symbol.dispose]?.();
-            } catch {
-              /* Continue releasing unsent attachments. */
-            }
-          }
-          return withWireValueOwnership(input, () => {
-            throw controller.signal.reason;
-          });
-        }
-        return withSignal(controller.signal, () =>
-          rpc!.invokeAndAwait(
-            [...commandPath],
-            input,
-            inputEndpoints?.[1],
-            stdoutEndpoints?.[0],
-            stderrEndpoints?.[0],
-          ),
-        );
-      });
-      if (inputEndpoints) void pumpToolStdin(stdin!, inputEndpoints[0], inputEndpoints[2]);
-      let detached = false;
-      let delivered = false;
-      let disposed = false;
-      let unclaimed: Parameters<typeof withWireValueOwnership>[0] | undefined;
-      let resolveDetachment!: () => void;
-      const dispose = () => {
-        if (disposed) return;
-        disposed = true;
-      };
-      const releaseTerminal = () => {
-        if (delivered) return;
-        const value = unclaimed;
-        unclaimed = undefined;
-        if (value !== undefined) {
-          // The wire ownership seam closes streams and disposes every capability,
-          // including endpoints a typed decoder has not reached.
-          void Promise.resolve()
-            .then(() =>
-              withWireValueOwnership(value, () => {
-                throw new Error('tool result observer is detached');
-              }),
-            )
-            .catch(() => {});
-        }
-      };
-      const observer: ToolResultObserver = {
-        get detached() {
-          return detached;
-        },
-        detachment: new Promise<void>((resolve) => {
-          resolveDetachment = resolve;
-        }),
-        delivered() {
-          delivered = true;
-          unclaimed = undefined;
-        },
-        discard: releaseTerminal,
-        detach() {
-          if (detached) return;
-          detached = true;
-          resolveDetachment();
-          releaseTerminal();
-        },
-      };
-      const settledResult = ownToolResult(
-        settleToolResult(result).then((outcome) => {
-          const error =
-            outcome.status === 'rejected' ? (outcome.reason as RpcError | undefined) : undefined;
-          const value =
-            outcome.status === 'fulfilled'
-              ? outcome.value.result
-              : error?.tag === 'remote-tool-error' && error.val?.tag === 'custom-error'
-                ? error.val.val?.payload
-                : undefined;
-          if (value !== undefined) {
-            // Lifting clears owned wire nodes. Retain endpoint identities until
-            // the public result is delivered, not merely until a mapper lifts it.
-            unclaimed = {
-              ...value,
-              value: {
-                ...value.value,
-                valueNodes: value.value.valueNodes.map((node) => ({ ...node })),
-              },
-            };
-          }
-          if (detached) releaseTerminal();
-          dispose();
-          return outcome;
-        }),
-        observer,
+      let started = false;
+      const invocation = startToolInvocation(
+        rpc,
+        [...commandPath],
+        input,
+        stdin,
+        withStdout,
+        withStderr,
+        controller,
       );
+      void invocation.then(
+        () => {
+          started = true;
+        },
+        () => {},
+      );
+      const deferred = deferredInvocation(invocation, withStdout, withStderr);
       return {
-        stdout: stdoutEndpoints?.[1],
-        stderr: stderrEndpoints?.[1],
-        settledResult,
-        cancel: () => {
-          if (!disposed) controller.abort({ tag: 'cancelled', val: 'tool invocation cancelled' });
+        ...deferred,
+        cancel() {
+          if (!started) controller.abort({ tag: 'cancelled', val: 'tool invocation cancelled' });
+          deferred.cancel();
         },
       };
     },
   };
 }
 
+async function startToolInvocation(
+  rpc: ToolRpc,
+  commandPath: string[],
+  input: Parameters<ToolRpc['invokeAndAwait']>[1],
+  stdin: ToolInputStream | undefined,
+  withStdout: boolean,
+  withStderr: boolean,
+  controller: AbortController,
+): Promise<RawToolInvocation> {
+  let inputEndpoints: Awaited<ReturnType<typeof createStdin>> | undefined;
+  let stdoutEndpoints: Awaited<ReturnType<typeof createOutput>> | undefined;
+  let stderrEndpoints: Awaited<ReturnType<typeof createOutput>> | undefined;
+  try {
+    inputEndpoints = stdin === undefined ? undefined : await createStdin();
+    stdoutEndpoints = withStdout ? await createOutput() : undefined;
+    stderrEndpoints = withStderr ? await createOutput() : undefined;
+  } catch (error) {
+    // Until the invocation takes them, the start owns the input and the endpoints it opened.
+    for (const endpoint of [...(inputEndpoints ?? []), stdoutEndpoints?.[0]]) {
+      try {
+        (endpoint as { [Symbol.dispose]?: () => void } | undefined)?.[Symbol.dispose]?.();
+      } catch {
+        /* Release all unsent endpoints. */
+      }
+    }
+    await discardUnsentToolInput(input);
+    throw error;
+  }
+  const result = Promise.resolve().then(async () => {
+    if (controller.signal.aborted) {
+      for (const endpoint of [inputEndpoints?.[1], stdoutEndpoints?.[0], stderrEndpoints?.[0]]) {
+        try {
+          (endpoint as { [Symbol.dispose]?: () => void } | undefined)?.[Symbol.dispose]?.();
+        } catch {
+          /* Continue releasing unsent attachments. */
+        }
+      }
+      return withWireValueOwnership(input, () => {
+        throw controller.signal.reason;
+      });
+    }
+    return withSignal(controller.signal, () =>
+      rpc.invokeAndAwait(
+        commandPath,
+        input,
+        inputEndpoints?.[1],
+        stdoutEndpoints?.[0],
+        stderrEndpoints?.[0],
+      ),
+    );
+  });
+  if (inputEndpoints) void pumpToolStdin(stdin!, inputEndpoints[0], inputEndpoints[2]);
+  let detached = false;
+  let delivered = false;
+  let disposed = false;
+  let unclaimed: Parameters<typeof withWireValueOwnership>[0] | undefined;
+  let resolveDetachment!: () => void;
+  const dispose = () => {
+    if (disposed) return;
+    disposed = true;
+  };
+  const releaseTerminal = () => {
+    if (delivered) return;
+    const value = unclaimed;
+    unclaimed = undefined;
+    if (value !== undefined) {
+      // The wire ownership seam closes streams and disposes every capability,
+      // including endpoints a typed decoder has not reached.
+      void Promise.resolve()
+        .then(() =>
+          withWireValueOwnership(value, () => {
+            throw new Error('tool result observer is detached');
+          }),
+        )
+        .catch(() => {});
+    }
+  };
+  const observer: ToolResultObserver = {
+    get detached() {
+      return detached;
+    },
+    detachment: new Promise<void>((resolve) => {
+      resolveDetachment = resolve;
+    }),
+    delivered() {
+      delivered = true;
+      unclaimed = undefined;
+    },
+    discard: releaseTerminal,
+    detach() {
+      if (detached) return;
+      detached = true;
+      resolveDetachment();
+      releaseTerminal();
+    },
+  };
+  const settledResult = ownToolResult(
+    settleToolResult(result).then((outcome) => {
+      const error =
+        outcome.status === 'rejected' ? (outcome.reason as RpcError | undefined) : undefined;
+      const value =
+        outcome.status === 'fulfilled'
+          ? outcome.value.result
+          : error?.tag === 'remote-tool-error' && error.val?.tag === 'custom-error'
+            ? error.val.val?.payload
+            : undefined;
+      if (value !== undefined) {
+        // Lifting clears owned wire nodes. Retain endpoint identities until
+        // the public result is delivered, not merely until a mapper lifts it.
+        unclaimed = {
+          ...value,
+          value: {
+            ...value.value,
+            valueNodes: value.value.valueNodes.map((node) => ({ ...node })),
+          },
+        };
+      }
+      if (detached) releaseTerminal();
+      dispose();
+      return outcome;
+    }),
+    observer,
+  );
+  return {
+    stdout: stdoutEndpoints?.[1],
+    stderr: stderrEndpoints?.[1],
+    settledResult,
+    cancel: () => {
+      if (!disposed) controller.abort({ tag: 'cancelled', val: 'tool invocation cancelled' });
+    },
+  };
+}
+
 async function pumpToolStdin(
   source: ToolInputStream,
-  writer: ReturnType<typeof createStdin>[0],
-  closed: ReturnType<typeof createStdin>[2],
+  writer: Awaited<ReturnType<typeof createStdin>>[0],
+  closed: Awaited<ReturnType<typeof createStdin>>[2],
 ): Promise<void> {
   let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
   try {
@@ -401,13 +450,20 @@ export function createToolClientRuntime(
   };
 }
 
-function deferredInvocation(
-  invocation: Promise<ReturnType<ToolClientRuntime['start']>>,
+interface DeferredToolInvocation<Result> {
+  stdout?: AsyncIterable<ByteStreamItem>;
+  stderr?: AsyncIterable<ByteStreamItem>;
+  settledResult: Promise<SettledToolResult<Result>>;
+  cancel(): void;
+}
+
+function deferredInvocation<Result>(
+  invocation: Promise<DeferredToolInvocation<Result>>,
   hasStdout: boolean,
   hasStderr: boolean,
-): ReturnType<ToolClientRuntime['start']> {
+): DeferredToolInvocation<Result> {
   let cancelled = false;
-  let started: ReturnType<ToolClientRuntime['start']> | undefined;
+  let started: DeferredToolInvocation<Result> | undefined;
   void invocation.then(
     (value) => {
       started = value;
@@ -427,7 +483,7 @@ function deferredInvocation(
 }
 
 function deferredOutput(
-  invocation: Promise<ReturnType<ToolClientRuntime['start']>>,
+  invocation: Promise<DeferredToolInvocation<unknown>>,
   channel: 'stdout' | 'stderr',
 ): AsyncIterable<ByteStreamItem> {
   return {

@@ -5,6 +5,7 @@ import golem.runtime.annotations.agentImplementation
 
 import scala.collection.mutable
 import scala.concurrent.Future
+import scala.scalajs.concurrent.JSExecutionContext.Implicits.queue
 
 @agentImplementation()
 final class HumanAgentImpl(private val username: String) extends HumanAgent {
@@ -20,18 +21,19 @@ final class HumanAgentImpl(private val username: String) extends HumanAgent {
     Future.successful(pending.keys.toList)
 
   override def decideApproval(workflowId: String, decision: String): Future[String] =
-    Future.successful {
-      if (decision != "approved" && decision != "rejected")
-        s"Received invalid approval decision $decision"
-      else
-        pending.get(workflowId) match {
-          case None =>
-            s"No pending request found for workflow $workflowId"
-          case Some(promiseId) =>
-            val completed = HostApi.completePromise(promiseId.toHost, decision.getBytes("UTF-8"))
-            pending.remove(workflowId)
-            if (completed) s"Workflow $workflowId was $decision by $username"
-            else s"Workflow $workflowId was already decided"
-        }
-    }
+    if (decision != "approved" && decision != "rejected")
+      Future.successful(s"Received invalid approval decision $decision")
+    else
+      pending.get(workflowId) match {
+        case None =>
+          Future.successful(s"No pending request found for workflow $workflowId")
+        case Some(promiseId) =>
+          HostApi
+            .completePromise(promiseId.toHost, decision.getBytes("UTF-8"))
+            .map { completed =>
+              pending.remove(workflowId)
+              if (completed) s"Workflow $workflowId was $decision by $username"
+              else s"Workflow $workflowId was already decided"
+            }
+      }
 }

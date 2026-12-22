@@ -23,6 +23,8 @@ use super::{
     encode_tool_terminal, encode_value_with_streams, is_equivalent_cross_graph, validate_graph,
     validate_value,
 };
+use crate::durable_host::schema_value_stream::StoreValueResolver;
+use golem_common::model::OplogIndex;
 
 pub(super) fn decode_typed_tool_value<Ctx: WorkerCtx>(
     value: TypedSchemaValue,
@@ -37,17 +39,18 @@ pub(super) fn decode_typed_tool_value<Ctx: WorkerCtx>(
 
 pub(super) fn encode_typed_tool_value<Ctx: WorkerCtx>(
     value: &ModelTypedSchemaValue,
-    ctx: &mut DurableWorkerCtx<Ctx>,
+    resolver: &mut StoreValueResolver<'_, Ctx>,
 ) -> Result<TypedSchemaValue, String> {
     Ok(TypedSchemaValue {
         graph: encode_graph(value.graph()).map_err(|error| error.to_string())?,
-        value: encode_value_with_streams(value.value(), ctx).map_err(|error| error.to_string())?,
+        value: encode_value_with_streams(value.value(), resolver)
+            .map_err(|error| error.to_string())?,
     })
 }
 
 pub(crate) fn project_tool_error<Ctx: WorkerCtx>(
     error: SerializableToolError,
-    ctx: &mut DurableWorkerCtx<Ctx>,
+    resolver: &mut StoreValueResolver<'_, Ctx>,
 ) -> WitRpcError {
     let error = match error {
         SerializableToolError::InvalidToolName(value) => ToolError::InvalidToolName(value),
@@ -56,7 +59,7 @@ pub(crate) fn project_tool_error<Ctx: WorkerCtx>(
         SerializableToolError::ConstraintViolation(value) => ToolError::ConstraintViolation(value),
         SerializableToolError::InvalidResult(value) => ToolError::InvalidResult(value),
         SerializableToolError::CustomError(value) => {
-            match encode_typed_tool_value(&value.payload, ctx) {
+            match encode_typed_tool_value(&value.payload, resolver) {
                 Ok(payload) => {
                     ToolError::CustomError(golem_schema::schema::wit::wire::CustomToolError {
                         name: value.name,
@@ -72,7 +75,7 @@ pub(crate) fn project_tool_error<Ctx: WorkerCtx>(
 
 pub(super) fn project_tool_rpc_error<Ctx: WorkerCtx>(
     error: SerializableToolRpcError,
-    ctx: &mut DurableWorkerCtx<Ctx>,
+    resolver: &mut StoreValueResolver<'_, Ctx>,
 ) -> WitRpcError {
     match error {
         SerializableToolRpcError::ProtocolError(value) => WitRpcError::ProtocolError(value),
@@ -81,7 +84,7 @@ pub(super) fn project_tool_rpc_error<Ctx: WorkerCtx>(
         SerializableToolRpcError::RemoteInternalError(value) => {
             WitRpcError::RemoteInternalError(value)
         }
-        SerializableToolRpcError::RemoteToolError(error) => project_tool_error(*error, ctx),
+        SerializableToolRpcError::RemoteToolError(error) => project_tool_error(*error, resolver),
         SerializableToolRpcError::Cancelled => {
             WitRpcError::Cancelled("tool invocation was cancelled".to_string())
         }
@@ -91,15 +94,15 @@ pub(super) fn project_tool_rpc_error<Ctx: WorkerCtx>(
 
 pub(crate) fn project_tool_response_value<Ctx: WorkerCtx>(
     response: ToolInvokeResponse,
-    ctx: &mut DurableWorkerCtx<Ctx>,
+    resolver: &mut StoreValueResolver<'_, Ctx>,
 ) -> Result<Option<TypedSchemaValue>, WitRpcError> {
     response
-        .map_err(|error| project_tool_rpc_error(error, ctx))
+        .map_err(|error| project_tool_rpc_error(error, resolver))
         .and_then(|response| {
             response
                 .result
                 .as_ref()
-                .map(|value| encode_typed_tool_value(value, ctx))
+                .map(|value| encode_typed_tool_value(value, resolver))
                 .transpose()
                 .map_err(WitRpcError::ProtocolError)
         })
@@ -108,13 +111,16 @@ pub(crate) fn project_tool_response_value<Ctx: WorkerCtx>(
 pub(super) fn project_tool_response<U, Ctx>(
     accessor: &Accessor<U, HasSelf<DurableWorkerCtx<Ctx>>>,
     response: ToolInvokeResponse,
+    start: Option<OplogIndex>,
+    slot: u64,
 ) -> Result<InvocationResult, WitRpcError>
 where
     U: Send + 'static,
     Ctx: WorkerCtx,
 {
     accessor.with(|mut access| {
-        let result = project_tool_response_value(response, access.get())?;
+        let mut resolver = StoreValueResolver::for_tool_reply(access.get(), start, slot);
+        let result = project_tool_response_value(response, &mut resolver)?;
         Ok(InvocationResult {
             result,
             stdout: None,

@@ -59,7 +59,7 @@ pub trait QuotaApi {
 
     /// Acquire a token, reserve `amount`, commit `commit_amount` (≤ amount),
     /// and return both values.  Tests the basic reserve/commit round-trip.
-    fn reserve_and_commit(
+    async fn reserve_and_commit(
         &self,
         resource_name: String,
         expected_use: u64,
@@ -69,7 +69,7 @@ pub trait QuotaApi {
 
     /// Reserve and fully commit each amount with one token. Return zero for a
     /// refused reservation.
-    fn try_reserve_and_commit_sequence(
+    async fn try_reserve_and_commit_sequence(
         &self,
         resource_name: String,
         expected_use: u64,
@@ -78,17 +78,17 @@ pub trait QuotaApi {
 
     /// Acquire a token, reserve `amount`, then drop the reservation without
     /// committing (implicit commit of 0).  Returns the reserved amount.
-    fn reserve_and_drop(&self, resource_name: String, expected_use: u64, amount: u64) -> u64;
+    async fn reserve_and_drop(&self, resource_name: String, expected_use: u64, amount: u64) -> u64;
 
     /// Acquire a token and attempt to reserve `amount`.  Returns `true` when
     /// the reservation succeeded, `false` when a `FailedReservation` was
     /// returned.
-    fn try_reserve(&self, resource_name: String, expected_use: u64, amount: u64) -> bool;
+    async fn try_reserve(&self, resource_name: String, expected_use: u64, amount: u64) -> bool;
 
     /// Acquire a token with `expected_use`, split off a child with
     /// `child_expected_use`, reserve `amount` from each, and return both
     /// reserved amounts.  Tests that split tokens are independently functional.
-    fn split_and_reserve(
+    async fn split_and_reserve(
         &self,
         resource_name: String,
         expected_use: u64,
@@ -99,7 +99,7 @@ pub trait QuotaApi {
     /// Acquire two tokens for the same resource, merge the second into the
     /// first, then reserve `amount` from the merged token.  Returns the
     /// reserved amount.  Tests that merging combines capacity correctly.
-    fn merge_and_reserve(
+    async fn merge_and_reserve(
         &self,
         resource_name: String,
         expected_use_a: u64,
@@ -133,7 +133,12 @@ pub trait QuotaApi {
     /// Commits the full amount on success.  Used to test shared-quota
     /// enforcement across multiple agents: each agent calls this once and the
     /// test verifies the sum of returned values does not exceed the capacity.
-    fn try_reserve_and_commit(&self, resource_name: String, expected_use: u64, amount: u64) -> u64;
+    async fn try_reserve_and_commit(
+        &self,
+        resource_name: String,
+        expected_use: u64,
+        amount: u64,
+    ) -> u64;
 }
 
 pub struct QuotaApiImpl {
@@ -146,7 +151,7 @@ impl QuotaApi for QuotaApiImpl {
         Self { _name: name }
     }
 
-    fn reserve_and_commit(
+    async fn reserve_and_commit(
         &self,
         resource_name: String,
         expected_use: u64,
@@ -154,45 +159,52 @@ impl QuotaApi for QuotaApiImpl {
         commit_amount: u64,
     ) -> ReserveCommitResult {
         let token = QuotaToken::new(&resource_name, expected_use);
-        let reservation = token.reserve(amount).expect("reservation should succeed");
-        reservation.commit(commit_amount);
+        let reservation = token
+            .reserve(amount)
+            .await
+            .expect("reservation should succeed");
+        reservation.commit(commit_amount).await;
         ReserveCommitResult {
             reserved: amount,
             committed: commit_amount,
         }
     }
 
-    fn try_reserve_and_commit_sequence(
+    async fn try_reserve_and_commit_sequence(
         &self,
         resource_name: String,
         expected_use: u64,
         amounts: Vec<u64>,
     ) -> Vec<u64> {
         let token = QuotaToken::new(&resource_name, expected_use);
-        amounts
-            .into_iter()
-            .map(|amount| match token.reserve(amount) {
+        let mut results = Vec::new();
+        for amount in amounts {
+            results.push(match token.reserve(amount).await {
                 Ok(reservation) => {
-                    reservation.commit(amount);
+                    reservation.commit(amount).await;
                     amount
                 }
                 Err(_) => 0,
-            })
-            .collect()
+            });
+        }
+        results
     }
 
-    fn reserve_and_drop(&self, resource_name: String, expected_use: u64, amount: u64) -> u64 {
+    async fn reserve_and_drop(&self, resource_name: String, expected_use: u64, amount: u64) -> u64 {
         let token = QuotaToken::new(&resource_name, expected_use);
-        let _ = token.reserve(amount).expect("reservation should succeed");
+        let _ = token
+            .reserve(amount)
+            .await
+            .expect("reservation should succeed");
         amount
     }
 
-    fn try_reserve(&self, resource_name: String, expected_use: u64, amount: u64) -> bool {
+    async fn try_reserve(&self, resource_name: String, expected_use: u64, amount: u64) -> bool {
         let token = QuotaToken::new(&resource_name, expected_use);
-        token.reserve(amount).is_ok()
+        token.reserve(amount).await.is_ok()
     }
 
-    fn split_and_reserve(
+    async fn split_and_reserve(
         &self,
         resource_name: String,
         expected_use: u64,
@@ -204,13 +216,15 @@ impl QuotaApi for QuotaApiImpl {
 
         let parent_reservation = token
             .reserve(amount)
+            .await
             .expect("parent reservation should succeed");
         let child_reservation = child
             .reserve(amount)
+            .await
             .expect("child reservation should succeed");
 
-        parent_reservation.commit(amount);
-        child_reservation.commit(amount);
+        parent_reservation.commit(amount).await;
+        child_reservation.commit(amount).await;
 
         SplitResult {
             parent_reserved: amount,
@@ -218,7 +232,7 @@ impl QuotaApi for QuotaApiImpl {
         }
     }
 
-    fn merge_and_reserve(
+    async fn merge_and_reserve(
         &self,
         resource_name: String,
         expected_use_a: u64,
@@ -230,8 +244,9 @@ impl QuotaApi for QuotaApiImpl {
         token_a.merge(token_b);
         let reservation = token_a
             .reserve(amount)
+            .await
             .expect("merged reservation should succeed");
-        reservation.commit(amount);
+        reservation.commit(amount).await;
         amount
     }
 
@@ -252,7 +267,7 @@ impl QuotaApi for QuotaApiImpl {
         let mut calls_made = 0u64;
 
         for _ in 0..max_iterations {
-            match token.reserve(1) {
+            match token.reserve(1).await {
                 Err(_) => break,
                 Ok(reservation) => {
                     wasi_fetch::Client::new()
@@ -261,7 +276,7 @@ impl QuotaApi for QuotaApiImpl {
                         .send()
                         .await
                         .unwrap();
-                    reservation.commit(1);
+                    reservation.commit(1).await;
                     calls_made += 1;
                 }
             }
@@ -270,12 +285,17 @@ impl QuotaApi for QuotaApiImpl {
         calls_made
     }
 
-    fn try_reserve_and_commit(&self, resource_name: String, expected_use: u64, amount: u64) -> u64 {
+    async fn try_reserve_and_commit(
+        &self,
+        resource_name: String,
+        expected_use: u64,
+        amount: u64,
+    ) -> u64 {
         let token = QuotaToken::new(&resource_name, expected_use);
-        match token.reserve(amount) {
+        match token.reserve(amount).await {
             Err(_) => 0,
             Ok(reservation) => {
-                reservation.commit(amount);
+                reservation.commit(amount).await;
                 amount
             }
         }

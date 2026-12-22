@@ -151,7 +151,7 @@ async fn typescript_native_json_roundtrips_over_rpc() {
               init: () => ({}),
               methods: {
                 echo: ({ value }) => value,
-                rpc: ({ value }) => JsonEcho.client.upsert({ name: 'target' }).echo({ value }),
+                rpc: async ({ value }) => (await JsonEcho.client.upsert({ name: 'target' })).echo({ value }),
               },
             });
         "#},
@@ -203,6 +203,7 @@ async fn scala_native_json_roundtrips_over_rpc() {
         let package = fs::read_to_string(&counter).unwrap().lines().next().unwrap().to_string();
         fs::write_str(counter.with_file_name("JsonEcho.scala"), format!("{package}\n{}", indoc! {r#"
             import golem.BaseAgent
+            import golem.concurrent.Implicits.global
             import golem.runtime.annotations.{agentDefinition, agentImplementation}
             import zio.blocks.schema.json.Json
             import scala.concurrent.Future
@@ -215,7 +216,7 @@ async fn scala_native_json_roundtrips_over_rpc() {
             @agentImplementation()
             final class JsonEchoImpl(private val name: String) extends JsonEcho {
               override def echo(value: Json): Future[Json] = Future.successful(value)
-              override def rpc(value: Json): Future[Json] = JsonEchoClient.upsert("target").echo(value)
+              override def rpc(value: Json): Future[Json] = JsonEchoClient.upsert("target").flatMap(_.echo(value))
             }
         "#})).unwrap();
     }).await;
@@ -312,9 +313,9 @@ async fn scala_agent_upserts_one_agent_and_creates_distinct_agents_without_a_key
                     @agentImplementation()
                     final class IdentityCallerImpl(@unused private val name: String) extends IdentityCaller {
                       override def check(counter: String): Future[String] = {
-                        val first = CounterAgentClient.upsert(counter)
-                        val again = CounterAgentClient.upsert(counter)
                         for {
+                          first   <- CounterAgentClient.upsert(counter)
+                          again   <- CounterAgentClient.upsert(counter)
                           _       <- first.increment()
                           count   <- again.increment()
                           a       <- CounterAgentClient.create(counter)

@@ -73,8 +73,10 @@ entity `Start`.
 - `set_entity_invocation_scope` also installs the call's `EntityCallIdentity`: the tool call's
   caller and, for a middleware layer, the wrapped tool from the pinned plan.
   `instantiate_entity_with_scope` installs both before the component starts, so start-up code
-  (the core module's `_initialize`, which runs Rust constructors) reads the call's caller and calls
-  out as the wrapped tool. Removing the scope removes both. The code of an open entity invocation
+  (the core module's `_initialize`, which runs Rust constructors) can read the installed caller.
+  Every import that calls another agent is async and start-up code runs in the synchronous
+  `_initialize`, so start-up code cannot call out; the middleware body calls out as the wrapped
+  tool. Removing the scope removes both. The code of an open entity invocation
   that has no caller gets `MissingCaller::into_host_error`, a permanent host error: the invocation
   fails once and never acts as the agent.
 - The inherited scope applies as soon as it is installed. The entity's first live authority
@@ -193,7 +195,7 @@ over live state. Live revocation and expiry checks remain part of authority sync
 
 Card events are hints positioned after the entry that precedes them, so replay can apply an event
 before a guest read that observed the wallet without it. Guest wallet reads are therefore recorded
-(`permissions/mod.rs`): `self-wallet` is a `ReadLocal` call whose `End` (`PermissionWallet`)
+(`permissions/wallet.rs`): `self-wallet` is a `ReadLocal` call whose `End` (`PermissionWallet`)
 holds every listed `StoredCard` and the lent `ScopeCard` when it was listed, and `self-version`
 records its `PermissionWalletVersion` token. Replay of a completed read returns the recorded view
 and reads neither the wallet nor the card registry. A read whose `Start` has no committed `End`
@@ -222,15 +224,16 @@ occurrence anywhere. Positive grants require definite coverage of opaque values;
 block possible matches. Anchored value globs distinguish `*` (no slash) from `**` (any character),
 both including empty strings. Size/work exhaustion returns an error, never an authorization.
 
-`permissions/mod.rs::normalize_tool_grants` normalizes all four vectors before runtime card,
-wallet, or scope derivation. Each derivation memoizes one `get_tool_model` observation per concrete
-tool name across those vectors; discovery is durable, so reconstruction uses the same effective
-definition. Stored parents are already canonical and are not reinterpreted. Without a definition,
-long names mean primary names and shorts are rejected; wildcard owners do not enumerate the catalog.
+`permissions/grants.rs::normalize_tool_grants_access` normalizes all four vectors before runtime
+card, wallet, or scope derivation. Each derivation memoizes one `get_tool_model_access` observation
+per concrete tool name across those vectors; discovery is durable, so reconstruction uses the same
+effective definition. Stored parents are already canonical and are not reinterpreted. Without a
+definition, long names mean primary names and shorts are rejected; wildcard owners do not enumerate
+the catalog.
 
 ### Durable discovery
 
-`get_all_tools_model` and `get_tool_model` record
+`get_all_tools_access` and `get_tool_model_access` record
 `SerializableToolDiscoverySnapshot { deployment_revision: Option<u64>, dynamic_tools:
 Vec<SerializableMcpImportDiscovery> }`. On a live call,
 `get_live_tool_deployment_state` selects the latest deployment containing the running owner's

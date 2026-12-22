@@ -66,7 +66,7 @@ rewinding a cursor.
   caller does not wait (`caller_waits` false: a trigger, `requires_own_record`) is appended on
   every agent and waits for its turn; it counts against the pending bound only when no listed
   invocation occupies the agent or is held. Any other such request is a `reentrant-call` on a
-  serial agent. A request that lists an invocation held in a synchronous import
+  serial agent. A request that lists an invocation held in an import
   (`HeldInvocations`, held by the creating `upsert` while the target's constructor runs) is also
   a `reentrant-call`.
   On an agent that is not serial it is a `reentrant-call` only when a listed invocation runs or

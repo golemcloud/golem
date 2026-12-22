@@ -180,6 +180,7 @@ fn secret_metadata_rendering_keeps_other_capabilities_redacted() {
                 expected_use: 1,
                 last_credit: 0,
                 last_credit_at: JiffTimestamp::new(1_700_000_001, 0).unwrap(),
+                transfer_id: None,
             }),
             SchemaValue::PermissionCard(PermissionCardValuePayload {
                 card_id: permission_card_id,
@@ -224,6 +225,7 @@ fn quota_token_value_is_redacted_by_default() {
         expected_use: 1,
         last_credit: 0,
         last_credit_at: JiffTimestamp::new(0, 0).unwrap(),
+        transfer_id: None,
     });
     let text = value_to_cli_text(&graph, &ty, &value).expect("value_to_cli_text");
     assert_eq!(text, "<redacted: quota-token>");

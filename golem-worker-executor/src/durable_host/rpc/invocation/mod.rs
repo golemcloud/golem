@@ -31,6 +31,7 @@ use crate::durable_host::concurrent::Cancellable;
 use crate::durable_host::concurrent::DurableCallSession;
 use crate::durable_host::concurrent::reserve_invocation_id_before_await;
 use crate::durable_host::durability::{HostFailureKind, InternalRetryResult};
+use crate::durable_host::schema_value_stream::StoreValueResolver;
 use crate::durable_host::with_import_access;
 use crate::preview2::golem::agent::host::HostInvocation;
 use crate::preview2::golem::agent::host::HostInvocationWithStore;
@@ -44,6 +45,7 @@ use golem_api_grpc::proto::golem::workerexecutor::v1::{
     invocation_handle_success,
 };
 use golem_common::model::InvocationId;
+use golem_common::model::OplogIndex;
 use golem_common::model::OwnedInvocationId;
 use golem_common::model::RetryContext;
 use golem_common::model::caller::Caller;
@@ -129,6 +131,7 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostInvocationWithStore<U>
             DurableFunctionType::ReadRemote,
         )
         .await?;
+        let call_start = handle.is_persisted().then(|| handle.start_index());
         let (response, delivery) = match replay_call_deferred(accessor, handle).await? {
             CallResolution::Recorded(recorded) => recorded,
             CallResolution::Live(mut handle) => {
@@ -157,7 +160,7 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostInvocationWithStore<U>
             }
         };
         deliver_rpc_result(accessor, delivery, None, |ctx| {
-            output_to_wire(response.result, ctx)
+            output_to_wire(response.result, ctx, call_start)
         })
         .await
     }
@@ -485,16 +488,25 @@ async fn admit_output_secret_holds<U: Send + 'static, Ctx: WorkerCtx>(
 fn output_to_wire<Ctx: WorkerCtx>(
     result: Result<SerializableInvocationOutput, SerializableRpcError>,
     ctx: &mut DurableWorkerCtx<Ctx>,
+    call_start: Option<OplogIndex>,
 ) -> anyhow::Result<Result<core_wire::InvocationOutput, RpcError>> {
     match result {
         Ok(SerializableInvocationOutput::Agent(value)) => Ok(Ok(
-            core_wire::InvocationOutput::Agent(schema_value_to_wire_output(&value, ctx)?),
+            core_wire::InvocationOutput::Agent(schema_value_to_wire_output(
+                &value,
+                &mut StoreValueResolver::for_rpc_reply(ctx, call_start),
+            )?),
         )),
-        Ok(SerializableInvocationOutput::Tool(result)) => Ok(
-            crate::durable_host::tool::project_tool_response_value(Ok(result), ctx)
-                .map(core_wire::InvocationOutput::Tool),
-        ),
-        Err(error) => Ok(Err(InternalRpcError::from(error).into_wit(ctx))),
+        Ok(SerializableInvocationOutput::Tool(result)) => {
+            Ok(crate::durable_host::tool::project_tool_response_value(
+                Ok(result),
+                &mut StoreValueResolver::for_rpc_reply(ctx, call_start),
+            )
+            .map(core_wire::InvocationOutput::Tool))
+        }
+        Err(error) => Ok(Err(
+            InternalRpcError::from(error).into_wit_for_reply(ctx, call_start)
+        )),
     }
 }
 

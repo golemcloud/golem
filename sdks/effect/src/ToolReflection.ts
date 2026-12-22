@@ -952,8 +952,8 @@ export const getAllToolTypes = (): Effect.Effect<
 > =>
   Effect.gen(function* () {
     const host = yield* ToolClient
-    return yield* Effect.try({
-      try: () => host.getAllTools().map((registered) => new ToolType(registered)),
+    return yield* Effect.tryPromise({
+      try: async () => (await host.getAllTools()).map((registered) => new ToolType(registered)),
       catch: (cause) => new ToolReflectionError("discovery", cause),
     })
   })
@@ -964,9 +964,9 @@ export const getToolType = (
 ): Effect.Effect<ToolType | undefined, ToolReflectionError, ToolClient> =>
   Effect.gen(function* () {
     const host = yield* ToolClient
-    return yield* Effect.try({
-      try: () => {
-        const registered = host.getTool(name)
+    return yield* Effect.tryPromise({
+      try: async () => {
+        const registered = await host.getTool(name)
         return registered ? new ToolType(registered) : undefined
       },
       catch: (cause) => new ToolReflectionError("discovery", cause),

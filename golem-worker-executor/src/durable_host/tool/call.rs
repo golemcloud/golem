@@ -32,6 +32,7 @@ use super::{
     observe_tool_invoke_plans, oneshot, operation, record_tool_rejection_access, reject_output,
     resolve_tool_command, run_guest_call_settled, tool_target, validate_stream_attachments,
 };
+use crate::durable_host::attribution::with_import_access;
 use golem_common::model::caller::Caller;
 use golem_common::model::card::{ToolArgPattern, ToolInvocationValue};
 
@@ -149,7 +150,7 @@ where
     accessor.with(|mut access| Ok(access.get().table().get(resource)?.clone()))
 }
 
-pub(super) fn read_tool_attempt<U, Ctx>(
+pub(super) async fn read_tool_attempt<U, Ctx>(
     accessor: &Accessor<U, HasSelf<DurableWorkerCtx<Ctx>>>,
     target: ToolCallTarget,
     input: TypedSchemaValue,
@@ -158,33 +159,43 @@ where
     U: Send + 'static,
     Ctx: WorkerCtx,
 {
-    accessor.with(|mut access| {
-        let ctx = access.get();
-        if let ToolCallTarget::Ambient(rpc) = &target
-            && ctx.state.owned_agent_id != rpc.owner.owner_id
-        {
-            return Err(anyhow!(
-                "tool RPC resource belongs to a different owner runtime"
-            ));
-        }
-        if let ToolCallTarget::Underlying(underlying) = &target {
-            underlying.admit()?;
-            underlying
-                .position
-                .next_reference()
-                .ok_or_else(|| anyhow!("underlying-tool has no next chain layer"))?;
-        }
-        let (parent, attempt_ordinal) = next_tool_attempt_ordinal(ctx)?;
-        let key_context = EntityInvocationKeyContext::capture(ctx, attempt_ordinal)?;
-        Ok(ToolInvocationAttempt {
-            target,
-            input: decode_typed_tool_value(input, ctx),
-            rejection: None,
-            key_context,
-            parent,
-            attempt_ordinal,
-            invocation_id: crate::durable_host::concurrent::InvocationIdSource::GuestImport,
-        })
+    let (parent, attempt_ordinal, key_context, quota_snapshots) =
+        with_import_access(accessor, |mut access| {
+            let ctx = access.get();
+            if let ToolCallTarget::Ambient(rpc) = &target
+                && ctx.state.owned_agent_id != rpc.owner.owner_id
+            {
+                return Err(anyhow!(
+                    "tool RPC resource belongs to a different owner runtime"
+                ));
+            }
+            if let ToolCallTarget::Underlying(underlying) = &target {
+                underlying.admit()?;
+                underlying
+                    .position
+                    .next_reference()
+                    .ok_or_else(|| anyhow!("underlying-tool has no next chain layer"))?;
+            }
+            let (parent, attempt_ordinal) = next_tool_attempt_ordinal(ctx)?;
+            let key_context = EntityInvocationKeyContext::capture(ctx, attempt_ordinal)?;
+            Ok((
+                parent,
+                attempt_ordinal,
+                key_context,
+                ctx.await_quota_snapshots(&input.value),
+            ))
+        })?;
+    quota_snapshots.await;
+    Ok(ToolInvocationAttempt {
+        target,
+        input: with_import_access(accessor, |mut access| {
+            decode_typed_tool_value(input, access.get())
+        }),
+        rejection: None,
+        key_context,
+        parent,
+        attempt_ordinal,
+        invocation_id: crate::durable_host::concurrent::InvocationIdSource::GuestImport,
     })
 }
 
@@ -936,7 +947,7 @@ where
             ToolCallTarget::Underlying(_) => ctx.invocation_caller(),
         }
     })?;
-    let attempt = read_tool_attempt(accessor, target, input)?;
+    let attempt = read_tool_attempt(accessor, target, input).await?;
     dispatch_tool_attempt(
         accessor,
         attempt,
@@ -1084,7 +1095,7 @@ pub(super) async fn invoke_tool_terminal<U, Ctx>(
     stdin: Option<Resource<ToolStdinEntry>>,
     stdout: Option<Resource<ToolOutputEntry>>,
     stderr: Option<Resource<ToolOutputEntry>>,
-) -> anyhow::Result<ToolInvokeResponse>
+) -> anyhow::Result<(ToolInvokeResponse, Option<golem_common::model::OplogIndex>)>
 where
     U: Send + 'static,
     Ctx: WorkerCtx,
@@ -1133,14 +1144,16 @@ where
                     vec![execution.get_plan()],
                     async |mut results, owner| {
                         let response = results.pop().expect("one tool invocation has one result");
-                        super::endpoints::admit_tool_response_secret_holds_owned(
+                        let start = owner.map(|(call, _)| call.start_index());
+                        let response = super::endpoints::admit_tool_response_secret_holds_owned(
                             accessor,
                             response,
                             crate::durable_host::concurrent::InvocationIdSource::GuestImport,
                             None,
                             owner,
                         )
-                        .await
+                        .await?;
+                        Ok((response, start))
                     },
                 )
                 .await?;
@@ -1156,4 +1169,5 @@ where
         None,
     )
     .await
+    .map(|response| (response, None))
 }

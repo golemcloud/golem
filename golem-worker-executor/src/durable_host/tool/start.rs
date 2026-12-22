@@ -9,7 +9,8 @@
 
 use super::*;
 use crate::durable_host::concurrent::{
-    AccessClaimOptions, AccessPermissionCheck, AccessorContext, DeferredCallReplayOutcome,
+    AccessClaimOptions, AccessPermissionCheck, AccessorContext, CallReplayOutcome,
+    DeferredCallReplayOutcome,
 };
 use crate::durable_host::rpc::{
     InvocationEntry, add_rpc_error_retry_properties, classify_rpc_error, permanent_refusal,
@@ -97,6 +98,9 @@ where
 {
     reserve_invocation_id_before_await(accessor, accessor.getter())?;
     let rpc = tool_rpc_resource(accessor, &this)?;
+    accessor
+        .with(|mut access| access.get().await_quota_snapshots(&input.value))
+        .await;
     let input = match accessor.with(|mut access| decode_typed_tool_value(input, access.get())) {
         Ok(input) => input,
         Err(error) => {

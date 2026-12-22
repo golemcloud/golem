@@ -394,16 +394,19 @@ impl ToolNode {
     }
 }
 
-pub fn get_all_tool_types() -> Result<Vec<ToolType>, ToolReflectionError> {
+pub async fn get_all_tool_types() -> Result<Vec<ToolType>, ToolReflectionError> {
     host::get_all_tools()
+        .await
         .into_iter()
         .map(ToolType::from_registered)
         .collect()
 }
 
-pub fn get_tool_type(name: &str) -> Result<ToolType, ToolReflectionError> {
+pub async fn get_tool_type(name: &str) -> Result<ToolType, ToolReflectionError> {
     ToolType::from_registered(
-        host::get_tool(name).ok_or_else(|| ToolReflectionError::NotFound(name.to_string()))?,
+        host::get_tool(name.to_string())
+            .await
+            .ok_or_else(|| ToolReflectionError::NotFound(name.to_string()))?,
     )
 }
 

@@ -95,10 +95,10 @@ pub(all) struct DatabaseConfig {
 }
 ```
 
-Access the current secret value with `get()`. Import `"golemcloud/golem_sdk/interface/golem/core/types" @types` in `moon.pkg` and propagate or handle `@types.AgentError`:
+Access the current secret value with `get()`. It is an `async fn` that raises `@types.AgentError`, so call it from an `async fn` and propagate or handle the error. Import `"golemcloud/golem_sdk/interface/golem/core/types" @types` in `moon.pkg` to name the error:
 
 ```moonbit
-pub fn MyAgent::connect(self : Self) -> Unit raise @types.AgentError {
+pub async fn MyAgent::connect(self : Self) -> Unit {
   let db = self.config.value.database
   let password = db.password.get()
   // use password...

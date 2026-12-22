@@ -52,16 +52,16 @@ final class TriggerCallerImpl(private val name: String) extends TriggerCaller {
   private val target = TriggerTargetClient.upsert("target-instance")
 
   override def fireProcess(): Future[String] =
-    target.process
-      .trigger(42, "hello")
+    target
+      .flatMap(_.process.trigger(42, "hello"))
       .map(invocation => s"triggered process(42, \"hello\") on target-instance as ${invocation.id}")
 
   override def firePing(): Future[String] =
-    target.ping.trigger().map(invocation => s"triggered ping() on target-instance as ${invocation.id}")
+    target.flatMap(_.ping.trigger()).map(invocation => s"triggered ping() on target-instance as ${invocation.id}")
 
-  override def inspectHandles(): Future[String] = {
-    val handles = TriggerTargetClient.upsert(s"$name-handles")
+  override def inspectHandles(): Future[String] =
     for {
+      handles         <- TriggerTargetClient.upsert(s"$name-handles")
       triggered       <- handles.process.trigger(5, "handles")
       processed       <- triggered.awaitResult()
       triggeredStatus <- triggered.status()
@@ -90,7 +90,6 @@ final class TriggerCallerImpl(private val name: String) extends TriggerCaller {
       cancelRunning,
       slowResult
     ).mkString(":")
-  }
 
   private def waitUntilStarted(invocation: Invocation[?], attempts: Int): Future[InvocationStatus] =
     invocation.status().flatMap {

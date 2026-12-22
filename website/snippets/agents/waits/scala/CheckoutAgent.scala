@@ -8,12 +8,12 @@ trait CheckoutAgent extends BaseAgent:
 final class CheckoutAgentImpl(orderId: String)
     extends CheckoutAgent:
   def pay(amount: Int): Future[Unit] =
-    val paid = HostApi.createWebhook()
     for
+      paid <- HostApi.createWebhook()
       _ <- createPaymentLink(orderId, amount, paid.url)
       // schedule a call on another agent for tomorrow:
-      reminder <- MailerAgentClient.upsert(orderId) //@
-        .remind.scheduleAt(inDays(1)) //@
+      mailer <- MailerAgentClient.upsert(orderId) //@
+      reminder <- mailer.remind.scheduleAt(inDays(1)) //@
       // it waits here for days if needed, using no CPU or memory:
       event <- paid.await().map(_.json[PaymentEvent]()) //@
       _ <- reminder.cancel().recover(_ => false)
