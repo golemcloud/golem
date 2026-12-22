@@ -529,11 +529,12 @@ const makeEngine = (
           ),
         )
         // Stops the watch when no fiber waits any more. The check and the removal run in one
-        // step, so no fiber joins a watch that stopped.
+        // step, so no fiber joins a watch that stopped. The removal leaves a newer watch of the
+        // same execution in place.
         const stopIfIdle = (watch: Watch) =>
           Effect.sync(() => {
             if (watch.waiting > 0) return false
-            watches.delete(key)
+            if (watches.get(key) === watch) watches.delete(key)
             return true
           })
         // Returns `false` when the watch stopped because no fiber waits any more. After a `busy`
@@ -544,7 +545,8 @@ const makeEngine = (
               if (yield* stopIfIdle(watch)) return false
               const outcome = yield* awaitWindow
               if (outcome === "complete") return true
-              if (outcome !== "busy" || (yield* stopIfIdle(watch))) continue
+              if (outcome !== "busy") continue
+              if (yield* stopIfIdle(watch)) return false
               const left = Deferred.makeUnsafe<void>()
               watch.left = left
               yield* Effect.raceFirst(Effect.sleep(AwaitWindow), Deferred.await(left)).pipe(
