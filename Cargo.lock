@@ -12906,9 +12906,8 @@ dependencies = [
 
 [[package]]
 name = "wasm-rquickjs"
-version = "0.5.8"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ebef86ca41c5c636126bccb932e001bf83b3d55e234f0cf96ef6c13e4ecb77d4"
+version = "0.0.0"
+source = "git+https://github.com/golemcloud/wasm-rquickjs?rev=3f083a8eb6a394de1b09afb3b8c90fd3e79a4635#3f083a8eb6a394de1b09afb3b8c90fd3e79a4635"
 dependencies = [
  "anyhow",
  "blake3",
@@ -12926,7 +12925,6 @@ dependencies = [
  "syn 2.0.119",
  "tokio",
  "toml_edit 0.22.27",
- "tracing",
  "wasm-encoder 0.251.0",
  "wasmparser 0.251.0",
  "wasmtime",
