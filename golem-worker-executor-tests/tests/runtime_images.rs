@@ -16,6 +16,8 @@
 //! and the restore at a start in place of the guest's `load-snapshot`.
 
 use crate::Tracing;
+use axum::Router;
+use axum::routing::post;
 use golem_api_grpc::proto::golem::worker::LogEvent;
 use golem_common::model::account::AccountId;
 use golem_common::model::agent::{AgentConfigEntryDto, SnapshotKind};
@@ -27,6 +29,7 @@ use golem_common::model::oplog::{
 use golem_common::model::{AgentEvent, AgentStatus, OwnedAgentId};
 use golem_common::{agent_key, data_value};
 use golem_test_framework::dsl::{TestDsl, within};
+use golem_test_framework::local_http::LocalHttpServer;
 use golem_test_framework::oplog::OplogShape;
 use golem_worker_executor::services::golem_config::SnapshotPolicy;
 use golem_worker_executor_test_utils::callers;
@@ -34,8 +37,10 @@ use golem_worker_executor_test_utils::{
     LastUniqueId, PrecompiledComponent, Teardown, TestContext, TestExecutorOverrides,
     TestWorkerExecutor, WorkerExecutorTestDependencies, start_with_overrides,
 };
+use http::HeaderMap;
 use pretty_assertions::assert_eq;
 use serde::Deserialize;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use test_r::{inherit_test_dep, test, timeout};
 use tokio::sync::mpsc::UnboundedReceiver;
@@ -63,6 +68,8 @@ const STATUS_TIMEOUT: Duration = Duration::from_secs(10);
 /// A snapshot after every second invocation: increments 1 and 2 give a full image, 3 and 4 a
 /// link on it, and a fifth increment is the tail that a restart replays.
 const EVERY_SECOND_INVOCATION: SnapshotPolicy = SnapshotPolicy::EveryNInvocation { count: 2 };
+/// The retry policy that the guest sets before an image.
+const IMAGE_POLICY: &str = "set-before-the-image";
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -274,6 +281,108 @@ async fn a_restart_restores_the_last_runtime_image_and_replays_only_the_tail(
     assert_eq!(
         status.constructor_calls_now, 1,
         "the constructor ran once, before the image, and the restore does not run it again"
+    );
+    assert_settled(&executor, &worker_id).await
+}
+
+/// The host state that only the guest's host calls set survives a restore from an image, which
+/// skips those calls: the retry policy that the guest set and its choice not to forward trace
+/// context headers.
+#[test]
+#[timeout("120s")]
+#[tracing::instrument]
+async fn a_restart_from_an_image_keeps_the_retry_policies_and_the_trace_header_setting(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let fixture = start_image_fixture(deps, last_unique_id, agent_sdk_rust).await?;
+    let agent_id = agent_key!("SnapshotLoadProbe", "host-state");
+    let worker_id = fixture
+        .executor
+        .keyed_agent_id(fixture.component.environment_id, &agent_id)?;
+    let traceparents = Arc::new(Mutex::new(Vec::new()));
+    let recorded = traceparents.clone();
+    let server = LocalHttpServer::serve(Router::new().route(
+        "/",
+        post(move |headers: HeaderMap| async move {
+            recorded
+                .lock()
+                .unwrap()
+                .push(headers.contains_key("traceparent"));
+        }),
+    ))
+    .await?;
+    let post_to_server = async |executor: &TestWorkerExecutor| -> anyhow::Result<()> {
+        executor
+            .invoke_and_await_agent(
+                &fixture.component,
+                &agent_id,
+                "post",
+                data_value!(server.url("/")),
+            )
+            .await?;
+        Ok(())
+    };
+    let policy_names = async |executor: &TestWorkerExecutor| -> anyhow::Result<Vec<String>> {
+        executor
+            .invoke_and_await_typed::<Vec<String>>(
+                &fixture.component,
+                &agent_id,
+                "retry_policy_names",
+                data_value!(),
+            )
+            .await
+    };
+
+    // A full image after the second invocation, and a link on it after the fourth.
+    post_to_server(&fixture.executor).await?;
+    fixture
+        .executor
+        .invoke_and_await_agent(
+            &fixture.component,
+            &agent_id,
+            "set_host_state",
+            data_value!(IMAGE_POLICY.to_string()),
+        )
+        .await?;
+    let names_before = policy_names(&fixture.executor).await?;
+    increment(&fixture, &agent_id, 1, 1).await?;
+    let oplog = fixture
+        .executor
+        .wait_for_oplog(
+            &worker_id,
+            SNAPSHOT_TIMEOUT,
+            "the full runtime image and the link on it",
+            |oplog| image_records(oplog).len() == 2,
+        )
+        .await?;
+    let last_image = image_records(&oplog)[1].0;
+    assert!(
+        names_before.contains(&IMAGE_POLICY.to_string()),
+        "the guest set {IMAGE_POLICY}: {names_before:?}"
+    );
+
+    let executor = fixture.executor.restart(Teardown::Drop).await?;
+    let mut events = executor.capture_output(&worker_id).await?;
+    executor.resume(&worker_id, false).await?;
+    let names_after = policy_names(&executor).await?;
+    assert_eq!(
+        kept_recovery(&mut events).await,
+        last_image,
+        "the start restores the link and replays nothing before it"
+    );
+    assert_eq!(
+        names_after, names_before,
+        "the restored agent has the retry policy that the guest set before the image"
+    );
+    post_to_server(&executor).await?;
+    assert_eq!(
+        *traceparents.lock().unwrap(),
+        vec![true, false],
+        "the request before set-host-state carries a traceparent header; the request after the \
+         restore carries none, because the guest turned the forwarding off before the image"
     );
     assert_settled(&executor, &worker_id).await
 }

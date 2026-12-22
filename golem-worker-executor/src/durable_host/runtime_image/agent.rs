@@ -22,7 +22,8 @@
 
 use super::codec::Decline;
 use super::codec::{
-    ImageBase, ImageBinding, ImageMiss, MAX_CHAIN_LEN, MemoryDelta, RuntimeImage, apply_chain,
+    HostState, ImageBase, ImageBinding, ImageMiss, MAX_CHAIN_LEN, MemoryDelta, RuntimeImage,
+    apply_chain,
 };
 use super::memory::{MemoryBase, MemoryBases};
 use super::state::{self, StateImage};
@@ -139,6 +140,7 @@ impl AgentImages {
                 gc_heap: captured.gc_heap,
                 handles: captured.handles,
                 host_resources: Vec::new(),
+                host_state: HostState::default(),
             },
             host_handles: captured.host_handles,
             bases: MemoryBases(bases),
