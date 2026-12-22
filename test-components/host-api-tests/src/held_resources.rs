@@ -134,9 +134,10 @@ pub trait HeldResources {
     async fn hold_golem(&self, resource: String, peer: String) -> Result<(), String>;
     /// Uses what `hold_golem` keeps: calls `bump` on the peer through the kept RPC client, sets
     /// an attribute on the open span, and reserves 1 on the quota token. Gives whether the open
-    /// span still starts when it started, and whether the invocation context still has the trace
-    /// and the span that it had.
-    async fn use_held_golem(&self) -> Result<(bool, bool), String>;
+    /// span still starts when it started, whether the invocation context still has the trace
+    /// and the span that it had, and the `kept` and `used` attributes that the invocation context
+    /// gives before this call sets `used`.
+    async fn use_held_golem(&self) -> Result<(bool, bool, Option<String>, Option<String>), String>;
     /// Counts the calls of `bump`, and gives the count.
     fn bump(&self) -> u32;
     /// The count of `bump` calls.
@@ -436,7 +437,7 @@ impl HeldResources for HeldResourcesImpl {
         Ok(())
     }
 
-    async fn use_held_golem(&self) -> Result<(bool, bool), String> {
+    async fn use_held_golem(&self) -> Result<(bool, bool, Option<String>, Option<String>), String> {
         let index = self
             .held
             .borrow()
@@ -471,10 +472,6 @@ impl HeldResources for HeldResourcesImpl {
             })
             .ok_or("the agent keeps no span")?;
         let started_at = span.started_at();
-        span.set_attribute(
-            "used",
-            &golem_rust::bindings::golem::api::context::AttributeValue::String("yes".to_string()),
-        );
         let context = held
             .iter()
             .find_map(|held| match held {
@@ -482,6 +479,17 @@ impl HeldResources for HeldResourcesImpl {
                 _ => None,
             })
             .ok_or("the agent keeps no invocation context")?;
+        let attribute = |key: &str| {
+            context.get_attribute(key, true).map(|value| match value {
+                golem_rust::bindings::golem::api::context::AttributeValue::String(value) => value,
+            })
+        };
+        let kept = attribute("kept");
+        let used = attribute("used");
+        span.set_attribute(
+            "used",
+            &golem_rust::bindings::golem::api::context::AttributeValue::String("yes".to_string()),
+        );
         let token = held
             .iter()
             .rev()
@@ -494,6 +502,8 @@ impl HeldResources for HeldResourcesImpl {
         Ok((
             (started_at.seconds, started_at.nanoseconds) == marks.span_started_at,
             context.trace_id() == marks.trace_id && context.span_id() == marks.span_id,
+            kept,
+            used,
         ))
     }
 
