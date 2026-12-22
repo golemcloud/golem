@@ -16,10 +16,12 @@
 //! and the restore at a start in place of the guest's `load-snapshot`.
 
 use crate::Tracing;
+use crate::runtime_image_recipes::http::{HTTP_PEER_BODY, HttpPeer};
 use crate::runtime_image_recipes::wasi::TcpPeer;
 use crate::scope_cards::{
     ScopeCardAuthority, ScopeCardService, configure_scope_card_root, scope_card_initial_permissions,
 };
+use crate::websocket::{Accept, PeerScript, TestPeer};
 use axum::Router;
 use axum::routing::post;
 use golem_api_grpc::proto::golem::worker::LogEvent;
@@ -1721,4 +1723,102 @@ async fn two_lazy_values_that_share_an_unheld_child_decline_the_capture_until_on
         Ok(())
     })
     .await
+}
+
+/// What `use_held_http` reads: the entries of the kept fields after an append, whether the
+/// response headers refuse an append, the connect timeout of the options, and the status and body
+/// of the response.
+type HeldHttpReads = (Vec<String>, bool, Option<u64>, u16, String);
+
+/// An agent that keeps HTTP, websocket, durable stream and tool resources restarts from its
+/// runtime image and uses them as replay leaves them. The unread response gives its recorded
+/// status, and its first body read sends the recorded request again, so the peer sees a second
+/// request and the body arrives. The fields keep their entry and accept an append, the response
+/// headers refuse one, and the options keep their timeout. The websocket that reports a lost
+/// connection reports a lost session without a new connection; the one that reconnects connects
+/// again and sends.
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn a_restart_restores_the_http_and_websocket_resources_an_agent_keeps_from_its_runtime_image(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    with_snapshot_store(|store| async move {
+        restores_the_http_and_websocket_resources(last_unique_id, deps, host_api_tests, &store)
+            .await
+    })
+    .await
+}
+
+async fn restores_the_http_and_websocket_resources(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    host_api_tests: &PrecompiledComponent,
+    store: &TestFilesystemSnapshotStore,
+) -> anyhow::Result<()> {
+    let http_peer = HttpPeer::start().await?;
+    let websocket_peer = TestPeer::start(Accept::Concurrently, PeerScript::Drain).await;
+    let mut fixture =
+        HeldResourcesFixture::start(deps, last_unique_id, host_api_tests, store, "http-restart")
+            .await?;
+    for (method, params) in [
+        ("hold_http", data_value!(http_peer.authority())),
+        ("hold_websockets", data_value!(websocket_peer.url())),
+        (
+            "hold_streams_and_tools",
+            data_value!(
+                "http://localhost:1/held-stream".to_string(),
+                "held-tool".to_string()
+            ),
+        ),
+    ] {
+        let held: Result<(), String> = fixture.call(method, params).await?;
+        assert_eq!(held, Ok(()), "{method}");
+    }
+    let image = fixture.image_after_last_invocation().await?;
+
+    let mut fixture = fixture.restart_from(image).await?;
+
+    let used: Result<HeldHttpReads, String> = fixture.call("use_held_http", data_value!()).await?;
+    let (entries, headers_refuse, connect_timeout, status, body) =
+        used.map_err(anyhow::Error::msg)?;
+    assert_eq!(
+        entries,
+        ["x-kept=first", "x-kept=second"].map(String::from),
+        "the fields keep their entry and stay mutable"
+    );
+    assert!(headers_refuse, "the response headers stay immutable");
+    assert_eq!(
+        connect_timeout,
+        Some(7_000_000_000),
+        "the options keep their timeout"
+    );
+    assert_eq!(status, 200, "the response keeps its recorded status");
+    assert_eq!(
+        body, HTTP_PEER_BODY,
+        "the first body read of the restored response sends the recorded request again"
+    );
+    assert_eq!(
+        http_peer.requests(),
+        2,
+        "the body read after the restore sends the request a second time"
+    );
+    let sent: (String, String) = fixture
+        .call("use_held_websockets", data_value!("after".to_string()))
+        .await?;
+    assert!(
+        sent.0.contains("SessionLost"),
+        "the websocket that reports a lost connection reports a lost session: {}",
+        sent.0
+    );
+    assert_eq!(sent.1, "sent", "the websocket that reconnects sends");
+    assert_eq!(
+        websocket_peer.accepted(),
+        3,
+        "only the websocket that reconnects connects again"
+    );
+    assert_settled(&fixture.executor, &fixture.worker_id).await
 }
