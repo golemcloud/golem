@@ -2501,6 +2501,66 @@ async fn a_lookup_reads_the_older_result_of_a_withdrawal_only_while_the_index_is
     complete.stop().await;
 }
 
+/// Looks up the withdrawn key of [`evicted_withdrawal`] with both reads of the result index
+/// failing. The first read is held after the lookup observed the status, and the worker is
+/// retired for a lost shard there when `lose_shard`.
+async fn failed_result_read_after_the_status(
+    lose_shard: bool,
+) -> Result<crate::model::LookupResult, WorkerExecutorError> {
+    use crate::storage::keyvalue::KeyValueStorageError;
+
+    const INDEX_READ: &str = "lookup_invocation_result_index";
+    let key = InvocationId(uuid::Uuid::from_u128(0x1628_0307));
+    let (resident, _, _) = evicted_withdrawal(key, true).await;
+    let held = resident.kv_faults.gate_next(
+        INDEX_READ,
+        KeyValueStorageError::Other("result index outage".into()),
+    );
+    resident.kv_faults.fail(
+        INDEX_READ,
+        1,
+        KeyValueStorageError::Other("result index outage".into()),
+    );
+    let lookup = tokio::spawn({
+        let worker = resident.worker.clone();
+        async move { worker.try_lookup_invocation_result(&key).await }
+    });
+    held.entered().await;
+    if lose_shard {
+        assert!(
+            resident
+                .worker
+                .retire_if_shard_lost(&WorkerExecutorError::Interrupted {
+                    kind: InterruptKind::ShardLost,
+                })
+        );
+    }
+    held.release();
+    let looked_up = lookup.await.unwrap();
+    resident.stop().await;
+    looked_up
+}
+
+/// A lookup that already observed the status and then fails to read an uncached result answers
+/// with the routing miss when the shard moved meanwhile, so the caller retries on the shard's new
+/// owner. Without the lost shard, the same failed read is the lookup's own error.
+#[test]
+#[test_r::timeout("60s")]
+async fn a_failed_result_read_after_a_lost_shard_is_the_routing_miss() {
+    let moved = failed_result_read_after_the_status(true).await;
+    let stayed = failed_result_read_after_the_status(false).await;
+
+    assert!(
+        matches!(&moved, Err(WorkerExecutorError::ShardingNotReady)),
+        "the read failed after the shard moved: {moved:?}"
+    );
+    assert!(
+        matches!(&stayed, Err(WorkerExecutorError::RecoveryRequired { details, .. })
+            if details.contains("invocation result index")),
+        "the read failed while this executor owns the shard: {stayed:?}"
+    );
+}
+
 /// An output of a method, as a result cache holds it.
 fn cached_output(value: u32) -> AgentInvocationOutput {
     AgentInvocationOutput {

@@ -3514,6 +3514,58 @@ async fn stopped_actor_failure_does_not_poison_reopen(_tracing: &Tracing) {
     reopened.stop_and_wait().await.unwrap();
 }
 
+/// A deletion stops the oplog of a generation that a caller can still hold. A classified download
+/// of an external payload through that oplog then fails as a backend error, without a panic.
+#[test]
+#[test_r::timeout("30s")]
+async fn a_stopped_oplog_fails_an_external_payload_download_as_a_backend_error(_tracing: &Tracing) {
+    let service = PrimaryOplogService::new(
+        Arc::new(InMemoryIndexedStorage::new()),
+        Arc::new(InMemoryBlobStorage::new()),
+        100,
+        100,
+        100,
+        32,
+        RetryConfig::default(),
+    )
+    .await;
+    let agent_id = AgentId::from_parts(7, 11);
+    let environment_id = EnvironmentId::new();
+    let id = OwnedAgentId::new(environment_id, &agent_id);
+    let oplog = service
+        .create_fresh(
+            &mut service.lock_lifecycle(&agent_id).await,
+            &id,
+            AgentMode::Durable,
+            OplogEntry::recovery_succeeded(),
+            make_agent_metadata(agent_id, AccountId::new(), environment_id),
+            default_last_known_status(),
+            default_execution_status(AgentMode::Durable),
+            None,
+        )
+        .await
+        .unwrap();
+    let RawOplogPayload::External {
+        payload_id,
+        md5_hash,
+    } = oplog.upload_raw_payload(vec![7; 4096]).await.unwrap()
+    else {
+        panic!("a payload above the maximum size is stored externally")
+    };
+
+    oplog.stop_and_wait().await.unwrap();
+    let error = AssertUnwindSafe(oplog.download_raw_payload_classified(payload_id, md5_hash))
+        .catch_unwind()
+        .await
+        .expect("the download must not panic on the stopped oplog")
+        .expect_err("the stopped oplog must not download the payload");
+
+    assert!(
+        matches!(error, RawOplogPayloadDownloadError::Backend(_)),
+        "the stopped oplog is a backend failure, not missing or corrupt history: {error:?}"
+    );
+}
+
 #[test]
 #[test_r::timeout("30s")]
 async fn reopened_oplog_joins_old_root_children_before_stopping_its_writer(_tracing: &Tracing) {

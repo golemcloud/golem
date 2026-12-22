@@ -1738,7 +1738,15 @@ after create; a scheduled invocation wake; and durable stream session reads. `Wo
 routing miss when the shard was lost, with "Worker is being deleted" when a deletion owns the
 generation, and otherwise with the actor's runtime error. `try_lookup_invocation_result` gives the
 routing miss too but leaves the deletion's refusal to its caller, because its callers can hold the
-instance lock. A wake refused this way is not acknowledged and runs again after its lease.
+instance lock. The `OwnedWorkJoined` stage also stops the generation's primary oplog, so a lookup
+whose result is not in memory can meet a stopped oplog when it reads the terminal entry or an
+external result payload. That read fails instead of panicking: the oplog read gives an unreadable
+oplog, and the classified payload download gives a backend error, not a missing or corrupt
+payload. The lookup answers the failed read with the routing miss when the shard was lost after it
+observed the status, and otherwise with the read's error. A pinned local RPC that repeats a
+completed call therefore gets "Worker is being deleted" while the deletion can still fail,
+`AgentNotFound` once the deletion completed `DurableStateRemoved`, and the read's error after a
+failed deletion. A wake refused this way is not acknowledged and runs again after its lease.
 Interrupt refuses a generation whose deletion failed before `DurableStateRemoved` with "Worker is
 being deleted" even while its status actor runs, as update and plugin changes do; a running
 deletion answers as a missing agent. Only the

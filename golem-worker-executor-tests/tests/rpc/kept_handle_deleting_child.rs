@@ -900,9 +900,12 @@ async fn repeated_kept_call_reading_its_result_while_the_deletion_runs_is_refuse
         removal.entered(),
     )
     .await?;
-    let answer = read.answer().await?;
+    // The deletion is released and joined before a failed wait returns, so it never stays
+    // parked with its lifecycle lock held.
+    let answer = read.answer().await;
     removal.release();
     within(SETTLE_TIMEOUT, "the deletion", deleting).await???;
+    let answer = answer?;
 
     assert!(
         panics_naming(&target).is_empty(),
