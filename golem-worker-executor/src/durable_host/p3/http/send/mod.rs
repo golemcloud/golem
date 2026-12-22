@@ -836,8 +836,8 @@ where
     )
     .await;
     // A backoff waits durably only while the request body can become resendable.
-    // Status retries can continue its live writer; transport retries still need
-    // its terminal. Otherwise a delay above the threshold keeps the trap fallback.
+    // Status retries can continue its live writer; transport retries first try a
+    // bounded body drain. Otherwise a delay above the threshold keeps the trap fallback.
     let send_waits_durably = retry_task_ctx.durable_wait;
 
     let mut send_semantic_override = None;

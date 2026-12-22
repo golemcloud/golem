@@ -25,19 +25,18 @@ type RawAttributedPublicOplogEntry = OplogHost.AttributedPublicOplogEntry
 type RawOplogEntry = OplogHost.OplogEntry
 
 /**
- * Pager handle around `golem:api/oplog.GetOplog`. Calls
- * `getNext()` synchronously; returns `undefined` once the host's
- * underlying iterator is exhausted.
+ * Pager handle around `golem:api/oplog.GetOplog`. `getNext()` resolves
+ * to `undefined` once the host's underlying iterator is exhausted.
  */
 export interface GetOplogHandle {
-  readonly getNext: () => ReadonlyArray<RawAttributedPublicOplogEntry> | undefined
+  readonly getNext: () => Promise<ReadonlyArray<RawAttributedPublicOplogEntry> | undefined>
 }
 
 /** Pager handle around `golem:api/oplog.SearchOplog`. */
 export interface SearchOplogHandle {
-  readonly getNext: () =>
-    | ReadonlyArray<readonly [RawOplogIndex, RawAttributedPublicOplogEntry]>
-    | undefined
+  readonly getNext: () => Promise<
+    ReadonlyArray<readonly [RawOplogIndex, RawAttributedPublicOplogEntry]> | undefined
+  >
 }
 
 export interface OplogClientShape {
@@ -47,7 +46,7 @@ export interface OplogClientShape {
     agentId: RawAgentId,
     entries: ReadonlyArray<readonly [RawOplogIndex, RawOplogEntry]>,
     componentRevision: RawComponentRevision,
-  ) => ReadonlyArray<RawAttributedPublicOplogEntry>
+  ) => Promise<ReadonlyArray<RawAttributedPublicOplogEntry>>
   /**
    * Construct a `GetOplog` pager. The handle is a thin wrapper over
    * the host's resource so its `getNext()` matches the WIT shape;
@@ -75,8 +74,8 @@ export const OplogLive: Layer.Layer<OplogClient> = Layer.succeed(
     newGetOplog: (agentId, start) => {
       const handle = new OplogHost.GetOplog(agentId, start)
       return {
-        getNext: () => {
-          const out = handle.getNext()
+        getNext: async () => {
+          const out = await handle.getNext()
           return out === undefined
             ? undefined
             : ([...out] as ReadonlyArray<RawAttributedPublicOplogEntry>)
@@ -86,8 +85,8 @@ export const OplogLive: Layer.Layer<OplogClient> = Layer.succeed(
     newSearchOplog: (agentId, text) => {
       const handle = new OplogHost.SearchOplog(agentId, text)
       return {
-        getNext: () => {
-          const out = handle.getNext()
+        getNext: async () => {
+          const out = await handle.getNext()
           return out === undefined
             ? undefined
             : (out.map(

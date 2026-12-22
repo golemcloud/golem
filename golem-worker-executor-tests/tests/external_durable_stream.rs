@@ -30,7 +30,7 @@ use golem_common::model::component::ComponentDto;
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::oplog::host_functions::host_request_from_typed_schema_value;
 use golem_common::model::oplog::payload::{
-    HostRequestDurableStreamAppend, HostRequestDurableStreamWriterNew,
+    HostRequestDurableStreamAppend, HostRequestDurableStreamWriterOpen,
 };
 use golem_common::model::oplog::{OplogIndex, PublicOplogEntry};
 use golem_common::model::{AgentEvent, IdempotencyKey, OwnedAgentId};
@@ -66,9 +66,9 @@ inherit_test_dep!(
     PrecompiledComponent
 );
 
-const READER_NEW: &str = "golem::agent::durable-streams::durable-stream-reader::new";
+const READER_OPEN: &str = "golem::agent::durable-streams::durable-stream-reader::open";
 const READER_READ: &str = "golem::agent::durable-streams::durable-stream-reader::read";
-const WRITER_NEW: &str = "golem::agent::durable-streams::durable-stream-writer::new";
+const WRITER_OPEN: &str = "golem::agent::durable-streams::durable-stream-writer::open";
 const WRITER_APPEND: &str = "golem::agent::durable-streams::durable-stream-writer::append";
 /// A fragment of the name of the durable timer host function.
 const TIMER_WAIT: &str = "wait-for";
@@ -575,7 +575,7 @@ async fn append_crash_after_remote_commit_reuses_tuple_and_body(
     }
     let history = executor.get_oplog(&id, OplogIndex::INITIAL).await?;
     let mut constructors = Vec::new();
-    for entry in history.starts_of(WRITER_NEW) {
+    for entry in history.starts_of(WRITER_OPEN) {
         let PublicOplogEntry::Start(start) = &entry.entry else {
             unreachable!("starts_of selects Start entries")
         };
@@ -585,7 +585,7 @@ async fn append_crash_after_remote_commit_reuses_tuple_and_body(
         )
         .map_err(anyhow::Error::msg)?;
         constructors.push(
-            HostRequestDurableStreamWriterNew::try_from(request).map_err(anyhow::Error::msg)?,
+            HostRequestDurableStreamWriterOpen::try_from(request).map_err(anyhow::Error::msg)?,
         );
     }
     let mut appends = Vec::new();
@@ -671,7 +671,7 @@ async fn ordinary_forks_recover_exact_read_prefix_and_pending_batch(
     );
     let history = executor.get_oplog(&id, OplogIndex::INITIAL).await?;
     let constructor_start = history
-        .starts_of(READER_NEW)
+        .starts_of(READER_OPEN)
         .first()
         .map(|entry| entry.oplog_index)
         .expect("reader constructor Start");

@@ -325,9 +325,12 @@ pub fn[Client] ToolClientDefinition::client_for(
 
 ///|
 #alias(get_all_function_types)
-pub fn get_all_tool_types() -> Array[ToolType] raise ReflectError {
+pub async fn get_all_tool_types() -> Array[ToolType] raise ReflectError {
+  let registered_tools = @toolHost.get_all_tools() catch {
+    error => raise Discovery("tool discovery failed: \{error}")
+  }
   let result : Array[ToolType] = []
-  for registered in @toolHost.get_all_tools() {
+  for registered in registered_tools {
     result.push(ToolType::from_registered(registered))
   }
   result
@@ -335,8 +338,11 @@ pub fn get_all_tool_types() -> Array[ToolType] raise ReflectError {
 
 ///|
 #alias(get_function_type)
-pub fn get_tool_type(name : String) -> ToolType raise ReflectError {
-  match @toolHost.get_tool(name) {
+pub async fn get_tool_type(name : String) -> ToolType raise ReflectError {
+  let found = @toolHost.get_tool(name) catch {
+    error => raise Discovery("tool discovery failed: \{error}")
+  }
+  match found {
     Some(registered) => ToolType::from_registered(registered)
     None => raise Discovery("tool '" + name + "' was not found")
   }

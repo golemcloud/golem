@@ -10,20 +10,20 @@ pub(all) struct DynamicAgentClient {
 /// Connects to the keyed agent of the constructor value, which the host
 /// creates when it is missing. For an ephemeral type every invocation runs on
 /// a new one-shot instance, whose ID the invocation metadata returns.
-pub fn DynamicAgentClient::upsert(
+pub async fn DynamicAgentClient::upsert(
   type_name : String,
   constructor_value : @model.SchemaValue,
-) -> DynamicAgentClient raise ReflectError {
+) -> DynamicAgentClient {
   { transport: Transport::upsert(type_name, constructor_value), }
 }
 
 ///|
 /// Connects to the existing agent with the given ID. An unknown ID, or the ID
 /// of an agent of another type, raises `Remote(NotFound(_))`.
-pub fn DynamicAgentClient::get_by_id(
+pub async fn DynamicAgentClient::get_by_id(
   type_name : String,
   agent_id : @schema.AgentId,
-) -> DynamicAgentClient raise ReflectError {
+) -> DynamicAgentClient {
   { transport: Transport::get_by_id(type_name, agent_id), }
 }
 

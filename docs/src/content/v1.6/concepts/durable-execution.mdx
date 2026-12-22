@@ -2,37 +2,35 @@ import { ExecutionPath } from "@/components/execution-path"
 
 # Durable execution
 
-A durable [actor](/v1.6/concepts/agents) can finish a method after a server failure. In the spending tracker, a household actor requests an exchange rate, waits 30 seconds and converts October’s $1,240 to euros. Suppose the server fails during the wait. When the actor recovers, it uses the recorded rate even if the provider has changed its answer. [Try the interruption locally](/v1.6/spending-tracker#optional-exercise--interrupt-a-report).
+A durable [actor](/v1.6/concepts/agents) can resume an interrupted method after a server failure. If Golem already recorded the result of an external call, the method can use that result again without contacting the service a second time.
 
 <ExecutionPath steps={[
-  ["Recorded", "Rate is 1.08"],
-  ["Interrupted", "Server stops mid-report"],
-  ["Recovered", "Return €1148.15"],
+  ["Recorded", "Save the service reply"],
+  ["Interrupted", "Server fails"],
+  ["Recovered", "Reuse the reply"],
 ]} />
 
-The recorded input is $1.08 per euro. Even if the provider now quotes $1.24, the actor still divides 1,240 by 1.08 and returns €1148.15. You can check the provider’s log for a single lookup.
+**A request still in flight can repeat.** For a payment, use a provider that honors idempotency keys. The provider must remember the first outcome for a key and return it on retries.
 
 ## The oplog
 
-Each actor has an append-only operation log, or **oplog**. It records method invocations and the results of interactions with the Golem host, including HTTP requests, clock readings and calls to other actors. On recovery, Golem runs your code again, replaying those results to rebuild its state.
-
-A request still in flight when a server fails can reach its destination twice. For a payment, give the receiver a stable idempotency key. Store the first result with that key at the receiver and return it on retries. For a browser upload, keep a statement ID in the actor and check it before adding rows.
-
-The same mechanism lets a [harness resume a conversation](/v1.6/concepts/harnesses#recover-a-conversation) after an expensive model call.
+Each actor has an append-only operation log, or **oplog**. It records method invocations and the results of interactions with the Golem host, including HTTP requests, clock readings and calls to other actors. You can [inspect this history to fix a failed request](/v1.6/debug#fix-a-failed-request).
 
 ## Recovery
 
-When an actor's process is lost, Golem starts a fresh instance of the actor's code, on the same server or another one, and re-runs it against the oplog:
+Golem restores an actor’s state and resumes its work after a crash, a server restart, a move between servers or a period of inactivity. The actor keeps its identity even when the runtime creates a fresh WebAssembly instance.
 
-- Each interaction already recorded in the oplog returns its recorded result instead of being performed again. The report reuses the recorded exchange rate.
-- Ordinary computation and local file operations run again, which rebuilds the actor's variables, call stack, and files exactly as they were.
-- When the replay reaches the end of the log, the actor continues live from where it stopped.
+1. **Restore a starting point.** Golem can load a usable [snapshot](/v1.6/develop/snapshotting). A successful update can establish a snapshot that later recovery requires. Without a snapshot baseline, replay starts at the beginning of the log.
+2. **Replay the remaining history.** The actor runs its code again for that part of the log. Recorded host results replace live calls. Computation and local file operations reconstruct memory, the call stack and files.
+3. **Continue the method.** When replay reaches the end of the recorded history, the actor resumes live execution.
 
-The same mechanism handles a crash, a server restart, an actor moving to another server, and an idle actor being unloaded from memory and loaded again later.
+[Interrupt a sample report](/v1.6/spending-tracker#optional-exercise--interrupt-a-report) after a service replies. Change the service’s answer while the report waits. The report should use the recorded answer, and the service should see a single lookup. A [model loop](/v1.6/concepts/harnesses#recover-a-conversation) can likewise reuse an expensive model response.
 
-Consider a second failure window. `OrderAgent("order-42")` charges a payment over HTTP and then asks `InventoryAgent` to reserve stock. The server crashes while the reservation call is in progress.
+### When only part of a request completed
 
-During recovery, the payment response comes from the oplog, so the customer is not charged again. The reservation call is sent again with the same idempotency key, and `InventoryAgent`, which had already processed it, returns its recorded result instead of reserving twice.
+Suppose an order actor has a recorded payment response and calls an inventory actor to reserve stock. The server fails before the order actor receives the reservation result. During replay the order actor reuses the payment response. Golem retries the actor-to-actor call with the same key. If the inventory actor already reserved the stock, it returns the recorded result without reserving it twice.
+
+A browser retry is a separate request. Pass a stable operation ID across attempts and have the actor check it before applying a change twice. [Try the same import twice](/v1.6/spending-tracker#import-three-statements).
 
 ## Execution guarantees
 
@@ -40,18 +38,18 @@ During recovery, the payment response comes from the oplog, so the customer is n
 |---|---|
 | Method invocation | Executes exactly once per idempotency key. Repeating a call with the same key returns the recorded result. |
 | Call to another actor | Actor-to-actor calls execute exactly once. Retries and recovery reuse the same key, and the target runs the call once. |
-| [Golem tool](/v1.6/concepts/tools) call | Every tool call executes exactly once. A call interrupted by a failure is completed as the same call, not started again. |
-| Model call | Completed model calls are recovered from the oplog rather than requested again. A model call still in flight during a failure is sent again, like any HTTP request. |
-| Outgoing HTTP request, from an actor or a tool | A request that completed is answered from the oplog. A request in flight during a failure is sent again with the same `idempotency-key` header, which Golem adds automatically. |
-| Your own code | Re-runs during recovery to rebuild memory and files, using recorded results for clocks, random numbers, and all external interactions. |
+| [Golem tool](/v1.6/concepts/tools) call | An interrupted call resumes as the same logical operation. Golem can replay the tool’s code to reconstruct its state. External requests follow the HTTP rules below. |
+| Model call | Golem reuses recorded model responses. A model call still in flight during a failure is sent again, like any HTTP request. |
+| Outgoing HTTP request, from an actor or a tool | Golem reuses a recorded response. A request in flight during a failure is sent again with the same `idempotency-key` header, which Golem adds automatically. |
+| Your own code | Runs again for the portion of history being replayed, using recorded results for clocks, random numbers and external interactions. |
 
-These guarantees have two scopes. A call between actors, or from an actor to a Golem tool, executes exactly once, including everything it does inside Golem: its computation, its files, and its own calls to actors and tools. An HTTP request that an actor or a tool sends to a service outside Golem is a separate operation with its own row in the table above.
+Exactly-once execution applies to the logical call inside Golem. Replay can run the underlying code again to reconstruct memory and files. An HTTP request that an actor or tool sends outside Golem is a separate operation.
 
-Golem's control ends at the network boundary. When a request was in flight during a failure, Golem cannot know whether the remote service received it, so it sends the request again with the same idempotency key. Services that honor the `idempotency-key` header process it once.
+Golem's control ends at the network boundary. When a request was in flight during a failure, Golem cannot know whether the remote service received it. A retry uses the same idempotency key. Services that honor the `idempotency-key` header process it once.
 
 ## Retries
 
-Golem retries transient failures automatically, such as network errors and interrupted executions. Retry policies can be configured per environment in `golem.yaml`, changed at runtime with the CLI, or applied to a block of code. Permanent errors and permission failures are not retried. Recovery does not fix bugs: code that fails the same way every time fails again.
+Golem retries transient failures automatically, such as network errors and interrupted executions. Retry policies can be configured per environment in `golem.yaml`, changed at runtime with the CLI, or applied to a block of code. Permanent errors and permission failures are not retried. If the same input always fails, [find the cause and test a fix](/v1.6/debug#fix-a-failed-request).
 
 ## Snapshots, updates, and transactions
 

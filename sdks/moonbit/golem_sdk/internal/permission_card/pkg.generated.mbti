@@ -27,6 +27,10 @@ pub fn take(GuestPermissionCardHandle) -> @types.PermissionCard?
 
 pub fn take_scope(ScopeCardHandle) -> @types.PermissionCard?
 
+pub async fn[R] with_borrowed(GuestPermissionCardHandle, async (@types.PermissionCard) -> R) -> R?
+
+pub async fn[R] with_borrowed_scope(ScopeCardHandle, async (@types.PermissionCard) -> R) -> R?
+
 // Errors
 
 // Types and methods

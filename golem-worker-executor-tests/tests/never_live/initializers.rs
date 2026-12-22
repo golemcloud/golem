@@ -13,7 +13,7 @@
 // limitations under the License.
 
 //! The core initializer of a never-live fork's target revision (`agent-initializer`): the
-//! `key-value` variant of the component is a later revision whose initializer reads a key after
+//! `config` variant of the component is a later revision whose initializer reads a key after
 //! the recorded environment read.
 
 use super::{
@@ -40,16 +40,16 @@ inherit_test_dep!(
 );
 inherit_test_dep!(Tracing);
 
-struct KeyValueInitializer(&'static str);
+struct ConfigInitializer(&'static str);
 
-#[test_dep(scope = Shared, label("golem.wasm", "it_agent_initializer_key-value_release"))]
-fn key_value_initializer_wasm() -> KeyValueInitializer {
-    KeyValueInitializer("it_agent_initializer_key-value_release")
+#[test_dep(scope = Shared, label("golem.wasm", "it_agent_initializer_config_release"))]
+fn config_initializer_wasm() -> ConfigInitializer {
+    ConfigInitializer("it_agent_initializer_config_release")
 }
 
 /// A never-live fork whose last update fails stops for good: one `FailedUpdate`, no pending
 /// update, and no instance is created after the failure. A fork of the full history diverges at
-/// the key-value read that the target's initializer adds, and the store counts no read. Of two
+/// the configuration read that the target's initializer adds. Of two
 /// updates queued together, where the first fails, the second runs once in a later generation
 /// and succeeds.
 #[test]
@@ -58,13 +58,12 @@ async fn a_failed_update_of_a_never_live_fork_starts_no_further_generation(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_initializer")] agent_initializer: &PrecompiledComponent,
-    key_value_initializer: &KeyValueInitializer,
+    config_initializer: &ConfigInitializer,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let Fixture {
         executor,
         component,
-        storage,
         ..
     } = Fixture::start(
         last_unique_id,
@@ -87,17 +86,23 @@ async fn a_failed_update_of_a_never_live_fork_starts_no_further_generation(
         .await?;
     let cut = tip(&executor, &source).await?;
     let diverging = executor
-        .update_component(&component.id, key_value_initializer.0)
+        .update_component(&component.id, config_initializer.0)
         .await?
         .revision;
     let plain = executor
         .update_component(&component.id, &agent_initializer.wasm_name)
         .await?
         .revision;
-    let reads = storage.calls("get");
     let (fork, outcomes) = marked_update(&executor, &source, cut, diverging).await?;
-    the_failure(&outcomes)?;
-    assert_eq!(storage.calls("get"), reads);
+    let failed = the_failure(&outcomes)?;
+    assert!(
+        failed
+            .details
+            .as_deref()
+            .unwrap_or_default()
+            .contains("wasi:config/store"),
+        "the added configuration read must cause the failure: {failed:?}"
+    );
     assert_stopped_for_good(&executor, &fork, 1).await?;
 
     let queued = executor.fork_worker_never_live(&source, cut).await?;

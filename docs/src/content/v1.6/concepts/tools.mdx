@@ -3,14 +3,14 @@ import { Tabs } from "@/components/tabs"
 
 # Functions and tools
 
-A **Golem function** handles an individual job. Each independent call starts with fresh private memory. An [actor](/v1.6/concepts/agents) remembers the results you want to keep.
+A **Golem function** handles an individual job in a fresh sandbox. Its private memory lasts for one call. Use an [actor](/v1.6/concepts/agents) to keep state between calls or to run a method that must resume after a failure.
 
 | Job | Interface | On failure |
 | --- | --- | --- |
-| Handle a browser request to import a statement | A [request handler](/v1.6/invoke/making-custom-apis/http-routers) accepts a request and returns a response. | A lost gateway or executor can end the exchange. A retry is a new request. |
+| Handle an HTTP request | A [request handler](/v1.6/invoke/making-custom-apis/http-routers) accepts a request and returns a response. | A lost gateway or executor can end the exchange. A retry is a new request. |
 | Validate a file from an actor | A **command-line function** (called a **tool** in Golem 1.6) takes arguments and options and returns a result. | Durable host operations in a bound component tool participate in the calling actor’s execution log. |
 
-In the [spending tracker](/v1.6/spending-tracker), the browser sends a month name. The router calls a method on the household actor to import that month from a CSV file. The household remembers which months it has already imported. A retry after a lost response leaves the total unchanged. Put a long wait or a report that must recover in a durable method.
+A request handler can validate input and invoke a method on the actor that owns the data. If the client retries, the handler starts fresh. The actor can recognize a duplicate and return the earlier result. [Try a repeated import](/v1.6/spending-tracker#import-three-statements) to see this pattern in a working app.
 
 A CLI tool can run without a model. A [harness](/v1.6/concepts/harnesses) can also offer it as a model tool. A regular helper in your source code shares the enclosing program’s memory. An external MCP tool runs on its own server.
 

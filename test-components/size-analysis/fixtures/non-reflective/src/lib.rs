@@ -29,7 +29,7 @@ impl Caller for CallerImpl {
     }
 
     async fn call(&self, value: String) -> String {
-        EchoClient::upsert().echo(value).await
+        EchoClient::upsert().await.echo(value).await
     }
 }
 

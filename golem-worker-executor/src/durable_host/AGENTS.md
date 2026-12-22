@@ -141,14 +141,24 @@ invocation's tree; a schedule sends an empty tree. The tree is recorded in the c
 request, so replay and repair resend the recorded tree. There is no self-call trap: a self-call
 reaches the target's admission like any call, which refuses it with `reentrant-call` where it
 would wait (`worker/AGENTS.md`). The entity arm's `OwnerLane::ensure_synchronous_owner_call`
-stays. A synchronous import that waits for another agent must hold the calling invocation for its
-wait (`Worker::hold_invocation`), as the creating path of `upsert` does
-(`construct_wasm_rpc_resource`), so a call back from that agent is refused and not left to hang.
+stays. An import that keeps the calling invocation waiting for another agent must hold the calling
+invocation for its wait (`Worker::hold_invocation`), as the creating path of `upsert` does
+(`upsert_access`), so a call back from that agent is refused and not left to hang.
 `reentrant-call` is permanent. A target's `PendingBoundFull` is transient with a floor:
 `rpc_retry_floor` raises the next delay to its `Retry-After` (`raise_next_delay_to`) before the
 inline, durable-wait or trap choice, on every retry path of invoke-and-await (streaming ones with
 `TaskRetry::AdmissionOnly`) and trigger. Guests see it as `remote-internal-error` only when the
 policy is exhausted.
+
+An `invoke-and-await` call that lends a scope card records the lend's outcome in its own `Start`.
+Before any `Start`, the call refuses only a handle that is invalid or names no scope card; that
+depends on the resource table alone. A live call decides the lend with its target permission,
+at a synchronized card-event boundary (`permissions::decide_scope_card_lend`): it refuses a
+handle that the attributed invocation does not hold (a retired handle is held by none), a card
+that the export return hid, and a card with a revoked or expired root. A refusal is the
+`Start`'s denial, so the call has one `Start`, one `End` and one marker and dispatches nothing;
+an allowed lend records the scope card in the request. Replay and repair take the outcome and
+the lent card from the claimed `Start` and never read the handle's held or retired state.
 
 Owned asynchronous RPC operations register with the owner's suspension coordinator when the
 operation starts, including before the guest consumes the result. Their passive remote waits can

@@ -1148,13 +1148,14 @@ describe('tool runtime client', () => {
 
   it('handles a rejected host result when stdout validation throws synchronously', async () => {
     const rpcError = { tag: 'denied', val: 'not allowed' } satisfies RpcError;
-    const invoke = vi.fn(() => Promise.reject(rpcError));
-    vi.mocked(createOutput).mockReturnValueOnce([{}, undefined] as never);
-    vi.mocked(ToolRpc).mockImplementationOnce(function () {
-      return {
-        invokeAndAwait: invoke,
-      } as never;
-    });
+    const cancel = vi.fn();
+    const transport: ToolClientTransport = {
+      start: () => ({
+        stdout: undefined,
+        settledResult: Promise.resolve({ status: 'rejected', reason: rpcError }),
+        cancel,
+      }),
+    };
     const definition = toolDefinition('invalid-host-stdout').body((body) =>
       body.stdout({ required: true }).returns(z.void()),
     );
@@ -1165,7 +1166,7 @@ describe('tool runtime client', () => {
     try {
       let failure: unknown;
       try {
-        client(definition)['invalid-host-stdout']({});
+        client(definition, { transport })['invalid-host-stdout']({});
       } catch (error) {
         failure = error;
       }
@@ -1180,7 +1181,7 @@ describe('tool runtime client', () => {
           },
         },
       });
-      expect(invoke).not.toHaveBeenCalled();
+      expect(cancel).toHaveBeenCalledOnce();
       await new Promise((resolve) => setTimeout(resolve, 0));
       expect(unhandled).toEqual([]);
     } finally {

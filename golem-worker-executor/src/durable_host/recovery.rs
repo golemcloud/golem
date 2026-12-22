@@ -1749,16 +1749,10 @@ fn is_failed_oplog(error: &WorkerExecutorError) -> bool {
 pub(in crate::durable_host) fn should_restart_after_shard_assignment_change(
     status: &AgentStatusRecord,
 ) -> bool {
-    // A never-live agent restarts only for a pending update, also when its folded status is
-    // `Interrupted`.
-    if status.never_live {
-        return !status.pending_updates.is_empty();
-    }
-    status.status != AgentStatus::Interrupted
-        && (matches!(
-            status.status,
-            AgentStatus::Running | AgentStatus::Idle | AgentStatus::Retrying
-        ) || status.has_pending_work_to_recover(golem_common::model::Timestamp::now_utc()))
+    // Assignment recovery also restarts an `Idle` agent without due work, which a revert leaves
+    // unloaded.
+    status.needs_start(golem_common::model::Timestamp::now_utc())
+        || (!status.never_live && status.status == AgentStatus::Idle)
 }
 
 pub(in crate::durable_host) fn should_replay_invocation(

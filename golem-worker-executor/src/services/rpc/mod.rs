@@ -70,6 +70,7 @@ use golem_common::model::caller::{Caller, Principal};
 use golem_common::model::card::{AgentMethodName, AgentResourcePattern, AgentVerb, ScopeCard};
 use golem_common::model::component::ComponentRevision;
 use golem_common::model::invocation_context::InvocationContextStack;
+use golem_common::model::oplog::OplogIndex;
 use golem_common::model::oplog::types::SerializableRpcError;
 use golem_common::model::{
     AgentFingerprint, AgentId, AgentInvocation, AgentInvocationResult, IdempotencyKey,
@@ -663,6 +664,17 @@ impl RpcError {
         self,
         ctx: &mut crate::durable_host::DurableWorkerCtx<Ctx>,
     ) -> crate::preview2::golem::core::types::RpcError {
+        self.into_wit_for_reply(ctx, None)
+    }
+
+    /// Projects the error of the RPC reply that the call at `call_start` observes. A custom tool
+    /// error takes the quota tokens it carries under that reply's identity, as a successful value
+    /// does, so each observation of one reply gets its own tokens.
+    pub fn into_wit_for_reply<Ctx: WorkerCtx>(
+        self,
+        ctx: &mut crate::durable_host::DurableWorkerCtx<Ctx>,
+        call_start: Option<OplogIndex>,
+    ) -> crate::preview2::golem::core::types::RpcError {
         use crate::preview2::golem::core::types::RpcError as WitRpcError;
         match self {
             RpcError::ProtocolError { details } => WitRpcError::ProtocolError(details),
@@ -677,9 +689,12 @@ impl RpcError {
             RpcError::CannotCancelRunning { details } => WitRpcError::CannotCancelRunning(details),
             RpcError::ReentrantCall { details } => WitRpcError::ReentrantCall(details),
             RpcError::ResourceExhausted { details } => WitRpcError::ResourceExhausted(details),
-            RpcError::RemoteToolError { error } => {
-                crate::durable_host::tool::project_tool_error(*error, ctx)
-            }
+            RpcError::RemoteToolError { error } => crate::durable_host::tool::project_tool_error(
+                *error,
+                &mut crate::durable_host::schema_value_stream::StoreValueResolver::for_rpc_reply(
+                    ctx, call_start,
+                ),
+            ),
             RpcError::RemoteAgentError { error } => {
                 match golem_component_host::agent::encode_agent_error(&error) {
                     Ok(error) => WitRpcError::RemoteAgentError(error),

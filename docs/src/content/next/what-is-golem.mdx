@@ -5,11 +5,13 @@ import { ThemedImage } from "@/components/themed-image"
 
 Golem is an application cloud. Its runtime serves HTTP requests, enforces permissions and recovers interrupted work. You can run Golem locally with one binary, host it on your own infrastructure or use Golem Cloud, the managed service.
 
-Build an app from actors and functions. For example, a function handles a request to add an item to a shopping cart. The cart’s actor remembers the items between requests, even across a server restart. This development version uses the name *agent* for an actor in its interfaces and examples.
+Build an app from actors and functions. For example, a function handles a request to add an item to a shopping cart. The cart’s actor remembers the items between requests, even across a server restart. Golem can unload an idle cart and restore it on demand. The cart can keep its contents without a separate database.
 
 ## Where Golem fits
 
-For a workshop, one actor per ticket can remember the first guest until the second arrives. Golem can release the idle actor’s compute and restore it later. The app can keep the count without running a separate database.
+An application defines which methods to run and which data to keep. Golem runs those methods, isolates each actor’s state and enforces access to files and services.
+
+### Running an AI assistant
 
 For an AI assistant, an actor can store the conversation and run the model loop. Golem records completed operations so the loop can resume after a crash. Permission cards limit which files and services the code can access.
 

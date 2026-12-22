@@ -5,7 +5,7 @@ import { Tabs } from "@/components/tabs"
 
 An **actor** is the unit of code and state that Golem runs. You define an **actor type**, a class with constructor parameters, state, and methods. Golem runs any number of **actors** of that type, each with its own memory, filesystem, and history. A user, an order, a chat session, a document, or an AI assistant can each be an actor.
 
-In the [spending tracker](/v1.6/spending-tracker), three requests import three monthly statements into the same demo household actor. To serve multiple households, create a separate actor for each one and [check the caller’s membership](/v1.6/workloads#personal-apps) before selecting it.
+Choose an actor ID that identifies the state you need. For example, give each user a separate actor. Calls to the same ID reach the same actor, even after Golem unloads it. [Check access](/v1.6/concepts/permissions#three-decisions) before using an ID supplied by a caller.
 
 In Golem 1.6, **agent** and **actor** refer to the same runtime instance. You’ll see `agent` in [CLI help, manifest keys and the REST API](/v1.6/terminology).
 
@@ -245,13 +245,15 @@ A method marked **read-only**, such as `getCount` above, can be answered from a 
 
 ## Choosing where state belongs
 
-Keep state in an actor when several calls belong to the same household or device. Use a [function](/v1.6/concepts/tools) for each independent job. A statement upload is a new request every time. The household that receives it stays the same.
+**Does the next call need to remember this one?** Keep that state in an actor. For example, a counter’s `increment` and `getCount` methods must see the same value. A [function](/v1.6/concepts/tools) can validate each incoming request independently and call the counter only when the request is valid.
+
+If callers can retry after a lost response, decide which requests count as the same operation. The [sample file import](/v1.6/spending-tracker#import-three-statements) shows how an actor can recognize a duplicate.
 
 See [names in 1.6.x](/v1.6/terminology) for the API names and special instance modes you may encounter in generated projects.
 
 ## How actors are isolated
 
-Each actor runs as its own WebAssembly instance. Many actors share one Golem server process, with no container or virtual machine per actor, so each actor is lightweight.
+Each actor runs in its own WebAssembly sandbox. Many actors can share one Golem server process because each instance needs neither a dedicated container nor its own operating system.
 
 WebAssembly gives each actor its own memory, and an actor can reach files, the network, other actors, or tools only through calls to the Golem host. The host checks each of those calls against the actor's permissions. Per-actor memory limits apply. Per-actor disk quota enforcement requires the `ManagedXfs` filesystem backend. The `ReflinkXfs` and APFS backends do not account for or enforce per-actor disk quotas. See [Filesystem snapshots](/v1.6/operate/filesystem_snapshots) for backend requirements and operational limits.
 

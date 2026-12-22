@@ -64,6 +64,8 @@ tools:
     component: golem-it:tool-streaming-rust-provider
   quota:
     component: golem-it:tool-streaming-rust-provider
+  quota-refusal:
+    component: golem-it:tool-streaming-rust-provider
   return-boundary-probe:
     component: golem-it:tool-streaming-rust-provider
   secret:

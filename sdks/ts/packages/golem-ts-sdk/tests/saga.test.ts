@@ -9,7 +9,7 @@ const boundary = vi.hoisted(() => ({
   time: 0n,
 }));
 vi.mock('../src/host/hostapi', () => ({
-  getSelfMetadata: () => ({ environmentId: 'environment', agentId: 'agent' }),
+  getSelfMetadata: async () => ({ environmentId: 'environment', agentId: 'agent' }),
 }));
 vi.mock('golem:api/retry@1.5.0', () => ({
   resolveRetryPolicy: boundary.resolve,

@@ -14,7 +14,7 @@ note: erroneous constant encountered
   |         let () = Rule8::<T>::REJECTED;
   |                  ^^^^^^^^^^^^^^^^^^^^
 
-note: the above error was encountered while instantiating `fn <&golem_rust::agentic::AgentParameterProbe<golem_rust::caller::Principal> as golem_rust::agentic::AgentParameterSchema>::parameter_schema`
+note: the above error was encountered while instantiating `fn <&golem_rust::agentic::ActorParameterProbe<golem_rust::caller::Principal> as golem_rust::agentic::ActorParameterSchema>::parameter_schema`
  --> tests/ui/fail/principal_in_parameter.rs:4:1
   |
 4 | #[agent_definition]

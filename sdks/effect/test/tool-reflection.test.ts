@@ -251,8 +251,8 @@ describe("native tool reflection", () => {
         Effect.provideService(
           ToolClient,
           ToolClient.of({
-            getAllTools: () => [registration],
-            getTool: () => registration,
+            getAllTools: async () => [registration],
+            getTool: async () => registration,
             createStdin: vi.fn() as never,
             createStdinFromStream: vi.fn() as never,
             createOutput: vi.fn() as never,
@@ -409,8 +409,8 @@ describe("native tool reflection", () => {
       },
     })
     const host = ToolClient.of({
-      getAllTools: () => [optionalRegistered],
-      getTool: () => optionalRegistered,
+      getAllTools: async () => [optionalRegistered],
+      getTool: async () => optionalRegistered,
       createStdin: vi.fn() as never,
       createStdinFromStream: vi.fn() as never,
       createOutput: vi.fn() as never,
@@ -478,8 +478,8 @@ describe("native tool reflection", () => {
       },
     })
     const host = ToolClient.of({
-      getAllTools: () => [optionalRegistered],
-      getTool: () => optionalRegistered,
+      getAllTools: async () => [optionalRegistered],
+      getTool: async () => optionalRegistered,
       createStdin: vi.fn() as never,
       createStdinFromStream: vi.fn() as never,
       createOutput: vi.fn() as never,
@@ -567,8 +567,8 @@ describe("native tool reflection", () => {
         }),
     })
     const host = ToolClient.of({
-      getAllTools: () => [registered],
-      getTool: () => registered,
+      getAllTools: async () => [registered],
+      getTool: async () => registered,
       createStdin: vi.fn() as never,
       createStdinFromStream: vi.fn() as never,
       createOutput: vi.fn() as never,
@@ -613,8 +613,8 @@ describe("native tool reflection", () => {
         }),
     })
     const host = ToolClient.of({
-      getAllTools: () => [registration],
-      getTool: () => registration,
+      getAllTools: async () => [registration],
+      getTool: async () => registration,
       createStdin: vi.fn() as never,
       createStdinFromStream: vi.fn() as never,
       createOutput: vi.fn() as never,
@@ -652,8 +652,8 @@ describe("native tool reflection", () => {
       throw new Error("infallible constructor must not be used")
     })
     const host = ToolClient.of({
-      getAllTools: () => [registered],
-      getTool: () => registered,
+      getAllTools: async () => [registered],
+      getTool: async () => registered,
       createStdin: vi.fn() as never,
       createStdinFromStream: vi.fn() as never,
       createOutput: vi.fn() as never,
@@ -697,8 +697,8 @@ describe("native tool reflection", () => {
         }),
     })
     const host = ToolClient.of({
-      getAllTools: () => [registered],
-      getTool: () => registered,
+      getAllTools: async () => [registered],
+      getTool: async () => registered,
       createStdin: vi.fn() as never,
       createStdinFromStream: vi.fn() as never,
       createOutput: vi.fn() as never,
@@ -861,8 +861,8 @@ describe("declared defaults in canonical JSON input", () => {
       },
     })
     const host = ToolClient.of({
-      getAllTools: () => [bashRegistered],
-      getTool: () => bashRegistered,
+      getAllTools: async () => [bashRegistered],
+      getTool: async () => bashRegistered,
       createStdin: vi.fn() as never,
       createStdinFromStream: vi.fn() as never,
       createOutput: vi.fn() as never,

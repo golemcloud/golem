@@ -689,11 +689,11 @@ function configEntriesToWit(entries: readonly AgentConfigEntry[]) {
  * created when it is missing; for an ephemeral target, each invocation runs on a new one-shot
  * instance. Host failures throw a {@link RemoteCallError}.
  */
-export function upsertRemoteAgent(
+export async function upsertRemoteAgent(
   agentTypeName: string,
   constructorValue: SchemaValue,
-): RemoteAgentHandleView {
-  const rpc = mapRpcError(`Failed to upsert remote agent ${agentTypeName}`, () =>
+): Promise<RemoteAgentHandleView> {
+  const rpc = await mapAsyncRpcError(`Failed to upsert remote agent ${agentTypeName}`, () =>
     WasmRpc.upsert(agentTypeName, schemaValueToWit(constructorValue)),
   );
   return boundRemoteAgent(agentTypeName, rpc);
@@ -724,9 +724,12 @@ export async function createRemoteAgent(
  * unknown ID, or the ID of an agent of another type, fails with a `not-found`
  * {@link RemoteCallError}.
  */
-export function getRemoteAgentById(agentTypeName: string, agentId: AgentId): RemoteAgentHandleView {
+export async function getRemoteAgentById(
+  agentTypeName: string,
+  agentId: AgentId,
+): Promise<RemoteAgentHandleView> {
   const target = `${agentTypeName}[${agentId.toString()}]`;
-  const rpc = mapRpcError(`Failed to connect to remote agent ${target}`, () =>
+  const rpc = await mapAsyncRpcError(`Failed to connect to remote agent ${target}`, () =>
     WasmRpc.getById(agentTypeName, AgentId.toWit(agentId)),
   );
   return boundRemoteAgent(target, rpc);
@@ -738,8 +741,8 @@ export function selfAgentTypeName(): string | undefined {
 }
 
 /** Bind self without creating or initializing a target, retaining its recorded identity. */
-export function bindSelfRemoteAgent(expectedTypeName: string): RemoteAgentHandleView {
-  const [rawAgentId, rpc] = mapRpcError('Failed to bind self', () => WasmRpc.bindSelf());
+export async function bindSelfRemoteAgent(expectedTypeName: string): Promise<RemoteAgentHandleView> {
+  const [rawAgentId, rpc] = await mapAsyncRpcError('Failed to bind self', () => WasmRpc.bindSelf());
   try {
     const typeName = selfAgentTypeName();
     if (typeName !== expectedTypeName) {

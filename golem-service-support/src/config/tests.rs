@@ -61,7 +61,9 @@ fn valid_file_loads() {
 
 #[test]
 fn server_settings_invalid_store_is_a_load_error() {
-    [
+    figment::Jail::expect_with(|jail| {
+        jail.clear_env();
+        [
             (
                 "state_store = 123",
                 "state_store must be sqlite or postgres",
@@ -165,6 +167,8 @@ fn server_settings_invalid_store_is_a_load_error() {
             .into_iter()
             .for_each(|error| assert!(error.contains(accepted), "{error}"));
         });
+        Ok(())
+    });
 }
 
 #[test]

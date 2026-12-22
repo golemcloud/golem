@@ -171,7 +171,7 @@ fn matrix_core_inspect(
 }
 
 ///|
-pub fn MatrixCoreArtifact::inspect(
+pub async fn MatrixCoreArtifact::inspect(
   request : MatrixRequest,
   multiplier : Int64,
   context : @tool.InvocationContext,

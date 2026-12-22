@@ -365,12 +365,15 @@ impl PrimaryOplog {
             }
             upload_result
         });
+        let actor = async move { actor.await.map_err(|error| error.to_string()) }
+            .boxed()
+            .shared();
+        let settled = actor.clone();
 
         Self {
             jobs,
-            closed: async move { actor.await.map_err(|error| error.to_string())? }
-                .boxed()
-                .shared(),
+            closed: async move { actor.await? }.boxed().shared(),
+            settled: async move { settled.await.map(|_| ()) }.boxed().shared(),
             tasks: crate::services::oplog::WorkerTasks::default(),
             retired: AtomicBool::new(false),
             key,
@@ -642,6 +645,26 @@ impl Oplog for PrimaryOplog {
         level: CommitLevel,
     ) -> Result<BTreeMap<OplogIndex, OplogEntry>, OplogError> {
         self.run_job(|done| OplogJob::Commit { level, done }).await
+    }
+
+    async fn settle_pending_writes(&self) -> Result<(), String> {
+        let (done, reply) = tokio::sync::oneshot::channel();
+        if self
+            .jobs
+            .send(OplogJob::Commit {
+                level: CommitLevel::Always,
+                done,
+            })
+            .is_ok()
+            && reply.await.is_ok()
+        {
+            // A refused commit also settles the actor's earlier writes. The authoritative
+            // read, not its report or its refused buffer, decides whether they persisted.
+            Ok(())
+        } else {
+            // A normal actor exit settles writes even if a payload upload failed.
+            self.settled.clone().await
+        }
     }
 
     fn set_auto_commit_listener(&self, listener: Weak<crate::services::oplog::AutoCommitCallback>) {

@@ -56,7 +56,7 @@ export const benefits = [
   },
   {
     title: "Scale by account.",
-    body: "Give each account its own actor. Busy accounts can run in parallel while quiet ones release their compute. Each keeps its own memory and files, often enough to skip a separate database.",
+    body: "Give each account its own actor. Busy accounts can run in parallel while quiet ones release their compute. Each actor can run SQLite without a separate database server.",
     label: "See the programming model",
     href: `${learn}/what-is-golem`,
   },

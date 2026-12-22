@@ -31,30 +31,31 @@ describe('identity boundaries', () => {
     const trigger = vi.fn(async () => fakeHostInvocation());
     const rpc = { [Symbol.dispose]: drop, trigger } as unknown as WasmRpc;
     selectSelfAgent('Counter');
-    vi.mocked(WasmRpc.bindSelf).mockReturnValue([AgentId.toWit(AgentId.parse(SELF_AGENT_ID)), rpc]);
+    vi.mocked(WasmRpc.bindSelf).mockResolvedValue([
+      AgentId.toWit(AgentId.parse(SELF_AGENT_ID)),
+      rpc,
+    ]);
     const counter = defineAgent({
       name: 'Counter',
       id: {},
       methods: { touch: method({ input: {}, returns: z.void() }) },
     });
-    await counter.client.bindSelf().touch.trigger();
+    await (await counter.client.bindSelf()).touch.trigger();
     expect(trigger).toHaveBeenCalledWith('touch', schemaValueToWit(v.record([])));
     expect(drop).not.toHaveBeenCalled();
     const other = defineAgent({ name: 'Other', id: {}, methods: {} });
-    expect(() => other.client.bindSelf()).toThrow(RemoteCallError);
+    await expect(other.client.bindSelf()).rejects.toThrow(RemoteCallError);
     expect(drop).toHaveBeenCalledTimes(1);
-    vi.mocked(WasmRpc.bindSelf).mockImplementationOnce(() => {
-      throw { tag: 'denied', val: 'ephemeral owner' };
-    });
-    expect(() => counter.client.bindSelf()).toThrow(RemoteCallError);
+    vi.mocked(WasmRpc.bindSelf).mockRejectedValueOnce({ tag: 'denied', val: 'ephemeral owner' });
+    await expect(counter.client.bindSelf()).rejects.toThrow(RemoteCallError);
     expect(drop).toHaveBeenCalledTimes(1);
     expect(WasmRpc.upsert).not.toHaveBeenCalled();
     expect(WasmRpc.create).not.toHaveBeenCalled();
     expect(WasmRpc.getById).not.toHaveBeenCalled();
   });
 
-  it('upserts through the host upsert only', () => {
-    const remote = upsertRemoteAgent('Durable', v.record([v.string('a')]));
+  it('upserts through the host upsert only', async () => {
+    const remote = await upsertRemoteAgent('Durable', v.record([v.string('a')]));
     expect(WasmRpc.upsert).toHaveBeenCalledWith(
       'Durable',
       schemaValueToWit(v.record([v.string('a')])),
@@ -103,18 +104,16 @@ describe('identity boundaries', () => {
     expect((error as RemoteCallError).message).toContain('conflict: key is current');
   });
 
-  it('gets by ID through the host get-by-id and never creates', () => {
-    getRemoteAgentById('Durable', targetId);
+  it('gets by ID through the host get-by-id and never creates', async () => {
+    await getRemoteAgentById('Durable', targetId);
     expect(WasmRpc.getById).toHaveBeenCalledWith('Durable', AgentId.toWit(targetId));
     expect(WasmRpc.upsert).not.toHaveBeenCalled();
     expect(WasmRpc.create).not.toHaveBeenCalled();
 
-    vi.mocked(WasmRpc.getById).mockImplementationOnce(() => {
-      throw { tag: 'not-found', val: 'no agent' };
-    });
+    vi.mocked(WasmRpc.getById).mockRejectedValueOnce({ tag: 'not-found', val: 'no agent' });
     let missing: unknown;
     try {
-      getRemoteAgentById('Durable', targetId);
+      await getRemoteAgentById('Durable', targetId);
     } catch (thrown) {
       missing = thrown;
     }
@@ -125,25 +124,25 @@ describe('identity boundaries', () => {
   });
 
   it('reads the agent ID of a handle from the host agent-id method', async () => {
-    const remote = upsertRemoteAgent('Durable', v.record([]));
-    const rpc = vi.mocked(WasmRpc.upsert).mock.results.at(-1)!.value;
+    const remote = await upsertRemoteAgent('Durable', v.record([]));
+    const rpc = await vi.mocked(WasmRpc.upsert).mock.results.at(-1)!.value;
     const agentId = await remote.agentId();
     expect(rpc.agentId).toHaveBeenCalledTimes(1);
     expect(agentId).toBe(AgentId.fromWit(MOCK_REMOTE_AGENT_ID));
   });
 
-  it('connects a dynamic client by ID to the agent type that the ID tag names', () => {
-    vi.mocked(getAgentTypeByAgentId).mockReturnValueOnce({
+  it('connects a dynamic client by ID to the agent type that the ID tag names', async () => {
+    vi.mocked(getAgentTypeByAgentId).mockResolvedValueOnce({
       agentType: { typeName: 'Dynamic', mode: 'durable' },
     } as never);
-    const client = DynamicAgentClient.getById(targetId);
+    const client = await DynamicAgentClient.getById(targetId);
     expect(client.agentId).toBe(targetId);
     expect(WasmRpc.getById).toHaveBeenCalledWith('Dynamic', AgentId.toWit(targetId));
 
-    vi.mocked(getAgentTypeByAgentId).mockReturnValueOnce(undefined);
+    vi.mocked(getAgentTypeByAgentId).mockResolvedValueOnce(undefined);
     let missing: unknown;
     try {
-      DynamicAgentClient.getById(targetId);
+      await DynamicAgentClient.getById(targetId);
     } catch (thrown) {
       missing = thrown;
     }

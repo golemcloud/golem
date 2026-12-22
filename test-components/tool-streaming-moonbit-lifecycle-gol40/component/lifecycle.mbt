@@ -271,11 +271,9 @@ pub async fn MoonBitLifecycleGol40Caller::accepted_observe(
       !cancelled.cancel() else {
       abort("reconstructed scheduled invocation lost its cancellation terminal")
     }
-    try cancelled.await_result() catch {
-      @types.RpcError::Cancelled(_) => ()
-      error => raise error
-    } noraise {
-      _ => abort("cancelled scheduled invocation returned a result")
+    guard cancelled.await_result()
+      is Err(@tool.ToolError::Rpc(@tool.RpcError::Cancelled(_))) else {
+      abort("cancelled scheduled invocation returned a result")
     }
   }
 }

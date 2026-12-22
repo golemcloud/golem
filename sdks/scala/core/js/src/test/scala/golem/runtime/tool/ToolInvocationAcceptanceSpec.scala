@@ -316,15 +316,18 @@ object ToolInvocationAcceptanceSpec extends ZIOSpecDefault {
                 if (mode == "construct") throw new IllegalArgumentException("construction failed") else rpc
               },
               "createStdin" -> js.Any.fromFunction0 { () =>
-                if (mode == "stdin") throw new IllegalArgumentException("stdin setup failed")
-                js.Array(
-                  js.Dynamic.literal(),
-                  target,
-                  js.Dynamic.literal("wait" -> js.Any.fromFunction0 { () =>
-                    if (mode == "closed") throw new IllegalArgumentException("closed setup failed")
-                    golem.FutureInterop.toPromise(closed.future)
-                  })
-                )
+                if (mode == "stdin") js.Promise.reject(new IllegalArgumentException("stdin setup failed"))
+                else
+                  js.Promise.resolve[js.Array[js.Any]](
+                    js.Array[js.Any](
+                      js.Dynamic.literal(),
+                      target,
+                      js.Dynamic.literal("wait" -> js.Any.fromFunction0 { () =>
+                        if (mode == "closed") throw new IllegalArgumentException("closed setup failed")
+                        golem.FutureInterop.toPromise(closed.future)
+                      })
+                    )
+                  )
               }
             )
           )

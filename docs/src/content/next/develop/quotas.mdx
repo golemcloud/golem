@@ -80,9 +80,9 @@ These examples use the `api-calls` rate quota above to limit a greeting endpoint
 ```typescript
 import { acquireQuotaToken, withReservation } from "@golemcloud/golem-ts-sdk"
 
-export function greet(name: string): string {
+export async function greet(name: string): Promise<string> {
   const token = acquireQuotaToken("api-calls", 1n)
-  const result = withReservation(token, 1n, () => ({
+  const result = await withReservation(token, 1n, () => ({
     used: 1n,
     value: `Hello, ${name}`,
   }))
@@ -113,16 +113,17 @@ Return this Effect from the actor handler. Rejection remains in the error channe
 ```rust
 use golem_rust::quota::{FailedReservation, QuotaToken, with_reservation};
 
-fn greet(name: &str) -> Result<String, FailedReservation> {
+async fn greet(name: &str) -> Result<String, FailedReservation> {
     let token = QuotaToken::new("api-calls", 1);
     with_reservation(&token, 1, |_reservation| {
         let response = format!("Hello, {name}");
         (1, response)
     })
+    .await
 }
 ```
 
-Handle `Err(FailedReservation)` in the actor method instead of continuing the request.
+Await the helper from an async actor method, and handle `Err(FailedReservation)` instead of continuing the request.
   </Tabs.Tab>
   <Tabs.Tab>
 ```scala
@@ -143,7 +144,7 @@ Handle `Left(FailedReservation)` in the actor method. `Right` contains the respo
 Import `golemcloud/golem_sdk/quota` as `@quota` in `moon.pkg`.
 
 ```moonbit
-fn greet(name : String) -> Result[String, @quota.FailedReservation] {
+async fn greet(name : String) -> Result[String, @quota.FailedReservation] {
   let token = @quota.QuotaToken::new("api-calls", 1UL)
   defer token.drop()
 
@@ -154,7 +155,7 @@ fn greet(name : String) -> Result[String, @quota.FailedReservation] {
 }
 ```
 
-Handle `Err(FailedReservation)` in the actor method. `Ok` contains the response.
+Call the helper from an async actor method, and handle `Err(FailedReservation)`. `Ok` contains the response.
   </Tabs.Tab>
   <Tabs.Tab>
 ```go

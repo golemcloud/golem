@@ -98,7 +98,7 @@ pub(super) trait NestedRpc {
         input: TypedSchemaValue,
         stdin: Option<ToolStdin>,
     ) -> NestedCall {
-        let (target, stdout) = host::create_output();
+        let (target, stdout) = host::create_output().await;
         let call = self.start_nested(path, input, stdin, Some(target), None);
         let checked = NestedCall(Rc::clone(&call.0));
         spawn_local(async move {

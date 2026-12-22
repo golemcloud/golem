@@ -7,13 +7,17 @@ export const Planner = defineAgent({
   methods: {
     async plan() {
       // wait for a typed result from a Rust ResearchAgent:
-      const facts = await ResearchAgent.upsert(this.topic).gather() //@
+      const research = await ResearchAgent.upsert(this.topic) //@
+      const facts = await research.gather() //@
       // send now, without waiting for a result:
-      await SlackAgent.upsert('ops').post.trigger(facts.summary) //@
+      const slack = await SlackAgent.upsert('ops') //@
+      await slack.post.trigger(facts.summary) //@
       // discover agents, their methods, and available tools:
-      const agents = reflection.getAllAgentTypes().map((a) => //@
+      const types = await reflection.getAllAgentTypes() //@
+      const agents = types.map((a) => //@
         `${a.name}: ${a.methods.map((m) => m.name).join(', ')}`) //@
-      const tools = reflection.getAllToolTypes().map((t) => t.name) //@
+      const toolTypes = await reflection.getAllToolTypes() //@
+      const tools = toolTypes.map((t) => t.name) //@
       return { facts, agents, tools }
     },
   },

@@ -1,6 +1,7 @@
 ---
 import { Image } from "astro:assets";
 import BaseLayout from "../layouts/BaseLayout.astro";
+import StackExplorer from "../components/StackExplorer.astro";
 import AppScale from "../components/AppScale.astro";
 import CustomerLogos from "../components/CustomerLogos.astro";
 import guardian from "../assets/home/guardian.png";
@@ -189,41 +190,44 @@ const total = demo.categories.reduce((sum, [, amount]) => sum + amount, 0);
     </section>
     <section id="platform" class="dark">
       <div class="frame pad">
-        <p class="kicker">{model.label}</p><h2>{model.title}</h2><p class="lead">{model.intro}</p>
-        <ol class="ticket-history" aria-label="One family ticket through the day">
-          {
-            model.moments.map((moment) => (
-              <li class:list={{ quiet: moment.idle }}>
-                <span class="mono">{moment.time}</span>
-                <strong>{moment.action}</strong>
-                <span class="scan-path" aria-hidden="true" />
-                <span class="ticket">
-                  <svg
-                    viewBox="0 0 36 24"
-                    width="36"
-                    height="24"
-                    fill="none"
-                    stroke="currentColor"
-                    stroke-width="1.6"
-                    aria-hidden="true"
-                  >
-                    <path d="M3 2H33V8a4 4 0 0 0 0 8V22H3V16a4 4 0 0 0 0-8Z" />
-                    <path d="M24 2V22" stroke-dasharray="3 2" />
-                    <path d="m8 12 3 3 7-7" />
-                  </svg>
-                  {moment.result}
-                </span>
-                <span class="detail">{moment.detail}</span>
-              </li>
-            ))
-          }
-        </ol>
+        <p class="kicker">{model.label}</p><h2>{model.title}</h2><p class="lead">
+          {model.intro}
+          <a class="cloud-link" href={model.permissions}>{model.policy}</a>
+        </p>
         <div class="models aligned-row">
           {
             model.blocks.map((item) => (
               <article>
                 <h3>{item.title}</h3>
                 <p>{item.copy}</p>
+                <figure>
+                  <svg viewBox="0 0 300 100" fill="none" aria-hidden="true">
+                    <path
+                      class="call-lines"
+                      d={
+                        item.kind === "actor"
+                          ? "M50 9V17Q50 30 63 30H137Q150 30 150 43V52 M150 9V52 M250 9V17Q250 30 237 30H163Q150 30 150 43"
+                          : "M50 9V52 M150 9V52 M250 9V52"
+                      }
+                    />
+                    {[50, 150, 250].map((x) => (
+                      <circle cx={x} cy="6" r="4" fill="currentColor" />
+                    ))}
+                    {(item.kind === "actor" ? [150] : [50, 150, 250]).map((x) => (
+                      <g transform={`translate(${x},76)`} stroke-linejoin="round">
+                        <path d="M-4 -29L0 -25L4 -29" stroke="currentColor" />
+                        <path
+                          d="M0 -19L21 -9V10L0 20L-21 10V-9Z"
+                          fill="#9d4119"
+                          stroke="var(--orange)"
+                        />
+                        <path d="M0 -19L21 -9L0 1L-21 -9Z" fill="var(--accent)" />
+                        <path d="M-21 -9L0 1V20L-21 10Z" fill="var(--orange)" />
+                      </g>
+                    ))}
+                  </svg>
+                  <figcaption>{item.caption}</figcaption>
+                </figure>
                 <a class="more" href={item.href}>
                   {item.link} ↗
                 </a>
@@ -231,33 +235,28 @@ const total = demo.categories.reduce((sum, [, amount]) => sum + amount, 0);
             ))
           }
         </div>
-        <p class="payoff"><strong>{model.payoff}</strong> {model.work}</p>
-        <a class="more" href={model.href}>{model.next}&nbsp;→</a>
       </div>
     </section>
+    <StackExplorer />
     <section id="uses" class="frame pad split">
-      <div>
+      <div class="use-intro">
         <p class="kicker">{uses.label}</p><h2>{uses.title}</h2><p class="lead">{uses.intro}</p>
         <AppScale personalHref={uses.personal} />
         <a class="more" href="/use-cases/">Explore use cases →</a>
       </div>
-      <div>
+      <div class="use-list">
         {
-          uses.items.map(([title, copy, url], i) => (
+          uses.items.map(({ label, copy, href }, i) => (
             <article class="use">
-              <>
-                <span class="mono">0{i + 1}</span>
-                <div>
-                  <>
-                    <h3>
-                      <a href={url}>
-                        {title} <span aria-hidden="true">↗</span>
-                      </a>
-                    </h3>
-                    <p>{copy}</p>
-                  </>
-                </div>
-              </>
+              <span class="mono">{String(i + 1).padStart(2, "0")}</span>
+              <div>
+                <h3>
+                  <a href={href}>
+                    {label} <span aria-hidden="true">↗</span>
+                  </a>
+                </h3>
+                <p>{copy}</p>
+              </div>
             </article>
           ))
         }
@@ -279,11 +278,12 @@ const total = demo.categories.reduce((sum, [, amount]) => sum + amount, 0);
           operations.guides.map((guide) => (
             <article>
               <svg aria-hidden="true" viewBox="0 0 40 40" width="40" height="40">
-                {guide.icon === "calendar" && (
+                {guide.icon === "versions" && (
                   <>
-                    <rect x="4" y="7" width="32" height="29" rx="4" />
-                    <path d="M4 15h32M12 4v6m16-6v6M11 21h3m5 0h3m-11 7h3" />
-                    <path d="m20 28 3 3 7-8" stroke="var(--ember)" stroke-width="2.5" />
+                    <path d="M9 27V14m0 12c0-12 21-6 21-16" />
+                    <circle cx="9" cy="31" r="4" />
+                    <circle cx="9" cy="9" r="4" />
+                    <circle cx="30" cy="6" r="4" stroke="var(--ember)" stroke-width="2.5" />
                   </>
                 )}
                 {guide.icon === "search" && (

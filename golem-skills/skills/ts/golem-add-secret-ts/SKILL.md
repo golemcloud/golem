@@ -42,15 +42,15 @@ export const MyAgent = defineAgent({
 
 ## Using Secrets in Actor Code
 
-Call `.get()` on a `Secret<T>` field to explicitly reveal the current plaintext:
+Await `.get()` on a `Secret<T>` field to explicitly reveal the current plaintext; `.get()` returns a `Promise<T>`:
 
 ```typescript
 export const MyAgentImpl = MyAgent.implement({
     init: () => ({}),
     methods: {
-        connect() {
-            const key = this.config.apiKey.get();     // string
-            const pwd = this.config.db.password.get(); // string
+        async connect() {
+            const key = await this.config.apiKey.get();     // string
+            const pwd = await this.config.db.password.get(); // string
             return `Connecting to ${this.config.db.host}:${this.config.db.port}`;
         },
     },

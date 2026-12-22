@@ -46,7 +46,7 @@ import {
   HttpRouter as Routes,
   HttpServerRequest,
   HttpServerResponse,
-} from "effect/unstable/http"
+} from "effect/http"
 import { Http, HttpRouter } from "@golemcloud/effect-golem"
 
 const routes = Routes.add("POST", "/", Effect.gen(function* () {
@@ -715,7 +715,8 @@ handler, update the file owner before constructing the response:
 <Tabs items={["TypeScript", "Effect TypeScript", "Rust", "Scala", "MoonBit", "Go"]} storageKey="nextra-tabs-language-sdk">
 <Tabs.Tab>
 ```typescript
-await FileOwner.client.upsert({ name: 'from-router' }).update();
+const owner = await FileOwner.client.upsert({ name: 'from-router' });
+await owner.update();
 ```
 </Tabs.Tab>
 <Tabs.Tab>
@@ -730,7 +731,7 @@ Keep the call in the request's Effect scope; do not launch a detached `runPromis
 </Tabs.Tab>
 <Tabs.Tab>
 ```rust
-FileOwnerClient::upsert("from-router".to_string()).update().await;
+FileOwnerClient::upsert("from-router".to_string()).await.update().await;
 ```
 </Tabs.Tab>
 <Tabs.Tab>
@@ -739,7 +740,7 @@ Chain the response with `map` after the update, using the Scala.js execution con
 ```scala
 import scala.scalajs.concurrent.JSExecutionContext.Implicits.queue
 
-FileOwnerClient.upsert("from-router").update().map { _ =>
+FileOwnerClient.upsert("from-router").flatMap(_.update()).map { _ =>
   HttpResponse(UShort(200), Nil, request.body)
 }
 ```
@@ -816,10 +817,10 @@ that builds the handler. This separate `CatalogRouter` serves `GET /catalog/item
 
 ```typescript
 import { Effect, FileSystem, Layer, Path, Schema } from "effect"
-import { Etag, HttpPlatform, HttpRouter as Routes } from "effect/unstable/http"
+import { Etag, HttpPlatform, HttpRouter as Routes } from "effect/http"
 import {
   HttpApi, HttpApiBuilder, HttpApiEndpoint, HttpApiGroup, OpenApi,
-} from "effect/unstable/httpapi"
+} from "effect/http-api"
 import { Http, HttpRouter } from "@golemcloud/effect-golem"
 
 const Api = HttpApi.make("Catalog").add(

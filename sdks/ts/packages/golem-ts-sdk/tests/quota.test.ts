@@ -38,7 +38,7 @@ describe('withReservation', () => {
   }> {
     vi.resetModules();
 
-    commitMock = vi.fn();
+    commitMock = vi.fn(async () => {});
 
     // A minimal stand-in for RawReservation.  quota.ts only ever calls
     // `RawReservation.commit(this.raw, used)` (static-style), so we expose a
@@ -55,7 +55,7 @@ describe('withReservation', () => {
       // `new-token` returns the opaque owned `quota-token` handle; an empty
       // object is a sufficient stand-in for it.
       newToken: vi.fn().mockImplementation(() => ({})),
-      reserve: (_token: unknown, amount: bigint) => (reserveImpl ?? defaultReserveImpl)(amount),
+      reserve: async (_token: unknown, amount: bigint) => (reserveImpl ?? defaultReserveImpl)(amount),
       split: vi.fn().mockImplementation(() => ({})),
       merge: vi.fn(),
     }));
@@ -67,7 +67,7 @@ describe('withReservation', () => {
     const { withReservation, acquireQuotaToken } = await loadQuotaModule();
     const token = acquireQuotaToken('my-resource', 1000n);
 
-    const result = withReservation(token, 500n, (_reservation) => ({
+    const result = await withReservation(token, 500n, (_reservation) => ({
       used: 42n,
       value: 'hello',
     }));
@@ -83,11 +83,11 @@ describe('withReservation', () => {
     const token = acquireQuotaToken('my-resource', 1000n);
     const error = new Error('boom');
 
-    expect(() =>
+    await expect(
       withReservation(token, 500n, () => {
         throw error;
       }),
-    ).toThrow(error);
+    ).rejects.toThrow(error);
 
     expect(commitMock).toHaveBeenCalledOnce();
     expect(commitMock).toHaveBeenCalledWith(expect.anything(), 0n);
@@ -132,7 +132,7 @@ describe('withReservation', () => {
 
     const token = acquireQuotaToken('my-resource', 1000n);
 
-    const result = withReservation(token, 500n, (_reservation) => ({
+    const result = await withReservation(token, 500n, (_reservation) => ({
       used: 1n,
       value: 'unreachable',
     }));
@@ -157,6 +157,28 @@ describe('withReservation', () => {
     expect(() => token.merge(token)).toThrow(/itself/);
 
     // The handle must still be usable after the rejected self-merge.
-    expect(token.reserve(1n).isOk()).toBe(true);
+    expect((await token.reserve(1n)).isOk()).toBe(true);
+  });
+
+  it('keeps a token borrowed until all overlapping reservations settle', async () => {
+    const settles: Array<() => void> = [];
+    const { acquireQuotaToken } = await loadQuotaModule(
+      () => new Promise<object>((resolve) => settles.push(() => resolve({}))),
+    );
+    const token = acquireQuotaToken('my-resource', 1000n);
+    const receiver = acquireQuotaToken('my-resource', 1000n);
+    const first = token.reserve(3n);
+    const second = token.reserve(5n);
+
+    const child = token.split(2n);
+    token.merge(child);
+    expect(() => receiver.merge(token)).toThrow(/pending reservation/);
+    settles[1]();
+    await (await second).unwrap().commit(5n);
+    expect(() => receiver.merge(token)).toThrow(/pending reservation/);
+    settles[0]();
+    await (await first).unwrap().commit(3n);
+    receiver.merge(token);
+    await expect(token.reserve(1n)).rejects.toThrow(/transferred/);
   });
 });

@@ -835,6 +835,8 @@ pub enum WireError {
     AliasedResource(&'static str),
     #[error("{0} resource has already been transferred")]
     ConsumedResource(&'static str),
+    #[error("{0} resource is still borrowed")]
+    BorrowedResource(&'static str),
     #[error("{0} resource is not allowed in this input")]
     ForbiddenResource(&'static str),
     #[error("native streams require asynchronous wire encoding")]
@@ -1727,7 +1729,7 @@ tuple!(0: A, 1: B, 2: C, 3: D, 4: E, 5: F, 6: G);
 tuple!(0: A, 1: B, 2: C, 3: D, 4: E, 5: F, 6: G, 7: H);
 
 macro_rules! resource {
-    ($ty:ty, $method:ident, $variant:ident, $kind:literal) => {
+    ($ty:ty, $method:ident, $variant:ident, $kind:literal $(, $borrowed:ident)?) => {
         impl FromWire for $ty {
             fn read_wire(
                 reader: &mut WireReader,
@@ -1739,6 +1741,9 @@ macro_rules! resource {
 
         impl IntoWire for $ty {
             fn preflight(&self, resources: &mut WirePreflight) -> Result<(), WireError> {
+                $(if self.$borrowed() {
+                    return Err(WireError::BorrowedResource($kind));
+                })?
                 resources.resource($kind, self.cell_id(), self.is_present())
             }
 
@@ -1750,18 +1755,26 @@ macro_rules! resource {
     };
 }
 
-resource!(GuestSecretHandle, secret, SecretValue, "secret");
+resource!(
+    GuestSecretHandle,
+    secret,
+    SecretValue,
+    "secret",
+    is_borrowed
+);
 resource!(
     GuestQuotaTokenHandle,
     quota_token,
     QuotaTokenHandle,
-    "quota-token"
+    "quota-token",
+    is_borrowed
 );
 resource!(
     GuestPermissionCardHandle,
     permission_card,
     PermissionCardHandle,
-    "permission-card"
+    "permission-card",
+    is_borrowed
 );
 
 impl WireSchema for GuestSecretHandle {
