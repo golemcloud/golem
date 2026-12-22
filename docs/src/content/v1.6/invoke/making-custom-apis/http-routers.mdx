@@ -517,7 +517,7 @@ export const SpaRouter = defineHttpRouter('SpaRouter')
   .implement((request) => {
     const isPage =
       ['GET', 'HEAD'].includes(request.method) &&
-      !new URL(request.url).pathname.startsWith('/assets/');
+      !decodeURIComponent(new URL(request.url).pathname).startsWith('/assets/');
     if (!isPage) return new Response('Not found', { status: 404 });
     return new Response(fs.readFileSync('/public/index.html', 'utf8'), {
       headers: {
@@ -539,7 +539,7 @@ const serve = Effect.gen(function* () {
   const request = yield* HttpRouter.request
   const isPage =
     ["GET", "HEAD"].includes(request.method) &&
-    !request.path.startsWith("/assets/")
+    !decodeURIComponent(request.path).startsWith("/assets/")
   if (!isPage) return HttpServerResponse.text("Not found", { status: 404 })
   return HttpServerResponse.text(fs.readFileSync("/public/index.html", "utf8"), {
     contentType: "text/html; charset=utf-8",
@@ -562,6 +562,7 @@ use golem_rust::actor::{
     AgentStream, Config, Header, HttpRequest, HttpResponse, HttpRouter, spawn_local,
 };
 use golem_rust::http_router;
+use percent_encoding::percent_decode_str;
 
 struct SpaRouter;
 
@@ -574,8 +575,9 @@ impl HttpRouter for SpaRouter {
     fn new(_: Config<()>) -> Self { Self }
 
     async fn handle(&self, request: HttpRequest) -> HttpResponse {
+        let path = percent_decode_str(&request.path).decode_utf8_lossy();
         let is_page = matches!(request.method.as_str(), "GET" | "HEAD")
-            && !request.path.starts_with("/assets/");
+            && !path.starts_with("/assets/");
         if !is_page {
             return respond(404, "text/plain", b"Not found".to_vec());
         }
@@ -599,6 +601,8 @@ fn respond(status: u16, content_type: &str, bytes: Vec<u8>) -> HttpResponse {
     }
 }
 ```
+
+Add `percent-encoding = "2"` to the component's dependencies.
 </Tabs.Tab>
 <Tabs.Tab>
 ```scala
@@ -627,7 +631,7 @@ trait SpaRouter extends BaseActor {
 final class SpaRouterImpl extends SpaRouter {
   def serve(request: HttpRequest): Future[HttpResponse] = {
     val isPage = Set("GET", "HEAD")(request.method) &&
-      !request.path.startsWith("/assets/")
+      !js.URIUtils.decodeURIComponent(request.path).startsWith("/assets/")
     Future.successful(
       if (isPage)
         respond(200, "text/html; charset=utf-8", SpaFs.readFileSync("/public/index.html", "utf8"))
@@ -673,7 +677,7 @@ pub async fn SpaRouter::serve(
 ) -> @http.HttpResponse {
   request.body.drop()
   let is_page = (request.method == "GET" || request.method == "HEAD") &&
-    !request.path.has_prefix("/assets/")
+    !@percent.decode_lossy(request.path).has_prefix("/assets/")
   if !is_page {
     return respond(404, "text/plain", @utf8.encode("Not found").to_array())
   }
@@ -701,7 +705,8 @@ fn respond(
 ```
 
 Import `golemcloud/golem_sdk/filesystem` as `@fs`, `golemcloud/golem_sdk/http`,
-`golemcloud/golem_sdk/schema`, and `moonbitlang/core/encoding/utf8` in `moon.pkg`.
+`golemcloud/golem_sdk/schema`, `moonbitlang/core/encoding/percent`, and
+`moonbitlang/core/encoding/utf8` in `moon.pkg`.
 </Tabs.Tab>
 <Tabs.Tab>
 ```go
@@ -758,9 +763,11 @@ curl -i http://localhost:9006/assets/missing.js
 ```
 
 The first request returns `index.html`; the second returns 404. The handler excludes
-`/assets/`, so a missing script is not answered with HTML. Every other unknown GET or
-HEAD URL returns the page with status 200, so show a "not found" view in the app's own
-router. To return 404 from Golem instead, check for the prefixes that your app uses.
+`/assets/`, so a missing script is not answered with HTML. It checks the decoded path
+because file mappings also match percent-encoded spellings such as `/%61ssets/app.js`.
+Every other unknown GET or HEAD URL returns the page with status 200, so show a
+"not found" view in the app's own router. To return 404 from Golem instead, check for
+the prefixes that your app uses.
 
 Load assets from absolute URLs such as `/assets/app.js`; relative URLs break on nested
 routes. If you mount the router below `/`, include the mount in the app's base path and
