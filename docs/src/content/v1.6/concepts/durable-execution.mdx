@@ -2,13 +2,15 @@ import { ExecutionPath } from "@/components/execution-path"
 
 # Durable execution
 
-A durable [actor](/v1.6/concepts/agents) can finish a method after a server failure. In the spending tracker, a household actor requests an exchange rate, waits 30 seconds and returns the rate. Suppose the server fails during the wait. When the actor recovers, it uses the recorded rate even if the provider has changed its answer. [Try the interruption locally](/v1.6/spending-tracker#optional-exercise--interrupt-a-report).
+A durable [actor](/v1.6/concepts/agents) can finish a method after a server failure. In the spending tracker, a household actor requests an exchange rate, waits 30 seconds and converts October’s $1,240 to euros. Suppose the server fails during the wait. When the actor recovers, it uses the recorded rate even if the provider has changed its answer. [Try the interruption locally](/v1.6/spending-tracker#optional-exercise--interrupt-a-report).
 
 <ExecutionPath steps={[
   ["Recorded", "Rate is 1.08"],
   ["Interrupted", "Server stops mid-report"],
-  ["Recovered", "Return 1.08"],
+  ["Recovered", "Return €1148.15"],
 ]} />
+
+The recorded input is $1.08 per euro. Even if the provider now quotes $1.24, the actor still divides 1,240 by 1.08 and returns €1148.15. You can check the provider’s log for a single lookup.
 
 ## The oplog
 

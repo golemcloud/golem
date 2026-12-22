@@ -17,6 +17,8 @@ Consider a [spending tracker](/v1.6/spending-tracker). A household needs to impo
 
 Try two tests with the [sample application](/v1.6/spending-tracker). Attempt an upload to a blocked destination and inspect the execution log. Then interrupt a report after its exchange rate lookup and count the requests the provider receives during recovery.
 
+Then price two deployments. In one, many households use the same service. In the other, each household has its own app. Count the databases, servers and credentials you would maintain. Separate idle compute from retained storage. If everyone needs one searchable catalog, include the cost of that shared index. [Change the app](/v1.6/develop/updating#try-an-incompatible-change) and check which households adopt the new code.
+
 ## Using an application framework
 
 [Shem](https://degoes.net/shem/) is a TypeScript framework for building actors and functions with Effect. You can use it with Golem. For example, you can define a household actor in Shem and deploy it through [Shem’s Golem provider](https://degoes.net/shem/docs/providers/golem/). The provider packages the code with the Golem Effect SDK. Golem runs the actor, recovers its state and enforces the permissions you set for the deployment.
@@ -32,7 +34,7 @@ Try two tests with the [sample application](/v1.6/spending-tracker). Attempt an 
 ### Temporal
 
 - **Provides:** Deterministic workflows, including long-lived entity workflows, with I/O in activities, plus signals, timers, and mature operational tooling.
-- **Different on Golem:** The long-lived entity is an actor with ordinary memory, files, and permissions, and all of its code is durable without a workflow/activity split or determinism rules. Updating to new code is checked against the actor's history; see [Actor lifecycle](/v1.6/concepts/agent-lifecycle#updated-to-new-code).
+- **Different on Golem:** The long-lived entity is an actor with ordinary memory, files, and permissions, and the runtime records supported operations without a workflow/activity split. Replaying an actor’s history must reproduce its recorded operations and results. Updating to new code is checked against the actor's history; see [Actor lifecycle](/v1.6/concepts/agent-lifecycle#updated-to-new-code).
 - **Choose Temporal, or combine, when:** Temporal is your organization's standard, or its integrations, languages, and existing workers matter most.
 
 ### Inngest and Trigger.dev

@@ -86,7 +86,7 @@ golem actor invoke -L 'Household("demo")' setBudget 1500
 
 Check that the update succeeded and the component revision changed. Refresh the dashboard. All three statements remain and **$260** is left. Set the budget to 1300 with the same command and refresh to see $60 left.
 
-If replay fails, inspect the first difference reported by the update. The old revision keeps running. For example, returning a zero budget in past responses would change the recorded output. See [updating actors](/v1.6/develop/updating). Avoid reset and redeploy-actors commands here. They discard state.
+If replay fails, inspect the first difference reported by the update. The old revision keeps running. For example, returning a zero budget in past responses would change the recorded output. [Reproduce a failed update](/v1.6/develop/updating#try-an-incompatible-change) in a fresh local project with a fresh server data directory. Avoid reset and redeploy-actors commands here. They discard state.
 
 ## Optional exercise — interrupt a report
 
