@@ -3840,7 +3840,15 @@ each memory against the initial bases (full) or the previous image (a link, at m
 shows written), plus globals, tables, dropped segments, the GC heap as it is (the capture runs no
 collection: one that the oplog does not record would change how the live heap grows afterwards
 compared with a restore or a replay) with its size and the live set that its last collection
-measured, which decide whether a later allocation collects or grows the heap, the handle tables and host-resource records. A
+measured, which decide whether a later allocation collects or grows the heap, the handle tables, host-resource records
+and the agent-wide host state that only guest host calls set and that neither the status nor the
+oplog after the image rebuilds: the retry policy overlay of `set-retry-policy` and
+`remove-retry-policy` (`runtime_retry_policy_mutations`, removals kept) and the setting of
+`allow-forwarding-trace-context-headers` (`codec::HostState`; `recovery::host_state` reads it, a
+successful restore writes it back). Other agent-wide state needs no field: secret stand-ins,
+resolved names, wallet cards and revoked cards come from the status or the `Snapshot` entry, and
+the scope identities are host-internal. A new host call that sets agent-wide state without such a
+source must add a field. A
 declined capture takes no snapshot this interval. The image becomes the base of the next link only
 after its record commits. A start that selects an image record reads the chain back to its full
 image (at most 256 entries), checks each payload against its own entry's digest and the binding,

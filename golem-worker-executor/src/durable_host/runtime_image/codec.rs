@@ -17,14 +17,17 @@
 //! Each linear memory is stored as the 4 KiB pages that differ from a base, each page XORed with
 //! the base's page and the whole run compressed with zstd. The base of a full image is the
 //! memory a fresh instance starts with; the base of a link is the memory of the previous image.
-//! Globals, tables, dropped segments, the GC heap and the handle tables are small and are stored
-//! whole in every image. An image names what it may restore into ([`ImageBinding`]); anything else is a miss.
+//! Globals, tables, dropped segments, the GC heap, the handle tables and the agent-wide host
+//! state are small and are stored whole in every image. An image names what it may restore into
+//! ([`ImageBinding`]); anything else is a miss.
 
 use desert_rust::{BinaryCodec, BinaryDeserializer, BinaryInput, DeserializationContext, Options};
 use golem_common::base_model::diff::Hash;
 use golem_common::model::component::ComponentRevision;
 use golem_common::model::oplog::OplogIndex;
+use golem_common::model::retry_policy::NamedRetryPolicy;
 use golem_common::model::{AgentFingerprint, AgentId};
+use std::collections::BTreeMap;
 
 /// The format of the images this executor writes and reads. An image of another format is a
 /// miss.
@@ -351,8 +354,29 @@ pub enum ImageBase {
     Link { base: OplogIndex },
 }
 
+/// The agent-wide host state that only the guest's host calls set. A full replay sets it again
+/// when it replays those calls, and a restore skips them, so the image carries it.
+#[derive(Clone, Debug, PartialEq, BinaryCodec)]
+pub struct HostState {
+    /// The retry policies that `set-retry-policy` set (`Some`) and `remove-retry-policy`
+    /// removed (`None`), by name.
+    pub retry_policy_mutations: BTreeMap<String, Option<NamedRetryPolicy>>,
+    /// The setting of `allow-forwarding-trace-context-headers`.
+    pub forward_trace_context_headers: bool,
+}
+
+impl Default for HostState {
+    /// The host state of a fresh agent.
+    fn default() -> Self {
+        HostState {
+            retry_policy_mutations: BTreeMap::new(),
+            forward_trace_context_headers: true,
+        }
+    }
+}
+
 /// A runtime image as stored in the oplog payload of a `Snapshot` entry.
-#[derive(Clone, Debug, PartialEq, Eq, BinaryCodec)]
+#[derive(Clone, Debug, PartialEq, BinaryCodec)]
 pub struct RuntimeImage {
     pub binding: ImageBinding,
     pub base: ImageBase,
@@ -363,6 +387,7 @@ pub struct RuntimeImage {
     pub gc_heap: Option<GcHeapImage>,
     pub handles: Vec<InstanceHandles>,
     pub host_resources: Vec<HostResourceRecord>,
+    pub host_state: HostState,
 }
 
 impl RuntimeImage {

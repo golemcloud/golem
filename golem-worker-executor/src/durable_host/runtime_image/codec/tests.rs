@@ -13,6 +13,8 @@
 // limitations under the License.
 
 use super::*;
+use golem_common::model::retry_policy::{Predicate, RetryPolicy};
+use std::time::Duration;
 use test_r::test;
 use uuid::Uuid;
 
@@ -50,6 +52,7 @@ fn image(base: ImageBase, memories: Vec<MemoryDelta>) -> RuntimeImage {
         gc_heap: None,
         handles: vec![],
         host_resources: vec![],
+        host_state: HostState::default(),
     }
 }
 
@@ -61,6 +64,32 @@ fn link(base: u64) -> ImageBase {
 
 fn at(index: u64, image: RuntimeImage) -> (OplogIndex, RuntimeImage) {
     (OplogIndex::from_u64(index), image)
+}
+
+/// A host state that differs from a fresh agent's in every field: one policy set, one removed,
+/// and trace context headers not forwarded.
+fn changed_host_state() -> HostState {
+    HostState {
+        retry_policy_mutations: BTreeMap::from([
+            (
+                "set-by-guest".to_string(),
+                Some(NamedRetryPolicy {
+                    name: "set-by-guest".to_string(),
+                    priority: 7,
+                    predicate: Predicate::PropExists("status-code".to_string()),
+                    policy: RetryPolicy::CountBox {
+                        max_retries: 3,
+                        inner: Box::new(RetryPolicy::Jitter {
+                            factor: 0.25,
+                            inner: Box::new(RetryPolicy::Periodic(Duration::from_millis(1500))),
+                        }),
+                    },
+                }),
+            ),
+            ("removed-by-guest".to_string(), None),
+        ]),
+        forward_trace_context_headers: false,
+    }
 }
 
 /// An image whose every part outside the memories holds something.
@@ -129,6 +158,7 @@ fn populated() -> RuntimeImage {
             recipe: "wasi:clocks/monotonic-clock".to_string(),
             payload: vec![1, 2, 3],
         }],
+        host_state: changed_host_state(),
         ..image(ImageBase::Full, vec![encode(0, 0, &fresh, &current)])
     }
 }
@@ -399,6 +429,31 @@ fn an_image_round_trips_and_misses_when_its_bytes_or_binding_differ() {
         RuntimeImage::from_bytes(&trailing, &RuntimeImage::digest(&trailing), &binding()),
         Err(ImageMiss::Decode(_))
     ));
+}
+
+#[test]
+fn a_link_carries_the_whole_host_state_and_keeps_removed_policies() {
+    let stored = RuntimeImage {
+        host_state: changed_host_state(),
+        ..image(link(3), vec![])
+    };
+    let bytes = stored.to_bytes().unwrap();
+    let decoded =
+        RuntimeImage::from_bytes(&bytes, &RuntimeImage::digest(&bytes), &binding()).unwrap();
+    assert_eq!(
+        decoded
+            .host_state
+            .retry_policy_mutations
+            .get("removed-by-guest"),
+        Some(&None),
+        "a removal stays in the image, because it hides a policy of the same name in the \
+         agent config or the environment"
+    );
+    assert!(
+        !decoded.host_state.forward_trace_context_headers,
+        "the image keeps the guest's choice not to forward trace context headers"
+    );
+    assert_eq!(decoded.host_state, changed_host_state());
 }
 
 #[test]
