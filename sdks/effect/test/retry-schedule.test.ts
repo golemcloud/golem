@@ -346,6 +346,33 @@ describe("Retry.toSchedule — combinators", () => {
     }),
   )
 
+  it.effect("root elapsed time cannot move backward while an outer filter skips", () =>
+    Effect.gen(function* () {
+      const gated = Retry.Policy.periodic(Duration.millis(10))
+        .within(Duration.millis(100))
+        .onlyWhen(Retry.Predicate.eq(Retry.Props.statusCode, 503))
+      const schedule = yield* Retry.toSchedule<number>(
+        gated.union(Retry.Policy.periodic(Duration.millis(200))),
+        { properties: (status) => ({ [Retry.Props.statusCode]: status }) },
+      )
+      const step = yield* Schedule.toStep(schedule)
+      const delays: number[] = []
+      for (const [now, status] of [
+        [1000, 404],
+        [1200, 404],
+        [1090, 503],
+      ]) {
+        const delay = yield* Pull.matchEffect(step(now, status), {
+          onSuccess: ([, duration]) => Effect.succeed(Duration.toMillis(duration)),
+          onFailure: Effect.failCause,
+          onDone: () => Effect.succeed(-1),
+        })
+        delays.push(delay)
+      }
+      expect(delays).toEqual([200, 200, 200])
+    }),
+  )
+
   it.effect("jitter with factor 0 leaves the delay unchanged", () =>
     Effect.gen(function* () {
       const schedule = yield* Retry.toSchedule(

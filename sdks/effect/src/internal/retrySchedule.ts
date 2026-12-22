@@ -409,10 +409,11 @@ export const toSchedule = <In = unknown>(
     return Schedule.fromStep(
       Effect.gen(function* () {
         let start: number | undefined
-        const elapsed = (now: number) => now - (start ?? now)
-        const step = yield* Schedule.toStep(buildSchedule<In>(raw, 0, props, elapsed))
+        let elapsed = 0
+        const step = yield* Schedule.toStep(buildSchedule<In>(raw, 0, props, () => elapsed))
         return (now: number, input: In) => {
           start ??= now
+          elapsed = Math.max(elapsed, now - start)
           return step(now, input)
         }
       }),
@@ -434,7 +435,7 @@ const buildSchedule = <In>(
   policy: RetryHost.RetryPolicy,
   rootIdx: number,
   props: (input: In) => PredicateContext,
-  elapsed: (now: number) => number,
+  elapsed: () => number,
 ): Schedule.Schedule<unknown, In> => {
   const node = policy.nodes[rootIdx]
   if (!node) {
@@ -565,13 +566,13 @@ const union = <In>(
 const withinElapsed = <Out, In, E, R>(
   inner: Schedule.Schedule<Out, In, E, R>,
   limit: Duration.Duration,
-  elapsed: (now: number) => number,
+  elapsed: () => number,
 ): Schedule.Schedule<Out, In, E, R> =>
   Schedule.fromStep(
     Effect.map(Schedule.toStep(inner), (step) => {
       const limitMillis = Duration.toMillis(limit)
       return (now: number, input: In) =>
-        elapsed(now) >= limitMillis ? Cause.done(undefined as Out) : step(now, input)
+        elapsed() >= limitMillis ? Cause.done(undefined as Out) : step(now, input)
     }),
   )
 
