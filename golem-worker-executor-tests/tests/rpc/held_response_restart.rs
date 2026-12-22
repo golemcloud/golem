@@ -331,8 +331,8 @@ async fn held_response_restart_case(
 /// A scalar RPC future on a kept client whose response was lost is dispatched again when the
 /// caller is rebuilt, naming the incarnation that the client activated. When a deletion removed
 /// that incarnation meanwhile, the guest gets `NotFound`, and the dispatch neither recreates the
-/// target nor invokes it. The client activated the target with its first call, so the
-/// fingerprint comes from the client, not from a deferred activation.
+/// target nor invokes it. The rebuilt client has not activated the target yet, so the redispatch
+/// takes the fingerprint from the deferred activation of the recorded one.
 #[test]
 #[timeout("3m")]
 async fn kept_rpc_future_redispatched_to_a_deleted_target_is_not_found(

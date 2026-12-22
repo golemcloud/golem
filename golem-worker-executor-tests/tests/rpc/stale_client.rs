@@ -4,7 +4,7 @@ use golem_api_grpc::proto::golem::worker::{
 };
 use golem_common::model::AgentFingerprint;
 use golem_common::model::account::AccountId;
-use golem_common::model::agent::AgentError;
+use golem_common::model::agent::{AgentError, AgentMode};
 use golem_common::model::application::ApplicationId;
 use golem_common::model::component::{ComponentId, ComponentRevision};
 use golem_common::model::environment::EnvironmentId;
@@ -516,24 +516,32 @@ async fn session_call_to_a_replaced_incarnation_is_not_found(
     Ok(())
 }
 
-/// A start that names a failed incarnation reads that incarnation's last error to answer. When
-/// the incarnation is deleted and replaced while the read runs, the start is refused as not
-/// found, and the answer never comes from the replacement.
-#[test]
-#[timeout("2m")]
-async fn failure_of_a_named_incarnation_replaced_during_the_read_is_not_found(
+/// How the deletion of a failed target runs while a start that names it reads its last error.
+#[derive(Clone, Copy)]
+enum DeletionDuringLastErrorRead {
+    /// The deletion finishes and a new incarnation replaces the deleted one.
+    Replaced,
+    /// The deletion has retired the generation and is held at its oplog delete, before it
+    /// removes the durable state.
+    HeldBeforeRemoval,
+}
+
+/// Fails the target `name`, holds a start that names the failed incarnation while it reads the
+/// last error, runs the deletion of the target as `deletion` says, and returns the start's answer.
+async fn start_naming_a_failed_incarnation_during_its_deletion(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
-    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
-    _tracing: &Tracing,
-) -> anyhow::Result<()> {
+    host_api_tests: &PrecompiledComponent,
+    name: &str,
+    deletion: DeletionDuringLastErrorRead,
+) -> anyhow::Result<anyhow::Result<()>> {
     let context = TestContext::new(last_unique_id);
     let executor = start(deps, &context).await?;
     let component = executor
         .component_dep(&context.default_environment_id, host_api_tests)
         .store()
         .await?;
-    let target = agent_id!("GolemHostApi", "session-failed-replaced");
+    let target = agent_id!("GolemHostApi", name);
     let target_worker = executor.start_agent(&component.id, target.clone()).await?;
     let failed = executor
         .invoke_and_await_agent(
@@ -548,11 +556,9 @@ async fn failure_of_a_named_incarnation_replaced_during_the_read_is_not_found(
         .get_worker_metadata(&target_worker)
         .await?
         .fingerprint;
+    let owned = OwnedAgentId::new(context.default_environment_id, &target_worker);
 
-    let (read_entered, release_read) = executor.gate_next_last_error_read(&OwnedAgentId::new(
-        context.default_environment_id,
-        &target_worker,
-    ));
+    let (read_entered, release_read) = executor.gate_next_last_error_read(&owned);
     let call = tokio::spawn({
         let executor = executor.clone();
         let component = component.clone();
@@ -574,26 +580,101 @@ async fn failure_of_a_named_incarnation_replaced_during_the_read_is_not_found(
         .await
         .map_err(|_| anyhow::anyhow!("the start did not read the last error"))??;
 
-    executor.delete_worker(&target_worker).await?;
-    executor.start_agent(&component.id, target.clone()).await?;
-    let replacement = executor
-        .get_worker_metadata(&target_worker)
-        .await?
-        .fingerprint;
-    assert_ne!(
-        failed_fingerprint, replacement,
-        "the target must be a new incarnation"
-    );
+    let mut held = None;
+    match deletion {
+        DeletionDuringLastErrorRead::Replaced => {
+            executor.delete_worker(&target_worker).await?;
+            executor.start_agent(&component.id, target.clone()).await?;
+            let replacement = executor
+                .get_worker_metadata(&target_worker)
+                .await?
+                .fingerprint;
+            assert_ne!(
+                failed_fingerprint, replacement,
+                "the target must be a new incarnation"
+            );
+        }
+        DeletionDuringLastErrorRead::HeldBeforeRemoval => {
+            let (delete_entered, release_delete) =
+                executor.gate_next_oplog_delete(&owned, AgentMode::Durable);
+            let deleting = tokio::spawn({
+                let executor = executor.clone();
+                let target_worker = target_worker.clone();
+                async move { executor.delete_worker(&target_worker).await }
+            });
+            tokio::time::timeout(RACE_STEP_TIMEOUT, delete_entered)
+                .await
+                .map_err(|_| anyhow::anyhow!("the deletion did not reach the oplog delete"))??;
+            held = Some((release_delete, deleting));
+        }
+    }
     let _ = release_read.send(());
 
     let result = tokio::time::timeout(RACE_STEP_TIMEOUT, call)
         .await
         .map_err(|_| anyhow::anyhow!("the start did not finish"))??;
+    if let Some((release_delete, deleting)) = held {
+        let _ = release_delete.send(());
+        tokio::time::timeout(RACE_STEP_TIMEOUT, deleting)
+            .await
+            .map_err(|_| anyhow::anyhow!("the deletion did not finish"))???;
+    }
+    Ok(result)
+}
+
+/// A start that names a failed incarnation reads that incarnation's last error to answer. When
+/// the incarnation is deleted and replaced while the read runs, the start is refused as not
+/// found, and the answer never comes from the replacement.
+#[test]
+#[timeout("2m")]
+async fn failure_of_a_named_incarnation_replaced_during_the_read_is_not_found(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let result = start_naming_a_failed_incarnation_during_its_deletion(
+        last_unique_id,
+        deps,
+        host_api_tests,
+        "session-failed-replaced",
+        DeletionDuringLastErrorRead::Replaced,
+    )
+    .await?;
     assert_rejected(
         result,
         InvocationRejectionReason::NotFound,
         "an Await start that names the failed incarnation",
     );
+    Ok(())
+}
+
+/// A deletion that retired the named failed incarnation while the start read its last error, but
+/// has not removed its durable state yet, can still fail and leave the agent in place. The start
+/// gets the deletion refusal, not not found and not the failure details.
+#[test]
+#[timeout("2m")]
+async fn failure_of_a_named_incarnation_retired_during_the_read_gets_the_deletion_refusal(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let result = start_naming_a_failed_incarnation_during_its_deletion(
+        last_unique_id,
+        deps,
+        host_api_tests,
+        "session-failed-deleting",
+        DeletionDuringLastErrorRead::HeldBeforeRemoval,
+    )
+    .await?;
+    let what = "an Await start that names the failed incarnation being deleted";
+    let answer = format!("{result:?}");
+    assert!(
+        answer.contains("being deleted"),
+        "{what} must get the deletion refusal: {answer}"
+    );
+    assert_rejected(result, InvocationRejectionReason::Validation, what);
     Ok(())
 }
 
