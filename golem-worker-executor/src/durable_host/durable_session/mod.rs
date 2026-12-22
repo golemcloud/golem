@@ -717,7 +717,7 @@ struct ConsumerHistory {
 
 struct ConsumerObservations {
     original_index: OplogIndex,
-    original: Arc<StreamSessionRecord>,
+    original: Option<Arc<StreamSessionRecord>>,
     boundaries: Vec<(OplogIndex, StreamConsumerObservation)>,
 }
 

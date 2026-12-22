@@ -683,7 +683,7 @@ async fn recorded_input_observation() -> (
                 record: record.clone(),
                 recorded: Some(ConsumerObservations {
                     original_index: OplogIndex::from_u64(3),
-                    original: Arc::new(record),
+                    original: Some(Arc::new(record)),
                     boundaries: vec![(
                         OplogIndex::from_u64(3),
                         StreamConsumerObservation::Guest {
@@ -766,6 +766,29 @@ async fn replayed_consumer_observation_rejects_changed_input() {
         error
             .to_string()
             .contains("read differs from original observation")
+    );
+}
+
+#[test]
+#[test_r::timeout("10s")]
+async fn cached_consumer_observation_below_retained_start_is_expired() {
+    use crate::services::oplog::UnreadableOplog;
+    use crate::services::oplog::retention::test_oplog::{at, expired, retained_handle};
+
+    let (mut task, _receiver) = recorded_input_observation().await;
+    let agent_id = *task.streams.producer.agent_id();
+    task.streams.oplog = retained_handle(task.streams.oplog.clone(), agent_id, at(4));
+
+    let error = task
+        .prepare()
+        .await
+        .unwrap_err()
+        .downcast::<SessionError>()
+        .unwrap();
+
+    assert_eq!(
+        error,
+        SessionError::Unreadable(UnreadableOplog::new(&agent_id, expired(4)))
     );
 }
 
@@ -8207,6 +8230,12 @@ async fn guest_byte_journal_covers_only_observed_bytes_after_reconstruction() {
         .endpoint(handle, 0, SessionStreamRole::Input)
         .await
         .unwrap();
+    let original = Arc::downgrade(
+        recovered.observations[&0]
+            .original
+            .as_ref()
+            .expect("packed guest history shares its original"),
+    );
     let mut recorded = recovered
         .receive_observed(None, None, guest.clone(), 3)
         .await
@@ -8223,6 +8252,11 @@ async fn guest_byte_journal_covers_only_observed_bytes_after_reconstruction() {
     );
     assert_eq!(recorded.guest_bytes.as_deref(), Some(&[17, 23, 91][..]));
     recovered.complete_receive(&mut recorded);
+    drop(recorded);
+    assert!(
+        original.upgrade().is_none(),
+        "consumed packed history must release its payload before the endpoint drops"
+    );
     let mut remainder = recovered
         .receive_observed(None, None, guest, 3)
         .await
@@ -8340,6 +8374,116 @@ async fn consumer_history_recovers_interleaved_records_across_oplog_windows() {
                     if byte == (ordinal % 251) as u8
             ),
             "wrong byte at ordinal {ordinal} after reconstruction"
+        );
+    }
+}
+
+#[test]
+async fn consumer_history_batches_dense_records_without_amplifying_sparse_reads() {
+    for (gap, item_count, expected_calls) in [(0, 1100, 2), (2047, 8, 8)] {
+        let identity = identity();
+        let oplog = Arc::new(TestOplog::default());
+        let producer = DurableStreamStore::load(
+            oplog.clone(),
+            identity.environment_id,
+            identity.agent_id,
+            identity.fingerprint,
+            None,
+        )
+        .await
+        .unwrap();
+        let handle = producer
+            .register(
+                None,
+                registration(
+                    &identity,
+                    StreamRegistrationCoordinate::Root {
+                        invocation_id: identity.invocation.clone(),
+                        root_kind: StreamRootKind::MethodInput,
+                        recursive_value_path: vec![],
+                    },
+                    StreamSourceKind::ExternalInlineInput,
+                ),
+            )
+            .await
+            .unwrap()
+            .value;
+        let key = StreamRegistrationInvocation::Local(identity.invocation.idempotency_key);
+        let binding = persist_local_mapping(
+            &producer,
+            key.clone(),
+            &StreamSessionMappingRecord {
+                transport_stream_id: 1,
+                handle,
+                role: SessionStreamRole::Input,
+            },
+        )
+        .await;
+        let streams = StreamSession::open(producer, oplog.clone(), key, [binding.clone()])
+            .await
+            .unwrap();
+        let reader_id = streams
+            .current_control_metadata()
+            .await
+            .unwrap()
+            .reader_id(&binding)
+            .unwrap();
+        for ordinal in 0..item_count {
+            for _ in 0..gap {
+                oplog.add(OplogEntry::grow_memory(17)).await.unwrap();
+            }
+            streams
+                .producer
+                .append_session_record(
+                    None,
+                    StreamSessionRecord::ConsumerItemValue(StreamConsumerItemValueRecord {
+                        format_version: STREAM_CONSUMER_RECORD_FORMAT_VERSION,
+                        observation: StreamConsumerObservation::Host,
+                        reobserves: None,
+                        session_key: streams.session_reference.clone(),
+                        reader_id,
+                        source_offset: StreamOffset::new(OplogIndex::from_u64(23), ordinal as u32),
+                        consumer_read_ordinal: ordinal,
+                        value: vec![(ordinal % 251) as u8],
+                        packed_u8: true,
+                        recursive_mappings: vec![],
+                    }),
+                )
+                .await
+                .unwrap();
+        }
+        drop(streams.current_control_metadata().await.unwrap());
+        oplog.take_read_ranges();
+        streams.consumer_history_positions(reader_id).await.unwrap();
+        let scan = oplog.take_read_ranges();
+
+        let history = streams.consumer_history(reader_id).await.unwrap();
+        let reads = oplog.take_read_ranges();
+        assert!(
+            reads.starts_with(&scan),
+            "the index catch-up reads are unchanged"
+        );
+        let journal_reads = &reads[scan.len()..];
+        assert_eq!(journal_reads.len(), expected_calls, "gap {gap}: calls");
+        assert_eq!(
+            journal_reads.iter().map(|(_, count)| count).sum::<u64>(),
+            item_count,
+            "gap {gap}: no unrelated entries are fetched"
+        );
+        assert!(journal_reads.iter().all(|(_, count)| *count <= 1024));
+        let bytes = history
+            .events
+            .into_iter()
+            .map(|event| match event.payload {
+                CommittedProducerStreamEventPayload::PackedU8(byte) => byte,
+                other => panic!("expected a packed byte, got {other:?}"),
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            bytes,
+            (0..item_count)
+                .map(|ordinal| (ordinal % 251) as u8)
+                .collect::<Vec<_>>()
         );
     }
 }

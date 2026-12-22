@@ -136,7 +136,7 @@ impl StreamSession {
             }
             let boundaries = recorded.get_or_insert_with(|| ConsumerObservations {
                 original_index,
-                original: Arc::new(logical),
+                original: None,
                 boundaries: Vec::new(),
             });
             if boundaries.original_index != original_index {
