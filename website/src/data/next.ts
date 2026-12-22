@@ -159,8 +159,8 @@ export const operations = {
       icon: "versions",
     },
     {
-      title: "Trace a failure",
-      copy: "You or your coding agent can inspect recorded calls, results and errors to see where a request failed.",
+      title: "Fix bugs faster",
+      copy: "Give your coding agent access to an actor’s execution log. It can use the recorded calls, results and errors to find and fix the bug.",
       href: `${learn}/debug`,
       icon: "search",
     },
