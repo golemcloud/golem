@@ -9039,7 +9039,7 @@ async fn tool_invocation_resolution_authorizes_before_disclosing_commands_or_nam
             golem_common::model::InvocationOwner::Tool(ToolName::try_from(name).unwrap()),
             golem_common::model::InvocationId(uuid::Uuid::from_u128(123)),
         );
-        let expected = format!("{name}.00000000-0000-0000-0000-00000000007b");
+        let expected = format!("tool:{name}.00000000-0000-0000-0000-00000000007b");
         let get = harness
             .worker_service
             .get_invocation(
