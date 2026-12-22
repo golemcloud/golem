@@ -40,6 +40,7 @@ pub mod reports;
 pub mod resource_definitions;
 pub mod retry_policies;
 pub mod security_schemes;
+pub mod shared_configs;
 pub mod tokens;
 pub mod tool_middleware_releases;
 pub mod tool_releases;
@@ -70,6 +71,7 @@ use self::resource_definitions::ResourceDefinitionsApi;
 use self::retry_policies::RetryPoliciesApi;
 mod volumes;
 use self::security_schemes::SecuritySchemesApi;
+use self::shared_configs::SharedConfigsApi;
 use self::tokens::TokensApi;
 use self::tool_middleware_releases::ToolMiddlewareReleasesApi;
 use self::tool_releases::ToolReleasesApi;
@@ -103,7 +105,7 @@ pub type Apis = (
     ),
     (ReportsApi, ResourceDefinitionsApi),
     (RetryPoliciesApi, VolumesApi),
-    SecuritySchemesApi,
+    (SecuritySchemesApi, SharedConfigsApi),
     (TokensApi, ToolReleasesApi, ToolMiddlewareReleasesApi),
 );
 
@@ -220,9 +222,15 @@ pub fn make_open_api_service(services: &Services) -> OpenApiService<Apis, ()> {
                     services.auth_service.clone(),
                 ),
             ),
-            SecuritySchemesApi::new(
-                services.security_scheme_service.clone(),
-                services.auth_service.clone(),
+            (
+                SecuritySchemesApi::new(
+                    services.security_scheme_service.clone(),
+                    services.auth_service.clone(),
+                ),
+                SharedConfigsApi::new(
+                    services.shared_config_service.clone(),
+                    services.auth_service.clone(),
+                ),
             ),
             (
                 TokensApi::new(

@@ -399,6 +399,9 @@ fn monomorphize_permission(
         PolymorphicPermissionPattern::EnvironmentVolume(p) => {
             mono_permission!(EnvironmentVolume, p, context)
         }
+        PolymorphicPermissionPattern::EnvironmentSharedConfig(p) => {
+            mono_permission!(EnvironmentSharedConfig, p, context)
+        }
         PolymorphicPermissionPattern::Component(p) => mono_permission!(Component, p, context),
         PolymorphicPermissionPattern::AccountOauth2Identity(p) => {
             mono_permission!(AccountOauth2Identity, p, context)

@@ -39,6 +39,7 @@ mod environment_plugin_grant;
 mod environment_resource_definition;
 mod environment_retry_policy;
 mod environment_security_scheme;
+mod environment_shared_config;
 mod environment_tool_grant;
 mod environment_tool_middleware_grant;
 mod environment_volume;
@@ -85,6 +86,7 @@ pub use environment_plugin_grant::*;
 pub use environment_resource_definition::*;
 pub use environment_retry_policy::*;
 pub use environment_security_scheme::*;
+pub use environment_shared_config::*;
 pub use environment_tool_grant::*;
 pub use environment_tool_middleware_grant::*;
 pub use environment_volume::*;
@@ -140,6 +142,7 @@ macro_rules! card_permission_classes {
             EnvironmentBlobBucket: EnvironmentBlobBucketClass,
             AccountPermissionShare: AccountPermissionShareClass,
             EnvironmentVolume: EnvironmentVolumeClass,
+            EnvironmentSharedConfig: EnvironmentSharedConfigClass,
         }
     };
 }

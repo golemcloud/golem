@@ -637,6 +637,7 @@ render_verb!(EnvironmentAgentSecretVerb { View => "view", Create => "create", Up
 render_verb!(EnvironmentResourceDefinitionVerb { View => "view", Create => "create", Update => "update", Delete => "delete", Restore => "restore" });
 render_verb!(EnvironmentRetryPolicyVerb { View => "view", Create => "create", Update => "update", Delete => "delete", Restore => "restore" });
 render_verb!(EnvironmentVolumeVerb { View => "view", Create => "create", Update => "update", Delete => "delete" });
+render_verb!(EnvironmentSharedConfigVerb { View => "view", Create => "create", Update => "update", Delete => "delete" });
 render_verb!(ComponentVerb { View => "view", Create => "create", Update => "update", Delete => "delete" });
 render_verb!(AccountOauth2IdentityVerb { View => "view", Link => "link", Unlink => "unlink" });
 render_verb!(EnvironmentInitialFilesVerb { View => "view", Update => "update", Delete => "delete", List => "list" });
@@ -781,6 +782,13 @@ render_dot_key_resource!(
     EnvironmentAgentSecretResourcePattern,
     path,
     EnvironmentAgentSecretKeySegmentPattern,
+    Any,
+    Key
+);
+render_dot_key_resource!(
+    EnvironmentSharedConfigResourcePattern,
+    path,
+    EnvironmentSharedConfigKeySegmentPattern,
     Any,
     Key
 );

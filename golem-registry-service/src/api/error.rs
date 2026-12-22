@@ -43,6 +43,7 @@ use crate::services::reports::ReportsError;
 use crate::services::resource_definition::ResourceDefinitionError;
 use crate::services::retry_policy::RetryPolicyError;
 use crate::services::security_scheme::SecuritySchemeError;
+use crate::services::shared_config::SharedConfigError;
 use crate::services::token::TokenError;
 use crate::services::tool_middleware_release::ToolMiddlewareReleaseError;
 use crate::services::tool_release::ToolReleaseError;
@@ -1708,6 +1709,39 @@ impl From<AgentSecretError> for ApiError {
             }
             AgentSecretError::Unauthorized(inner) => inner.into(),
             AgentSecretError::InternalError(_) => Self::InternalError(Json(ErrorBody {
+                error,
+                code: api::error_code::INTERNAL_UNKNOWN.to_string(),
+                cause: Some(value.into_anyhow()),
+            })),
+        }
+    }
+}
+
+impl From<SharedConfigError> for ApiError {
+    fn from(value: SharedConfigError) -> Self {
+        let error: String = value.to_safe_string();
+        match value {
+            SharedConfigError::InvalidPath { .. } => {
+                Self::bad_request(api::error_code::SHARED_CONFIG_INVALID_PATH, error)
+            }
+            SharedConfigError::InvalidSchema(_) => {
+                Self::bad_request(api::error_code::SHARED_CONFIG_INVALID_TYPE, error)
+            }
+            SharedConfigError::ValueDoesNotMatchSchema(_) => {
+                Self::bad_request(api::error_code::SHARED_CONFIG_VALUE_TYPE_MISMATCH, error)
+            }
+            SharedConfigError::PathAlreadyExists { .. } => {
+                Self::conflict(api::error_code::SHARED_CONFIG_PATH_ALREADY_EXISTS, error)
+            }
+            SharedConfigError::SharedConfigNotFound(_)
+            | SharedConfigError::SharedConfigByPathNotFound { .. } => {
+                Self::not_found(api::error_code::SHARED_CONFIG_NOT_FOUND, error)
+            }
+            SharedConfigError::ParentEnvironmentNotFound(_) => {
+                Self::not_found(api::error_code::ENVIRONMENT_NOT_FOUND, error)
+            }
+            SharedConfigError::Unauthorized(inner) => inner.into(),
+            SharedConfigError::InternalError(_) => Self::InternalError(Json(ErrorBody {
                 error,
                 code: api::error_code::INTERNAL_UNKNOWN.to_string(),
                 cause: Some(value.into_anyhow()),

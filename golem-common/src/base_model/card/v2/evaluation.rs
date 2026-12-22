@@ -357,7 +357,7 @@ fn resource_kind_fits(class: Class, resource: &ResourcePattern) -> bool {
         (_, R::Any | R::Empty)
         | (Class::Filesystem, R::Filesystem(_))
         | (Class::Network, R::Network(_))
-        | (Class::Secret | Class::PrincipalSecret, R::Secret(_))
+        | (Class::Secret | Class::PrincipalSecret | Class::SharedConfig, R::Secret(_))
         | (Class::Tool, R::Tool(_))
         | (Class::Oplog, R::Oplog(_))
         | (Class::Kv, R::Kv(_))
@@ -369,6 +369,7 @@ fn resource_kind_fits(class: Class, resource: &ResourcePattern) -> bool {
             | Class::Network
             | Class::Secret
             | Class::PrincipalSecret
+            | Class::SharedConfig
             | Class::Tool
             | Class::Oplog
             | Class::Kv

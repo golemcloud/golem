@@ -36,6 +36,7 @@ component: view create update delete
 package: publish read de-publish restore deprecate attach-card
 domain: publish
 protocol: publish
+shared-config: view create update delete
 
 [operations]
 create-agent
@@ -156,3 +157,7 @@ view-tool
 view-hosted-tool
 read-agent-output
 limit-agent-type
+view-shared-config
+create-shared-config
+update-shared-config
+delete-shared-config

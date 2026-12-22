@@ -16,6 +16,7 @@ use self::invocation::InvocationCommandHandler;
 use self::resource_definition::ResourceDefinitionCommandHandler;
 use self::retry_policy::RetryPolicyCommandHandler;
 use self::secret::SecretCommandHandler;
+use self::shared_config::SharedConfigCommandHandler;
 use self::ssh::SshCommandHandler;
 use self::tool::ToolCommandHandler;
 use self::volume::VolumeCommandHandler;
@@ -95,6 +96,7 @@ mod repl;
 mod resource_definition;
 mod retry_policy;
 mod secret;
+mod shared_config;
 mod ssh;
 pub(crate) mod template;
 mod tool;
@@ -604,6 +606,13 @@ impl<Hooks: CommandHandlerHooks + 'static> CommandHandler<Hooks> {
                         .handle_command(subcommand)
                         .await
                 }
+                GolemCliSubcommand::SharedConfig { subcommand } => {
+                    ctx.get_or_init()
+                        .await?
+                        .shared_config_handler()
+                        .handle_command(subcommand)
+                        .await
+                }
                 GolemCliSubcommand::Invocation { subcommand } => {
                     ctx.get_or_init()
                         .await?
@@ -784,6 +793,7 @@ pub trait Handlers {
     fn account_permission_share_handler(&self) -> AccountPermissionShareCommandHandler;
     fn account_usage_handler(&self) -> AccountUsageCommandHandler;
     fn secret_handler(&self) -> SecretCommandHandler;
+    fn shared_config_handler(&self) -> SharedConfigCommandHandler;
     fn config_handler(&self) -> ConfigCommandHandler;
     fn retry_policy_handler(&self) -> RetryPolicyCommandHandler;
     fn volume_handler(&self) -> VolumeCommandHandler;
@@ -830,6 +840,10 @@ impl Handlers for Arc<Context> {
 
     fn secret_handler(&self) -> SecretCommandHandler {
         SecretCommandHandler::new(self.clone())
+    }
+
+    fn shared_config_handler(&self) -> SharedConfigCommandHandler {
+        SharedConfigCommandHandler::new(self.clone())
     }
 
     fn config_handler(&self) -> ConfigCommandHandler {

@@ -56,6 +56,7 @@ use golem_registry_service::repo::registry_change::{
     DbRegistryChangeRepo, NewRegistryChangeEvent, RegistryChangeEvent, RegistryChangeRepo,
 };
 use golem_registry_service::repo::retry_policy::DbRetryPolicyRepo;
+use golem_registry_service::repo::shared_config::DbSharedConfigRepo;
 use golem_registry_service::repo::tool_middleware_release::{
     DbToolMiddlewareReleaseRepo, ToolMiddlewareReleaseRepo,
 };
@@ -274,6 +275,7 @@ async fn make_deps(pool: PostgresPool, routing_test_pool: PostgresPool) -> Deps 
         account_tree_repo: std::sync::Arc::new(DbAccountTreeRepo::logged(pool.clone())),
         plan_storage_repo: std::sync::Arc::new(DbPlanStorageRepo::logged(pool.clone())),
         agent_secret_repo: Box::new(DbAgentSecretRepo::logged(pool.clone())),
+        shared_config_repo: Box::new(DbSharedConfigRepo::logged(pool.clone())),
         retry_policy_repo: Box::new(DbRetryPolicyRepo::logged(pool.clone())),
         installation_repo: Box::new(DbInstallationRepo::logged(pool.clone())),
         audit_staging_repo: Box::new(DbAuditStagingRepo::logged(pool.clone())),
@@ -849,8 +851,25 @@ async fn test_agent_secret_environment_restore(#[dimension(postgres_variant)] de
 }
 
 #[test]
+async fn test_shared_config_value_states(#[dimension(postgres_variant)] deps: &Deps) {
+    crate::repo::common::test_shared_config_value_states(deps).await;
+}
+
+#[test]
 async fn test_agent_secret_expected_revision(#[dimension(postgres_variant)] deps: &Deps) {
     crate::repo::common::test_agent_secret_expected_revision(deps).await;
+}
+
+#[test]
+async fn test_agent_secret_writes_exclude_shared_configs(
+    #[dimension(postgres_variant)] deps: &Deps,
+) {
+    crate::repo::common::test_agent_secret_writes_exclude_shared_configs(deps).await;
+}
+
+#[test]
+async fn test_shared_config_and_secret_share_paths(#[dimension(postgres_variant)] deps: &Deps) {
+    crate::repo::common::test_shared_config_and_secret_share_paths(deps).await;
 }
 
 #[test]

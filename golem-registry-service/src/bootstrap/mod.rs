@@ -53,6 +53,7 @@ use crate::repo::report::{DbReportRepo, ReportRepo};
 use crate::repo::resource_definition::{DbResourceDefinitionRepo, ResourceDefinitionRepo};
 use crate::repo::retry_policy::{DbRetryPolicyRepo, RetryPolicyRepo};
 use crate::repo::security_scheme::{DbSecuritySchemeRepo, SecuritySchemeRepo};
+use crate::repo::shared_config::{DbSharedConfigRepo, SharedConfigRepo};
 use crate::repo::token::{DbTokenRepo, TokenRepo};
 use crate::repo::tool_middleware_release::{
     DbToolMiddlewareReleaseRepo, ToolMiddlewareReleaseRepo,
@@ -98,6 +99,7 @@ use crate::services::reports::ReportsService;
 use crate::services::resource_definition::ResourceDefinitionService;
 use crate::services::retry_policy::RetryPolicyService;
 use crate::services::security_scheme::SecuritySchemeService;
+use crate::services::shared_config::SharedConfigService;
 use crate::services::token::TokenService;
 use crate::services::tool_middleware_release::ToolMiddlewareReleaseService;
 use crate::services::tool_release::ToolReleaseService;
@@ -170,6 +172,7 @@ pub struct Services {
     pub volume_service: Arc<VolumeService>,
     pub reports_service: Arc<ReportsService>,
     pub security_scheme_service: Arc<SecuritySchemeService>,
+    pub shared_config_service: Arc<SharedConfigService>,
     pub token_service: Arc<TokenService>,
     pub tool_release_service: Arc<ToolReleaseService>,
     pub tool_middleware_release_service: Arc<ToolMiddlewareReleaseService>,
@@ -208,6 +211,7 @@ struct Repos {
     volume_repo: Arc<dyn VolumeRepo>,
     reports_repo: Arc<dyn ReportRepo>,
     security_scheme_repo: Arc<dyn SecuritySchemeRepo>,
+    shared_config_repo: Arc<dyn SharedConfigRepo>,
     token_repo: Arc<dyn TokenRepo>,
     tool_release_repo: Arc<dyn ToolReleaseRepo>,
     tool_middleware_release_repo: Arc<dyn ToolMiddlewareReleaseRepo>,
@@ -576,6 +580,12 @@ impl Services {
             decisions.clone(),
         ));
 
+        let shared_config_service = Arc::new(SharedConfigService::new(
+            repos.shared_config_repo.clone(),
+            environment_service.clone(),
+            decisions.clone(),
+        ));
+
         let retry_policy_service = Arc::new(RetryPolicyService::new(
             repos.retry_policy_repo.clone(),
             environment_service.clone(),
@@ -745,6 +755,7 @@ impl Services {
             plugin_registration_service,
             reports_service,
             security_scheme_service,
+            shared_config_service,
             token_service,
             tool_release_service,
             tool_middleware_release_service,
@@ -787,6 +798,7 @@ impl From<PostgresPool> for Repos {
         let deployment_repo = Arc::new(DbDeploymentRepo::logged(db_pool.clone()));
         let domain_registration_repo = Arc::new(DbDomainRegistrationRepo::logged(db_pool.clone()));
         let security_scheme_repo = Arc::new(DbSecuritySchemeRepo::logged(db_pool.clone()));
+        let shared_config_repo = Arc::new(DbSharedConfigRepo::logged(db_pool.clone()));
         let http_api_deployment_repo = Arc::new(DbHttpApiDeploymentRepo::logged(db_pool.clone()));
         let audit_staging_repo = Arc::new(DbAuditStagingRepo::logged(db_pool.clone()));
         let installation_repo = Arc::new(DbInstallationRepo::logged(db_pool.clone()));
@@ -829,6 +841,7 @@ impl From<PostgresPool> for Repos {
             volume_repo: Arc::new(LoggedVolumeRepo::new(DbVolumeRepo::new(db_pool.clone()))),
             reports_repo,
             security_scheme_repo,
+            shared_config_repo,
             token_repo,
             tool_release_repo,
             tool_middleware_release_repo,

@@ -25,7 +25,8 @@ use golem_client::api::{
     EnvironmentToolMiddlewareGrantsClientLive, HealthCheckClient, HealthCheckClientLive,
     InvocationClientLive, LoginClientLive, McpDeploymentClientLive, MeClientLive,
     PermissionSharesClientLive, PluginClientLive, ResourcesClientLive, RetryPoliciesClientLive,
-    TokenClientLive, ToolMiddlewareReleasesClientLive, ToolReleasesClientLive, WorkerClientLive,
+    SharedConfigsClientLive, TokenClientLive, ToolMiddlewareReleasesClientLive,
+    ToolReleasesClientLive, WorkerClientLive,
 };
 use golem_client::{Context as ClientContext, Security};
 use golem_common::base_model::api;
@@ -407,6 +408,7 @@ pub struct GolemClients {
     pub account_summary: AccountSummaryClientLive,
     pub agent: AgentClientLive,
     pub agent_secrets: AgentSecretsClientLive,
+    pub shared_configs: SharedConfigsClientLive,
     pub agent_types: AgentTypesClientLive,
     pub retry_policies: RetryPoliciesClientLive,
     pub resources: ResourcesClientLive,
@@ -534,6 +536,9 @@ impl GolemClients {
                 context: worker_invoke_context(),
             },
             agent_secrets: AgentSecretsClientLive {
+                context: registry_context(),
+            },
+            shared_configs: SharedConfigsClientLive {
                 context: registry_context(),
             },
             retry_policies: RetryPoliciesClientLive {

@@ -53,7 +53,7 @@ use std::sync::Arc;
 pub enum AgentSecretError {
     #[error("Agent secret value does not match type: [{rendered_errors}]", rendered_errors = errors.join(", "))]
     AgentSecretValueDoesNotMatchType { errors: Vec<String> },
-    #[error("Agent secret for path {path} already exists in environment")]
+    #[error("A secret or a shared config value already exists for path {path} in environment")]
     AgentSecretForPathAlreadyExists { path: CanonicalAgentSecretPath },
     #[error("Environment {0} not found")]
     ParentEnvironmentNotFound(EnvironmentId),

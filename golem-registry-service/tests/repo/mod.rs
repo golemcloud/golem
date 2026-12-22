@@ -60,6 +60,7 @@ use golem_registry_service::repo::registry_change::{
     ChangeEventId, DbRegistryChangeRepo, NewRegistryChangeEvent, RegistryChangeRepo,
 };
 use golem_registry_service::repo::retry_policy::RetryPolicyRepo;
+use golem_registry_service::repo::shared_config::SharedConfigRepo;
 use golem_registry_service::repo::token::{DbTokenRepo, TokenRepo};
 use golem_registry_service::repo::tool_middleware_release::ToolMiddlewareReleaseRepo;
 use golem_registry_service::repo::tool_release::ToolReleaseRepo;
@@ -109,6 +110,7 @@ pub struct Deps {
     pub account_tree_repo: Arc<dyn AccountTreeRepo>,
     pub plan_storage_repo: Arc<dyn PlanStorageRepo>,
     pub agent_secret_repo: Box<dyn AgentSecretRepo>,
+    pub shared_config_repo: Box<dyn SharedConfigRepo>,
     pub retry_policy_repo: Box<dyn RetryPolicyRepo>,
     pub installation_repo: Box<dyn InstallationRepo>,
     pub audit_staging_repo: Box<dyn AuditStagingRepo>,

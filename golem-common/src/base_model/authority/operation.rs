@@ -18,7 +18,7 @@ use super::{
     EnvironmentDomainRegistrationVerb, EnvironmentVerb, FilesystemVerb, InvocationOwner,
     InvocationTarget, InvocationVerb, KvVerb, NetworkVerb, OplogVerb, OwnerKind, PackageVerb,
     PrincipalSecretVerb, PromiseVerb, ProtocolVerb, QuotaVerb, RdbmsVerb, Resource, ResourceKind,
-    SecretVerb, Target, TargetKind, ToolTarget, ToolVerb, Verb, WebhookVerb,
+    SecretVerb, SharedConfigVerb, Target, TargetKind, ToolTarget, ToolVerb, Verb, WebhookVerb,
 };
 use serde::{Deserialize, Serialize};
 use std::fmt::{Display, Formatter};
@@ -556,6 +556,21 @@ catalog! {
         (Verb::Invocation(InvocationVerb::Read), None, [Agent]),
     ],
     LimitAgentType("limit-agent-type") => [(Verb::Agent(AgentVerb::Limit), None, [AgentType])],
+
+    // Shared config management, appended (the binary encoding is the position).
+
+    ViewSharedConfig("view-shared-config") => [
+        (Verb::SharedConfig(SharedConfigVerb::View), Path, [Environment]),
+    ],
+    CreateSharedConfig("create-shared-config") => [
+        (Verb::SharedConfig(SharedConfigVerb::Create), Path, [Environment]),
+    ],
+    UpdateSharedConfig("update-shared-config") => [
+        (Verb::SharedConfig(SharedConfigVerb::Update), Path, [Environment]),
+    ],
+    DeleteSharedConfig("delete-shared-config") => [
+        (Verb::SharedConfig(SharedConfigVerb::Delete), Path, [Environment]),
+    ],
 }
 
 /// One part of an operation: a verb, the resource it asks for, and the target it names. The class
