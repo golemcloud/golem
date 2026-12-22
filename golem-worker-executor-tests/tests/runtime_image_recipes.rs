@@ -36,7 +36,7 @@ use golem_worker_executor_test_utils::{
     LastUniqueId, PrecompiledComponent, Teardown, TestContext, TestExecutorOverrides,
     TestWorkerCtx, TestWorkerExecutor, WorkerExecutorTestDependencies, start_with_overrides,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::time::Duration;
 use test_r::inherit_test_dep;
 use wasmtime::component::Resource;
@@ -63,7 +63,8 @@ type Recipes = Vec<Box<dyn Recipe<TestWorkerCtx>>>;
 
 /// Records every resource of the table of `ctx` that a recipe records. Each resource has one
 /// recipe that accepts it; a resource that no recipe accepts is an executor-internal entry the
-/// guest does not hold. The record of a resource names it by its representation also as handle.
+/// guest does not hold. The capture scope holds every entry, so no record holds another entry
+/// inside it; the restart tests of `runtime_images` capture with the guest's real handles. The record of a resource names it by its representation also as handle.
 async fn record_table(
     ctx: &mut DurableWorkerCtx<TestWorkerCtx>,
     recipes: &Recipes,
@@ -74,12 +75,12 @@ async fn record_table(
         .map(|(rep, _)| rep)
         .collect::<Vec<_>>();
     reps.sort();
-    let held = reps.iter().copied().collect::<HashSet<_>>();
+    let mut scope = recipes::CaptureScope::new(reps.iter().copied());
     let mut records = Vec::new();
     for rep in reps {
         let mut accepted = Vec::new();
         for recipe in recipes {
-            if let Ok(recorded) = recipe.record_among(ctx, rep, &held).await {
+            if let Ok(recorded) = recipe.record_among(ctx, rep, &mut scope).await {
                 accepted.push(HostResourceRecord {
                     instance: 0,
                     handle: rep,
@@ -209,7 +210,7 @@ async fn recreate_and_record(
         .iter()
         .map(|((_, handle), rep)| (*rep, *handle))
         .collect::<HashMap<_, _>>();
-    let held = made.values().copied().collect::<HashSet<_>>();
+    let mut scope = recipes::CaptureScope::new(made.values().copied());
     let mut out = Vec::new();
     for record in live {
         let rep = made[&(record.instance, record.handle)];
@@ -218,7 +219,7 @@ async fn recreate_and_record(
             .find(|recipe| recipe.name() == record.recipe)
             .expect("the recipe of a live record exists");
         let recorded = recipe
-            .record_among(ctx, rep, &held)
+            .record_among(ctx, rep, &mut scope)
             .await
             .map_err(|decline| {
                 WorkerExecutorError::runtime(format!(

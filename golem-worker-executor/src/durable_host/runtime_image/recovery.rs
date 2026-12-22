@@ -261,16 +261,28 @@ async fn restore_with<Ctx: WorkerCtx>(
     let held = super::state::held_host_handles(&mut store.as_context_mut(), instance)
         .map_err(|error| RestoreFailure::Miss(ImageMiss::Shape(error)))?;
     for info in &held {
-        if !recipes
+        let Some(recipe) = recipes
             .iter()
-            .any(|recipe| recipe.resource_type() == info.ty)
-        {
+            .find(|recipe| recipe.resource_type() == info.ty)
+        else {
             return Err(RestoreFailure::Miss(ImageMiss::Shape(format!(
                 "the core initializer holds a host resource at handle {} of instance {} that no \
                  recipe can delete",
                 info.index, info.instance
             ))));
-        }
+        };
+        recipe
+            .check_displaced(
+                store.as_context_mut().data_mut().durable_ctx_mut(),
+                info.rep,
+            )
+            .map_err(|error| {
+                RestoreFailure::Miss(ImageMiss::Shape(format!(
+                    "the core initializer's host resource at handle {} of instance {} cannot be \
+                     deleted after the restore: {error}",
+                    info.index, info.instance
+                )))
+            })?;
     }
     // A recreation decodes its record beside the payload. The resource it makes is then held in
     // the resource table like any resource of the agent.
