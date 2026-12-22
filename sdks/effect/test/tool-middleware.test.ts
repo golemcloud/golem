@@ -911,6 +911,54 @@ describe("typed tool middleware", () => {
     expect(cancel).not.toHaveBeenCalled()
   })
 
+  it("preserves a reentrant underlying failure and exports it as an invalid result", async () => {
+    const failure = { tag: "reentrant-call", val: "self" } as const
+    universal({
+      name: "reentrant-underlying",
+      parameters: Schema.Struct({}),
+      handler: (_invocation, underlying) =>
+        Effect.scoped(
+          Effect.gen(function* () {
+            const started = yield* underlying.start([], wire(Schema.Void, undefined))
+            yield* started.get.pipe(
+              Effect.tapError((error) => Effect.sync(() => expect(error.cause).toEqual(failure))),
+            )
+            return {}
+          }),
+        ),
+    })
+    const dispose = vi.fn()
+    const result = startMiddleware(
+      toolMiddlewareGuest.invokeToolMiddleware,
+      "reentrant-underlying",
+      "target",
+      metadata,
+      wire(Schema.Struct({}), {}),
+      [],
+      wire(Schema.Void, undefined),
+      undefined,
+      undefined,
+      {
+        invoke: async () => [
+          {
+            get: async () => {
+              throw failure
+            },
+            cancel: vi.fn(),
+            [Symbol.dispose]: dispose,
+          },
+          undefined,
+          undefined,
+        ],
+      } as never,
+    )
+    await expect(result.completion).rejects.toEqual({
+      tag: "invalid-result",
+      val: "reentrant-call: self",
+    })
+    expect(dispose).toHaveBeenCalledOnce()
+  })
+
   it("does not call a released raw observer through escaped effects", async () => {
     const get = vi.fn(async () => undefined)
     const cancel = vi.fn()
@@ -1295,7 +1343,10 @@ describe("typed tool middleware", () => {
         invoke: async () =>
           underlyingResult(undefined).map((value, index) =>
             index === 0
-              ? { ...value, get: async () => Promise.reject({ tag: "tool-error", val: custom }) }
+              ? {
+                  ...value,
+                  get: async () => Promise.reject({ tag: "remote-tool-error", val: custom }),
+                }
               : value,
           ),
       } as never,

@@ -12,29 +12,29 @@ import {
 }
 
 // Values
-pub async fn construct_and_set_instance(String, @types.SchemaValueTree, @caller.InvocationContext) -> Result[Unit, @common.AgentError]
+pub async fn construct_and_set_instance(String, @types.SchemaValueTree, @caller.InvocationContext) -> Result[Unit, @types.AgentError]
 
-pub async fn decode_invocation_input(@types.SchemaValueTree, Int32, String) -> Array[@schema_model.SchemaValue] raise @common.AgentError
+pub async fn decode_invocation_input(@types.SchemaValueTree, Int32, String) -> Array[@schema_model.SchemaValue] raise @types.AgentError
 
 pub fn decode_multipart_snapshot(Bytes, String) -> Result[MultipartSnapshot, String]
 
-pub async fn[T : @schema.FromSchema] decode_output(@types.SchemaValueTree, String) -> T raise @common.AgentError
+pub async fn[T : @schema.FromSchema] decode_output(@types.SchemaValueTree, String) -> T raise @types.AgentError
 
-pub fn[T : @schema.FromSchema] decode_param(Array[@schema_model.SchemaValue], Int32, String) -> T raise @common.AgentError
+pub fn[T : @schema.FromSchema] decode_param(Array[@schema_model.SchemaValue], Int32, String) -> T raise @types.AgentError
 
-pub fn decode_snapshot_constructor(String, @types.SchemaValueTree) -> WireInput raise @common.AgentError
+pub fn decode_snapshot_constructor(String, @types.SchemaValueTree) -> WireInput raise @types.AgentError
 
-pub fn decode_wire_input(@types.SchemaValueTree, Int32, String) -> WireInput raise @common.AgentError
+pub fn decode_wire_input(@types.SchemaValueTree, Int32, String) -> WireInput raise @types.AgentError
 
-pub fn[T : @schema.FromWire] decode_wire_output(@types.SchemaValueTree, String) -> T raise @common.AgentError
+pub fn[T : @schema.FromWire] decode_wire_output(@types.SchemaValueTree, String) -> T raise @types.AgentError
 
-pub fn[T : @schema.FromWire] decode_wire_param(WireInput, Int32, String) -> T raise @common.AgentError
+pub fn[T : @schema.FromWire] decode_wire_param(WireInput, Int32, String) -> T raise @types.AgentError
 
 pub fn discard_optional_wire_value(@types.SchemaValueTree?) -> Unit
 
 pub fn discard_wire_value(@types.SchemaValueTree) -> Unit
 
-pub fn encode_invocation_input(Array[@schema_model.SchemaValue]) -> @types.SchemaValueTree raise @common.AgentError
+pub fn encode_invocation_input(Array[@schema_model.SchemaValue]) -> @types.SchemaValueTree raise @types.AgentError
 
 pub async fn encode_invocation_input_async(Array[@schema_model.SchemaValue]) -> @types.SchemaValueTree
 
@@ -42,7 +42,7 @@ pub fn encode_multipart_snapshot(MultipartSnapshot) -> Result[(Bytes, String), S
 
 pub async fn[T : @schema.IntoSchema] encode_output(T) -> @types.SchemaValueTree
 
-pub fn encode_wire_input(Array[&@schema.IntoWire]) -> @types.SchemaValueTree raise @common.AgentError
+pub fn encode_wire_input(Array[&@schema.IntoWire]) -> @types.SchemaValueTree raise @types.AgentError
 
 pub async fn encode_wire_input_async(Array[&@schema.IntoWire]) -> @types.SchemaValueTree
 
@@ -52,7 +52,7 @@ pub async fn[T : @schema.IntoWire] encode_wire_output(T) -> @types.SchemaValueTr
 pub fn get_agent_instance() -> AgentInstance?
 
 #alias(get_all_registered_actors)
-pub fn get_all_registered_agents() -> Array[@common.AgentType] raise @common.AgentError
+pub fn get_all_registered_agents() -> Array[@common.AgentType] raise @types.AgentError
 
 #alias(get_registered_actor)
 pub fn get_registered_agent(String) -> RegisteredAgent?
@@ -62,7 +62,7 @@ pub fn[T] panic_with_message(String, String) -> T
 #alias(register_actor)
 pub fn register_agent(RegisteredAgent) -> Unit
 
-pub fn register_declaration_error(String, @common.AgentError) -> Unit
+pub fn register_declaration_error(String, @types.AgentError) -> Unit
 
 pub async fn restore_and_set_instance(String, SnapshotData, SnapshotRestoreContext) -> Result[Unit, String]
 
@@ -167,7 +167,7 @@ pub fn MultipartSnapshot::to_repr(Self) -> @debug.Repr
 pub(all) struct RegisteredAgent {
   name : String
   agent_type : @common.AgentType
-  construct : async (@types.SchemaValueTree, @caller.InvocationContext) -> Result[ConstructedAgent, @common.AgentError]
+  construct : async (@types.SchemaValueTree, @caller.InvocationContext) -> Result[ConstructedAgent, @types.AgentError]
   load_snapshot : (async (SnapshotData, SnapshotRestoreContext) -> Result[ConstructedAgent, String])?
 }
 
@@ -204,14 +204,14 @@ pub(all) struct SnapshotRestoreContext {
   agent_type : String
   identity_fields : WireInput
 }
-pub fn[T : @schema.FromWire] SnapshotRestoreContext::identity(Self, Int32) -> T raise @common.AgentError
+pub fn[T : @schema.FromWire] SnapshotRestoreContext::identity(Self, Int32) -> T raise @types.AgentError
 
 pub struct WireInput {
   reader : @schema.WireReader
   fields : Array[Int32]
 }
 pub fn WireInput::abort(Self) -> Unit
-pub fn WireInput::finish(Self) -> Unit raise @common.AgentError
+pub fn WireInput::finish(Self) -> Unit raise @types.AgentError
 
 // Type aliases
 pub using @caller {type AccountAuthentication}
@@ -243,7 +243,7 @@ pub(open) trait MultipartSnapshottable {
 
 #alias(RawActor)
 pub(open) trait RawAgent {
-  async fn invoke(Self, String, @types.SchemaValueTree, @caller.InvocationContext) -> Result[@types.SchemaValueTree?, @common.AgentError]
+  async fn invoke(Self, String, @types.SchemaValueTree, @caller.InvocationContext) -> Result[@types.SchemaValueTree?, @types.AgentError]
 }
 
 pub(open) trait Snapshottable {

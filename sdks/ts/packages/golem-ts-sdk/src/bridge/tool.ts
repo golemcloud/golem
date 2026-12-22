@@ -7,10 +7,14 @@ import {
   createOutput,
   type ByteStreamFailure,
   type ByteStreamItem,
-  type FutureInvokeResult,
 } from 'golem:tool/host@0.1.0';
+import { withSignal } from 'wasm-rquickjs:import-abort';
+import { Invocation as HostInvocation } from 'golem:agent/host@2.0.0';
+import type { InvocationId } from '../invocationId';
+import { Invocation } from './agent';
+export { InvocationId } from '../invocationId';
 export type ToolError = import('golem:core/types@2.0.0').ToolError;
-export type ToolRpcError = import('golem:core/types@2.0.0').ToolRpcError;
+export type RpcError = import('golem:core/types@2.0.0').RpcError;
 import {
   preflightWitTypedSchemaValue,
   typedSchemaValueFromWit,
@@ -19,7 +23,7 @@ import {
   type TypedSchemaValue,
 } from '../internal/schema-model';
 import { relinquishSchemaValueCapabilities } from '../schema/codec';
-import { withWireValueOwnership } from '../tool';
+import { discardUnsentToolInput, withWireValueOwnership } from '../tool';
 import {
   decodedToolError,
   deferredToolResult,
@@ -53,15 +57,22 @@ export interface RawToolInvocation {
   readonly stdout?: AsyncIterable<ByteStreamItem>;
   readonly stderr?: AsyncIterable<ByteStreamItem>;
   readonly settledResult: Promise<
-    SettledToolResult<Awaited<ReturnType<FutureInvokeResult['get']>>>
+    SettledToolResult<Awaited<ReturnType<ToolRpc['invokeAndAwait']>>>
   >;
   cancel(): void;
 }
 
 export interface ToolClientTransport {
+  accept?(
+    commandPath: readonly string[],
+    input: Parameters<ToolRpc['trigger']>[1],
+    stdin: ToolInputStream | undefined,
+    at: Parameters<ToolRpc['schedule']>[0] | undefined,
+  ): Promise<HostInvocation>;
+  getInvocation?(id: InvocationId): HostInvocation;
   start(
     commandPath: readonly string[],
-    input: Parameters<ToolRpc['asyncInvokeAndAwait']>[1],
+    input: Parameters<ToolRpc['invokeAndAwait']>[1],
     stdin: ToolInputStream | undefined,
     stdout: boolean,
     stderr: boolean,
@@ -74,18 +85,64 @@ export function createToolClientTransport(
 ): ToolClientTransport {
   let rpc: ToolRpc | undefined;
   return {
+    getInvocation: (id) => HostInvocation.get(id.toWit()),
+    async accept(commandPath, input, stdin, at) {
+      let transferred = false;
+      let endpoints: ReturnType<typeof createStdin> | undefined;
+      try {
+        rpc ??= reflected ? ToolRpc.create(toolName) : new ToolRpc(toolName);
+        endpoints = stdin === undefined || at !== undefined ? undefined : createStdin();
+        if (endpoints) void pumpToolStdin(stdin!, endpoints[0], endpoints[2]);
+        transferred = true;
+        return at
+          ? await rpc.schedule(at, [...commandPath], input)
+          : await rpc.trigger([...commandPath], input, endpoints?.[1]);
+      } finally {
+        if (!transferred) {
+          for (const endpoint of endpoints ?? []) {
+            try {
+              (endpoint as { [Symbol.dispose]?: () => void })[Symbol.dispose]?.();
+            } catch {
+              /* Release all unsent endpoints. */
+            }
+          }
+          await discardUnsentToolInput(input);
+        }
+      }
+    },
     start(commandPath, input, stdin, withStdout, withStderr) {
       rpc ??= reflected ? ToolRpc.create(toolName) : new ToolRpc(toolName);
       const inputEndpoints = stdin === undefined ? undefined : createStdin();
       const stdoutEndpoints = withStdout ? createOutput() : undefined;
       const stderrEndpoints = withStderr ? createOutput() : undefined;
-      const future = rpc.asyncInvokeAndAwait(
-        [...commandPath],
-        input,
-        inputEndpoints?.[1],
-        stdoutEndpoints?.[0],
-        stderrEndpoints?.[0],
-      );
+      const controller = new AbortController();
+      const result = Promise.resolve().then(async () => {
+        if (controller.signal.aborted) {
+          for (const endpoint of [
+            inputEndpoints?.[1],
+            stdoutEndpoints?.[0],
+            stderrEndpoints?.[0],
+          ]) {
+            try {
+              (endpoint as { [Symbol.dispose]?: () => void } | undefined)?.[Symbol.dispose]?.();
+            } catch {
+              /* Continue releasing unsent attachments. */
+            }
+          }
+          return withWireValueOwnership(input, () => {
+            throw controller.signal.reason;
+          });
+        }
+        return withSignal(controller.signal, () =>
+          rpc!.invokeAndAwait(
+            [...commandPath],
+            input,
+            inputEndpoints?.[1],
+            stdoutEndpoints?.[0],
+            stderrEndpoints?.[0],
+          ),
+        );
+      });
       if (inputEndpoints) void pumpToolStdin(stdin!, inputEndpoints[0], inputEndpoints[2]);
       let detached = false;
       let delivered = false;
@@ -95,11 +152,6 @@ export function createToolClientTransport(
       const dispose = () => {
         if (disposed) return;
         disposed = true;
-        try {
-          (future as { [Symbol.dispose]?: () => void })[Symbol.dispose]?.();
-        } catch {
-          // Preserve the result terminal while releasing its observer.
-        }
       };
       const releaseTerminal = () => {
         if (delivered) return;
@@ -136,18 +188,10 @@ export function createToolClientTransport(
           releaseTerminal();
         },
       };
-      let result: Promise<Awaited<ReturnType<FutureInvokeResult['get']>>>;
-      try {
-        result = future.get();
-      } catch (reason) {
-        result = Promise.reject(reason);
-      }
       const settledResult = ownToolResult(
         settleToolResult(result).then((outcome) => {
           const error =
-            outcome.status === 'rejected'
-              ? (outcome.reason as ToolRpcError | undefined)
-              : undefined;
+            outcome.status === 'rejected' ? (outcome.reason as RpcError | undefined) : undefined;
           const value =
             outcome.status === 'fulfilled'
               ? outcome.value.result
@@ -176,7 +220,7 @@ export function createToolClientTransport(
         stderr: stderrEndpoints?.[1],
         settledResult,
         cancel: () => {
-          if (!disposed) future.cancel();
+          if (!disposed) controller.abort({ tag: 'cancelled', val: 'tool invocation cancelled' });
         },
       };
     },
@@ -231,6 +275,19 @@ async function pumpToolStdin(
 }
 
 export interface ToolClientRuntime {
+  accept?<T>(
+    commandPath: readonly string[],
+    input: TypedSchemaValue,
+    stdin: ToolInputStream | undefined,
+    at: Parameters<ToolRpc['schedule']>[0] | undefined,
+    decode: (result: ToolInvocationResult) => T,
+    onError: (error: unknown) => never,
+  ): Promise<Invocation<T>>;
+  getInvocation?<T>(
+    id: InvocationId,
+    decode: (result: ToolInvocationResult) => T,
+    onError: (error: unknown) => never,
+  ): Invocation<T>;
   start(
     commandPath: readonly string[],
     input: TypedSchemaValue,
@@ -249,8 +306,38 @@ export function createToolClientRuntime(
   toolName: string,
   transport: ToolClientTransport = createToolClientTransport(toolName),
 ): ToolClientRuntime {
+  const wrap = <T>(
+    raw: HostInvocation,
+    decode: (result: ToolInvocationResult) => T,
+    onError: (error: unknown) => never,
+  ) =>
+    Invocation.fromTool(raw, (terminal) => {
+      if (terminal.tag === 'err') return onError(terminal.val);
+      return decode({
+        result: terminal.val === undefined ? undefined : typedSchemaValueFromWit(terminal.val),
+      });
+    });
   return {
+    async accept(commandPath, input, stdin, at, decode, onError) {
+      if (!transport.accept) throw new Error('The transport does not support invocation handles');
+      const encoded = await typedSchemaValueToWitAsync(input);
+      try {
+        return wrap(await transport.accept(commandPath, encoded, stdin, at), decode, onError);
+      } catch (error) {
+        return onError(error);
+      }
+    },
+    getInvocation(id, decode, onError) {
+      if (!transport.getInvocation)
+        throw new Error('The transport does not support invocation handles');
+      try {
+        return wrap(transport.getInvocation(id), decode, onError);
+      } catch (error) {
+        return onError(error);
+      }
+    },
     start(commandPath, input, stdin, stdout, stderr) {
+      let cancelled = false;
       try {
         return start(typedSchemaValueToWit(input));
       } catch (reason) {
@@ -264,7 +351,14 @@ export function createToolClientRuntime(
                 cancel() {},
               };
             });
-          return deferredInvocation(invocation, stdout, stderr);
+          const deferred = deferredInvocation(invocation, stdout, stderr);
+          return {
+            ...deferred,
+            cancel() {
+              cancelled = true;
+              deferred.cancel();
+            },
+          };
         }
         return {
           settledResult: Promise.resolve({ status: 'rejected', reason }),
@@ -273,6 +367,18 @@ export function createToolClientRuntime(
       }
 
       function start(wireInput: Parameters<ToolClientTransport['start']>[1]) {
+        if (cancelled) {
+          void withWireValueOwnership(wireInput, () => {
+            throw { tag: 'cancelled', val: 'tool invocation cancelled' };
+          }).catch(() => {});
+          return {
+            settledResult: Promise.resolve({
+              status: 'rejected' as const,
+              reason: { tag: 'cancelled', val: 'tool invocation cancelled' },
+            }),
+            cancel() {},
+          };
+        }
         let invocation: RawToolInvocation;
         try {
           invocation = transport.start(commandPath, wireInput, stdin, stdout, stderr);
@@ -341,7 +447,7 @@ function requiresAsyncSchemaStreamEncoding(error: unknown): boolean {
 }
 
 export type ToolRuntimeError<Declared> =
-  | { readonly tag: 'rpc'; readonly error: ToolRpcError }
+  | { readonly tag: 'rpc'; readonly error: RpcError }
   | { readonly tag: 'tool'; readonly error: Declared };
 
 function implementationObject(value: unknown): value is Record<string, unknown> {
@@ -385,11 +491,13 @@ function isToolError(value: unknown): value is ToolError {
       return false;
   }
 }
-export function isRpcError(value: unknown): value is ToolRpcError {
+export function isRpcError(value: unknown): value is RpcError {
   if (!implementationObject(value) || typeof value.tag !== 'string') return false;
   switch (value.tag) {
     case 'cancelled':
-      return true;
+    case 'conflict':
+    case 'cannot-cancel-running':
+    case 'reentrant-call':
     case 'protocol-error':
     case 'denied':
     case 'not-found':
@@ -398,12 +506,25 @@ export function isRpcError(value: unknown): value is ToolRpcError {
       return hasOwn(value, 'val') && typeof value.val === 'string';
     case 'remote-tool-error':
       return hasOwn(value, 'val') && isToolError(value.val);
+    case 'remote-agent-error':
+      if (!implementationObject(value.val) || !hasOwn(value.val, 'val')) return false;
+      switch (value.val.tag) {
+        case 'invalid-input':
+        case 'invalid-method':
+        case 'invalid-type':
+        case 'invalid-agent-id':
+          return typeof value.val.val === 'string';
+        case 'custom-error':
+          return isTypedSchemaValue(value.val.val);
+        default:
+          return false;
+      }
     default:
       return false;
   }
 }
 export function splitToolRpcError<Declared>(
-  error: ToolRpcError,
+  error: RpcError,
   decodeCustomError: (name: string, payload: TypedSchemaValue) => Declared,
 ): ToolRuntimeError<Declared> {
   if (error.tag !== 'remote-tool-error' || error.val.tag !== 'custom-error')

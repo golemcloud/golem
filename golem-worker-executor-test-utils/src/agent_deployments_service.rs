@@ -286,6 +286,9 @@ impl TestEnvironmentStateService {
         let key = (environment_id, component_id, component_revision);
         match deployment {
             Some(deployment) => {
+                for (name, tool) in &deployment.registered_tools {
+                    self.set_tool_type_id(environment_id, name.clone(), tool.type_id);
+                }
                 self.current_tool_deployments
                     .write()
                     .unwrap()

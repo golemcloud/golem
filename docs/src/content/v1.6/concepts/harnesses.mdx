@@ -1,4 +1,5 @@
-import { Callout } from "nextra/components"
+import { learnOrigin } from "@/lib/site"
+import { Callout, Pre } from "nextra/components"
 import { Tabs } from "@/components/tabs"
 
 # Build an AI harness
@@ -31,7 +32,7 @@ Allow reads under the project directory and network access to the model provider
 ## How a harness uses tools
 
 1. The harness lists the Golem tools bound to the actor, which the SDK exposes with their JSON schemas, and sends the schemas to the model together with the prompt.
-2. The model requests a tool call, for example a read of `/workspace/reports/draft.txt`.
+2. The model requests a tool call, for example a read of `/reports/draft.txt`.
 3. The loop calls the tool through its generated client. Golem checks the actor's permissions, runs any middleware, and runs the tool in a fresh sandbox on the actor's filesystem.
 4. The result goes back to the loop, which sends it to the model and continues.
 
@@ -201,7 +202,29 @@ Golem records completed model calls and bound tool results in the actor’s [ope
 
 ## Test a denied action
 
-Replace echo with the [bound file reader](/v1.6/develop/tool-security). Set an explicit [permission card](/v1.6/concepts/permissions) for the conversation actor. Allow reads under `/workspace/reports/`. Read `/workspace/reports/draft.txt`, then try to read a test file outside the grant. Check the denied operation in the [execution log](/v1.6/debug). Catch the failure in the harness, record it as a tool result and let the user choose whether to continue. A model’s choice of arguments cannot expand the wallet.
+Test the file reader before connecting a model. You supply the path that a model might request. The actor passes it straight to the bound tool and catches a failed read. The runtime makes the access decision.
+
+Start a [local server](/v1.6/quickstart#before-you-start) with `golem server run`. Use Golem 1.6.5, Node.js and npm. In another terminal, create a fresh TypeScript project with two synthetic files. These commands replace the generated entry point, manifest and TypeScript configuration in the new project.
+
+<Pre data-language="shell" data-copy="" tabIndex={0} style={{ paddingInline: "1rem" }}><code>{`golem new --template ts --yes file-check
+cd file-check
+base=${learnOrigin}/examples/file-check
+curl -fsS "$base/main.ts.txt" -o src/main.ts
+curl -fsS "$base/golem.yaml" -o golem.yaml
+curl -fsS "$base/tsconfig.json" -o tsconfig.json
+echo draft > draft.txt
+echo notes > notes.txt`}</code></Pre>
+
+Inspect the [actor](/examples/file-check/main.ts.txt) and [manifest](/examples/file-check/golem.yaml). The build generates a client for `read-file`. The actor can invoke that tool and read the draft under `/reports/`. The [card’s upper bound](/v1.6/concepts/permissions) explicitly denies reads under `/private/` even if another grant would allow them. The CLI adds read access for both files when it packages them. The upper bound overrides that grant for the private file.
+
+```shell copy
+golem deploy -L
+golem actor invoke -L 'Reviewer("review")' read /reports/draft.txt
+golem actor invoke -L 'Reviewer("review")' read /private/notes.txt
+golem actor oplog -L 'Reviewer("review")'
+```
+
+Expect `draft` and then `Read failed`. A missing file could give the same error. Find the `denied` entry for the read of `/private/notes.txt` in the second invocation to confirm that the runtime blocked it. In a harness, return the failure to the loop and let the user decide how to proceed.
 
 For a reproducible network denial without a model key, [run the tracker](/v1.6/spending-tracker#prove-golem-blocks-the-upload). See [AI providers](/v1.6/develop/ai) to connect a model and [MCP](/v1.6/invoke/mcp) to make operations available to another client.
 

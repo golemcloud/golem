@@ -18,6 +18,8 @@ golem deploy -L
 golem component list -L
 ```
 
+On a fresh environment, the plan may show only a [tool grant](/v1.6/app-manifest#default-tools). If the app needs no shell, set `tools.defaults: []` under the selected environment and plan again. Otherwise review the grant separately before continuing. A successful plan that stopped at a grant tells you nothing about changes to routes or components.
+
 A coding agent can run the same steps. Give its account access to [one environment](/v1.6/cli/permissions#scope-a-builder-to-one-environment) and keep the authority to expand permissions under separate control. A token authenticates the builder. The [manifest](/v1.6/app-manifest) sets initial runtime permissions. The app checks who can see each customer’s data.
 
 ## Update without losing data
@@ -32,3 +34,9 @@ golem actor get -L 'Household("demo")'
 Check the revision and read the total again. If an automatic update fails, inspect [the log](/v1.6/debug) for the first mismatched operation or result. The previous revision continues serving that actor. See [update modes](/v1.6/develop/updating) before updating more instances.
 
 **Reset and redeploy-actors discard actor state.** Use [component updates](/v1.6/cli/components) when you need to keep it.
+
+## Hand over a deployment
+
+Record the environment, deployment revision and a test actor ID. A maintainer can use them to [trace a failure](/v1.6/debug#trace-a-missing-confirmation) and check the actor’s component revision. These two revisions can differ.
+
+To restore local deployment revision 3, for example, inspect `golem deploy -L --revision 3 --plan` and then run `golem deploy -L --revision 3`. Verify a new actor uses the restored code. Check the original actor too. It keeps its code and data by default. See [rollback](/v1.6/how-to-guides/common/golem-rollback) before changing a shared environment.

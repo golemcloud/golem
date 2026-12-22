@@ -2134,6 +2134,7 @@ pub enum RpcCallOutcome {
     NotFound { details: String },
     ProtocolError { details: String },
     RemoteInternalError { details: String },
+    ResourceExhausted { details: String },
     Conflict { details: String },
     Cancelled { details: String },
     CannotCancelRunning { details: String },
@@ -2150,6 +2151,10 @@ impl From<RpcError> for RpcCallOutcome {
             RpcError::RemoteAgentError(_) => Self::RemoteInternalError {
                 details: "remote agent error".to_string(),
             },
+            RpcError::RemoteToolError(_) => Self::ProtocolError {
+                details: "unexpected tool error in an agent call".to_string(),
+            },
+            RpcError::ResourceExhausted(details) => Self::ResourceExhausted { details },
             RpcError::Conflict(details) => Self::Conflict { details },
             RpcError::Cancelled(details) => Self::Cancelled { details },
             RpcError::CannotCancelRunning(details) => Self::CannotCancelRunning { details },

@@ -39,7 +39,7 @@ type Result<T> = std::result::Result<T, ApiEndpointError>;
 
 /// The invocations of agents and standalone tools in one environment.
 ///
-/// An invocation ID is `<agent ID>.<UUID>` or `<tool name>.<UUID>`. The ID resolves only in
+/// An invocation ID is `<agent ID>.<UUID>` or `tool:<tool name>.<UUID>`. The ID resolves only in
 /// its environment; in any other environment the invocation is not found.
 ///
 /// Until invocation grants exist, `get`, `list` and `lookup` require the agent's `view`
@@ -298,7 +298,7 @@ pub enum InvocationKind {
 #[oai(rename_all = "camelCase")]
 #[serde(rename_all = "camelCase")]
 pub struct InvocationSummary {
-    /// `<agent ID>.<UUID>` or `<tool name>.<UUID>`
+    /// `<agent ID>.<UUID>` or `tool:<tool name>.<UUID>`
     pub invocation_id: String,
     pub agent_id: AgentId,
     pub environment_id: EnvironmentId,

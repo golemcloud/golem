@@ -1,8 +1,8 @@
 package golem:agent@2.0.0;
 
 interface guest {
-  use golem:core/types@2.0.0.{schema-value-tree};
-  use common.{agent-error, agent-type};
+  use golem:core/types@2.0.0.{schema-value-tree, agent-error};
+  use common.{agent-type};
 
   /// Initializes the agent of a given type with the given constructor parameters.
   /// If called a second time, it fails.

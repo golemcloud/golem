@@ -5,7 +5,7 @@ pub async fn initialize(
   agent_type : String,
   input : @types.SchemaValueTree,
   _background_group : @async-core.TaskGroup[Unit],
-) -> Result[Unit, @common.AgentError] {
+) -> Result[Unit, @types.AgentError] {
   let context = @agents.InvocationContext::current()
   defer context.end()
   if @agents.get_agent_instance() is Some(_) {
@@ -13,7 +13,9 @@ pub async fn initialize(
       "initialize", "Agent instance is already initialized",
     )
   } else {
-    @agents.construct_and_set_instance(agent_type, input, context)
+    @agents.construct_and_set_instance(agent_type, input, context).map_err(
+      @model.sanitize_agent_error,
+    )
   }
 }
 
@@ -23,7 +25,7 @@ pub async fn invoke(
   method_name : String,
   input : @types.SchemaValueTree,
   _background_group : @async-core.TaskGroup[Unit],
-) -> Result[@types.SchemaValueTree?, @common.AgentError] {
+) -> Result[@types.SchemaValueTree?, @types.AgentError] {
   let context = @agents.InvocationContext::current()
   defer context.end()
   let result = match @agents.get_agent_instance() {
@@ -35,7 +37,7 @@ pub async fn invoke(
   context.end(
     returned_stream=result is Ok(Some(tree)) && @caller.holds_stream(tree),
   )
-  result
+  result.map_err(@model.sanitize_agent_error)
 }
 
 ///|
@@ -55,7 +57,7 @@ pub fn get_definition() -> @common.AgentType {
 #alias(discover_actor_types)
 pub fn discover_agent_types() -> Result[
   Array[@common.AgentType],
-  @common.AgentError,
+  @types.AgentError,
 ] {
   Ok(@agents.get_all_registered_agents()) catch {
     error => Err(error)

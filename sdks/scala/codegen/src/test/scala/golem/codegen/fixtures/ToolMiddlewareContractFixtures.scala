@@ -252,5 +252,5 @@ object ToolMiddlewareContractFixtures {
   )
 
   val ordinaryClientSnapshotSha256: String =
-    "2affd8260e03159d7d0e362a39c907f8b0ab19b0b4bbaa21e2438a36e5d611a8"
+    "f5e602fbb3c94ac01f393ee263d22f2f9d629b1210d2f7d753a5219924df635b"
 }

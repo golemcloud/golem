@@ -12,6 +12,8 @@ While an actor processes calls, it is loaded in memory. Calls that arrive while 
 
 When Golem unloads the actor, its VM uses zero CPU and RAM. This is how app compute can **scale to zero** between visits. Files and history still occupy storage. Your server and any shared database can still cost money. See [resource metering](/v1.6/operate/resource_metering).
 
+The same history that lets Golem recover from a failure lets it release compute deliberately. Once the last function finishes and all actors unload, the app needs no running VM. The shared runtime still runs.
+
 In the [spending tracker](/v1.6/spending-tracker), one actor remembers the statements you imported for a household. If Golem unloads that actor between visits, the next request restores the data. Deleting the actor with `golem actor delete` removes its files and execution log.
 
 ## Recovered after failures
@@ -20,7 +22,7 @@ After a failure, Golem rebuilds the actor from its oplog on the same server afte
 
 ## Updated to new code
 
-`golem deploy` uploads new code but leaves existing actors on the version they started with. You move actors to new code explicitly, during a deployment or one actor at a time:
+`golem deploy` uploads new code but leaves existing actors on their current revision by default. You move actors to new code explicitly, during a deployment or one actor at a time:
 
 ```shell
 golem deploy --yes --update-actors auto
@@ -51,7 +53,7 @@ An automatic update can use an [eligible snapshot](/v1.6/develop/updating#the-sn
 
 An actor can also **fork**: split into a second actor that continues from the same point, for example to explore an alternative or divide work.
 
-The oplog doubles as an audit trail with nothing to configure: every call, tool call, permission event, update, and error, in order. The built-in OpenTelemetry exporter plugin sends traces, logs, and metrics to your observability stack.
+A maintainer with access can [investigate a failed call](/v1.6/debug) using the same log Golem uses for recovery. To send traces, logs and metrics to a collector, [enable the OpenTelemetry exporter](/v1.6/develop/observability).
 
 ## Budgets and quotas
 

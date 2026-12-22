@@ -22,7 +22,6 @@ import { nonEnumerableAliases } from './internal/nonEnumerableAliases';
 import {
   AgentConstructor,
   AgentDependency,
-  AgentError,
   A2aDetails,
   AgentMethod,
   AgentType,
@@ -31,7 +30,7 @@ import {
   Snapshotting,
 } from 'golem:agent/common@2.0.0';
 import { Result } from 'golem:agent/host@2.0.0';
-import { SchemaValueTree } from 'golem:core/types@2.0.0';
+import { AgentError, SchemaValueTree } from 'golem:core/types@2.0.0';
 import {
   emptyMetadata,
   GraphEncoder,

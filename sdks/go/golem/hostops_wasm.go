@@ -22,7 +22,7 @@ import (
 	apiHost "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_api_host"
 	types "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_core_types"
 	environment "github.com/golemcloud/golem/sdks/go/golem/internal/wit/wasi_cli_0_3_0_environment"
-	witTypes "go.bytecodealliance.org/pkg/wit/types"
+	witTypes "github.com/golemcloud/golem/sdks/go/golem/internal/wittypes"
 )
 
 var hostOps agentHost = witHost{}

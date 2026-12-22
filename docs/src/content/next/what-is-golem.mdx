@@ -9,6 +9,8 @@ Build an app from actors and functions. For example, a function handles a reques
 
 ## Where Golem fits
 
+For a workshop, one actor per ticket can remember the first guest until the second arrives. Golem can release the idle actor’s compute and restore it later. The app can keep the count without running a separate database.
+
 For an AI assistant, an actor can store the conversation and run the model loop. Golem records completed operations so the loop can resume after a crash. Permission cards limit which files and services the code can access.
 
 Here’s how the parts of an AI assistant fit together.

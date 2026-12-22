@@ -164,6 +164,7 @@ mod python_sidecar;
 mod rdbms_drop;
 mod retention_storage;
 mod rust_sdk_tool_clients;
+mod schedule;
 mod sdk_child_process_tools;
 mod single_store_probe;
 mod snapshot_attachments;
@@ -171,9 +172,13 @@ mod standalone_and_ephemeral_owners;
 pub mod standalone_fixture;
 mod standalone_middleware;
 pub(crate) mod support;
+mod tool_observer_replay;
+mod tool_observer_trap;
 mod tool_result_delivery;
 mod trapped_leaf_observers;
 mod traps_and_stdin_reconstruction;
+mod trigger;
+mod trigger_remote;
 
 inherit_test_dep!(WorkerExecutorTestDependencies);
 inherit_test_dep!(LastUniqueId);
@@ -185,6 +190,10 @@ inherit_test_dep!(
 );
 inherit_test_dep!(
     #[tagged_as("tool_streaming_rust_caller")]
+    PrecompiledComponent
+);
+inherit_test_dep!(
+    #[tagged_as("agent_rpc_rust")]
     PrecompiledComponent
 );
 inherit_test_dep!(

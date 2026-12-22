@@ -25,22 +25,30 @@ import scala.concurrent.Future
 /** RPC-level failures reported while invoking a remote tool. */
 sealed trait RpcError extends Product with Serializable {
   def message: String = this match {
-    case RpcError.Protocol(m)          => s"protocol error: $m"
-    case RpcError.Denied(m)            => s"denied: $m"
-    case RpcError.NotFound(m)          => s"not found: $m"
-    case RpcError.RemoteInternal(m)    => s"remote internal error: $m"
-    case RpcError.Cancelled            => "cancelled"
-    case RpcError.ResourceExhausted(m) => s"resource exhausted: $m"
+    case RpcError.Protocol(m)                  => s"protocol error: $m"
+    case RpcError.Denied(m)                    => s"denied: $m"
+    case RpcError.NotFound(m)                  => s"not found: $m"
+    case RpcError.RemoteInternal(m)            => s"remote internal error: $m"
+    case RpcError.Cancelled(m)                 => s"cancelled: $m"
+    case RpcError.ResourceExhausted(m)         => s"resource exhausted: $m"
+    case RpcError.Conflict(m)                  => s"conflict: $m"
+    case RpcError.CannotCancelRunning(m)       => s"cannot cancel running: $m"
+    case RpcError.ReentrantCall(m)             => s"reentrant call: $m"
+    case RpcError.RemoteAgent(kind, detail, _) => detail.fold(kind)(value => s"$kind: $value")
   }
 }
 
 object RpcError {
-  final case class Protocol(detail: String)          extends RpcError
-  final case class Denied(detail: String)            extends RpcError
-  final case class NotFound(detail: String)          extends RpcError
-  final case class RemoteInternal(detail: String)    extends RpcError
-  case object Cancelled                              extends RpcError
-  final case class ResourceExhausted(detail: String) extends RpcError
+  final case class Protocol(detail: String)                                                             extends RpcError
+  final case class Denied(detail: String)                                                               extends RpcError
+  final case class NotFound(detail: String)                                                             extends RpcError
+  final case class RemoteInternal(detail: String)                                                       extends RpcError
+  final case class Cancelled(detail: String)                                                            extends RpcError
+  final case class ResourceExhausted(detail: String)                                                    extends RpcError
+  final case class Conflict(detail: String)                                                             extends RpcError
+  final case class CannotCancelRunning(detail: String)                                                  extends RpcError
+  final case class ReentrantCall(detail: String)                                                        extends RpcError
+  final case class RemoteAgent(kind: String, detail: Option[String], payload: Option[TypedSchemaValue]) extends RpcError
 }
 
 /** Failure returned by a typed tool client. */
@@ -76,8 +84,9 @@ object ToolRpcFailure {
   final case class NotFound(message: String)                                 extends ToolRpcFailure
   final case class RemoteInternalError(message: String)                      extends ToolRpcFailure
   final case class RemoteToolError(error: ToolInvokeError[TypedSchemaValue]) extends ToolRpcFailure
-  case object Cancelled                                                      extends ToolRpcFailure
+  final case class Cancelled(message: String)                                extends ToolRpcFailure
   final case class ResourceExhausted(message: String)                        extends ToolRpcFailure
+  final case class Shared(error: RpcError)                                   extends ToolRpcFailure
 }
 
 /**
@@ -172,27 +181,29 @@ object ToolClientRuntime {
         case Left(failure) => Left(mapInfallibleFailure(failure))
       }
 
-  private def mapRpcFailure[E](
+  private[golem] def mapRpcFailure[E](
     failure: ToolRpcFailure,
     decodeError: NamedToolError => Either[String, E]
   ): ToolError[E] =
     failure match {
+      case ToolRpcFailure.Shared(error)          => ToolError.Rpc(error)
       case ToolRpcFailure.ProtocolError(m)       => ToolError.Rpc(RpcError.Protocol(m))
       case ToolRpcFailure.Denied(m)              => ToolError.Rpc(RpcError.Denied(m))
       case ToolRpcFailure.NotFound(m)            => ToolError.Rpc(RpcError.NotFound(m))
       case ToolRpcFailure.RemoteInternalError(m) => ToolError.Rpc(RpcError.RemoteInternal(m))
-      case ToolRpcFailure.Cancelled              => ToolError.Rpc(RpcError.Cancelled)
+      case ToolRpcFailure.Cancelled(m)           => ToolError.Rpc(RpcError.Cancelled(m))
       case ToolRpcFailure.ResourceExhausted(m)   => ToolError.Rpc(RpcError.ResourceExhausted(m))
       case ToolRpcFailure.RemoteToolError(error) => mapRemoteToolError(error, decodeError)
     }
 
   private def mapInfallibleFailure(failure: ToolRpcFailure): ToolError[Nothing] =
     failure match {
+      case ToolRpcFailure.Shared(error)          => ToolError.Rpc(error)
       case ToolRpcFailure.ProtocolError(m)       => ToolError.Rpc(RpcError.Protocol(m))
       case ToolRpcFailure.Denied(m)              => ToolError.Rpc(RpcError.Denied(m))
       case ToolRpcFailure.NotFound(m)            => ToolError.Rpc(RpcError.NotFound(m))
       case ToolRpcFailure.RemoteInternalError(m) => ToolError.Rpc(RpcError.RemoteInternal(m))
-      case ToolRpcFailure.Cancelled              => ToolError.Rpc(RpcError.Cancelled)
+      case ToolRpcFailure.Cancelled(m)           => ToolError.Rpc(RpcError.Cancelled(m))
       case ToolRpcFailure.ResourceExhausted(m)   => ToolError.Rpc(RpcError.ResourceExhausted(m))
       case ToolRpcFailure.RemoteToolError(error) => ToolError.RemoteTool(error)
     }

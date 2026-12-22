@@ -35,7 +35,7 @@ use golem_common::model::tool::{
 };
 use golem_common::model::{
     AgentFingerprint, AgentId, IdempotencyKey, InvocationRequestKey, OwnedAgentId,
-    StandaloneToolInvocation,
+    OwnedInvocationId, StandaloneToolInvocation,
 };
 use golem_common::schema::TypedSchemaValue;
 use golem_service_base::error::worker_executor::WorkerExecutorError;
@@ -329,7 +329,11 @@ impl WorkerService {
         Ok(NativeToolInvocationResponse {
             agent_id: public_tool.is_none().then_some(response_agent_id),
             invocation_id: match public_tool {
-                Some(tool) => format!("{tool}.{response_key}"),
+                Some(tool) => OwnedInvocationId::new(
+                    golem_common::model::InvocationOwner::Tool(tool),
+                    response_key,
+                )
+                .to_string(),
                 None => {
                     golem_common::model::OwnedInvocationId::new(response_agent_id, response_key)
                         .to_string()

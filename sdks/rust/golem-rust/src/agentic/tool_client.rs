@@ -36,17 +36,21 @@ use crate::bindings::golem::tool::host::{
 };
 use crate::golem_agentic::golem::tool::host as agentic_host_api;
 use crate::schema::validation::subtyping::is_equivalent_cross_graph;
-use crate::schema::wit::wire::{ToolError as WitToolError, ToolRpcError as WitRpcError};
+use crate::schema::wit::wire::{RpcError as WitRpcError, ToolError as WitToolError};
 use crate::schema::{FromSchema, FromSchemaError, IntoSchema};
 use crate::tool::RawCustomToolError;
 
 /// RPC-level failures reported while invoking a remote tool.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum RpcError {
     Protocol(String),
     Denied(String),
     NotFound(String),
     RemoteInternal(String),
+    RemoteAgent(super::reflection::RemoteAgentError),
+    Conflict(String),
+    CannotCancelRunning(String),
+    ReentrantCall(String),
     Cancelled,
     ResourceExhausted(String),
 }
@@ -58,6 +62,10 @@ impl Display for RpcError {
             RpcError::Denied(message) => write!(f, "denied: {message}"),
             RpcError::NotFound(message) => write!(f, "not found: {message}"),
             RpcError::RemoteInternal(message) => write!(f, "remote internal error: {message}"),
+            RpcError::RemoteAgent(error) => write!(f, "remote agent error: {error}"),
+            RpcError::Conflict(message) => write!(f, "conflict: {message}"),
+            RpcError::CannotCancelRunning(message) => write!(f, "cannot cancel running: {message}"),
+            RpcError::ReentrantCall(message) => write!(f, "reentrant call: {message}"),
             RpcError::Cancelled => write!(f, "cancelled"),
             RpcError::ResourceExhausted(message) => {
                 write!(f, "resource exhausted: {message}")
@@ -851,25 +859,27 @@ pub trait ToolRpcClient {
 
 #[doc(hidden)]
 pub trait StartedToolRpcClient {
-    fn async_invoke_and_await_function(
+    fn tool_rpc(&self) -> &agentic_host_api::ToolRpc;
+
+    fn start_invoke_and_await_function(
         &self,
         command_path: &[String],
         input: crate::schema::wit::wire::TypedSchemaValue,
         stdin: Option<agentic_host_api::ToolStdin>,
         stdout: Option<agentic_host_api::ToolOutput>,
         stderr: Option<agentic_host_api::ToolOutput>,
-    ) -> agentic_host_api::FutureInvokeResult {
-        self.async_invoke_and_await_tool(command_path, input, stdin, stdout, stderr)
+    ) -> Pin<Box<dyn Future<Output = Result<host::InvocationResult, WitRpcError>>>> {
+        self.start_invoke_and_await_tool(command_path, input, stdin, stdout, stderr)
     }
 
-    fn async_invoke_and_await_tool(
+    fn start_invoke_and_await_tool(
         &self,
         command_path: &[String],
         input: crate::schema::wit::wire::TypedSchemaValue,
         stdin: Option<agentic_host_api::ToolStdin>,
         stdout: Option<agentic_host_api::ToolOutput>,
         stderr: Option<agentic_host_api::ToolOutput>,
-    ) -> agentic_host_api::FutureInvokeResult;
+    ) -> Pin<Box<dyn Future<Output = Result<host::InvocationResult, WitRpcError>>>>;
 }
 
 impl ToolRpcClient for HostToolRpc {
@@ -910,16 +920,20 @@ impl ToolRpcClient for AmbientToolRpc {
 }
 
 impl StartedToolRpcClient for AmbientToolRpc {
-    fn async_invoke_and_await_tool(
+    fn tool_rpc(&self) -> &agentic_host_api::ToolRpc {
+        &self.inner
+    }
+
+    fn start_invoke_and_await_tool(
         &self,
         command_path: &[String],
         input: crate::schema::wit::wire::TypedSchemaValue,
         stdin: Option<agentic_host_api::ToolStdin>,
         stdout: Option<agentic_host_api::ToolOutput>,
         stderr: Option<agentic_host_api::ToolOutput>,
-    ) -> agentic_host_api::FutureInvokeResult {
+    ) -> Pin<Box<dyn Future<Output = Result<host::InvocationResult, WitRpcError>>>> {
         self.inner
-            .async_invoke_and_await(command_path, input, stdin, stdout, stderr)
+            .start_invoke_and_await_tool(command_path, input, stdin, stdout, stderr)
     }
 }
 
@@ -941,17 +955,173 @@ impl ToolRpcClient for crate::golem_agentic::golem::tool::host::ToolRpc {
     }
 }
 
-impl StartedToolRpcClient for crate::golem_agentic::golem::tool::host::ToolRpc {
-    fn async_invoke_and_await_tool(
+impl StartedToolRpcClient for Rc<crate::golem_agentic::golem::tool::host::ToolRpc> {
+    fn tool_rpc(&self) -> &agentic_host_api::ToolRpc {
+        self
+    }
+
+    fn start_invoke_and_await_tool(
         &self,
         command_path: &[String],
         input: crate::schema::wit::wire::TypedSchemaValue,
         stdin: Option<agentic_host_api::ToolStdin>,
         stdout: Option<agentic_host_api::ToolOutput>,
         stderr: Option<agentic_host_api::ToolOutput>,
-    ) -> agentic_host_api::FutureInvokeResult {
-        self.async_invoke_and_await(command_path, input, stdin, stdout, stderr)
+    ) -> Pin<Box<dyn Future<Output = Result<host::InvocationResult, WitRpcError>>>> {
+        let rpc = Rc::clone(self);
+        let command_path = command_path.to_vec();
+        Box::pin(async move {
+            rpc.invoke_and_await(command_path, input, stdin, stdout, stderr)
+                .await
+        })
     }
+}
+
+fn direct_tool_decoder<T, E>(
+    decode: impl Fn(DirectInvocationResult) -> Result<T, ToolError<E>> + 'static,
+    recognizes_error: fn(&str) -> bool,
+    decode_error: impl Fn(
+        &str,
+        &mut crate::schema::wit::direct::WireReader,
+        i32,
+    ) -> Result<Option<E>, String>
+    + 'static,
+) -> impl Fn(super::reflection::ToolWireResult) -> Result<T, ToolError<E>> {
+    move |result| {
+        let value = result.map_err(|error| {
+            decode_cached_direct_error(cache_direct_error(error, recognizes_error), &decode_error)
+        })?;
+        decode(decode_direct_wire_invocation_result(
+            host::InvocationResult {
+                result: value,
+                stdout: None,
+                stderr: None,
+            },
+        )?)
+    }
+}
+
+pub(crate) fn model_tool_decoder<T, E>(
+    decode: impl Fn(InvocationResult) -> Result<T, ToolError<E>> + 'static,
+    decode_error: impl Fn(String, TypedSchemaValue) -> Result<Option<E>, String> + 'static,
+) -> impl Fn(super::reflection::ToolWireResult) -> Result<T, ToolError<E>> {
+    move |result| {
+        let result = result.map_err(|error| map_rpc_error(error, &decode_error))?;
+        decode(decode_wire_invocation_result(host::InvocationResult {
+            result,
+            stdout: None,
+            stderr: None,
+        })?)
+    }
+}
+
+pub(crate) async fn accept_tool_invocation<T: 'static, E: 'static>(
+    rpc: &agentic_host_api::ToolRpc,
+    at: Option<crate::ScheduledTime>,
+    path: &[String],
+    input: &TypedSchemaValue,
+    stdin: Option<InputStream>,
+    decode: impl Fn(InvocationResult) -> Result<T, ToolError<E>> + 'static,
+    decode_error: impl Fn(String, TypedSchemaValue) -> Result<Option<E>, String> + 'static,
+) -> Result<super::reflection::Invocation<Result<T, ToolError<E>>>, ToolError<E>> {
+    let input = crate::encode_typed_schema_value_async(input)
+        .await
+        .map_err(|error| tool_protocol_error(error.to_string()))?;
+    let raw = match at {
+        Some(at) => rpc.schedule(at, path.to_vec(), input).await,
+        None => {
+            rpc.trigger(path.to_vec(), input, stdin.map(pump_tool_stdin))
+                .await
+        }
+    }
+    .map_err(|error| map_rpc_error(error, &decode_error))?;
+    let raw =
+        unsafe { crate::bindings::golem::agent::host::Invocation::from_handle(raw.take_handle()) };
+    super::reflection::Invocation::from_tool(raw, model_tool_decoder(decode, decode_error))
+        .map_err(|error| tool_protocol_error(error.to_string()))
+}
+
+/// Rebuilds a typed tool handle without starting or resolving its target.
+#[doc(hidden)]
+pub fn tool_invocation<T: 'static, E: 'static>(
+    id: &super::reflection::OwnedInvocationId,
+    decode: impl Fn(DirectInvocationResult) -> Result<T, ToolError<E>> + 'static,
+    recognizes_error: fn(&str) -> bool,
+    decode_error: impl Fn(
+        &str,
+        &mut crate::schema::wit::direct::WireReader,
+        i32,
+    ) -> Result<Option<E>, String>
+    + 'static,
+) -> super::reflection::Invocation<Result<T, ToolError<E>>> {
+    super::reflection::Invocation::tool_from_id(
+        id,
+        direct_tool_decoder(decode, recognizes_error, decode_error),
+    )
+}
+
+/// Durably accepts a top-level tool invocation using already encoded input.
+#[doc(hidden)]
+pub async fn trigger_tool_invocation_direct_input<T: 'static, E: 'static>(
+    rpc: &impl StartedToolRpcClient,
+    command_path: &[String],
+    input: crate::schema::wit::wire::TypedSchemaValue,
+    stdin: Option<InputStream>,
+    decode: impl Fn(DirectInvocationResult) -> Result<T, ToolError<E>> + 'static,
+    recognizes_error: fn(&str) -> bool,
+    decode_error: impl Fn(
+        &str,
+        &mut crate::schema::wit::direct::WireReader,
+        i32,
+    ) -> Result<Option<E>, String>
+    + 'static,
+) -> Result<super::reflection::Invocation<Result<T, ToolError<E>>>, ToolError<E>> {
+    let raw = rpc
+        .tool_rpc()
+        .trigger(command_path.to_vec(), input, stdin.map(pump_tool_stdin))
+        .await
+        .map_err(|error| {
+            decode_cached_direct_error(cache_direct_error(error, recognizes_error), &decode_error)
+        })?;
+    let raw =
+        unsafe { crate::bindings::golem::agent::host::Invocation::from_handle(raw.take_handle()) };
+    super::reflection::Invocation::from_tool(
+        raw,
+        direct_tool_decoder(decode, recognizes_error, decode_error),
+    )
+    .map_err(|error| tool_protocol_error(error.to_string()))
+}
+
+/// Durably accepts structured tool work for a target-owned deadline.
+#[doc(hidden)]
+pub async fn schedule_tool_invocation_direct_input<T: 'static, E: 'static>(
+    rpc: &impl StartedToolRpcClient,
+    at: crate::ScheduledTime,
+    command_path: &[String],
+    input: crate::schema::wit::wire::TypedSchemaValue,
+    decode: impl Fn(DirectInvocationResult) -> Result<T, ToolError<E>> + 'static,
+    recognizes_error: fn(&str) -> bool,
+    decode_error: impl Fn(
+        &str,
+        &mut crate::schema::wit::direct::WireReader,
+        i32,
+    ) -> Result<Option<E>, String>
+    + 'static,
+) -> Result<super::reflection::Invocation<Result<T, ToolError<E>>>, ToolError<E>> {
+    let raw = rpc
+        .tool_rpc()
+        .schedule(at, command_path.to_vec(), input)
+        .await
+        .map_err(|error| {
+            decode_cached_direct_error(cache_direct_error(error, recognizes_error), &decode_error)
+        })?;
+    let raw =
+        unsafe { crate::bindings::golem::agent::host::Invocation::from_handle(raw.take_handle()) };
+    super::reflection::Invocation::from_tool(
+        raw,
+        direct_tool_decoder(decode, recognizes_error, decode_error),
+    )
+    .map_err(|error| tool_protocol_error(error.to_string()))
 }
 
 /// Invokes a tool and decodes remote custom errors with a generated error decoder.
@@ -1049,7 +1219,15 @@ pub(crate) fn map_rpc_error<E>(
             ToolError::Rpc(RpcError::RemoteInternal(message))
         }
         WitRpcError::RemoteToolError(error) => map_remote_tool_error(error, decode_error),
-        WitRpcError::Cancelled => ToolError::Rpc(RpcError::Cancelled),
+        WitRpcError::RemoteAgentError(error) => ToolError::Rpc(RpcError::RemoteAgent(
+            super::reflection::remote_agent_error(error),
+        )),
+        WitRpcError::Conflict(message) => ToolError::Rpc(RpcError::Conflict(message)),
+        WitRpcError::CannotCancelRunning(message) => {
+            ToolError::Rpc(RpcError::CannotCancelRunning(message))
+        }
+        WitRpcError::ReentrantCall(message) => ToolError::Rpc(RpcError::ReentrantCall(message)),
+        WitRpcError::Cancelled(_) => ToolError::Rpc(RpcError::Cancelled),
         WitRpcError::ResourceExhausted(message) => {
             ToolError::Rpc(RpcError::ResourceExhausted(message))
         }
@@ -1057,19 +1235,7 @@ pub(crate) fn map_rpc_error<E>(
 }
 
 fn map_infallible_rpc_error<E>(error: WitRpcError) -> ToolError<E> {
-    match error {
-        WitRpcError::ProtocolError(message) => ToolError::Rpc(RpcError::Protocol(message)),
-        WitRpcError::Denied(message) => ToolError::Rpc(RpcError::Denied(message)),
-        WitRpcError::NotFound(message) => ToolError::Rpc(RpcError::NotFound(message)),
-        WitRpcError::RemoteInternalError(message) => {
-            ToolError::Rpc(RpcError::RemoteInternal(message))
-        }
-        WitRpcError::RemoteToolError(error) => map_remote_tool_error(error, &|_, _| Ok(None)),
-        WitRpcError::Cancelled => ToolError::Rpc(RpcError::Cancelled),
-        WitRpcError::ResourceExhausted(message) => {
-            ToolError::Rpc(RpcError::ResourceExhausted(message))
-        }
-    }
+    map_rpc_error(error, &|_, _| Ok(None))
 }
 
 async fn join<A, B>(left: impl Future<Output = A>, right: impl Future<Output = B>) -> (A, B) {
@@ -1194,7 +1360,7 @@ impl ToolInvocationOutput {
 pub struct ToolInvocation<T, E> {
     pub stdout: Option<ToolInvocationOutput>,
     pub stderr: Option<ToolInvocationOutput>,
-    future: Rc<RefCell<Option<Rc<agentic_host_api::FutureInvokeResult>>>>,
+    cancel: futures::future::AbortHandle,
     result: Completion<Result<T, ToolError<E>>>,
     detach: Rc<dyn Fn()>,
 }
@@ -1214,10 +1380,10 @@ impl<T, E> ToolInvocation<T, E> {
         (self.detach)();
     }
 
+    /// Cancels this nested call's native import. Unlike an accepted top-level
+    /// `Invocation`, this call can be cancelled while it is running.
     pub fn cancel(&self) {
-        if let Some(future) = &*self.future.borrow() {
-            future.cancel();
-        }
+        self.cancel.abort();
     }
 
     /// Drives both outputs and structured completion concurrently.
@@ -1304,28 +1470,20 @@ pub async fn start_tool_invocation<T: 'static, E: 'static>(
         (None, None)
     };
     let future =
-        rpc.async_invoke_and_await_tool(command_path, input, stdin, stdout_target, stderr_target);
-    let future = Rc::new(RefCell::new(Some(Rc::new(future))));
-    let result = Rc::new(InvocationResultDriver::with_disposal(
-        {
-            let future = Rc::clone(&future);
-            move || {
-                let future = Rc::clone(future.borrow().as_ref().expect("result is attached"));
-                Box::pin(async move {
-                    let result = future.get().await.map_err(|error| {
-                        map_rpc_error(error, &|_, _| Ok::<Option<TypedSchemaValue>, String>(None))
-                    })?;
-                    decode_wire_invocation_result(result)
-                })
-            }
-        },
-        {
-            let future = Rc::clone(&future);
-            move || {
-                future.borrow_mut().take();
-            }
-        },
-    ));
+        rpc.start_invoke_and_await_tool(command_path, input, stdin, stdout_target, stderr_target);
+    let (cancel, registration) = futures::future::AbortHandle::new_pair();
+    let result = Rc::new(InvocationResultDriver::new(move || {
+        Box::pin(async move {
+            let result = futures::future::Abortable::new(future, registration)
+                .await
+                .map_err(|_| ToolError::Rpc(RpcError::Cancelled))?
+                .map_err(|error| {
+                    map_rpc_error(error, &|_, _| Ok::<Option<TypedSchemaValue>, String>(None))
+                })?;
+            decode_wire_invocation_result(result)
+        })
+    }));
+    crate::agentic::spawn_local(Rc::clone(&result).drive());
     let stdout_drive = Rc::clone(&result);
     let stderr_drive = Rc::clone(&result);
     let decode = Rc::new(decode);
@@ -1349,14 +1507,11 @@ pub async fn start_tool_invocation<T: 'static, E: 'static>(
                 })
             }),
         }),
-        future,
+        cancel,
         detach: Rc::new({
             let result = Rc::clone(&result);
             move || {
-                if result.detach() {
-                    let result = Rc::clone(&result);
-                    crate::agentic::spawn_local(async move { result.drive().await });
-                }
+                result.detach();
             }
         }),
         result: Rc::new(move || {
@@ -1430,31 +1585,20 @@ pub async fn start_tool_invocation_direct_input<T: 'static, E: 'static>(
         (None, None)
     };
     let future =
-        rpc.async_invoke_and_await_tool(command_path, input, stdin, stdout_target, stderr_target);
-    let future = Rc::new(RefCell::new(Some(Rc::new(future))));
-    let result = Rc::new(
-        crate::tool::invocation_result::InvocationResultDriver::with_disposal(
-            {
-                let future = Rc::clone(&future);
-                move || {
-                    let future = Rc::clone(future.borrow().as_ref().expect("result is attached"));
-                    Box::pin(async move {
-                        let result = future
-                            .get()
-                            .await
-                            .map_err(|error| cache_direct_error(error, recognizes_error))?;
-                        decode_direct_wire_invocation_result(result)
-                    })
-                }
-            },
-            {
-                let future = Rc::clone(&future);
-                move || {
-                    future.borrow_mut().take();
-                }
-            },
-        ),
-    );
+        rpc.start_invoke_and_await_tool(command_path, input, stdin, stdout_target, stderr_target);
+    let (cancel, registration) = futures::future::AbortHandle::new_pair();
+    let result = Rc::new(crate::tool::invocation_result::InvocationResultDriver::new(
+        move || {
+            Box::pin(async move {
+                let result = futures::future::Abortable::new(future, registration)
+                    .await
+                    .map_err(|_| ToolError::Rpc(RpcError::Cancelled))?
+                    .map_err(|error| cache_direct_error(error, recognizes_error))?;
+                decode_direct_wire_invocation_result(result)
+            })
+        },
+    ));
+    crate::agentic::spawn_local(Rc::clone(&result).drive());
     let stdout_drive = Rc::clone(&result);
     let stderr_drive = Rc::clone(&result);
     let decode = Rc::new(decode);
@@ -1478,14 +1622,11 @@ pub async fn start_tool_invocation_direct_input<T: 'static, E: 'static>(
                 })
             }),
         }),
-        future,
+        cancel,
         detach: Rc::new({
             let result = Rc::clone(&result);
             move || {
-                if result.detach() {
-                    let result = Rc::clone(&result);
-                    crate::agentic::spawn_local(async move { result.drive().await });
-                }
+                result.detach();
             }
         }),
         result: Rc::new(move || {
@@ -1898,8 +2039,8 @@ mod tests {
             name: "usage".to_string(),
             payload: crate::encode_typed_schema_value(&payload).unwrap(),
         }));
-        let error: host::ToolRpcError = error;
-        let error: agentic_host_api::ToolRpcError = error;
+        let error: host::RpcError = error;
+        let error: agentic_host_api::RpcError = error;
         let recorded = oplog::ExternalToolResultParameters { result: Err(error) };
         let error = recorded.result.unwrap_err();
         let decoded = map_rpc_error(error, &|name, value| {
@@ -1924,7 +2065,7 @@ mod tests {
     #[test]
     fn rpc_cancellation_and_resource_exhaustion_remain_distinct() {
         assert_eq!(
-            map_infallible_rpc_error::<Infallible>(WitRpcError::Cancelled),
+            map_infallible_rpc_error::<Infallible>(WitRpcError::Cancelled("cancelled".to_string())),
             ToolError::Rpc(RpcError::Cancelled)
         );
         assert_eq!(

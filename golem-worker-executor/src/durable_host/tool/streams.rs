@@ -12,17 +12,22 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use super::attachment::{AttachmentStreamProducer, AttachmentStreamRead};
 use super::{
     SerializableToolError, SerializableToolResultValue, SerializableToolRpcError,
     SerializableToolStructuredResult, ToolInvokeResponse,
 };
 use crate::durable_host::durable_session::StreamSession;
 use crate::durable_host::schema_value_stream::contains_stream;
+use crate::durable_host::stream_bus::{LiveStreamPublishError, LiveStreamPublisher};
+use crate::durable_host::stream_transport::{FrontendInterrupt, SourceLifecycle};
 use crate::durable_host::tail_work::TailActivity;
 use crate::services::HasOplog;
 use crate::worker::Worker;
+use crate::worker::suspension::RuntimeSource;
 use crate::worker::tasks::NativeReconstructionSpawner;
 use crate::workerctx::WorkerCtx;
+use futures::FutureExt;
 use golem_common::model::component::ComponentRevision;
 use golem_common::model::durable_stream::{
     SessionStreamRole, StreamRegistrationInvocation, StreamSessionKey,
@@ -30,11 +35,124 @@ use golem_common::model::durable_stream::{
 use golem_common::model::entity::EntityInvocationScope;
 use golem_common::model::oplog::payload::HostResponseEntityInvocation;
 use golem_common::model::oplog::payload::types::RecordedToolResult;
-use golem_common::schema::TypedSchemaValue;
+use golem_common::schema::{SchemaValue, TypedSchemaValue};
 use golem_service_base::error::worker_executor::WorkerExecutorError;
+use std::future::Future;
 use std::sync::Arc;
+use std::task::Poll;
 use tokio::sync::oneshot;
 use wasmtime::component::Accessor;
+
+pub(super) struct AttachmentStreamRelay {
+    pub source: AttachmentStreamProducer,
+    pub publisher: LiveStreamPublisher<SchemaValue>,
+    pub lifecycle: Arc<SourceLifecycle>,
+    pub runtime_source: Option<RuntimeSource>,
+    pub runtime_teardown: Arc<dyn Fn() -> bool + Send + Sync + 'static>,
+    pub interrupt: FrontendInterrupt,
+    pub finished: bool,
+}
+
+impl AttachmentStreamRelay {
+    pub(super) async fn run(mut self) -> anyhow::Result<()> {
+        let mut activity = self
+            .runtime_source
+            .as_ref()
+            .map(RuntimeSource::external_activity);
+        let mut cutoff = Box::pin(
+            self.lifecycle
+                .source_cancellation()
+                .cancelled_owned()
+                .fuse(),
+        );
+        let mut accepted = 0;
+        let relay = async {
+            loop {
+                // Cancellation still permits the recorded prefix. Poll both signals with
+                // the read's waker so cutoff also releases a source that produces no item.
+                let read = std::future::poll_fn(|cx| {
+                    let _ = cutoff.as_mut().poll(cx);
+                    match self.lifecycle.poll_native_allowance(accepted, cx) {
+                        Poll::Pending => Poll::Pending,
+                        Poll::Ready(0) => Poll::Ready(Ok(None)),
+                        Poll::Ready(_) => self.source.poll_read(cx).map(|item| item.map(Some)),
+                    }
+                });
+                let item = match (&mut activity, &self.runtime_source) {
+                    (Some(activity), Some(source)) => activity.receive(source, read).await,
+                    _ => read.await,
+                }
+                .map_err(anyhow::Error::from)?;
+                let Some(item) = item else {
+                    return Ok(true);
+                };
+                if (self.runtime_teardown)() {
+                    return Ok(false);
+                }
+                let publication = match item {
+                    AttachmentStreamRead::Chunk { bytes, .. } => {
+                        let mut result = Ok(0);
+                        for byte in bytes {
+                            let allowance = std::future::poll_fn(|cx| {
+                                let _ = cutoff.as_mut().poll(cx);
+                                self.lifecycle.poll_native_allowance(accepted, cx)
+                            })
+                            .await;
+                            if allowance == 0 {
+                                return Ok(true);
+                            }
+                            result = self.publisher.publish_item(SchemaValue::U8(byte)).await;
+                            if result.is_err() {
+                                break;
+                            }
+                            accepted += 1;
+                        }
+                        result.map(|_| false)
+                    }
+                    AttachmentStreamRead::Failure { failure, .. } => {
+                        let terminal = AttachmentStreamProducer::failure_terminal(failure);
+                        self.publisher
+                            .publish_terminal(terminal.authored_by, terminal.terminal)
+                            .await
+                            .map(|_| true)
+                    }
+                    AttachmentStreamRead::Terminal {
+                        result: wasmtime::component::StreamResult::Cancelled,
+                        ..
+                    } => return Ok(false),
+                    AttachmentStreamRead::Terminal { .. } => {
+                        self.publisher.publish_end().await.map(|_| true)
+                    }
+                };
+                match publication {
+                    Ok(false) => {}
+                    Ok(true) | Err(LiveStreamPublishError::Closed) => return Ok(true),
+                    Err(error) => anyhow::bail!("failed to relay tool bytes: {error:?}"),
+                }
+            }
+        };
+        let completed = tokio::select! {
+            biased;
+            _ = self.lifecycle.cancelled() => false,
+            kind = &mut self.interrupt => return Err(kind.into()),
+            result = relay => result?,
+        };
+        if completed {
+            self.finished = true;
+            self.lifecycle.finish();
+        }
+        Ok(())
+    }
+}
+
+impl Drop for AttachmentStreamRelay {
+    fn drop(&mut self) {
+        // Store loss leaves reconstruction to the attachment's durable history.
+        if !self.finished {
+            self.lifecycle.abort();
+        }
+    }
+}
 
 pub(super) struct MaterializeResponse {
     pub streams: StreamSession,

@@ -76,6 +76,8 @@ pub fn classify_rpc_error(err: &InternalRpcError) -> HostFailureKind {
         | InternalRpcError::Denied { .. }
         | InternalRpcError::NotFound { .. }
         | InternalRpcError::RemoteAgentError { .. }
+        | InternalRpcError::RemoteToolError { .. }
+        | InternalRpcError::ResourceExhausted { .. }
         | InternalRpcError::Conflict { .. }
         | InternalRpcError::Cancelled { .. }
         | InternalRpcError::CannotCancelRunning { .. }

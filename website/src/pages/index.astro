@@ -1,18 +1,19 @@
 ---
 import { Image } from "astro:assets";
 import BaseLayout from "../layouts/BaseLayout.astro";
+import AppScale from "../components/AppScale.astro";
 import CustomerLogos from "../components/CustomerLogos.astro";
 import guardian from "../assets/home/guardian.png";
 import portrait from "../assets/testimonials/samuel-iyeh.jpg";
 import { customerStories } from "../data/homepage";
 import { urls } from "../data/site";
-import { hero, demo, model, uses, start } from "../data/next";
+import { hero, demo, model, uses, operations, start } from "../data/next";
 import "../styles/next.css";
 const story = customerStories.testimonials[0];
 const total = demo.categories.reduce((sum, [, amount]) => sum + amount, 0);
 ---
 
-<BaseLayout title={hero.title} description={hero.intro}>
+<BaseLayout title={hero.title} description={hero.description}>
   <main id="main" class="next">
     <section class="hero frame">
       <div class="hero-body">
@@ -84,13 +85,55 @@ const total = demo.categories.reduce((sum, [, amount]) => sum + amount, 0);
             {
               demo.states.map((state, i) => (
                 <div data-panel hidden={i !== 0}>
-                  <p class="mono">{state.label}</p>
-                  {state.lines.map(([name, result]) => (
-                    <div class="event">
-                      {name}
-                      <b>{result}</b>
+                  {(state.canWake ? [state, demo.wake] : [state]).map((view, index) => (
+                    <div
+                      data-awake={state.canWake ? String(index === 1) : undefined}
+                      hidden={index === 1}
+                    >
+                      <p class="mono">{view.label}</p>
+                      {state.rates && (
+                        <>
+                          <dl class="rates">
+                            <div>
+                              <dt>Recorded</dt>
+                              <dd>${state.rates.recorded}</dd>
+                            </div>
+                            <div>
+                              <dt>Live now</dt>
+                              <dd>${state.rates.live}</dd>
+                            </div>
+                            <div>
+                              <dt>Reused</dt>
+                              <dd>${state.rates.recorded}</dd>
+                            </div>
+                          </dl>
+                          <div class="event converted">
+                            October in euros
+                            <b>
+                              {(total / state.rates.recorded).toLocaleString("en-US", {
+                                style: "currency",
+                                currency: "EUR",
+                              })}
+                            </b>
+                          </div>
+                        </>
+                      )}
+                      {view.lines.map(([name, result]) => (
+                        <div class="event">
+                          {name}
+                          <b>{result}</b>
+                        </div>
+                      ))}
                     </div>
                   ))}
+                  {state.canWake && (
+                    <button class="wake" type="button">
+                      <span data-awake="false">Return →</span>
+                      <span data-awake="true" hidden>
+                        Go idle ↺
+                      </span>
+                    </button>
+                  )}
                   {i === 3 && (
                     <div class="event budget">
                       <label for="cap">{demo.cap}</label>
@@ -123,7 +166,21 @@ const total = demo.categories.reduce((sum, [, amount]) => sum + amount, 0);
           {
             demo.states.map((state, i) => (
               <p data-note hidden={i !== 0}>
-                {state.copy}
+                {state.canWake ? (
+                  <>
+                    <span data-awake="false">{state.copy}</span>
+                    <span data-awake="true" hidden>
+                      {demo.wake.copy}
+                    </span>
+                  </>
+                ) : (
+                  state.copy
+                )}
+                {state.link && (
+                  <a class="cloud-link" href={state.link.href}>
+                    {state.link.text}&nbsp;↗
+                  </a>
+                )}
               </p>
             ))
           }
@@ -133,46 +190,55 @@ const total = demo.categories.reduce((sum, [, amount]) => sum + amount, 0);
     <section id="platform" class="dark">
       <div class="frame pad">
         <p class="kicker">{model.label}</p><h2>{model.title}</h2><p class="lead">{model.intro}</p>
+        <ol class="ticket-history" aria-label="One family ticket through the day">
+          {
+            model.moments.map((moment) => (
+              <li class:list={{ quiet: moment.idle }}>
+                <span class="mono">{moment.time}</span>
+                <strong>{moment.action}</strong>
+                <span class="scan-path" aria-hidden="true" />
+                <span class="ticket">
+                  <svg
+                    viewBox="0 0 36 24"
+                    width="36"
+                    height="24"
+                    fill="none"
+                    stroke="currentColor"
+                    stroke-width="1.6"
+                    aria-hidden="true"
+                  >
+                    <path d="M3 2H33V8a4 4 0 0 0 0 8V22H3V16a4 4 0 0 0 0-8Z" />
+                    <path d="M24 2V22" stroke-dasharray="3 2" />
+                    <path d="m8 12 3 3 7-7" />
+                  </svg>
+                  {moment.result}
+                </span>
+                <span class="detail">{moment.detail}</span>
+              </li>
+            ))
+          }
+        </ol>
         <div class="models aligned-row">
           {
-            model.blocks.map((item, i) => (
+            model.blocks.map((item) => (
               <article>
                 <h3>{item.title}</h3>
-                <figure>
-                  <div class="diagram" aria-hidden="true">
-                    {item.visual.map((label) => (
-                      <span>{label}</span>
-                    ))}
-                    <svg viewBox="0 0 300 62" preserveAspectRatio="none">
-                      <path
-                        d={
-                          i === 0
-                            ? "M50 0V12Q50 30 68 30H132Q150 30 150 48V62M150 0V62M250 0V12Q250 30 232 30H168Q150 30 150 48"
-                            : "M50 0V62M150 0V62M250 0V62"
-                        }
-                      />
-                    </svg>
-                    <div class="cubes">
-                      {Array.from({ length: i === 0 ? 1 : 3 }, () => (
-                        <i class="cube" />
-                      ))}
-                    </div>
-                  </div>
-                  <figcaption class="mono">{item.caption}</figcaption>
-                </figure>
                 <p>{item.copy}</p>
-                <a class="more" href={model.links[i][1]}>
-                  {model.links[i][0]} ↗
+                <a class="more" href={item.href}>
+                  {item.link} ↗
                 </a>
               </article>
             ))
           }
         </div>
+        <p class="payoff"><strong>{model.payoff}</strong> {model.work}</p>
+        <a class="more" href={model.href}>{model.next}&nbsp;→</a>
       </div>
     </section>
     <section id="uses" class="frame pad split">
       <div>
         <p class="kicker">{uses.label}</p><h2>{uses.title}</h2><p class="lead">{uses.intro}</p>
+        <AppScale personalHref={uses.personal} />
         <a class="more" href="/use-cases/">Explore use cases →</a>
       </div>
       <div>
@@ -192,6 +258,54 @@ const total = demo.categories.reduce((sum, [, amount]) => sum + amount, 0);
                   </>
                 </div>
               </>
+            </article>
+          ))
+        }
+      </div>
+    </section>
+    <section class="frame pad" id="operations" aria-labelledby="operations-title">
+      <div class="operations-intro">
+        <p class="kicker">{operations.label}</p>
+        <h2 id="operations-title">{operations.title} <em>{operations.emphasis}</em></h2>
+        <p class="lead">
+          {operations.intro}
+          <a class="cloud-link" href={operations.href}>{operations.deploy}</a>.
+          {operations.access}
+          <a class="cloud-link" href={operations.accessHref}>{operations.target}</a>.
+        </p>
+      </div>
+      <div class="operations-guides aligned-row">
+        {
+          operations.guides.map((guide) => (
+            <article>
+              <svg aria-hidden="true" viewBox="0 0 40 40" width="40" height="40">
+                {guide.icon === "calendar" && (
+                  <>
+                    <rect x="4" y="7" width="32" height="29" rx="4" />
+                    <path d="M4 15h32M12 4v6m16-6v6M11 21h3m5 0h3m-11 7h3" />
+                    <path d="m20 28 3 3 7-8" stroke="var(--ember)" stroke-width="2.5" />
+                  </>
+                )}
+                {guide.icon === "search" && (
+                  <>
+                    <circle cx="17" cy="17" r="13" />
+                    <path d="m26.5 26.5 9 9" />
+                    <path d="M10 14h14m-14 6h9" stroke="var(--ember)" stroke-width="2.5" />
+                  </>
+                )}
+                {guide.icon === "rollback" && (
+                  <>
+                    <path d="M5 17a15.5 15.5 0 1 1 2 12M4 8v10h10" />
+                    <path d="M21 12v9l6 3" stroke="var(--ember)" stroke-width="2.5" />
+                  </>
+                )}
+              </svg>
+              <h3>
+                <a href={guide.href}>
+                  {guide.title}&nbsp;<span aria-hidden="true">↗</span>
+                </a>
+              </h3>
+              <p>{guide.copy}</p>
             </article>
           ))
         }
@@ -218,7 +332,17 @@ const total = demo.categories.reduce((sum, [, amount]) => sum + amount, 0);
       </div>
       <div class="prompt">
         <h3>{start.promptLabel}</h3>
-        <p id="instruction">{start.prompt}</p>
+        <p class="prompt-hint">{start.promptHint}</p>
+        <p id="instruction">
+          {
+            start.prompt.split(/(?<=\w\/)/).map((part, i) => (
+              <>
+                {i > 0 && <wbr />}
+                {part}
+              </>
+            ))
+          }
+        </p>
         <button id="copy" class="button orange" data-done={start.copied} data-error={start.fallback}
           >{start.copyButton}</button
         >
@@ -229,16 +353,34 @@ const total = demo.categories.reduce((sum, [, amount]) => sum + amount, 0);
 </BaseLayout>
 <script>
   const tracker = document.getElementById("tracker")!;
+  const results = tracker.querySelector<HTMLElement>(".events")!;
   const steps = document.querySelectorAll<HTMLButtonElement>("[data-step]");
   const panels = document.querySelectorAll<HTMLElement>("[data-panel]");
   const notes = document.querySelectorAll<HTMLElement>("[data-note]");
+  const wake = tracker.querySelector<HTMLButtonElement>(".wake")!;
+  const views = tracker.querySelectorAll<HTMLElement>("[data-awake]");
+  let awake = false;
+  function setAwake(active: boolean) {
+    awake = active;
+    views.forEach((view) => {
+      view.hidden = view.dataset.awake !== String(active);
+    });
+  }
+  wake.addEventListener("click", (event) => {
+    setAwake(!awake);
+    if (event.detail === 0) wake.focus({ preventScroll: true });
+  });
   steps.forEach((step) =>
     step.addEventListener("click", () => {
+      if (awake) setAwake(false);
       steps.forEach((s, i) => {
         s.setAttribute("aria-pressed", String(s === step));
         panels[i].hidden = notes[i].hidden = s !== step;
       });
-      if (matchMedia("(max-width: 860px)").matches) {
+      if (
+        matchMedia("(max-width: 860px)").matches &&
+        results.getBoundingClientRect().bottom > innerHeight
+      ) {
         tracker.scrollIntoView({ block: "nearest" });
       }
     })

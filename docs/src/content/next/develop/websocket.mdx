@@ -140,19 +140,19 @@ Golem 1.5 introduces a dedicated WebSocket client API (`golem:websocket@1.5.0`) 
 
 <Tabs.Tab>
     MoonBit uses the low-level WIT interface directly through generated bindings.
-    Assuming your generated `golem:websocket` bindings are imported as `@websocket_client`
-    and the common actor types are imported as `@common`:
+    In `moon.pkg`, import `"golemcloud/golem_sdk/interface/golem/websocket/client" @websocket_client`
+    and `"golemcloud/golem_sdk/interface/golem/core/types" @types`:
 
     ```moonbit
-    pub async fn ExampleAgent::run(self: Self) -> Unit raise @common.AgentError {
+    pub async fn ExampleAgent::run(self: Self) -> Unit raise @types.AgentError {
       let conn = match @websocket_client.WebsocketConnection::connect("wss://example.com/chat", None, None) {
         Ok(c) => c
-        Err(e) => raise @common.AgentError::InvalidInput("Connect failed: \{Repr(e)}")
+        Err(e) => raise @types.AgentError::InvalidInput("Connect failed: \{Repr(e)}")
       }
       println("Connected")
       match conn.send(Text("Hello, server!")) {
         Ok(_) => ()
-        Err(e) => raise @common.AgentError::InvalidInput("Send failed: \{Repr(e)}")
+        Err(e) => raise @types.AgentError::InvalidInput("Send failed: \{Repr(e)}")
       }
       // receive loop...
     }

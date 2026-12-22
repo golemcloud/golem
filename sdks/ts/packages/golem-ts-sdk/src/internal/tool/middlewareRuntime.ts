@@ -19,8 +19,8 @@ import type {
   ToolError as WireToolError,
   TypedSchemaValue as WireTypedSchemaValue,
 } from 'golem:tool/common@0.1.0';
+import type { RpcError } from 'golem:core/types@2.0.0';
 import type {
-  UnderlyingError,
   UnderlyingInvokeResult,
   UnderlyingTool as WireUnderlyingTool,
 } from 'golem:tool/underlying@0.1.0';
@@ -152,8 +152,18 @@ export function encodeToolInvokeError<Errors>(
       return { tag: 'invalid-result', val: errorMessage(encodeError) };
     }
   }
-  if (error.cause.tag === 'protocol-error' || error.cause.tag === 'internal-error') {
+  if (
+    error.cause.tag === 'protocol-error' ||
+    error.cause.tag === 'remote-internal-error' ||
+    error.cause.tag === 'not-found' ||
+    error.cause.tag === 'conflict' ||
+    error.cause.tag === 'cannot-cancel-running' ||
+    error.cause.tag === 'reentrant-call'
+  ) {
     return { tag: 'invalid-result', val: `${error.cause.tag}: ${error.cause.val}` };
+  }
+  if (error.cause.tag === 'remote-agent-error') {
+    return { tag: 'invalid-result', val: `remote agent error: ${error.cause.val.tag}` };
   }
   if (error.cause.tag === 'denied') {
     return { tag: 'constraint-violation', val: error.cause.val };
@@ -664,14 +674,19 @@ export function decodeByteStream(source: AsyncIterable<ByteStreamItem>): AsyncIt
 }
 
 function decodeUnderlyingTerminal(error: unknown): unknown {
-  const terminal = error as UnderlyingError;
-  if (terminal?.tag === 'tool-error') {
+  const terminal = error as RpcError;
+  if (terminal?.tag === 'remote-tool-error') {
     return decodeUnderlyingToolError(terminal.val, (payload) => payload);
   }
   if (
     terminal?.tag === 'protocol-error' ||
     terminal?.tag === 'denied' ||
-    terminal?.tag === 'internal-error' ||
+    terminal?.tag === 'remote-internal-error' ||
+    terminal?.tag === 'remote-agent-error' ||
+    terminal?.tag === 'not-found' ||
+    terminal?.tag === 'conflict' ||
+    terminal?.tag === 'cannot-cancel-running' ||
+    terminal?.tag === 'reentrant-call' ||
     terminal?.tag === 'cancelled' ||
     terminal?.tag === 'resource-exhausted'
   ) {

@@ -8,9 +8,11 @@ A spending tracker needs to read a statement. What happens if its code tries to 
 
 Check the [default tool bindings](/v1.6/app-manifest#default-tools) separately. By default the CLI binds `bash` to actors. Callers with permission to invoke an actor can use that shell to access its files and environment variables. If the app needs no shell, set `tools.defaults: []` on the target environment and check the deployment plan for other bindings.
 
+For a workshop check-in app, allow the ticket actor to read the event’s ticket list. Deny outbound HTTP for the router and actor. An authenticated scanner should receive just the admission result. A network rule cannot prevent a handler from including private data in an allowed response. [Test the ticket rules](/v1.6/workloads#temporary-apps) and review the response separately.
+
 ## Three decisions
 
-- **Who can deploy?** Scope the [builder’s account](/v1.6/cli/permissions) to the environment it needs. Review changes to the manifest and grants before deployment.
+- **Who can deploy?** Scope the [builder’s account](/v1.6/cli/permissions#scope-a-builder-to-one-environment) to the environment it needs. Review changes to the manifest and grants before deployment.
 - **What can the code do?** Give each actor type and router its own permission card. A component tool acts under the calling actor’s authority, narrowed by its binding.
 - **Whose data may a visitor read?** [Authenticate the visitor](/v1.6/invoke/making-custom-apis/authentication) and check which household the visitor belongs to before allowing access to its statements. Knowing the ID alone proves nothing.
 
@@ -52,6 +54,8 @@ If an actor type does not declare its permissions, Golem gives it a **broad defa
   The default card is meant for getting started. Before you run actors that act on untrusted
   input, declare explicit permissions.
 </Callout>
+
+**Check packaged files too.** The CLI adds grants for files declared in the manifest, even with an explicit card. A read-only file still gets read access. To prohibit a read across the whole wallet, use an explicit upper bound as in the [file reader exercise](/v1.6/concepts/harnesses#test-a-denied-action). Keep real secrets out of packaged files.
 
 To declare explicit permissions, give the actor type an `initialCard` in `golem.yaml`. It replaces the default card, so list everything the actor needs. You can also set the card on a component, a component template or a preset: every actor of the component that sets no card of its own then gets it. The most specific layer that sets a card wins, and its card replaces the inherited card completely; cards are never merged.
 

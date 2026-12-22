@@ -479,7 +479,7 @@ fn generate_base_agent_impl(
             }
 
             async fn invoke(#receiver, method_name: String, input: golem_rust::schema::wit::wire::SchemaValueTree, context: golem_rust::agentic::InvocationContext)
-                -> Result<golem_rust::agentic::AgentInvocationResult, golem_rust::golem_agentic::golem::agent::common::AgentError> {
+                -> Result<golem_rust::agentic::AgentInvocationResult, golem_rust::schema::wit::wire::AgentError> {
                 match method_name.as_str() {
                     #(#match_arms,)*
                     _ => Err(golem_rust::agentic::invalid_method_error(method_name)),
@@ -564,7 +564,7 @@ fn generate_initiator_impl(
         #[golem_rust::async_trait::async_trait(?Send)]
         impl golem_rust::agentic::AgentInitiator for #initiator_ident {
             async fn initiate(&self, params: golem_rust::schema::wit::wire::SchemaValueTree, context: golem_rust::agentic::InvocationContext)
-                -> Result<golem_rust::agentic::ResolvedAgent, golem_rust::golem_agentic::golem::agent::common::AgentError> {
+                -> Result<golem_rust::agentic::ResolvedAgent, golem_rust::schema::wit::wire::AgentError> {
                 #constructor_param_extraction
             }
 

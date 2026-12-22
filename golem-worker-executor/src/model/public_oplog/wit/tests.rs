@@ -1631,6 +1631,57 @@ fn rpc_waiter_entries_survive_raw_wit_roundtrip_and_encode_publicly() {
     assert_eq!(Uuid::from(woken.invocation_id), invocation_id.0);
 }
 
+#[test]
+fn public_tool_failures_use_shared_rpc_errors() {
+    use golem_common::model::oplog::public_oplog_entry::ExternalToolResultParameters;
+    use golem_common::model::oplog::types::{
+        SerializableCustomToolError, SerializableToolError, SerializableToolRpcError,
+    };
+    use golem_common::model::oplog::{PublicAgentInvocationResult, PublicExternalToolResult};
+    use golem_common::schema::IntoTypedSchemaValue;
+    use golem_schema::schema::wit::{decode_typed, wire};
+
+    let payload = (21_u32, "missing-record".to_string())
+        .into_typed_schema_value()
+        .unwrap();
+    for error in [
+        SerializableToolRpcError::Cancelled,
+        SerializableToolRpcError::NotFound("missing tool".into()),
+        SerializableToolRpcError::RemoteToolError(Box::new(SerializableToolError::CustomError(
+            Box::new(SerializableCustomToolError {
+                name: "lookup-failed".into(),
+                payload: payload.clone(),
+            }),
+        ))),
+    ] {
+        let result = PublicAgentInvocationResult::ExternalTool(ExternalToolResultParameters {
+            result: PublicExternalToolResult::Failure(error.clone()),
+        });
+        let oplog::AgentInvocationResult::ExternalTool(result) = result.try_into().unwrap() else {
+            panic!("expected an external tool result");
+        };
+        match (error, result.result) {
+            (SerializableToolRpcError::Cancelled, Err(wire::RpcError::Cancelled(details))) => {
+                assert_eq!(details, "tool invocation was cancelled");
+            }
+            (
+                SerializableToolRpcError::NotFound(expected),
+                Err(wire::RpcError::NotFound(details)),
+            ) => {
+                assert_eq!(details, expected);
+            }
+            (
+                SerializableToolRpcError::RemoteToolError(_),
+                Err(wire::RpcError::RemoteToolError(wire::ToolError::CustomError(error))),
+            ) => {
+                assert_eq!(error.name, "lookup-failed");
+                assert_eq!(decode_typed(&error.payload).unwrap(), payload);
+            }
+            other => panic!("the public projection changed the error category: {other:?}"),
+        }
+    }
+}
+
 /// The raw WIT forms of the records of a control's effect carry their requester as the oplog's
 /// bytes, and the public WIT forms carry the public caller. Bytes that do not decode as a caller
 /// are refused. An internal effect keeps no requester through either form.

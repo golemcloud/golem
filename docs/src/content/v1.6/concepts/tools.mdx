@@ -22,7 +22,7 @@ If the actor allows it, the tool works directly on the **actor's own filesystem*
 
 A tool call runs to completion and leaves nothing running: no process survives between calls, so a tool cannot keep a server running in the background. State that must last goes into files. The `bash` tool, for example, keeps only the working directory between calls. To make something an actor built available to users, serve it as an [app](/v1.6/concepts/artifacts) with files from the actor's filesystem, backed by endpoints on the actor.
 
-Tool calls are part of the actor's durable execution. Every tool call executes exactly once: if a server fails in the middle of `npm install`, the actor recovers and the same tool call completes, without starting a second install. The tool records its external interactions, such as the packages it downloads, in the calling actor's oplog. During recovery, Golem runs the tool's code again against those recorded results, which rebuilds the files the tool wrote without downloading anything twice, and then the call continues where it stopped. A request that was still in flight when the server failed follows the same rules as any other [outgoing HTTP request](/v1.6/concepts/durable-execution#execution-guarantees).
+Tool calls are part of the actor's durable execution. For example, if a server fails during `npm install`, Golem recovers the same logical call. It replays the tool’s code using recorded results, reconstructs the files it wrote and continues from the interruption. Completed downloads with recorded results do not need another request. A request that was still in flight when the server failed follows the same rules as any other [outgoing HTTP request](/v1.6/concepts/durable-execution#execution-guarantees).
 
 ## Built-in tools
 
@@ -203,7 +203,7 @@ An application declares the tools it uses, and an actor can only call tools that
 # golem.yaml (excerpt)
 tools:
   bash: # the built-in bash tool, provisioned in every Golem installation
-    release: { account: builtin-tool-owner@golem.cloud, name: bash, version: "0.2.1" }
+    release: { account: builtin-tool-owner@golem.cloud, name: bash, version: "0.3.3" }
 agents:
   ReportAgent:
     tools:

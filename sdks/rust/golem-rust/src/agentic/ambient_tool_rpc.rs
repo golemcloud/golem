@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use crate::golem_agentic::golem::tool::host::ToolRpc;
+use std::rc::Rc;
 
 pub use AmbientToolRpc as AmbientFunctionRpc;
 
@@ -21,13 +22,13 @@ pub use AmbientToolRpc as AmbientFunctionRpc;
 /// Keeping the raw WIT resource behind this type prevents generated code from
 /// depending on the bindings of a particular exported guest world.
 pub struct AmbientToolRpc {
-    pub(crate) inner: ToolRpc,
+    pub(crate) inner: Rc<ToolRpc>,
 }
 
 impl AmbientToolRpc {
     pub fn new(tool_name: &str) -> Self {
         Self {
-            inner: ToolRpc::new(tool_name),
+            inner: Rc::new(ToolRpc::new(tool_name)),
         }
     }
 }

@@ -1108,7 +1108,7 @@ object ToolMiddlewareGuestSpec extends ZIOSpecDefault {
       test("monomorphic typed projection drains output bytes preceding a custom error") {
         registered
         val customError = js.Dynamic.literal(
-          "tag" -> "tool-error",
+          "tag" -> "remote-tool-error",
           "val" -> ToolWireInterop.toolErrorToJs(
             WitToolError.CustomError(WitCustomToolError("failure", typed("typed failure")))
           )

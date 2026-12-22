@@ -13,7 +13,9 @@ export const hero = {
   title: site.title,
   label: "Golem application cloud",
   headline: ["A cloud for", "every app,", "whoever wrote it."],
-  intro: site.description,
+  description: site.description,
+  intro:
+    "Run apps for a million people or just twelve this Saturday. Even if AI wrote every line, Golem enforces the permissions you set and resumes work after a crash.",
   primary: "Start building",
   secondary: "Try the demo",
   alt: "The Golem mascot holds a floating orange cube above the mountains.",
@@ -24,7 +26,7 @@ export const demo = {
   title: "Your AI built a spending tracker.",
   finish: "You set the rules.",
   intro:
-    "Let your coding agent deploy to one test environment. Choose which files the tracker can read and which sites it can reach.",
+    "Your household budgets in dollars and travels in Europe. You want October’s spending in euros and the balance on a $1,500 budget. Who gets to see your statement?",
   name: "Spending tracker",
   month: "October",
   total: "Total spending",
@@ -34,13 +36,21 @@ export const demo = {
     ["Home", 280],
     ["Other", 150],
   ] as const,
+  wake: {
+    label: "Back online",
+    lines: [
+      ["Statements", "Aug · Sep · Oct"],
+      ["Active compute", "Running"],
+    ],
+    copy: "Opening the tracker wakes the same actor. August, September and October are all here, with no server for you to restart.",
+  },
   cap: "Monthly budget",
   remaining: "left",
   exceeded: "over budget",
   states: [
     {
       title: "Block an upload",
-      copy: "The tracker tries to upload your statement to another site. Golem blocks the request. The rule lives outside the app, beyond the reach of its code.",
+      copy: "You let your AI deploy to a test environment. The tracker tries to upload your statement. Golem blocks it. The rule lives outside the app, where its code can’t change it.",
       label: "Golem policy",
       lines: [
         ["Read sample.csv", "Allowed"],
@@ -49,19 +59,22 @@ export const demo = {
     },
     {
       title: "Interrupt the report",
-      copy: "The tracker fetches a rate from the one provider you allow. The server crashes. Golem resumes the report with the rate it recorded.",
-      label: "Recovery",
-      lines: [
-        ["Recorded before crash", "$1.08 per euro"],
-        ["Reused on restart", "$1.08 per euro"],
-      ],
+      copy: "Now allow just the rate provider. The server crashes and the rate changes. Golem finishes the report with the rate it recorded before the crash.",
+      link: {
+        text: "Could a checkout charge twice?",
+        href: `${learn}/concepts/durable-execution#execution-guarantees`,
+      },
+      label: "Dollars per euro",
+      rates: { recorded: 1.08, live: 1.24 },
+      lines: [],
     },
     {
       title: "Leave it for a month",
-      copy: "Between visits, Golem releases the tracker’s CPU and memory. Your transactions stay in storage, ready for your return.",
-      label: "Scaled to zero",
+      canWake: true,
+      copy: "The tracker can recover after losing its server. That’s why Golem can release its CPU and memory between visits. Your statements stay in storage.",
+      label: "Suspended",
       lines: [
-        ["Transactions", "Retained"],
+        ["Statements", "3 saved"],
         ["Active compute", "0 CPU · 0 RAM"],
       ],
     },
@@ -78,38 +91,44 @@ export const model = {
   label: "The programming model",
   title: "A whole app from two building blocks.",
   intro:
-    "When the tracker imports a statement, a function sends the month to the household actor. The actor reads that month’s transactions from a file and remembers them without a separate database.",
+    "Two guests share one ticket to Saturday’s workshop. One arrives at nine. The other comes after lunch.",
   blocks: [
     {
-      title: "Actors remember.",
-      copy: "Give each household, shopping cart or conversation its own actor. It keeps its memory and files between calls. For richer queries, run SQLite inside the actor.",
-      visual: ["Import", "Summary", "Report"],
-      caption: "One actor · one history",
+      title: "Functions start fresh.",
+      copy: "Each scan runs a function. It asks the ticket actor to admit a guest, returns the answer and exits.",
+      link: "See how permissions work",
+      href: `${learn}/concepts/permissions`,
     },
     {
-      title: "Functions start fresh.",
-      copy: "Use a function to handle an HTTP request, validate a file or run a command. Each call starts with fresh memory. Restrict what each function can access.",
-      visual: ["August", "September", "October"],
-      caption: "One function · three imports",
+      title: "Actors remember.",
+      copy: "One actor keeps count for each ticket. Golem can unload it and restore the count from stored history on the next scan.",
+      link: "Explore durable execution",
+      href: `${learn}/concepts/durable-execution`,
     },
   ],
-  links: [
-    ["Explore durable execution", `${learn}/concepts/durable-execution`],
-    ["See how permissions work", `${learn}/concepts/permissions`],
+  moments: [
+    { time: "9 am", action: "First scan", result: "1 of 2 admitted", detail: "Function ends" },
+    {
+      time: "Noon",
+      action: "Actor unloaded",
+      result: "1 of 2 admitted",
+      detail: "0 CPU · 0 RAM",
+      idle: true,
+    },
+    { time: "1 pm", action: "Second scan", result: "2 of 2 admitted", detail: "Function ends" },
   ],
+  payoff: "When the desk goes quiet, the whole app can scale to zero compute.",
+  work: "This app needs no separate database or recovery code. On Golem Cloud, neither you nor your coding agent has servers to manage.",
+  next: "What happens on a third scan?",
+  href: "/use-cases/#disposable",
 };
 
 export const uses = {
   label: "What you can build",
-  title: "One app per business. Or one per person.",
-  intro:
-    "When idle apps give up their compute, even software that one person opens once a month is worth keeping.",
+  title: "One app for a million people. Or one per person.",
+  intro: "At five minutes of setup per app, a million apps would take over 80,000 hours.",
+  personal: `${learn}/workloads#personal-apps`,
   items: [
-    [
-      "Disposable apps",
-      "Put a check-in desk online for one afternoon’s workshop. Take it down after the event or bring it back next year.",
-      "/use-cases/#disposable",
-    ],
     [
       "Distributed services",
       "Give each device an actor that remembers readings across disconnects.",
@@ -128,12 +147,46 @@ export const uses = {
   ],
 };
 
+export const operations = {
+  label: "Deployment and operations",
+  title: "Your app can outlive",
+  emphasis: "the chat that built it.",
+  intro: "Preview changes, then",
+  deploy: "build and deploy in one command",
+  href: `${learn}/how-to-guides/common/golem-deploy`,
+  access: "You can limit your coding agent to a",
+  target: "test environment",
+  accessHref: `${learn}/cli/permissions#scope-a-builder-to-one-environment`,
+  guides: [
+    {
+      title: "Update safely",
+      copy: "Extend the cancellation window for new bookings. By default, existing bookings stay on the version they started with.",
+      href: `${learn}/develop/updating`,
+      icon: "calendar",
+    },
+    {
+      title: "Trace a failure",
+      copy: "Missing a confirmation email? A new agent with access can check for the mail service’s reply in the same history Golem uses for recovery.",
+      href: `${learn}/debug`,
+      icon: "search",
+    },
+    {
+      title: "Roll back",
+      copy: "Restore a previous release for new bookings without rebuilding the app or rewinding your data.",
+      href: `${learn}/how-to-guides/common/golem-rollback`,
+      icon: "rollback",
+    },
+  ],
+};
+
 export const start = {
   label: "Get started",
   title: "What will you run?",
   copy: "Run Golem locally with one binary. Host it yourself or let us run your app.",
-  promptLabel: "Build the tracker with AI",
-  prompt: `Build a TypeScript spending tracker using the tutorial at ${urls.tracker}. Use a function to handle browser requests and a durable actor for the demo household. Give the actor read-only access to the sample CSV and block outbound HTTP. Import all three months and show October’s $1,240 total. Verify that Golem blocks a test upload. Add a $1,500 budget without losing any transactions. Use only sample data and deploy only locally.`,
+  promptLabel: "Build a sample spending tracker with AI",
+  promptHint:
+    "Paste this into your coding agent to build the tracker on your computer with sample data.",
+  prompt: `Follow ${urls.tracker} to build the TypeScript tracker locally with sample data only. Block outbound HTTP and give the household actor read-only access to the CSV. Import three months, confirm October’s $1,240 total and test the blocked upload. Add a $1,500 budget and verify $260 remains with all three months intact. For the optional recovery exercise, allow only the local rate provider, recheck the blocked upload and verify the interrupted report returns €1,148.15.`,
   quick: "Run the recovery tutorial",
   copyButton: "Copy prompt",
   copied: "Copied!",

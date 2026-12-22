@@ -6,7 +6,7 @@
 // Awaited methods use `@agents.encode_invocation_input_async` and decode results
 // via `@agents.decode_output`, allowing native streams at any nesting depth.
 // Synchronous setup, trigger, and scheduling methods use
-// `@agents.encode_invocation_input` and keep the SDK's `@common.AgentError`
+// `@agents.encode_invocation_input` and keep the SDK's `@types.AgentError`
 // contract.
 //
 // Built as a MoonBit-source string and parsed back via `parse_generated_impls`
@@ -337,7 +337,7 @@ fn emit_client(
       "/// Connects to the existing agent with the given ID. Never creates an agent: an\n/// unknown ID, or the ID of an agent of another type, raises `RpcError::NotFound`.\n",
     )
     buf.write_string(
-      "pub fn \{client}::get_by_id(agent_id : @schema.AgentId) -> \{client} raise @agentHost.RpcError {\n",
+      "pub fn \{client}::get_by_id(agent_id : @schema.AgentId) -> \{client} raise @types.RpcError {\n",
     )
     buf.write_string(
       "  let client = @rpc.AgentClient::get_by_id(\"\{type_name}\", agent_id)\n",
@@ -579,7 +579,7 @@ fn emit_client_method(
         },
       )
       buf.write_string(
-        "    None => raise @common.AgentError::InvalidType(\"\{ctx}: expected a return value, got none\")\n",
+        "    None => raise @types.AgentError::InvalidType(\"\{ctx}: expected a return value, got none\")\n",
       )
       buf.write_string("  }\n")
     }
@@ -592,7 +592,7 @@ fn emit_client_method(
   let decode = match meth.return_type {
     None => "output => @agents.discard_optional_wire_value(output)"
     Some(_) =>
-      "output => match output {\n    Some(tree) => @agents.decode_wire_output(tree, \"\{ctx}\")\n    None => raise @common.AgentError::InvalidType(\"\{ctx}: expected a return value, got none\")\n  }"
+      "output => match output {\n    Some(tree) => @agents.decode_wire_output(tree, \"\{ctx}\")\n    None => raise @types.AgentError::InvalidType(\"\{ctx}: expected a return value, got none\")\n  }"
   }
   let method_name_lit = escape_string_lit(meth.name)
   // trigger

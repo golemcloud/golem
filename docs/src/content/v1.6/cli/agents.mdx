@@ -121,12 +121,9 @@ An unloaded actor retains state in storage. The `actor delete` command discards 
 golem actor delete 'CounterAgent("my-counter")'
 ```
 
-This command deletes actor state.
-
-Please note that a next invocation to the same actor will recreate it with fresh state:
+Confirm the deletion with `golem actor get 'CounterAgent("my-counter")'`. Invoking that ID creates a new counter with fresh state.
 
 ```shell
-golem actor delete 'CounterAgent("my-counter")'
 golem actor invoke 'CounterAgent("my-counter")' value
 ```
 

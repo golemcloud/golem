@@ -3047,7 +3047,7 @@ pub mod invocation {
 
     #[derive(Debug, Args)]
     pub struct InvocationSelector {
-        /// Invocation ID, `<agent ID>.<UUID>` or `<tool name>.<UUID>`.
+        /// Invocation ID, `<agent ID>.<UUID>` or `tool:<tool name>.<UUID>`.
         /// It is resolved in the current environment; select another one with
         /// `--environment`. Mutually exclusive with `--actor` and `--idempotency-key`.
         #[arg(

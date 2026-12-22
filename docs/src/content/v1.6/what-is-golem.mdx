@@ -4,6 +4,8 @@ import { ExecutionPath } from "@/components/execution-path"
 
 Golem is an application cloud. You write methods and functions in a supported language, compile them into WebAssembly components and deploy them together. Golem runs your code in isolation, keeps durable state and checks access to resources. One binary includes the [Golem CLI and local server](/v1.6/quickstart#before-you-start). You build your app with the toolchain for your language.
 
+A **function** handles a request and exits. An **actor** keeps state and can resume a method after a crash. In a [workshop app](/v1.6/workloads#temporary-apps), the function handles a scan. The actor remembers how many guests used that ticket, even if the server disappeared between visits. Many small apps can use actor memory and files as their only application storage.
+
 ## A request, end to end
 
 The [spending tracker](/v1.6/spending-tracker) is a browser app for one demo household. It comes with a CSV file containing three months of sample transactions. When you choose October, the browser sends the month name to the app.
@@ -35,7 +37,7 @@ An idle actor can [scale to zero](/v1.6/concepts/agent-lifecycle). The runtime u
 
 ## What you deploy
 
-The **application** is the unit you ship. Its [manifest](/v1.6/app-manifest) describes components, how they connect, permissions and HTTP deployments. An **environment** selects a server and configuration. A **deployment** records a revision of the app in that environment. Updating an existing actor is a [separate choice](/v1.6/usage).
+The **application** is the unit you ship. Its [manifest](/v1.6/app-manifest) describes components, how they connect, permissions and HTTP deployments. An **environment** selects a server and configuration. A **deployment** records a revision of the app in that environment. New actors start on the deployed code. Updating an existing actor is a [separate choice](/v1.6/usage).
 
 You can also build a [harness](/v1.6/concepts/harnesses) that runs a model loop inside an actor. A coding agent that builds and deploys your app is a separate client. Control what that client can deploy, what deployed code can access and which signed-in users can read each household.
 
