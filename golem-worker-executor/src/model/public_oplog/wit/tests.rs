@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use super::oplog;
+use crate::durable_host::runtime_image::resources::PushResource;
 use std::collections::BTreeMap;
 
 use golem_common::base_model::oplog::{
@@ -1276,7 +1277,10 @@ fn attachment_observation_rejection_drops_owned_secret() {
     let mut dropper = TableCapabilityDropper {
         table: ResourceTable::new(),
     };
-    let secret = dropper.table.push(SecretHandleRep::new(())).unwrap();
+    let secret = dropper
+        .table
+        .push_resource(SecretHandleRep::new(()))
+        .unwrap();
     let probe = Resource::<SecretHandleRep>::new_borrow(secret.rep());
     let entry = oplog::OplogEntry::ToolAttachmentRead(oplog::RawToolAttachmentReadParameters {
         timestamp: super::timestamp_to_instant(Timestamp::from(1_000)),
@@ -1304,10 +1308,16 @@ fn attachment_rejection_still_drains_transition_and_later_entries() {
     };
     let card = dropper
         .table
-        .push(PermissionCardHandleRep::new(()))
+        .push_resource(PermissionCardHandleRep::new(()))
         .unwrap();
-    let quota = dropper.table.push(QuotaTokenHandleRep::new(())).unwrap();
-    let secret = dropper.table.push(SecretHandleRep::new(())).unwrap();
+    let quota = dropper
+        .table
+        .push_resource(QuotaTokenHandleRep::new(()))
+        .unwrap();
+    let secret = dropper
+        .table
+        .push_resource(SecretHandleRep::new(()))
+        .unwrap();
     let card_probe = Resource::<PermissionCardHandleRep>::new_borrow(card.rep());
     let quota_probe = Resource::<QuotaTokenHandleRep>::new_borrow(quota.rep());
     let secret_probe = Resource::<SecretHandleRep>::new_borrow(secret.rep());
@@ -1346,7 +1356,7 @@ fn attachment_transition_rejection_drops_owned_stream() {
     };
     let stream = dropper
         .table
-        .push(SchemaValueStreamHandleRep::new(
+        .push_resource(SchemaValueStreamHandleRep::new(
             SchemaValueStream::from_host_endpoint(()),
         ))
         .unwrap();
@@ -1430,12 +1440,18 @@ fn failed_update_divergence_requests_drop_their_owned_handles() {
     let mut dropper = TableCapabilityDropper {
         table: wasmtime::component::ResourceTable::new(),
     };
-    let quota = dropper.table.push(QuotaTokenHandleRep::new(())).unwrap();
-    let secret = dropper.table.push(SecretHandleRep::new(())).unwrap();
+    let quota = dropper
+        .table
+        .push_resource(QuotaTokenHandleRep::new(()))
+        .unwrap();
+    let secret = dropper
+        .table
+        .push_resource(SecretHandleRep::new(()))
+        .unwrap();
     let stream = |dropper: &mut TableCapabilityDropper| {
         dropper
             .table
-            .push(SchemaValueStreamHandleRep::new(
+            .push_resource(SchemaValueStreamHandleRep::new(
                 SchemaValueStream::from_host_endpoint(()),
             ))
             .unwrap()
@@ -1553,11 +1569,14 @@ fn create_agent_config_rejection_drops_owned_stream_and_handles() {
     };
     let stream = dropper
         .table
-        .push(SchemaValueStreamHandleRep::new(
+        .push_resource(SchemaValueStreamHandleRep::new(
             SchemaValueStream::from_host_endpoint(()),
         ))
         .unwrap();
-    let secret = dropper.table.push(SecretHandleRep::new(())).unwrap();
+    let secret = dropper
+        .table
+        .push_resource(SecretHandleRep::new(()))
+        .unwrap();
     let stream_probe = Resource::<SchemaValueStreamHandleRep>::new_borrow(stream.rep());
     let secret_probe = Resource::<SecretHandleRep>::new_borrow(secret.rep());
 
@@ -1626,7 +1645,7 @@ fn create_agent_config_rejection_drops_owned_stream_and_handles() {
 
     let only_stream = dropper
         .table
-        .push(SchemaValueStreamHandleRep::new(
+        .push_resource(SchemaValueStreamHandleRep::new(
             SchemaValueStream::from_host_endpoint(()),
         ))
         .unwrap();

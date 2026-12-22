@@ -28,6 +28,7 @@ use crate::durable_host::concurrent::{
     access_invocation_id,
 };
 use crate::durable_host::golem::v1x::retained_access;
+use crate::durable_host::runtime_image::resources::PushResource;
 use crate::services::card::CardService;
 use golem_common::model::oplog::OplogIndex;
 use golem_common::model::{AgentId, RetryProperties};
@@ -807,7 +808,7 @@ impl<Ctx: WorkerCtx> PermissionCardResolver for DurableWorkerCtx<Ctx> {
     ) -> Result<Resource<PermissionCardHandleRep>, Self::Error> {
         let entry = persistent_entry_from_snapshot(self, snapshot)?;
         self.table()
-            .push(PermissionCardHandleRep::new(entry))
+            .push_resource(PermissionCardHandleRep::new(entry))
             .map_err(|e| {
                 WorkerExecutorError::runtime(format!(
                     "failed to create permission-card handle: {e}"

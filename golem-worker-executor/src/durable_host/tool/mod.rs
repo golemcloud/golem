@@ -111,6 +111,7 @@ pub(crate) mod durability;
 pub(crate) mod input;
 mod mcp;
 pub(crate) mod operation;
+pub(crate) mod recipe;
 mod streams;
 
 pub use attachment::{

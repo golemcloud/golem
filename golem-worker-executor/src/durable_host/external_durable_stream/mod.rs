@@ -22,6 +22,7 @@ use crate::durable_host::concurrent::{
     authorize_live_permissions_at_serialized_access_with,
 };
 use crate::durable_host::golem::v1x::retained_access;
+use crate::durable_host::runtime_image::resources::PushResource;
 use crate::durable_host::secrets::types::SecretEntry;
 use crate::durable_host::secrets::{
     canonical_config_key, resolver, secret_entry, validate_secret_value,
@@ -56,6 +57,8 @@ use golem_service_base::error::worker_executor::WorkerExecutorError;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use wasmtime::component::{Accessor, HasSelf, Resource};
+
+pub(crate) mod recipe;
 
 #[cfg(test)]
 mod tests;
@@ -292,7 +295,9 @@ impl<Ctx: WorkerCtx> wit::HostDurableStreamWriter for DurableWorkerCtx<Ctx> {
 type OpenRequest<Entry> = <<Entry as StreamDescriptor>::Pair as HostPayloadPair>::Req;
 
 /// The descriptor that opening a reader or a writer records and creates.
-trait StreamDescriptor: Sized + Send + 'static {
+trait StreamDescriptor:
+    Sized + Send + 'static + crate::durable_host::runtime_image::resources::HostResource
+{
     type Options: PartialEq + Clone + Send + Sync + 'static;
     type Pair: HostPayloadPair<Resp = HostResponseDurableStreamResource> + Sync;
     /// What a replayed `open` reports when its inputs differ from the recorded ones.
@@ -419,7 +424,7 @@ where
     if recovery_load {
         let entry = Entry::deferred(options, auth)?;
         return with_import_access(accessor, |mut access| {
-            Ok(access.get().table().push(entry)?)
+            Ok(access.get().table().push_resource(entry)?)
         });
     }
     let invocation_id = access_invocation_id(accessor, accessor.getter())?;
@@ -514,7 +519,7 @@ where
             accessor,
             || {
                 with_import_access(accessor, |mut access| {
-                    Ok(access.get().table().push(entry)?)
+                    Ok(access.get().table().push_resource(entry)?)
                 })
             },
             Box::new(|_| {}),

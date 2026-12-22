@@ -21,4 +21,5 @@ pub mod memory;
 pub mod pagemap;
 pub mod recipes;
 pub(crate) mod recovery;
+pub mod resources;
 pub mod state;

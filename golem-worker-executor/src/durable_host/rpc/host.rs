@@ -31,6 +31,7 @@ use crate::durable_host::golem::agent::{
     lookup_agent_type_access, schema_value_tree_to_typed_constructor_parameters,
 };
 use crate::durable_host::golem::v1x::resolve_agent_owner;
+use crate::durable_host::runtime_image::resources::PushResource;
 use crate::preview2::golem::agent::host::HostWasmRpc;
 use crate::preview2::golem::agent::host::RpcError;
 use crate::preview2::golem::core::types::AgentError as WitAgentError;
@@ -119,7 +120,7 @@ impl PreparedRpcBinding {
                 accessor,
                 || {
                     with_import_access(accessor, |mut access| {
-                        let resource = access.get().table().push(WasmRpcEntry {
+                        let resource = access.get().table().push_resource(WasmRpcEntry {
                             payload: Box::new(payload),
                         })?;
                         *rep.lock().unwrap() = Some(resource.rep());

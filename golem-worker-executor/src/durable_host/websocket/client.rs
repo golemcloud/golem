@@ -19,6 +19,7 @@ use crate::durable_host::concurrent::{
     AccessClaimOptions, DeferredCallReplayOutcome, DurableCallSession, LeaveIncompleteOnDrop,
     NotCancellable, access_invocation_id, authorize_live_permissions_at_serialized_access,
 };
+use crate::durable_host::runtime_image::resources::PushResource;
 use crate::durable_host::{DurabilityHost, DurableWorkerCtx};
 use crate::preview2::golem::websocket::client::{
     CloseInfo, Error, Host, HostWebsocketConnection, HostWebsocketConnectionWithStore, Message,
@@ -52,7 +53,7 @@ use wasmtime_wasi::IoView;
 
 type WsStream = tokio_tungstenite::WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 
-struct LiveWebSocketConnection {
+pub(super) struct LiveWebSocketConnection {
     writer: Mutex<SplitSink<WsStream, tungstenite::Message>>,
     reader: Mutex<SplitStream<WsStream>>,
     /// Held for the lifetime of the connection to limit concurrent WebSocket
@@ -95,22 +96,24 @@ impl TerminalWebSocketError {
 
 /// A call retains this owner before yielding, independently of the guest's table slot.
 #[derive(Clone)]
-pub struct WebSocketConnectionEntry(Arc<WebSocketConnection>);
+pub struct WebSocketConnectionEntry(pub(super) Arc<WebSocketConnection>);
 
-struct WebSocketConnection {
-    state: std::sync::Mutex<WebSocketConnectionState>,
-    request: std::sync::Mutex<ConnectRequest>,
+pub(super) struct WebSocketConnection {
+    pub(super) state: std::sync::Mutex<WebSocketConnectionState>,
+    pub(super) request: std::sync::Mutex<ConnectRequest>,
 }
 
 /// The connect request of a connection. A repaired connect holds the substitution metadata that
 /// its `Start` recorded. A replayed connect does not read its `Start` request; it keeps the
 /// `Start` index and loads the metadata only when it reconnects.
-struct ConnectRequest {
-    request: HostRequestWebsocketConnect,
-    recorded_start: Option<OplogIndex>,
+pub(super) struct ConnectRequest {
+    pub(super) request: HostRequestWebsocketConnect,
+    pub(super) recorded_start: Option<OplogIndex>,
+    /// The `Start` of the connect, which a runtime image records for the replayed connect.
+    pub(super) connect_start: OplogIndex,
 }
 
-enum WebSocketConnectionState {
+pub(super) enum WebSocketConnectionState {
     Live(Arc<LiveWebSocketConnection>),
     /// Placeholder for a connection whose live socket did not survive
     /// reconstruction; the `Mutex` is the per-handle reconnect coordination
@@ -122,7 +125,7 @@ enum WebSocketConnectionState {
 }
 
 impl WebSocketConnectionEntry {
-    fn new(state: WebSocketConnectionState, request: ConnectRequest) -> Self {
+    pub(super) fn new(state: WebSocketConnectionState, request: ConnectRequest) -> Self {
         Self(Arc::new(WebSocketConnection {
             state: std::sync::Mutex::new(state),
             request: std::sync::Mutex::new(request),
@@ -238,6 +241,7 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostWebsocketConnectionWithStore<U>
                                 let request = ConnectRequest {
                                     request,
                                     recorded_start: Some(start_index),
+                                    connect_start: start_index,
                                 };
                                 return Ok((result, request, delivery));
                             }
@@ -300,10 +304,12 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostWebsocketConnectionWithStore<U>
                     let response = HostResponseWebsocketConnectResponse {
                         result: result.as_ref().map(|_| ()).map_err(error_to_serializable),
                     };
+                    let connect_start = call.start_index();
                     let (_, delivery) = call.complete_access_deferred(accessor, accessor.getter(), response).await?;
                     let request = ConnectRequest {
                         request,
                         recorded_start: None,
+                        connect_start,
                     };
                     Ok((result, request, delivery))
                 }.await;
@@ -328,7 +334,7 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostWebsocketConnectionWithStore<U>
                         let resource = ctx
                             .as_wasi_view()
                             .table()
-                            .push(WebSocketConnectionEntry::new(entry, request))?;
+                            .push_resource(WebSocketConnectionEntry::new(entry, request))?;
                         Ok(Ok(resource))
                     }),
                 },

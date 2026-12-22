@@ -29,6 +29,7 @@ use crate::durable_host::concurrent::Cancellable;
 use crate::durable_host::concurrent::DurableCallSession;
 use crate::durable_host::concurrent::finish_span_in_memory;
 use crate::durable_host::golem::agent::schema_value_tree_to_typed_constructor_parameters;
+use crate::durable_host::runtime_image::resources::PushResource;
 use crate::preview2::golem::agent::host::{
     CreateOptions, Created, HostWasmRpcWithStore, InvocationResultWithMetadata, RpcError,
 };
@@ -273,7 +274,7 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostWasmRpcWithStore<U> for HasSelf<Dura
             .await?;
         let client = accessor.with(|mut access| {
             let ctx = access.get();
-            ctx.table().push(WasmRpcEntry {
+            ctx.table().push_resource(WasmRpcEntry {
                 payload: Box::new(remote.client_payload(
                     OwnedAgentId::new(target_environment_id, &creation.agent_id),
                     span.span_id().clone(),
@@ -396,7 +397,7 @@ async fn replayed_creation<U: Send + 'static, Ctx: WorkerCtx>(
     };
     let remote = remote_agent_type(accessor, reference).await?;
     let client = accessor.with(|mut access| {
-        access.get().table().push(WasmRpcEntry {
+        access.get().table().push_resource(WasmRpcEntry {
             payload: Box::new(remote.client_payload(
                 OwnedAgentId::new(response.target_environment_id, &agent_id),
                 span_id.clone(),

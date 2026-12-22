@@ -7,6 +7,8 @@ large-error-threshold = 1024
 # only after a workload touches it, so only a static rule proves that no metric bypasses the
 # catalog.
 disallowed-methods = [
+    { path = "wasmtime::component::ResourceTable::push", reason = "push a host resource with PushResource::push_resource, which requires a recipe" },
+    { path = "wasmtime::component::ResourceTable::push_child", reason = "push a host resource with PushResource::push_child_resource, which requires a recipe" },
     { path = "prometheus::Registry::register", reason = "register through golem_service_support::metrics::catalog" },
     { path = "prometheus::register", reason = "register through golem_service_support::metrics::catalog" },
 ]

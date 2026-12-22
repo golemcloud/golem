@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::durable_host::runtime_image::resources::PushResource;
 use std::future::Future;
 use std::time::Duration;
 use std::time::SystemTime;
@@ -1035,7 +1036,7 @@ pub(crate) async fn recreate_file_input_stream<Ctx: WorkerCtx>(
     let resource: wasmtime_wasi::p2::DynInputStream = Box::new(FileStreamResource);
     let resource = ctx
         .table()
-        .push(resource)
+        .push_resource(resource)
         .map_err(|error| error.to_string())?;
     ctx.register_filesystem_input_stream(
         resource.rep(),
@@ -1058,7 +1059,7 @@ pub(crate) async fn recreate_file_output_stream<Ctx: WorkerCtx>(
     let resource: wasmtime_wasi::p2::DynOutputStream = Box::new(FileStreamResource);
     let resource = ctx
         .table()
-        .push(resource)
+        .push_resource(resource)
         .map_err(|error| error.to_string())?;
     ctx.register_filesystem_output_stream(
         resource.rep(),
@@ -1206,7 +1207,7 @@ impl<Ctx: WorkerCtx> HostDescriptor for DurableWorkerCtx<Ctx> {
             return Err(ErrorCode::NotPermitted.into());
         }
         let resource: wasmtime_wasi::p2::DynInputStream = Box::new(FileStreamResource);
-        let resource = self.table().push(resource)?;
+        let resource = self.table().push_resource(resource)?;
         self.register_filesystem_input_stream(
             resource.rep(),
             FileInputStream {
@@ -1236,7 +1237,7 @@ impl<Ctx: WorkerCtx> HostDescriptor for DurableWorkerCtx<Ctx> {
             return Err(ErrorCode::NotPermitted.into());
         }
         let resource: wasmtime_wasi::p2::DynOutputStream = Box::new(FileStreamResource);
-        let resource = self.table().push(resource)?;
+        let resource = self.table().push_resource(resource)?;
         self.register_filesystem_output_stream(
             resource.rep(),
             FileOutputStream {
@@ -1265,7 +1266,7 @@ impl<Ctx: WorkerCtx> HostDescriptor for DurableWorkerCtx<Ctx> {
             return Err(ErrorCode::NotPermitted.into());
         }
         let resource: wasmtime_wasi::p2::DynOutputStream = Box::new(FileStreamResource);
-        let resource = self.table().push(resource)?;
+        let resource = self.table().push_resource(resource)?;
         self.register_filesystem_output_stream(
             resource.rep(),
             FileOutputStream {
@@ -1464,7 +1465,7 @@ impl<Ctx: WorkerCtx> HostDescriptor for DurableWorkerCtx<Ctx> {
 
         Ok(self
             .table()
-            .push(ReaddirIterator::new(entries.into_iter().map(Ok)))?)
+            .push_resource(ReaddirIterator::new(entries.into_iter().map(Ok)))?)
     }
 
     async fn sync(&mut self, self_: Resource<Descriptor>) -> Result<(), FsError> {

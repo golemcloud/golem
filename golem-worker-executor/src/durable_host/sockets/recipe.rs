@@ -27,6 +27,7 @@ use crate::durable_host::runtime_image::codec::Decline;
 use crate::durable_host::runtime_image::recipes::{
     Recipe, Recorded, Stateless, declined, decode, delete, parent,
 };
+use crate::durable_host::runtime_image::resources::PushResource;
 use crate::durable_host::sockets::udp::{
     DurableIncomingDatagramStream, DurableOutgoingDatagramStream,
 };
@@ -388,7 +389,7 @@ impl<Ctx: WorkerCtx> Recipe<Ctx> for IncomingDatagramStreamRecipe {
             }
             let socket = parent(depends)?;
             ctx.table()
-                .push_child(
+                .push_child_resource(
                     DurableIncomingDatagramStream {
                         socket,
                         native: None,
@@ -450,7 +451,7 @@ impl<Ctx: WorkerCtx> Recipe<Ctx> for OutgoingDatagramStreamRecipe {
             let record = decode::<DatagramStreamRecord>(payload)?;
             let socket = parent(depends)?;
             ctx.table()
-                .push_child(
+                .push_child_resource(
                     DurableOutgoingDatagramStream {
                         socket,
                         native: None,
@@ -526,7 +527,7 @@ impl<Ctx: WorkerCtx> Recipe<Ctx> for ResolveAddressStreamRecipe {
                 .map(Into::into)
                 .collect();
             ctx.table()
-                .push(ResolveAddressStream::from_addresses(addresses))
+                .push_resource(ResolveAddressStream::from_addresses(addresses))
                 .map(|stream| stream.rep())
                 .map_err(|error| error.to_string())
         })
@@ -535,4 +536,13 @@ impl<Ctx: WorkerCtx> Recipe<Ctx> for ResolveAddressStreamRecipe {
     fn discard(&self, ctx: &mut DurableWorkerCtx<Ctx>, rep: u32) -> Result<(), String> {
         delete::<Ctx, ResolveAddressStream>(ctx, rep).map(drop)
     }
+}
+
+crate::durable_host::runtime_image::resources::host_resources! {
+    Network,
+    TcpSocket,
+    UdpSocket,
+    DurableIncomingDatagramStream as IncomingDatagramStream,
+    DurableOutgoingDatagramStream as OutgoingDatagramStream,
+    ResolveAddressStream,
 }
