@@ -1482,9 +1482,14 @@ enum ResultRead {
     /// The download of the result's payload, which the executor keeps outside the oplog entry.
     Payload,
     /// The lookup in the result index, for a result that the agent status no longer holds. The
-    /// lookup fails after the deletion stopped the oplog, so the call falls back to the index
-    /// catch-up and the oplog scan, which a stopped generation refuses before either runs.
+    /// lookup fails after the deletion stopped the oplog, so the call falls back to the oplog
+    /// scan, which the stopped oplog refuses.
     IndexFallback,
+    /// The fallback after a failed lookup in the result index. The deletion is held after it
+    /// closed the status barriers, the lookup fails, and the deletion stops the oplog and removes
+    /// the durable state while the fallback is held at its first read, of the result index or of
+    /// the oplog.
+    FallbackRead,
 }
 
 /// Calls `increment` on `target` the way a kept client does: through the executor's RPC service,
@@ -1591,6 +1596,14 @@ async fn redelivered_kept_call_during_deletion(
                 config.invocation_results.bloom_bits = 1;
                 config.invocation_results.bloom_hashes = 1;
             })),
+            // Without the background status flush, only the call reads the result index while
+            // it is held.
+            ResultRead::FallbackRead => Some(Arc::new(|config: &mut GolemConfig| {
+                config.invocation_results.recent_capacity = 0;
+                config.invocation_results.bloom_bits = 1;
+                config.invocation_results.bloom_hashes = 1;
+                config.agent_status_flush.enabled = false;
+            })),
         },
         ..TestExecutorOverrides::default()
     };
@@ -1657,6 +1670,7 @@ async fn redelivered_kept_call_during_deletion(
     executor
         .invoke_and_await_agent(&component, &target, "count", data_value!())
         .await?;
+    let mut fallback_hold = None;
     let (read_entered, release_read) = match read {
         ResultRead::Entry => executor.gate_next_oplog_read(&target_worker, result_index),
         ResultRead::Payload => {
@@ -1677,6 +1691,49 @@ async fn redelivered_kept_call_during_deletion(
                 let _ = entered_tx.send(());
                 let _ = release_rx.await;
                 lookup.release();
+            });
+            (entered_rx, release_tx)
+        }
+        // The index lookup is held until the deletion is held. The lookup then fails, and the
+        // fallback is held at its first read: the first read of the result index, or the first
+        // read of the oplog.
+        ResultRead::FallbackRead => {
+            let lookup = faults.gate_next(
+                "lookup_invocation_result_index",
+                KeyValueStorageError::Other("injected: index fails".to_string()),
+            );
+            let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+            let (proceed_tx, proceed_rx) = tokio::sync::oneshot::channel::<()>();
+            let (fallback_entered_tx, fallback_entered_rx) = tokio::sync::oneshot::channel();
+            let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+            fallback_hold = Some((proceed_tx, fallback_entered_rx));
+            let faults = faults.clone();
+            let executor = executor.clone();
+            let target_worker = target_worker.clone();
+            tokio::spawn(async move {
+                lookup.entered().await;
+                let _ = entered_tx.send(());
+                let _ = proceed_rx.await;
+                let index_read = faults.gate_next_pass("read_invocation_result_index");
+                let (oplog_read, release_oplog_read) =
+                    executor.gate_next_oplog_read(&target_worker, OplogIndex::INITIAL);
+                lookup.release();
+                // The gate the fallback does not enter is released at once: the deletion reads
+                // the oplog from its first entry too.
+                tokio::select! {
+                    _ = index_read.entered() => {
+                        let _ = release_oplog_read.send(());
+                        let _ = fallback_entered_tx.send(());
+                        let _ = release_rx.await;
+                        index_read.release();
+                    }
+                    _ = oplog_read => {
+                        index_read.release();
+                        let _ = fallback_entered_tx.send(());
+                        let _ = release_rx.await;
+                        let _ = release_oplog_read.send(());
+                    }
+                }
             });
             (entered_rx, release_tx)
         }
@@ -1743,9 +1800,32 @@ async fn redelivered_kept_call_during_deletion(
             held_deletion = Some((deleting, removal));
         }
         DeletionDuringRead::Removed => {
-            tokio::time::timeout(RACE_STEP_TIMEOUT, executor.delete_worker(&target_worker))
-                .await
-                .map_err(|_| anyhow::anyhow!("the deletion did not finish"))??;
+            if let Some((proceed, fallback_entered)) = fallback_hold.take() {
+                // The status barriers are closed, and the oplog is not retired yet.
+                let hook = Arc::new(GateBeforeStage::new(
+                    owned_target.clone(),
+                    WorkerDeletionStage::RuntimeStopped,
+                ));
+                executor.set_worker_deletion_hook(hook.clone());
+                let deleting = tokio::spawn({
+                    let executor = executor.clone();
+                    let target_worker = target_worker.clone();
+                    async move { executor.delete_worker(&target_worker).await }
+                });
+                hook.wait_until_gated().await?;
+                let _ = proceed.send(());
+                tokio::time::timeout(RACE_STEP_TIMEOUT, fallback_entered)
+                    .await
+                    .map_err(|_| anyhow::anyhow!("the fallback did not read"))??;
+                hook.release();
+                tokio::time::timeout(RACE_STEP_TIMEOUT, deleting)
+                    .await
+                    .map_err(|_| anyhow::anyhow!("the deletion did not finish"))???;
+            } else {
+                tokio::time::timeout(RACE_STEP_TIMEOUT, executor.delete_worker(&target_worker))
+                    .await
+                    .map_err(|_| anyhow::anyhow!("the deletion did not finish"))??;
+            }
         }
         DeletionDuringRead::Failed => {
             fail_deletion_at_durable_state(&executor, &faults, &owned_target).await?;
@@ -1808,12 +1888,11 @@ async fn redelivered_kept_call_during_deletion(
 
 // A kept client sends a completed call again, as a caller does that lost the response. The target,
 // loaded again, reads the result from its oplog: the entry, the payload when the result is kept
-// outside the entry, and the fallback to the index catch-up and the oplog scan when the result
-// index fails. A deletion that stops the oplog while that read waits answers the call as it answers
-// a pinned status read: the deletion refusal while the deletion runs, not found once the durable
-// state is removed, also when a new incarnation exists, and an error after a failed deletion. The
-// call does not write the invocation-result index that the deletion removed, and it never runs on
-// a new incarnation.
+// outside the entry, and the fallback after a failed lookup in the result index. A deletion that
+// stops the oplog while that read waits answers the call as it answers a pinned status read: the
+// deletion refusal while the deletion runs, not found once the durable state is removed, also when
+// a new incarnation exists, and an error after a failed deletion. The call does not write the
+// invocation-result index that the deletion removed, and it never runs on a new incarnation.
 // No answer panics on the stopped oplog, which aborts an executor built with panic = "abort".
 #[test]
 #[timeout("5m")]
@@ -1864,6 +1943,11 @@ async fn redelivered_kept_call_reading_its_result_during_a_deletion_does_not_pan
         (
             ResultRead::IndexFallback,
             DeletionDuringRead::Recreated,
+            KeptDelivery::Trigger,
+        ),
+        (
+            ResultRead::FallbackRead,
+            DeletionDuringRead::Removed,
             KeptDelivery::Trigger,
         ),
     ] {

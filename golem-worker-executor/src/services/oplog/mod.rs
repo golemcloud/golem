@@ -687,8 +687,7 @@ pub trait Oplog: Any + Debug + Send + Sync {
     /// it must no longer be returned when a new worker with the same identity opens its oplog.
     fn retire(&self) {}
 
-    /// A barrier only while the cold lifecycle lock is held. Without the lock it is a best-effort
-    /// read that narrows a race and never proves the oplog is still live.
+    /// Consulted only while holding the cold lifecycle lock, never on the append/read path.
     fn is_retired(&self) -> bool {
         false
     }

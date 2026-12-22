@@ -481,51 +481,10 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             }
         }
 
-        // The catch-up reads the oplog under the agent ID and writes the index of this
-        // generation's fingerprint. Once a deletion has stopped this generation's oplog, that
-        // oplog may belong to another incarnation and the deletion removes that index, so a
-        // generation whose oplog is already retired fails here instead. The check is not a
-        // barrier: a deletion that retires the oplog after it still lets the catch-up run.
-        if self.oplog.is_retired() {
-            return Err(UnreadableOplog::new(
-                &self.owned_agent_id.agent_id,
-                OplogReadError::source_unavailable(
-                    OplogReadSource::Primary,
-                    "the oplog of this agent generation is retired",
-                ),
-            ));
-        }
-        if worker_service
-            .catch_up_invocation_result_index(
-                &self.owned_agent_id,
-                self.agent_mode(),
-                self.initial_worker_metadata.fingerprint,
-                status,
-            )
-            .await
-            .is_ok()
-        {
-            match worker_service
-                .lookup_invocation_result_index(
-                    &self.owned_agent_id,
-                    self.initial_worker_metadata.fingerprint,
-                    status,
-                    key,
-                )
-                .await
-            {
-                Ok(InvocationResultIndexLookup::Found(index)) => {
-                    crate::metrics::workers::record_invocation_result_resolution("physical_hit");
-                    return Ok(Some(index));
-                }
-                Ok(InvocationResultIndexLookup::DefinitiveMiss) => {
-                    crate::metrics::workers::record_invocation_result_resolution("physical_miss");
-                    return Ok(None);
-                }
-                Ok(InvocationResultIndexLookup::Incomplete) | Err(_) => {}
-            }
-        }
-
+        // The fallback does not catch up the index. The catch-up reads the oplog under the agent
+        // ID and writes the index of this generation's fingerprint, and a deletion can stop this
+        // generation and remove that index while the catch-up runs. It would then write the index
+        // of a deleted incarnation again. The status writes catch up the index instead.
         crate::metrics::workers::record_invocation_result_resolution("oplog_fallback");
         let mut current_idempotency_key = None;
         let mut cancelled_idempotency_key = None;
