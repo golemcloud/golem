@@ -25,10 +25,10 @@ use super::{
     persist_invoke_denial, persist_invoke_denial_from_begun, prepare_rpc_invocation,
     reconstruct_wasm_rpc_resource, recorded_rpc_denial, reject_non_await_scope_card,
     remote_method_uses_streams, replay_async_rpc_denial, replay_rpc_denial,
-    resolve_method_and_lift_input, restore_embedded_span, rpc_input_root, rpc_output_root,
-    rpc_span_finished, run_invoke, run_invoke_and_await, schema_value_to_wire_output,
-    spawn_invoke_and_await_task, spawn_streaming_invoke_and_await_task, start_rpc_connection_call,
-    streaming_target_fingerprint,
+    resolve_and_validate_rpc_agent_type, resolve_method_and_lift_input, restore_embedded_span,
+    rpc_input_root, rpc_output_root, rpc_span_finished, run_invoke, run_invoke_and_await,
+    schema_value_to_wire_output, spawn_invoke_and_await_task,
+    spawn_streaming_invoke_and_await_task, start_rpc_connection_call, streaming_target_fingerprint,
 };
 use crate::durable_host::DurabilityHost;
 use crate::durable_host::DurableWorkerCtx;
@@ -112,26 +112,34 @@ impl<Ctx: WorkerCtx> HostWasmRpc for DurableWorkerCtx<Ctx> {
             wasmtime_wasi::p2::bindings::cli::environment::Host::get_environment(self).await?;
         crate::model::AgentConfig::remove_dynamic_vars(&mut env);
 
-        let Some(registered_agent_type) = self
-            .get_agent_type_schema_model(golem_common::model::agent::AgentTypeName(
-                agent_type_name.clone(),
-            ))
-            .await?
-        else {
-            discard_owned_rpc_input(constructor, self);
-            discard_owned_rpc_config(config, self);
-            return Ok(Err(RpcError::RemoteAgentError(WitAgentError::InvalidType(
-                agent_type_name,
-            ))));
-        };
-
-        let input = match schema_value_tree_to_typed_constructor_parameters(
-            constructor,
-            &registered_agent_type.agent_type,
+        let mut constructor = Some(constructor);
+        let resolved = resolve_and_validate_rpc_agent_type(
             self,
-        ) {
-            Ok(input) => input,
+            &golem_common::model::agent::AgentTypeName(agent_type_name.clone()),
+            |ctx, agent_type| {
+                schema_value_tree_to_typed_constructor_parameters(
+                    constructor.take().expect("constructor decoded once"),
+                    agent_type,
+                    ctx,
+                )
+            },
+        )
+        .await?;
+        let (registered_agent_type, input) = match resolved {
+            Ok(Some(resolved)) => resolved,
+            Ok(None) => {
+                discard_owned_rpc_input(constructor.expect("unresolved constructor"), self);
+                discard_owned_rpc_config(config, self);
+                return Ok(Err(RpcError::RemoteAgentError(WitAgentError::InvalidType(
+                    agent_type_name,
+                ))));
+            }
             Err(err) => {
+                // A recorded rejection skips validation, but decoding must still consume every
+                // owned resource, including streams in malformed or unreachable nodes.
+                if let Some(constructor) = constructor {
+                    let _ = golem_schema::schema::wit::decode_value_with(constructor, self);
+                }
                 discard_owned_rpc_config(config, self);
                 return Ok(Err(RpcError::RemoteAgentError(
                     WitAgentError::InvalidInput(format!("Invalid constructor input: {err}")),

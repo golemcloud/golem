@@ -183,6 +183,8 @@ pub trait GolemHostApi {
     fn get_config_value_result(&self, key: Vec<String>) -> Result<(), String>;
     fn create_webhook_result(&self, promise_id: PromiseId) -> Result<(), String>;
     fn get_agent_metadata_result(&self, agent_id: AgentId) -> Result<bool, String>;
+    /// Parses `agent_id` and renders its agent type, constructor parameters and phantom id.
+    fn parse_agent_id_result(&self, agent_id: String) -> Result<String, String>;
     fn update_agent_result(&self, agent_id: AgentId, revision: u64) -> Result<(), String>;
     fn fork_agent_result(
         &self,
@@ -848,6 +850,14 @@ impl GolemHostApi for GolemHostApiImpl {
     fn create_webhook_result(&self, promise_id: PromiseId) -> Result<(), String> {
         agent_host::create_webhook(&(&promise_id).into())
             .map(|_| ())
+            .map_err(|error| format!("{error:?}"))
+    }
+
+    fn parse_agent_id_result(&self, agent_id: String) -> Result<String, String> {
+        agent_host::parse_agent_id(&agent_id)
+            .map(|(agent_type, parameters, phantom_id)| {
+                format!("{agent_type} {parameters:?} {phantom_id:?}")
+            })
             .map_err(|error| format!("{error:?}"))
     }
 

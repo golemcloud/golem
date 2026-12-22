@@ -1,0 +1,870 @@
+{
+  "accountId": "01a28a9b-9524-7113-a1c7-5012b798f50e",
+  "agentId": {
+    "agentId": "RustParent(\"v1-6-4-rpc-resolution\")",
+    "componentId": "135770f0-a887-460c-91b1-b7d66a85e1c7"
+  },
+  "agentTypeProvisionConfigs": {
+    "CancelTester": {
+      "config": [],
+      "env": {},
+      "files": [],
+      "initialPermissions": {
+        "cardId": "01a28a9b-9634-7e22-9d6b-01714610fb5c",
+        "createdAt": "2026-12-18T19:23:02.068594779Z",
+        "expiresAt": null,
+        "lowerNegative": [],
+        "lowerPositive": [
+          "filesystem(?agent) @ test@golem : * : /**",
+          "network() @ test@golem : * : *",
+          "env(?agent) @ test@golem : * : *",
+          "oplog(?agent) @ test@golem : * : *",
+          "config(?agent) @ test@golem : * : *",
+          "secret(?env) @ test@golem : * : *",
+          "agent(?env/*/*) @ test@golem : * : *",
+          "environment(?env) @ test@golem : * : *",
+          "component(?component) @ test@golem : * : *",
+          "tool(?env/*/*) @ test@golem : * : *",
+          "kv(?env) @ test@golem : * : *.**",
+          "blob(?env) @ test@golem : * : *.**",
+          "rdbms(?env) @ test@golem : * : *.*.*",
+          "card(?account) @ test@golem : * : *"
+        ],
+        "parentIds": [],
+        "systemCard": false,
+        "upperNegative": [],
+        "upperPositive": []
+      },
+      "plugins": []
+    },
+    "ConfiguredRpcTarget": {
+      "config": [],
+      "env": {},
+      "files": [],
+      "initialPermissions": {
+        "cardId": "01a28a9b-9634-7e22-9d6b-005bf67c01b8",
+        "createdAt": "2026-12-18T19:23:02.068426787Z",
+        "expiresAt": null,
+        "lowerNegative": [],
+        "lowerPositive": [
+          "filesystem(?agent) @ test@golem : * : /**",
+          "network() @ test@golem : * : *",
+          "env(?agent) @ test@golem : * : *",
+          "oplog(?agent) @ test@golem : * : *",
+          "config(?agent) @ test@golem : * : *",
+          "secret(?env) @ test@golem : * : *",
+          "agent(?env/*/*) @ test@golem : * : *",
+          "environment(?env) @ test@golem : * : *",
+          "component(?component) @ test@golem : * : *",
+          "tool(?env/*/*) @ test@golem : * : *",
+          "kv(?env) @ test@golem : * : *.**",
+          "blob(?env) @ test@golem : * : *.**",
+          "rdbms(?env) @ test@golem : * : *.*.*",
+          "card(?account) @ test@golem : * : *"
+        ],
+        "parentIds": [],
+        "systemCard": false,
+        "upperNegative": [],
+        "upperPositive": []
+      },
+      "plugins": []
+    },
+    "Counter": {
+      "config": [],
+      "env": {},
+      "files": [],
+      "initialPermissions": {
+        "cardId": "01a28a9b-9634-7e22-9d6b-00e283c32706",
+        "createdAt": "2026-12-18T19:23:02.068523125Z",
+        "expiresAt": null,
+        "lowerNegative": [],
+        "lowerPositive": [
+          "filesystem(?agent) @ test@golem : * : /**",
+          "network() @ test@golem : * : *",
+          "env(?agent) @ test@golem : * : *",
+          "oplog(?agent) @ test@golem : * : *",
+          "config(?agent) @ test@golem : * : *",
+          "secret(?env) @ test@golem : * : *",
+          "agent(?env/*/*) @ test@golem : * : *",
+          "environment(?env) @ test@golem : * : *",
+          "component(?component) @ test@golem : * : *",
+          "tool(?env/*/*) @ test@golem : * : *",
+          "kv(?env) @ test@golem : * : *.**",
+          "blob(?env) @ test@golem : * : *.**",
+          "rdbms(?env) @ test@golem : * : *.*.*",
+          "card(?account) @ test@golem : * : *"
+        ],
+        "parentIds": [],
+        "systemCard": false,
+        "upperNegative": [],
+        "upperPositive": []
+      },
+      "plugins": []
+    },
+    "EphemeralRpcCaller": {
+      "config": [],
+      "env": {},
+      "files": [],
+      "initialPermissions": {
+        "cardId": "01a28a9b-9634-7e22-9d6b-01114727bf5e",
+        "createdAt": "2026-12-18T19:23:02.068551683Z",
+        "expiresAt": null,
+        "lowerNegative": [],
+        "lowerPositive": [
+          "filesystem(?agent) @ test@golem : * : /**",
+          "network() @ test@golem : * : *",
+          "env(?agent) @ test@golem : * : *",
+          "oplog(?agent) @ test@golem : * : *",
+          "config(?agent) @ test@golem : * : *",
+          "secret(?env) @ test@golem : * : *",
+          "agent(?env/*/*) @ test@golem : * : *",
+          "environment(?env) @ test@golem : * : *",
+          "component(?component) @ test@golem : * : *",
+          "tool(?env/*/*) @ test@golem : * : *",
+          "kv(?env) @ test@golem : * : *.**",
+          "blob(?env) @ test@golem : * : *.**",
+          "rdbms(?env) @ test@golem : * : *.*.*",
+          "card(?account) @ test@golem : * : *"
+        ],
+        "parentIds": [],
+        "systemCard": false,
+        "upperNegative": [],
+        "upperPositive": []
+      },
+      "plugins": []
+    },
+    "EphemeralStreamingRpcTarget": {
+      "config": [],
+      "env": {},
+      "files": [],
+      "initialPermissions": {
+        "cardId": "01a28a9b-9634-7e22-9d6b-01271b3a4642",
+        "createdAt": "2026-12-18T19:23:02.068559175Z",
+        "expiresAt": null,
+        "lowerNegative": [],
+        "lowerPositive": [
+          "filesystem(?agent) @ test@golem : * : /**",
+          "network() @ test@golem : * : *",
+          "env(?agent) @ test@golem : * : *",
+          "oplog(?agent) @ test@golem : * : *",
+          "config(?agent) @ test@golem : * : *",
+          "secret(?env) @ test@golem : * : *",
+          "agent(?env/*/*) @ test@golem : * : *",
+          "environment(?env) @ test@golem : * : *",
+          "component(?component) @ test@golem : * : *",
+          "tool(?env/*/*) @ test@golem : * : *",
+          "kv(?env) @ test@golem : * : *.**",
+          "blob(?env) @ test@golem : * : *.**",
+          "rdbms(?env) @ test@golem : * : *.*.*",
+          "card(?account) @ test@golem : * : *"
+        ],
+        "parentIds": [],
+        "systemCard": false,
+        "upperNegative": [],
+        "upperPositive": []
+      },
+      "plugins": []
+    },
+    "GcTimingCaller": {
+      "config": [],
+      "env": {},
+      "files": [],
+      "initialPermissions": {
+        "cardId": "01a28a9b-9634-7e22-9d6b-018c744d7a0b",
+        "createdAt": "2026-12-18T19:23:02.068602241Z",
+        "expiresAt": null,
+        "lowerNegative": [],
+        "lowerPositive": [
+          "filesystem(?agent) @ test@golem : * : /**",
+          "network() @ test@golem : * : *",
+          "env(?agent) @ test@golem : * : *",
+          "oplog(?agent) @ test@golem : * : *",
+          "config(?agent) @ test@golem : * : *",
+          "secret(?env) @ test@golem : * : *",
+          "agent(?env/*/*) @ test@golem : * : *",
+          "environment(?env) @ test@golem : * : *",
+          "component(?component) @ test@golem : * : *",
+          "tool(?env/*/*) @ test@golem : * : *",
+          "kv(?env) @ test@golem : * : *.**",
+          "blob(?env) @ test@golem : * : *.**",
+          "rdbms(?env) @ test@golem : * : *.*.*",
+          "card(?account) @ test@golem : * : *"
+        ],
+        "parentIds": [],
+        "systemCard": false,
+        "upperNegative": [],
+        "upperPositive": []
+      },
+      "plugins": []
+    },
+    "GcTimingTarget": {
+      "config": [],
+      "env": {},
+      "files": [],
+      "initialPermissions": {
+        "cardId": "01a28a9b-9634-7e22-9d6b-013ecfe0adf2",
+        "createdAt": "2026-12-18T19:23:02.068566935Z",
+        "expiresAt": null,
+        "lowerNegative": [],
+        "lowerPositive": [
+          "filesystem(?agent) @ test@golem : * : /**",
+          "network() @ test@golem : * : *",
+          "env(?agent) @ test@golem : * : *",
+          "oplog(?agent) @ test@golem : * : *",
+          "config(?agent) @ test@golem : * : *",
+          "secret(?env) @ test@golem : * : *",
+          "agent(?env/*/*) @ test@golem : * : *",
+          "environment(?env) @ test@golem : * : *",
+          "component(?component) @ test@golem : * : *",
+          "tool(?env/*/*) @ test@golem : * : *",
+          "kv(?env) @ test@golem : * : *.**",
+          "blob(?env) @ test@golem : * : *.**",
+          "rdbms(?env) @ test@golem : * : *.*.*",
+          "card(?account) @ test@golem : * : *"
+        ],
+        "parentIds": [],
+        "systemCard": false,
+        "upperNegative": [],
+        "upperPositive": []
+      },
+      "plugins": []
+    },
+    "HttpPollingSelfScheduler": {
+      "config": [],
+      "env": {},
+      "files": [],
+      "initialPermissions": {
+        "cardId": "01a28a9b-9634-7e22-9d6b-0064aaf48746",
+        "createdAt": "2026-12-18T19:23:02.068437557Z",
+        "expiresAt": null,
+        "lowerNegative": [],
+        "lowerPositive": [
+          "filesystem(?agent) @ test@golem : * : /**",
+          "network() @ test@golem : * : *",
+          "env(?agent) @ test@golem : * : *",
+          "oplog(?agent) @ test@golem : * : *",
+          "config(?agent) @ test@golem : * : *",
+          "secret(?env) @ test@golem : * : *",
+          "agent(?env/*/*) @ test@golem : * : *",
+          "environment(?env) @ test@golem : * : *",
+          "component(?component) @ test@golem : * : *",
+          "tool(?env/*/*) @ test@golem : * : *",
+          "kv(?env) @ test@golem : * : *.**",
+          "blob(?env) @ test@golem : * : *.**",
+          "rdbms(?env) @ test@golem : * : *.*.*",
+          "card(?account) @ test@golem : * : *"
+        ],
+        "parentIds": [],
+        "systemCard": false,
+        "upperNegative": [],
+        "upperPositive": []
+      },
+      "plugins": []
+    },
+    "InputGc": {
+      "config": [],
+      "env": {},
+      "files": [],
+      "initialPermissions": {
+        "cardId": "01a28a9b-9634-7e22-9d6b-0099b36ecc51",
+        "createdAt": "2026-12-18T19:23:02.068487503Z",
+        "expiresAt": null,
+        "lowerNegative": [],
+        "lowerPositive": [
+          "filesystem(?agent) @ test@golem : * : /**",
+          "network() @ test@golem : * : *",
+          "env(?agent) @ test@golem : * : *",
+          "oplog(?agent) @ test@golem : * : *",
+          "config(?agent) @ test@golem : * : *",
+          "secret(?env) @ test@golem : * : *",
+          "agent(?env/*/*) @ test@golem : * : *",
+          "environment(?env) @ test@golem : * : *",
+          "component(?component) @ test@golem : * : *",
+          "tool(?env/*/*) @ test@golem : * : *",
+          "kv(?env) @ test@golem : * : *.**",
+          "blob(?env) @ test@golem : * : *.**",
+          "rdbms(?env) @ test@golem : * : *.*.*",
+          "card(?account) @ test@golem : * : *"
+        ],
+        "parentIds": [],
+        "systemCard": false,
+        "upperNegative": [],
+        "upperPositive": []
+      },
+      "plugins": []
+    },
+    "RawHttpRouter": {
+      "config": [],
+      "env": {},
+      "files": [],
+      "initialPermissions": {
+        "cardId": "01a28a9b-9634-7e22-9d6b-00a07e28055c",
+        "createdAt": "2026-12-18T19:23:02.068494090Z",
+        "expiresAt": null,
+        "lowerNegative": [],
+        "lowerPositive": [
+          "filesystem(?agent) @ test@golem : * : /**",
+          "network() @ test@golem : * : *",
+          "env(?agent) @ test@golem : * : *",
+          "oplog(?agent) @ test@golem : * : *",
+          "config(?agent) @ test@golem : * : *",
+          "secret(?env) @ test@golem : * : *",
+          "agent(?env/*/*) @ test@golem : * : *",
+          "environment(?env) @ test@golem : * : *",
+          "component(?component) @ test@golem : * : *",
+          "tool(?env/*/*) @ test@golem : * : *",
+          "kv(?env) @ test@golem : * : *.**",
+          "blob(?env) @ test@golem : * : *.**",
+          "rdbms(?env) @ test@golem : * : *.*.*",
+          "card(?account) @ test@golem : * : *"
+        ],
+        "parentIds": [],
+        "systemCard": false,
+        "upperNegative": [],
+        "upperPositive": []
+      },
+      "plugins": []
+    },
+    "RpcAuthTester": {
+      "config": [],
+      "env": {},
+      "files": [],
+      "initialPermissions": {
+        "cardId": "01a28a9b-9634-7e22-9d6b-015b3d6c9283",
+        "createdAt": "2026-12-18T19:23:02.068581317Z",
+        "expiresAt": null,
+        "lowerNegative": [],
+        "lowerPositive": [
+          "filesystem(?agent) @ test@golem : * : /**",
+          "network() @ test@golem : * : *",
+          "env(?agent) @ test@golem : * : *",
+          "oplog(?agent) @ test@golem : * : *",
+          "config(?agent) @ test@golem : * : *",
+          "secret(?env) @ test@golem : * : *",
+          "agent(?env/*/*) @ test@golem : * : *",
+          "environment(?env) @ test@golem : * : *",
+          "component(?component) @ test@golem : * : *",
+          "tool(?env/*/*) @ test@golem : * : *",
+          "kv(?env) @ test@golem : * : *.**",
+          "blob(?env) @ test@golem : * : *.**",
+          "rdbms(?env) @ test@golem : * : *.*.*",
+          "card(?account) @ test@golem : * : *"
+        ],
+        "parentIds": [],
+        "systemCard": false,
+        "upperNegative": [],
+        "upperPositive": []
+      },
+      "plugins": []
+    },
+    "RpcBlockingCounter": {
+      "config": [],
+      "env": {},
+      "files": [],
+      "initialPermissions": {
+        "cardId": "01a28a9b-9634-7e22-9d6b-00cc1307260b",
+        "createdAt": "2026-12-18T19:23:02.068509387Z",
+        "expiresAt": null,
+        "lowerNegative": [],
+        "lowerPositive": [
+          "filesystem(?agent) @ test@golem : * : /**",
+          "network() @ test@golem : * : *",
+          "env(?agent) @ test@golem : * : *",
+          "oplog(?agent) @ test@golem : * : *",
+          "config(?agent) @ test@golem : * : *",
+          "secret(?env) @ test@golem : * : *",
+          "agent(?env/*/*) @ test@golem : * : *",
+          "environment(?env) @ test@golem : * : *",
+          "component(?component) @ test@golem : * : *",
+          "tool(?env/*/*) @ test@golem : * : *",
+          "kv(?env) @ test@golem : * : *.**",
+          "blob(?env) @ test@golem : * : *.**",
+          "rdbms(?env) @ test@golem : * : *.*.*",
+          "card(?account) @ test@golem : * : *"
+        ],
+        "parentIds": [],
+        "systemCard": false,
+        "upperNegative": [],
+        "upperPositive": []
+      },
+      "plugins": []
+    },
+    "RpcCaller": {
+      "config": [],
+      "env": {},
+      "files": [],
+      "initialPermissions": {
+        "cardId": "01a28a9b-9634-7e22-9d6b-00f031ea5358",
+        "createdAt": "2026-12-18T19:23:02.068530406Z",
+        "expiresAt": null,
+        "lowerNegative": [],
+        "lowerPositive": [
+          "filesystem(?agent) @ test@golem : * : /**",
+          "network() @ test@golem : * : *",
+          "env(?agent) @ test@golem : * : *",
+          "oplog(?agent) @ test@golem : * : *",
+          "config(?agent) @ test@golem : * : *",
+          "secret(?env) @ test@golem : * : *",
+          "agent(?env/*/*) @ test@golem : * : *",
+          "environment(?env) @ test@golem : * : *",
+          "component(?component) @ test@golem : * : *",
+          "tool(?env/*/*) @ test@golem : * : *",
+          "kv(?env) @ test@golem : * : *.**",
+          "blob(?env) @ test@golem : * : *.**",
+          "rdbms(?env) @ test@golem : * : *.*.*",
+          "card(?account) @ test@golem : * : *"
+        ],
+        "parentIds": [],
+        "systemCard": false,
+        "upperNegative": [],
+        "upperPositive": []
+      },
+      "plugins": []
+    },
+    "RpcCounter": {
+      "config": [],
+      "env": {},
+      "files": [],
+      "initialPermissions": {
+        "cardId": "01a28a9b-9634-7e22-9d6b-00df4da12731",
+        "createdAt": "2026-12-18T19:23:02.068516277Z",
+        "expiresAt": null,
+        "lowerNegative": [],
+        "lowerPositive": [
+          "filesystem(?agent) @ test@golem : * : /**",
+          "network() @ test@golem : * : *",
+          "env(?agent) @ test@golem : * : *",
+          "oplog(?agent) @ test@golem : * : *",
+          "config(?agent) @ test@golem : * : *",
+          "secret(?env) @ test@golem : * : *",
+          "agent(?env/*/*) @ test@golem : * : *",
+          "environment(?env) @ test@golem : * : *",
+          "component(?component) @ test@golem : * : *",
+          "tool(?env/*/*) @ test@golem : * : *",
+          "kv(?env) @ test@golem : * : *.**",
+          "blob(?env) @ test@golem : * : *.**",
+          "rdbms(?env) @ test@golem : * : *.*.*",
+          "card(?account) @ test@golem : * : *"
+        ],
+        "parentIds": [],
+        "systemCard": false,
+        "upperNegative": [],
+        "upperPositive": []
+      },
+      "plugins": []
+    },
+    "RpcGlobalState": {
+      "config": [],
+      "env": {},
+      "files": [],
+      "initialPermissions": {
+        "cardId": "01a28a9b-9634-7e22-9d6b-010cc514fa5a",
+        "createdAt": "2026-12-18T19:23:02.068544662Z",
+        "expiresAt": null,
+        "lowerNegative": [],
+        "lowerPositive": [
+          "filesystem(?agent) @ test@golem : * : /**",
+          "network() @ test@golem : * : *",
+          "env(?agent) @ test@golem : * : *",
+          "oplog(?agent) @ test@golem : * : *",
+          "config(?agent) @ test@golem : * : *",
+          "secret(?env) @ test@golem : * : *",
+          "agent(?env/*/*) @ test@golem : * : *",
+          "environment(?env) @ test@golem : * : *",
+          "component(?component) @ test@golem : * : *",
+          "tool(?env/*/*) @ test@golem : * : *",
+          "kv(?env) @ test@golem : * : *.**",
+          "blob(?env) @ test@golem : * : *.**",
+          "rdbms(?env) @ test@golem : * : *.*.*",
+          "card(?account) @ test@golem : * : *"
+        ],
+        "parentIds": [],
+        "systemCard": false,
+        "upperNegative": [],
+        "upperPositive": []
+      },
+      "plugins": []
+    },
+    "RustChild": {
+      "config": [],
+      "env": {},
+      "files": [],
+      "initialPermissions": {
+        "cardId": "01a28a9b-9634-7e22-9d6b-00722caf0aba",
+        "createdAt": "2026-12-18T19:23:02.068467839Z",
+        "expiresAt": null,
+        "lowerNegative": [],
+        "lowerPositive": [
+          "filesystem(?agent) @ test@golem : * : /**",
+          "network() @ test@golem : * : *",
+          "env(?agent) @ test@golem : * : *",
+          "oplog(?agent) @ test@golem : * : *",
+          "config(?agent) @ test@golem : * : *",
+          "secret(?env) @ test@golem : * : *",
+          "agent(?env/*/*) @ test@golem : * : *",
+          "environment(?env) @ test@golem : * : *",
+          "component(?component) @ test@golem : * : *",
+          "tool(?env/*/*) @ test@golem : * : *",
+          "kv(?env) @ test@golem : * : *.**",
+          "blob(?env) @ test@golem : * : *.**",
+          "rdbms(?env) @ test@golem : * : *.*.*",
+          "card(?account) @ test@golem : * : *"
+        ],
+        "parentIds": [],
+        "systemCard": false,
+        "upperNegative": [],
+        "upperPositive": []
+      },
+      "plugins": []
+    },
+    "RustParent": {
+      "config": [],
+      "env": {},
+      "files": [],
+      "initialPermissions": {
+        "cardId": "01a28a9b-9634-7e22-9d6b-00b41b2e87cf",
+        "createdAt": "2026-12-18T19:23:02.068501476Z",
+        "expiresAt": null,
+        "lowerNegative": [],
+        "lowerPositive": [
+          "filesystem(?agent) @ test@golem : * : /**",
+          "network() @ test@golem : * : *",
+          "env(?agent) @ test@golem : * : *",
+          "oplog(?agent) @ test@golem : * : *",
+          "config(?agent) @ test@golem : * : *",
+          "secret(?env) @ test@golem : * : *",
+          "agent(?env/*/*) @ test@golem : * : *",
+          "environment(?env) @ test@golem : * : *",
+          "component(?component) @ test@golem : * : *",
+          "tool(?env/*/*) @ test@golem : * : *",
+          "kv(?env) @ test@golem : * : *.**",
+          "blob(?env) @ test@golem : * : *.**",
+          "rdbms(?env) @ test@golem : * : *.*.*",
+          "card(?account) @ test@golem : * : *"
+        ],
+        "parentIds": [],
+        "systemCard": false,
+        "upperNegative": [],
+        "upperPositive": []
+      },
+      "plugins": []
+    },
+    "ScheduledInvocationClient": {
+      "config": [],
+      "env": {},
+      "files": [],
+      "initialPermissions": {
+        "cardId": "01a28a9b-9634-7e22-9d6b-01460cdd3523",
+        "createdAt": "2026-12-18T19:23:02.068574251Z",
+        "expiresAt": null,
+        "lowerNegative": [],
+        "lowerPositive": [
+          "filesystem(?agent) @ test@golem : * : /**",
+          "network() @ test@golem : * : *",
+          "env(?agent) @ test@golem : * : *",
+          "oplog(?agent) @ test@golem : * : *",
+          "config(?agent) @ test@golem : * : *",
+          "secret(?env) @ test@golem : * : *",
+          "agent(?env/*/*) @ test@golem : * : *",
+          "environment(?env) @ test@golem : * : *",
+          "component(?component) @ test@golem : * : *",
+          "tool(?env/*/*) @ test@golem : * : *",
+          "kv(?env) @ test@golem : * : *.**",
+          "blob(?env) @ test@golem : * : *.**",
+          "rdbms(?env) @ test@golem : * : *.*.*",
+          "card(?account) @ test@golem : * : *"
+        ],
+        "parentIds": [],
+        "systemCard": false,
+        "upperNegative": [],
+        "upperPositive": []
+      },
+      "plugins": []
+    },
+    "ScheduledInvocationServer": {
+      "config": [],
+      "env": {},
+      "files": [],
+      "initialPermissions": {
+        "cardId": "01a28a9b-9634-7e22-9d6b-0198eb9e0dc3",
+        "createdAt": "2026-12-18T19:23:02.068610174Z",
+        "expiresAt": null,
+        "lowerNegative": [],
+        "lowerPositive": [
+          "filesystem(?agent) @ test@golem : * : /**",
+          "network() @ test@golem : * : *",
+          "env(?agent) @ test@golem : * : *",
+          "oplog(?agent) @ test@golem : * : *",
+          "config(?agent) @ test@golem : * : *",
+          "secret(?env) @ test@golem : * : *",
+          "agent(?env/*/*) @ test@golem : * : *",
+          "environment(?env) @ test@golem : * : *",
+          "component(?component) @ test@golem : * : *",
+          "tool(?env/*/*) @ test@golem : * : *",
+          "kv(?env) @ test@golem : * : *.**",
+          "blob(?env) @ test@golem : * : *.**",
+          "rdbms(?env) @ test@golem : * : *.*.*",
+          "card(?account) @ test@golem : * : *"
+        ],
+        "parentIds": [],
+        "systemCard": false,
+        "upperNegative": [],
+        "upperPositive": []
+      },
+      "plugins": []
+    },
+    "StaticHttpRouter": {
+      "config": [],
+      "env": {},
+      "files": [],
+      "initialPermissions": {
+        "cardId": "01a28a9b-9634-7e22-9d6b-016a96974016",
+        "createdAt": "2026-12-18T19:23:02.068588065Z",
+        "expiresAt": null,
+        "lowerNegative": [],
+        "lowerPositive": [
+          "filesystem(?agent) @ test@golem : * : /**",
+          "network() @ test@golem : * : *",
+          "env(?agent) @ test@golem : * : *",
+          "oplog(?agent) @ test@golem : * : *",
+          "config(?agent) @ test@golem : * : *",
+          "secret(?env) @ test@golem : * : *",
+          "agent(?env/*/*) @ test@golem : * : *",
+          "environment(?env) @ test@golem : * : *",
+          "component(?component) @ test@golem : * : *",
+          "tool(?env/*/*) @ test@golem : * : *",
+          "kv(?env) @ test@golem : * : *.**",
+          "blob(?env) @ test@golem : * : *.**",
+          "rdbms(?env) @ test@golem : * : *.*.*",
+          "card(?account) @ test@golem : * : *"
+        ],
+        "parentIds": [],
+        "systemCard": false,
+        "upperNegative": [],
+        "upperPositive": []
+      },
+      "plugins": []
+    },
+    "StreamingRpcCaller": {
+      "config": [],
+      "env": {},
+      "files": [],
+      "initialPermissions": {
+        "cardId": "01a28a9b-9634-7e22-9d6b-008b76c7b340",
+        "createdAt": "2026-12-18T19:23:02.068479804Z",
+        "expiresAt": null,
+        "lowerNegative": [],
+        "lowerPositive": [
+          "filesystem(?agent) @ test@golem : * : /**",
+          "network() @ test@golem : * : *",
+          "env(?agent) @ test@golem : * : *",
+          "oplog(?agent) @ test@golem : * : *",
+          "config(?agent) @ test@golem : * : *",
+          "secret(?env) @ test@golem : * : *",
+          "agent(?env/*/*) @ test@golem : * : *",
+          "environment(?env) @ test@golem : * : *",
+          "component(?component) @ test@golem : * : *",
+          "tool(?env/*/*) @ test@golem : * : *",
+          "kv(?env) @ test@golem : * : *.**",
+          "blob(?env) @ test@golem : * : *.**",
+          "rdbms(?env) @ test@golem : * : *.*.*",
+          "card(?account) @ test@golem : * : *"
+        ],
+        "parentIds": [],
+        "systemCard": false,
+        "upperNegative": [],
+        "upperPositive": []
+      },
+      "plugins": []
+    },
+    "StreamingRpcTarget": {
+      "config": [],
+      "env": {},
+      "files": [],
+      "initialPermissions": {
+        "cardId": "01a28a9b-9634-7e22-9d6b-0048be06bf55",
+        "createdAt": "2026-12-18T19:23:02.068394612Z",
+        "expiresAt": null,
+        "lowerNegative": [],
+        "lowerPositive": [
+          "filesystem(?agent) @ test@golem : * : /**",
+          "network() @ test@golem : * : *",
+          "env(?agent) @ test@golem : * : *",
+          "oplog(?agent) @ test@golem : * : *",
+          "config(?agent) @ test@golem : * : *",
+          "secret(?env) @ test@golem : * : *",
+          "agent(?env/*/*) @ test@golem : * : *",
+          "environment(?env) @ test@golem : * : *",
+          "component(?component) @ test@golem : * : *",
+          "tool(?env/*/*) @ test@golem : * : *",
+          "kv(?env) @ test@golem : * : *.**",
+          "blob(?env) @ test@golem : * : *.**",
+          "rdbms(?env) @ test@golem : * : *.*.*",
+          "card(?account) @ test@golem : * : *"
+        ],
+        "parentIds": [],
+        "systemCard": false,
+        "upperNegative": [],
+        "upperPositive": []
+      },
+      "plugins": []
+    }
+  },
+  "applicationId": "01a28a9b-9524-7113-a1c7-5034e722cd02",
+  "childId": "9e4cb3a1-b0df-44d8-99b3-10cf2e3c0e98",
+  "componentId": "135770f0-a887-460c-91b1-b7d66a85e1c7",
+  "componentName": "golem-it:agent-rpc-rust",
+  "componentSha256": "14f0ed50c47862e9d7302aaf7e14c62fb2c2f6448add3ddb3179f8df6ed84e25",
+  "environmentId": "01a28a9b-9524-7113-a1c7-50469c6f8378",
+  "oplog": [
+    {
+      "entry": "AwAAAAAAAaKKm5ZpAAATV3DwqIdGDJGxt9ZqheHHRlJ1c3RQYXJlbnQoInYxLTYtNC1ycGMtcmVzb2x1dGlvbiIpAAAAAAAAAAAAAAAAAAAAAaKKm5UkcROhx1BGnG+DeAGiipuVJHETocdQEreY9Q4AAAAAAAAjnAgAAAAAABQAAAAAAAGiipuWaH5Bon7SNjqCv8M=",
+      "index": 1
+    },
+    {
+      "entry": "AwAMAAAAAaKKm5aKmgFpbml0LTEzNTc3MGYwLWE4ODctNDYwYy05MWIxLWI3ZDY2YTg1ZTFjNy9SdXN0UGFyZW50KCJ2MS02LTQtcnBjLXJlc29sdXRpb24iKQAlAwABAAANAAIADAAqdjEtNi00LXJwYy1yZXNvbHV0aW9uAAMAACVwVwokT0KDnyNV5WgLuyoAAgAAANdhUVghwlo+AAABooqbll0AAAAA",
+      "index": 2
+    },
+    {
+      "entry": "AwABAAAAAaKKm5gOAAAhAAAAAQAFAwABAAAAAAAA",
+      "index": 3
+    },
+    {
+      "entry": "AwACAAAAAaKKm5gPAAAAAAAAAAMBABUDADAAANyOdghqaj7lXwhs8NuQ0CcAAAA=",
+      "index": 4
+    },
+    {
+      "entry": "AwAQAAAAAaKKm5gVAAAAAAACAAA=",
+      "index": 5
+    },
+    {
+      "entry": "AwAEAAAAAaKKm5gsmgFpbml0LTEzNTc3MGYwLWE4ODctNDYwYy05MWIxLWI3ZDY2YTg1ZTFjNy9SdXN0UGFyZW50KCJ2MS02LTQtcnBjLXJlc29sdXRpb24iKQAlAwABAAANAAIADAAqdjEtNi00LXJwYy1yZXNvbHV0aW9uAAMAACVwVwokT0KDnyNV5WgLuyoABAAAABswXeB2GLkTAAABooqbmCkB12FRWCHCWj4ADgAeaW52b2NhdGlvbl9raW5kAAAAJkFnZW50SW5pdGlhbGl6YXRpb24AEGFnZW50X2lkAAAAkAExMzU3NzBmMC1hODg3LTQ2MGMtOTFiMS1iN2Q2NmE4NWUxYzcvUnVzdFBhcmVudCgidjEtNi00LXJwYy1yZXNvbHV0aW9uIikAFGFnZW50X3R5cGUAAAAUUnVzdFBhcmVudAAgYWdlbnRfcGFyYW1ldGVycwAAAC4idjEtNi00LXJwYy1yZXNvbHV0aW9uIgAIbmFtZQAAADBpbnZva2UtZXhwb3J0ZWQtZnVuY3Rpb24AHmlkZW1wb3RlbmN5X2tleQAAAJoBaW5pdC0xMzU3NzBmMC1hODg3LTQ2MGMtOTFiMS1iN2Q2NmE4NWUxYzcvUnVzdFBhcmVudCgidjEtNi00LXJwYy1yZXNvbHV0aW9uIikAGmZ1bmN0aW9uX25hbWUAAAAUaW5pdGlhbGl6ZQAAAADXYVFYIcJaPgAAAaKKm5ZdAAAAAAAAIHXm7dLmqyq8oQkZBSyu+LO+Jg43wc9MWYTzhBY1pDk8AAAAAAAAAAACAaKKm5Y0fiKdawC0Gy6HzwA=",
+      "index": 6
+    },
+    {
+      "entry": "AwAMAAAAAaKKm5g0SDQ3NTRkNGE3LWFlZDEtNGRlYy1iZjg4LWI3MTExYjg2NDExNgAjAwACABZzcGF3bl9jaGlsZAANAAIADAAMdjEuNi40AAMAAADzozFssv5G8ICzyt5hGQdiAAIAAAAPwFuhLLnmpQAAAaKKm5gxAAAAAA==",
+      "index": 7
+    },
+    {
+      "entry": "AwABAAAAAaKKm5g4AACsAQABBgAAAQDjAQMASwAACgAcR09MRU1fQUdFTlRfSURGUnVzdFBhcmVudCgidjEtNi00LXJwYy1yZXNvbHV0aW9uIikAIkdPTEVNX1dPUktFUl9OQU1FRlJ1c3RQYXJlbnQoInYxLTYtNC1ycGMtcmVzb2x1dGlvbiIpACRHT0xFTV9DT01QT05FTlRfSURIMTM1NzcwZjAtYTg4Ny00NjBjLTkxYjEtYjdkNjZhODVlMWM3ADBHT0xFTV9DT01QT05FTlRfUkVWSVNJT04CMAAgR09MRU1fQUdFTlRfVFlQRRRSdXN0UGFyZW50AAAAAA==",
+      "index": 8
+    },
+    {
+      "entry": "AwACAAAAAaKKm5g6AAAAAAAAAAgBAOMBAwBmAAAKABxHT0xFTV9BR0VOVF9JREZSdXN0UGFyZW50KCJ2MS02LTQtcnBjLXJlc29sdXRpb24iKQAiR09MRU1fV09SS0VSX05BTUVGUnVzdFBhcmVudCgidjEtNi00LXJwYy1yZXNvbHV0aW9uIikAJEdPTEVNX0NPTVBPTkVOVF9JREgxMzU3NzBmMC1hODg3LTQ2MGMtOTFiMS1iN2Q2NmE4NWUxYzcAMEdPTEVNX0NPTVBPTkVOVF9SRVZJU0lPTgIwACBHT0xFTV9BR0VOVF9UWVBFFFJ1c3RQYXJlbnQAAAA=",
+      "index": 9
+    },
+    {
+      "entry": "AwAFAAAAAaKKm5g/AAQDAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+      "index": 10
+    },
+    {
+      "entry": "AwAEAAAAAaKKm5hSSDQ3NTRkNGE3LWFlZDEtNGRlYy1iZjg4LWI3MTExYjg2NDExNgAjAwACABZzcGF3bl9jaGlsZAANAAIADAAMdjEuNi40AAMAAADzozFssv5G8ICzyt5hGQdiAAQAAABoaid1M7bCDQAAAaKKm5hPAQ/AW6EsuealAA4AEGFnZW50X2lkAAAAkAExMzU3NzBmMC1hODg3LTQ2MGMtOTFiMS1iN2Q2NmE4NWUxYzcvUnVzdFBhcmVudCgidjEtNi00LXJwYy1yZXNvbHV0aW9uIikAFGFnZW50X3R5cGUAAAAUUnVzdFBhcmVudAAeaW52b2NhdGlvbl9raW5kAAAAFkFnZW50TWV0aG9kACBhZ2VudF9wYXJhbWV0ZXJzAAAALiJ2MS02LTQtcnBjLXJlc29sdXRpb24iAB5pZGVtcG90ZW5jeV9rZXkAAABINDc1NGQ0YTctYWVkMS00ZGVjLWJmODgtYjcxMTFiODY0MTE2AAhuYW1lAAAAMGludm9rZS1leHBvcnRlZC1mdW5jdGlvbgAaZnVuY3Rpb25fbmFtZQAAABZzcGF3bl9jaGlsZAAAAAAPwFuhLLnmpQAAAaKKm5gxAAAAAAAAIHXm7dLmqyq8oQkZBSyu+LO+Jg43wc9MWYTzhBY1pDk8AAAAAAAAAAACAaKKm5Y0fiKdawC0Gy6HzwA=",
+      "index": 11
+    },
+    {
+      "entry": "AwABAAAAAaKKm5heAAAlAAELAAABAAUDAAEAAAAAAAA=",
+      "index": 12
+    },
+    {
+      "entry": "AwACAAAAAaKKm5hfAAAAAAAAAAwBAA0DAC8AANmzEM8uPA6YAAAA",
+      "index": 13
+    },
+    {
+      "entry": "AwABAAAAAaKKm5hjAAAlAAELAQABAAUDAAEAAAAAAAA=",
+      "index": 14
+    },
+    {
+      "entry": "AwACAAAAAaKKm5hkAAAAAAAAAA4BAA0DAC8AAJ5Ms6Gw3yTYAAAA",
+      "index": 15
+    },
+    {
+      "entry": "AwABAAAAAaKKm5hpAABHAAELAgABAA8DABYAABJSdXN0Q2hpbGQAAgAA",
+      "index": 16
+    },
+    {
+      "entry": "AwACAAAAAaKKm5htAAAAAAAAABABAIUEAwAbAAABAQAAElJ1c3RDaGlsZAAAAAAIcnVzdAAEAD5nb2xlbV9pdF9hZ2VudF9ycGNfcnVzdC5QYXlsb2FkAQ5QYXlsb2FkAA4ABgAMZmllbGQxAA0AAAAAAAAAAAAAAAAAAAxmaWVsZDIAHAAAAAAAAAAAAAAAAAAADGZpZWxkMwAAADpnb2xlbV9pdF9hZ2VudF9ycGNfcnVzdC5TdGF0ZQAAAAAAAAAAAAAAAAAAAAAAAAA6Z29sZW1faXRfYWdlbnRfcnBjX3J1c3QuU3RhdGUBClN0YXRlABAABA5Jbml0aWFsDk9uZ29pbmcAAAAAAAAADgAAAAAAAAAAAAEGbmV3AAAAAAACAARpZAAAAAAcAAAAAAAAAAAAAAAAAAQABnNldAAAAAAAAgAOcGF5bG9hZAAAAAAAAD5nb2xlbV9pdF9hZ2VudF9ycGNfcnVzdC5QYXlsb2FkAAAAAAAAAAAAAAAAAAAAAAAABmdldAAAAAAAAAABAAAWAAAAAD5nb2xlbV9pdF9hZ2VudF9ycGNfcnVzdC5QYXlsb2FkAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABNXcPCoh0YMkbG31mqF4ccAAAAAAAAAAC5nb2xlbS1pdDphZ2VudC1ycGMtcnVzdAGiipuVJHETocdQEreY9Q4UdGVzdEBnb2xlbQAAAA==",
+      "index": 17
+    },
+    {
+      "entry": "AwABAAAAAaKKm5hyAACsAQABCwMAAQDjAQMASwAACgAcR09MRU1fQUdFTlRfSURGUnVzdFBhcmVudCgidjEtNi00LXJwYy1yZXNvbHV0aW9uIikAIkdPTEVNX1dPUktFUl9OQU1FRlJ1c3RQYXJlbnQoInYxLTYtNC1ycGMtcmVzb2x1dGlvbiIpACRHT0xFTV9DT01QT05FTlRfSURIMTM1NzcwZjAtYTg4Ny00NjBjLTkxYjEtYjdkNjZhODVlMWM3ADBHT0xFTV9DT01QT05FTlRfUkVWSVNJT04CMAAgR09MRU1fQUdFTlRfVFlQRRRSdXN0UGFyZW50AAAAAA==",
+      "index": 18
+    },
+    {
+      "entry": "AwACAAAAAaKKm5hzAAAAAAAAABIBAOMBAwBmAAAKABxHT0xFTV9BR0VOVF9JREZSdXN0UGFyZW50KCJ2MS02LTQtcnBjLXJlc29sdXRpb24iKQAiR09MRU1fV09SS0VSX05BTUVGUnVzdFBhcmVudCgidjEtNi00LXJwYy1yZXNvbHV0aW9uIikAJEdPTEVNX0NPTVBPTkVOVF9JREgxMzU3NzBmMC1hODg3LTQ2MGMtOTFiMS1iN2Q2NmE4NWUxYzcAMEdPTEVNX0NPTVBPTkVOVF9SRVZJU0lPTgIwACBHT0xFTV9BR0VOVF9UWVBFFFJ1c3RQYXJlbnQAAAA=",
+      "index": 19
+    },
+    {
+      "entry": "AwABAAAAAaKKm5h3AABHAAELAwABAA8DABYAABJSdXN0Q2hpbGQAAgAA",
+      "index": 20
+    },
+    {
+      "entry": "AwACAAAAAaKKm5h6AAAAAAAAABQBAIUEAwAbAAABAQAAElJ1c3RDaGlsZAAAAAAIcnVzdAAEAD5nb2xlbV9pdF9hZ2VudF9ycGNfcnVzdC5QYXlsb2FkAQ5QYXlsb2FkAA4ABgAMZmllbGQxAA0AAAAAAAAAAAAAAAAAAAxmaWVsZDIAHAAAAAAAAAAAAAAAAAAADGZpZWxkMwAAADpnb2xlbV9pdF9hZ2VudF9ycGNfcnVzdC5TdGF0ZQAAAAAAAAAAAAAAAAAAAAAAAAA6Z29sZW1faXRfYWdlbnRfcnBjX3J1c3QuU3RhdGUBClN0YXRlABAABA5Jbml0aWFsDk9uZ29pbmcAAAAAAAAADgAAAAAAAAAAAAEGbmV3AAAAAAACAARpZAAAAAAcAAAAAAAAAAAAAAAAAAQABnNldAAAAAAAAgAOcGF5bG9hZAAAAAAAAD5nb2xlbV9pdF9hZ2VudF9ycGNfcnVzdC5QYXlsb2FkAAAAAAAAAAAAAAAAAAAAAAAABmdldAAAAAAAAAABAAAWAAAAAD5nb2xlbV9pdF9hZ2VudF9ycGNfcnVzdC5QYXlsb2FkAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABNXcPCoh0YMkbG31mqF4ccAAAAAAAAAAC5nb2xlbS1pdDphZ2VudC1ycGMtcnVzdAGiipuVJHETocdQEreY9Q4UdGVzdEBnb2xlbQAAAA==",
+      "index": 21
+    },
+    {
+      "entry": "AwABAAAAAaKKm5h/AABmAAELAwABAE0DADQAAAATV3DwqIdGDJGxt9ZqheHHbFJ1c3RDaGlsZChAdXVpZCI5ZTRjYjNhMS1iMGRmLTQ0ZDgtOTliMy0xMGNmMmUzYzBlOTgiKQADAQD6kQUwbdqLLvOjMWyy/kbwgLPK3mEZB2IAAWhqJ3UztsINAAAAAaKKm5h/BAAedGFyZ2V0X2FnZW50X2lkAAAAtgExMzU3NzBmMC1hODg3LTQ2MGMtOTFiMS1iN2Q2NmE4NWUxYzcvUnVzdENoaWxkKEB1dWlkIjllNGNiM2ExLWIwZGYtNDRkOC05OWIzLTEwY2YyZTNjMGU5OCIpAAhuYW1lAAAAHHJwYy1jb25uZWN0aW9uAAEAAA==",
+      "index": 22
+    },
+    {
+      "entry": "AwACAAAAAaKKm5iIAAAAAAAAABYBACUDAEcAAAAAAAAAAAAAAAAAAAAAAAABooqblSRxE6HHUEacb4N4AAAA",
+      "index": 23
+    },
+    {
+      "entry": "AwABAAAAAaKKm5iTAACtAQABCwQAAQBSAwBMAAAAE1dw8KiHRgyRsbfWaoXhx2xSdXN0Q2hpbGQoQHV1aWQiOWU0Y2IzYTEtYjBkZi00NGQ4LTk5YjMtMTBjZjJlM2MwZTk4IikGc2V0AQADAAA=",
+      "index": 24
+    },
+    {
+      "entry": "AwACAAAAAaKKm5jFAAAAAAAAABgBABYDAGcAAAEBooqbmKR2k6yUD4HhjGwMAAAA",
+      "index": 25
+    },
+    {
+      "entry": "AwABAAAAAaKKm5jQAAAnAAELBAABAKQBAwAYAAAAE1dw8KiHRgyRsbfWaoXhx2xSdXN0Q2hpbGQoQHV1aWQiOWU0Y2IzYTEtYjBkZi00NGQ4LTk5YjMtMTBjZjJlM2MwZTk4IilIMDQ3ZTc4ZmQtMTJiYi01YzIxLTg3MTItMTFjYmRhZWM1ZjE3BnNldAANAAIADQAGAAwADHYxLjYuNAAbAJ5Ms6Gw30TYmbMQzy48DpgADwAAAAAAAAAAAwEARLSrM5ChKzfzozFssv5G8ICzyt5hGQdiAAH6kQUwbdqLLgAAAAGiipuY0AYACG5hbWUAAAAccnBjLWludm9jYXRpb24AGmZ1bmN0aW9uX25hbWUAAAAGc2V0AB5pZGVtcG90ZW5jeV9rZXkAAABIMDQ3ZTc4ZmQtMTJiYi01YzIxLTg3MTItMTFjYmRhZWM1ZjE3AAEAAA==",
+      "index": 26
+    },
+    {
+      "entry": "AwACAAAAAaKKm5lfAAAAAAAAABoBAAoDACIAAAEAEQAAAAEARLSrM5ChKzcAAAGiipuZXQAAAAA=",
+      "index": 27
+    },
+    {
+      "entry": "AwA2AAAAAaKKm5llAAAAAAAAABo=",
+      "index": 28
+    },
+    {
+      "entry": "AwA4AAAAAaKKm5lmAAEAAAAAAAAAFgD6kQUwbdqLLgAAAaKKm5lmAAAA",
+      "index": 29
+    },
+    {
+      "entry": "AwAFAAAAAaKKm5lqABcDAAEAABsAnkyzobDfRNiZsxDPLjwOmAEWc3Bhd25fY2hpbGQAAAAAAAAAAAAAAAAAAAAA",
+      "index": 30
+    },
+    {
+      "entry": "AwAMAAAAAaKKm5mCSDgzZjRkYzk4LTFhNDgtNDQ2NS05M2JjLTBjZGQyZWEyYTcwOAAmAwACADBpbnNwZWN0X21pc3NpbmdfcnBjX3R5cGUADQAAAAMAAABUPutBG0VFh4VLR0CkzZPbAAIAAAAr+DGk0zCiBAAAAaKKm5l+AAAAAA==",
+      "index": 31
+    },
+    {
+      "entry": "AwAEAAAAAaKKm5mTSDgzZjRkYzk4LTFhNDgtNDQ2NS05M2JjLTBjZGQyZWEyYTcwOAAmAwACADBpbnNwZWN0X21pc3NpbmdfcnBjX3R5cGUADQAAAAMAAABUPutBG0VFh4VLR0CkzZPbAAQAAAB3mN6vNcC0gAAAAaKKm5mPASv4MaTTMKIEAA4AGmZ1bmN0aW9uX25hbWUAAAAwaW5zcGVjdF9taXNzaW5nX3JwY190eXBlACBhZ2VudF9wYXJhbWV0ZXJzAAAALiJ2MS02LTQtcnBjLXJlc29sdXRpb24iAB5pZGVtcG90ZW5jeV9rZXkAAABIODNmNGRjOTgtMWE0OC00NDY1LTkzYmMtMGNkZDJlYTJhNzA4AAhuYW1lAAAAMGludm9rZS1leHBvcnRlZC1mdW5jdGlvbgAeaW52b2NhdGlvbl9raW5kAAAAFkFnZW50TWV0aG9kABRhZ2VudF90eXBlAAAAFFJ1c3RQYXJlbnQAEGFnZW50X2lkAAAAkAExMzU3NzBmMC1hODg3LTQ2MGMtOTFiMS1iN2Q2NmE4NWUxYzcvUnVzdFBhcmVudCgidjEtNi00LXJwYy1yZXNvbHV0aW9uIikAAAAAK/gxpNMwogQAAAGiipuZfgAAAAAAACB15u3S5qsqvKEJGQUsrvizviYON8HPTFmE84QWNaQ5PAAAAAAAAAAAAgGiipuWNH4inWsAtBsuh88A",
+      "index": 32
+    },
+    {
+      "entry": "AwABAAAAAaKKm5mhAACsAQABIAAAAQDjAQMASwAACgAcR09MRU1fQUdFTlRfSURGUnVzdFBhcmVudCgidjEtNi00LXJwYy1yZXNvbHV0aW9uIikAIkdPTEVNX1dPUktFUl9OQU1FRlJ1c3RQYXJlbnQoInYxLTYtNC1ycGMtcmVzb2x1dGlvbiIpACRHT0xFTV9DT01QT05FTlRfSURIMTM1NzcwZjAtYTg4Ny00NjBjLTkxYjEtYjdkNjZhODVlMWM3ADBHT0xFTV9DT01QT05FTlRfUkVWSVNJT04CMAAgR09MRU1fQUdFTlRfVFlQRRRSdXN0UGFyZW50AAAAAA==",
+      "index": 33
+    },
+    {
+      "entry": "AwACAAAAAaKKm5miAAAAAAAAACEBAOMBAwBmAAAKABxHT0xFTV9BR0VOVF9JREZSdXN0UGFyZW50KCJ2MS02LTQtcnBjLXJlc29sdXRpb24iKQAiR09MRU1fV09SS0VSX05BTUVGUnVzdFBhcmVudCgidjEtNi00LXJwYy1yZXNvbHV0aW9uIikAJEdPTEVNX0NPTVBPTkVOVF9JREgxMzU3NzBmMC1hODg3LTQ2MGMtOTFiMS1iN2Q2NmE4NWUxYzcAMEdPTEVNX0NPTVBPTkVOVF9SRVZJU0lPTgIwACBHT0xFTV9BR0VOVF9UWVBFFFJ1c3RQYXJlbnQAAAA=",
+      "index": 34
+    },
+    {
+      "entry": "AwABAAAAAaKKm5mmAABHAAEgAAABABoDABYAAChNaXNzaW5nUmVmbGVjdGVkVHlwZQACAAA=",
+      "index": 35
+    },
+    {
+      "entry": "AwACAAAAAaKKm5mqAAAAAAAAACMBAAcDABsAAAEAAAAA",
+      "index": 36
+    },
+    {
+      "entry": "AwAFAAAAAaKKm5mvAFQDAAEAAAwAlgFScGNFcnJvcjo6UmVtb3RlQWdlbnRFcnJvcihBZ2VudEVycm9yOjpJbnZhbGlkVHlwZSgiTWlzc2luZ1JlZmxlY3RlZFR5cGUiKSkBMGluc3BlY3RfbWlzc2luZ19ycGNfdHlwZQAAAAAAAAAAAAAAAAAAAAA=",
+      "index": 37
+    }
+  ],
+  "spawnChildKey": "4754d4a7-aed1-4dec-bf88-b7111b864116"
+}

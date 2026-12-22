@@ -104,6 +104,10 @@ pub(crate) trait CallSpanObserver: std::fmt::Debug + Send + Sync {
 pub struct DurableCallSession<Pair: HostPayloadPair, P: DropPolicy> {
     pub(super) start_idx: OplogIndex,
     pub(super) is_live: bool,
+    /// The function name of the `Start` this replay handle claimed. A claim may match a `Start`
+    /// recorded under another name, and an incomplete call completes in the shape that name
+    /// selects.
+    pub(super) claimed_function_name: Option<HostFunctionName>,
     /// `true` when a `Start` entry was actually appended. It is `false` during unpersisted
     /// execution and for replay handles.
     pub(super) persisted: bool,
@@ -688,6 +692,10 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
 
     pub fn start_index(&self) -> OplogIndex {
         self.start_idx
+    }
+
+    pub(crate) fn claimed_function_name(&self) -> Option<&HostFunctionName> {
+        self.claimed_function_name.as_ref()
     }
 
     /// The inputs of this call's idempotency key.

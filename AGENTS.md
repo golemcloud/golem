@@ -30,6 +30,13 @@ synonyms below, **do not perform backward-compatibility work**.
   data. If a task appears to require backward compatibility, treat it as conflicting with this
   repository policy rather than implementing it.
 
+One approved exception exists on the 1.6.x branch: keep RPC agent type resolution histories
+replayable across patch upgrades. Accept both the full-schema records written as
+`golem::agent::get_agent_type`, which 1.6.4 and 1.6.5 executors write, and existing compact
+implementer records when extending the resolution response. It covers this one contract and
+upgrades only, not rollback or executors of mixed versions. Do not extend it to other contracts
+without a new approval.
+
 ## Prerequisites
 
 - **Rust**: Latest stable toolchain via rustup, with `wasm32-wasip2` target
