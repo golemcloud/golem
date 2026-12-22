@@ -2776,9 +2776,14 @@ The revert unloads the agent and retires its `Worker`, also when `append_revert`
 needs the invocation loop (`starts_after_revert`): it has pending work
 (`AgentStatusRecord::has_pending_work`: an invocation of the dropped region that never started
 stays pending, and so does a retained pending update), or a cut inside an invocation left it
-`Running` or `Retrying`. An `Interrupted` agent stays interrupted, as in shard recovery. Tests:
+`Running` or `Retrying`. An `Interrupted` agent stays interrupted, as in shard recovery. A
+refused cut starts the agent only when the revert stopped its execution (a running or starting
+instance), so a refused revert of an unloaded agent leaves it unloaded. The status read uses
+`try_get_repaired_status`, so a deletion that stops the successor's state actor skips the start
+and keeps the result of the revert. Tests:
 `tests/revert.rs::{revert_starts_the_agent_for_an_invocation_that_stays_pending,
-refused_revert_starts_the_agent_it_stopped}`.
+refused_revert_starts_the_agent_it_stopped,
+refused_revert_of_an_unloaded_agent_does_not_start_queued_work}`.
 
 Guest `revert-agent` resolves a count-based target only after its call resolves as new work,
 before authorization and `Start`. The permission resource is the resolved oplog index, and the

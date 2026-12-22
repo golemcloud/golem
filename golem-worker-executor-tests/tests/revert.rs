@@ -979,12 +979,13 @@ async fn revert_keeps_an_interrupted_agent_interrupted(
     Ok(())
 }
 
-/// A revert refused before it stops the agent leaves the agent as it was, so it does not start a
-/// queued update of an unloaded agent either.
+/// A refused revert of an unloaded agent leaves the agent unloaded, so it does not start a queued
+/// update. This holds for a cut refused before the stop and for a cut that `append_revert` refuses
+/// after the revert stopped and retired the worker.
 #[test]
 #[tracing::instrument]
 #[timeout("120s")]
-async fn revert_refused_before_the_stop_does_not_start_queued_work(
+async fn refused_revert_of_an_unloaded_agent_does_not_start_queued_work(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_update_v1")] agent_update_v1: &PrecompiledComponent,
@@ -1047,6 +1048,23 @@ async fn revert_refused_before_the_stop_does_not_start_queued_work(
     );
 
     // A start by the revert marks the agent loading before the revert returns.
+    assert!(!agent_is_started(&executor, &owned).await);
+
+    let refused = executor
+        .revert(
+            &worker_id,
+            RevertWorkerTarget::RevertToOplogIndex(RevertToOplogIndex {
+                last_oplog_index: OplogIndex::from_u64(u64::MAX / 2),
+            }),
+        )
+        .await
+        .expect_err("a cut after the end of the oplog is refused");
+    assert!(
+        refused
+            .to_string()
+            .contains("Revert must retain an earlier oplog prefix"),
+        "{refused}"
+    );
     assert!(!agent_is_started(&executor, &owned).await);
     let metadata = executor.get_worker_metadata(&worker_id).await?;
     assert_eq!(metadata.component_revision, ComponentRevision::INITIAL);
