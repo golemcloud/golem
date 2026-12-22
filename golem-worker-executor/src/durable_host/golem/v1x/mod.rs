@@ -28,6 +28,7 @@ use crate::durable_host::concurrent::PermissionDecision;
 use crate::durable_host::concurrent::PermissionTargets;
 use crate::durable_host::concurrent::access_invocation_id;
 use crate::durable_host::durability::HostFailureKind;
+use crate::durable_host::runtime_image::resources::PushResource;
 use crate::preview2::golem_api_1_x;
 use crate::preview2::golem_api_1_x::host::ForkDetails;
 use crate::preview2::golem_api_1_x::host::ForkResult;
@@ -1417,7 +1418,7 @@ impl<Ctx: WorkerCtx> Host for DurableWorkerCtx<Ctx> {
             golem_component_host::agent::decode_promise_id(promise_id),
             self.state.promise_service.clone(),
         );
-        Ok(self.table().push(entry)?)
+        Ok(self.table().push_resource(entry)?)
     }
 
     async fn trap(&mut self, reason: String) -> anyhow::Result<()> {

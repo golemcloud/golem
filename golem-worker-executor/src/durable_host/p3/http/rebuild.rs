@@ -512,6 +512,8 @@ pub async fn resend_recorded_request<Ctx: WorkerCtx, U: Send + 'static>(
 }
 
 #[cfg(test)]
+// The tests push fake entries that no guest can hold, so they bypass the recipe guard.
+#[allow(clippy::disallowed_methods)]
 mod tests {
     use super::*;
     use golem_common::model::oplog::payload::types::*;

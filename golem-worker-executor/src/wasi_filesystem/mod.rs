@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::durable_host::runtime_image::resources::PushResource;
 use std::hash::Hasher;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -185,7 +186,7 @@ pub(crate) fn push_agent_descriptor<T: 'static>(
     ctx: &mut impl AgentFilesystemResources,
     descriptor: AgentDescriptor,
 ) -> Result<Resource<T>, ResourceTableError> {
-    let resource = ctx.agent_filesystem_table().push(descriptor)?;
+    let resource = ctx.agent_filesystem_table().push_resource(descriptor)?;
     Ok(Resource::new_own(resource.rep()))
 }
 

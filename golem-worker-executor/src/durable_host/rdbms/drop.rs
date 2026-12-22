@@ -20,6 +20,7 @@ use crate::durable_host::concurrent::{
 use crate::durable_host::durability::{
     DurableCallTrapContext, mark_durable_call_trap_context, try_trigger_host_trap_retry,
 };
+use crate::durable_host::runtime_image::resources::PushResource;
 use crate::durable_host::tail_work::TailActivity;
 use crate::services::oplog::OplogOps;
 use futures::FutureExt;
@@ -84,12 +85,21 @@ fn validate_drop_response(response: HostResponse) -> Result<(), WorkerExecutorEr
     }
 }
 
+/// The guest dropped the transaction; the table keeps it until the drop settles. No guest
+/// handle names it.
 struct PendingTransactionDrop<T: RdbmsType + 'static> {
     tx: RdbmsTransactionEntry<T>,
     protocol: Option<TransactionProtocol>,
     resolution: DropResolution,
     completion: Option<DropCompletion>,
     resource_rep: u32,
+}
+
+impl<T: RdbmsType + 'static> crate::durable_host::runtime_image::resources::InternalResource
+    for PendingTransactionDrop<T>
+where
+    PendingTransactionDrop<T>: Send,
+{
 }
 
 pub async fn cleanup_pending<Ctx, T>(ctx: &mut DurableWorkerCtx<Ctx>) -> anyhow::Result<()>
@@ -178,7 +188,7 @@ where
                     .protocol
                     .ok_or_else(|| anyhow!("Incomplete transaction Drop has no protocol"))?;
                 ctx.state.transaction_protocols.insert(begin, protocol);
-                let resource = ctx.table().push(pending.tx)?;
+                let resource = ctx.table().push_resource(pending.tx)?;
                 ctx.table().get_mut(&resource)?.resource_rep = Some(resource.rep());
                 db_transaction_drop(ctx, resource)
                     .await
@@ -388,7 +398,7 @@ where
     // Keep the resolver, protocol and any started effect there until settlement finishes.
     let retained = store.with(|mut access| {
         let ctx = get_ctx(access.data_mut());
-        let resource = ctx.table().push(PendingTransactionDrop {
+        let resource = ctx.table().push_internal(PendingTransactionDrop {
             tx: tx.clone(),
             protocol,
             resolution: replay.clone().unwrap_or_else(|| {

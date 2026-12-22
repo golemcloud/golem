@@ -36,6 +36,7 @@ use crate::durable_host::runtime_image::codec::Decline;
 use crate::durable_host::runtime_image::recipes::{
     Plain, Recipe, Recorded, declined, decode, delete,
 };
+use crate::durable_host::runtime_image::resources::PushResource;
 use crate::services::rdbms::RdbmsType;
 use crate::workerctx::WorkerCtx;
 use desert_rust::BinaryCodec;
@@ -131,7 +132,10 @@ where
             if let Some(code) = record.terminal {
                 let _ = entry.terminal.set(terminal_of(code)?);
             }
-            let resource = ctx.table().push(entry).map_err(|error| error.to_string())?;
+            let resource = ctx
+                .table()
+                .push_resource(entry)
+                .map_err(|error| error.to_string())?;
             ctx.table()
                 .get_mut(&resource)
                 .map_err(|error| error.to_string())?
@@ -242,7 +246,7 @@ where
                 T::ENGINE,
             );
             ctx.table()
-                .push(entry)
+                .push_resource(entry)
                 .map(|resource| resource.rep())
                 .map_err(|error| error.to_string())
         })
@@ -272,4 +276,47 @@ pub(crate) fn add<Ctx: WorkerCtx>(recipes: &mut Vec<Box<dyn Recipe<Ctx>>>) {
     add_engine::<Ctx, crate::services::rdbms::mysql::MysqlType>(recipes);
     add_engine::<Ctx, crate::services::rdbms::ignite::IgniteType>(recipes);
     super::postgres::recipe::add(recipes);
+}
+
+impl<T: RdbmsType + 'static> crate::durable_host::runtime_image::resources::HostResource
+    for RdbmsConnection<T>
+where
+    RdbmsConnection<T>: Send,
+{
+}
+impl<T: RdbmsType + 'static> crate::durable_host::runtime_image::resources::HostResource
+    for RdbmsTransactionEntry<T>
+where
+    RdbmsTransactionEntry<T>: Send,
+{
+}
+impl<T: RdbmsType + 'static> crate::durable_host::runtime_image::resources::HostResource
+    for RdbmsResultStreamEntry<T>
+where
+    RdbmsResultStreamEntry<T>: Send,
+{
+}
+
+/// The RDBMS resource types of every engine, which [`add`] gives recipes.
+#[cfg(test)]
+pub(crate) fn host_resource_types() -> Vec<(ResourceType, &'static str)> {
+    fn engine<T: RdbmsType + 'static>(types: &mut Vec<(ResourceType, &'static str)>) {
+        types.push((
+            ResourceType::host::<RdbmsConnection<T>>(),
+            "RdbmsConnection",
+        ));
+        types.push((
+            ResourceType::host::<RdbmsTransactionEntry<T>>(),
+            "RdbmsTransactionEntry",
+        ));
+        types.push((
+            ResourceType::host::<RdbmsResultStreamEntry<T>>(),
+            "RdbmsResultStreamEntry",
+        ));
+    }
+    let mut types = Vec::new();
+    engine::<crate::services::rdbms::postgres::PostgresType>(&mut types);
+    engine::<crate::services::rdbms::mysql::MysqlType>(&mut types);
+    engine::<crate::services::rdbms::ignite::IgniteType>(&mut types);
+    types
 }

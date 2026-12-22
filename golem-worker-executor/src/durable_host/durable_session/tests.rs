@@ -17,6 +17,7 @@ use crate::durable_host::durable_stream::SessionError;
 use crate::durable_host::durable_stream::tests::{
     TestIdentity, TestOplog, attachment_key, identity, registration, test_fence,
 };
+use crate::durable_host::runtime_image::resources::PushResource;
 use crate::durable_host::schema_value_stream::ExecutorProjectionStreams;
 use crate::durable_host::stream_bus::LiveStreamEventPayload;
 use crate::durable_host::stream_transport::{output_stream_pair, test_output_stream_pair};
@@ -9361,7 +9362,7 @@ async fn check_dropped_input_cancellation(dropped: DroppedInput) {
         DroppedInput::RejectedHandle => {
             let mut table = wasmtime::component::ResourceTable::new();
             let handle = table
-                .push(golem_schema::schema::SchemaValueStreamHandleRep::new(
+                .push_resource(golem_schema::schema::SchemaValueStreamHandleRep::new(
                     SchemaValueStream::from_host_endpoint(endpoint),
                 ))
                 .unwrap();

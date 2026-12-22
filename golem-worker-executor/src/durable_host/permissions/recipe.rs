@@ -89,3 +89,7 @@ pub(crate) fn add<Ctx: WorkerCtx>(recipes: &mut Vec<Box<dyn Recipe<Ctx>>>) {
         },
     }));
 }
+
+crate::durable_host::runtime_image::resources::host_resources! {
+    PermissionCardHandleRep,
+}

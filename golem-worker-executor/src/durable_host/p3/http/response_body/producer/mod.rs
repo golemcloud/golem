@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use super::*;
+use crate::durable_host::runtime_image::resources::PushResource;
 
 /// A demand from the body stream producer to the durable [`HttpConsumeBodyTask`].
 pub(in crate::durable_host::p3::http) enum HttpBodyDemand {
@@ -698,7 +699,7 @@ where
                         let view = wasi_http_view::<Ctx, U>(store.data_mut());
                         match view
                             .table
-                            .push(FieldMap::new_immutable(view.hooks, headers))
+                            .push_resource(FieldMap::new_immutable(view.hooks, headers))
                         {
                             Ok(resource) => Ok(Some(resource)),
                             Err(err) => {

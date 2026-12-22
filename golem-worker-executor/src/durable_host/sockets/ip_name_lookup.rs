@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use crate::durable_host::io::recipe::PollableOrigin;
+use crate::durable_host::runtime_image::resources::PushResource;
 use crate::wasi_oplog::sockets as wire;
 use wasmtime::component::Resource;
 
@@ -179,7 +180,7 @@ impl<Ctx: WorkerCtx> Host for DurableWorkerCtx<Ctx> {
                     .map(std::net::IpAddr::from)
                     .collect();
                 let stream = ResolveAddressStream::from_addresses(addresses);
-                Ok(self.table().push(stream)?)
+                Ok(self.table().push_resource(stream)?)
             }
             Err(err) => Err(wire::replay_socket_error(err)),
         }
@@ -206,7 +207,7 @@ async fn drain_resolve_address_stream<Ctx: WorkerCtx>(
     stream.ready().await;
     // Keep the stream locally owned, including on cancellation or a drain error.
     let mut table = wasmtime::component::ResourceTable::new();
-    let resource = table.push(stream)?;
+    let resource = table.push_resource(stream)?;
     let mut view = ctx.as_wasi_view();
     let mut sockets = view.sockets();
     sockets.table = &mut table;

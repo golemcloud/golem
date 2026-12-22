@@ -34,6 +34,7 @@ use crate::durable_host::runtime_image::codec::Decline;
 use crate::durable_host::runtime_image::recipes::{
     Recipe, Recorded, declined, decode, delete, parent,
 };
+use crate::durable_host::runtime_image::resources::PushResource;
 use crate::durable_host::sockets::tcp::{LostTcpInputStream, LostTcpOutputStream, OpenTcpStream};
 use crate::wasi_filesystem::p2::types::{
     FileInputStreamRecord, FileOutputStreamRecord, record_file_input_stream,
@@ -217,7 +218,7 @@ impl<Ctx: WorkerCtx> Recipe<Ctx> for InputStreamRecipe {
                     let stream: InputStream = Box::new(LostTcpInputStream { failed });
                     let stream = ctx
                         .table()
-                        .push_child(stream, &Resource::<TcpSocket>::new_borrow(socket))
+                        .push_child_resource(stream, &Resource::<TcpSocket>::new_borrow(socket))
                         .map_err(|error| error.to_string())?;
                     ctx.state
                         .open_tcp_input_streams
@@ -308,7 +309,7 @@ impl<Ctx: WorkerCtx> Recipe<Ctx> for OutputStreamRecipe {
                     let stream: OutputStream = Box::new(LostTcpOutputStream { failed });
                     let stream = ctx
                         .table()
-                        .push_child(stream, &Resource::<TcpSocket>::new_borrow(socket))
+                        .push_child_resource(stream, &Resource::<TcpSocket>::new_borrow(socket))
                         .map_err(|error| error.to_string())?;
                     ctx.state
                         .open_tcp_output_streams
@@ -488,7 +489,7 @@ impl<Ctx: WorkerCtx> Recipe<Ctx> for ErrorRecipe {
         Box::pin(async move {
             let error = rebuilt_error(decode::<ErrorRecord>(payload)?);
             ctx.table()
-                .push(error)
+                .push_resource(error)
                 .map(|error| error.rep())
                 .map_err(|error| error.to_string())
         })
@@ -497,4 +498,11 @@ impl<Ctx: WorkerCtx> Recipe<Ctx> for ErrorRecipe {
     fn discard(&self, ctx: &mut DurableWorkerCtx<Ctx>, rep: u32) -> Result<(), String> {
         delete::<Ctx, Error>(ctx, rep).map(drop)
     }
+}
+
+crate::durable_host::runtime_image::resources::host_resources! {
+    InputStream,
+    OutputStream,
+    Pollable,
+    Error,
 }

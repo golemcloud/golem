@@ -23,6 +23,7 @@
 
 use super::*;
 use crate::durable_host::concurrent::LiveCallPermit;
+use crate::durable_host::runtime_image::resources::PushResource;
 use crate::services::rdbms::postgres::PostgresType;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use test_r::test;
@@ -71,7 +72,7 @@ async fn destroy_waiting_store(
     ResourceTable,
     Resource<PendingTransactionDrop<PostgresType>>,
 ) {
-    let resource = table.push(pending).unwrap();
+    let resource = table.push_internal(pending).unwrap();
     let mut config = wasmtime::Config::new();
     config.concurrency_support(true);
     let engine = wasmtime::Engine::new(&config).unwrap();

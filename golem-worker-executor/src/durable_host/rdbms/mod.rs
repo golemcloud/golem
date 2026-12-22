@@ -20,6 +20,7 @@ use crate::durable_host::durability::{
 };
 use crate::durable_host::keyvalue::environment_owner;
 use crate::durable_host::rdbms::serialized::RdbmsRequest;
+use crate::durable_host::runtime_image::resources::PushResource;
 use crate::durable_host::{DurableWorkerCtx, RemoteTransactionHandler};
 use crate::services::HasWorker;
 use crate::services::oplog::CommitLevel;
@@ -363,7 +364,7 @@ where
             Ok(key) => Ok(Ok(ctx
                 .as_wasi_view()
                 .table()
-                .push(RdbmsConnection::new(key))?)),
+                .push_resource(RdbmsConnection::new(key))?)),
             Err(error) => Ok(Err(RdbmsError::ConnectionFailure(error))),
         }
     })
