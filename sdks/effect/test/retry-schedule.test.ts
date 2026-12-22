@@ -11,6 +11,7 @@ import * as Retry from "../src/Retry.js"
 const collect = <Out, In, E, R>(
   schedule: Schedule.Schedule<Out, In, E, R>,
   inputs: ReadonlyArray<In>,
+  initialNow = 0,
 ): Effect.Effect<
   {
     decisions: Array<{ output: Out; delayMillis: number }>
@@ -22,7 +23,7 @@ const collect = <Out, In, E, R>(
 > =>
   Effect.gen(function* () {
     const step = yield* Schedule.toStep(schedule)
-    let now = 0
+    let now = initialNow
     const decisions: Array<{ output: Out; delayMillis: number }> = []
     let done = false
     let doneOutput: Out | undefined
@@ -327,6 +328,24 @@ describe("Retry.toSchedule — combinators", () => {
       }),
   )
 
+  it.effect("an inner time-box includes time spent waiting for its outer filter", () =>
+    Effect.gen(function* () {
+      const gated = Retry.Policy.periodic(Duration.millis(10))
+        .within(Duration.millis(100))
+        .onlyWhen(Retry.Predicate.eq(Retry.Props.statusCode, 503))
+      const fallback = Retry.Policy.periodic(Duration.millis(200))
+      const schedule = yield* Retry.toSchedule<number>(gated.union(fallback), {
+        properties: (status) => ({ [Retry.Props.statusCode]: status }),
+      })
+
+      const { decisions } = yield* collect(schedule, [404, 503])
+
+      expect(decisions.map((d) => d.delayMillis)).toEqual([200, 200])
+      const repeated = yield* collect(schedule, [503], 1000)
+      expect(repeated.decisions.map((d) => d.delayMillis)).toEqual([10])
+    }),
+  )
+
   it.effect("jitter with factor 0 leaves the delay unchanged", () =>
     Effect.gen(function* () {
       const schedule = yield* Retry.toSchedule(
@@ -415,10 +434,17 @@ describe("Retry.toSchedule — host integration", () => {
 })
 
 describe("Retry.evaluatePredicate", () => {
-  it.effect("validates numeric property values against the host integer domain", () =>
+  it.each(["abc", "503", 1.5])("keeps typed public equality for status=%s", (status) =>
     Effect.gen(function* () {
-      const integer = yield* Retry.toRawPredicate(Retry.Predicate.eq("value", 503))
-      const text = yield* Retry.toRawPredicate(Retry.Predicate.startsWith("value", "9"))
+      const raw = yield* Retry.toRawPredicate(Retry.Predicate.eq("status", 503))
+      expect(Retry.evaluatePredicate(raw, { status })).toBe(false)
+    }).pipe(Effect.runSync),
+  )
+
+  it.effect("schedules validate numeric properties while the public evaluator stays total", () =>
+    Effect.gen(function* () {
+      const integer = Retry.Predicate.eq("value", 503)
+      const text = Retry.Predicate.startsWith("value", "9")
       for (const value of [
         Number.MAX_SAFE_INTEGER + 1,
         1.5,
@@ -426,8 +452,15 @@ describe("Retry.evaluatePredicate", () => {
         1n << 63n,
         -(1n << 63n) - 1n,
       ]) {
-        expect(() => Retry.evaluatePredicate(integer, { value })).toThrow()
-        expect(() => Retry.evaluatePredicate(text, { value })).toThrow()
+        for (const predicate of [integer, text]) {
+          const raw = yield* Retry.toRawPredicate(predicate)
+          expect(Retry.evaluatePredicate(raw, { value })).toBe(false)
+          const schedule = yield* Retry.toSchedule(Retry.Policy.immediate().onlyWhen(predicate), {
+            properties: () => ({ value }),
+          })
+          const exit = yield* Effect.exit(collect(schedule, [null]))
+          expect(exit._tag).toBe("Failure")
+        }
       }
       for (const value of [
         Number.MAX_SAFE_INTEGER,
@@ -441,30 +474,36 @@ describe("Retry.evaluatePredicate", () => {
     }),
   )
 
-  it.effect("treats inherited object properties as missing", () =>
-    Effect.gen(function* () {
-      for (const property of ["constructor", "toString"]) {
-        for (const predicate of [
-          Retry.Predicate.eq(property, "retryable"),
-          Retry.Predicate.oneOf(property, ["retryable"]),
-          Retry.Predicate.startsWith(property, "retry"),
-        ]) {
-          const raw = yield* Retry.toRawPredicate(predicate.not())
-          expect(Retry.evaluatePredicate(raw, {})).toBe(false)
-          expect(Retry.evaluatePredicate(raw, { [property]: "stop" })).toBe(true)
-          const filtered = Retry.Policy.periodic(Duration.millis(50)).onlyWhen(predicate)
-          const fallback = Retry.Policy.periodic(Duration.millis(200))
-          for (const policy of [filtered.union(fallback), filtered.andThen(fallback)]) {
-            const schedule = yield* Retry.toSchedule(policy)
-            const { decisions } = yield* collect(schedule, [null])
-            expect(decisions.map((decision) => decision.delayMillis)).toEqual([200])
+  it.effect(
+    "schedules ignore inherited properties while the public helper keeps plain lookups",
+    () =>
+      Effect.gen(function* () {
+        for (const property of ["constructor", "toString"]) {
+          const unequal = yield* Retry.toRawPredicate(Retry.Predicate.neq(property, "retryable"))
+          const exists = yield* Retry.toRawPredicate(Retry.Predicate.exists(property))
+          expect(Retry.evaluatePredicate(unequal, {})).toBe(true)
+          expect(Retry.evaluatePredicate(exists, {})).toBe(false)
+          for (const predicate of [
+            Retry.Predicate.eq(property, "retryable"),
+            Retry.Predicate.oneOf(property, ["retryable"]),
+            Retry.Predicate.startsWith(property, "retry"),
+          ]) {
+            const raw = yield* Retry.toRawPredicate(predicate.not())
+            expect(Retry.evaluatePredicate(raw, {})).toBe(true)
+            expect(Retry.evaluatePredicate(raw, { [property]: "stop" })).toBe(true)
+            const filtered = Retry.Policy.periodic(Duration.millis(50)).onlyWhen(predicate)
+            const fallback = Retry.Policy.periodic(Duration.millis(200))
+            for (const policy of [filtered.union(fallback), filtered.andThen(fallback)]) {
+              const schedule = yield* Retry.toSchedule(policy)
+              const { decisions } = yield* collect(schedule, [null])
+              expect(decisions.map((decision) => decision.delayMillis)).toEqual([200])
+            }
           }
         }
-      }
-    }),
+      }),
   )
 
-  it.effect("preserves missing properties and follows host coercions", () =>
+  it.effect("schedules preserve missing properties and follow host coercions", () =>
     Effect.gen(function* () {
       const missing = Retry.Predicate.eq("status", 503)
       const cases: Array<[Retry.Predicate, Retry.PredicateContext, boolean]> = [
@@ -480,15 +519,25 @@ describe("Retry.evaluatePredicate", () => {
         [Retry.Predicate.oneOf("status", [false, 503]), { status: "503" }, true],
       ]
       for (const [predicate, properties, expected] of cases) {
-        const raw = yield* Retry.toRawPredicate(predicate)
-        expect(Retry.evaluatePredicate(raw, properties)).toBe(expected)
+        const schedule = yield* Retry.toSchedule(Retry.Policy.immediate().onlyWhen(predicate), {
+          properties: () => properties,
+        })
+        const { decisions } = yield* collect(schedule, [null])
+        expect(decisions.length === 1).toBe(expected)
       }
-      const raw = yield* Retry.toRawPredicate(missing)
-      for (const status of [false, "0x1f7", "5_03", "503\n", "9223372036854775808"]) {
-        expect(() => Retry.evaluatePredicate(raw, { status })).toThrow()
+      for (const status of [false, "abc", 1.5, "0x1f7", "5_03", "503\n", "9223372036854775808"]) {
+        const schedule = yield* Retry.toSchedule(Retry.Policy.immediate().onlyWhen(missing), {
+          properties: () => ({ status }),
+        })
+        const exit = yield* Effect.exit(collect(schedule, [null]))
+        expect(exit._tag).toBe("Failure")
       }
-      const oneOf = yield* Retry.toRawPredicate(Retry.Predicate.oneOf("status", [false, 502]))
-      expect(() => Retry.evaluatePredicate(oneOf, { status: "503" })).toThrow()
+      const oneOf = yield* Retry.toSchedule(
+        Retry.Policy.immediate().onlyWhen(Retry.Predicate.oneOf("status", [false, 502])),
+        { properties: () => ({ status: "503" }) },
+      )
+      const exit = yield* Effect.exit(collect(oneOf, [null]))
+      expect(exit._tag).toBe("Failure")
       const shortCircuit = yield* Retry.toRawPredicate(Retry.Predicate.always().or(missing))
       expect(Retry.evaluatePredicate(shortCircuit, { status: false })).toBe(true)
     }),
