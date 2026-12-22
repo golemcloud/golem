@@ -106,7 +106,6 @@ priv struct LiveStreamSession {
   agent_id : AgentId
   idempotency_key : String
   inputs : Array[InputRegistration]
-  input_channels : Map[String, UInt32]
   input_tokens : Map[String, InputRegistration]
   mut next_input_index : Int32
   input_replay_bytes : Ref[Int32]
@@ -596,7 +595,6 @@ async fn resume_session(
   session.socket = socket
   session.socket_write.release()
   session.attempt_id = attempt_id
-  session.input_channels.clear()
   session.output_channels.clear()
   for input in session.inputs {
     input.channel = None
@@ -1196,7 +1194,6 @@ async fn install_mappings(
           existing.id != input.id {
           raise BridgeError("stream-conflict: input stream token rebound")
         }
-        session.input_channels[input.id] = channel
         session.input_tokens[token] = input
         input.stream_token = Some(token)
         input.channel = Some(channel)
@@ -2398,7 +2395,6 @@ pub async fn invoke_streaming_agent(
     agent_id,
     idempotency_key: accepted_key,
     inputs,
-    input_channels: {},
     input_tokens: {},
     next_input_index: 0,
     input_replay_bytes: context.replay_bytes,
