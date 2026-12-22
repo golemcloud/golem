@@ -13,20 +13,20 @@
 // limitations under the License.
 
 use crate::services::domain_registration::DomainRegistrationConfig;
-use golem_common::config::DbConfig;
-use golem_common::config::{ConfigLoader, DbSqliteConfig};
 use golem_common::model::account::{AccountEmail, AccountId};
 use golem_common::model::auth::{AccountRole, TokenSecret};
 use golem_common::model::golem_issuer::GolemIssuer;
 use golem_common::model::plan::{PlanId, PlanName};
 use golem_common::model::tool::BUILTIN_TOOL_OWNER_ACCOUNT_EMAIL;
-use golem_common::tracing::TracingConfig;
 use golem_common::{SafeDisplay, grpc_uri};
 use golem_schema::Empty;
 use golem_service_base::config::{AuditConfig, BlobStorageConfig};
 use golem_service_base::grpc::client::GrpcClientConfig;
 use golem_service_base::grpc::server::GrpcServerTlsConfig;
 use golem_service_base::http_server::HttpServerConfig;
+use golem_service_support::config::DbConfig;
+use golem_service_support::config::{ConfigLoader, DbSqliteConfig};
+use golem_service_support::tracing::TracingConfig;
 use http::Uri;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -1398,7 +1398,7 @@ mod tests {
     pub async fn mcp_import_resolver_rejects_unrepresentable_operation_timeout() {
         use crate::bootstrap::Services;
         use crate::services::builtin_artifact::BuiltinArtifactShutdown;
-        use golem_common::config::{DbConfig, DbSqliteConfig};
+        use golem_service_support::config::{DbConfig, DbSqliteConfig};
 
         let mut config = RegistryServiceConfig::default();
         config.mcp_import.operation_timeout = std::time::Duration::MAX;
@@ -1459,7 +1459,7 @@ mod tests {
     pub async fn mcp_oauth_config_validates_before_bootstrap() {
         use crate::bootstrap::Services;
         use crate::services::builtin_artifact::BuiltinArtifactShutdown;
-        use golem_common::config::{DbConfig, DbSqliteConfig};
+        use golem_service_support::config::{DbConfig, DbSqliteConfig};
         use serde_json::json;
         use std::time::Duration;
 

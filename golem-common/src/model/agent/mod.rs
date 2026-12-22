@@ -14,7 +14,6 @@
 
 mod agent_uuid;
 mod config;
-pub mod extraction;
 mod invocation;
 mod key;
 mod method_input;

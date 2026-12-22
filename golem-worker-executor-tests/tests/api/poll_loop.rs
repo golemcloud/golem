@@ -303,22 +303,16 @@ async fn long_running_poll_loop_http_failures_are_retried(
     #[tagged_as("http_tests")] http_tests: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
-    let executor = start_customized(
-        deps,
-        &context,
-        None,
-        Some(RetryConfig {
+    let overrides = TestExecutorOverrides::configured(|config| {
+        config.retry = RetryConfig {
             max_attempts: 30,
             min_delay: Duration::from_millis(100),
             max_delay: Duration::from_millis(500),
             multiplier: 1.5,
             max_jitter_factor: None,
-        }),
-        None,
-        None,
-        None,
-    )
-    .await?;
+        };
+    });
+    let executor = start_with_overrides(deps, &context, overrides).await?;
 
     let response = Arc::new(Mutex::new("initial".to_string()));
 

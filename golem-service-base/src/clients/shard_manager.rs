@@ -24,7 +24,6 @@ use golem_api_grpc::proto::golem::shardmanager::v1::{
     register_response, release_quota_lease_response, renew_quota_lease_response,
     renew_quota_lease_result, renew_shard_lease_response,
 };
-use golem_common::config::{ConfigExample, HasConfigExamples};
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::golem_issuer::GolemIssuer;
 use golem_common::model::protobuf::{
@@ -33,9 +32,10 @@ use golem_common::model::protobuf::{
 };
 use golem_common::model::quota::{ResourceDefinitionId, ResourceName};
 use golem_common::model::{RetryConfig, RoutingTable, ShardEpoch, ShardId, ShardLeaseRevision};
-use golem_common::retriable_error::IsRetriableError;
-use golem_common::retries::with_retries;
 use golem_common::{IntoAnyhow, SafeDisplay, grpc_uri};
+use golem_service_support::config::{ConfigExample, HasConfigExamples};
+use golem_service_support::retriable_error::IsRetriableError;
+use golem_service_support::retries::with_retries;
 use http::Uri;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;

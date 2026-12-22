@@ -21,12 +21,12 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use futures::FutureExt;
 use golem_common::SafeDisplay;
-use golem_common::metrics::db::record_db_serialized_size;
 use golem_common::model::ShardEpoch;
 use golem_service_base::db::postgres::{PostgresLabelledTransaction, PostgresPool};
 use golem_service_base::db::{Pool, PoolApi};
 use golem_service_base::migration::{IncludedMigrationsDir, Migrations};
 use golem_service_base::repo::RepoError;
+use golem_service_support::metrics::db::record_db_serialized_size;
 use include_dir::include_dir;
 use sqlx::{Postgres, QueryBuilder};
 use std::sync::Arc;
@@ -94,58 +94,6 @@ impl PostgresIndexedStorage {
 
     pub async fn run_metrics_loop(&self) -> anyhow::Result<()> {
         self.pool.run_metrics_loop("indexed_storage").await
-    }
-
-    fn namespace(namespace: IndexedStorageNamespace) -> String {
-        match namespace {
-            IndexedStorageNamespace::OpLog {
-                owned_agent_id: _,
-                agent_mode,
-            } => {
-                let mode = super::agent_mode_prefix(agent_mode);
-                format!("{mode}-worker-oplog")
-            }
-            IndexedStorageNamespace::StagedOpLog {
-                owned_agent_id: _,
-                agent_mode,
-            } => {
-                let mode = super::agent_mode_prefix(agent_mode);
-                format!("{mode}-worker-staged-oplog")
-            }
-            IndexedStorageNamespace::ArchiveWriteClaim { agent_mode, .. } => {
-                let mode = super::agent_mode_prefix(agent_mode);
-                format!("{mode}-archive-write-claim")
-            }
-            IndexedStorageNamespace::CompressedOpLog {
-                owned_agent_id: _,
-                agent_mode,
-                level,
-            } => {
-                let mode = super::agent_mode_prefix(agent_mode);
-                format!("{mode}-worker-c{level}-oplog")
-            }
-            IndexedStorageNamespace::BlobOplogFence {
-                owned_agent_id: _,
-                agent_mode,
-                level,
-            } => {
-                let mode = super::agent_mode_prefix(agent_mode);
-                format!("{mode}-worker-b{level}-oplog")
-            }
-        }
-    }
-
-    fn meta_namespace(namespace: IndexedStorageMetaNamespace) -> String {
-        match namespace {
-            IndexedStorageMetaNamespace::Oplog { agent_mode } => {
-                let mode = super::agent_mode_prefix(agent_mode);
-                format!("{mode}-worker-oplog")
-            }
-            IndexedStorageMetaNamespace::CompressedOplog { agent_mode, level } => {
-                let mode = super::agent_mode_prefix(agent_mode);
-                format!("{mode}-worker-c{level}-oplog")
-            }
-        }
     }
 
     /// Removes the archive write claim in `claim_namespace` of the agent inside `tx`, if a
@@ -388,7 +336,7 @@ impl PostgresIndexedStorage {
     ) -> Result<bool, IndexedStorageError> {
         let _permit = self.acquire_permit().await;
         let delete_if_empty = matches!(&namespace, IndexedStorageNamespace::CompressedOpLog { .. });
-        let mut namespace = Self::namespace(namespace);
+        let mut namespace = namespace.sql_name();
         let (env, agent) = Self::key(&mut namespace, key)?;
         let key = key.to_string();
         let last_dropped_id = Self::to_i64(last_dropped_id, "last_dropped_id")?;
@@ -510,7 +458,7 @@ impl IndexedStorage for PostgresIndexedStorage {
         key: &str,
     ) -> Result<bool, IndexedStorageError> {
         let _permit = self.acquire_permit().await;
-        let mut namespace = Self::namespace(namespace);
+        let mut namespace = namespace.sql_name();
         let (env, agent) = Self::key(&mut namespace, key)?;
         let query = sqlx::query_as::<_, (bool,)>(
             "SELECT EXISTS(SELECT 1 FROM index_storage WHERE namespace IN ($1, $2) AND env = $3 AND agent = $4);",
@@ -540,7 +488,7 @@ impl IndexedStorage for PostgresIndexedStorage {
         let _permit = self.acquire_permit().await;
         let count_i64 = Self::to_i64(count, "count")?;
         let mut bounds = super::stable_scan_key_bounds(prefix, resume, "Postgres")?;
-        let namespace = Self::meta_namespace(namespace);
+        let namespace = namespace.sql_name();
         if !bounds.inclusive {
             bounds.lower.push('\0');
         }
@@ -649,7 +597,7 @@ impl IndexedStorage for PostgresIndexedStorage {
                 Self::classify_repo_error_general
             }
         };
-        let mut namespace = Self::namespace((*namespace).clone());
+        let mut namespace = namespace.sql_name();
         let (env, agent) = Self::key(&mut namespace, key)?;
         let key = key.to_string();
         for (id, value) in pairs.iter() {
@@ -758,7 +706,7 @@ impl IndexedStorage for PostgresIndexedStorage {
         new_epoch: ShardEpoch,
     ) -> Result<(), IndexedStorageError> {
         let _permit = self.acquire_permit().await;
-        let mut namespace = Self::namespace(namespace);
+        let mut namespace = namespace.sql_name();
         let (env, agent) = Self::key(&mut namespace, key)?;
         let epoch = Self::to_i64(new_epoch.0, "epoch")?;
 
@@ -816,9 +764,9 @@ impl IndexedStorage for PostgresIndexedStorage {
         replacement: Option<&[u8]>,
         expected_epoch: Option<ShardEpoch>,
     ) -> Result<bool, IndexedStorageError> {
-        let fence_namespace = Self::namespace(namespace.archive_claim_fence(key)?);
+        let fence_namespace = namespace.archive_claim_fence(key)?.sql_name();
         let _permit = self.acquire_permit().await;
-        let mut namespace = Self::namespace(namespace);
+        let mut namespace = namespace.sql_name();
         let (env, agent) = Self::key(&mut namespace, key)?;
         let key = key.to_owned();
         let expected = expected.map(<[u8]>::to_vec);
@@ -864,8 +812,10 @@ impl IndexedStorage for PostgresIndexedStorage {
         expected_epoch: Option<ShardEpoch>,
     ) -> Result<(), IndexedStorageError> {
         let _permit = self.acquire_permit().await;
-        let claim_namespace = namespace.archive_claim_of_oplog().map(Self::namespace);
-        let mut namespace = Self::namespace(namespace);
+        let claim_namespace = namespace
+            .archive_claim_of_oplog()
+            .map(|claim| claim.sql_name());
+        let mut namespace = namespace.sql_name();
         let (env, agent) = Self::key(&mut namespace, key)?;
         let key = key.to_string();
         self.pool
@@ -943,7 +893,7 @@ impl IndexedStorage for PostgresIndexedStorage {
         expected_epoch: Option<ShardEpoch>,
     ) -> Result<bool, IndexedStorageError> {
         let _permit = self.acquire_permit().await;
-        let mut namespace = Self::namespace(namespace);
+        let mut namespace = namespace.sql_name();
         let (env, agent) = Self::key(&mut namespace, key)?;
         let key = key.to_string();
         self.pool
@@ -998,8 +948,8 @@ impl IndexedStorage for PostgresIndexedStorage {
             ));
         }
         let expected = Self::to_i64(expected_last_id, "expected_last_id")?;
-        let mut source_namespace = Self::namespace(source_namespace);
-        let mut target_namespace = Self::namespace(target_namespace);
+        let mut source_namespace = source_namespace.sql_name();
+        let mut target_namespace = target_namespace.sql_name();
         let (source_env, source_agent) = Self::key(&mut source_namespace, source_key)?;
         let (target_env, target_agent) = Self::key(&mut target_namespace, target_key)?;
         let _permit = self.acquire_permit().await;
@@ -1038,7 +988,7 @@ impl IndexedStorage for PostgresIndexedStorage {
         key: &str,
     ) -> Result<u64, IndexedStorageError> {
         let _permit = self.acquire_permit().await;
-        let mut namespace = Self::namespace(namespace);
+        let mut namespace = namespace.sql_name();
         let (env, agent) = Self::key(&mut namespace, key)?;
         let query = sqlx::query_as::<_, (i64,)>(
             "SELECT COUNT(*) FROM index_storage WHERE namespace = $1 AND env = $2 AND agent = $3;",
@@ -1063,7 +1013,7 @@ impl IndexedStorage for PostgresIndexedStorage {
         key: &str,
     ) -> Result<(), IndexedStorageError> {
         let _permit = self.acquire_permit().await;
-        let mut namespace = Self::namespace(namespace);
+        let mut namespace = namespace.sql_name();
         let (env, agent) = Self::key(&mut namespace, key)?;
         let query = sqlx::query(
             "DELETE FROM index_storage WHERE namespace IN ($1, $2) AND env = $3 AND agent = $4;",
@@ -1094,7 +1044,7 @@ impl IndexedStorage for PostgresIndexedStorage {
         let _permit = self.acquire_permit().await;
         let start_id = Self::to_i64(start_id, "start_id")?;
         let end_id = Self::to_i64(end_id, "end_id")?;
-        let mut namespace = Self::namespace(namespace);
+        let mut namespace = namespace.sql_name();
         let (env, agent) = Self::key(&mut namespace, key)?;
         let query = sqlx::query_as::<_, DBIdValue>(
             "SELECT id, value FROM index_storage WHERE namespace = $1 AND env = $2 AND agent = $3 AND id BETWEEN $4 AND $5 ORDER BY id ASC;",
@@ -1122,7 +1072,7 @@ impl IndexedStorage for PostgresIndexedStorage {
         key: &str,
     ) -> Result<Option<(u64, Vec<u8>)>, IndexedStorageError> {
         let _permit = self.acquire_permit().await;
-        let mut namespace = Self::namespace(namespace);
+        let mut namespace = namespace.sql_name();
         let (env, agent) = Self::key(&mut namespace, key)?;
         let query = sqlx::query_as::<_, DBIdValue>(
             "SELECT id, value FROM index_storage WHERE namespace = $1 AND env = $2 AND agent = $3 ORDER BY id ASC LIMIT 1;",
@@ -1148,7 +1098,7 @@ impl IndexedStorage for PostgresIndexedStorage {
         key: &str,
     ) -> Result<Option<(u64, Vec<u8>)>, IndexedStorageError> {
         let _permit = self.acquire_permit().await;
-        let mut namespace = Self::namespace(namespace);
+        let mut namespace = namespace.sql_name();
         let (env, agent) = Self::key(&mut namespace, key)?;
         let query = sqlx::query_as::<_, DBIdValue>(
             "SELECT id, value FROM index_storage WHERE namespace = $1 AND env = $2 AND agent = $3 ORDER BY id DESC LIMIT 1;",
@@ -1174,7 +1124,7 @@ impl IndexedStorage for PostgresIndexedStorage {
         key: &str,
     ) -> Result<Option<u64>, IndexedStorageError> {
         let _permit = self.acquire_permit().await;
-        let mut namespace = Self::namespace(namespace);
+        let mut namespace = namespace.sql_name();
         let (env, agent) = Self::key(&mut namespace, key)?;
         let query = sqlx::query_as::<_, (i64,)>(
             "SELECT id FROM index_storage WHERE namespace = $1 AND env = $2 AND agent = $3 ORDER BY id DESC LIMIT 1;",
@@ -1202,7 +1152,7 @@ impl IndexedStorage for PostgresIndexedStorage {
     ) -> Result<Option<(u64, Vec<u8>)>, IndexedStorageError> {
         let _permit = self.acquire_permit().await;
         let id = Self::to_i64(id, "id")?;
-        let mut namespace = Self::namespace(namespace);
+        let mut namespace = namespace.sql_name();
         let (env, agent) = Self::key(&mut namespace, key)?;
         let query = sqlx::query_as::<_, DBIdValue>(
             "SELECT id, value FROM index_storage WHERE namespace = $1 AND env = $2 AND agent = $3 AND id >= $4 ORDER BY id ASC LIMIT 1;",
@@ -1250,12 +1200,12 @@ impl IndexedStorage for PostgresIndexedStorage {
         expected_epoch: Option<ShardEpoch>,
         claim: &[u8],
     ) -> Result<bool, IndexedStorageError> {
-        let claim_namespace = Self::namespace(namespace.archive_claim_of_layer(key)?);
+        let claim_namespace = namespace.archive_claim_of_layer(key)?.sql_name();
         if pairs.is_empty() {
             return Ok(true);
         }
         let _permit = self.acquire_permit().await;
-        let mut namespace = Self::namespace((*namespace).clone());
+        let mut namespace = namespace.sql_name();
         let (env, agent) = Self::key(&mut namespace, key)?;
         for (id, value) in pairs.iter() {
             record_db_serialized_size(DB_TYPE, "oplog_archive", "entry", value.len());
@@ -1284,7 +1234,7 @@ impl IndexedStorage for PostgresIndexedStorage {
         expected_epoch: Option<ShardEpoch>,
         claim: &[u8],
     ) -> Result<bool, IndexedStorageError> {
-        let claim_namespace = Self::namespace(namespace.archive_claim_of_layer(key)?);
+        let claim_namespace = namespace.archive_claim_of_layer(key)?.sql_name();
         self.drop_prefix_if_claim(
             "oplog_archive",
             "drop_prefix_if_archive_claim",

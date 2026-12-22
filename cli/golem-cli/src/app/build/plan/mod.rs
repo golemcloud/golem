@@ -274,10 +274,7 @@ impl BuildSelectionRule {
     fn is_active(
         &self,
         selected: &BTreeSet<ComponentName>,
-        metadata: &BTreeMap<
-            ComponentName,
-            golem_common::model::agent::extraction::ExtractedComponentMetadata,
-        >,
+        metadata: &BTreeMap<ComponentName, golem_common::model::agent::ExtractedComponentMetadata>,
     ) -> bool {
         selected.contains(&self.owner)
             && (!self.after_metadata || metadata.contains_key(&self.owner))
@@ -417,10 +414,7 @@ impl BuildPlan {
 
     pub fn required_middleware_components(
         &self,
-        metadata: &BTreeMap<
-            ComponentName,
-            golem_common::model::agent::extraction::ExtractedComponentMetadata,
-        >,
+        metadata: &BTreeMap<ComponentName, golem_common::model::agent::ExtractedComponentMetadata>,
     ) -> BTreeSet<ComponentName> {
         let selected = self.selected_components(metadata);
         self.selection_rules
@@ -475,10 +469,7 @@ impl BuildPlan {
 
     pub fn selected_components(
         &self,
-        metadata: &BTreeMap<
-            ComponentName,
-            golem_common::model::agent::extraction::ExtractedComponentMetadata,
-        >,
+        metadata: &BTreeMap<ComponentName, golem_common::model::agent::ExtractedComponentMetadata>,
     ) -> BTreeSet<ComponentName> {
         selected_components(
             &self.selected,
@@ -508,10 +499,7 @@ impl BuildPlan {
 
     pub fn metadata_values(
         &self,
-        metadata: &BTreeMap<
-            ComponentName,
-            golem_common::model::agent::extraction::ExtractedComponentMetadata,
-        >,
+        metadata: &BTreeMap<ComponentName, golem_common::model::agent::ExtractedComponentMetadata>,
     ) -> BTreeSet<BuildValue> {
         self.stages()
             .flat_map(|stage| &stage.inputs)
@@ -627,10 +615,7 @@ impl BuildPlan {
 
     pub fn check_selected_stage_cycles(
         &self,
-        metadata: &BTreeMap<
-            ComponentName,
-            golem_common::model::agent::extraction::ExtractedComponentMetadata,
-        >,
+        metadata: &BTreeMap<ComponentName, golem_common::model::agent::ExtractedComponentMetadata>,
     ) -> anyhow::Result<()> {
         if !self.requires_build_order {
             return Ok(());
@@ -683,10 +668,7 @@ pub(super) fn selected_components<'a>(
     selected: &BTreeSet<ComponentName>,
     rules: &[BuildSelectionRule],
     stages: impl Iterator<Item = &'a BuildStage>,
-    metadata: &BTreeMap<
-        ComponentName,
-        golem_common::model::agent::extraction::ExtractedComponentMetadata,
-    >,
+    metadata: &BTreeMap<ComponentName, golem_common::model::agent::ExtractedComponentMetadata>,
 ) -> BTreeSet<ComponentName> {
     let stages = stages
         .map(|stage| (&stage.component, stage))
@@ -717,10 +699,7 @@ pub(super) fn selected_components<'a>(
 }
 
 fn metadata_contains(
-    metadata: &BTreeMap<
-        ComponentName,
-        golem_common::model::agent::extraction::ExtractedComponentMetadata,
-    >,
+    metadata: &BTreeMap<ComponentName, golem_common::model::agent::ExtractedComponentMetadata>,
     dependency: &ComponentDependency,
 ) -> bool {
     let Some(component) = dependency
@@ -940,7 +919,7 @@ mod tests {
         plan.check_selected_stage_cycles(&BTreeMap::new()).unwrap();
         let metadata = BTreeMap::from([(
             ComponentName("owner".into()),
-            golem_common::model::agent::extraction::ExtractedComponentMetadata {
+            golem_common::model::agent::ExtractedComponentMetadata {
                 agent_types: vec![],
                 tools: vec![],
                 tool_middlewares: vec![],
@@ -1029,7 +1008,7 @@ mod tests {
         );
         let metadata = BTreeMap::from([(
             ComponentName("owner".into()),
-            golem_common::model::agent::extraction::ExtractedComponentMetadata {
+            golem_common::model::agent::ExtractedComponentMetadata {
                 agent_types: Vec::new(),
                 tools: Vec::new(),
                 tool_middlewares: Vec::new(),
@@ -1087,7 +1066,7 @@ mod tests {
 
     #[test]
     fn future_results_select_only_checked_candidates_without_changing_the_inventory() {
-        use golem_common::model::agent::extraction::ExtractedComponentMetadata;
+        use golem_common::model::agent::ExtractedComponentMetadata;
 
         let roots = names(&["z-owner"]).into_iter().collect();
         let rule = BuildSelectionRule {

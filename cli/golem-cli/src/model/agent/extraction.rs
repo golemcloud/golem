@@ -15,7 +15,7 @@
 use crate::log::{eprint_line, print_line};
 use crate::model::text_format::format_stderr;
 use anyhow::anyhow;
-use golem_common::model::agent::extraction::ExtractedComponentMetadata;
+use golem_common::model::agent::ExtractedComponentMetadata;
 use itertools::Itertools;
 use std::path::Path;
 use wasmtime_wasi::p2::pipe;
@@ -65,7 +65,7 @@ pub async fn extract_component_metadata(
     let stdout = pipe::MemoryOutputPipe::new(usize::MAX);
     let stderr = pipe::MemoryOutputPipe::new(usize::MAX);
 
-    golem_common::model::agent::extraction::extract_component_metadata_with_streams(
+    golem_component_host::extraction::extract_component_metadata_with_streams(
         wasm_path,
         Some(stdout.clone()),
         Some(stderr.clone()),
@@ -83,7 +83,7 @@ pub async fn extract_component_metadata_from_bytes(
     let stdout = pipe::MemoryOutputPipe::new(usize::MAX);
     let stderr = pipe::MemoryOutputPipe::new(usize::MAX);
 
-    golem_common::model::agent::extraction::extract_component_metadata_from_bytes_with_streams(
+    golem_component_host::extraction::extract_component_metadata_from_bytes_with_streams(
         bytes,
         Some(stdout.clone()),
         Some(stderr.clone()),

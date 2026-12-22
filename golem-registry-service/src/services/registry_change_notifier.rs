@@ -194,7 +194,7 @@ impl PostgresRegistryChangeNotifier {
     pub fn new(
         capacity: usize,
         repo: Arc<dyn RegistryChangeRepo>,
-        pg_config: &golem_common::config::DbPostgresConfig,
+        pg_config: &golem_service_support::config::DbPostgresConfig,
     ) -> Self {
         let (sender, _) = broadcast::channel(capacity);
         let connect_url = format!(

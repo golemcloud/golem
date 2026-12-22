@@ -21,7 +21,6 @@ use futures::{StreamExt, future::join_all};
 use golem_api_grpc::proto::golem::workerexecutor::v1::{
     CompletePromiseRequest, complete_promise_response, worker_executor_client::WorkerExecutorClient,
 };
-use golem_common::config::ConfigLoader;
 use golem_common::model::agent::{OwnedAgentId, OwnerKind, ParsedAgentKey};
 use golem_common::model::component::ComponentDto;
 use golem_common::model::oplog::{
@@ -29,9 +28,10 @@ use golem_common::model::oplog::{
 };
 use golem_common::model::tool::ToolFilesystemAccess;
 use golem_common::model::{AgentFingerprint, AgentStatus, IdempotencyKey, OplogIndex, PromiseId};
-use golem_common::tracing::{TracingConfig, init_tracing_with_default_debug_env_filter};
 use golem_common::{agent_key, data_value};
 use golem_service_base::model::auth::AuthCtx;
+use golem_service_support::config::ConfigLoader;
+use golem_service_support::tracing::{TracingConfig, init_tracing_with_default_debug_env_filter};
 use golem_shard_manager::config::ShardManagerConfig;
 use golem_test_framework::components::rdb::DbInfo;
 use golem_test_framework::components::worker_executor::WorkerExecutor;
@@ -151,7 +151,7 @@ fn batch_matches(expected: usize, metrics: &[String]) -> anyhow::Result<Option<(
 #[test]
 #[timeout("600s")]
 async fn a_third_executor_refreshes_both_existing_counts_within_one_lease(_tracing: &Tracing) {
-    if golem_common::config::env_config_provider()
+    if golem_service_support::config::env_config_provider()
         .contains("advanced.shard_manager.rebalance_threshold")
     {
         panic!(

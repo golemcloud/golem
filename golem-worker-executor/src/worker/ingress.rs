@@ -542,7 +542,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     ///
     /// For cacheable read-only `AgentMethod` invocations, concurrent Await
     /// misses for the same `ReadOnlyCacheKey` are *coalesced* via
-    /// [`golem_common::cache::Cache::get_or_insert_simple`] — only the first
+    /// [`golem_service_support::cache::Cache::get_or_insert_simple`] — only the first
     /// caller runs the underlying invocation and populates the cache; later
     /// concurrent callers receive the same result without re-enqueueing.
     ///

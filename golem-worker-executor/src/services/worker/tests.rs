@@ -17,6 +17,7 @@ use golem_common::model::InvocationId;
 
 use super::*;
 use crate::model::ExecutionStatus;
+use crate::read_only_lock;
 use crate::services::golem_config::ScanBudget;
 use crate::services::oplog::Oplog;
 use crate::services::oplog::ScanPage;
@@ -47,7 +48,6 @@ use golem_common::model::{
     AgentInvocationResult, AgentMetadata, PendingInvocationRef, PendingUpdateKind,
     PendingUpdateRef, ScanCursor, ShardEpoch,
 };
-use golem_common::read_only_lock;
 use golem_service_base::model::component::Component;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};

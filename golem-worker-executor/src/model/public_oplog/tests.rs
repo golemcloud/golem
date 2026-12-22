@@ -21,6 +21,7 @@ use crate::storage::indexed::memory::InMemoryIndexedStorage;
 use golem_common::model::account::{AccountEmail, AccountId};
 use golem_common::model::agent::AgentTypeName;
 
+use crate::read_only_lock;
 use golem_common::model::component::ComponentName;
 use golem_common::model::deployment::DeploymentRevision;
 use golem_common::model::entity::{
@@ -62,7 +63,6 @@ use golem_common::model::{
     AgentFingerprint, AgentId, AgentInvocationPayload, AgentMetadata, AgentStatusRecord,
     RetryConfig, Timestamp, TransactionId,
 };
-use golem_common::read_only_lock;
 use golem_common::schema::tool::{CommandTree, Tool};
 use golem_common::schema::{
     IntoTypedSchemaValue, SchemaGraph, SchemaType, SchemaValue, SecretValuePayload,
@@ -306,7 +306,7 @@ fn tool_attachment_read_rejects_invalid_observation_schema() {
     };
     assert!(OplogEntry::try_from(raw_proto).is_err());
     let raw = oplog::OplogEntry::ToolAttachmentRead(oplog::RawToolAttachmentReadParameters {
-        timestamp: Timestamp::now_utc().into(),
+        timestamp: crate::wasi_oplog::time::timestamp_to_instant(Timestamp::now_utc()),
         entity_parent_start_index: None,
         observation: golem_schema::schema::wit::encode_typed(&invalid).unwrap(),
         payload: None,

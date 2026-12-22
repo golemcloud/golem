@@ -163,7 +163,7 @@ where
                         .report_replayed_failure(ctx)
                         .map_err(StreamError::Trap)?;
                 }
-                return result.map_err(StreamError::from);
+                return result.map_err(crate::wasi_oplog::sockets::replay_stream_error);
             }
             CallReplayOutcome::Incomplete(call) => (call, false),
         }
@@ -179,7 +179,7 @@ where
     };
     let recorded = match result {
         Ok(value) => Ok(value),
-        Err(error) => match SerializableTcpStreamError::from_stream_error(error) {
+        Err(error) => match crate::wasi_oplog::sockets::record_stream_error(error) {
             Ok(recorded) => Err(recorded),
             Err(trap) if trap.downcast_ref::<InterruptKind>().is_some() => {
                 // The Start stays incomplete; replay completes it with the lost connection.
@@ -198,7 +198,7 @@ where
         <Pair::Resp as TcpStreamResponse>::new(recorded.clone()),
     )
     .await?;
-    recorded.map_err(StreamError::from)
+    recorded.map_err(crate::wasi_oplog::sockets::replay_stream_error)
 }
 
 fn input(rep: u32) -> Resource<InputStream> {

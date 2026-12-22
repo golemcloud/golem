@@ -37,12 +37,12 @@ use golem_common::model::oplog::{
     OplogInclude, OplogRevisionScan, PublicOplogEntryRead, PublicOplogPageEntry,
 };
 use golem_common::model::{AgentFingerprint, AgentId, OwnedAgentId, PromiseId};
-use golem_common::recorded_http_api_request;
 use golem_service_base::api_tags::ApiTags;
 use golem_service_base::model::auth::surface::Surface;
 use golem_service_base::model::auth::{AuthCtx, GolemSecurityScheme, WrappedGolemSecuritySchema};
 use golem_service_base::model::*;
 use golem_service_base::poem::SerdeJson;
+use golem_service_support::recorded_http_api_request;
 use poem::Body;
 use poem::web::websocket::{BoxWebSocketUpgraded, WebSocket};
 use poem_openapi::param::{Path, Query};

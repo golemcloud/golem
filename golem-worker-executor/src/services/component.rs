@@ -17,15 +17,12 @@ use crate::metrics::component::record_compilation_time;
 use crate::services::compilation_limiter::CompilationLimiter;
 use async_trait::async_trait;
 use golem_common::SafeDisplay;
-use golem_common::cache::SimpleCache;
-use golem_common::cache::{BackgroundEvictionMode, Cache, FullCacheEvictionMode};
 use golem_common::model::account::AccountId;
 use golem_common::model::application::ApplicationId;
 use golem_common::model::component::{ComponentId, ComponentRevision};
 use golem_common::model::component_metadata::ComponentMetadata;
 use golem_common::model::diff::Hash;
 use golem_common::model::environment::EnvironmentId;
-use golem_common::tracing::TraceOrigin;
 use golem_service_base::clients::registry::{RegistryService, RegistryServiceError};
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_service_base::model::component::Component;
@@ -33,6 +30,9 @@ use golem_service_base::service::compiled_component::CompiledComponentService;
 use golem_service_base::service::compiled_component::CompiledComponentServiceConfig;
 use golem_service_base::service::type_id_resolution::InvalidationGenerations;
 use golem_service_base::storage::blob::BlobStorage;
+use golem_service_support::cache::SimpleCache;
+use golem_service_support::cache::{BackgroundEvictionMode, Cache, FullCacheEvictionMode};
+use golem_service_support::tracing::TraceOrigin;
 use std::sync::Arc;
 use std::time::Duration;
 use std::time::Instant;
@@ -190,7 +190,7 @@ impl ComponentService for ComponentServiceDefault {
         let result = self
             .component_cache
             .get_or_insert_simple_spawned(&key, move || {
-                let span = golem_common::related_span!(origin, tracing::Level::INFO, "Load shared component", %wasm_hash);
+                let span = golem_service_support::related_span!(origin, tracing::Level::INFO, "Load shared component", %wasm_hash);
                 async move {
                     service
                         .load_component(&load_engine, &load_metadata)
@@ -651,7 +651,7 @@ mod tests {
             ),
         ] {
             let bytes = wat::parse_str(format!("(component (core module {memory}))")).unwrap();
-            let metadata = ComponentMetadata::analyse_component(
+            let metadata = golem_component_analysis::analyse_component(
                 &bytes,
                 Vec::new(),
                 Default::default(),

@@ -677,17 +677,13 @@ pub struct NewRegistryChangeEvent {
 }
 
 impl NewRegistryChangeEvent {
-    fn authority_event(
-        event_type: RegistryEventType,
-        account_id: Option<Uuid>,
-        authority: AuthorityEventColumns,
-    ) -> Self {
+    fn new(event_type: RegistryEventType) -> Self {
         Self {
             event_type,
             environment_id: None,
             deployment_revision_id: None,
             current_deployment_revision_id: None,
-            account_id,
+            account_id: None,
             grantee_account_id: None,
             domains: Vec::new(),
             resource_definition_id: None,
@@ -697,84 +693,75 @@ impl NewRegistryChangeEvent {
             environment_ids: Vec::new(),
             env_name: None,
             card_ids: Vec::new(),
-            authority,
+            authority: AuthorityEventColumns::default(),
         }
     }
 
     pub fn wallet_card_installed(holder: Pair, card_id: CardId) -> Self {
-        Self::authority_event(
-            RegistryEventType::WalletCardInstalled,
-            None,
-            AuthorityEventColumns {
+        Self {
+            authority: AuthorityEventColumns {
                 holder: Some(holder),
                 card_id: Some(card_id),
                 ..Default::default()
             },
-        )
+            ..Self::new(RegistryEventType::WalletCardInstalled)
+        }
     }
 
     pub fn wallet_card_uninstalled(holder: Pair, card_id: CardId) -> Self {
-        Self::authority_event(
-            RegistryEventType::WalletCardUninstalled,
-            None,
-            AuthorityEventColumns {
+        Self {
+            authority: AuthorityEventColumns {
                 holder: Some(holder),
                 card_id: Some(card_id),
                 ..Default::default()
             },
-        )
+            ..Self::new(RegistryEventType::WalletCardUninstalled)
+        }
     }
 
     pub fn card_tombstoned(card_id: CardId) -> Self {
-        Self::authority_event(
-            RegistryEventType::CardTombstoned,
-            None,
-            AuthorityEventColumns {
+        Self {
+            authority: AuthorityEventColumns {
                 card_id: Some(card_id),
                 ..Default::default()
             },
-        )
+            ..Self::new(RegistryEventType::CardTombstoned)
+        }
     }
 
     pub fn card_token_revoked(token_id: CardTokenId) -> Self {
-        Self::authority_event(
-            RegistryEventType::CardTokenRevoked,
-            None,
-            AuthorityEventColumns {
+        Self {
+            authority: AuthorityEventColumns {
                 token_id: Some(token_id.0),
                 ..Default::default()
             },
-        )
+            ..Self::new(RegistryEventType::CardTokenRevoked)
+        }
     }
 
     pub fn account_token_revoked(account_id: AccountId, token_id: TokenId) -> Self {
-        Self::authority_event(
-            RegistryEventType::AccountTokenRevoked,
-            Some(account_id.0),
-            AuthorityEventColumns {
+        Self {
+            account_id: Some(account_id.0),
+            authority: AuthorityEventColumns {
                 token_id: Some(token_id.0),
                 ..Default::default()
             },
-        )
+            ..Self::new(RegistryEventType::AccountTokenRevoked)
+        }
     }
 
     pub fn card_limit_changed(target: LimitTarget) -> Self {
-        Self::authority_event(
-            RegistryEventType::CardLimitChanged,
-            None,
-            AuthorityEventColumns {
+        Self {
+            authority: AuthorityEventColumns {
                 limit_target: Some(target),
                 ..Default::default()
             },
-        )
+            ..Self::new(RegistryEventType::CardLimitChanged)
+        }
     }
 
     pub fn card_declarations_changed() -> Self {
-        Self::authority_event(
-            RegistryEventType::CardDeclarationsChanged,
-            None,
-            AuthorityEventColumns::default(),
-        )
+        Self::new(RegistryEventType::CardDeclarationsChanged)
     }
 
     pub fn deployment_changed(
@@ -783,121 +770,47 @@ impl NewRegistryChangeEvent {
         current_deployment_revision_id: i64,
     ) -> Self {
         Self {
-            event_type: RegistryEventType::DeploymentChanged,
             environment_id: Some(environment_id),
             deployment_revision_id: Some(deployment_revision_id),
             current_deployment_revision_id: Some(current_deployment_revision_id),
-            account_id: None,
-            grantee_account_id: None,
-            domains: Vec::new(),
-            resource_definition_id: None,
-            resource_name: None,
-            application_id: None,
-            app_name: None,
-            environment_ids: Vec::new(),
-            env_name: None,
-            card_ids: Vec::new(),
-            authority: AuthorityEventColumns::default(),
+            ..Self::new(RegistryEventType::DeploymentChanged)
         }
     }
 
     pub fn domain_registration_changed(environment_id: Uuid, domains: Vec<String>) -> Self {
         Self {
-            event_type: RegistryEventType::DomainRegistrationChanged,
             environment_id: Some(environment_id),
-            deployment_revision_id: None,
-            current_deployment_revision_id: None,
-            account_id: None,
-            grantee_account_id: None,
             domains,
-            resource_definition_id: None,
-            resource_name: None,
-            application_id: None,
-            app_name: None,
-            environment_ids: Vec::new(),
-            env_name: None,
-            card_ids: Vec::new(),
-            authority: AuthorityEventColumns::default(),
+            ..Self::new(RegistryEventType::DomainRegistrationChanged)
         }
     }
 
     pub fn account_tokens_invalidated(account_id: Uuid) -> Self {
         Self {
-            event_type: RegistryEventType::AccountTokensInvalidated,
-            environment_id: None,
-            deployment_revision_id: None,
-            current_deployment_revision_id: None,
             account_id: Some(account_id),
-            grantee_account_id: None,
-            domains: Vec::new(),
-            resource_definition_id: None,
-            resource_name: None,
-            application_id: None,
-            app_name: None,
-            environment_ids: Vec::new(),
-            env_name: None,
-            card_ids: Vec::new(),
-            authority: AuthorityEventColumns::default(),
+            ..Self::new(RegistryEventType::AccountTokensInvalidated)
         }
     }
 
     pub fn environment_permissions_changed(environment_id: Uuid, grantee_account_id: Uuid) -> Self {
         Self {
-            event_type: RegistryEventType::EnvironmentPermissionsChanged,
             environment_id: Some(environment_id),
-            deployment_revision_id: None,
-            current_deployment_revision_id: None,
-            account_id: None,
             grantee_account_id: Some(grantee_account_id),
-            domains: Vec::new(),
-            resource_definition_id: None,
-            resource_name: None,
-            application_id: None,
-            app_name: None,
-            environment_ids: Vec::new(),
-            env_name: None,
-            card_ids: Vec::new(),
-            authority: AuthorityEventColumns::default(),
+            ..Self::new(RegistryEventType::EnvironmentPermissionsChanged)
         }
     }
 
     pub fn security_scheme_changed(environment_id: Uuid) -> Self {
         Self {
-            event_type: RegistryEventType::SecuritySchemeChanged,
             environment_id: Some(environment_id),
-            deployment_revision_id: None,
-            current_deployment_revision_id: None,
-            account_id: None,
-            grantee_account_id: None,
-            domains: Vec::new(),
-            resource_definition_id: None,
-            resource_name: None,
-            application_id: None,
-            app_name: None,
-            environment_ids: Vec::new(),
-            env_name: None,
-            card_ids: Vec::new(),
-            authority: AuthorityEventColumns::default(),
+            ..Self::new(RegistryEventType::SecuritySchemeChanged)
         }
     }
 
     pub fn retry_policy_changed(environment_id: Uuid) -> Self {
         Self {
-            event_type: RegistryEventType::RetryPolicyChanged,
             environment_id: Some(environment_id),
-            deployment_revision_id: None,
-            current_deployment_revision_id: None,
-            account_id: None,
-            grantee_account_id: None,
-            domains: Vec::new(),
-            resource_definition_id: None,
-            resource_name: None,
-            application_id: None,
-            app_name: None,
-            environment_ids: Vec::new(),
-            env_name: None,
-            card_ids: Vec::new(),
-            authority: AuthorityEventColumns::default(),
+            ..Self::new(RegistryEventType::RetryPolicyChanged)
         }
     }
 
@@ -907,41 +820,17 @@ impl NewRegistryChangeEvent {
         resource_name: String,
     ) -> Self {
         Self {
-            event_type: RegistryEventType::ResourceDefinitionChanged,
             environment_id: Some(environment_id),
-            deployment_revision_id: None,
-            current_deployment_revision_id: None,
-            account_id: None,
-            grantee_account_id: None,
-            domains: Vec::new(),
             resource_definition_id: Some(resource_definition_id),
             resource_name: Some(resource_name),
-            application_id: None,
-            app_name: None,
-            environment_ids: Vec::new(),
-            env_name: None,
-            card_ids: Vec::new(),
-            authority: AuthorityEventColumns::default(),
+            ..Self::new(RegistryEventType::ResourceDefinitionChanged)
         }
     }
 
     pub fn agent_secret_changed(environment_id: Uuid) -> Self {
         Self {
-            event_type: RegistryEventType::AgentSecretChanged,
             environment_id: Some(environment_id),
-            deployment_revision_id: None,
-            current_deployment_revision_id: None,
-            account_id: None,
-            grantee_account_id: None,
-            domains: Vec::new(),
-            resource_definition_id: None,
-            resource_name: None,
-            application_id: None,
-            app_name: None,
-            environment_ids: Vec::new(),
-            env_name: None,
-            card_ids: Vec::new(),
-            authority: AuthorityEventColumns::default(),
+            ..Self::new(RegistryEventType::AgentSecretChanged)
         }
     }
 
@@ -952,81 +841,34 @@ impl NewRegistryChangeEvent {
         environment_ids: Vec<Uuid>,
     ) -> Self {
         Self {
-            event_type: RegistryEventType::ApplicationDeleted,
-            environment_id: None,
-            deployment_revision_id: None,
-            current_deployment_revision_id: None,
             account_id: Some(account_id),
-            grantee_account_id: None,
-            domains: Vec::new(),
-            resource_definition_id: None,
-            resource_name: None,
             application_id: Some(application_id),
             app_name: Some(app_name),
             environment_ids,
-            env_name: None,
-            card_ids: Vec::new(),
-            authority: AuthorityEventColumns::default(),
+            ..Self::new(RegistryEventType::ApplicationDeleted)
         }
     }
 
     pub fn environment_deleted(environment_id: Uuid, app_name: String, env_name: String) -> Self {
         Self {
-            event_type: RegistryEventType::EnvironmentDeleted,
             environment_id: Some(environment_id),
-            deployment_revision_id: None,
-            current_deployment_revision_id: None,
-            account_id: None,
-            grantee_account_id: None,
-            domains: Vec::new(),
-            resource_definition_id: None,
-            resource_name: None,
-            application_id: None,
             app_name: Some(app_name),
-            environment_ids: Vec::new(),
             env_name: Some(env_name),
-            card_ids: Vec::new(),
-            authority: AuthorityEventColumns::default(),
+            ..Self::new(RegistryEventType::EnvironmentDeleted)
         }
     }
 
     pub fn cards_revoked(card_ids: Vec<Uuid>) -> Self {
         Self {
-            event_type: RegistryEventType::CardRevoked,
-            environment_id: None,
-            deployment_revision_id: None,
-            current_deployment_revision_id: None,
-            account_id: None,
-            grantee_account_id: None,
-            domains: Vec::new(),
-            resource_definition_id: None,
-            resource_name: None,
-            application_id: None,
-            app_name: None,
-            environment_ids: Vec::new(),
-            env_name: None,
             card_ids,
-            authority: AuthorityEventColumns::default(),
+            ..Self::new(RegistryEventType::CardRevoked)
         }
     }
 
     pub fn account_changed(account_id: Uuid) -> Self {
         Self {
-            event_type: RegistryEventType::AccountChanged,
-            environment_id: None,
-            deployment_revision_id: None,
-            current_deployment_revision_id: None,
             account_id: Some(account_id),
-            grantee_account_id: None,
-            domains: Vec::new(),
-            resource_definition_id: None,
-            resource_name: None,
-            application_id: None,
-            app_name: None,
-            environment_ids: Vec::new(),
-            env_name: None,
-            card_ids: Vec::new(),
-            authority: AuthorityEventColumns::default(),
+            ..Self::new(RegistryEventType::AccountChanged)
         }
     }
 }
@@ -1591,6 +1433,26 @@ fn deserialize_card_ids(bytes: Option<Vec<u8>>) -> RepoResult<Vec<Uuid>> {
 mod tests {
     use super::*;
     use test_r::test;
+
+    #[test]
+    fn card_revocation_sets_only_the_event_type_and_card_ids() {
+        let card_ids = vec![Uuid::new_v4(), Uuid::new_v4()];
+        let event = NewRegistryChangeEvent::cards_revoked(card_ids.clone());
+        assert_eq!(event.event_type, RegistryEventType::CardRevoked);
+        assert_eq!(event.card_ids, card_ids);
+        assert!(event.environment_id.is_none());
+        assert!(event.deployment_revision_id.is_none());
+        assert!(event.current_deployment_revision_id.is_none());
+        assert!(event.account_id.is_none());
+        assert!(event.grantee_account_id.is_none());
+        assert!(event.domains.is_empty());
+        assert!(event.resource_definition_id.is_none());
+        assert!(event.resource_name.is_none());
+        assert!(event.application_id.is_none());
+        assert!(event.app_name.is_none());
+        assert!(event.environment_ids.is_empty());
+        assert!(event.env_name.is_none());
+    }
 
     #[test]
     fn current_event_rows_decode_successfully() {

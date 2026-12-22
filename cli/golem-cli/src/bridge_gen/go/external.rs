@@ -33,7 +33,7 @@ use crate::bridge_gen::go::go::{
 use crate::bridge_gen::go::go_writer::GoWriter;
 use crate::bridge_gen::go::quantity::reaches_quantity;
 use crate::bridge_gen::go::type_ref;
-use crate::bridge_gen::go::{AgentNames, GoBridgeGenerator, content, method_uses_streams};
+use crate::bridge_gen::go::{AgentNames, GoBridgeGenerator, content};
 use crate::bridge_gen::type_naming::user_supplied_fields;
 use crate::sdk_overrides::{GO_BRIDGE_MODULE, GO_CORE_MODULE, sdk_overrides};
 use crate::versions;
@@ -996,7 +996,7 @@ impl GoBridgeGenerator {
 
         // A method that takes or returns a stream runs over an invocation
         // session, which only awaits: a trigger could not hand back a stream.
-        if method_uses_streams(&self.agent_type.schema, method) {
+        if self.plan.methods[idx].uses_streams {
             w.doc(&format!(
                 "{} {doc_tail}. It runs over an invocation session and returns once\n\
                  the result arrives; streams it returns go on reading from the session.",

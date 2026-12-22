@@ -1619,7 +1619,7 @@ fn write_install_fixture(path: &Path, name: &str, wasm: Vec<u8>) -> String {
 #[test]
 #[timeout("45s")]
 async fn installed_component_config_keeps_package_origins_without_agent_provisions() {
-    use golem_common::model::agent::{AgentConfigSource, extraction::ExtractedComponentMetadata};
+    use golem_common::model::agent::{AgentConfigSource, ExtractedComponentMetadata};
     use golem_common::schema::agent::AgentConfigDeclarationSchema;
     use golem_common::schema::{AgentTypeSchema, NamedFieldType, SchemaType};
     use serde_json::json;

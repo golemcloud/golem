@@ -1778,7 +1778,7 @@ fn span_observer_does_not_change_the_unfinished_call_policy() {
 #[test]
 async fn access_terminal_end_is_appended_before_cleanup_and_permit_release() {
     // Ordering is proven against the production persistence stage itself
-    // (`DurableCallSession::persist_access_terminal`, the exact code `complete_access_impl` runs for a
+    // (`DurableCallSession::persist_access_terminal`, the exact code `complete_terminal` runs for a
     // persisted live call): while the terminal `End` append is still in flight, the live-call
     // permit must stay held and no cleanup event may become visible; both are released only
     // after the append completes (production releases them via `disarm()` after

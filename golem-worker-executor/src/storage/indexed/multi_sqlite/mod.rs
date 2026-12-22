@@ -20,9 +20,11 @@ use crate::storage::indexed::sqlite::SqliteIndexedStorage;
 use crate::storage::{MULTI_SQLITE_CACHED_DATABASES, MULTI_SQLITE_IDLE_DATABASE_TTL};
 use async_trait::async_trait;
 use bytes::Bytes;
-use golem_common::cache::{BackgroundEvictionMode, Cache, FullCacheEvictionMode, SimpleCache};
-use golem_common::config::DbSqliteConfig;
 use golem_common::model::{OwnedAgentId, ShardEpoch};
+use golem_service_support::cache::{
+    BackgroundEvictionMode, Cache, FullCacheEvictionMode, SimpleCache,
+};
+use golem_service_support::config::DbSqliteConfig;
 use std::collections::{HashMap, HashSet};
 use std::fmt::{Debug, Formatter};
 use std::future::Future;
@@ -450,7 +452,7 @@ impl MultiSqliteIndexedStorage {
         };
         let db = Self::namespace_to_db(namespace);
         let access = Access::DropPrefix {
-            namespace: SqliteIndexedStorage::namespace(namespace.clone()),
+            namespace: namespace.sql_name(),
             key: key.to_string(),
             expected: Some(expected),
         };
@@ -651,7 +653,7 @@ impl MultiSqliteIndexedStorage {
             complete: false,
         };
         if let Some(storage) = self.root.cache.get(&db).await {
-            golem_common::metrics::caching::record_cache_hit("multi-sqlite-indexed");
+            golem_service_support::metrics::caching::record_cache_hit("multi-sqlite-indexed");
             let result = operation(storage).await;
             if result.is_err() {
                 // A replacement waits for this generation to retire; do not wait under a shared lease.
@@ -705,7 +707,9 @@ impl MultiSqliteIndexedStorage {
                 }
                 let storage = match cached {
                     Some(storage) => {
-                        golem_common::metrics::caching::record_cache_hit("multi-sqlite-indexed");
+                        golem_service_support::metrics::caching::record_cache_hit(
+                            "multi-sqlite-indexed",
+                        );
                         storage
                     }
                     None => {
@@ -936,7 +940,7 @@ impl IndexedStorage for MultiSqliteIndexedStorage {
         expected_epoch: Option<ShardEpoch>,
     ) -> Result<bool, IndexedStorageError> {
         let access = Access::ArchiveClaim {
-            namespace: SqliteIndexedStorage::namespace(namespace.archive_claim_fence(key)?),
+            namespace: namespace.archive_claim_fence(key)?.sql_name(),
             key: key.to_owned(),
             expected: expected_epoch,
             insert: expected.is_none() && replacement.is_some(),
@@ -1029,7 +1033,7 @@ impl IndexedStorage for MultiSqliteIndexedStorage {
         let db = Self::namespace_to_db(&namespace);
         let key = key.to_string();
         let access = Access::SetEpoch {
-            namespace: SqliteIndexedStorage::namespace(namespace.clone()),
+            namespace: namespace.sql_name(),
             key: key.clone(),
             epoch: SqliteIndexedStorage::to_i64(new_epoch.0, "epoch")?,
         };
@@ -1058,7 +1062,7 @@ impl IndexedStorage for MultiSqliteIndexedStorage {
         let db = Self::namespace_to_db(&namespace);
         let key = key.to_string();
         let access = Access::Delete {
-            namespace: SqliteIndexedStorage::namespace(namespace.clone()),
+            namespace: namespace.sql_name(),
             key: key.clone(),
             expected: expected_epoch,
         };
@@ -1429,7 +1433,7 @@ impl IndexedStorage for MultiSqliteIndexedStorage {
         let db = Self::namespace_to_db(&namespace);
         let key = key.to_string();
         let access = Access::DropPrefix {
-            namespace: SqliteIndexedStorage::namespace(namespace.clone()),
+            namespace: namespace.sql_name(),
             key: key.clone(),
             expected: expected_epoch,
         };
@@ -1459,7 +1463,7 @@ impl IndexedStorage for MultiSqliteIndexedStorage {
         let db = Self::namespace_to_db(&namespace);
         let key = key.to_string();
         let access = Access::DeleteEmpty {
-            namespace: SqliteIndexedStorage::namespace(namespace.clone()),
+            namespace: namespace.sql_name(),
             key: key.clone(),
             expected: expected_epoch,
         };

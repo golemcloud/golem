@@ -24,6 +24,7 @@ use super::{
     OplogRetention, read_stored_oplog_retention, remove_oplog_retention, restore_oplog_retention,
 };
 use crate::model::ExecutionStatus;
+use crate::read_only_lock;
 use crate::services::oplog::{
     CommitLevel, DurableStreamBatchBuilder, IndexedReservedStartBuilder, Oplog,
     OplogAddPairReceipt, OplogAddReceipt, OplogCloseCompletion, OplogError, OplogLifecycleGuard,
@@ -42,7 +43,6 @@ use golem_common::model::{
     AgentFingerprint, AgentId, AgentMetadata, AgentStatusRecord, OwnedAgentId, ScanCursor,
     ShardEpoch,
 };
-use golem_common::read_only_lock;
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use std::collections::BTreeMap;
 use std::fmt::{Debug, Formatter};

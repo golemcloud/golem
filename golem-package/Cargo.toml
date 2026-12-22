@@ -13,7 +13,7 @@ harness = false
 [dependencies]
 anyhow = { workspace = true }
 async-trait = { workspace = true }
-golem-common = { workspace = true, features = ["full"] }
+golem-common = { workspace = true }
 golem-schema = { workspace = true }
 semver = { workspace = true }
 serde = { workspace = true }

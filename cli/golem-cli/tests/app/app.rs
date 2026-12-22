@@ -10,7 +10,7 @@ use golem_cli::fs;
 use golem_cli::model::language::GuestLanguage;
 use golem_cli::sdk_overrides::sdk_overrides;
 use golem_cli::versions;
-use golem_common::model::agent::extraction::ExtractedComponentMetadata;
+use golem_common::model::agent::ExtractedComponentMetadata;
 use golem_common::schema::SchemaType;
 use golem_common::schema::graph::SchemaGraph;
 use golem_common::schema::tool::{

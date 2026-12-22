@@ -32,6 +32,11 @@ use tokio::task::JoinHandle;
 
 inherit_test_dep!(WorkerExecutorTestDependencies);
 inherit_test_dep!(LastUniqueId);
+inherit_test_dep!(UpdateV1);
+inherit_test_dep!(UpdateV2);
+inherit_test_dep!(UpdateV3);
+inherit_test_dep!(UpdateV4);
+inherit_test_dep!(CountersV2);
 inherit_test_dep!(
     #[tagged_as("agent_update_v1")]
     PrecompiledComponent
@@ -115,6 +120,7 @@ impl TerminalUpdateTest {
         deps: &WorkerExecutorTestDependencies,
         last_unique_id: &LastUniqueId,
         component: &PrecompiledComponent,
+        v1: &UpdateV1,
     ) -> anyhow::Result<Self> {
         let outage = Arc::new(ComponentServiceOutage::default());
         let ExecutorTest {
@@ -135,7 +141,7 @@ impl TerminalUpdateTest {
         executor
             .invoke_and_await_agent(&component, &agent_id, "stable_value", data_value!())
             .await?;
-        let target = executor.update_component(&component.id, V1).await?;
+        let target = executor.update_component(&component.id, v1.0).await?;
         Ok(Self {
             executor,
             component,
@@ -305,9 +311,10 @@ async fn a_manual_update_of_a_failed_agent_is_rejected_without_pending_work(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_update_v2")] agent_update_v2: &PrecompiledComponent,
+    v1: &UpdateV1,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let test = TerminalUpdateTest::start(deps, last_unique_id, agent_update_v2).await?;
+    let test = TerminalUpdateTest::start(deps, last_unique_id, agent_update_v2, v1).await?;
     let end = AgentEnd {
         method: "suffix_trap",
         status: AgentStatus::Failed,
@@ -321,9 +328,10 @@ async fn a_manual_update_of_an_exited_agent_is_rejected_without_pending_work(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_update_v2")] agent_update_v2: &PrecompiledComponent,
+    v1: &UpdateV1,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let test = TerminalUpdateTest::start(deps, last_unique_id, agent_update_v2).await?;
+    let test = TerminalUpdateTest::start(deps, last_unique_id, agent_update_v2, v1).await?;
     let end = AgentEnd {
         method: "suffix_exit",
         status: AgentStatus::Exited,
@@ -337,9 +345,10 @@ async fn a_manual_update_request_racing_a_terminal_failure_is_refused_at_admissi
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_update_v2")] agent_update_v2: &PrecompiledComponent,
+    v1: &UpdateV1,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let test = TerminalUpdateTest::start(deps, last_unique_id, agent_update_v2).await?;
+    let test = TerminalUpdateTest::start(deps, last_unique_id, agent_update_v2, v1).await?;
     let end = AgentEnd {
         method: "suffix_trap",
         status: AgentStatus::Failed,
@@ -353,9 +362,10 @@ async fn a_manual_update_request_racing_an_exit_is_refused_at_admission(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_update_v2")] agent_update_v2: &PrecompiledComponent,
+    v1: &UpdateV1,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let test = TerminalUpdateTest::start(deps, last_unique_id, agent_update_v2).await?;
+    let test = TerminalUpdateTest::start(deps, last_unique_id, agent_update_v2, v1).await?;
     let end = AgentEnd {
         method: "suffix_exit",
         status: AgentStatus::Exited,
@@ -369,9 +379,10 @@ async fn a_manual_update_racing_a_failed_reconstruction_returns_the_terminal_ref
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_update_v2")] agent_update_v2: &PrecompiledComponent,
+    v1: &UpdateV1,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let test = TerminalUpdateTest::start(deps, last_unique_id, agent_update_v2).await?;
+    let test = TerminalUpdateTest::start(deps, last_unique_id, agent_update_v2, v1).await?;
     test.executor
         .stop_when_idle(&test.worker_id, STATUS_TIMEOUT)
         .await?;
@@ -439,9 +450,10 @@ async fn an_automatic_update_of_a_failed_agent_recovers_it(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_update_v2")] agent_update_v2: &PrecompiledComponent,
+    v1: &UpdateV1,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let test = TerminalUpdateTest::start(deps, last_unique_id, agent_update_v2).await?;
+    let test = TerminalUpdateTest::start(deps, last_unique_id, agent_update_v2, v1).await?;
     test.end_agent(&AgentEnd {
         method: "suffix_trap",
         status: AgentStatus::Failed,
@@ -480,6 +492,7 @@ async fn queued_methods_validate_against_the_selected_update_revision(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_update_v1")] agent_update_v1: &PrecompiledComponent,
+    v2: &UpdateV2,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let ExecutorTest {
@@ -503,7 +516,7 @@ async fn queued_methods_validate_against_the_selected_update_revision(
             .await?,
         1
     );
-    let target = executor.update_component(&component.id, V2).await?;
+    let target = executor.update_component(&component.id, v2.0).await?;
     let mut control = http_server.f1_control(BLOCKING_STABLE_HOLD).await;
     let held = executor.spawn_invoke_and_await(
         &component,
@@ -616,6 +629,7 @@ async fn repeated_trigger_after_an_update_keeps_the_retained_invocation(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_update_v1")] agent_update_v1: &PrecompiledComponent,
+    v2: &UpdateV2,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let ExecutorTest {
@@ -653,7 +667,7 @@ async fn repeated_trigger_after_an_update_keeps_the_retained_invocation(
         .invoke_and_await_agent(&component, &agent_id, "accumulated_value", data_value!())
         .await?;
     // Revision two cannot replay the removed method, so the update restores a snapshot.
-    let target = executor.update_component(&component.id, V2).await?;
+    let target = executor.update_component(&component.id, v2.0).await?;
     executor
         .manual_update_worker(&worker_id, target.revision, false)
         .await?;
@@ -687,6 +701,7 @@ async fn a_handle_reads_a_completed_result_after_an_update_removed_its_method(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_update_v1")] agent_update_v1: &PrecompiledComponent,
+    v2: &UpdateV2,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     use golem_api_grpc::proto::golem::worker::invocation_session_result;
@@ -732,7 +747,7 @@ async fn a_handle_reads_a_completed_result_after_an_update_removed_its_method(
         .invoke_and_await_agent(&component, &agent_id, "accumulated_value", data_value!())
         .await?;
     // Revision two has no `revision_one_only`, so the update restores a snapshot.
-    let target = executor.update_component(&component.id, V2).await?;
+    let target = executor.update_component(&component.id, v2.0).await?;
     executor
         .manual_update_worker(&worker_id, target.revision, false)
         .await?;
@@ -794,6 +809,7 @@ async fn manual_update_on_idle(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_update_v2")] agent_update_v2: &PrecompiledComponent,
+    v3: &UpdateV3,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let ExecutorTest {
@@ -813,7 +829,7 @@ async fn manual_update_on_idle(
         .await?;
     let _logs = executor.log_output_scoped(&worker_id).await?;
 
-    let updated_component = executor.update_component(&component.id, V3).await?;
+    let updated_component = executor.update_component(&component.id, v3.0).await?;
 
     executor
         .invoke_and_await_agent(&component, &agent_id, "f1", data_value!(0u64))
@@ -874,6 +890,7 @@ async fn a_stop_racing_a_manual_update_never_deadlocks(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_update_v2")] agent_update_v2: &PrecompiledComponent,
+    v3: &UpdateV3,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let ExecutorTest {
@@ -893,7 +910,7 @@ async fn a_stop_racing_a_manual_update_never_deadlocks(
         .await?;
     let _logs = executor.log_output_scoped(&worker_id).await?;
 
-    let updated_component = executor.update_component(&component.id, V3).await?;
+    let updated_component = executor.update_component(&component.id, v3.0).await?;
 
     executor
         .invoke_and_await_agent(&component, &agent_id, "f1", data_value!(0u64))
@@ -976,6 +993,7 @@ async fn manual_update_on_idle_without_save_snapshot(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_update_v1")] agent_update_v1: &PrecompiledComponent,
+    v3: &UpdateV3,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let ExecutorTest {
@@ -995,7 +1013,7 @@ async fn manual_update_on_idle_without_save_snapshot(
         .await?;
     let _logs = executor.log_output_scoped(&worker_id).await?;
 
-    let updated_component = executor.update_component(&component.id, V3).await?;
+    let updated_component = executor.update_component(&component.id, v3.0).await?;
 
     executor
         .invoke_and_await_agent(&component, &agent_id, "f1", data_value!(0u64))
@@ -1047,6 +1065,8 @@ async fn auto_update_on_running_followed_by_manual(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_update_v1")] agent_update_v1: &PrecompiledComponent,
+    v2: &UpdateV2,
+    v3: &UpdateV3,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let ExecutorTest {
@@ -1066,8 +1086,8 @@ async fn auto_update_on_running_followed_by_manual(
         .await?;
     let _logs = executor.log_output_scoped(&worker_id).await?;
 
-    let updated_component_1 = executor.update_component(&component.id, V2).await?;
-    let updated_component_2 = executor.update_component(&component.id, V3).await?;
+    let updated_component_1 = executor.update_component(&component.id, v2.0).await?;
+    let updated_component_2 = executor.update_component(&component.id, v3.0).await?;
 
     // f1 is held at 100 while both updates are requested, and at 110 after the update restarted
     // it.
@@ -1119,6 +1139,7 @@ async fn manual_update_on_idle_with_failing_load(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_update_v2")] agent_update_v2: &PrecompiledComponent,
+    v4: &UpdateV4,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let ExecutorTest {
@@ -1138,7 +1159,7 @@ async fn manual_update_on_idle_with_failing_load(
         .await?;
     let _logs = executor.log_output_scoped(&worker_id).await?;
 
-    let updated_component = executor.update_component(&component.id, V4).await?;
+    let updated_component = executor.update_component(&component.id, v4.0).await?;
 
     executor
         .invoke_and_await_agent(&component, &agent_id, "f1", data_value!(0u64))
@@ -1698,6 +1719,7 @@ async fn manual_update_agent_with_snapshot_env(
     executor: &TestWorkerExecutor,
     context: &TestContext,
     agent_update_v2: &PrecompiledComponent,
+    v3: &UpdateV3,
     http_server: &TestHttpServer,
     snapshot_env: (&str, &str),
 ) -> anyhow::Result<SnapshotEnvAgent> {
@@ -1711,7 +1733,7 @@ async fn manual_update_agent_with_snapshot_env(
     let worker_id = executor
         .start_agent_with(&component.id, agent_id.clone(), env, Vec::new())
         .await?;
-    let target = executor.update_component(&component.id, V3).await?;
+    let target = executor.update_component(&component.id, v3.0).await?;
     executor
         .invoke_and_await_agent(&component, &agent_id, "f1", data_value!(0u64))
         .await?;
@@ -1733,6 +1755,7 @@ async fn an_interrupted_snapshot_load_keeps_a_manual_update_pending_and_the_next
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_update_v2")] agent_update_v2: &PrecompiledComponent,
+    v3: &UpdateV3,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
@@ -1764,6 +1787,7 @@ async fn an_interrupted_snapshot_load_keeps_a_manual_update_pending_and_the_next
         &executor,
         &context,
         agent_update_v2,
+        v3,
         &http_server,
         ("LOAD_SNAPSHOT", "read-key"),
     )
@@ -1850,6 +1874,7 @@ async fn a_guest_exit_during_the_snapshot_load_fails_a_manual_update_and_keeps_t
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_update_v2")] agent_update_v2: &PrecompiledComponent,
+    v3: &UpdateV3,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
@@ -1864,6 +1889,7 @@ async fn a_guest_exit_during_the_snapshot_load_fails_a_manual_update_and_keeps_t
         &executor,
         &context,
         agent_update_v2,
+        v3,
         &http_server,
         ("LOAD_SNAPSHOT", "exit"),
     )
@@ -1914,6 +1940,7 @@ async fn a_guest_exit_during_the_snapshot_save_fails_a_manual_update_as_interrup
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_update_v2")] agent_update_v2: &PrecompiledComponent,
+    v3: &UpdateV3,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
@@ -1928,6 +1955,7 @@ async fn a_guest_exit_during_the_snapshot_save_fails_a_manual_update_as_interrup
         &executor,
         &context,
         agent_update_v2,
+        v3,
         &http_server,
         ("SAVE_SNAPSHOT", "exit"),
     )
@@ -1965,9 +1993,10 @@ async fn manual_update_on_idle_using_v11(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_update_v2")] agent_update_v2: &PrecompiledComponent,
+    v3: &UpdateV3,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    manual_update_on_idle_transfers_the_state(last_unique_id, deps, agent_update_v2).await
+    manual_update_on_idle_transfers_the_state(last_unique_id, deps, agent_update_v2, v3).await
 }
 
 #[test]
@@ -1976,9 +2005,10 @@ async fn manual_update_on_idle_using_golem_rust_sdk(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_update_v2")] agent_update_v2: &PrecompiledComponent,
+    v3: &UpdateV3,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    manual_update_on_idle_transfers_the_state(last_unique_id, deps, agent_update_v2).await
+    manual_update_on_idle_transfers_the_state(last_unique_id, deps, agent_update_v2, v3).await
 }
 
 /// Updates an idle `UpdateTest` agent manually from revision 2 to revision 3, and checks that
@@ -1987,6 +2017,7 @@ async fn manual_update_on_idle_transfers_the_state(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     agent_update_v2: &PrecompiledComponent,
+    v3: &UpdateV3,
 ) -> anyhow::Result<()> {
     let ExecutorTest {
         executor,
@@ -2005,7 +2036,7 @@ async fn manual_update_on_idle_transfers_the_state(
         .await?;
     let _logs = executor.log_output_scoped(&worker_id).await?;
 
-    let updated_component = executor.update_component(&component.id, V3).await?;
+    let updated_component = executor.update_component(&component.id, v3.0).await?;
 
     executor
         .invoke_and_await_agent(&component, &agent_id, "f1", data_value!(0u64))
@@ -2046,6 +2077,7 @@ async fn agent_can_be_invoked_after_manual_snapshot_update_and_restart(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_update_v2")] agent_update_v2: &PrecompiledComponent,
+    v3: &UpdateV3,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let ExecutorTest {
@@ -2059,7 +2091,7 @@ async fn agent_can_be_invoked_after_manual_snapshot_update_and_restart(
         .await?;
     let _logs = executor.log_output_scoped(&worker_id).await?;
 
-    let updated_component = executor.update_component(&component.id, V3).await?;
+    let updated_component = executor.update_component(&component.id, v3.0).await?;
 
     executor
         .manual_update_worker(&worker_id, updated_component.revision, false)
@@ -2109,6 +2141,7 @@ async fn manual_update_on_idle_twice(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_update_v1")] agent_update_v1: &PrecompiledComponent,
+    v2: &UpdateV2,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let ExecutorTest {
@@ -2132,7 +2165,7 @@ async fn manual_update_on_idle_twice(
         .await?;
 
     // Both revisions carry the same build, so nothing depends on a behaviour change.
-    let first = executor.update_component(&component.id, V2).await?;
+    let first = executor.update_component(&component.id, v2.0).await?;
     executor
         .manual_update_worker(&worker_id, first.revision, false)
         .await?;
@@ -2149,7 +2182,7 @@ async fn manual_update_on_idle_twice(
         )
         .await?;
 
-    let second = executor.update_component(&component.id, V2).await?;
+    let second = executor.update_component(&component.id, v2.0).await?;
     executor
         .manual_update_worker(&worker_id, second.revision, false)
         .await?;
@@ -2191,6 +2224,7 @@ async fn manual_update_on_idle_to_earlier_component(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_update_v1")] agent_update_v1: &PrecompiledComponent,
+    v2: &UpdateV2,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let ExecutorTest {
@@ -2212,7 +2246,7 @@ async fn manual_update_on_idle_to_earlier_component(
         )
         .await?;
 
-    let forward = executor.update_component(&component.id, V2).await?;
+    let forward = executor.update_component(&component.id, v2.0).await?;
     executor
         .manual_update_worker(&worker_id, forward.revision, false)
         .await?;
@@ -2230,7 +2264,9 @@ async fn manual_update_on_idle_to_earlier_component(
         .await?;
 
     // Re-uploading the original build as a new revision is what a rollback is.
-    let back = executor.update_component(&component.id, V1).await?;
+    let back = executor
+        .update_component(&component.id, &agent_update_v1.wasm_name)
+        .await?;
     executor
         .manual_update_worker(&worker_id, back.revision, false)
         .await?;
@@ -2277,6 +2313,7 @@ async fn auto_update_on_idle_after_manual_update(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
+    counters_v2: &CountersV2,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let ExecutorTest {
@@ -2298,7 +2335,7 @@ async fn auto_update_on_idle_after_manual_update(
         .await?;
 
     let migrated = executor
-        .update_component(&component.id, COUNTERS_V2)
+        .update_component(&component.id, counters_v2.0)
         .await?;
     executor
         .manual_update_worker(&worker_id, migrated.revision, false)
@@ -2309,7 +2346,7 @@ async fn auto_update_on_idle_after_manual_update(
 
     // Same build again, so nothing after the snapshot can diverge.
     let later = executor
-        .update_component(&component.id, COUNTERS_V2)
+        .update_component(&component.id, counters_v2.0)
         .await?;
     executor
         .auto_update_worker(&worker_id, later.revision, false)

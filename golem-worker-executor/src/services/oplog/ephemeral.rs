@@ -48,8 +48,8 @@ pub(super) mod tests;
 const MAX_QUEUED_WRITE_BATCHES: usize = 2;
 const MAX_RETAINED_RECEIPT_BATCHES: usize = 32;
 
-use golem_common::related_span;
-use golem_common::tracing::TraceOrigin;
+use golem_service_support::related_span;
+use golem_service_support::tracing::TraceOrigin;
 use tracing::{Instrument, Level, debug, error, info, warn};
 
 /// Oplog implementation for ephemeral agents, writing directly to archive layers.

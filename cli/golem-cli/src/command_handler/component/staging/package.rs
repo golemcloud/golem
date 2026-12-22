@@ -481,7 +481,7 @@ mod tests {
     use crate::model::app::{Application, ApplicationPreload, ComponentPresetSelector};
     use crate::model::app_raw::ApplicationWithSource;
     use clap::Parser;
-    use golem_common::model::agent::{AgentTypeName, extraction::ExtractedComponentMetadata};
+    use golem_common::model::agent::{AgentTypeName, ExtractedComponentMetadata};
     use golem_common::model::component::ComponentPackageMetadata;
     use std::sync::Arc;
     use test_r::test;

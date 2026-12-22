@@ -15,7 +15,6 @@
 use crate::Tracing;
 use crate::repo::{Deps, TestDb};
 use golem_common::base_model::component_metadata::KnownExports;
-use golem_common::config::DbPostgresConfig;
 use golem_common::model::account::{AccountEmail, AccountId};
 use golem_common::model::component::{ComponentId, ComponentRevision};
 use golem_common::model::component_metadata::ComponentMetadata;
@@ -69,6 +68,7 @@ use golem_service_base::db::postgres::PostgresPool;
 use golem_service_base::db::{LabelledPoolApi, LabelledPoolTransaction, Pool, PoolApi};
 use golem_service_base::migration::{Migrations, MigrationsDir};
 use golem_service_base::repo::Blob;
+use golem_service_support::config::DbPostgresConfig;
 use sqlx::ConnectOptions;
 use sqlx::Row;
 use sqlx::postgres::PgConnectOptions;

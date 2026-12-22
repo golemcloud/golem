@@ -104,8 +104,8 @@ use crate::services::tool_release::ToolReleaseService;
 use crate::services::volume::VolumeService;
 use crate::startup::StartupProgress;
 use anyhow::{Context, anyhow};
+use conditional_trait_gen::trait_gen;
 use golem_common::IntoAnyhow;
-use golem_common::config::DbConfig;
 use golem_common::model::golem_issuer::GolemIssuer;
 use golem_service_base::config::BlobStorageConfig;
 use golem_service_base::db;
@@ -119,6 +119,7 @@ use golem_service_base::storage::blob::s3::{
     ConfiguredS3BlobStorageFactory, S3BlobStorageFactory, S3StartupNamespace,
 };
 use golem_service_base::storage::blob::sqlite::SqliteBlobStorage;
+use golem_service_support::config::DbConfig;
 use include_dir::include_dir;
 use std::sync::Arc;
 
@@ -758,6 +759,90 @@ impl Services {
     }
 }
 
+#[trait_gen(PostgresPool -> PostgresPool, SqlitePool)]
+impl From<PostgresPool> for Repos {
+    fn from(db_pool: PostgresPool) -> Self {
+        let account_repo = Arc::new(DbAccountRepo::logged(db_pool.clone()));
+        let account_usage_repo = Arc::new(DbAccountUsageRepo::logged(db_pool.clone()));
+        let account_resource_override_repo =
+            Arc::new(DbAccountResourceOverrideRepo::logged(db_pool.clone()));
+        let agent_secret_repo = Arc::new(DbAgentSecretRepo::logged(db_pool.clone()));
+        let application_repo = Arc::new(DbApplicationRepo::logged(db_pool.clone()));
+        let card_repo = Arc::new(DbCardRepo::logged(db_pool.clone()));
+        let card_store_repo = Arc::new(DbCardStoreRepo::logged(db_pool.clone()));
+        let card_token_repo = Arc::new(DbCardTokenRepo::logged(db_pool.clone()));
+        let limit_repo = Arc::new(DbLimitRepo::logged(db_pool.clone()));
+        let component_repo = Arc::new(DbComponentRepo::logged(db_pool.clone()));
+        let environment_repo = Arc::new(DbEnvironmentRepo::logged(db_pool.clone()));
+        let plan_repo = Arc::new(DbPlanRepo::logged(db_pool.clone()));
+        let token_repo = Arc::new(DbTokenRepo::logged(db_pool.clone()));
+        let oauth2_token_repo = Arc::new(DbOAuth2TokenRepo::logged(db_pool.clone()));
+        let oauth2_webflow_state_repo = Arc::new(DbOAuth2WebflowStateRepo::logged(db_pool.clone()));
+        let permission_share_repo = Arc::new(DbPermissionShareRepo::logged(db_pool.clone()));
+        let reports_repo = Arc::new(DbReportRepo::logged(db_pool.clone()));
+        let plugin_repo = Arc::new(DbPluginRepo::logged(db_pool.clone()));
+        let environment_plugin_grant_repo =
+            Arc::new(DbEnvironmentPluginGrantRepo::logged(db_pool.clone()));
+        let environment_tool_grant_repo =
+            Arc::new(DbEnvironmentToolGrantRepo::logged(db_pool.clone()));
+        let tool_release_repo = Arc::new(DbToolReleaseRepo::logged(db_pool.clone()));
+        let tool_middleware_release_repo =
+            Arc::new(DbToolMiddlewareReleaseRepo::logged(db_pool.clone()));
+        let environment_tool_middleware_grant_repo = Arc::new(
+            DbEnvironmentToolMiddlewareGrantRepo::logged(db_pool.clone()),
+        );
+        let deployment_repo = Arc::new(DbDeploymentRepo::logged(db_pool.clone()));
+        let domain_registration_repo = Arc::new(DbDomainRegistrationRepo::logged(db_pool.clone()));
+        let security_scheme_repo = Arc::new(DbSecuritySchemeRepo::logged(db_pool.clone()));
+        let http_api_deployment_repo = Arc::new(DbHttpApiDeploymentRepo::logged(db_pool.clone()));
+        let audit_staging_repo = Arc::new(DbAuditStagingRepo::logged(db_pool.clone()));
+        let installation_repo = Arc::new(DbInstallationRepo::logged(db_pool.clone()));
+        let mcp_deployment_repo = Arc::new(DbMcpDeploymentRepo::logged(db_pool.clone()));
+        let mcp_oauth_grant_repo = Arc::new(DbMcpOAuthGrantRepo::new(db_pool.clone()));
+        let registry_change_repo = Arc::new(DbRegistryChangeRepo::new(db_pool.clone()));
+        let resource_definition_repo = Arc::new(DbResourceDefinitionRepo::logged(db_pool.clone()));
+        let retry_policy_repo = Arc::new(DbRetryPolicyRepo::logged(db_pool.clone()));
+
+        Self {
+            account_repo,
+            account_usage_repo,
+            account_resource_override_repo,
+            agent_secret_repo,
+            application_repo,
+            card_repo: card_repo.clone(),
+            card_store_repo,
+            card_token_repo,
+            limit_repo,
+            component_repo,
+            registry_change_repo,
+            deployment_repo,
+            domain_registration_repo,
+            environment_plugin_grant_repo,
+            environment_tool_grant_repo,
+            environment_tool_middleware_grant_repo,
+            environment_repo,
+            http_api_deployment_repo,
+            audit_staging_repo,
+            installation_repo,
+            mcp_deployment_repo,
+            mcp_oauth_grant_repo,
+            oauth2_token_repo,
+            oauth2_webflow_state_repo,
+            permission_share_repo,
+            plan_repo,
+            plugin_repo,
+            resource_definition_repo,
+            retry_policy_repo,
+            volume_repo: Arc::new(LoggedVolumeRepo::new(DbVolumeRepo::new(db_pool.clone()))),
+            reports_repo,
+            security_scheme_repo,
+            token_repo,
+            tool_release_repo,
+            tool_middleware_release_repo,
+        }
+    }
+}
+
 async fn make_repos(
     db_config: &DbConfig,
     join_set: &mut tokio::task::JoinSet<Result<(), anyhow::Error>>,
@@ -774,89 +859,7 @@ async fn make_repos(
 
             let pool_for_metrics = db_pool.clone();
             join_set.spawn(async move { pool_for_metrics.run_metrics_loop("registry").await });
-
-            let account_repo = Arc::new(DbAccountRepo::logged(db_pool.clone()));
-            let account_usage_repo = Arc::new(DbAccountUsageRepo::logged(db_pool.clone()));
-            let account_resource_override_repo =
-                Arc::new(DbAccountResourceOverrideRepo::logged(db_pool.clone()));
-            let agent_secret_repo = Arc::new(DbAgentSecretRepo::logged(db_pool.clone()));
-            let application_repo = Arc::new(DbApplicationRepo::logged(db_pool.clone()));
-            let card_repo = Arc::new(DbCardRepo::logged(db_pool.clone()));
-            let component_repo = Arc::new(DbComponentRepo::logged(db_pool.clone()));
-            let environment_repo = Arc::new(DbEnvironmentRepo::logged(db_pool.clone()));
-            let plan_repo = Arc::new(DbPlanRepo::logged(db_pool.clone()));
-            let token_repo = Arc::new(DbTokenRepo::logged(db_pool.clone()));
-            let oauth2_token_repo = Arc::new(DbOAuth2TokenRepo::logged(db_pool.clone()));
-            let oauth2_webflow_state_repo =
-                Arc::new(DbOAuth2WebflowStateRepo::logged(db_pool.clone()));
-            let permission_share_repo = Arc::new(DbPermissionShareRepo::logged(db_pool.clone()));
-            let reports_repo = Arc::new(DbReportRepo::logged(db_pool.clone()));
-            let plugin_repo = Arc::new(DbPluginRepo::logged(db_pool.clone()));
-            let environment_plugin_grant_repo =
-                Arc::new(DbEnvironmentPluginGrantRepo::logged(db_pool.clone()));
-            let environment_tool_grant_repo =
-                Arc::new(DbEnvironmentToolGrantRepo::logged(db_pool.clone()));
-            let tool_release_repo = Arc::new(DbToolReleaseRepo::logged(db_pool.clone()));
-            let tool_middleware_release_repo =
-                Arc::new(DbToolMiddlewareReleaseRepo::logged(db_pool.clone()));
-            let environment_tool_middleware_grant_repo = Arc::new(
-                DbEnvironmentToolMiddlewareGrantRepo::logged(db_pool.clone()),
-            );
-            let deployment_repo = Arc::new(DbDeploymentRepo::logged(db_pool.clone()));
-            let domain_registration_repo =
-                Arc::new(DbDomainRegistrationRepo::logged(db_pool.clone()));
-            let security_scheme_repo = Arc::new(DbSecuritySchemeRepo::logged(db_pool.clone()));
-            let http_api_deployment_repo =
-                Arc::new(DbHttpApiDeploymentRepo::logged(db_pool.clone()));
-            let audit_staging_repo = Arc::new(DbAuditStagingRepo::logged(db_pool.clone()));
-            let card_store_repo = Arc::new(DbCardStoreRepo::logged(db_pool.clone()));
-            let card_token_repo = Arc::new(DbCardTokenRepo::logged(db_pool.clone()));
-            let limit_repo = Arc::new(DbLimitRepo::logged(db_pool.clone()));
-            let installation_repo = Arc::new(DbInstallationRepo::logged(db_pool.clone()));
-            let mcp_deployment_repo = Arc::new(DbMcpDeploymentRepo::logged(db_pool.clone()));
-            let mcp_oauth_grant_repo = Arc::new(DbMcpOAuthGrantRepo::new(db_pool.clone()));
-            let registry_change_repo = Arc::new(DbRegistryChangeRepo::new(db_pool.clone()));
-            let resource_definition_repo =
-                Arc::new(DbResourceDefinitionRepo::logged(db_pool.clone()));
-            let retry_policy_repo = Arc::new(DbRetryPolicyRepo::logged(db_pool.clone()));
-
-            Ok(Repos {
-                account_repo,
-                account_usage_repo,
-                account_resource_override_repo,
-                agent_secret_repo,
-                application_repo,
-                card_repo: card_repo.clone(),
-                card_store_repo,
-                card_token_repo,
-                limit_repo,
-                component_repo,
-                registry_change_repo,
-                deployment_repo,
-                domain_registration_repo,
-                environment_plugin_grant_repo,
-                environment_tool_grant_repo,
-                environment_tool_middleware_grant_repo,
-                environment_repo,
-                http_api_deployment_repo,
-                audit_staging_repo,
-                installation_repo,
-                mcp_deployment_repo,
-                mcp_oauth_grant_repo,
-                oauth2_token_repo,
-                oauth2_webflow_state_repo,
-                permission_share_repo,
-                plan_repo,
-                plugin_repo,
-                resource_definition_repo,
-                retry_policy_repo,
-                volume_repo: Arc::new(LoggedVolumeRepo::new(DbVolumeRepo::new(db_pool.clone()))),
-                reports_repo,
-                security_scheme_repo,
-                token_repo,
-                tool_release_repo,
-                tool_middleware_release_repo,
-            })
+            Ok(Repos::from(db_pool))
         }
         DbConfig::Sqlite(sqlite_config) => {
             db::sqlite::migrate(sqlite_config, migrations.sqlite_migrations())
@@ -865,88 +868,7 @@ async fn make_repos(
 
             let db_pool = SqlitePool::configured(sqlite_config).await?;
 
-            let account_repo = Arc::new(DbAccountRepo::logged(db_pool.clone()));
-            let account_usage_repo = Arc::new(DbAccountUsageRepo::logged(db_pool.clone()));
-            let account_resource_override_repo =
-                Arc::new(DbAccountResourceOverrideRepo::logged(db_pool.clone()));
-            let agent_secret_repo = Arc::new(DbAgentSecretRepo::logged(db_pool.clone()));
-            let application_repo = Arc::new(DbApplicationRepo::logged(db_pool.clone()));
-            let card_repo = Arc::new(DbCardRepo::logged(db_pool.clone()));
-            let component_repo = Arc::new(DbComponentRepo::logged(db_pool.clone()));
-            let environment_repo = Arc::new(DbEnvironmentRepo::logged(db_pool.clone()));
-            let plan_repo = Arc::new(DbPlanRepo::logged(db_pool.clone()));
-            let token_repo = Arc::new(DbTokenRepo::logged(db_pool.clone()));
-            let oauth2_token_repo = Arc::new(DbOAuth2TokenRepo::logged(db_pool.clone()));
-            let oauth2_webflow_state_repo =
-                Arc::new(DbOAuth2WebflowStateRepo::logged(db_pool.clone()));
-            let permission_share_repo = Arc::new(DbPermissionShareRepo::logged(db_pool.clone()));
-            let reports_repo = Arc::new(DbReportRepo::logged(db_pool.clone()));
-            let plugin_repo = Arc::new(DbPluginRepo::logged(db_pool.clone()));
-            let environment_plugin_grant_repo =
-                Arc::new(DbEnvironmentPluginGrantRepo::logged(db_pool.clone()));
-            let environment_tool_grant_repo =
-                Arc::new(DbEnvironmentToolGrantRepo::logged(db_pool.clone()));
-            let tool_release_repo = Arc::new(DbToolReleaseRepo::logged(db_pool.clone()));
-            let tool_middleware_release_repo =
-                Arc::new(DbToolMiddlewareReleaseRepo::logged(db_pool.clone()));
-            let environment_tool_middleware_grant_repo = Arc::new(
-                DbEnvironmentToolMiddlewareGrantRepo::logged(db_pool.clone()),
-            );
-            let deployment_repo = Arc::new(DbDeploymentRepo::logged(db_pool.clone()));
-            let domain_registration_repo =
-                Arc::new(DbDomainRegistrationRepo::logged(db_pool.clone()));
-            let security_scheme_repo = Arc::new(DbSecuritySchemeRepo::logged(db_pool.clone()));
-            let http_api_deployment_repo =
-                Arc::new(DbHttpApiDeploymentRepo::logged(db_pool.clone()));
-            let audit_staging_repo = Arc::new(DbAuditStagingRepo::logged(db_pool.clone()));
-            let card_store_repo = Arc::new(DbCardStoreRepo::logged(db_pool.clone()));
-            let card_token_repo = Arc::new(DbCardTokenRepo::logged(db_pool.clone()));
-            let limit_repo = Arc::new(DbLimitRepo::logged(db_pool.clone()));
-            let installation_repo = Arc::new(DbInstallationRepo::logged(db_pool.clone()));
-            let mcp_deployment_repo = Arc::new(DbMcpDeploymentRepo::logged(db_pool.clone()));
-            let mcp_oauth_grant_repo = Arc::new(DbMcpOAuthGrantRepo::new(db_pool.clone()));
-            let registry_change_repo = Arc::new(DbRegistryChangeRepo::new(db_pool.clone()));
-            let resource_definition_repo =
-                Arc::new(DbResourceDefinitionRepo::logged(db_pool.clone()));
-            let retry_policy_repo = Arc::new(DbRetryPolicyRepo::logged(db_pool.clone()));
-
-            Ok(Repos {
-                account_repo,
-                account_usage_repo,
-                account_resource_override_repo,
-                agent_secret_repo,
-                application_repo,
-                card_repo: card_repo.clone(),
-                card_store_repo,
-                card_token_repo,
-                limit_repo,
-                component_repo,
-                registry_change_repo,
-                deployment_repo,
-                domain_registration_repo,
-                environment_plugin_grant_repo,
-                environment_tool_grant_repo,
-                environment_tool_middleware_grant_repo,
-                environment_repo,
-                http_api_deployment_repo,
-                audit_staging_repo,
-                installation_repo,
-                mcp_deployment_repo,
-                mcp_oauth_grant_repo,
-                oauth2_token_repo,
-                oauth2_webflow_state_repo,
-                permission_share_repo,
-                plan_repo,
-                plugin_repo,
-                resource_definition_repo,
-                retry_policy_repo,
-                volume_repo: Arc::new(LoggedVolumeRepo::new(DbVolumeRepo::new(db_pool.clone()))),
-                reports_repo,
-                security_scheme_repo,
-                token_repo,
-                tool_release_repo,
-                tool_middleware_release_repo,
-            })
+            Ok(Repos::from(db_pool))
         }
     }
 }
