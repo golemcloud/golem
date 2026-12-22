@@ -336,8 +336,11 @@ async fn a_restart_from_an_image_keeps_the_retry_policies_and_the_trace_header_s
             .await
     };
 
-    // A full image after the second invocation, and a link on it after the fourth.
+    // A full image after the second invocation, which holds the host state of a fresh agent,
+    // and a link on it after the fourth, which holds the state that the third invocation set.
+    // A restore that took the state of the full image fails both checks below.
     post_to_server(&fixture.executor).await?;
+    increment(&fixture, &agent_id, 1, 1).await?;
     fixture
         .executor
         .invoke_and_await_agent(
@@ -348,7 +351,6 @@ async fn a_restart_from_an_image_keeps_the_retry_policies_and_the_trace_header_s
         )
         .await?;
     let names_before = policy_names(&fixture.executor).await?;
-    increment(&fixture, &agent_id, 1, 1).await?;
     let oplog = fixture
         .executor
         .wait_for_oplog(
