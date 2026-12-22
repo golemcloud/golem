@@ -21,6 +21,7 @@ use crate::durable_host::concurrent::{
     self, DropEvent, Resolution, ResolutionOutcome, finish_prepared_access_to_live,
 };
 use crate::durable_host::replay_state::{CustomStartClaimOutcome, ReplayState, ReplayToLiveRole};
+use crate::durable_host::runtime_image::resources::PushResource;
 use crate::durable_host::{BeginReplayToLive, DurableWorkerCtx, PublicDurableWorkerState};
 use crate::metrics::wasm::record_custom_invocation_scope_open;
 use crate::preview2::golem::durability::durability;
@@ -506,7 +507,7 @@ fn open_custom_invocation_scope<Ctx: WorkerCtx>(
     next.scopes.push(scope);
     let next = Arc::new(next);
     let invocation = ctx.attributed_invocation();
-    let resource = ctx.table().push(LiveCustomDurableInvocation {
+    let resource = ctx.table().push_resource(LiveCustomDurableInvocation {
         scope_id,
         start_index: Some(start_index),
         invocation,
@@ -932,7 +933,7 @@ impl<U: Send + 'static, Ctx: WorkerCtx> durability::HostWithStore<U>
         } else {
             None
         };
-        let previous = ctx.table().push(CustomInvocationContextSnapshot {
+        let previous = ctx.table().push_resource(CustomInvocationContextSnapshot {
             invocation,
             context: current,
         })?;

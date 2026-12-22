@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// A test host outside the worker executor, whose resources no runtime image holds.
+#![allow(clippy::disallowed_methods)]
+
 use golem_common::schema::graph::{SchemaGraph, SchemaTypeDef, TypedSchemaValue};
 use golem_common::schema::metadata::TypeId;
 use golem_common::schema::proptest_strategies as strategies;

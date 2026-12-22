@@ -25,6 +25,7 @@ use crate::durable_host::concurrent::{
     AccessClaimOptions, AccessorContext, DeferredCallReplayOutcome, DurableCallSession,
     NotCancellable, access_invocation_id,
 };
+use crate::durable_host::runtime_image::resources::PushResource;
 use crate::preview2::golem_api_1_x;
 use crate::preview2::golem_api_1_x::host::AgentAnyFilter;
 use crate::preview2::golem_api_1_x::host::GetAgents;
@@ -61,7 +62,7 @@ impl<Ctx: WorkerCtx> HostGetAgents for DurableWorkerCtx<Ctx> {
                 .map_err(|e: String| anyhow!(e))?,
             precise,
         );
-        let resource = self.as_wasi_view().table().push(entry)?;
+        let resource = self.as_wasi_view().table().push_resource(entry)?;
         Ok(resource)
     }
 

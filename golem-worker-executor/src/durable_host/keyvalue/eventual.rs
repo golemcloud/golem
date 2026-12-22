@@ -34,6 +34,7 @@ use crate::durable_host::concurrent::{
 use crate::durable_host::keyvalue::environment_owner;
 use crate::durable_host::keyvalue::error::ErrorEntry;
 use crate::durable_host::keyvalue::types::{BucketEntry, IncomingValueEntry, OutgoingValueEntry};
+use crate::durable_host::runtime_image::resources::PushResource;
 use crate::durable_host::{DurabilityHost, DurableWorkerCtx, HostFailureKind, InternalRetryResult};
 use crate::metrics::storage::{
     STORAGE_TYPE_KV, record_storage_bytes_written, record_storage_objects_deleted,
@@ -164,7 +165,7 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostWithStore<U> for HasSelf<DurableWork
                             .get()
                             .as_wasi_view()
                             .table()
-                            .push(ErrorEntry::new(error))?))
+                            .push_resource(ErrorEntry::new(error))?))
                     }),
                 },
                 Box::new(|_| {}),
@@ -307,7 +308,7 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostWithStore<U> for HasSelf<DurableWork
                             .get()
                             .as_wasi_view()
                             .table()
-                            .push(ErrorEntry::new(error))?))
+                            .push_resource(ErrorEntry::new(error))?))
                     }),
                 },
                 Box::new(|_| {}),
@@ -408,13 +409,13 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostWithStore<U> for HasSelf<DurableWork
                             Ok(Some(bytes)) => Ok(Ok(Some(
                                 ctx.as_wasi_view()
                                     .table()
-                                    .push(IncomingValueEntry::new(bytes))?,
+                                    .push_resource(IncomingValueEntry::new(bytes))?,
                             ))),
                             Ok(None) => Ok(Ok(None)),
                             Err(error) => Ok(Err(ctx
                                 .as_wasi_view()
                                 .table()
-                                .push(ErrorEntry::new(error))?)),
+                                .push_resource(ErrorEntry::new(error))?)),
                         }
                     })
                 },
@@ -516,7 +517,7 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostWithStore<U> for HasSelf<DurableWork
                             .get()
                             .as_wasi_view()
                             .table()
-                            .push(ErrorEntry::new(format!("{error:?}")))?;
+                            .push_resource(ErrorEntry::new(format!("{error:?}")))?;
                         Ok(Err(error))
                     }),
                 },

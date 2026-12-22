@@ -44,6 +44,7 @@ use crate::durable_host::runtime_image::codec::Decline;
 use crate::durable_host::runtime_image::recipes::{
     CaptureScope, Copies, RECORD_CAP, Recipe, Recorded, declined, decode,
 };
+use crate::durable_host::runtime_image::resources::PushResource;
 use crate::services::rdbms::postgres::types as postgres_types;
 use crate::workerctx::WorkerCtx;
 use desert_rust::BinaryCodec;
@@ -421,7 +422,7 @@ fn recreate_value(
         value_rep(record.children, &reps)?,
     )?;
     table
-        .push(LazyDbValueEntry::new(value))
+        .push_resource(LazyDbValueEntry::new(value))
         .map(|resource| resource.rep())
         .map_err(|error| error.to_string())
 }
@@ -497,7 +498,7 @@ fn recreate_column_type(
         column_type_rep(record.children, &reps)?,
     )?;
     table
-        .push(LazyDbColumnTypeEntry::new(value))
+        .push_resource(LazyDbColumnTypeEntry::new(value))
         .map(|resource| resource.rep())
         .map_err(|error| error.to_string())
 }
@@ -725,7 +726,10 @@ mod tests {
             DbValueResourceRep::None,
         )
         .unwrap();
-        table.push(LazyDbValueEntry::new(value)).unwrap().rep()
+        table
+            .push_resource(LazyDbValueEntry::new(value))
+            .unwrap()
+            .rep()
     }
 
     fn text_column_type(table: &mut ResourceTable) -> u32 {
@@ -734,7 +738,10 @@ mod tests {
             DbColumnTypeResourceRep::None,
         )
         .unwrap();
-        table.push(LazyDbColumnTypeEntry::new(value)).unwrap().rep()
+        table
+            .push_resource(LazyDbColumnTypeEntry::new(value))
+            .unwrap()
+            .rep()
     }
 
     fn text_array(table: &mut ResourceTable, children: Vec<u32>) -> u32 {
@@ -743,7 +750,10 @@ mod tests {
             DbValueResourceRep::Array(children),
         )
         .unwrap();
-        table.push(LazyDbValueEntry::new(value)).unwrap().rep()
+        table
+            .push_resource(LazyDbValueEntry::new(value))
+            .unwrap()
+            .rep()
     }
 
     fn value_copies(entry: &LazyDbValueEntry) -> Copies {
@@ -789,7 +799,10 @@ mod tests {
             DbValueResourceRep::Array(vec![child]),
         )
         .unwrap();
-        let parent = table.push(LazyDbValueEntry::new(value)).unwrap().rep();
+        let parent = table
+            .push_resource(LazyDbValueEntry::new(value))
+            .unwrap()
+            .rep();
 
         let held = tree_copies(
             &table,
@@ -863,7 +876,7 @@ mod tests {
         let mut table = ResourceTable::new();
         let child = text_value(&mut table, "first");
         let parent = table
-            .push(LazyDbValueEntry::new(
+            .push_resource(LazyDbValueEntry::new(
                 DbValueWithResourceRep::new(
                     postgres_types::DbValue::Array(vec![postgres_types::DbValue::Text(
                         "first".to_string(),
@@ -901,7 +914,7 @@ mod tests {
         let mut table = ResourceTable::new();
         let child = text_column_type(&mut table);
         let parent = table
-            .push(LazyDbColumnTypeEntry::new(
+            .push_resource(LazyDbColumnTypeEntry::new(
                 DbColumnTypeWithResourceRep::new(
                     postgres_types::DbColumnType::Array(Box::new(
                         postgres_types::DbColumnType::Text,
@@ -944,7 +957,7 @@ mod tests {
         let mut table = ResourceTable::new();
         let child = text_value(&mut table, "first");
         let parent = table
-            .push(LazyDbValueEntry::new(
+            .push_resource(LazyDbValueEntry::new(
                 DbValueWithResourceRep::new(
                     postgres_types::DbValue::Array(vec![postgres_types::DbValue::Text(
                         "first".to_string(),
@@ -974,4 +987,9 @@ mod tests {
             "the recreated entry stays"
         );
     }
+}
+
+crate::durable_host::runtime_image::resources::host_resources! {
+    LazyDbValueEntry,
+    LazyDbColumnTypeEntry,
 }

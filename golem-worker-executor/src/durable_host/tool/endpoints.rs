@@ -28,6 +28,7 @@ use super::{
     WorkerExecutorError, attachment_pair, authorize_live_permissions_at_serialized_access_with,
     discard_producer, durability, input, mpsc, oneshot, secret_hold_targets_for_value,
 };
+use crate::durable_host::runtime_image::resources::PushResource;
 
 impl<Ctx: WorkerCtx> ToolStdinStreamPumpTask<Ctx> {
     pub(super) fn spawn<U: Send + 'static>(
@@ -613,7 +614,7 @@ where
         );
         let max_attachment_bytes = ctx.state.config.limits.max_tool_attachment_bytes;
         let (producer, consumer, observer) = attachment_pair(max_attachment_bytes, memory);
-        let stdin = ctx.table().push(ToolStdinEntry { consumer })?;
+        let stdin = ctx.table().push_resource(ToolStdinEntry { consumer })?;
         let (items, received) = mpsc::unbounded_channel();
         if let Err(error) = source.pipe(&mut access, ToolStdinStreamConsumer::new(items, observer))
         {
@@ -789,7 +790,7 @@ fn prepare_host_underlying_stdin<Ctx: WorkerCtx>(
                 Arc::new(move || runtime_teardown() || input_attachment.owner_fenced()),
             )
             .with_producer_cancel_observer(source_cancel.clone());
-        let stdin = ctx.table().push(ToolStdinEntry { consumer })?;
+        let stdin = ctx.table().push_resource(ToolStdinEntry { consumer })?;
         Ok((
             stdin,
             HostStdinPump {
@@ -814,7 +815,7 @@ pub fn create_output_attachment<Ctx: WorkerCtx>(
         );
         let (producer, consumer, _) =
             attachment_pair(ctx.state.config.limits.max_tool_attachment_bytes, memory);
-        let target = ctx.table().push(ToolOutputEntry {
+        let target = ctx.table().push_resource(ToolOutputEntry {
             producer: Some(producer),
             completion_only,
         })?;

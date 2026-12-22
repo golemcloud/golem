@@ -29,6 +29,7 @@ use super::{
     tool_middleware_guest_exports, validate_declared_tool_error, validate_declared_tool_result,
 };
 use crate::durable_host::attribution::Attributed;
+use crate::durable_host::runtime_image::resources::PushResource;
 use crate::durable_host::schema_value_stream::StoreValueResolver;
 use crate::durable_host::stream_outcome::supervise_schema_outputs;
 use crate::worker::invocation::{
@@ -454,11 +455,23 @@ pub(super) async fn invoke_tool_sidecar<Ctx: WorkerCtx>(
         .as_ref()
         .map(AttachmentController::observer);
     let stdout = stdout
-        .map(|stdout| store.data_mut().durable_ctx_mut().table().push(stdout))
+        .map(|stdout| {
+            store
+                .data_mut()
+                .durable_ctx_mut()
+                .table()
+                .push_resource(stdout)
+        })
         .transpose()
         .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?;
     let stderr = stderr
-        .map(|stderr| store.data_mut().durable_ctx_mut().table().push(stderr))
+        .map(|stderr| {
+            store
+                .data_mut()
+                .durable_ctx_mut()
+                .table()
+                .push_resource(stderr)
+        })
         .transpose()
         .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?;
     let display_name = match position.layer() {
@@ -632,7 +645,7 @@ pub(super) async fn invoke_tool_sidecar<Ctx: WorkerCtx>(
                 .data_mut()
                 .durable_ctx_mut()
                 .table()
-                .push(underlying)
+                .push_resource(underlying)
                 .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?;
             let _revoke_on_exit = UnderlyingToolRevocationGuard(revoke.clone());
             let indices = tool_middleware_guest_exports::GuestIndices::new(&instance_pre).map_err(

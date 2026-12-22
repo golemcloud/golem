@@ -15,6 +15,7 @@
 use super::*;
 use crate::durable_host::durability::DurableExecutionState;
 use crate::durable_host::p3::http::test_support::{FrameTestOplog, TestHttpCtx};
+use crate::durable_host::runtime_image::resources::PushResource;
 use crate::durable_host::{DurableHttpHooks, IdempotencyKeyPosition};
 use crate::services::oplog::OplogError;
 use async_trait::async_trait;
@@ -48,7 +49,7 @@ fn physical_request(
         None,
         Empty::<Bytes>::new(),
     );
-    let req = store.data_mut().table.push(request).unwrap();
+    let req = store.data_mut().table.push_resource(request).unwrap();
     let position = IdempotencyKeyPosition {
         parent: Uuid::parse_str("177db03d-3234-4a04-8d03-e8d042348abd")
             .unwrap()

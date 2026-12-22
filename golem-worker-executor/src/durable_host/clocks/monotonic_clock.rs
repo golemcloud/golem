@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use crate::durable_host::io::recipe::PollableOrigin;
+use crate::durable_host::runtime_image::resources::PushResource;
 use futures::{FutureExt, executor::block_on};
 use wasmtime::component::{Accessor, HasSelf, Resource};
 
@@ -31,7 +32,11 @@ use golem_common::model::oplog::{
 use wasmtime_wasi::clocks::WasiClocksView as _;
 use wasmtime_wasi::p2::bindings::clocks::monotonic_clock::Host as WasiMonotonicClockHost;
 
+/// The deadline that a clock pollable waits on, as the parent of the pollable. No guest handle
+/// names it; the pollable recipe makes it again.
 struct TimerDeadline(std::time::Instant);
+
+impl crate::durable_host::runtime_image::resources::InternalResource for TimerDeadline {}
 
 #[async_trait::async_trait]
 #[golem_async_trait::region_simple]
@@ -63,7 +68,7 @@ pub(crate) fn subscribe_timer<Ctx: WorkerCtx>(
             .insert(pollable.rep(), PollableOrigin::Timer(when));
         return Ok(pollable);
     };
-    let parent = ctx.table().push(TimerDeadline(deadline))?;
+    let parent = ctx.table().push_internal(TimerDeadline(deadline))?;
     let pollable = wasmtime_wasi::subscribe(ctx.table(), parent, Some(deadline))?;
     if remaining.is_zero() {
         ctx.table()

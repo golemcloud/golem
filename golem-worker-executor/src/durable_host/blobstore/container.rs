@@ -38,6 +38,7 @@ use crate::durable_host::concurrent::{
     AccessClaimOptions, AccessorContext, Cancellable, DeferredCallReplayOutcome,
     DurableCallSession, NotCancellable, access_invocation_id, reserve_invocation_id_before_await,
 };
+use crate::durable_host::runtime_image::resources::PushResource;
 use crate::durable_host::{DurabilityHost, DurableWorkerCtx, InternalRetryResult};
 use crate::metrics::storage::{
     STORAGE_TYPE_BLOB_STORE, record_storage_bytes_written, record_storage_objects_deleted,
@@ -830,7 +831,7 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostContainerWithStore<U>
                             .get()
                             .as_wasi_view()
                             .table()
-                            .push(IncomingValueEntry::new(data, admission))?))
+                            .push_resource(IncomingValueEntry::new(data, admission))?))
                     }),
                     Err(err) => Ok(Err(err)),
                 },

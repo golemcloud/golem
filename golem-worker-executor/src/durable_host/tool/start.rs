@@ -16,6 +16,7 @@ use crate::durable_host::rpc::{
     InvocationEntry, add_rpc_error_retry_properties, classify_rpc_error, permanent_refusal,
     rpc_retry_floor,
 };
+use crate::durable_host::runtime_image::resources::PushResource;
 use crate::durable_host::with_import_access;
 use crate::services::rpc::RpcError;
 use crate::workerctx::InvocationContextManagement;
@@ -354,7 +355,10 @@ where
         accessor.with(|mut access| access.get().table().delete(stdin))?;
     }
     accessor.with(|mut access| match response.result {
-        Ok(id) => Ok(Ok(access.get().table().push(InvocationEntry { id })?)),
+        Ok(id) => Ok(Ok(access
+            .get()
+            .table()
+            .push_resource(InvocationEntry { id })?)),
         Err(error) => Ok(Err(RpcError::from(error).into_wit(access.get()))),
     })
 }

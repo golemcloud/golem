@@ -30,6 +30,7 @@ use crate::durable_host::runtime_image::codec::Decline;
 use crate::durable_host::runtime_image::recipes::{
     CaptureScope, Copies, Recipe, Recorded, declined, decode, delete,
 };
+use crate::durable_host::runtime_image::resources::PushResource;
 use crate::services::agent_filesystem::{
     self as agent_filesystem, AccessMode, Follow, ObjectKind, OpenNode, OpenOptions, PathTarget,
 };
@@ -353,7 +354,7 @@ impl<Ctx: WorkerCtx> Recipe<Ctx> for DirectoryEntryStreamRecipe {
             let size = DirectoryEntryStreamSize::of(&entries);
             let rep = ctx
                 .table()
-                .push(ReaddirIterator::new(entries.into_iter().map(Ok)))
+                .push_resource(ReaddirIterator::new(entries.into_iter().map(Ok)))
                 .map_err(|error| error.to_string())?
                 .rep();
             ctx.directory_entry_streams().insert(rep, size);
@@ -366,4 +367,9 @@ impl<Ctx: WorkerCtx> Recipe<Ctx> for DirectoryEntryStreamRecipe {
         ctx.directory_entry_streams().remove(&rep);
         Ok(())
     }
+}
+
+crate::durable_host::runtime_image::resources::host_resources! {
+    AgentDescriptor as Descriptor,
+    DirectoryEntryStream,
 }

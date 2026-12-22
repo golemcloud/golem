@@ -31,6 +31,7 @@ use super::{
 use crate::durable_host::DurableWorkerCtx;
 use crate::durable_host::concurrent::{Cancellable, DurableCallSession, finish_span_in_memory};
 use crate::durable_host::durability::InternalRetryResult;
+use crate::durable_host::runtime_image::resources::PushResource;
 use crate::durable_host::with_import_access;
 use crate::preview2::golem::agent::host::RpcError;
 use crate::services::rpc::RpcError as InternalRpcError;
@@ -136,7 +137,7 @@ fn accepted<U: Send + 'static, Ctx: WorkerCtx>(
         let ctx = access.get();
         finish_span_in_memory(ctx, span_id)?;
         Ok(match response.result {
-            Ok(id) => Ok(ctx.table().push(InvocationEntry { id })?),
+            Ok(id) => Ok(ctx.table().push_resource(InvocationEntry { id })?),
             Err(error) => Err(InternalRpcError::from(error).into_wit(ctx)),
         })
     })

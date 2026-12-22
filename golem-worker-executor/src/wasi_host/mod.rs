@@ -269,6 +269,8 @@ pub fn create_context(
 }
 
 #[cfg(test)]
+// The tests push fake entries that no guest can hold, so they bypass the recipe guard.
+#[allow(clippy::disallowed_methods)]
 mod tests {
     use super::*;
     use std::sync::Arc;

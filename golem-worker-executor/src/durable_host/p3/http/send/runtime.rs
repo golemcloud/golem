@@ -7,6 +7,7 @@
 use super::*;
 use crate::durable_host::concurrent::initiation::InitiationAccess;
 use crate::durable_host::concurrent::{AccessStartContext, CompletionDelivery, DurableAccess};
+use crate::durable_host::runtime_image::resources::PushResource;
 
 /// The access a recovery resend of a recorded request needs. It offers no way to create a guest
 /// request resource, so a resend never needs a slot in the guest resource table.
@@ -253,7 +254,7 @@ impl<Ctx: WorkerCtx, U: Send + 'static> HttpSendAccess<Ctx, U> for Accessor<U, D
                     build_rebuilt_request(view.hooks, head, injected_headers, extra_headers, body)
                         .map_err(WorkerExecutorError::runtime)?;
                 view.table
-                    .push(request.into_wasi())
+                    .push_resource(request.into_wasi())
                     .map_err(|error| WorkerExecutorError::runtime(error.to_string()))
             })
     }
@@ -323,7 +324,7 @@ impl<Ctx: WorkerCtx, U: Send + 'static> HttpSendAccess<Ctx, U> for Accessor<U, D
             access
                 .get()
                 .table
-                .push(response)
+                .push_resource(response)
                 .context("failed to push p3 HTTP response to table")
                 .map_err(wasmtime::Error::from_anyhow)
                 .map_err(HttpError::trap)

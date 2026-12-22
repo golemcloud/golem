@@ -639,6 +639,16 @@ impl RecordedRequest {
         }
     }
 
+    /// A recorded `Start` that a runtime image kept.
+    pub(crate) fn restored(index: OplogIndex, entry: OplogEntry) -> Self {
+        Self::new(index, entry)
+    }
+
+    /// The index and the entry of the `Start`, which a runtime image records.
+    pub(crate) fn parts(&self) -> (OplogIndex, &OplogEntry) {
+        (self.index, &self.entry)
+    }
+
     pub fn payload_for<Pair: HostPayloadPair>(
         &self,
     ) -> Result<OplogPayload<HostRequest>, WorkerExecutorError> {
