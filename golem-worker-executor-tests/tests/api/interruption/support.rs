@@ -123,6 +123,7 @@ pub(super) fn invocation_create_intent(
     if durable {
         CreateIntent::Create {
             ancestors: Default::default(),
+            parent_invocation: None,
             owner: NewOwner::keyed(component_id, name.clone()),
             idempotency_key: None,
             exclusive: false,
@@ -130,6 +131,7 @@ pub(super) fn invocation_create_intent(
     } else {
         CreateIntent::Create {
             ancestors: Default::default(),
+            parent_invocation: None,
             owner: NewOwner::unkeyed(component_id, name.clone()),
             exclusive: false,
             idempotency_key: Some(

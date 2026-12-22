@@ -563,6 +563,7 @@ impl EntityInvocationDurability {
             invocation_scope_card,
             enclosing_invocation_id,
             outgoing_ancestors,
+            outgoing_parent_invocation,
             interest,
             calling_principal,
         ) = store.with(|mut access| {
@@ -572,6 +573,7 @@ impl EntityInvocationDurability {
                 ctx.current_invocation_scope_card(),
                 ctx.current_invocation_id(),
                 ctx.outgoing_ancestors(),
+                ctx.outgoing_parent_invocation(),
                 ctx.state.owner_wallet.interest.clone(),
                 ctx.self_principal(),
             )
@@ -657,6 +659,7 @@ impl EntityInvocationDurability {
         .with_invocation_scope_card(invocation_scope_card)
         .with_enclosing_invocation_id(enclosing_invocation_id)
         .with_outgoing_ancestors(outgoing_ancestors)
+        .with_outgoing_parent_invocation(Some(outgoing_parent_invocation))
         .with_span_started(span_started);
         Ok(Self {
             handle,
@@ -779,6 +782,7 @@ impl EntityInvocationDurability {
         .with_invocation_scope_card(scope.invocation_scope_card().cloned())
         .with_enclosing_invocation_id(scope.enclosing_invocation_id().cloned())
         .with_outgoing_ancestors(scope.outgoing_ancestors().clone())
+        .with_outgoing_parent_invocation(scope.outgoing_parent_invocation().cloned())
         .with_span_started(
             scope
                 .span_started()

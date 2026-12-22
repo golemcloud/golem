@@ -1340,6 +1340,19 @@ impl FromIterator<(AgentId, AncestorInvocation)> for InvocationAncestors {
     }
 }
 
+/// The invocation whose code made the call that requested an invocation: an awaited call, a
+/// `trigger`, a `schedule` or a create. The host asserts it; the guest never writes it. A call
+/// from a tool body names the invocation that called the tool. A request from outside Golem,
+/// and work that Golem starts itself, has none.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[cfg_attr(feature = "full", derive(desert_rust::BinaryCodec))]
+pub enum ParentInvocation {
+    /// An invocation of an agent, or of a standalone tool.
+    Invocation(OwnedInvocationId),
+    /// Work of the agent that has no invocation ID: a snapshot save or load and their hooks.
+    AgentWork(AgentId),
+}
+
 #[cfg(feature = "full")]
 mod ancestors_proto {
     use super::{AgentId, AncestorInvocation, InvocationAncestors};
@@ -1399,6 +1412,77 @@ mod ancestors_proto {
                 }
             }
             Ok(pairs.into_iter().collect())
+        }
+    }
+}
+
+#[cfg(feature = "full")]
+mod parent_invocation_proto {
+    use super::{InvocationId, InvocationOwner, OwnedInvocationId, ParentInvocation};
+    use golem_api_grpc::proto::golem::worker as proto;
+
+    impl From<&OwnedInvocationId> for proto::OwnedInvocationId {
+        fn from(value: &OwnedInvocationId) -> Self {
+            Self {
+                owner: Some(match value.owner() {
+                    InvocationOwner::Agent(agent_id) => {
+                        proto::owned_invocation_id::Owner::AgentId((*agent_id).into())
+                    }
+                    InvocationOwner::Tool(tool_name) => {
+                        proto::owned_invocation_id::Owner::ToolName(tool_name.to_string())
+                    }
+                }),
+                invocation_id: Some(value.id().0.into()),
+            }
+        }
+    }
+
+    impl TryFrom<proto::OwnedInvocationId> for OwnedInvocationId {
+        type Error = String;
+
+        fn try_from(value: proto::OwnedInvocationId) -> Result<Self, Self::Error> {
+            let owner = match value.owner.ok_or("Missing owner in invocation id")? {
+                proto::owned_invocation_id::Owner::AgentId(agent_id) => {
+                    InvocationOwner::Agent(agent_id.try_into()?)
+                }
+                proto::owned_invocation_id::Owner::ToolName(tool_name) => {
+                    InvocationOwner::Tool(tool_name.try_into()?)
+                }
+            };
+            let id = value
+                .invocation_id
+                .ok_or("Missing invocation_id in invocation id")?;
+            Ok(OwnedInvocationId::new(owner, InvocationId(id.into())))
+        }
+    }
+
+    impl From<&ParentInvocation> for proto::ParentInvocation {
+        fn from(value: &ParentInvocation) -> Self {
+            Self {
+                parent: Some(match value {
+                    ParentInvocation::Invocation(id) => {
+                        proto::parent_invocation::Parent::Invocation(id.into())
+                    }
+                    ParentInvocation::AgentWork(agent_id) => {
+                        proto::parent_invocation::Parent::AgentWork((*agent_id).into())
+                    }
+                }),
+            }
+        }
+    }
+
+    impl TryFrom<proto::ParentInvocation> for ParentInvocation {
+        type Error = String;
+
+        fn try_from(value: proto::ParentInvocation) -> Result<Self, Self::Error> {
+            match value.parent.ok_or("Missing parent in parent invocation")? {
+                proto::parent_invocation::Parent::Invocation(id) => {
+                    Ok(ParentInvocation::Invocation(id.try_into()?))
+                }
+                proto::parent_invocation::Parent::AgentWork(agent_id) => {
+                    Ok(ParentInvocation::AgentWork(agent_id.try_into()?))
+                }
+            }
         }
     }
 }

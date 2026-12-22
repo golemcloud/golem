@@ -15,8 +15,8 @@
 use desert_rust::BinaryCodec;
 
 use super::{AgentMethodInput, InvocationOperation, InvocationStatus, TypedAgentConfigEntry};
-use crate::base_model::InvocationAncestors;
 use crate::base_model::caller::Caller;
+use crate::base_model::{InvocationAncestors, ParentInvocation};
 use crate::model::account::AccountId;
 use crate::model::card::ScopeCard;
 use crate::model::component::ComponentRevision;
@@ -61,6 +61,8 @@ pub enum AgentInvocation {
         /// The call-tree ancestry of the invocation (see [`InvocationAncestors`]).
         ancestors: InvocationAncestors,
         caller: Caller,
+        /// The invocation that made the call (see [`ParentInvocation`]).
+        parent_invocation: Option<ParentInvocation>,
     },
     AgentMethod {
         idempotency_key: InvocationId,
@@ -71,6 +73,8 @@ pub enum AgentInvocation {
         /// The call-tree ancestry of the invocation (see [`InvocationAncestors`]).
         ancestors: InvocationAncestors,
         caller: Caller,
+        /// The invocation that made the call (see [`ParentInvocation`]).
+        parent_invocation: Option<ParentInvocation>,
         scope_card: Option<ScopeCard>,
     },
     ExternalTool {
@@ -86,6 +90,8 @@ pub enum AgentInvocation {
         /// The call-tree ancestry of the invocation (see [`InvocationAncestors`]).
         ancestors: InvocationAncestors,
         caller: Caller,
+        /// The invocation that made the call (see [`ParentInvocation`]).
+        parent_invocation: Option<ParentInvocation>,
         scope_card: Option<ScopeCard>,
         env_overlay: EnvOverlay,
     },
@@ -129,12 +135,16 @@ pub enum AgentInvocationPayload {
     AgentInitialization {
         input: SchemaValue,
         caller: Caller,
+        /// The invocation that made the call (see [`ParentInvocation`]).
+        parent_invocation: Option<ParentInvocation>,
     },
     AgentMethod {
         method_name: String,
         input: AgentMethodInput,
         allow_streams: bool,
         caller: Caller,
+        /// The invocation that made the call (see [`ParentInvocation`]).
+        parent_invocation: Option<ParentInvocation>,
         scope_card: Option<ScopeCard>,
     },
     ExternalTool {
@@ -146,6 +156,8 @@ pub enum AgentInvocationPayload {
         stderr: bool,
         activation: Box<ToolActivationSnapshot>,
         caller: Caller,
+        /// The invocation that made the call (see [`ParentInvocation`]).
+        parent_invocation: Option<ParentInvocation>,
         scope_card: Option<ScopeCard>,
         env_overlay: EnvOverlay,
     },
@@ -242,11 +254,15 @@ pub enum StoredAgentInvocationPayload {
     AgentInitialization {
         input: SchemaValue,
         caller: Caller,
+        /// The invocation that made the call (see [`ParentInvocation`]).
+        parent_invocation: Option<ParentInvocation>,
     },
     AgentMethod {
         input: AgentMethodInput,
         allow_streams: bool,
         caller: Caller,
+        /// The invocation that made the call (see [`ParentInvocation`]).
+        parent_invocation: Option<ParentInvocation>,
         scope_card: Option<ScopeCard>,
     },
     ExternalTool {
@@ -256,6 +272,8 @@ pub enum StoredAgentInvocationPayload {
         stderr: bool,
         activation: Box<ToolActivationSnapshot>,
         caller: Caller,
+        /// The invocation that made the call (see [`ParentInvocation`]).
+        parent_invocation: Option<ParentInvocation>,
         scope_card: Option<ScopeCard>,
         env_overlay: EnvOverlay,
     },
@@ -295,14 +313,24 @@ impl StoredAgentInvocationPayload {
                     requester,
                 }
             }
-            (Self::AgentInitialization { input, caller }, Op::AgentInitialization) => {
-                AgentInvocationPayload::AgentInitialization { input, caller }
-            }
+            (
+                Self::AgentInitialization {
+                    input,
+                    caller,
+                    parent_invocation,
+                },
+                Op::AgentInitialization,
+            ) => AgentInvocationPayload::AgentInitialization {
+                input,
+                caller,
+                parent_invocation,
+            },
             (
                 Self::AgentMethod {
                     input,
                     allow_streams,
                     caller,
+                    parent_invocation,
                     scope_card,
                 },
                 Op::AgentMethod { method_name },
@@ -311,6 +339,7 @@ impl StoredAgentInvocationPayload {
                 input,
                 allow_streams,
                 caller,
+                parent_invocation,
                 scope_card,
             },
             (
@@ -321,6 +350,7 @@ impl StoredAgentInvocationPayload {
                     stderr,
                     activation,
                     caller,
+                    parent_invocation,
                     scope_card,
                     env_overlay,
                 },
@@ -337,6 +367,7 @@ impl StoredAgentInvocationPayload {
                 stderr,
                 activation,
                 caller,
+                parent_invocation,
                 scope_card,
                 env_overlay,
             },
@@ -455,15 +486,24 @@ impl AgentInvocationPayload {
                 Op::ManualUpdate { target_revision },
                 Stored::ManualUpdate { requester },
             ),
-            Self::AgentInitialization { input, caller } => (
+            Self::AgentInitialization {
+                input,
+                caller,
+                parent_invocation,
+            } => (
                 Op::AgentInitialization,
-                Stored::AgentInitialization { input, caller },
+                Stored::AgentInitialization {
+                    input,
+                    caller,
+                    parent_invocation,
+                },
             ),
             Self::AgentMethod {
                 method_name,
                 input,
                 allow_streams,
                 caller,
+                parent_invocation,
                 scope_card,
             } => (
                 Op::AgentMethod { method_name },
@@ -471,6 +511,7 @@ impl AgentInvocationPayload {
                     input,
                     allow_streams,
                     caller,
+                    parent_invocation,
                     scope_card,
                 },
             ),
@@ -483,6 +524,7 @@ impl AgentInvocationPayload {
                 stderr,
                 activation,
                 caller,
+                parent_invocation,
                 scope_card,
                 env_overlay,
             } => (
@@ -497,6 +539,7 @@ impl AgentInvocationPayload {
                     stderr,
                     activation,
                     caller,
+                    parent_invocation,
                     scope_card,
                     env_overlay,
                 },
@@ -587,10 +630,11 @@ impl AgentInvocationPayload {
     ) -> bool {
         match (self, other) {
             (
-                Self::AgentInitialization { input, caller },
+                Self::AgentInitialization { input, caller, .. },
                 Self::AgentInitialization {
                     input: other_input,
                     caller: other_caller,
+                    ..
                 },
             ) => caller == other_caller && schema_value_same_request(input, other_input),
             (
@@ -974,20 +1018,24 @@ impl AgentInvocation {
                 target_revision,
                 requester,
             },
-            AgentInvocationPayload::AgentInitialization { input, caller } => {
-                Self::AgentInitialization {
-                    idempotency_key,
-                    input,
-                    invocation_context,
-                    ancestors,
-                    caller,
-                }
-            }
+            AgentInvocationPayload::AgentInitialization {
+                input,
+                caller,
+                parent_invocation,
+            } => Self::AgentInitialization {
+                idempotency_key,
+                input,
+                invocation_context,
+                ancestors,
+                caller,
+                parent_invocation,
+            },
             AgentInvocationPayload::AgentMethod {
                 method_name,
                 input,
                 allow_streams,
                 caller,
+                parent_invocation,
                 scope_card,
             } => Self::AgentMethod {
                 idempotency_key,
@@ -997,6 +1045,7 @@ impl AgentInvocation {
                 invocation_context,
                 ancestors,
                 caller,
+                parent_invocation,
                 scope_card,
             },
             AgentInvocationPayload::ExternalTool {
@@ -1008,6 +1057,7 @@ impl AgentInvocation {
                 stderr,
                 activation,
                 caller,
+                parent_invocation,
                 scope_card,
                 env_overlay,
             } => Self::ExternalTool {
@@ -1022,6 +1072,7 @@ impl AgentInvocation {
                 invocation_context,
                 ancestors,
                 caller,
+                parent_invocation,
                 scope_card,
                 env_overlay,
             },
@@ -1092,9 +1143,14 @@ impl AgentInvocation {
                 invocation_context,
                 ancestors,
                 caller,
+                parent_invocation,
             } => (
                 idempotency_key,
-                AgentInvocationPayload::AgentInitialization { input, caller },
+                AgentInvocationPayload::AgentInitialization {
+                    input,
+                    caller,
+                    parent_invocation,
+                },
                 invocation_context,
                 ancestors,
             ),
@@ -1106,6 +1162,7 @@ impl AgentInvocation {
                 invocation_context,
                 ancestors,
                 caller,
+                parent_invocation,
                 scope_card,
             } => (
                 idempotency_key,
@@ -1114,6 +1171,7 @@ impl AgentInvocation {
                     input,
                     allow_streams,
                     caller,
+                    parent_invocation,
                     scope_card,
                 },
                 invocation_context,
@@ -1131,6 +1189,7 @@ impl AgentInvocation {
                 invocation_context,
                 ancestors,
                 caller,
+                parent_invocation,
                 scope_card,
                 env_overlay,
             } => (
@@ -1144,6 +1203,7 @@ impl AgentInvocation {
                     stderr,
                     activation,
                     caller,
+                    parent_invocation,
                     scope_card,
                     env_overlay,
                 },
@@ -1454,6 +1514,7 @@ mod request_equality_tests {
                 mcp_import: None,
             }),
             caller: Caller::anonymous(),
+            parent_invocation: None,
             scope_card: None,
             env_overlay: Default::default(),
         }
@@ -1464,12 +1525,14 @@ mod request_equality_tests {
             AgentInvocationPayload::AgentInitialization {
                 input: value.clone(),
                 caller: Caller::anonymous(),
+                parent_invocation: None,
             },
             AgentInvocationPayload::AgentMethod {
                 method_name: "run".to_string(),
                 input: value.clone().try_into().unwrap(),
                 allow_streams: true,
                 caller: Caller::anonymous(),
+                parent_invocation: None,
                 scope_card: None,
             },
             tool_request(TypedSchemaValue::new(SchemaGraph::anonymous(schema), value)),
@@ -1491,6 +1554,7 @@ mod request_equality_tests {
                             elements: Vec::new(),
                         },
                         caller: caller.clone(),
+                        parent_invocation: None,
                     },
                     AgentInvocationPayload::AgentMethod {
                         method_name: "run".to_string(),
@@ -1501,6 +1565,7 @@ mod request_equality_tests {
                         .try_into()
                         .unwrap(),
                         caller: caller.clone(),
+                        parent_invocation: None,
                         scope_card: None,
                     },
                     AgentInvocationPayload::SaveSnapshot {
@@ -1537,6 +1602,7 @@ mod request_equality_tests {
                     input: input.clone(),
                     allow_streams,
                     caller: Caller::anonymous(),
+                    parent_invocation: None,
                     scope_card: None,
                 };
                 let (operation, payload) = request.clone().into_stored();
@@ -1575,6 +1641,7 @@ mod request_equality_tests {
                 input: input(amount),
                 allow_streams: true,
                 caller,
+                parent_invocation: None,
                 scope_card,
             }
         };
@@ -1623,6 +1690,7 @@ mod request_equality_tests {
                 input: input.clone(),
                 allow_streams,
                 caller: Caller::anonymous(),
+                parent_invocation: None,
                 scope_card: None,
             };
         let decode = |amount| {

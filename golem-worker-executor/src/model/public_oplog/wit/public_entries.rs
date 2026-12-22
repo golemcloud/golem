@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use super::*;
+use golem_common::model::oplog::PublicParentInvocation;
 use golem_common::model::oplog::public_oplog_entry::AgentInvocationReturnedParams;
 
 fn encode_tool_error(error: SerializableToolError) -> Result<wire::ToolError, String> {
@@ -523,6 +524,18 @@ before (value) { let mut value = value; value.redact_host_managed_values_for_ext
     } }
 });
 
+/// The WIT form of the invocation whose code made a call.
+fn public_parent_invocation_to_wit(parent: PublicParentInvocation) -> oplog::ParentInvocation {
+    match parent {
+        PublicParentInvocation::Invocation(id) => {
+            oplog::ParentInvocation::Invocation(id.invocation_id)
+        }
+        PublicParentInvocation::AgentWork(work) => oplog::ParentInvocation::AgentWork(
+            golem_component_host::agent::encode_agent_id(work.agent_id),
+        ),
+    }
+}
+
 /// The WIT form of a public caller. The WIT user record has no claims, so a guest never gets them,
 /// whatever the public caller holds.
 pub(super) fn public_caller_to_wit(caller: PublicCaller) -> oplog::PublicCaller {
@@ -602,6 +615,9 @@ impl TryFrom<PublicAgentInvocation> for oplog::AgentInvocation {
                         .map(|inner| inner.into_iter().map(|span| span.into()).collect())
                         .collect(),
                     caller: public_caller_to_wit(params.caller),
+                    parent_invocation: params
+                        .parent_invocation
+                        .map(public_parent_invocation_to_wit),
                 })
             }
             PublicAgentInvocation::AgentMethodInvocation(params) => {
@@ -617,6 +633,9 @@ impl TryFrom<PublicAgentInvocation> for oplog::AgentInvocation {
                         .map(|inner| inner.into_iter().map(|span| span.into()).collect())
                         .collect(),
                     caller: public_caller_to_wit(params.caller),
+                    parent_invocation: params
+                        .parent_invocation
+                        .map(public_parent_invocation_to_wit),
                 })
             }
             PublicAgentInvocation::ExternalTool(params) => {
@@ -633,6 +652,9 @@ impl TryFrom<PublicAgentInvocation> for oplog::AgentInvocation {
                         .map(|inner| inner.into_iter().map(|span| span.into()).collect())
                         .collect(),
                     caller: public_caller_to_wit(params.caller),
+                    parent_invocation: params
+                        .parent_invocation
+                        .map(public_parent_invocation_to_wit),
                 })
             }
             PublicAgentInvocation::SaveSnapshot(params) => {

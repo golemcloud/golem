@@ -19,6 +19,7 @@ use golem_api_grpc::proto::golem::worker::{InvocationStart, LogEvent};
 use golem_api_grpc::proto::golem::workerexecutor::v1::{
     CreateWorkerRequest, CreateWorkerSuccessResponse, InvocationLifecycleState,
 };
+use golem_common::base_model::ParentInvocation;
 use golem_common::model::InvocationRequestOperation;
 use golem_common::model::StoredAgentInvocationPayload;
 use golem_common::model::agent::{AgentMode, InvocationFreshnessDisposition, ParsedAgentKey};
@@ -512,6 +513,7 @@ async fn fresh_ephemeral_streaming_preparation_skips_the_existence_lookup(
             InvocationContextStack::fresh(),
             &callers::anonymous(),
             &Default::default(),
+            &ParentInvocation::AgentWork(seed.agent_id()),
             vec![],
             &AuthCtx::System,
             Some(key.clone()),
@@ -545,6 +547,7 @@ async fn fresh_ephemeral_streaming_preparation_skips_the_existence_lookup(
                     .unwrap(),
             ),
             &Default::default(),
+            &ParentInvocation::AgentWork(seed.agent_id()),
             vec![],
             &AuthCtx::System,
             Some(key.clone()),
@@ -585,6 +588,7 @@ async fn fresh_ephemeral_streaming_preparation_skips_the_existence_lookup(
                     .unwrap(),
             ),
             &Default::default(),
+            &ParentInvocation::AgentWork(seed.agent_id()),
             vec![],
             &AuthCtx::System,
             Some(key),
@@ -730,6 +734,7 @@ async fn grpc_ephemeral_streaming_preparation_validates_freshness_and_reuses_the
                     .unwrap(),
             ),
             &Default::default(),
+            &ParentInvocation::AgentWork(seed.agent_id()),
             vec![],
             &AuthCtx::System,
             Some(child_key),
@@ -2136,6 +2141,7 @@ impl Target {
     fn invocation(&self) -> CreateIntent {
         CreateIntent::Invocation {
             ancestors: Default::default(),
+            parent_invocation: None,
             owner: self.owner.clone(),
             idempotency_key: None,
             invocation: Some(Box::new(increment_invocation())),
@@ -2145,6 +2151,7 @@ impl Target {
     fn create(&self, exclusive: bool, idempotency_key: Option<IdempotencyKey>) -> CreateIntent {
         CreateIntent::Create {
             ancestors: Default::default(),
+            parent_invocation: None,
             owner: self.owner.clone(),
             exclusive,
             idempotency_key,
@@ -2249,6 +2256,7 @@ async fn rejected_fresh_initializer_does_not_reject_its_valid_follower(
                     InvocationFreshnessDisposition::MayExist,
                     CreateIntent::Invocation {
                         ancestors: Default::default(),
+                        parent_invocation: None,
                         owner: id.owner.clone(),
                         idempotency_key: None,
                         invocation: Some(Box::new(invocation)),
@@ -3166,6 +3174,7 @@ async fn prepare_session(
         input: data_value!().value().clone().try_into().unwrap(),
         allow_streams: false,
         caller: callers::anonymous(),
+        parent_invocation: None,
         scope_card: None,
     }));
     let context = InvocationContextStack::fresh();
@@ -3319,6 +3328,7 @@ async fn completion_receipt_precedes_fifo_status_fold(
         input: data_value!().value().clone().try_into().unwrap(),
         allow_streams: false,
         caller: callers::anonymous(),
+        parent_invocation: None,
         scope_card: None,
     }));
     let context = InvocationContextStack::fresh();
@@ -3506,6 +3516,7 @@ async fn pending_failure_waits_for_completion_projection_without_blocking_succes
                 input: data_value!().value().clone().try_into().unwrap(),
                 allow_streams: false,
                 caller: callers::anonymous(),
+                parent_invocation: None,
                 scope_card: None,
             })),
             invocation_context: context.to_oplog_data(),
@@ -3676,6 +3687,7 @@ async fn revert_projection_finishes_without_its_producer(
                         input: data_value!().value().clone().try_into().unwrap(),
                         allow_streams: false,
                         caller: callers::anonymous(),
+                        parent_invocation: None,
                         scope_card: None,
                     },
                 )),

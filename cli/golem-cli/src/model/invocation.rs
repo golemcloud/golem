@@ -215,6 +215,17 @@ impl StructuredOutput for InvocationTraceView {
 
 impl TextOutput for InvocationTraceView {
     fn log(&self) {
+        if let Some(stop) = &self.0.stopped_at {
+            let above = match (&stop.invocation_id, &stop.agent_id) {
+                (Some(invocation_id), _) => invocation_id.clone(),
+                (None, Some(agent_id)) => format!("agent work of {agent_id}"),
+                (None, None) => String::new(),
+            };
+            logln(format_warn(&format!(
+                "The trace stopped at {above} ({})",
+                enum_text(&stop.reason)
+            )));
+        }
         log_trace_node(&self.0.root, "");
         if !self.0.complete {
             logln("");
@@ -242,6 +253,9 @@ fn log_trace_node(node: &crate::call_tree::CallTreeNode, indent: &str) {
     }
     if node.state != crate::call_tree::CallTreeNodeState::Read {
         line.push_str(&format!(" ({})", format_warn(&enum_text(&node.state))));
+    }
+    if node.traced {
+        line.push_str(" <- traced");
     }
     logln(line);
     let indent = format!("{indent}  ");

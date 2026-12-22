@@ -2976,17 +2976,27 @@ pub mod invocation {
         /// Show the call tree below an invocation
         ///
         /// Follows the calls that the invocation made, and the calls that those made, through
-        /// the oplogs of the agents. Each agent needs `oplog : read`; an agent without it shows
-        /// as opaque. A tool that agent code calls shows as a node of the agent that hosts it.
+        /// the oplogs of the actors. Each actor needs `oplog : read`; an actor without it shows
+        /// as opaque. A function that actor code calls shows as a node of the actor that hosts
+        /// it. With `--from-root`, the trace first follows the parent of each invocation up to
+        /// the root of the tree, and shows the whole tree from there.
         #[command(after_help = crate::command_examples::INVOCATION_TRACE)]
         Trace {
             /// Invocation ID, `<agent ID>.<UUID>`.
             /// It is resolved in the current environment; select another one with
             /// `--environment`.
             invocation_id: String,
-            /// The largest number of nodes in the tree, at most 1000
+            /// The largest number of nodes in the tree, at most 1000. With `--from-root`, an
+            /// awaited function that holds a call on the path to the traced invocation does not
+            /// count
             #[arg(long, default_value_t = 100, value_parser = clap::value_parser!(u32).range(1..=1000))]
             max_nodes: u32,
+            /// Start the tree at the root above the invocation: the invocation that no other
+            /// invocation called, or the highest one that the trace can show; `stoppedAt` says
+            /// why the tree starts there. The tree is the tree of that root, plus the path to the
+            /// invocation: past the end of an invocation, it shows only the calls on the path
+            #[arg(long)]
+            from_root: bool,
         },
         /// Shows one page of the timeline of an agent's invocation: the entries of the agent's
         /// timeline that belong to the invocation, in oplog order. The page has the `cursor` of

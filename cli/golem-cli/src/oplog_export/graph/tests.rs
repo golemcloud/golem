@@ -609,6 +609,7 @@ fn started(index: u64, invocation_id: InvocationId) -> FakeEntry {
                     trace_id: golem_common::model::invocation_context::TraceId::generate(),
                     trace_states: vec![],
                     invocation_context: vec![],
+                    parent_invocation: None,
                     caller: PublicCaller {
                         original: PublicPrincipal::Anonymous(Empty {}),
                         immediate: PublicPrincipal::Anonymous(Empty {}),
