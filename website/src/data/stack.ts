@@ -26,7 +26,7 @@ export const services = [
     title: "Wake up when work is due.",
     copy: "Schedule an actor call for later. Golem remembers when to run it across server restarts, so the actor can unload while it waits.",
     link: "Schedule an actor call",
-    href: `${learn}/concepts/communication#calling-another-actor`,
+    href: `${learn}/concepts/communication#schedule-a-call`,
     icon: "M12 2a10 10 0 1 0 0 20a10 10 0 1 0 0-20M12 6v6l4 2",
   },
   {
@@ -36,7 +36,7 @@ export const services = [
     title: "Close the tab. The job keeps running.",
     copy: "Hand a long job to another actor and respond to the user right away. If the server fails, the job can resume.",
     link: "Start a background job",
-    href: `${learn}/concepts/communication#calling-another-actor`,
+    href: `${learn}/concepts/communication#run-a-background-job`,
     icon: "M8 7V4h8v3M3 7h18v13H3zM3 11l9 3 9-3M12 13v3",
   },
   {
