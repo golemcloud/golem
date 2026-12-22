@@ -14,7 +14,8 @@
  * As in Effect's own engines, an interrupt takes effect when the run suspends: when it next waits
  * for a deferred or a clock or starts an activity, or at once when it already waits. An activity
  * that runs when the interrupt arrives finishes first, and a run that completes without suspending
- * keeps its result. `interruptUnsafe` also interrupts a run that would complete.
+ * keeps its result. `interruptUnsafe` also interrupts a run that would complete. Once the body
+ * exited, its finalizers and compensations run to the end, also when an interrupt arrives then.
  *
  * A Golem 1.6 agent runs one invocation at a time, so the two agents follow one call rule: the
  * runner may await the control agent, and the control agent never awaits the runner.
@@ -49,7 +50,6 @@ import type { RpcClient } from "./host/RpcClient.js"
 import { strictTextDecoder } from "./internal/textDecoder.js"
 import { method } from "./Method.js"
 import { Principal } from "./Principal.js"
-import { SelfAgentId } from "./SelfAgentId.js"
 
 type AnyWorkflow = Workflow.Workflow<string, Workflow.AnyStructSchema, Schema.Top, Schema.Top>
 type EngineServices = RpcClient | PromiseClient
@@ -64,23 +64,9 @@ const textDecoder = strictTextDecoder()
 const toBytes = (text: string) => textEncoder.encode(text)
 const fromBytes = (bytes: Uint8Array) => textDecoder.decode(bytes)
 
-/**
- * Promise payloads that are not encoded exits. `InterruptSignal` is also the value of the
- * {@link InterruptUnsafe} deferred, and the error of a `reportResult` that refuses the result.
- */
+/** Promise payloads that are not encoded exits. */
 const InterruptSignal = "interrupt"
 const DrainSignal = "drain"
-
-/** The deferred that records `interruptUnsafe`. Effect's cluster engine records interrupts alike. */
-const InterruptUnsafe = "GolemWorkflow/InterruptUnsafe"
-
-/**
- * The deferred, on the parent's control agent, that records the completion of a child. Its value is
- * the number of explicit resumes that the child sent to the parent before. A child that completes
- * wakes its parent with the same `resume` method, and the number tells which call is that wake.
- */
-const childCompletion = ({ componentId: { uuid }, agentId }: ApiHost.AgentId) =>
-  `GolemWorkflow/ChildCompletion/${uuid.highBits}/${uuid.lowBits}/${agentId}`
 
 const encodePromiseId = (id: ApiHost.PromiseId): string =>
   JSON.stringify({
@@ -155,6 +141,18 @@ const agentName = (name: string) =>
 const Parent = Schema.Struct({ workflow: Schema.String, executionId: Schema.String })
 type Parent = typeof Parent.Type
 
+/**
+ * Why `resume` runs an execution again: `explicit` for a caller's resume or an interrupt, and
+ * `automatic` for a child that completed. As in Effect's engines, an automatic wake does not
+ * resume an execution that `Workflow.SuspendOnFailure` suspended.
+ */
+const WakeMode = Schema.Literals(["explicit", "automatic"])
+type WakeMode = typeof WakeMode.Type
+
+/** `unsafe` is an `interruptUnsafe`, which also interrupts a run that would complete. */
+const InterruptKind = Schema.Literals(["safe", "unsafe"])
+type InterruptKind = typeof InterruptKind.Type
+
 const makeSpecs = (tag: string) => ({
   runner: defineAgent({
     name: `${agentName(tag)}Workflow`,
@@ -166,7 +164,7 @@ const makeSpecs = (tag: string) => ({
         input: { payload: Schema.String, parent: Schema.NullOr(Parent) },
         success: Schema.String,
       }),
-      resume: method({ input: {}, success: Schema.Void }),
+      resume: method({ input: { mode: WakeMode }, success: Schema.Void }),
     },
   }),
   control: defineAgent({
@@ -176,8 +174,9 @@ const makeSpecs = (tag: string) => ({
     id: { executionId: Schema.String },
     methods: {
       // Only the execution's runner may call `awaitDeferred`, `deferredExit` and `reportResult`.
+      // With `cleanup`, the wait ignores a pending interrupt.
       awaitDeferred: method({
-        input: { name: Schema.String, promiseId: Schema.String },
+        input: { name: Schema.String, promiseId: Schema.String, cleanup: Schema.Boolean },
         success: Schema.NullOr(Schema.String),
         error: Schema.String,
       }),
@@ -190,14 +189,13 @@ const makeSpecs = (tag: string) => ({
         input: { name: Schema.String, exit: Schema.String },
         success: Schema.Void,
       }),
-      // Marks the execution started, and returns whether an interrupt is pending.
-      begin: method({ input: {}, success: Schema.Boolean }),
-      interrupt: method({ input: {}, success: Schema.Void }),
-      // Fails with `InterruptSignal` when `interruptUnsafe` refuses the result. The refusal is an
-      // error so that the method keeps the signature that existing control agents have.
+      // Marks the execution started, and returns the pending interrupt, if any.
+      begin: method({ input: {}, success: Schema.NullOr(InterruptKind) }),
+      interrupt: method({ input: { unsafe: Schema.Boolean }, success: Schema.Void }),
+      // Returns whether the control agent accepts the result. An unsafe interrupt refuses a success.
       reportResult: method({
         input: { result: Schema.String },
-        success: Schema.Void,
+        success: Schema.Boolean,
         error: Schema.String,
       }),
       poll: method({ input: {}, success: Schema.NullOr(Schema.String) }),
@@ -227,11 +225,11 @@ const controlOf = (tag: string, executionId: string) =>
 const executionKey = (tag: string, executionId: string) =>
   `${specsOf(tag).runner.name}/${executionId}`
 
-/**
- * The number of explicit resumes that this agent sent, by target execution. Golem runs each agent
- * in its own instance, so the module holds the state of one agent.
- */
-const resumesSent = new Map<string, number>()
+/** Runs `resume` on the runner of an execution, after the runner's current invocation. */
+const triggerResume = (tag: string, executionId: string, mode: WakeMode) =>
+  Effect.scoped(
+    Effect.flatMap(runnerOf(tag, executionId), (target) => target.resume.trigger({ mode })),
+  )
 
 interface RunnerState {
   readonly executionId: string
@@ -249,13 +247,16 @@ interface RunnerState {
    */
   scope: Scope.Closeable
   payload: string | undefined
-  /** The parent workflows, which resume when this execution completes. */
+  /** The parent workflows to resume when this execution completes. A resumed parent leaves the map. */
   readonly parents: Map<string, Parent>
-  /** The number of `resume` calls that this runner received, by {@link childCompletion} name. */
-  readonly resumesReceived: Map<string, number>
   result: string | undefined
   /** Set when the run learns of an interrupt, which takes effect when the run suspends. */
   interruptRequested: boolean
+  /**
+   * Set when the body of the current run exits. An interrupt that arrives later must not stop the
+   * finalizers and compensations, because they do not run again.
+   */
+  cleaningUp: boolean
 }
 
 interface ControlState {
@@ -269,7 +270,7 @@ interface ControlState {
   readonly waiters: Map<string, Set<string>>
   /** Whether the execution was started. An interrupt before `execute` does nothing. */
   started: boolean
-  interrupted: boolean
+  interrupt: InterruptKind | undefined
   result: string | undefined
 }
 
@@ -341,28 +342,21 @@ const makeEngine = (
         ),
 
       interrupt: (workflow, executionId) =>
-        run(Effect.flatMap(controlOf(workflow._tag, executionId), (c) => c.interrupt({}))),
+        run(
+          Effect.flatMap(controlOf(workflow._tag, executionId), (c) =>
+            c.interrupt({ unsafe: false }),
+          ),
+        ),
 
       interruptUnsafe: (workflow, executionId) =>
         run(
-          Effect.flatMap(controlOf(workflow._tag, executionId), (control) =>
-            Effect.andThen(
-              control.deferredDone({ name: InterruptUnsafe, exit: InterruptSignal }),
-              control.interrupt({}),
-            ),
+          Effect.flatMap(controlOf(workflow._tag, executionId), (c) =>
+            c.interrupt({ unsafe: true }),
           ),
         ),
 
       resume: (workflow, executionId) =>
-        run(
-          Effect.gen(function* () {
-            const target = yield* runnerOf(workflow._tag, executionId)
-            yield* target.resume.trigger({})
-            // Only a resume that Golem took counts, because the target counts what it receives.
-            const key = executionKey(workflow._tag, executionId)
-            resumesSent.set(key, (resumesSent.get(key) ?? 0) + 1)
-          }),
-        ).pipe(Effect.uninterruptible),
+        run(Effect.asVoid(triggerResume(workflow._tag, executionId, "explicit"))),
 
       activityExecute: (activity, attempt) =>
         Effect.gen(function* () {
@@ -371,17 +365,17 @@ const makeEngine = (
           const cached = runner.activities.get(key)
           if (cached) return cached
           const instance = yield* WorkflowEngine.WorkflowInstance
-          // As in Effect's engines, no new activity starts while an interrupt is pending: the body
-          // runs only to rebuild its compensations, which themselves run with `interrupted` set.
-          // The interrupt may have arrived during this run, so ask the control agent.
-          if (!instance.interrupted) {
+          // As in Effect's engines, the body starts no new activity while an interrupt is pending: it
+          // runs only to rebuild its compensations. The interrupt may have arrived during this run,
+          // so ask the control agent.
+          if (!runner.cleaningUp) {
             if (!runner.interruptRequested) {
               const interrupted = yield* run(
                 Effect.flatMap(controlOf(instance.workflow._tag, instance.executionId), (control) =>
                   control.begin({}),
                 ),
               )
-              if (interrupted) runner.interruptRequested = true
+              if (interrupted !== null) runner.interruptRequested = true
             }
             if (runner.interruptRequested) return new Workflow.Suspended({})
           }
@@ -410,14 +404,24 @@ const makeEngine = (
             Effect.gen(function* () {
               const control = yield* controlOf(instance.workflow._tag, instance.executionId)
               if (!awaited) return yield* control.deferredExit({ name: deferred.name })
-              const id = yield* Promises.create
-              const key = encodePromiseId(id)
-              const done = yield* control.awaitDeferred({ name: deferred.name, promiseId: key })
-              if (done !== null) return done
-              runner.outstanding.set(key, id)
-              const payload = fromBytes(yield* Promises.await(id))
-              runner.outstanding.delete(key)
-              return payload
+              const wait = Effect.gen(function* () {
+                const id = yield* Promises.create
+                const key = encodePromiseId(id)
+                const done = yield* control.awaitDeferred({
+                  name: deferred.name,
+                  promiseId: key,
+                  cleanup: runner.cleaningUp,
+                })
+                if (done !== null) return done
+                runner.outstanding.set(key, id)
+                const payload = fromBytes(yield* Promises.await(id))
+                runner.outstanding.delete(key)
+                return payload
+              })
+              const payload = yield* wait
+              // The interrupt arrived during a wait of the cleanup, so wait again. The control
+              // agent signals an interrupt only once.
+              return payload === InterruptSignal && runner.cleaningUp ? yield* wait : payload
             }),
           )
           if (exit === null) return Option.none()
@@ -585,6 +589,9 @@ export const queueWorker = <
   })
 }
 
+const isComplete = (result: string | undefined) =>
+  result !== undefined && JSON.parse(result)._tag === "Complete"
+
 /** Completes every promise that the run left without a waiter, so no host wait stays open. */
 const drain = (runner: RunnerState) =>
   Effect.forEach(
@@ -592,6 +599,28 @@ const drain = (runner: RunnerState) =>
     (id) => Effect.ignore(Promises.complete(id, toBytes(DrainSignal))),
     { discard: true },
   ).pipe(Effect.ensuring(Effect.sync(() => runner.outstanding.clear())))
+
+/**
+ * Resumes the parents of a completed execution. A parent that waited for this execution suspended
+ * when it saw it suspended. Golem runs the parent's `resume` after the parent's current
+ * invocation, so the wake also works while the parent still records its suspension.
+ *
+ * A wake that fails does not affect the other parents or the result. Its parent stays in the map,
+ * and the next `run` or `resume` of this execution tries it again. The log names the parent, because
+ * it can stay suspended until then.
+ */
+const wakeParents = (runner: RunnerState) =>
+  Effect.forEach(
+    Array.from(runner.parents),
+    ([key, { workflow, executionId }]) =>
+      triggerResume(workflow, executionId, "automatic").pipe(
+        Effect.andThen(Effect.sync(() => runner.parents.delete(key))),
+        Effect.catch((error) =>
+          Effect.logWarning(`GolemWorkflow: could not resume the parent ${key}`, error),
+        ),
+      ),
+    { discard: true },
+  )
 
 const runOnce = (
   workflow: AnyWorkflow,
@@ -605,7 +634,8 @@ const runOnce = (
       const instance = WorkflowEngine.WorkflowInstance.initial(workflow, runner.executionId, {
         scope: Scope.forkUnsafe(runner.scope),
       })
-      if (yield* Effect.orDie(control.begin({}))) runner.interruptRequested = true
+      if ((yield* Effect.orDie(control.begin({}))) !== null) runner.interruptRequested = true
+      runner.cleaningUp = false
 
       const payload = yield* decodeWith(codecsOf(workflow).payload, runner.payload!)
       const result = yield* execute(payload, runner.executionId).pipe(
@@ -615,12 +645,13 @@ const runOnce = (
         // unless `interruptUnsafe` sent the interrupt.
         Effect.onExit((exit) =>
           Effect.gen(function* () {
+            runner.cleaningUp = true
             const suspends =
               instance.suspended ||
               (Exit.isFailure(exit) && Context.get(workflow.annotations, Workflow.SuspendOnFailure))
             const interrupts = suspends
               ? runner.interruptRequested
-              : (yield* Effect.orDie(control.deferredExit({ name: InterruptUnsafe }))) !== null
+              : (yield* Effect.orDie(control.begin({}))) === "unsafe"
             if (!interrupts) return
             instance.interrupted = true
             instance.suspended = false
@@ -642,13 +673,7 @@ const runOnce = (
       yield* drain(runner)
 
       const encoded = yield* encodeWith(codecsOf(workflow).result, result)
-      const refused = yield* control.reportResult({ result: encoded }).pipe(
-        Effect.as(false),
-        Effect.catch((error) =>
-          error === InterruptSignal ? Effect.succeed(true) : Effect.die(error),
-        ),
-      )
-      if (refused) {
+      if (!(yield* Effect.orDie(control.reportResult({ result: encoded })))) {
         // As in Effect's in-memory engine, the body runs again to rebuild its compensations, and
         // the interrupt completes that run.
         runner.interruptRequested = true
@@ -656,25 +681,7 @@ const runOnce = (
         return yield* runOnce(workflow, execute, runner)
       }
       runner.result = encoded
-      // A parent that waited for this execution suspended when it saw it suspended. Golem runs
-      // the parent's `resume` after the parent's current invocation, so the wake also works while
-      // the parent still records its suspension.
-      if (result._tag === "Complete")
-        yield* Effect.forEach(
-          runner.parents.values(),
-          (parent) =>
-            Effect.gen(function* () {
-              const sent = resumesSent.get(executionKey(parent.workflow, parent.executionId)) ?? 0
-              const parentControl = yield* controlOf(parent.workflow, parent.executionId)
-              yield* parentControl.deferredDone({
-                name: childCompletion(yield* SelfAgentId),
-                exit: String(sent),
-              })
-              const target = yield* runnerOf(parent.workflow, parent.executionId)
-              yield* target.resume.trigger({})
-            }).pipe(Effect.orDie),
-          { discard: true },
-        )
+      if (result._tag === "Complete") yield* wakeParents(runner)
       return encoded
     }),
   )
@@ -735,47 +742,31 @@ export const implement = <
         scope: Scope.makeUnsafe(),
         payload: undefined,
         parents: new Map(),
-        resumesReceived: new Map(),
         result: undefined,
         interruptRequested: false,
+        cleaningUp: false,
       }),
-    methods: (state) => {
-      // Whether resume number `index` from a caller is the wake of a child that completed.
-      const isChildCompletion = (name: string, index: number) =>
+    methods: (state) => ({
+      run: ({ payload, parent }) =>
         Effect.gen(function* () {
-          const control = yield* controlOf(workflow._tag, state.executionId)
-          return (yield* control.deferredExit({ name })) === String(index)
-        }).pipe(Effect.scoped, Effect.orDie)
-      return {
-        run: ({ payload, parent }) =>
-          Effect.suspend(() => {
-            if (parent !== null)
-              state.parents.set(executionKey(parent.workflow, parent.executionId), parent)
-            if (state.result !== undefined) return Effect.succeed(state.result)
-            state.payload ??= payload
-            return runOnce(self, run, state)
-          }),
-        // A child that completes, an interrupt and an explicit resume all call this method.
-        resume: () =>
-          Effect.gen(function* () {
-            const caller = yield* Principal
-            const name = caller.tag === "agent" ? childCompletion(caller.val.agentId) : undefined
-            const index = name === undefined ? 0 : (state.resumesReceived.get(name) ?? 0)
-            // A call that has no effect counts too, because the sender counted it.
-            if (name !== undefined) state.resumesReceived.set(name, index + 1)
-            if (state.payload === undefined || state.result === undefined) return
-            const result = JSON.parse(state.result) as { _tag: string; failed?: boolean }
-            if (result._tag === "Complete") return
-            // As in Effect's engines, a child that completes does not run an execution again that
-            // `Workflow.SuspendOnFailure` suspended.
-            if (result.failed === true && name !== undefined) {
-              if (yield* isChildCompletion(name, index)) return
-            }
-            state.result = undefined
-            yield* runOnce(self, run, state)
-          }),
-      }
-    },
+          const completed = isComplete(state.result)
+          // The caller of a completed execution gets the result, so it needs no wake.
+          if (parent !== null && !completed)
+            state.parents.set(executionKey(parent.workflow, parent.executionId), parent)
+          if (completed) yield* wakeParents(state)
+          if (state.result !== undefined) return state.result
+          state.payload ??= payload
+          return yield* runOnce(self, run, state)
+        }),
+      resume: ({ mode }) =>
+        Effect.gen(function* () {
+          if (state.result === undefined) return
+          if (isComplete(state.result)) return yield* wakeParents(state)
+          if (mode === "automatic" && JSON.parse(state.result).failed === true) return
+          state.result = undefined
+          yield* runOnce(self, run, state)
+        }),
+    }),
   })
 
   const complete = (waiters: Iterable<string>, payload: string) =>
@@ -801,7 +792,7 @@ export const implement = <
           deferreds: new Map(),
           waiters: new Map(),
           started: false,
-          interrupted: false,
+          interrupt: undefined,
           result: undefined,
         }
         return { owner, state }
@@ -821,31 +812,27 @@ export const implement = <
       // As in Effect's engines, an interrupt of an execution that was never started, or that
       // completed, does nothing. Golem runs `resume` after the runner's current invocation, so a
       // run that suspends without learning of the interrupt runs again and records it.
-      const interrupt = () =>
+      const interrupt = (unsafe: boolean) =>
         Effect.suspend(() => {
-          if (!state.started || state.interrupted) return Effect.void
-          if (state.result !== undefined && JSON.parse(state.result)._tag === "Complete")
-            return Effect.void
-          state.interrupted = true
+          if (!state.started || isComplete(state.result)) return Effect.void
+          const pending = state.interrupt !== undefined
+          if (unsafe || !pending) state.interrupt = unsafe ? "unsafe" : "safe"
+          if (pending) return Effect.void
           const waiters = Array.from(state.waiters.values(), (set) => Array.from(set)).flat()
           state.waiters.clear()
           return complete(waiters, InterruptSignal).pipe(
             Effect.andThen(
-              Effect.scoped(
-                Effect.flatMap(runnerOf(workflow._tag, state.executionId), (r) =>
-                  r.resume.trigger({}),
-                ),
-              ).pipe(Effect.orDie),
+              Effect.orDie(triggerResume(workflow._tag, state.executionId, "explicit")),
             ),
           )
         })
       return {
-        awaitDeferred: ({ name, promiseId }) =>
+        awaitDeferred: ({ name, promiseId, cleanup }) =>
           fromRunner("awaitDeferred", () =>
             Effect.sync(() => {
               const exit = state.deferreds.get(name)
               if (exit !== undefined) return exit
-              if (state.interrupted) return InterruptSignal
+              if (state.interrupt !== undefined && !cleanup) return InterruptSignal
               const waiters = state.waiters.get(name) ?? new Set<string>()
               waiters.add(promiseId)
               state.waiters.set(name, waiters)
@@ -857,8 +844,6 @@ export const implement = <
         deferredDone: ({ name, exit }) =>
           Effect.suspend(() => {
             if (state.deferreds.has(name)) return Effect.void
-            // An interrupt of an execution that was never started does nothing.
-            if (name === InterruptUnsafe && !state.started) return Effect.void
             state.deferreds.set(name, exit)
             const waiters = state.waiters.get(name)
             if (waiters === undefined) return Effect.void
@@ -868,23 +853,22 @@ export const implement = <
         begin: () =>
           Effect.sync(() => {
             state.started = true
-            return state.interrupted
+            return state.interrupt ?? null
           }),
-        interrupt,
+        interrupt: ({ unsafe }) => interrupt(unsafe),
         reportResult: ({ result }) =>
           fromRunner("reportResult", () =>
-            Effect.suspend(() => {
-              // `interruptUnsafe` arrived after the body completed, while the run's finalizers ran.
-              // A failed run keeps its result, because its compensations already ran.
-              const { _tag, exit } = JSON.parse(result)
+            Effect.sync(() => {
+              // The interrupt arrived after the body completed, while the run's finalizers ran. A
+              // failed run keeps its result, because its compensations already ran.
               if (
-                _tag === "Complete" &&
-                exit._tag === "Success" &&
-                state.deferreds.has(InterruptUnsafe)
+                state.interrupt === "unsafe" &&
+                isComplete(result) &&
+                JSON.parse(result).exit._tag === "Success"
               )
-                return Effect.fail(InterruptSignal)
+                return false
               state.result = result
-              return Effect.void
+              return true
             }),
           ),
         poll: () => Effect.sync(() => state.result ?? null),

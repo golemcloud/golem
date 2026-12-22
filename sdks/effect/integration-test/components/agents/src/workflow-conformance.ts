@@ -793,6 +793,21 @@ GolemWorkflow.implement(InterruptLateWorkflow, ({ id, during }) => {
     .pipe(Effect.andThen(Effect.orDie(waitFlag(id, "release"))), Effect.asVoid)
   return Effect.gen(function* () {
     yield* Workflow.addFinalizer(() => (during === "finalizer" ? gate : Effect.void))
+    yield* Activity.make({ name: "first", execute: Effect.void }).pipe(
+      InterruptLateWorkflow.withCompensation(() =>
+        Effect.andThen(
+          DurableClock.sleep({
+            name: "settle",
+            duration: "1 second",
+            inMemoryThreshold: Duration.zero,
+          }),
+          Activity.make({
+            name: "refund",
+            execute: Effect.asVoid(flags.increment("refund")),
+          }),
+        ),
+      ),
+    )
     yield* Activity.make({
       name: "last",
       execute: flags
@@ -800,9 +815,12 @@ GolemWorkflow.implement(InterruptLateWorkflow, ({ id, during }) => {
         .pipe(Effect.andThen(during === "activity" ? gate : Effect.void)),
     }).pipe(
       InterruptLateWorkflow.withCompensation(() =>
-        flags
-          .increment("compensation")
-          .pipe(Effect.andThen(during === "compensation" ? gate : Effect.void)),
+        Activity.make({
+          name: "compensate",
+          execute: flags
+            .increment("compensation")
+            .pipe(Effect.andThen(during === "compensation" ? gate : Effect.void)),
+        }),
       ),
     )
     if (during === "compensation") return yield* Effect.fail("rejected")
@@ -1087,7 +1105,7 @@ const ForgedControl = defineAgent({
   methods: {
     reportResult: method({
       input: { result: Schema.String },
-      success: Schema.Void,
+      success: Schema.Boolean,
       error: Schema.String,
     }),
     poll: method({ input: {}, success: Schema.NullOr(Schema.String) }),
@@ -1875,7 +1893,8 @@ const scenarios = {
 
   // Golem: the same rule for an interrupt that arrives while the run's last activity or its
   // finalizer runs. The interrupted execution compensates once and does not repeat the activity.
-  // A failed run keeps its error when the interrupt arrives while it compensates.
+  // A failed run keeps its error when the interrupt arrives while it compensates, and the
+  // compensations that follow still run, also one that waits for a durable clock.
   "interrupt-late": (id: string) =>
     Effect.gen(function* () {
       const engine = yield* WorkflowEngine.WorkflowEngine
@@ -1895,11 +1914,12 @@ const scenarios = {
           else if (kind === "interrupt") yield* expectComplete(result, "done")
           else yield* expectInterrupted(result)
           yield* expectEqual(yield* flags.get("activity"), "1", `${scope}: activity runs`)
-          yield* expectEqual(
-            yield* flags.get("compensation"),
-            during !== "compensation" && kind === "interrupt" ? null : "1",
-            `${scope}: compensation runs`,
-          )
+          for (const compensation of ["compensation", "refund"])
+            yield* expectEqual(
+              yield* flags.get(compensation),
+              during !== "compensation" && kind === "interrupt" ? null : "1",
+              `${scope}: ${compensation} runs`,
+            )
         }
     }),
 
