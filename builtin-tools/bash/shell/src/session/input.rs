@@ -30,7 +30,8 @@ struct EndOfInput {
     of_line: bool,
 }
 
-/// What [`SessionInput::read_line`] gives once after a cancel at the prompt.
+/// What [`SessionInput::read_line`] gives once after a cancel that came while the line reader
+/// held part of a command.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Cancelled;
 
@@ -40,7 +41,11 @@ struct Shared {
     ends_of_input: VecDeque<EndOfInput>,
     /// Whether a line runs (see [`SessionInput::line_started`]).
     line_runs: bool,
-    /// Whether a cancel came while no line ran, and the line reader has not seen it yet.
+    /// Whether the line reader has read part of a command since the `$` prompt (see
+    /// [`SessionInput::new_command`]).
+    command_begun: bool,
+    /// Whether a cancel came while the line reader held part of a command, and the line reader
+    /// has not seen it yet.
     cancelled: bool,
     ended: bool,
     hung_up: bool,
@@ -215,17 +220,23 @@ impl SessionInput {
 
     /// Acts on a control item of the caller at once: after the bytes sent before it, and before
     /// the bytes sent after it, as a terminal acts on Ctrl+C and Ctrl+D in the order they are
-    /// typed. `cancel` drops everything sent and not read yet, ends of input included, as a
-    /// terminal flushes its input on Ctrl+C. It sends INT to the command that runs and everything
-    /// it started: without an INT trap the command ends with status 130, and the session reads
-    /// its next command; with one, the trap runs and the command goes on. At the prompt `cancel`
-    /// sends no signal: the line reader drops the unfinished command, and `$?` becomes 130, as in
-    /// bash without an INT trap. `end-of-input` ends the input of the command that runs once;
-    /// at the prompt it ends the session (see [`super::Session::interact`]). `hang-up` has no
-    /// effect yet.
+    /// typed. While a line runs, `cancel` drops everything sent and not read yet, ends of input
+    /// included, as a terminal flushes its input on Ctrl+C. It sends INT to the command that runs
+    /// and everything it started: without an INT trap the command ends with status 130, and the
+    /// session reads its next command; with one, the trap runs and the command goes on. Once the
+    /// line reader holds part of a command (at the `>` prompt, or part of a long line), `cancel`
+    /// also drops what was sent, and sends no signal: the line reader drops the unfinished
+    /// command, and `$?` becomes 130, as in bash without an INT trap. At the `$` prompt, before
+    /// the line reader has read any of the next command, `cancel` changes nothing: the input
+    /// sent before it runs, and `$?` stays. `end-of-input` ends the input of the command that
+    /// runs once; at the prompt it ends the session (see [`super::Session::interact`]).
+    /// `hang-up` has no effect yet.
     pub fn control(&self, item: ControlItem) {
         match item {
             ControlItem::Cancel => {
+                if !self.with(|shared| shared.line_runs || shared.command_begun) {
+                    return;
+                }
                 self.discard();
                 #[cfg(target_arch = "wasm32")]
                 if let Some(table) = self.with(|shared| shared.processes.clone()) {
@@ -262,7 +273,7 @@ impl SessionInput {
 
     /// Drops everything sent and not read yet, ends of input included, as a terminal flushes its
     /// input on Ctrl+C. What is sent later is kept. While no line runs, the line reader also drops
-    /// the command it has read so far (see [`SessionInput::read_line`]).
+    /// the part of a command it has read (see [`SessionInput::read_line`]).
     fn discard(&self) {
         let waiting = self.with(|shared| {
             shared.buffer.clear();
@@ -274,9 +285,22 @@ impl SessionInput {
         Self::wake(waiting);
     }
 
+    /// Marks that the `$` prompt asks for a new command: until the line reader reads part of it,
+    /// a cancel changes nothing.
+    pub(crate) fn new_command(&self) {
+        self.with(|shared| shared.command_begun = false);
+    }
+
     /// Marks that a line starts to run: an end of input from now on belongs to the line.
     pub(crate) fn line_started(&self) {
         self.with(|shared| shared.line_runs = true);
+    }
+
+    /// Marks that a line runs, as [`super::Session::interact`] does while it runs one: for the
+    /// tests of a caller that feeds the input.
+    #[cfg(feature = "test-support")]
+    pub fn start_line(&self) {
+        self.line_started();
     }
 
     /// Marks that the line ended, and drops the ends of input of the line that no command read.
@@ -330,11 +354,13 @@ impl SessionInput {
     /// part of a line it holds; or what is left before an end of input or the end of the input.
     /// `None` at an end of input on an empty line, and at the end of the input. The line reader
     /// takes no byte past the newline, so the command that the line runs reads what follows it.
-    /// [`Cancelled`] once after a cancel that came while no line ran.
+    /// Bytes it returns begin a command (see [`SessionInput::new_command`]). [`Cancelled`] once
+    /// after a cancel that came while it held part of a command, which it then holds no more.
     pub(crate) async fn read_line(&self) -> Result<Option<Vec<u8>>, Cancelled> {
         std::future::poll_fn(|cx| {
             let (poll, waiting) = self.with(|shared| {
                 if std::mem::take(&mut shared.cancelled) {
+                    shared.command_begun = false;
                     return (Poll::Ready(Err(Cancelled)), Vec::new());
                 }
                 let readable = shared.readable();
@@ -349,6 +375,7 @@ impl SessionInput {
                         let line: Vec<u8> = shared.take(readable).collect();
                         shared.take_end_of_input();
                         let line = (!line.is_empty()).then_some(line);
+                        shared.command_begun |= line.is_some();
                         return (Poll::Ready(Ok(line)), std::mem::take(&mut shared.waiting));
                     }
                     None if shared.ended || shared.buffer.len() >= CAPACITY => shared.buffer.len(),
@@ -361,6 +388,7 @@ impl SessionInput {
                     return (Poll::Ready(Ok(None)), Vec::new());
                 }
                 let line = shared.take(end).collect();
+                shared.command_begun = true;
                 (
                     Poll::Ready(Ok(Some(line))),
                     std::mem::take(&mut shared.waiting),

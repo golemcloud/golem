@@ -253,6 +253,8 @@ fn a_cancel_drops_the_stdin_that_waits_for_room_and_keeps_what_follows() {
     use futures::FutureExt as _;
     use std::io::Read as _;
     let (stdin, input, mut pumped) = stdin_that_waits_for_room(b"typed ahead\n");
+    // The cancel comes while a line runs that reads none of the stdin.
+    input.start_line();
     input.control(bash_shell::session::ControlItem::Cancel);
     stdin.unbounded_send(Ok(b"after\n".to_vec())).unwrap();
     let mut cx = std::task::Context::from_waker(std::task::Waker::noop());

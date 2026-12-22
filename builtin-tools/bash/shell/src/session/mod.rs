@@ -1012,8 +1012,8 @@ enum Work<'a> {
     /// A session's line that validation refused: its diagnostic goes to the shell's descriptor
     /// 2, which `exec 2>&1` may have moved, as in bash, and `$?` becomes `status`.
     Refused { diagnostic: &'a str, status: u8 },
-    /// A cancel at a session's prompt: a newline goes to the shell's descriptor 2, as bash starts
-    /// a new line after `^C`, and `$?` becomes 130.
+    /// A cancel that dropped the unfinished command of a session's line reader: a newline goes
+    /// to the shell's descriptor 2, as bash starts a new line after `^C`, and `$?` becomes 130.
     Cancelled,
 }
 

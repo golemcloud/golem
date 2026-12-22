@@ -72,6 +72,7 @@ impl Session {
         input.interrupt_in(self.shell.processes().clone());
         let _ = self.shell.start_interactive_session();
         'commands: loop {
+            input.new_command();
             if let Some(status) = self.write_prompt(false, identity, output).await {
                 return status;
             }
@@ -395,11 +396,11 @@ impl HereDocumentBody {
 }
 
 /// The next line of the session's input, with its newline, read in parts when it is longer than
-/// the input holds; `None` at the end of the input, and [`Cancelled`] at a cancel at the prompt,
-/// which drops what was read of the line. A line longer than [`MAX_COMMAND_BYTES`] is read and
-/// dropped, and the flag says so. In its place comes what a here-document's reader needs of it:
-/// a NUL, which no delimiter holds, then a backslash if the line ends in an odd run of them, then
-/// its newline.
+/// the input holds; `None` at the end of the input, and [`Cancelled`] at a cancel that comes once
+/// part of a command is read, which drops what was read of the line. A line longer than
+/// [`MAX_COMMAND_BYTES`] is read and dropped, and the flag says so. In its place comes what a
+/// here-document's reader needs of it: a NUL, which no delimiter holds, then a backslash if the
+/// line ends in an odd run of them, then its newline.
 async fn read_whole_line(input: &SessionInput) -> Result<Option<(Vec<u8>, bool)>, Cancelled> {
     let Some(mut line) = input.read_line().await? else {
         return Ok(None);

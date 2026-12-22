@@ -214,13 +214,15 @@ of that data waits, a command that does not read `stdin` keeps the failure unsee
 ends.
 
 Control items (see [Contract](#contract)) act on the whole session, each after the `stdin` bytes
-that the caller sent before it. A `cancel` drops the input queued before it and keeps the input
-after it, as a terminal flushes its input on Ctrl+C. It sends INT to the command that runs, and
-only to it. Unless a `trap` catches or ignores INT, the command stops, the shell keeps its state,
-and the prompt returns. A `cancel` runs no RETURN trap of the functions that it stops. At the
-prompt a `cancel` sends no signal, drops the input queued before it and the unfinished command,
-sets `$?` to 130, and shows a new prompt, as bash does without an INT trap. An INT trap does not
-run at the prompt.
+that the caller sent before it. While a line runs, a `cancel` drops the input queued before it
+and keeps the input after it, as a terminal flushes its input on Ctrl+C. It sends INT to the
+command that runs, and only to it. Unless a `trap` catches or ignores INT, the command stops, the
+shell keeps its state, and the prompt returns. A `cancel` runs no RETURN trap of the functions that
+it stops. At the `>` prompt, or once the shell has read part of a long line, a `cancel` sends no
+signal, drops the input queued before it and the unfinished command, sets `$?` to 130, and shows a
+new prompt, as bash does without an INT trap. At the `$` prompt, before the shell has read any of
+the next command, a `cancel` changes nothing: the input queued before it runs, and `$?` stays. An
+INT trap does not run at a prompt.
 `end-of-input` ends the input of the command that runs, once; the next command reads `stdin` as
 before. An `end-of-input` that no command of the line reads is dropped when the line ends. At
 the prompt `end-of-input` ends the shell as the end of `stdin` does.

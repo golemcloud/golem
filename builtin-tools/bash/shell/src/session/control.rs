@@ -163,16 +163,14 @@ mod tests {
         );
     }
 
-    /// Ctrl+C at the prompt drops the input queued before it: the line typed ahead never runs,
-    /// and the Ctrl+D behind that line does not end the shell. As in bash, a new prompt starts on
-    /// a new line, `$?` is 130, and what comes after the cancel runs.
+    /// Ctrl+C at the `$` prompt, before the shell has read any of the next command, changes
+    /// nothing: the caller clears the line it edits, and the shell ignores the cancel. `$?` stays,
+    /// and no new line starts.
     #[test]
-    fn a_cancel_at_the_prompt_drops_the_queued_input_and_starts_a_new_prompt() {
+    fn a_cancel_at_an_idle_prompt_changes_nothing() {
         let run = session(vec![
             Input("false\n"),
             Wait,
-            Input("echo typed ahead\n"),
-            Control(ControlItem::EndOfInput),
             Control(ControlItem::Cancel),
             Wait,
             Input("echo $?\n"),
@@ -180,15 +178,33 @@ mod tests {
         ]);
         assert_eq!(
             (run.code, run.stdout.as_str(), run.stderr.as_str()),
-            (0, "$ $ $ 130\n$ ", "\nexit\n")
+            (0, "$ $ 1\n$ ", "exit\n")
         );
     }
 
-    /// Ctrl+C drops only the input sent before it, also when the input after it comes in the
-    /// same turn, before the shell reads anything.
+    /// Ctrl+C at the `$` prompt keeps the input sent before it, also when that input comes in the
+    /// same turn, before the shell reads it: the command runs, and `$?` stays.
+    #[test]
+    fn a_cancel_at_an_idle_prompt_keeps_the_input_sent_before_it() {
+        let run = session(vec![
+            Wait,
+            Input("echo sent-before\n"),
+            Control(ControlItem::Cancel),
+            Input("echo sent-after $?\n"),
+            Input("exit\n"),
+        ]);
+        assert_eq!(
+            (run.code, run.stdout.as_str(), run.stderr.as_str()),
+            (0, "$ sent-before\n$ sent-after 0\n$ ", "exit\n")
+        );
+    }
+
+    /// Ctrl+C while a line runs drops only the input sent before it, also when the input after
+    /// it comes in the same turn, before the shell reads anything.
     #[test]
     fn a_cancel_keeps_the_input_sent_after_it() {
         let run = session(vec![
+            Input("sleep 30\n"),
             Wait,
             Input("echo discard-me\n"),
             Control(ControlItem::Cancel),
@@ -201,13 +217,14 @@ mod tests {
         );
     }
 
-    /// Ctrl+C at the continuation prompt drops the unfinished command, as in bash: the lines
-    /// after it run on their own, once.
+    /// Ctrl+C at the continuation prompt drops the unfinished command and the input queued
+    /// before it, a Ctrl+D included, as in bash: the lines after it run on their own, once.
     #[test]
     fn a_cancel_at_the_continuation_prompt_drops_the_unfinished_command() {
         let run = session(vec![
             Input("for i in 1 2; do\n"),
             Wait,
+            Control(ControlItem::EndOfInput),
             Control(ControlItem::Cancel),
             Wait,
             Input("echo next $?\n"),
