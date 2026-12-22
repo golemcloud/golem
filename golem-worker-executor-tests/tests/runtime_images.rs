@@ -1438,8 +1438,7 @@ type HeldStorageReads = (String, Vec<String>, Vec<u8>, Vec<u8>);
 /// share their table entries, as in live execution and replay: after the guest drops the handle
 /// of the first child, a read of that child through the array traps on a live agent and on the
 /// restored one alike. A restore that gave the array its own copies of the children would read
-/// the dropped child. Two lazy values that share a child that no handle holds decline the
-/// capture until the guest drops one of them.
+/// the dropped child.
 #[test]
 #[timeout("180s")]
 #[tracing::instrument]
@@ -1563,63 +1562,84 @@ async fn restores_the_storage_resources(
         );
     }
 
-    let shared = agent_key!("HeldResources", "storage-shared");
-    let shared_id = fixture
-        .executor
-        .start_agent(&fixture.component.id, shared.clone())
-        .await?;
-    for method in ["share_lazy_child", "release_shared_lazy_child"] {
-        let result = fixture
-            .executor
-            .invoke_and_await_typed::<Result<(), String>>(
-                &fixture.component,
-                &shared,
-                method,
-                data_value!(),
-            )
-            .await?;
-        assert_eq!(result, Ok(()), "{method}");
-    }
-    let started = |oplog: &[PublicOplogEntryWithIndex], method: &str| {
-        oplog
-            .iter()
-            .find_map(|entry| match &entry.entry {
-                PublicOplogEntry::AgentInvocationStarted(params) => match &params.invocation {
-                    PublicAgentInvocation::AgentMethodInvocation(invocation)
-                        if invocation.method_name == method =>
-                    {
-                        Some(entry.oplog_index)
-                    }
-                    _ => None,
-                },
-                _ => None,
-            })
-            .unwrap_or_else(|| panic!("the oplog has the {method} invocation"))
-    };
-    let oplog = fixture
-        .executor
-        .wait_for_oplog(
-            &shared_id,
-            SNAPSHOT_TIMEOUT,
-            "the runtime image after the agent drops one of the sharing values",
-            |oplog| {
-                image_records(oplog)
-                    .last()
-                    .is_some_and(|(image, _)| *image > started(oplog, "release_shared_lazy_child"))
-            },
+    Ok(())
+}
+
+/// Two lazy values that share a child that no handle holds decline the capture, because a restore
+/// cannot give both of them one entry. Once the guest drops one of them, the next capture gives an
+/// image.
+#[test]
+#[timeout("120s")]
+#[tracing::instrument]
+async fn two_lazy_values_that_share_an_unheld_child_decline_the_capture_until_one_is_dropped(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    with_snapshot_store(|store| async move {
+        let fixture = HeldResourcesFixture::start(
+            deps,
+            last_unique_id,
+            host_api_tests,
+            &store,
+            "storage-shared",
         )
         .await?;
-    let (shared_at, released_at) = (
-        started(&oplog, "share_lazy_child"),
-        started(&oplog, "release_shared_lazy_child"),
-    );
-    assert!(
-        image_records(&oplog)
-            .iter()
-            .all(|(image, _)| *image < shared_at || *image > released_at),
-        "the interval that ends while two lazy values share a child that no handle holds \
-         declines: {:?}",
-        image_records(&oplog)
-    );
-    Ok(())
+        for method in ["share_lazy_child", "release_shared_lazy_child"] {
+            let result = fixture
+                .executor
+                .invoke_and_await_typed::<Result<(), String>>(
+                    &fixture.component,
+                    &fixture.agent_id,
+                    method,
+                    data_value!(),
+                )
+                .await?;
+            assert_eq!(result, Ok(()), "{method}");
+        }
+        let started = |oplog: &[PublicOplogEntryWithIndex], method: &str| {
+            oplog
+                .iter()
+                .find_map(|entry| match &entry.entry {
+                    PublicOplogEntry::AgentInvocationStarted(params) => match &params.invocation {
+                        PublicAgentInvocation::AgentMethodInvocation(invocation)
+                            if invocation.method_name == method =>
+                        {
+                            Some(entry.oplog_index)
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("the oplog has the {method} invocation"))
+        };
+        let oplog = fixture
+            .executor
+            .wait_for_oplog(
+                &fixture.worker_id,
+                SNAPSHOT_TIMEOUT,
+                "the runtime image after the agent drops one of the sharing values",
+                |oplog| {
+                    image_records(oplog).last().is_some_and(|(image, _)| {
+                        *image > started(oplog, "release_shared_lazy_child")
+                    })
+                },
+            )
+            .await?;
+        let (shared_at, released_at) = (
+            started(&oplog, "share_lazy_child"),
+            started(&oplog, "release_shared_lazy_child"),
+        );
+        assert!(
+            image_records(&oplog)
+                .iter()
+                .all(|(image, _)| *image < shared_at || *image > released_at),
+            "the interval that ends while two lazy values share a child that no handle holds \
+             declines: {:?}",
+            image_records(&oplog)
+        );
+        Ok(())
+    })
+    .await
 }
