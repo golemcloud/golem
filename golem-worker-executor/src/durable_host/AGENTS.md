@@ -145,7 +145,7 @@ stays. A synchronous import that waits for another agent must hold the calling i
 wait (`Worker::hold_invocation`), as the creating path of `upsert` does
 (`construct_wasm_rpc_resource`), so a call back from that agent is refused and not left to hang.
 `reentrant-call` is permanent. Every call that requests an invocation (an awaited call, a trigger,
-a schedule and a create) also names its parent: `outgoing_parent_invocation()`, the invocation
+a schedule and a create, and the trigger and the schedule of a tool) also names its parent: `outgoing_parent_invocation()`, the invocation
 whose numbering the call's `Start` takes (the attributed invocation, also a settled one whose task
 still runs), or `AgentWork` of the own agent. A tool body keeps the parent that its calling Store
 gave when the tool invocation started (`EntityInvocationScope::outgoing_parent_invocation`). For a
