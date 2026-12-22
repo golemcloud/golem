@@ -13,6 +13,55 @@
 // limitations under the License.
 
 use super::*;
+use golem_common::model::RetryPolicyState;
+
+pub(super) fn send_retry_policy_state(
+    policy_states: &HashMap<String, RetryPolicyState>,
+    policy_name: &str,
+    inherited_state: Option<RetryPolicyState>,
+) -> Option<RetryPolicyState> {
+    // The first policy retains the single persisted state after reconstruction. During
+    // this send, each policy resumes its own continuation instead of a sibling's state.
+    if policy_states.is_empty() {
+        inherited_state
+    } else {
+        policy_states.get(policy_name).cloned()
+    }
+}
+
+pub(in crate::durable_host::p3::http) async fn decide_send_retry<Ctx: WorkerCtx>(
+    retry_state: &mut InFunctionRetryState,
+    retry_ctx: &mut TaskRetryContext<Ctx>,
+    policy_states: &mut HashMap<String, RetryPolicyState>,
+    function_label: &str,
+    properties: &RetryProperties,
+    selected_policy: Option<NamedRetryPolicy>,
+) -> AsyncRetryDecision {
+    let policy = match selected_policy {
+        Some(policy) => policy,
+        None => match retry_state
+            .resolve_named_policy(retry_ctx, function_label, properties)
+            .await
+        {
+            Some(policy) => policy,
+            None => return AsyncRetryDecision::Exhausted,
+        },
+    };
+
+    retry_ctx.current_retry_policy_state = send_retry_policy_state(
+        policy_states,
+        &policy.name,
+        retry_ctx.current_retry_policy_state.take(),
+    );
+    retry_ctx.retry_properties = properties.clone();
+    let decision = retry_state
+        .decide_retry_for_named_policy(retry_ctx, function_label, properties, &policy)
+        .await;
+    if let Some(state) = &retry_ctx.current_retry_policy_state {
+        policy_states.insert(policy.name, state.clone());
+    }
+    decision
+}
 
 pub(in crate::durable_host::p3::http) async fn wait_retry_backoff<Ctx, U>(
     store: &Accessor<U, DurableP3<Ctx>>,

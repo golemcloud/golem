@@ -58,6 +58,678 @@ use super::http_servers::{
 #[test]
 #[timeout("2m")]
 #[tracing::instrument]
+async fn status_delay_fallback_keeps_selected_policy(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("http_tests")] http_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await?;
+    let port = listener.local_addr()?.port();
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let _server = tokio_util::task::AbortOnDropHandle::new(tokio::spawn({
+        let attempts = attempts.clone();
+        async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut request = Vec::new();
+                while !request.windows(9).any(|bytes| bytes == b"test-body") {
+                    let mut buffer = [0; 4096];
+                    let read = stream.read(&mut buffer).await?;
+                    anyhow::ensure!(read != 0, "request closed before its body");
+                    request.extend_from_slice(&buffer[..read]);
+                }
+                let status = if attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                    503
+                } else {
+                    200
+                };
+                stream.write_all(format!(
+                    "HTTP/1.1 {status} Test\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+                ).as_bytes()).await?;
+            }
+            Ok::<(), anyhow::Error>(())
+        }
+        .in_current_span()
+    }));
+    let context = TestContext::new(last_unique_id);
+    let executor = start_with_overrides(
+        deps,
+        &context,
+        TestExecutorOverrides {
+            configure: Some(Arc::new(|config| {
+                config.max_in_function_retry_delay = Duration::ZERO
+            })),
+            retry_policies: Some(vec![
+                NamedRetryPolicy {
+                    name: "uri-without-budget".into(),
+                    priority: 30,
+                    predicate: Predicate::PropEq {
+                        property: "noun-uri".into(),
+                        value: PredicateValue::Text(format!("http://localhost:{port}/")),
+                    },
+                    policy: RetryPolicy::CountBox {
+                        max_retries: 0,
+                        inner: Box::new(RetryPolicy::Immediate),
+                    },
+                },
+                NamedRetryPolicy {
+                    name: "status-with-budget".into(),
+                    priority: 20,
+                    predicate: Predicate::PropEq {
+                        property: "status-code".into(),
+                        value: PredicateValue::Integer(503),
+                    },
+                    policy: RetryPolicy::CountBox {
+                        max_retries: 1,
+                        inner: Box::new(RetryPolicy::Periodic(Duration::from_millis(50))),
+                    },
+                },
+            ]),
+            ..Default::default()
+        },
+    )
+    .await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, http_tests)
+        .store()
+        .await?;
+    let name = agent_id!("HttpClient4");
+    let worker = executor
+        .start_agent_with(
+            &component.id,
+            name.clone(),
+            HashMap::from([("PORT".into(), port.to_string())]),
+            Vec::new(),
+        )
+        .await?;
+    let result = tokio::time::timeout(
+        Duration::from_secs(10),
+        executor.invoke_and_await_agent(&component, &name, "p3_terminal_post", data_value!()),
+    )
+    .await??;
+    assert_eq!(result.into_typed::<String>()?, "200 ok");
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        executor
+            .get_oplog(&worker, OplogIndex::INITIAL)
+            .await?
+            .iter()
+            .filter(|entry| matches!(&entry.entry, PublicOplogEntry::Error(_)))
+            .count(),
+        1
+    );
+    executor.check_oplog_is_queryable(&worker).await?;
+    Ok(())
+}
+
+#[test]
+#[timeout("2m")]
+#[tracing::instrument]
+async fn status_body_error_trap_keeps_transport_budget(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("http_tests")] http_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await?;
+    let port = listener.local_addr()?.port();
+    let (gate, pending_gate) = tokio::sync::oneshot::channel();
+    let _server = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
+        let mut gate = Some(gate);
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let mut request = Vec::new();
+            while !request.windows(4).any(|bytes| bytes == b"\r\n\r\n") {
+                let mut buffer = [0; 4096];
+                let read = stream.read(&mut buffer).await?;
+                anyhow::ensure!(read != 0, "request closed before its headers");
+                request.extend_from_slice(&buffer[..read]);
+            }
+            if request.starts_with(b"GET /release-body-error ") {
+                gate.take().unwrap().send(stream).unwrap();
+            } else {
+                while !request.windows(5).any(|bytes| bytes == b"hello") {
+                    let mut buffer = [0; 4096];
+                    let read = stream.read(&mut buffer).await?;
+                    anyhow::ensure!(read != 0, "request closed before its body prefix");
+                    request.extend_from_slice(&buffer[..read]);
+                }
+                stream.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await?;
+            }
+        }
+        Ok::<(), anyhow::Error>(())
+    }.in_current_span()));
+    let context = TestContext::new(last_unique_id);
+    let executor = start_with_overrides(
+        deps,
+        &context,
+        TestExecutorOverrides {
+            retry_policies: Some(vec![
+                NamedRetryPolicy {
+                    name: "status-body-error".into(),
+                    priority: 20,
+                    predicate: Predicate::PropEq {
+                        property: "status-code".into(),
+                        value: PredicateValue::Integer(503),
+                    },
+                    policy: RetryPolicy::CountBox {
+                        max_retries: 1,
+                        inner: Box::new(RetryPolicy::Immediate),
+                    },
+                },
+                NamedRetryPolicy {
+                    name: "transport-body-error".into(),
+                    priority: 10,
+                    predicate: Predicate::True,
+                    policy: RetryPolicy::CountBox {
+                        max_retries: 1,
+                        inner: Box::new(RetryPolicy::Immediate),
+                    },
+                },
+            ]),
+            ..Default::default()
+        },
+    )
+    .await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, http_tests)
+        .store()
+        .await?;
+    let name = agent_id!("HttpClient4");
+    let worker = executor
+        .start_agent_with(
+            &component.id,
+            name.clone(),
+            HashMap::from([("PORT".into(), port.to_string())]),
+            Vec::new(),
+        )
+        .await?;
+    let invocation = executor.invoke_and_await_agent(
+        &component,
+        &name,
+        "post_with_gated_body_error",
+        data_value!(),
+    );
+    let release_body_error = async {
+        let mut stream = pending_gate.await?;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while count_oplog_errors_containing(&executor, &worker, "in-function retry").await? == 0
+            {
+                tokio::task::yield_now().await;
+            }
+            Ok::<(), anyhow::Error>(())
+        })
+        .await??;
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .await?;
+        Ok::<(), anyhow::Error>(())
+    };
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(20), async {
+        tokio::try_join!(invocation, release_body_error)
+    })
+    .await??;
+    let result = result.into_typed::<String>()?;
+    assert!(result.starts_with("send=Err("), "{result}");
+    assert!(result.contains("transmit=Err("), "{result}");
+    let oplog = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+    assert_eq!(
+        oplog
+            .iter()
+            .filter(|entry| matches!(&entry.entry, PublicOplogEntry::Error(_)))
+            .count(),
+        2,
+        "the status retry must not spend the transport policy's retry"
+    );
+    executor.check_oplog_is_queryable(&worker).await?;
+    Ok(())
+}
+
+#[test]
+#[timeout("2m")]
+#[tracing::instrument]
+async fn mixed_failure_policies_do_not_share_spent_budget(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("http_tests")] http_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    check_mixed_failure_policy_budgets(last_unique_id, deps, http_tests, false, false).await
+}
+
+#[test]
+#[timeout("2m")]
+#[tracing::instrument]
+async fn mixed_failure_policies_do_not_reset_spent_budget(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("http_tests")] http_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    check_mixed_failure_policy_budgets(last_unique_id, deps, http_tests, true, false).await
+}
+
+#[test]
+#[timeout("2m")]
+#[tracing::instrument]
+async fn mixed_failure_transport_budget_stays_spent_after_status_retry(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("http_tests")] http_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    check_mixed_failure_policy_budgets(last_unique_id, deps, http_tests, true, true).await
+}
+
+#[test]
+#[timeout("2m")]
+#[tracing::instrument]
+async fn mixed_failure_loop_interrupts_and_recovers(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("http_tests")] http_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await?;
+    let port = listener.local_addr()?.port();
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let (requests, mut received) = tokio::sync::mpsc::unbounded_channel();
+    let _server = tokio_util::task::AbortOnDropHandle::new(tokio::spawn({
+        let attempts = attempts.clone();
+        async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut request = Vec::new();
+                while !request.windows(9).any(|bytes| bytes == b"test-body") {
+                    let mut buffer = [0; 4096];
+                    let read = stream.read(&mut buffer).await.unwrap();
+                    assert_ne!(read, 0, "request closed before its body");
+                    request.extend_from_slice(&buffer[..read]);
+                }
+                let attempt = attempts.fetch_add(1, Ordering::SeqCst);
+                let _ = requests.send(attempt);
+                if attempt == 1 {
+                    continue;
+                }
+                if attempt == 2 {
+                    assert_eq!(stream.read(&mut [0]).await.unwrap(), 0);
+                    continue;
+                }
+                let status = if attempt < 4 { 503 } else { 200 };
+                stream.write_all(format!(
+                    "HTTP/1.1 {status} Test\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+                ).as_bytes()).await.unwrap();
+            }
+        }
+        .in_current_span()
+    }));
+    let context = TestContext::new(last_unique_id);
+    let retry_policies = vec![
+        NamedRetryPolicy {
+            name: "status-loop".into(),
+            priority: 20,
+            predicate: Predicate::PropEq {
+                property: "status-code".into(),
+                value: PredicateValue::Integer(503),
+            },
+            policy: RetryPolicy::FilteredOn {
+                predicate: Predicate::True,
+                inner: Box::new(RetryPolicy::CountBox {
+                    max_retries: 1,
+                    inner: Box::new(RetryPolicy::Immediate),
+                }),
+            },
+        },
+        NamedRetryPolicy {
+            name: "transport-loop".into(),
+            priority: 10,
+            predicate: Predicate::True,
+            policy: RetryPolicy::CountBox {
+                max_retries: 1,
+                inner: Box::new(RetryPolicy::Immediate),
+            },
+        },
+    ];
+    let executor = start_with_overrides(
+        deps,
+        &context,
+        TestExecutorOverrides {
+            retry_policies: Some(retry_policies.clone()),
+            ..Default::default()
+        },
+    )
+    .await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, http_tests)
+        .store()
+        .await?;
+    let name = agent_id!("HttpClient4");
+    let worker = executor
+        .start_agent_with(
+            &component.id,
+            name.clone(),
+            HashMap::from([("PORT".into(), port.to_string())]),
+            Vec::new(),
+        )
+        .await?;
+    let owned = OwnedAgentId::new(context.default_environment_id, &worker);
+    let key = IdempotencyKey::fresh();
+    {
+        let invocation = executor.invoke_and_await_agent_with_key(
+            &component,
+            &name,
+            &key,
+            "p3_terminal_post",
+            data_value!(),
+        );
+        tokio::pin!(invocation);
+        let gate = async {
+            for attempt in 0..3 {
+                assert_eq!(received.recv().await, Some(attempt));
+            }
+        };
+        tokio::select! {
+            result = tokio::time::timeout(Duration::from_secs(10), gate) => result?,
+            result = &mut invocation => panic!("loop completed before its held request: {result:?}"),
+        }
+        assert_eq!(
+            executor
+                .get_oplog(&worker, OplogIndex::INITIAL)
+                .await?
+                .iter()
+                .filter(|entry| matches!(&entry.entry, PublicOplogEntry::Error(_)))
+                .count(),
+            2
+        );
+        tokio::time::timeout(Duration::from_secs(2), executor.interrupt(&worker)).await??;
+        let error = tokio::time::timeout(Duration::from_secs(2), &mut invocation)
+            .await?
+            .expect_err("interruption must stop the pending send");
+        assert!(error.to_string().contains("Interrupted via the Golem API"));
+    }
+    executor
+        .wait_for_status(&worker, AgentStatus::Interrupted, Duration::from_secs(2))
+        .await?;
+    assert!(!executor.worker_is_loaded(&owned).await);
+    drop(executor);
+    let executor = start_with_overrides(
+        deps,
+        &context,
+        TestExecutorOverrides {
+            retry_policies: Some(retry_policies),
+            ..Default::default()
+        },
+    )
+    .await?;
+    executor.resume(&worker, false).await?;
+    let result = executor
+        .invoke_and_await_agent_with_key(&component, &name, &key, "p3_terminal_post", data_value!())
+        .await?;
+    assert_eq!(result.into_typed::<String>()?, "200 ok");
+    assert_eq!(attempts.load(Ordering::SeqCst), 5);
+    let oplog = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+    assert_eq!(
+        oplog
+            .iter()
+            .filter(|entry| matches!(&entry.entry, PublicOplogEntry::Error(_)))
+            .count(),
+        3
+    );
+    assert_eq!(oplog.iter().filter(|entry| matches!(
+        &entry.entry, PublicOplogEntry::AgentInvocationStarted(params)
+            if matches!(&params.invocation, PublicAgentInvocation::AgentMethodInvocation(method) if method.idempotency_key == key)
+    )).count(), 1);
+    assert_eq!(oplog.iter().filter(|entry| matches!(
+        &entry.entry, PublicOplogEntry::AgentInvocationFinished(params)
+            if params.method_name.as_ref().is_some_and(|name| name.replace('-', "_") == "p3_terminal_post")
+    )).count(), 1);
+    for entry in &oplog {
+        if matches!(&entry.entry, PublicOplogEntry::Start(_)) {
+            assert!(oplog.iter().any(|terminal| matches!(
+                &terminal.entry, PublicOplogEntry::End(end) if end.start_index == entry.oplog_index
+            )));
+        }
+    }
+    executor.check_oplog_is_queryable(&worker).await?;
+    Ok(())
+}
+
+async fn check_mixed_failure_policy_budgets(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    http_tests: &PrecompiledComponent,
+    different_shapes: bool,
+    transport_first: bool,
+) -> anyhow::Result<()> {
+    let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await?;
+    let port = listener.local_addr()?.port();
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let (requests, mut received) = tokio::sync::mpsc::unbounded_channel();
+    let _server = tokio_util::task::AbortOnDropHandle::new(tokio::spawn({
+        let attempts = attempts.clone();
+        async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut request = Vec::new();
+                while !request.windows(9).any(|bytes| bytes == b"test-body") {
+                    let mut buffer = [0; 4096];
+                    let read = stream.read(&mut buffer).await.unwrap();
+                    assert_ne!(read, 0, "request closed before its body");
+                    request.extend_from_slice(&buffer[..read]);
+                }
+                let attempt = attempts.fetch_add(1, Ordering::SeqCst);
+                let _ = requests.send(attempt);
+                if attempt % 2 == usize::from(transport_first) {
+                    let status = if !different_shapes && attempt > 0 {
+                        200
+                    } else {
+                        503
+                    };
+                    stream.write_all(format!(
+                        "HTTP/1.1 {status} Test\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+                    ).as_bytes()).await.unwrap();
+                }
+            }
+        }
+        .in_current_span()
+    }));
+    let status_predicate = Predicate::PropEq {
+        property: "status-code".into(),
+        value: PredicateValue::Integer(503),
+    };
+    let bounded = RetryPolicy::CountBox {
+        max_retries: 1,
+        inner: Box::new(RetryPolicy::Immediate),
+    };
+    let context = TestContext::new(last_unique_id);
+    let executor = start_with_overrides(
+        deps,
+        &context,
+        TestExecutorOverrides {
+            retry_policies: Some(vec![
+                NamedRetryPolicy {
+                    name: "status-budget".into(),
+                    priority: 20,
+                    predicate: status_predicate.clone(),
+                    policy: if different_shapes {
+                        RetryPolicy::FilteredOn {
+                            predicate: status_predicate,
+                            inner: Box::new(bounded.clone()),
+                        }
+                    } else {
+                        bounded.clone()
+                    },
+                },
+                NamedRetryPolicy {
+                    name: "transport-budget".into(),
+                    priority: 10,
+                    predicate: Predicate::True,
+                    policy: bounded,
+                },
+            ]),
+            ..Default::default()
+        },
+    )
+    .await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, http_tests)
+        .store()
+        .await?;
+    let name = agent_id!("HttpClient4");
+    let worker = executor
+        .start_agent_with(
+            &component.id,
+            name.clone(),
+            HashMap::from([("PORT".into(), port.to_string())]),
+            Vec::new(),
+        )
+        .await?;
+    let invocation =
+        executor.invoke_and_await_agent(&component, &name, "p3_terminal_post", data_value!());
+    tokio::pin!(invocation);
+    let too_many = async {
+        while let Some(attempt) = received.recv().await {
+            assert!(attempt < 3, "a spent policy budget was reset");
+        }
+        futures::future::pending::<()>().await;
+    };
+    let result = tokio::select! {
+        result = tokio::time::timeout(Duration::from_secs(10), &mut invocation) => result?,
+        () = too_many => unreachable!(),
+    };
+    if transport_first {
+        assert!(
+            result
+                .expect_err("the exhausted transport failure must reach the guest")
+                .to_string()
+                .contains("Request failed: ErrorCode::HttpProtocolError")
+        );
+    } else {
+        assert_eq!(
+            result?.into_typed::<String>()?,
+            if different_shapes { "503 ok" } else { "200 ok" }
+        );
+    }
+    assert_eq!(attempts.load(Ordering::SeqCst), 3);
+    assert_eq!(
+        count_oplog_errors_containing(&executor, &worker, "in-function retry").await?,
+        2
+    );
+    executor.check_oplog_is_queryable(&worker).await?;
+    Ok(())
+}
+
+#[test]
+#[timeout("2m")]
+#[tracing::instrument]
+async fn observational_status_give_up_keeps_connection(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("http_tests")] http_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    for status_policy in [false, true] {
+        let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await?;
+        let port = listener.local_addr()?.port();
+        let connections = Arc::new(AtomicUsize::new(0));
+        let requests = Arc::new(AtomicUsize::new(0));
+        let (errors, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let _server = tokio_util::task::AbortOnDropHandle::new(tokio::spawn({
+            let connections = connections.clone();
+            let requests = requests.clone();
+            async move {
+                while let Ok((mut stream, _)) = listener.accept().await {
+                    connections.fetch_add(1, Ordering::SeqCst);
+                    let result: anyhow::Result<()> = async {
+                        loop {
+                            let mut request = Vec::new();
+                            while !request.windows(9).any(|bytes| bytes == b"test-body") {
+                                let mut buffer = [0; 4096];
+                                let read = stream.read(&mut buffer).await?;
+                                if read == 0 && request.is_empty() {
+                                    return Ok(());
+                                }
+                                anyhow::ensure!(read != 0, "request closed before its body");
+                                request.extend_from_slice(&buffer[..read]);
+                            }
+                            requests.fetch_add(1, Ordering::SeqCst);
+                            stream
+                                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                                .await?;
+                        }
+                    }
+                    .await;
+                    if let Err(error) = result {
+                        let _ = errors.send(error);
+                    }
+                }
+            }
+            .in_current_span()
+        }));
+        let context = TestContext::new(last_unique_id);
+        let executor = start_with_overrides(
+            deps,
+            &context,
+            TestExecutorOverrides {
+                retry_policies: Some(if status_policy {
+                    vec![NamedRetryPolicy {
+                        name: "only-503".into(),
+                        priority: 20,
+                        predicate: Predicate::PropEq {
+                            property: "error-type".into(),
+                            value: PredicateValue::Text("http-status".into()),
+                        },
+                        policy: RetryPolicy::FilteredOn {
+                            predicate: Predicate::PropEq {
+                                property: "status-code".into(),
+                                value: PredicateValue::Integer(503),
+                            },
+                            inner: Box::new(RetryPolicy::Immediate),
+                        },
+                    }]
+                } else {
+                    Vec::new()
+                }),
+                ..Default::default()
+            },
+        )
+        .await?;
+        let component = executor
+            .component_dep(&context.default_environment_id, http_tests)
+            .store()
+            .await?;
+        let name = agent_id!("HttpClient4");
+        let worker = executor
+            .start_agent_with(
+                &component.id,
+                name.clone(),
+                HashMap::from([("PORT".into(), port.to_string())]),
+                Vec::new(),
+            )
+            .await?;
+        for _ in 0..2 {
+            let result = executor
+                .invoke_and_await_agent(
+                    &component,
+                    &name,
+                    "p3_terminal_post_in_custom_operation",
+                    data_value!(),
+                )
+                .await?;
+            assert_eq!(result.into_typed::<String>()?, "200 ok");
+        }
+        assert_eq!(requests.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            connections.load(Ordering::SeqCst),
+            1,
+            "status_policy={status_policy}"
+        );
+        assert!(received.try_recv().is_err(), "the HTTP peer failed");
+        executor.check_oplog_is_queryable(&worker).await?;
+    }
+    Ok(())
+}
+
+#[test]
+#[timeout("2m")]
+#[tracing::instrument]
 async fn response_body_retry_keeps_agent_type(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,

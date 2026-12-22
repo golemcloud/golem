@@ -25,7 +25,7 @@ use crate::durable_host::concurrent::{
 use crate::durable_host::durability::{
     AsyncRetryDecision, ClassifiedHostError, DurabilityHost, HostFailureKind, InFunctionRetryHost,
     InFunctionRetryState, TaskRetryContext, evaluate_host_trap_retry,
-    semantic_trap_retry_override_error, try_trigger_host_trap_retry,
+    semantic_trap_retry_override_error, try_trigger_host_trap_retry_with_state,
 };
 use crate::durable_host::http::policy::{
     apply_managed_http_headers, classify_serializable_http_error_code, golem_managed_http_headers,
@@ -722,6 +722,7 @@ where
         pending.recovery = physical.body.recovery.clone();
     }
     let mut retry_state = InFunctionRetryState::new();
+    let mut policy_states = HashMap::new();
     let mut retry_task_ctx = make_p3_http_retry_task_context::<Ctx, U>(
         store,
         handle.trap_context().retry_from,
@@ -773,9 +774,6 @@ where
                     .await
                 {
                     let status = response.status().as_u16();
-                    // The rejected response's connection may hold undrained bytes; keep the
-                    // pool from reusing it (same as the inline-retry and p2 status paths).
-                    poison_p3_pooled_connection(&pooled_connection);
                     let properties = http_retry_properties(
                         store,
                         &retry_method,
@@ -790,6 +788,8 @@ where
                         retry_task_ctx.current_retry_policy_state.as_ref(),
                         retry_task_ctx.retry_point,
                     ) {
+                        // The discarded response may hold undrained bytes.
+                        poison_p3_pooled_connection(&pooled_connection);
                         let error = semantic_trap_retry_override_error(
                             semantic_override,
                             HostFailureKind::Transient,
@@ -824,15 +824,15 @@ where
                         "http-status",
                         &serialized_request.method,
                     );
-                    retry_task_ctx.retry_properties = properties.clone();
-                    match retry_state
-                        .decide_retry_for_named_policy(
-                            &mut retry_task_ctx,
-                            "http-status-retry",
-                            &properties,
-                            &policy,
-                        )
-                        .await
+                    match decide_send_retry(
+                        &mut retry_state,
+                        &mut retry_task_ctx,
+                        &mut policy_states,
+                        "http-status-retry",
+                        &properties,
+                        Some(policy.clone()),
+                    )
+                    .await
                     {
                         AsyncRetryDecision::RetryAfterDelay(delay) => {
                             poison_p3_pooled_connection(&pooled_connection);
@@ -881,22 +881,22 @@ where
                                     "HTTP status {status} matched retry policy but exceeded the in-function retry delay threshold"
                                 ),
                             });
-                            let trap = if let Some(payload) = semantic_override {
-                                Some(anyhow::Error::new(
+                            let semantic_override = semantic_override.or_else(|| {
+                                evaluate_host_trap_retry(
+                                    &policy,
+                                    &properties,
+                                    retry_task_ctx.current_retry_policy_state.as_ref(),
+                                    retry_task_ctx.retry_point,
+                                )
+                            });
+                            let trap = semantic_override.map(|payload| {
+                                anyhow::Error::new(
                                     crate::durable_host::durability::SemanticTrapRetryOverrideMarker {
                                         payload,
                                         inner: failure,
                                     },
-                                ))
-                            } else {
-                                try_trigger_host_trap_retry(
-                                    &mut retry_task_ctx,
-                                    failure,
-                                    properties,
                                 )
-                                .await
-                                .err()
-                            };
+                            });
                             if let Some(err) = trap {
                                 poison_p3_pooled_connection(&pooled_connection);
                                 return Err(HttpError::trap(wasmtime::Error::from_anyhow(
@@ -927,7 +927,6 @@ where
                     "transient",
                     &serialized_request.method,
                 );
-                retry_task_ctx.retry_properties = properties.clone();
                 // A transient failure after request-body frames were already
                 // pulled (i.e. the attempt was writing the body to the
                 // network) is charged as a distinct request-body-write retry
@@ -938,9 +937,15 @@ where
                 } else {
                     "in-task"
                 };
-                match retry_state
-                    .decide_retry_with_properties(&mut retry_task_ctx, retry_label, &properties)
-                    .await
+                match decide_send_retry(
+                    &mut retry_state,
+                    &mut retry_task_ctx,
+                    &mut policy_states,
+                    retry_label,
+                    &properties,
+                    None,
+                )
+                .await
                 {
                     AsyncRetryDecision::RetryAfterDelay(delay) => {
                         if !physical.body.can_replay_after_send_failure() {
@@ -1147,7 +1152,7 @@ where
                         handle.trap(failure),
                     )));
                 } else {
-                    let mut retry_task_ctx = make_p3_http_retry_task_context::<Ctx, U>(
+                    let mut trap_retry_ctx = make_p3_http_retry_task_context::<Ctx, U>(
                         store,
                         handle.trap_context().retry_from,
                         properties.clone(),
@@ -1157,11 +1162,18 @@ where
                         kind: HostFailureKind::Transient,
                         message: error_code.to_string(),
                     });
-                    try_trigger_host_trap_retry(&mut retry_task_ctx, failure, properties)
-                        .await
-                        .map_err(|err| {
-                            HttpError::trap(wasmtime::Error::from_anyhow(handle.trap(err)))
-                        })?;
+                    try_trigger_host_trap_retry_with_state(
+                        &mut trap_retry_ctx,
+                        failure,
+                        properties,
+                        |policy, state| {
+                            send_retry_policy_state(&policy_states, &policy.name, state)
+                        },
+                    )
+                    .await
+                    .map_err(|err| {
+                        HttpError::trap(wasmtime::Error::from_anyhow(handle.trap(err)))
+                    })?;
                 }
             }
 

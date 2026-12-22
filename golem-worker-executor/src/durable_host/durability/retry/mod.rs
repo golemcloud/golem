@@ -326,36 +326,39 @@ impl InFunctionRetryState {
         function_label: &str,
         properties: &RetryProperties,
     ) -> AsyncRetryDecision {
-        let retry_point = ctx.current_retry_point();
-        let current_state = ctx.current_retry_state_for(retry_point).await;
-        let oplog_retry_count = current_state.as_ref().map(|s| s.retry_count()).unwrap_or(0);
-        let total_attempts = self.retry_count + oplog_retry_count;
+        let Some(named_policy) = self
+            .resolve_named_policy(ctx, function_label, properties)
+            .await
+        else {
+            return AsyncRetryDecision::Exhausted;
+        };
 
+        self.decide_retry_for_named_policy(ctx, function_label, properties, &named_policy)
+            .await
+    }
+
+    pub(crate) async fn resolve_named_policy(
+        &self,
+        ctx: &mut (impl InFunctionRetryHost + Sync),
+        function_label: &str,
+        properties: &RetryProperties,
+    ) -> Option<NamedRetryPolicy> {
         let policies = ctx.named_retry_policies().await;
-        let named_policy = match NamedRetryPolicy::resolve(&policies, properties) {
-            Ok(Some(policy)) => policy,
-            Ok(None) => return AsyncRetryDecision::Exhausted,
+        match NamedRetryPolicy::resolve(&policies, properties) {
+            Ok(policy) => policy.cloned(),
             Err(error) => {
+                let current_state = ctx.current_retry_state_for(ctx.current_retry_point()).await;
+                let total_attempts =
+                    self.retry_count + current_state.as_ref().map(|s| s.retry_count()).unwrap_or(0);
                 warn!(
                     function = function_label,
                     total_attempts,
                     ?error,
                     "Failed resolving semantic retry policy"
                 );
-                return AsyncRetryDecision::Exhausted;
+                None
             }
-        };
-
-        self.apply_policy_step(
-            ctx,
-            function_label,
-            properties,
-            named_policy,
-            current_state.as_ref(),
-            total_attempts,
-            retry_point,
-        )
-        .await
+        }
     }
 
     /// Shared body of the in-function retry decision: evaluates the selected named
@@ -450,6 +453,16 @@ pub(crate) async fn try_trigger_host_trap_retry(
     failure: Error,
     properties: RetryProperties,
 ) -> anyhow::Result<()> {
+    try_trigger_host_trap_retry_with_state(ctx, failure, properties, |_, state| state).await
+}
+
+pub(crate) async fn try_trigger_host_trap_retry_with_state(
+    ctx: &mut (impl InFunctionRetryHost + Sync),
+    failure: Error,
+    properties: RetryProperties,
+    select_state: impl FnOnce(&NamedRetryPolicy, Option<RetryPolicyState>) -> Option<RetryPolicyState>
+    + Send,
+) -> anyhow::Result<()> {
     let current_retry_point = ctx.current_retry_point();
 
     // Resolve the matching named retry policy. The synthesized
@@ -478,6 +491,7 @@ pub(crate) async fn try_trigger_host_trap_retry(
     };
 
     let current_state = ctx.current_retry_state_for(current_retry_point).await;
+    let current_state = select_state(named_policy, current_state);
     match evaluate_host_trap_retry(
         named_policy,
         &properties,
