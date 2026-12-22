@@ -299,6 +299,103 @@ describe('explicit multipart snapshots', () => {
     },
   );
 
+  it.each(
+    ['non-enumerable', 'symbol', 'array'].flatMap((kind) =>
+      [true, false].map((before) => ({ kind, before })),
+    ),
+  )(
+    'rejects uncopyable $kind multipart output before=$before only on omission',
+    async ({ kind, before }) => {
+      const sdk = await import('../src');
+      const key = kind === 'symbol' ? Symbol('label') : 'label';
+      let omitted = false;
+      const schema = z.object({ tag: z.undefined().optional() }).transform((value) => {
+        const payload = kind === 'array' ? [] : {};
+        if (Object.hasOwn(value, 'tag') === before) {
+          Object.defineProperty(payload, key, {
+            value: 'present',
+            enumerable: kind !== 'non-enumerable',
+          });
+        }
+        return { payload };
+      });
+      expect((schema.parse({ tag: undefined }).payload as Record<PropertyKey, unknown>)[key]).toBe(
+        before ? 'present' : undefined,
+      );
+      expect((schema.parse({}).payload as Record<PropertyKey, unknown>)[key]).toBe(
+        before ? undefined : 'present',
+      );
+      sdk
+        .defineAgent({
+          name: 'HiddenOutputParts',
+          id: {},
+          methods: {},
+          snapshotting: { multipart: { state: schema } },
+        })
+        .implement({
+          init: () => ({}),
+          methods: {},
+          snapshot: {
+            save: () => ({ state: omitted ? { tag: undefined } : {}, parts: new Map() }),
+            load: () => ({}),
+          },
+        });
+      selectSelfAgent('HiddenOutputParts');
+      await sdk.golemAgent200Guest.initialize('HiddenOutputParts', input);
+      await expect(sdk.saveSnapshot.save()).resolves.toBeDefined();
+      omitted = true;
+      await expect(sdk.saveSnapshot.save()).rejects.toContain('Snapshot schema output.payload');
+    },
+  );
+
+  it.each(['frozen', 'sealed', 'non-extensible'] as const)(
+    'preserves %s multipart input during omission validation',
+    async (kind) => {
+      const sdk = await import('../src');
+      const payload = { count: 3 };
+      if (kind === 'frozen') Object.freeze(payload);
+      else if (kind === 'sealed') Object.seal(payload);
+      else Object.preventExtensions(payload);
+      let omitted = false;
+      const schema = z
+        .object({ tag: z.undefined().optional(), payload: z.unknown() })
+        .transform(({ payload }) => ({
+          frozen: Object.isFrozen(payload),
+          sealed: Object.isSealed(payload),
+          extensible: Object.isExtensible(payload),
+        }));
+      expect(schema.parse({ payload })).toEqual({
+        frozen: kind === 'frozen',
+        sealed: kind !== 'non-extensible',
+        extensible: false,
+      });
+      sdk
+        .defineAgent({
+          name: 'RestrictedInputParts',
+          id: {},
+          methods: {},
+          snapshotting: { multipart: { state: schema } },
+        })
+        .implement({
+          init: () => ({}),
+          methods: {},
+          snapshot: {
+            save: () => ({
+              state: { payload, ...(omitted ? { tag: undefined } : {}) },
+              parts: new Map(),
+            }),
+            load: () => ({}),
+          },
+        });
+      selectSelfAgent('RestrictedInputParts');
+      await sdk.golemAgent200Guest.initialize('RestrictedInputParts', input);
+      await expect(sdk.saveSnapshot.save()).resolves.toBeDefined();
+      omitted = true;
+      await expect(sdk.saveSnapshot.save()).rejects.toContain('the restored state differs');
+      expect(payload.count).toBe(3);
+    },
+  );
+
   it('rejects multipart omission that loses an own __proto__ output key', async () => {
     const sdk = await import('../src');
     let omitted = false;

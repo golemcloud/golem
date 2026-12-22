@@ -972,9 +972,9 @@ class ResolvedAgentImpl {
         } catch {
           throw 'snapshot state does not match its declared schema: the schema output cannot be compared after omitting undefined fields; leave undefined keys out of the saved input or return plain schema output';
         }
-        state = copySnapshotState(state);
+        state = copySnapshotState(state, true, 'schema output');
       }
-      const restored = await validateSnapshotState(
+      let restored: unknown = await validateSnapshotState(
         this.reg.multipartSnapshotSchema,
         decodeSnapshotState(JSON.parse(stateJson)),
       );
@@ -985,6 +985,7 @@ class ResolvedAgentImpl {
         } catch {
           throw 'snapshot state does not match its declared schema: the schema output cannot be compared after omitting undefined fields; leave undefined keys out of the saved input or return plain schema output';
         }
+        restored = copySnapshotState(restored, true, 'schema output');
         const difference = valueDifference(state, restored, [], true);
         if (difference !== undefined) {
           throw `snapshot state does not match its declared schema: the restored state differs at ${difference}`;
