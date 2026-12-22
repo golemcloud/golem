@@ -263,6 +263,80 @@ describe('explicit multipart snapshots', () => {
     },
   );
 
+  it.each(['non-enumerable', 'symbol', 'array'] as const)(
+    'rejects uncopyable %s multipart input properties only on omission',
+    async (kind) => {
+      const sdk = await import('../src');
+      const key = kind === 'symbol' ? Symbol('label') : 'label';
+      const payload = Object.defineProperty(kind === 'array' ? [] : {}, key, {
+        value: 'present',
+        enumerable: kind !== 'non-enumerable',
+      });
+      let omitted = false;
+      const schema = z
+        .object({ tag: z.undefined().optional(), payload: z.unknown() })
+        .transform(({ payload }) => ({
+          label: (payload as Record<string | symbol, unknown>)[key] ?? 'absent',
+        }));
+      expect(schema.parse({ tag: undefined, payload })).toEqual({ label: 'present' });
+      sdk
+        .defineAgent({
+          name: 'HiddenInputParts',
+          id: {},
+          methods: {},
+          snapshotting: { multipart: { state: schema } },
+        })
+        .implement({
+          init: () => ({}),
+          methods: {},
+          snapshot: {
+            save: () => ({
+              state: { payload, ...(omitted ? { tag: undefined } : {}) },
+              parts: new Map(),
+            }),
+            load: () => ({}),
+          },
+        });
+      (globalThis as { currentAgentId?: string }).currentAgentId =
+        `HiddenInputParts(${JSON.stringify(input)})`;
+      await sdk.golemAgent200Guest.initialize('HiddenInputParts', input, principal);
+      await expect(sdk.saveSnapshot.save()).resolves.toBeDefined();
+      omitted = true;
+      await expect(sdk.saveSnapshot.save()).rejects.toContain('Snapshot state.payload');
+    },
+  );
+
+  it('rejects multipart omission that changes the sign of output zero', async () => {
+    const sdk = await import('../src');
+    let omitted = false;
+    const schema = z
+      .object({ tag: z.undefined().optional() })
+      .transform((value) => ({ value: Object.hasOwn(value, 'tag') ? -0 : 0 }));
+    expect(Object.is(schema.parse({ tag: undefined }).value, -0)).toBe(true);
+    expect(Object.is(schema.parse({}).value, 0)).toBe(true);
+    sdk
+      .defineAgent({
+        name: 'SignedZeroParts',
+        id: {},
+        methods: {},
+        snapshotting: { multipart: { state: schema } },
+      })
+      .implement({
+        init: () => ({}),
+        methods: {},
+        snapshot: {
+          save: () => ({ state: omitted ? { tag: undefined } : {}, parts: new Map() }),
+          load: () => ({}),
+        },
+      });
+    (globalThis as { currentAgentId?: string }).currentAgentId =
+      `SignedZeroParts(${JSON.stringify(input)})`;
+    await sdk.golemAgent200Guest.initialize('SignedZeroParts', input, principal);
+    await expect(sdk.saveSnapshot.save()).resolves.toBeDefined();
+    omitted = true;
+    await expect(sdk.saveSnapshot.save()).rejects.toContain('the restored state differs');
+  });
+
   it('rejects multipart omission when the validator reuses its output object', async () => {
     const sdk = await import('../src');
     const result = { label: '' };

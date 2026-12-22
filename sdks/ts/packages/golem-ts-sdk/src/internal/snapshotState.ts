@@ -2,6 +2,7 @@ import { SnapshotError } from '../snapshot';
 
 const marker = '$golemSnapshot';
 const decimal = /^(?:0|-?[1-9][0-9]*)$/;
+const arrayIndex = /^(?:0|[1-9][0-9]*)$/;
 
 /** Encode state only; principal metadata and binary parts retain their own formats. */
 export function encodeSnapshotState(
@@ -51,15 +52,34 @@ export function encodeSnapshotState(
 /** Copy acyclic encoder-checked input, keeping aliases and undefined keys for validation. */
 export function copySnapshotState(
   value: unknown,
+  rejectUncopied = false,
+  path = 'state',
   copies = new WeakMap<object, unknown>(),
 ): unknown {
   if (value === null || typeof value !== 'object') return value;
   const existing = copies.get(value);
   if (existing !== undefined) return existing;
+  if (rejectUncopied) {
+    for (const key of Reflect.ownKeys(value)) {
+      if (Array.isArray(value) && key === 'length') continue;
+      if (
+        typeof key === 'symbol' ||
+        !Object.prototype.propertyIsEnumerable.call(value, key) ||
+        (Array.isArray(value) && (!arrayIndex.test(key) || Number(key) >= value.length))
+      ) {
+        throw `Snapshot ${path}.${String(key)} cannot be copied without losing input properties; use plain enumerable object properties and array elements.`;
+      }
+    }
+  }
   const copy = Array.isArray(value)
-    ? value.map((item) => copySnapshotState(item, copies))
+    ? value.map((item, index) =>
+        copySnapshotState(item, rejectUncopied, `${path}.${index}`, copies),
+      )
     : Object.fromEntries(
-        Object.entries(value).map(([key, item]) => [key, copySnapshotState(item, copies)]),
+        Object.entries(value).map(([key, item]) => [
+          key,
+          copySnapshotState(item, rejectUncopied, `${path}.${key}`, copies),
+        ]),
       );
   copies.set(value, copy);
   return copy;
