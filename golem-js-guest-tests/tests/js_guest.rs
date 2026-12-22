@@ -333,11 +333,10 @@ export default getConfigValue(['greeting'], graph);"#,
     Ok(())
 }
 
-/// A top-level `await` of host work cannot settle during preinitialization. The guest
-/// reports `WouldBlock` without the import, as for a promise that never settles.
+/// A top-level `await` suspends on async host work; an unavailable import names itself.
 #[test]
 #[timeout("120s")]
-async fn module_level_await_fails_without_import_name() -> anyhow::Result<()> {
+async fn module_level_await_names_async_import_and_component() -> anyhow::Result<()> {
     let text = preinitialization_failure(
         "js-guest:await-async-import",
         r#"import { beginCustomDurableInvocationAsync } from 'golem:durability/durability@1.6.0';
@@ -349,9 +348,9 @@ export default await beginCustomDurableInvocationAsync('f', { graph, value }, { 
     .await?;
     assert_eq!(
         text,
-        "Failed to pre-initialize component js-guest:await-async-import:\n\
-         Failed to finish module initialization:\n\
-         Host error: WouldBlock"
+        "Failed to pre-initialize component js-guest:await-async-import: wizer pre-initialization \
+         called unknown import `golem:durability/durability@1.6.0#begin-custom-durable-invocation-async` \
+         — this import is not available during pre-initialization"
     );
     Ok(())
 }
