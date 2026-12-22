@@ -116,8 +116,9 @@ export const model = {
 
 export const uses = {
   label: "What you can build",
-  title: "One app for a million people. Or one per person.",
-  intro: "At five minutes of setup per app, a million apps would take over 80,000 hours.",
+  title: "A cloud for a billion apps.",
+  intro:
+    "AI makes it practical to build an app for one person, one project, or one afternoon. Golem makes it practical to run it.",
   personal: `${learn}/workloads#personal-apps`,
   items: cases.flatMap(({ label, home }) => (home ? [{ label, ...home }] : [])),
 };

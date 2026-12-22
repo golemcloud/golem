@@ -434,6 +434,9 @@
 .next .use-intro {
   align-content: space-between;
 }
+.next .use-intro .lead {
+  text-wrap: balance;
+}
 .next .use-intro .more {
   justify-self: start;
 }
