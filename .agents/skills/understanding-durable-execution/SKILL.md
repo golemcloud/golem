@@ -558,7 +558,19 @@ The task does not belong to the victim's `WorkerTasks`, which stopping the victi
 Shutdown refuses new transactions and joins admitted ones before draining worker metadata and oplogs.
 A `WarmRunnable` eviction starts the worker again in a spawned
 task (`stop_if_evictable_with_outcome`): the callers of its pending invocations already started it
-and only wait, and the start waits for memory admission. Ephemeral agents are fail-stop:
+and only wait, and the start waits for memory admission. A revert also unloads the agent: it
+stops and retires the generation, and keeps pending the invocations that its dropped region did not
+start (`calculate_pending_invocations`). After the retirement the revert starts the replacing
+generation when that work is due (`AgentStatusRecord::needs_start`, shared with assignment
+recovery: a due pending invocation, a pending update, a promise value sent after the `Suspend` of
+a suspended agent, or a retained running or retrying invocation, but not a webhook delivery alone
+for a failed or exited agent (`has_pending_work_to_recover`); never an ephemeral or `Interrupted` agent, and a never-live agent only for a pending
+update). A rejected cut starts it only when the revert stopped active execution. The start runs in
+the background behind a scheduled `StartPendingWork` that retries a failed start request. Both
+starts check `needs_start` again under the startup instance lock (`Worker::start_for_pending_work`),
+so they never resume an agent that was interrupted after the revert. A revert refused before it
+stops the agent starts nothing. Test: `revert_runs_the_invocations_it_leaves_pending`.
+Ephemeral agents are fail-stop:
 `reconstructed_ephemeral` rebuilds only for observation and result lookup, "but the instance must
 never be started again" (`worker/mod.rs`, `INACTIVE_EPHEMERAL_AGENT_ERROR`). "Started" is durable:
 `Worker::begin_ephemeral_execution` commits a `Restart` entry under the instance mutex before any
@@ -2121,8 +2133,8 @@ owner leaves by:
   of the key-value, indexed and scheduler schemas. An agent with a wake that is still due is not
   fully archived: a scheduled invocation is in the oplog, but its `WakeInvocation` row stays in
   the scheduler storage until its deadline, because nothing else loads an unloaded agent then.
-  The same holds for the other timers of an agent (`Resume`, `ExpireDurableStreamSession`,
-  `DeleteFinishedInvocation`).
+  The same holds for the other timers of an agent (`Resume`, `StartPendingWork`,
+  `ExpireDurableStreamSession`, `DeleteFinishedInvocation`).
 
 Recording a `ShardLost` retirement cancels `owner_retirement_requested`, so every owner write gate
 refuses at once, fences the durable stream producer, and stops the `AgentStatusFlusher` and
@@ -4418,8 +4430,9 @@ the count against newer target history. The count skips the regions that earlier
 entries dropped, both when the cut is resolved and when `append_revert` recomputes it from the
 stopped oplog; a revert whose recomputed cut differs from the resolved one is stale. A dispatch
 of a resolution that an earlier dispatch already applied (the last `Revert` drops everything
-after the resolved cut, and no invocation started after it) succeeds without writing, so a
-repaired or retried revert reports the revert it applied. Resolution failures use the same
+after the resolved cut, and no invocation that was queued after it has started) succeeds without
+writing, so a repaired or retried revert reports the revert it applied. An invocation that the
+revert left pending and that started after it does not make the dispatch stale. Resolution failures use the same
 immutable rejected-call path as permission refusals: `Start.denial` freezes the error and `End`
 returns it. Recovery of either a completed failure or a rejected `Start` without `End` never
 resolves the target again or dispatches the revert.
