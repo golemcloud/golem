@@ -8252,6 +8252,51 @@ async fn guest_byte_journal_covers_only_observed_bytes_after_reconstruction() {
     );
     assert_eq!(recorded.guest_bytes.as_deref(), Some(&[17, 23, 91][..]));
     recovered.complete_receive(&mut recorded);
+    let recovered_replay = ReplayState::new_for_owner(
+        OwnedAgentId {
+            environment_id: identity.environment_id,
+            agent_id: identity.agent_id,
+        },
+        oplog.clone(),
+        golem_common::model::regions::DeletedRegions::default(),
+        None,
+        crate::durable_host::tool::operation::OwnerToolOperations::new(),
+        oplog.current_oplog_index().await,
+        None,
+        false,
+        crate::durable_host::replay_state::ReplayOverlap::SERIAL,
+    )
+    .await
+    .unwrap();
+    let (result, receiver) = oneshot::channel();
+    let reads_before_prepare = oplog.point_read_count();
+    let settled = PrepareInputObservation {
+        observation: recorded.observation.take().unwrap(),
+        recorded_delivery: RecordedDelivery::default(),
+        streams: streams.clone(),
+        replay: recovered_replay,
+        guest_order: None,
+        runtime: None,
+        activity: crate::durable_host::tail_work::TailWorkTracker::new().activity(),
+        incomplete_body: None,
+        result,
+        runtime_teardown: Arc::new(|| false),
+        cleanup_sink: cleanup_sink.clone(),
+        trap_context: DurableCallTrapContext {
+            retry_from: OplogIndex::INITIAL,
+        },
+        live_call_permit: LiveCallPermit::new(live_calls.clone()),
+    }
+    .prepare()
+    .await
+    .unwrap();
+    assert_eq!(
+        oplog.point_read_count(),
+        reads_before_prepare,
+        "preparing reconstructed packed input must use its cached original"
+    );
+    receiver.await.unwrap().unwrap()(TerminalConsumption::Delivered).unwrap();
+    let _ = settled.await;
     drop(recorded);
     assert!(
         original.upgrade().is_none(),
@@ -8380,7 +8425,29 @@ async fn consumer_history_recovers_interleaved_records_across_oplog_windows() {
 
 #[test]
 async fn consumer_history_batches_dense_records_without_amplifying_sparse_reads() {
-    for (gap, item_count, expected_calls) in [(0, 1100, 2), (2047, 8, 8)] {
+    for (positions, expected_reads) in [
+        (
+            (20..1120).collect::<Vec<u64>>(),
+            vec![(20, 1024), (1044, 76)],
+        ),
+        (
+            (0..8).map(|ordinal| 20 + ordinal * 2048).collect(),
+            vec![
+                (20, 1),
+                (2068, 1),
+                (4116, 1),
+                (6164, 1),
+                (8212, 1),
+                (10260, 1),
+                (12308, 1),
+                (14356, 1),
+            ],
+        ),
+        (
+            vec![20, 21, 24, 25, 26, 32, 2080, 2081],
+            vec![(20, 2), (24, 3), (32, 1), (2080, 2)],
+        ),
+    ] {
         let identity = identity();
         let oplog = Arc::new(TestOplog::default());
         let producer = DurableStreamStore::load(
@@ -8428,8 +8495,10 @@ async fn consumer_history_batches_dense_records_without_amplifying_sparse_reads(
             .unwrap()
             .reader_id(&binding)
             .unwrap();
-        for ordinal in 0..item_count {
-            for _ in 0..gap {
+        let item_count = positions.len() as u64;
+        for (ordinal, position) in positions.into_iter().enumerate() {
+            let ordinal = ordinal as u64;
+            while oplog.current_oplog_index().await.next().as_u64() < position {
                 oplog.add(OplogEntry::grow_memory(17)).await.unwrap();
             }
             streams
@@ -8451,6 +8520,7 @@ async fn consumer_history_batches_dense_records_without_amplifying_sparse_reads(
                 )
                 .await
                 .unwrap();
+            assert_eq!(oplog.current_oplog_index().await.as_u64(), position);
         }
         drop(streams.current_control_metadata().await.unwrap());
         oplog.take_read_ranges();
@@ -8464,11 +8534,17 @@ async fn consumer_history_batches_dense_records_without_amplifying_sparse_reads(
             "the index catch-up reads are unchanged"
         );
         let journal_reads = &reads[scan.len()..];
-        assert_eq!(journal_reads.len(), expected_calls, "gap {gap}: calls");
+        assert_eq!(
+            journal_reads,
+            expected_reads
+                .into_iter()
+                .map(|(index, count)| (OplogIndex::from_u64(index), count))
+                .collect::<Vec<_>>()
+        );
         assert_eq!(
             journal_reads.iter().map(|(_, count)| count).sum::<u64>(),
             item_count,
-            "gap {gap}: no unrelated entries are fetched"
+            "no unrelated entries are fetched"
         );
         assert!(journal_reads.iter().all(|(_, count)| *count <= 1024));
         let bytes = history
