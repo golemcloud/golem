@@ -1,22 +1,22 @@
-# Invoking a Go Golem Agent with `golem agent invoke`
+# Invoking a Go Golem Actor with `golem actor invoke`
 
 ## Overview
 
-`golem agent invoke` calls a method on a deployed agent and **waits for the result**. An agent addressed by its key is created automatically on first invocation if it does not exist yet. Standard output, error, and log streams from the agent are streamed live to the terminal by default.
+`golem actor invoke` calls a method on a deployed actor and **waits for the result**. An actor addressed by its key is created automatically on first invocation if it does not exist yet. Standard output, error, and log streams from the actor are streamed live to the terminal by default.
 
 Both `golem` and `golem-cli` can be used — every command below works with either binary.
 
 ## Steps
 
-1. **Identify the agent** by its key — type name and constructor parameters (`CounterAgent("my-counter")`) — or by its agent ID (`CounterAgent[<agent-id>]`).
+1. **Identify the actor** by its key — type name and constructor parameters (`CounterAgent("my-counter")`) — or by its actor ID (`CounterAgent[<agent-id>]`).
 2. **Pick the method** to call (the WIT name, e.g. `increment`, `add`, `value`).
-3. **Run `golem agent invoke`** with the agent's key (or agent ID), method name, and any arguments.
+3. **Run `golem actor invoke`** with the actor's key (or actor ID), method name, and any arguments.
 4. **Read the result** — text by default, or `--format json` / `--format yaml` for machine output.
 
 ## Usage
 
 ```shell
-golem agent invoke <AGENT_ADDRESS> <FUNCTION_NAME> [ARGUMENTS...]
+golem actor invoke <AGENT_ADDRESS> <FUNCTION_NAME> [ARGUMENTS...]
 ```
 
 ## Encoding Parameters
@@ -38,19 +38,19 @@ Custom HTTP endpoints use a different rule: structured JSON bodies contain the n
 
 `--format json` selects output formatting, not input encoding. Triggered and scheduled CLI invocations use the same positional arguments.
 
-## Agent Address Format
+## Actor Address Format
 
-The address names the agent in one of two ways:
+The address names the actor in one of two ways:
 
 ```
-AgentTypeName(param1, param2, ...)   # a key: the keyed agent of these constructor parameters
-AgentTypeName[<agent-id>]            # an agent ID: the UUID that Golem issued for the agent
-<agent-id>                           # the bare agent ID
+AgentTypeName(param1, param2, ...)   # a key: the keyed actor of these constructor parameters
+AgentTypeName[<agent-id>]            # an actor ID: the UUID that Golem issued for the actor
+<agent-id>                           # the bare actor ID
 ```
 
-A key addresses the keyed agent of the constructor parameters, and the invocation creates it if it does not exist yet. An agent created without a key (`golem agent create` without `--keyed`) is reachable only by its agent ID.
+A key addresses the keyed actor of the constructor parameters, and the invocation creates it if it does not exist yet. An actor created without a key (`golem actor create` without `--keyed`) is reachable only by its actor ID.
 
-For a Go agent, the constructor parameters are the fields of its `ID` struct in declaration order. `CounterAgent`'s `ID` is `struct{ Name string }`, so its key is `CounterAgent("my-counter")`. For an agent whose `ID` has no fields (a singleton), use empty parentheses: `AgentTypeName()`.
+For a Go actor, the constructor parameters are the fields of its `ID` struct in declaration order. `CounterAgent`'s `ID` is `struct{ Name string }`, so its key is `CounterAgent("my-counter")`. For an actor whose `ID` has no fields (a singleton), use empty parentheses: `AgentTypeName()`.
 
 The address can optionally be prefixed with environment or application paths:
 
@@ -66,7 +66,7 @@ The address can optionally be prefixed with environment or application paths:
 ### Invoke a method with no parameters
 
 ```shell
-golem agent invoke 'CounterAgent("my-counter")' increment
+golem actor invoke 'CounterAgent("my-counter")' increment
 ```
 
 ### Invoke a method with an argument
@@ -74,31 +74,31 @@ golem agent invoke 'CounterAgent("my-counter")' increment
 `add` takes one parameter (the `By` field of `AddIn`), passed positionally:
 
 ```shell
-golem agent invoke 'CounterAgent("my-counter")' add 5
+golem actor invoke 'CounterAgent("my-counter")' add 5
 ```
 
 ### Read the current value
 
 ```shell
-golem agent invoke 'CounterAgent("my-counter")' value
+golem actor invoke 'CounterAgent("my-counter")' value
 ```
 
 ### Invoke in a specific environment
 
 ```shell
-golem agent invoke 'staging/CounterAgent("my-counter")' value
+golem actor invoke 'staging/CounterAgent("my-counter")' value
 ```
 
-### Invoke an agent by its agent ID
+### Invoke an actor by its actor ID
 
 ```shell
-golem agent invoke 'CounterAgent[<agent-id>]' value
+golem actor invoke 'CounterAgent[<agent-id>]' value
 ```
 
 ### Invoke with an explicit idempotency key
 
 ```shell
-golem agent invoke -i my-unique-key 'CounterAgent("my-counter")' increment
+golem actor invoke -i my-unique-key 'CounterAgent("my-counter")' increment
 ```
 
 ## Output
@@ -113,13 +113,13 @@ For machine-readable output, use `--format json` or `--format yaml`. A single re
 |--------|-------------|
 | `-t, --trigger` | Only trigger the invocation without waiting for the result (fire-and-forget) |
 | `-i, --idempotency-key <KEY>` | Set a specific idempotency key; use `"-"` for auto-generated |
-| `--no-stream` | Disable live streaming of agent stdout/stderr/log |
+| `--no-stream` | Disable live streaming of actor stdout/stderr/log |
 | `--schedule-at <DATETIME>` | Schedule the invocation at a specific time (requires `--trigger`; ISO 8601 format) |
-| `--expected-fingerprint <UUID>` | Fail, and run nothing, unless the agent is the incarnation with this fingerprint |
+| `--expected-fingerprint <UUID>` | Fail, and run nothing, unless the actor is the incarnation with this fingerprint |
 
 ## Value Syntax
 
-Key parameters and method arguments use Go syntax, read against the agent's schema:
+Key parameters and method arguments use Go syntax, read against the actor's schema:
 
 - Strings `"my-counter"`, runes `'x'`, integers `5`, floats `2.5`, booleans `true` / `false`.
 - Each exported field of a Go input struct is one positional parameter, named in lowerCamelCase with each initialism as one word (`AmountCents` → `amountCents`, `UserID` → `userId`, `APIKey` → `apiKey`).
@@ -128,11 +128,11 @@ Key parameters and method arguments use Go syntax, read against the agent's sche
 - Enum constants and variant cases by their published name: `closed`, `card{number: "1"}`, `amount(42)`.
 - Rich values as constructors: `Uuid("…")`, `Datetime("2026-01-01T00:00:00Z")`, `Duration("PT30S")` (or `30 * time.Second`).
 
-For example: `golem agent invoke 'ShelfAgent({zone: "a", level: 2}, closed, {"x"})' describe '"fragile"' '{ "k" => 2 }'`.
+For example: `golem actor invoke 'ShelfAgent({zone: "a", level: 2}, closed, {"x"})' describe '"fragile"' '{ "k" => 2 }'`.
 
 ## Key Constraints
 
-- `golem agent invoke` **blocks** until the agent returns; use `--trigger` for fire-and-forget.
+- `golem actor invoke` **blocks** until the actor returns; use `--trigger` for fire-and-forget.
 - Every invocation uses an idempotency key (auto-generated if not supplied), guaranteeing at-most-once execution even if the CLI retries.
 - If the component is not deployed yet and the CLI runs from an application directory, the command auto-builds and deploys it before invoking.
 - The key's constructor arguments must match the fields of the Go `ID` struct in order.
@@ -142,5 +142,5 @@ For example: `golem agent invoke 'ShelfAgent({zone: "a", level: 2}, closed, {"x"
 |-------|--------------|
 | [`golem-trigger-agent-go`](/next/how-to-guides/go/golem-trigger-agent-go) | Fire-and-forget invocation from the CLI (`--trigger`) |
 | [`golem-schedule-agent-go`](/next/how-to-guides/go/golem-schedule-agent-go) | Schedule a future invocation from the CLI |
-| [`golem-create-agent-instance-go`](/next/how-to-guides/go/golem-create-agent-instance-go) | Pre-create an agent instance (`golem agent create`) |
-| [`golem-add-agent-go`](/next/how-to-guides/go/golem-add-agent-go) | Define the agent and its methods |
+| [`golem-create-agent-instance-go`](/next/how-to-guides/go/golem-create-agent-instance-go) | Pre-create an actor instance (`golem actor create`) |
+| [`golem-add-agent-go`](/next/how-to-guides/go/golem-add-agent-go) | Define the actor and its methods |

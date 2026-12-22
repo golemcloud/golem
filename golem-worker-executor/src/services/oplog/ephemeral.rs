@@ -48,8 +48,8 @@ pub(super) mod tests;
 const MAX_QUEUED_WRITE_BATCHES: usize = 2;
 const MAX_RETAINED_RECEIPT_BATCHES: usize = 32;
 
-use golem_common::related_span;
-use golem_common::tracing::TraceOrigin;
+use golem_service_support::related_span;
+use golem_service_support::tracing::TraceOrigin;
 use tracing::{Instrument, Level, debug, error, info, warn};
 
 /// Oplog implementation for ephemeral agents, writing directly to archive layers.
@@ -68,6 +68,7 @@ pub struct EphemeralOplog {
     primary_service: Arc<dyn OplogService>,
     jobs: UnboundedSender<EphemeralJob>,
     closed: OplogCloseCompletion,
+    settled: OplogCloseCompletion,
     tasks: super::WorkerTasks,
     retired: AtomicBool,
     executor_shutdown: Arc<AtomicBool>,
@@ -108,6 +109,9 @@ enum EphemeralJob {
     Commit {
         wait_for_storage: bool,
         done: tokio::sync::oneshot::Sender<Result<BTreeMap<OplogIndex, OplogEntry>, OplogError>>,
+    },
+    SettleWrites {
+        done: tokio::sync::oneshot::Sender<()>,
     },
     Drain {
         done: tokio::sync::oneshot::Sender<()>,
@@ -458,6 +462,13 @@ impl EphemeralOplog {
                             .map(|()| state.take_receipts());
                         let _ = done.send(result);
                     }
+                    EphemeralJob::SettleWrites { done } => {
+                        let _ = state.flush(true).await;
+                        // A fence can refuse flush before its barrier. Writes already handed
+                        // to the writer must still finish before storage can prove absence.
+                        state.wait_for_admitted_writes().await;
+                        let _ = done.send(());
+                    }
                     EphemeralJob::Drain { done } => {
                         // The job has no error to reply with: a fence stays latched, where
                         // `archive` and every later write read it.
@@ -536,10 +547,22 @@ impl EphemeralOplog {
         let transfer_closed = MultiLayerOplogService::transfer_closed(&transfer_fiber);
         let transfer_to_close = transfer_fiber.clone();
         let service_to_close = multi_layer_oplog_service.clone();
+        let (settle, settled) = tokio::sync::oneshot::channel();
         // Independently drive shutdown even when the last observer drops its completion future.
         // Joining the writer outside the actor also covers actor panics and abandoned replies.
         let cleanup = tokio::spawn(async move {
             let (actor, writer) = futures::join!(actor, writer_task);
+            let settlement = actor
+                .as_ref()
+                .map(|_| ())
+                .map_err(|error| error.to_string())
+                .and(
+                    writer
+                        .as_ref()
+                        .map(|_| ())
+                        .map_err(|error| error.to_string()),
+                );
+            let _ = settle.send(settlement);
             service_to_close.abort_transfer_in_drop(&transfer_to_close);
             let transfer = transfer_closed.await;
             actor.map_err(|error| error.to_string())?;
@@ -556,6 +579,9 @@ impl EphemeralOplog {
             primary_service,
             jobs,
             closed,
+            settled: async move { settled.await.map_err(|error| error.to_string())? }
+                .boxed()
+                .shared(),
             tasks: super::WorkerTasks::default(),
             retired: AtomicBool::new(false),
             executor_shutdown,
@@ -1178,6 +1204,16 @@ impl Oplog for EphemeralOplog {
         dropped
     }
 
+    async fn settle_pending_writes(&self) -> Result<(), String> {
+        let (done, reply) = tokio::sync::oneshot::channel();
+        if self.jobs.send(EphemeralJob::SettleWrites { done }).is_ok() && reply.await.is_ok() {
+            Ok(())
+        } else {
+            // Normal actor/writer exits settle writes even if archive storage refused them.
+            self.settled.clone().await
+        }
+    }
+
     async fn commit(
         &self,
         level: CommitLevel,
@@ -1374,6 +1410,16 @@ impl Oplog for EphemeralOplog {
     ) -> Result<Vec<u8>, String> {
         self.primary_service
             .download_raw_payload(&self.owned_agent_id, self.agent_mode, payload_id, md5_hash)
+            .await
+    }
+
+    async fn delete_raw_payload(
+        &self,
+        payload_id: PayloadId,
+        md5_hash: Vec<u8>,
+    ) -> Result<(), String> {
+        self.primary_service
+            .delete_raw_payload(&self.owned_agent_id, self.agent_mode, payload_id, md5_hash)
             .await
     }
 

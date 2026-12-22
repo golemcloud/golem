@@ -861,9 +861,15 @@ const program = Effect.gen(function* () {
   accepts durations in days and time units (`PnDTnHnMnS`) and rejects calendar units.
   `fromDuration` rejects infinite, zero, and negative durations and sends whole and fractional
   seconds.
-- `id`, `parents`, `expiresAt`, `inspect`, `derive`, and `deriveScope` borrow the card. `revoke`,
-  `install`, and `release` move the card before the host call, because the host drops the
-  handle even when the call fails. Any later use fails with `PermissionsHostError`.
+- `id`, `parents`, `expiresAt`, `inspect`, `derive`, and `deriveScope` borrow the card until the
+  host call settles; while it is pending, `revoke`, `install`, `release` and sending the card fail
+  with `PermissionsHostError`. `revoke`, `install`, and `release` move the card before the host
+  call, because the host drops the handle even when the call fails. Any later use fails with
+  `PermissionsHostError`.
+- Every operation except `release`, `listModules` and `validateGrant` is an asynchronous host
+  call: while it waits, the other tasks of a non-serial agent keep running. A started `derive`,
+  `deriveFromWallet`, `install` or `revoke` completes and keeps its effect even when its fiber is
+  interrupted.
 - `CardId` is opaque. Compare IDs with `Equal.equals` or use them in Effect collections. Printing,
   logging, and JSON serialization show `CardId(<redacted>)`.
 - `wallet` returns owned cards; release the ones that you do not keep with `release`, or use

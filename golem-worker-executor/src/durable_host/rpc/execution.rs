@@ -58,11 +58,11 @@ use golem_common::model::invocation_context::InvocationContextStack;
 use golem_common::model::invocation_context::SpanId;
 use golem_common::model::oplog::HostPayloadPair;
 use golem_common::model::oplog::host_functions::GolemRpcWasmRpcInvokeAndAwaitResult;
-use golem_common::related_span;
 use golem_common::schema::schema_value::SchemaValue;
-use golem_common::tracing::TraceOrigin;
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_service_base::model::auth::AuthCtx;
+use golem_service_support::related_span;
+use golem_service_support::tracing::TraceOrigin;
 use std::fmt::Formatter;
 use std::sync::Arc;
 use tracing::Instrument;
@@ -76,6 +76,8 @@ pub fn classify_rpc_error(err: &InternalRpcError) -> HostFailureKind {
         | InternalRpcError::Denied { .. }
         | InternalRpcError::NotFound { .. }
         | InternalRpcError::RemoteAgentError { .. }
+        | InternalRpcError::RemoteToolError { .. }
+        | InternalRpcError::ResourceExhausted { .. }
         | InternalRpcError::Conflict { .. }
         | InternalRpcError::Cancelled { .. }
         | InternalRpcError::CannotCancelRunning { .. }

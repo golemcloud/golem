@@ -150,6 +150,17 @@ async fn encode_invocation_error(error: ToolInvokeError<RawCustomToolError>) -> 
             wire::ToolError::InvalidResult(format!("protocol error: {message}"))
         }
         ToolInvokeError::Denied(message) => wire::ToolError::ConstraintViolation(message),
+        ToolInvokeError::NotFound(message) => {
+            wire::ToolError::InvalidResult(format!("not found: {message}"))
+        }
+        ToolInvokeError::Conflict(message) => wire::ToolError::ConstraintViolation(message),
+        ToolInvokeError::CannotCancelRunning(message) => {
+            wire::ToolError::ConstraintViolation(message)
+        }
+        ToolInvokeError::ReentrantCall(message) => wire::ToolError::ConstraintViolation(message),
+        ToolInvokeError::RemoteAgent(error) => {
+            wire::ToolError::InvalidResult(format!("remote agent error: {error}"))
+        }
         ToolInvokeError::InternalError(message) => {
             wire::ToolError::InvalidResult(format!("internal error: {message}"))
         }

@@ -11,16 +11,12 @@ use super::{GuestResultRepr, TypeScriptBridgeGenerator};
 const EFFECT_RESULT_ALIAS: &str = "EffectResult";
 use crate::bridge_gen::parameter_naming::ParameterNaming;
 use crate::bridge_gen::tool_bridge_client_directory_name;
-use crate::bridge_gen::tool_common::{
-    command_path, field_names, global_surfaces, idx_to_usize, synthetic_agent_type,
-};
+use crate::bridge_gen::tool_common::{ToolPlan, idx_to_usize, synthetic_agent_type};
 use anyhow::{Context, anyhow};
 use camino::{Utf8Path, Utf8PathBuf};
 use golem_common::schema::SchemaType;
 use golem_common::schema::graph::{SchemaGraph, reachable_defs};
-use golem_common::schema::tool::canonical::{
-    CanonicalInputField, CanonicalSurfaceRef, record_schema_from_field_graphs,
-};
+use golem_common::schema::tool::canonical::{CanonicalInputField, CanonicalSurfaceRef};
 use golem_common::schema::tool::{CommandBody, CommandNode, Tool};
 use heck::ToUpperCamelCase;
 use serde_json::json;
@@ -39,7 +35,6 @@ enum SourceDialect {
 struct ClientNode {
     index: usize,
     class_name: String,
-    provided: Vec<CanonicalSurfaceRef>,
 }
 
 type CollectedNames = (
@@ -49,7 +44,7 @@ type CollectedNames = (
 );
 
 pub struct TypeScriptToolBridgeGenerator {
-    tool: Tool,
+    plan: ToolPlan,
     tool_name: String,
     rpc_tool_name: String,
     target_path: Utf8PathBuf,
@@ -82,8 +77,9 @@ impl TypeScriptToolBridgeGenerator {
             .context("tool command tree must contain a root command")?
             .name
             .clone();
-        let (clients, error_names, reserved) = collect_names(&tool, &tool_name)?;
-        let synthetic = synthetic_agent_type(&tool, &tool_name)?;
+        let plan = ToolPlan::new(tool, |_| anyhow!("child out of bounds"))?;
+        let (clients, error_names, reserved) = collect_names(&plan);
+        let synthetic = synthetic_agent_type(&plan, &tool_name)?;
         let inner = TypeScriptBridgeGenerator::new_guest_with_extra_reserved_names(
             synthetic,
             target_path,
@@ -92,7 +88,7 @@ impl TypeScriptToolBridgeGenerator {
         )?;
         let schema_graph_registry_name = inner.schema_graphs.borrow().name().to_string();
         Ok(Self {
-            tool,
+            plan,
             tool_name,
             rpc_tool_name,
             target_path: target_path.to_path_buf(),
@@ -163,6 +159,33 @@ impl TypeScriptToolBridgeGenerator {
         let mut types = TsWriter::new();
         self.inner.generate_ts_type_definitions(&mut types)?;
         body.push_str(&types.finish_string());
+        let mut used = ParameterNaming::new();
+        used.reserve_many(["protocol", "ToolInputStream", EFFECT_RESULT_ALIAS]);
+        for client in self.clients.values() {
+            used.reserve(&client.class_name);
+        }
+        used.reserve_many(self.error_names.values().cloned());
+        for (_, name) in self.inner.type_naming.types() {
+            used.reserve(name.to_string());
+            used.reserve(format!("encode{name}"));
+            used.reserve(format!("decode{name}"));
+        }
+        used.reserve(self.schema_graphs.borrow().name());
+        for (index, old_name) in self
+            .clients
+            .iter()
+            .map(|(index, client)| (*index, &client.class_name))
+            .chain(self.error_names.iter().map(|(index, name)| (*index, name)))
+        {
+            let stem = std::iter::once(self.tool_name.clone())
+                .chain(self.plan.reachable_path(index)?.iter().cloned())
+                .map(|part| part.to_upper_camel_case())
+                .collect::<String>();
+            if stem.is_empty() || !stem.starts_with(|c: char| c.is_ascii_alphabetic()) {
+                let synonym = used.fresh(old_name.replacen("Tool", "Function", 1));
+                body.push_str(&format!("export {{ {old_name} as {synonym} }};\n"));
+            }
+        }
         let schema_graphs = self.schema_graphs.borrow().definitions();
         if !schema_graphs.is_empty() {
             out.push('\n');
@@ -220,12 +243,13 @@ impl TypeScriptToolBridgeGenerator {
         }
         for (index, accessor, name) in planned {
             if accessor {
-                self.write_accessor(out, client, index, &name, dialect)?;
+                self.write_accessor(out, index, &name, dialect)?;
             } else {
                 match dialect {
-                    SourceDialect::Promise => self.write_leaf(out, client, index, &name)?,
-                    SourceDialect::Effect => self.write_effect_leaf(out, client, index, &name)?,
+                    SourceDialect::Promise => self.write_leaf(out, index, &name)?,
+                    SourceDialect::Effect => self.write_effect_leaf(out, index, &name)?,
                 }
+                self.write_handle_methods(out, index, &name, dialect)?;
             }
         }
         out.push_str("}\n\n");
@@ -235,7 +259,6 @@ impl TypeScriptToolBridgeGenerator {
     fn write_accessor(
         &self,
         out: &mut String,
-        parent: &ClientNode,
         child_index: usize,
         name: &str,
         dialect: SourceDialect,
@@ -244,11 +267,9 @@ impl TypeScriptToolBridgeGenerator {
             .clients
             .get(&child_index)
             .context("missing child client")?;
-        let fields = global_surfaces(&self.tool, child_index)
-            .into_iter()
-            .filter(|s| !parent.provided.contains(s))
-            .map(|s| self.field(child_index, s))
-            .collect::<anyhow::Result<Vec<_>>>()?;
+        let fields = self
+            .plan
+            .accessor_fields(child_index, |s| self.field(child_index, s))?;
         let names = self.param_names(
             &fields,
             &["runtime", "inherited", "stdin", &child.class_name],
@@ -276,25 +297,18 @@ impl TypeScriptToolBridgeGenerator {
         Ok(())
     }
 
-    fn write_effect_leaf(
-        &self,
-        out: &mut String,
-        client: &ClientNode,
-        index: usize,
-        name: &str,
-    ) -> anyhow::Result<()> {
+    fn write_effect_leaf(&self, out: &mut String, index: usize, name: &str) -> anyhow::Result<()> {
         let body = self
             .node(index)?
             .body
             .as_ref()
             .context("leaf command has no body")?;
-        let (provided, remaining) = self.leaf_fields(index, &client.provided)?;
-        let mut all = provided;
-        all.extend(remaining.clone());
+        let fields = self.plan.leaf_fields(index, |s| self.field(index, s))?;
         let graph = self
             .schema_graphs
             .borrow_mut()
-            .intern(self.record_schema(&all)?);
+            .intern(self.plan.record_schema(&fields)?);
+        let remaining = fields.remaining;
         let error_type = self
             .error_names
             .get(&index)
@@ -332,12 +346,7 @@ impl TypeScriptToolBridgeGenerator {
             .map(|(f, n)| self.inner.encode_schema_value(n, &f.type_))
             .collect::<anyhow::Result<Vec<_>>>()?
             .join(", ");
-        let path = serde_json::to_string(
-            &command_path(&self.tool, index)?
-                .into_iter()
-                .skip(1)
-                .collect::<Vec<_>>(),
-        )?;
+        let path = serde_json::to_string(&self.plan.path(index)[1..])?;
         let has_stdout = body.stdout.is_some();
         let has_stderr = body.stderr.is_some();
         let has_output = has_stdout || has_stderr;
@@ -380,22 +389,15 @@ impl TypeScriptToolBridgeGenerator {
         Ok(())
     }
 
-    fn write_leaf(
-        &self,
-        out: &mut String,
-        client: &ClientNode,
-        index: usize,
-        name: &str,
-    ) -> anyhow::Result<()> {
+    fn write_leaf(&self, out: &mut String, index: usize, name: &str) -> anyhow::Result<()> {
         let body = self
             .node(index)?
             .body
             .as_ref()
             .context("leaf command has no body")?;
-        let (provided, remaining) = self.leaf_fields(index, &client.provided)?;
-        let mut all = provided;
-        all.extend(remaining.clone());
-        let graph = self.record_schema(&all)?;
+        let fields = self.plan.leaf_fields(index, |s| self.field(index, s))?;
+        let graph = self.plan.record_schema(&fields)?;
+        let remaining = fields.remaining;
         let graph = self.schema_graphs.borrow_mut().intern(graph);
         let error_type = self
             .error_names
@@ -430,12 +432,7 @@ impl TypeScriptToolBridgeGenerator {
             .map(|(f, n)| self.inner.encode_schema_value(n, &f.type_))
             .collect::<anyhow::Result<Vec<_>>>()?
             .join(", ");
-        let path = serde_json::to_string(
-            &command_path(&self.tool, index)?
-                .into_iter()
-                .skip(1)
-                .collect::<Vec<_>>(),
-        )?;
+        let path = serde_json::to_string(&self.plan.path(index)[1..])?;
         let has_stdout = body.stdout.is_some();
         let has_stderr = body.stderr.is_some();
         let has_output = has_stdout || has_stderr;
@@ -470,6 +467,118 @@ impl TypeScriptToolBridgeGenerator {
             out.push_str("    } catch (error) { if ((error as any)?.tag === 'rpc') throw error; throw protocol('invalid tool result', error); }\n");
         }
         out.push_str("  }\n");
+        Ok(())
+    }
+
+    fn write_handle_methods(
+        &self,
+        out: &mut String,
+        index: usize,
+        name: &str,
+        dialect: SourceDialect,
+    ) -> anyhow::Result<()> {
+        let body = self
+            .node(index)?
+            .body
+            .as_ref()
+            .context("leaf command has no body")?;
+        let fields = self.plan.leaf_fields(index, |s| self.field(index, s))?;
+        let graph = self.plan.record_schema(&fields)?;
+        let remaining = fields.remaining;
+        let graph = self.schema_graphs.borrow_mut().intern(graph);
+        let names = self.param_names(&remaining, &["stdin", "at", "id"]);
+        let encoded = remaining
+            .iter()
+            .zip(&names)
+            .map(|(field, name)| self.inner.encode_schema_value(name, &field.type_))
+            .collect::<anyhow::Result<Vec<_>>>()?
+            .join(", ");
+        let result = self.return_type(body)?;
+        let error = self
+            .error_names
+            .get(&index)
+            .map(String::as_str)
+            .unwrap_or("never");
+        let path = serde_json::to_string(&self.plan.path(index)[1..])?;
+        let effect = matches!(dialect, SourceDialect::Effect);
+        let inherited = if effect {
+            "this.inherited.map(encode => encode())"
+        } else {
+            "this.inherited"
+        };
+        let decode_name = format!("$decode{name}");
+        let error_name = format!("$error{name}");
+        if effect {
+            out.push_str(&format!("  private {decode_name}(invocationResult: base.ToolInvocationResult): Effect.Effect<{result}, base.ToolRuntimeError<{error}>> {{\n    return Effect.suspend(() => {{ try {{\n"));
+            if body.result.is_none() {
+                out.push_str("      if (invocationResult.result !== undefined) throw new Error('unexpected tool result');\n      return Effect.void;\n");
+            } else {
+                out.push_str("      return Effect.try({ try: () => {\n");
+                self.write_result(out, body, true)?;
+                out.push_str(
+                    "      }, catch: error => protocol('invalid tool result', error) });\n",
+                );
+            }
+            out.push_str("    } catch (error) { return Effect.fail(protocol('invalid tool result', error)); } });\n  }\n");
+        } else {
+            out.push_str(&format!("  private {decode_name}(invocationResult: base.ToolInvocationResult): {result} {{\n"));
+            self.write_result(out, body, false)?;
+            out.push_str("  }\n");
+        }
+        out.push_str(&format!(
+            "  private {error_name}(error: unknown): never {{\n"
+        ));
+        self.write_invocation_error(out, body, error, "    ", dialect);
+        out.push_str("  }\n");
+        for scheduled in [false, true] {
+            let operation = if scheduled { "schedule" } else { "trigger" };
+            let mut args = self.params(
+                &remaining,
+                &names,
+                !scheduled && body.stdin.as_ref().is_some_and(|stdin| stdin.required),
+            )?;
+            if scheduled {
+                args.insert(0, "at: base.Datetime".to_string());
+            }
+            if !scheduled && let Some(stdin) = &body.stdin {
+                let optional = if stdin.required { "" } else { "?" };
+                args.push(format!("stdin{optional}: ToolInputStream"));
+            }
+            let stdin = if !scheduled && body.stdin.is_some() {
+                "stdin"
+            } else {
+                "undefined"
+            };
+            let at = if scheduled { "at" } else { "undefined" };
+            let return_type = if effect {
+                format!(
+                    "Effect.Effect<base.Invocation<{result}, base.ToolRuntimeError<{error}>>, base.ToolRuntimeError<{error}>, base.ToolRequirements | Scope.Scope>"
+                )
+            } else {
+                format!("Promise<base.Invocation<{result}>>")
+            };
+            out.push_str(&format!(
+                "  ${operation}{name}({}): {return_type} {{\n",
+                args.join(", ")
+            ));
+            let input = format!(
+                "{{ graph: {graph}, value: {{ tag: 'record' as const, fields: [...{inherited}, {encoded}] }} }}"
+            );
+            if effect {
+                out.push_str(&format!("    return Effect.try({{ try: (): base.TypedSchemaValue => ({input}), catch: error => protocol('failed to encode tool input', error) }}).pipe(Effect.flatMap(input => this.runtime.accept!({path}, input, {stdin}, {at}, value => this.{decode_name}(value), error => this.{error_name}(error))));\n"));
+            } else {
+                out.push_str(&format!("    return this.runtime.accept!({path}, {input}, {stdin}, {at}, value => this.{decode_name}(value), error => this.{error_name}(error));\n"));
+            }
+            out.push_str("  }\n");
+        }
+        let return_type = if effect {
+            format!(
+                "Effect.Effect<base.Invocation<{result}, base.ToolRuntimeError<{error}>>, base.ToolRuntimeError<{error}>, base.ToolRequirements | Scope.Scope>"
+            )
+        } else {
+            format!("base.Invocation<{result}>")
+        };
+        out.push_str(&format!("  $get{name}Invocation(id: base.InvocationId): {return_type} {{\n    return this.runtime.getInvocation!(id, value => this.{decode_name}(value), error => this.{error_name}(error));\n  }}\n"));
         Ok(())
     }
 
@@ -654,55 +763,15 @@ impl TypeScriptToolBridgeGenerator {
             .collect()
     }
 
-    fn leaf_fields(
-        &self,
-        index: usize,
-        provided: &[CanonicalSurfaceRef],
-    ) -> anyhow::Result<(Vec<CanonicalInputField>, Vec<CanonicalInputField>)> {
-        let supplied = provided
-            .iter()
-            .map(|s| self.field(index, *s))
-            .collect::<anyhow::Result<Vec<_>>>()?;
-        let names = supplied
-            .iter()
-            .flat_map(field_names)
-            .collect::<BTreeSet<_>>();
-        let mut remaining = Vec::new();
-        for surface in self.tool.canonical_input_surfaces(index) {
-            let field = self.field(index, surface)?;
-            if !provided.contains(&surface)
-                && !field_names(&field).iter().any(|n| names.contains(n))
-            {
-                remaining.push(field);
-            }
-        }
-        Ok((supplied, remaining))
-    }
-    fn record_schema(&self, fields: &[CanonicalInputField]) -> anyhow::Result<SchemaGraph> {
-        let graphs = fields
-            .iter()
-            .map(|f| {
-                (
-                    f.name.clone(),
-                    SchemaGraph {
-                        defs: reachable_defs(&self.tool.schema, &f.type_),
-                        root: f.type_.clone(),
-                    },
-                )
-            })
-            .collect::<Vec<_>>();
-        let graph = record_schema_from_field_graphs(graphs.iter().map(|(n, g)| (n.as_str(), g)))
-            .map_err(|e| anyhow!("failed to build tool input record schema: {e}"))?;
-        Ok(graph)
-    }
     fn schema_graph(&self, typ: &SchemaType) -> String {
         self.schema_graphs.borrow_mut().intern(SchemaGraph {
-            defs: reachable_defs(&self.tool.schema, typ),
+            defs: reachable_defs(&self.plan.tool.schema, typ),
             root: typ.clone(),
         })
     }
     fn node(&self, i: usize) -> anyhow::Result<&CommandNode> {
-        self.tool
+        self.plan
+            .tool
             .commands
             .nodes
             .get(i)
@@ -716,7 +785,8 @@ impl TypeScriptToolBridgeGenerator {
             .collect()
     }
     fn field(&self, i: usize, s: CanonicalSurfaceRef) -> anyhow::Result<CanonicalInputField> {
-        self.tool
+        self.plan
+            .tool
             .canonical_field_for_surface(i, s)
             .ok_or_else(|| anyhow!("canonical surface {s:?} did not resolve"))
     }
@@ -750,75 +820,28 @@ fn error_variant_names(body: &CommandBody) -> Vec<String> {
         .map(|e| n.fresh(type_ident([e.name.clone()], "")))
         .collect()
 }
-fn collect_names(tool: &Tool, name: &str) -> anyhow::Result<CollectedNames> {
-    fn visit(
-        tool: &Tool,
-        tool_name: &str,
-        i: usize,
-        path: Vec<String>,
-        provided: Vec<CanonicalSurfaceRef>,
-        clients: &mut BTreeMap<usize, ClientNode>,
-        errors: &mut BTreeMap<usize, String>,
-        used: &mut BTreeSet<String>,
-    ) -> anyhow::Result<()> {
-        let node = tool
-            .commands
-            .nodes
-            .get(i)
-            .context("command index out of bounds")?;
-        if i == 0 || !node.subcommands.is_empty() {
-            let class_name = unique(
-                type_ident(
-                    std::iter::once(tool_name.to_string()).chain(path.clone()),
-                    "Client",
-                ),
-                used,
-            );
-            clients.insert(
-                i,
-                ClientNode {
-                    index: i,
-                    class_name,
-                    provided: provided.clone(),
-                },
-            );
-        }
-        if node.body.as_ref().is_some_and(|b| !b.errors.is_empty()) {
-            errors.insert(
-                i,
-                unique(
-                    type_ident(
-                        std::iter::once(tool_name.to_string()).chain(path.clone()),
-                        "Error",
-                    ),
-                    used,
-                ),
-            );
-        }
-        for child in &node.subcommands {
-            let ci = idx_to_usize(*child)?;
-            let cn = tool.commands.nodes.get(ci).context("child out of bounds")?;
-            let mut p = path.clone();
-            p.push(cn.name.clone());
-            let mut supplied = provided.clone();
-            supplied.extend(
-                global_surfaces(tool, ci)
-                    .into_iter()
-                    .filter(|s| !provided.contains(s)),
-            );
-            visit(tool, tool_name, ci, p, supplied, clients, errors, used)?;
-        }
-        Ok(())
-    }
-    let mut c = BTreeMap::new();
-    let mut e = BTreeMap::new();
-    let mut u = BTreeSet::from([
+fn collect_names(plan: &ToolPlan) -> CollectedNames {
+    let mut clients = BTreeMap::new();
+    let mut errors = BTreeMap::new();
+    let mut used = BTreeSet::from([
         "protocol".to_string(),
         "ToolInputStream".to_string(),
         EFFECT_RESULT_ALIAS.to_string(),
     ]);
-    visit(tool, name, 0, vec![], vec![], &mut c, &mut e, &mut u)?;
-    Ok((c, e, u.into_iter().collect()))
+    for (index, node, _) in plan.preorder() {
+        let path = plan.path(index);
+        if index == 0 || !node.subcommands.is_empty() {
+            let class_name = unique(type_ident(path.iter().cloned(), "Client"), &mut used);
+            clients.insert(index, ClientNode { index, class_name });
+        }
+        if node.body.as_ref().is_some_and(|b| !b.errors.is_empty()) {
+            errors.insert(
+                index,
+                unique(type_ident(path.iter().cloned(), "Error"), &mut used),
+            );
+        }
+    }
+    (clients, errors, used.into_iter().collect())
 }
 
 #[cfg(test)]
@@ -864,6 +887,82 @@ mod tests {
         }
     }
 
+    #[test]
+    fn fallback_function_names_alias_the_existing_generated_clients() {
+        let mut tool = presented_tool();
+        tool.commands.nodes[0].name = "123".to_string();
+        let mut generator =
+            TypeScriptToolBridgeGenerator::new(tool, Utf8Path::new("unused"), true).unwrap();
+        let source = generator.source().unwrap();
+        assert!(source.contains("export class Tool123Client"), "{source}");
+        assert!(
+            source.contains("export { Tool123Client as Function123Client };"),
+            "{source}"
+        );
+        let source =
+            TypeScriptToolBridgeGenerator::new(presented_tool(), Utf8Path::new("unused"), true)
+                .unwrap()
+                .source()
+                .unwrap();
+        assert!(!source.contains(" as Function"), "{source}");
+    }
+
+    #[test]
+    fn actor_id_getters_preserve_preexisting_method_names() {
+        use golem_common::model::agent::AgentMode;
+        use golem_common::schema::{AgentMethodSchema, InputSchema, OutputSchema};
+
+        let plan = ToolPlan::new(presented_tool(), |_| anyhow!("invalid child")).unwrap();
+        let mut schema = synthetic_agent_type(&plan, "IdentityFixture").unwrap();
+        schema.mode = AgentMode::Durable;
+        schema.methods = ["actorId", "actorId1", "agentId"]
+            .into_iter()
+            .map(|name| AgentMethodSchema {
+                name: name.to_string(),
+                description: String::new(),
+                prompt_hint: None,
+                input_schema: InputSchema::parameters(vec![]),
+                output_schema: OutputSchema::Unit,
+                http_endpoint: vec![],
+                read_only: None,
+            })
+            .collect();
+        let mut generator = TypeScriptBridgeGenerator::new_guest_with_extra_reserved_names(
+            schema,
+            Utf8Path::new("unused"),
+            true,
+            vec![],
+        )
+        .unwrap();
+        let mut writer = TsWriter::new();
+        generator.generate_guest_ts_class(&mut writer).unwrap();
+        let guest = writer.finish_string();
+        assert!(guest.contains("  agentId(): ReturnType"), "{guest}");
+        assert!(guest.contains("  actorId2(): ReturnType"), "{guest}");
+        assert!(guest.contains("readonly actorId:"), "{guest}");
+        assert!(guest.contains("readonly actorId1:"), "{guest}");
+        let mut writer = TsWriter::new();
+        generator.generate_ts_agent_id_getter(&mut writer);
+        generator
+            .generate_ts_remote_methods(&mut writer, "IdentityFixture")
+            .unwrap();
+        let external = writer.finish_string();
+        assert!(
+            external.contains("async actorId2(): Promise<base.AgentId>"),
+            "{external}"
+        );
+        assert!(external.contains("readonly actorId:"), "{external}");
+        assert!(external.contains("readonly actorId1:"), "{external}");
+        generator.agent_type.mode = AgentMode::Ephemeral;
+        let mut writer = TsWriter::new();
+        generator.generate_ts_class(&mut writer, "config").unwrap();
+        let ephemeral = writer.finish_string();
+        assert!(!ephemeral.contains("agentId(): "), "{ephemeral}");
+        assert!(!ephemeral.contains("actorId2("), "{ephemeral}");
+        assert!(ephemeral.contains("readonly actorId:"), "{ephemeral}");
+        assert!(ephemeral.contains("readonly actorId1:"), "{ephemeral}");
+    }
+
     fn assert_presented_tool_package(target: &Utf8Path, effect: bool) {
         let package: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(target.join("package.json")).unwrap())
@@ -879,6 +978,20 @@ mod tests {
         );
         assert!(source.contains("presented_search("), "{source}");
         assert!(source.contains("find("), "{source}");
+        assert!(source.contains("$triggerfind("), "{source}");
+        assert!(
+            source.contains("$schedulefind(at: base.Datetime"),
+            "{source}"
+        );
+        assert!(
+            source.contains("$getfindInvocation(id: base.InvocationId)"),
+            "{source}"
+        );
+        assert!(
+            source.contains("this.runtime.accept!([\"find\"]"),
+            "{source}"
+        );
+        assert!(source.contains("base.Invocation<"), "{source}");
         assert!(
             source.contains("base.createToolClientRuntime(\"lookup-tool\")"),
             "{source}"
@@ -888,6 +1001,10 @@ mod tests {
             "{source}"
         );
         if effect {
+            assert!(
+                source.contains("try: (): base.TypedSchemaValue =>"),
+                "{source}"
+            );
             assert!(
                 source.contains("base.client(PresentedSearchClient, \"lookup-tool\")"),
                 "{source}"

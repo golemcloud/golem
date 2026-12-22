@@ -23,11 +23,11 @@ use golem_common::model::oplog::OplogInclude;
 use golem_common::model::poem::datetime::OpenApiTimestamp;
 use golem_common::model::tool::ToolName;
 use golem_common::model::{AgentId, IdempotencyKey, OwnedInvocationId};
-use golem_common::recorded_http_api_request;
 use golem_common::schema::ExternalTypedSchemaValue;
 use golem_service_base::api_tags::ApiTags;
 use golem_service_base::model::auth::GolemSecurityScheme;
 use golem_service_base::model::auth::surface::Surface;
+use golem_service_support::recorded_http_api_request;
 use poem_openapi::param::{Header, Path, Query};
 use poem_openapi::payload::Json;
 use poem_openapi_derive::{Enum, Object, OpenApi, Union};
@@ -39,7 +39,7 @@ type Result<T> = std::result::Result<T, ApiEndpointError>;
 
 /// The invocations of agents and standalone tools in one environment.
 ///
-/// An invocation ID is `<agent ID>.<UUID>` or `<tool name>.<UUID>`. The ID resolves only in
+/// An invocation ID is `<agent ID>.<UUID>` or `tool:<tool name>.<UUID>`. The ID resolves only in
 /// its environment; in any other environment the invocation is not found.
 ///
 /// Until invocation grants exist, `get`, `list` and `lookup` require the agent's `view`
@@ -298,7 +298,7 @@ pub enum InvocationKind {
 #[oai(rename_all = "camelCase")]
 #[serde(rename_all = "camelCase")]
 pub struct InvocationSummary {
-    /// `<agent ID>.<UUID>` or `<tool name>.<UUID>`
+    /// `<agent ID>.<UUID>` or `tool:<tool name>.<UUID>`
     pub invocation_id: String,
     pub agent_id: AgentId,
     pub environment_id: EnvironmentId,

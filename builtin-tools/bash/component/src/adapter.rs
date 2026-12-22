@@ -148,25 +148,45 @@ impl PreparedCommand for Invocation {
 /// A custom error's payload is rendered redacted and never debug-printed: it may carry
 /// capabilities.
 fn rpc_failure(
-    error: golem_rust::schema::wit::wire::ToolRpcError,
+    error: golem_rust::schema::wit::wire::RpcError,
     declared: &BTreeMap<String, u8>,
 ) -> (u8, String) {
-    use golem_rust::schema::wit::wire::{ToolError, ToolRpcError};
+    use golem_rust::schema::wit::wire::{AgentError, RpcError, ToolError};
     match error {
-        ToolRpcError::Denied(message) => (3, message),
-        ToolRpcError::NotFound(message) => (127, message),
-        ToolRpcError::Cancelled => (130, "Cancelled".into()),
-        ToolRpcError::RemoteToolError(
+        RpcError::Denied(message) => (3, message),
+        RpcError::NotFound(message) => (127, message),
+        RpcError::Cancelled(message) => (130, message),
+        RpcError::RemoteToolError(
             ToolError::InvalidInput(message) | ToolError::ConstraintViolation(message),
         ) => (2, message),
-        ToolRpcError::RemoteToolError(ToolError::CustomError(custom)) => {
+        RpcError::RemoteToolError(ToolError::CustomError(custom)) => {
             let payload = golem_rust::decode_typed_schema_value(&custom.payload).ok();
             render_custom_error(&custom.name, payload.as_ref(), declared)
         }
-        ToolRpcError::ProtocolError(message)
-        | ToolRpcError::RemoteInternalError(message)
-        | ToolRpcError::ResourceExhausted(message) => (1, message),
-        other => (1, format!("{other:?}")),
+        RpcError::RemoteToolError(ToolError::InvalidToolName(name)) => {
+            (1, format!("invalid tool name: {name}"))
+        }
+        RpcError::RemoteToolError(ToolError::InvalidCommandPath(path)) => {
+            (1, format!("invalid command path: {}", path.join(" ")))
+        }
+        RpcError::ProtocolError(message)
+        | RpcError::RemoteInternalError(message)
+        | RpcError::Conflict(message)
+        | RpcError::ReentrantCall(message)
+        | RpcError::CannotCancelRunning(message)
+        | RpcError::ResourceExhausted(message)
+        | RpcError::RemoteToolError(ToolError::InvalidResult(message))
+        | RpcError::RemoteAgentError(
+            AgentError::InvalidInput(message)
+            | AgentError::InvalidMethod(message)
+            | AgentError::InvalidType(message)
+            | AgentError::InvalidAgentId(message),
+        ) => (1, message),
+        // A tool call cannot return an agent's custom error. Do not debug-print its payload:
+        // the shared RPC error can carry capabilities here as well.
+        RpcError::RemoteAgentError(AgentError::CustomError(_)) => {
+            (1, "unexpected remote agent custom error".into())
+        }
     }
 }
 
@@ -264,11 +284,11 @@ fn failure(exit_code: u8, message: impl std::fmt::Display) -> CommandOutput {
 }
 
 #[cfg(target_arch = "wasm32")]
-pub(crate) fn install(session: &mut Session) -> Result<Vec<String>, String> {
+pub(crate) async fn install(session: &mut Session) -> Result<Vec<String>, String> {
     use golem_rust::bindings::golem::tool::host;
     use golem_schema::tool::wit::decode_tool;
     let mut tools = BTreeMap::new();
-    for registered in host::get_all_tools() {
+    for registered in host::get_all_tools().await {
         let tool = decode_tool(registered.definition).map_err(|error| {
             log::error!("tool discovery failed: {error:?}");
             format!("tool discovery failed: {error:?}")

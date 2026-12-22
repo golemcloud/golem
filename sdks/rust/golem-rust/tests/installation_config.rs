@@ -20,6 +20,11 @@ use golem_rust::schema::wit::{decode_value, wire::SchemaTypeBody};
 use golem_rust::{ConfigSchema, SchemaValue};
 use test_r::test;
 
+// An oplog processor without the agentic exports still reaches the config through `actor`.
+fn _actor_config_is_agentic_config<T>(config: Config<T>) -> golem_rust::actor::Config<T> {
+    config
+}
+
 #[test]
 fn declares_nested_installation_config_with_defaults() {
     #[expect(

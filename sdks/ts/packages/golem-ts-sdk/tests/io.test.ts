@@ -23,17 +23,24 @@
 // list-objects paging — without touching a live host.
 
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import * as KvBatch from 'wasi:keyvalue/eventual-batch@0.1.0';
+import * as KvEventual from 'wasi:keyvalue/eventual@0.1.0';
 import { z } from 'zod';
 
 // Register the Zod Standard Schema walker (compileSchema dispatches on vendor).
 import '../src/schema/zod';
-import { __blobTestState } from './mocks/blobstore';
+import {
+  __blobTestState,
+  Container as HostContainer,
+  OutgoingValue as HostOutgoingValue,
+} from './mocks/blobstore';
 
 // ---------------------------------------------------------------------------
 // In-memory host fakes (hoisted so the vi.mock factories can reference them)
 // ---------------------------------------------------------------------------
 
 const h = vi.hoisted(() => {
+  vi.resetModules();
   type Msg = { tag: 'text'; val: string } | { tag: 'binary'; val: Uint8Array };
 
   // --- keyvalue -------------------------------------------------------------
@@ -127,39 +134,46 @@ vi.mock('wasi:keyvalue/types@0.1.0', () => ({
 }));
 
 vi.mock('wasi:keyvalue/eventual@0.1.0', () => ({
-  get: (bucket: InstanceType<typeof h.FakeBucket>, key: string) => {
+  get: vi.fn(async (bucket: InstanceType<typeof h.FakeBucket>, key: string) => {
     const v = bucket.store.get(key);
     return v === undefined ? undefined : new h.FakeIncomingValue(v);
-  },
-  set: (
-    bucket: InstanceType<typeof h.FakeBucket>,
-    key: string,
-    ov: InstanceType<typeof h.FakeOutgoingValue>,
-  ) => {
-    bucket.store.set(key, ov.bytes);
-  },
-  delete_: (bucket: InstanceType<typeof h.FakeBucket>, key: string) => {
+  }),
+  set: vi.fn(
+    async (
+      bucket: InstanceType<typeof h.FakeBucket>,
+      key: string,
+      ov: InstanceType<typeof h.FakeOutgoingValue>,
+    ) => {
+      bucket.store.set(key, ov.bytes);
+    },
+  ),
+  delete_: vi.fn(async (bucket: InstanceType<typeof h.FakeBucket>, key: string) => {
     bucket.store.delete(key);
-  },
-  exists: (bucket: InstanceType<typeof h.FakeBucket>, key: string) => bucket.store.has(key),
+  }),
+  exists: vi.fn(async (bucket: InstanceType<typeof h.FakeBucket>, key: string) =>
+    bucket.store.has(key),
+  ),
 }));
 
 vi.mock('wasi:keyvalue/eventual-batch@0.1.0', () => ({
-  getMany: (bucket: InstanceType<typeof h.FakeBucket>, keys: string[]) =>
+  getMany: vi.fn(async (bucket: InstanceType<typeof h.FakeBucket>, keys: string[]) =>
     keys.map((k) => {
       const v = bucket.store.get(k);
       return v === undefined ? undefined : new h.FakeIncomingValue(v);
     }),
-  setMany: (
-    bucket: InstanceType<typeof h.FakeBucket>,
-    kvs: [string, InstanceType<typeof h.FakeOutgoingValue>][],
-  ) => {
-    for (const [k, ov] of kvs) bucket.store.set(k, ov.bytes);
-  },
-  deleteMany: (bucket: InstanceType<typeof h.FakeBucket>, keys: string[]) => {
+  ),
+  setMany: vi.fn(
+    async (
+      bucket: InstanceType<typeof h.FakeBucket>,
+      kvs: [string, InstanceType<typeof h.FakeOutgoingValue>][],
+    ) => {
+      for (const [k, ov] of kvs) bucket.store.set(k, ov.bytes);
+    },
+  ),
+  deleteMany: vi.fn(async (bucket: InstanceType<typeof h.FakeBucket>, keys: string[]) => {
     for (const k of keys) bucket.store.delete(k);
-  },
-  keys: (bucket: InstanceType<typeof h.FakeBucket>) => Array.from(bucket.store.keys()),
+  }),
+  keys: vi.fn(async (bucket: InstanceType<typeof h.FakeBucket>) => Array.from(bucket.store.keys())),
 }));
 
 vi.mock('golem:websocket/client@1.5.0', () => ({
@@ -185,6 +199,278 @@ beforeEach(() => {
 // KeyValue
 // ---------------------------------------------------------------------------
 
+describe('keyvalue async set', () => {
+  it('waits for host completion and maps asynchronous refusal through schema writes', async () => {
+    const bucket = await keyvalue.openBucket('async-set');
+    let refuse!: (error: unknown) => void;
+    vi.mocked(KvEventual.set).mockImplementationOnce(
+      () =>
+        new Promise<void>((_, reject) => {
+          refuse = reject;
+        }),
+    );
+    let settled = false;
+    const pending = bucket
+      .forSchema(z.string())
+      .set('held', 'asymmetric')
+      .finally(() => {
+        settled = true;
+      });
+    await Promise.resolve();
+    expect(settled).toBe(false);
+    refuse({ trace: () => 'key-value permission denied: write' });
+    await expect(pending).rejects.toMatchObject({
+      name: 'KeyValueError',
+      operation: 'eventual.set',
+      trace: 'key-value permission denied: write',
+    });
+  });
+});
+
+describe('keyvalue async delete-many', () => {
+  it('waits for asynchronous refusal in raw and schema batch deletions', async () => {
+    const bucket = await keyvalue.openBucket('async-delete-many');
+    for (const remove of [
+      () => bucket.deleteMany(['missing', 'beta', 'beta', 'a']),
+      () => bucket.forSchema(z.string()).deleteMany(['missing', 'beta', 'beta', 'a']),
+    ]) {
+      let refuse!: (error: unknown) => void;
+      vi.mocked(KvBatch.deleteMany).mockImplementationOnce(
+        () =>
+          new Promise<void>((_, reject) => {
+            refuse = reject;
+          }),
+      );
+      let settled = false;
+      const pending = remove().finally(() => {
+        settled = true;
+      });
+      await Promise.resolve();
+      expect(settled).toBe(false);
+      refuse({ trace: () => 'key-value permission denied: delete' });
+      await expect(pending).rejects.toMatchObject({
+        name: 'KeyValueError',
+        operation: 'eventual-batch.delete-many',
+        trace: 'key-value permission denied: delete',
+      });
+    }
+  });
+});
+
+describe('keyvalue async set-many', () => {
+  it('waits for asynchronous refusal in raw and schema batch writes', async () => {
+    const bucket = await keyvalue.openBucket('async-set-many');
+    for (const write of [
+      () =>
+        bucket.setMany([
+          ['beta', new Uint8Array([0, 255, 17])],
+          ['empty', new Uint8Array()],
+        ]),
+      () =>
+        bucket.forSchema(z.string()).setMany([
+          ['beta', 'asymmetric'],
+          ['empty', ''],
+        ]),
+    ]) {
+      let refuse!: (error: unknown) => void;
+      vi.mocked(KvBatch.setMany).mockImplementationOnce(
+        () =>
+          new Promise<void>((_, reject) => {
+            refuse = reject;
+          }),
+      );
+      let settled = false;
+      const pending = write().finally(() => {
+        settled = true;
+      });
+      await Promise.resolve();
+      expect(settled).toBe(false);
+      refuse({ trace: () => 'key-value permission denied: write' });
+      await expect(pending).rejects.toMatchObject({
+        name: 'KeyValueError',
+        operation: 'eventual-batch.set-many',
+        trace: 'key-value permission denied: write',
+      });
+    }
+  });
+});
+
+describe('keyvalue async get', () => {
+  it('preserves exact bytes and distinguishes empty from missing values', async () => {
+    const bucket = await keyvalue.openBucket('async-get');
+    const bytes = new Uint8Array([0, 255, 7, 128, 3]);
+    await bucket.set('present', bytes);
+    await bucket.set('empty', new Uint8Array(0));
+    expect(await bucket.get('present')).toEqual(bytes);
+    expect(await bucket.get('empty')).toEqual(new Uint8Array(0));
+    expect(await bucket.get('missing')).toBeUndefined();
+    const schema = bucket.forSchema(z.string());
+    await schema.set('json', 'asymmetric');
+    expect(await schema.get('json')).toBe('asymmetric');
+    expect(await schema.get('missing')).toBeUndefined();
+  });
+
+  it('waits for the host and preserves asynchronous error.trace refusals', async () => {
+    const bucket = await keyvalue.openBucket('async-get-refusal');
+    let refuse!: (error: unknown) => void;
+    vi.mocked(KvEventual.get).mockImplementationOnce(
+      () =>
+        new Promise((_, reject) => {
+          refuse = reject;
+        }),
+    );
+    const pending = bucket.forSchema(z.string()).get('held');
+    let settled = false;
+    const observed = pending.finally(() => {
+      settled = true;
+    });
+    await Promise.resolve();
+    expect(settled).toBe(false);
+    refuse({ trace: () => 'key-value permission denied: held' });
+    await expect(observed).rejects.toMatchObject({
+      name: 'KeyValueError',
+      operation: 'eventual.get',
+      trace: 'key-value permission denied: held',
+    });
+  });
+});
+
+describe('keyvalue async keys', () => {
+  it('preserves the host vector and maps asynchronous refusal for raw and schema buckets', async () => {
+    const bucket = await keyvalue.openBucket('keys-values');
+    for (const view of [bucket, bucket.forSchema(z.string())]) {
+      vi.mocked(KvBatch.keys).mockResolvedValueOnce(['zzz', 'a', 'beta']);
+      expect(await view.keys()).toEqual(['zzz', 'a', 'beta']);
+      vi.mocked(KvBatch.keys).mockResolvedValueOnce([]);
+      expect(await view.keys()).toEqual([]);
+      let refuse!: (error: unknown) => void;
+      vi.mocked(KvBatch.keys).mockImplementationOnce(
+        () =>
+          new Promise((_, reject) => {
+            refuse = reject;
+          }),
+      );
+      let settled = false;
+      const pending = view.keys().finally(() => {
+        settled = true;
+      });
+      await Promise.resolve();
+      expect(settled).toBe(false);
+      refuse({ trace: () => 'key-value permission denied: list' });
+      await expect(pending).rejects.toMatchObject({
+        name: 'KeyValueError',
+        operation: 'eventual-batch.keys',
+        trace: 'key-value permission denied: list',
+      });
+    }
+  });
+});
+
+describe('keyvalue async get-many', () => {
+  it('preserves ordered duplicates, missing and empty values, including an empty batch', async () => {
+    const bucket = await keyvalue.openBucket('get-many-values');
+    const bytes = new Uint8Array([0, 255, 7, 128, 3]);
+    await bucket.set('a', bytes);
+    await bucket.set('b', new Uint8Array([19, 2]));
+    await bucket.set('empty', new Uint8Array(0));
+    const got = await bucket.getMany(['a', 'missing', 'empty', 'b', 'a']);
+    expect(got).toEqual([bytes, undefined, new Uint8Array(0), new Uint8Array([19, 2]), bytes]);
+    expect(await bucket.getMany([])).toEqual([]);
+    const schema = bucket.forSchema(z.string());
+    await schema.set('json', 'asymmetric');
+    expect(await schema.getMany(['json', 'missing', 'json'])).toEqual([
+      'asymmetric',
+      undefined,
+      'asymmetric',
+    ]);
+  });
+
+  it('waits for host completion and maps asynchronous refusal for raw and schema batches', async () => {
+    const bucket = await keyvalue.openBucket('get-many-refusal');
+    for (const view of [bucket, bucket.forSchema(z.string())]) {
+      let refuse!: (error: unknown) => void;
+      vi.mocked(KvBatch.getMany).mockImplementationOnce(
+        () =>
+          new Promise((_, reject) => {
+            refuse = reject;
+          }),
+      );
+      let settled = false;
+      const pending = view.getMany(['allowed', 'denied', 'allowed']).finally(() => {
+        settled = true;
+      });
+      await Promise.resolve();
+      expect(settled).toBe(false);
+      refuse({ trace: () => 'key-value permission denied: read' });
+      await expect(pending).rejects.toMatchObject({
+        name: 'KeyValueError',
+        operation: 'eventual-batch.get-many',
+        trace: 'key-value permission denied: read',
+      });
+    }
+  });
+});
+
+describe('keyvalue async delete', () => {
+  it('waits for host completion and maps asynchronous refusal for raw and schema buckets', async () => {
+    const bucket = await keyvalue.openBucket('delete-refusal');
+    for (const view of [bucket, bucket.forSchema(z.string())]) {
+      let refuse!: (error: unknown) => void;
+      vi.mocked(KvEventual.delete_).mockImplementationOnce(
+        () =>
+          new Promise<void>((_, reject) => {
+            refuse = reject;
+          }),
+      );
+      let settled = false;
+      const pending = view.delete('held').finally(() => {
+        settled = true;
+      });
+      await Promise.resolve();
+      expect(settled).toBe(false);
+      refuse({ trace: () => 'key-value permission denied: delete' });
+      await expect(pending).rejects.toMatchObject({
+        name: 'KeyValueError',
+        operation: 'eventual.delete',
+        trace: 'key-value permission denied: delete',
+      });
+    }
+  });
+});
+
+describe('keyvalue async exists', () => {
+  it('awaits present and missing results through raw and schema buckets', async () => {
+    const bucket = await keyvalue.openBucket('async-exists');
+    await bucket.set('present', new Uint8Array([7]));
+    expect(await bucket.exists('present')).toBe(true);
+    expect(await bucket.forSchema(z.string()).exists('missing')).toBe(false);
+  });
+
+  it('waits for the host and maps asynchronous error.trace refusals', async () => {
+    const bucket = await keyvalue.openBucket('async-refusal');
+    let refuse!: (error: unknown) => void;
+    vi.mocked(KvEventual.exists).mockImplementationOnce(
+      () =>
+        new Promise<boolean>((_, reject) => {
+          refuse = reject;
+        }),
+    );
+    const pending = bucket.forSchema(z.string()).exists('held');
+    let settled = false;
+    const observed = pending.finally(() => {
+      settled = true;
+    });
+    await Promise.resolve();
+    expect(settled).toBe(false);
+    refuse({ trace: () => 'key-value permission denied: held' });
+    await expect(observed).rejects.toMatchObject({
+      name: 'KeyValueError',
+      operation: 'eventual.exists',
+      trace: 'key-value permission denied: held',
+    });
+  });
+});
+
 // NOTE: skipped under the global host-binding alias (vitest alias vs vi.mock); validated in the playground.
 describe.skip('keyvalue', () => {
   it('exports the expected public surface', () => {
@@ -194,28 +480,28 @@ describe.skip('keyvalue', () => {
 
   it('round-trips raw Uint8Array values', async () => {
     const bucket = await keyvalue.openBucket('raw');
-    expect(bucket.get('missing')).toBeUndefined();
-    expect(bucket.exists('missing')).toBe(false);
-    bucket.set('a', new Uint8Array([1, 2, 3]));
-    expect(bucket.exists('a')).toBe(true);
-    expect(Array.from(bucket.get('a')!)).toEqual([1, 2, 3]);
-    bucket.delete('a');
-    expect(bucket.get('a')).toBeUndefined();
+    expect(await bucket.get('missing')).toBeUndefined();
+    expect(await bucket.exists('missing')).toBe(false);
+    await bucket.set('a', new Uint8Array([1, 2, 3]));
+    expect(await bucket.exists('a')).toBe(true);
+    expect(Array.from((await bucket.get('a'))!)).toEqual([1, 2, 3]);
+    await bucket.delete('a');
+    expect(await bucket.get('a')).toBeUndefined();
   });
 
   it('batch operations align positionally and report keys', async () => {
     const bucket = await keyvalue.openBucket('batch');
-    bucket.setMany([
+    await bucket.setMany([
       ['x', new Uint8Array([10])],
       ['y', new Uint8Array([20])],
     ]);
-    const got = bucket.getMany(['x', 'absent', 'y']);
+    const got = await bucket.getMany(['x', 'absent', 'y']);
     expect(got[0] && Array.from(got[0])).toEqual([10]);
     expect(got[1]).toBeUndefined();
     expect(got[2] && Array.from(got[2])).toEqual([20]);
-    expect(bucket.keys().sort()).toEqual(['x', 'y']);
-    bucket.deleteMany(['x', 'y']);
-    expect(bucket.keys()).toEqual([]);
+    expect((await bucket.keys()).sort()).toEqual(['x', 'y']);
+    await bucket.deleteMany(['x', 'y']);
+    expect(await bucket.keys()).toEqual([]);
   });
 
   it('forSchema validates + JSON round-trips typed values', async () => {
@@ -223,19 +509,19 @@ describe.skip('keyvalue', () => {
     const bucket = await keyvalue.openBucket('users');
     const users = bucket.forSchema(User);
 
-    expect(users.get('u1')).toBeUndefined();
+    expect(await users.get('u1')).toBeUndefined();
     users.set('u1', { id: 'u1', age: 30 });
-    expect(users.get('u1')).toEqual({ id: 'u1', age: 30 });
+    expect(await users.get('u1')).toEqual({ id: 'u1', age: 30 });
 
     // The raw bytes are UTF-8 JSON, decodable by a plain TextDecoder.
-    const raw = bucket.get('u1')!;
+    const raw = (await bucket.get('u1'))!;
     expect(JSON.parse(new TextDecoder().decode(raw))).toEqual({ id: 'u1', age: 30 });
 
-    users.setMany([
+    await users.setMany([
       ['u2', { id: 'u2', age: 1 }],
       ['u3', { id: 'u3', age: 2 }],
     ]);
-    expect(users.getMany(['u2', 'absent', 'u3'])).toEqual([
+    expect(await users.getMany(['u2', 'absent', 'u3'])).toEqual([
       { id: 'u2', age: 1 },
       undefined,
       { id: 'u3', age: 2 },
@@ -256,7 +542,7 @@ describe.skip('keyvalue', () => {
     const bucket = await keyvalue.openBucket('corrupt');
     bucket.set('k', new Uint8Array([0xff, 0xfe, 0xfd])); // invalid UTF-8 / JSON
     const view = bucket.forSchema(Obj);
-    expect(() => view.get('k')).toThrow(keyvalue.KeyValueError);
+    await expect(view.get('k')).rejects.toThrow(keyvalue.KeyValueError);
   });
 });
 
@@ -304,6 +590,46 @@ describe('blobstore', () => {
     expect((await c.getData('o')).length).toBe(0);
   });
 
+  it('waits for a pending mutation and wraps its asynchronous rejection', async () => {
+    const c = await blobstore.createContainer('pending');
+    let reject!: (cause: Error) => void;
+    const pending = new Promise<void>((_, fail) => {
+      reject = fail;
+    });
+    const write = vi.spyOn(HostContainer.prototype, 'writeData').mockReturnValueOnce(pending);
+    try {
+      let settled = false;
+      const result = c.writeData('o', new Uint8Array([1]));
+      const rejection = expect(result).rejects.toMatchObject({
+        operation: 'container.writeData',
+        cause: new Error('backend unavailable'),
+      });
+      void result.then(
+        () => {
+          settled = true;
+        },
+        () => {
+          settled = true;
+        },
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(settled).toBe(false);
+      reject(new Error('backend unavailable'));
+      await rejection;
+    } finally {
+      write.mockRestore();
+    }
+  });
+
+  it('wraps asynchronous read failures as BlobstoreError', async () => {
+    const c = await blobstore.createContainer('missing-object');
+    await expect(c.getData('absent', 0n, 1n)).rejects.toBeInstanceOf(blobstore.BlobstoreError);
+    await expect(c.objectInfo('absent')).rejects.toMatchObject({
+      operation: 'container.objectInfo',
+    });
+  });
+
   it('chunks writes larger than 4096 bytes and reads them back intact', async () => {
     const c = await blobstore.createContainer('big');
     const big = new Uint8Array(10000).map((_, i) => i % 256);
@@ -336,11 +662,26 @@ describe('blobstore', () => {
 
   it('streams outgoing data through its async iterator', async () => {
     const container = await blobstore.createContainer('async-outgoing');
-    await container.writeData('object', new Uint8Array([1, 2, 3]));
-
-    const streamed: number[] = [];
-    for await (const byte of __blobTestState.lastOutgoingBody!) streamed.push(byte);
-    expect(streamed).toEqual([1, 2, 3]);
+    let consume!: () => Promise<void>;
+    const body = vi
+      .spyOn(HostOutgoingValue.prototype, 'outgoingValueWriteBody')
+      .mockImplementation(function (this: HostOutgoingValue, data) {
+        consume = async () => {
+          const streamed: number[] = [];
+          for await (const byte of data) streamed.push(byte);
+          this.bytes = Uint8Array.from(streamed);
+        };
+      });
+    try {
+      const result = container.writeData('object', new Uint8Array([1, 3, 7]));
+      await Promise.resolve();
+      expect(await container.has('object')).toBe(false);
+      await consume();
+      await result;
+      expect(await container.getData('object')).toEqual(new Uint8Array([1, 3, 7]));
+    } finally {
+      body.mockRestore();
+    }
   });
 
   it('forSchema validates + JSON round-trips object bodies', async () => {

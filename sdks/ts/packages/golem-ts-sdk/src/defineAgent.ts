@@ -173,12 +173,21 @@ export interface SnapshotRestoreContext<
   readonly agentId: AgentId;
 }
 
+/** SDK-produced restoration context with forwarding actor aliases. */
+export interface SnapshotRestoreContextView<
+  Id extends IdRecord,
+  Config extends ConfigSpec = {},
+> extends SnapshotRestoreContext<Id, Config> {
+  readonly actorId: AgentId;
+}
+
 export type AgentImplementation<
   Id extends IdRecord,
   Methods extends MethodsRecord,
   Config extends ConfigSpec,
   State extends object,
   HasSnapshotState extends boolean | StandardSchemaV1 = false,
+  RestoreContext extends SnapshotRestoreContext<Id, Config> = SnapshotRestoreContext<Id, Config>,
 > = {
   init: (ctx: InitContext<Id, Config>) => State | Promise<State>;
   /** One handler per declared method; `this` is bound to `State` + SDK helpers. */
@@ -197,7 +206,7 @@ export type AgentImplementation<
         load: (
           this: void,
           saved: MultipartSnapshot<StandardSchemaV1.InferOutput<HasSnapshotState>>,
-          ctx: SnapshotRestoreContext<Id, Config>,
+          ctx: RestoreContext,
         ) => State | Promise<State>;
       };
     }
@@ -206,11 +215,7 @@ export type AgentImplementation<
       snapshot?: {
         /** Also warm open SQLite connections returned by `load`. Defaults to false. */
         warmDatabases?: boolean;
-        load: (
-          this: void,
-          bytes: Uint8Array,
-          ctx: SnapshotRestoreContext<Id, Config>,
-        ) => State | Promise<State>;
+        load: (this: void, bytes: Uint8Array, ctx: RestoreContext) => State | Promise<State>;
       } & (HasSnapshotState extends true
         ? {
             save?: (this: State & AgentContext<Config>) => Uint8Array | Promise<Uint8Array>;
@@ -248,7 +253,7 @@ export interface MethodOnlyAgentClientDefinition<Methods extends MethodsRecord> 
   getById(
     agentId: AgentId,
     options?: import('./client').RemoteClientOptions,
-  ): import('./client').RemoteClient<Methods>;
+  ): Promise<import('./client').RemoteClient<Methods>>;
 }
 
 export interface FullAgentClientDefinition<
@@ -276,7 +281,14 @@ export interface AgentDefinition<
         ? unknown
         : StandardSchemaV1.InferOutput<StateSchema>),
   >(
-    impl: AgentImplementation<Id, Methods, Config, State, HasSnapshotState>,
+    impl: AgentImplementation<
+      Id,
+      Methods,
+      Config,
+      State,
+      HasSnapshotState,
+      SnapshotRestoreContextView<Id, Config>
+    >,
   ): AgentImpl;
 }
 

@@ -1,0 +1,96 @@
+// Generated using `moon info`, DON'T EDIT IT
+package "golemcloud/golem_sdk/function-middleware"
+
+import {
+  "golemcloud/golem_sdk/async-core",
+  "golemcloud/golem_sdk/interface/golem/core/types",
+  "golemcloud/golem_sdk/schema",
+  "golemcloud/golem_sdk/schema_model",
+  "golemcloud/golem_sdk/tool-middleware",
+}
+
+// Values
+pub fn[E] decode_function_error(@types.ToolError, (String, @schema_model.TypedSchemaValue) -> Result[E, String]?) -> @tool-middleware.ToolInvokeError[E]
+
+pub fn[E] decode_result_empty(@tool-middleware.OwnedInvocationResult) -> Result[Unit, @tool-middleware.ToolInvokeError[E]]
+
+pub fn[E] decode_result_outputs_only(@tool-middleware.OwnedInvocationResult) -> Result[@tool-middleware.ToolOutputStreams, @tool-middleware.ToolInvokeError[E]]
+
+pub fn[E] decode_result_stderr_only(@tool-middleware.OwnedInvocationResult) -> Result[@async-core.Stream[Byte], @tool-middleware.ToolInvokeError[E]]
+
+pub fn[E] decode_result_stdout_only(@tool-middleware.OwnedInvocationResult) -> Result[@async-core.Stream[Byte], @tool-middleware.ToolInvokeError[E]]
+
+pub fn[T : @schema.FromSchema, E] decode_result_value(@tool-middleware.OwnedInvocationResult) -> Result[T, @tool-middleware.ToolInvokeError[E]]
+
+pub fn[T : @schema.FromSchema, E] decode_result_with_outputs(@tool-middleware.OwnedInvocationResult) -> Result[(T, @tool-middleware.ToolOutputStreams), @tool-middleware.ToolInvokeError[E]]
+
+pub fn[T : @schema.FromSchema, E] decode_result_with_stderr(@tool-middleware.OwnedInvocationResult) -> Result[(T, @async-core.Stream[Byte]), @tool-middleware.ToolInvokeError[E]]
+
+pub fn[T : @schema.FromSchema, E] decode_result_with_stdout(@tool-middleware.OwnedInvocationResult) -> Result[(T, @async-core.Stream[Byte]), @tool-middleware.ToolInvokeError[E]]
+
+pub fn[E] decode_tool_error(@types.ToolError, (String, @schema_model.TypedSchemaValue) -> Result[E, String]?) -> @tool-middleware.ToolInvokeError[E]
+
+pub fn encode_function_error(@tool-middleware.ToolInvokeError[@tool-middleware.RawCustomToolError]) -> @types.ToolError
+
+pub fn encode_tool_error(@tool-middleware.ToolInvokeError[@tool-middleware.RawCustomToolError]) -> @types.ToolError
+
+// Errors
+
+// Types and methods
+
+// Type aliases
+pub using @tool-middleware {type CollectedUnderlyingInvocation}
+
+pub using @tool-middleware {type ToolInvokeError as FunctionInvokeError}
+
+pub using @tool-middleware {type ToolMiddleware as FunctionMiddleware}
+
+pub using @tool-middleware {type ToolMiddlewareScope as FunctionMiddlewareScope}
+
+pub using @tool-middleware {type ToolOutputStreams as FunctionOutputStreams}
+
+pub using @tool-middleware {type MiddlewareStdin}
+
+pub using @tool-middleware {type MonomorphicToolMiddlewareScope as MonomorphicFunctionMiddlewareScope}
+
+pub using @tool-middleware {type MonomorphicToolMiddlewareScope}
+
+pub using @tool-middleware {type OwnedInvocationResult}
+
+pub using @tool-middleware {type OwnershipContext}
+
+pub using @tool-middleware {type RawCustomToolError as RawCustomFunctionError}
+
+pub using @tool-middleware {type RawCustomToolError}
+
+pub using @tool-middleware {type RawToolInvocation as RawFunctionInvocation}
+
+pub using @tool-middleware {type RawInvocationResult}
+
+pub using @tool-middleware {type RawToolInvocation}
+
+pub using @tool-middleware {type RawTypedSchemaValue}
+
+pub using @tool-middleware {type ResourceAcquisitionToken}
+
+pub using @tool-middleware {type ResourceCandidate}
+
+pub using @tool-middleware {type ResourceCarrierOwnership}
+
+pub using @tool-middleware {type ResourceKind}
+
+pub using @tool-middleware {type ToolInvokeError}
+
+pub using @tool-middleware {type ToolMiddleware}
+
+pub using @tool-middleware {type ToolMiddlewareScope}
+
+pub using @tool-middleware {type ToolOutputStreams}
+
+pub using @tool-middleware {type UnderlyingTool as UnderlyingFunction}
+
+pub using @tool-middleware {type UnderlyingInvocation}
+
+pub using @tool-middleware {type UnderlyingTool}
+
+// Traits

@@ -3,8 +3,9 @@
 
 use futures::{
     FutureExt,
-    future::{Either, select},
+    future::{AbortHandle, Abortable, Either, LocalBoxFuture, select},
 };
+use golem_rust::wasip3::wit_bindgen::rt::async_support::block_on;
 use golem_rust::{
     bindings::golem::tool::{host, streams},
     golem_schema::tool::{
@@ -14,7 +15,7 @@ use golem_rust::{
         },
         wit::decode_tool,
     },
-    schema::wit::wire::ToolRpcError,
+    schema::wit::wire::RpcError,
 };
 use rquickjs::{
     Class, Ctx, Exception, Function, IntoJs, JsLifetime, Object, TypedArray, Value,
@@ -84,8 +85,8 @@ pub struct Output {
 }
 
 struct Call {
-    _rpc: host::ToolRpc,
-    future: host::FutureInvokeResult,
+    future: RefCell<Option<LocalBoxFuture<'static, Result<host::InvocationResult, RpcError>>>>,
+    cancel: AbortHandle,
     command: Rc<Command>,
     input: Option<Rc<InputState>>,
     stdout: Option<Rc<OutputState>>,
@@ -97,7 +98,7 @@ struct Call {
 impl Drop for Call {
     fn drop(&mut self) {
         if !self.completed.get() {
-            self.future.cancel();
+            self.cancel.abort();
         }
     }
 }
@@ -130,7 +131,7 @@ fn prepare_command<'js>(
     variables: Vec<List<(String, String)>>,
     shell: bool,
 ) -> rquickjs::Result<Value<'js>> {
-    let Some(registered) = host::get_tool(&name) else {
+    let Some(registered) = block_on(host::get_tool(name.clone())) else {
         return Ok(Value::new_undefined(ctx));
     };
     let tool =
@@ -206,7 +207,7 @@ fn create_input(ctx: Ctx<'_>, bytes: Option<TypedArray<'_, u8>>) -> rquickjs::Re
                 .ok_or_else(|| error(&ctx, "detached stdin buffer"))
         })
         .transpose()?;
-    let (writer, source, closed) = host::create_stdin();
+    let (writer, source, closed) = block_on(host::create_stdin());
     let closed = if bytes.is_some() {
         drop(closed);
         None
@@ -225,7 +226,7 @@ fn create_input(ctx: Ctx<'_>, bytes: Option<TypedArray<'_, u8>>) -> rquickjs::Re
 
 #[rquickjs::function]
 fn create_output(max: Option<f64>) -> Output {
-    let (target, reader) = host::create_output();
+    let (target, reader) = block_on(host::create_output());
     // JavaScript limits can exceed a 32-bit usize; any limit beyond it is unbounded.
     let max = max.map(|max| {
         if max.is_finite() && max >= 0.0 {
@@ -282,12 +283,21 @@ fn invoke(
     }
     let rpc =
         host::ToolRpc::create(&command.name).map_err(|reason| rejected(&ctx, &command, reason))?;
-    let future =
-        rpc.async_invoke_and_await(&command.path, value, source, stdout_target, stderr_target);
+    let (cancel, registration) = AbortHandle::new_pair();
+    let path = command.path.clone();
+    let future = async move {
+        Abortable::new(
+            rpc.invoke_and_await(path, value, source, stdout_target, stderr_target),
+            registration,
+        )
+        .await
+        .unwrap_or(Err(RpcError::Cancelled("Cancelled".into())))
+    }
+    .boxed_local();
     Ok(Process {
         inner: Some(Rc::new(Call {
-            _rpc: rpc,
-            future,
+            future: RefCell::new(Some(future)),
+            cancel,
             command,
             input,
             stdout,
@@ -299,7 +309,7 @@ fn invoke(
 }
 
 /// A call the host rejects before it starts completes with the rendered exit code.
-fn rejected(ctx: &Ctx<'_>, command: &Command, reason: ToolRpcError) -> rquickjs::Error {
+fn rejected(ctx: &Ctx<'_>, command: &Command, reason: RpcError) -> rquickjs::Error {
     let (code, message, _) = rpc_error(reason, &command.errors);
     let value = match Object::new(ctx.clone()).and_then(|value| {
         value.set("tag", "rejected")?;
@@ -320,7 +330,7 @@ fn cancel(process: Process) {
     if let Some(call) = process.inner
         && !call.completed.get()
     {
-        call.future.cancel();
+        call.cancel.abort();
     }
 }
 
@@ -483,7 +493,7 @@ struct Collected {
 
 async fn drain<'js>(
     output: Option<Rc<OutputState>>,
-    future: &host::FutureInvokeResult,
+    cancel: &AbortHandle,
     forward: Option<(&Ctx<'js>, &Function<'js>)>,
 ) -> Collected {
     let mut result = Collected::default();
@@ -505,7 +515,7 @@ async fn drain<'js>(
                             ctx.catch();
                         }
                         result.failure = Some("failed");
-                        future.cancel();
+                        cancel.abort();
                         break;
                     }
                 } else if let Some(max) = output.max {
@@ -515,7 +525,7 @@ async fn drain<'js>(
                         .extend_from_slice(&chunk[..chunk.len().min(remaining)]);
                     if chunk.len() > remaining {
                         result.overflow = true;
-                        future.cancel();
+                        cancel.abort();
                         break;
                     }
                 }
@@ -533,29 +543,37 @@ async fn drain<'js>(
     result
 }
 
-fn rpc_error(error: ToolRpcError, declared: &BTreeMap<String, u8>) -> (u8, String, &'static str) {
+fn rpc_error(error: RpcError, declared: &BTreeMap<String, u8>) -> (u8, String, &'static str) {
     use golem_rust::schema::wit::wire::ToolError;
     match error {
-        ToolRpcError::Cancelled => (130, "Cancelled".into(), "cancelled"),
-        ToolRpcError::Denied(message) => (3, message, "denied"),
-        ToolRpcError::NotFound(message) => (127, message, "not-found"),
-        ToolRpcError::RemoteToolError(
+        RpcError::Cancelled(message) => (130, message, "cancelled"),
+        RpcError::Denied(message) => (3, message, "denied"),
+        RpcError::NotFound(message) => (127, message, "not-found"),
+        RpcError::RemoteToolError(
             ToolError::InvalidInput(message) | ToolError::ConstraintViolation(message),
         ) => (2, message, "remote-tool-error"),
-        ToolRpcError::RemoteToolError(ToolError::CustomError(custom)) => {
-            let payload = golem_rust::decode_typed_schema_value(&custom.payload).ok();
+        RpcError::RemoteToolError(ToolError::CustomError(custom)) => {
+            let payload = golem_rust::decode_typed_schema_value_owned(custom.payload).ok();
             let (code, message) = render_custom_error(&custom.name, payload.as_ref(), declared);
             (code, message, "remote-tool-error")
         }
-        ToolRpcError::ProtocolError(message)
-        | ToolRpcError::RemoteInternalError(message)
-        | ToolRpcError::ResourceExhausted(message) => (1, message, "rpc-error"),
-        _ => (1, "tool call failed".into(), "rpc-error"),
+        RpcError::ProtocolError(message)
+        | RpcError::RemoteInternalError(message)
+        | RpcError::Conflict(message)
+        | RpcError::CannotCancelRunning(message)
+        | RpcError::ReentrantCall(message)
+        | RpcError::ResourceExhausted(message) => (1, message, "rpc-error"),
+        RpcError::RemoteAgentError(_)
+        | RpcError::RemoteToolError(
+            ToolError::InvalidToolName(_)
+            | ToolError::InvalidCommandPath(_)
+            | ToolError::InvalidResult(_),
+        ) => (1, "tool call failed".into(), "rpc-error"),
     }
 }
 
 struct Collection {
-    terminal: Result<host::InvocationResult, ToolRpcError>,
+    terminal: Result<host::InvocationResult, RpcError>,
     pumped: Result<(), &'static str>,
     stdout: Collected,
     stderr: Collected,
@@ -597,12 +615,12 @@ async fn collect_inner<'js>(
             futures::join!(
                 drain(
                     call.stdout.clone(),
-                    &call.future,
+                    &call.cancel,
                     forward[0].map(|f| (ctx, f))
                 ),
                 drain(
                     call.stderr.clone(),
-                    &call.future,
+                    &call.cancel,
                     forward[1].map(|f| (ctx, f))
                 )
             )
@@ -610,7 +628,12 @@ async fn collect_inner<'js>(
             (Collected::default(), Collected::default())
         }
     };
-    let collected = async { futures::join!(call.future.get(), pump, outputs) };
+    let future = call
+        .future
+        .borrow_mut()
+        .take()
+        .ok_or("tool process already collected")?;
+    let collected = async { futures::join!(future, pump, outputs) };
     let (terminal, pumped, (stdout, stderr)) = if let Some(timeout) = timeout {
         let wait = golem_rust::wasip3::clocks::monotonic_clock::wait_for(
             timeout.saturating_mul(1_000_000),
@@ -619,7 +642,7 @@ async fn collect_inner<'js>(
             Either::Left((result, _)) => result,
             Either::Right((_, collected)) => {
                 timed_out = true;
-                call.future.cancel();
+                call.cancel.abort();
                 collected.await
             }
         }
@@ -740,7 +763,7 @@ fn collect_sync<'js>(
     let call = process
         .inner
         .ok_or_else(|| error(&ctx, "tool process disposed"))?;
-    let collected = golem_rust::wasip3::wit_bindgen::rt::async_support::block_on(collect_inner(
+    let collected = block_on(collect_inner(
         call.clone(),
         timeout,
         true,
@@ -801,5 +824,124 @@ impl ModuleDef for ToolProcessBridge {
         exports.export("collectAsync", js_collect_async)?;
         exports.export("readOutput", js_read_output)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use golem_rust::IntoTypedSchemaValue;
+    use golem_rust::schema::wit::wire::{AgentError, CustomToolError, ToolError};
+
+    #[test]
+    fn shared_rpc_failures_keep_process_exit_categories() {
+        let cases = [
+            (
+                RpcError::Cancelled("Cancelled".into()),
+                130,
+                "Cancelled",
+                "cancelled",
+            ),
+            (RpcError::Denied("denied".into()), 3, "denied", "denied"),
+            (
+                RpcError::NotFound("missing".into()),
+                127,
+                "missing",
+                "not-found",
+            ),
+            (
+                RpcError::ProtocolError("protocol".into()),
+                1,
+                "protocol",
+                "rpc-error",
+            ),
+            (
+                RpcError::RemoteInternalError("internal".into()),
+                1,
+                "internal",
+                "rpc-error",
+            ),
+            (
+                RpcError::Conflict("conflict".into()),
+                1,
+                "conflict",
+                "rpc-error",
+            ),
+            (
+                RpcError::CannotCancelRunning("running".into()),
+                1,
+                "running",
+                "rpc-error",
+            ),
+            (
+                RpcError::ReentrantCall("self call".into()),
+                1,
+                "self call",
+                "rpc-error",
+            ),
+            (
+                RpcError::ResourceExhausted("limit".into()),
+                1,
+                "limit",
+                "rpc-error",
+            ),
+            (
+                RpcError::RemoteAgentError(AgentError::InvalidInput("agent input".into())),
+                1,
+                "tool call failed",
+                "rpc-error",
+            ),
+            (
+                RpcError::RemoteToolError(ToolError::InvalidInput("tool input".into())),
+                2,
+                "tool input",
+                "remote-tool-error",
+            ),
+            (
+                RpcError::RemoteToolError(ToolError::ConstraintViolation("constraint".into())),
+                2,
+                "constraint",
+                "remote-tool-error",
+            ),
+        ];
+        for (error, code, message, category) in cases {
+            assert_eq!(
+                rpc_error(error, &BTreeMap::new()),
+                (code, message.into(), category)
+            );
+        }
+    }
+
+    #[test]
+    fn other_tool_protocol_failures_keep_the_generic_exit() {
+        for error in [
+            ToolError::InvalidToolName("missing".into()),
+            ToolError::InvalidCommandPath(vec!["invalid".into()]),
+            ToolError::InvalidResult("invalid".into()),
+        ] {
+            assert_eq!(
+                rpc_error(RpcError::RemoteToolError(error), &BTreeMap::new()),
+                (1, "tool call failed".into(), "rpc-error"),
+            );
+        }
+    }
+
+    #[test]
+    fn custom_errors_keep_the_name_payload_and_declared_exit_status() {
+        for (name, code) in [("declared", 42), ("unknown", 1)] {
+            let payload = "bad value".to_string().into_typed_schema_value().unwrap();
+            let error = RpcError::RemoteToolError(ToolError::CustomError(CustomToolError {
+                name: name.into(),
+                payload: golem_rust::encode_typed_schema_value_owned(payload).unwrap(),
+            }));
+            assert_eq!(
+                rpc_error(error, &BTreeMap::from([("declared".into(), 42)])),
+                (
+                    code,
+                    format!("tool error: {name}: \"bad value\""),
+                    "remote-tool-error"
+                ),
+            );
+        }
     }
 }

@@ -1,9 +1,9 @@
 ---
 name: golem-add-config-moonbit
-description: "Adding typed configuration to a MoonBit Golem agent. Use when the user asks to add configuration, settings, or typed config parameters to a MoonBit agent."
+description: "Adding typed configuration to a MoonBit Golem actor (agent). Use when the user asks to add configuration, settings, or typed config parameters to a MoonBit actor."
 ---
 
-# Adding Typed Configuration to an Agent (MoonBit)
+# Adding Typed Configuration to an Actor (MoonBit)
 
 The MoonBit SDK has full support for **code-first typed configuration** via `#derive.config`, `@config.Config[T]`, and `@config.Secret[T]`, equivalent to the Rust SDK's `ConfigSchema` / `#[agent_config]`.
 
@@ -54,9 +54,9 @@ Implicit declaration paths, static record fields and Enum/Variant case names use
 
 Explicit `#derive.config(name="Settings/Exact")` names are exact declaration path segments; dots, double quotes, backslashes, empty names and a leading `$` are invalid. A dot separates groups in CLI paths, not characters within a declared name. Catalog selectors are values and are not recased.
 
-## 2. Inject Config into the Agent Constructor
+## 2. Inject Config into the Actor Constructor
 
-Add a `@config.Config[T]` parameter to the agent's `new` function. The platform loads and validates all config values at agent construction time:
+Add a `@config.Config[T]` parameter to the actor's `new` function. The platform loads and validates all config values at actor construction time:
 
 ```moonbit
 #derive.agent
@@ -84,7 +84,7 @@ pub fn MyAgent::do_work(self : Self) -> Unit {
 
 ## 3. Add Secrets with `@config.Secret[T]`
 
-Wrap sensitive fields in `@config.Secret[T]`. Secrets are stored per-environment and fetched dynamically. Regular config is materialized by `load_config` and remains that loaded value; restoring an agent loads a new config value.
+Wrap sensitive fields in `@config.Secret[T]`. Secrets are stored per-environment and fetched dynamically. Regular config is materialized by `load_config` and remains that loaded value; restoring an actor loads a new config value.
 
 ```moonbit
 #derive.config
@@ -95,10 +95,10 @@ pub(all) struct DatabaseConfig {
 }
 ```
 
-Access the current secret value with `get()`. Import the agent common package as `@common` and propagate or handle `AgentError`:
+Access the current secret value with `get()`. It is an `async fn` that raises `@types.AgentError`, so call it from an `async fn` and propagate or handle the error. Import `"golemcloud/golem_sdk/interface/golem/core/types" @types` in `moon.pkg` to name the error:
 
 ```moonbit
-pub fn MyAgent::connect(self : Self) -> Unit raise @common.AgentError {
+pub async fn MyAgent::connect(self : Self) -> Unit {
   let db = self.config.value.database
   let password = db.password.get()
   // use password...
@@ -145,9 +145,9 @@ golem secret update database.password --value "new-pwd"
 2. For each annotated struct, the tool generates `ConfigField` trait implementations with:
    - `collect_entries(path)` — declares the config schema to the platform (field paths and WIT types)
    - `load(path)` — loads typed values from the host at runtime
-3. `@config.load_config()` is called during agent construction, which recursively loads all fields.
+3. `@config.load_config()` is called during actor construction, which recursively loads all fields.
 4. `Secret[T]` fields store only the key path and expected type; each `get()` obtains a fresh secret handle and explicitly reveals its value.
-5. Missing required secrets fail agent creation, not deployment. Static defaults and manifest values use canonical JSON/YAML; in particular, 64-bit integers are decimal strings.
+5. Missing required secrets fail actor creation, not deployment. Static defaults and manifest values use canonical JSON/YAML; in particular, 64-bit integers are decimal strings.
 
 ## Key Constraints
 

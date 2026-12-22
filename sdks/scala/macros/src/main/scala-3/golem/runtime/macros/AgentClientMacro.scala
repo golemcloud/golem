@@ -20,24 +20,18 @@ import golem.runtime.{
   AgentMethod,
   AgentType,
   ConstructorType,
-  InputRecordCodec,
   MethodInvocation,
   MethodMetadata,
-  OutputCodec,
-  ParamCodec
+  WireAgentClientType,
+  WireClientMethod
 }
-import golem.schema.{FromSchema, IntoSchema}
-import golem.schema.wire.ConcreteCodec
-import golem.runtime.{WireAgentClientType, WireClientMethod}
 // Macro annotations live in a separate module; do not depend on them here.
 
 import scala.quoted.*
 
 object AgentClientMacro {
-  private val schemaHint: String =
-    "\nHint: IntoSchema/FromSchema are derived from zio.blocks.schema.Schema.\n" +
-      "Define or import an implicit Schema[T] for your type.\n" +
-      "Use `final case class T(...) derives zio.blocks.schema.Schema` (or `given Schema[T] = Schema.derived`).\n"
+  import AgentCodecExprs.*
+
   transparent inline def agentType[Trait]: AgentType[Trait, ?] =
     ${ agentTypeImpl[Trait] }
 
@@ -50,21 +44,18 @@ object AgentClientMacro {
     val symbol    = traitRepr.typeSymbol
     if !symbol.flags.is(Flags.Trait) then
       report.errorAndAbort(s"Agent client target must be a trait, found: ${symbol.fullName}")
-    val params             = agentInputParams(traitRepr)
-    val ctorAccess         = methodAccess(params)
-    val ctorType           = inputTypeFor(ctorAccess, params)
-    val ctorContainsStream = params.exists { case (_, tpe) => containsStream(tpe, Set.empty) }
-    val methods            = symbol.methodMembers.sortBy(_.name).collect {
+    val params                 = agentInputParams(traitRepr)
+    val (ctorAccess, ctorType) = inputShape(params)
+    val ctorContainsStream     = params.exists { case (_, tpe) => containsStream(tpe, Set.empty) }
+    val methods                = symbol.methodMembers.sortBy(_.name).collect {
       case method if method.flags.is(Flags.Deferred) && method.isDefDef && method.name != "new" =>
-        val ps       = extractParameters(method)
-        val access   = methodAccess(ps)
-        val in       = inputTypeFor(access, ps)
-        val (_, out) = methodInvocationInfo(method)
+        val ps           = extractParameters(method)
+        val (access, in) = inputShape(ps)
+        val (_, out)     = methodInvocationInfo(method)
         (in.asType, out.asType) match {
           case ('[i], '[o]) =>
-            val inCodec                                  = wireInputCodecExpr[i](access, ps)
-            val outCodec: Expr[Option[ConcreteCodec[o]]] =
-              if TypeRepr.of[o] =:= TypeRepr.of[Unit] then '{ None } else '{ Some(ConcreteCodec.derived[o]) }
+            val inCodec              = wireInputCodecExpr[i](access, ps)
+            val outCodec             = wireOutputCodecExpr[o]
             val inputContainsStream  = ps.exists { case (_, tpe) => containsStream(tpe, Set.empty) }
             val outputContainsStream = containsStream(out, Set.empty)
             '{
@@ -124,25 +115,6 @@ object AgentClientMacro {
       }
   }
 
-  private def wireInputCodecExpr[In: Type](using
-    Quotes
-  )(
-    access: MethodParamAccess,
-    params: List[(String, quotes.reflect.TypeRepr)]
-  ): Expr[ConcreteCodec[In]] = {
-    val fields = Expr.ofList(params.map { case (name, tpe) =>
-      tpe.asType match {
-        case '[a] => '{ (${ Expr(name) }, ConcreteCodec.derived[a].asInstanceOf[ConcreteCodec[Any]]) }
-      }
-    })
-    val record = '{ ConcreteCodec.record($fields.toVector) }
-    access match {
-      case MethodParamAccess.NoArgs    => '{ $record.xmap[In](_ => ().asInstanceOf[In], _ => Vector.empty) }
-      case MethodParamAccess.SingleArg => '{ $record.xmap[In](_.head.asInstanceOf[In], value => Vector(value)) }
-      case MethodParamAccess.MultiArgs => record.asExprOf[ConcreteCodec[In]]
-    }
-  }
-
   private def agentTypeImpl[Trait: Type](using Quotes): Expr[AgentType[Trait, ?]] = {
     import quotes.reflect.*
 
@@ -182,19 +154,8 @@ object AgentClientMacro {
   )(
     traitRepr: quotes.reflect.TypeRepr
   ): (quotes.reflect.TypeRepr, Expr[ConstructorType[?]]) = {
-    import quotes.reflect.*
-
-    val idParams = agentInputParams(traitRepr)
-    val access   = idParams match {
-      case Nil      => MethodParamAccess.NoArgs
-      case _ :: Nil => MethodParamAccess.SingleArg
-      case _        => MethodParamAccess.MultiArgs
-    }
-    val inputType = access match {
-      case MethodParamAccess.NoArgs    => TypeRepr.of[Unit]
-      case MethodParamAccess.SingleArg => idParams.head._2
-      case MethodParamAccess.MultiArgs => TypeRepr.of[Vector[Any]]
-    }
+    val idParams            = agentInputParams(traitRepr)
+    val (access, inputType) = inputShape(idParams)
 
     val typeExpr =
       inputType.asType match {
@@ -294,8 +255,7 @@ object AgentClientMacro {
     val methodNameExpr = Expr(method.name)
 
     val parameters                   = extractParameters(method)
-    val accessMode                   = methodAccess(parameters)
-    val inputType                    = inputTypeFor(accessMode, parameters)
+    val (accessMode, inputType)      = inputShape(parameters)
     val (invocationKind, outputType) = methodInvocationInfo(method)
     val invocationExpr               = invocationKind match {
       case InvocationKind.Awaitable     => '{ MethodInvocation.Awaitable }
@@ -353,25 +313,6 @@ object AgentClientMacro {
     }.getOrElse(Nil)
   }
 
-  private def methodAccess(using Quotes)(parameters: List[(String, quotes.reflect.TypeRepr)]): MethodParamAccess =
-    parameters match {
-      case Nil      => MethodParamAccess.NoArgs
-      case _ :: Nil => MethodParamAccess.SingleArg
-      case _        => MethodParamAccess.MultiArgs
-    }
-
-  private def inputTypeFor(using
-    Quotes
-  )(
-    access: MethodParamAccess,
-    parameters: List[(String, quotes.reflect.TypeRepr)]
-  ): quotes.reflect.TypeRepr =
-    access match {
-      case MethodParamAccess.NoArgs    => quotes.reflect.TypeRepr.of[Unit]
-      case MethodParamAccess.SingleArg => parameters.head._2
-      case MethodParamAccess.MultiArgs => quotes.reflect.TypeRepr.of[Vector[Any]]
-    }
-
   private def methodInvocationInfo(using
     Quotes
   )(
@@ -392,91 +333,6 @@ object AgentClientMacro {
       case other =>
         report.errorAndAbort(s"Unable to read return type for ${method.name}: $other")
     }
-  }
-
-  private def summonInto[A: Type](position: String)(using Quotes): Expr[IntoSchema[A]] =
-    Expr.summon[IntoSchema[A]].getOrElse {
-      import quotes.reflect.*
-      report.errorAndAbort(s"Unable to summon IntoSchema for $position with type ${Type.show[A]}.$schemaHint")
-    }
-
-  private def summonFrom[A: Type](position: String)(using Quotes): Expr[FromSchema[A]] =
-    Expr.summon[FromSchema[A]].getOrElse {
-      import quotes.reflect.*
-      report.errorAndAbort(s"Unable to summon FromSchema for $position with type ${Type.show[A]}.$schemaHint")
-    }
-
-  /**
-   * Build the `InputRecordCodec[In]` for a constructor/method input from its
-   * user-supplied parameters: `unit` (no args), `single` (one arg), or
-   * `fromParams` (multiple args, encoded positionally as `Vector[Any]`).
-   */
-  private def inputCodecExpr[In: Type](using
-    Quotes
-  )(
-    access: MethodParamAccess,
-    context: String,
-    params: List[(String, quotes.reflect.TypeRepr)]
-  ): Expr[InputRecordCodec[In]] = {
-    import quotes.reflect.*
-    access match {
-      case MethodParamAccess.NoArgs =>
-        '{ InputRecordCodec.unit }.asExprOf[InputRecordCodec[In]]
-      case MethodParamAccess.SingleArg =>
-        val (name, tpe) = params.head
-        tpe.asType match {
-          case '[a] =>
-            val into = summonInto[a](s"input of $context")
-            val from = summonFrom[a](s"input of $context")
-            '{ InputRecordCodec.single[a](${ Expr(name) })($into, $from) }.asExprOf[InputRecordCodec[In]]
-        }
-      case MethodParamAccess.MultiArgs =>
-        val paramCodecs = paramCodecsExpr(context, params)
-        '{ InputRecordCodec.fromParams($paramCodecs) }.asExprOf[InputRecordCodec[In]]
-    }
-  }
-
-  private def paramCodecsExpr(using
-    Quotes
-  )(
-    context: String,
-    params: List[(String, quotes.reflect.TypeRepr)]
-  ): Expr[List[ParamCodec]] = {
-    val entries = params.map { case (name, tpe) =>
-      tpe.asType match {
-        case '[p] =>
-          val into = summonInto[p](s"parameter '$name' of $context")
-          val from = summonFrom[p](s"parameter '$name' of $context")
-          '{
-            ParamCodec(
-              ${ Expr(name) },
-              $into.asInstanceOf[IntoSchema[Any]],
-              $from.asInstanceOf[FromSchema[Any]]
-            )
-          }
-      }
-    }
-    Expr.ofList(entries)
-  }
-
-  /**
-   * Build the `OutputCodec[Out]` for a method's return type: `unit` for `Unit`
-   * (the host returns `none`), otherwise `single` carrying the value codec.
-   */
-  private def outputCodecExpr[Out: Type](using Quotes)(context: String): Expr[OutputCodec[Out]] = {
-    import quotes.reflect.*
-    if (TypeRepr.of[Out] =:= TypeRepr.of[Unit]) '{ OutputCodec.unit[Out] }
-    else {
-      val into = summonInto[Out](s"output of $context")
-      val from = summonFrom[Out](s"output of $context")
-      '{ OutputCodec.single[Out]($into, $from) }
-    }
-  }
-
-  private enum MethodParamAccess {
-    case NoArgs
-    case SingleArg
-    case MultiArgs
   }
 
   private enum InvocationKind {

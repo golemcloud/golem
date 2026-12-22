@@ -53,6 +53,8 @@ pub struct CliCommandMetadata {
     pub long_about: Option<String>,
     pub hidden: bool,
     pub visible_aliases: Vec<String>,
+    /// Aliases accepted on input but not shown in help or completion.
+    pub hidden_aliases: Vec<String>,
     pub args: Vec<CliArgMetadata>,
     pub subcommands: Vec<CliCommandMetadata>,
 }
@@ -110,6 +112,15 @@ impl CliCommandMetadata {
             hidden: command.is_hide_set(),
             visible_aliases: command
                 .get_visible_aliases()
+                .map(|alias| alias.to_string())
+                .collect(),
+            hidden_aliases: command
+                .get_all_aliases()
+                .filter(|alias| {
+                    !command
+                        .get_visible_aliases()
+                        .any(|visible| visible == *alias)
+                })
                 .map(|alias| alias.to_string())
                 .collect(),
             args,

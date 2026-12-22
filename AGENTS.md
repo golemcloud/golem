@@ -6,8 +6,20 @@ Golem is a distributed computing platform built in Rust. It uses `cargo-make` fo
 
 ## Backward Compatibility
 
-Golem development currently makes no backward-compatibility guarantees. Until this section is
-explicitly revised, **do not perform backward-compatibility work**.
+Golem development currently makes no backward-compatibility guarantees. Except for the terminology
+synonyms below, **do not perform backward-compatibility work**.
+
+- Public CLI and SDK synonyms for Golem agents → actors and tools → functions are permitted, so the
+  project can later switch completely to the new names. In the CLI, the actor/function spellings
+  (`actor`, `actor-type`, `function`, `update-actors`, `redeploy-actors`, `--actor`, `--function`,
+  and the other renamed flags) are canonical and shown in help; the agent/tool spellings remain
+  hidden aliases. In the SDKs, the actor/function names are additive synonyms of the existing
+  declarations. Keep existing names, behavior, type/value identity, and registration paths. Include
+  the corresponding macros, annotations, module paths, and generated clients. Keep record fields,
+  enum cases, wire/ABI contracts, package identities, user-defined names, generated filenames, and
+  AI/MCP Tool names unchanged. The docs and the bundled skills use the actor/function terminology but
+  keep SDK identifiers, skill names, and configuration keys. This exception permits terminology
+  synonyms only, not protocol fallbacks or other compatibility work.
 
 - Make breaking changes directly and update every in-tree producer, consumer, test, fixture,
   generated artifact, and document to the new contract in the same change.
@@ -86,7 +98,7 @@ component again, causing a severe cold-start regression. When changing the Wasmt
 configuration, run:
 
 ```shell
-cargo test -p golem-common precompiled_components_are_compatible_across_engines -- --report-time
+cargo test -p golem-common --features engine precompiled_components_are_compatible_across_engines -- --report-time
 ```
 
 Minimal Wasmtime engines in unit tests may use a local configuration only when they exercise an
@@ -204,6 +216,8 @@ Load these skills for guided workflows on complex tasks:
 
 ## Before Submitting a PR
 
+Use `bun --no-install .github/main-validation/affected.ts` for read-only suggestions from local changes. Add `--base <local-ref>` to include commits since the merge base. `cargo make affected` can update `Cargo.lock` before Bun starts. Review partial results manually. The report does not run checks or identify real caller tests.
+
 Validate the smallest dependency and behavior scope that fully covers the change. Use package-scoped, non-mutating format, lint, build, and test commands by default. Broaden checks when shared contracts, workspace configuration, generated artifacts, or multiple subsystems are affected.
 
 When changing SDK code generation, guest bridge generation, canonical ABI wrappers, runtime retention, or release profiles, run `cargo make component-size-report` (add `--optimize` for the per-core `wasm-opt` comparison, which needs Binaryen). It runs the `report` subcommand of `golem-size-analysis`, which builds representative fixtures, checks the export and reflection retention contracts, and writes `tmp/component-size-report/report.md` plus machine-readable details. Compare reports only when the toolchain, lockfile, Cargo configuration, and environment are identical. This is a local analysis capability, not a CI size gate. To measure one component and its Rule 2 breakdown, use `cargo run -p golem-size-analysis -- collect`; see `test-components/size-analysis/README.md`.
@@ -299,6 +313,10 @@ not require compatibility parsing or migration support.
 
 ## Dependency Management
 
+- Keep shared model types in `golem-common`. Put component analysis in `golem-component-analysis` and conversions that need generated host bindings in `golem-component-host`. Keep the default model dependency graph free of Wasmtime.
+- Put shared service infrastructure such as tracing, configuration and retries in `golem-service-support`, and Redis client and pool code in `golem-redis`.
+- After changing these dependencies or features, run `node .github/scripts/check-model-boundaries.mjs`. It checks each consumer separately because a workspace build can hide which consumer enabled host features.
+
 Dependencies of root Cargo workspace members must be declared centrally in the root `Cargo.toml`
 under `[workspace.dependencies]`. Workspace members must reference them using
 `x = { workspace = true }` rather than declaring them directly. Independently built Cargo
@@ -310,6 +328,7 @@ their own workspace manifests.
 - `golem-worker-executor/` - Worker execution engine
 - `golem-worker-service/` - Worker management service
 - `golem-component-compilation-service/` - Component compiler
+- `golem-component-host/` - Component discovery, shared host bindings, and optional JavaScript initialization
 - `golem-shard-manager/` - Distributed shard management
 - `golem-registry-service/` - Component registry
 - `golem-common/` - Shared types and utilities

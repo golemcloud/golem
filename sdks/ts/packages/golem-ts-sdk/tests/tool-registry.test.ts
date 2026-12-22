@@ -1372,7 +1372,7 @@ describe('tool guest exports', () => {
     },
   );
 
-  it('moves a lifted card whose resource is disposed after a failed decode', () => {
+  it('moves a lifted card whose resource is disposed after a failed decode', async () => {
     const dispose = vi.fn();
     const raw = fakeRawCard({ [Symbol.dispose]: dispose });
     const codec = compileSchema(s.permissionCard({ polymorphic: false }));
@@ -1389,7 +1389,7 @@ describe('tool guest exports', () => {
     ).toThrow('later validation failed');
     expect(dispose).toHaveBeenCalledOnce();
     expect(lifted?.isMoved()).toBe(true);
-    expect(() => lifted?.inspect()).toThrow(/already been moved/);
+    await expect(lifted!.inspect()).rejects.toThrow(/already been moved/);
   });
 
   it('delivers an owned permission-card input to a tool handler', async () => {

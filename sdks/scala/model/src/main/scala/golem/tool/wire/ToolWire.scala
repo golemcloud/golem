@@ -201,6 +201,9 @@ final case class WitCustomToolError(name: String, payload: WitTypedSchemaValue)
 
 sealed trait WitToolError extends Product with Serializable
 object WitToolError {
+  type InvalidFunctionName = InvalidToolName
+  val InvalidFunctionName: InvalidToolName.type = InvalidToolName
+
   final case class InvalidToolName(name: String)          extends WitToolError
   final case class InvalidCommandPath(path: List[String]) extends WitToolError
   final case class InvalidInput(message: String)          extends WitToolError

@@ -15,8 +15,9 @@
 use crate::durable_host::durability::{ClassifiedHostError, HostFailureKind};
 use async_broadcast::{Receiver, RecvError, Sender, TrySendError, broadcast};
 use golem_common::base_model::durable_stream::{
-    MAX_LIVE_JOIN_BUFFER_SIZE, MAX_LIVE_READERS_PER_STREAM, MIN_LIVE_JOIN_BUFFER_SIZE, StreamError,
-    StreamOffset, StreamTerminal, StreamTerminalAuthor, StreamTerminalOrigin,
+    LocalStreamReaderId, MAX_LIVE_JOIN_BUFFER_SIZE, MAX_LIVE_READERS_PER_STREAM,
+    MIN_LIVE_JOIN_BUFFER_SIZE, StreamError, StreamOffset, StreamTerminal, StreamTerminalAuthor,
+    StreamTerminalOrigin,
 };
 use std::collections::HashMap;
 use std::future::Future;
@@ -606,6 +607,7 @@ pub(crate) struct LiveStreamEvent<T> {
     pub(crate) offset: u64,
     pub(crate) payload: LiveStreamEventPayload<T>,
     pub(crate) terminal_origin: Option<StreamTerminalOrigin>,
+    pub(crate) durable_item_position: Option<(LocalStreamReaderId, u64)>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -695,6 +697,14 @@ impl<T: Send + Sync + 'static> LiveStreamPublisher<T> {
 
 impl<T: Clone> LiveStreamPublisher<T> {
     pub(crate) async fn publish_item(&self, value: T) -> Result<u64, LiveStreamPublishError> {
+        self.publish_projected_item(value, None).await
+    }
+
+    pub(crate) async fn publish_projected_item(
+        &self,
+        value: T,
+        durable_item_position: Option<(LocalStreamReaderId, u64)>,
+    ) -> Result<u64, LiveStreamPublishError> {
         let mut state = self.state.lock().await;
         if state.terminated {
             return Err(LiveStreamPublishError::Terminated);
@@ -708,6 +718,7 @@ impl<T: Clone> LiveStreamPublisher<T> {
             offset,
             payload: LiveStreamEventPayload::Item(value),
             terminal_origin: None,
+            durable_item_position,
         })
         .await?;
         state.next_offset = following_offset;
@@ -781,6 +792,7 @@ impl<T: Clone> LiveStreamPublisher<T> {
                 terminal,
             },
             terminal_origin: Some(origin),
+            durable_item_position: None,
         })
         .await?;
         state.terminated = true;
@@ -1459,11 +1471,13 @@ mod tests {
                 offset: 0,
                 payload: LiveStreamEventPayload::Item("first"),
                 terminal_origin: None,
+                durable_item_position: None,
             },
             LiveStreamEvent {
                 offset: 1,
                 payload: LiveStreamEventPayload::Item("second"),
                 terminal_origin: None,
+                durable_item_position: None,
             },
             LiveStreamEvent {
                 offset: 2,
@@ -1472,6 +1486,7 @@ mod tests {
                     terminal: StreamTerminal::Finished,
                 },
                 terminal_origin: Some(StreamTerminalOrigin::Source),
+                durable_item_position: None,
             },
         ];
         let mut primary_events = Vec::new();

@@ -65,6 +65,7 @@ use crate::services::linear_memory::LinearMemoryTracker;
 use crate::services::oplog::{
     CommitLevel, Oplog, OplogError, OplogFence, OplogRefusal, UnreadableOplog,
 };
+use crate::services::worker::DefaultWorkerService;
 use crate::services::{
     All, HasActiveAgents, HasConfig, HasSchedulerService, HasShardService, HasWorkerService,
 };
@@ -76,7 +77,7 @@ use futures::future::{BoxFuture, Shared};
 use golem_common::model::InterruptKind;
 use golem_common::model::InvocationId;
 use golem_common::model::account::AccountId;
-use golem_common::model::agent::AgentMode;
+use golem_common::model::agent::{AgentMode, FinishedTarget, WebhookState};
 use golem_common::model::oplog::{
     DurableStreamEventSummary, FilesystemSnapshotName, OplogEntry, OplogIndex,
 };
@@ -246,6 +247,148 @@ pub(super) enum InvocationAppendOutcome {
     Appended(StoredAppend),
 }
 
+pub(super) enum DeliveryAppendOutcome {
+    /// The invocation results changed, or another send stored the delivery, after the caller
+    /// looked it up; the caller looks it up again.
+    Retry,
+    Decided(SendOutcome),
+}
+
+/// A send job that failed.
+#[derive(Debug)]
+pub(super) enum SendAppendError {
+    /// The job failed before the append, so no entry holds the send and its upload can go.
+    NotStored(WorkerExecutorError),
+    /// The append or its commit failed. The commit can still have stored the send, so its
+    /// upload stays.
+    MaybeStored(WorkerExecutorError),
+}
+
+/// The invocation result generations of the status in which a caller looked up a delivery.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ResultGenerations {
+    pub change: u64,
+    pub revert: u64,
+}
+
+impl ResultGenerations {
+    pub(super) fn of(status: &AgentStatusRecord) -> Self {
+        Self {
+            change: status.invocation_results.change_generation(),
+            revert: status.invocation_results.revert_generation(),
+        }
+    }
+}
+
+/// The webhook or the promise of the owner that a send goes to.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum SendTarget {
+    /// A delivery to the webhook `number`, as the pending invocation `invocation_id`.
+    Webhook {
+        number: u64,
+        invocation_id: InvocationId,
+    },
+    Promise {
+        number: u64,
+    },
+}
+
+/// Why the owner did not accept a send.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SendRefusal {
+    UnknownWebhook,
+    /// The webhook is closed, or it is a one-shot webhook that accepted its request.
+    WebhookNotOpen(WebhookState),
+    UnknownPromise,
+    /// The promise holds the value of an earlier send.
+    PromiseAlreadySent,
+    /// The value does not match the schema of the promise.
+    ValueDoesNotMatchSchema(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SendOutcome {
+    /// A commit stored the send in the owner's oplog.
+    Accepted,
+    /// The owner already holds this webhook delivery; nothing was appended.
+    AlreadyAccepted,
+    Refused(SendRefusal),
+}
+
+/// The outcome of a send to `target` that the owner's `status` decides without an append, or
+/// `None` when the send is appended. A webhook delivery is checked for its invocation first, so
+/// the repeated delivery of a one-shot webhook's request is not refused as a second request.
+pub(super) fn send_decision(
+    status: &AgentStatusRecord,
+    target: &SendTarget,
+) -> Option<SendOutcome> {
+    match target {
+        SendTarget::Webhook {
+            number,
+            invocation_id,
+        } => {
+            if status.invocation_results.contains_key(invocation_id)
+                || status.is_executing(invocation_id)
+                || status
+                    .pending_invocations
+                    .iter()
+                    .any(|invocation| invocation.has_idempotency_key(invocation_id))
+            {
+                return Some(SendOutcome::AlreadyAccepted);
+            }
+            let state = match status.webhooks.get(number) {
+                Some(webhook) => webhook.state,
+                None => match status
+                    .finished_targets
+                    .get(*number)
+                    .map(|record| &record.target)
+                {
+                    Some(FinishedTarget::Webhook(webhook)) => webhook.state,
+                    _ => return Some(SendOutcome::Refused(SendRefusal::UnknownWebhook)),
+                },
+            };
+            (state != WebhookState::Open)
+                .then_some(SendOutcome::Refused(SendRefusal::WebhookNotOpen(state)))
+        }
+        SendTarget::Promise { number } => {
+            if status.promises.contains_key(number) {
+                return None;
+            }
+            match status
+                .finished_targets
+                .get(*number)
+                .map(|record| &record.target)
+            {
+                Some(FinishedTarget::Promise(_)) => {
+                    Some(SendOutcome::Refused(SendRefusal::PromiseAlreadySent))
+                }
+                _ => Some(SendOutcome::Refused(SendRefusal::UnknownPromise)),
+            }
+        }
+    }
+}
+
+/// Whether a send to `target` that `send_decision` admits makes the recovery index track the
+/// owner, when its `status` does not. The send keeps the folded status of the owner. A delivery
+/// adds pending work that is due at once, and a promise value counts only after a `Suspend`
+/// entry. A failed or exited owner is not started for either, and a never-live owner is started
+/// only for a pending update.
+pub(super) fn send_starts_tracking(status: &AgentStatusRecord, target: &SendTarget) -> bool {
+    if status.never_live
+        || matches!(
+            status.status,
+            golem_common::model::AgentStatus::Failed | golem_common::model::AgentStatus::Exited
+        )
+        || DefaultWorkerService::should_track_for_assignment_recovery(status)
+    {
+        return false;
+    }
+    match target {
+        SendTarget::Webhook { .. } => true,
+        SendTarget::Promise { .. } => status.suspend_index.is_some(),
+    }
+}
+
 /// A request processed by the status task, which exclusively owns the commit + status-fold
 /// transaction. Jobs are processed strictly in enqueue order, giving the same serialization the
 /// former `update_state_lock` mutex provided — without lock-ownership handoff to potentially
@@ -284,6 +427,18 @@ enum StatusJob {
         admission: Option<Box<AppendAdmission>>,
         instance_guard: OwnedMutexGuard<WorkerLifecycle>,
         done: oneshot::Sender<Result<InvocationAppendOutcome, WorkerExecutorError>>,
+    },
+    /// Appends a send to a webhook or a promise and commits it, after `send_decision` admits it.
+    /// The check and the append run in this one job, so of two sends to one promise only the
+    /// first is appended. A failed owner keeps the send; it is not started for it. With
+    /// `expected_results`, the job appends nothing and asks for a retry when the invocation
+    /// results changed, or another send stored the delivery, after the caller looked it up.
+    AppendSend {
+        entry: Box<OplogEntry>,
+        target: SendTarget,
+        expected_results: Option<ResultGenerations>,
+        instance_guard: OwnedMutexGuard<WorkerLifecycle>,
+        done: oneshot::Sender<Result<DeliveryAppendOutcome, SendAppendError>>,
     },
     AppendManualUpdate {
         entry: Box<OplogEntry>,
@@ -631,6 +786,83 @@ impl<Ctx: WorkerCtx> WorkerStateActor<Ctx> {
                                     running.sender.send(WorkerCommand::WorkAvailable).unwrap();
                                 }
                                 Ok(InvocationAppendOutcome::Appended(stored))
+                            },
+                            done,
+                        )
+                        .await;
+                    }
+                    StatusJob::AppendSend {
+                        entry,
+                        target,
+                        expected_results,
+                        instance_guard,
+                        done,
+                    } => {
+                        complete_status_job(
+                            async {
+                                // Nothing before the append can store the send.
+                                let decided = async {
+                                    state.repair_detached_status().await?;
+                                    let status = state.last_known_status.load();
+                                    if let Some(expected) = expected_results {
+                                        let current = ResultGenerations::of(&status);
+                                        if current.change != expected.change
+                                            || current.revert != expected.revert
+                                        {
+                                            return Ok(Some(DeliveryAppendOutcome::Retry));
+                                        }
+                                    }
+                                    if let Some(outcome) = send_decision(&status, &target) {
+                                        // Another send stored this delivery after the caller's
+                                        // lookup. The caller looks it up again, so that it
+                                        // compares its request with the stored one.
+                                        if expected_results.is_some()
+                                            && outcome == SendOutcome::AlreadyAccepted
+                                        {
+                                            return Ok(Some(DeliveryAppendOutcome::Retry));
+                                        }
+                                        return Ok(Some(DeliveryAppendOutcome::Decided(outcome)));
+                                    }
+                                    // The index takes the owner before the send is stored, so a
+                                    // crash before the commit publishes its status does not hide
+                                    // the send from recovery. A failed write stores nothing.
+                                    let track = send_starts_tracking(&status, &target);
+                                    drop(status);
+                                    if track {
+                                        state
+                                            .status_flusher
+                                            .track_before_send()
+                                            .await
+                                            .map_err(WorkerExecutorError::runtime)?;
+                                    }
+                                    Ok::<_, WorkerExecutorError>(None)
+                                }
+                                .await
+                                .map_err(SendAppendError::NotStored)?;
+                                if let Some(outcome) = decided {
+                                    return Ok(outcome);
+                                }
+                                async {
+                                    let index = state
+                                        .oplog
+                                        .add(*entry)
+                                        .await
+                                        .inspect_err(|error| state.retire_if_fenced(error))?;
+                                    // An unreported commit stored the send, so it is accepted.
+                                    StoredAppend::of_commit(
+                                        index,
+                                        state
+                                            .commit_and_update_state(CommitLevel::Always, None)
+                                            .await,
+                                    )?;
+                                    if let WorkerInstance::Running(running) = instance_guard.state()
+                                    {
+                                        running.sender.send(WorkerCommand::WorkAvailable).unwrap();
+                                    }
+                                    Ok(DeliveryAppendOutcome::Decided(SendOutcome::Accepted))
+                                }
+                                .await
+                                .map_err(SendAppendError::MaybeStored)
                             },
                             done,
                         )
@@ -1029,6 +1261,56 @@ impl<Ctx: WorkerCtx> WorkerStateActor<Ctx> {
                 expected_result_generation,
                 expected_revert_generation,
                 admission: admission.map(Box::new),
+                instance_guard,
+                done,
+            })
+            .await
+    }
+
+    /// Appends and commits `entry`, a send to `target`, unless the owner's status decides it
+    /// first (`send_decision`).
+    pub(super) async fn append_send(
+        &self,
+        entry: OplogEntry,
+        target: SendTarget,
+        instance_guard: OwnedMutexGuard<WorkerLifecycle>,
+    ) -> Result<SendOutcome, SendAppendError> {
+        match self
+            .run_append_send(entry, target, None, instance_guard)
+            .await?
+        {
+            DeliveryAppendOutcome::Decided(outcome) => Ok(outcome),
+            DeliveryAppendOutcome::Retry => {
+                unreachable!("a send without expected result generations is never retried")
+            }
+        }
+    }
+
+    /// [`Self::append_send`] for the webhook delivery that the caller looked up, in a status with
+    /// the `expected` result generations, and found new.
+    pub(super) async fn append_delivery_if_version(
+        &self,
+        entry: OplogEntry,
+        target: SendTarget,
+        expected: ResultGenerations,
+        instance_guard: OwnedMutexGuard<WorkerLifecycle>,
+    ) -> Result<DeliveryAppendOutcome, SendAppendError> {
+        self.run_append_send(entry, target, Some(expected), instance_guard)
+            .await
+    }
+
+    async fn run_append_send(
+        &self,
+        entry: OplogEntry,
+        target: SendTarget,
+        expected_results: Option<ResultGenerations>,
+        instance_guard: OwnedMutexGuard<WorkerLifecycle>,
+    ) -> Result<DeliveryAppendOutcome, SendAppendError> {
+        self.commit
+            .run_status_job(|done| StatusJob::AppendSend {
+                entry: Box::new(entry),
+                target,
+                expected_results,
                 instance_guard,
                 done,
             })
@@ -1898,7 +2180,7 @@ pub(in crate::worker) struct AppendAdmission {
     pub caller_waits: bool,
     /// Whether a snapshot load or save of the agent runs, read when the job runs.
     pub agent_work_runs: Arc<std::sync::atomic::AtomicBool>,
-    /// The invocations of the agent that wait in a synchronous import, read when the job runs.
+    /// The invocations of the agent that wait in an import, read when the job runs.
     pub held: Arc<crate::worker::invocation_loop::HeldInvocations>,
     pub pending_bound: std::num::NonZeroUsize,
     pub pending_bound_retry_after: std::time::Duration,

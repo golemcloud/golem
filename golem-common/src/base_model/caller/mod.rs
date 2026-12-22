@@ -27,8 +27,8 @@ mod pair;
 mod principal;
 mod public;
 mod subject;
-#[cfg(test)]
-pub(crate) mod test_support;
+#[cfg(any(test, feature = "proptest"))]
+pub mod test_support;
 
 pub use identity_proof::*;
 pub use pair::*;

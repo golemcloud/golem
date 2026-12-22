@@ -57,7 +57,7 @@ impl HumanAgent for HumanAgentImpl {
             _ => return format!("Received invalid approval decision {decision}"),
         };
         if let Some(promise_id) = self.pending.remove(&workflow_id) {
-            let _ = complete_promise_json(&promise_id, payload);
+            let _ = complete_promise_json(&promise_id, payload).await;
             format!(
                 "Workflow {} was {} by {}",
                 workflow_id, decision, self.username

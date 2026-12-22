@@ -34,6 +34,7 @@ pub fn find_config_param(Array[(String, ParamType)]) -> (String, String, Int32)?
 
 pub fn find_invocation_context_index(Array[(String, ParamType)]) -> Int32?
 
+#alias(generate_actor_registration)
 pub fn generate_agent_registration(Array[AgentInfo]) -> @list.List[@syntax.Impl]
 
 pub fn generate_client_code(Array[AgentInfo], value_types? : Array[ValueTypeInfo], config_types? : Array[ConfigTypeInfo], agent_package? : String) -> @list.List[@syntax.Impl] raise AgentParseError
@@ -52,10 +53,13 @@ pub fn generate_multimodal_impls(Array[MultimodalEnumInfo], type_id_prefix? : St
 
 pub fn generate_reexports(Array[FnSignature], String) -> @list.List[@syntax.Impl]
 
+#alias(generate_function_client_code)
 pub fn generate_tool_client_code(Array[ToolInfo]) -> @list.List[@syntax.Impl] raise ToolEmitError
 
+#alias(generate_function_middleware_registration)
 pub fn generate_tool_middleware_registration(Array[ToolMiddlewareInfo], Array[ToolInfo]) -> @list.List[@syntax.Impl] raise ToolMiddlewareEmitError
 
+#alias(generate_function_registration)
 pub fn generate_tool_registration(Array[ToolInfo]) -> @list.List[@syntax.Impl] raise ToolEmitError
 
 pub fn generate_value_type_impls(Array[ValueTypeInfo], type_id_prefix? : String) -> @list.List[@syntax.Impl]
@@ -76,8 +80,10 @@ pub fn moonbit_name_to_kebab_case(String) -> String
 
 pub fn param_type_to_type_string(ParamType) -> String
 
+#alias(parse_actors)
 pub fn parse_agents(Array[(String, String)]) -> Array[AgentInfo] raise AgentParseError
 
+#alias(parse_actors_command_args)
 pub fn parse_agents_command_args(Array[String]) -> AgentsCommandOptions raise ComponentRoleError
 
 pub fn parse_config_types(Array[(String, String)], package_path? : String) -> Array[ConfigTypeInfo] raise AgentParseError
@@ -96,8 +102,10 @@ pub fn parse_pkg_exports(String) -> Array[String]
 
 pub fn parse_reexports_command_args(Array[String]) -> ReexportsCommandOptions raise ComponentRoleError
 
+#alias(parse_function_middlewares)
 pub fn parse_tool_middlewares(Array[(String, String)]) -> Array[ToolMiddlewareInfo] raise ToolMiddlewareParseError
 
+#alias(parse_functions)
 pub fn parse_tools(Array[(String, String)]) -> Array[ToolInfo] raise ToolParseError
 
 pub fn parse_value_types(Array[(String, String)]) -> Array[ValueTypeInfo] raise AgentParseError
@@ -129,6 +137,7 @@ pub fn visible_params(Array[(String, ParamType)]) -> Array[(String, ParamType)]
 pub fn wire_to_pascal_case(String) -> String
 
 // Errors
+#alias(ActorParseError)
 #derive(@debug.Debug)
 pub suberror AgentParseError {
   AgentParseError(String)
@@ -144,21 +153,25 @@ pub suberror HttpPathParseError {
   HttpPathParseError(String)
 }
 
+#alias(FunctionEmitError)
 #derive(Eq, @debug.Debug)
 pub suberror ToolEmitError {
   ToolEmitError(String)
 }
 
+#alias(FunctionMiddlewareEmitError)
 #derive(Eq, @debug.Debug)
 pub suberror ToolMiddlewareEmitError {
   ToolMiddlewareEmitError(String)
 }
 
+#alias(FunctionMiddlewareParseError)
 #derive(@debug.Debug)
 pub suberror ToolMiddlewareParseError {
   ToolMiddlewareParseError(String)
 }
 
+#alias(FunctionParseError)
 #derive(@debug.Debug)
 pub suberror ToolParseError {
   ToolParseError(String)
@@ -188,6 +201,7 @@ pub(all) enum AgentIdBindingInfo {
   Query(String)
 }
 
+#alias(ActorInfo)
 #derive(@debug.Debug)
 pub(all) struct AgentInfo {
   name : String
@@ -209,12 +223,14 @@ pub(all) struct AgentInfo {
 }
 pub fn AgentInfo::is_http_router(Self) -> Bool
 
+#alias(ActorMode)
 #derive(Eq, @debug.Debug)
 pub(all) enum AgentMode {
   Durable
   Ephemeral
 }
 
+#alias(ActorSnapshotting)
 #derive(Eq, @debug.Debug)
 pub(all) enum AgentSnapshotting {
   Disabled
@@ -223,6 +239,7 @@ pub(all) enum AgentSnapshotting {
   EveryNInvocation(UInt32)
 }
 
+#alias(ActorsCommandOptions)
 #derive(Eq, @debug.Debug)
 pub(all) struct AgentsCommandOptions {
   project_root : String
@@ -314,6 +331,7 @@ pub(all) struct MethodInfo {
   read_only : ReadOnlyInfo?
 }
 
+#alias(MonomorphicFunctionMiddlewareInfo)
 #derive(Eq, @debug.Debug)
 pub(all) struct MonomorphicToolMiddlewareInfo {
   presented : ToolInfo
@@ -395,6 +413,7 @@ pub(all) enum SystemVariableKind {
   AgentVersion
 }
 
+#alias(FunctionArgInfo)
 #derive(Eq, @debug.Debug)
 pub(all) struct ToolArgInfo {
   source_param : String
@@ -430,6 +449,7 @@ pub(all) struct ToolArgInfo {
   value_name : String?
 }
 
+#alias(FunctionCommandInfo)
 #derive(Eq, @debug.Debug)
 pub(all) struct ToolCommandInfo {
   source_name : String
@@ -456,6 +476,7 @@ pub(all) struct ToolCommandInfo {
   http : ToolHttpInfo?
 }
 
+#alias(FunctionConstraintInfo)
 #derive(Eq, @debug.Debug)
 pub(all) struct ToolConstraintInfo {
   kind : String
@@ -469,6 +490,7 @@ pub(all) struct ToolConstraintInfo {
   value_is : Array[String]
 }
 
+#alias(FunctionErrorCaseInfo)
 #derive(Eq, @debug.Debug)
 pub(all) struct ToolErrorCaseInfo {
   name : String
@@ -481,12 +503,14 @@ pub(all) struct ToolErrorCaseInfo {
   examples : Array[ToolExample]
 }
 
+#alias(FunctionExample)
 #derive(Eq, @debug.Debug)
 pub(all) struct ToolExample {
   body : String
   title : String?
 }
 
+#alias(FunctionHiddenType)
 #derive(Eq, @debug.Debug)
 pub(all) enum ToolHiddenType {
   InvocationContext
@@ -501,6 +525,7 @@ pub(all) enum ToolHttpInfo {
   Endpoint(HttpEndpointInfo, String?, Array[(String, String)])
 }
 
+#alias(FunctionInfo)
 #derive(Eq, @debug.Debug)
 pub(all) struct ToolInfo {
   source_name : String
@@ -517,6 +542,7 @@ pub(all) struct ToolInfo {
 pub fn ToolInfo::client_pascal_case(Self) -> String
 pub fn ToolInfo::wire_name(Self) -> String
 
+#alias(FunctionMiddlewareCommandInfo)
 #derive(Eq, @debug.Debug)
 pub(all) struct ToolMiddlewareCommandInfo {
   command_path : Array[String]
@@ -529,6 +555,7 @@ pub(all) struct ToolMiddlewareCommandInfo {
   has_stderr : Bool
 }
 
+#alias(FunctionMiddlewareInfo)
 #derive(Eq, @debug.Debug)
 pub(all) struct ToolMiddlewareInfo {
   source_name : String
@@ -540,6 +567,7 @@ pub(all) struct ToolMiddlewareInfo {
   scope : ToolMiddlewareScopeInfo
 }
 
+#alias(FunctionMiddlewareParamSource)
 #derive(Eq, @debug.Debug)
 pub(all) enum ToolMiddlewareParamSource {
   CanonicalInput(String)
@@ -547,12 +575,14 @@ pub(all) enum ToolMiddlewareParamSource {
   InvocationContext
 }
 
+#alias(FunctionMiddlewareScopeInfo)
 #derive(Eq, @debug.Debug)
 pub(all) enum ToolMiddlewareScopeInfo {
   Monomorphic(MonomorphicToolMiddlewareInfo)
   Universal(UniversalToolMiddlewareInfo)
 }
 
+#alias(FunctionParamType)
 #derive(Eq, @debug.Debug)
 pub(all) enum ToolParamType {
   Public(ParamType)
@@ -564,6 +594,7 @@ pub(all) enum ToolParamType {
   LabelledOptionalHidden(ToolHiddenType)
 }
 
+#alias(FunctionResultInfo)
 #derive(Eq, @debug.Debug)
 pub(all) struct ToolResultInfo {
   formatters : Array[String]
@@ -573,6 +604,7 @@ pub(all) struct ToolResultInfo {
   description : String?
 }
 
+#alias(UniversalFunctionMiddlewareInfo)
 #derive(Eq, @debug.Debug)
 pub(all) struct UniversalToolMiddlewareInfo {
   handler_name : String

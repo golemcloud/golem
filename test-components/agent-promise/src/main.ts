@@ -42,7 +42,7 @@ export const PromiseAgentImpl = PromiseAgent.implement({
   init: ({ id }) => ({ name: id.name }),
   methods: {
     async getPromise() {
-      const promiseId = createPromise();
+      const promiseId = await createPromise();
       return {
         ...promiseId,
         agentId: {
@@ -60,8 +60,8 @@ export const PromiseAgentImpl = PromiseAgent.implement({
       await awaitPromise(id as unknown as PromiseId);
     },
     async forkAndSyncWithPromise() {
-      const promiseId = createPromise();
-      const forkResult = fork();
+      const promiseId = await createPromise();
+      const forkResult = await fork();
       switch (forkResult.tag) {
         case "original": {
           const result = await awaitPromise(promiseId);
@@ -69,7 +69,7 @@ export const PromiseAgentImpl = PromiseAgent.implement({
           return string;
         }
         case "forked":
-          completePromise(
+          await completePromise(
             promiseId,
             new TextEncoder().encode("Hello from forked agent!"),
           );

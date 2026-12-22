@@ -56,7 +56,7 @@ fn assert_success(context: &str, output: Output) {
 }
 
 pub(super) fn canonical_carrier_shape() -> (usize, i32, Vec<(String, i32)>) {
-    let wire = golem_common::schema::wit::encode_graph(&exhaustive_schema_graph()).unwrap();
+    let wire = golem_schema::schema::wit::encode_graph(&exhaustive_schema_graph()).unwrap();
     (
         wire.type_nodes.len(),
         wire.root,

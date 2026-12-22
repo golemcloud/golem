@@ -1,5 +1,6 @@
 /** Schema-value RPC for callers that only have an agent ID. @since 1.6.0 */
 import { Effect, Scope } from "effect"
+import { nonEnumerableAliases } from "./internal/nonEnumerableAliases.js"
 import type * as AgentHost from "golem:agent/host@2.0.0"
 import type * as CoreTypes from "golem:core/types@2.0.0"
 import type { AgentId } from "./AgentId.js"
@@ -77,6 +78,11 @@ export interface DynamicAgentClient {
   readonly method: (name: string) => DynamicMethod
 }
 
+/** SDK-produced dynamic client with forwarding actor aliases. @since 1.6.0 @category models */
+export interface DynamicAgentClientView extends DynamicAgentClient {
+  readonly actorId: AgentId
+}
+
 /**
  * Connect to the existing agent with the given ID, without a typed client definition. The agent
  * type comes from the type tag of the ID. An unknown ID fails with `not-found`; an ID of an
@@ -88,7 +94,7 @@ export interface DynamicAgentClient {
 export const bind = (
   id: AgentId,
 ): Effect.Effect<
-  DynamicAgentClient,
+  DynamicAgentClientView,
   RemoteCallError | ClientBindingError,
   RpcClient | AgentHostClient | Scope.Scope
 > =>
@@ -101,8 +107,21 @@ export const bind = (
         ),
       )
     const rpc = yield* connectById(registered.agentType.typeName, raw)
-    return Object.freeze({
-      agentId: id,
-      method: (name: string) => dynamicMethod(rpc, name),
-    })
+    return Object.freeze(
+      nonEnumerableAliases(
+        {
+          agentId: id,
+          get actorId() {
+            return this.agentId
+          },
+          method: (name: string) => dynamicMethod(rpc, name),
+        },
+        "actorId",
+      ),
+    )
   })
+/** Schema-native actor client. @since 1.6.0 @category models */
+export type {
+  DynamicAgentClient as DynamicActorClient,
+  DynamicAgentClientView as DynamicActorClientView,
+} from "./DynamicClient.js"

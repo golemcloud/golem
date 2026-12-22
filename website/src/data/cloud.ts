@@ -35,7 +35,7 @@ export const lifecycle = [
     status: "Suspended",
     state: "3 invoices",
     compute: "0 CPU · 0 RAM",
-    copy: "Golem unloads the actor. Its history stays in storage without a running server for this account.",
+    copy: "Golem unloads this account’s actor automatically. Its invoices stay in storage.",
   },
   {
     label: "Return",
@@ -43,7 +43,7 @@ export const lifecycle = [
     status: "Active",
     state: "4 invoices",
     compute: "Processing",
-    copy: "The next invoice wakes the same actor. It adds the new invoice to the three it already remembers.",
+    copy: "The next invoice wakes the same actor. It adds the fourth invoice without anyone having to restart a server.",
   },
 ];
 
@@ -56,7 +56,7 @@ export const benefits = [
   },
   {
     title: "Scale by account.",
-    body: "Give each account its own actor. Busy accounts can run in parallel while quiet ones release their compute. Each keeps its own memory and files, often enough to skip a separate database.",
+    body: "Give each account its own actor. Busy accounts can run in parallel while quiet ones release their compute. Each actor can run SQLite without a separate database server.",
     label: "See the programming model",
     href: `${learn}/what-is-golem`,
   },

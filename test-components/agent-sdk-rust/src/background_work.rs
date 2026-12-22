@@ -12,7 +12,7 @@ pub trait Tally {
     fn new(name: String) -> Self;
 
     /// Creates a promise that `add_when_released` can wait for.
-    fn create_release(&self) -> PromiseId;
+    async fn create_release(&self) -> PromiseId;
 
     /// Waits for `release` when it is given, then adds `amount` and returns the new total.
     async fn add_when_released(&mut self, release: Option<PromiseId>, amount: u64) -> u64;
@@ -30,8 +30,8 @@ impl Tally for TallyImpl {
         Self { total: 0 }
     }
 
-    fn create_release(&self) -> PromiseId {
-        create_promise()
+    async fn create_release(&self) -> PromiseId {
+        create_promise().await
     }
 
     async fn add_when_released(&mut self, release: Option<PromiseId>, amount: u64) -> u64 {
@@ -53,7 +53,7 @@ pub trait BackgroundWork {
     fn new(name: String) -> Self;
 
     /// Creates a promise that background work can wait for.
-    fn create_release(&self) -> PromiseId;
+    async fn create_release(&self) -> PromiseId;
 
     /// Spawns background work and returns at once. The background work waits for `release`,
     /// then adds `amount` on the tally agent named `tally` (which first waits for
@@ -136,8 +136,8 @@ impl BackgroundWork for BackgroundWorkImpl {
         }
     }
 
-    fn create_release(&self) -> PromiseId {
-        create_promise()
+    async fn create_release(&self) -> PromiseId {
+        create_promise().await
     }
 
     async fn add_after_release(
@@ -151,6 +151,7 @@ impl BackgroundWork for BackgroundWorkImpl {
         spawn_local(async move {
             await_promise(&release).await;
             TallyClient::upsert(tally)
+                .await
                 .add_when_released(tally_release, amount)
                 .await;
             completions.set(completions.get() + 1);
@@ -161,6 +162,7 @@ impl BackgroundWork for BackgroundWorkImpl {
     async fn add_before_return(&self, release: PromiseId, tally: String, amount: u64) -> u64 {
         await_promise(&release).await;
         TallyClient::upsert(tally)
+            .await
             .add_when_released(None, amount)
             .await
     }
@@ -185,6 +187,7 @@ impl BackgroundWork for BackgroundWorkImpl {
                 .await
                 .expect("the response body is read");
             TallyClient::upsert(tally)
+                .await
                 .add_when_released(None, amount)
                 .await;
             completions.set(completions.get() + 1);
@@ -197,6 +200,7 @@ impl BackgroundWork for BackgroundWorkImpl {
         spawn_local(async move {
             golem_rust::wasip3::clocks::monotonic_clock::wait_for(millis * 1_000_000).await;
             TallyClient::upsert(tally)
+                .await
                 .add_when_released(None, amount)
                 .await;
             completions.set(completions.get() + 1);

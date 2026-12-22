@@ -20,8 +20,8 @@ use std::{
 use futures::{Sink, SinkExt, Stream, StreamExt};
 use golem_api_grpc::proto::golem::worker::LogEvent;
 use golem_common::model::{AgentEvent, AgentId};
-use golem_common::related_span;
-use golem_common::tracing::TraceOrigin;
+use golem_service_support::related_span;
+use golem_service_support::tracing::TraceOrigin;
 use poem::web::websocket::{CloseCode, Message};
 use tonic::Status;
 use tracing::{Instrument, Level, error, info};

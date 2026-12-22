@@ -65,7 +65,7 @@ impl CounterAgent for CounterImpl {
     }
 
     async fn rpc_add(&self, by: u32) -> u32 {
-        SizeHelperClient::upsert(self.name.clone()).add(by).await
+        SizeHelperClient::upsert(self.name.clone()).await.add(by).await
     }
 
     async fn tool(&self) -> String {

@@ -111,3 +111,7 @@ export const PromiseId = Schema.Struct({
   fingerprint: Uuid,
   oplogIdx: Uint64,
 })
+/** Actor identifier schema and value type. @since 1.6.0 @category schemas */
+export { AgentId as ActorId } from "./Ids.js"
+/** Inferred actor identifier value. @since 1.6.0 @category models */
+export type ActorId = typeof AgentId.Type

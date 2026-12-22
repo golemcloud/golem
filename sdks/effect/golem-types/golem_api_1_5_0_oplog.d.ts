@@ -17,7 +17,7 @@ declare module 'golem:api/oplog@1.5.0' {
    * and created again under the same ID, after the grant check of the call.
    * @throws string
    */
-  export function enrichOplogEntries(environmentId: EnvironmentId, agentId: AgentId, entries: [OplogIndex, OplogEntry][], componentRevision: ComponentRevision): AttributedPublicOplogEntry[];
+  export function enrichOplogEntries(environmentId: EnvironmentId, agentId: AgentId, entries: [OplogIndex, OplogEntry][], componentRevision: ComponentRevision): Promise<AttributedPublicOplogEntry[]>;
   export class GetOplog {
     constructor(agentId: AgentId, start: OplogIndex);
     /**
@@ -28,7 +28,7 @@ declare module 'golem:api/oplog@1.5.0' {
      * batch read.
      * @throws OplogReadError
      */
-    getNext(): AttributedPublicOplogEntry[] | undefined;
+    getNext(): Promise<AttributedPublicOplogEntry[] | undefined>;
   }
   export class SearchOplog {
     constructor(agentId: AgentId, text: string);
@@ -37,14 +37,15 @@ declare module 'golem:api/oplog@1.5.0' {
      * batch of `get-oplog`.
      * @throws OplogReadError
      */
-    getNext(): [OplogIndex, AttributedPublicOplogEntry][] | undefined;
+    getNext(): Promise<[OplogIndex, AttributedPublicOplogEntry][] | undefined>;
   }
   export type Datetime = wasiClocks030SystemClock.Instant;
   export type AccountId = golemCore200Types.AccountId;
   export type CardId = golemCore200Types.CardId;
+  export type SchemaGraph = golemCore200Types.SchemaGraph;
   export type SchemaValueTree = golemCore200Types.SchemaValueTree;
   export type TypedSchemaValue = golemCore200Types.TypedSchemaValue;
-  export type ToolRpcError = golemCore200Types.ToolRpcError;
+  export type RpcError = golemCore200Types.RpcError;
   export type ComponentRevision = golemApi150Host.ComponentRevision;
   export type OplogIndex = golemApi150Host.OplogIndex;
   export type EnvironmentId = golemApi150Host.EnvironmentId;
@@ -644,11 +645,37 @@ declare module 'golem:api/oplog@1.5.0' {
     invocationContext: SpanData[][];
     caller: PublicCaller;
   };
+  /**
+   * A header of a request that a webhook accepted
+   */
+  export type WebhookHeader = {
+    name: string;
+    value: Uint8Array;
+  };
+  /**
+   * A request that a webhook accepted
+   */
+  export type WebhookRequest = {
+    method: string;
+    headers: WebhookHeader[];
+    body: Uint8Array;
+  };
+  /**
+   * The delivery of a request that a webhook accepted
+   */
+  export type WebhookDeliveryParameters = {
+    invocationId: Uuid;
+    webhookNumber: bigint;
+    acceptedAt: Datetime;
+    request: WebhookRequest;
+    /** The provenance of the sender */
+    caller: PublicCaller;
+  };
   export type ToolInvocationResult = {
     result?: TypedSchemaValue;
   };
   export type ExternalToolResultParameters = {
-    result: Result<ToolInvocationResult, ToolRpcError>;
+    result: Result<ToolInvocationResult, RpcError>;
   };
   export type AgentInvocationOutputParameters = {
     output: TypedSchemaValue;
@@ -887,11 +914,17 @@ declare module 'golem:api/oplog@1.5.0' {
     timestamp: Datetime;
     requester: PublicCaller;
   };
+  /**
+   * Why the owner removed a pending invocation without running it
+   */
+  export type PendingInvocationRemovalReason = "age" | "failed";
   export type CancelPendingInvocationParameters = {
     timestamp: Datetime;
     invocationId: Uuid;
     /** Who asked for the cancel; none for internal cleanup */
     requester?: PublicCaller;
+    /** None for an ordinary cancellation or rejection */
+    removalReason?: PendingInvocationRemovalReason;
   };
   export type BeginRemoteTransactionParameters = {
     timestamp: Datetime;
@@ -937,6 +970,10 @@ declare module 'golem:api/oplog@1.5.0' {
   {
     tag: 'manual-update'
     val: ManualUpdateParameters
+  } |
+  {
+    tag: 'webhook-delivery'
+    val: WebhookDeliveryParameters
   };
   export type SaveSnapshotResultParameters = {
     snapshot: SnapshotData;
@@ -1307,6 +1344,14 @@ declare module 'golem:api/oplog@1.5.0' {
     commandPath: string[];
   };
   /**
+   * The webhook delivery that a request runs
+   */
+  export type RawWebhookDeliveryOperation = {
+    webhookNumber: bigint;
+    /** The size of the request, for the pending accounting of the webhook */
+    requestBytes: bigint;
+  };
+  /**
    * What an accepted request runs. The request entries store it next to the payload, which
    * does not repeat it.
    */
@@ -1334,6 +1379,10 @@ declare module 'golem:api/oplog@1.5.0' {
   } |
   {
     tag: 'process-oplog-entries'
+  } |
+  {
+    tag: 'webhook-delivery'
+    val: RawWebhookDeliveryOperation
   };
   /**
    * One invocation that a call descends from, on the agent it runs on.
@@ -1588,6 +1637,8 @@ declare module 'golem:api/oplog@1.5.0' {
      * cleanup
      */
     requester?: Uint8Array;
+    /** None for an ordinary cancellation or rejection */
+    removalReason?: PendingInvocationRemovalReason;
   };
   export type RawBeginRemoteTransactionParameters = {
     timestamp: Datetime;
@@ -1621,6 +1672,63 @@ declare module 'golem:api/oplog@1.5.0' {
   export type SecretStandInCreatedParameters = {
     timestamp: Datetime;
     secret: string;
+  };
+  export type WebhookKind = "one-shot" | "multishot";
+  export type WebhookOptions = {
+    /** The HTTP methods that the webhook accepts */
+    methods: string[];
+    maxBodyBytes: bigint;
+    /** How many accepted requests the webhook keeps pending */
+    bufferedCount: bigint;
+  };
+  export type RawWebhookCreatedParameters = {
+    timestamp: Datetime;
+    number: bigint;
+    kind: WebhookKind;
+    options: WebhookOptions;
+    /** The serialized card that gives the creator `send` on the webhook */
+    creationCard?: Uint8Array;
+  };
+  export type WebhookCreatedParameters = {
+    timestamp: Datetime;
+    number: bigint;
+    kind: WebhookKind;
+    options: WebhookOptions;
+    creationCardId?: CardId;
+  };
+  export type RawPromiseCreatedParameters = {
+    timestamp: Datetime;
+    number: bigint;
+    schema: OplogPayload;
+    creatingInvocationId: Uuid;
+    /** The serialized card that gives the creator `send` on the promise */
+    creationCard?: Uint8Array;
+  };
+  export type PromiseCreatedParameters = {
+    timestamp: Datetime;
+    number: bigint;
+    schema: SchemaGraph;
+    creatingInvocationId: Uuid;
+    creationCardId?: CardId;
+  };
+  export type WebhookClosedParameters = {
+    timestamp: Datetime;
+    number: bigint;
+  };
+  export type RawPromiseCompletedParameters = {
+    timestamp: Datetime;
+    number: bigint;
+    value: OplogPayload;
+  };
+  export type PromiseCompletedParameters = {
+    timestamp: Datetime;
+    number: bigint;
+    value: TypedSchemaValue;
+  };
+  export type WebhookGateParameters = {
+    timestamp: Datetime;
+    number: bigint;
+    open: boolean;
   };
   export type OplogEntry =
   /** The initial agent oplog entry */
@@ -1936,6 +2044,31 @@ declare module 'golem:api/oplog@1.5.0' {
   {
     tag: 'resume-requested'
     val: RawResumeRequestedParameters
+  } |
+  /** The owner created a webhook */
+  {
+    tag: 'webhook-created'
+    val: RawWebhookCreatedParameters
+  } |
+  /** The owner created a promise */
+  {
+    tag: 'promise-created'
+    val: RawPromiseCreatedParameters
+  } |
+  /** The owner closed a webhook */
+  {
+    tag: 'webhook-closed'
+    val: WebhookClosedParameters
+  } |
+  /** A sender completed a promise of the owner */
+  {
+    tag: 'promise-completed'
+    val: RawPromiseCompletedParameters
+  } |
+  /** The owner opened or closed the gate of a webhook */
+  {
+    tag: 'webhook-gate'
+    val: WebhookGateParameters
   };
   export type PublicOplogEntry =
   /** The initial agent oplog entry */
@@ -2251,6 +2384,31 @@ declare module 'golem:api/oplog@1.5.0' {
   {
     tag: 'resume-requested'
     val: ResumeRequestedParameters
+  } |
+  /** The owner created a webhook */
+  {
+    tag: 'webhook-created'
+    val: WebhookCreatedParameters
+  } |
+  /** The owner created a promise */
+  {
+    tag: 'promise-created'
+    val: PromiseCreatedParameters
+  } |
+  /** The owner closed a webhook */
+  {
+    tag: 'webhook-closed'
+    val: WebhookClosedParameters
+  } |
+  /** A sender completed a promise of the owner */
+  {
+    tag: 'promise-completed'
+    val: PromiseCompletedParameters
+  } |
+  /** The owner opened or closed the gate of a webhook */
+  {
+    tag: 'webhook-gate'
+    val: WebhookGateParameters
   };
   /**
    * The kind of an entity that runs inside an agent

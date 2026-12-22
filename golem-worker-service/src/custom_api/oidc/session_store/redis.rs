@@ -22,7 +22,7 @@ use anyhow::anyhow;
 use async_trait::async_trait;
 use bytes::Bytes;
 use fred::types::Expiration;
-use golem_common::redis::RedisPool;
+use golem_redis::RedisPool;
 use jiff::Timestamp;
 
 #[derive(Clone)]

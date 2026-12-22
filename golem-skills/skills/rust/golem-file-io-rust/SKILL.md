@@ -1,15 +1,15 @@
 ---
 name: golem-file-io-rust
-description: "Reading and writing files from a Rust Golem agent. Use when the user asks to read files, write files, or do filesystem operations from agent code in Rust."
+description: "Reading and writing files from a Rust Golem actor (agent). Use when the user asks to read files, write files, or do filesystem operations from actor code in Rust."
 ---
 
-# File I/O in Rust Golem Agents
+# File I/O in Rust Golem Actors
 
 ## Overview
 
-Golem Rust agents compile to `wasm32-wasip2`, which provides WASI filesystem access. Use the standard `std::fs` module for filesystem operations — it works with the directories mounted into the agent filesystem.
+Golem Rust actors compile to `wasm32-wasip2`, which provides WASI filesystem access. Use the standard `std::fs` module for filesystem operations — it works with the directories mounted into the actor filesystem.
 
-To provision files into an agent's filesystem, load the `golem-add-initial-files` skill.
+To provision files into an actor's filesystem, load the `golem-add-initial-files` skill.
 
 ## Reading Files
 
@@ -81,7 +81,7 @@ for entry in entries {
 }
 ```
 
-## Complete Agent Example
+## Complete Actor Example
 
 ```rust
 use golem_rust::{agent_definition, agent_implementation};
@@ -128,6 +128,6 @@ impl FileReaderAgent for FileReaderAgentImpl {
 
 - Use standard `std::fs` — it works with WASI out of the box
 - Files provisioned via `golem-add-initial-files` with `read-only` permission cannot be written to
-- The filesystem is per-agent-instance — each agent has its own isolated filesystem
-- File changes within an agent are persistent across invocations (durable state)
+- The filesystem is per-actor-instance — each actor has its own isolated filesystem
+- File changes within an actor are persistent across invocations (durable state)
 - Third-party crates that use `std::fs` (e.g., `serde_json`'s file reading) also work

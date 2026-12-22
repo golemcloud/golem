@@ -91,15 +91,6 @@ export class WebsocketError extends Error {
   }
 }
 
-const wrap = <A>(operation: string, fn: () => A): A => {
-  try {
-    return fn();
-  } catch (cause) {
-    if (cause instanceof WebsocketError) throw cause;
-    throw new WebsocketError(cause, operation);
-  }
-};
-
 const wrapAsync = async <A>(operation: string, fn: () => Promise<A>): Promise<A> => {
   try {
     return await fn();
@@ -146,7 +137,7 @@ export interface ConnectOptions {
  */
 export interface WebSocketHandle {
   /** Send a text (`string`) or binary (`Uint8Array`) message. */
-  send(data: string | Uint8Array): void;
+  send(data: string | Uint8Array): Promise<void>;
   /** Receive the next message, blocking until one is available. */
   receive(): Promise<WebSocketMessage>;
   /**
@@ -155,7 +146,7 @@ export interface WebSocketHandle {
    */
   receiveWithTimeout(timeoutMs: number): Promise<WebSocketMessage | undefined>;
   /** Send a close frame with an optional code and reason. */
-  close(code?: number, reason?: string): void;
+  close(code?: number, reason?: string): Promise<void>;
 }
 
 const toHostMessage = (data: string | Uint8Array): WsClient.Message =>
@@ -171,7 +162,7 @@ const toHostHeaders = (
 
 const makeHandle = (conn: WsClient.WebsocketConnection): WebSocketHandle => ({
   send(data) {
-    wrap('send', () => conn.send(toHostMessage(data)));
+    return wrapAsync('send', () => conn.send(toHostMessage(data)));
   },
   async receive() {
     return fromHostMessage(await wrapAsync('receive', () => conn.receive()));
@@ -183,7 +174,7 @@ const makeHandle = (conn: WsClient.WebsocketConnection): WebSocketHandle => ({
     return msg === undefined ? undefined : fromHostMessage(msg);
   },
   close(code, reason) {
-    wrap('close', () => conn.close(code, reason));
+    return wrapAsync('close', () => conn.close(code, reason));
   },
 });
 
@@ -192,19 +183,15 @@ const makeHandle = (conn: WsClient.WebsocketConnection): WebSocketHandle => ({
 // ---------------------------------------------------------------------------
 
 /**
- * Connect to a WebSocket server at `url` (`ws://` or `wss://`). The host's
- * `connect` is synchronous — it returns only after the handshake completes (or
- * fails), so there is no separate "open" event to await. Handshake failure
- * surfaces as {@link WebsocketError} (tag `connection-failure`).
- *
- * `connectWebsocket` is async for API ergonomics, although the host call is
- * synchronous.
+ * Connect to a WebSocket server at `url` (`ws://` or `wss://`), yielding until
+ * the handshake completes. Handshake failure surfaces as {@link WebsocketError}
+ * (tag `connection-failure`).
  */
 export async function connectWebsocket(
   url: string,
   options?: ConnectOptions,
 ): Promise<WebSocketHandle> {
-  const conn = wrap('connect', () =>
+  const conn = await wrapAsync('connect', () =>
     WsClient.WebsocketConnection.connect(
       url,
       toHostHeaders(options?.headers),

@@ -1,0 +1,38 @@
+# State and storage
+
+**Who needs to query the data?** If one actor owns a set of records, it can keep them in ordinary fields, files or a SQL database of its own. Other callers can ask the actor for results through its methods.
+
+| Need | First choice | What you manage |
+| --- | --- | --- |
+| A balance or a small collection | [Actor memory](/next/concepts/agents#what-each-actor-owns) | Fields and methods |
+| Reports, uploads or generated assets | [Actor files](/next/develop/agent-filesystem) | File paths, formats and access |
+| Filters, indexes and joins within one actor | [Embedded SQLite](/next/develop/embedded-databases) | Tables, indexes and schema changes |
+| Queries across many owners or applications | [Shared SQL](/next/develop/rdbms) | A database service, its schema, connections and access policy |
+
+## SQL inside an actor
+
+A private journal can start as a list of entries in one actor. To search entries by date and tag, the same actor can use SQLite. A method runs the query and returns matching entries. There is no database server to provision, secure or keep running separately.
+
+In TypeScript, Effect and Rust, SQLite can run in memory or use a file on the actor’s private filesystem. Keep the database in actor state or reopen the same file. Creating a new in-memory database inside every method call gives you an empty database each time. Follow the [SDK instructions for SQLite and snapshots](/next/develop/embedded-databases#sqlite).
+
+**Check the result.** Save two entries with different tags. Query one tag and record the matching entry. After the actor unloads, repeat the query on the same actor. Expect the same entry. A new journal actor starts with its own data.
+
+## Files, memory and permissions
+
+A function can operate on an actor’s files when its binding permits it. The function’s private memory disappears at the end of the call. A saved file can outlive the call. Grant access only to the paths and operations the function needs.
+
+Use an actor method to control changes to state. For example, callers can request a search without permission to read the underlying database file. Authenticate the caller and [check access to the journal](/next/concepts/permissions#three-decisions) before returning results.
+
+## When to use a shared database
+
+If every journal is independent, separate actors let readers search in parallel. A service that needs frequent queries across **all** journals may benefit from a shared index or database. Consider shared storage too when another service owns the records or the data exceeds [one actor’s limits](/next/develop/embedded-databases#memory-and-disk-limits).
+
+If you keep a separate index, decide which copy is authoritative and how quickly a change must appear in search results. The actor’s permissions govern access to the external service. That service has its own availability, costs and recovery rules.
+
+## What stays when the app goes idle?
+
+An embedded database has no separate server process. When Golem unloads the actor, it releases the actor’s CPU and RAM while retaining the state needed for recovery. Stored data and any shared database still consume resources. [Deleting an actor](/next/cli/agents#deleting-actors) is a separate decision.
+
+## Next
+
+[Scaling and scale to zero](/next/concepts/agent-lifecycle) explains how to serve concurrent requests and release idle compute.

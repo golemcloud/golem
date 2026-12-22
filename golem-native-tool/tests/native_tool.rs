@@ -12,6 +12,188 @@ use test_r::test;
 
 test_r::enable!();
 
+macro_rules! native_stream_fixture {
+    ($module:ident, $definition:ident, $implementation:ident, $cancellation:ident, $stdin:ident, $output:ident) => {
+        mod $module {
+            use super::*;
+
+            #[golem_native_tool::$definition]
+            trait NativeStreams<Ctx: Send> {
+                #[arg(stderr, channel = "stderr")]
+                async fn required(
+                    &self,
+                    context: &mut Ctx,
+                    cancellation: golem_native_tool::$cancellation,
+                    stdin: golem_native_tool::$stdin<Ctx>,
+                    stdout: golem_native_tool::$output<Ctx>,
+                    stderr: golem_native_tool::$output<Ctx>,
+                ) -> bool;
+
+                #[arg(stderr, channel = "stderr")]
+                fn optional(
+                    &self,
+                    context: &mut Ctx,
+                    stdin: Option<golem_native_tool::$stdin<Ctx>>,
+                    stdout: Option<golem_native_tool::$output<Ctx>>,
+                    stderr: Option<golem_native_tool::$output<Ctx>>,
+                ) -> bool;
+
+                fn native_function_invoker(&self, context: &mut Ctx, value: String) -> String;
+            }
+
+            pub struct Implementation;
+
+            #[golem_native_tool::$implementation]
+            impl NativeStreams<Vec<String>> for Implementation {
+                async fn required(
+                    &self,
+                    context: &mut Vec<String>,
+                    cancellation: NativeToolCancellation,
+                    mut stdin: NativeToolStdin<Vec<String>>,
+                    mut stdout: NativeToolOutput<Vec<String>>,
+                    mut stderr: NativeToolOutput<Vec<String>>,
+                ) -> bool {
+                    let bytes = stdin.read(context).await.unwrap().unwrap();
+                    stdout.write(context, bytes).await.unwrap();
+                    stderr.write(context, b"diagnostic".to_vec()).await.unwrap();
+                    stdout.finish(context).await.unwrap();
+                    stderr.finish(context).await.unwrap();
+                    cancellation.is_cancelled()
+                }
+
+                fn optional(
+                    &self,
+                    _context: &mut Vec<String>,
+                    stdin: Option<NativeToolStdin<Vec<String>>>,
+                    stdout: Option<NativeToolOutput<Vec<String>>>,
+                    stderr: Option<NativeToolOutput<Vec<String>>>,
+                ) -> bool {
+                    stdin.is_some() && stdout.is_some() && stderr.is_some()
+                }
+
+                fn native_function_invoker(
+                    &self,
+                    _context: &mut Vec<String>,
+                    value: String,
+                ) -> String {
+                    value
+                }
+            }
+
+            pub fn call_user_handler() -> String {
+                Implementation.native_function_invoker(&mut vec![], "user handler".into())
+            }
+        }
+    };
+}
+
+native_stream_fixture!(
+    original_streams,
+    tool_definition,
+    tool_implementation,
+    NativeToolCancellation,
+    NativeToolStdin,
+    NativeToolOutput
+);
+native_stream_fixture!(
+    function_streams,
+    function_definition,
+    function_implementation,
+    NativeFunctionCancellation,
+    NativeFunctionStdin,
+    NativeFunctionOutput
+);
+
+mod tool_spelling_with_inherent_function_invoker {
+    use super::*;
+
+    #[tool_definition]
+    trait Search<Ctx: Send> {
+        fn find(&self, context: &mut Ctx, query: String) -> String;
+    }
+
+    pub struct Implementation;
+
+    impl Implementation {
+        pub fn native_function_invoker(&self) -> &'static str {
+            "user method"
+        }
+    }
+
+    #[tool_implementation]
+    impl Search<()> for Implementation {
+        fn find(&self, _context: &mut (), query: String) -> String {
+            query
+        }
+    }
+}
+
+#[test]
+fn tool_spelling_leaves_inherent_function_invoker_to_the_user() {
+    use tool_spelling_with_inherent_function_invoker::Implementation;
+    assert_eq!(Implementation.native_function_invoker(), "user method");
+    let metadata = Implementation.native_tool_invoker().metadata();
+    assert!(metadata.command_index_by_path(&["find".into()]).is_some());
+}
+
+#[test]
+async fn native_function_handles_preserve_metadata_injection_and_user_methods() {
+    assert_eq!(original_streams::call_user_handler(), "user handler");
+    assert_eq!(function_streams::call_user_handler(), "user handler");
+    let original = original_streams::Implementation.native_tool_invoker();
+    let function = function_streams::Implementation.native_function_invoker_1();
+    let metadata = function.metadata();
+    assert_eq!(metadata, original.metadata());
+    for (command, required) in [("required", true), ("optional", false)] {
+        let index = metadata.command_index_by_path(&[command.into()]).unwrap();
+        let body = metadata.commands.nodes[index].body.as_ref().unwrap();
+        assert_eq!(body.stdin.as_ref().unwrap().required, required);
+        assert_eq!(body.stdout.as_ref().unwrap().required, required);
+        assert_eq!(body.stderr.as_ref().unwrap().required, required);
+        assert!(
+            metadata
+                .canonical_input_model(index)
+                .unwrap()
+                .fields
+                .is_empty()
+        );
+    }
+    for present in [false, true] {
+        let mut context = vec![];
+        let mut input = invocation(&metadata, "optional", vec![]);
+        if present {
+            input.stdin = Some(Box::new(Input(Some(b"hello".to_vec()))));
+            input.stdout = Some(Box::new(Output));
+            input.stderr = Some(Box::new(Output));
+        }
+        let result = function.invoke(&mut context, input).await.unwrap().unwrap();
+        assert_eq!(result.result.unwrap().value(), &SchemaValue::Bool(present));
+    }
+    let mut context = vec![];
+    let mut input = invocation(&metadata, "required", vec![]);
+    input.cancellation = NativeToolCancellation::from_observer(Cancelled);
+    input.stdin = Some(Box::new(Input(Some(b"hello".to_vec()))));
+    input.stdout = Some(Box::new(Output));
+    input.stderr = Some(Box::new(Output));
+    let result = function.invoke(&mut context, input).await.unwrap().unwrap();
+    assert_eq!(result.result.unwrap().value(), &SchemaValue::Bool(true));
+    assert_eq!(
+        context,
+        [
+            "read",
+            "write:hello",
+            "write:diagnostic",
+            "finish",
+            "finish"
+        ]
+    );
+    let missing = function
+        .invoke(&mut context, invocation(&metadata, "required", vec![]))
+        .await
+        .unwrap();
+    assert!(matches!(missing, Err(NativeToolRpcError::InvalidInput(_))));
+}
+
 #[tool_definition(version = "1.2.3")]
 trait Counter {
     /// Adds a value to the host-owned counter.

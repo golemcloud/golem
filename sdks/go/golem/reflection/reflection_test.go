@@ -29,10 +29,9 @@ import (
 	"github.com/golemcloud/golem/sdks/go/golem/internal/engine"
 	"github.com/golemcloud/golem/sdks/go/golem/internal/link"
 	common "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_agent_common"
-	host "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_agent_host"
 	types "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_core_types"
 	"github.com/golemcloud/golem/sdks/go/golem/internal/witschema"
-	witTypes "go.bytecodealliance.org/pkg/wit/types"
+	witTypes "github.com/golemcloud/golem/sdks/go/golem/internal/wittypes"
 )
 
 type GreeterID struct{ Name string }
@@ -286,13 +285,13 @@ func (f *fakeRPC) ops() link.InvocationOps {
 			Owner: types.MakeInvocationOwnerAgent(types.AgentId{Uuid: engine.UUIDToWit(greeterID.UUID())}),
 			Id:    engine.UUIDToWit(fakeID.InvocationID.UUID),
 		},
-		Await: func() witTypes.Result[witTypes.Option[types.SchemaValueTree], host.RpcError] {
-			return witTypes.Ok[witTypes.Option[types.SchemaValueTree], host.RpcError](f.result())
+		Await: func() witTypes.Result[types.InvocationOutput, types.RpcError] {
+			return witTypes.Ok[types.InvocationOutput, types.RpcError](types.MakeInvocationOutputAgent(f.result()))
 		},
-		Cancel: func() witTypes.Result[bool, host.RpcError] {
+		Cancel: func() witTypes.Result[bool, types.RpcError] {
 			first := !f.cancelled
 			f.cancelled = true
-			return witTypes.Ok[bool, host.RpcError](first)
+			return witTypes.Ok[bool, types.RpcError](first)
 		},
 	}
 }

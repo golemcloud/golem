@@ -44,7 +44,7 @@ describe("Durability — idempotency key", () => {
     }).pipe(
       Effect.provide(
         Layer.succeed(DurabilityModeClient, {
-          oplogCommit: () => {},
+          oplogCommit: async () => {},
           generateIdempotencyKey: () => {
             throw new Error("boom")
           },

@@ -7,19 +7,17 @@ struct MoonBitMethodFailure {
 ///|
 fn MoonBitMethodFailure::new(
   name : String,
-) -> MoonBitMethodFailure raise @common.AgentError {
+) -> MoonBitMethodFailure raise @types.AgentError {
   if name == "fail-constructor" {
-    raise @common.AgentError::InvalidInput("constructor gave up")
+    raise @types.AgentError::InvalidInput("constructor gave up")
   }
   { count: 0L, }
 }
 
 ///|
-pub fn MoonBitMethodFailure::fail(
-  self : Self,
-) -> Int64 raise @common.AgentError {
+pub fn MoonBitMethodFailure::fail(self : Self) -> Int64 raise @types.AgentError {
   self.count += 7L
-  raise @common.AgentError::InvalidInput("method gave up")
+  raise @types.AgentError::InvalidInput("method gave up")
 }
 
 ///|

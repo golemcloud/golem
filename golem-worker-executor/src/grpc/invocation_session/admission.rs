@@ -35,9 +35,14 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
         Self::validate_auth_ctx(&request.auth_ctx)?;
 
         if request.external_tool.is_some() {
-            return self
-                .invoke_external_tool_internal(request, acceptance_committed, accepted, scope)
-                .await;
+            return super::external_tool::invoke_external_tool_internal(
+                self,
+                request,
+                acceptance_committed,
+                accepted,
+                scope,
+            )
+            .await;
         }
 
         let freshness_disposition =

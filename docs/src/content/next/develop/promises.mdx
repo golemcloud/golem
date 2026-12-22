@@ -3,11 +3,11 @@ import { Tabs } from "@/components/tabs"
 
 # Working with Golem Promises
 
-Golem **promises** provide a way for Golem agents to wait for an external condition. The agent creates the promise and somehow sends its identifier to the external system responsible for **completing** the promise. Then the agent can **await** the promise, being suspended until the external system completes the promise using Golem's REST API.
+Golem **promises** provide a way for Golem actors to wait for an external condition. The actor creates the promise and somehow sends its identifier to the external system responsible for **completing** the promise. Then the actor can **await** the promise, being suspended until the external system completes the promise using Golem's REST API.
 
-It is also possible to complete a promise from within a Golem agent using the Golem SDK, which is especially useful when used together with [forking](/next/develop/forking).
+It is also possible to complete a promise from within a Golem actor using the Golem SDK, which is especially useful when used together with [forking](/next/develop/forking).
 
-When a promise is completed, an arbitrary byte array can be attached to it as a payload; this data is returned to the awaiting agent when it continues execution.
+When a promise is completed, an arbitrary byte array can be attached to it as a payload; this data is returned to the awaiting actor when it continues execution.
 
 ### Creating a promise
 
@@ -18,8 +18,8 @@ When a promise is completed, an arbitrary byte array can be attached to it as a 
         ```typescript
         import {createPromise, PromiseId} from "@golemcloud/golem-ts-sdk"
 
-        function createPromiseId(): PromiseId {
-            const promiseId: PromiseId = createPromise()
+        async function createPromiseId(): Promise<PromiseId> {
+            const promiseId: PromiseId = await createPromise()
             return promiseId
         }
         ```
@@ -42,8 +42,8 @@ When a promise is completed, an arbitrary byte array can be attached to it as a 
         ```rust
         use golem_rust::{create_promise, PromiseId};
 
-        fn create_promise_id() -> PromiseId {
-            let promise_id: PromiseId = create_promise();
+        async fn create_promise_id() -> PromiseId {
+            let promise_id: PromiseId = create_promise().await;
             promise_id
         }
         ```
@@ -53,18 +53,17 @@ When a promise is completed, an arbitrary byte array can be attached to it as a 
 
         ```scala
         import golem.HostApi
+        import scala.concurrent.Future
 
-        def createPromiseId(): HostApi.PromiseId = {
-          val promiseId: HostApi.PromiseId = HostApi.createPromise()
-          promiseId
-        }
+        def createPromiseId(): Future[HostApi.PromiseId] =
+          HostApi.createPromise()
         ```
     </Tabs.Tab>
     <Tabs.Tab>
         Assuming the `golemcloud/golem_sdk/api` package is imported as `@api`, call the `create_promise` function:
 
         ```moonbit
-        fn create_promise_id() -> @api.PromiseId {
+        async fn create_promise_id() -> @api.PromiseId {
           let promise_id : @api.PromiseId = @api.create_promise()
           promise_id
         }
@@ -198,23 +197,23 @@ When a promise is completed, an arbitrary byte array can be attached to it as a 
     }
     ```
 
-    Only the agent that created the promise can await it. A payload that does not decode as `T` is returned as an error by `Await` and `AwaitContext`; `MustAwait` panics with it.
+    Only the actor that created the promise can await it. A payload that does not decode as `T` is returned as an error by `Await` and `AwaitContext`; `MustAwait` panics with it.
     </Tabs.Tab>
 </Tabs>
 
-Note that if an agent is only **awaiting** Golem promises (one or more), the agent gets suspended and is not going to consume any resources while waiting.
+Note that if an actor is only **awaiting** Golem promises (one or more), the actor gets suspended and is not going to consume any resources while waiting.
 
-### Completing a promise from within an agent
+### Completing a promise from within an actor
 
 <Tabs items={["TypeScript", "Effect TypeScript", "Rust", "Scala", "MoonBit", "Go"]} storageKey="nextra-tabs-language-sdk">
     <Tabs.Tab>
-    To complete a promise from within an agent, use the `completePromise` function.
+    To complete a promise from within an actor, use the `completePromise` function.
     The following example completes a promise with a value encoded as JSON:
 
     ```typescript
     import { completePromise, PromiseId } from "@golemcloud/golem-ts-sdk"
 
-    function completeFromAgent(promiseId: PromiseId): boolean {
+    function completeFromAgent(promiseId: PromiseId): Promise<boolean> {
       const payload = {
         id: "value",
         meta: "data",
@@ -239,7 +238,7 @@ Note that if an agent is only **awaiting** Golem promises (one or more), the age
     ```
     </Tabs.Tab>
     <Tabs.Tab>
-    To complete a promise from within an agent, use the `complete_promise` (payload is a byte array) or the `complete_promise_json` function.
+    To complete a promise from within an actor, use the `complete_promise` (payload is a byte array) or the `complete_promise_json` function.
 
     ```rust
     use golem_rust::{complete_promise_json, PromiseId};
@@ -251,26 +250,27 @@ Note that if an agent is only **awaiting** Golem promises (one or more), the age
         meta: String,
     }
 
-    fn complete_from_agent(promise_id: PromiseId) -> Result<bool, serde_json::Error> {
+    async fn complete_from_agent(promise_id: PromiseId) -> Result<bool, serde_json::Error> {
         let data = Data {
             id: "value".to_string(),
             meta: "data".to_string(),
         };
 
-        complete_promise_json(&promise_id, data)
+        complete_promise_json(&promise_id, data).await
     }
     ```
     </Tabs.Tab>
     <Tabs.Tab>
-    To complete a promise from within an agent, use `HostApi.completePromise` for a raw byte payload, or `HostApi.completePromiseJson` for JSON.
+    To complete a promise from within an actor, use `HostApi.completePromise` for a raw byte payload, or `HostApi.completePromiseJson` for JSON.
 
     ```scala
     import golem.HostApi
+    import scala.concurrent.Future
     import zio.blocks.schema.Schema
 
     final case class Data(id: String, meta: String) derives Schema
 
-    def completeFromAgent(promiseId: HostApi.PromiseId): Boolean = {
+    def completeFromAgent(promiseId: HostApi.PromiseId): Future[Boolean] = {
       val payload = Data(id = "value", meta = "data")
       HostApi.completePromiseJson(promiseId, payload)
     }
@@ -285,7 +285,7 @@ Note that if an agent is only **awaiting** Golem promises (one or more), the age
       meta : String
     } derive(ToJson)
 
-    fn complete_from_agent(promise_id : @api.PromiseId) -> Bool {
+    async fn complete_from_agent(promise_id : @api.PromiseId) -> Bool {
       let payload = Data::{
         id: "value",
         meta: "data",
@@ -298,7 +298,7 @@ Note that if an agent is only **awaiting** Golem promises (one or more), the age
     ```
     </Tabs.Tab>
     <Tabs.Tab>
-    To complete a promise from within an agent, use the `golem.CompletePromise` function. The value is encoded as
+    To complete a promise from within an actor, use the `golem.CompletePromise` function. The value is encoded as
     JSON, or sent unchanged when it is a `[]byte`. It returns `false` if the promise was already completed.
 
     ```go

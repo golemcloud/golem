@@ -1,9 +1,9 @@
-# Using PostgreSQL from a Rust Agent
+# Using PostgreSQL from a Rust Actor
 
 `golem-rust` already exposes the host bindings for `golem:rdbms/postgres@1.5.0`, so you do not need an extra crate.
 
 Every connection, transaction and result-stream function is an `async fn` that takes owned
-arguments (`String` statements, `Vec<DbValue>` parameters). Call them from an `async fn` agent
+arguments (`String` statements, `Vec<DbValue>` parameters). Call them from an `async fn` actor
 method and `.await` each call.
 
 ## Imports

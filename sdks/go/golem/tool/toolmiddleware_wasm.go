@@ -24,7 +24,7 @@ import (
 	types "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_core_types"
 	streams "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_tool_streams"
 	underlying "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_tool_underlying"
-	witTypes "go.bytecodealliance.org/pkg/wit/types"
+	witTypes "github.com/golemcloud/golem/sdks/go/golem/internal/wittypes"
 )
 
 type byteStream = witTypes.StreamReader[witTypes.Result[[]uint8, streams.ByteStreamFailure]]
@@ -40,10 +40,10 @@ func newUnderlyingLayer(tool *underlying.UnderlyingTool) underlyingLayer {
 		return guardCancel(toolCall{
 			stdout: optionalReader("stdout", out),
 			stderr: optionalReader("stderr", errOut),
-			wait: func() (witTypes.Option[types.TypedSchemaValue], *types.ToolRpcError) {
+			wait: func() (witTypes.Option[types.TypedSchemaValue], *types.RpcError) {
 				r := res.Get()
 				if r.Tag() == witTypes.ResultErr {
-					e := underlyingErrorToRPC(r.Err())
+					e := r.Err()
 					return witTypes.None[types.TypedSchemaValue](), &e
 				}
 				return r.Ok(), nil
@@ -110,24 +110,4 @@ func pumpStream(w *witTypes.StreamWriter[witTypes.Result[[]uint8, streams.ByteSt
 			return
 		}
 	}
-}
-
-// underlyingErrorToRPC classifies a failure of the layer beneath the same way
-// as a failed tool call.
-func underlyingErrorToRPC(e underlying.UnderlyingError) types.ToolRpcError {
-	switch e.Tag() {
-	case underlying.UnderlyingErrorToolError:
-		return types.MakeToolRpcErrorRemoteToolError(e.ToolError())
-	case underlying.UnderlyingErrorProtocolError:
-		return types.MakeToolRpcErrorProtocolError(e.ProtocolError())
-	case underlying.UnderlyingErrorDenied:
-		return types.MakeToolRpcErrorDenied(e.Denied())
-	case underlying.UnderlyingErrorInternalError:
-		return types.MakeToolRpcErrorRemoteInternalError(e.InternalError())
-	case underlying.UnderlyingErrorCancelled:
-		return types.MakeToolRpcErrorCancelled()
-	case underlying.UnderlyingErrorResourceExhausted:
-		return types.MakeToolRpcErrorResourceExhausted(e.ResourceExhausted())
-	}
-	return types.MakeToolRpcErrorProtocolError("unknown failure of the layer beneath")
 }

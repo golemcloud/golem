@@ -15,7 +15,7 @@
 use prometheus::{IntCounterVec, Registry, default_registry};
 use std::sync::LazyLock;
 
-use golem_common::metrics::catalog;
+use golem_service_support::metrics::catalog;
 
 pub(crate) static COMPILATION_ENQUEUE_TOTAL: LazyLock<IntCounterVec> =
     LazyLock::new(|| catalog::COMPONENT_COMPILATION_ENQUEUE_TOTAL.register());

@@ -16,6 +16,9 @@
 
 package golem.schema
 
+import scala.concurrent.{ExecutionContext, Future}
+import scala.util.control.NonFatal
+
 /**
  * Opaque, affine (take-once) holder for an owned `golem:core/types@2.0.0`
  * `quota-token` resource handle as it travels inside a [[SchemaValue]].
@@ -33,9 +36,12 @@ package golem.schema
  * content, which an opaque capability does not have.
  */
 final class GuestQuotaTokenHandle private (private var cell: Option[Any]) {
+  private var borrows = 0
 
   /** True while the handle has not yet been transferred. */
-  def isPresent: Boolean = cell.isDefined
+  def isPresent: Boolean = synchronized(cell.isDefined)
+
+  private[golem] def canTransfer: Boolean = synchronized(cell.isDefined && borrows == 0)
 
   /**
    * Move the raw handle out, leaving this holder empty. Returns `None` if the
@@ -44,7 +50,8 @@ final class GuestQuotaTokenHandle private (private var cell: Option[Any]) {
    * Restricted to the SDK: the raw value is the live host capability, so guest
    * code must never be able to extract it.
    */
-  private[golem] def take(): Option[Any] = {
+  private[golem] def take(): Option[Any] = synchronized {
+    if (borrows != 0) throw new IllegalStateException("quota token has a pending reservation")
     val current = cell
     cell = None
     current
@@ -58,6 +65,26 @@ final class GuestQuotaTokenHandle private (private var cell: Option[Any]) {
    * Restricted to the SDK for the same reason as [[take]].
    */
   private[golem] def withHandle[T](f: Any => T): Option[T] = cell.map(f)
+
+  /**
+   * Keep the owned token in the holder until the asynchronous host borrow ends.
+   */
+  private[golem] def withHandleAsync[T](f: Any => Future[T])(implicit ec: ExecutionContext): Option[Future[T]] =
+    synchronized {
+      cell.map { raw =>
+        borrows += 1
+        try
+          f(raw).transform { result =>
+            synchronized(borrows -= 1)
+            result
+          }
+        catch {
+          case NonFatal(error) =>
+            borrows -= 1
+            throw error
+        }
+      }
+    }
 
   /**
    * Return a raw handle that was taken for a call the host never received.

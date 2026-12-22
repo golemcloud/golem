@@ -19,10 +19,8 @@ use futures::StreamExt;
 use golem_common::agent_key;
 use golem_common::model::account::{AccountEmail, AccountId};
 use golem_common::model::agent::AgentTypeName;
+use golem_common::model::agent::ExtractedComponentMetadata;
 use golem_common::model::agent::ParsedAgentKey;
-use golem_common::model::agent::extraction::{
-    ExtractedComponentMetadata, extract_component_metadata,
-};
 use golem_common::model::agent_secret::{
     AgentSecretId, AgentSecretOwner, AgentSecretRevision, CanonicalAgentSecretPath,
 };
@@ -62,6 +60,7 @@ use golem_common::{
         InvocationId, OwnedAgentId, RetryConfig,
     },
 };
+use golem_component_host::extraction::extract_component_metadata;
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_service_base::model::agent_secret::AgentSecret;
 use golem_service_base::model::component::Component as ComponentMetadata;
@@ -1218,17 +1217,34 @@ pub(super) fn fast_retry(max_attempts: u32) -> RetryConfig {
     }
 }
 
-/// When the agent has active entity metadata, asserts that it holds no tool operation, no active
-/// lane invocation and no slot invocation. Absent metadata passes.
+/// When the agent has active entity metadata, asserts that it holds no tool operation and no slot
+/// invocation, then waits until its lane is empty. Absent metadata passes.
+///
+/// Tool children settle before the result of their owner is published, so nothing of them may be
+/// left. The lane also holds the owner's own invocation, which ends only when its background work
+/// has drained, after the result.
 pub(super) async fn assert_no_active_tool_work(
     executor: &TestWorkerExecutor,
     agent_id: &OwnedAgentId,
 ) {
     if let Some(active) = executor.active_entity_metadata(agent_id).await {
         assert!(active.tool_operations.operations.is_empty());
-        assert_eq!(active.lane.active_invocation_count, 0);
         assert!(active.slots.iter().all(|slot| slot.invocations.is_empty()));
     }
+    let what = "the owner's lane to empty after its background work";
+    spin_until(SETTLE_TIMEOUT, what, || async {
+        let active = executor.active_entity_metadata(agent_id).await;
+        if active
+            .as_ref()
+            .is_none_or(|active| active.lane.active_invocation_count == 0)
+        {
+            Ok(Ok(()))
+        } else {
+            Ok(Err(format!("active metadata: {active:#?}")))
+        }
+    })
+    .await
+    .unwrap_or_else(|error| panic!("{error:#}"));
 }
 
 /// Waits for the next promise checkpoint, asserts that it is `name`, then waits until the agent

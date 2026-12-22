@@ -1,8 +1,8 @@
-# Multiple Instances of a Go Agent
+# Multiple Instances of a Go Actor
 
 ## Overview
 
-An agent *type* has many *instances*. Each instance has an **agent ID**, a `golem.AgentID` (a UUID) that Golem issues when it creates the agent. An instance can also have a **key**: its constructor parameters, the **`ID`** struct. `Agent.Upsert(id)` returns a client for the keyed agent of that `ID` — **two `Upsert`s with the same id address the same agent**, created implicitly on first use. `Agent.Create(id)` creates a new agent with a new agent ID and no key; such an agent is reachable only by its agent ID, with `Agent.GetByID(agentID)`. Neither changes `Spec.Mode`, which defaults to durable.
+An actor *type* has many *instances*. Each instance has an **actor ID**, a `golem.AgentID` (a UUID) that Golem issues when it creates the actor. An instance can also have a **key**: its constructor parameters, the **`ID`** struct. `Agent.Upsert(id)` returns a client for the keyed actor of that `ID` — **two `Upsert`s with the same id address the same actor**, created implicitly on first use. `Agent.Create(id)` creates a new actor with a new actor ID and no key; such an actor is reachable only by its actor ID, with `Agent.GetByID(agentID)`. Neither changes `Spec.Mode`, which defaults to durable.
 
 ## Key: single or composite
 
@@ -27,7 +27,7 @@ var Touch = Agent.Method[golem.Unit, int64]("touch", golem.Description("Record a
 ## Addressing a specific instance
 
 ```go
-// Keyed instance for this (user, device) — the same id always maps to the same agent.
+// Keyed instance for this (user, device) — the same id always maps to the same actor.
 c := session.Agent.Upsert(session.ID{User: "alice", Device: "laptop"})
 hits := session.Touch.MustCall(c, golem.Unit{})
 ```
@@ -41,9 +41,9 @@ for _, u := range users {
 }
 ```
 
-## Agents without a key
+## Actors without a key
 
-`Create(id, opts...)` creates a **new agent with a new agent ID and no key** each time it is called, and returns a client once its constructor has finished. The constructor still receives `id`. Save the agent ID (`Client.AgentID()`) to reach the same agent again later with `GetByID`:
+`Create(id, opts...)` creates a **new actor with a new actor ID and no key** each time it is called, and returns a client once its constructor has finished. The constructor still receives `id`. Save the actor ID (`Client.AgentID()`) to reach the same actor again later with `GetByID`:
 
 ```go
 c, err := session.Agent.Create(session.ID{User: "alice", Device: "kiosk"})
@@ -52,7 +52,7 @@ if err != nil {
 }
 session.Touch.MustCall(c, golem.Unit{})
 
-// To reach the SAME agent again later, save and reuse its agent ID:
+// To reach the SAME actor again later, save and reuse its actor ID:
 agentID := c.MustAgentID()
 c2, err := session.Agent.GetByID(agentID) // never creates; an unknown ID is golem.RemoteNotFound
 if err != nil {
@@ -61,7 +61,7 @@ if err != nil {
 _ = c2
 ```
 
-`Create` takes `golem.CreateOpt`s: `golem.Keyed()` creates the keyed agent of `id` instead (the one `Upsert` reaches) and fails with a `*golem.RemoteCallError` of kind `golem.RemoteConflict` when it exists; `golem.WithEnv(name, value)` adds an environment variable; `Agent.WithConfig(cfg)` overrides configuration (see [`golem-add-config-go`](/next/how-to-guides/go/golem-add-config-go)). `MustCreate` and `MustGetByID` panic instead of returning the error. `Agent.LookupID(id)` returns the agent ID of the keyed agent of `id`, or `None` when it does not exist, without creating it.
+`Create` takes `golem.CreateOpt`s: `golem.Keyed()` creates the keyed actor of `id` instead (the one `Upsert` reaches) and fails with a `*golem.RemoteCallError` of kind `golem.RemoteConflict` when it exists; `golem.WithEnv(name, value)` adds an environment variable; `Agent.WithConfig(cfg)` overrides configuration (see [`golem-add-config-go`](/next/how-to-guides/go/golem-add-config-go)). `MustCreate` and `MustGetByID` panic instead of returning the error. `Agent.LookupID(id)` returns the actor ID of the keyed actor of `id`, or `None` when it does not exist, without creating it.
 
 ## Ephemeral mode
 
@@ -69,14 +69,14 @@ Ephemeral types set `Mode: golem.Ephemeral`. They are addressed with `Upsert` on
 
 ## Key Constraints
 
-- The `ID` fields are the key: the same key addresses the same keyed agent. An agent created with `Create` (without `golem.Keyed()`) has no key and is reachable only by its agent ID.
-- The agent ID is an opaque UUID: the agent type and constructor parameters cannot be read out of it.
-- Instances are **durable by default**. Set `Spec.Mode` separately for ephemeral execution; do not treat an ephemeral invocation's agent ID as a reusable identity.
+- The `ID` fields are the key: the same key addresses the same keyed actor. An actor created with `Create` (without `golem.Keyed()`) has no key and is reachable only by its actor ID.
+- The actor ID is an opaque UUID: the actor type and constructor parameters cannot be read out of it.
+- Instances are **durable by default**. Set `Spec.Mode` separately for ephemeral execution; do not treat an ephemeral invocation's actor ID as a reusable identity.
 - Over HTTP, each `ID` field must appear as a `{var}` in the mount path so a URL selects the instance (see [`golem-add-http-endpoint-go`](/next/how-to-guides/go/golem-add-http-endpoint-go)).
 
 ### Related Guides
 | Guide | Description |
 |-------|--------------|
-| [`golem-add-agent-go`](/next/how-to-guides/go/golem-add-agent-go) | Define the agent type and its `ID` |
-| [`golem-call-another-agent-go`](/next/how-to-guides/go/golem-call-another-agent-go) | Call a specific instance from another agent |
+| [`golem-add-agent-go`](/next/how-to-guides/go/golem-add-agent-go) | Define the actor type and its `ID` |
+| [`golem-call-another-agent-go`](/next/how-to-guides/go/golem-call-another-agent-go) | Call a specific instance from another actor |
 | [`golem-add-http-endpoint-go`](/next/how-to-guides/go/golem-add-http-endpoint-go) | Select an instance from a request URL |

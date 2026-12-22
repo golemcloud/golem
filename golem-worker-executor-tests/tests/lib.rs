@@ -15,7 +15,7 @@
 #![recursion_limit = "256"]
 
 use crate::persistent_storage::PersistentStorage;
-use golem_common::tracing::{TracingConfig, init_tracing_returning_provider};
+use golem_service_support::tracing::{TracingConfig, init_tracing_returning_provider};
 use golem_worker_executor_test_utils::{
     LastUniqueId, LastUniqueIdOwner, PrecompiledComponent, WorkerExecutorTestDependencies,
     test_component,
@@ -108,6 +108,7 @@ pub mod tool_streaming;
 pub mod transactions;
 mod unreadable_call_paths;
 pub mod wasi;
+mod webhooks_and_promises;
 pub mod websocket;
 pub mod worker_initialization;
 
@@ -261,7 +262,7 @@ fn test_observer_layers()
 impl Tracing {
     pub fn init() -> Self {
         TRACING_INIT.call_once(|| {
-            let mut directives = golem_common::tracing::directive::default_deps();
+            let mut directives = golem_service_support::tracing::directive::default_deps();
             // The timing observer includes these boundaries in the selected probe's report.
             // Do not print every oplog append of every other integration test.
             directives.push(
@@ -272,7 +273,7 @@ impl Tracing {
             let _ = init_tracing_returning_provider(
                 &TracingConfig::test_pretty_without_time("worker-executor-tests")
                     .with_env_overrides(),
-                golem_common::tracing::filter::for_all_outputs::debug_env_with_directives(
+                golem_service_support::tracing::filter::for_all_outputs::debug_env_with_directives(
                     directives,
                 ),
                 test_observer_layers(),

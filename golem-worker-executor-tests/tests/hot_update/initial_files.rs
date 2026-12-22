@@ -22,6 +22,8 @@ use test_r::{inherit_test_dep, test, timeout};
 
 inherit_test_dep!(WorkerExecutorTestDependencies);
 inherit_test_dep!(LastUniqueId);
+inherit_test_dep!(UpdateV2);
+inherit_test_dep!(UpdateV3);
 inherit_test_dep!(
     #[tagged_as("agent_update_v1")]
     PrecompiledComponent
@@ -76,6 +78,7 @@ async fn a_transient_initial_file_download_at_a_host_call_update_point_retries_a
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_update_v1")] agent_update_v1: &PrecompiledComponent,
+    v2: &UpdateV2,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let outage = Arc::new(InitialFileOutage::default());
@@ -114,7 +117,7 @@ async fn a_transient_initial_file_download_at_a_host_call_update_point_retries_a
         .update_component_with_files(
             &component.id,
             "UpdateTest",
-            V2,
+            v2.0,
             vec![read_only_file(
                 "initial-file-system/files/foo.txt",
                 "/update-point.txt",
@@ -378,6 +381,7 @@ async fn refusing_initial_files_of_both_revisions_fails_the_update_then_the_sour
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_update_v1")] agent_update_v1: &PrecompiledComponent,
+    v2: &UpdateV2,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
@@ -415,7 +419,7 @@ async fn refusing_initial_files_of_both_revisions_fails_the_update_then_the_sour
         .update_component_with_files(
             &component.id,
             "UpdateTest",
-            V2,
+            v2.0,
             vec![IFSEntry {
                 source_path: PathBuf::from("initial-file-system/files/bar.txt"),
                 ..source_file
@@ -497,12 +501,14 @@ async fn a_manual_update_whose_target_initial_file_does_not_load_fails_only_the_
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_update_v2")] agent_update_v2: &PrecompiledComponent,
+    v3: &UpdateV3,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     manual_update_with_unloadable_target_file(
         last_unique_id,
         deps,
         agent_update_v2,
+        v3,
         TargetFileFailure::Refused,
     )
     .await
@@ -514,12 +520,14 @@ async fn a_manual_update_whose_target_initial_file_does_not_load_fails_only_the_
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_update_v2")] agent_update_v2: &PrecompiledComponent,
+    v3: &UpdateV3,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     manual_update_with_unloadable_target_file(
         last_unique_id,
         deps,
         agent_update_v2,
+        v3,
         TargetFileFailure::Missing,
     )
     .await
@@ -529,6 +537,7 @@ async fn manual_update_with_unloadable_target_file(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     agent_update_v2: &PrecompiledComponent,
+    v3: &UpdateV3,
     failure: TargetFileFailure,
 ) -> anyhow::Result<()> {
     let outage = Arc::new(InitialFileOutage::default());
@@ -566,7 +575,7 @@ async fn manual_update_with_unloadable_target_file(
         .update_component_with_files(
             &component.id,
             "UpdateTest",
-            V3,
+            v3.0,
             vec![read_only_file(
                 "initial-file-system/files/foo.txt",
                 "/target.txt",
@@ -689,6 +698,7 @@ async fn an_update_to_an_initial_file_under_another_declared_file_fails_only_the
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_update_v1")] agent_update_v1: &PrecompiledComponent,
+    v2: &UpdateV2,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let ExecutorTest {
@@ -705,7 +715,7 @@ async fn an_update_to_an_initial_file_under_another_declared_file_fails_only_the
         .update_component_with_files(
             &component.id,
             "RevisionEnvAgent",
-            V2,
+            v2.0,
             nested_initial_files()?,
         )
         .await?;

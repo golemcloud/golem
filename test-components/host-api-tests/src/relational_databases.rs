@@ -268,7 +268,7 @@ impl TransactionDropTiming for TransactionDropTimingImpl {
             .execute(format!("CREATE TABLE {} (id INTEGER)", self.table), vec![])
             .await
             .unwrap();
-        golem_rust::create_promise()
+        golem_rust::create_promise().await
     }
 
     async fn run(&self, promise: golem_rust::PromiseId) {
@@ -849,7 +849,7 @@ impl RelationalDatabases for RelationalDatabasesImpl {
     }
 
     async fn create_gate(&self) -> golem_rust::PromiseId {
-        golem_rust::create_promise()
+        golem_rust::create_promise().await
     }
 
     async fn postgres_transaction_commit_before_child_completion(
