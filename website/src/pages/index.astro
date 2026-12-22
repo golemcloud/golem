@@ -246,21 +246,17 @@ const total = demo.categories.reduce((sum, [, amount]) => sum + amount, 0);
       </div>
       <div class="use-list">
         {
-          uses.items.map(([title, copy, url], i) => (
+          uses.items.map(({ label, copy, href }, i) => (
             <article class="use">
-              <>
-                <span class="mono">0{i + 1}</span>
-                <div>
-                  <>
-                    <h3>
-                      <a href={url}>
-                        {title} <span aria-hidden="true">↗</span>
-                      </a>
-                    </h3>
-                    <p>{copy}</p>
-                  </>
-                </div>
-              </>
+              <span class="mono">{String(i + 1).padStart(2, "0")}</span>
+              <div>
+                <h3>
+                  <a href={href}>
+                    {label} <span aria-hidden="true">↗</span>
+                  </a>
+                </h3>
+                <p>{copy}</p>
+              </div>
             </article>
           ))
         }

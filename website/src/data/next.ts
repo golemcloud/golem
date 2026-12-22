@@ -1,4 +1,5 @@
 import { learn, site, urls } from "./site";
+import { cases } from "./use-cases";
 
 export const navigation = [
   ["Demo", "#demo"],
@@ -122,38 +123,7 @@ export const uses = {
   title: "One app for a million people. Or one per person.",
   intro: "At five minutes of setup per app, a million apps would take over 80,000 hours.",
   personal: `${learn}/workloads#personal-apps`,
-  items: [
-    [
-      "Web apps",
-      "Finish a large export even after the user closes the tab.",
-      `${learn}/workloads#existing-web-apps`,
-    ],
-    [
-      "Distributed services",
-      "Track thousands of devices, each with its own history.",
-      `${learn}/workloads#distributed-services`,
-    ],
-    [
-      "Long-running workflows",
-      "Wait weeks for approval, then resume the same workflow.",
-      `${learn}/workloads#long-running-workflows`,
-    ],
-    [
-      "AI agents",
-      "Let an agent review code without permission to change it.",
-      `${learn}/concepts/harnesses`,
-    ],
-    [
-      "Personal apps",
-      "Run a private journal without managing a database.",
-      `${learn}/workloads#personal-apps`,
-    ],
-    [
-      "Disposable apps",
-      "Ask AI to build a check-in app just for Saturday’s workshop.",
-      `${learn}/workloads#temporary-apps`,
-    ],
-  ],
+  items: cases.flatMap(({ label, home }) => (home ? [{ label, ...home }] : [])),
 };
 
 export const operations = {
