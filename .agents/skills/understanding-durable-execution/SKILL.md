@@ -3923,7 +3923,8 @@ each memory against the initial bases (full) or the previous image (a link, at m
 `runtime_image_links_per_full` in a row and never more than 255, comparing only pages that pagemap
 shows written), plus globals, tables, dropped segments, the GC heap as it is (the capture runs no
 collection: one that the oplog does not record would change how the live heap grows afterwards
-compared with a restore or a replay), the handle tables and host-resource records. A
+compared with a restore or a replay) with its size and the live set that its last collection
+measured, which decide whether a later allocation collects or grows the heap, the handle tables and host-resource records. A
 declined capture takes no snapshot this interval. The image becomes the base of the next link only
 after its record commits. A start that selects an image record reads the chain back to its full
 image (at most 256 entries), checks each payload against its own entry's digest and the binding,
