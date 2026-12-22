@@ -124,19 +124,34 @@ export const uses = {
   personal: `${learn}/workloads#personal-apps`,
   items: [
     [
+      "Web apps",
+      "Finish a large export even after the user closes the tab.",
+      `${learn}/workloads#existing-web-apps`,
+    ],
+    [
       "Distributed services",
-      "Give each device an actor that remembers readings across disconnects.",
+      "Track thousands of devices, each with its own history.",
       `${learn}/workloads#distributed-services`,
     ],
     [
       "Long-running workflows",
-      "Wait weeks for an approval and resume the same workflow.",
+      "Wait weeks for approval, then resume the same workflow.",
       `${learn}/workloads#long-running-workflows`,
     ],
     [
       "AI agents",
-      "An actor keeps the conversation going after a crash. You decide which files the agent can read and which APIs it can call.",
+      "Let an agent review code without permission to change it.",
       `${learn}/concepts/harnesses`,
+    ],
+    [
+      "Personal apps",
+      "Run a private journal without managing a database.",
+      `${learn}/workloads#personal-apps`,
+    ],
+    [
+      "Disposable apps",
+      "Ask AI to build a check-in app just for Saturday’s workshop.",
+      `${learn}/workloads#temporary-apps`,
     ],
   ],
 };

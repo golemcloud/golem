@@ -239,12 +239,12 @@ const total = demo.categories.reduce((sum, [, amount]) => sum + amount, 0);
       </div>
     </section>
     <section id="uses" class="frame pad split">
-      <div>
+      <div class="use-intro">
         <p class="kicker">{uses.label}</p><h2>{uses.title}</h2><p class="lead">{uses.intro}</p>
         <AppScale personalHref={uses.personal} />
         <a class="more" href="/use-cases/">Explore use cases →</a>
       </div>
-      <div>
+      <div class="use-list">
         {
           uses.items.map(([title, copy, url], i) => (
             <article class="use">

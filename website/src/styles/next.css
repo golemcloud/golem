@@ -425,13 +425,29 @@
   margin-top: 22px;
 }
 .next #uses {
-  align-items: start;
+  align-items: stretch;
+}
+.next .use-intro,
+.next .use-list {
+  display: grid;
+}
+.next .use-intro {
+  align-content: space-between;
+}
+.next .use-intro .more {
+  justify-self: start;
 }
 .next .use {
-  padding: 24px 0;
+  padding: 14px 0;
   border-top: 1px solid var(--rule);
-  display: flex;
-  gap: 24px;
+  display: grid;
+  grid-template-columns: auto 1fr;
+  align-content: center;
+  gap: clamp(12px, 2vw, 24px);
+}
+.next .use p {
+  margin-top: 8px;
+  text-wrap: pretty;
 }
 .next .use .mono {
   color: var(--ember);
@@ -439,6 +455,7 @@
 }
 .next .use:last-child {
   padding-bottom: 0;
+  align-content: end;
 }
 .next #operations {
   padding-block: clamp(64px, 6vw, 94px);
