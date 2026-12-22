@@ -3418,6 +3418,12 @@ async fn accepted_streaming_invocation_recovers_with_takeover() {
             window,
             STABLE,
         ),
+        (
+            "input-registration-rebound",
+            "stream-conflict: input stream token rebound",
+            window,
+            STABLE,
+        ),
         ("success", "", window, STABLE),
         ("success-id", "", window, STABLE),
         ("success-key-known", "", window, STABLE),

@@ -700,6 +700,22 @@ impl Peer {
             send(&mut conn, json!({"type":"invocationRejected", "attemptId":start["attemptId"], "code":"invalid-attachment-state", "message":"terminal rejection", "retryable":false})).await?;
             return self.terminal().await;
         }
+        if mode == "input-registration-rebound" {
+            let inputs = &start["methodParameters"]["value"]["elements"];
+            let first = &inputs[0]["value"]["provisionalRef"];
+            let second = &inputs[1]["value"]["provisionalRef"];
+            assert!(first.is_string());
+            assert!(second.is_string());
+            assert_ne!(first, second);
+            let mut mappings = json!([{"direction":"input", "channel":1,
+                "streamToken":"input", "provisionalRef":first,
+                "inputHighWater":{"sequence":"0", "terminal":false}}]);
+            accepted(&mut conn, &start, "original-session", mappings.clone()).await?;
+            // Keep the channel and token, but bind them to the other registration.
+            mappings[0]["provisionalRef"] = second.clone();
+            result(&mut conn, mappings).await?;
+            return self.terminal().await;
+        }
         let replay_mapping = mode == "output-mapping-replay" || mode.starts_with("mapping-");
         accepted(
             &mut conn,
