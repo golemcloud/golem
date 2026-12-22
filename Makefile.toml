@@ -503,7 +503,14 @@ script = '''
 #!/usr/bin/env bash
 set -euo pipefail
 
-if [ -f target/.local-publish-marker ]; then
+tables_present=true
+for dir in sbt/src/main/resources/golem/wasm mill/resources/golem/wasm; do
+    for table in agent_guest.names.json oplog_processor_guest.names.json; do
+        [ -f "$dir/$table" ] || tables_present=false
+    done
+done
+
+if [ -f target/.local-publish-marker ] && [ "$tables_present" = true ]; then
     echo "Scala SDK already published locally, skipping (delete sdks/scala/target/.local-publish-marker to force)"
 else
     ./scripts/generate-agent-guest-wasm.sh

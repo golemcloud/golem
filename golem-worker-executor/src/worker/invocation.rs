@@ -4179,7 +4179,9 @@ pub(crate) async fn invoke_result_from_trap<Ctx: WorkerCtx>(
                  `wasm-rquickjs decode-names --input <component.wasm> --table <guest.names.json> \
                  --table-digest <BLAKE3 of the table> {frames}`, using the name table published next \
                  to the guest template of the component's SDK version, such as \
-                 `agent_guest.names.json` or `oplog_processor_guest.names.json`."
+                 `agent_guest.names.json` or `oplog_processor_guest.names.json`. A frame of an \
+                 adapter that Wasmtime generated between components has no entry in any table and \
+                 stays unresolved."
             ));
         }
     }
@@ -4187,8 +4189,10 @@ pub(crate) async fn invoke_result_from_trap<Ctx: WorkerCtx>(
 }
 
 /// The frames of a guest trap whose function has no name, as `module:function` pairs separated by
-/// spaces: the core-module ordinal of the component (Wasmtime's static module index, in binary
-/// order) and the function index in that module. Empty when every frame has a name.
+/// spaces: Wasmtime's static module index and the function index in that module. For a core
+/// module of the component binary, the static module index is its ordinal in binary order. An
+/// adapter that Wasmtime generates to connect two components also has no name, but it is not in
+/// the binary, so its index is no ordinal of the binary. Empty when every frame has a name.
 fn unnamed_frames(error: &anyhow::Error) -> String {
     let Some(backtrace) = error.downcast_ref::<wasmtime::WasmBacktrace>() else {
         return String::new();

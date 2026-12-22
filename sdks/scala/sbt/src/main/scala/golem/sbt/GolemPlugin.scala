@@ -142,14 +142,30 @@ object GolemPlugin extends AutoPlugin {
     )
   }
 
-  /** Whether `out` and the name table next to it match the embedded copies. */
-  private def guestWasmCurrent(artifact: GuestArtifact, out: File, cl: ClassLoader, repoRootFallback: File): Boolean =
-    sameSha256(out, sha256(embeddedGuestBytes(artifact.fileName, cl, repoRootFallback))) &&
-      sameSha256(
-        nameTableFile(artifact, out),
-        sha256(embeddedGuestBytes(artifact.nameTableFileName, cl, repoRootFallback))
-      )
+  /**
+   * Writes the embedded `fileName` to `out` when `out` is missing or differs
+   * from it. A file that is current keeps its modification time, which the CLI
+   * uses to decide whether to preinitialize.
+   */
+  private def ensureGuestFile(
+    fileName: String,
+    out: File,
+    cl: ClassLoader,
+    repoRootFallback: File,
+    log: sbt.util.Logger
+  ): Unit = {
+    val bytes = embeddedGuestBytes(fileName, cl, repoRootFallback)
+    if (!sameSha256(out, sha256(bytes))) {
+      val reason = if (!out.exists() || out.length() == 0) "missing" else "out-of-date"
+      log.info(s"[golem] $fileName is $reason at ${out.getAbsolutePath}; writing embedded copy.")
+      writeGuestFile(out, bytes)
+    }
+  }
 
+  /**
+   * Brings the guest runtime WASM at `out` and its name table next to it up to
+   * date, each on its own.
+   */
   private def ensureGuestWasm(
     artifact: GuestArtifact,
     out: File,
@@ -157,11 +173,8 @@ object GolemPlugin extends AutoPlugin {
     repoRootFallback: File,
     log: sbt.util.Logger
   ): File = {
-    if (!guestWasmCurrent(artifact, out, cl, repoRootFallback)) {
-      val reason = if (!out.exists() || out.length() == 0) "missing" else "out-of-date"
-      log.info(s"[golem] ${artifact.fileName} is $reason at ${out.getAbsolutePath}; writing embedded copy.")
-      writeGuestWasm(artifact, out, cl, repoRootFallback)
-    }
+    ensureGuestFile(artifact.fileName, out, cl, repoRootFallback, log)
+    ensureGuestFile(artifact.nameTableFileName, nameTableFile(artifact, out), cl, repoRootFallback, log)
     out
   }
 
@@ -252,21 +265,13 @@ object GolemPlugin extends AutoPlugin {
         out
       },
       golemEnsureAgentGuestWasm := {
-        Def.taskDyn {
-          val out              = golemAgentGuestWasmFile.value
-          val repoRootFallback = (LocalRootProject / baseDirectory).value
-          val artifact         = guestArtifact.value
-
-          if (guestWasmCurrent(artifact, out, getClass.getClassLoader, repoRootFallback)) Def.task(out)
-          else
-            Def.task {
-              val reason = if (!out.exists() || out.length() == 0) "missing" else "out-of-date"
-              streams.value.log.info(
-                s"[golem] ${artifact.fileName} is $reason at ${out.getAbsolutePath}; writing embedded copy."
-              )
-              golemWriteAgentGuestWasm.value
-            }
-        }.value
+        ensureGuestWasm(
+          guestArtifact.value,
+          golemAgentGuestWasmFile.value,
+          getClass.getClassLoader,
+          (LocalRootProject / baseDirectory).value,
+          streams.value.log
+        )
       },
       golemPrepare := {
         golemEnsureAgentGuestWasm.value
@@ -282,13 +287,13 @@ object GolemPlugin extends AutoPlugin {
           val log = streams.value.log
 
           agentWasmOpt.foreach { p =>
-            val target           = file(p)
-            val artifact         = guestArtifact.value
-            val repoRootFallback = (LocalRootProject / baseDirectory).value
-            if (!guestWasmCurrent(artifact, target, getClass.getClassLoader, repoRootFallback)) {
-              writeGuestWasm(artifact, target, getClass.getClassLoader, repoRootFallback)
-              log.info(s"[golem] Wrote embedded ${artifact.fileName} to ${target.getAbsolutePath}")
-            }
+            ensureGuestWasm(
+              guestArtifact.value,
+              file(p),
+              getClass.getClassLoader,
+              (LocalRootProject / baseDirectory).value,
+              log
+            )
           }
 
           Def.task {
