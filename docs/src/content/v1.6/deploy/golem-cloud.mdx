@@ -2,7 +2,9 @@ import { websiteOrigin } from "@/lib/site"
 
 # Deploy to Golem Cloud
 
-Golem Cloud runs the servers for you. The same runtime enforces permissions and recovers work locally and in the cloud. Review <a href={`${websiteOrigin}/cloud/#pricing`}>Developer Preview limits and terms</a> before relying on capacity or data retention. Idle app compute can reach zero while stored data remains. You need an authorized account and a project with a cloud environment. Keep the sample spending tracker on your machine. Use a separate project with a route you intend to publish.
+Golem Cloud runs the servers for you. To publish a route, you need an authorized account, a project with a cloud environment and a subdomain you control. The example below uses the TypeScript [quickstart counter](/v1.6/quickstart) with public test data.
+
+The same runtime enforces permissions and recovers work locally and in the cloud. Idle app compute can reach zero while stored data remains. Review <a href={`${websiteOrigin}/cloud/#pricing`}>Developer Preview limits and terms</a> before relying on capacity or data retention.
 
 ## Connect your account
 
@@ -40,6 +42,8 @@ Use the domain printed in the deployment output. For the sample subdomain the co
 golem -C actor get 'CounterAgent("demo")'
 golem -C actor oplog 'CounterAgent("demo")'
 ```
+
+Before publishing another app, check who can read and change its data. For example, keep the [sample spending tracker](/v1.6/spending-tracker) local. It has no sign-in and gives every visitor access to the same records.
 
 ## Take the route offline
 

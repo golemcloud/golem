@@ -2,19 +2,21 @@ import { Callout } from "nextra/components"
 
 # Permissions
 
-A spending tracker needs to read a statement. What happens if its code tries to send that statement to another site? Golem checks the destination before the request leaves the runtime. With no grant for that connection, the upload fails and the denial appears in the execution log. [Prove it with dummy data](/v1.6/spending-tracker#prove-golem-blocks-the-upload).
-
-**Set explicit permissions before running untrusted code.** The default card is broad. Grant the required file access and use a [wallet upper bound](/v1.6/develop/cards) to limit which connections any card can authorize. Keep the policy under the control of someone authorized to set it. This also protects an [AI harness](/v1.6/concepts/harnesses) when prompt injection causes a model to request a forbidden action.
-
-Check the [default tool bindings](/v1.6/app-manifest#default-tools) separately. By default the CLI binds `bash` to actors. Callers with permission to invoke an actor can use that shell to access its files and environment variables. If the app needs no shell, set `tools.defaults: []` on the target environment and check the deployment plan for other bindings.
-
-For a workshop check-in app, allow the ticket actor to read the event’s ticket list. Deny outbound HTTP for the router and actor. An authenticated scanner should receive just the admission result. A network rule cannot prevent a handler from including private data in an allowed response. [Test the ticket rules](/v1.6/workloads#temporary-apps) and review the response separately.
+Golem checks what running code can do, even when a coding agent wrote it or a model chose the action. **The defaults are broad. Set explicit permissions before running untrusted code.**
 
 ## Three decisions
 
-- **Who can deploy?** Scope the [builder’s account](/v1.6/cli/permissions#scope-a-builder-to-one-environment) to the environment it needs. Review changes to the manifest and grants before deployment.
-- **What can the code do?** Give each actor type and router its own permission card. A component tool acts under the calling actor’s authority, narrowed by its binding.
-- **Whose data may a visitor read?** [Authenticate the visitor](/v1.6/invoke/making-custom-apis/authentication) and check which household the visitor belongs to before allowing access to its statements. Knowing the ID alone proves nothing.
+- **Who can deploy?** Limit the [builder’s account](/v1.6/cli/permissions#scope-a-builder-to-one-environment) to the environment it needs. Review changes to the manifest and grants before deployment.
+- **What can the code do?** Give each actor type and router its own permission card. A bound component tool acts under the calling actor’s authority, narrowed by its binding.
+- **Whose data may a visitor read?** [Authenticate the visitor](/v1.6/invoke/making-custom-apis/authentication) and check access to the requested record before calling the actor. Knowing its ID proves nothing.
+
+## Limit what code can send
+
+Allow only the connections the app needs. Use a [wallet upper bound](/v1.6/develop/cards) to keep other cards from expanding network access. If a prompt tricks an [AI harness](/v1.6/concepts/harnesses) into requesting a blocked destination, Golem can deny the connection before it leaves the runtime. [Test an upload denial with sample data](/v1.6/spending-tracker#prove-golem-blocks-the-upload).
+
+Review the data returned to callers too. A network rule cannot stop a handler from including private information in an allowed response. [Test access with two accounts](/v1.6/workloads#personal-apps).
+
+Check the [default tool bindings](/v1.6/app-manifest#default-tools) separately. The CLI binds `bash` to actors by default. Callers with permission to invoke an actor can use that shell to access its files and environment variables. If the app needs no shell, set `tools.defaults: []` on the target environment and check the deployment plan for other bindings.
 
 ## How a permission check works
 

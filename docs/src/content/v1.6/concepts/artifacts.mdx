@@ -8,7 +8,7 @@ A browser can load a dashboard, call a method and watch a report finish through 
 | What the user needs | What to expose |
 | --- | --- |
 | A UI and its assets | [Static files on a router](/v1.6/invoke/making-custom-apis/http-routers) or a request handler that returns HTML |
-| An operation on one actor, such as reading a household’s balance | An HTTP endpoint on an actor method |
+| An operation on one actor, such as reading a counter’s value | An HTTP endpoint on an actor method |
 | A report that changes as work proceeds | A live file from the actor’s filesystem |
 | Progress after reconnecting | A [durable stream](/v1.6/invoke/making-custom-apis/durable-streams) with a saved position |
 
