@@ -103,7 +103,7 @@ fn connection_limit(limit: usize) -> TestExecutorOverrides {
 
 /// How a [`TestPeer`] accepts connections.
 #[derive(Debug, Clone, Copy)]
-enum Accept {
+pub(crate) enum Accept {
     /// Accepts one connection, serves it and stops listening.
     Once,
     /// Accepts connections one after the other and serves each before the next accept.
@@ -114,7 +114,7 @@ enum Accept {
 
 /// What a [`TestPeer`] does on each connection after the handshake.
 #[derive(Debug, Clone, Copy)]
-enum PeerScript {
+pub(crate) enum PeerScript {
     /// Records each text frame in the transcript and echoes text and binary frames until Close.
     Echo,
     /// Reads frames until Close and sends nothing.
@@ -130,7 +130,7 @@ enum PeerScript {
 /// An in-process websocket server for tests that need a plain peer. It counts accepted
 /// connections and records the text frames that [`PeerScript::Echo`] receives. Dropping it
 /// stops the accept loop.
-struct TestPeer {
+pub(crate) struct TestPeer {
     port: u16,
     accepted: Arc<AtomicUsize>,
     transcript: Arc<Mutex<Vec<ServerEvent>>>,
@@ -138,7 +138,7 @@ struct TestPeer {
 }
 
 impl TestPeer {
-    async fn start(accept: Accept, script: PeerScript) -> Self {
+    pub(crate) async fn start(accept: Accept, script: PeerScript) -> Self {
         let listener = TcpListener::bind("0.0.0.0:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let accepted = Arc::new(AtomicUsize::new(0));
@@ -173,7 +173,7 @@ impl TestPeer {
         }
     }
 
-    fn url(&self) -> String {
+    pub(crate) fn url(&self) -> String {
         format!("ws://localhost:{}", self.port)
     }
 
@@ -182,7 +182,7 @@ impl TestPeer {
         HashMap::from([("WS_PORT".to_string(), self.port.to_string())])
     }
 
-    fn accepted(&self) -> usize {
+    pub(crate) fn accepted(&self) -> usize {
         self.accepted.load(Ordering::SeqCst)
     }
 
