@@ -244,6 +244,23 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             origins.remove(key);
         }
     }
+    /// Fails the waiters of the pending invocations of an idle agent that an interrupt stopped
+    /// before any of them started, as [`Self::store_invocation_failure`] fails them for an
+    /// interrupt of a running agent. The invocations stay pending.
+    pub(in crate::worker) async fn fail_pending_invocations_on_interrupt(
+        &self,
+        kind: InterruptKind,
+    ) {
+        let status = self.last_known_status.load_full();
+        if let Some(key) = status
+            .pending_invocations
+            .iter()
+            .find_map(|pending| pending.idempotency_key())
+        {
+            self.store_invocation_failure(key, &TrapType::Interrupt(kind))
+                .await;
+        }
+    }
     pub(crate) async fn store_invocation_resuming(&self, key: &IdempotencyKey) {
         let mut map = self.hydrated_invocation_results.write().await;
         map.remove(key);
