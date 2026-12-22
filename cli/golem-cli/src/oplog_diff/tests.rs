@@ -385,7 +385,7 @@ async fn the_item_of_a_send_leaves_out_the_recording_flag(cancelled_send: bool) 
             result: SerializableP3HttpClientSendResult::SuccessWithRecordedRequestBody {
                 headers: SerializableResponseHeaders {
                     status,
-                    headers: HashMap::new(),
+                    headers: Vec::new(),
                 },
                 recording_complete_at_end,
             },
@@ -1967,7 +1967,7 @@ fn send_end(index: u64, start: u64, complete: bool) -> (OplogIndex, PublicOplogE
         result: SerializableP3HttpClientSendResult::SuccessWithRecordedRequestBody {
             headers: SerializableResponseHeaders {
                 status: 200,
-                headers: HashMap::new(),
+                headers: Vec::new(),
             },
             recording_complete_at_end: complete,
         },
@@ -2084,7 +2084,7 @@ async fn the_request_body_of_a_send_merges_its_frames_by_offset() {
     let resumed = run(vec![data(0, "abc"), data(0, "abcd"), data(4, "ef"), end()]);
     let trailers = run(vec![
         data(0, "abcdef"),
-        SerializableP3HttpRequestBodyFrame::Trailers(Some(HashMap::new())),
+        SerializableP3HttpRequestBodyFrame::Trailers(Some(Vec::new())),
         end(),
     ]);
     let unfinished = run(vec![data(0, "abcdef")]);
@@ -2142,7 +2142,7 @@ async fn a_request_body_crosses_diff_pages() {
     let with_trailers = |gap: usize| {
         let mut run = post("abcd", gap);
         let terminal = run.len() - 3;
-        let trailers = SerializableP3HttpRequestBodyFrame::Trailers(Some(HashMap::new()));
+        let trailers = SerializableP3HttpRequestBodyFrame::Trailers(Some(Vec::new()));
         run.insert(terminal, body_frame(0, 1, trailers));
         run
     };

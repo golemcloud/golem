@@ -518,12 +518,11 @@ mod tests {
     use super::*;
     use golem_common::model::oplog::payload::types::*;
     use http_body_util::Empty;
-    use std::collections::HashMap;
     use test_r::test;
 
     fn rebuild_head(
         method: SerializableHttpMethod,
-        headers: HashMap<String, Vec<Vec<u8>>>,
+        headers: SerializableHttpHeaders,
     ) -> SerializableP3HttpClientSend {
         SerializableP3HttpClientSend {
             method,
@@ -545,10 +544,10 @@ mod tests {
     fn rebuilt_request_matches_recorded_head() {
         let mut head = rebuild_head(
             SerializableHttpMethod::Get,
-            HashMap::from([
+            vec![
                 ("x-test".to_string(), vec![b"guest".to_vec()]),
                 ("idempotency-key".to_string(), vec![b"stale".to_vec()]),
-            ]),
+            ],
         );
         head.options = Some(SerializableP3HttpRequestOptions {
             connect_timeout_nanos: Some(1_000_000_000),
@@ -627,7 +626,7 @@ mod tests {
 
         let head = rebuild_head(
             SerializableHttpMethod::Post,
-            HashMap::from([("x-test".to_string(), vec![b"guest".to_vec()])]),
+            vec![("x-test".to_string(), vec![b"guest".to_vec()])],
         );
         let (request, _) = rebuilt_transport_request(
             ctx.http(),

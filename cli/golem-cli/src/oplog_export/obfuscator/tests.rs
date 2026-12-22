@@ -1833,7 +1833,7 @@ fn rpc_generic_agent_id_stays_record() {
 fn allowlist_stops_at_rpc_values() {
     let headers = SerializableResponseHeaders {
         status: 503,
-        headers: HashMap::from([("x".into(), vec![b"MARKER".to_vec()])]),
+        headers: vec![("x".into(), vec![b"MARKER".to_vec()])],
     };
     let input = headers.to_value();
     let out = rendered(
@@ -1999,7 +1999,7 @@ fn end_only_http_with_and_without_start_function() {
             result: SerializableP3HttpClientSendResult::SuccessWithRecordedRequestBody {
                 headers: SerializableResponseHeaders {
                     status: 503,
-                    headers: HashMap::from([("MARKERH".into(), vec![b"v".to_vec()])]),
+                    headers: vec![("MARKERH".into(), vec![b"v".to_vec()])],
                 },
                 recording_complete_at_end: true,
             },
@@ -3042,7 +3042,7 @@ fn allowlist_http() {
                 result: SerializableP3HttpClientSendResult::SuccessWithRecordedRequestBody {
                     headers: SerializableResponseHeaders {
                         status: 503,
-                        headers: HashMap::from([("MARKERH".into(), vec![b"MARKERV".to_vec()])]),
+                        headers: vec![("MARKERH".into(), vec![b"MARKERV".to_vec()])],
                     },
                     recording_complete_at_end: true,
                 },

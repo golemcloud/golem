@@ -17,11 +17,11 @@ use crate::durable_host::p3::{DurableP3, wasi_http_view};
 use crate::workerctx::WorkerCtx;
 use golem_common::model::oplog::payload::types::{
     SerializableDnsErrorPayload, SerializableFieldSizePayload, SerializableHttpErrorCode,
-    SerializableHttpMethod, SerializableP3HttpClientSend, SerializableP3HttpRequestOptions,
-    SerializableP3HttpScheme, SerializableResponseHeaders, SerializableTlsAlertReceivedPayload,
+    SerializableHttpHeaders, SerializableHttpMethod, SerializableP3HttpClientSend,
+    SerializableP3HttpRequestOptions, SerializableP3HttpScheme, SerializableResponseHeaders,
+    SerializableTlsAlertReceivedPayload,
 };
 use http::{HeaderMap, HeaderName, HeaderValue};
-use std::collections::HashMap;
 use wasmtime::component::{Accessor, Resource};
 use wasmtime_wasi_http::WasiHttp;
 use wasmtime_wasi_http::p3::bindings::http::types;
@@ -110,15 +110,23 @@ pub(super) fn serialize_response_headers<Ctx: WorkerCtx, U: Send>(
 pub(super) fn copy_fields(
     view: &mut wasmtime_wasi_http::WasiHttpCtxView<'_>,
     fields: Resource<Fields>,
-) -> HttpResult<HashMap<String, Vec<Vec<u8>>>> {
+) -> HttpResult<SerializableHttpHeaders> {
     let entries =
         types::HostFields::copy_all(view, borrow_resource(&fields)).map_err(HttpError::trap)?;
     types::HostFields::drop(view, fields).map_err(HttpError::trap)?;
-    let mut headers = HashMap::new();
+    Ok(group_headers(entries))
+}
+
+/// `entries` grouped by name, in the order of the first entry of each name.
+fn group_headers(entries: impl IntoIterator<Item = (String, Vec<u8>)>) -> SerializableHttpHeaders {
+    let mut headers: SerializableHttpHeaders = Vec::new();
     for (name, value) in entries {
-        headers.entry(name).or_insert_with(Vec::new).push(value);
+        match headers.iter_mut().find(|(known, _)| *known == name) {
+            Some((_, values)) => values.push(value),
+            None => headers.push((name, vec![value])),
+        }
     }
-    Ok(headers)
+    headers
 }
 
 pub(super) fn serialize_method(method: Method) -> SerializableHttpMethod {
@@ -352,18 +360,15 @@ pub(super) fn deserialize_field_size_payload(
     }
 }
 
-pub(super) fn serialize_headers(headers: &HeaderMap) -> HashMap<String, Vec<Vec<u8>>> {
-    let mut serialized: HashMap<String, Vec<Vec<u8>>> = HashMap::new();
-    for (name, value) in headers.iter() {
-        serialized
-            .entry(name.as_str().to_string())
-            .or_default()
-            .push(value.as_bytes().to_vec());
-    }
-    serialized
+pub(super) fn serialize_headers(headers: &HeaderMap) -> SerializableHttpHeaders {
+    group_headers(
+        headers
+            .iter()
+            .map(|(name, value)| (name.as_str().to_string(), value.as_bytes().to_vec())),
+    )
 }
 
-pub(super) fn deserialize_headers(headers: HashMap<String, Vec<Vec<u8>>>) -> HeaderMap {
+pub(super) fn deserialize_headers(headers: SerializableHttpHeaders) -> HeaderMap {
     let mut header_map = HeaderMap::new();
     for (name, values) in headers {
         let Ok(name) = HeaderName::try_from(name) else {
@@ -383,7 +388,6 @@ mod tests {
     use super::*;
     use crate::durable_host::p3::http::test_support::*;
     use golem_common::model::oplog::payload::types::*;
-    use std::collections::HashMap;
     use test_r::test;
 
     #[test]
@@ -394,19 +398,36 @@ mod tests {
         }
     }
 
-    /// Response/trailer headers must replay with the same names, values, and
-    /// per-name multiplicity. Header names are lower-cased by `http::HeaderName`,
+    /// Response/trailer headers must replay with the same names, values, per-name
+    /// multiplicity and order. Header names are lower-cased by `http::HeaderName`,
     /// so the inputs here are already lower-case to make the roundtrip exact.
     #[test]
-    fn headers_conversion_roundtrips() {
-        let mut headers: HashMap<String, Vec<Vec<u8>>> = HashMap::new();
-        headers.insert("content-type".to_string(), vec![b"text/plain".to_vec()]);
-        headers.insert(
-            "set-cookie".to_string(),
-            vec![b"a=1".to_vec(), b"b=2".to_vec()],
-        );
+    fn headers_conversion_roundtrips_in_order() {
+        let headers: SerializableHttpHeaders = vec![
+            ("x-held".to_string(), vec![b"yes".to_vec()]),
+            (
+                "set-cookie".to_string(),
+                vec![b"b=2".to_vec(), b"a=1".to_vec()],
+            ),
+            ("content-type".to_string(), vec![b"text/plain".to_vec()]),
+        ];
         let roundtripped = serialize_headers(&deserialize_headers(headers.clone()));
         assert_eq!(roundtripped, headers);
+    }
+
+    /// The values of a name stay together and in order, and the names keep the order
+    /// of their first value.
+    #[test]
+    fn interleaved_header_entries_group_by_their_first_name() {
+        let entries = [("b", "1"), ("a", "2"), ("b", "3")]
+            .map(|(name, value)| (name.to_string(), value.as_bytes().to_vec()));
+        assert_eq!(
+            group_headers(entries),
+            vec![
+                ("b".to_string(), vec![b"1".to_vec(), b"3".to_vec()]),
+                ("a".to_string(), vec![b"2".to_vec()]),
+            ]
+        );
     }
 
     /// The `consume-body` terminal (clean trailers, absent trailers, or a body
@@ -415,10 +436,10 @@ mod tests {
     fn consume_body_result_conversion_roundtrips() {
         let cases = vec![
             SerializableP3HttpConsumeBodyResult::Trailers(None),
-            SerializableP3HttpConsumeBodyResult::Trailers(Some(HashMap::from([(
+            SerializableP3HttpConsumeBodyResult::Trailers(Some(vec![(
                 "x-trailer".to_string(),
                 vec![b"value".to_vec()],
-            )]))),
+            )])),
             SerializableP3HttpConsumeBodyResult::HttpError(
                 SerializableHttpErrorCode::ConnectionRefused,
             ),

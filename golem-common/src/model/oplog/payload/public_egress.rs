@@ -18,11 +18,11 @@ use super::external_durable_stream::{
     DurableStreamReaderOptions, DurableStreamTransport, DurableStreamWriterOptions,
 };
 use super::types::{
-    SecretSubstitution, SerializableHttpMethod, SerializableP3HttpRequestOptions,
-    SerializableP3HttpScheme, SerializableWebsocketReconstructionPolicy,
+    SecretSubstitution, SerializableHttpHeaders, SerializableHttpMethod,
+    SerializableP3HttpRequestOptions, SerializableP3HttpScheme,
+    SerializableWebsocketReconstructionPolicy,
 };
 use crate::schema::{IntoTypedSchemaValue, TypedSchemaValue};
-use std::collections::HashMap;
 
 fn markers(substitutions: Vec<SecretSubstitution>) -> Vec<String> {
     substitutions
@@ -48,7 +48,7 @@ struct PublicP3HttpRequest {
     scheme: Option<SerializableP3HttpScheme>,
     authority: Option<String>,
     path_with_query: Option<String>,
-    headers: HashMap<String, Vec<Vec<u8>>>,
+    headers: SerializableHttpHeaders,
     options: Option<SerializableP3HttpRequestOptions>,
     substitutions: Vec<String>,
 }

@@ -654,8 +654,9 @@ where
                         // A request that already carried a guest-set `Range`
                         // header cannot be resumed: composing range semantics on
                         // top of the guest's own range is not supported.
-                        if has_guest_range_header(resend.request.headers.keys().map(String::as_str))
-                        {
+                        if has_guest_range_header(
+                            resend.request.headers.iter().map(|(name, _)| name.as_str()),
+                        ) {
                             break;
                         }
                         // The same live/snapshot and observational gates as the send's retry loop.

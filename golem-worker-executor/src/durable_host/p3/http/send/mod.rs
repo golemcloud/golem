@@ -189,7 +189,10 @@ where
         let ctx = durable_worker_ctx::<Ctx, U>(access.data_mut());
         let logical = if custom_scope.is_none()
             && ctx.state.set_outgoing_http_idempotency_key
-            && !serialized_request.headers.contains_key("idempotency-key")
+            && !serialized_request
+                .headers
+                .iter()
+                .any(|(name, _)| name == "idempotency-key")
         {
             ctx.state.take_logical_key_position()
         } else {
@@ -394,7 +397,10 @@ where
         Ok::<_, HttpError>(golem_managed_http_headers(
             trace_headers,
             set_outgoing_http_idempotency_key,
-            serialized_request.headers.contains_key("idempotency-key"),
+            serialized_request
+                .headers
+                .iter()
+                .any(|(name, _)| name == "idempotency-key"),
             send_start_index,
             &key_position,
         ))

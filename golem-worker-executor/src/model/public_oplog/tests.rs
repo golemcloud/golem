@@ -71,7 +71,7 @@ use golem_service_base::error::worker_executor::StaleCursorReason;
 use golem_service_base::model::component::Component;
 use golem_service_base::storage::blob::memory::InMemoryBlobStorage;
 use prost::Message;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::sync::RwLock;
 use test_r::test;
 use uuid::Uuid;
@@ -1209,8 +1209,8 @@ fn default_execution_status(
     )))
 }
 
-fn header_map(key: &str, value: &[u8]) -> HashMap<String, Vec<Vec<u8>>> {
-    HashMap::from_iter(vec![(key.to_string(), vec![value.to_vec()])])
+fn header_map(key: &str, value: &[u8]) -> Vec<(String, Vec<Vec<u8>>)> {
+    vec![(key.to_string(), vec![value.to_vec()])]
 }
 
 fn test_entity_activation(entity: &AgentEntity) -> EntityActivation {
@@ -2830,7 +2830,7 @@ async fn p3_payloads_render_through_public_oplog_api_and_wit() {
                     scheme: Some(SerializableP3HttpScheme::Http),
                     authority: Some("localhost:9999".to_string()),
                     path_with_query: None,
-                    headers: HashMap::new(),
+                    headers: Vec::new(),
                     options: None,
                     substitutions: Vec::new(),
                 },
