@@ -628,9 +628,7 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
         let Some(mut images) = store.data_mut().durable_ctx_mut().runtime_images.take() else {
             return;
         };
-        if let Err(error) = images.adopt(&mut store.as_context_mut(), instance, pending, index) {
-            warn!(error = %format!("{error:#}"), %index, "The runtime image is not the base of the next link; the next image is full");
-        }
+        images.adopt(&mut store.as_context_mut(), instance, pending, index);
         store.data_mut().durable_ctx_mut().runtime_images = Some(images);
     }
 

@@ -14,181 +14,192 @@
 
 //! The memory that an image is encoded against.
 //!
-//! An agent keeps the bytes of each linear memory at two points: right after its core initializer,
-//! the base of full images, and at its last image, the base of the next link. On Linux each base
-//! is a sealed in-memory file, and the live memory is mapped copy-on-write onto the base of the
-//! next link. A page the guest has not written since then is still the file's page, so
-//! [`super::pagemap::written_pages`] lists the only pages a link must compare, and the base's bytes
-//! are read through a shared mapping of the file instead of a copy in the heap. Elsewhere a base is
-//! a copy of the bytes, and a link compares every page.
+//! An agent keeps the bytes of each linear memory at two points: right after its core
+//! initializer, the base of full images, and at its last image, the base of the next link. A base
+//! is a shared copy of the memory's data image and the pages in which the base differs from it.
+//!
+//! Wasmtime maps the data image of a memory copy-on-write. A page that the guest has not written
+//! since the instance was created still holds the data image's bytes, and
+//! [`super::pagemap::written_pages`] lists the pages that were written. Every page in which a base
+//! differs from the data image was written in the live memory before the base was taken, and a
+//! written page stays written, because the live memory is never mapped again. So a page that the
+//! pagemap does not list holds the same bytes in the live memory and in every base of the agent,
+//! and only the listed pages need a comparison or a copy.
+//!
+//! The data image is the same for every instance of a component, so one copy of it is shared by
+//! the agents of the component in this process. The copy is taken from the first instance, whose
+//! guest may already have written some pages; those pages are not the data image's, so each
+//! agent copies them from its own memory. Where the pagemap cannot be read, a base is a copy of
+//! the whole memory, and a link compares every page.
 
+use super::codec::{PAGE, Pages};
 use super::pagemap::written_pages;
-use std::sync::Arc;
-use wasmtime::{AsContextMut, Memory};
+use golem_common::base_model::diff::Hash;
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock, Mutex, Weak};
+
+/// The bytes of one page.
+pub type Page = [u8; PAGE];
 
 /// The bytes of a memory at one point.
+#[derive(Clone)]
 pub struct MemoryBase {
-    bytes: BaseBytes,
+    byte_len: usize,
+    shared: Arc<SharedImage>,
+    /// The pages that differ from `shared`.
+    pages: HashMap<u32, Arc<Page>>,
+    /// Whether the pages that the pagemap does not list in the live memory hold this base's
+    /// bytes.
+    tracks_writes: bool,
 }
 
-enum BaseBytes {
-    #[cfg(target_os = "linux")]
-    File(linux::SealedFile),
-    #[cfg_attr(target_os = "linux", allow(dead_code))]
-    Heap(Vec<u8>),
+/// A copy of a memory, which several bases may share.
+struct SharedImage {
+    /// The copied bytes. Zero pages are not written, so they cost no memory.
+    bytes: Box<[u8]>,
+    /// The pages that the guest had written when the copy was taken. The copy holds zeros there,
+    /// like every page past the data image, because a memory that grows over such a page later
+    /// gets a zero page.
+    written: Vec<u32>,
 }
+
+/// The memory that the shared data images belong to: the component's code, the core instance
+/// position and the memory index.
+pub type ImageKey = (Hash, u32, u32);
+
+static SHARED: LazyLock<Mutex<HashMap<ImageKey, Weak<SharedImage>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
 impl MemoryBase {
-    /// Copies `bytes`.
-    pub fn new(bytes: &[u8]) -> std::io::Result<MemoryBase> {
-        #[cfg(target_os = "linux")]
-        {
-            linux::SealedFile::new(bytes).map(|file| MemoryBase {
-                bytes: BaseBytes::File(file),
-            })
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            Ok(MemoryBase {
-                bytes: BaseBytes::Heap(bytes.to_vec()),
-            })
+    /// The base of `memory`, a live memory whose guest has not run since its instance was
+    /// created except for the core initializer. `key` names the memory's data image.
+    pub fn initial(key: ImageKey, memory: &[u8]) -> MemoryBase {
+        let Some(written) = written_pages(memory) else {
+            return MemoryBase::copy(memory);
+        };
+        let cached = SHARED
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&key)
+            .and_then(Weak::upgrade);
+        let shared = match cached {
+            Some(shared) => shared,
+            None => {
+                let shared = Arc::new(SharedImage::new(memory, written.clone()));
+                let mut cache = SHARED
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                cache.retain(|_, image| image.strong_count() > 0);
+                cache.insert(key, Arc::downgrade(&shared));
+                shared
+            }
+        };
+        let page_count = memory.len() / PAGE;
+        let pages = written
+            .iter()
+            .chain(&shared.written)
+            .filter(|page| (**page as usize) < page_count)
+            .map(|page| (*page, page_of(memory, *page as usize)))
+            .collect();
+        MemoryBase {
+            byte_len: memory.len(),
+            shared,
+            pages,
+            tracks_writes: true,
         }
     }
 
-    pub fn bytes(&self) -> &[u8] {
-        match &self.bytes {
-            #[cfg(target_os = "linux")]
-            BaseBytes::File(file) => file.bytes(),
-            BaseBytes::Heap(bytes) => bytes,
+    /// A base that holds a copy of every page of `memory`.
+    fn copy(memory: &[u8]) -> MemoryBase {
+        MemoryBase {
+            byte_len: memory.len(),
+            shared: Arc::new(SharedImage::new(memory, Vec::new())),
+            pages: HashMap::new(),
+            tracks_writes: false,
         }
     }
 
-    /// Makes `memory`, which has this base's length, hold this base's bytes. Where bases are
-    /// files the memory is mapped copy-on-write onto the file, so that
-    /// [`MemoryBase::candidates`] lists the pages written after this call; elsewhere the bytes
-    /// are copied.
-    pub fn map<T: 'static>(
-        &self,
-        store: impl AsContextMut<Data = T>,
-        memory: &Memory,
-    ) -> wasmtime::Result<()> {
-        match &self.bytes {
-            #[cfg(target_os = "linux")]
-            BaseBytes::File(file) if file.bytes().is_empty() => Ok(()),
-            #[cfg(target_os = "linux")]
-            BaseBytes::File(file) => memory.snapshot_map_image(store, &file.image()?),
-            BaseBytes::Heap(bytes) => {
-                let mut store = store;
-                memory
-                    .data_mut(store.as_context_mut())
-                    .copy_from_slice(bytes);
-                Ok(())
+    /// Makes this base hold `pages` of `memory`, whose length it takes. Each other page must
+    /// already hold the bytes of `memory`.
+    pub fn update(&mut self, memory: &[u8], pages: &[u32]) {
+        self.byte_len = memory.len();
+        for page in pages {
+            self.pages.insert(*page, page_of(memory, *page as usize));
+        }
+    }
+
+    /// The pages of `current`, the live memory this base was made from, that may differ from this
+    /// base, or `None` for every page.
+    pub fn candidates(&self, current: &[u8]) -> Option<Vec<u32>> {
+        if self.tracks_writes {
+            written_pages(current)
+        } else {
+            None
+        }
+    }
+}
+
+impl Pages for MemoryBase {
+    fn byte_len(&self) -> usize {
+        self.byte_len
+    }
+
+    fn page(&self, page: usize) -> &[u8] {
+        if page >= self.byte_len / PAGE {
+            return &ZERO;
+        }
+        match self.pages.get(&(page as u32)) {
+            Some(bytes) => &bytes[..],
+            None => self.shared.bytes.page(page),
+        }
+    }
+}
+
+static ZERO: Page = [0; PAGE];
+
+impl SharedImage {
+    fn new(memory: &[u8], written: Vec<u32>) -> SharedImage {
+        let mut bytes = vec![0u8; memory.len()].into_boxed_slice();
+        for (to, from) in bytes
+            .as_chunks_mut::<PAGE>()
+            .0
+            .iter_mut()
+            .zip(memory.as_chunks::<PAGE>().0)
+        {
+            if from.iter().any(|byte| *byte != 0) {
+                to.copy_from_slice(from);
             }
         }
-    }
-
-    /// The pages of `current` that may differ from this base, or `None` for every page. Only a
-    /// memory that [`MemoryBase::map`] mapped onto this base, and that has not been remapped
-    /// since, has candidates.
-    pub fn candidates(&self, current: &[u8]) -> Option<Vec<u32>> {
-        match &self.bytes {
-            #[cfg(target_os = "linux")]
-            BaseBytes::File(_) => written_pages(current),
-            BaseBytes::Heap(_) => None,
+        for page in &written {
+            bytes[*page as usize * PAGE..(*page as usize + 1) * PAGE].fill(0);
         }
+        SharedImage { bytes, written }
     }
+}
+
+fn page_of(memory: &[u8], page: usize) -> Arc<Page> {
+    let mut bytes = [0u8; PAGE];
+    bytes.copy_from_slice(&memory[page * PAGE..(page + 1) * PAGE]);
+    Arc::new(bytes)
 }
 
 /// The bases of every memory of an agent, by core instance position and memory index.
 #[derive(Clone, Default)]
-pub struct MemoryBases(pub Vec<((u32, u32), Arc<MemoryBase>)>);
+pub struct MemoryBases(pub Vec<((u32, u32), MemoryBase)>);
 
 impl MemoryBases {
-    pub fn get(&self, instance: u32, index: u32) -> Option<&Arc<MemoryBase>> {
+    pub fn get(&self, instance: u32, index: u32) -> Option<&MemoryBase> {
         self.0
             .iter()
             .find(|(key, _)| *key == (instance, index))
             .map(|(_, base)| base)
     }
-}
 
-#[cfg(target_os = "linux")]
-mod linux {
-    use rustix::fs::{MemfdFlags, SealFlags, fcntl_add_seals, memfd_create};
-    use std::fs::File;
-    use std::os::unix::fs::FileExt;
-
-    /// An in-memory file whose contents can no longer change, with a shared read-only mapping.
-    pub(super) struct SealedFile {
-        file: File,
-        ptr: *const u8,
-        len: usize,
-    }
-
-    // SAFETY: the mapping is read-only and the file is sealed, so the bytes never change.
-    unsafe impl Send for SealedFile {}
-    // SAFETY: as above.
-    unsafe impl Sync for SealedFile {}
-
-    impl SealedFile {
-        pub(super) fn new(bytes: &[u8]) -> std::io::Result<SealedFile> {
-            let file = File::from(memfd_create(
-                "golem-runtime-image",
-                MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING,
-            )?);
-            file.set_len(bytes.len() as u64)?;
-            // Zero pages stay holes in the file, so they cost no memory.
-            for (page, chunk) in bytes.chunks(super::super::codec::PAGE).enumerate() {
-                if chunk.iter().any(|byte| *byte != 0) {
-                    file.write_all_at(chunk, (page * super::super::codec::PAGE) as u64)?;
-                }
-            }
-            fcntl_add_seals(
-                &file,
-                SealFlags::SEAL | SealFlags::SHRINK | SealFlags::GROW | SealFlags::WRITE,
-            )?;
-            let len = bytes.len();
-            let ptr = if len == 0 {
-                std::ptr::NonNull::<u8>::dangling().as_ptr().cast_const()
-            } else {
-                // SAFETY: maps the whole sealed file read-only; the mapping lives until drop.
-                let ptr = unsafe {
-                    libc::mmap(
-                        std::ptr::null_mut(),
-                        len,
-                        libc::PROT_READ,
-                        libc::MAP_SHARED,
-                        std::os::fd::AsRawFd::as_raw_fd(&file),
-                        0,
-                    )
-                };
-                if ptr == libc::MAP_FAILED {
-                    return Err(std::io::Error::last_os_error());
-                }
-                ptr.cast::<u8>().cast_const()
-            };
-            Ok(SealedFile { file, ptr, len })
-        }
-
-        pub(super) fn bytes(&self) -> &[u8] {
-            // SAFETY: `ptr` maps `len` bytes of a sealed file until drop.
-            unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
-        }
-
-        pub(super) fn image(&self) -> wasmtime::Result<wasmtime::snapshot::MemoryImage> {
-            // SAFETY: the file is sealed against writes, shrinking and growing, so its contents
-            // never change while any mapping of it lives.
-            unsafe { wasmtime::snapshot::MemoryImage::from_file(self.file.try_clone()?) }
-        }
-    }
-
-    impl Drop for SealedFile {
-        fn drop(&mut self) {
-            if self.len != 0 {
-                // SAFETY: unmaps the mapping made in `new`; no borrow of it outlives `self`.
-                unsafe { libc::munmap(self.ptr.cast_mut().cast(), self.len) };
-            }
-        }
+    pub fn get_mut(&mut self, instance: u32, index: u32) -> Option<&mut MemoryBase> {
+        self.0
+            .iter_mut()
+            .find(|(key, _)| *key == (instance, index))
+            .map(|(_, base)| base)
     }
 }
 
