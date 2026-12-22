@@ -26,11 +26,14 @@ use crate::model::oplog::PublicAgentInvocation;
 use crate::model::oplog::host_functions::HostFunctionName;
 use crate::model::oplog::host_functions::{
     GolemRpcWasmRpcInvokeAndAwaitResult, GolemRpcWasmRpcSchedule, GolemRpcWasmRpcTrigger,
-    host_request_from_typed_schema_value, host_response_from_typed_schema_value,
+    GolemToolRpcSchedule, GolemToolRpcTrigger, host_request_from_typed_schema_value,
+    host_response_from_typed_schema_value,
 };
 use crate::model::oplog::public_oplog_entry::{CreateParams, EndParams, StartParams};
 use crate::model::oplog::{HostPayloadPair, HostRequest, HostResponse};
-use crate::model::{AgentFingerprint, AgentId, InvocationRequestKey, OwnedInvocationId};
+use crate::model::{
+    AgentFingerprint, AgentId, InvocationOperation, InvocationRequestKey, OwnedInvocationId,
+};
 
 /// How an agent called another agent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -116,6 +119,71 @@ impl AgentCall {
             HostResponse::GolemRpcInvocationAccepted(response) => Ok(response.result.ok()),
             other => Err(format!(
                 "the agent call {fqfn} has an unexpected response: {other:?}"
+            )),
+        }
+    }
+}
+
+/// One trigger or schedule of a tool that a `Start` records. The tool runs as an invocation in the
+/// agent of the caller. The request records no request key, so only the `End` gives the
+/// invocation ID.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ToolCall {
+    /// `Trigger` or `Schedule`.
+    pub kind: AgentCallKind,
+    pub tool_name: String,
+    pub command_path: Vec<String>,
+}
+
+impl ToolCall {
+    /// The tool call that `start` records, or `None` when `start` is not a tool trigger or
+    /// schedule.
+    pub fn from_start(start: &StartParams) -> Result<Option<Self>, String> {
+        let kind = match start.function_name.as_str() {
+            GolemToolRpcTrigger::FQFN => AgentCallKind::Trigger,
+            GolemToolRpcSchedule::FQFN => AgentCallKind::Schedule,
+            _ => return Ok(None),
+        };
+        let Some(request) = &start.request else {
+            return Err(format!(
+                "the tool call {} has no request",
+                start.function_name
+            ));
+        };
+        let invocation =
+            match host_request_from_typed_schema_value(&start.function_name, request.clone())? {
+                HostRequest::GolemToolInvoke(request) => request,
+                HostRequest::GolemToolSchedule(request) => request.invocation,
+                other => {
+                    return Err(format!(
+                        "the tool call {} has an unexpected request: {other:?}",
+                        start.function_name
+                    ));
+                }
+            };
+        Ok(Some(Self {
+            kind,
+            tool_name: invocation.tool_name,
+            command_path: invocation.command_path,
+        }))
+    }
+
+    /// The operation of the tool invocation, as its `AgentInvocationStarted` entry gives it.
+    pub fn operation(&self) -> String {
+        InvocationOperation::tool_operation(&self.tool_name, &self.command_path)
+    }
+
+    /// The invocation ID that the `End` of a tool trigger or schedule records: `None` when the
+    /// call failed. A trigger and a schedule have the same response.
+    pub fn accepted_invocation_id(end: &EndParams) -> Result<Option<OwnedInvocationId>, String> {
+        let fqfn = GolemToolRpcTrigger::FQFN;
+        let Some(response) = &end.response else {
+            return Err(format!("the tool call {fqfn} has no response"));
+        };
+        match host_response_from_typed_schema_value(fqfn, response.clone())? {
+            HostResponse::GolemToolInvocationAccepted(response) => Ok(response.result.ok()),
+            other => Err(format!(
+                "the tool call {fqfn} has an unexpected response: {other:?}"
             )),
         }
     }

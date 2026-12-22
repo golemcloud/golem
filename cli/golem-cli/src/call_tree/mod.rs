@@ -26,7 +26,9 @@
 //! An awaited call gives its callee's invocation ID from the call's request key and the callee's
 //! fingerprint; a `trigger` and a `schedule` record the callee's invocation ID in their `End`
 //! (`AgentCall`). A tool that agent code calls runs as an entity in the same oplog, so its node
-//! is the entity's `Start` and its calls are numbered under that index.
+//! is the entity's `Start` and its calls are numbered under that index. A tool that agent code
+//! triggers or schedules runs as an invocation in the same oplog, and only the `End` of the call
+//! records its invocation ID (`ToolCall`).
 //!
 //! Each step needs `oplog : read` on its agent. A read that the server refuses or does not find
 //! makes the node opaque: the walk shows how the parent called it and nothing below it.
@@ -41,7 +43,7 @@
 use crate::error::service::MapServiceError;
 use golem_client::api::{WorkerClient, WorkerError};
 use golem_common::base_model::api;
-use golem_common::model::oplog::call_link::{AgentCall, AgentCallKind};
+use golem_common::model::oplog::call_link::{AgentCall, AgentCallKind, ToolCall};
 use golem_common::model::oplog::host_functions::GolemEntityInvoke;
 use golem_common::model::oplog::{
     HostPayloadPair, OplogCursor, OplogScanAllowance, PublicAgentEntityKind, PublicAgentInvocation,
@@ -53,7 +55,7 @@ use golem_common::model::{
     ParentInvocation,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use uuid::Uuid;
 
 /// The call tree below one invocation.
@@ -110,7 +112,8 @@ pub struct CallTreeNode {
     pub call: Option<CallTreeCall>,
     /// The agent that runs the invocation, or that hosts the tool invocation.
     pub agent_id: AgentId,
-    /// `<agent ID>.<UUID>`; absent for a tool invocation, and when the walk does not know it.
+    /// `<agent ID>.<UUID>`; absent for a tool that agent code called and awaited, and when the
+    /// walk does not know it.
     pub invocation_id: Option<String>,
     /// The method name, or `tool:<tool>/<command path>`.
     pub operation: Option<String>,
@@ -161,8 +164,8 @@ pub struct CallTreeWalk<'a, C: WorkerClient> {
     pub reads: &'a C,
     pub range_reads: &'a C,
     pub environment_id: Uuid,
-    /// The largest number of nodes in the tree, besides the tool invocations that hold a call on
-    /// the path to the traced invocation. The walk stops reading the calls of a node when the
+    /// The largest number of nodes in the tree, besides the awaited tool invocations that hold a
+    /// call on the path to the traced invocation. The walk stops reading the calls of a node when the
     /// tree is full, unless the node can still have a call on that path.
     pub max_nodes: usize,
     /// The number of oplog entries per page of a range read.
@@ -175,7 +178,9 @@ pub struct CallTreeWalk<'a, C: WorkerClient> {
 
 /// What a step needs to read a node.
 enum Target {
-    /// The root of a walk down, with the fingerprint of its agent when the climb read it.
+    /// An invocation that the walk knows by its ID, with the fingerprint of the agent in which
+    /// the walk expects it: the root of a walk down, when the climb read it; or a tool invocation
+    /// that a trigger or a schedule started in the agent of the caller.
     Invocation(OwnedInvocationId, Option<AgentFingerprint>),
     Awaited(AgentCall),
     /// A trigger or a schedule whose `End` records the callee's invocation ID, or a call on the
@@ -217,15 +222,21 @@ struct Incarnation {
 #[derive(Default)]
 struct Path {
     /// The invocations of the path below the root, the traced invocation first, each with the
-    /// fingerprint of its agent and its parent.
+    /// fingerprint of its agent, its parent and the operation of a tool invocation.
     steps: Vec<PathStep>,
     /// The slot of each step that the current walk down placed.
     slots: Vec<Option<usize>>,
     traced: Option<OwnedInvocationId>,
 }
 
-/// An invocation of the path, the fingerprint of its agent, and its parent.
-type PathStep = (OwnedInvocationId, AgentFingerprint, OwnedInvocationId);
+/// An invocation of the path, the fingerprint of its agent, its parent, and its operation when it
+/// is a tool invocation.
+type PathStep = (
+    OwnedInvocationId,
+    AgentFingerprint,
+    OwnedInvocationId,
+    Option<String>,
+);
 
 impl Path {
     fn unplaced(&self) -> impl Iterator<Item = &PathStep> {
@@ -242,10 +253,30 @@ impl Path {
         self.steps
             .iter()
             .zip(&self.slots)
-            .position(|((id, fingerprint, _), slot)| {
+            .position(|((id, fingerprint, _, _), slot)| {
                 slot.is_none()
                     && id.agent_id() == Some(&call.agent_id)
                     && call.awaited_invocation_id(*fingerprint) == *id
+            })
+    }
+
+    /// The step of the tool invocation with `operation` on `agent_id` whose parent is `parent`,
+    /// when the walk did not place it yet. Only the `End` of a tool trigger or schedule records
+    /// the invocation ID, so a call of the same command can have started it.
+    fn tool_step(
+        &self,
+        agent_id: &AgentId,
+        parent: &OwnedInvocationId,
+        operation: &str,
+    ) -> Option<usize> {
+        self.steps
+            .iter()
+            .zip(&self.slots)
+            .position(|((id, _, step_parent, tool), slot)| {
+                slot.is_none()
+                    && id.agent_id() == Some(agent_id)
+                    && step_parent == parent
+                    && tool.as_deref() == Some(operation)
             })
     }
 
@@ -273,7 +304,8 @@ impl Path {
 
     /// The path has a callee of `invocation` that the tree did not place yet.
     fn holds(&self, invocation: &OwnedInvocationId) -> bool {
-        self.unplaced().any(|(_, _, parent)| parent == invocation)
+        self.unplaced()
+            .any(|(_, _, parent, _)| parent == invocation)
     }
 
     /// The node limit for a node that is not on the path.
@@ -307,6 +339,8 @@ struct Link {
     /// The invocation is the agent's constructor. The walk down does not show the create that
     /// started it, so the climb does not pass it.
     constructor: bool,
+    /// The operation of a tool invocation.
+    tool: Option<String>,
 }
 
 impl<C: WorkerClient> CallTreeWalk<'_, C> {
@@ -334,7 +368,7 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
                         reason,
                     };
                     // `current` stays the root when the walk read none of its oplog.
-                    if let Some((child, child_fingerprint, _)) = path.pop() {
+                    if let Some((child, child_fingerprint, _, _)) = path.pop() {
                         current = child;
                         fingerprint = Some(child_fingerprint);
                     }
@@ -359,7 +393,7 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
                 Some(CallTreeStopReason::StandaloneTool)
             } else if link.constructor
                 || parent == current
-                || path.iter().any(|(id, _, _)| *id == parent)
+                || path.iter().any(|(id, _, _, _)| *id == parent)
             {
                 Some(CallTreeStopReason::Partial)
             } else if path.len() + 2 > self.max_nodes {
@@ -376,7 +410,7 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
                     reason,
                 });
             }
-            path.push((current, link.fingerprint, parent.clone()));
+            path.push((current, link.fingerprint, parent.clone(), link.tool));
             current = parent;
         };
         let mut path = Path {
@@ -626,6 +660,11 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
         // The trigger and schedule calls off the path whose `End` the walk has not read yet: only
         // their `End` gives the invocation that the walk reads next.
         let mut unresolved = HashMap::<u64, (usize, AgentCall)>::new();
+        // The tool triggers and schedules whose `End` the walk has not read yet, by the index of
+        // their `Start`. A call that the tree did not show, because it did not fit or came after
+        // the end of the invocation, has no slot; the walk keeps it only while it can have
+        // started the tool invocation of the path.
+        let mut tool_calls = BTreeMap::<u64, PendingToolCall>::new();
         let mut allowance: Option<OplogScanAllowance> = None;
         let mut cursor: Option<OplogCursor> = None;
         // An entry that the walk needed but did not read can be a call of the invocation.
@@ -679,7 +718,7 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
                         "AgentInvocationFinished" | "AgentInvocationFailed" => {
                             matches!(omitted.attribution, PublicOplogEntryAttribution::Agent(_))
                         }
-                        "End" => !unresolved.is_empty(),
+                        "End" => !unresolved.is_empty() || !tool_calls.is_empty(),
                         "AgentInvocationSettled" => awaits_settlement,
                         _ => false,
                     },
@@ -799,6 +838,61 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
                             } else {
                                 unresolved.insert(entry_index, (child, call));
                             }
+                        } else if let Some(call) = ToolCall::from_start(start).map_err(|error| {
+                            anyhow::anyhow!("oplog entry {entry_index}: {error}")
+                        })? {
+                            // Like any host call, its `Start` numbers the host calls that it
+                            // makes for its owner.
+                            anchors.insert(entry_index, owner);
+                            let operation = call.operation();
+                            let on_path = start.denial.is_none()
+                                && path
+                                    .tool_step(agent_id, invocation_id, &operation)
+                                    .is_some();
+                            if ended && !on_path {
+                                continue;
+                            }
+                            let tool = node(
+                                Some(match call.kind {
+                                    AgentCallKind::Schedule => CallTreeCall::Schedule,
+                                    _ => CallTreeCall::Trigger,
+                                }),
+                                *agent_id,
+                                Some(operation),
+                            );
+                            let shown = match owner {
+                                Anchor::Slot(parent) if !ended => push_child(
+                                    slots,
+                                    path.limit(self.max_nodes),
+                                    parent,
+                                    tool.clone(),
+                                    Target::Unresolved,
+                                ),
+                                _ => None,
+                            };
+                            match shown {
+                                // The host denied the call before it ran.
+                                Some(child) if start.denial.is_some() => {
+                                    slots[child].target = Target::Unaccepted;
+                                }
+                                _ if shown.is_some() || on_path => {
+                                    tool_calls.insert(
+                                        entry_index,
+                                        PendingToolCall {
+                                            slot: shown,
+                                            owner,
+                                            node: tool,
+                                            late: ended,
+                                        },
+                                    );
+                                }
+                                _ => {
+                                    omitted = true;
+                                    if path.unplaced().next().is_none() {
+                                        break 'read CallTreeNodeState::Partial;
+                                    }
+                                }
+                            }
                         } else if start.function_name == GolemEntityInvoke::FQFN {
                             let (call, operation) = entity_operation(&entry.attribution);
                             let mut tool = node(Some(call), *agent_id, operation);
@@ -830,7 +924,43 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
                         }
                     }
                     PublicOplogEntry::End(end) => {
-                        if let Some((child, call)) = unresolved.remove(&end.start_index.as_u64()) {
+                        if let Some(call) = tool_calls.remove(&end.start_index.as_u64()) {
+                            let accepted =
+                                ToolCall::accepted_invocation_id(end).map_err(|error| {
+                                    anyhow::anyhow!("oplog entry {entry_index}: {error}")
+                                })?;
+                            let step = accepted.as_ref().and_then(|accepted| {
+                                path.tool_step(
+                                    agent_id,
+                                    invocation_id,
+                                    call.node.operation.as_deref().unwrap_or_default(),
+                                )
+                                .filter(|step| path.steps[*step].0 == *accepted)
+                            });
+                            match (step, call.slot, accepted) {
+                                (Some(step), _, _) => place_tool_call(
+                                    slots,
+                                    &mut anchors,
+                                    &mut held,
+                                    path,
+                                    step,
+                                    call,
+                                ),
+                                (None, Some(child), Some(accepted)) => {
+                                    slots[child].node.invocation_id = Some(accepted.to_string());
+                                    slots[child].target = Target::Invocation(
+                                        accepted,
+                                        Some(AgentFingerprint(incarnation.fingerprint)),
+                                    );
+                                }
+                                (None, Some(child), None) => {
+                                    slots[child].target = Target::Unaccepted;
+                                }
+                                (None, None, _) => omitted |= !call.late,
+                            }
+                        } else if let Some((child, call)) =
+                            unresolved.remove(&end.start_index.as_u64())
+                        {
                             match call.accepted_invocation_id(end).map_err(|error| {
                                 anyhow::anyhow!("oplog entry {entry_index}: {error}")
                             })? {
@@ -885,6 +1015,23 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
                 }
             }
         };
+        // The caller can lose the `End` of the call to the tool invocation of the path. The walk
+        // then places it at the first call of its command whose `End` it did not read.
+        let first = tool_calls.iter().find_map(|(start, call)| {
+            path.tool_step(
+                agent_id,
+                invocation_id,
+                call.node.operation.as_deref().unwrap_or_default(),
+            )
+            .map(|step| (*start, step))
+        });
+        if let Some((start, step)) = first {
+            let call = tool_calls.remove(&start).expect("the walk found the call");
+            place_tool_call(slots, &mut anchors, &mut held, path, step, call);
+        }
+        omitted |= tool_calls
+            .values()
+            .any(|call| call.slot.is_none() && !call.late);
         if omitted || held.values().any(|(_, _, late)| !late) {
             slots[index].truncated = true;
             return Ok(Ok(CallTreeNodeState::Partial));
@@ -924,6 +1071,12 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
             fingerprint,
             parent,
             constructor: matches!(invocation, PublicAgentInvocation::AgentInitialization(_)),
+            tool: match &invocation {
+                PublicAgentInvocation::ExternalTool(params) => Some(
+                    InvocationOperation::tool_operation(&params.tool_name, &params.command_path),
+                ),
+                _ => None,
+            },
         }))
     }
 
@@ -1235,6 +1388,43 @@ fn show_held(
         .expect("a push without a limit adds the child");
     anchors.insert(tool, Anchor::Slot(child));
     child
+}
+
+/// A tool trigger or schedule whose `End` the walk did not read yet.
+struct PendingToolCall {
+    /// The node of the call, when the tree shows it.
+    slot: Option<usize>,
+    owner: Anchor,
+    node: CallTreeNode,
+    /// The call came after the end of the invocation.
+    late: bool,
+}
+
+/// Places the tool invocation of the step `step` of the path at the tool trigger or schedule
+/// `call`: at its node, or at a new node below its owner when the tree did not show it.
+fn place_tool_call(
+    slots: &mut Vec<Slot>,
+    anchors: &mut HashMap<u64, Anchor>,
+    held: &mut HashMap<u64, (Anchor, CallTreeNode, bool)>,
+    path: &mut Path,
+    step: usize,
+    call: PendingToolCall,
+) {
+    let child = call.slot.unwrap_or_else(|| {
+        let parent = match call.owner {
+            Anchor::Slot(parent) => parent,
+            Anchor::Held(tool) => show_held(slots, anchors, held, tool),
+        };
+        push_child(slots, usize::MAX, parent, call.node, Target::Unresolved)
+            .expect("a push without a limit adds the child")
+    });
+    let parent = slots[child].parent;
+    hold_path(slots, parent);
+    let (id, fingerprint, _, _) = &path.steps[step];
+    slots[child].node.invocation_id = Some(id.to_string());
+    slots[child].node.traced = path.traced.as_ref() == Some(id);
+    slots[child].target = Target::Invocation(id.clone(), Some(*fingerprint));
+    path.slots[step] = Some(child);
 }
 
 /// Marks the tool invocations at and above `parent` as holding a call on the path. A tool that
