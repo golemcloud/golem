@@ -17,19 +17,20 @@
 //!
 //! A full image is encoded against the memories right after the core initializer. The initializer
 //! replays the same recorded inputs on every start of the agent, so a restore finds the same
-//! bytes there. A link is encoded against the image before it, which the live memories are
-//! mapped onto, so that only pages written since are compared.
+//! bytes there. A link is encoded against the image before it. Both compare only the pages that
+//! the guest wrote since the instance was created, and a restore writes only the pages that the
+//! chain stores (see [`super::memory`]).
 
 use super::codec::Decline;
 use super::codec::{
-    HostState, ImageBase, ImageBinding, ImageMiss, MAX_CHAIN_LEN, MemoryDelta, RuntimeImage,
+    HostState, ImageBase, ImageBinding, ImageMiss, MAX_CHAIN_LEN, MemoryDelta, PAGE, RuntimeImage,
     apply_chain,
 };
 use super::memory::{MemoryBase, MemoryBases};
 use super::state::{self, StateImage};
+use golem_common::base_model::diff::Hash;
 use golem_common::model::oplog::OplogIndex;
 use std::collections::HashMap;
-use std::sync::Arc;
 use wasmtime::component::Instance;
 use wasmtime::snapshot::HandleInfo;
 use wasmtime::{Memory, StoreContextMut};
@@ -38,8 +39,7 @@ use wasmtime::{Memory, StoreContextMut};
 pub struct AgentImages {
     /// The memories right after the core initializer: the base of full images.
     initial: MemoryBases,
-    /// The last image written or restored, which the live memories are mapped onto: the base of
-    /// the next link.
+    /// The last image written or restored: the base of the next link.
     last: Option<LastImage>,
 }
 
@@ -54,7 +54,6 @@ struct LastImage {
 pub struct PendingImage {
     pub image: RuntimeImage,
     pub host_handles: Vec<HandleInfo>,
-    bases: MemoryBases,
     links: u32,
 }
 
@@ -64,20 +63,24 @@ pub struct BrokenRestore(pub String);
 
 impl AgentImages {
     /// Keeps the memories of `instance`, whose core initializer has just run, as the base of full
-    /// images.
+    /// images. `wasm_hash` names the component's code, whose data images the agents of the
+    /// component share.
     pub fn after_initializer<T: Send + 'static>(
         store: &mut StoreContextMut<'_, T>,
         instance: &Instance,
-    ) -> Result<AgentImages, String> {
-        let mut initial = Vec::new();
-        for (position, index, memory) in memories(store, instance) {
-            let base = MemoryBase::new(memory.data(&*store)).map_err(|error| error.to_string())?;
-            initial.push(((position, index), Arc::new(base)));
-        }
-        Ok(AgentImages {
+        wasm_hash: Hash,
+    ) -> AgentImages {
+        let initial = memories(store, instance)
+            .into_iter()
+            .map(|(position, index, memory)| {
+                let base = MemoryBase::initial((wasm_hash, position, index), memory.data(&*store));
+                ((position, index), base)
+            })
+            .collect();
+        AgentImages {
             initial: MemoryBases(initial),
             last: None,
-        })
+        }
     }
 
     /// Captures `instance`, which must be idle. The image is a link on top of the last image
@@ -97,33 +100,24 @@ impl AgentImages {
             .last
             .as_ref()
             .filter(|last| last.links < links_per_full);
+        let bases = link.map_or(&self.initial, |last| &last.bases);
         let mut memories = Vec::with_capacity(captured.memories.len());
-        let mut bases = Vec::with_capacity(captured.memories.len());
         for (position, index, memory) in &captured.memories {
             let current = memory.data(&*store);
-            let delta = match link.and_then(|last| last.bases.get(*position, *index)) {
-                Some(base) => MemoryDelta::encode(
-                    *position,
-                    *index,
-                    base.bytes(),
-                    current,
-                    base.candidates(current).as_deref(),
-                )
-                .map_err(|error| Decline(error.to_string()))?,
-                None => {
-                    let base = self.initial.get(*position, *index).ok_or_else(|| {
-                        Decline(format!(
-                            "memory {index} of core instance {position} has no initial base"
-                        ))
-                    })?;
-                    MemoryDelta::encode(*position, *index, base.bytes(), current, None)
-                        .map_err(|error| Decline(error.to_string()))?
-                }
-            };
+            let base = bases.get(*position, *index).ok_or_else(|| {
+                Decline(format!(
+                    "memory {index} of core instance {position} has no base"
+                ))
+            })?;
+            let delta = MemoryDelta::encode(
+                *position,
+                *index,
+                base,
+                current,
+                base.candidates(current).as_deref(),
+            )
+            .map_err(|error| Decline(error.to_string()))?;
             memories.push(delta);
-            let base = MemoryBase::new(current)
-                .map_err(|error| Decline(format!("cannot keep the image's memory: {error}")))?;
-            bases.push(((*position, *index), Arc::new(base)));
         }
         let (base, links) = match link {
             Some(last) => (ImageBase::Link { base: last.index }, last.links + 1),
@@ -143,35 +137,41 @@ impl AgentImages {
                 host_state: HostState::default(),
             },
             host_handles: captured.host_handles,
-            bases: MemoryBases(bases),
             links,
         })
     }
 
     /// Makes the image of `pending`, whose record is written at `index`, the base of the next
-    /// link, and maps the live memories onto it. The instance must not have run since the
-    /// capture.
+    /// link. The instance must not have run since the capture.
     pub fn adopt<T: Send + 'static>(
         &mut self,
         store: &mut StoreContextMut<'_, T>,
         instance: &Instance,
         pending: PendingImage,
         index: OplogIndex,
-    ) -> wasmtime::Result<()> {
-        // The last image is replaced before the mapping, so a failed mapping leaves no stale
-        // base whose candidate pages would be wrong.
-        self.last = None;
+    ) {
+        let mut bases = match pending.image.base {
+            ImageBase::Full => self.initial.clone(),
+            ImageBase::Link { base } => match self.last.take() {
+                Some(last) if last.index == base => last.bases,
+                _ => return,
+            },
+        };
         for (position, memory_index, memory) in memories(store, instance) {
-            if let Some(base) = pending.bases.get(position, memory_index) {
-                base.map(&mut *store, &memory)?;
+            let delta = pending
+                .image
+                .memories
+                .iter()
+                .find(|delta| (delta.instance, delta.index) == (position, memory_index));
+            if let (Some(delta), Some(base)) = (delta, bases.get_mut(position, memory_index)) {
+                base.update(memory.data(&*store), &delta.pages);
             }
         }
         self.last = Some(LastImage {
             index,
-            bases: pending.bases,
+            bases,
             links: pending.links,
         });
-        Ok(())
     }
 
     /// Restores `chain`, a full image and the links on top of it with the oplog index of each,
@@ -194,38 +194,38 @@ impl AgentImages {
             .ok_or_else(|| ImageMiss::Shape("the image chain is empty".to_string()))?;
         let restored = apply_chain(
             chain,
-            |position, index| {
-                self.initial
-                    .get(position, index)
-                    .map(|base| base.bytes().to_vec())
-            },
+            |position, index| self.initial.get(position, index),
             max_bytes,
         )?;
-        let mut bases = Vec::with_capacity(restored.len());
-        for ((position, index), bytes) in restored {
-            let base = MemoryBase::new(&bytes)
-                .map_err(|error| ImageMiss::Shape(format!("cannot keep the memory: {error}")))?;
-            bases.push(((position, index), Arc::new(base)));
-        }
-        let bases = MemoryBases(bases);
         let live = memories(store, instance);
-        if live.len() != bases.0.len() {
+        if live.len() != restored.len() {
             return Err(ImageMiss::Shape(format!(
                 "the image holds {} memories, the instance {}",
-                bases.0.len(),
+                restored.len(),
                 live.len()
             )));
         }
 
         self.last = None;
+        let mut bases = self.initial.clone();
         let result = async {
             for (position, index, memory) in &live {
-                let base = bases.get(*position, *index).ok_or_else(|| {
-                    format!("the image has no memory {index} of core instance {position}")
-                })?;
-                grow_to(store, memory, base.bytes().len()).await?;
-                base.map(&mut *store, memory)
-                    .map_err(|error| format!("{error:#}"))?;
+                let (_, written) = restored
+                    .iter()
+                    .find(|(key, _)| *key == (*position, *index))
+                    .ok_or_else(|| {
+                        format!("the image has no memory {index} of core instance {position}")
+                    })?;
+                grow_to(store, memory, written.byte_len).await?;
+                let data = memory.data_mut(&mut *store);
+                for (page, bytes) in &written.pages {
+                    let start = *page as usize * PAGE;
+                    data[start..start + PAGE].copy_from_slice(&bytes[..]);
+                }
+                let pages: Vec<u32> = written.pages.keys().copied().collect();
+                if let Some(base) = bases.get_mut(*position, *index) {
+                    base.update(memory.data(&*store), &pages);
+                }
             }
             state::restore(
                 store,

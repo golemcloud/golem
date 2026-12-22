@@ -80,23 +80,24 @@ pub(crate) fn recorded_binding<Ctx: WorkerCtx>(
 }
 
 /// Keeps the memories of `instance`, whose core initializer has just run, as the base of the
-/// full images of an agent whose snapshots are runtime images. An agent whose bases cannot be
-/// kept declines every capture of this start.
+/// full images of an agent whose snapshots are runtime images.
 pub(crate) fn keep_initial_bases<Ctx: WorkerCtx>(
     store: &mut (impl AsContextMut<Data = Ctx> + Send),
     instance: &Instance,
 ) {
-    let kept = if takes_runtime_images(store.as_context().data().durable_ctx()) {
-        match AgentImages::after_initializer(&mut store.as_context_mut(), instance) {
-            Ok(images) => Some(images),
-            Err(error) => {
-                tracing::warn!(%error, "Cannot keep the bases of runtime images; captures decline");
-                None
-            }
-        }
-    } else {
-        None
+    let wasm_hash = {
+        let context = store.as_context();
+        let ctx = context.data().durable_ctx();
+        takes_runtime_images(ctx)
+            .then(|| {
+                ctx.component_metadata()
+                    .map(|component| component.wasm_hash)
+            })
+            .flatten()
     };
+    let kept = wasm_hash.map(|wasm_hash| {
+        AgentImages::after_initializer(&mut store.as_context_mut(), instance, wasm_hash)
+    });
     store
         .as_context_mut()
         .data_mut()
