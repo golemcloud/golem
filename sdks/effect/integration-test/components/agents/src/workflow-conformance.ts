@@ -756,6 +756,19 @@ const InterruptUnsafeWorkflow = Workflow.make("ConfInterruptUnsafe", {
 
 GolemWorkflow.implement(InterruptUnsafeWorkflow, () => DurableDeferred.await(InterruptGate))
 
+const InterruptCompletingWorkflow = Workflow.make("ConfInterruptCompleting", {
+  payload: { id: Schema.String },
+  success: Schema.String,
+  idempotencyKey: ({ id }) => id,
+}).annotate(Workflow.SuspendOnFailure, true)
+
+GolemWorkflow.implement(InterruptCompletingWorkflow, ({ id }) =>
+  Effect.gen(function* () {
+    if ((yield* flagsOf(id).get("recovered")) === null) return yield* Effect.die("boom")
+    return "done"
+  }),
+)
+
 // ---------------------------------------------------------------------------
 // DurableQueue.test.ts workflows (tags with "/" also check the agent type names)
 // ---------------------------------------------------------------------------
@@ -1724,6 +1737,27 @@ const scenarios = {
         value: void 0,
       })
       yield* expectInterrupted(yield* pollUntil(InterruptUnsafeWorkflow, executionId, "Complete"))
+    }),
+
+  // Golem: `interrupt` lets a run that completes without suspending keep its result, and
+  // `interruptUnsafe` does not, as in Effect 4.2.1's in-memory engine.
+  "interrupt-completing-run": (id: string) =>
+    Effect.gen(function* () {
+      const engine = yield* WorkflowEngine.WorkflowEngine
+      const complete = (kind: "interrupt" | "interruptUnsafe") =>
+        Effect.gen(function* () {
+          const scope = `${id}-${kind}`
+          const executionId = yield* InterruptCompletingWorkflow.execute(
+            { id: scope },
+            { discard: true },
+          )
+          yield* pollUntil(InterruptCompletingWorkflow, executionId, "Suspended")
+          yield* flagsOf(scope).set("recovered", true)
+          yield* engine[kind](InterruptCompletingWorkflow, executionId)
+          return yield* pollUntil(InterruptCompletingWorkflow, executionId, "Complete")
+        })
+      yield* expectComplete(yield* complete("interrupt"), "done")
+      yield* expectInterrupted(yield* complete("interruptUnsafe"))
     }),
 }
 

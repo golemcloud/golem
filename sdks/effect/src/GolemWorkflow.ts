@@ -12,8 +12,9 @@
  *   interrupts and polls. Its methods never wait, so it answers while the runner waits.
  *
  * As in Effect's own engines, an interrupt takes effect when the run suspends: when it next waits
- * for a deferred or a clock, or at once when it already waits. An activity that runs when the
- * interrupt arrives finishes first.
+ * for a deferred or a clock or starts an activity, or at once when it already waits. An activity
+ * that runs when the interrupt arrives finishes first, and a run that completes without suspending
+ * keeps its result. `interruptUnsafe` also interrupts a run that learned of it and would complete.
  *
  * A Golem 1.6 agent runs one invocation at a time, so the two agents follow one call rule: the
  * runner may await the control agent, and the control agent never awaits the runner.
@@ -177,6 +178,8 @@ const makeSpecs = (tag: string) => ({
       }),
       begin: method({ input: {}, success: Schema.Boolean }),
       interrupt: method({ input: {}, success: Schema.Void }),
+      interruptUnsafe: method({ input: {}, success: Schema.Void }),
+      interruptedUnsafely: method({ input: {}, success: Schema.Boolean }),
       reportResult: method({
         input: { result: Schema.String },
         success: Schema.Void,
@@ -240,6 +243,8 @@ interface ControlState {
   /** Whether the execution was started. An interrupt before `execute` does nothing. */
   started: boolean
   interrupted: boolean
+  /** Whether an interrupt came from `interruptUnsafe`, which a run cannot escape by completing. */
+  interruptedUnsafely: boolean
   result: string | undefined
 }
 
@@ -314,7 +319,7 @@ const makeEngine = (
         run(Effect.flatMap(controlOf(workflow._tag, executionId), (c) => c.interrupt({}))),
 
       interruptUnsafe: (workflow, executionId) =>
-        run(Effect.flatMap(controlOf(workflow._tag, executionId), (c) => c.interrupt({}))),
+        run(Effect.flatMap(controlOf(workflow._tag, executionId), (c) => c.interruptUnsafe({}))),
 
       resume: (workflow, executionId) =>
         run(Effect.flatMap(runnerOf(workflow._tag, executionId), (r) => r.resume.trigger({}))),
@@ -555,13 +560,20 @@ const runOnce = <R>(
       const result = yield* execute(payload, runner.executionId).pipe(
         // As in Effect's engines, an interrupt takes effect when the body exits: body
         // finalizers see a suspension, and workflow finalizers and compensations see the
-        // interrupt that `Workflow.intoResult` records.
-        Effect.onExit(() => {
-          if (!runner.interruptRequested) return Effect.void
-          instance.interrupted = true
-          instance.suspended = false
-          return Effect.withFiber((fiber) => Effect.interruptible(Fiber.interrupt(fiber)))
-        }),
+        // interrupt that `Workflow.intoResult` records. A run that completes keeps its result,
+        // unless `interruptUnsafe` sent the interrupt.
+        Effect.onExit((exit) =>
+          Effect.gen(function* () {
+            if (!runner.interruptRequested) return
+            const suspends =
+              instance.suspended ||
+              (Exit.isFailure(exit) && Context.get(workflow.annotations, Workflow.SuspendOnFailure))
+            if (!suspends && !(yield* Effect.orDie(control.interruptedUnsafely({})))) return
+            instance.interrupted = true
+            instance.suspended = false
+            yield* Effect.withFiber((fiber) => Effect.interruptible(Fiber.interrupt(fiber)))
+          }),
+        ),
         Workflow.intoResult,
         // `intoResult` closed this run's scope with the execution's exit. The scopes of earlier
         // runs close with success, which skips their compensations.
@@ -707,6 +719,7 @@ export const implement = <
           waiters: new Map(),
           started: false,
           interrupted: false,
+          interruptedUnsafely: false,
           result: undefined,
         }
         return { owner, state }
@@ -723,6 +736,30 @@ export const implement = <
                 `GolemWorkflow: only the runner of execution ${state.executionId} may call ${operation}`,
               ),
         )
+      // As in Effect's engines, an interrupt of an execution that was never started, or that
+      // completed, does nothing. A suspended execution runs again, so that it can record the
+      // interrupt.
+      const interrupt = () =>
+        Effect.suspend(() => {
+          if (!state.started || state.interrupted) return Effect.void
+          const suspended =
+            state.result !== undefined && JSON.parse(state.result)._tag === "Suspended"
+          if (state.result !== undefined && !suspended) return Effect.void
+          state.interrupted = true
+          const waiters = Array.from(state.waiters.values(), (set) => Array.from(set)).flat()
+          state.waiters.clear()
+          return complete(waiters, InterruptSignal).pipe(
+            Effect.andThen(
+              suspended
+                ? Effect.scoped(
+                    Effect.flatMap(runnerOf(workflow._tag, state.executionId), (r) =>
+                      r.resume.trigger({}),
+                    ),
+                  ).pipe(Effect.orDie)
+                : Effect.void,
+            ),
+          )
+        })
       return {
         awaitDeferred: ({ name, promiseId }) =>
           fromRunner("awaitDeferred", () =>
@@ -752,30 +789,13 @@ export const implement = <
             state.started = true
             return state.interrupted
           }),
-        // As in Effect's engines, an interrupt of an execution that was never started, or that
-        // completed, does nothing. A suspended execution runs again, so that it can record the
-        // interrupt.
-        interrupt: () =>
+        interrupt,
+        interruptUnsafe: () =>
           Effect.suspend(() => {
-            if (!state.started || state.interrupted) return Effect.void
-            const suspended =
-              state.result !== undefined && JSON.parse(state.result)._tag === "Suspended"
-            if (state.result !== undefined && !suspended) return Effect.void
-            state.interrupted = true
-            const waiters = Array.from(state.waiters.values(), (set) => Array.from(set)).flat()
-            state.waiters.clear()
-            return complete(waiters, InterruptSignal).pipe(
-              Effect.andThen(
-                suspended
-                  ? Effect.scoped(
-                      Effect.flatMap(runnerOf(workflow._tag, state.executionId), (r) =>
-                        r.resume.trigger({}),
-                      ),
-                    ).pipe(Effect.orDie)
-                  : Effect.void,
-              ),
-            )
+            if (state.started) state.interruptedUnsafely = true
+            return interrupt()
           }),
+        interruptedUnsafely: () => Effect.sync(() => state.interruptedUnsafely),
         reportResult: ({ result }) =>
           fromRunner("reportResult", () =>
             Effect.sync(() => {

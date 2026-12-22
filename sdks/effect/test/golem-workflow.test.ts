@@ -17,19 +17,23 @@ const wire = (...fields: Array<SchemaValue>) => schemaValueToWit(v.record(fields
 
 /** Whether the mocked control agent took an interrupt of the execution. */
 let interrupted = false
+let interruptedUnsafely = false
 
 beforeEach(async () => {
   await __resetAgents()
   __resetRpc()
   interrupted = false
+  interruptedUnsafely = false
   __setRpcResponder(({ methodName }) => ({
     tag: "ok",
     val:
       methodName === "begin"
         ? schemaValueToWit(v.bool(interrupted))
-        : methodName === "reportResult"
-          ? schemaValueToWit(v.ok(v.record([])))
-          : undefined,
+        : methodName === "interruptedUnsafely"
+          ? schemaValueToWit(v.bool(interruptedUnsafely))
+          : methodName === "reportResult"
+            ? schemaValueToWit(v.ok(v.record([])))
+            : undefined,
   }))
 })
 
@@ -123,6 +127,40 @@ describe("GolemWorkflow runner", () => {
     await resume()
     expect((await run())._tag).toBe("Complete")
     expect(steps).toEqual(["reserve", "release"])
+  })
+
+  it.each([
+    ["safe", []],
+    ["unsafe", ["release"]],
+  ] as const)("a pending %s interrupt of a run that completes", async (kind, compensations) => {
+    const steps: Array<string> = []
+    // Agent specs are cached by workflow tag, so each case needs its own.
+    const tag = `Finishing${kind}`
+    const Finishing = Workflow.make(tag, {
+      payload: { id: Schema.String },
+      idempotencyKey: ({ id }) => id,
+    }).annotate(Workflow.SuspendOnFailure, true)
+    let recovered = false
+    GolemWorkflow.implement(Finishing, () =>
+      Effect.gen(function* () {
+        yield* Activity.make({ name: "reserve", execute: Effect.void }).pipe(
+          Finishing.withCompensation(() => Effect.sync(() => void steps.push("release"))),
+        )
+        if (!recovered) return yield* Effect.die("boom")
+      }),
+    )
+    await start(tag)
+    expect((await run())._tag).toBe("Suspended")
+
+    recovered = true
+    interrupted = true
+    interruptedUnsafely = kind === "unsafe"
+    await resume()
+    expect(await run()).toMatchObject({
+      _tag: "Complete",
+      exit: { _tag: kind === "safe" ? "Success" : "Failure" },
+    })
+    expect(steps).toEqual(compensations)
   })
 
   it("does not wake a parent that started it detached", async () => {
