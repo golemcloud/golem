@@ -136,6 +136,143 @@ pub(crate) struct CapturedStatusRetryRequest {
     pub(crate) idempotency_key: Option<String>,
 }
 
+pub(crate) struct OpenUploadRetryServer {
+    pub(crate) port: u16,
+    pub(crate) requests: Arc<Mutex<Vec<CapturedStatusRetryRequest>>>,
+    accepted: mpsc::UnboundedReceiver<anyhow::Result<usize>>,
+    _tasks: tokio::task::JoinSet<()>,
+}
+
+impl OpenUploadRetryServer {
+    pub(crate) async fn accepted(&mut self) -> anyhow::Result<usize> {
+        self.accepted
+            .recv()
+            .await
+            .expect("open-upload server stopped")
+    }
+}
+
+/// Responds after the first chunk, without waiting for request EOF. A missing status
+/// withholds the response so the test can stop an in-flight resend.
+pub(crate) async fn start_open_upload_retry_http_server(
+    statuses: Vec<Option<u16>>,
+) -> anyhow::Result<OpenUploadRetryServer> {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let (events, accepted) = mpsc::unbounded_channel();
+    let mut tasks = tokio::task::JoinSet::new();
+    tasks.spawn(
+        {
+            let requests = requests.clone();
+            let statuses = Arc::new(statuses);
+            async move {
+                let mut connections = tokio::task::JoinSet::new();
+                loop {
+                    let (mut stream, _) = match listener.accept().await {
+                        Ok(connection) => connection,
+                        Err(error) => {
+                            let _ = events.send(Err(error.into()));
+                            break;
+                        }
+                    };
+                    let events = events.clone();
+                    let requests = requests.clone();
+                    let statuses = statuses.clone();
+                    connections.spawn(
+                        async move {
+                            let result = async {
+                                let mut request = Vec::new();
+                                let mut buffer = [0; 1024];
+                                let (header_end, chunk_start, chunk_len) = loop {
+                                    if let Some(header_end) = request
+                                        .windows(4)
+                                        .position(|bytes| bytes == b"\r\n\r\n")
+                                        .map(|pos| pos + 4)
+                                        && let Some(size_end) = request[header_end..]
+                                            .windows(2)
+                                            .position(|bytes| bytes == b"\r\n")
+                                    {
+                                        let size = std::str::from_utf8(
+                                            &request[header_end..header_end + size_end],
+                                        )?;
+                                        let chunk_len = usize::from_str_radix(size, 16)?;
+                                        anyhow::ensure!(
+                                            chunk_len > 0,
+                                            "writer closed before the response"
+                                        );
+                                        let chunk_start = header_end + size_end + 2;
+                                        if request.len() >= chunk_start + chunk_len + 2 {
+                                            break (header_end, chunk_start, chunk_len);
+                                        }
+                                    }
+                                    let count = stream.read(&mut buffer).await?;
+                                    anyhow::ensure!(
+                                        count != 0,
+                                        "upload ended before its first chunk"
+                                    );
+                                    request.extend_from_slice(&buffer[..count]);
+                                };
+                                let headers = String::from_utf8_lossy(&request[..header_end]);
+                                anyhow::ensure!(
+                                    !request[chunk_start + chunk_len + 2..]
+                                        .windows(5)
+                                        .any(|bytes| bytes == b"0\r\n\r\n"),
+                                    "writer closed before the response"
+                                );
+                                let attempt = {
+                                    let mut requests = requests.lock().unwrap();
+                                    requests.push(CapturedStatusRetryRequest {
+                                        request_line: headers.lines().next().unwrap().to_string(),
+                                        content_length: parse_content_length(&headers).unwrap_or(0),
+                                        body: request[chunk_start..chunk_start + chunk_len]
+                                            .to_vec(),
+                                        idempotency_key: headers.lines().find_map(|line| {
+                                            let (name, value) = line.split_once(':')?;
+                                            name.eq_ignore_ascii_case("idempotency-key")
+                                                .then(|| value.trim().to_string())
+                                        }),
+                                    });
+                                    requests.len()
+                                };
+                                if let Some(status) =
+                                    statuses.get(attempt - 1).expect("unexpected extra attempt")
+                                {
+                                    let response = format!(
+                                        "HTTP/1.1 {status} Test\r\nContent-Length: 8\r\n\
+                                 Connection: close\r\n\r\nretry-ok"
+                                    );
+                                    stream.write_all(response.as_bytes()).await?;
+                                }
+                                events.send(Ok(attempt))?;
+                                // Do not turn an early response into a transport disconnect.
+                                while let Ok(count) = stream.read(&mut buffer).await {
+                                    if count == 0 {
+                                        break;
+                                    }
+                                }
+                                anyhow::Ok(())
+                            }
+                            .await;
+                            if let Err(error) = result {
+                                let _ = events.send(Err(error));
+                            }
+                        }
+                        .in_current_span(),
+                    );
+                }
+            }
+        }
+        .in_current_span(),
+    );
+    Ok(OpenUploadRetryServer {
+        port,
+        requests,
+        accepted,
+        _tasks: tasks,
+    })
+}
+
 pub(crate) struct WithheldRetryResponse {
     accepted: tokio::sync::oneshot::Receiver<()>,
     peer_closed: mpsc::UnboundedReceiver<()>,

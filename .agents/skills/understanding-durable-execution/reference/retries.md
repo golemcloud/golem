@@ -40,6 +40,8 @@ Transport retries, opt-in `status-code` retries, request-body reconstruction and
 resumption remain host responsibilities. Status retries require a predicate that explicitly
 references `status-code`; a catch-all policy does not retry HTTP responses.
 
+An early retryable response does not require request-body EOF. Revoke the rejected attempt, settle its accepted frame recordings, then replay the recorded prefix and continue the same live writer. Durable and ephemeral agents use this inline path under the existing retry budget and HTTP key. Recording settlement and backoff observe interruption; a durable interrupted send retains its incomplete `Start` for ordinary reconstruction.
+
 An incomplete eligible send repairs its own recorded `Start` with the same derived idempotency
 key. Body resumption preserves bytes already observed by the guest. A Range response must start
 at the delivered offset, or a full response must match the delivered prefix before any new bytes
