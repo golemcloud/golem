@@ -793,6 +793,13 @@ impl TypeScriptBridgeGenerator {
         if self.agent_type.mode == AgentMode::Durable {
             member_naming.reserve("agentId");
         }
+        let method_names: Vec<_> = self
+            .agent_type
+            .methods
+            .iter()
+            .map(|method| member_naming.fresh(self.to_js_ident(&method.name)))
+            .collect();
+        let actor_id_name = member_naming.fresh("actorId");
         writer.write_doc(&self.agent_type.description);
         writer.begin_export_class(class_name);
         writer.declare_field("resolved", "base.RemoteAgentHandle", None);
@@ -822,9 +829,19 @@ impl TypeScriptBridgeGenerator {
             let mut getter = writer.begin_method("agentId");
             getter.result("ReturnType<base.RemoteAgentHandle['agentId']>");
             getter.write_line("return this.resolved.agentId();");
+            drop(getter);
+            writer.write_doc("Returns the ID of the actor; the same as `agentId`.");
+            let mut getter = writer.begin_method(&actor_id_name);
+            getter.result("ReturnType<base.RemoteAgentHandle['agentId']>");
+            getter.write_line("return this.agentId();");
         }
-        for (method, plan) in self.agent_type.methods.iter().zip(&self.plan.methods) {
-            let member_name = member_naming.fresh(self.to_js_ident(&method.name));
+        for ((method, plan), member_name) in self
+            .agent_type
+            .methods
+            .iter()
+            .zip(&self.plan.methods)
+            .zip(method_names)
+        {
             self.generate_guest_remote_method(writer, method, plan, &member_name)?;
         }
         writer.end_export_class();
@@ -1813,6 +1830,13 @@ impl TypeScriptBridgeGenerator {
         for (method_def, plan) in self.agent_type.methods.iter().zip(&self.plan.methods) {
             let name = names.fresh(self.to_js_ident(&method_def.name));
             self.generate_ts_remote_method(writer, method_def, plan, &name)?;
+        }
+        if self.agent_type.mode == AgentMode::Durable {
+            let actor_id_name = names.fresh("actorId");
+            writer.write_doc("Returns the ID of the actor; the same as `agentId`.");
+            let mut getter = writer.begin_async_method(&actor_id_name);
+            getter.result("base.AgentId");
+            getter.write_line("return this.agentId();");
         }
         Ok(())
     }

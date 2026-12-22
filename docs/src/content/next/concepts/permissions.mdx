@@ -3,26 +3,26 @@ import { ThemedImage } from "@/components/themed-image"
 
 # Permissions
 
-Golem decides what each agent may do with **permission cards**. A card lists operations the agent is allowed to perform, such as connecting to a host, reading a directory, revealing a secret, or calling a tool. Golem checks the agent's cards before every such operation, so an agent can do exactly what its cards allow, regardless of what its code, its prompt, or a model's output asks for.
+Golem decides what each actor may do with **permission cards**. A card lists operations the actor is allowed to perform, such as connecting to a host, reading a directory, revealing a secret, or calling a function. Golem checks the actor's cards before every such operation, so an actor can do exactly what its cards allow, regardless of what its code, its prompt, or a model's output asks for.
 
 This matters for AI agents because they act on text from users, documents, and web pages, and that text can steer a model. An instruction in a prompt such as "never delete files outside the workspace" is not a security boundary. A card that does not grant delete permission outside the workspace is.
 
 ## How a permission check works
 
-Cards are capabilities: unforgeable values that only the Golem runtime can create. The set of cards an agent holds is its **wallet**. When agent code makes an HTTP request, opens a file, reads a secret, or calls another agent or a tool, the Golem host checks the request against the wallet first.
+Cards are capabilities: unforgeable values that only the Golem runtime can create. The set of cards an actor holds is its **wallet**. When actor code makes an HTTP request, opens a file, reads a secret, or calls another actor or a function, the Golem host checks the request against the wallet first.
 
 <ThemedImage
   lightSrc="/images/getting-started/card-check-light.webp"
   darkSrc="/images/getting-started/card-check-dark.webp"
-  alt="Agent code calls fetch on an external host. The host checks the agent's wallet for a network connect grant covering that host and port. If no card covers it, the request is denied before it leaves the agent and the denial is recorded in the oplog. If a card covers it, the request is sent and the response is recorded."
+  alt="Actor code calls fetch on an external host. The host checks the actor's wallet for a network connect grant covering that host and port. If no card covers it, the request is denied before it leaves the actor and the denial is recorded in the oplog. If a card covers it, the request is sent and the response is recorded."
   caption="Golem checks the wallet before the operation happens."
   width={1536}
   height={1024}
 />
 
-If no card allows the operation, Golem denies it before it happens and records the denial in the agent's oplog. Each method invocation records which cards it used, so when Golem recovers an agent after a failure, it makes the same permission decisions as the original run. An agent with no cards can compute and return results, but cannot touch files, the network, secrets, other agents, or tools.
+If no card allows the operation, Golem denies it before it happens and records the denial in the actor's oplog. Each method invocation records which cards it used, so when Golem recovers an actor after a failure, it makes the same permission decisions as the original run. An actor with no cards can compute and return results, but cannot touch files, the network, secrets, other actors, or functions.
 
-Tools act with the calling agent's cards, so a card that limits file deletion also limits a `bash` script that the agent runs through the `bash` tool.
+Functions act with the calling actor's cards, so a card that limits file deletion also limits a `bash` script that the actor runs through the `bash` function.
 
 ## Grants
 
@@ -37,27 +37,27 @@ A grant has four parts: `resource-type(owner) @ recipient : operation : target`.
 
 | Part | In the first grant | Meaning |
 |---|---|---|
-| Resource type and owner | `filesystem(?agent)` | The filesystem that belongs to the agent |
-| Recipient | `@ ?agent` | Who may use the grant: the agent holding the card |
+| Resource type and owner | `filesystem(?agent)` | The filesystem that belongs to the actor |
+| Recipient | `@ ?agent` | Who may use the grant: the actor holding the card |
 | Operation | `read` | What may be done |
 | Target | `/data/**` | Where: anything under `/data` (`*` matches one path segment, `**` any depth). A file name in a path is in the escaped form of a file listing, so `/logs/a\nb.log` names the file `a`, a newline, `b.log` |
 
-The second grant lets the agent open connections to `api.openai.com` on port 443. `?agent` stands for whichever agent holds the card, so the same grant works for every agent of a type. Similar placeholders exist for the agent's component (`?component`) and environment (`?env`).
+The second grant lets the actor open connections to `api.openai.com` on port 443. `?agent` stands for whichever actor holds the card, so the same grant works for every actor of a type. Similar placeholders exist for the actor's component (`?component`) and environment (`?env`).
 
-A card has two sets of grants. Its **lower bound** lists what the card allows; an operation is allowed if any card in the wallet allows it. Its **upper bound** is a limit on the whole wallet, including cards the agent receives later. Each set can contain negative grants that exclude operations. An upper bound that excludes billing secrets, for example, keeps those secrets out of reach even if another card would allow them.
+A card has two sets of grants. Its **lower bound** lists what the card allows; an operation is allowed if any card in the wallet allows it. Its **upper bound** is a limit on the whole wallet, including cards the actor receives later. Each set can contain negative grants that exclude operations. An upper bound that excludes billing secrets, for example, keeps those secrets out of reach even if another card would allow them.
 
 ## Default and explicit permissions
 
-If an agent type does not declare its permissions, Golem gives it a **broad default card** so that a first deployment works without configuration. The default card allows the agent's own files, outgoing network connections, the environment's secrets and storage, and calls to any agent and tool in the environment.
+If an actor type does not declare its permissions, Golem gives it a **broad default card** so that a first deployment works without configuration. The default card allows the actor's own files, outgoing network connections, the environment's secrets and storage, and calls to any actor and function in the environment.
 
-The default card's network grant uses the wildcard `*`. When an operator enables sockets with [`outbound_sockets.enabled`](/next/deploy/server#configuration), a wildcard grant lets a socket connect or send datagrams only to public IP addresses that do not belong to the Golem host. A loopback, private or other non-public address, or a public address of the Golem host, needs a grant that names the address, for example `network() @ ?agent : connect : 127.0.0.1:3993`. A grant that names a hostname, such as `localhost:3993`, covers the addresses that the agent's own lookups of that hostname returned. Link-local and cloud metadata addresses, and the Golem executor's own ports on the Golem host, stay blocked whatever the grants say. This restriction does not apply to outgoing HTTP requests or to DNS lookups.
+The default card's network grant uses the wildcard `*`. When an operator enables sockets with [`outbound_sockets.enabled`](/next/deploy/server#configuration), a wildcard grant lets a socket connect or send datagrams only to public IP addresses that do not belong to the Golem host. A loopback, private or other non-public address, or a public address of the Golem host, needs a grant that names the address, for example `network() @ ?agent : connect : 127.0.0.1:3993`. A grant that names a hostname, such as `localhost:3993`, covers the addresses that the actor's own lookups of that hostname returned. Link-local and cloud metadata addresses, and the Golem executor's own ports on the Golem host, stay blocked whatever the grants say. This restriction does not apply to outgoing HTTP requests or to DNS lookups.
 
 <Callout type="warning">
-  The default card is meant for getting started. Before you run agents that act on untrusted
+  The default card is meant for getting started. Before you run actors that act on untrusted
   input, declare explicit permissions.
 </Callout>
 
-To declare explicit permissions, give the agent type an `initialCard` in `golem.yaml`. It replaces the default card, so list everything the agent needs. You can also set the card on a component, a component template or a preset: every agent of the component that sets no card of its own then gets it. The most specific layer that sets a card wins, and its card replaces the inherited card completely; cards are never merged.
+To declare explicit permissions, give the actor type an `initialCard` in `golem.yaml`. It replaces the default card, so list everything the actor needs. You can also set the card on a component, a component template or a preset: every actor of the component that sets no card of its own then gets it. The most specific layer that sets a card wins, and its card replaces the inherited card completely; cards are never merged.
 
 ```yaml
 # golem.yaml (excerpt)
@@ -77,11 +77,11 @@ agents:
           - "secret(?env) @ ?agent : reveal : billing.*"
 ```
 
-This agent may read its own `GOLEM_AGENT_ID` and `GOLEM_AGENT_TYPE`, run `bash`, read anything under `/workspace`, delete files directly inside `/workspace`, and connect to one host. It can never reveal secrets whose names start with `billing.`.
+This actor may read its own `GOLEM_AGENT_ID` and `GOLEM_AGENT_TYPE`, run `bash`, read anything under `/workspace`, delete files directly inside `/workspace`, and connect to one host. It can never reveal secrets whose names start with `billing.`.
 
-An explicit card must allow the agent to read `GOLEM_AGENT_ID` and `GOLEM_AGENT_TYPE`. Golem shows an environment variable to an agent only when the agent's cards allow the agent to read it, and this rule also applies to the variables that Golem sets. The Rust, TypeScript, Go, MoonBit and Effect SDKs read the agent's ID from `GOLEM_AGENT_ID` and the name of its agent type from `GOLEM_AGENT_TYPE`, so give the card the grants `env(?agent) @ ?agent : read : GOLEM_AGENT_ID` and `env(?agent) @ ?agent : read : GOLEM_AGENT_TYPE`. Without the first grant, a Rust or TypeScript agent fails at its first call, a MoonBit agent fails when it loads a snapshot, and `ctx.AgentID()` and `ic.AgentID()` in the Go SDK return the zero `AgentID`. Without the second grant, a Rust, TypeScript, Go, MoonBit or Effect agent fails when it loads a snapshot, and a Rust or TypeScript agent also fails when it binds a client to itself. `golem deploy` prints a warning for each agent type whose card, set on the agent type or inherited from its component, does not have both grants. Scala agents read their ID through self metadata when they load a snapshot, and Effect agents do so when they restore a snapshot with an explicit snapshot strategy; an explicit card for them also needs `agent(?agent) @ ?agent : view : *`. Code that reads other variables needs a grant for each of them, for example `env(?agent) @ ?agent : read : GOLEM_AGENT_KEY` to read the key of a keyed agent.
+An explicit card must allow the actor to read `GOLEM_AGENT_ID` and `GOLEM_AGENT_TYPE`. Golem shows an environment variable to an actor only when the actor's cards allow the actor to read it, and this rule also applies to the variables that Golem sets. The Rust, TypeScript, Go, MoonBit and Effect SDKs read the actor's ID from `GOLEM_AGENT_ID` and the name of its actor type from `GOLEM_AGENT_TYPE`, so give the card the grants `env(?agent) @ ?agent : read : GOLEM_AGENT_ID` and `env(?agent) @ ?agent : read : GOLEM_AGENT_TYPE`. Without the first grant, a Rust or TypeScript actor fails at its first call, a MoonBit actor fails when it loads a snapshot, and `ctx.AgentID()` and `ic.AgentID()` in the Go SDK return the zero `AgentID`. Without the second grant, a Rust, TypeScript, Go, MoonBit or Effect actor fails when it loads a snapshot, and a Rust or TypeScript actor also fails when it binds a client to itself. `golem deploy` prints a warning for each actor type whose card, set on the actor type or inherited from its component, does not have both grants. Scala actors read their ID through self metadata when they load a snapshot, and Effect actors do so when they restore a snapshot with an explicit snapshot strategy; an explicit card for them also needs `agent(?agent) @ ?agent : view : *`. Code that reads other variables needs a grant for each of them, for example `env(?agent) @ ?agent : read : GOLEM_AGENT_KEY` to read the key of a keyed actor.
 
-A changed card applies to the agents that are created after the deploy. An agent that exists already keeps the card of the component revision it runs on, also after it failed because of a missing grant, until it is updated to a newer revision.
+A changed card applies to the actors that are created after the deploy. An actor that exists already keeps the card of the component revision it runs on, also after it failed because of a missing grant, until it is updated to a newer revision.
 
 ### Database permissions
 
@@ -131,14 +131,14 @@ transaction requirements, and migration guidance.
 
 ## Delegating, expiring, and revoking
 
-Every card comes from an earlier one. An account starts with a **root card**. An account owner can give another account part of its authority with a **permission share**, and each environment has **default cards** for managing it. When you deploy, Golem creates an **initial card** for each agent type, which can never exceed the authority of the person deploying.
+Every card comes from an earlier one. An account starts with a **root card**. An account owner can give another account part of its authority with a **permission share**, and each environment has **default cards** for managing it. When you deploy, Golem creates an **initial card** for each actor type, which can never exceed the authority of the person deploying.
 
-At runtime, an agent can derive a narrower card from one it holds and pass it to another agent or a tool, for example read access to one folder for 30 days (written `P30D`). A derived card can only narrow its parent; it can never add permissions. Cards can expire, and revoking a card also revokes every card derived from it. See the [cards reference](/next/develop/cards) for the guest API that every SDK provides.
+At runtime, an actor can derive a narrower card from one it holds and pass it to another actor or a function, for example read access to one folder for 30 days (written `P30D`). A derived card can only narrow its parent; it can never add permissions. Cards can expire, and revoking a card also revokes every card derived from it. See the [cards reference](/next/develop/cards) for the guest API that every SDK provides.
 
 <ThemedImage
   lightSrc="/images/getting-started/card-derivation-light.webp"
   darkSrc="/images/getting-started/card-derivation-dark.webp"
-  alt="An account root card leads to permission shares, environment default cards, and initial cards created at deploy for each agent type. Initial cards must fall within the deployer's authority. An agent derives a narrower card at runtime, and that card can be derived again, narrower still. Revoking a card also revokes every card derived from it."
+  alt="An account root card leads to permission shares, environment default cards, and initial cards created at deploy for each actor type. Initial cards must fall within the deployer's authority. An actor derives a narrower card at runtime, and that card can be derived again, narrower still. Revoking a card also revokes every card derived from it."
   caption="Each derived card is narrower than its parent. Revoking a card revokes everything derived from it."
   width={1536}
   height={1024}
@@ -146,17 +146,17 @@ At runtime, an agent can derive a narrower card from one it holds and pass it to
 
 ## Secrets
 
-Secrets are passed to agents as opaque handles. An agent can pass a handle to a tool or a Golem integration without seeing the value. To use a secret's value directly, for example to put an API key in an HTTP header, the agent must **reveal** it, which requires a `reveal` permission and is recorded; the revealed value is then ordinary data and appears in the recorded request. A tool binding can prevent a tool from revealing any secret, which keeps API keys away from code generated by a model.
+Secrets are passed to actors as opaque handles. An actor can pass a handle to a function or a Golem integration without seeing the value. To use a secret's value directly, for example to put an API key in an HTTP header, the actor must **reveal** it, which requires a `reveal` permission and is recorded; the revealed value is then ordinary data and appears in the recorded request. A function binding can prevent a function from revealing any secret, which keeps API keys away from code generated by a model.
 
 ## What permissions do not cover
 
-Permissions decide what an agent may do, not which users may call it. Checking that the signed-in user may access a particular agent is application logic, described in [Artifacts](/next/concepts/artifacts#login).
+Permissions decide what an actor may do, not which users may call it. Checking that the signed-in user may access a particular actor is application logic, described in [Artifacts](/next/concepts/artifacts#login).
 
-Permissions limit how much damage an agent can do; they do not judge whether an agent's intentions are good. An agent can still misuse permissions it legitimately holds. For irreversible operations, such as payments or deletions, add an approval step in [tool middleware](/next/concepts/tools#middleware), which the agent cannot bypass.
+Permissions limit how much damage an actor can do; they do not judge whether an actor's intentions are good. An actor can still misuse permissions it legitimately holds. For irreversible operations, such as payments or deletions, add an approval step in [function middleware](/next/concepts/tools#middleware), which the actor cannot bypass.
 
 ## Next
 
-[Agent communication](/next/concepts/communication): how agents call each other and wait for people and external events.
+[Actor communication](/next/concepts/communication): how actors call each other and wait for people and external events.
 
 Related guides:
 

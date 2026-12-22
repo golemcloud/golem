@@ -2,8 +2,8 @@ import { Tabs } from "@/components/tabs"
 
 # WebSocket Client
 
-Golem agents use **WASI HTTP** for outgoing HTTP requests, but WASI HTTP does not support WebSocket upgrades.
-Golem 1.5 introduces a dedicated WebSocket client API (`golem:websocket@1.5.0`) that complements WASI HTTP and allows agents to open WebSocket connections, send and receive messages, and handle connection lifecycle events.
+Golem actors use **WASI HTTP** for outgoing HTTP requests, but WASI HTTP does not support WebSocket upgrades.
+Golem 1.5 introduces a dedicated WebSocket client API (`golem:websocket@1.5.0`) that complements WASI HTTP and allows actors to open WebSocket connections, send and receive messages, and handle connection lifecycle events.
 
 <Tabs items={["TypeScript", "Effect TypeScript", "Rust", "Scala", "MoonBit", "Go"]} storageKey="nextra-tabs-language-sdk">
 <Tabs.Tab>
@@ -81,7 +81,7 @@ Golem 1.5 introduces a dedicated WebSocket client API (`golem:websocket@1.5.0`) 
     )
     ```
 
-    This Effect runs inside an Effect Golem agent, whose runtime supplies the WebSocket host service. `Websocket.layer(...)` provides the same socket as an Effect `Layer` when layer composition is more convenient.
+    This Effect runs inside an Effect Golem actor, whose runtime supplies the WebSocket host service. `Websocket.layer(...)` provides the same socket as an Effect `Layer` when layer composition is more convenient.
 </Tabs.Tab>
 
 <Tabs.Tab>

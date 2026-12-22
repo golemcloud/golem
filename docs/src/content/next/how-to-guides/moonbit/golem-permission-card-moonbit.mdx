@@ -1,8 +1,8 @@
 # Permission cards in MoonBit
 
-A permission card is unforgeable delegated authority. The host owns every card; an agent holds
+A permission card is unforgeable delegated authority. The host owns every card; an actor holds
 cards as opaque handles and asks the host to derive narrower cards, inspect them, revoke them, or
-install them on another agent. The MoonBit SDK exposes this through the `@permissions` package.
+install them on another actor. The MoonBit SDK exposes this through the `@permissions` package.
 
 Import it in the component's `moon.pkg` (the `agents` code generator already adds it):
 
@@ -14,16 +14,16 @@ import {
 
 ## Cards and plain data
 
-- `@permissions.PermissionCard` — a concrete persistent card held by this agent: every grant
+- `@permissions.PermissionCard` — a concrete persistent card held by this actor: every grant
   names concrete owners and resources. It has no public constructor and no JSON codec. You get
-  cards from the host (`@permissions.wallet()` or a derivation) and from agent or tool values that
+  cards from the host (`@permissions.wallet()` or a derivation) and from actor or function values that
   carry a card.
 - `@permissions.PolymorphicPermissionCard` — a template persistent card. Its grants may contain
   slot variables (`?agent`, `?env`, ...), which the host resolves for each holder. It has the same
   operations and rules as `PermissionCard`; its `derive_child` returns a `PersistentCard`.
 - `@permissions.ScopeCard` — an invocation-local scope card from `derive_scope`, or lent to the
   current invocation by its caller. Only scope cards attach to RPC calls, and a scope card cannot
-  be revoked, installed, used as the parent of a persistent card, or passed as an agent or tool
+  be revoked, installed, used as the parent of a persistent card, or passed as an actor or function
   value.
 - `@permissions.WalletCard` — one entry of `wallet()`: `Concrete(PermissionCard)`,
   `Template(PolymorphicPermissionCard)` or `Scope(ScopeCard)`. The host labels each card.
@@ -37,7 +37,7 @@ import {
 The three card types are distinct. No operation turns one into another, a schema value of a held
 card decodes only into the card's own type, and user code cannot build a `WalletCard`. A card that
 moves into a wire tree is no longer held, so the type that decodes the tree decides its kind, as for
-a card that an agent receives. The host keeps the real kind of every card.
+a card that an actor receives. The host keeps the real kind of every card.
 
 ## Operations
 
@@ -65,13 +65,13 @@ proof only. Explicit derivation inherits the parent's exact denials and adds req
 wallet derivation takes complete bounds. Slot-bearing denials cannot prove universal attenuation,
 so the host may conservatively refuse a request; concrete inherited denials remain.
 Scope cards stay concrete: requested slots raise `InvalidPattern` with an explicit message.
-For a slot-bearing tool owner, the host does not resolve aliases against caller metadata and
+For a slot-bearing function owner, the host does not resolve aliases against caller metadata and
 rejects metadata-dependent short flags. Use primary names.
 
-A template card can be a parent: the host resolves its slot variables for this agent before it
+A template card can be a parent: the host resolves its slot variables for this actor before it
 checks the request. The host accepts a template parent of
-`derive_child`, and any persistent parent of `derive_scope`, only when the card is in this agent's
-wallet; a card that you derived, or received as an agent or tool value, fails there with
+`derive_child`, and any persistent parent of `derive_scope`, only when the card is in this actor's
+wallet; a card that you derived, or received as an actor or function value, fails there with
 `NotPermitted`.
 
 Expected failures raise `@permissions.PermissionError` (one case per WIT `permission-error` case,
@@ -114,7 +114,7 @@ pub fn MyAgent::delegate(self : Self, target : @types.AgentId) -> Result[UInt, S
 
 - `revoke` and `install` mark the card as moved **before** they call the host, because the host
   drops the handle even when the call fails. `card.is_moved()` reports this.
-- Passing a card as an agent or tool argument or return value also moves it. When the value fails
+- Passing a card as an actor or function argument or return value also moves it. When the value fails
   to encode, the host never takes the card and you keep it.
 - Using a moved card aborts the invocation.
 - `wallet()` returns new owned handles. Release the ones you do not keep with `entry.drop()`,
@@ -184,15 +184,15 @@ Only awaited calls accept a scope card, and only a `ScopeCard`: a `PermissionCar
 type-check as a scope card. A dropped scope card aborts the call before the input is encoded. `trigger_*` and `schedule_*`
 methods never attach one. The same `scope_card?` option and `set_default_scope_card` exist on
 `@rpc.AgentClient` and on the reflection clients (`ReflectedAgentClient`, `DynamicAgentClient`,
-`FullAgentClient`, `MethodOnlyAgentClient`). Tool clients do not take scope cards.
+`FullAgentClient`, `MethodOnlyAgentClient`). Function clients do not take scope cards.
 
-## Cards in agent and tool signatures
+## Cards in actor and function signatures
 
 `PermissionCard` and `PolymorphicPermissionCard` implement the schema traits, so they can be a
 method parameter, a return value, or a field of a `#derive.golem_schema` type. A `PermissionCard`
 declares `permission-card { polymorphic: false }` and a `PolymorphicPermissionCard` declares
 `permission-card { polymorphic: true }`. A received card becomes the type that the parameter or
-return value declares, and the host refuses an agent call input or output whose card does not match
+return value declares, and the host refuses an actor call input or output whose card does not match
 the declared kind. Generated clients
 map `polymorphic: true` to `PolymorphicPermissionCard`.
 
@@ -206,5 +206,5 @@ decode it with `@schema.from_wire` or `schema_value_from_wit`. Decoding rejects 
 card already holds, so it cannot alias a held card, and a schema value of a held card decodes only
 into that card's own type. An index that no
 card holds decodes into a card. This gains no authority: the host traps on an unknown handle, and
-a known one carries only authority that the agent already has. Do not use the raw bindings for
+a known one carries only authority that the actor already has. Do not use the raw bindings for
 cards.

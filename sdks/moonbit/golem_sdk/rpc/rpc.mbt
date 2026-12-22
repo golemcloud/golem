@@ -36,6 +36,7 @@ pub(all) struct InvocationResult[T] {
 /// Converts a typed configuration override carrier into the leaf values sent
 /// when creating an agent. The agent code generator implements this trait for
 /// generated `*Override` types.
+#alias(ActorConfigOverrides)
 pub(open) trait AgentConfigOverrides {
   fn typed_values(Self) -> Array[@common.TypedAgentConfigValue] raise @types.AgentError
 }
@@ -136,6 +137,7 @@ pub async fn AgentClient::create(
 /// The ID of the agent this client connects to. On a client of `upsert`, the
 /// host creates the agent when it is missing, without invoking a method. A
 /// client of an ephemeral agent type has no agent ID and raises an error.
+#alias(actor_id)
 pub async fn AgentClient::agent_id(self : AgentClient) -> @schema.AgentId {
   match self.rpc.agent_id() {
     Ok(id) => @schema.AgentId::from_wit(id)

@@ -1,4 +1,4 @@
-# Define a Golem tool in Scala
+# Define a Golem function in Scala
 
 Annotate the definition trait and implementation class. The build plugin generates registration,
 metadata, and typed client sources:
@@ -24,7 +24,7 @@ or registration sources.
 
 ## Prompt hints and environment defaults
 
-Import `golem.runtime.annotations.prompt` and put `@prompt("Use this command to report status.")` on the tool method. The hint belongs only to that command body; it does not inherit from a parent or apply to siblings. Bodyless subtree declarations cannot carry a hint. Omission differs from `@prompt("")`. This is discovery metadata, not MCP prompt serving.
+Import `golem.runtime.annotations.prompt` and put `@prompt("Use this command to report status.")` on the function method. The hint belongs only to that command body; it does not inherit from a parent or apply to siblings. Bodyless subtree declarations cannot carry a hint. Omission differs from `@prompt("")`. This is discovery metadata, not MCP prompt serving.
 
 Use method annotations `@arg("cwd", scope = "option", env = "PWD", default = "/")` and `@arg("verbose", kind = "flag", env = "VERBOSE")`, importing `golem.runtime.annotations.arg`. These annotations declare environment fallback metadata. For command-line parsing with a supplied call environment, an explicit argument wins over the named variable, which wins over the declared default. The metadata does not read host environment variables or make Bash forward exported variables; Bash integration is not yet implemented. Typed clients and MCP do not supply a shell environment.
 
@@ -44,6 +44,6 @@ This declares `GET /reports/status/{id}`. Use `@endpoint(prefix = "/admin")` on 
 
 Endpoint options include `routeId`, `mode` and `responseHeaders = Array(("X-Result", "ready"))`. Query templates such as `?format={format}` bind declared inputs; `@header("X-Token")` binds a parameter from a header. Use `@durableStreamSlot(source = "input", slot = "stdin", name = "upload", contentType = "text/plain")` or `source = "output"` with `stdout`/`stderr`, and `@durableStreams(maxConcurrentReadersPerStream = 7, maxAppendRequestsPerSecondPerStream = 11)` for shared stream options.
 
-Path captures require scalar inputs; query/header sources reject body-only complex values. GET, HEAD and DELETE implicitly bind remaining eligible inputs from query parameters. Mount/prefix captures must name globals in scope. Plain stdin routes cannot leave required inputs in the JSON body. Tool HTTP declarations reject agent auth/CORS/system variables and platform-managed response headers. Agents reject the tool-only `prefix`, `routeId` and `responseHeaders` options.
+Path captures require scalar inputs; query/header sources reject body-only complex values. GET, HEAD and DELETE implicitly bind remaining eligible inputs from query parameters. Mount/prefix captures must name globals in scope. Plain stdin routes cannot leave required inputs in the JSON body. Function HTTP declarations reject actor auth/CORS/system variables and platform-managed response headers. Actors reject the function-only `prefix`, `routeId` and `responseHeaders` options.
 
 Omitted mode resolves to `durableStreams` for a non-idempotent command with any declared standard stream, otherwise `plain`. Only the command's own idempotent annotation controls this default; explicit mode wins. Default route IDs are dot-separated canonical command paths. These declarations do not change invocation compatibility or implement serving.

@@ -1,11 +1,11 @@
 ---
 name: golem-custom-snapshot-effect
-description: "Enabling schema-driven snapshots and snapshot-based recovery for Effect Golem agents. Use when adding manual update support, evolving persisted state schemas, or reducing recovery time for long-running durable agents whose oplogs grow through recurring work or frequent state changes."
+description: "Enabling schema-driven snapshots and snapshot-based recovery for Effect Golem actors (agents). Use when adding manual update support, evolving persisted state schemas, or reducing recovery time for long-running durable actors whose oplogs grow through recurring work or frequent state changes."
 ---
 
 # Snapshot-Based Recovery in Effect
 
-Effect Golem agents use `Snapshot.define(...)` to persist schema-validated state for manual
+Effect Golem actors use `Snapshot.define(...)` to persist schema-validated state for manual
 (snapshot-based) component updates and faster durable recovery. Prefer this schema-driven path over
 custom byte or JSON serialization.
 
@@ -15,16 +15,16 @@ Snapshots solve two related problems:
 
 1. **Manual component updates** — carry durable state across revisions whose API changes are not
    compatible with automatic oplog replay.
-2. **Faster recovery and reduced replay work** — restore a long-running agent from a recent
+2. **Faster recovery and reduced replay work** — restore a long-running actor from a recent
    snapshot, then replay only newer oplog entries.
 
-Durable agents always write the oplog. Snapshots reduce recovery replay work; they do not reduce
+Durable actors always write the oplog. Snapshots reduce recovery replay work; they do not reduce
 oplog writes or stored oplog volume. Do not make persistence calls non-durable to avoid oplog growth.
 
 ## Add Schema-Driven Snapshot State
 
 Declare the complete persisted state with Effect Schema, place the snapshot definition on the
-agent, and select `Snapshot.ref<Saved>()` for matching `Ref` state inside `.implement({ ... })`:
+actor, and select `Snapshot.ref<Saved>()` for matching `Ref` state inside `.implement({ ... })`:
 
 ```typescript
 import { Effect, Ref, Schema } from "effect";
@@ -111,38 +111,38 @@ For `Snapshot.define`, the SDK owns save and load:
 3. It restores the state through the implementation's snapshot strategy before constructing
    handlers.
 
-This decoder boundary is how Effect agents evolve snapshot state. There is no
+This decoder boundary is how Effect actors evolve snapshot state. There is no
 `Snapshot.migrate`, `migrations`, or `version` option in `@golemcloud/effect-golem`.
 
 For now, Golem runs the save and the load in read-only mode, for an automatic snapshot and for
 a manual update, and does not write anything they do to the oplog. Mutating host operations,
-outgoing HTTP or agent RPC calls, and the creation of tool stdin and output attachments in a
+outgoing HTTP or actor RPC calls, and the creation of function stdin and output attachments in a
 `Snapshot.custom` save or load are rejected before they take effect. A rejected save keeps no
-automatic snapshot of that point, and a manual update fails and the agent stays on its source
+automatic snapshot of that point, and a manual update fails and the actor stays on its source
 revision. This is a restriction for now, not the final contract of the hooks: later versions
 can allow more calls in them.
 
-## Agent Files
+## Actor Files
 
-A snapshot holds only the agent's in-memory state: the value of the snapshot `Ref`, encoded
+A snapshot holds only the actor's in-memory state: the value of the snapshot `Ref`, encoded
 through the schema of `Snapshot.define`, or the bytes that a `Snapshot.custom` save returns. It
-does not hold the files that the agent wrote.
+does not hold the files that the actor wrote.
 
-- On an executor with filesystem snapshots, Golem captures the agent's files at the same point as
+- On an executor with filesystem snapshots, Golem captures the actor's files at the same point as
   the snapshot and restores them before the snapshot loads, so the restore can read them. The
   snapshot and the files form one restore point.
 - Do not write files in a `Snapshot.custom` save or load, and do not copy file contents into the
   snapshot state to keep them. Golem does not run the save again in a replay, and the save and the
   load run in read-only mode.
-- On an executor without filesystem snapshots, Golem takes a snapshot only while the agent's files
-  are its initial files. After the agent changes its files, Golem takes no automatic snapshot: a
+- On an executor without filesystem snapshots, Golem takes a snapshot only while the actor's files
+  are its initial files. After the actor changes its files, Golem takes no automatic snapshot: a
   start uses an older restore point or replays the full oplog, which writes the files again
   without data loss. A snapshot-based manual update fails with `UPDATE_NEEDS_FILESYSTEM_SNAPSHOTS`.
 
 The native macOS local server enables filesystem snapshots by default. Standalone executors and
 other local-server platforms disable them by default. Set `filesystem_snapshots.enabled = true`
 to enable them there. See
-[Agent files and snapshots](https://learn.golem.cloud/next/develop/snapshotting#agent-files-and-snapshots).
+[Actor files and snapshots](https://learn.golem.cloud/next/develop/snapshotting#actor-files-and-snapshots).
 
 ## Evolve the State Schema
 
@@ -208,7 +208,7 @@ snapshot: Snapshot.ref<typeof SnapshotV2.Type>(),
 ```
 
 `CurrentCounterState` decodes either persisted V1 or V2 into V2. Its encoder receives only V2 and
-emits V2 for future snapshots. Keep old union members and decode cases for as long as an agent may
+emits V2 for future snapshots. Keep old union members and decode cases for as long as an actor may
 still restore a snapshot written by those revisions.
 
 For an existing unversioned snapshot, use its exact old struct as the historical union member;
@@ -223,11 +223,11 @@ migrate the state.
 
 ## Update Checklist
 
-1. Keep the agent `mode` durable. An ephemeral agent takes no snapshots, and the SDK refuses an ephemeral agent that declares `snapshotting`, with an error that names the agent.
+1. Keep the actor `mode` durable. An ephemeral actor takes no snapshots, and the SDK refuses an ephemeral actor that declares `snapshotting`, with an error that names the actor.
 2. Declare all persisted state in the schema passed to `Snapshot.define`.
 3. Select an explicit policy appropriate to recovery frequency.
 4. Select `Snapshot.ref<Saved>()` and route all state reads and writes through its `Ref`.
 5. Before deploying a schema change, make the new schema decode every supported old shape.
-6. Preserve the agent name and agent id field contract unless the update intentionally
+6. Preserve the actor name and actor id field contract unless the update intentionally
    changes identity.
 7. Build with `golem build`; do not edit generated files under `golem-temp/`.

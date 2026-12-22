@@ -15,6 +15,8 @@
 use crate::golem_agentic::golem::tool::host::ToolRpc;
 use std::rc::Rc;
 
+pub use AmbientToolRpc as AmbientFunctionRpc;
+
 /// SDK-owned ambient tool invocation backend used by generated typed clients.
 ///
 /// Keeping the raw WIT resource behind this type prevents generated code from

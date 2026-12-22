@@ -88,6 +88,7 @@ pub fn wire_union(WireReader, Int32) -> @types.UnionValuePayload raise WireError
 pub fn wire_variant(WireReader, Int32, Int32, String) -> @types.VariantValuePayload raise WireError
 
 // Errors
+#alias(ActorStreamReadError)
 #derive(Eq, @debug.Debug)
 pub suberror AgentStreamReadError {
   Ownership(String)
@@ -152,6 +153,7 @@ pub fn WireError::not_equal(Self, Self) -> Bool
 pub fn WireError::to_repr(Self) -> @debug.Repr
 
 // Types and methods
+#alias(ActorBinary)
 #derive(Eq, @debug.Debug)
 pub(all) struct AgentBinary {
   bytes : Bytes
@@ -202,6 +204,7 @@ pub fn AgentId::uuid(Self) -> Uuid
 pub impl Show for AgentId
 pub impl @debug.Debug for AgentId
 
+#alias(ActorStream)
 pub(all) struct AgentStream[T] {
   // private fields
 }
@@ -231,6 +234,7 @@ pub impl[T : IntoSchema] IntoSchema for AgentStream[T]
 pub impl[T] IntoWire for AgentStream[T]
 pub impl[T : WireSchema] WireSchema for AgentStream[T]
 
+#alias(ActorStreamWriteOutcome)
 #derive(Eq, @debug.Debug)
 pub(all) enum AgentStreamWriteOutcome {
   Accepted
@@ -240,6 +244,7 @@ pub fn AgentStreamWriteOutcome::equal(Self, Self) -> Bool
 pub fn AgentStreamWriteOutcome::not_equal(Self, Self) -> Bool
 pub fn AgentStreamWriteOutcome::to_repr(Self) -> @debug.Repr
 
+#alias(ActorStreamWriter)
 pub struct AgentStreamWriter[T] {
   // private fields
 }

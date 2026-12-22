@@ -2,7 +2,7 @@ import { Tabs } from "@/components/tabs"
 
 # Control durability guarantees
 
-Durable agents record host interactions in the oplog. Recovery replays completed calls from their
+Durable actors record host interactions in the oplog. Recovery replays completed calls from their
 recorded outcomes and repairs an eligible incomplete call at its own `Start`. It does not rerun a
 group of completed effects. Guests cannot disable recording or change the execution cursor.
 
@@ -87,7 +87,7 @@ const catalogRevision = (
   }, "public", Effect.suspend(() => readRevision("public")))
 ```
 
-`Durability.wrap` and `wrapInfallible` operations can run in concurrent fibers and can nest. Each fiber carries the execution scope of its operation, so Golem records the calls of a body under that operation and not under a sibling. A parent operation finishes only after its child operations close. Work that continues after its operation closes runs in the nearest open enclosing operation, or else in the agent invocation; do not let work continue after the agent method returns.
+`Durability.wrap` and `wrapInfallible` operations can run in concurrent fibers and can nest. Each fiber carries the execution scope of its operation, so Golem records the calls of a body under that operation and not under a sibling. A parent operation finishes only after its child operations close. Work that continues after its operation closes runs in the nearest open enclosing operation, or else in the actor invocation; do not let work continue after the actor method returns.
 
 Timers in a body (`setTimeout`, `setImmediate`, `Effect.sleep`) sleep in the operation that started them. Fibers yield through Promise jobs, so wait for I/O with an effect such as `Deferred.await`, not with an `Effect.yieldNow` polling loop.
 </Tabs.Tab>
@@ -127,7 +127,7 @@ def catalogRevision(readRevision: String => String): String =
 
 An adapter exception leaves the operation unfinished instead of recording an error result.
 
-Use `durableAsync` for an asynchronous body. Concurrent `durableAsync` operations within one invocation are supported: each body, every `Future` callback it registers through a `golem.concurrent.GolemExecutionContext`, and every host call made from those callbacks belong to that operation, in any completion order. Ordinary host calls made outside the operation stay outside it. The body receives the scoped execution context as a context parameter, and it takes precedence over an imported one. Use `import golem.concurrent.Implicits.global` in agent code, and `GolemExecutionContext.wrap` for an execution context of your own.
+Use `durableAsync` for an asynchronous body. Concurrent `durableAsync` operations within one invocation are supported: each body, every `Future` callback it registers through a `golem.concurrent.GolemExecutionContext`, and every host call made from those callbacks belong to that operation, in any completion order. Ordinary host calls made outside the operation stay outside it. The body receives the scoped execution context as a context parameter, and it takes precedence over an imported one. Use `import golem.concurrent.Implicits.global` in actor code, and `GolemExecutionContext.wrap` for an execution context of your own.
 
 ```scala
 import golem.concurrent.Implicits.global
@@ -166,7 +166,7 @@ fn catalog_revision(
 
 For an async adapter, use `@api.durable_async`. Its execution scope follows the task that runs the body, so concurrent tasks of the same invocation, their ordinary host calls, and other custom operations are not attributed to it while it waits. Nested operations keep their parent.
 
-A task spawned inside a body, including a stream or future producer, runs in the body's scope. Join every such task before the body returns, for example with a task group opened inside the body. A task that is still running when the body returns is cancelled, and the combinator raises `@api.DurabilityError::TaskOutlivedScope`; `@api.durable` runs a synchronous body, so any task it spawns gives this error. On success, `durable_async` waits for the stream and future producers its body started. When the body fails or is cancelled, the combinator cancels the tasks and producers of the scope and propagates the error at once. A producer that does not end at cancellation, such as a future producer that waits for a value the body never supplied, keeps the scope open until it ends; an agent invocation that returns while a scope is still open fails.
+A task spawned inside a body, including a stream or future producer, runs in the body's scope. Join every such task before the body returns, for example with a task group opened inside the body. A task that is still running when the body returns is cancelled, and the combinator raises `@api.DurabilityError::TaskOutlivedScope`; `@api.durable` runs a synchronous body, so any task it spawns gives this error. On success, `durable_async` waits for the stream and future producers its body started. When the body fails or is cancelled, the combinator cancels the tasks and producers of the scope and propagates the error at once. A producer that does not end at cancellation, such as a future producer that waits for a value the body never supplied, keeps the scope open until it ends; an actor invocation that returns while a scope is still open fails.
 </Tabs.Tab>
 <Tabs.Tab>
 ```go

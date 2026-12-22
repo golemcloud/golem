@@ -54,6 +54,7 @@ pub fn get_definition() -> @common.AgentType {
 
 ///|
 /// Gets the agent types defined by this component
+#alias(discover_actor_types)
 pub fn discover_agent_types() -> Result[
   Array[@common.AgentType],
   @types.AgentError,

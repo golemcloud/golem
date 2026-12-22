@@ -81,6 +81,10 @@ export interface ReflectedToolFailure {
 
 /** One callable command in an immutable discovered tool snapshot. */
 export class ToolCommand {
+  get functionName(): string {
+    return this.toolName;
+  }
+
   readonly path: readonly string[];
   readonly name: string;
   readonly aliases: readonly string[];

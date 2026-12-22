@@ -117,6 +117,9 @@ trait RawToolUnderlying {
 
 sealed trait ToolUnderlyingError[+E] extends Product with Serializable
 object ToolUnderlyingError {
+  type Function[E] = Tool[E]
+  val Function: Tool.type = Tool
+
   final case class Tool[E](error: ToolInvokeError[E]) extends ToolUnderlyingError[E]
   final case class ProtocolError(message: String)     extends ToolUnderlyingError[Nothing]
   final case class Denied(message: String)            extends ToolUnderlyingError[Nothing]
@@ -855,7 +858,10 @@ final case class UniversalToolMiddlewareInvocation[Parameters](
   input: TypedSchemaValue,
   stdin: Option[ToolMiddlewareInputHandle],
   context: InvocationContext
-)
+) {
+  def functionName: String      = toolName
+  def functionMetadata: WitTool = toolMetadata
+}
 
 trait UniversalToolMiddleware extends UniversalToolMiddleware.Internal {
   def invoke(

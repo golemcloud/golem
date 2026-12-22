@@ -1129,13 +1129,19 @@ impl ScalaBridgeGenerator {
         method_class_names: &[String],
         method_val_names: &[String],
     ) {
+        let aliases = remote_identity_alias_names(method_val_names);
         writer.line(format!("trait {remote_name} {{"));
         writer.indent();
         if self.agent_type.mode == AgentMode::Durable {
             writer.line(AGENT_ID_DOC);
             writer.line(format!("def agentId(): {FUTURE}[{GUEST_AGENT_ID}]"));
+            writer.line(format!(
+                "def {}(): {FUTURE}[{GUEST_AGENT_ID}] = agentId()",
+                aliases[0]
+            ));
         }
         writer.line(format!("def agentTypeName: {STRING}"));
+        writer.line(format!("def {}: {STRING} = agentTypeName", aliases[1]));
         for (val_name, class_name) in method_val_names.iter().zip(method_class_names) {
             writer.line(format!("val {val_name}: {class_name}"));
         }
@@ -1727,13 +1733,19 @@ impl ScalaBridgeGenerator {
         method_class_names: &[String],
         method_val_names: &[String],
     ) {
+        let aliases = remote_identity_alias_names(method_val_names);
         writer.line(format!("trait {remote_name} {{"));
         writer.indent();
         if self.agent_type.mode == AgentMode::Durable {
             writer.line(AGENT_ID_DOC);
             writer.line(format!("def agentId(): {FUTURE}[{AGENT_ID}]"));
+            writer.line(format!(
+                "def {}(): {FUTURE}[{AGENT_ID}] = agentId()",
+                aliases[0]
+            ));
         }
         writer.line(format!("def agentTypeName: {STRING}"));
+        writer.line(format!("def {}: {STRING} = agentTypeName", aliases[1]));
         for (val_name, class_name) in method_val_names.iter().zip(method_class_names) {
             writer.line(format!("val {val_name}: {class_name}"));
         }
@@ -3623,6 +3635,17 @@ fn is_named_composite(resolved: &SchemaType) -> bool {
     )
 }
 
+fn remote_identity_alias_names(method_val_names: &[String]) -> Vec<String> {
+    let reserved = method_val_names
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>();
+    unique_idents_with_reserved(
+        vec!["actorId".to_string(), "actorTypeName".to_string()],
+        &reserved,
+    )
+}
+
 /// Name of the generated client object, e.g. `foo-agent` -> `FooAgentClient`.
 fn client_object_name(agent_type: &AgentTypeSchema) -> String {
     format!(
@@ -3689,6 +3712,49 @@ mod tests {
     use golem_schema::Empty;
     use tempfile::TempDir;
     use test_r::test;
+
+    #[test]
+    fn identity_aliases_are_allocated_after_existing_remote_members() {
+        let members = vec![
+            "actorId".to_string(),
+            "actorId_2".to_string(),
+            "`actorTypeName`".to_string(),
+        ];
+        assert_eq!(
+            remote_identity_alias_names(&members),
+            vec!["actorId_3", "actorTypeName_2"]
+        );
+        assert_eq!(
+            remote_identity_alias_names(&[]),
+            vec!["actorId", "actorTypeName"]
+        );
+        for mode in [ScalaBridgeMode::GuestWasmRpc, ScalaBridgeMode::ExternalRest] {
+            let mut agent = minimal_agent_type("Unchanged");
+            agent.mode = AgentMode::Durable;
+            let generator =
+                ScalaBridgeGenerator::new_with_mode(agent, Utf8Path::new("."), true, mode).unwrap();
+            let classes = vec![
+                "First".to_string(),
+                "Second".to_string(),
+                "Third".to_string(),
+            ];
+            let mut writer = ScalaWriter::new();
+            match mode {
+                ScalaBridgeMode::GuestWasmRpc => {
+                    generator.write_guest_remote_trait(&mut writer, "Remote", &classes, &members)
+                }
+                ScalaBridgeMode::ExternalRest => {
+                    generator.write_remote_trait(&mut writer, "Remote", &classes, &members)
+                }
+            }
+            let source = writer.finish();
+            assert!(source.contains("def actorId_3(): "), "{source}");
+            assert!(source.contains("def actorTypeName_2:"), "{source}");
+            assert!(source.contains("val actorId: First"), "{source}");
+            assert!(source.contains("val actorId_2: Second"), "{source}");
+            assert!(source.contains("val `actorTypeName`: Third"), "{source}");
+        }
+    }
 
     #[test]
     fn library_name_is_mode_separated() {

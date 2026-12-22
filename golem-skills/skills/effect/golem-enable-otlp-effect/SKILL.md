@@ -1,11 +1,11 @@
 ---
 name: golem-enable-otlp-effect
-description: "Enabling the built-in OpenTelemetry (OTLP) exporter for Effect-based Golem agents. Use when exporting traces, logs, and metrics or adding Effect spans and structured log annotations."
+description: "Enabling the built-in OpenTelemetry (OTLP) exporter for Effect-based Golem actors (agents). Use when exporting traces, logs, and metrics or adding Effect spans and structured log annotations."
 ---
 
-# Enabling OpenTelemetry for an Effect Agent
+# Enabling OpenTelemetry for an Effect Actor
 
-The `golem-otlp-exporter` is a built-in Golem plugin that exports agent telemetry to an
+The `golem-otlp-exporter` is a built-in Golem plugin that exports actor telemetry to an
 OTLP-compatible collector over OTLP/HTTP. Enable the plugin in `golem.yaml`; do not add a
 JavaScript OpenTelemetry exporter to the component.
 
@@ -44,9 +44,9 @@ Deploy the updated application:
 golem deploy --yes
 ```
 
-New agents created from that component use the configured exporter. Existing plugin activation
-can also be managed per agent with `golem agent activate-processor` and
-`golem agent deactivate-processor`.
+New actors created from that component use the configured exporter. Existing plugin activation
+can also be managed per actor with `golem actor activate-processor` and
+`golem actor deactivate-processor`.
 
 ## Add Effect Spans and Logs
 
@@ -90,7 +90,7 @@ export const TracedAgent = defineAgent({
 });
 ```
 
-Import the implemented agent module from `src/main.ts` so its top-level registration runs:
+Import the implemented actor module from `src/main.ts` so its top-level registration runs:
 
 ```typescript
 import "./traced-agent.js";
@@ -143,7 +143,7 @@ When `metrics` is included in `signals`, the exporter sends Golem runtime metric
 
 | Metric                           | Type    | Description                       |
 | -------------------------------- | ------- | --------------------------------- |
-| `golem.invocation.count`         | Counter | Agent method invocations          |
+| `golem.invocation.count`         | Counter | Actor method invocations          |
 | `golem.invocation.duration_ns`   | Counter | Invocation duration               |
 | `golem.invocation.fuel_consumed` | Counter | Fuel consumed by invocations      |
 | `golem.invocation.pending_count` | Counter | Queued invocation requests, not current queue depth |
@@ -167,8 +167,8 @@ When `metrics` is included in `signals`, the exporter sends Golem runtime metric
 | `golem.snapshot.size_bytes`      | Counter | Snapshot size                     |
 | `golem.oplog_processor.lag`      | Gauge   | Oplog processor delivery lag      |
 
-Metrics include `service.name`, `golem.agent.id` (the agent ID, a UUID), `golem.agent.type`
-(when the agent has a type), and `golem.component.version` attributes.
+Metrics include `service.name`, `golem.agent.id` (the actor ID, a UUID), `golem.agent.type`
+(when the actor has a type), and `golem.component.version` attributes.
 
 These are emitted OTLP names. A collector or Prometheus backend can normalize dots to underscores
 and add suffixes; use the backend's observed names when writing queries, not as the exporter contract.
@@ -177,7 +177,7 @@ and add suffixes; use the backend's observed names when writing queries, not as 
 
 - Durable `Start`, `End`, and `Cancelled` metadata drives span lifecycle. Long-lived spans retain their origin trace across invocations; failed or retrying attempts do not prematurely close the logical span. Logs use their recorded trace context.
 - Stream summaries use bounded event/outcome metric labels and aggregate item counts; they do not emit a span per item. Active resource and memory values are gauges, and metric labels avoid resource IDs and payload values.
-- In `agent-id` service-name mode, `service.name` is the agent ID. In `agent-type` mode it is the agent type name, which excludes constructor parameters; `golem.agent.id` still identifies the agent.
+- In `agent-id` service-name mode, `service.name` is the actor ID. In `agent-type` mode it is the actor type name, which excludes constructor parameters; `golem.agent.id` still identifies the actor.
 - Collector export is best effort. Accepted source state advances when a send fails, and traces, logs, and metrics are still attempted independently. Exactly-once plugin batch delivery is not exactly-once collector delivery.
 - Fork/revert cannot retract telemetry already accepted by a collector. Source deletion does not provide a terminal signal, so no successful close is invented. Switching plugin instances can lose open-span state; continuity is deferred to GOL-667.
 
@@ -230,7 +230,7 @@ components:
 - Use `Effect.logInfo`, `Effect.logDebug`, and `Effect.annotateLogs`; do not invent
   `Logging.info(...)` or another SDK logger.
 - Do not manually finish an Effect span. Its scoped lifetime is managed by `Effect.withSpan`.
-- Do not provide `Logging.layer` or `Tracing.layer` in an agent. The SDK dispatcher installs both.
+- Do not provide `Logging.layer` or `Tracing.layer` in an actor. The SDK dispatcher installs both.
 - Do not add `@effect/opentelemetry`, a Node OpenTelemetry SDK, or a second OTLP exporter inside
   the QuickJS WebAssembly component.
 - Keep the generated `effect` and `@golemcloud/effect-golem` versions aligned, and do not edit

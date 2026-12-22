@@ -70,6 +70,7 @@ export {
   DynamicAgentClient,
   DynamicAgentMethod,
   type DynamicAgentClientSurface,
+  type DynamicAgentClientView,
   type DynamicAgentMethodSurface,
   type DynamicInvocation,
 } from './dynamicClient';
@@ -86,6 +87,36 @@ export interface ReflectedInvocation<T> {
   readonly metadata: InvocationMetadata;
   readonly value?: T;
 }
+
+export {
+  AgentMethod as ActorMethod,
+  AgentType as ActorType,
+  ReflectedAgentClient as ReflectedActorClient,
+  ReflectedAgentClientFactory as ReflectedActorClientFactory,
+  ReflectedAgentMethod as ReflectedActorMethod,
+  getAgentType as getActorType,
+  getAgentTypeByAgentId as getActorTypeByActorId,
+  getAllAgentTypes as getAllActorTypes,
+};
+export {
+  DynamicAgentClient as DynamicActorClient,
+  DynamicAgentMethod as DynamicActorMethod,
+  type DynamicAgentClientSurface as DynamicActorClientSurface,
+  type DynamicAgentClientView as DynamicActorClientView,
+  type DynamicAgentMethodSurface as DynamicActorMethodSurface,
+} from './dynamicClient';
+export type { RemoteAgentError as RemoteActorError } from './bridge/agent';
+export {
+  DynamicToolClient as DynamicFunctionClient,
+  ToolCommand as FunctionCommand,
+  ToolRemoteOutputError as FunctionRemoteOutputError,
+  ToolType as FunctionType,
+  getAllToolTypes as getAllFunctionTypes,
+  getToolType as getFunctionType,
+  type ReflectedToolClient as ReflectedFunctionClient,
+  type ReflectedToolFailure as ReflectedFunctionFailure,
+  type ToolArgument as FunctionArgument,
+} from './toolReflection';
 
 /** Canonical JSON values for declared local configuration paths. */
 export interface ReflectedConfigJsonEntry {
@@ -319,6 +350,10 @@ export class ReflectedAgentClient {
       throw new TypeError('agentId is not available for ephemeral agent types');
     }
     return this.remote.agentId();
+  }
+
+  actorId(): Promise<AgentId> {
+    return this.agentId();
   }
 
   method(name: string): ReflectedAgentMethod {

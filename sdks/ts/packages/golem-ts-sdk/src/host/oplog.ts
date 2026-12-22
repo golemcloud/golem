@@ -101,6 +101,22 @@ export type FailedUpdateParameters = OplogTypes.FailedUpdateParameters;
 export type GrowMemoryParameters = OplogTypes.GrowMemoryParameters;
 export type MemorySizeReconciledParameters = OplogTypes.MemorySizeReconciledParameters;
 export type AgentResourceId = OplogTypes.AgentResourceId;
+export { AgentId as ActorId } from '../agentId';
+export type {
+  RawLocalAgentConfigEntry as RawLocalActorConfigEntry,
+  LocalAgentConfigEntry as LocalActorConfigEntry,
+  AgentInitializationParameters as ActorInitializationParameters,
+  AgentMethodInvocationParameters as ActorMethodInvocationParameters,
+  AgentInvocation as ActorInvocation,
+  AgentInvocationStartedParameters as ActorInvocationStartedParameters,
+  AgentInvocationOutputParameters as ActorInvocationOutputParameters,
+  AgentInvocationResult as ActorInvocationResult,
+  AgentInvocationFinishedParameters as ActorInvocationFinishedParameters,
+  AgentInvocationFailedParameters as ActorInvocationFailedParameters,
+  AgentInvocationSettledParameters as ActorInvocationSettledParameters,
+  PendingAgentInvocationParameters as PendingActorInvocationParameters,
+  AgentResourceId as ActorResourceId,
+};
 export type CreateResourceParameters = OplogTypes.CreateResourceParameters;
 export type DropResourceParameters = OplogTypes.DropResourceParameters;
 export type LogLevel = OplogTypes.LogLevel;

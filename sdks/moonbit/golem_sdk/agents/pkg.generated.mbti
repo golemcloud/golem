@@ -48,20 +48,25 @@ pub async fn encode_wire_input_async(Array[&@schema.IntoWire]) -> @types.SchemaV
 
 pub async fn[T : @schema.IntoWire] encode_wire_output(T) -> @types.SchemaValueTree
 
+#alias(get_actor_instance)
 pub fn get_agent_instance() -> AgentInstance?
 
+#alias(get_all_registered_actors)
 pub fn get_all_registered_agents() -> Array[@common.AgentType] raise @types.AgentError
 
+#alias(get_registered_actor)
 pub fn get_registered_agent(String) -> RegisteredAgent?
 
 pub fn[T] panic_with_message(String, String) -> T
 
+#alias(register_actor)
 pub fn register_agent(RegisteredAgent) -> Unit
 
 pub fn register_declaration_error(String, @types.AgentError) -> Unit
 
 pub async fn restore_and_set_instance(String, SnapshotData, SnapshotRestoreContext) -> Result[Unit, String]
 
+#alias(set_actor_instance)
 pub fn set_agent_instance(AgentInstance) -> Unit
 
 pub fn validate_legacy_principal_json(@json.Json) -> Unit raise JsonCodecError
@@ -74,6 +79,7 @@ pub suberror JsonCodecError {
 pub fn JsonCodecError::to_repr(Self) -> @debug.Repr
 
 // Types and methods
+#alias(ActorConfigDef)
 pub(all) struct AgentConfigDef {
   source : @common.AgentConfigSource
   path : Array[String]
@@ -81,6 +87,7 @@ pub(all) struct AgentConfigDef {
   default_value : @schema_model.SchemaValue?
 }
 
+#alias(ActorConstructorDef)
 pub(all) struct AgentConstructorDef {
   name : String?
   description : String
@@ -88,6 +95,7 @@ pub(all) struct AgentConstructorDef {
   input : Array[InputParam]
 }
 
+#alias(ActorInstance)
 pub(all) struct AgentInstance {
   name : String
   agent_type : @common.AgentType
@@ -97,6 +105,7 @@ pub(all) struct AgentInstance {
   multipart_snapshottable : &MultipartSnapshottable?
 }
 
+#alias(ActorMethodDef)
 pub(all) struct AgentMethodDef {
   name : String
   description : String
@@ -107,6 +116,7 @@ pub(all) struct AgentMethodDef {
   read_only : @common.ReadOnlyConfig?
 }
 
+#alias(ActorTypeDef)
 pub(all) struct AgentTypeDef {
   type_name : String
   kind : @common.AgentTypeKind
@@ -121,8 +131,10 @@ pub(all) struct AgentTypeDef {
   config : Array[AgentConfigDef]
   a2a : @common.A2aDetails?
 }
+#alias(to_actor_type)
 pub fn AgentTypeDef::to_agent_type(Self) -> @common.AgentType raise @schema_model.SchemaModelError
 
+#alias(ConstructedActor)
 pub(all) struct ConstructedAgent {
   raw : &RawAgent
   snapshottable : &Snapshottable?
@@ -151,6 +163,7 @@ pub fn MultipartSnapshot::not_equal(Self, Self) -> Bool
 pub fn MultipartSnapshot::require_part(Self, String, String) -> Result[Bytes, String]
 pub fn MultipartSnapshot::to_repr(Self) -> @debug.Repr
 
+#alias(RegisteredActor)
 pub(all) struct RegisteredAgent {
   name : String
   agent_type : @common.AgentType
@@ -228,6 +241,7 @@ pub(open) trait MultipartSnapshottable {
   async fn save_snapshot_parts(Self) -> Result[MultipartSnapshot, String]
 }
 
+#alias(RawActor)
 pub(open) trait RawAgent {
   async fn invoke(Self, String, @types.SchemaValueTree, @caller.InvocationContext) -> Result[@types.SchemaValueTree?, @types.AgentError]
 }

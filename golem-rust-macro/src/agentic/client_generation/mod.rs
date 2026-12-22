@@ -78,6 +78,7 @@ pub fn get_remote_client_for_type(
     let with_scope_card_ident = method_names.fresh_ident("with_scope_card");
     let set_default_scope_card_ident = method_names.fresh_ident("set_default_scope_card");
     let clear_default_scope_card_ident = method_names.fresh_ident("clear_default_scope_card");
+    let actor_id_accessor_ident = agent_is_durable.then(|| method_names.fresh_ident("actor_id"));
     let constructor_param_idents = constructor_data_value_param_idents
         .iter()
         .chain(constructor_agent_config_param_idents)
@@ -188,12 +189,20 @@ pub fn get_remote_client_for_type(
             }
         }
     });
-    let agent_id_impl = agent_id_accessor_ident.as_ref().map(|agent_id_accessor_ident| {
+    let agent_id_impl = agent_id_accessor_ident
+        .as_ref()
+        .zip(actor_id_accessor_ident.as_ref())
+        .map(|(agent_id_accessor_ident, actor_id_accessor_ident)| {
         quote! {
             /// The ID of the agent this client connects to. On a client of `upsert` it creates
             /// the agent when it is missing, without invoking a method.
             pub async fn #agent_id_accessor_ident(&self) -> Result<golem_rust::AgentId, golem_rust::GolemReflectError> {
                 golem_rust::agentic::__agent_id(&self.wasm_rpc).await
+            }
+
+            /// The ID of the actor this client connects to; the same as the agent ID accessor.
+            pub async fn #actor_id_accessor_ident(&self) -> Result<golem_rust::AgentId, golem_rust::GolemReflectError> {
+                self.#agent_id_accessor_ident().await
             }
         }
     });

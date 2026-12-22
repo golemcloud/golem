@@ -1,13 +1,13 @@
 ---
 name: golem-schedule-future-call-scala
-description: "Scheduling a future agent invocation in a Scala Golem project. Use when the user asks about delayed invocations, scheduling calls for later, or timed agent execution."
+description: "Scheduling a future actor (agent) invocation in a Scala Golem project. Use when the user asks about delayed invocations, scheduling calls for later, or timed actor execution."
 ---
 
-# Scheduling a Future Agent Invocation (Scala)
+# Scheduling a Future Actor Invocation (Scala)
 
 ## Overview
 
-A **scheduled invocation** enqueues a method call on the target agent to be executed at a specific future time. The call returns the invocation's handle once the target has durably accepted it; the target agent processes it when the scheduled time arrives.
+A **scheduled invocation** enqueues a method call on the target actor to be executed at a specific future time. The call returns the invocation's handle once the target has durably accepted it; the target actor processes it when the scheduled time arrives.
 
 ## Usage
 
@@ -63,7 +63,7 @@ def schedule(): Future[Unit] =
     pending = Some(invocation.id)
   }
 
-// From a later invocation of the same agent:
+// From a later invocation of the same actor:
 def cancelPending(): Future[Boolean] =
   pending match {
     case Some(id) =>
@@ -73,7 +73,7 @@ def cancelPending(): Future[Boolean] =
   }
 ```
 
-The ID only locates the invocation; it is not authority. Only the agent that scheduled the invocation, or a caller with the applicable management permission, can observe or cancel it. Dropping the handle only detaches: the scheduled invocation still runs. The handle also has `status()` and `awaitResult()`; see the `golem-fire-and-forget-scala` skill.
+The ID only locates the invocation; it is not authority. Only the actor that scheduled the invocation, or a caller with the applicable management permission, can observe or cancel it. Dropping the handle only detaches: the scheduled invocation still runs. The handle also has `status()` and `awaitResult()`; see the `golem-fire-and-forget-scala` skill.
 
 ## Use Cases
 

@@ -55,3 +55,49 @@ pub(crate) fn effect_type_reference(source: &str, stream_alias: &str) -> String 
     result.push_str(remaining);
     result
 }
+
+#[cfg(test)]
+fn identity_test_schema(method_names: &[&str]) -> golem_common::schema::agent::AgentTypeSchema {
+    use golem_common::model::agent::{AgentMode, AgentTypeName, Snapshotting};
+    use golem_common::schema::{
+        AgentConstructorSchema, AgentMethodSchema, AgentTypeSchema, InputSchema, OutputSchema,
+        SchemaGraph, SchemaType,
+    };
+    use golem_schema::Empty;
+
+    AgentTypeSchema {
+        kind: golem_common::schema::agent::AgentTypeKind::Regular,
+        type_name: AgentTypeName("UserAgentTool".into()),
+        description: String::new(),
+        source_language: "effect".into(),
+        schema: SchemaGraph {
+            defs: vec![],
+            root: SchemaType::record(vec![]),
+        },
+        constructor: AgentConstructorSchema {
+            name: None,
+            description: String::new(),
+            prompt_hint: None,
+            input_schema: InputSchema::parameters(vec![]),
+        },
+        methods: method_names
+            .iter()
+            .map(|name| AgentMethodSchema {
+                name: (*name).into(),
+                description: String::new(),
+                prompt_hint: None,
+                input_schema: InputSchema::parameters(vec![]),
+                output_schema: OutputSchema::Unit,
+                http_endpoint: vec![],
+                read_only: None,
+            })
+            .collect(),
+        dependencies: vec![],
+        mode: AgentMode::Durable,
+        serial: true,
+        http_mount: None,
+        snapshotting: Snapshotting::Disabled(Empty {}),
+        config: vec![],
+        a2a: None,
+    }
+}

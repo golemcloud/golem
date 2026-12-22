@@ -1,13 +1,13 @@
 import { Tabs } from "@/components/tabs"
 import { ThemedImage } from "@/components/themed-image"
 
-# Agent communication
+# Actor communication
 
-Agents work together by calling each other's methods through typed clients. An agent can also wait for something outside Golem, such as a person's approval or a webhook from a payment provider, and programs outside Golem can call agents directly. Golem delivers these calls reliably, so an application needs no message queue, job scheduler, or callback service between its agents.
+Actors work together by calling each other's methods through typed clients. An actor can also wait for something outside Golem, such as a person's approval or a webhook from a payment provider, and programs outside Golem can call actors directly. Golem delivers these calls reliably, so an application needs no message queue, job scheduler, or callback service between its actors.
 
-## Calling another agent
+## Calling another actor
 
-Every agent type has a generated client. A caller gets a client for the keyed agent of some constructor arguments with `upsert`, and calls its methods. If the target agent does not exist yet, Golem creates it. A client can also create a new agent without a key, or connect to an existing agent by its agent ID; see [Agent to Agent communication](/next/develop/rpc).
+Every actor type has a generated client. A caller gets a client for the keyed actor of some constructor arguments with `upsert`, and calls its methods. If the target actor does not exist yet, Golem creates it. A client can also create a new actor without a key, or connect to an existing actor by its actor ID; see [Actor to Actor communication](/next/develop/rpc).
 
 A call can be made in three ways:
 
@@ -17,7 +17,7 @@ A call can be made in three ways:
 | Trigger | Sends the call and continues once the target has accepted it, without waiting for the result |
 | Schedule | Sends the call to run at a given time, and continues once the target has accepted it |
 
-Trigger and schedule return a handle of the invocation. The handle reads its status, awaits its result later, or cancels it before it starts; its ID rebuilds the handle in a later call of the same agent. The ID only locates the invocation: only the agent that started it, or a caller with management permission, can use it. Dropping a handle does not cancel the invocation.
+Trigger and schedule return a handle of the invocation. The handle reads its status, awaits its result later, or cancels it before it starts; its ID rebuilds the handle in a later call of the same actor. The ID only locates the invocation: only the actor that started it, or a caller with management permission, can use it. Dropping a handle does not cancel the invocation.
 
 <Tabs items={["TypeScript", "Effect TypeScript", "Rust", "Scala", "MoonBit", "Go"]} storageKey="nextra-tabs-language-sdk">
   <Tabs.Tab>
@@ -130,17 +130,17 @@ _, err := scheduled.Cancel()
   </Tabs.Tab>
 </Tabs>
 
-Agent-to-agent calls execute exactly once. Golem records each call in the caller's oplog and attaches a key derived from it, so retries and recovery after a failure never make the target run the call twice. Triggered and scheduled calls are stored durably until they run or are cancelled. A recurring job is a method that schedules its own next run.
+Actor-to-actor calls execute exactly once. Golem records each call in the caller's oplog and attaches a key derived from it, so retries and recovery after a failure never make the target run the call twice. Triggered and scheduled calls are stored durably until they run or are cancelled. A recurring job is a method that schedules its own next run.
 
-Each agent processes one call at a time. A call that arrives while the agent is busy waits in its queue, so a long-running method delays later calls to the same agent; read-only methods can be answered from a cache without waiting. Two agents that await each other at the same moment would wait forever, so use trigger for one direction in such cases.
+Each actor processes one call at a time. A call that arrives while the actor is busy waits in its queue, so a long-running method delays later calls to the same actor; read-only methods can be answered from a cache without waiting. Two actors that await each other at the same moment would wait forever, so use trigger for one direction in such cases.
 
 ## Calling across languages
 
-An agent can call agent types from other components, including components written in another language. You declare the dependency in `golem.yaml`, and `golem build` generates a typed client in the caller's language from the target's interface. A TypeScript agent can call a Rust agent with TypeScript types, and the call has the same guarantees as any other agent call.
+An actor can call actor types from other components, including components written in another language. You declare the dependency in `golem.yaml`, and `golem build` generates a typed client in the caller's language from the target's interface. A TypeScript actor can call a Rust actor with TypeScript types, and the call has the same guarantees as any other actor call.
 
 ## Waiting for people and external events
 
-A **promise** is a durable slot that an agent creates (`createPromise`) and waits on (`awaitPromise`). Another agent, or an external system through the REST API, completes it with a value; the [Quickstart](/next/quickstart#recover-a-method-in-the-middle-of-its-work) uses one for an approval. A **webhook** is a promise with a one-time URL: an HTTP `POST` to the URL completes the promise with the request body. Use a webhook when an external service, such as a payment provider, calls back over HTTP.
+A **promise** is a durable slot that an actor creates (`createPromise`) and waits on (`awaitPromise`). Another actor, or an external system through the REST API, completes it with a value; the [Quickstart](/next/quickstart#recover-a-method-in-the-middle-of-its-work) uses one for an approval. A **webhook** is a promise with a one-time URL: an HTTP `POST` to the URL completes the promise with the request body. Use a webhook when an external service, such as a payment provider, calls back over HTTP.
 
 <Tabs items={["TypeScript", "Effect TypeScript", "Rust", "Scala", "MoonBit", "Go"]} storageKey="nextra-tabs-language-sdk">
   <Tabs.Tab>
@@ -148,7 +148,7 @@ A **promise** is a durable slot that an agent creates (`createPromise`) and wait
 // Excerpt: ReportAgent waits for a manager's approval
 const webhook = createWebhook();
 await sendApprovalEmail(webhook.getUrl()); // your own function
-const payload = await webhook; // the agent is suspended here
+const payload = await webhook; // the actor is suspended here
 const decision = payload.json();
 ```
   </Tabs.Tab>
@@ -157,7 +157,7 @@ const decision = payload.json();
 // Excerpt: ReportAgent waits for a manager's approval, within Effect.gen
 const webhook = yield* Webhook.create;
 yield* sendApprovalEmail(webhook.url); // your own Effect
-const payload = yield* webhook.await; // the agent is suspended here
+const payload = yield* webhook.await; // the actor is suspended here
 const decision = payload.json();
 ```
   </Tabs.Tab>
@@ -166,7 +166,7 @@ const decision = payload.json();
 // Excerpt: ReportAgent waits for a manager's approval
 let webhook = create_webhook().unwrap();
 send_approval_email(webhook.url()).await; // your own function
-let payload = webhook.await; // the agent is suspended here
+let payload = webhook.await; // the actor is suspended here
 let decision: serde_json::Value = payload.json().unwrap();
 ```
   </Tabs.Tab>
@@ -178,7 +178,7 @@ final case class Approval(approved: Boolean, comment: String) derives Schema
 val webhook = HostApi.createWebhook()
 for {
   _        <- sendApprovalEmail(webhook.url) // your own function
-  payload  <- webhook.await() // the agent is suspended here
+  payload  <- webhook.await() // the actor is suspended here
   decision  = payload.json[Approval]()
 } yield decision
 ```
@@ -188,7 +188,7 @@ for {
 // Excerpt: ReportAgent waits for a manager's approval
 let webhook = @webhook.create()
 send_approval_email(webhook.url()) // your own function
-let payload = webhook.wait() // the agent is suspended here
+let payload = webhook.wait() // the actor is suspended here
 let decision = @json.parse(payload.text())
 ```
   </Tabs.Tab>
@@ -197,48 +197,48 @@ let decision = @json.parse(payload.text())
 // Excerpt: ReportAgent waits for a manager's approval
 webhook := golem.NewWebhook[Decision]()
 sendApprovalEmail(webhook.URL()) // your own function
-decision := webhook.MustAwait()  // the agent is suspended here; the JSON body is decoded as Decision
+decision := webhook.MustAwait()  // the actor is suspended here; the JSON body is decoded as Decision
 ```
   </Tabs.Tab>
 </Tabs>
 
-While an agent is only waiting, Golem unloads it from memory, so a wait of minutes or months uses no compute. The wait is recorded in the oplog, so it survives server restarts and redeployments. When the promise completes, Golem loads the agent again and the `await` returns.
+While an actor is only waiting, Golem unloads it from memory, so a wait of minutes or months uses no compute. The wait is recorded in the oplog, so it survives server restarts and redeployments. When the promise completes, Golem loads the actor again and the `await` returns.
 
 <ThemedImage
   lightSrc="/images/getting-started/calls-and-waits-light.webp"
   darkSrc="/images/getting-started/calls-and-waits-dark.webp"
   alt={`Timeline of ReportAgent("acme", "q3"). First, it awaits the review method on ReviewerAgent("finance") and receives the result; the call is recorded in its oplog. Next, ReportAgent creates a promise, sends an approval link to a person, and awaits the promise. While it waits, ReportAgent is suspended and unloaded from memory, and its oplog remains in storage. When the person approves, the promise completes, Golem rebuilds ReportAgent from its oplog, and the method continues.`}
-  caption="An awaited call to another agent, then a wait for a person while the agent is unloaded from memory."
+  caption="An awaited call to another actor, then a wait for a person while the actor is unloaded from memory."
   width={1536}
   height={1024}
 />
 
-Deadlines and reminders are ordinary code built from these pieces. For an approval with a deadline, the waiting agent can schedule a call that completes the same promise with a default answer; whichever completion comes first wins.
+Deadlines and reminders are ordinary code built from these pieces. For an approval with a deadline, the waiting actor can schedule a call that completes the same promise with a default answer; whichever completion comes first wins.
 
 ## Streaming
 
-Methods can accept and return streams of values or bytes, in both directions at once: for example, a client can stream audio into an agent while the agent streams text back, or an agent can stream model output token by token. The stream belongs to the agent, not to a network connection: if a client disconnects, the agent keeps running, and the client reconnects and continues from the last item it received. Generated client libraries and the CLI stream over a resumable WebSocket session; HTTP endpoints use the Durable Streams protocol, described in [Artifacts](/next/concepts/artifacts#streams-that-survive-reconnects).
+Methods can accept and return streams of values or bytes, in both directions at once: for example, a client can stream audio into an actor while the actor streams text back, or an actor can stream model output token by token. The stream belongs to the actor, not to a network connection: if a client disconnects, the actor keeps running, and the client reconnects and continues from the last item it received. Generated client libraries and the CLI stream over a resumable WebSocket session; HTTP endpoints use the Durable Streams protocol, described in [Artifacts](/next/concepts/artifacts#streams-that-survive-reconnects).
 
-## Calling agents from outside Golem
+## Calling actors from outside Golem
 
-Programs outside Golem can call agents through:
+Programs outside Golem can call actors through:
 
 - **Generated client libraries** (also called bridges) in your application's language, for example in a Next.js server or a Rust service.
 - **The REST API**.
 - **HTTP endpoints** and **MCP servers** that you define, described in [Artifacts](/next/concepts/artifacts).
-- **The CLI**, with `golem agent invoke`.
+- **The CLI**, with `golem actor invoke`.
 
-## Discovering agents and tools at runtime
+## Discovering actors and functions at runtime
 
-An agent can list the agent types and tools available to it, read their method schemas, and call them without a generated client. AI agent loops use this to offer tools to a model. Golem still applies the caller's permissions to every call.
+An actor can list the actor types and functions available to it, read their method schemas, and call them without a generated client. AI agent loops use this to offer tools to a model. Golem still applies the caller's permissions to every call.
 
 ## Next
 
-[Artifacts](/next/concepts/artifacts): how agents serve APIs, web front-ends, files, and streams.
+[Artifacts](/next/concepts/artifacts): how actors serve APIs, web front-ends, files, and streams.
 
 Related guides:
 
-- [Agent-to-agent communication](/next/develop/rpc)
+- [Actor-to-actor communication](/next/develop/rpc)
 - [Promises](/next/develop/promises)
 - [Webhooks](/next/develop/webhooks)
 - [Bridge libraries](/next/invoke/bridge-libraries)

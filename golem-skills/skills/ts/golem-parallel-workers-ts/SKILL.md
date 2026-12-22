@@ -1,20 +1,20 @@
 ---
 name: golem-parallel-workers-ts
-description: "Fan out work to multiple parallel agents and collect results in a TypeScript Golem project. Use when the user asks about parallel execution, fan-out/fan-in, spawning child agents for parallel work, forking, or aggregating results from multiple agents."
+description: "Fan out work to multiple parallel actors (agents) and collect results in a TypeScript Golem project. Use when the user asks about parallel execution, fan-out/fan-in, spawning child actors for parallel work, forking, or aggregating results from multiple actors."
 ---
 
 # Parallel Workers — Fan-Out / Fan-In (TypeScript)
 
 ## Overview
 
-Golem agents process invocations **sequentially**. Async I/O can overlap cooperatively within one invocation, but it does not provide CPU-thread parallelism. Distribute work across **multiple agent instances** for parallel invocation execution. This skill covers two approaches:
+Golem actors process invocations **sequentially**. Async I/O can overlap cooperatively within one invocation, but it does not provide CPU-thread parallelism. Distribute work across **multiple actor instances** for parallel invocation execution. This skill covers two approaches:
 
-1. **Child agents via `await AgentDef.client.create(id)`** — create separate agent instances, dispatch work, and collect results
-2. **`fork()`** — clone the current agent at the current execution point for lightweight parallel execution
+1. **Child actors via `await AgentDef.client.create(id)`** — create separate actor instances, dispatch work, and collect results
+2. **`fork()`** — clone the current actor at the current execution point for lightweight parallel execution
 
-## Approach 1: Child Agent Fan-Out
+## Approach 1: Child Actor Fan-Out
 
-Spawn child agents, call them concurrently with `Promise.all`, and aggregate results.
+Spawn child actors, call them concurrently with `Promise.all`, and aggregate results.
 
 ### Basic Pattern
 
@@ -51,7 +51,7 @@ export const CoordinatorImpl = Coordinator.implement({
     init: () => ({}),
     methods: {
         async fanOut({ items }) {
-            // Create a new agent without a key for each child, even across coordinators.
+            // Create a new actor without a key for each child, even across coordinators.
             const promises = items.map(async (item, i) =>
                 (await Worker.client.create({ id: i })).process({ data: item }),
             );
@@ -92,9 +92,9 @@ function arrayChunks<T>(arr: T[], size: number): T[][] {
 ### Fire-and-Forget with Promise Collection
 
 For long-running work, trigger children with `.trigger()` and collect results via
-Golem promises. A `PromiseId` is a nested record that holds bigints (the agent ID, the fingerprint
-of the agent incarnation that created it, and the oplog index), so ship it across the
-agent boundary as a bigint-aware JSON string:
+Golem promises. A `PromiseId` is a nested record that holds bigints (the actor ID, the fingerprint
+of the actor incarnation that created it, and the oplog index), so ship it across the
+actor boundary as a bigint-aware JSON string:
 
 ```typescript
 import { z } from 'zod';
@@ -143,7 +143,7 @@ async dispatchAndCollect({ regions }) {
         }),
     );
 
-    // Collect all results (the agent suspends until each promise completes).
+    // Collect all results (the actor suspends until each promise completes).
     return await Promise.all(
         promiseIds.map(async (pid) => new TextDecoder().decode(await awaitPromise(pid))),
     );
@@ -185,7 +185,7 @@ async fanOutWithErrors({ items }) {
 
 ## Approach 2: `fork()`
 
-`fork()` clones the current agent at the current execution point, creating a new agent instance with the same state, a new agent ID, and no key. Both sides receive the forked agent's ID in `result.val.forkedAgentId`. Only a durable agent can fork, and the forked agent is durable too. Use Golem promises to synchronize between the original and forked agents.
+`fork()` clones the current actor at the current execution point, creating a new actor instance with the same state, a new actor ID, and no key. Both sides receive the forked actor's ID in `result.val.forkedAgentId`. Only a durable actor can fork, and the forked actor is durable too. Use Golem promises to synchronize between the original and forked actors.
 
 ### Basic Fork Pattern
 
@@ -213,7 +213,7 @@ export const ForkAgentImpl = ForkAgent.implement({
             const result = fork();
             switch (result.tag) {
                 case 'original': {
-                    // Wait for the forked agent to complete the promise.
+                    // Wait for the forked actor to complete the promise.
                     const bytes = await awaitPromise(promiseId);
                     const forkedResult = new TextDecoder().decode(bytes);
                     return `Combined: original + ${forkedResult}`;
@@ -222,7 +222,7 @@ export const ForkAgentImpl = ForkAgent.implement({
                     // Do work in the forked copy.
                     const computed = 'forked-result';
                     completePromise(promiseId, new TextEncoder().encode(computed));
-                    return 'forked done'; // This return is only seen by the forked agent.
+                    return 'forked done'; // This return is only seen by the forked actor.
                 }
             }
         },
@@ -241,14 +241,14 @@ async multiFork({ n }) {
     for (let i = 0; i < n; i++) {
         const result = fork();
         if (result.tag === 'forked') {
-            // Each forked agent does its slice of work.
+            // Each forked actor does its slice of work.
             const output = `result-from-fork-${i}`;
             completePromise(promiseIds[i], new TextEncoder().encode(output));
-            return []; // Forked agent exits here.
+            return []; // Forked actor exits here.
         }
     }
 
-    // Original agent collects all results.
+    // Original actor collects all results.
     return await Promise.all(
         promiseIds.map(async (pid) => new TextDecoder().decode(await awaitPromise(pid))),
     );
@@ -264,18 +264,18 @@ RegionWorker.methods.runReport)`. Dropping a handle does not stop the child.
 
 ## When to Use Which Approach
 
-| Criteria | Child Agents | `fork()` |
+| Criteria | Child Actors | `fork()` |
 |----------|-------------|----------|
 | Work is **independent** and stateless | ✅ Best fit | Works but overkill |
 | Need to **share current state** with workers | ❌ Must pass via args | ✅ Forked copy inherits state |
-| Need a **caller-selected key** | ✅ Use `client.upsert(id)` with a coordinator/job namespace | New agent ID and no key; durable and addressable with `client.getById(result.val.forkedAgentId)` |
+| Need a **caller-selected key** | ✅ Use `client.upsert(id)` with a coordinator/job namespace | New actor ID and no key; durable and addressable with `client.getById(result.val.forkedAgentId)` |
 | Number of parallel tasks is **dynamic** | ✅ Spawn as many as needed | ✅ Fork in a loop |
-| Need **simple error isolation** | ✅ Child failure doesn't crash parent | ⚠️ Forked agent shares oplog lineage |
+| Need **simple error isolation** | ✅ Child failure doesn't crash parent | ⚠️ Forked actor shares oplog lineage |
 
 ## Key Points
 
-- **No threads**: Golem is single-threaded per agent — parallelism is achieved by distributing across agent instances
+- **No threads**: Golem is single-threaded per actor — parallelism is achieved by distributing across actor instances
 - **Durability**: All RPC calls, promises, and fork operations are durably recorded — work survives crashes
-- **Call cycles**: Two agents awaiting each other get a `reentrant-call` RPC error for the call back — use `.trigger()` for it
-- **Identity**: These examples create new durable agents without a key with `create(...)`. Retain `await client.agentId()` to address one later with `getById`. If using `upsert(id)` instead, namespace the id records by coordinator and job to avoid sharing children unintentionally.
+- **Call cycles**: Two actors awaiting each other get a `reentrant-call` RPC error for the call back — use `.trigger()` for it
+- **Identity**: These examples create new durable actors without a key with `create(...)`. Retain `await client.agentId()` to address one later with `getById`. If using `upsert(id)` instead, namespace the id records by coordinator and job to avoid sharing children unintentionally.
 - **Cleanup**: Durable children and forks persist after the coordinator finishes. Delete only instances the coordinator owns and no caller still needs; never delete shared workers merely because one job finished.

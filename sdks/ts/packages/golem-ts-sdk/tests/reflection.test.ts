@@ -398,6 +398,9 @@ describe('agent reflection', () => {
     vi.mocked(hostGetAgentTypeByAgentId).mockReturnValueOnce(registeredType());
     const before = vi.mocked(hostGetAgentType).mock.calls.length;
     const client = DynamicAgentClient.getById(ECHO_AGENT_ID);
+    expect(client.actorId).toBe(client.agentId);
+    expect(Object.keys(client)).not.toContain('actorId');
+    expect({ ...client }).not.toHaveProperty('actorId');
     expect(vi.mocked(WasmRpc.getById).mock.calls.at(-1)).toEqual([
       'ReflectedEcho',
       AgentId.toWit(ECHO_AGENT_ID),
@@ -501,6 +504,8 @@ describe('agent reflection', () => {
 
     await expect(client.agentId()).resolves.toEqual(AgentId.fromWit(MOCK_REMOTE_AGENT_ID));
     expect(rpc.agentId).toHaveBeenCalledTimes(1);
+    await expect(client.actorId()).resolves.toEqual(AgentId.fromWit(MOCK_REMOTE_AGENT_ID));
+    expect(rpc.agentId).toHaveBeenCalledTimes(2);
   });
 
   it('maps a reflected create without keyed to a new unkeyed agent', async () => {

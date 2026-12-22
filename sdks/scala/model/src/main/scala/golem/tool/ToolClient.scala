@@ -54,6 +54,13 @@ object RpcError {
 /** Failure returned by a typed tool client. */
 sealed trait ToolError[+E] extends Product with Serializable
 object ToolError {
+  type RemoteFunction = RemoteTool
+  val RemoteFunction: RemoteTool.type = RemoteTool
+  type Function[E] = Tool[E]
+  val Function: Tool.type = Tool
+  type UnknownFunctionError = UnknownToolError
+  val UnknownFunctionError: UnknownToolError.type = UnknownToolError
+
   final case class Rpc(error: RpcError)                                      extends ToolError[Nothing]
   final case class RemoteTool(error: ToolInvokeError[TypedSchemaValue])      extends ToolError[Nothing]
   final case class Tool[E](error: E)                                         extends ToolError[E]
@@ -69,6 +76,9 @@ object ToolError {
  */
 sealed trait ToolRpcFailure extends Product with Serializable
 object ToolRpcFailure {
+  type RemoteFunctionError = RemoteToolError
+  val RemoteFunctionError: RemoteToolError.type = RemoteToolError
+
   final case class ProtocolError(message: String)                            extends ToolRpcFailure
   final case class Denied(message: String)                                   extends ToolRpcFailure
   final case class NotFound(message: String)                                 extends ToolRpcFailure

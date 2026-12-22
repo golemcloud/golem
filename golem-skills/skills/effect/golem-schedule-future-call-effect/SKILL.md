@@ -1,16 +1,16 @@
 ---
 name: golem-schedule-future-call-effect
-description: "Scheduling a future agent invocation from Effect-based Golem agent code. Use for delayed calls, timed agent execution, reminders, or cancelable schedules with @golemcloud/effect-golem."
+description: "Scheduling a future actor (agent) invocation from Effect-based Golem actor code. Use for delayed calls, timed actor execution, reminders, or cancelable schedules with @golemcloud/effect-golem."
 ---
 
-# Scheduling a Future Agent Invocation with Effect
+# Scheduling a Future Actor Invocation with Effect
 
-A scheduled invocation asks Golem to call a typed remote agent method at a future wall-clock time.
+A scheduled invocation asks Golem to call a typed remote actor method at a future wall-clock time.
 Submitting the schedule returns immediately after the host accepts it; it does not wait for the
 target method to run and does not expose that method's eventual result.
 
-This skill covers agent-to-agent scheduling from Effect code. For scheduling from a shell with
-`golem agent invoke --schedule-at`, use the Effect CLI scheduling skill instead.
+This skill covers actor-to-actor scheduling from Effect code. For scheduling from a shell with
+`golem actor invoke --schedule-at`, use the Effect CLI scheduling skill instead.
 
 ## Schedule a Typed Remote Method
 
@@ -22,7 +22,7 @@ import { Effect, Ref } from "effect";
 import { DelayedRecorderDefinition } from "./delayed-recorder.js";
 
 // In an implementation where `state` is the snapshot Ref and `name` is
-// the agent's agent id field:
+// the actor's actor id field:
 const scheduleReport = () =>
   Effect.gen(function* () {
     const { count: newCount } = yield* Ref.updateAndGet(state, ({ count }) => ({
@@ -41,7 +41,7 @@ const scheduleReport = () =>
   }).pipe(Effect.scoped, Effect.orDie);
 ```
 
-Here `state` is the snapshot-backed `Ref` initialized by the agent implementation. Keep the
+Here `state` is the snapshot-backed `Ref` initialized by the actor implementation. Keep the
 application's normal `Ref` or snapshot state pattern rather than replacing it with a Promise or a
 local timer. `Effect.orDie` converts typed client and scheduling infrastructure failures into
 defects because the example handler declares no public error. If callers should recover from
@@ -49,7 +49,7 @@ scheduling failure, map it to a domain error declared in the method's `error` sc
 
 ## Exact Call Shape
 
-- `Target.client.upsert(...)` takes the complete named agent `id` record.
+- `Target.client.upsert(...)` takes the complete named actor `id` record.
 - Remote method inputs are named records. Pass `{}` for a method declared with `input: {}`.
 - `.schedule(...)` takes the absolute datetime first and the method input second.
 - Both `client.upsert(...)` and `.schedule(...)` are lazy Effects and must be yielded.
@@ -89,7 +89,7 @@ const scheduledAt = {
 WIT record, or pass `Date.now() + delayMs` directly as a numeric epoch-millisecond input.
 
 Treat the requested time as a lower bound. Scheduler polling and already queued work on the target
-agent can delay execution beyond that instant.
+actor can delay execution beyond that instant.
 
 ## Cancellation
 
@@ -127,7 +127,7 @@ const handle = yield* InvocationId.get(id, DelayedRecorderDefinition.methods.rec
 yield* handle.cancel;
 ```
 
-The ID only locates the invocation; it is not authority. Only the agent that scheduled it, or a
+The ID only locates the invocation; it is not authority. Only the actor that scheduled it, or a
 caller with management permission, can observe or cancel it. `.schedule(...)` never sends a scope
 card and rejects methods with streams. For a recurring loop, combine cancellation with a persisted
 generation number so stale invocations exit without doing work; see
@@ -141,4 +141,4 @@ generation number so stale invocations exit without doing work; see
 - Schedule retries with bounded backoff without sleeping inside the current invocation.
 
 Use a scheduled RPC rather than `setTimeout`, `Effect.sleep`, or a forked in-process fiber when the
-work must survive suspension and execute as a separate durable agent invocation.
+work must survive suspension and execute as a separate durable actor invocation.

@@ -51,6 +51,8 @@ fn param_type_contains_agent_stream(
     Parameterized(name, params) =>
       name == "AgentStream" ||
       name == "@schema.AgentStream" ||
+      name == "ActorStream" ||
+      name == "@schema.ActorStream" ||
       params
       .iter()
       .any(fn(param) {
@@ -349,6 +351,21 @@ fn emit_client(
     )
     buf.write_string(
       "pub async fn \{client}::\{AGENT_ID_METHOD}(self : \{client}) -> @schema.AgentId {\n  self.client.agent_id()\n}\n\n",
+    )
+    let mut actor_id = "actor_id"
+    let mut suffix = 2
+    while agent.methods.any(meth => {
+            meth.name == actor_id ||
+            "trigger_" + meth.name == actor_id ||
+            "schedule_" + meth.name == actor_id ||
+            "get_" + meth.name + "_invocation" == actor_id
+          }) {
+      actor_id = "actor_id_\{suffix}"
+      suffix += 1
+    }
+    buf.write_string("///|\n")
+    buf.write_string(
+      "pub async fn \{client}::\{actor_id}(self : \{client}) -> @schema.AgentId {\n  self.\{AGENT_ID_METHOD}()\n}\n\n",
     )
   }
   // drop

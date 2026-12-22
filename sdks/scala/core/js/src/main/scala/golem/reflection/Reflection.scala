@@ -58,6 +58,9 @@ sealed trait GolemReflectError extends Product with Serializable {
 }
 
 object GolemReflectError {
+  type FunctionRpc = ToolRpc
+  val FunctionRpc: ToolRpc.type = ToolRpc
+
   final case class Discovery(message: String)     extends GolemReflectError
   final case class Identity(message: String)      extends GolemReflectError
   final case class SchemaEncode(message: String)  extends GolemReflectError
@@ -142,6 +145,12 @@ final case class ReflectedConfigDeclaration(
 final case class ReflectedConfigJson(path: List[String], value: Json)
 
 object Reflection {
+  def getAllFunctionTypes(): Either[GolemReflectError, List[ToolType]]                = getAllToolTypes()
+  def getFunctionType(name: String): Either[GolemReflectError, ToolType]              = getToolType(name)
+  def getAllActorTypes(): Either[GolemReflectError, List[AgentType]]                  = getAllAgentTypes()
+  def getActorType(name: String): Either[GolemReflectError, Option[AgentType]]        = getAgentType(name)
+  def getActorTypeFor(actorId: AgentId): Either[GolemReflectError, Option[AgentType]] = getAgentTypeFor(actorId)
+
   def getAllToolTypes(): Either[GolemReflectError, List[ToolType]] =
     try sequence(ToolHostApi.getAllTools().map(ToolType.fromRegistered))
     catch { case NonFatal(error) => Left(GolemReflectError.Discovery(error.getMessage)) }
@@ -434,7 +443,9 @@ final class ReflectedAgentMethod private[reflection] (val definition: AgentMetho
     )
 }
 
-final case class InvocationMetadata(agentId: AgentId, invocationId: InvocationId)
+final case class InvocationMetadata(agentId: AgentId, invocationId: InvocationId) {
+  def actorId: AgentId = agentId
+}
 
 /**
  * The result of an awaited reflected invocation together with its final
@@ -447,6 +458,8 @@ final class DynamicAgentClient private (transport: Transport) {
 
   /** The ID of the target agent; see [[ReflectedAgentClient.agentId]]. */
   def agentId(): Future[Either[GolemReflectError, AgentId]] = transport.agentId()
+
+  def actorId(): Future[Either[GolemReflectError, AgentId]] = agentId()
 }
 
 object DynamicAgentClient {

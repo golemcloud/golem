@@ -42,6 +42,9 @@ final case class RemoteAgentClient(
   def agentId(): Future[AgentId] =
     rpc.agentId()
 
+  def actorId(): Future[AgentId] = agentId()
+  def actorTypeName: String      = agentTypeName
+
   /**
    * Invokes the method and awaits its result together with its final identity.
    * The call borrows `scopeCard`.

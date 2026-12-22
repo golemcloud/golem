@@ -279,6 +279,8 @@ pub struct AgentId {
     pub uuid: Uuid,
 }
 
+pub use AgentId as ActorId;
+
 impl AgentId {
     pub fn new(uuid: Uuid) -> Self {
         Self { uuid }

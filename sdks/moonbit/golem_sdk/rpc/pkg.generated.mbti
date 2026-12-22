@@ -24,11 +24,13 @@ pub fn InvocationIdParseError::not_equal(Self, Self) -> Bool
 pub fn InvocationIdParseError::to_repr(Self) -> @debug.Repr
 
 // Types and methods
+#alias(ActorClient)
 pub(all) struct AgentClient {
   agent_type_name : String
   rpc : @host.WasmRpc
   // private fields
 }
+#alias(actor_id)
 pub async fn AgentClient::agent_id(Self) -> @schema.AgentId
 pub fn AgentClient::bind_self(String) -> Self raise
 pub fn AgentClient::check_scope_card(Self, scope_card? : @permissions.ScopeCard) -> Unit
@@ -119,6 +121,7 @@ pub fn InvocationStatus::to_repr(Self) -> @debug.Repr
 // Type aliases
 
 // Traits
+#alias(ActorConfigOverrides)
 pub(open) trait AgentConfigOverrides {
   fn typed_values(Self) -> Array[@common.TypedAgentConfigValue] raise @types.AgentError
 }

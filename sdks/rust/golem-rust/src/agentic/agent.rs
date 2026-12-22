@@ -271,6 +271,15 @@ pub trait BaseAgent {
     /// Gets the ID of this agent.
     fn get_agent_id(&self) -> crate::AgentId;
 
+    /// Actor spelling of [`BaseAgent::get_agent_id`].
+    ///
+    /// If an agent trait also declares `get_actor_id`, method syntax can be ambiguous when both
+    /// traits are in scope. Use `BaseAgent::get_actor_id(self)` for this identity accessor, or
+    /// qualify the call with the agent trait for the user-defined method.
+    fn get_actor_id(&self) -> crate::AgentId {
+        self.get_agent_id()
+    }
+
     /// Dynamically performs a method invocation on this agent
     async fn invoke(
         &self,
@@ -294,6 +303,15 @@ pub trait BaseAgent {
 pub trait ExclusiveAgent {
     /// Gets the ID of this agent.
     fn get_agent_id(&self) -> crate::AgentId;
+
+    /// Actor spelling of [`ExclusiveAgent::get_agent_id`].
+    ///
+    /// If an agent trait also declares `get_actor_id`, method syntax can be ambiguous when both
+    /// traits are in scope. Use `ExclusiveAgent::get_actor_id(self)` for this identity accessor, or
+    /// qualify the call with the agent trait for the user-defined method.
+    fn get_actor_id(&self) -> crate::AgentId {
+        self.get_agent_id()
+    }
 
     /// Dynamically performs a method invocation on this agent
     async fn invoke(

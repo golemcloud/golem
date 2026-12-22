@@ -57,6 +57,7 @@ pub fn validate_tool_outputs(
 }
 
 ///|
+#alias(register_function_def_invoker)
 pub fn register_tool_def_invoker(
   tool : @toolCore.ToolDef,
   invoker : ToolInvoker,
@@ -80,6 +81,7 @@ pub fn register_tool_def_invoker(
 }
 
 ///|
+#alias(register_subfunction_def_invoker)
 pub fn register_subtool_def_invoker(
   tool : @toolCore.ToolDef,
   invoker : ToolInvoker,
@@ -93,6 +95,7 @@ pub fn register_subtool_def_invoker(
 }
 
 ///|
+#alias(register_wire_function_invoker)
 pub fn register_wire_tool_invoker(
   tool : @toolCommon.Tool,
   invoker : ToolInvoker,
@@ -106,6 +109,7 @@ pub fn register_wire_tool_invoker(
 }
 
 ///|
+#alias(register_wire_subfunction_invoker)
 pub fn register_wire_subtool_invoker(
   tool : @toolCommon.Tool,
   invoker : ToolInvoker,
@@ -141,6 +145,7 @@ async fn invoke_invoker(
 }
 
 ///|
+#alias(invoke_registered_function)
 pub async fn invoke_registered_tool(
   tool_name : String,
   command_path : Array[String],
@@ -161,6 +166,7 @@ pub async fn invoke_registered_tool(
 }
 
 ///|
+#alias(invoke_registered_subfunction)
 pub async fn invoke_registered_subtool(
   tool_name : String,
   command_path : Array[String],

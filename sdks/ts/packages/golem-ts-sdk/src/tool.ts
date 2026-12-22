@@ -915,26 +915,36 @@ export interface UniversalToolMiddlewareInvocation {
   readonly caller: Caller;
 }
 
+/** SDK-produced callback metadata, including forwarding function aliases. */
+export interface UniversalToolMiddlewareInvocationView extends UniversalToolMiddlewareInvocation {
+  readonly functionName: string;
+  readonly functionMetadata: WireTool;
+}
+
 export interface UniversalToolMiddlewareContext<Parameters = {}> {
   readonly underlying: UniversalToolUnderlying;
   readonly parameters: Parameters;
 }
 
-export type UniversalToolMiddlewareInvoke<Parameters = {}> = (
-  invocation: UniversalToolMiddlewareInvocation,
+export type UniversalToolMiddlewareInvoke<
+  Parameters = {},
+  Invocation extends UniversalToolMiddlewareInvocation = UniversalToolMiddlewareInvocation,
+> = (
+  invocation: Invocation,
   context: UniversalToolMiddlewareContext<Parameters>,
 ) => WireInvocationResult | Promise<WireInvocationResult>;
 
 export interface UniversalToolMiddlewareOptions<
   Name extends string,
   ParameterSchema extends StandardSchemaV1 = StandardSchemaV1<{}, {}>,
+  Invocation extends UniversalToolMiddlewareInvocation = UniversalToolMiddlewareInvocation,
 > {
   readonly name: Name;
   readonly version?: string;
   readonly aliases?: readonly string[];
   readonly doc?: DocInput;
   readonly parameterSchema?: ParameterSchema;
-  readonly invoke: UniversalToolMiddlewareInvoke<SchemaOutput<ParameterSchema>>;
+  readonly invoke: UniversalToolMiddlewareInvoke<SchemaOutput<ParameterSchema>, Invocation>;
 }
 
 export interface ToolClientInvocationResult {
@@ -996,6 +1006,14 @@ export class ToolInvokeError<Errors = never> extends Error {
 
   static tool<Errors>(error: Errors): ToolInvokeError<Errors> {
     return new ToolInvokeError({ tag: 'tool', error });
+  }
+
+  static function<Errors>(error: Errors): ToolInvokeError<Errors> {
+    return ToolInvokeError.tool(error);
+  }
+
+  mapFunction<Mapped>(map: (error: Errors) => Mapped): ToolInvokeError<Mapped> {
+    return this.mapTool(map);
   }
 
   mapTool<Mapped>(map: (error: Errors) => Mapped): ToolInvokeError<Mapped> {
@@ -1868,7 +1886,13 @@ export function toolDefinition<const Name extends string>(
 export function universalToolMiddleware<
   const Name extends string,
   ParameterSchema extends StandardSchemaV1 = StandardSchemaV1<{}, {}>,
->(options: UniversalToolMiddlewareOptions<Name, ParameterSchema>): ImplementedToolMiddleware<Name> {
+>(
+  options: UniversalToolMiddlewareOptions<
+    Name,
+    ParameterSchema,
+    UniversalToolMiddlewareInvocationView
+  >,
+): ImplementedToolMiddleware<Name> {
   try {
     ToolMiddlewareRegistry.registerSource(options.name, () => {
       if (typeof options.invoke !== 'function') {
