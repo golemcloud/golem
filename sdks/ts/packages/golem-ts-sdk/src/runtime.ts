@@ -898,13 +898,14 @@ class ResolvedAgentImpl {
 
     const stateJson = JSON.stringify(encodedState);
     if (omitted && !this.customSnapshot) {
+      const comparisonState = copySnapshotState(state);
       const restored = await validateSnapshotState(
         this.reg.snapshotStateSchema,
         decodeSnapshotState(JSON.parse(stateJson)),
       );
       encodeSnapshotState(restored);
       // Snapshot JSON treats -0 and 0 as the same value.
-      if (!deepEqual(state, restored, (left, right) => left === right)) {
+      if (!deepEqual(comparisonState, restored, (left, right) => left === right)) {
         throw 'snapshot state does not match its declared schema: the restored state differs';
       }
     }
