@@ -42,7 +42,7 @@ export const demo = {
       ["Statements", "Aug · Sep · Oct"],
       ["Active compute", "Running"],
     ],
-    copy: "Opening the tracker wakes the same actor. August, September and October are all here, with no server for you to restart.",
+    copy: "Reopen the tracker and all three statements are there. Golem starts the app again for you.",
   },
   cap: "Monthly budget",
   remaining: "left",
@@ -61,7 +61,7 @@ export const demo = {
       title: "Interrupt the report",
       copy: "Now allow just the rate provider. The server crashes and the rate changes. Golem finishes the report with the rate it recorded before the crash.",
       link: {
-        text: "Could a checkout charge twice?",
+        text: "What if the server crashes before the reply?",
         href: `${learn}/concepts/durable-execution#execution-guarantees`,
       },
       label: "Dollars per euro",
@@ -90,37 +90,31 @@ export const demo = {
 export const model = {
   label: "The programming model",
   title: "A whole app from two building blocks.",
-  intro:
-    "Two guests share one ticket to Saturday’s workshop. One arrives at nine. The other comes after lunch.",
+  intro: "Each actor and each function call runs in its own WebAssembly sandbox.",
+  policy: "Golem enforces the permissions you set for both.",
+  permissions: `${learn}/concepts/permissions`,
   blocks: [
     {
-      title: "Functions start fresh.",
-      copy: "Each scan runs a function. It asks the ticket actor to admit a guest, returns the answer and exits.",
-      link: "See how permissions work",
-      href: `${learn}/concepts/permissions`,
+      kind: "actor",
+      title: "Stateful actors",
+      copy: "An actor is an object with methods, private memory and its own filesystem. Its state survives crashes. You can even give it a shell.",
+      caption: "Three calls, one actor",
+      link: "Explore actors",
+      href: `${learn}/concepts/agents`,
     },
     {
-      title: "Actors remember.",
-      copy: "One actor keeps count for each ticket. Golem can unload it and restore the count from stored history on the next scan.",
-      link: "Explore durable execution",
-      href: `${learn}/concepts/durable-execution`,
+      kind: "function",
+      title: "Stateless functions",
+      copy: "A function starts each call with fresh, private memory. To keep data between calls, it can invoke a method on an actor.",
+      caption: "Three calls, three fresh sandboxes",
+      link: "Explore functions",
+      href: `${learn}/concepts/tools`,
     },
   ],
-  moments: [
-    { time: "9 am", action: "First scan", result: "1 of 2 admitted", detail: "Function ends" },
-    {
-      time: "Noon",
-      action: "Actor unloaded",
-      result: "1 of 2 admitted",
-      detail: "0 CPU · 0 RAM",
-      idle: true,
-    },
-    { time: "1 pm", action: "Second scan", result: "2 of 2 admitted", detail: "Function ends" },
-  ],
-  payoff: "When the desk goes quiet, the whole app can scale to zero compute.",
-  work: "This app needs no separate database or recovery code. On Golem Cloud, neither you nor your coding agent has servers to manage.",
-  next: "What happens on a third scan?",
-  href: "/use-cases/#disposable",
+  payoff: "Actors and functions scale to zero.",
+  work: "An idle app can use zero CPU and RAM while its actors keep their state. Many apps need no separate database. Golem Cloud runs the servers for you.",
+  next: "How scale to zero works",
+  href: `${learn}/concepts/agent-lifecycle#active-and-suspended`,
 };
 
 export const uses = {
@@ -160,19 +154,19 @@ export const operations = {
   guides: [
     {
       title: "Update safely",
-      copy: "Extend the cancellation window for new bookings. By default, existing bookings stay on the version they started with.",
+      copy: "Run versions side by side. New actors start on the version you deploy. You choose when to update existing actors.",
       href: `${learn}/develop/updating`,
-      icon: "calendar",
+      icon: "versions",
     },
     {
       title: "Trace a failure",
-      copy: "Missing a confirmation email? A new agent with access can check for the mail service’s reply in the same history Golem uses for recovery.",
+      copy: "You or your coding agent can inspect recorded calls, results and errors to see where a request failed.",
       href: `${learn}/debug`,
       icon: "search",
     },
     {
       title: "Roll back",
-      copy: "Restore a previous release for new bookings without rebuilding the app or rewinding your data.",
+      copy: "Restore a previous release for new actors in one command. Existing actors keep their code and data.",
       href: `${learn}/how-to-guides/common/golem-rollback`,
       icon: "rollback",
     },
