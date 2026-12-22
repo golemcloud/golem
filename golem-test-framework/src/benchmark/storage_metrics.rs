@@ -232,6 +232,29 @@ impl StorageMetricsClient {
         ))
     }
 
+    /// GOL-2350 benchmark branch: the runtime image counters of the only executor, by sample
+    /// name with labels, and the executor generation they belong to.
+    pub async fn runtime_image_counters(
+        &self,
+        cluster: &dyn WorkerExecutorCluster,
+    ) -> anyhow::Result<(u64, BTreeMap<String, u64>)> {
+        let executors = cluster.to_vec();
+        let [executor] = executors.as_slice() else {
+            bail!("recovery metrics require exactly one spawned executor");
+        };
+        let (_, generation, body) = self.scrape(executor.as_ref()).await?;
+        check_response(&body)?;
+        let mut counters = BTreeMap::new();
+        for line in body.lines() {
+            if let Some((sample, value)) = line.split_once(' ')
+                && sample.starts_with("golem_runtime_image_")
+            {
+                counters.insert(sample.to_string(), value.trim().parse::<f64>()? as u64);
+            }
+        }
+        Ok((generation, counters))
+    }
+
     async fn scrape(
         &self,
         executor: &dyn crate::components::worker_executor::WorkerExecutor,

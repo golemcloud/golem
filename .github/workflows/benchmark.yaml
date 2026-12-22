@@ -125,11 +125,8 @@ jobs:
   run-benchmark:
     needs: build-benchmarks
     runs-on: blacksmith-32vcpu-ubuntu-2204
-    timeout-minutes: 180
-    strategy:
-      fail-fast: false
-      matrix:
-        partition: [startup, durability-echo, bulk, streaming]
+    # GOL-2350 benchmark branch: one job runs every round of both snapshot kinds.
+    timeout-minutes: 330
     steps:
       - uses: actions/checkout@v5
         with:
@@ -147,49 +144,64 @@ jobs:
         with:
           redis-version: '8.0.2'
           auto-start: false
-      - name: Run benchmark partition
+      - name: Run GOL-2350 rounds, app snapshots and runtime images alternating
         id: benchmark
         continue-on-error: true
         env:
-          PARTITION: ${{ matrix.partition }}
           LOGICAL_TIMESTAMP: ${{ needs.build-benchmarks.outputs.timestamp }}
-          BUILD_ATTEMPT: ${{ needs.build-benchmarks.outputs.attempt }}
-          SDK_DATE: ${{ needs.build-benchmarks.outputs.sdk-date }}
-          FULL_MATRIX: ${{ inputs.full_matrix || false }}
+          GOLEM_LOG_FILTER: golem_worker_executor::worker::invocation_loop::snapshots=debug,golem_worker_executor::durable_host::snapshots=info
         run: |
-          # Re-running only measurements would mix logical attempts.
-          if [[ "$GITHUB_RUN_ATTEMPT" != "$BUILD_ATTEMPT" ]]; then
-            echo 'Measurement retries require Re-run all jobs.' >&2
-            exit 1
-          fi
-          sdk_args=(--sdk-date "$SDK_DATE")
-          if [[ "$FULL_MATRIX" == true ]]; then sdk_args+=(--full-matrix); fi
-          target/benchmarks/benchmarks \
-            --primary-only --retain-selected-zero-counts \
-            suite --partition "$PARTITION" "${sdk_args[@]}" \
-            --run-id "$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" \
-            --timestamp "$LOGICAL_TIMESTAMP" \
-            --save-to-json "$RUNNER_TEMP/partial-$PARTITION.json" \
-            --runner-id github-actions-blacksmith-32vcpu \
-            --runner-label "GitHub Actions (Blacksmith 32 vCPU)" \
-            --source-repository "$GITHUB_REPOSITORY" \
-            --source-commit-sha "$GITHUB_SHA" --source-ref "$GITHUB_REF" \
-            integration-tests/benchmark_suites/ci.yaml spawned
-      - name: Upload partial result
+          out="$RUNNER_TEMP/gol-2350"
+          mkdir -p "$out"
+          failed=0
+          for round in 1 2 3; do
+            # Alternate which kind goes first, so neither always runs on a fresher runner.
+            if (( round % 2 == 1 )); then modes=(app image); else modes=(image app); fi
+            for mode in "${modes[@]}"; do
+              if [[ "$mode" == image ]]; then
+                export GOLEM_ADVANCED__WORKER_EXECUTOR__OPLOG__DEFAULT_SNAPSHOT_KIND=RuntimeImage
+              else
+                export GOLEM_ADVANCED__WORKER_EXECUTOR__OPLOG__DEFAULT_SNAPSHOT_KIND=Application
+              fi
+              name="r$round-$mode"
+              echo "::group::GOL-2350 round $round, $mode"
+              date -u
+              if ! target/benchmarks/benchmarks \
+                --primary-only --retain-selected-zero-counts \
+                suite \
+                --run-id "$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$name" \
+                --timestamp "$LOGICAL_TIMESTAMP" \
+                --save-to-json "$out/$name.json" \
+                --runner-id github-actions-blacksmith-32vcpu \
+                --runner-label "GitHub Actions (Blacksmith 32 vCPU)" \
+                --source-repository "$GITHUB_REPOSITORY" \
+                --source-commit-sha "$GITHUB_SHA" --source-ref "$GITHUB_REF" \
+                integration-tests/benchmark_suites/gol-2350.yaml spawned \
+                > "$out/$name.log" 2>&1; then
+                echo "::warning::GOL-2350 round $round, $mode recorded a failure"
+                failed=1
+              fi
+              grep -E 'GOL2350_RECOVERY|Captured a runtime image|Restored the runtime image|Declined the runtime image|runtime image (is unavailable|does not restore)|ERROR' "$out/$name.log" | cut -c1-600 || true
+              echo "::endgroup::"
+            done
+          done
+          exit $failed
+      - name: Upload GOL-2350 results
         if: always()
         uses: actions/upload-artifact@v6
         with:
-          name: benchmark-partial-${{ matrix.partition }}-attempt${{ github.run_attempt }}
-          path: ${{ runner.temp }}/partial-${{ matrix.partition }}.json
-          if-no-files-found: error
-          retention-days: 7
+          name: gol-2350-attempt${{ github.run_attempt }}
+          path: ${{ runner.temp }}/gol-2350
+          if-no-files-found: warn
+          retention-days: 14
       - name: Fail on recorded benchmark failures
         if: steps.benchmark.outcome != 'success'
         run: exit 1
 
   merge-and-publish:
     needs: [build-benchmarks, run-benchmark]
-    if: ${{ always() && !cancelled() && needs.build-benchmarks.result == 'success' }}
+    # GOL-2350 benchmark branch: never merge or publish from this branch.
+    if: false
     runs-on: ubuntu-22.04
     timeout-minutes: 15
     steps:

@@ -52,6 +52,34 @@ use tracing::Level;
 
 const PHASE: Duration = Duration::from_secs(120);
 const ADMISSION_LIMIT: &str = "GOLEM_ADVANCED__WORKER_EXECUTOR__MEMORY__SYSTEM_MEMORY_OVERRIDE";
+const SNAPSHOT_KIND: &str = "GOLEM_ADVANCED__WORKER_EXECUTOR__OPLOG__DEFAULT_SNAPSHOT_KIND";
+
+/// GOL-2350 benchmark branch: whether the executor's default snapshot kind is a runtime image.
+fn image_mode() -> bool {
+    std::env::var(SNAPSHOT_KIND).as_deref() == Ok("RuntimeImage")
+}
+
+fn counter_delta(
+    after: &std::collections::BTreeMap<String, u64>,
+    before: &std::collections::BTreeMap<String, u64>,
+    prefix: &str,
+) -> std::collections::BTreeMap<String, u64> {
+    after
+        .iter()
+        .filter(|(name, _)| name.starts_with(prefix))
+        .map(|(name, value)| {
+            let label = name
+                .strip_prefix(prefix)
+                .unwrap_or(name)
+                .trim_matches(|c| c == '{' || c == '}')
+                .to_string();
+            (
+                label,
+                value.saturating_sub(before.get(name).copied().unwrap_or_default()),
+            )
+        })
+        .collect()
+}
 const MODULE_RESERVATION: u64 = 2 * 1024 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -518,13 +546,20 @@ impl LifecycleRun {
                 "agent lifecycle benchmarks require spawned mode, one executor and compilation caching",
             ));
         }
-        if std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true") {
+        // GOL-2350 benchmark branch: local measurement opt-in.
+        if std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true")
+            && std::env::var("GOLEM_BENCHMARK_LOCAL_LIFECYCLE").as_deref() != Ok("1")
+        {
             return Err(error(
                 "setup-context",
                 "lifecycle measurements require GitHub Actions",
             ));
         }
         let mut executor_env = Vec::new();
+        // GOL-2350 benchmark branch: the server default snapshot kind of the executor.
+        if let Ok(kind) = std::env::var(SNAPSHOT_KIND) {
+            executor_env.push((SNAPSHOT_KIND.to_string(), kind));
+        }
         let source = kind.recovery_source();
         let unload = matches!(kind, LifecycleKind::Unload(_));
         if source.is_some() {
@@ -781,6 +816,7 @@ impl LifecycleRun {
         let revision = iteration.component.revision;
         let source = self.kind.recovery_source();
         let filesystem = source == Some(RecoverySource::Filesystem);
+        let mut capture_report = None;
         let recovery = if let Some(source) = source {
             let size = self.config.size as u32;
             let seed = iteration.call(&target, "seed", data_value!(size)).await?;
@@ -800,7 +836,7 @@ impl LifecycleRun {
                 }
             }
             let checksum = expected_checksum(size, turn);
-            let (fingerprint, extent, span) = tokio::time::timeout(PHASE, async {
+            let (fingerprint, extent, span, snapshots) = tokio::time::timeout(PHASE, async {
                 let store = context
                     .oplog
                     .as_ref()
@@ -846,6 +882,26 @@ impl LifecycleRun {
                                     Ok((index, golem_common::serialization::decode(&bytes)?))
                                 })
                                 .collect::<anyhow::Result<Vec<_>>>()?;
+                            let snapshots = history
+                                .iter()
+                                .filter_map(|(_, entry)| match entry {
+                                    OplogEntry::Snapshot { state, .. } => Some(match state {
+                                        golem_common::model::oplog::SnapshotState::Application {
+                                            ..
+                                        } => serde_json::json!({"kind": "application"}),
+                                        golem_common::model::oplog::SnapshotState::RuntimeImage {
+                                            size,
+                                            base,
+                                            ..
+                                        } => serde_json::json!({
+                                            "kind": "image",
+                                            "size": size,
+                                            "base": format!("{base:?}"),
+                                        }),
+                                    }),
+                                    _ => None,
+                                })
+                                .collect::<Vec<_>>();
                             if let Some(span) = ReplaySpan::from_history(
                                 &history,
                                 source,
@@ -858,6 +914,7 @@ impl LifecycleRun {
                                     metadata.fingerprint,
                                     extent,
                                     span,
+                                    snapshots,
                                 ));
                             }
                         }
@@ -867,6 +924,24 @@ impl LifecycleRun {
             })
             .await
             .context("waiting for settled and confirmed recovery history")??;
+            // GOL-2350 benchmark branch: every snapshot is of the configured kind.
+            let expected_kind = match source {
+                RecoverySource::Replay => None,
+                _ if image_mode() => Some("image"),
+                _ => Some("application"),
+            };
+            ensure!(
+                snapshots
+                    .iter()
+                    .all(|snapshot| Some(snapshot["kind"].as_str().unwrap_or_default())
+                        == expected_kind),
+                "snapshots are not all of kind {expected_kind:?}: {snapshots:?}"
+            );
+            let (_, captures) = context
+                .metrics
+                .runtime_image_counters(cluster.as_ref())
+                .await?;
+            capture_report = Some((snapshots, captures));
             if !unload {
                 context.restart(None).await?;
             }
@@ -947,6 +1022,10 @@ impl LifecycleRun {
             .metrics
             .recovery_snapshot(cluster.as_ref(), filesystem)
             .await?;
+        let (image_generation, images_before) = context
+            .metrics
+            .runtime_image_counters(cluster.as_ref())
+            .await?;
         let request = request(
             &target,
             recovery
@@ -973,6 +1052,51 @@ impl LifecycleRun {
             .recovery_snapshot(cluster.as_ref(), filesystem)
             .await?
             .delta(&before)?;
+        let (generation_after, images_after) = context
+            .metrics
+            .runtime_image_counters(cluster.as_ref())
+            .await?;
+        ensure!(
+            generation_after == image_generation,
+            "executor changed during the recovery window"
+        );
+        let restores = counter_delta(
+            &images_after,
+            &images_before,
+            "golem_runtime_image_restore_total",
+        );
+        let restored = restores
+            .get(r#"outcome="restored""#)
+            .copied()
+            .unwrap_or_default();
+        let other_restores = restores.values().sum::<u64>() - restored;
+        let expect_image = image_mode() && source.is_some_and(|s| s != RecoverySource::Replay);
+        let (snapshots, captures) = capture_report.unwrap_or_default();
+        let empty = Default::default();
+        eprintln!(
+            "GOL2350_RECOVERY {}",
+            serde_json::json!({
+                "sdk": self.sdk.suffix(),
+                "source": format!("{source:?}"),
+                "size": self.config.size,
+                "image_mode": image_mode(),
+                "first_response_ms": elapsed.as_secs_f64() * 1000.0,
+                "restores": restores,
+                "captures": counter_delta(&captures, &empty, "golem_runtime_image_capture_total"),
+                "written_bytes": counter_delta(
+                    &captures,
+                    &empty,
+                    "golem_runtime_image_written_bytes_total"
+                ),
+                "snapshots": snapshots.len(),
+                "last_snapshot": snapshots.last(),
+            })
+        );
+        ensure!(
+            restored == u64::from(expect_image) && other_restores == 0,
+            "expected {} runtime image restores, saw {restores:?}",
+            u64::from(expect_image)
+        );
         ensure!(
             counts.compilations == 0
                 && counts.filesystem_failed == 0
