@@ -416,8 +416,11 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
                 principal,
             )
             .await?;
-            worker.cancel_invocation(idempotency_key).await?;
-            Ok(true)
+            if worker.cancel_invocation(idempotency_key).await? {
+                Ok(true)
+            } else {
+                Err(WorkerExecutorError::invalid_request("Invocation not found"))
+            }
         } else if status.invocation_results.contains_key(&idempotency_key) {
             Ok(false)
         } else if status.current_idempotency_key.as_ref() == Some(&idempotency_key)
@@ -446,8 +449,11 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
                         .iter()
                         .any(|invocation| invocation.idempotency_key() == Some(&idempotency_key))
                     {
-                        worker.cancel_invocation(idempotency_key).await?;
-                        Ok(true)
+                        if worker.cancel_invocation(idempotency_key).await? {
+                            Ok(true)
+                        } else {
+                            Err(WorkerExecutorError::invalid_request("Invocation not found"))
+                        }
                     } else {
                         Err(WorkerExecutorError::invalid_request("Invocation not found"))
                     }

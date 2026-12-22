@@ -177,7 +177,17 @@ impl StartClaim {
     }
 
     pub(super) fn matches_function_name(&self, actual: &HostFunctionName) -> bool {
-        *actual == self.function_name || self.tool_rejection_function_name.as_ref() == Some(actual)
+        *actual == self.function_name
+            || self.tool_rejection_function_name.as_ref() == Some(actual)
+            || self.legacy_function_name().as_ref() == Some(actual)
+    }
+
+    /// The function of the earlier full-schema record of this call, so that histories in that
+    /// format keep replaying. Only the RPC agent type resolution has one: 1.6.4 and 1.6.5
+    /// executors record it as the reflection call `golem::agent::get_agent_type`.
+    fn legacy_function_name(&self) -> Option<HostFunctionName> {
+        (self.function_name == HostFunctionName::GolemRpcWasmRpcResolveAgentType)
+            .then_some(HostFunctionName::GolemAgentGetAgentType)
     }
 
     /// Whether the `Start` must carry a request payload: `true` for durable host calls, `false`
@@ -221,8 +231,12 @@ impl StartClaim {
     /// Human-readable description of the expected `Start`, used as the "expected" side of an
     /// `unexpected_oplog_entry` claim error.
     pub(crate) fn expected_description(&self) -> String {
-        let function_name = match &self.tool_rejection_function_name {
-            Some(rejected) => format!("{} or {rejected}", self.function_name),
+        let function_name = match self
+            .tool_rejection_function_name
+            .clone()
+            .or_else(|| self.legacy_function_name())
+        {
+            Some(alternative) => format!("{} or {alternative}", self.function_name),
             None => self.function_name.to_string(),
         };
         let request = match self.kind {

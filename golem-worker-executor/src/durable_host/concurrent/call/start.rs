@@ -755,9 +755,14 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
         executed: ExecutedAccessStart<Pair, P>,
     ) -> Self {
         let is_live = executed.replay.is_none();
+        let claimed_function_name = executed
+            .replay
+            .as_ref()
+            .and_then(|replay| replay.claimed_function_name().cloned());
         DurableCallSession {
             start_idx: executed.start_idx,
             is_live,
+            claimed_function_name,
             persisted: executed.persisted,
             request_upload: executed.request_upload,
             replay: executed.replay,

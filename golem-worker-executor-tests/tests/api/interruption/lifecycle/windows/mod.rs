@@ -6,6 +6,7 @@ use golem_worker_executor::services::HasOplog;
 use pretty_assertions::assert_eq;
 use test_r::test;
 
+mod pickup;
 mod retained_terminal;
 
 #[test]

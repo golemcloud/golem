@@ -843,14 +843,12 @@ where
                                 durable_worker_ctx::<Ctx, U>(access.data_mut())
                                     .create_interrupt_signal()
                             });
-                            let retry = async {
-                                if !physical.body.prepare_for_status_retry().await {
-                                    return false;
-                                }
-                                tokio::time::sleep(delay).await;
-                                true
-                            };
-                            let replayable = match select(Box::pin(retry), interrupt).await {
+                            let replayable = match select(
+                                Box::pin(physical.body.prepare_for_status_retry()),
+                                interrupt,
+                            )
+                            .await
+                            {
                                 Either::Left((replayable, _)) => replayable,
                                 Either::Right((kind, _)) => {
                                     handle.abandon_for_trap();
@@ -860,6 +858,12 @@ where
                                     )));
                                 }
                             };
+                            if replayable && let Err(kind) = wait_retry_backoff(store, delay).await
+                            {
+                                handle.abandon_for_trap();
+                                let error: anyhow::Error = kind.into();
+                                return Err(HttpError::trap(wasmtime::Error::from_anyhow(error)));
+                            }
                             if let Some(error) = physical.body.recovery.error() {
                                 return Err(HttpError::trap(wasmtime::Error::from_anyhow(
                                     handle.trap(error),

@@ -137,6 +137,7 @@ pub(super) fn running_lifecycle(
         sender: tokio::sync::mpsc::unbounded_channel().0,
         queue: Default::default(),
         waiting_for_command: Default::default(),
+        durable_invocation_taken: Default::default(),
         concurrent_agent_permit_held: Arc::new(AtomicBool::new(true)),
         filesystem_activity: Default::default(),
         filesystem_snapshot_slot: Default::default(),

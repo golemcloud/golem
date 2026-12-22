@@ -663,6 +663,10 @@ impl<Ctx: WorkerCtx> InvocationHooks for DurableWorkerCtx<Ctx> {
                 .worker()
                 .commit_oplog_and_update_state(CommitLevel::Always)
                 .await?;
+            self.public_state
+                .worker()
+                .release_taken_durable_invocation()
+                .await;
         }
         Ok(())
     }

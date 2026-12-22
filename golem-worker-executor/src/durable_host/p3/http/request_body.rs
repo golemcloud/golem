@@ -348,9 +348,9 @@ impl DurableRequestBody {
         state.wake_all();
     }
 
-    /// Drain mode for response-resend rebuilds that require a complete recording:
-    /// pulls the rest of the guest body without an attempt demanding it, recording
-    /// every frame, and resolves once the terminal is known.
+    /// Drain mode for transport retries and response-resend rebuilds that need a
+    /// complete recording: pulls the rest of the guest body without an attempt
+    /// demanding it, recording every frame, and resolves once the terminal is known.
     pub(super) async fn drain_to_terminal(&self) -> DurableRequestBodyDrainOutcome {
         futures::future::poll_fn(|cx| self.poll_drain(cx)).await
     }
