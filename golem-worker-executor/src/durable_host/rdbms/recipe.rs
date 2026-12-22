@@ -29,7 +29,7 @@
 
 use super::{
     RdbmsConnection, RdbmsDurabilityPairs, RdbmsResultStreamEntry, RdbmsTransactionEntry,
-    RdbmsTransactionState, StreamTransaction,
+    RdbmsTransactionState, StreamTransaction, TransactionTerminal,
 };
 use crate::durable_host::DurableWorkerCtx;
 use crate::durable_host::runtime_image::codec::Decline;
@@ -51,6 +51,25 @@ struct TransactionRecord {
     transaction_id: TransactionId,
     begin_index: OplogIndex,
     persisted: bool,
+    /// The terminal that the guest selected, which refuses a second commit or rollback.
+    terminal: Option<u8>,
+}
+
+fn terminal_code(terminal: TransactionTerminal) -> u8 {
+    match terminal {
+        TransactionTerminal::Commit => 0,
+        TransactionTerminal::Rollback => 1,
+        TransactionTerminal::Drop => 2,
+    }
+}
+
+fn terminal_of(code: u8) -> Result<TransactionTerminal, String> {
+    Ok(match code {
+        0 => TransactionTerminal::Commit,
+        1 => TransactionTerminal::Rollback,
+        2 => TransactionTerminal::Drop,
+        other => return Err(format!("the record names an unknown terminal {other}")),
+    })
 }
 
 struct TransactionRecipe<T>(PhantomData<fn() -> T>);
@@ -85,6 +104,7 @@ where
                         transaction_id: transaction_id.clone(),
                         begin_index: entry.begin_index,
                         persisted: entry.persisted,
+                        terminal: entry.terminal.get().copied().map(terminal_code),
                     })
                 }
                 RdbmsTransactionState::Open(_) | RdbmsTransactionState::Reconstructed(_) => Err(
@@ -108,6 +128,9 @@ where
                 record.begin_index,
                 record.persisted,
             );
+            if let Some(code) = record.terminal {
+                let _ = entry.terminal.set(terminal_of(code)?);
+            }
             let resource = ctx.table().push(entry).map_err(|error| error.to_string())?;
             ctx.table()
                 .get_mut(&resource)

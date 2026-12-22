@@ -9,8 +9,9 @@ use golem_rust::bindings::golem::api::context::{
 };
 use golem_rust::bindings::golem::api::oplog::{GetOplog, SearchOplog};
 use golem_rust::bindings::golem::rdbms::postgres::{
-    DbConnection as PgConnection, DbResultStream as PgResultStream, DbTransaction as PgTransaction,
-    DbValue as PgValue, LazyDbValue as PgLazyValue,
+    DbColumnType as PgColumnType, DbConnection as PgConnection, DbResultStream as PgResultStream,
+    DbTransaction as PgTransaction, DbValue as PgValue, LazyDbColumnType as PgLazyColumnType,
+    LazyDbValue as PgLazyValue,
 };
 use golem_rust::bindings::wasi::blobstore::blobstore;
 use golem_rust::bindings::wasi::blobstore::container::Container;
@@ -104,6 +105,17 @@ enum Held {
     PgLazy(PgLazyValue),
     /// A child of the kept lazy value, as its `get` gave it.
     PgLazyChild(PgLazyValue),
+    /// A lazy array of one lazy array, and that child as its `get` gave it. No handle holds the
+    /// child's own children.
+    PgLazyNested(PgLazyValue),
+    PgLazyNestedChild(PgLazyValue),
+    /// A lazy value whose `get` the agent never called, so no handle holds its children.
+    PgLazyInline(PgLazyValue),
+    PgLazyType(PgLazyColumnType),
+    /// The child of the kept lazy column type, as its `get` gave it.
+    PgLazyTypeChild(PgLazyColumnType),
+    /// One of two lazy values that name the same child, which no handle holds.
+    PgShared(PgLazyValue),
     PgConnection(PgConnection),
     KvIncoming(KvIncoming),
     KvOutgoing(KvOutgoing),
@@ -176,15 +188,28 @@ pub trait HeldResources {
     /// an outgoing blob value with `value`, a Postgres connection to `postgres`, a result stream
     /// of a three-row query that gave its first batch, a committed transaction, a lazy value
     /// of an array of two text values, and the handles of its two children that its `get` gives.
+    /// It also keeps a lazy array of an array of two texts with the handle of its child that its
+    /// `get` gives, a lazy array whose `get` it never calls, and a lazy column type of an array of
+    /// arrays of text with the handle of its child that its `get` gives.
     async fn hold_storage(&self, postgres: String, value: Vec<u8>) -> Result<(), String>;
     /// Uses what `hold_storage` keeps. Gives the outcome of the next read of the result stream
-    /// (its error, or `rows` or `end`), the texts of the kept children of the lazy array, and the
-    /// bodies of the key-value and the blob incoming values.
+    /// (its error, or `rows` or `end`), the texts of the kept children of the lazy arrays, the
+    /// texts of the array whose `get` was never called, the shape of the kept child column type,
+    /// and the bodies of the key-value and the blob incoming values. Each `get` gives the guest
+    /// handles of the entries that the parent names, so a read deletes the children it reads
+    /// through; the read touches no child of the first lazy array.
     async fn use_held_storage(&self) -> Result<(String, Vec<String>, Vec<u8>, Vec<u8>), String>;
     /// Drops the kept handle of the first child of the lazy array, then reads the first child
     /// through the array's `get`, without retries. The array and the dropped handle shared the
     /// child's entry, so the read traps.
     fn drop_lazy_child_and_get(&self) -> Result<String, String>;
+    /// Rolls back the kept transaction, which `hold_storage` committed, and gives the error.
+    async fn rollback_held_transaction(&self) -> Result<(), String>;
+    /// Keeps two lazy arrays that name the same child: the second is made of the handle that the
+    /// first one's `get` gives, so no handle holds the child.
+    fn share_lazy_child(&self) -> Result<(), String>;
+    /// Drops the second of the two lazy arrays that `share_lazy_child` keeps.
+    fn release_shared_lazy_child(&self) -> Result<(), String>;
     fn held(&self) -> u32;
     /// Reads up to `len` bytes from the input stream at `index` of the ones the agent keeps. A
     /// failed read gives the debug string of its error, or `closed`.
@@ -638,6 +663,31 @@ impl HeldResources for HeldResourcesImpl {
             PgLazyValue::new(PgValue::Text("first".to_string())),
             PgLazyValue::new(PgValue::Text("second".to_string())),
         ]));
+        let nested = PgLazyValue::new(PgValue::Array(vec![PgLazyValue::new(PgValue::Array(
+            vec![
+                PgLazyValue::new(PgValue::Text("inner-a".to_string())),
+                PgLazyValue::new(PgValue::Text("inner-b".to_string())),
+            ],
+        ))]));
+        let PgValue::Array(nested_children) = nested.get() else {
+            return Err("the nested lazy value is not an array".to_string());
+        };
+        self.keep(Held::PgLazyNested(nested));
+        for child in nested_children {
+            self.keep(Held::PgLazyNestedChild(child));
+        }
+        let inline = PgLazyValue::new(PgValue::Array(vec![PgLazyValue::new(PgValue::Text(
+            "own".to_string(),
+        ))]));
+        let column_type = PgLazyColumnType::new(PgColumnType::Array(PgLazyColumnType::new(
+            PgColumnType::Array(PgLazyColumnType::new(PgColumnType::Text)),
+        )));
+        let PgColumnType::Array(column_type_child) = column_type.get() else {
+            return Err("the lazy column type is not an array".to_string());
+        };
+        self.keep(Held::PgLazyInline(inline));
+        self.keep(Held::PgLazyType(column_type));
+        self.keep(Held::PgLazyTypeChild(column_type_child));
 
         let PgValue::Array(children) = lazy.get() else {
             return Err("the lazy value is not an array".to_string());
@@ -682,10 +732,17 @@ impl HeldResources for HeldResourcesImpl {
                 Held::PgLazyChild(child) => Some(child),
                 _ => None,
             })
-            .map(|child| match child.get() {
-                PgValue::Text(text) => Ok(text),
-                other => Err(error(other)),
-            })
+            .chain(held.iter().filter_map(|held| match held {
+                Held::PgLazyNestedChild(child) | Held::PgLazyInline(child) => Some(child),
+                _ => None,
+            }))
+            .map(|child| render_value(child.get()))
+            .chain(held.iter().filter_map(|held| match held {
+                Held::PgLazyTypeChild(column_type) => {
+                    Some(Ok(render_column_type(column_type.get())))
+                }
+                _ => None,
+            }))
             .collect::<Result<Vec<_>, _>>()?;
         let kv = held
             .iter()
@@ -748,6 +805,48 @@ impl HeldResources for HeldResourcesImpl {
             PgValue::Text(text) => Ok(text),
             other => Err(error(other)),
         }
+    }
+
+    async fn rollback_held_transaction(&self) -> Result<(), String> {
+        let index = self
+            .held
+            .borrow()
+            .iter()
+            .position(|held| matches!(held, Held::PgTransaction(_)))
+            .ok_or("the agent keeps no transaction")?;
+        // The transaction leaves the list during the rollback, so no borrow lasts across the await.
+        let Held::PgTransaction(transaction) = self.held.borrow_mut().remove(index) else {
+            unreachable!("the position is of a transaction")
+        };
+        let rolled_back = transaction.rollback().await.map_err(error);
+        self.held
+            .borrow_mut()
+            .insert(index, Held::PgTransaction(transaction));
+        rolled_back
+    }
+
+    fn share_lazy_child(&self) -> Result<(), String> {
+        let first = PgLazyValue::new(PgValue::Array(vec![PgLazyValue::new(PgValue::Text(
+            "shared".to_string(),
+        ))]));
+        let PgValue::Array(children) = first.get() else {
+            return Err("the lazy value is not an array".to_string());
+        };
+        let second = PgLazyValue::new(PgValue::Array(children));
+        self.keep(Held::PgShared(first));
+        self.keep(Held::PgShared(second));
+        Ok(())
+    }
+
+    fn release_shared_lazy_child(&self) -> Result<(), String> {
+        let index = self
+            .held
+            .borrow()
+            .iter()
+            .rposition(|held| matches!(held, Held::PgShared(_)))
+            .ok_or("the agent keeps no shared lazy value")?;
+        drop(self.held.borrow_mut().remove(index));
+        Ok(())
     }
 
     fn held(&self) -> u32 {
@@ -820,5 +919,27 @@ impl HeldResources for HeldResourcesImpl {
         _context: golem_rust::agentic::SnapshotRestoreContext,
     ) -> Result<Self, String> {
         Err("HeldResources has no application snapshot".to_string())
+    }
+}
+
+/// The texts of a lazy value: a text, or the texts of an array's children joined by `+`.
+fn render_value(value: PgValue) -> Result<String, String> {
+    match value {
+        PgValue::Text(text) => Ok(text),
+        PgValue::Array(children) => Ok(children
+            .iter()
+            .map(|child| render_value(child.get()))
+            .collect::<Result<Vec<_>, _>>()?
+            .join("+")),
+        other => Err(error(other)),
+    }
+}
+
+/// The shape of a lazy column type, such as `array(text)`.
+fn render_column_type(column_type: PgColumnType) -> String {
+    match column_type {
+        PgColumnType::Text => "text".to_string(),
+        PgColumnType::Array(child) => format!("array({})", render_column_type(child.get())),
+        other => format!("{other:?}"),
     }
 }
