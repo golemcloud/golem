@@ -36,7 +36,7 @@ use golem_worker_executor_test_utils::{
     LastUniqueId, PrecompiledComponent, Teardown, TestContext, TestExecutorOverrides,
     TestWorkerCtx, TestWorkerExecutor, WorkerExecutorTestDependencies, start_with_overrides,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 use test_r::inherit_test_dep;
 use wasmtime::component::Resource;
@@ -46,6 +46,7 @@ use wasmtime_wasi::p2::bindings::sockets::tcp::{HostTcpSocket, TcpSocket};
 use wasmtime_wasi::p2::bindings::sockets::udp::{HostUdpSocket, UdpSocket};
 
 pub(crate) mod golem;
+pub(crate) mod storage;
 pub(crate) mod wasi;
 
 inherit_test_dep!(WorkerExecutorTestDependencies);
@@ -73,11 +74,12 @@ async fn record_table(
         .map(|(rep, _)| rep)
         .collect::<Vec<_>>();
     reps.sort();
+    let held = reps.iter().copied().collect::<HashSet<_>>();
     let mut records = Vec::new();
     for rep in reps {
         let mut accepted = Vec::new();
         for recipe in recipes {
-            if let Ok(recorded) = recipe.record(ctx, rep).await {
+            if let Ok(recorded) = recipe.record_among(ctx, rep, &held).await {
                 accepted.push(HostResourceRecord {
                     instance: 0,
                     handle: rep,
@@ -207,6 +209,7 @@ async fn recreate_and_record(
         .iter()
         .map(|((_, handle), rep)| (*rep, *handle))
         .collect::<HashMap<_, _>>();
+    let held = made.values().copied().collect::<HashSet<_>>();
     let mut out = Vec::new();
     for record in live {
         let rep = made[&(record.instance, record.handle)];
@@ -214,12 +217,15 @@ async fn recreate_and_record(
             .iter()
             .find(|recipe| recipe.name() == record.recipe)
             .expect("the recipe of a live record exists");
-        let recorded = recipe.record(ctx, rep).await.map_err(|decline| {
-            WorkerExecutorError::runtime(format!(
-                "the recreated {} declines its record: {decline:?}",
-                record.recipe
-            ))
-        })?;
+        let recorded = recipe
+            .record_among(ctx, rep, &held)
+            .await
+            .map_err(|decline| {
+                WorkerExecutorError::runtime(format!(
+                    "the recreated {} declines its record: {decline:?}",
+                    record.recipe
+                ))
+            })?;
         out.push(Recreated {
             record: record.clone(),
             rep,

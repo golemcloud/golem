@@ -34,6 +34,7 @@ use golem_common::model::oplog::{
 use golem_common::model::{AgentEvent, AgentStatus, OwnedAgentId};
 use golem_common::schema::{FromSchema, TypedSchemaValue};
 use golem_common::{agent_key, data_value};
+use golem_test_framework::components::rdb::docker_postgres::DockerPostgresRdb;
 use golem_test_framework::dsl::{TestDsl, within};
 use golem_test_framework::local_http::LocalHttpServer;
 use golem_test_framework::oplog::OplogShape;
@@ -53,8 +54,9 @@ use pretty_assertions::assert_eq;
 use serde::Deserialize;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use test_r::{inherit_test_dep, test, timeout};
+use test_r::{inherit_test_dep, test, test_dep, timeout};
 use tokio::sync::mpsc::UnboundedReceiver;
+use uuid::Uuid;
 
 inherit_test_dep!(WorkerExecutorTestDependencies);
 inherit_test_dep!(LastUniqueId);
@@ -1414,4 +1416,129 @@ async fn a_retired_scope_card_restored_from_a_runtime_image_lends_no_authority(
         "the restored handle of the retired card lends no authority"
     );
     assert_settled(&fixture.executor, &fixture.worker_id).await
+}
+
+#[test_dep(scope = Shared)]
+async fn image_postgres() -> DockerPostgresRdb {
+    DockerPostgresRdb::new(&Uuid::new_v4().to_string(), false).await
+}
+
+/// What `use_held_storage` reads: the next read of the result stream, the texts of the lazy
+/// array's children, and the bytes of the key-value and blob storage incoming values.
+type HeldStorageReads = (String, Vec<String>, Vec<u8>, Vec<u8>);
+
+/// An agent that keeps storage resources restarts from its runtime image and uses them, as
+/// replay leaves them: the result stream is lost, so its next read reports `resource-lost`
+/// instead of the rows after its first batch; the kept children of the lazy array give their
+/// texts; and the key-value and blob incoming values give the stored bytes. The lazy array and
+/// the guest's handles of its children share their table entries, as in live execution and
+/// replay: after the guest drops the handle of the first child, a read of that child through
+/// the array traps on a live agent and on the restored one alike. A restore that gave the array
+/// its own copies of the children would read the dropped child.
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn a_restart_restores_the_storage_resources_an_agent_keeps_from_its_runtime_image(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    image_postgres: &DockerPostgresRdb,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    with_snapshot_store(|store| async move {
+        restores_the_storage_resources(last_unique_id, deps, host_api_tests, image_postgres, &store)
+            .await
+    })
+    .await
+}
+
+async fn restores_the_storage_resources(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    host_api_tests: &PrecompiledComponent,
+    postgres: &DockerPostgresRdb,
+    store: &TestFilesystemSnapshotStore,
+) -> anyhow::Result<()> {
+    let value = b"held value".to_vec();
+    let mut fixture = HeldResourcesFixture::start(
+        deps,
+        last_unique_id,
+        host_api_tests,
+        store,
+        "storage-restart",
+    )
+    .await?;
+    let held: Result<(), String> = fixture
+        .call(
+            "hold_storage",
+            data_value!(postgres.public_connection_string(), value.clone()),
+        )
+        .await?;
+    assert_eq!(held, Ok(()));
+    let image = fixture.image_after_last_invocation().await?;
+
+    let mut fixture = fixture.restart_from(image).await?;
+
+    let used: Result<HeldStorageReads, String> =
+        fixture.call("use_held_storage", data_value!()).await?;
+    let (read, children, kv, blob) = used.map_err(anyhow::Error::msg)?;
+    assert!(
+        read.starts_with("Error::ResourceLost("),
+        "the restored result stream is lost, as replay leaves it, so its read reports \
+         resource-lost, not more rows: {read}"
+    );
+    assert_eq!(
+        children,
+        vec!["first".to_string(), "second".to_string()],
+        "the lazy array keeps its children"
+    );
+    assert_eq!(
+        kv, value,
+        "the key-value incoming value gives the stored bytes"
+    );
+    assert_eq!(
+        blob, value,
+        "the blob incoming value gives the stored bytes"
+    );
+    assert_settled(&fixture.executor, &fixture.worker_id).await?;
+
+    let live = agent_key!("HeldResources", "storage-live");
+    let held = fixture
+        .executor
+        .invoke_and_await_typed::<Result<(), String>>(
+            &fixture.component,
+            &live,
+            "hold_storage",
+            data_value!(postgres.public_connection_string(), value.clone()),
+        )
+        .await?;
+    assert_eq!(held, Ok(()));
+    let on_live = fixture
+        .executor
+        .invoke_and_await_agent(
+            &fixture.component,
+            &live,
+            "drop_lazy_child_and_get",
+            data_value!(),
+        )
+        .await;
+    assert!(
+        on_live.is_err(),
+        "on a live agent, the read of a dropped child through the array traps: {on_live:?}"
+    );
+    let on_restored = fixture
+        .executor
+        .invoke_and_await_agent(
+            &fixture.component,
+            &fixture.agent_id,
+            "drop_lazy_child_and_get",
+            data_value!(),
+        )
+        .await;
+    assert!(
+        on_restored.is_err(),
+        "the restored array shares the child's entry with the dropped handle, so the read traps \
+         as on the live agent: {on_restored:?}"
+    );
+    Ok(())
 }

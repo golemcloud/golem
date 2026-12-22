@@ -8,6 +8,18 @@ use golem_rust::bindings::golem::api::context::{
     InvocationContext, Span, current_context, start_span,
 };
 use golem_rust::bindings::golem::api::oplog::{GetOplog, SearchOplog};
+use golem_rust::bindings::golem::rdbms::postgres::{
+    DbConnection as PgConnection, DbResultStream as PgResultStream, DbTransaction as PgTransaction,
+    DbValue as PgValue, LazyDbValue as PgLazyValue,
+};
+use golem_rust::bindings::wasi::blobstore::blobstore;
+use golem_rust::bindings::wasi::blobstore::container::Container;
+use golem_rust::bindings::wasi::blobstore::types::{
+    IncomingValue as BlobIncoming, OutgoingValue as BlobOutgoing,
+};
+use golem_rust::bindings::wasi::keyvalue::eventual::{
+    Bucket, IncomingValue as KvIncoming, OutgoingValue as KvOutgoing,
+};
 use golem_rust::quota::{QuotaToken, Reservation};
 use golem_rust::retry::{
     CountBoxConfig, NamedRetryPolicy, PolicyNode, PredicateNode, RetryPolicy, RetryPolicyGuard,
@@ -87,6 +99,18 @@ enum Held {
     Quota(QuotaToken),
     Rpc(WasmRpc),
     ScopeCard(PermissionCard),
+    PgStream(PgResultStream),
+    PgTransaction(PgTransaction),
+    PgLazy(PgLazyValue),
+    /// A child of the kept lazy value, as its `get` gave it.
+    PgLazyChild(PgLazyValue),
+    PgConnection(PgConnection),
+    KvIncoming(KvIncoming),
+    KvOutgoing(KvOutgoing),
+    Bucket(Bucket),
+    BlobIncoming(BlobIncoming),
+    BlobOutgoing(BlobOutgoing),
+    Container(Container),
 }
 
 /// What `hold_golem` saw of the open span and the invocation context it keeps.
@@ -147,6 +171,20 @@ pub trait HeldResources {
     async fn hold_lent_scope_card(&self) -> Result<bool, String>;
     /// Whether a scope card derived from the kept lent scope card is permitted.
     async fn derive_from_held_scope_card(&self) -> Result<bool, String>;
+    /// Keeps a key-value bucket, an incoming value of a key set to `value`, an outgoing value
+    /// with `value` as its body, a blob container, an incoming value of an object with `value`,
+    /// an outgoing blob value with `value`, a Postgres connection to `postgres`, a result stream
+    /// of a three-row query that gave its first batch, a committed transaction, a lazy value
+    /// of an array of two text values, and the handles of its two children that its `get` gives.
+    async fn hold_storage(&self, postgres: String, value: Vec<u8>) -> Result<(), String>;
+    /// Uses what `hold_storage` keeps. Gives the outcome of the next read of the result stream
+    /// (its error, or `rows` or `end`), the texts of the kept children of the lazy array, and the
+    /// bodies of the key-value and the blob incoming values.
+    async fn use_held_storage(&self) -> Result<(String, Vec<String>, Vec<u8>, Vec<u8>), String>;
+    /// Drops the kept handle of the first child of the lazy array, then reads the first child
+    /// through the array's `get`, without retries. The array and the dropped handle shared the
+    /// child's entry, so the read traps.
+    fn drop_lazy_child_and_get(&self) -> Result<String, String>;
     fn held(&self) -> u32;
     /// Reads up to `len` bytes from the input stream at `index` of the ones the agent keeps. A
     /// failed read gives the debug string of its error, or `closed`.
@@ -548,6 +586,168 @@ impl HeldResources for HeldResourcesImpl {
                 .await
                 .is_ok(),
         )
+    }
+
+    async fn hold_storage(&self, postgres: String, value: Vec<u8>) -> Result<(), String> {
+        let bucket = Bucket::open_bucket("held").map_err(|error| error.trace())?;
+        let outgoing = KvOutgoing::new_outgoing_value();
+        outgoing
+            .outgoing_value_write_body_sync(&value)
+            .map_err(|error| error.trace())?;
+        golem_rust::bindings::wasi::keyvalue::eventual::set(&bucket, "key", &outgoing)
+            .map_err(|error| error.trace())?;
+        let incoming = golem_rust::bindings::wasi::keyvalue::eventual::get(&bucket, "key")
+            .map_err(|error| error.trace())?
+            .ok_or("the key has no value")?;
+
+        let container = blobstore::create_container("held").map_err(error)?;
+        let blob_outgoing = BlobOutgoing::new_outgoing_value();
+        let (mut writer, reader) = golem_rust::wit_stream::new::<u8>();
+        blob_outgoing
+            .outgoing_value_write_body(reader)
+            .map_err(error)?;
+        let remaining = writer.write_all(value.clone()).await;
+        if !remaining.is_empty() {
+            return Err("the host did not take the whole body".to_string());
+        }
+        drop(writer);
+        container
+            .write_data("object", &blob_outgoing)
+            .map_err(error)?;
+        let last = (value.len() as u64)
+            .checked_sub(1)
+            .ok_or("the value is empty")?;
+        let blob_incoming = container.get_data("object", 0, last).map_err(error)?;
+
+        let connection = PgConnection::open(postgres).await.map_err(error)?;
+        let stream = connection
+            .query_stream(
+                "SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3".to_string(),
+                vec![],
+            )
+            .await
+            .map_err(error)?;
+        stream.get_next().await.map_err(error)?;
+        let transaction = connection.begin_transaction().await.map_err(error)?;
+        transaction
+            .query("SELECT 1".to_string(), vec![])
+            .await
+            .map_err(error)?;
+        transaction.commit().await.map_err(error)?;
+        let lazy = PgLazyValue::new(PgValue::Array(vec![
+            PgLazyValue::new(PgValue::Text("first".to_string())),
+            PgLazyValue::new(PgValue::Text("second".to_string())),
+        ]));
+
+        let PgValue::Array(children) = lazy.get() else {
+            return Err("the lazy value is not an array".to_string());
+        };
+        self.keep(Held::PgLazy(lazy));
+        for child in children {
+            self.keep(Held::PgLazyChild(child));
+        }
+        self.keep(Held::PgTransaction(transaction));
+        self.keep(Held::PgStream(stream));
+        self.keep(Held::PgConnection(connection));
+        self.keep(Held::BlobIncoming(blob_incoming));
+        self.keep(Held::BlobOutgoing(blob_outgoing));
+        self.keep(Held::Container(container));
+        self.keep(Held::KvIncoming(incoming));
+        self.keep(Held::KvOutgoing(outgoing));
+        self.keep(Held::Bucket(bucket));
+        Ok(())
+    }
+
+    async fn use_held_storage(&self) -> Result<(String, Vec<String>, Vec<u8>, Vec<u8>), String> {
+        let index = self
+            .held
+            .borrow()
+            .iter()
+            .position(|held| matches!(held, Held::PgStream(_)))
+            .ok_or("the agent keeps no result stream")?;
+        // The stream leaves the list during the read, so no borrow lasts across the await.
+        let Held::PgStream(stream) = self.held.borrow_mut().remove(index) else {
+            unreachable!("the position is of a result stream")
+        };
+        let read = match stream.get_next().await {
+            Ok(Some(_)) => "rows".to_string(),
+            Ok(None) => "end".to_string(),
+            Err(failure) => error(failure),
+        };
+        self.held.borrow_mut().insert(index, Held::PgStream(stream));
+        let held = self.held.borrow();
+        let texts = held
+            .iter()
+            .filter_map(|held| match held {
+                Held::PgLazyChild(child) => Some(child),
+                _ => None,
+            })
+            .map(|child| match child.get() {
+                PgValue::Text(text) => Ok(text),
+                other => Err(error(other)),
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let kv = held
+            .iter()
+            .find_map(|held| match held {
+                Held::KvIncoming(incoming) => Some(incoming),
+                _ => None,
+            })
+            .ok_or("the agent keeps no key-value incoming value")?
+            .incoming_value_consume_sync()
+            .map_err(|error| error.trace())?;
+        let blob = held
+            .iter()
+            .find_map(|held| match held {
+                Held::BlobIncoming(incoming) => Some(incoming),
+                _ => None,
+            })
+            .ok_or("the agent keeps no blob incoming value")?
+            .incoming_value_consume_sync()
+            .map_err(error)?;
+        Ok((read, texts, kv, blob))
+    }
+
+    fn drop_lazy_child_and_get(&self) -> Result<String, String> {
+        let _no_retries = use_retry_policy(NamedRetryPolicy {
+            name: "no-retries".to_string(),
+            priority: 10,
+            predicate: RetryPredicate {
+                nodes: vec![PredicateNode::PredTrue],
+            },
+            policy: RetryPolicy {
+                nodes: vec![
+                    PolicyNode::CountBox(CountBoxConfig {
+                        max_retries: 0,
+                        inner: 1,
+                    }),
+                    PolicyNode::Periodic(1_000_000_000),
+                ],
+            },
+        });
+        let index = self
+            .held
+            .borrow()
+            .iter()
+            .position(|held| matches!(held, Held::PgLazyChild(_)))
+            .ok_or("the agent keeps no child of the lazy value")?;
+        drop(self.held.borrow_mut().remove(index));
+        let held = self.held.borrow();
+        let lazy = held
+            .iter()
+            .find_map(|held| match held {
+                Held::PgLazy(lazy) => Some(lazy),
+                _ => None,
+            })
+            .ok_or("the agent keeps no lazy value")?;
+        let PgValue::Array(children) = lazy.get() else {
+            return Err("the lazy value is not an array".to_string());
+        };
+        let first = children.first().ok_or("the lazy array has no child")?;
+        match first.get() {
+            PgValue::Text(text) => Ok(text),
+            other => Err(error(other)),
+        }
     }
 
     fn held(&self) -> u32 {
