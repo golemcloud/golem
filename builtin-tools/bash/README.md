@@ -225,7 +225,8 @@ the next command, a `cancel` changes nothing: the input queued before it runs, a
 INT trap does not run at a prompt.
 `end-of-input` ends the input of the command that runs, once; the next command reads `stdin` as
 before. An `end-of-input` that no command of the line reads is dropped when the line ends. At
-the prompt `end-of-input` ends the shell as the end of `stdin` does.
+the prompt `end-of-input` ends the shell as the end of `stdin` does. An `end-of-input` after a
+partial line ends no line; the shell reads on, as bash at a terminal does.
 
 ## Implementation
 

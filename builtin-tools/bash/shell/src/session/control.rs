@@ -514,6 +514,22 @@ mod tests {
         );
     }
 
+    /// Ctrl+D after a partial line ends no line, as in bash at a terminal: the shell reads on,
+    /// and the input sent after it joins the partial line.
+    #[test]
+    fn end_of_input_after_a_partial_line_ends_no_line() {
+        let run = session(vec![
+            Wait,
+            Input("echo before"),
+            Control(ControlItem::EndOfInput),
+            Input("echo after\nexit 37\n"),
+        ]);
+        assert_eq!(
+            (run.code, run.stdout.as_str(), run.stderr.as_str()),
+            (37, "$ beforeecho after\n$ ", "exit\n")
+        );
+    }
+
     /// A hang-up has no effect yet.
     #[test]
     fn a_hang_up_changes_nothing() {
