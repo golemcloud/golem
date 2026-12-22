@@ -151,6 +151,7 @@ const makeSpecs = (tag: string) => ({
         success: Schema.String,
       }),
       resume: method({ input: {}, success: Schema.Void }),
+      childCompleted: method({ input: {}, success: Schema.Void }),
     },
   }),
   control: defineAgent({
@@ -213,13 +214,15 @@ interface RunnerState {
   /** Promises of the current run that nobody completed yet, by encoded promise ID. */
   readonly outstanding: Map<string, ApiHost.PromiseId>
   /**
-   * The workflow's lifetime scope. It stays open while the execution is suspended, so that a
-   * finalizer that one run added runs when a later run completes the execution.
+   * The parent of every run's scope. The scope of a run that suspended stays open under it, so
+   * that a finalizer that one run added runs when a later run completes the execution. Only the
+   * completing run's scope closes with the execution's exit, so a compensation that several runs
+   * added runs once.
    */
   readonly scope: Scope.Closeable
   payload: string | undefined
-  /** The parent workflow, which resumes when this execution completes. */
-  parent: Parent | undefined
+  /** The parent workflows, which resume when this execution completes. */
+  readonly parents: Map<string, Parent>
   result: string | undefined
   /** Set when the run learns of an interrupt, which takes effect when the run suspends. */
   interruptRequested: boolean
@@ -264,7 +267,7 @@ const makeEngine = (
               ),
             ),
 
-      execute: (workflow, { executionId, payload, discard, parent }) =>
+      execute: (workflow, { executionId, payload, discard, parent, detached }) =>
         run(
           Effect.gen(function* () {
             const encoded = yield* encodeWith(codecsOf(workflow).payload, payload)
@@ -276,7 +279,7 @@ const makeEngine = (
             const input = {
               payload: encoded,
               parent:
-                parent === undefined
+                parent === undefined || detached === true
                   ? null
                   : { workflow: parent.workflow._tag, executionId: parent.executionId },
             }
@@ -323,6 +326,9 @@ const makeEngine = (
           const cached = runner.activities.get(key)
           if (cached) return cached
           const instance = yield* WorkflowEngine.WorkflowInstance
+          // With an interrupt pending, the body runs only to rebuild its compensations. The
+          // compensations themselves run with `interrupted` set.
+          if (runner.interruptRequested && !instance.interrupted) return new Workflow.Suspended({})
           const activityInstance = WorkflowEngine.WorkflowInstance.initial(
             instance.workflow,
             instance.executionId,
@@ -540,11 +546,9 @@ const runOnce = <R>(
     Effect.gen(function* () {
       const engine = yield* makeEngine(runner)
       const control = yield* Effect.orDie(controlOf(workflow._tag, runner.executionId))
-      const instance = WorkflowEngine.WorkflowInstance.initial(
-        workflow,
-        runner.executionId,
-        runner.scope,
-      )
+      const instance = WorkflowEngine.WorkflowInstance.initial(workflow, runner.executionId, {
+        scope: Scope.forkUnsafe(runner.scope),
+      })
       if (yield* Effect.orDie(control.begin({}))) runner.interruptRequested = true
 
       const payload = yield* decodeWith(codecsOf(workflow).payload, runner.payload!)
@@ -559,6 +563,13 @@ const runOnce = <R>(
           return Effect.withFiber((fiber) => Effect.interruptible(Fiber.interrupt(fiber)))
         }),
         Workflow.intoResult,
+        // `intoResult` closed this run's scope with the execution's exit. The scopes of earlier
+        // runs close with success, which skips their compensations.
+        Effect.onExit((exit) =>
+          Exit.isSuccess(exit) && exit.value._tag === "Suspended"
+            ? Effect.void
+            : Scope.close(runner.scope, Exit.void),
+        ),
         Effect.provideService(WorkflowEngine.WorkflowInstance, instance),
         Effect.provideService(WorkflowEngine.WorkflowEngine, engine),
         Effect.provideService(QueueFactory, queueFactory(yield* Effect.context<EngineServices>())),
@@ -569,14 +580,18 @@ const runOnce = <R>(
       runner.result = encoded
       yield* Effect.orDie(control.reportResult({ result: encoded }))
       // A parent that waited for this execution suspended when it saw it suspended. Golem runs
-      // the parent's `resume` after the parent's current invocation, so the wake also works while
-      // the parent still records its suspension.
-      const parent = runner.parent
-      if (parent !== undefined && result._tag === "Complete")
-        yield* Effect.orDie(
-          Effect.flatMap(runnerOf(parent.workflow, parent.executionId), (r) =>
-            r.resume.trigger({}),
-          ),
+      // the parent's `childCompleted` after the parent's current invocation, so the wake also
+      // works while the parent still records its suspension.
+      if (result._tag === "Complete")
+        yield* Effect.forEach(
+          runner.parents.values(),
+          (parent) =>
+            Effect.orDie(
+              Effect.flatMap(runnerOf(parent.workflow, parent.executionId), (r) =>
+                r.childCompleted.trigger({}),
+              ),
+            ),
+          { discard: true },
         )
       return encoded
     }),
@@ -637,26 +652,35 @@ export const implement = <
         outstanding: new Map(),
         scope: Scope.makeUnsafe(),
         payload: undefined,
-        parent: undefined,
+        parents: new Map(),
         result: undefined,
         interruptRequested: false,
       }),
-    methods: (state) => ({
-      run: ({ payload, parent }) =>
-        Effect.suspend(() => {
-          if (state.result !== undefined) return Effect.succeed(state.result)
-          state.payload ??= payload
-          state.parent ??= parent ?? undefined
-          return runOnce(self, run, state)
-        }),
-      resume: () =>
+    methods: (state) => {
+      const resume = (wake: "explicit" | "automatic") =>
         Effect.suspend(() => {
           if (state.payload === undefined || state.result === undefined) return Effect.void
-          if (JSON.parse(state.result)._tag === "Complete") return Effect.void
+          const result = JSON.parse(state.result) as { _tag: string; failed?: boolean }
+          if (result._tag === "Complete") return Effect.void
+          // As in Effect's engines, only an explicit resume or an interrupt runs an execution
+          // again that `Workflow.SuspendOnFailure` suspended.
+          if (wake === "automatic" && result.failed === true) return Effect.void
           state.result = undefined
           return Effect.asVoid(runOnce(self, run, state))
-        }),
-    }),
+        })
+      return {
+        run: ({ payload, parent }) =>
+          Effect.suspend(() => {
+            if (parent !== null)
+              state.parents.set(`${parent.workflow}/${parent.executionId}`, parent)
+            if (state.result !== undefined) return Effect.succeed(state.result)
+            state.payload ??= payload
+            return runOnce(self, run, state)
+          }),
+        resume: () => resume("explicit"),
+        childCompleted: () => resume("automatic"),
+      }
+    },
   })
 
   const complete = (waiters: Iterable<string>, payload: string) =>
