@@ -630,19 +630,19 @@ impl AgentType {
         super::identity::lookup(self.name(), &constructor).await
     }
 
-    pub fn lookup_actor_id_value(
+    pub async fn lookup_actor_id_value(
         &self,
         constructor: SchemaValue,
     ) -> Result<Option<AgentId>, GolemReflectError> {
-        self.lookup_agent_id_value(constructor)
+        self.lookup_agent_id_value(constructor).await
     }
 
     #[cfg(feature = "json")]
-    pub fn lookup_actor_id_json(
+    pub async fn lookup_actor_id_json(
         &self,
         constructor: &serde_json::Value,
     ) -> Result<Option<AgentId>, GolemReflectError> {
-        self.lookup_agent_id_json(constructor)
+        self.lookup_agent_id_json(constructor).await
     }
 
     #[cfg(feature = "json")]
@@ -1105,8 +1105,8 @@ pub struct DynamicAgentClient {
 
 impl DynamicAgentClient {
     /// Connects to the existing actor with the given ID; the same as [`Self::from_agent_id`].
-    pub fn from_actor_id(actor_id: &AgentId) -> Result<Self, GolemReflectError> {
-        Self::from_agent_id(actor_id)
+    pub async fn from_actor_id(actor_id: &AgentId) -> Result<Self, GolemReflectError> {
+        Self::from_agent_id(actor_id).await
     }
 
     /// Connects to the existing agent with the given ID, whatever its type. Never creates the
