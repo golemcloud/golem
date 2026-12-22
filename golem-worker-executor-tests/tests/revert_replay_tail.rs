@@ -98,9 +98,9 @@ async fn revert_last_invocations_hides_target_existence(
         });
     }
 
-    // None of these grants lets the caller revert the targets at every cutoff. The grant for
-    // every verb with an empty resource also covers `revert`, but only at the empty resource,
-    // so it fails the check at any cutoff that follows a failed resolution.
+    // None of these grants lets the caller revert the target with enough history at its
+    // resolved cut. The grant for every verb with an empty resource also covers `revert`, but
+    // only at the empty resource.
     let callers = [
         ("no-revert-grant", Vec::new()),
         (
@@ -211,72 +211,36 @@ async fn revert_last_invocations_hides_target_existence(
         }
     }
 
-    // A grant for every cutoff of the target's component shows the resolution error, so the
-    // denials of existing targets above come from the grants and not from a refusal of every
-    // failed resolution.
-    let insufficient = &targets[1];
-    let caller_component = executor
-        .component_dep(&context.default_environment_id, host_api_tests)
-        .name("target-component-revert")
-        .without_default_host_permissions("GolemHostApi")
-        .grant(
-            "GolemHostApi",
-            [parse_polymorphic_permission(&format!(
-                "agent(?env/{}/*) @ * : revert : *",
-                component.component_name.0
-            ))?],
-        )
-        .store()
-        .await?;
-    registry.add_card(initial_card(&caller_component, "GolemHostApi")?);
-    let caller = agent_key!("GolemHostApi", "target-component-revert");
-    executor
-        .start_agent(&caller_component.id, caller.clone())
-        .await?;
-    let result = executor
-        .invoke_and_await_agent(
-            &caller_component,
-            &caller,
-            "revert_last_invocations_result",
-            data_value!(insufficient.agent_id.agent_id, 4u64),
-        )
-        .await?
-        .into_typed::<Result<(), String>>()?;
-    assert_eq!(
-        result,
-        Err(format!(
-            "AgentOperationError::BackendError({:?})",
-            "Invalid request: Could not find 4 invocations to revert"
-        )),
-        "a grant for every cutoff of the target must show the resolution error"
-    );
-    assert_eq!(
-        settled_oplog(&executor, &insufficient.agent_id).await?,
-        insufficient.oplog_before,
-        "a failed resolution must not change the target"
-    );
-
-    // The default card may revert every agent of the environment. A missing target still
-    // refuses it: the owner of a missing ID would come from the current implementer of its
-    // type, not from the component that created an existing agent with the same type tag.
+    // The default card may revert every agent of the environment at every cutoff. A failed
+    // resolution still refuses it: the error describes the target's history, and the owner of a
+    // missing ID would come from the current implementer of its type, not from the component
+    // that created an existing agent with the same type tag.
     let default_caller = agent_key!("GolemHostApi", "default-card");
     executor
         .start_agent(&component.id, default_caller.clone())
         .await?;
-    let missing = &targets[0];
-    let result = executor
-        .invoke_and_await_agent(
-            &component,
-            &default_caller,
-            "revert_last_invocations_result",
-            data_value!(missing.agent_id.agent_id, 4u64),
-        )
-        .await?
-        .into_typed::<Result<(), String>>()?;
+    for target in &targets[..2] {
+        let result = executor
+            .invoke_and_await_agent(
+                &component,
+                &default_caller,
+                "revert_last_invocations_result",
+                data_value!(target.agent_id.agent_id, 4u64),
+            )
+            .await?
+            .into_typed::<Result<(), String>>()?;
+        assert_eq!(
+            result,
+            Err("AgentOperationError::PermissionDenied".to_string()),
+            "a failed resolution of {} must refuse also a caller that may revert every agent",
+            target.state
+        );
+    }
+    let insufficient = &targets[1];
     assert_eq!(
-        result,
-        Err("AgentOperationError::PermissionDenied".to_string()),
-        "a missing target must refuse also a caller that may revert every agent"
+        settled_oplog(&executor, &insufficient.agent_id).await?,
+        insufficient.oplog_before,
+        "a failed resolution must not change the target"
     );
     Ok(())
 }
@@ -560,18 +524,10 @@ async fn revert_resolution_errors_survive_replay_tail_and_reconstruction(
             executor.delete_worker(&target_id).await?;
         }
         let count = if missing { 1u64 } else { 4u64 };
-        // The default card may revert every agent at any cutoff, so the caller sees the
-        // resolution error of an existing target. A missing target refuses every caller.
-        let (refusal, guest_error) = if missing {
-            (
-                "agent operation permission denied".to_string(),
-                "AgentOperationError::PermissionDenied".to_string(),
-            )
-        } else {
-            let refusal = "Invalid request: Could not find 4 invocations to revert".to_string();
-            let guest_error = format!("AgentOperationError::BackendError({refusal:?})");
-            (refusal, guest_error)
-        };
+        // The default card may revert every agent at every cutoff. A failed resolution still
+        // refuses it.
+        let refusal = "agent operation permission denied".to_string();
+        let guest_error = "AgentOperationError::PermissionDenied".to_string();
         let caller = agent_key!("GolemHostApi", format!("resolution-caller-{missing}"));
         let caller_id = executor.start_agent(&component.id, caller.clone()).await?;
         let error = executor
@@ -728,9 +684,8 @@ struct RecordedRevertRefusal {
     denial: String,
 }
 
-/// Records the refusal that a caller without the revert permission got for a missing target
-/// before the any-cutoff check: the missing-target backend error, which this caller now never
-/// gets live.
+/// Records the refusal that a caller got for a missing target before a failed resolution
+/// refused every caller: the missing-target backend error, which no caller now gets live.
 async fn record_historical_revert_refusal(
     executor: TestWorkerExecutor,
     component: ComponentDto,

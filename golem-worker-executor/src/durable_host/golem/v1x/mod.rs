@@ -1057,9 +1057,9 @@ pub(crate) async fn fork_agent_access<U: Send + 'static, Ctx: WorkerCtx>(
 }
 
 /// Reverts another agent through the worker service. A revert of the last invocations resolves
-/// its cut point before the `Start`, which records it, so a repair of an incomplete call never
-/// resolves it against newer history; a resolution failure is recorded as the call's denial.
-/// The agent cannot revert itself; that call records no permission decision.
+/// its cut point before the `Start`, and an admitted `Start` records it, so a repair of an
+/// incomplete call never resolves it against newer history. A resolution failure denies every
+/// caller. The agent cannot revert itself; that call records no permission decision.
 pub(crate) async fn revert_agent_access<U: Send + 'static, Ctx: WorkerCtx>(
     accessor: &Accessor<U, HasSelf<DurableWorkerCtx<Ctx>>>,
     agent_id: AgentId,
@@ -1100,10 +1100,13 @@ pub(crate) async fn revert_agent_access<U: Send + 'static, Ctx: WorkerCtx>(
                         .await
                         {
                             Ok(resolved) => Some(resolved),
-                            Err(WorkerExecutorError::AgentNotFound { .. }) => {
-                                return Ok(Err(format!("agent {owned_agent_id} does not exist")));
+                            // The failure describes the target's history, and the owner of a
+                            // missing target comes from the current implementer of its type, not
+                            // from the component that created an existing agent of that type.
+                            // So every caller gets the denial that the permission check gives.
+                            Err(_) => {
+                                return Ok(Err(AGENT_OPERATION_PERMISSION_DENIED.to_string()));
                             }
-                            Err(error) => return Ok(Err(error.to_string())),
                         },
                         golem_common::model::agent::RevertWorkerTarget::RevertToOplogIndex(_) => {
                             None
@@ -1156,12 +1159,17 @@ pub(crate) async fn revert_agent_access<U: Send + 'static, Ctx: WorkerCtx>(
                     permission_check: check,
                     ..Default::default()
                 },
-                move |_, _| {
+                move |_, denied| {
                     Ok((
                         HostRequestGolemApiRevertAgent {
                             agent_id,
                             target: start_target,
-                            resolved_revert: start_resolved.lock().unwrap().clone(),
+                            // The cut describes the target's history, so a denied request omits it.
+                            resolved_revert: if denied {
+                                None
+                            } else {
+                                start_resolved.lock().unwrap().clone()
+                            },
                         },
                         None,
                     ))
