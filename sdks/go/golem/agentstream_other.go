@@ -20,7 +20,7 @@ import (
 	"sync"
 
 	types "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_core_types"
-	witTypes "go.bytecodealliance.org/pkg/wit/types"
+	witTypes "github.com/golemcloud/golem/sdks/go/golem/internal/wittypes"
 )
 
 // Off the wasm target there is no host to stream through, so a stream pair is an

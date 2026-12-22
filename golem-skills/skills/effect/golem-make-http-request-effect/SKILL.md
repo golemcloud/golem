@@ -1,9 +1,9 @@
 ---
 name: golem-make-http-request-effect
-description: "Making outgoing HTTP requests from an Effect-based Golem agent with Effect HttpClient and FetchHttpClient.layer. Use when calling external REST APIs, sending JSON, reading HTTP responses, or integrating an HTTP service from @golemcloud/effect-golem code."
+description: "Making outgoing HTTP requests from an Effect-based Golem actor (agent) with Effect HttpClient and FetchHttpClient.layer. Use when calling external REST APIs, sending JSON, reading HTTP responses, or integrating an HTTP service from @golemcloud/effect-golem code."
 ---
 
-# Making Outgoing HTTP Requests from Effect Golem Agents
+# Making Outgoing HTTP Requests from Effect Golem Actors
 
 Use the Effect v4 HTTP client from `effect/http`. `FetchHttpClient.layer` supplies the
 canonical `HttpClient.HttpClient` service through QuickJS's WASI-backed `globalThis.fetch`, while
@@ -29,7 +29,7 @@ Do not wrap `globalThis.fetch` in `Effect.tryPromise` for ordinary application H
 ```
 
 The `Http` namespace from `@golemcloud/effect-golem` is separate: `Http.mount`, `Http.get`, and
-`Http.post` declare **incoming** agent routes. They do not execute outbound requests.
+`Http.post` declare **incoming** actor routes. They do not execute outbound requests.
 
 ## Provide the Fetch Client
 
@@ -44,7 +44,7 @@ const readText = HttpClient.get("https://api.example.com/health").pipe(
 );
 ```
 
-For agent handlers, provide the layer to the composed HTTP effect returned by the handler. If a
+For actor handlers, provide the layer to the composed HTTP effect returned by the handler. If a
 larger application has several HTTP-dependent services, compose them into an application layer and
 provide `FetchHttpClient.layer` once at that layer boundary.
 
@@ -142,7 +142,7 @@ Apply `HttpClientResponse.filterStatusOk` when non-`2xx` responses are failures.
 must inspect a non-`2xx` body before deciding, read the response and branch on `response.status`
 instead.
 
-## Agent Handler Error Types
+## Actor Handler Error Types
 
 The HTTP client keeps transport, non-`2xx`, body-decoding, timeout, and schema failures typed in the
 Effect error channel. An Effect-Golem method with no `error` schema cannot return those failures.
@@ -179,12 +179,12 @@ consumed and verified.
 
 ## Durability, Retries, and Duplicate Requests
 
-Outgoing WASI HTTP calls are recorded by Golem. During replay of the **same agent invocation**,
+Outgoing WASI HTTP calls are recorded by Golem. During replay of the **same actor invocation**,
 Golem reuses a completed call's recorded response rather than sending the request again.
 Using `FetchHttpClient.layer` preserves that
 host behavior because it still executes through the same WASI-backed fetch implementation.
 
-This is not cross-invocation deduplication. Two calls to the same agent method are independent and
+This is not cross-invocation deduplication. Two calls to the same actor method are independent and
 can send two requests. Recovery repairs an eligible incomplete call at its own `Start`; it is
 not a distributed transaction with the remote HTTP server.
 
@@ -252,9 +252,9 @@ CLI invocation does not use this HTTP wrapper: pass one native TypeScript litera
 declaration order. Load `golem-http-params-effect` for HTTP mapping and
 `golem-invoke-agent-effect` for CLI examples and caller-only input rules.
 
-## Complete Agent Method
+## Complete Actor Method
 
-This durable agent performs the POST through one shared `HttpClient` service:
+This durable actor performs the POST through one shared `HttpClient` service:
 
 ```typescript
 import { Effect, Schema } from "effect";
@@ -311,7 +311,7 @@ Effect AI provider instead of hand-writing provider REST calls.
 - Filter or inspect HTTP statuses explicitly and decode unknown JSON with Effect Schema.
 - Bound body consumption as well as request execution when applying a timeout.
 - Let Golem handle durable retries; do not add manual retry loops around host operations.
-- Durable replay does not deduplicate separate agent method invocations.
+- Durable replay does not deduplicate separate actor method invocations.
 - Use named camelCase JSON fields when posting to another Golem endpoint.
 
 ## Authoritative API Sources

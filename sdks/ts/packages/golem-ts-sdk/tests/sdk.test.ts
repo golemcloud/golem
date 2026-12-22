@@ -771,6 +771,23 @@ describe('RPC client', () => {
     });
   });
 
+  it('gives a durable client an actorId that is its agentId', async () => {
+    const client = clientDef.client.upsert({ name: 'counter' });
+    expect(client.actorId).toBe(client.agentId);
+    expect(Object.getOwnPropertyDescriptor(client, 'actorId')?.enumerable).toBe(false);
+    expect({ ...client }).not.toHaveProperty('actorId');
+    const { actorId } = client;
+    await expect(actorId()).resolves.toBe('00000007-0000-8000-8000-000000000004');
+
+    const named = defineAgentClient({
+      name: 'ClientActorIdAgent',
+      id: {},
+      methods: { actorId: method({ input: {}, returns: z.string() }) },
+    }).client.upsert({});
+    expect(named.actorId).not.toBe(named.agentId);
+    expect(Object.getOwnPropertyDescriptor(named, 'actorId')?.enumerable).toBe(true);
+  });
+
   it('maps a create without keyed to the host create with keyed false and no overrides', async () => {
     const client = await clientDef.client.create({ name: 'counter' });
     expect(WasmRpc.create).toHaveBeenLastCalledWith(
@@ -879,6 +896,7 @@ describe('RPC client', () => {
     );
     expect(Object.keys(def.client)).toEqual(['upsert']);
     expect('agentId' in client).toBe(false);
+    expect('actorId' in client).toBe(false);
   });
 
   it('rejects a durable client whose agent type declares a method named agentId', () => {
@@ -1032,7 +1050,10 @@ describe('RPC client', () => {
     const rpc = latestRpc();
     const triggered = fakeHostInvocation();
     triggered.status.mockResolvedValue('running');
-    triggered.await_.mockResolvedValue({ valueNodes: [{ tag: 'f64-value', val: 3 }], root: 0 });
+    triggered.await_.mockResolvedValue({
+      tag: 'agent',
+      val: { valueNodes: [{ tag: 'f64-value', val: 3 }], root: 0 },
+    });
     triggered.cancel.mockRejectedValue({ tag: 'cannot-cancel-running', val: 'running' });
     const scheduled = fakeHostInvocation();
     scheduled.cancel.mockResolvedValue(true);
@@ -1061,7 +1082,7 @@ describe('RPC client', () => {
 
   it('rebuilds a handle from its ID with the output codec of the method spec', async () => {
     const raw = fakeHostInvocation();
-    raw.await_.mockResolvedValue(schemaValueToWit(v.string('done')));
+    raw.await_.mockResolvedValue({ tag: 'agent', val: schemaValueToWit(v.string('done')) });
     vi.mocked(HostInvocation.get).mockReturnValue(raw as never);
     const id = sdkInvocationMetadata().invocationId;
 
@@ -1073,7 +1094,7 @@ describe('RPC client', () => {
     expect(invocation.id).toBe(id);
     await expect(invocation.awaitResult()).resolves.toBe('done');
 
-    raw.await_.mockResolvedValue(schemaValueToWit(v.u32(1)));
+    raw.await_.mockResolvedValue({ tag: 'agent', val: schemaValueToWit(v.u32(1)) });
     await expect(Invocation.get(id, clientDef.methods.ping).awaitResult()).rejects.toBeInstanceOf(
       RemoteOutputError,
     );
@@ -1081,6 +1102,20 @@ describe('RPC client', () => {
     await expect(Invocation.get(id, clientDef.methods.ping).awaitResult()).rejects.toMatchObject({
       name: 'RemoteCallError',
       cause: { tag: 'cancelled', details: 'withdrawn before start' },
+    });
+  });
+
+  it('rejects a tool invocation output with a typed protocol error', async () => {
+    const raw = fakeHostInvocation();
+    raw.await_.mockResolvedValue({ tag: 'tool', val: undefined });
+    vi.mocked(HostInvocation.get).mockReturnValue(raw as never);
+    const invocation = Invocation.get(sdkInvocationMetadata().invocationId, clientDef.methods.ping);
+    await expect(invocation.awaitResult()).rejects.toMatchObject({
+      name: 'RemoteCallError',
+      cause: {
+        tag: 'protocol-error',
+        details: 'expected an agent invocation output, got tool',
+      },
     });
   });
 

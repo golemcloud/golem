@@ -32,4 +32,6 @@ trait AgentApi[Trait] {
 
   /** Reflected agent type (schemas + function names). */
   def agentType: AgentType[Trait, Id]
+
+  def actorType: AgentType[Trait, Id] = agentType
 }

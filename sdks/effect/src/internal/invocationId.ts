@@ -6,12 +6,20 @@ const prototype = Object.freeze(
   Object.create(Object.prototype, {
     toString: {
       value(this: InvocationId): string {
-        return `${this.agentId}.${this.uuid}`
+        return `${this.toolName === undefined ? this.agentId : `tool:${encodeURIComponent(this.toolName)}`}.${this.uuid}`
       },
     },
   }),
 )
 
 /** Build an immutable invocation ID whose `toString` returns `<agent-id>.<uuid>`. */
-export const makeInvocationId = (agentId: AgentId, uuid: Uuid): InvocationId =>
-  Object.freeze(Object.assign(Object.create(prototype) as object, { agentId, uuid }))
+export const makeInvocationId = (
+  owner: AgentId | { readonly tool: string },
+  uuid: Uuid,
+): InvocationId =>
+  Object.freeze(
+    Object.assign(
+      Object.create(prototype) as object,
+      typeof owner === "string" ? { agentId: owner, uuid } : { toolName: owner.tool, uuid },
+    ),
+  )

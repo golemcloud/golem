@@ -108,6 +108,13 @@ func (o *Observer[R, O]) Get() (O, error) {
 func (o *Observer[R, O]) Detach() {
 	o.mu.Lock()
 	defer o.mu.Unlock()
+	if o.done != nil {
+		select {
+		case <-o.done:
+			return
+		default:
+		}
+	}
 	if !o.detached {
 		if o.detachSignal == nil {
 			o.detachSignal = make(chan struct{})

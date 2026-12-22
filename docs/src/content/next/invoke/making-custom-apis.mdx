@@ -4,9 +4,9 @@ import { Tabs } from "@/components/tabs"
 # Make Custom HTTP APIs for your Golem App
 
 Golem's [gateway](/next/operate/architecture#the-gateway) service not only exposes the [low-level REST API for invocations](/next/invoke/http)
-but also provides a way to expose agent methods as HTTP APIs.
+but also provides a way to expose actor methods as HTTP APIs.
 
-In Golem 1.5, HTTP endpoints are defined **directly in agent code** using language-native decorators and macros — no YAML route definitions or scripting languages needed.
+In Golem 1.5, HTTP endpoints are defined **directly in actor code** using language-native decorators and macros — no YAML route definitions or scripting languages needed.
 
 For raw streaming request/response handling, framework-owned routing, or static and
 live file mappings, see [HTTP routers and file serving](/next/invoke/making-custom-apis/http-routers).
@@ -14,7 +14,7 @@ Complete code-first endpoints take precedence over those mounted fallback behavi
 
 ## Mount Points
 
-Every agent that wants to expose HTTP endpoints must first define a **mount point** — the base URL prefix under which all its endpoints are available. A **key mount** uses placeholders like `{name}` to bind the agent's constructor parameters, as below. An [ID mount](#selecting-an-agent-by-its-id) instead binds only a required agent ID, without constructor inputs in the URL.
+Every actor that wants to expose HTTP endpoints must first define a **mount point** — the base URL prefix under which all its endpoints are available. A **key mount** uses placeholders like `{name}` to bind the actor's constructor parameters, as below. An [ID mount](#selecting-an-actor-by-its-id) instead binds only a required actor ID, without constructor inputs in the URL.
 
 <Tabs items={["TypeScript", "Effect TypeScript", "Rust", "Scala", "MoonBit", "Go"]} storageKey="nextra-tabs-language-sdk">
 <Tabs.Tab>
@@ -86,7 +86,7 @@ On a key mount, all user-supplied constructor parameters must be mapped in the m
 
 ## Endpoints
 
-Once the mount is defined, individual agent methods can be exposed as HTTP **endpoints**. Each endpoint specifies an HTTP method and a path suffix relative to the mount point. Path placeholders are mapped to method parameters. On declared `GET`, `HEAD`, and `DELETE` endpoints, remaining user inputs bind from query parameters by name. Other methods take remaining inputs from the request body. Explicit path, query, and header bindings take precedence; auto-injected inputs and stream resource slots are excluded.
+Once the mount is defined, individual actor methods can be exposed as HTTP **endpoints**. Each endpoint specifies an HTTP method and a path suffix relative to the mount point. Path placeholders are mapped to method parameters. On declared `GET`, `HEAD`, and `DELETE` endpoints, remaining user inputs bind from query parameters by name. Other methods take remaining inputs from the request body. Explicit path, query, and header bindings take precedence; auto-injected inputs and stream resource slots are excluded.
 
 <Tabs items={["TypeScript", "Effect TypeScript", "Rust", "Scala", "MoonBit", "Go"]} storageKey="nextra-tabs-language-sdk">
 <Tabs.Tab>
@@ -262,17 +262,17 @@ Repeated outer options express one presence decision, not separate nullable stat
 
 A required list or map must have at least one entry. An absent optional collection is none, not an empty collection. A present empty string is still a value and must satisfy the scalar schema. Collection elements, map keys, and map values cannot be optional or themselves collections. Records, tuples, general variants, JSON values, and rich payloads require a body binding rather than a query binding. Maps are query-only and cannot bind from headers.
 
-Map syntax is flat: `?label=x`, `?label[env][region]=west`, malformed brackets, and duplicate keys are errors. Keys are compared after scalar parsing, so numeric keys `1` and `01` also conflict. Schema constraints apply to scalars, list elements, and map keys and values. Invalid requests return `400` with the input name. Conflicting query names, including explicit aliases, map bracket namespaces, and agent ID bindings, fail route compilation. A query ID name is reserved and cannot also bind an implicit method input.
+Map syntax is flat: `?label=x`, `?label[env][region]=west`, malformed brackets, and duplicate keys are errors. Keys are compared after scalar parsing, so numeric keys `1` and `01` also conflict. Schema constraints apply to scalars, list elements, and map keys and values. Invalid requests return `400` with the input name. Conflicting query names, including explicit aliases, map bracket namespaces, and actor ID bindings, fail route compilation. A query ID name is reserved and cannot also bind an implicit method input.
 
 The TypeScript and Effect SDKs check concrete schema constructors at compile time, including child schemas retained by SDK options and maps. A scalar-like JavaScript output type does not establish query eligibility. Widened or dynamic schemas can erase the constructor information: examples include `StandardSchemaV1`, lazy schemas, ArkType public types, Effect 3's Standard Schema conversion, and widened or suspended Effect 4 schemas. These cases still undergo schema-graph validation at registration and route compilation; they do not have the same compile-time guarantee. See the SDK READMEs for the adapter-specific limits.
 
 #### Unknown query parameters in 2.0
 
-Typed agent endpoints now reject unknown query parameters with `400`, naming the offending parameter. Earlier versions ignored them. Remove unused query keys from typed-endpoint requests, including cache-busting keys such as `?v=3`. Validation happens after authentication and route/resource classification, but before conditional-cache responses, body reads, or invocation and session effects.
+Typed actor endpoints now reject unknown query parameters with `400`, naming the offending parameter. Earlier versions ignored them. Remove unused query keys from typed-endpoint requests, including cache-busting keys such as `?v=3`. Validation happens after authentication and route/resource classification, but before conditional-cache responses, body reads, or invocation and session effects.
 
-Declared agent ID bindings and applicable Durable Streams protocol controls remain recognized. Durable Streams infers invocation arguments from the **declared endpoint method**, not the verbs of its expanded resource routes. Invocation arguments belong to session creation; resource reads do not require them. Controls such as `offset`, `live`, and `cursor` belong only to stream `GET` reads, not arbitrary session operations.
+Declared actor ID bindings and applicable Durable Streams protocol controls remain recognized. Durable Streams infers invocation arguments from the **declared endpoint method**, not the verbs of its expanded resource routes. Invocation arguments belong to session creation; resource reads do not require them. Controls such as `offset`, `live`, and `cursor` belong only to stream `GET` reads, not arbitrary session operations.
 
-File routes ignore unrelated query parameters, so `/assets/app.js?v=3` continues to work; a declared query ID still selects the target agent. Raw handlers still receive the query unchanged. Key mounts bind constructor inputs through the mount path, not inferred method queries. ID mounts do not bind constructor inputs from the URL.
+File routes ignore unrelated query parameters, so `/assets/app.js?v=3` continues to work; a declared query ID still selects the target actor. Raw handlers still receive the query unchanged. Key mounts bind constructor inputs through the mount path, not inferred method queries. ID mounts do not bind constructor inputs from the URL.
 
 ### Header Mapping
 
@@ -428,7 +428,7 @@ content, and `500` with the JSON error.
 
 ### Binary Request Bodies
 
-Use the `UnstructuredBinary` type to receive raw binary data in the request body. Each example below declares a `POST /echo` endpoint that accepts any MIME type and returns a binary body. Endpoint paths are relative to the agent's HTTP mount.
+Use the `UnstructuredBinary` type to receive raw binary data in the request body. Each example below declares a `POST /echo` endpoint that accepts any MIME type and returns a binary body. Endpoint paths are relative to the actor's HTTP mount.
 
 <Tabs items={["TypeScript", "Effect TypeScript", "Rust", "Scala", "MoonBit", "Go"]} storageKey="nextra-tabs-language-sdk">
 <Tabs.Tab>
@@ -451,7 +451,7 @@ echo: method({
 </Tabs.Tab>
 <Tabs.Tab>
 ```rust
-// In the agent definition trait; import golem_rust::agentic::UnstructuredBinary.
+// In the actor definition trait; import golem_rust::agentic::UnstructuredBinary.
 #[endpoint(post = "/echo")]
 fn echo(&mut self, file: UnstructuredBinary<String>) -> UnstructuredBinary<String>;
 ```
@@ -732,11 +732,11 @@ var AdminOnly = Agent.Method[golem.Unit, AdminData]("adminOnly",
 </Tabs.Tab>
 </Tabs>
 
-When authentication is enabled, agent constructors and methods read the authenticated caller from their invocation context (`ctx.caller`). The invocation context is not part of the request: it is never bound from the path, query, headers or body, and clients do not send it.
+When authentication is enabled, actor constructors and methods read the authenticated caller from their invocation context (`ctx.caller`). The invocation context is not part of the request: it is never bound from the path, query, headers or body, and clients do not send it.
 
-## Agents without a key
+## Actors without a key
 
-By default, an endpoint is served by the **keyed agent** of the constructor parameters that the mount path captures. On a key mount, `phantomAgent: true` instead creates a new agent **without a key** for each ordinary HTTP request: an agent with the same constructor parameters and a new agent ID. This is useful for gateway-like agents that dispatch to internal agents, allowing requests to be processed completely in parallel. A durable agent without a key can retain state and be addressed again by its agent ID. Ephemeral execution remains a separate per-request lifecycle mode. Neither ephemeral mode nor `phantomAgent` can be combined with an ID mount.
+By default, an endpoint is served by the **keyed actor** of the constructor parameters that the mount path captures. On a key mount, `phantomAgent: true` instead creates a new actor **without a key** for each ordinary HTTP request: an actor with the same constructor parameters and a new actor ID. This is useful for gateway-like actors that dispatch to internal actors, allowing requests to be processed completely in parallel. A durable actor without a key can retain state and be addressed again by its actor ID. Ephemeral execution remains a separate per-request lifecycle mode. Neither ephemeral mode nor `phantomAgent` can be combined with an ID mount.
 
 <Tabs items={["TypeScript", "Effect TypeScript", "Rust", "Scala", "MoonBit", "Go"]} storageKey="nextra-tabs-language-sdk">
 <Tabs.Tab>
@@ -801,11 +801,10 @@ var Agent = golem.DefineAgent[ID](golem.Spec{
 </Tabs.Tab>
 </Tabs>
 
-### Selecting an agent by its ID
+### Selecting an actor by its ID
+A durable, non-router mount can bind a required actor ID from a path capture or query parameter. This is an **ID mount**, not a key mount with an override. It contains no constructor parameter bindings, even when the actor has required constructor parameters. For example, `/decisions/state?instance=dc7f9909-2975-82b3-9635-2f5ba7c73782` addresses an existing actor of the mount's type in the deployed environment.
 
-A durable, non-router mount can bind a required agent ID from a path capture or query parameter. This is an **ID mount**, not a key mount with an override. It contains no constructor parameter bindings, even when the agent has required constructor parameters. For example, `/decisions/state?instance=dc7f9909-2975-82b3-9635-2f5ba7c73782` addresses an existing agent of the mount's type in the deployed environment.
-
-Selection **never creates** an agent. An unknown agent ID, or the ID of an agent of another type, is not found. To create an agent to select, create it with `create` from agent code or `golem agent create`, or copy existing state by forking through the SDK or the [Durable Streams fork operation](/next/invoke/making-custom-apis/durable-streams/forks), then select the resulting agent ID. Subsequent requests with the same agent ID reconnect to that agent.
+Selection **never creates** an actor. An unknown actor ID, or the ID of an actor of another type, is not found. To create an actor to select, create it with `create` from actor code or `golem actor create`, or copy existing state by forking through the SDK or the [Durable Streams fork operation](/next/invoke/making-custom-apis/durable-streams/forks), then select the resulting actor ID. Subsequent requests with the same actor ID reconnect to that actor.
 
 The following mount fragments declare a required query ID and an optional creation route:
 
@@ -862,24 +861,24 @@ HTTP: &golem.Mount{
 </Tabs.Tab>
 </Tabs>
 
-For path addressing, use `/decisions/{instance}` and change `query` to `path` in TypeScript, Effect, Rust and MoonBit; in Scala, use `agentIdPath` instead of `agentIdQuery`; in Go, use `golem.AgentIDPath` instead of `golem.AgentIDQuery`. The `instance` capture belongs only to agent addressing, not to constructor or endpoint inputs. There is no optional ID binding or fallback to a keyed agent.
+For path addressing, use `/decisions/{instance}` and change `query` to `path` in TypeScript, Effect, Rust and MoonBit; in Scala, use `agentIdPath` instead of `agentIdQuery`; in Go, use `golem.AgentIDPath` instead of `golem.AgentIDQuery`. The `instance` capture belongs only to actor addressing, not to constructor or endpoint inputs. There is no optional ID binding or fallback to a keyed actor.
 
 | Request | Result |
 | --- | --- |
-| Valid UUID supplied | Select the existing agent with that agent ID. |
+| Valid UUID supplied | Select the existing actor with that actor ID. |
 | Required query ID omitted | `400 Bad Request`. |
 | Required path ID omitted | No matching route (`404`). |
 | Empty, malformed, or repeated query ID (even repeated identical UUIDs) | `400 Bad Request`. |
 
 Uppercase UUIDs are accepted and returned links use canonical lowercase spelling. An ID binding must belong to the mount; it cannot collide with endpoint bindings or protocol controls. Query ID names are reserved from implicit query bindings as well as explicit ones.
 
-Authentication and authorization run before selection; a UUID is an address, not a credential. Requests, conditional-response caches, streams and callbacks remain scoped to the selected identity. Key mounts retain their separate keyed-agent, new-agent-per-request, ephemeral and Durable Streams session-selection policies.
+Authentication and authorization run before selection; a UUID is an address, not a credential. Requests, conditional-response caches, streams and callbacks remain scoped to the selected identity. Key mounts retain their separate keyed-actor, new-actor-per-request, ephemeral and Durable Streams session-selection policies.
 
-### Creating an agent through an ID mount
+### Creating an actor through an ID mount
 
-The creation option declares a full, exact **POST** path, not a suffix relative to the mount. It is valid only on an ID mount. Its path accepts literals and system variables, not constructor or agent ID captures. Creation inherits the mount's authentication and CORS settings.
+The creation option declares a full, exact **POST** path, not a suffix relative to the mount. It is valid only on an ID mount. Its path accepts literals and system variables, not constructor or actor ID captures. Creation inherits the mount's authentication and CORS settings.
 
-The request body is a JSON object with one field per user-supplied constructor parameter, the same format an endpoint body uses for method parameters. An optional parameter may be left out. For an agent with the constructor parameters `topic` and `owner`:
+The request body is a JSON object with one field per user-supplied constructor parameter, the same format an endpoint body uses for method parameters. An optional parameter may be left out. For an actor with the constructor parameters `topic` and `owner`:
 
 ```http
 POST /decisions/create
@@ -888,15 +887,15 @@ Content-Type: application/json
 { "topic": "pricing", "owner": "ana" }
 ```
 
-Other fields, such as `env`, `config` or `keyed`, are rejected with `400 Bad Request`, and the new agent has no key. Route authentication does not grant configuration authority; use authorized operator REST creation or SDK creation for overrides.
+Other fields, such as `env`, `config` or `keyed`, are rejected with `400 Bad Request`, and the new actor has no key. Route authentication does not grant configuration authority; use authorized operator REST creation or SDK creation for overrides.
 
-Creation waits for the constructor to complete and returns `201 Created` with an `AgentReference` JSON body (`agentId` and `agentFingerprint`). The `Location` header addresses the new agent through the ID mount: `/decisions?instance=<agentId>` for the query example, or `/decisions/<agentId>` for a path ID mount. Insert the method suffix before the query string to call an endpoint: `/decisions/state?instance=<agentId>` or `/decisions/<agentId>/state`.
+Creation waits for the constructor to complete and returns `201 Created` with an `AgentReference` JSON body (`agentId` and `agentFingerprint`). The `Location` header addresses the new actor through the ID mount: `/decisions?instance=<agentId>` for the query example, or `/decisions/<agentId>` for a path ID mount. Insert the method suffix before the query string to call an endpoint: `/decisions/state?instance=<agentId>` or `/decisions/<agentId>/state`.
 
-`Idempotency-Key` uses the shared creation policy, and the caller of the route's session is its scope: the pair of the session's issuer and subject. A retry with the same key from the same signed-in user returns the agent of the first attempt, and another user with the same key gets its own agent. An anonymous caller has no scope, so the header is ignored and repeating a create request creates another unkeyed agent. A method endpoint uses the same rule for its `Idempotency-Key`, unless the endpoint maps that header to a method parameter. On a `phantomAgent` mount of a durable agent, each request goes to a new agent, so a retry with the same key reaches a new agent and does not find the first invocation.
+`Idempotency-Key` uses the shared creation policy, and the caller of the route's session is its scope: the pair of the session's issuer and subject. A retry with the same key from the same signed-in user returns the actor of the first attempt, and another user with the same key gets its own actor. An anonymous caller has no scope, so the header is ignored and repeating a create request creates another unkeyed actor. A method endpoint uses the same rule for its `Idempotency-Key`, unless the endpoint maps that header to a method parameter. On a `phantomAgent` mount of a durable actor, each request goes to a new actor, so a retry with the same key reaches a new actor and does not find the first invocation.
 
 ### Files on key and ID mounts
 
-Both key and ID mounts can expose files from a durable agent. File requests are **lookup-only**: they never create an agent. Key mounts resolve the exact existing constructor key with ownership checks; ID mounts resolve the exact existing agent of the deployed type and environment. Missing keys and unknown, deleted, wrong-type, or wrong-environment IDs return terminal `404` responses, without falling back to a handler. A missing file on an existing agent retains the file mapping's normal fallback behavior.
+Both key and ID mounts can expose files from a durable actor. File requests are **lookup-only**: they never create an actor. Key mounts resolve the exact existing constructor key with ownership checks; ID mounts resolve the exact existing actor of the deployed type and environment. Missing keys and unknown, deleted, wrong-type, or wrong-environment IDs return terminal `404` responses, without falling back to a handler. A missing file on an existing actor retains the file mapping's normal fallback behavior.
 
 ## Customizing Durable Stream Routes
 
@@ -904,7 +903,7 @@ Each endpoint can declare `durableStreams`, `plain`, `sse`, or `webSocket` mode.
 
 A `durableStreams` endpoint is exposed as a [Durable Streams](/next/invoke/making-custom-apis/durable-streams) URL family. By default, each URL uses the canonical method parameter name (and `$result` for a direct stream result), JSON streams use `application/json`, and byte streams use `application/octet-stream`. External writes and both deletion operations are enabled and cannot be disabled through endpoint options. Authentication and authorization still apply. Durable Streams options are valid only in this mode.
 
-Route metadata can customize that HTTP surface without changing the agent method or the durable stream itself:
+Route metadata can customize that HTTP surface without changing the actor method or the durable stream itself:
 
 | Customization | Effect |
 | --- | --- |
@@ -1055,7 +1054,7 @@ var Events = Agent.Method[EventsIn, golem.AgentStream[byte]]("events",
 
 ## Deployments
 
-To make the code-first routes accessible, a deployment section is needed in the application manifest (`golem.yaml`). This maps agents to domains per environment:
+To make the code-first routes accessible, a deployment section is needed in the application manifest (`golem.yaml`). This maps actors to domains per environment:
 
 ```yaml
 httpApi:
@@ -1066,7 +1065,7 @@ httpApi:
         Tasks: {}
 ```
 
-You can specify which agents to deploy to which (sub)domains, organized by environment (e.g. `local`, `staging`, `prod`).
+You can specify which actors to deploy to which (sub)domains, organized by environment (e.g. `local`, `staging`, `prod`).
 
 ## Deploying the API
 
@@ -1084,7 +1083,7 @@ Golem automatically generates an OpenAPI specification from the code-first route
 curl http://app-name.localhost:9006/openapi.yaml
 ```
 
-This returns an OpenAPI 3.1 specification describing the deployed endpoints, including path parameters and request/response schemas. Download this deployment-specific document when generating an HTTP client; the Golem management API specification does not describe your agents' routes.
+This returns an OpenAPI 3.1 specification describing the deployed endpoints, including path parameters and request/response schemas. Download this deployment-specific document when generating an HTTP client; the Golem management API specification does not describe your actors' routes.
 
 Methods with stream parameters or results appear as Durable Streams URL families:
 

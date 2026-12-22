@@ -467,6 +467,7 @@ describe("reflection", () => {
         const fiber = yield* Effect.scoped(
           Effect.gen(function* () {
             const client = yield* bindDynamic(agentIdFor("opaque-id"))
+            expect(client.actorId).toBe(client.agentId)
             return yield* client.method("walk").invoke({ root: 0, valueNodes: [] })
           }),
         ).pipe(Effect.provide(Layer.mergeAll(host, rpc)), Effect.forkChild)

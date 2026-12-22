@@ -2,6 +2,29 @@
 
 Each actor runs a particular revision of its component. Deploying a new revision leaves existing actors on their current code unless you request an [update](/v1.6/concepts/agent-lifecycle#updated-to-new-code).
 
+Suppose each booking has its own actor. Change the cancellation window and deploy. New bookings use the new rules. An earlier booking can still apply its original rules, even when the guest comes back next month. A new request to the same booking reaches the existing actor. Keep the rules in that actor’s code or state and keep the route compatible.
+
+## Try an incompatible change
+
+Use a fresh local [spending tracker](/v1.6/spending-tracker#import-three-statements) on Golem 1.6.5. Import the three statements and request the summary before adding a budget. Keep that actor’s history.
+
+1. Apply `git apply budget.patch` once. In `src/main.ts`, change `budget: undefined as number | undefined` to `budget: 0 as number | undefined`.
+2. Run the following commands one at a time. Expect the update to fail. The new code inserts a zero in a summary that previously omitted the budget.
+
+```shell copy
+golem deploy -L
+golem actor update -L 'Household("demo")' auto --await
+golem actor get -L 'Household("demo")'
+golem actor oplog -L 'Household("demo")'
+golem actor invoke -L 'Household("demo")' summary
+```
+
+Look for `FAILED UPDATE` and `UPDATE_REPLAY_FAILED`. The household resumes on its original revision. Its summary still has the same transactions and no budget field.
+
+Restore the initializer to `undefined`, deploy and run the update again. Check for a successful update and a new component revision. Now call `golem actor invoke -L 'Household("demo")' setBudget 1500` and check the summary. You can keep your data and add the new behavior.
+
+The same change can succeed for one actor and fail for another. A booking that has yet to send an email has no mail request to replay. A booking that already sent one must reproduce the recorded operation. Test representative histories before a bulk update.
+
 ## Automatic update
 
 An automatic update replays the actor’s history against the new code. The replay must reproduce the recorded method results and sequence of durable calls. Replace `<AGENT_ID>` with the actor’s ID.
@@ -84,7 +107,7 @@ When an update fails, Golem writes a `FailedUpdate` entry. For the causes below,
 | --- | --- | --- | --- |
 | `UPDATE_SNAPSHOT_UNAVAILABLE` | Automatic | The store lost the filesystem snapshot or the application snapshot of the selected record. Golem rejects the record. | Request the update again. Golem uses an earlier snapshot record, or a full replay. |
 | `UPDATE_SNAPSHOT_INCOMPATIBLE` | Automatic | The target revision could not load the selected snapshot, or the replay of the history after it diverged. | Request the update again. A new request for the same target revision from the same source revision replays the full history. If the target revision cannot replay the history of the actor, use a manual update. |
-| `UPDATE_REPLAY_FAILED` | Automatic | The target revision could not replay the history of the actor in a full replay, from the authoritative recovery baseline or from the start of the oplog. A missing application snapshot of that baseline gives this code too. | Use a manual update. |
+| `UPDATE_REPLAY_FAILED` | Automatic | The target revision could not replay the history of the actor in a full replay, from the authoritative recovery baseline or from the start of the oplog. A missing application snapshot of that baseline gives this code too. | Correct the incompatible code and deploy again, or use a manual update if the new code must change past behavior. |
 | `UPDATE_NEEDS_FILESYSTEM_SNAPSHOTS` | Manual | The executor has no filesystem snapshots, and the actor's files are not its initial files. Golem cannot take a snapshot for the update. | Run the update on an executor with filesystem snapshots. |
 | `UPDATE_SNAPSHOT_UNAVAILABLE` | Manual | The store lost the filesystem snapshot of the manual update. | Request the manual update again. It takes a new snapshot. |
 | `UPDATE_RESTORE_NEEDS_FILESYSTEM_SNAPSHOTS` | Automatic, manual | The snapshot of the update names a filesystem snapshot, and the executor that starts the update has no filesystem snapshots. | Run the update on an executor with filesystem snapshots. |

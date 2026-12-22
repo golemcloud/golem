@@ -5041,7 +5041,7 @@ mod tests {
                 format!(
                     "{}.{}",
                     if standalone {
-                        "tool".to_string()
+                        "tool:tool".to_string()
                     } else {
                         session_agent_id().to_string()
                     },
@@ -5064,7 +5064,7 @@ mod tests {
                 format!(
                     "{}.{idempotency_key}",
                     if standalone {
-                        "tool".to_string()
+                        "tool:tool".to_string()
                     } else {
                         accepted_agent_id.to_string()
                     }

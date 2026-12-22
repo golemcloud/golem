@@ -42,7 +42,17 @@ macro_rules! export_golem_component {
     };
 }
 
+pub use self::{
+    AgentAllFilter as ActorAllFilter, AgentAnyFilter as ActorAnyFilter,
+    AgentConfigVarsFilter as ActorConfigVarsFilter, AgentCreatedAtFilter as ActorCreatedAtFilter,
+    AgentEnvFilter as ActorEnvFilter, AgentKeyFilter as ActorKeyFilter,
+    AgentMetadata as ActorMetadata, AgentOperationError as ActorOperationError,
+    AgentPropertyFilter as ActorPropertyFilter, AgentStatus as ActorStatus,
+    AgentStatusFilter as ActorStatusFilter, AgentVersionFilter as ActorVersionFilter,
+    GetAgents as GetActors, get_agent_metadata as get_actor_metadata, update_agent as update_actor,
+};
 pub use golem_schema;
+pub use golem_schema::AgentId as ActorId;
 pub use golem_schema::schema;
 pub use golem_schema::schema::wit::direct::{FromWire, IntoWire, WireSchema};
 pub use golem_schema::schema::{
@@ -498,6 +508,9 @@ pub mod permissions;
 pub mod quota;
 pub mod secrets;
 pub mod tool;
+#[cfg(any(feature = "export_golem_agentic", feature = "export_oplog_processor"))]
+pub use agentic as actor;
+pub use tool as function;
 mod transaction;
 
 use bindings::golem::api::host as host_api;

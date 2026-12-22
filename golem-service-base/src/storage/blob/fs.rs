@@ -56,25 +56,25 @@ pub struct FileSystemBlobStorage {
 
 impl FileSystemBlobStorage {
     pub async fn new(root: &Path) -> Result<Self, Error> {
-        if async_fs::metadata(root).await.is_err() {
-            async_fs::create_dir_all(root)
+        if tokio::fs::metadata(root).await.is_err() {
+            tokio::fs::create_dir_all(root)
                 .await
                 .map_err(|err| anyhow!("Failed to create local blob storage: {err}"))?
         }
-        let canonical = async_fs::canonicalize(root).await?;
+        let canonical = tokio::fs::canonicalize(root).await?;
 
         let compilation_cache = canonical.join("compilation_cache");
 
-        if async_fs::metadata(&compilation_cache).await.is_err() {
-            async_fs::create_dir_all(&compilation_cache)
+        if tokio::fs::metadata(&compilation_cache).await.is_err() {
+            tokio::fs::create_dir_all(&compilation_cache)
                 .await
                 .context("Failed to create compilation_cache directory")?;
         }
 
         let custom_data = canonical.join("custom_data");
 
-        if async_fs::metadata(&custom_data).await.is_err() {
-            async_fs::create_dir_all(&custom_data)
+        if tokio::fs::metadata(&custom_data).await.is_err() {
+            tokio::fs::create_dir_all(&custom_data)
                 .await
                 .context("Failed to create custom_data directory")?;
         }

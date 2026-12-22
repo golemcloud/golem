@@ -48,13 +48,13 @@ pub fn[T : @config.WireConfigField] register(
 ///|
 fn[T : @config.WireConfigField] installation_config_schema(
   tag : @schema.TypeTag[T],
-) -> @guest.InstallationConfigSchema raise @common.AgentError {
+) -> @guest.InstallationConfigSchema raise @types.AgentError {
   let encoder = @schema.WireTypeEncoder::new()
   let declarations = @config.append_wire_entries_with(encoder, tag, [])
   let fields : Array[@guest.InstallationConfigField] = []
   for field in declarations {
     guard field.source is @common.AgentConfigSource::LOCAL else {
-      raise @common.AgentError::InvalidInput(
+      raise @types.AgentError::InvalidInput(
         "oplog processor installation config must be static: " +
         field.path.join("."),
       )

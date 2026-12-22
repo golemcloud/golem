@@ -22,6 +22,7 @@
 //! streams it again to the recorded remote address. When the address is not free, the socket
 //! becomes `Lost`, and every later operation fails with `connection-reset`.
 
+use crate::wasi_oplog::sockets as wire;
 use wasmtime::component::Resource;
 
 use crate::durable_host::concurrent::{DurableCallSession, NotCancellable, ResolvedCall};
@@ -111,13 +112,8 @@ fn p2_family(family: P3IpAddressFamily) -> IpAddressFamily {
     }
 }
 
-/// Splits a native socket error into its recorded error code; anything else traps.
-fn recorded_error(error: SocketError) -> wasmtime::Result<SerializableSocketError> {
-    Ok(SerializableSocketError::from_result(Ok(error.downcast()?)))
-}
-
 fn lost_error() -> SerializableSocketError {
-    SerializableSocketError::from_result(Ok(P2_CONNECTION_LOST))
+    SerializableSocketError::ErrorCode(wire::record_socket_code(P2_CONNECTION_LOST))
 }
 
 fn udp_entry<Ctx: WorkerCtx>(
@@ -263,11 +259,12 @@ async fn ensure_native_endpoint<Ctx: WorkerCtx>(
     let Some(local_address) = entry.udp_rebuild_bind_address() else {
         return Ok(true);
     };
-    let remote_address = entry.remote_address.clone().map(Into::into);
+    let remote_address = entry.remote_address.clone().map(wire::replay_address);
     let finish = !entry.bind_pending;
     let has_streams = has_streams(ctx, socket)?;
 
-    let mut restored = native_bind(ctx, socket, local_address.into(), finish).await?;
+    let mut restored =
+        native_bind(ctx, socket, wire::replay_address(local_address), finish).await?;
     if restored.is_ok() && has_streams {
         match native_stream(ctx, socket, remote_address).await? {
             Ok((incoming, outgoing)) => {
@@ -297,7 +294,7 @@ async fn ensure_native_endpoint<Ctx: WorkerCtx>(
         }
         Err(error) => {
             // Traps propagate; any socket error means the endpoint is gone.
-            recorded_error(error)?;
+            wire::record_transport_error(error)?;
             entry.phase = SocketPhase::Lost;
             Ok(false)
         }
@@ -318,10 +315,10 @@ fn native_addresses<Ctx: WorkerCtx>(
     let mut view = wasi.sockets();
     let local = HostUdpSocket::local_address(&mut view, Resource::new_borrow(socket))
         .ok()
-        .map(Into::into);
+        .map(wire::record_address);
     let remote = HostUdpSocket::remote_address(&mut view, Resource::new_borrow(socket))
         .ok()
-        .map(Into::into);
+        .map(wire::record_address);
     (local, remote)
 }
 
@@ -389,7 +386,7 @@ impl<Ctx: WorkerCtx> HostUdpSocket for DurableWorkerCtx<Ctx> {
         let rep = self_.rep();
         let mut bound_live = false;
         let request = HostRequestSocketsUdpBind {
-            local_address: local_address.into(),
+            local_address: wire::record_address(local_address),
         };
         let bind_request = request.local_address.clone();
         let response = DurableCallSession::<SocketsUdpStartBind, NotCancellable>::invoke(
@@ -413,7 +410,9 @@ impl<Ctx: WorkerCtx> HostUdpSocket for DurableWorkerCtx<Ctx> {
                 };
                 if let Some(code) = refused {
                     return Ok(HostResponseSocketsUdpBind {
-                        result: Err(SerializableSocketError::from_result(Ok(code))),
+                        result: Err(SerializableSocketError::ErrorCode(
+                            wire::record_socket_code(code),
+                        )),
                     });
                 }
                 let mut wasi = ctx.as_wasi_view();
@@ -425,11 +424,11 @@ impl<Ctx: WorkerCtx> HostUdpSocket for DurableWorkerCtx<Ctx> {
                             bound_live = true;
                             match HostUdpSocket::local_address(&mut view, Resource::new_borrow(rep))
                             {
-                                Ok(address) => Ok(address.into()),
-                                Err(error) => Err(recorded_error(error)?),
+                                Ok(address) => Ok(wire::record_address(address)),
+                                Err(error) => Err(wire::record_transport_error(error)?),
                             }
                         }
-                        Err(error) => Err(recorded_error(error)?),
+                        Err(error) => Err(wire::record_transport_error(error)?),
                     };
                 Ok(HostResponseSocketsUdpBind { result })
             },
@@ -446,7 +445,7 @@ impl<Ctx: WorkerCtx> HostUdpSocket for DurableWorkerCtx<Ctx> {
                 entry.bind_pending = true;
                 Ok(())
             }
-            Err(error) => Err(error.into()),
+            Err(error) => Err(wire::replay_socket_error(error)),
         }
     }
 
@@ -501,7 +500,7 @@ impl<Ctx: WorkerCtx> HostUdpSocket for DurableWorkerCtx<Ctx> {
         let response = DurableCallSession::<SocketsUdpStream, NotCancellable>::invoke(
             self,
             HostRequestSocketsUdpStream {
-                remote_address: remote_address.map(Into::into),
+                remote_address: remote_address.map(wire::record_address),
             },
             DurableFunctionType::WriteRemote,
             async |ctx| -> wasmtime::Result<_> {
@@ -518,7 +517,7 @@ impl<Ctx: WorkerCtx> HostUdpSocket for DurableWorkerCtx<Ctx> {
                         natives = Some(streams);
                         Ok(())
                     }
-                    Err(error) => Err(recorded_error(error)?),
+                    Err(error) => Err(wire::record_transport_error(error)?),
                 };
                 // Also after a failed call. On Linux a connect that fails with `EINVAL` dissolves
                 // the old association before it tries again, so it can leave the socket
@@ -547,7 +546,7 @@ impl<Ctx: WorkerCtx> HostUdpSocket for DurableWorkerCtx<Ctx> {
                 entry.local_address = Some(address);
             }
             if response.result.is_ok() {
-                entry.remote_address = remote_address.map(Into::into);
+                entry.remote_address = remote_address.map(wire::record_address);
             } else if response.disconnected {
                 entry.remote_address = None;
             }
@@ -557,7 +556,7 @@ impl<Ctx: WorkerCtx> HostUdpSocket for DurableWorkerCtx<Ctx> {
                 SocketPhase::Bound
             };
         }
-        response.result.map_err(SocketError::from)?;
+        response.result.map_err(wire::replay_socket_error)?;
         push_streams(self, rep, natives).map_err(SocketError::trap)
     }
 
@@ -570,7 +569,7 @@ impl<Ctx: WorkerCtx> HostUdpSocket for DurableWorkerCtx<Ctx> {
             .map_err(SocketError::trap)?
             .local_address
             .clone()
-            .map(Into::into)
+            .map(wire::replay_address)
             .ok_or_else(|| ErrorCode::InvalidState.into())
     }
 
@@ -583,7 +582,7 @@ impl<Ctx: WorkerCtx> HostUdpSocket for DurableWorkerCtx<Ctx> {
             .map_err(SocketError::trap)?
             .remote_address
             .clone()
-            .map(Into::into)
+            .map(wire::replay_address)
             .ok_or_else(|| ErrorCode::InvalidState.into())
     }
 
@@ -698,10 +697,10 @@ impl<Ctx: WorkerCtx> HostIncomingDatagramStream for DurableWorkerCtx<Ctx> {
                         .into_iter()
                         .map(|datagram| SerializableP3UdpDatagram {
                             data: datagram.data,
-                            remote_address: datagram.remote_address.into(),
+                            remote_address: wire::record_address(datagram.remote_address),
                         })
                         .collect()),
-                    Err(error) => Err(recorded_error(error)?),
+                    Err(error) => Err(wire::record_transport_error(error)?),
                 };
                 Ok(HostResponseSocketsUdpReceive {
                     result,
@@ -716,11 +715,11 @@ impl<Ctx: WorkerCtx> HostIncomingDatagramStream for DurableWorkerCtx<Ctx> {
         apply_local_address(self, socket, response.local_address)?;
         Ok(response
             .result
-            .map_err(SocketError::from)?
+            .map_err(wire::replay_socket_error)?
             .into_iter()
             .map(|datagram| IncomingDatagram {
                 data: datagram.data,
-                remote_address: datagram.remote_address.into(),
+                remote_address: wire::replay_address(datagram.remote_address),
             })
             .collect())
     }
@@ -776,7 +775,7 @@ impl<Ctx: WorkerCtx> HostOutgoingDatagramStream for DurableWorkerCtx<Ctx> {
                 }
                 let result = match native_check_send(ctx, rep).await? {
                     Ok(permit) => Ok(permit),
-                    Err(error) => Err(recorded_error(error)?),
+                    Err(error) => Err(wire::record_transport_error(error)?),
                 };
                 Ok(HostResponseSocketsUdpCheckSend {
                     result,
@@ -789,7 +788,7 @@ impl<Ctx: WorkerCtx> HostOutgoingDatagramStream for DurableWorkerCtx<Ctx> {
         .map_err(SocketError::trap)?;
         apply_lost(self, socket, response.lost)?;
         apply_local_address(self, socket, response.local_address)?;
-        let permit = response.result.map_err(SocketError::from)?;
+        let permit = response.result.map_err(wire::replay_socket_error)?;
         table_entry::<DurableOutgoingDatagramStream, _>(self, rep)
             .map_err(SocketError::trap)?
             .permit = permit;
@@ -828,7 +827,7 @@ impl<Ctx: WorkerCtx> HostOutgoingDatagramStream for DurableWorkerCtx<Ctx> {
         let request = HostRequestSocketsUdpSend {
             remote_addresses: datagrams
                 .iter()
-                .map(|datagram| datagram.remote_address.map(Into::into))
+                .map(|datagram| datagram.remote_address.map(wire::record_address))
                 .collect(),
         };
         let call = DurableCallSession::<SocketsUdpSend, NotCancellable>::start(
@@ -867,7 +866,7 @@ impl<Ctx: WorkerCtx> HostOutgoingDatagramStream for DurableWorkerCtx<Ctx> {
                 }
                 let result = match native_send(ctx, rep, datagrams).await? {
                     Ok(count) => Ok(count),
-                    Err(error) => Err(recorded_error(error)?),
+                    Err(error) => Err(wire::record_transport_error(error)?),
                 };
                 // A send on a socket whose disconnect released its port binds it implicitly.
                 Ok(HostResponseSocketsUdpSend {
@@ -880,7 +879,7 @@ impl<Ctx: WorkerCtx> HostOutgoingDatagramStream for DurableWorkerCtx<Ctx> {
             .map_err(SocketError::trap)?;
         apply_lost(self, socket, response.lost)?;
         apply_local_address(self, socket, response.local_address.clone())?;
-        response.result.map_err(SocketError::from)
+        response.result.map_err(wire::replay_socket_error)
     }
 
     fn subscribe(

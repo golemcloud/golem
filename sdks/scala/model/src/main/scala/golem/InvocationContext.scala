@@ -201,6 +201,8 @@ sealed trait Principal extends Product with Serializable {
 }
 
 object Principal {
+  type Actor = Agent
+  val Actor: Agent.type = Agent
 
   /** A person who signed in through an identity provider. */
   final case class User(pair: PrincipalRef, claimsJson: String, authenticatedAt: Instant) extends Principal {

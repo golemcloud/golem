@@ -13,14 +13,14 @@
 // limitations under the License.
 
 use golem_common::SafeDisplay;
-use golem_common::config::{ConfigExample, ConfigLoader, HasConfigExamples};
 use golem_common::model::RetryConfig;
-use golem_common::tracing::TracingConfig;
 use golem_schema::Empty;
 use golem_service_base::config::BlobStorageConfig;
 use golem_service_base::grpc::client::GrpcClientConfig;
 use golem_service_base::grpc::server::GrpcServerTlsConfig;
 use golem_service_base::service::compiled_component::CompiledComponentServiceConfig;
+use golem_service_support::config::{ConfigExample, ConfigLoader, HasConfigExamples};
+use golem_service_support::tracing::TracingConfig;
 use serde::{Deserialize, Serialize};
 use std::fmt::Debug;
 use std::fmt::Write;

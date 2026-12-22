@@ -15,12 +15,12 @@
 use crate::api::make_open_api_service;
 use crate::bootstrap::Services;
 use crate::config::{ComponentCompilationConfig, LoginConfig, RegistryServiceConfig};
-use golem_common::config::{DbConfig, DbSqliteConfig};
 use golem_common::model::application::{ApplicationCreation, ApplicationName};
 use golem_common::model::environment::{EnvironmentCreation, EnvironmentId, EnvironmentName};
 use golem_schema::Empty;
 use golem_service_base::config::BlobStorageConfig;
 use golem_service_base::model::auth::AuthCtx;
+use golem_service_support::config::{DbConfig, DbSqliteConfig};
 use poem::http::StatusCode;
 use poem::test::TestClient;
 use serde_json::{Value, json};
@@ -300,7 +300,6 @@ mod stored_invalid_binding_name {
     use crate::api::make_open_api_service;
     use crate::bootstrap::Services;
     use crate::config::{ComponentCompilationConfig, LoginConfig, RegistryServiceConfig};
-    use golem_common::config::{DbConfig, DbSqliteConfig};
     use golem_common::model::application::{ApplicationCreation, ApplicationName};
     use golem_common::model::component::{
         ComponentCreation, ComponentName, ComponentUpdate, ToolDeploymentConfigUpdate,
@@ -321,6 +320,7 @@ mod stored_invalid_binding_name {
     use golem_service_base::config::{BlobStorageConfig, LocalFileSystemBlobStorageConfig};
     use golem_service_base::model::auth::AuthCtx;
     use golem_service_base::repo::Blob;
+    use golem_service_support::config::{DbConfig, DbSqliteConfig};
     use poem::http::StatusCode;
     use poem::test::TestClient;
     use serde_json::json;

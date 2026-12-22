@@ -337,6 +337,8 @@ export const Holder = {
   app: (appId: string): Holder => ({ _tag: holderTags.app, appId }),
   /** An agent holder, such as the value of `SelfAgentId.SelfAgentId`. */
   agent: (agentId: AgentId): Holder => ({ _tag: holderTags.agent, agentId }),
+  /** Construct the existing Agent holder variant. @since 1.6.0 @category constructors */
+  actor: (actorId: AgentId): Holder => ({ _tag: holderTags.agent, agentId: actorId }),
 }
 
 /**

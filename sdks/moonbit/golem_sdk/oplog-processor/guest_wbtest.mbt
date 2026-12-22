@@ -41,7 +41,7 @@ test "installation schema shares the field type pool and preserves defaults" {
 test "installation schema rejects secret fields" {
   let tag : @schema.TypeTag[@config.Secret[String]] = @schema.type_tag()
   try installation_config_schema(tag) catch {
-    @common.AgentError::InvalidInput(message) =>
+    @types.AgentError::InvalidInput(message) =>
       assert_true(
         message.has_prefix("oplog processor installation config must be static"),
       )

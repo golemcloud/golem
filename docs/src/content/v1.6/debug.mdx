@@ -1,8 +1,23 @@
 # Debugging actors
 
-There are many scenarios where looking into an actor's state can be useful. It is possible that an actor ran into a **failed state**, for example. Although transient errors are automatically retried, it is possible that an actor gets permanently failed due to a programming error. It is also possible that the actor is running, but not behaving as expected.
+## Trace a missing confirmation
 
-There are several tools available in Golem to help in these situations.
+A guest booked a room, but the confirmation email never arrived. You can investigate even if someone else deployed the app. Ask for the environment, booking ID and time of the request. With read access to that environment, substitute the real actor ID in these commands.
+
+```shell copy
+golem actor get 'Booking("42")'
+golem actor oplog 'Booking("42")' --serve --no-open
+```
+
+Check the actor’s component revision and status. Follow the printed local URL and open the booking invocation. Expand its HTTP calls. This is the same history Golem uses for [recovery](/v1.6/concepts/durable-execution).
+
+| What you find | Next step |
+| --- | --- |
+| Golem denied the connection | That attempt never left the runtime. Check the destination against the intended policy. |
+| The mail provider returned 202 | The provider accepted the request. Use its message ID to check delivery before sending another email. |
+| A request started but there is no recorded reply | The outcome is unknown. Check the provider’s records and reuse the same idempotency key if it supports retries. |
+
+If you delegate the investigation to a coding agent, share only the evidence it needs. The log can contain personal data and request bodies. Keep permission to deploy a fix separate.
 
 ### Querying the actor state
 
@@ -43,7 +58,7 @@ golem actor oplog <agent_id>
 For longer oplogs it is easier to explore the journal in a browser. The `--serve` parameter starts a local interactive viewer that groups the entries by invocation, folds host calls, decodes payloads, supports filtering and searching, and loads the oplog page by page:
 
 ```shell copy
-golem actor oplog <agent_id> --serve
+golem actor oplog <agent_id> --serve --no-open
 ```
 
 The `--html` parameter writes the same viewer into a self-contained HTML file with the entries embedded, which is useful for sharing a moderately sized oplog.
@@ -52,7 +67,9 @@ See the [CLI actor reference](/v1.6/cli/agents) for more information about how t
 
 ### Applying changes to an actor
 
-If the available information is not enough, it often helps to add more log lines to the actor. Recompiling the actor, updating the component and then updating the faulty actor will always succeed, if the only change was adding or removing log lines.
+If you need more context, add logging and [test the update](/v1.6/develop/updating) on a representative actor. Check the update result before relying on the new logs.
+
+Reverting an actor cannot recall an email or cancel a payment. [Rolling back a deployment](/v1.6/how-to-guides/common/golem-rollback) changes which code new actors use.
 
 ### Reverting changes to an actor
 

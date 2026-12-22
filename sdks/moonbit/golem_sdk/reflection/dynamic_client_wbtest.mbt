@@ -77,7 +77,7 @@ test "dynamic create passes keyed, config and env to the host" {
 ///|
 test "dynamic keyed create of a current key raises the typed conflict" {
   fresh_rpc_host()
-  set_rpc_host_error(5)
+  set_rpc_host_error(6)
   let mut raised = None
   @test_support.run_async(async fn() {
     try

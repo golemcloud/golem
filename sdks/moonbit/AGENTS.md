@@ -55,7 +55,7 @@ sdks/moonbit/
 │   ├── interface/                     # WIT-generated MoonBit types and host-import bindings
 │   │   └── golem/
 │   │       ├── core/types/            # The schema model WIT types (golem:core/types@2.0.0)
-│   │       ├── agent/common/          # AgentType, AgentError, Caller, Principal, HTTP details, etc.
+│   │       ├── agent/common/          # AgentType, Caller, Principal, HTTP details, etc.
 │   │       ├── agent/host/            # Host import: get_all_agent_types
 │   │       ├── api/                   # host, context, oplog, retry bindings
 │   │       ├── durability/durability/ # Durability host imports
@@ -242,7 +242,7 @@ pub(open) trait RawAgent {
     method_name : String,
     input : @types.SchemaValueTree,
     context : InvocationContext,
-  ) -> Result[@types.SchemaValueTree?, @common.AgentError]
+  ) -> Result[@types.SchemaValueTree?, @types.AgentError]
 }
 ```
 

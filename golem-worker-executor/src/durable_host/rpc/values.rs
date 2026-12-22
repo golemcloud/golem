@@ -53,7 +53,7 @@ where
 }
 
 pub fn discard_owned_rpc_config<D>(
-    config: Vec<golem_common::schema::agent::bindings::golem::agent::common::TypedAgentConfigValue>,
+    config: Vec<golem_component_host::bindings::golem::agent::common::TypedAgentConfigValue>,
     dropper: &mut D,
 ) where
     D: QuotaTokenHandleDropper + SecretHandleDropper + PermissionCardHandleDropper,
@@ -181,7 +181,7 @@ pub fn prepare_rpc_invocation<Ctx: WorkerCtx>(
     let input_value =
         match resolve_method_and_lift_input(&remote_agent_type, &method_name, input, ctx) {
             Ok(input_value) => input_value,
-            Err(err) => return Ok(Err(err.into())),
+            Err(err) => return Ok(Err(err.into_wit(ctx))),
         };
     let method = remote_agent_type
         .methods
@@ -322,7 +322,7 @@ pub fn invoke_and_await_response_to_wire<Ctx: WorkerCtx>(
         Ok(value) => Ok(Ok(schema_value_to_wire_output(&value, ctx)?)),
         Err(error) => {
             let rpc_error: InternalRpcError = error.into();
-            Ok(Err(rpc_error.into()))
+            Ok(Err(rpc_error.into_wit(ctx)))
         }
     }
 }

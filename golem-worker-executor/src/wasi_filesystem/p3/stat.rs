@@ -102,12 +102,12 @@ fn recorded_stat(attributes: AgentAttributes) -> FilesystemResult<SerializableFi
             .accessed
             .map(p3_agent_datetime)
             .transpose()?
-            .map(Into::into),
+            .map(crate::wasi_oplog::time::record_instant),
         data_modification_timestamp: attributes
             .modified
             .map(p3_agent_datetime)
             .transpose()?
-            .map(Into::into),
+            .map(crate::wasi_oplog::time::record_instant),
     })
 }
 
@@ -120,14 +120,18 @@ fn descriptor_stat(stat: SerializableFileStat) -> types::DescriptorStat {
         },
         link_count: stat.link_count,
         size: stat.size,
-        data_access_timestamp: stat.data_access_timestamp.map(Into::into),
-        data_modification_timestamp: stat.data_modification_timestamp.map(Into::into),
+        data_access_timestamp: stat
+            .data_access_timestamp
+            .map(crate::wasi_oplog::time::replay_instant),
+        data_modification_timestamp: stat
+            .data_modification_timestamp
+            .map(crate::wasi_oplog::time::replay_instant),
         status_change_timestamp: None,
     }
 }
 
 fn serialize_stat_error(error: &FilesystemError) -> SerializableP3FileSystemError {
-    SerializableP3FileSystemError::from_result(
+    crate::wasi_oplog::filesystem::record_p3_fs_error(
         error
             .downcast_ref()
             .cloned()
@@ -138,7 +142,7 @@ fn serialize_stat_error(error: &FilesystemError) -> SerializableP3FileSystemErro
 fn deserialize_stat_error(error: SerializableP3FileSystemError) -> FilesystemError {
     match error {
         SerializableP3FileSystemError::ErrorCode(error_code) => {
-            types::ErrorCode::from(error_code).into()
+            crate::wasi_oplog::filesystem::replay_p3_fs_code(error_code).into()
         }
         SerializableP3FileSystemError::Generic(error) => {
             FilesystemError::trap(wasmtime::Error::msg(error))

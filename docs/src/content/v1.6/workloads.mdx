@@ -1,6 +1,24 @@
 # What you can build
 
-An [actor](/v1.6/concepts/agents) keeps state across calls. A [function](/v1.6/concepts/tools) handles an individual request or job. For a personal finance app, give each household an actor to remember its statements. For a sensor network, let each device’s actor remember the last reading it accepted.
+A busy service can give each cart or device its own [actor](/v1.6/concepts/agents). A one-day app might need just a [function](/v1.6/concepts/tools) per request and one actor per ticket. The cost of keeping each app available matters as much as the traffic it can serve.
+
+## Temporary apps
+
+Two guests share a ticket to Saturday’s workshop. A request handler checks the scanner’s credentials and calls the actor for that event and ticket. Keep the count and the scan IDs in the actor. Here is the admission rule in pseudocode.
+
+```text
+admit(scanId):
+  if scanId in accepted: return accepted[scanId]
+  if size(accepted) == 2: return denied
+  accepted[scanId] = size(accepted) + 1
+  return accepted[scanId]
+```
+
+1. Scan at nine. Expect admission 1. Retry with the same scan ID after a lost response. Expect 1 again. Count each admission only once at the door.
+2. The handler exits. At noon Golem can [unload the actor](/v1.6/concepts/agent-lifecycle#active-and-suspended). The count survives in stored history without a separate database.
+3. After lunch, use a new scan ID. Expect admission 2. A third distinct scan is denied. The actor serializes competing requests for the last place.
+
+Use a unique ID for each physical scan and keep it across retries. Give the app access to the event’s ticket list and [deny unnecessary outbound connections](/v1.6/concepts/permissions). After the event, [remove the public route](/v1.6/deploy/golem-cloud#take-the-route-offline). Decide separately whether to retain the records or delete them.
 
 ## Personal apps
 
@@ -15,7 +33,13 @@ loadReport(signedInUser, requestedHousehold):
 
 Give Alice and Bob different households. Log in as Bob and request Alice’s URL directly. Expect a rejection before the actor call, even if Bob knows Alice’s ID. Repeat the test against the import route.
 
-Use separate actors when customers share code and deployment policy. Give customers separate deployments when each needs a different revision, configuration or release schedule. An idle dashboard can [give up active compute](/v1.6/concepts/agent-lifecycle) between visits.
+Use separate actors when customers share code and deployment policy. Choose separate applications or environments for independent permissions, configuration and release schedules. A single deployment can also serve [actors on different revisions](/v1.6/develop/updating). An idle dashboard can [give up active compute](/v1.6/concepts/agent-lifecycle) between visits.
+
+### Many independent apps
+
+A calendar, a journal and a dashboard can each have their own deployment. Give a coding agent access to [one test environment](/v1.6/cli/permissions#scope-a-builder-to-one-environment). Review its plan, deploy the calendar and make a change there. Check the journal’s revision and data before and after. A calendar release should leave both unchanged.
+
+When all requests finish and all actors unload, an app can reach zero compute. Only the calendar needs to wake when you open it. Stored history and shared infrastructure remain. [Measure a suspension and return](/v1.6/spending-tracker#leave-and-return) before estimating costs.
 
 ## Distributed services
 
@@ -32,6 +56,8 @@ accept(sequence, reading):
 
 Start at zero. Send 1 and 2, disconnect, then resend 2 and send 3. The history should contain three readings. The device needs an explicit gap policy because a reconnect can produce a new call even when [a previous call was durable](/v1.6/concepts/durable-execution).
 
+Compare two runs with the same request rate. First send all calls to one device, then spread them across distinct device IDs with the same amount of work per call. Use [ordinary methods](/v1.6/concepts/agents#one-invocation-at-a-time) and separate sequence counters per device. Compare response times and pending calls with [actor status](/v1.6/debug) and [metrics](/v1.6/operate/metrics). Independent actors can run in parallel. Adding servers cannot split one busy actor’s queue. Choose a [deployment mode](/v1.6/deploy/modes) for the capacity and availability you need.
+
 ## Long-running workflows
 
 Start the [approval workflow](/v1.6/quickstart#recover-a-method-in-the-middle-of-its-work). Stop the server while the method waits. Restart it, approve the request and check the result with the same idempotency key.
@@ -40,7 +66,7 @@ For a deadline, schedule a separate deadline actor to complete the same [promise
 
 ## AI agents and tools
 
-Put the [harness](/v1.6/concepts/harnesses) in a conversation actor. Let a bound tool read a draft and try to send it to an unapproved host. Return the denial to the model and preserve the conversation. Inspect the actor’s log to distinguish an attempted call from a completed external request.
+A coding agent builds software for you. To run an AI agent as the application, put the [harness](/v1.6/concepts/harnesses) in a conversation actor. Let a bound tool [read a draft and try to read a private file](/v1.6/concepts/harnesses#test-a-denied-action). Return the denial to the model and preserve the conversation. Inspect the actor’s log to distinguish an attempted call from a completed external request.
 
 ## Existing web apps
 

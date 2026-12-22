@@ -447,9 +447,9 @@ impl ConfigSchema {
     }
 }
 
-pub(crate) const PROCESSOR_CONFIG_MAX_BYTES: usize = 256 * 1024;
-pub(crate) const PROCESSOR_CONFIG_MAX_NODES: usize = 4096;
-pub(crate) const PROCESSOR_CONFIG_MAX_DEPTH: usize = 32;
+pub const PROCESSOR_CONFIG_MAX_BYTES: usize = 256 * 1024;
+pub const PROCESSOR_CONFIG_MAX_NODES: usize = 4096;
+pub const PROCESSOR_CONFIG_MAX_DEPTH: usize = 32;
 
 impl OplogProcessorConfigDeclaration {
     /// Validate upload metadata before storing it or using it to fill an installation.

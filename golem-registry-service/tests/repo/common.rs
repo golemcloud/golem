@@ -540,7 +540,7 @@ fn runtime_card_provenance() -> CardManagedByRuntimeDerived {
 }
 
 fn package_test_config(wasm: String) -> golem_package::PackageConfig {
-    use golem_common::model::agent::extraction::ExtractedComponentMetadata;
+    use golem_common::model::agent::ExtractedComponentMetadata;
     use golem_common::model::component::ComponentName;
     use golem_package::{PackageComponent, PackageConfig, PackageIdentity};
 

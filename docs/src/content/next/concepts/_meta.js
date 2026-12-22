@@ -1,10 +1,10 @@
 export default {
-  agents: "Agents",
+  agents: "Actors",
   "applications-environments-deployments": "Applications, environments and deployments",
   "durable-execution": "Durable execution",
-  tools: "Tools",
+  tools: "Functions",
   permissions: "Permissions",
-  communication: "Agent communication",
+  communication: "Actor communication",
   artifacts: "Artifacts",
-  "agent-lifecycle": "Agent lifecycle",
+  "agent-lifecycle": "Actor lifecycle",
 }

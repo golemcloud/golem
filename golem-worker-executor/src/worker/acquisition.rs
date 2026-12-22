@@ -1164,10 +1164,10 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             .await;
 
         let read_only_cache_cfg = &deps.config().read_only_cache;
-        let read_only_cache = golem_common::cache::Cache::new(
+        let read_only_cache = golem_service_support::cache::Cache::new(
             Some(read_only_cache_cfg.cache_capacity),
-            golem_common::cache::FullCacheEvictionMode::LeastRecentlyUsed(1),
-            golem_common::cache::BackgroundEvictionMode::OlderThan {
+            golem_service_support::cache::FullCacheEvictionMode::LeastRecentlyUsed(1),
+            golem_service_support::cache::BackgroundEvictionMode::OlderThan {
                 ttl: read_only_cache_cfg.max_entry_age,
                 period: read_only_cache_cfg.cache_eviction_interval,
             },
@@ -1856,6 +1856,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                     },
                     active_plugins,
                     invocation_results: this.config().invocation_results.membership(),
+                    finished_targets: this.config().invocation_results.finished_targets(),
                     export_fork_admissions: golem_common::model::ExportForkAdmissions {
                         owner_fingerprint: Some(AgentFingerprint(instance_id)),
                         ..Default::default()

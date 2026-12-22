@@ -2,7 +2,7 @@
 
 ## Overview
 
-A **Golem promise** lets an agent suspend its execution until an external event completes it. The agent creates a promise, passes the promise ID to an external system (another agent, a webhook, a UI, an HTTP API call), and then awaits the result. Creation does not suspend the agent. For durable agents awaiting a pending promise, suspension can occur after the suspension policy delay when all active work permits it. Suspension frees guest execution resources; persisted state and other resources remain.
+A **Golem promise** lets an actor suspend its execution until an external event completes it. The actor creates a promise, passes the promise ID to an external system (another actor, a webhook, a UI, an HTTP API call), and then awaits the result. Creation does not suspend the actor. For durable actors awaiting a pending promise, suspension can occur after the suspension policy delay when all active work permits it. Suspension frees guest execution resources; persisted state and other resources remain.
 
 ## API
 
@@ -29,12 +29,12 @@ import type { PromiseId } from '@golemcloud/golem-ts-sdk';
 const promiseId = createPromise();
 // Pass promiseId to an external system...
 
-// Awaiting can suspend the durable agent after the suspension policy delay
+// Awaiting can suspend the durable actor after the suspension policy delay
 const resultBytes = await awaitPromise(promiseId);
 const result = new TextDecoder().decode(resultBytes);
 ```
 
-### 2. Complete a Promise from Another Agent
+### 2. Complete a Promise from Another Actor
 
 ```typescript
 const data = new TextEncoder().encode(JSON.stringify({ status: "approved" }));
@@ -51,7 +51,7 @@ const decision = JSON.parse(new TextDecoder().decode(bytes));
 
 ## PromiseId Structure
 
-A `PromiseId` contains an `agentId`, a `fingerprint`, and an `oplogIdx`. The `fingerprint` is a UUID (`{ highBits, lowBits }`) that identifies the agent incarnation that created the promise: a deleted and re-created agent keeps its agent ID but gets a new fingerprint, so the promise IDs of the deleted incarnation do not complete the promises of the new one. To let an external system complete the promise via the Golem REST API, the agent must expose all three fields. Convert the agent ID and the fingerprint to their string forms with `uuidToString`:
+A `PromiseId` contains an `agentId`, a `fingerprint`, and an `oplogIdx`. The `fingerprint` is a UUID (`{ highBits, lowBits }`) that identifies the actor incarnation that created the promise: a deleted and re-created actor keeps its actor ID but gets a new fingerprint, so the promise IDs of the deleted incarnation do not complete the promises of the new one. To let an external system complete the promise via the Golem REST API, the actor must expose all three fields. Convert the actor ID and the fingerprint to their string forms with `uuidToString`:
 
 ```typescript
 import { uuidToString } from 'golem:core/types@2.0.0';
@@ -95,7 +95,7 @@ export const WorkflowAgentImpl = WorkflowAgent.implement({
       const promiseId = createPromise();
 
       // 2. Pass promiseId.agentId, promiseId.fingerprint and promiseId.oplogIdx to an external system.
-      // Creation does not suspend the agent; awaiting can suspend it after the policy delay.
+      // Creation does not suspend the actor; awaiting can suspend it after the policy delay.
 
       // 3. Wait for external completion
       const bytes = await awaitPromise(promiseId);
@@ -113,5 +113,5 @@ export const WorkflowAgentImpl = WorkflowAgent.implement({
 
 - **Human-in-the-loop**: Pause a workflow until a human approves or rejects
 - **Webhook callbacks**: Wait for an external HTTP callback to arrive
-- **Inter-agent synchronization**: One agent creates a promise, another completes it
+- **Inter-actor synchronization**: One actor creates a promise, another completes it
 - **External event ingestion**: Suspend until an IoT sensor, payment gateway, or third-party API sends a signal

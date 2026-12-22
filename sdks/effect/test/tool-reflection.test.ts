@@ -23,6 +23,39 @@ const registered = {
 }
 
 describe("native tool reflection", () => {
+  it("decodes JSON results of triggered and scheduled invocation handles", async () => {
+    const payload: Common.TypedSchemaValue = {
+      graph: Effect.runSync(compile(Schema.String)).schemaGraph,
+      value: { root: 0, valueNodes: [{ tag: "string-value", val: "done" }] },
+    }
+    const raw = {
+      id: () => ({
+        owner: { tag: "tool", val: "effect-reflection" },
+        id: { highBits: 1n, lowBits: 2n },
+      }),
+      await_: async () => ({ tag: "tool", val: payload }),
+      [Symbol.dispose]: vi.fn(),
+    }
+    const trigger = vi.fn(async () => raw)
+    const schedule = vi.fn(async () => raw)
+    const command = new ToolType(registered).client.command([])
+    const host = ToolClient.of({ createRpc: () => ({ trigger, schedule }) } as never)
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const triggered = yield* command.triggerJson({ name: "hello" })
+          expect(yield* triggered.awaitResult).toBe("done")
+          const scheduled = yield* command.scheduleJson(
+            { seconds: 0n, nanoseconds: 0 },
+            { name: "hello" },
+          )
+          expect(yield* scheduled.awaitResult).toBe("done")
+        }),
+      ).pipe(Effect.provideService(ToolClient, host)),
+    )
+    expect(raw[Symbol.dispose]).toHaveBeenCalledTimes(2)
+  })
+
   it("reflects command-local prompt hints without inheritance or normalization", () => {
     const definition = toolDefinition("hints")
       .body((b) => b.promptHint("  Parent guidance.  "))
@@ -104,6 +137,13 @@ describe("native tool reflection", () => {
       "result",
       "dynamic",
       "custom",
+      "acceptedWrongGraph",
+      "reconstructedWrongGraph",
+      "acceptedMalformedError",
+      "reconstructedMalformedError",
+      "acceptedJson",
+      "acceptedUnit",
+      "reconstructedUnit",
     ].flatMap((mode) => [
       { mode, tag: "secret-value", schema: ToolSchema.Secret(Schema.String) },
       { mode, tag: "quota-token-handle", schema: ToolSchema.QuotaToken() },
@@ -116,7 +156,11 @@ describe("native tool reflection", () => {
     ]),
   )("releases only undisclosed $tag payloads: $mode", async ({ mode, tag, schema }) => {
     const definition = toolDefinition("ownership").body((body) =>
-      body.returns(schema).error("custom", schema).output().stderr(),
+      body
+        .returns(mode.endsWith("Unit") ? Schema.Void : schema)
+        .error("custom", schema)
+        .output()
+        .stderr(),
     )
     const registration = { ...registered, definition: compileDefinition(definition).wire }
     const dispose = vi.fn()
@@ -134,7 +178,20 @@ describe("native tool reflection", () => {
       graph: Effect.runSync(compile(schema)).schemaGraph,
       value: { root: 0, valueNodes: [{ tag, val: raw } as never] },
     }
-    if (mode === "rejected") payload.graph = schemaGraphToWit({ defs: new Map(), root: t.bool() })
+    if (mode === "rejected" || mode.endsWith("WrongGraph") || mode.endsWith("MalformedError"))
+      payload.graph = schemaGraphToWit({ defs: new Map(), root: t.bool() })
+    const rawInvocation = {
+      id: () => ({ owner: { tag: "tool", val: "ownership" }, id: { highBits: 1n, lowBits: 2n } }),
+      await_: async () => {
+        if (mode.endsWith("MalformedError"))
+          throw {
+            tag: "remote-tool-error",
+            val: { tag: "custom-error", val: { name: "custom", payload } },
+          }
+        return { tag: "tool", val: payload }
+      },
+      [Symbol.dispose]: vi.fn(),
+    }
     const failedOutput = async function* () {
       yield { tag: "err", val: { tag: "failed", val: "output failed" } } as const
     }
@@ -157,22 +214,35 @@ describe("native tool reflection", () => {
         }),
     })
     const command = new ToolType(registration).client.command([])
+    expect(command.functionName).toBe(command.toolName)
     const input = command.packJson({})
-    const call: Effect.Effect<unknown, unknown, ToolClient | Scope.Scope> =
-      mode === "startJson"
-        ? command.startJson({}).pipe(Effect.flatMap((started) => started.result))
-        : mode === "invokeJson"
-          ? command.invokeJson({})
-          : mode === "collect"
-            ? command.startValue(input).pipe(Effect.flatMap((started) => started.collect))
-            : mode === "result"
-              ? command.startValue(input).pipe(Effect.flatMap((started) => started.result))
-              : mode === "dynamic"
-                ? new DynamicToolClient("ownership").invoke([], {
-                    graph: schemaGraphToWit(command.inputSchema!.graph),
-                    value: input,
-                  })
-                : command.invokeValue(input)
+    const call: Effect.Effect<unknown, unknown, ToolClient | Scope.Scope> = mode.startsWith(
+      "accepted",
+    )
+      ? mode === "acceptedJson"
+        ? command.triggerJson({}).pipe(Effect.flatMap((handle) => handle.awaitResult))
+        : command.triggerValue(input).pipe(Effect.flatMap((handle) => handle.awaitResult))
+      : mode.startsWith("reconstructed")
+        ? command
+            .getInvocation({
+              toolName: "ownership",
+              uuid: "00000000-0000-0001-0000-000000000002",
+            } as never)
+            .pipe(Effect.flatMap((handle) => handle.awaitResult))
+        : mode === "startJson"
+          ? command.startJson({}).pipe(Effect.flatMap((started) => started.result))
+          : mode === "invokeJson"
+            ? command.invokeJson({})
+            : mode === "collect"
+              ? command.startValue(input).pipe(Effect.flatMap((started) => started.collect))
+              : mode === "result"
+                ? command.startValue(input).pipe(Effect.flatMap((started) => started.result))
+                : mode === "dynamic"
+                  ? new DynamicToolClient("ownership").invoke([], {
+                      graph: schemaGraphToWit(command.inputSchema!.graph),
+                      value: input,
+                    })
+                  : command.invokeValue(input)
     const failure = vi.fn()
     const exit = await Effect.runPromiseExit(
       call.pipe(
@@ -187,7 +257,8 @@ describe("native tool reflection", () => {
             createStdinFromStream: vi.fn() as never,
             createOutput: vi.fn() as never,
             rpc: vi.fn() as never,
-            createRpc: vi.fn() as never,
+            createRpc: (() => ({ trigger: async () => rawInvocation })) as never,
+            getInvocation: (() => rawInvocation) as never,
           }),
         ),
         Effect.scoped,
@@ -592,7 +663,7 @@ describe("native tool reflection", () => {
     const command = new ToolType(registered).client.command([])
     const failure = command
       .triggerJson({ name: "hello" })
-      .pipe(Effect.provideService(ToolClient, host), Effect.flip)
+      .pipe(Effect.provideService(ToolClient, host), Effect.scoped, Effect.flip)
 
     await expect(Effect.runPromise(failure)).resolves.toEqual({
       tag: "rpc",

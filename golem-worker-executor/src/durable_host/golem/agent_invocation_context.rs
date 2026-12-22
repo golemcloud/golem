@@ -28,7 +28,9 @@ impl<Ctx: WorkerCtx> Host for DurableWorkerCtx<Ctx> {
             .map(|invocation_id| CurrentInvocationId {
                 owner: match invocation_id.owner() {
                     golem_common::model::InvocationOwner::Agent(agent) => {
-                        wire::InvocationOwner::Agent((*agent).into())
+                        wire::InvocationOwner::Agent(golem_component_host::agent::encode_agent_id(
+                            *agent,
+                        ))
                     }
                     golem_common::model::InvocationOwner::Tool(tool) => {
                         wire::InvocationOwner::Tool(tool.to_string())

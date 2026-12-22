@@ -1,0 +1,160 @@
+// Generated using `moon info`, DON'T EDIT IT
+package "golemcloud/golem_sdk/actors"
+
+import {
+  "golemcloud/golem_sdk/agents",
+  "golemcloud/golem_sdk/caller",
+  "golemcloud/golem_sdk/interface/golem/agent/common",
+  "golemcloud/golem_sdk/interface/golem/core/types",
+  "golemcloud/golem_sdk/schema",
+  "golemcloud/golem_sdk/schema_model",
+  "moonbitlang/core/json",
+}
+
+// Values
+pub async fn construct_and_set_instance(String, @types.SchemaValueTree, @caller.InvocationContext) -> Result[Unit, @common.AgentError]
+
+pub async fn decode_invocation_input(@types.SchemaValueTree, Int32, String) -> Array[@schema_model.SchemaValue] raise @common.AgentError
+
+pub fn decode_multipart_snapshot(Bytes, String) -> Result[@agents.MultipartSnapshot, String]
+
+pub async fn[T : @schema.FromSchema] decode_output(@types.SchemaValueTree, String) -> T raise @common.AgentError
+
+pub fn[T : @schema.FromSchema] decode_param(Array[@schema_model.SchemaValue], Int32, String) -> T raise @common.AgentError
+
+pub fn decode_snapshot_constructor(String, @types.SchemaValueTree) -> @agents.WireInput raise @common.AgentError
+
+pub fn decode_wire_input(@types.SchemaValueTree, Int32, String) -> @agents.WireInput raise @common.AgentError
+
+pub fn[T : @schema.FromWire] decode_wire_output(@types.SchemaValueTree, String) -> T raise @common.AgentError
+
+pub fn[T : @schema.FromWire] decode_wire_param(@agents.WireInput, Int32, String) -> T raise @common.AgentError
+
+pub fn discard_optional_wire_value(@types.SchemaValueTree?) -> Unit
+
+pub fn discard_wire_value(@types.SchemaValueTree) -> Unit
+
+pub fn encode_invocation_input(Array[@schema_model.SchemaValue]) -> @types.SchemaValueTree raise @common.AgentError
+
+pub async fn encode_invocation_input_async(Array[@schema_model.SchemaValue]) -> @types.SchemaValueTree
+
+pub fn encode_multipart_snapshot(@agents.MultipartSnapshot) -> Result[(Bytes, String), String]
+
+pub async fn[T : @schema.IntoSchema] encode_output(T) -> @types.SchemaValueTree
+
+pub fn encode_wire_input(Array[&@schema.IntoWire]) -> @types.SchemaValueTree raise @common.AgentError
+
+pub async fn encode_wire_input_async(Array[&@schema.IntoWire]) -> @types.SchemaValueTree
+
+pub async fn[T : @schema.IntoWire] encode_wire_output(T) -> @types.SchemaValueTree
+
+pub fn get_actor_instance() -> @agents.AgentInstance?
+
+pub fn get_agent_instance() -> @agents.AgentInstance?
+
+pub fn get_all_registered_actors() -> Array[@common.AgentType] raise @common.AgentError
+
+pub fn get_all_registered_agents() -> Array[@common.AgentType] raise @common.AgentError
+
+pub fn get_registered_actor(String) -> @agents.RegisteredAgent?
+
+pub fn get_registered_agent(String) -> @agents.RegisteredAgent?
+
+pub fn[T] panic_with_message(String, String) -> T
+
+pub fn register_actor(@agents.RegisteredAgent) -> Unit
+
+pub fn register_agent(@agents.RegisteredAgent) -> Unit
+
+pub fn register_declaration_error(String, @common.AgentError) -> Unit
+
+pub async fn restore_and_set_instance(String, @agents.SnapshotData, @agents.SnapshotRestoreContext) -> Result[Unit, String]
+
+pub fn set_actor_instance(@agents.AgentInstance) -> Unit
+
+pub fn set_agent_instance(@agents.AgentInstance) -> Unit
+
+pub fn validate_legacy_principal_json(@json.Json) -> Unit raise @agents.JsonCodecError
+
+// Errors
+
+// Types and methods
+
+// Type aliases
+pub using @caller {type AccountAuthentication}
+
+pub using @caller {type AccountPrincipal}
+
+pub using @agents {type AgentConfigDef as ActorConfigDef}
+
+pub using @agents {type AgentConstructorDef as ActorConstructorDef}
+
+pub using @agents {type AgentInstance as ActorInstance}
+
+pub using @agents {type AgentMethodDef as ActorMethodDef}
+
+pub using @agents {type AgentTypeDef as ActorTypeDef}
+
+pub using @agents {type AgentConfigDef}
+
+pub using @agents {type AgentConstructorDef}
+
+pub using @agents {type AgentInstance}
+
+pub using @agents {type AgentMethodDef}
+
+pub using @caller {type AgentPrincipal}
+
+pub using @agents {type AgentTypeDef}
+
+pub using @caller {type Caller}
+
+pub using @agents {type ConstructedAgent as ConstructedActor}
+
+pub using @agents {type ConstructedAgent}
+
+pub using @agents {type InputParam}
+
+pub using @agents {type InputParamSource}
+
+pub using @caller {type InvocationContext}
+
+pub using @agents {type JsonCodecError}
+
+pub using @agents {type MultipartSnapshot}
+
+pub using @caller {type Principal}
+
+pub using @caller {type PrincipalKind}
+
+pub using @caller {type PrincipalRef}
+
+pub using @agents {type RegisteredAgent as RegisteredActor}
+
+pub using @agents {type RegisteredAgent}
+
+pub using @agents {type SnapshotData}
+
+pub using @agents {type SnapshotFormat}
+
+pub using @agents {type SnapshotPart}
+
+pub using @agents {type SnapshotRestoreContext}
+
+pub using @caller {type TokenProvenance}
+
+pub using @caller {type ToolPrincipal}
+
+pub using @caller {type UserPrincipal}
+
+pub using @agents {type WireInput}
+
+pub using @agents {trait MultipartSnapshottable}
+
+pub using @agents {trait RawAgent as RawActor}
+
+pub using @agents {trait RawAgent}
+
+pub using @agents {trait Snapshottable}
+
+// Traits

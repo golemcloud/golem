@@ -358,6 +358,10 @@ impl<T> ExternalDurableStream<T> {
 
 #[cfg(feature = "export_golem_agentic")]
 impl<T: crate::IntoSchema + crate::FromSchema + Send + 'static> ExternalDurableStream<T> {
+    pub fn into_actor_stream(self) -> crate::agentic::AgentStream<T> {
+        self.into_agent_stream()
+    }
+
     /// Preserve ordinary native stream schemas, including nested values and RPC inputs.
     /// Native readers receive a catchable terminal error after the accepted items.
     pub fn into_agent_stream(self) -> crate::agentic::AgentStream<T> {

@@ -459,6 +459,11 @@ fn without_installation_parameters(mut entry: PublicOplogEntry) -> PublicOplogEn
         | PublicOplogEntry::Revert(_)
         | PublicOplogEntry::RolledBackRemoteTransaction(_)
         | PublicOplogEntry::SecretStandInCreated(_)
+        | PublicOplogEntry::WebhookCreated(_)
+        | PublicOplogEntry::PromiseCreated(_)
+        | PublicOplogEntry::WebhookClosed(_)
+        | PublicOplogEntry::PromiseCompleted(_)
+        | PublicOplogEntry::WebhookGate(_)
         | PublicOplogEntry::SetRetryPolicy(_)
         | PublicOplogEntry::Snapshot(_)
         | PublicOplogEntry::SnapshotConfirmed(_)
@@ -714,7 +719,7 @@ impl<Ctx: WorkerCtx> HostGetOplog for DurableWorkerCtx<Ctx> {
     ) -> anyhow::Result<Resource<GetOplogEntry>> {
         self.observe_function_call("golem::api::get-oplog", "new");
 
-        let agent_id: AgentId = agent_id.into();
+        let agent_id: AgentId = golem_component_host::agent::decode_agent_id(agent_id);
         let owned_agent_id = OwnedAgentId::new(self.owned_agent_id.environment_id(), &agent_id);
 
         // The oplog starts at index 1, and a read from 0 reads from 1. The resource starts at the
@@ -918,7 +923,7 @@ impl<Ctx: WorkerCtx> HostSearchOplog for DurableWorkerCtx<Ctx> {
     ) -> anyhow::Result<Resource<SearchOplog>> {
         self.observe_function_call("golem::api::search-oplog", "new");
 
-        let agent_id: AgentId = agent_id.into();
+        let agent_id: AgentId = golem_component_host::agent::decode_agent_id(agent_id);
         let owned_agent_id = OwnedAgentId::new(self.owned_agent_id.environment_id(), &agent_id);
 
         let start = OplogIndex::INITIAL;
@@ -1166,7 +1171,7 @@ impl<Ctx: WorkerCtx> OplogHost for DurableWorkerCtx<Ctx> {
                             environment_id.uuid.high_bits,
                             environment_id.uuid.low_bits,
                         ));
-                    let agent_id: AgentId = agent_id.into();
+                    let agent_id: AgentId = golem_component_host::agent::decode_agent_id(agent_id);
                     let owned_agent_id = OwnedAgentId::new(environment_id, &agent_id);
                     let authorized = match oplog_enrichment_denial(
                         self,
@@ -1221,7 +1226,7 @@ impl<Ctx: WorkerCtx> OplogHost for DurableWorkerCtx<Ctx> {
                             environment_id.uuid.high_bits,
                             environment_id.uuid.low_bits,
                         ));
-                    let agent_id: AgentId = agent_id.into();
+                    let agent_id: AgentId = golem_component_host::agent::decode_agent_id(agent_id);
                     let owned_agent_id = OwnedAgentId::new(environment_id, &agent_id);
                     // The recorded `Start` authorized the read set of the recorded request. The
                     // repair reads the entries of the current arguments, which an updated guest
@@ -1532,7 +1537,7 @@ mod tests {
     fn failed_update(divergence_index: Option<u64>) -> golem_api_1_x::oplog::OplogEntry {
         use golem_api_1_x::oplog;
         golem_api_1_x::oplog::OplogEntry::FailedUpdate(oplog::FailedUpdateParameters {
-            timestamp: Timestamp::from(1_000).into(),
+            timestamp: crate::wasi_oplog::time::timestamp_to_instant(Timestamp::from(1_000)),
             target_revision: 2,
             details: None,
             snapshot_assisted_details: None,

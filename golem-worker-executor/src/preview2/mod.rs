@@ -59,9 +59,6 @@ wasmtime::component::bindgen!({
         "golem:api/retry-scope.[drop]retry-policy-scope": store | trappable,
         "golem:tool/host.create-stdin-from-stream": store | async | trappable,
         "golem:tool/host.create-output": concurrent | trappable,
-        "golem:tool/host.get-invoke-results": store | async | trappable,
-        "golem:tool/host.[method]tool-rpc.invoke": concurrent | trappable,
-        "golem:tool/host.[method]tool-rpc.async-invoke-and-await": concurrent | trappable,
         default: async | trappable,
     },
     exports: { default: async },
@@ -81,8 +78,8 @@ wasmtime::component::bindgen!({
         "wasi:keyvalue/cache.future-result": super::durable_host::keyvalue::caching::CacheFutureResultEntry,
         "wasi:keyvalue/cache.future-get-or-set-result": super::durable_host::keyvalue::caching::CacheFutureGetOrSetResultEntry,
         "wasi:keyvalue/cache.vacancy": super::durable_host::keyvalue::caching::CacheVacancyEntry,
-        "golem:agent/common": golem_common::schema::agent::bindings::golem::agent::common,
-        "golem:api/retry": golem_common::schema::agent::bindings::golem::api::retry,
+        "golem:agent/common": golem_component_host::bindings::golem::agent::common,
+        "golem:api/retry": golem_component_host::bindings::golem::api::retry,
         "golem:api/retry-scope.retry-policy-scope": super::durable_host::golem::retry_scope::RetryPolicyScopeEntry,
         "golem:api/context.span": super::durable_host::golem::invocation_context_api::SpanEntry,
         "golem:api/context.invocation-context": super::durable_host::golem::invocation_context_api::InvocationContextEntry,
@@ -104,7 +101,6 @@ wasmtime::component::bindgen!({
         "golem:tool/host.tool-output": super::durable_host::tool::ToolOutputEntry,
         "golem:tool/streams.tool-output-writer": super::durable_host::tool::ToolOutputWriterEntry,
         "golem:tool/host.tool-rpc": super::durable_host::tool::ToolRpcEntry,
-        "golem:tool/host.future-invoke-result": super::durable_host::tool::FutureInvokeResultEntry,
         "golem:tool/underlying.underlying-tool": super::durable_host::tool::UnderlyingToolEntry,
         "golem:tool/underlying.underlying-invoke-result": super::durable_host::tool::UnderlyingInvokeResultEntry,
         // shared wasi dependencies of golem:rpc/wasm-rpc and golem:api/golem
@@ -162,7 +158,7 @@ pub mod oplog_processor_plugin {
             "golem:api/host": crate::preview2::golem::api1_5_0::host,
             "golem:api/oplog": crate::preview2::golem::api1_5_0::oplog,
             "golem:api/context": crate::preview2::golem::api1_5_0::context,
-            "golem:api/retry": golem_common::schema::agent::bindings::golem::api::retry,
+            "golem:api/retry": golem_component_host::bindings::golem::api::retry,
             "wasi:clocks/system-clock": wasmtime_wasi::p3::bindings::clocks::system_clock,
         },
     });
@@ -182,7 +178,7 @@ pub mod tool_guest {
         wasmtime_crate: ::wasmtime,
         with: {
             "golem:core/types@2.0.0": golem_schema::schema::wit::wire,
-            "golem:agent/common@2.0.0": golem_common::schema::agent::bindings::golem::agent::common,
+            "golem:agent/common@2.0.0": golem_component_host::bindings::golem::agent::common,
             "golem:agent/host@2.0.0": crate::preview2::golem::agent::host,
             "golem:api/host@1.5.0": crate::preview2::golem::api1_5_0::host,
             "golem:tool/common": golem_schema::schema::tool::wit::wire,
@@ -205,7 +201,7 @@ pub mod tool_middleware_guest {
         wasmtime_crate: ::wasmtime,
         with: {
             "golem:core/types@2.0.0": golem_schema::schema::wit::wire,
-            "golem:agent/common@2.0.0": golem_common::schema::agent::bindings::golem::agent::common,
+            "golem:agent/common@2.0.0": golem_component_host::bindings::golem::agent::common,
             "golem:agent/host@2.0.0": crate::preview2::golem::agent::host,
             "golem:api/host@1.5.0": crate::preview2::golem::api1_5_0::host,
             "golem:tool/common": golem_schema::schema::tool::wit::wire,
@@ -225,4 +221,4 @@ pub type Pollable = wasmtime_wasi::p2::bindings::io::poll::Pollable;
 pub use self::golem::api1_5_0 as golem_api_1_x;
 pub use self::golem::durability as golem_durability;
 pub use self::golem::quota as golem_quota;
-pub use golem_common::schema::agent::bindings::golem::agent as golem_agent;
+pub use golem_component_host::bindings::golem::agent as golem_agent;

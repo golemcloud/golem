@@ -1,16 +1,16 @@
 ---
 name: golem-schedule-agent-ts
-description: "Scheduling a future invocation on a TypeScript Golem agent. Use when asked to schedule, delay, or plan a future agent method invocation using golem agent invoke --trigger --schedule-at."
+description: "Scheduling a future invocation on a TypeScript Golem actor (agent). Use when asked to schedule, delay, or plan a future actor method invocation using golem actor invoke --trigger --schedule-at."
 ---
 
-# Scheduling a Future Agent Invocation
+# Scheduling a Future Actor Invocation
 
 Both `golem` and `golem-cli` can be used — all commands below work with either binary.
 
 ## Usage
 
 ```shell
-golem agent invoke --trigger --schedule-at <DATETIME> <AGENT_ID> <FUNCTION_NAME> [ARGUMENTS...]
+golem actor invoke --trigger --schedule-at <DATETIME> <AGENT_ID> <FUNCTION_NAME> [ARGUMENTS...]
 ```
 
 The `--schedule-at` flag schedules the invocation to execute at a specific future time. It **requires** the `--trigger` flag because scheduled invocations are always fire-and-forget — the CLI returns immediately after the invocation is enqueued.
@@ -29,25 +29,25 @@ The `--schedule-at` value must be in **ISO 8601 / RFC 3339** format with a timez
 ### Schedule a method to run at a specific time
 
 ```shell
-golem agent invoke --trigger --schedule-at 2026-03-15T10:30:00Z 'MyAgent()' runDailyReport
+golem actor invoke --trigger --schedule-at 2026-03-15T10:30:00Z 'MyAgent()' runDailyReport
 ```
 
 ### Schedule with parameters
 
 ```shell
-golem agent invoke --trigger --schedule-at 2026-04-01T00:00:00Z 'BatchProcessor("daily")' generateReport '"Q1-2026"'
+golem actor invoke --trigger --schedule-at 2026-04-01T00:00:00Z 'BatchProcessor("daily")' generateReport '"Q1-2026"'
 ```
 
 ### Schedule in a specific environment
 
 ```shell
-golem agent invoke --trigger --schedule-at 2026-03-15T08:00:00Z 'production/NotificationAgent()' sendReminders
+golem actor invoke --trigger --schedule-at 2026-03-15T08:00:00Z 'production/NotificationAgent()' sendReminders
 ```
 
 ### Schedule with an idempotency key for deduplication
 
 ```shell
-golem agent invoke --trigger --schedule-at 2026-03-15T10:30:00Z -i 'report-2026-03-15' 'ReportAgent()' generateDaily
+golem actor invoke --trigger --schedule-at 2026-03-15T10:30:00Z -i 'report-2026-03-15' 'ReportAgent()' generateDaily
 ```
 
 ## Available Options
@@ -57,7 +57,7 @@ golem agent invoke --trigger --schedule-at 2026-03-15T10:30:00Z -i 'report-2026-
 | `-t, --trigger` | **Required** with `--schedule-at`. Fire-and-forget mode |
 | `--schedule-at <DATETIME>` | The time to execute the invocation (ISO 8601 / RFC 3339) |
 | `-i, --idempotency-key <KEY>` | Set a specific idempotency key; use `"-"` for auto-generated |
-| `--no-stream` | Disable live streaming of agent stdout/stderr/log |
+| `--no-stream` | Disable live streaming of actor stdout/stderr/log |
 
 ## How It Works
 
@@ -72,7 +72,7 @@ Scheduled invocations use idempotency keys just like regular invocations. Provid
 
 ## Auto-Deploy
 
-If the agent's component has not been deployed yet and the CLI is run from an application directory, the command will automatically build and deploy the component before scheduling.
+If the actor's component has not been deployed yet and the CLI is run from an application directory, the command will automatically build and deploy the component before scheduling.
 
 ## Value Syntax
 
@@ -89,5 +89,5 @@ The constructor parameters and method arguments use **TypeScript syntax**:
 This example assumes `input: { config: z.object({ priority: z.number(), retry: z.boolean() }) }`. The unquoted fields belong to the single `config` value, not to the input map:
 
 ```shell
-golem agent invoke --trigger --schedule-at 2026-03-15T10:30:00Z 'MyAgent("user-123")' runTask '{ priority: 1, retry: true }'
+golem actor invoke --trigger --schedule-at 2026-03-15T10:30:00Z 'MyAgent("user-123")' runTask '{ priority: 1, retry: true }'
 ```

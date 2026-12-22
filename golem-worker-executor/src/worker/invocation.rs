@@ -28,8 +28,8 @@ use crate::model::{FailureProvenance, TrapType};
 use crate::preview2::exports::golem::agent::guest as guest_exports;
 use crate::preview2::exports::golem::api1_5_0::load_snapshot as load_snapshot_exports;
 use crate::preview2::exports::golem::api1_5_0::save_snapshot as save_snapshot_exports;
+use crate::preview2::golem_api_1_x;
 use crate::preview2::oplog_processor_plugin::exports::golem::api1_5_0::oplog_processor as oplog_processor_exports;
-use crate::preview2::{golem_agent, golem_api_1_x};
 use crate::services::HasWorker;
 use crate::services::oplog::UnreadableOplog;
 use crate::workerctx::{PublicWorkerIo, ResultRecordedAt, WorkerCtx};
@@ -47,12 +47,12 @@ use golem_common::model::{
 use golem_common::schema::SchemaValue;
 #[cfg(test)]
 use golem_common::schema::agent::InputSchema;
-use golem_common::schema::agent::wit::decode_agent_error_rejecting_quota_with;
 use golem_common::schema::agent::{AgentMethodSchema, AgentTypeSchema};
 use golem_common::schema::graph::SchemaGraph;
 use golem_common::schema::graph::TypedSchemaValue;
 use golem_common::schema::schema_type::SchemaType;
 use golem_common::schema::validation::value::validate_value;
+use golem_component_host::agent::decode_agent_error_rejecting_quota_with;
 use golem_schema::schema::wit::wire as core_wire;
 use golem_schema::schema::wit::{decode_value_with, encode_value_with, encode_value_with_streams};
 use golem_service_base::error::worker_executor::{GolemSpecificWasmTrap, WorkerExecutorError};
@@ -180,6 +180,7 @@ impl<Ctx: WorkerCtx> super::Worker<Ctx> {
                 &instance,
                 golem_common::model::oplog::OplogEntry::cancel_pending_invocation(
                     idempotency_key,
+                    None,
                     None,
                 ),
                 Some(super::WorkerCommand::WorkAvailable),
@@ -3458,8 +3459,8 @@ enum ExportKind {
 
 /// What the export task of an invocation in flight sends when the export returns.
 enum ExportOutput {
-    Initialize(Result<(), golem_agent::common::AgentError>),
-    Invoke(Result<Option<core_wire::SchemaValueTree>, golem_agent::common::AgentError>),
+    Initialize(Result<(), core_wire::AgentError>),
+    Invoke(Result<Option<core_wire::SchemaValueTree>, core_wire::AgentError>),
     ExternalTool(crate::durable_host::tool::ToolInvokeResponse),
 }
 
@@ -4196,7 +4197,7 @@ fn invoke_result_from_agent_error<Ctx: WorkerCtx>(
     store: &mut StoreContextMut<'_, Ctx>,
     kind: golem_common::model::agent::AgentInvocationKind,
     consumed_fuel: u64,
-    wire_err: golem_agent::common::AgentError,
+    wire_err: core_wire::AgentError,
 ) -> Result<InvokeResult, WorkerExecutorError> {
     let agent_error =
         decode_agent_error_rejecting_quota_with(wire_err, store.data_mut().durable_ctx_mut())
@@ -5048,6 +5049,9 @@ pub fn lower_invocation<'a>(
         AgentInvocation::ManualUpdate { .. } => Err(WorkerExecutorError::invalid_request(
             "ManualUpdate should not be invoked as a wasm function directly".to_string(),
         )),
+        AgentInvocation::WebhookDelivery { .. } => Err(WorkerExecutorError::runtime(
+            "the agent has no webhook handler to deliver the request to".to_string(),
+        )),
         AgentInvocation::SaveSnapshot { caller, .. } => Ok(LoweredInvocation {
             display_name: "save-snapshot".to_string(),
             read_only_method: Some("save-snapshot".to_string()),
@@ -5086,9 +5090,10 @@ pub fn lower_invocation<'a>(
             caller,
             ..
         } => {
-            let agent_id: core_wire::AgentId = metadata.agent_id.into();
+            let agent_id: core_wire::AgentId =
+                golem_component_host::agent::encode_agent_id(metadata.agent_id);
             let account_info = oplog_processor_exports::AccountInfo {
-                account_id: account_id.into(),
+                account_id: golem_component_host::agent::encode_account_id(account_id),
             };
             let metadata = metadata.into();
             let entries = entries
@@ -5125,13 +5130,14 @@ pub(crate) fn decode_method_input(
     method: &AgentMethodSchema,
     prepared: Option<&TypedSchemaValue>,
 ) -> Result<SchemaValue, WorkerExecutorError> {
-    use crate::grpc::stream_element_schema;
     use golem_common::model::agent::AgentMethodInput;
     use golem_common::model::invocation_session_public::PublicErrorCode;
     use golem_common::schema::public_json::{
         PublicSchemaValueError, PublicStreamReferencePolicy, decode_public_schema_value,
     };
-    use golem_common::schema::streaming::encode_recursive_stream_value_with_schema;
+    use golem_common::schema::streaming::{
+        encode_recursive_stream_value_with_schema, input_stream_element_schema,
+    };
     use golem_common::schema::{FieldSource, NamedFieldType};
     use golem_schema::schema::fingerprint::schema_fingerprint_v1;
 
@@ -5158,7 +5164,8 @@ pub(crate) fn decode_method_input(
             prepared.graph(),
             prepared.root_type(),
             |stream, path| {
-                let element = stream_element_schema(prepared.graph(), prepared.root_type(), path)?;
+                let element =
+                    input_stream_element_schema(prepared.graph(), prepared.root_type(), path)?;
                 let fingerprint = schema_fingerprint_v1(prepared.graph(), element)
                     .map_err(|error| error.to_string())?;
                 let ordinal = bindings.len() as u64;
@@ -5219,7 +5226,7 @@ pub(crate) fn decode_method_input(
     if !bindings.is_empty() {
         let mut ordinal = 0;
         encode_recursive_stream_value_with_schema(&value, &graph, &graph.root, |_, path| {
-            let element = stream_element_schema(&graph, &graph.root, path)?;
+            let element = input_stream_element_schema(&graph, &graph.root, path)?;
             let fingerprint =
                 schema_fingerprint_v1(&graph, element).map_err(|error| error.to_string())?;
             if bindings.get(ordinal).map(|(_, fingerprint)| *fingerprint) != Some(fingerprint) {

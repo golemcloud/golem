@@ -17,6 +17,7 @@ pub mod default;
 use crate::durable_host::websocket::WebSocketConnectionPool;
 use crate::durable_host::{DurableWorkerCtxView, SnapshotBoundaryBlocker};
 use crate::model::{AgentConfig, ExecutionStatus, HydratedUpdate, LastError, TrapType};
+use crate::resource_runtime::ResourceStore;
 use crate::services::active_agents::ActiveAgents;
 use crate::services::agent_filesystem::{FilesystemGenerationHandle, OpenNode};
 use crate::services::agent_types::AgentTypesService;
@@ -64,7 +65,6 @@ use golem_common::model::tool::CompiledToolBinding;
 use golem_common::model::{
     AgentId, AgentInvocationOutput, AgentStatusRecord, InvocationId, OplogIndex, OwnedAgentId,
 };
-use golem_common::resource_runtime::ResourceStore;
 use golem_common::schema::SchemaValue;
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_service_base::model::component::Component;
@@ -152,6 +152,10 @@ pub enum ReplayAdmissionStage {
     AfterScope,
     /// After the call claimed its own `Start`, before it resolves the recorded result.
     AfterStart,
+    /// After an owned tool observer takes its replay claim, before it resolves history.
+    BeforeToolObserverReplayResolution,
+    /// After observer history is incomplete, before its cancellable repair readiness wait.
+    BeforeToolObserverRepairReadiness,
     /// After a live call built its request, before it appends its `Start`.
     BeforeLiveStart,
     /// Before a deferred call is prepared, on both live execution and replay.

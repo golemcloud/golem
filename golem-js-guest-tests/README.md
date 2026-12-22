@@ -65,10 +65,10 @@ The `js-guest` binary exercises both build presets with each freshly bundled
 application and its SDK's real `agent_guest.wasm`. The quick path injects the
 source into the template without Wizer. The optimized path passes the source to
 the unchanged template's initializer through
-`golem_common::javascript::preinitialize_js`, the same operation as `golem build`.
+`golem_component_host::javascript::preinitialize_js`, the same operation as `golem build`.
 The initialization export, shared Wasmtime configuration and copy budget have
 one source of truth. That operation is behind the optional `javascript` feature;
-other `golem-common` consumers need not depend on the JavaScript optimizer.
+other `golem-component-host` consumers need not depend on the JavaScript optimizer.
 
 The test then calls the guest's discovery export through the production component
 metadata extractor. Each application computes an asymmetric arithmetic value and

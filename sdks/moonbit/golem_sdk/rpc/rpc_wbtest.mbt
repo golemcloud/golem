@@ -40,7 +40,7 @@ const DENIED : Int32 = 1
 const NOT_FOUND : Int32 = 2
 
 ///|
-const CONFLICT : Int32 = 5
+const CONFLICT : Int32 = 6
 
 ///|
 let host_agent_id : @schema.AgentId = @schema.AgentId::from_uuid(
@@ -91,7 +91,7 @@ test "upsert raises the typed host error" {
   fresh_rpc_host()
   set_rpc_host_error(DENIED)
   try AgentClient::upsert("Counter", counter_input()) catch {
-    @agentHost.RpcError::Denied(message) =>
+    @types.RpcError::Denied(message) =>
       inspect(message, content="denied by the host")
     error => fail("expected denied, got \{Repr(error)}")
   } noraise {
@@ -116,7 +116,7 @@ test "get_by_id of an unknown or wrong-type ID raises not-found" {
   fresh_rpc_host()
   set_rpc_host_error(NOT_FOUND)
   try AgentClient::get_by_id("Counter", host_agent_id) catch {
-    @agentHost.RpcError::NotFound(message) =>
+    @types.RpcError::NotFound(message) =>
       inspect(message, content="no agent of the type has the ID")
     error => fail("expected not-found, got \{Repr(error)}")
   } noraise {
@@ -175,7 +175,7 @@ test "keyed create of a current key raises the typed conflict" {
     }
   })
   match raised {
-    Some(@agentHost.RpcError::Conflict(message)) =>
+    Some(@types.RpcError::Conflict(message)) =>
       inspect(message, content="the key is current")
     other => fail("expected conflict, got \{Repr(other)}")
   }
@@ -220,7 +220,7 @@ test "self binding checks the type of the bound ID without creation" {
 test "self binding refuses wrong types and releases the resource" {
   fresh_rpc_host()
   try AgentClient::bind_self("Other") catch {
-    @common.AgentError::InvalidType(message) =>
+    @types.AgentError::InvalidType(message) =>
       assert_eq(message, "self binding expects Other, identity is Counter")
     _ => fail("expected invalid-type")
   } noraise {
@@ -234,7 +234,7 @@ test "self binding propagates an unknown type and host refusal without leaking" 
   fresh_rpc_host()
   set_rpc_host_unknown_self_type()
   try AgentClient::bind_self("Counter") catch {
-    @common.AgentError::InvalidAgentId(message) =>
+    @types.AgentError::InvalidAgentId(message) =>
       assert_eq(
         message, "self binding returned an agent ID of no deployed agent type: 00000000-0000-002a-0000-000000000011",
       )
@@ -246,8 +246,7 @@ test "self binding propagates an unknown type and host refusal without leaking" 
   fresh_rpc_host()
   set_rpc_host_error(DENIED)
   try AgentClient::bind_self("Counter") catch {
-    @agentHost.RpcError::Denied(message) =>
-      assert_eq(message, "denied by the host")
+    @types.RpcError::Denied(message) => assert_eq(message, "denied by the host")
     _ => fail("expected denied")
   } noraise {
     _ => fail("expected refusal")

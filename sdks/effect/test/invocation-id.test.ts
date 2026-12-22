@@ -10,6 +10,42 @@ const uuid = "0f1e2d3c-4b5a-4968-8776-a5b4c3d2e1f0" as Uuid
 const agent = "00000001-0000-8000-8000-0000000000aa" as AgentId
 
 describe("InvocationId", () => {
+  it.effect.each(["a", "grep", "git-client", "tool2", "a-2b", "%67rep"])(
+    "parses the valid tool owner %s",
+    (name) =>
+      Effect.gen(function* () {
+        const parsed = yield* InvocationId.parse(`tool:${name}.${uuid.toUpperCase()}`)
+        expect(parsed).toEqual({ toolName: decodeURIComponent(name), uuid })
+        expect(String(parsed)).toBe(`tool:${decodeURIComponent(name)}.${uuid}`)
+      }),
+  )
+
+  it.effect.each([
+    "",
+    "Grep",
+    "git_client",
+    "2tool",
+    "tool-",
+    "tool--x",
+    "λ",
+    "a.b",
+    "a/b",
+    "a b",
+    "%47rep",
+    "grep%0A",
+    "%xx",
+  ])("rejects the invalid tool owner %s", (name) =>
+    Effect.gen(function* () {
+      const text = `tool:${name}.${uuid}`
+      const result = yield* Effect.result(InvocationId.parse(text))
+      expect(Result.isFailure(result)).toBe(true)
+      if (Result.isFailure(result)) {
+        expect(result.failure._tag).toBe("InvocationIdParseError")
+        expect(result.failure.input).toBe(text)
+      }
+    }),
+  )
+
   it.effect("round-trips the `<agent-id>.<uuid>` text form", () =>
     Effect.gen(function* () {
       const id: InvocationId.InvocationId = { agentId: agent, uuid }

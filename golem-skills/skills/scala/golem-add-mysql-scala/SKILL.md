@@ -1,9 +1,9 @@
 ---
 name: golem-add-mysql-scala
-description: "Using MySQL from a Scala Golem agent through golem.host.Rdbms.Mysql. Use when the user asks to connect to MySQL, run SQL, or use MySQL from Scala agent code."
+description: "Using MySQL from a Scala Golem actor (agent) through golem.host.Rdbms.Mysql. Use when the user asks to connect to MySQL, run SQL, or use MySQL from Scala actor code."
 ---
 
-# Using MySQL from a Scala Agent
+# Using MySQL from a Scala Actor
 
 The Scala SDK already wraps `golem:rdbms/mysql@1.5.0` in `golem.host.Rdbms`.
 
@@ -25,7 +25,7 @@ Rdbms.Mysql.open("mysql://user:password@localhost:3306/app")
 
 `open`, `query`, `execute`, `beginTransaction`, `commit`, and `rollback` all return
 `Future[Either[DbError, T]]` instead of throwing. Chain them with `flatMap` and match on the
-`Either`; a plain `for` over `Either` does not compile. Agent methods that use the database return a
+`Either`; a plain `for` over `Either` does not compile. Actor methods that use the database return a
 `Future`.
 
 ## Query Data

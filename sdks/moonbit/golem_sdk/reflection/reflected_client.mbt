@@ -252,11 +252,13 @@ fn decode_agent_type(
 }
 
 ///|
+#alias(get_all_actor_types)
 pub fn get_all_agent_types() -> Array[AgentType] raise ReflectError {
   @agentHost.get_all_agent_types().map(decode_agent_type)
 }
 
 ///|
+#alias(get_actor_type)
 pub fn get_agent_type(name : String) -> AgentType? raise ReflectError {
   match @agentHost.get_agent_type(name) {
     Some(agent_type) => Some(decode_agent_type(agent_type))
@@ -267,6 +269,7 @@ pub fn get_agent_type(name : String) -> AgentType? raise ReflectError {
 ///|
 /// Gets the deployed agent type that the type tag of an agent ID names.
 /// Returns `None` when no deployed agent type has that tag.
+#alias(get_actor_type_by_actor_id)
 pub fn get_agent_type_by_agent_id(
   agent_id : @schema.AgentId,
 ) -> AgentType? raise ReflectError {
@@ -492,7 +495,7 @@ fn unpack_output_json(
 /// the invocation once the target has durably accepted it. The handle's result
 /// is validated against the snapshot. A trigger never attaches a scope card,
 /// and is unavailable for a streaming method. The handle's methods raise
-/// `@agentHost.RpcError`.
+/// `@types.RpcError`.
 pub async fn ReflectedAgentClient::trigger_value(
   self : ReflectedAgentClient,
   method_name : String,

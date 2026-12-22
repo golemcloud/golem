@@ -1,10 +1,10 @@
-{/* This page is generated from golem-common/src/metrics/catalog.rs by `cargo make generate-docs-metrics`. Do not edit it by hand. */}
+{/* This page is generated from golem-service-support/src/metrics/catalog.rs by `cargo make generate-docs-metrics`. Do not edit it by hand. */}
 
 # Metrics
 
 ## Overview
 
-Every Golem service exposes **Prometheus metrics** on its HTTP interface, at the `/metrics` endpoint. Every metric name starts with `golem_`. A metric with a unit ends with the unit of its values in base units (`_seconds`, `_bytes` or `_byte_seconds`), and a counter ends with `_total`. The generated Tokio runtime metrics keep the names of their library. No label holds an agent, worker, component, environment or account identifier.
+Every Golem service exposes **Prometheus metrics** on its HTTP interface, at the `/metrics` endpoint. Every metric name starts with `golem_`. A metric with a unit ends with the unit of its values in base units (`_seconds`, `_bytes` or `_byte_seconds`), and a counter ends with `_total`. The generated Tokio runtime metrics keep the names of their library. No label holds an actor, worker, component, environment or account identifier.
 
 A service exports a metric only when it uses the feature that the metric measures.
 
@@ -28,7 +28,7 @@ Every service exports its version, so a query can join any metric with the versi
 | `golem_api_success_seconds` | histogram | `api`, `api_type` | Time of successfully serving an API request (HTTP and gRPC) |
 | `golem_api_failure_seconds` | histogram | `api`, `api_type`, `error` | Time of serving a failed API request (HTTP and gRPC). `error` is `Drop` when the caller went away before the request produced a result |
 | `golem_grpc_api_active_streams` | gauge |  | Open incoming gRPC streams |
-| `golem_http_api_active_streams` | gauge | `kind` | Open long-lived HTTP streams of the worker service. `kind` is `connect` (agent connect WebSockets), `invocation_session` (invocation session WebSockets) or `durable_stream_sse` (durable stream reads with `live=sse`) |
+| `golem_http_api_active_streams` | gauge | `kind` | Open long-lived HTTP streams of the worker service. `kind` is `connect` (actor connect WebSockets), `invocation_session` (invocation session WebSockets) or `durable_stream_sse` (durable stream reads with `live=sse`) |
 | `golem_internal_grpc_success_seconds` | histogram | `target`, `op` | Time of a successful internal gRPC call between Golem services |
 | `golem_internal_grpc_failure_total` | counter | `target`, `op`, `status_code` | Internal gRPC calls that failed without a retry or after the retries ran out |
 | `golem_internal_grpc_retry_total` | counter | `target`, `op` | Internal gRPC call attempts retried after a reconnectable error |
@@ -141,7 +141,7 @@ Every service on Linux exports the process metrics of the Prometheus client, wit
 
 ## Worker executor: sharding
 
-The shard lease metrics take their label values from a fixed set. A label value is exported at 0 before its first event, so a query reads 0 instead of no data. To find a single agent, use the logs at the site of the refusal.
+The shard lease metrics take their label values from a fixed set. A label value is exported at 0 before its first event, so a query reads 0 instead of no data. To find a single actor, use the logs at the site of the refusal.
 
 | Metric | Type | Labels | Description |
 | --- | --- | --- | --- |
@@ -150,11 +150,11 @@ The shard lease metrics take their label values from a fixed set. A label value 
 | `golem_stale_shard_delivery_total` | counter | `delivery` | Shard deliveries dropped for naming a revision older than the last one applied; `delivery` is `register`, `assign`, `revoke` or `renewal`. One is normal when a push and a renewal cross; a sustained rate is not |
 | `golem_shard_lease_expiry_timestamp_seconds` | gauge |  | Unix time at which the shard lease of this executor lapses unless it is renewed. Absent on a single-shard executor, which has no lease, and before the executor registers. `golem_shard_lease_expiry_timestamp_seconds - time()` is the remaining lease time, and it keeps counting down when the renewal loop stops |
 | `golem_shard_lease_renewals_total` | counter | `outcome` | Shard lease renewal attempts; `outcome` is `granted`, `not_registered`, `timeout`, `lease_not_found` or `failed`. On `lease_not_found` the executor drops its shards and registers again |
-| `golem_shard_admission_refusals_total` | counter | `reason` | Agent admissions refused by the shard assignment; `reason` is `not_registered`, `lease_lapsed` (the executor fenced itself) or `not_owned` (the agent is on another executor's shard, which is normal during a rebalance) |
+| `golem_shard_admission_refusals_total` | counter | `reason` | Actor admissions refused by the shard assignment; `reason` is `not_registered`, `lease_lapsed` (the executor fenced itself) or `not_owned` (the actor is on another executor's shard, which is normal during a rebalance) |
 
-## Worker executor: agent resource release
+## Worker executor: actor resource release
 
-Process-local observations of how long an executor takes to release the resources of an agent after it accepts a stop or unloads the agent.
+Process-local observations of how long an executor takes to release the resources of an actor after it accepts a stop or unloads the actor.
 
 | Metric | Type | Labels | Description |
 | --- | --- | --- | --- |
@@ -165,7 +165,7 @@ Process-local observations of how long an executor takes to release the resource
 | `golem_agent_resource_release_unfinished` | gauge | `origin`, `stage`, `cause`, `health` | Outstanding applicable release receipts; end_to_end counts episodes |
 | `golem_agent_resource_release_oldest_unfinished_age_seconds` | gauge | `origin`, `stage`, `cause`, `health` | Oldest process-local unfinished release age in seconds |
 
-## Worker executor: agents
+## Worker executor: actors
 
 | Metric | Type | Labels | Description |
 | --- | --- | --- | --- |
@@ -176,8 +176,8 @@ Process-local observations of how long an executor takes to release the resource
 | `golem_worker_waiting_for_memory_count` | gauge | `executor_id` | Workers blocked waiting to acquire a memory permit on this executor |
 | `golem_worker_admission_wait_seconds` | histogram | `executor_id`, `phase` | Time a starting worker spent blocked in one phase of admission before it could become resident, labelled by phase (resolve_component_charge, concurrency_slot, memory). Observed once per phase per worker start. Sum across phases for the total wait; read per phase to see which resource is the constraint. golem_worker_waiting_for_memory_count says how many workers are waiting, this says for how long |
 | `golem_worker_store_alive_count` | gauge | `executor_id` | Live wasmtime Store contexts on this executor, counted by the Store's own lifetime: incremented when a worker's Store is constructed and decremented when it is dropped. Diverging above the resident-worker count means Stores are retained after the owning worker was deleted |
-| `golem_owner_group_alive_count` | gauge | `executor_id` | Owner-routed active agent groups on this executor |
-| `golem_primary_store_alive_count` | gauge | `executor_id` | Live primary agent Stores on this executor |
+| `golem_owner_group_alive_count` | gauge | `executor_id` | Owner-routed active actor groups on this executor |
+| `golem_primary_store_alive_count` | gauge | `executor_id` | Live primary actor Stores on this executor |
 | `golem_entity_store_alive_count` | gauge | `executor_id`, `entity_kind` | Live transient entity Stores on this executor |
 | `golem_entity_invocation_active_count` | gauge | `entity_kind`, `execution_mode` | Entity invocation bodies currently active on this executor |
 | `golem_entity_invocation_total` | counter | `entity_kind`, `execution_mode`, `outcome` | Entity invocation bodies by terminal outcome |
@@ -186,23 +186,23 @@ Process-local observations of how long an executor takes to release the resource
 | `golem_worker_memory_pool_used_bytes` | gauge | `executor_id` | Total linear memory granted to live workers and reserved by the admission gate on this executor |
 | `golem_worker_admission_rss_bytes` | gauge | `executor_id` | Measured resident memory (probe snapshot) the admission gate last read on this executor |
 | `golem_worker_memory_grow_rejected_total` | counter | `executor_id` | Invocations interrupted because a worker's linear-memory grow could not be admitted by the gate (out-of-memory trap, retried via reacquire) |
-| `golem_agent_status_flush_total` | counter | `reason` | Cached agent status blob flushes by reason (background/forced) |
-| `golem_agent_status_flush_failed_total` | counter | `reason` | Cached agent status blob flushes that failed, by reason (background/forced) |
-| `golem_agent_snapshot_declined_total` | counter |  | Agent snapshot saves that deliberately declined with a message |
+| `golem_agent_status_flush_total` | counter | `reason` | Cached actor status blob flushes by reason (background/forced) |
+| `golem_agent_status_flush_failed_total` | counter | `reason` | Cached actor status blob flushes that failed, by reason (background/forced) |
+| `golem_agent_snapshot_declined_total` | counter |  | Actor snapshot saves that deliberately declined with a message |
 | `golem_replay_metadata_scan_entries_total` | counter | `start` | Oplog entries scanned for recovery metadata when a replay generation starts, by the start of the replayed history (snapshot/initial) |
-| `golem_agent_status_recompute_total` | counter | `source` | Agent status recomputes by the baseline used (cache/checkpoint/full) |
-| `golem_agent_status_checkpoint_write_total` | counter | `reason` | Clean agent status checkpoint writes by reason (snapshot/idle) |
-| `golem_agent_status_checkpoint_write_failed_total` | counter | `reason` | Clean agent status checkpoint writes that failed, by reason (snapshot/idle) |
+| `golem_agent_status_recompute_total` | counter | `source` | Actor status recomputes by the baseline used (cache/checkpoint/full) |
+| `golem_agent_status_checkpoint_write_total` | counter | `reason` | Clean actor status checkpoint writes by reason (snapshot/idle) |
+| `golem_agent_status_checkpoint_write_failed_total` | counter | `reason` | Clean actor status checkpoint writes that failed, by reason (snapshot/idle) |
 | `golem_invocation_result_resolution_total` | counter | `outcome` | Invocation-result resolutions by the lookup path and outcome |
 | `golem_invocation_result_index_catch_up_chunks_total` | counter |  | Physical invocation-result index catch-up chunks completed |
 | `golem_invocation_result_index_catch_up_entries_total` | counter |  | Oplog entries processed while catching up the physical invocation-result index |
-| `golem_invocation_listings_total` | counter |  | Listings of the invocations of one agent |
-| `golem_invocation_listing_results_total` | counter |  | Invocation results read to list the invocations of one agent |
-| `golem_agent_identity_resolution_total` | counter | `event` | Mode-hint events observed during authoritative agent identity resolution; multiple events may occur per resolution |
+| `golem_invocation_listings_total` | counter |  | Listings of the invocations of one actor |
+| `golem_invocation_listing_results_total` | counter |  | Invocation results read to list the invocations of one actor |
+| `golem_agent_identity_resolution_total` | counter | `event` | Mode-hint events observed during authoritative actor identity resolution; multiple events may occur per resolution |
 | `golem_stale_running_worker_total` | counter | `reason` | Stale recovery-index members removed by reason |
 | `golem_status_cache_publication_total` | counter | `cache`, `event` | Status cache publication events by cache and reconciliation path; fallback and eventual reconciliation are separate events |
 | `golem_derived_cache_publication_failed_total` | counter | `cache` | Derived-cache publications that failed while atomically applying expiry |
-| `golem_foreign_stream_fingerprint_mismatch_total` | counter |  | Foreign durable-stream accesses rejected because the current agent fingerprint differs |
+| `golem_foreign_stream_fingerprint_mismatch_total` | counter |  | Foreign durable-stream accesses rejected because the current actor fingerprint differs |
 
 ## Worker executor: invocations and the Wasm runtime
 
@@ -242,8 +242,8 @@ Process-local observations of how long an executor takes to release the resource
 | `golem_fuel_borrow_total` | counter |  | Fuel borrowed |
 | `golem_fuel_return_total` | counter |  | Fuel returned |
 | `golem_ephemeral_overdraft_fuel_total` | counter |  | Ephemeral overdraft fuel consumed |
-| `golem_storage_byte_seconds_total` | counter | `agent_mode` | Filesystem storage byte-seconds billed, by agent mode |
-| `golem_memory_byte_seconds_total` | counter | `agent_mode` | Allocated linear-memory byte-seconds delivered to the registry, by agent mode. The registry receives them in whole GB-seconds of 2^30 byte-seconds |
+| `golem_storage_byte_seconds_total` | counter | `agent_mode` | Filesystem storage byte-seconds billed, by actor mode |
+| `golem_memory_byte_seconds_total` | counter | `agent_mode` | Allocated linear-memory byte-seconds delivered to the registry, by actor mode. The registry receives them in whole GB-seconds of 2^30 byte-seconds |
 | `golem_resource_usage_batch_update_failure_total` | counter |  | Resource usage batches dropped after registry update failures |
 
 ## Worker executor: promises and the scheduler
@@ -276,16 +276,16 @@ Process-local observations of how long an executor takes to release the resource
 | `golem_oplog_archive_maintenance_failure_total` | counter | `operation` | Failed background oplog archive maintenance operations |
 | `golem_oplog_epoch_fence_total` | counter | `op`, `outcome` | Oplog operations checked against the shard epoch: `op` is `record` for an open recording its epoch, `append` for a write and `drop_prefix` for a trim after archiving, `archive_record`, `archive_append`, `archive_drop_prefix` and `archive_delete_empty` for the same on a compressed archive level, `archive_record` for an open of a blob level, and `archive_assert_epoch` for the check a blob level makes before it publishes a chunk or trims; `outcome` is `accepted` or `refused` |
 
-## Ephemeral agents
+## Ephemeral actors
 
 | Metric | Type | Labels | Description |
 | --- | --- | --- | --- |
-| `golem_ephemeral_promise_waiting` | gauge |  | Outstanding host waits on promises from ephemeral agents |
+| `golem_ephemeral_promise_waiting` | gauge |  | Outstanding host waits on promises from ephemeral actors |
 | `golem_ephemeral_non_suspending_failure_total` | counter | `reason` | Ephemeral failures that replace suspension |
 | `golem_ephemeral_invocation_attempt_total` | counter | `disposition` | Ephemeral invocation attempts by freshness disposition |
 | `golem_ephemeral_known_fresh_validation_failure_total` | counter |  | Rejected KnownFresh invocation requests |
-| `golem_ephemeral_lower_oplog_existence_read_total` | counter |  | Lower oplog existence reads for ephemeral agents |
-| `golem_ephemeral_inactive_invocation_failure_total` | counter |  | Attempts to invoke or resume inactive ephemeral agents |
+| `golem_ephemeral_lower_oplog_existence_read_total` | counter |  | Lower oplog existence reads for ephemeral actors |
+| `golem_ephemeral_inactive_invocation_failure_total` | counter |  | Attempts to invoke or resume inactive ephemeral actors |
 | `golem_ephemeral_phantom_invocation_rejection_total` | counter | `reason` | Ephemeral invocation requests that the worker service rejected for an invalid phantom ID, by reason |
 
 ## Durable stream sessions
@@ -312,17 +312,17 @@ For configuration, recovery, and deletion diagnostics, see [Operating Durable St
 | `golem_durable_stream_load_rejection_total` | counter | `reason` | Durable stream requests that the worker service rejected by per-stream reader, per-node reader, catch-up-rate, or append-rate limits; `append-rate-limit` identifies append admission failures |
 | `golem_durable_stream_append_total` | counter | `outcome` | Durable stream append requests of the worker service by outcome: `accepted`, `duplicate`, `fenced` or `gap` |
 
-## Agent filesystems
+## Actor filesystems
 
-These metrics are for the local XFS disk of the agent filesystems of an executor. An executor exports them at 0 from the start when it uses an XFS storage mode. The project metrics are only for `ManagedXfs`. For the usage of the disk, use the disk metrics of your platform, for example `kubelet_volume_stats_available_bytes` on Kubernetes.
+These metrics are for the local XFS disk of the actor filesystems of an executor. An executor exports them at 0 from the start when it uses an XFS storage mode. The project metrics are only for `ManagedXfs`. For the usage of the disk, use the disk metrics of your platform, for example `kubelet_volume_stats_available_bytes` on Kubernetes.
 
 | Metric | Type | Labels | Description |
 | --- | --- | --- | --- |
-| `golem_filesystem_pressure_recovery_seconds` | histogram | `outcome` | Time of a recovery of free space on the agent filesystem disk after a write failed for space. The recovery unloads idle agents until the free space reaches the target. `outcome` is `recovered`, `target_not_reached` (no idle agent was left to unload), `deadline`, `observation_failed` (the free space could not be read), `cleanup_failed` (the cleanup of an unloaded agent failed), `not_under_pressure` (another recovery freed the space first) or `unavailable` (the disk does not report its free space) |
-| `golem_filesystem_pressure_unload_attempts_total` | counter | `outcome` | Unloads of idle agents that a recovery of free space on the agent filesystem disk tried. `outcome` is `unloaded`, `ineligible` (the agent got new work or is being deleted before the unload ran; the recovery goes on with the next agent), `cleanup_failed` (the agent stopped, but the cleanup of its filesystem failed), `task_failed` (the unload task panicked) or `deadline` |
-| `golem_filesystem_storage_refusals_total` | counter | `cause` | Agent filesystem calls that failed because no space was left. `cause` is `agent_quota` (the agent used up its own quota, which is normal) or `physical_capacity` (the disk is full, and a recovery did not free enough) |
-| `golem_filesystem_project_cleanup_failures_total` | counter | `operation` | Failed cleanups of managed XFS projects. The project stays reserved, and its space stays used, until a later cleanup succeeds. `operation` is `delete` (the delete of an agent filesystem), `drop` (the fallback cleanup of an agent filesystem that was dropped without a delete) or `stale` (the cleanup of a project left over at the path of a new agent filesystem) |
-| `golem_filesystem_project_stale_reclaims_total` | counter |  | Managed XFS projects that a new agent filesystem found left over at its path, for example after a crash, and cleaned. A rate that keeps going up shows that cleanups fail |
+| `golem_filesystem_pressure_recovery_seconds` | histogram | `outcome` | Time of a recovery of free space on the actor filesystem disk after a write failed for space. The recovery unloads idle actors until the free space reaches the target. `outcome` is `recovered`, `target_not_reached` (no idle actor was left to unload), `deadline`, `observation_failed` (the free space could not be read), `cleanup_failed` (the cleanup of an unloaded actor failed), `not_under_pressure` (another recovery freed the space first) or `unavailable` (the disk does not report its free space) |
+| `golem_filesystem_pressure_unload_attempts_total` | counter | `outcome` | Unloads of idle actors that a recovery of free space on the actor filesystem disk tried. `outcome` is `unloaded`, `ineligible` (the actor got new work or is being deleted before the unload ran; the recovery goes on with the next actor), `cleanup_failed` (the actor stopped, but the cleanup of its filesystem failed), `task_failed` (the unload task panicked) or `deadline` |
+| `golem_filesystem_storage_refusals_total` | counter | `cause` | Actor filesystem calls that failed because no space was left. `cause` is `agent_quota` (the actor used up its own quota, which is normal) or `physical_capacity` (the disk is full, and a recovery did not free enough) |
+| `golem_filesystem_project_cleanup_failures_total` | counter | `operation` | Failed cleanups of managed XFS projects. The project stays reserved, and its space stays used, until a later cleanup succeeds. `operation` is `delete` (the delete of an actor filesystem), `drop` (the fallback cleanup of an actor filesystem that was dropped without a delete) or `stale` (the cleanup of a project left over at the path of a new actor filesystem) |
+| `golem_filesystem_project_stale_reclaims_total` | counter |  | Managed XFS projects that a new actor filesystem found left over at its path, for example after a crash, and cleaned. A rate that keeps going up shows that cleanups fail |
 
 ## Filesystem snapshots
 
@@ -330,14 +330,14 @@ For the label values and what to watch, see [Filesystem Snapshots](/next/operate
 
 | Metric | Type | Labels | Description |
 | --- | --- | --- | --- |
-| `golem_filesystem_snapshot_capture_seconds` | histogram | `outcome` | Time that a capture of an agent filesystem, or a check of its initial files on an executor without filesystem snapshots, stops the file calls, by outcome |
+| `golem_filesystem_snapshot_capture_seconds` | histogram | `outcome` | Time that a capture of an actor filesystem, or a check of its initial files on an executor without filesystem snapshots, stops the file calls, by outcome |
 | `golem_filesystem_snapshot_upload_seconds` | histogram | `kind`, `outcome` | Time of an upload of a filesystem snapshot, with its retries, by kind and outcome |
 | `golem_filesystem_snapshot_uploaded_bytes_total` | counter | `kind` | Bytes of the trees of the uploaded filesystem snapshots, by kind |
 | `golem_filesystem_snapshot_uploads_in_progress` | gauge |  | Store attempts of uploads of filesystem snapshots that hold a slot now |
 | `golem_filesystem_snapshot_restore_seconds` | histogram | `outcome` | Time of a restore of a filesystem snapshot, with the waits for a restore slot and the retries, by outcome |
 | `golem_filesystem_snapshot_dropped_confirmations_total` | counter | `reason` | Uploaded filesystem snapshots that no confirmation record names, by reason |
 | `golem_filesystem_snapshot_leaked_cleanups_total` | counter | `operation` | Clean-ups of filesystem snapshots that left snapshots in blob storage, by operation |
-| `golem_filesystem_snapshot_cleanups_pending` | gauge |  | Agents with pending or running clean-up work of filesystem snapshots |
+| `golem_filesystem_snapshot_cleanups_pending` | gauge |  | Actors with pending or running clean-up work of filesystem snapshots |
 | `golem_filesystem_snapshot_copy_seconds` | histogram | `outcome` | Time of a copy of the filesystem snapshots of a fork source, by outcome |
 | `golem_filesystem_snapshot_stored_bytes_total` | counter | `source` | Bytes of the repository files that the filesystem snapshot store wrote to blob storage, by source |
 | `golem_filesystem_snapshot_removed_bytes_total` | counter | `source` | Bytes that the filesystem snapshot store deleted from blob storage, by source |

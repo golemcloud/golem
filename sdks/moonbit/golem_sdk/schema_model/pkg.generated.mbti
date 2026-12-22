@@ -15,6 +15,7 @@ pub fn check_role_shape(SchemaGraph, SchemaType) -> String?
 
 pub fn empty_metadata() -> @types.MetadataEnvelope
 
+#alias(encode_merged_actor_graph)
 pub fn encode_merged_agent_graph(MergedAgentGraph) -> EncodedAgentGraph raise SchemaModelError
 
 pub fn field(String, SchemaType, metadata? : @types.MetadataEnvelope) -> NamedFieldType
@@ -23,6 +24,7 @@ pub fn is_unicode_scalar(Char) -> Bool
 
 pub fn is_unicode_text(String) -> Bool
 
+#alias(merge_actor_graphs)
 pub fn merge_agent_graphs(Array[SchemaGraph]) -> MergedAgentGraph raise SchemaModelError
 
 pub fn merge_graph_defs(Array[SchemaGraph]) -> Array[SchemaTypeDef] raise SchemaModelError
@@ -127,6 +129,7 @@ pub fn DecodedSchemaGraph::equal(Self, Self) -> Bool
 pub fn DecodedSchemaGraph::not_equal(Self, Self) -> Bool
 pub fn DecodedSchemaGraph::to_repr(Self) -> @debug.Repr
 
+#alias(EncodedActorGraph)
 pub(all) struct EncodedAgentGraph {
   graph : @types.SchemaGraph
   root_indices : Array[Int32]
@@ -181,6 +184,7 @@ pub fn GuestSecretHandle::new(@types.Secret) -> Self
 pub fn GuestSecretHandle::take(Self) -> @types.Secret?
 pub fn[R] GuestSecretHandle::with_handle(Self, (@types.Secret) -> R) -> R?
 
+#alias(MergedActorGraph)
 #derive(Eq, @debug.Debug)
 pub(all) struct MergedAgentGraph {
   defs : Array[SchemaTypeDef]

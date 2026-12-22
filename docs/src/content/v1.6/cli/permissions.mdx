@@ -101,7 +101,7 @@ Every successful update creates a replacement managed card and revokes the previ
 
 ## Scope a builder to one environment
 
-Suppose `owner@example.com` owns an application named `shop` with two existing, isolated environments, `test` and `control`. Give a coding agent a separate account, `builder@example.com`, and let it deploy only to `test`. Keep production credentials out of its configuration. Replace the example addresses and names with your own. Run this command as the owner on the server that hosts the application.
+Suppose `owner@example.com` owns an application named `shop` with two existing, isolated environments, `test` and `control`. Give a coding agent a separate account, `builder@example.com`. This exercise checks that it can plan changes to `test` and cannot plan changes to `control`. The share also grants component and deployment actions in `test`, so use a disposable test app. Keep production credentials out of its configuration. Replace the example addresses and names with your own. Run this command as the owner on the server that hosts the application.
 
 ```shell
 golem account permission-share new builder@example.com shop-test \
@@ -112,15 +112,12 @@ golem account permission-share new builder@example.com shop-test \
   --lower-positive 'application(owner@example.com/shop) @ builder@example.com : view :' \
   --lower-positive 'component(owner@example.com/shop/test/*) @ builder@example.com : view : *' \
   --lower-positive 'component(owner@example.com/shop/test/*) @ builder@example.com : create : *' \
-  --lower-positive 'component(owner@example.com/shop/test/*) @ builder@example.com : update : *' \
-  --lower-positive 'environment.http-api-deployment(owner@example.com/shop/test) @ builder@example.com : view : *' \
-  --lower-positive 'environment.http-api-deployment(owner@example.com/shop/test) @ builder@example.com : create : *' \
-  --lower-positive 'environment.http-api-deployment(owner@example.com/shop/test) @ builder@example.com : update : *'
+  --lower-positive 'component(owner@example.com/shop/test/*) @ builder@example.com : update : *'
 ```
 
-This example scopes component and HTTP deployment changes to `shop/test`. Omit unused grants. Provision domains separately and check which additional operations the plan requires before applying it. Review [initial cards](/v1.6/concepts/permissions) too. A deployer cannot issue more authority than it holds.
+Test this with a component-only app in two dedicated environments. Omit public routes, secrets and tool dependencies. A deployment can remove resources missing from its manifest, so start with empty environments. This test ends at the plan. It uses no production resources.
 
-In the builder’s `golem.yaml`, identify the owner in **both** environments. Without an account, an unqualified environment name can select the builder’s own application. This example uses the Cloud server.
+In the builder’s `golem.yaml`, keep the component definition and set the app and environments as follows. Naming the owner avoids selecting the builder’s own app. Disable the default shell in both environments so the first plan can reach the component diff without requesting a tool grant.
 
 ```yaml
 app: shop
@@ -128,9 +125,13 @@ environments:
   test:
     account: owner@example.com
     server: cloud
+    tools:
+      defaults: []
   control:
     account: owner@example.com
     server: cloud
+    tools:
+      defaults: []
 ```
 
 Sign in as the builder. From the project directory, check the [selected server and environment](/v1.6/cli/envs_and_profiles) for each plan.
@@ -140,7 +141,9 @@ golem -E test deploy --plan
 golem -E control deploy --plan
 ```
 
-The first plan should show the owner’s `shop/test` deployment. The second should fail because the builder lacks access to `shop/control`. A missing local manifest entry or a connection failure proves nothing about the grant. If both plans succeed, inspect the selected account and its other cards before sharing credentials. Revoke the share when the work ends.
+The first plan should show the owner’s `shop/test` deployment. The second should fail because the builder lacks access to `shop/control`. A missing local manifest entry or a connection failure proves nothing about the grant. If both plans succeed, inspect the selected account and its other cards before sharing credentials. [Remove the test share](#update-or-delete-a-share) as the owner when the exercise ends.
+
+**Before delegating a deployment**, review the [initial cards](/v1.6/concepts/permissions#default-and-explicit-permissions) for both the component and its actors. The builder must be allowed to issue the grants they contain. Omitting a card can request broad defaults even with the shell disabled. The example share alone does not grant that authority. Have the owner narrow the cards and authorize only what the app needs. A successful plan does not prove the builder can deploy.
 
 ## Inspect and revoke cards
 

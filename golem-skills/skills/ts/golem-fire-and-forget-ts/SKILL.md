@@ -1,15 +1,15 @@
 ---
 name: golem-fire-and-forget-ts
-description: "Triggering an agent invocation without waiting for the result in a TypeScript Golem project. Use when the user asks about fire-and-forget calls, async triggers, or enqueuing agent work."
+description: "Triggering an actor (agent) invocation without waiting for the result in a TypeScript Golem project. Use when the user asks about fire-and-forget calls, async triggers, or enqueuing actor work."
 ---
 
-# Fire-and-Forget Agent Invocation (TypeScript)
+# Fire-and-Forget Actor Invocation (TypeScript)
 
 ## Overview
 
-A **fire-and-forget** call enqueues a method invocation on the target agent and
+A **fire-and-forget** call enqueues a method invocation on the target actor and
 continues without waiting for the result. The call resolves once the target has
-durably accepted the invocation, and the target agent processes it
+durably accepted the invocation, and the target actor processes it
 asynchronously.
 
 ## Usage
@@ -34,7 +34,7 @@ await processor.processBatch.trigger({ batch: batchData });
 Await the returned promise: a rejection means the invocation was not accepted.
 Dropping the handle only detaches; the invocation keeps running.
 
-For an agent in another component, the generated guest client exposes the same
+For an actor in another component, the generated guest client exposes the same
 `.trigger()` method, but its constructor uses flattened id parameters:
 
 ```typescript
@@ -54,26 +54,26 @@ Keep the handle when you need the outcome later:
 import { Invocation, InvocationId } from '@golemcloud/golem-ts-sdk';
 
 const invocation = await counter.increment.trigger();
-const stored = invocation.id.toString(); // `<agent-id>.<uuid>`; keep it in agent state
+const stored = invocation.id.toString(); // `<agent-id>.<uuid>`; keep it in actor state
 
 const status = await invocation.status(); // 'pending', 'running', 'completed', ...
 const count = await invocation.awaitResult();
 
-// In a later invocation of this agent, rebuild the handle from the ID (no remote call):
+// In a later invocation of this actor, rebuild the handle from the ID (no remote call):
 const again = Invocation.get(InvocationId.parse(stored), CounterAgent.methods.increment);
 ```
 
 - `awaitResult({ signal })` waits without starting or resubmitting the invocation. Aborting `signal` only stops waiting. It rejects with a `cancelled` `RemoteCallError` when the invocation was cancelled.
 - `cancel()` resolves to `true` when it withdrew an invocation that had not started, `false` when it already finished or was already cancelled, and rejects with `cannot-cancel-running` while it runs.
-- The ID only locates the invocation. Only the agent that triggered it, or a caller with management permission, can read its status, await it or cancel it.
+- The ID only locates the invocation. Only the actor that triggered it, or a caller with management permission, can read its status, await it or cancel it.
 - `.trigger()` never sends a scope card, and it rejects methods with streams.
 
 ## When to Use
 
-- **Breaking RPC cycles**: If agent A calls agent B and B needs to call back to A, use `.trigger()` for the callback; an awaited callback fails with `reentrant-call`
-- **Background work**: Enqueue work on another agent without blocking the current agent
-- **Fan-out**: Trigger work on many agents in parallel without waiting for all results
-- **Event-driven patterns**: Notify other agents about events without coupling to their processing time
+- **Breaking RPC cycles**: If actor A calls actor B and B needs to call back to A, use `.trigger()` for the callback; an awaited callback fails with `reentrant-call`
+- **Background work**: Enqueue work on another actor without blocking the current actor
+- **Fan-out**: Trigger work on many actors in parallel without waiting for all results
+- **Event-driven patterns**: Notify other actors about events without coupling to their processing time
 
 ## Example: Calling Back the Caller
 
@@ -98,5 +98,5 @@ From the command line, use `--trigger` (or `-t`) to enqueue an invocation withou
 waiting:
 
 ```shell
-golem agent invoke --trigger 'CounterAgent("my-counter")' increment
+golem actor invoke --trigger 'CounterAgent("my-counter")' increment
 ```

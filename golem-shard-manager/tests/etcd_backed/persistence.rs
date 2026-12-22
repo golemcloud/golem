@@ -14,10 +14,10 @@
 
 use super::DEAD_MEMBER;
 use async_trait::async_trait;
-use golem_common::config::{DbPostgresConfig, DbSqliteConfig};
 use golem_common::model::ShardId;
 use golem_service_base::migration::{IncludedMigrationsDir, Migrations};
 use golem_service_base::repo::{Blob, SqlDateTime};
+use golem_service_support::config::{DbPostgresConfig, DbSqliteConfig};
 use golem_shard_manager::RequestClient;
 use golem_shard_manager::config::EtcdConfig;
 use golem_shard_manager::quota::quota_repo::QUOTA_KEY_PREFIX;

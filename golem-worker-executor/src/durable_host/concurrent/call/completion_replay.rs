@@ -193,7 +193,6 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
         D: HasData + ?Sized,
         Ctx: WorkerCtx,
     {
-        self.ensure_accessor_terminal_supported("replay_access")?;
         self.reproduce_refusal_for_claimed_start(&mut AccessorContext::new(store, get_ctx))
             .await?;
         let function_type = self.retry.function_type().clone();
@@ -447,7 +446,6 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
         D: HasData + ?Sized,
         Ctx: WorkerCtx,
     {
-        self.ensure_accessor_terminal_supported("replay_reconstruction_access")?;
         let function_type = self.retry.function_type().clone();
         let (replay_state, oplog, completion_marker_recorder) = store.with(|mut access| {
             let ctx = get_ctx(access.data_mut());
@@ -556,7 +554,6 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
         replay_state: ReplayState,
         oplog: Arc<dyn Oplog>,
     ) -> Result<(Pair::Resp, bool), WorkerExecutorError> {
-        self.ensure_accessor_terminal_supported("resolve_completed_reconstruction")?;
         let (replay, pending_call) = self.take_replay_call()?.begin_resolution();
         let outcome = replay_state.await_resolution_outcome(replay).await?;
         match classify_replay_resolution(outcome) {
@@ -649,7 +646,6 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
         access: &mut impl DurableContext<Ctx>,
         destination: AccessResultDestination,
     ) -> Result<DeferredCallReplayOutcome<Pair, P>, WorkerExecutorError> {
-        self.ensure_accessor_terminal_supported("replay_access_deferred")?;
         self.reproduce_refusal_for_claimed_start(access).await?;
         let function_type = self.retry.function_type().clone();
         let (replay_state, oplog, completion_marker_recorder) = access.with_ctx(|ctx| {
@@ -825,23 +821,8 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
         D: HasData + ?Sized,
         Ctx: WorkerCtx,
     {
-        let context = self.trap_context();
-        if self.is_live() {
-            self.complete_access_deferred(store, get_ctx, response())
-                .await
-        } else {
-            match self
-                .replay_access_deferred(store, get_ctx)
-                .await
-                .map_err(|source| TerminalCallError::new(source, context))?
-            {
-                DeferredCallReplayOutcome::Replayed(recorded, delivery) => Ok((recorded, delivery)),
-                DeferredCallReplayOutcome::Incomplete(call) => {
-                    call.complete_access_deferred(store, get_ctx, response())
-                        .await
-                }
-            }
-        }
+        self.finish_access_deferred_inner(store, get_ctx, || (response(), None))
+            .await
     }
 
     pub(crate) async fn finish_access_deferred_with_span<T, D, Ctx>(
@@ -855,25 +836,46 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
         D: HasData + ?Sized,
         Ctx: WorkerCtx,
     {
-        let context = self.trap_context();
-        if self.is_live() {
+        self.finish_access_deferred_inner(store, get_ctx, || {
             let (response, span_finished) = response();
-            self.complete_access_deferred_with_span(store, get_ctx, response, span_finished)
-                .await
+            (response, Some(span_finished))
+        })
+        .await
+    }
+
+    async fn finish_access_deferred_inner<T, D, Ctx>(
+        self,
+        store: &impl DurableAccess<T, D>,
+        get_ctx: fn(&mut T) -> &mut DurableWorkerCtx<Ctx>,
+        fallback: impl FnOnce() -> (Pair::Resp, Option<golem_common::model::oplog::SpanFinished>),
+    ) -> Result<(Pair::Resp, CompletionDelivery), TerminalCallError>
+    where
+        T: 'static,
+        D: HasData + ?Sized,
+        Ctx: WorkerCtx,
+    {
+        let call = if self.is_live() {
+            self
         } else {
+            let context = self.trap_context();
             match self
                 .replay_access_deferred(store, get_ctx)
                 .await
                 .map_err(|source| TerminalCallError::new(source, context))?
             {
-                DeferredCallReplayOutcome::Replayed(recorded, delivery) => Ok((recorded, delivery)),
-                DeferredCallReplayOutcome::Incomplete(call) => {
-                    let (response, span_finished) = response();
-                    call.complete_access_deferred_with_span(store, get_ctx, response, span_finished)
-                        .await
+                DeferredCallReplayOutcome::Replayed(recorded, delivery) => {
+                    return Ok((recorded, delivery));
                 }
+                DeferredCallReplayOutcome::Incomplete(call) => call,
             }
-        }
+        };
+        let (response, span_finished) = fallback();
+        call.complete_deferred_drained(
+            &mut AccessorContext::new(store, get_ctx),
+            response,
+            span_finished,
+        )
+        .await
     }
 
     /// Replays a call whose protocol requires a recorded terminal rather than live repair.
@@ -953,7 +955,7 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
     /// call before it ran, so the repair completes the `Start` with the denied response and does
     /// not run the operation. A `Start` that opens a span gets the span transition that closes it
     /// as denied, as the live denial does. `None` when the `Start` records no denial.
-    async fn recorded_denied_response<Ctx: WorkerCtx>(
+    pub(super) async fn recorded_denied_response<Ctx: WorkerCtx>(
         &mut self,
         access: &mut impl DurableContext<Ctx>,
     ) -> Result<
@@ -1283,7 +1285,7 @@ pub(in crate::durable_host::concurrent) fn classify_replay_resolution(
 }
 
 /// Decodes a replayed delivery's recorded payload into the call's typed response.
-async fn decode_replayed_payload<Pair: HostPayloadPair>(
+pub(super) async fn decode_replayed_payload<Pair: HostPayloadPair>(
     oplog: &Arc<dyn Oplog>,
     start_idx: OplogIndex,
     payload: ReplayedPayload,

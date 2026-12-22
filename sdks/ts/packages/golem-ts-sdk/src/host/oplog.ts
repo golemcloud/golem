@@ -38,6 +38,17 @@ export type SchemaValueTree = OplogTypes.SchemaValueTree;
 export type ComponentRevision = OplogTypes.ComponentRevision;
 export type OplogIndex = OplogTypes.OplogIndex;
 export type SecretStandInCreatedParameters = OplogTypes.SecretStandInCreatedParameters;
+export type WebhookKind = OplogTypes.WebhookKind;
+export type WebhookOptions = OplogTypes.WebhookOptions;
+export type WebhookHeader = OplogTypes.WebhookHeader;
+export type WebhookRequest = OplogTypes.WebhookRequest;
+export type WebhookDeliveryParameters = OplogTypes.WebhookDeliveryParameters;
+export type PendingInvocationRemovalReason = OplogTypes.PendingInvocationRemovalReason;
+export type WebhookCreatedParameters = OplogTypes.WebhookCreatedParameters;
+export type PromiseCreatedParameters = OplogTypes.PromiseCreatedParameters;
+export type WebhookClosedParameters = OplogTypes.WebhookClosedParameters;
+export type PromiseCompletedParameters = OplogTypes.PromiseCompletedParameters;
+export type WebhookGateParameters = OplogTypes.WebhookGateParameters;
 export type SnapshotBasedUpdateParameters = OplogTypes.SnapshotBasedUpdateParameters;
 export type Attribute = OplogTypes.Attribute;
 export type AttributeValue = OplogTypes.AttributeValue;
@@ -90,6 +101,22 @@ export type FailedUpdateParameters = OplogTypes.FailedUpdateParameters;
 export type GrowMemoryParameters = OplogTypes.GrowMemoryParameters;
 export type MemorySizeReconciledParameters = OplogTypes.MemorySizeReconciledParameters;
 export type AgentResourceId = OplogTypes.AgentResourceId;
+export { AgentId as ActorId } from '../agentId';
+export type {
+  RawLocalAgentConfigEntry as RawLocalActorConfigEntry,
+  LocalAgentConfigEntry as LocalActorConfigEntry,
+  AgentInitializationParameters as ActorInitializationParameters,
+  AgentMethodInvocationParameters as ActorMethodInvocationParameters,
+  AgentInvocation as ActorInvocation,
+  AgentInvocationStartedParameters as ActorInvocationStartedParameters,
+  AgentInvocationOutputParameters as ActorInvocationOutputParameters,
+  AgentInvocationResult as ActorInvocationResult,
+  AgentInvocationFinishedParameters as ActorInvocationFinishedParameters,
+  AgentInvocationFailedParameters as ActorInvocationFailedParameters,
+  AgentInvocationSettledParameters as ActorInvocationSettledParameters,
+  PendingAgentInvocationParameters as PendingActorInvocationParameters,
+  AgentResourceId as ActorResourceId,
+};
 export type CreateResourceParameters = OplogTypes.CreateResourceParameters;
 export type DropResourceParameters = OplogTypes.DropResourceParameters;
 export type LogLevel = OplogTypes.LogLevel;
@@ -249,6 +276,11 @@ export type PublicOplogEntry =
   | { tag: 'secret-stand-in-created'; val: SecretStandInCreatedParameters }
   | { tag: 'rpc-waiter-registered'; val: RpcWaiterRegisteredParameters }
   | { tag: 'rpc-waiters-woken'; val: RpcWaitersWokenParameters }
+  | { tag: 'webhook-created'; val: WebhookCreatedParameters }
+  | { tag: 'promise-created'; val: PromiseCreatedParameters }
+  | { tag: 'webhook-closed'; val: WebhookClosedParameters }
+  | { tag: 'promise-completed'; val: PromiseCompletedParameters }
+  | { tag: 'webhook-gate'; val: WebhookGateParameters }
   | { tag: 'oplog-processor-checkpoint'; val: OplogProcessorCheckpointParameters }
   | { tag: 'simulated-crash'; val: SimulatedCrashParameters }
   | { tag: 'resume-requested'; val: ResumeRequestedParameters };

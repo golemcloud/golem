@@ -19,7 +19,7 @@ package golem.host
 import golem.{AgentId, HostApi}
 import golem.host.js._
 import golem.host.js.schema.JsTypedSchemaValue
-import golem.schema.TypedSchemaValue
+import golem.schema.{SchemaGraph, TypedSchemaValue}
 import golem.schema.wire.SchemaWire
 
 import java.util.UUID
@@ -34,6 +34,17 @@ import scala.scalajs.js.annotation.JSImport
  * matching the WIT definition.
  */
 object OplogApi {
+
+  type ActorInvocationStartedParameters = AgentInvocationStartedParameters
+  val ActorInvocationStartedParameters: AgentInvocationStartedParameters.type = AgentInvocationStartedParameters
+  type ActorInvocationFinishedParameters = AgentInvocationFinishedParameters
+  val ActorInvocationFinishedParameters: AgentInvocationFinishedParameters.type = AgentInvocationFinishedParameters
+  type ActorMethodInvocationParameters = AgentMethodInvocationParameters
+  val ActorMethodInvocationParameters: AgentMethodInvocationParameters.type = AgentMethodInvocationParameters
+  type ActorInvocation = AgentInvocation
+  val ActorInvocation: AgentInvocation.type = AgentInvocation
+  type PendingActorInvocationParameters = PendingAgentInvocationParameters
+  val PendingActorInvocationParameters: PendingAgentInvocationParameters.type = PendingAgentInvocationParameters
 
   type OplogIndex = BigInt
 
@@ -312,6 +323,15 @@ object OplogApi {
 
     /** A manual update. Its requester is who asked for it, not a caller. */
     final case class ManualUpdate(componentRevision: BigInt, requester: PublicCaller) extends AgentInvocation
+
+    /** The delivery of a request that the webhook `webhookNumber` accepted. */
+    final case class WebhookDelivery(
+      invocationId: UUID,
+      webhookNumber: BigInt,
+      acceptedAt: ContextApi.DateTime,
+      request: WebhookRequest,
+      caller: PublicCaller
+    ) extends AgentInvocation
   }
 
   final case class PendingAgentInvocationParameters(
@@ -435,6 +455,19 @@ object OplogApi {
     requester: PublicCaller
   )
 
+  /** Why the owner removed a pending invocation without running it. */
+  enum PendingInvocationRemovalReason {
+    case Age, Failed
+  }
+
+  object PendingInvocationRemovalReason {
+    private[host] def fromJs(raw: String): PendingInvocationRemovalReason = raw match {
+      case "age"    => Age
+      case "failed" => Failed
+      case other    => throw new IllegalArgumentException(s"Unknown pending invocation removal reason: $other")
+    }
+  }
+
   /**
    * A start that continues an interrupted invocation. The requester is who
    * asked for it with a management resume, and is empty for a start that no
@@ -467,8 +500,53 @@ object OplogApi {
   final case class CancelPendingInvocationParameters(
     timestamp: ContextApi.DateTime,
     invocationId: UUID,
-    requester: Option[PublicCaller]
+    requester: Option[PublicCaller],
+    removalReason: Option[PendingInvocationRemovalReason]
   )
+
+  enum WebhookKind {
+    case OneShot, Multishot
+  }
+
+  object WebhookKind {
+    private[host] def fromJs(raw: String): WebhookKind = raw match {
+      case "one-shot"  => OneShot
+      case "multishot" => Multishot
+      case other       => throw new IllegalArgumentException(s"Unknown webhook kind: $other")
+    }
+  }
+
+  final case class WebhookOptions(methods: List[String], maxBodyBytes: BigInt, bufferedCount: BigInt)
+
+  final case class WebhookHeader(name: String, value: Array[Byte])
+
+  /**
+   * A request that a webhook accepted: the method, the headers in the order
+   * sent, and the exact body.
+   */
+  final case class WebhookRequest(method: String, headers: List[WebhookHeader], body: Array[Byte])
+
+  final case class WebhookCreatedParameters(
+    timestamp: ContextApi.DateTime,
+    number: BigInt,
+    kind: WebhookKind,
+    options: WebhookOptions,
+    creationCardId: Option[UUID]
+  )
+
+  final case class PromiseCreatedParameters(
+    timestamp: ContextApi.DateTime,
+    number: BigInt,
+    schema: SchemaGraph,
+    creatingInvocationId: UUID,
+    creationCardId: Option[UUID]
+  )
+
+  final case class WebhookClosedParameters(timestamp: ContextApi.DateTime, number: BigInt)
+
+  final case class PromiseCompletedParameters(timestamp: ContextApi.DateTime, number: BigInt, value: TypedSchemaValue)
+
+  final case class WebhookGateParameters(timestamp: ContextApi.DateTime, number: BigInt, open: Boolean)
 
   final case class BeginRemoteTransactionParameters(
     timestamp: ContextApi.DateTime,
@@ -623,6 +701,21 @@ object OplogApi {
     }
     final case class SecretStandInCreated(ts: ContextApi.DateTime, secret: String) extends OplogEntry {
       def timestamp: ContextApi.DateTime = ts
+    }
+    final case class WebhookCreated(params: WebhookCreatedParameters) extends OplogEntry {
+      def timestamp: ContextApi.DateTime = params.timestamp
+    }
+    final case class PromiseCreated(params: PromiseCreatedParameters) extends OplogEntry {
+      def timestamp: ContextApi.DateTime = params.timestamp
+    }
+    final case class WebhookClosed(params: WebhookClosedParameters) extends OplogEntry {
+      def timestamp: ContextApi.DateTime = params.timestamp
+    }
+    final case class PromiseCompleted(params: PromiseCompletedParameters) extends OplogEntry {
+      def timestamp: ContextApi.DateTime = params.timestamp
+    }
+    final case class WebhookGate(params: WebhookGateParameters) extends OplogEntry {
+      def timestamp: ContextApi.DateTime = params.timestamp
     }
     final case class SpanClosed(
       ts: ContextApi.DateTime,
@@ -802,6 +895,43 @@ object OplogApi {
         case "secret-stand-in-created" =>
           val sc = v.asInstanceOf[JsSecretStandInCreatedParameters]
           SecretStandInCreated(ts = parseDateTime(sc.timestamp), secret = sc.secret)
+        case "webhook-created" =>
+          val p = v.asInstanceOf[JsWebhookCreatedParameters]
+          WebhookCreated(
+            WebhookCreatedParameters(
+              timestamp = parseDateTime(p.timestamp),
+              number = BigInt(p.number.toString),
+              kind = WebhookKind.fromJs(p.kind),
+              options = WebhookOptions(
+                methods = p.options.methods.toList,
+                maxBodyBytes = BigInt(p.options.maxBodyBytes.toString),
+                bufferedCount = BigInt(p.options.bufferedCount.toString)
+              ),
+              creationCardId = p.creationCardId.toOption.map(cardId => JsUuid.toUuid(cardId.uuid))
+            )
+          )
+        case "promise-created" =>
+          val p = v.asInstanceOf[JsPromiseCreatedParameters]
+          PromiseCreated(
+            PromiseCreatedParameters(
+              timestamp = parseDateTime(p.timestamp),
+              number = BigInt(p.number.toString),
+              schema = SchemaWire.schemaGraphFromWit(SchemaWireInterop.graphFromJs(p.schema)),
+              creatingInvocationId = JsUuid.toUuid(p.creatingInvocationId),
+              creationCardId = p.creationCardId.toOption.map(cardId => JsUuid.toUuid(cardId.uuid))
+            )
+          )
+        case "webhook-closed" =>
+          val p = v.asInstanceOf[JsWebhookClosedParameters]
+          WebhookClosed(WebhookClosedParameters(parseDateTime(p.timestamp), BigInt(p.number.toString)))
+        case "promise-completed" =>
+          val p = v.asInstanceOf[JsPromiseCompletedParameters]
+          PromiseCompleted(
+            PromiseCompletedParameters(parseDateTime(p.timestamp), BigInt(p.number.toString), typedFromJs(p.value))
+          )
+        case "webhook-gate" =>
+          val p = v.asInstanceOf[JsWebhookGateParameters]
+          WebhookGate(WebhookGateParameters(parseDateTime(p.timestamp), BigInt(p.number.toString), p.open))
         case "span-closed" =>
           val sc = v.asInstanceOf[JsSpanClosedParameters]
           SpanClosed(
@@ -1142,6 +1272,19 @@ object OplogApi {
           walletPin = walletPin,
           caller = Some(parsePublicCaller(p.caller))
         )
+      case "webhook-delivery" =>
+        val p = inv.asInstanceOf[JsAgentInvocationWithValue].value.asInstanceOf[JsWebhookDeliveryParameters]
+        AgentInvocationStartedParameters(
+          timestamp = parseDateTime(raw.timestamp),
+          functionName = "<webhook-delivery>",
+          request = Nil,
+          invocationId = Some(JsUuid.toUuid(p.invocationId)),
+          traceId = "",
+          traceStates = Nil,
+          invocationContext = Nil,
+          walletPin = walletPin,
+          caller = Some(parsePublicCaller(p.caller))
+        )
       case other =>
         AgentInvocationStartedParameters(
           timestamp = parseDateTime(raw.timestamp),
@@ -1263,6 +1406,15 @@ object OplogApi {
       case "manual-update" =>
         val p = inv.asInstanceOf[JsAgentInvocationWithValue].value.asInstanceOf[JsManualUpdateParameters]
         AgentInvocation.ManualUpdate(BigInt(p.targetRevision.toString), parsePublicCaller(p.requester))
+      case "webhook-delivery" =>
+        val p = inv.asInstanceOf[JsAgentInvocationWithValue].value.asInstanceOf[JsWebhookDeliveryParameters]
+        AgentInvocation.WebhookDelivery(
+          invocationId = JsUuid.toUuid(p.invocationId),
+          webhookNumber = BigInt(p.webhookNumber.toString),
+          acceptedAt = parseDateTime(p.acceptedAt),
+          request = parseWebhookRequest(p.request),
+          caller = parsePublicCaller(p.caller)
+        )
       case other =>
         throw new IllegalArgumentException(s"Unknown AgentInvocation tag: $other")
     }
@@ -1396,7 +1548,18 @@ object OplogApi {
     CancelPendingInvocationParameters(
       timestamp = parseDateTime(raw.timestamp),
       invocationId = JsUuid.toUuid(raw.invocationId),
-      requester = raw.requester.toOption.map(parsePublicCaller)
+      requester = raw.requester.toOption.map(parsePublicCaller),
+      removalReason = raw.removalReason.toOption.map(PendingInvocationRemovalReason.fromJs)
+    )
+
+  private def bytesFromJs(raw: scala.scalajs.js.typedarray.Uint8Array): Array[Byte] =
+    new scala.scalajs.js.typedarray.Int8Array(raw.buffer, raw.byteOffset, raw.length).toArray
+
+  private def parseWebhookRequest(raw: JsWebhookRequest): WebhookRequest =
+    WebhookRequest(
+      method = raw.method,
+      headers = raw.headers.toList.map(header => WebhookHeader(header.name, bytesFromJs(header.value))),
+      body = bytesFromJs(raw.body)
     )
 
   private def parseBeginRemoteTransactionParameters(

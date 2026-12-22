@@ -175,6 +175,7 @@ pub extend MergedAgentGraph with Eq::{equal, not_equal}
 /// Unlike the Rust `merge_agent_graphs` (which discards roots and relies on the
 /// caller to retain them), this returns the roots so the agent layer can install
 /// them into `NamedField.schema` / `OutputSchema::Single` / config decls.
+#alias(merge_actor_graphs)
 pub fn merge_agent_graphs(
   graphs : Array[SchemaGraph],
 ) -> MergedAgentGraph raise SchemaModelError {

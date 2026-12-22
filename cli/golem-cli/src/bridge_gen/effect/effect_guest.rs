@@ -111,7 +111,7 @@ withScopeCard(scopeCard: base.ScopeCard | undefined): {class} {{ return new {cla
             "scopeCard",
             "withScopeCard",
         ]);
-        for method in &inner.agent_type.methods {
+        for (method, plan) in inner.agent_type.methods.iter().zip(&inner.plan.methods) {
             let member = naming.fresh(inner.to_js_ident(&method.name));
             let stream_alias = effect_stream_alias(&inner.agent_type.type_name.0);
             let args =
@@ -135,7 +135,7 @@ readonly {member} = (() => {{
   const withScopeCard = (scopeCard: base.ScopeCard | undefined) => (...args: [{args}]) => __await(scopeCard, ...args);
 "#
             ));
-            if method.uses_streams(&inner.agent_type.schema) {
+            if plan.uses_streams {
                 writer.write_line("return Object.assign(__call, { withScopeCard }); })();");
                 continue;
             }
@@ -151,6 +151,12 @@ readonly {member} = (() => {{
   }});
 }})();
 "#
+            ));
+        }
+        if durable {
+            let actor_id = naming.fresh("actorId");
+            writer.write_line(format!(
+                "/** The ID of the actor; the same as `agentId`. */\nget {actor_id}(): base.RemoteAgentHandle['agentId'] {{ return this.agentId; }}"
             ));
         }
         writer.end_export_class();
@@ -235,5 +241,46 @@ readonly {member} = (() => {{
         ));
         method.write_line("});");
         Ok(())
+    }
+}
+#[cfg(test)]
+mod terminology_tests {
+    use super::*;
+    use test_r::test;
+
+    #[test]
+    fn actor_identity_getter_preserves_guest_method_names() {
+        for (methods, getter) in [
+            (vec!["read"], "actorId"),
+            (vec!["actor-id", "actor-id1", "agent-id"], "actorId2"),
+        ] {
+            let schema = super::super::identity_test_schema(&methods);
+            let generator =
+                EffectGuestBridgeGenerator::new(schema.clone(), Utf8Path::new("unused"), false)
+                    .unwrap();
+            let mut writer = TsWriter::new();
+            generator.class(&mut writer).unwrap();
+            let source = writer.finish_string();
+            assert!(source.contains(&format!(
+                "get {getter}(): base.RemoteAgentHandle['agentId'] {{ return this.agentId; }}"
+            )));
+            assert!(source.contains(
+                "get agentId(): base.RemoteAgentHandle['agentId'] { return this.resolved.agentId; }"
+            ));
+            if methods.len() > 1 {
+                assert!(source.contains("readonly actorId ="));
+                assert!(source.contains("readonly actorId1 ="));
+                assert!(source.contains("readonly agentId1 ="));
+            }
+            let mut ephemeral = schema;
+            ephemeral.mode = AgentMode::Ephemeral;
+            let generator =
+                EffectGuestBridgeGenerator::new(ephemeral, Utf8Path::new("unused"), false).unwrap();
+            let mut writer = TsWriter::new();
+            generator.class(&mut writer).unwrap();
+            let source = writer.finish_string();
+            assert!(!source.contains("get agentId()"));
+            assert!(!source.contains(&format!("get {getter}()")));
+        }
     }
 }

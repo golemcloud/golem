@@ -50,7 +50,7 @@ pub struct WasmRpcEntry {
 /// Host-side resource table entry backing the `golem:agent/host.invocation` resource: the
 /// handle of an accepted invocation, addressed by its ID only.
 pub struct InvocationEntry {
-    id: OwnedInvocationId,
+    pub(crate) id: OwnedInvocationId,
 }
 
 /// The agent type that a client of an ephemeral agent type invokes. Each invocation runs on a
@@ -191,6 +191,9 @@ mod values;
 use call::*;
 use ephemeral::*;
 use execution::*;
+pub(super) use execution::{
+    add_rpc_error_retry_properties, classify_rpc_error, permanent_refusal, rpc_retry_floor,
+};
 use remote_call::*;
 use spans::*;
 use target::*;

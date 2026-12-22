@@ -15,7 +15,9 @@ import {
 } from "effect"
 import type * as AgentCommon from "golem:agent/common@2.0.0"
 import type * as AgentHost from "golem:agent/host@2.0.0"
+import { Invocation as HostInvocation } from "golem:agent/host@2.0.0"
 import type * as CoreTypes from "golem:core/types@2.0.0"
+import { vi } from "vitest"
 import type { AgentId } from "../src/AgentId.js"
 import { defineAgent } from "../src/Agent.js"
 import { defineAgentClient } from "../src/index.js"
@@ -23,7 +25,12 @@ import * as Client from "../src/Client.js"
 import * as InvocationId from "../src/InvocationId.js"
 import { defineConfig } from "../src/Config.js"
 import { AgentHostClient } from "../src/host/AgentHostClient.js"
-import { RpcHostError, type RpcConnection, type RpcInvocation } from "../src/host/RpcClient.js"
+import {
+  RpcHostError,
+  RpcLive,
+  type RpcConnection,
+  type RpcInvocation,
+} from "../src/host/RpcClient.js"
 import { compileMethodSpec, invokeMethod, method } from "../src/Method.js"
 import { PrincipalRef, PrincipalRefSchema } from "../src/InvocationContext.js"
 import {
@@ -446,6 +453,55 @@ describe("Client 1.6 durable lifecycle", () => {
       }).pipe(Effect.scoped, Effect.provide(runtime.layer))
       expect(runtime.calls.map((call) => call.kind)).toEqual(["trigger", "schedule"])
       expect(runtime.lifecycle).toMatchObject({ handleCancel: 2, handleDrop: 2 })
+    }),
+  )
+
+  it.effect("the live RPC wrapper unwraps an agent invocation output", () =>
+    Effect.gen(function* () {
+      const tree = yield* encode(Schema.Number, 9)
+      const raw = {
+        id: () => metadata("rebuilt").invocationId,
+        await_: async () => ({ tag: "agent", val: tree }),
+      }
+      const get = vi.spyOn(HostInvocation, "get").mockReturnValue(raw as never)
+      yield* Effect.gen(function* () {
+        const invocation = yield* InvocationId.get(
+          expectedMetadata("rebuilt").invocationId,
+          Counter.methods.value,
+        )
+        expect(yield* invocation.awaitResult).toBe(9)
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(RpcLive),
+        Effect.ensuring(Effect.sync(() => get.mockRestore())),
+      )
+    }),
+  )
+
+  it.effect("the live RPC wrapper rejects a tool output with a typed protocol error", () =>
+    Effect.gen(function* () {
+      const raw = {
+        id: () => metadata("rebuilt").invocationId,
+        await_: async () => ({ tag: "tool", val: undefined }),
+      }
+      const get = vi.spyOn(HostInvocation, "get").mockReturnValue(raw as never)
+      yield* Effect.gen(function* () {
+        const invocation = yield* InvocationId.get(
+          expectedMetadata("rebuilt").invocationId,
+          Counter.methods.value,
+        )
+        const result = yield* Effect.result(invocation.awaitResult)
+        expect(result).toEqual(
+          Result.fail({
+            _tag: "RpcCallError",
+            cause: { tag: "protocol-error", val: "expected an agent invocation output, got tool" },
+          }),
+        )
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(RpcLive),
+        Effect.ensuring(Effect.sync(() => get.mockRestore())),
+      )
     }),
   )
 
@@ -989,6 +1045,30 @@ describe("Client 1.6 config and ephemeral receipts", () => {
     }),
   )
 
+  it.effect("gives a durable typed client an actorId that is its agentId", () =>
+    Effect.gen(function* () {
+      const runtime = makeRuntime({ response: yield* encode(Schema.String, "own") })
+      const NamedActorId = defineAgent({
+        name: "NamedActorId",
+        mode: "durable",
+        id: {},
+        methods: { actorId: method({ input: {}, success: Schema.String }) },
+      })
+      const [ids, own] = yield* Effect.gen(function* () {
+        const remote = yield* Counter.client.upsert({ initial: 1 })
+        expect(remote.actorId).toBe(remote.agentId)
+        expect(Object.getOwnPropertyDescriptor(remote, "actorId")?.enumerable).toBe(false)
+        expect({ ...remote }).not.toHaveProperty("actorId")
+        const { actorId } = remote
+        const named = yield* NamedActorId.client.upsert({})
+        return [[yield* remote.agentId, yield* actorId], yield* named.actorId({})] as const
+      }).pipe(Effect.scoped, Effect.provide(runtime.layer))
+      expect(ids).toEqual([agentIdFor("upserted"), agentIdFor("upserted")])
+      expect(own).toBe("own")
+      expect(runtime.calls.map(({ method }) => method)).toEqual(["actorId"])
+    }),
+  )
+
   it.effect("uses one ephemeral client; metadata only on awaited results, IDs on handles", () =>
     Effect.gen(function* () {
       const runtime = makeRuntime({ response: yield* encode(Schema.String, "done") })
@@ -998,6 +1078,7 @@ describe("Client 1.6 config and ephemeral receipts", () => {
         expect((Worker.client as any).bindSelf).toBeUndefined()
         const remote = yield* Worker.client.upsert({ job: "j" })
         expect("agentId" in remote).toBe(false)
+        expect("actorId" in remote).toBe(false)
         const awaited = yield* remote.run({ times: 1 })
         expect(awaited).toEqual({ metadata: expectedMetadata("await"), value: "done" })
         const triggered = yield* remote.run.trigger({ times: 2 })

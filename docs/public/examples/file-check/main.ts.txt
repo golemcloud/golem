@@ -1,0 +1,25 @@
+import { defineActor, method } from '@golemcloud/golem-ts-sdk';
+import { z } from 'zod';
+import { ReadFileClient } from '../golem-temp/bridge-sdk/ts/internal/read-file-tool-guest-client/read-file-tool-guest-client';
+
+const Reviewer = defineActor({
+  name: 'Reviewer',
+  id: { name: z.string() },
+  methods: {
+    read: method({ input: { path: z.string() }, returns: z.string() }),
+  },
+});
+
+export const reviewer = Reviewer.implement({
+  init: () => ({}),
+  methods: {
+    async read({ path }) {
+      try {
+        const file = await ReadFileClient.newClient().read_file(path);
+        return file.content.trim();
+      } catch {
+        return 'Read failed';
+      }
+    },
+  },
+});

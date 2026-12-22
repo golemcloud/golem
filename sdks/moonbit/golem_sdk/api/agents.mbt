@@ -46,6 +46,7 @@ pub fn get_self_metadata() -> AgentMetadata {
 
 ///|
 /// Get agent metadata for a specific agent.
+#alias(get_actor_metadata)
 pub fn get_agent_metadata(agent_id : @schema.AgentId) -> AgentMetadata? {
   @raw.get_agent_metadata(agent_id.to_wit())
 }
@@ -54,6 +55,7 @@ pub fn get_agent_metadata(agent_id : @schema.AgentId) -> AgentMetadata? {
 /// Initiates an update attempt for the given agent. Returns immediately
 /// once the request has been processed, not waiting for the agent to
 /// get updated.
+#alias(update_actor)
 pub fn update_agent(
   agent_id : @schema.AgentId,
   target_revision : UInt64,
@@ -66,6 +68,7 @@ pub fn update_agent(
 /// Forks an agent at a given oplog index into a new agent of the same type,
 /// and returns the ID that Golem issued for the new agent. The new agent has
 /// no key.
+#alias(fork_actor)
 pub fn fork_agent(
   source_agent_id : @schema.AgentId,
   oplog_idx_cut_off : UInt64,
@@ -77,6 +80,7 @@ pub fn fork_agent(
 
 ///|
 /// Revert an agent to a previous state.
+#alias(revert_actor)
 pub fn revert_agent(
   agent_id : @schema.AgentId,
   revert_target : RevertAgentTarget,
@@ -104,6 +108,7 @@ pub(all) struct AgentsPager {
 /// agent type in the current environment, filtered by the optional
 /// conditions. If `precise` is true, the server will calculate the most recent
 /// state of all returned agents.
+#alias(get_actors)
 pub fn get_agents(
   agent_type_name : String,
   filter : AgentAnyFilter?,

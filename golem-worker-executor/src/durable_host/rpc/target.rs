@@ -277,7 +277,7 @@ where
                 )
                 .await?;
             finish_span_in_memory(ctx, span.span_id())?;
-            return Ok(Err(error.into()));
+            return Ok(Err(error.into_wit(ctx)));
         }
         Err(error) => return Err(handle.trap(error)),
     };

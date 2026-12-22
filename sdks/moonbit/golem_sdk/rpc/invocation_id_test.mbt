@@ -11,7 +11,7 @@ test "invocation id text form round trips the agent ID and the invocation UUID" 
   inspect(id, content=text)
   let parsed = @rpc.InvocationId::parse(text)
   assert_eq(parsed, id)
-  assert_eq(parsed.agent_id(), agent_id)
+  assert_eq(parsed.agent_id(), Some(agent_id))
   assert_eq(parsed.uuid(), uuid)
 }
 
@@ -41,7 +41,7 @@ test "invocation id parse accepts upper-case uuid hex and prints it lower-case" 
   )
   assert_eq(
     parsed.agent_id(),
-    @schema.AgentId::parse("0000002a-0000-8011-8000-00000000001d"),
+    Some(@schema.AgentId::parse("0000002a-0000-8011-8000-00000000001d")),
   )
   assert_eq(
     parsed.uuid(),
@@ -51,4 +51,14 @@ test "invocation id parse accepts upper-case uuid hex and prints it lower-case" 
     parsed,
     content="0000002a-0000-8011-8000-00000000001d.0b9f3d9e-5f43-4c3a-9e7c-0d6f1f2a3b4c",
   )
+}
+
+///|
+test "tool invocation IDs retain their owner across text and host conversion" {
+  let uuid = @schema.Uuid::parse("0b9f3d9e-5f43-4c3a-9e7c-0d6f1f2a3b4c")
+  let id = @rpc.InvocationId::for_tool("tool.with.dots", uuid)
+  assert_eq(id.owner(), @rpc.InvocationOwner::Tool("tool.with.dots"))
+  assert_eq(id.agent_id(), None)
+  assert_eq(@rpc.InvocationId::from_wit(id.to_wit()), id)
+  assert_eq(@rpc.InvocationId::parse(id.to_string()), id)
 }
