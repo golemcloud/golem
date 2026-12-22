@@ -1,5 +1,10 @@
 use crate::readonly::agent::ReadonlyAgentClient;
 use golem_rust::agentic::{Config, SnapshotRestoreContext};
+use golem_rust::bindings::golem::api::context::allow_forwarding_trace_context_headers;
+use golem_rust::retry::{
+    NamedRetryPolicy, PolicyNode, PredicateNode, RetryPolicy, RetryPredicate, get_retry_policies,
+    set_retry_policy,
+};
 use golem_rust::{ConfigSchema, agent_definition, agent_implementation, create_promise};
 use serde::Serialize;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -19,6 +24,16 @@ pub trait SnapshotLoadProbe {
     fn increment(&mut self) -> u64;
 
     fn status(&self) -> String;
+
+    /// Sets the retry policy `name` and stops forwarding trace context headers: agent-wide host
+    /// state that only these calls set.
+    fn set_host_state(&mut self, name: String);
+
+    /// The names of the agent's retry policies, sorted.
+    fn retry_policy_names(&self) -> Vec<String>;
+
+    /// Sends a POST request to `url`.
+    async fn post(&self, url: String);
 }
 
 struct SnapshotLoadProbeImpl {
@@ -89,6 +104,41 @@ impl SnapshotLoadProbe for SnapshotLoadProbeImpl {
             load_calls_now: LOAD_CALLS.load(Ordering::SeqCst),
         })
         .expect("snapshot load probe status should serialize")
+    }
+
+    fn set_host_state(&mut self, name: String) {
+        set_retry_policy(&NamedRetryPolicy {
+            name,
+            priority: 1,
+            predicate: RetryPredicate {
+                nodes: vec![PredicateNode::PredTrue],
+            },
+            policy: RetryPolicy {
+                nodes: vec![PolicyNode::Periodic(1_000_000_000u64)],
+            },
+        });
+        allow_forwarding_trace_context_headers(false);
+    }
+
+    fn retry_policy_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = get_retry_policies()
+            .into_iter()
+            .map(|policy| policy.name)
+            .collect();
+        names.sort();
+        names
+    }
+
+    async fn post(&self, url: String) {
+        let request = golem_rust::http::Request::post(url)
+            .body(Vec::new())
+            .expect("the request is valid");
+        let response = golem_rust::http::send(request)
+            .await
+            .expect("the request succeeds");
+        golem_rust::http::response_bytes(response)
+            .await
+            .expect("the response body is read");
     }
 
     async fn save_snapshot(&self) -> Result<Vec<u8>, String> {
