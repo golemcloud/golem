@@ -61,6 +61,9 @@ pub trait GcHeapImageAgent {
     fn new(name: String) -> Self;
     fn retain(&mut self, kib: u32) -> u32;
     fn retained_kib(&self) -> u32;
+    fn release(&mut self);
+    fn garbage(&mut self, kib: u32);
+    fn retained_bytes(&self) -> u32;
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -80,5 +83,17 @@ impl GcHeapImageAgent for GcHeapImageAgentImpl {
 
     fn retained_kib(&self) -> u32 {
         heap::retained_kib()
+    }
+
+    fn release(&mut self) {
+        heap::release()
+    }
+
+    fn garbage(&mut self, kib: u32) {
+        heap::garbage(kib)
+    }
+
+    fn retained_bytes(&self) -> u32 {
+        heap::retained_bytes()
     }
 }
