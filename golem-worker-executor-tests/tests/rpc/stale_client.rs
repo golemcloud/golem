@@ -516,6 +516,87 @@ async fn session_call_to_a_replaced_incarnation_is_not_found(
     Ok(())
 }
 
+/// A start that names a failed incarnation reads that incarnation's last error to answer. When
+/// the incarnation is deleted and replaced while the read runs, the start is refused as not
+/// found, and the answer never comes from the replacement.
+#[test]
+#[timeout("2m")]
+async fn failure_of_a_named_incarnation_replaced_during_the_read_is_not_found(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, host_api_tests)
+        .store()
+        .await?;
+    let target = agent_id!("GolemHostApi", "session-failed-replaced");
+    let target_worker = executor.start_agent(&component.id, target.clone()).await?;
+    let failed = executor
+        .invoke_and_await_agent(
+            &component,
+            &target,
+            "fail_with_custom_max_retries",
+            data_value!(0u64),
+        )
+        .await;
+    assert!(failed.is_err(), "the target must fail: {failed:?}");
+    let failed_fingerprint = executor
+        .get_worker_metadata(&target_worker)
+        .await?
+        .fingerprint;
+
+    let (read_entered, release_read) = executor.gate_next_last_error_read(&OwnedAgentId::new(
+        context.default_environment_id,
+        &target_worker,
+    ));
+    let call = tokio::spawn({
+        let executor = executor.clone();
+        let component = component.clone();
+        let target_worker = target_worker.clone();
+        async move {
+            session_call(
+                &executor,
+                &component,
+                &target_worker,
+                SessionCall::Await,
+                "get_self_uri",
+                failed_fingerprint,
+                IdempotencyKey::fresh(),
+            )
+            .await
+        }
+    });
+    tokio::time::timeout(RACE_STEP_TIMEOUT, read_entered)
+        .await
+        .map_err(|_| anyhow::anyhow!("the start did not read the last error"))??;
+
+    executor.delete_worker(&target_worker).await?;
+    executor.start_agent(&component.id, target.clone()).await?;
+    let replacement = executor
+        .get_worker_metadata(&target_worker)
+        .await?
+        .fingerprint;
+    assert_ne!(
+        failed_fingerprint, replacement,
+        "the target must be a new incarnation"
+    );
+    let _ = release_read.send(());
+
+    let result = tokio::time::timeout(RACE_STEP_TIMEOUT, call)
+        .await
+        .map_err(|_| anyhow::anyhow!("the start did not finish"))??;
+    assert_rejected(
+        result,
+        InvocationRejectionReason::NotFound,
+        "an Await start that names the failed incarnation",
+    );
+    Ok(())
+}
+
 /// A start that names an incarnation is refused once that incarnation is deleted, while its
 /// replacement is resident, and after a restart leaves the replacement cold.
 #[test]

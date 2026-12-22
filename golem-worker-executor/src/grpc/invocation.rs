@@ -447,8 +447,7 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
             // The caller has not bound its task scope yet, so a deletion may already have
             // stopped this generation's state actor.
             let status = worker.get_pinned_status().await?;
-            self.ensure_not_failed(&owned_agent_id, worker.agent_mode(), &status)
-                .await?;
+            worker.ensure_pinned_not_failed(&status).await?;
         }
         Ok((worker, response_lease))
     }

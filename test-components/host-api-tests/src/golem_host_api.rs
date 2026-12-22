@@ -164,6 +164,10 @@ pub trait GolemHostApi {
     ) -> Result<(), String>;
     fn kept_agent_rpc_invoke_and_await_result(&self, method: String) -> Result<(), String>;
     fn kept_agent_rpc_trigger_result(&self, method: String) -> Result<(), String>;
+    async fn kept_agent_rpc_async_invoke_and_await_result(
+        &self,
+        method: String,
+    ) -> Result<(), String>;
     /// Calls `method` on the agent with the phantom ID `phantom_id`.
     fn outbound_phantom_agent_rpc_invoke_and_await_result(
         &self,
@@ -768,6 +772,21 @@ impl GolemHostApi for GolemHostApiImpl {
             .as_ref()
             .expect("keep_agent_rpc must be called first")
             .invoke(&method, encode_parameters(Vec::new())?, None)
+            .map(|_| ())
+            .map_err(|error| format!("{error:?}"))
+    }
+
+    async fn kept_agent_rpc_async_invoke_and_await_result(
+        &self,
+        method: String,
+    ) -> Result<(), String> {
+        self.kept_rpc
+            .as_ref()
+            .expect("keep_agent_rpc must be called first")
+            .async_invoke_and_await(&method, encode_parameters(Vec::new())?, None)
+            .future
+            .get()
+            .await
             .map(|_| ())
             .map_err(|error| format!("{error:?}"))
     }

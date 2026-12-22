@@ -14,12 +14,29 @@ inherit_test_dep!(
     #[tagged_as("agent_rpc_rust")]
     PrecompiledComponent
 );
+inherit_test_dep!(
+    #[tagged_as("host_api_tests")]
+    PrecompiledComponent
+);
+inherit_test_dep!(
+    #[tagged_as("agent_counters")]
+    PrecompiledComponent
+);
 
-/// Records the idempotency key of every `inc_by` dispatch. The dispatch at position `held` reaches
-/// the target, which runs its effect and returns, but the caller never receives the response: the
-/// call stays pending until the executor is dropped.
+/// How long a test waits for the target to apply the effect of the held dispatch, and for the
+/// caller to finish after the restart.
+const RESPONSE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The position of the future's dispatch among the dispatches of `increment`: the first one is
+/// the call that activated the kept client.
+const KEPT_FUTURE_DISPATCH: usize = 1;
+
+/// Records the idempotency key of every dispatch of `method`. The dispatch at position `held`
+/// reaches the target, which runs its effect and returns, but the caller never receives the
+/// response: the call stays pending until the executor is dropped.
 struct HoldResponseRpc {
     inner: Arc<dyn Rpc>,
+    method: &'static str,
     held: usize,
     attempts: Arc<Mutex<Vec<Option<IdempotencyKey>>>>,
     effect_applied: Arc<tokio::sync::Notify>,
@@ -63,7 +80,7 @@ impl Rpc for HoldResponseRpc {
         auth: &AuthCtx,
         card: Option<ScopeCard>,
     ) -> Result<SchemaValue, RpcError> {
-        let hold = method == "inc_by" && {
+        let hold = method == self.method && {
             let mut attempts = self.attempts.lock().unwrap();
             attempts.push(key.clone());
             attempts.len() == self.held + 1
@@ -217,6 +234,7 @@ async fn held_response_restart_case(
             move |rpc| {
                 Arc::new(HoldResponseRpc {
                     inner: rpc,
+                    method: "inc_by",
                     held,
                     attempts: attempts.clone(),
                     effect_applied: effect_applied.clone(),
@@ -248,7 +266,7 @@ async fn held_response_restart_case(
                 .await
         })
     };
-    tokio::time::timeout(Duration::from_secs(30), effect_applied.notified()).await?;
+    tokio::time::timeout(RESPONSE_TIMEOUT, effect_applied.notified()).await?;
     let stored_before_crash = executor.get_oplog(&caller, OplogIndex::INITIAL).await?;
     assert_eq!(
         executor
@@ -268,7 +286,7 @@ async fn held_response_restart_case(
 
     let executor = start_with_overrides(deps, &context, overrides).await?;
     tokio::time::timeout(
-        Duration::from_secs(30),
+        RESPONSE_TIMEOUT,
         executor.invoke_and_await_agent_with_key(&component, &caller_id, &key, method, input),
     )
     .await??;
@@ -306,6 +324,132 @@ async fn held_response_restart_case(
     assert_eq!(
         count, expected_count,
         "the target must apply each effect once; {context}"
+    );
+    Ok(())
+}
+
+/// A scalar RPC future on a kept client whose response was lost is dispatched again when the
+/// caller is rebuilt, naming the incarnation that the client activated. When a deletion removed
+/// that incarnation meanwhile, the guest gets `NotFound`, and the dispatch neither recreates the
+/// target nor invokes it. The client activated the target with its first call, so the
+/// fingerprint comes from the client, not from a deferred activation.
+#[test]
+#[timeout("3m")]
+async fn kept_rpc_future_redispatched_to_a_deleted_target_is_not_found(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let attempts = Arc::new(Mutex::new(Vec::new()));
+    let effect_applied = Arc::new(tokio::sync::Notify::new());
+    let overrides = TestExecutorOverrides {
+        wrap_rpc: Some(Arc::new({
+            let attempts = attempts.clone();
+            let effect_applied = effect_applied.clone();
+            move |rpc| {
+                Arc::new(HoldResponseRpc {
+                    inner: rpc,
+                    method: "increment",
+                    held: KEPT_FUTURE_DISPATCH,
+                    attempts: attempts.clone(),
+                    effect_applied: effect_applied.clone(),
+                })
+            }
+        })),
+        ..Default::default()
+    };
+    let executor = start_with_overrides(deps, &context, overrides.clone()).await?;
+    let caller_component = executor
+        .component_dep(&context.default_environment_id, host_api_tests)
+        .store()
+        .await?;
+    let target_component = executor
+        .component_dep(&context.default_environment_id, agent_counters)
+        .store()
+        .await?;
+    let caller_id = agent_id!("GolemHostApi", "held-future-caller");
+    executor
+        .start_agent(&caller_component.id, caller_id.clone())
+        .await?;
+    let kept = executor
+        .invoke_and_await_agent(
+            &caller_component,
+            &caller_id,
+            "keep_agent_rpc",
+            data_value!("Counter", "held-future-target", "increment"),
+        )
+        .await?
+        .into_typed::<Result<(), String>>()?;
+    assert_eq!(kept, Ok(()));
+    let target_worker = AgentId::from_agent_id(
+        target_component.id,
+        &agent_id!("Counter", "held-future-target"),
+    )
+    .map_err(anyhow::Error::msg)?;
+    let key = IdempotencyKey::fresh();
+    let method = "kept_agent_rpc_async_invoke_and_await_result";
+
+    let invocation = {
+        let executor = executor.clone();
+        let caller_component = caller_component.clone();
+        let caller_id = caller_id.clone();
+        let key = key.clone();
+        tokio::spawn(async move {
+            executor
+                .invoke_and_await_agent_with_key(
+                    &caller_component,
+                    &caller_id,
+                    &key,
+                    method,
+                    data_value!("increment"),
+                )
+                .await
+        })
+    };
+    tokio::time::timeout(RESPONSE_TIMEOUT, effect_applied.notified()).await?;
+    executor.delete_worker(&target_worker).await?;
+    invocation.abort();
+    let _ = invocation.await;
+    drop(executor);
+
+    let executor = start_with_overrides(deps, &context, overrides).await?;
+    let result = tokio::time::timeout(
+        RESPONSE_TIMEOUT,
+        executor.invoke_and_await_agent_with_key(
+            &caller_component,
+            &caller_id,
+            &key,
+            method,
+            data_value!("increment"),
+        ),
+    )
+    .await??
+    .into_typed::<Result<(), String>>()?;
+    let attempts = attempts.lock().unwrap().clone();
+
+    assert!(
+        matches!(&result, Err(error) if error.starts_with("RpcError::NotFound(")),
+        "the future of a client of a deleted incarnation must fail as not found: {result:?}"
+    );
+    assert_eq!(
+        attempts.len(),
+        KEPT_FUTURE_DISPATCH + 2,
+        "the rebuilt caller must dispatch the lost call once more: {attempts:?}"
+    );
+    assert_eq!(
+        attempts[KEPT_FUTURE_DISPATCH + 1],
+        attempts[KEPT_FUTURE_DISPATCH],
+        "the second dispatch must reuse the key of the dispatch whose response was lost"
+    );
+    assert!(
+        executor
+            .get_worker_metadata_opt(&target_worker)
+            .await?
+            .is_none(),
+        "the second dispatch must not recreate the deleted target"
     );
     Ok(())
 }
