@@ -20,6 +20,61 @@ use tokio::spawn;
 use tokio::sync::{Notify, mpsc};
 use tracing::Instrument;
 
+pub(crate) async fn start_predicate_http_server(
+    status: Option<u16>,
+) -> anyhow::Result<(
+    u16,
+    Arc<AtomicUsize>,
+    mpsc::UnboundedReceiver<anyhow::Error>,
+    tokio_util::task::AbortOnDropHandle<()>,
+)> {
+    let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await?;
+    let port = listener.local_addr()?.port();
+    let connections = Arc::new(AtomicUsize::new(0));
+    let observed = connections.clone();
+    let (errors, received) = mpsc::unbounded_channel();
+    let task = tokio_util::task::AbortOnDropHandle::new(spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let attempt = observed.fetch_add(1, Ordering::SeqCst);
+            if status.is_none() && attempt == 0 {
+                drop(stream);
+                continue;
+            }
+            let errors = errors.clone();
+            spawn(async move {
+                let result: anyhow::Result<()> = async {
+                    let mut request = Vec::new();
+                    let mut buffer = [0; 4096];
+                    let header_end = loop {
+                        let read = stream.read(&mut buffer).await?;
+                        anyhow::ensure!(read != 0, "request ended before its headers");
+                        request.extend_from_slice(&buffer[..read]);
+                        if let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break end + 4;
+                        }
+                    };
+                    let length = parse_content_length(&String::from_utf8_lossy(&request[..header_end]))
+                        .unwrap_or(0);
+                    while request.len() < header_end + length {
+                        let read = stream.read(&mut buffer).await?;
+                        anyhow::ensure!(read != 0, "request ended before its body");
+                        request.extend_from_slice(&buffer[..read]);
+                    }
+                    let (status, body) = status.map(|s| (s, "stop")).unwrap_or((200, "ok"));
+                    stream.write_all(format!(
+                        "HTTP/1.1 {status} Test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()
+                    ).as_bytes()).await?;
+                    Ok(())
+                }.await;
+                if let Err(error) = result {
+                    let _ = errors.send(error);
+                }
+            }.in_current_span());
+        }
+    }.in_current_span()));
+    Ok((port, connections, received, task))
+}
+
 /// Parses the `Content-Length` header from raw HTTP request header text.
 /// Returns `Some(0)` if the header is present but malformed, mirroring the
 /// previous inline `unwrap_or(0)` behaviour, and `None` if it is absent.

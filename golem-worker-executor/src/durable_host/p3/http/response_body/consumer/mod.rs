@@ -649,8 +649,14 @@ where
                             break;
                         }
 
-                        let properties =
-                            RetryContext::http_with_response(method, uri, None, "transient");
+                        let properties = http_retry_properties::<Ctx, U>(
+                            accessor,
+                            method,
+                            uri,
+                            None,
+                            "transient",
+                            &resend.request.method,
+                        );
                         if resume_retry_ctx.is_none() {
                             resume_retry_ctx = Some(
                                 make_p3_http_retry_task_context::<Ctx, U>(
@@ -670,7 +676,11 @@ where
                             .await
                         {
                             AsyncRetryDecision::RetryAfterDelay(delay) => {
-                                tokio::time::sleep(delay).await;
+                                if let Err(kind) = wait_retry_backoff(accessor, delay).await {
+                                    child.abandon_for_trap();
+                                    stream.abandon_for_trap();
+                                    return Err(wasmtime::Error::from_anyhow(kind.into()));
+                                }
                             }
                             AsyncRetryDecision::FallBackToTrap(semantic_override) => {
                                 resume_semantic_override = semantic_override;

@@ -163,14 +163,33 @@ func TestGlobMatchingFollowsTheCrateTheHostUses(t *testing.T) {
 	}
 }
 
-func TestPredicateErrorsPropagateWithoutActivatingComposedFallbacks(t *testing.T) {
+func TestMissingPredicatesGiveUpTheirBranchButCoercionErrorsPropagate(t *testing.T) {
 	filtered := Immediate().OnlyWhen(Prop("status").Eq(503))
 	for name, policy := range map[string]Policy{
 		"and then":     filtered.AndThen(Immediate()),
 		"union, left":  filtered.Union(Immediate()),
 		"union, right": Immediate().Union(filtered),
 	} {
-		assertSteps(t, name, stepDelays(mustSchedule(t, policy), 1, nil), []step{stepFails})
+		s := mustSchedule(t, policy)
+		assertSteps(t, name, stepDelays(s, 1, nil), []step{retryAfter(0)})
+		assertSteps(t, name, stepDelays(s, 1, map[PropName]any{Prop("status"): false}), []step{stepFails})
+	}
+	assertSteps(t, "intersect", stepDelays(mustSchedule(t, filtered.Intersect(Immediate())), 1, nil), []step{giveUp})
+}
+
+func TestCompoundPredicatesPreserveMissingProperties(t *testing.T) {
+	missing := Prop("status").Eq(503)
+	for _, c := range []struct {
+		predicate Predicate
+		want      step
+	}{
+		{missing.Or(MatchAlways()), retryAfter(0)},
+		{MatchAlways().Or(missing), retryAfter(0)},
+		{missing.And(MatchNever()), giveUp},
+		{MatchNever().And(missing), giveUp},
+		{missing.Not(), giveUp},
+	} {
+		assertSteps(t, "compound predicate", stepDelays(mustSchedule(t, Immediate().OnlyWhen(c.predicate)), 1, nil), []step{c.want})
 	}
 }
 

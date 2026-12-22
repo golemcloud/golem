@@ -38,8 +38,8 @@ export interface PredicateContext {
  * (a.k.a. `Policy.onlyWhen(...)`) sub-tree: the function projects the
  * Effect's failure value (the `In` input of `Effect.retry(eff, sched)`)
  * to the property bag the predicate evaluates against. Omit it when the
- * policy has no predicate gates — the default returns an empty bag, which
- * causes `prop-exists`/`prop-eq`/etc. to report `false`.
+ * policy has no predicate gates. The default returns an empty bag, so
+ * predicates that need a property do not match.
  *
  * @since 1.5.0
  * @category models
@@ -56,12 +56,12 @@ export interface ToScheduleOptions<In> {
  * Evaluate a flattened {@link RetryHost.RetryPredicate} against an
  * in-memory property bag.
  *
- * This is the local mirror of the host's predicate evaluator and is
- * used by {@link toSchedule} to decide whether `filtered-on` sub-trees
- * fire. Numeric comparisons are bigint-safe; `prop-matches` uses a
- * minimal glob (`*` = any sequence, `?` = any single char) — for
- * authoritative evaluation always rely on the host (e.g. via
- * `Retry.useScoped` / `Retry.withPolicy`).
+ * Comparisons do not coerce text, integers or booleans into other types.
+ * Numeric ordering applies only to integers. Unsafe numbers are not
+ * integers. Pattern predicates apply only to strings and use a minimal
+ * glob (`*` = any sequence, `?` = any single char).
+ * Comparisons read inherited properties; `exists` checks only own properties.
+ * Built-in schedules use host coercions instead of this public helper.
  *
  * @since 1.5.0
  * @category operations
@@ -95,23 +95,105 @@ export const evaluatePredicate = (
       case "prop-lte": {
         const propVal = props[node.val.propertyName]
         if (propVal === undefined) return false
-        return compareValues(node.tag, propVal, node.val.value)
+        return compareTypedValues(node.tag, propVal, node.val.value)
       }
       case "prop-in": {
         const propVal = props[node.val.propertyName]
         if (propVal === undefined) return false
-        return node.val.values.some((wv) => compareValues("prop-eq", propVal, wv))
+        return node.val.values.some((value) => compareTypedValues("prop-eq", propVal, value))
       }
       case "prop-matches":
       case "prop-starts-with":
       case "prop-contains": {
         const propVal = props[node.val.propertyName]
-        if (typeof propVal !== "string") return false
-        return matchPattern(node.tag, propVal, node.val.pattern)
+        return typeof propVal === "string" && matchPattern(node.tag, propVal, node.val.pattern)
       }
     }
   }
   return evalNode(0)
+}
+
+const evaluateSchedulePredicate = (
+  predicate: RetryHost.RetryPredicate,
+  props: PredicateContext,
+): boolean => {
+  if (predicate.nodes.length === 0) return false
+  const propertyValue = (name: string): string | bigint | boolean | undefined => {
+    if (!Object.prototype.hasOwnProperty.call(props, name)) return undefined
+    const value = props[name]
+    if (typeof value === "number" && !Number.isSafeInteger(value)) {
+      throw new TypeError("Integer must be a safe number or bigint")
+    }
+    const normalized = typeof value === "number" ? BigInt(value) : value
+    if (
+      typeof normalized === "bigint" &&
+      (normalized < -(1n << 63n) || normalized > (1n << 63n) - 1n)
+    ) {
+      throw new TypeError("Integer is outside the signed 64-bit range")
+    }
+    return normalized
+  }
+  const evalNode = (idx: number): boolean | undefined => {
+    const node = predicate.nodes[idx]
+    if (!node) return false
+    switch (node.tag) {
+      case "pred-true":
+        return true
+      case "pred-false":
+        return false
+      case "pred-and": {
+        const left = evalNode(node.val[0])
+        if (left === false) return false
+        const right = evalNode(node.val[1])
+        return right === false ? false : left === undefined ? undefined : right
+      }
+      case "pred-or": {
+        const left = evalNode(node.val[0])
+        if (left === true) return true
+        const right = evalNode(node.val[1])
+        return right === true ? true : left === undefined ? undefined : right
+      }
+      case "pred-not": {
+        const inner = evalNode(node.val)
+        return inner === undefined ? undefined : !inner
+      }
+      case "prop-exists":
+        return Object.prototype.hasOwnProperty.call(props, node.val)
+      case "prop-eq":
+      case "prop-neq":
+      case "prop-gt":
+      case "prop-gte":
+      case "prop-lt":
+      case "prop-lte": {
+        const propVal = propertyValue(node.val.propertyName)
+        if (propVal === undefined) return undefined
+        return compareValues(node.tag, propVal, node.val.value)
+      }
+      case "prop-in": {
+        const propVal = propertyValue(node.val.propertyName)
+        if (propVal === undefined) return undefined
+        let firstError: unknown
+        for (const value of node.val.values) {
+          try {
+            if (compareValues("prop-eq", propVal, value)) return true
+          } catch (error) {
+            firstError ??= error
+          }
+        }
+        if (firstError !== undefined) throw firstError
+        return false
+      }
+      case "prop-matches":
+      case "prop-starts-with":
+      case "prop-contains": {
+        const propVal = propertyValue(node.val.propertyName)
+        if (propVal === undefined) return undefined
+        if (typeof propVal === "boolean") throw new TypeError("Cannot coerce boolean to text")
+        return matchPattern(node.tag, propVal.toString(), node.val.pattern)
+      }
+    }
+  }
+  return evalNode(0) === true
 }
 
 const valueToJs = (v: RetryHost.PredicateValue): string | bigint | boolean => {
@@ -125,45 +207,92 @@ const valueToJs = (v: RetryHost.PredicateValue): string | bigint | boolean => {
   }
 }
 
-const toBigIntSafe = (v: PredicateValueInput | bigint): bigint | undefined => {
-  if (typeof v === "bigint") return v
-  if (typeof v === "number" && Number.isSafeInteger(v)) return BigInt(v)
+const toBigIntSafe = (value: PredicateValueInput): bigint | undefined => {
+  if (typeof value === "bigint") return value
+  if (typeof value === "number" && Number.isSafeInteger(value)) return BigInt(value)
   return undefined
 }
 
-const compareValues = (
+const compareTypedValues = (
   op: "prop-eq" | "prop-neq" | "prop-gt" | "prop-gte" | "prop-lt" | "prop-lte",
   prop: PredicateValueInput,
   raw: RetryHost.PredicateValue,
 ): boolean => {
-  const wit = valueToJs(raw)
+  const expected = valueToJs(raw)
+  const actualInteger = toBigIntSafe(prop)
+  const expectedInteger = typeof expected === "bigint" ? expected : undefined
   if (op === "prop-eq" || op === "prop-neq") {
-    const eq = compareEq(prop, wit)
-    return op === "prop-eq" ? eq : !eq
+    const equal =
+      (typeof prop === "string" && typeof expected === "string" && prop === expected) ||
+      (typeof prop === "boolean" && typeof expected === "boolean" && prop === expected) ||
+      (actualInteger !== undefined &&
+        expectedInteger !== undefined &&
+        actualInteger === expectedInteger)
+    return op === "prop-eq" ? equal : !equal
   }
-  // Numeric ordering: only meaningful for integers.
-  const a = toBigIntSafe(prop)
-  const b = typeof wit === "bigint" ? wit : undefined
-  if (a === undefined || b === undefined) return false
+  if (actualInteger === undefined || expectedInteger === undefined) return false
   switch (op) {
     case "prop-gt":
-      return a > b
+      return actualInteger > expectedInteger
     case "prop-gte":
-      return a >= b
+      return actualInteger >= expectedInteger
     case "prop-lt":
-      return a < b
+      return actualInteger < expectedInteger
     case "prop-lte":
-      return a <= b
+      return actualInteger <= expectedInteger
   }
 }
 
-const compareEq = (a: PredicateValueInput, b: string | bigint | boolean): boolean => {
-  if (typeof a === "string" && typeof b === "string") return a === b
-  if (typeof a === "boolean" && typeof b === "boolean") return a === b
-  const an = toBigIntSafe(a)
-  const bn = typeof b === "bigint" ? b : undefined
-  if (an !== undefined && bn !== undefined) return an === bn
-  return false
+const compareValues = (
+  op: "prop-eq" | "prop-neq" | "prop-gt" | "prop-gte" | "prop-lt" | "prop-lte",
+  prop: string | bigint | boolean,
+  raw: RetryHost.PredicateValue,
+): boolean => {
+  let actual = prop
+  const expected = valueToJs(raw)
+  if (typeof actual === "string" && typeof expected === "bigint") {
+    if (/^[+-]?[0-9]+$/.exec(actual)?.[0] !== actual) {
+      throw new TypeError("Cannot coerce text to integer")
+    }
+    actual = BigInt(actual)
+    if (actual < -(1n << 63n) || actual > (1n << 63n) - 1n) {
+      throw new TypeError("Integer is outside the signed 64-bit range")
+    }
+  } else if (typeof actual === "bigint" && typeof expected === "string") {
+    actual = actual.toString()
+  } else if (typeof actual !== typeof expected) {
+    throw new TypeError(`Cannot coerce ${typeof actual} to ${typeof expected}`)
+  }
+  let ordering: number
+  if (typeof actual === "string" && typeof expected === "string") {
+    const encoder = new TextEncoder()
+    const left = encoder.encode(actual)
+    const right = encoder.encode(expected)
+    ordering = 0
+    for (let index = 0; index < Math.min(left.length, right.length); index++) {
+      if (left[index] !== right[index]) {
+        ordering = left[index] < right[index] ? -1 : 1
+        break
+      }
+    }
+    if (ordering === 0) ordering = left.length - right.length
+  } else {
+    ordering = actual === expected ? 0 : actual < expected ? -1 : 1
+  }
+  switch (op) {
+    case "prop-eq":
+      return ordering === 0
+    case "prop-neq":
+      return ordering !== 0
+    case "prop-gt":
+      return ordering > 0
+    case "prop-gte":
+      return ordering >= 0
+    case "prop-lt":
+      return ordering < 0
+    case "prop-lte":
+      return ordering <= 0
+  }
 }
 
 /**
@@ -229,12 +358,12 @@ const nanosToDuration = (n: bigint): Duration.Duration => Duration.nanos(n)
  * - `periodic(d)` → `Schedule.spaced(d)`
  * - `exponential(b, k)` → `Schedule.exponential(b, k)`
  * - `fibonacci(a, b)` → custom step seeded with both values
- * - `count-box(n, inner)` → `Schedule.both(inner, Schedule.recurs(n))`
- * - `time-box(d, inner)` → `Schedule.both(inner, Schedule.during(d))`
+ * - `count-box(n, inner)` → check the count before stepping `inner`
+ * - `time-box(d, inner)` → check elapsed time before stepping `inner`
  * - `clamp-delay(lo, hi, inner)` → `Schedule.modifyDelay(inner, clamp(lo, hi))`
  * - `add-delay(d, inner)` → `Schedule.addDelay(inner, () => d)`
  * - `jitter(f, inner)` → `Schedule.modifyDelay(inner, scale ∈ [1-f, 1+f))`
- * - `filtered-on(pred, inner)` → `Schedule.while(inner, props(input) ⊢ pred)`
+ * - `filtered-on(pred, inner)` → check the predicate before stepping `inner`
  * - `and-then(a, b)` → `Schedule.andThen(a, b)`
  * - `policy-union(a, b)` → `Schedule.either(a, b)` (continues if either, MIN delay)
  * - `policy-intersect(a, b)` → `Schedule.both(a, b)` (continues if both, MAX delay)
@@ -242,11 +371,11 @@ const nanosToDuration = (n: bigint): Duration.Duration => Duration.nanos(n)
  * **Approximations vs. host execution** (the host is the canonical
  * truth; this is a JS-side transliteration):
  *
- * - `time-box(limit, inner)` is bounded by *elapsed* time (`elapsed <= limit`).
+ * - `time-box(limit, inner)` is bounded by *elapsed* time (`elapsed < limit`).
  *   The next attempt may therefore start AFTER the box expires when
  *   `inner`'s next delay overshoots the remaining budget. The host may
  *   choose to skip such attempts; this implementation does not.
- * - `filtered-on(pred, inner)` is `Schedule.while`: the predicate is
+ * - `filtered-on(pred, inner)` checks the predicate before the inner step. It is
  *   re-evaluated on every step against the input projection. If it
  *   returns `false`, the inner subtree yields `Cause.done` for *that
  *   step only* — composed via `policy-union` / `policy-intersect` the
@@ -258,10 +387,11 @@ const nanosToDuration = (n: bigint): Duration.Duration => Duration.nanos(n)
  *   For `factor > 1`, negative scales are clamped to `0`, which biases
  *   the distribution toward zero (a spike at zero rather than uniform).
  *   `factor = 0` is a no-op (delay unchanged).
- * - The local predicate evaluator does same-tag comparisons only
- *   (`text` ↔ `text`, `integer` ↔ `integer`, `boolean` ↔ `boolean`);
- *   pass `bigint` (not `number`) for integers outside JS's
- *   safe-integer range. Mixed-type comparisons return `false`.
+ * - Predicate comparisons follow host text/integer coercions. Pass
+ *   `bigint` for signed 64-bit integers outside JS's safe-integer range.
+ *   Missing properties give up the filtered branch, including under
+ *   negation. Invalid coercions terminate evaluation instead of selecting
+ *   a fallback schedule.
  *
  * Use {@link useScoped} / {@link withPolicy} (host-driven retries) when
  * you need exact host parity.
@@ -276,7 +406,18 @@ export const toSchedule = <In = unknown>(
   Effect.gen(function* () {
     const raw = isPolicy(policy) ? yield* toRawPolicy(policy) : policy
     const props = opts?.properties ?? (() => ({}) as PredicateContext)
-    return buildSchedule<In>(raw, 0, props)
+    return Schedule.fromStep(
+      Effect.gen(function* () {
+        let start: number | undefined
+        let elapsed = 0
+        const step = yield* Schedule.toStep(buildSchedule<In>(raw, 0, props, () => elapsed))
+        return (now: number, input: In) => {
+          start ??= now
+          elapsed = Math.max(elapsed, now - start)
+          return step(now, input)
+        }
+      }),
+    )
   })
 
 /**
@@ -294,6 +435,7 @@ const buildSchedule = <In>(
   policy: RetryHost.RetryPolicy,
   rootIdx: number,
   props: (input: In) => PredicateContext,
+  elapsed: () => number,
 ): Schedule.Schedule<unknown, In> => {
   const node = policy.nodes[rootIdx]
   if (!node) {
@@ -312,15 +454,25 @@ const buildSchedule = <In>(
     case "fibonacci":
       return erase(makeFibonacciSchedule(node.val.first, node.val.second))
     case "count-box": {
-      const inner = buildSchedule<In>(policy, node.val.inner, props)
-      return erase(Schedule.max([inner, Schedule.recurs(node.val.maxRetries)]))
+      const inner = buildSchedule<In>(policy, node.val.inner, props, elapsed)
+      return Schedule.fromStep(
+        Effect.map(Schedule.toStep(inner), (step) => {
+          let attempts = 0
+          return (now: number, input: In) =>
+            Effect.suspend(() => {
+              if (attempts >= node.val.maxRetries) return Cause.done(undefined)
+              attempts++
+              return step(now, input)
+            })
+        }),
+      )
     }
     case "time-box": {
-      const inner = buildSchedule<In>(policy, node.val.inner, props)
-      return erase(withinElapsed(inner, nanosToDuration(node.val.limit)))
+      const inner = buildSchedule<In>(policy, node.val.inner, props, elapsed)
+      return erase(withinElapsed(inner, nanosToDuration(node.val.limit), elapsed))
     }
     case "clamp-delay": {
-      const inner = buildSchedule<In>(policy, node.val.inner, props)
+      const inner = buildSchedule<In>(policy, node.val.inner, props, elapsed)
       const minimum = nanosToDuration(node.val.minDelay)
       const maximum = nanosToDuration(node.val.maxDelay)
       return erase(
@@ -330,12 +482,12 @@ const buildSchedule = <In>(
       )
     }
     case "add-delay": {
-      const inner = buildSchedule<In>(policy, node.val.inner, props)
+      const inner = buildSchedule<In>(policy, node.val.inner, props, elapsed)
       const extra = nanosToDuration(node.val.delay)
       return erase(Schedule.addDelay(inner, () => Effect.succeed(extra)))
     }
     case "jitter": {
-      const inner = buildSchedule<In>(policy, node.val.inner, props)
+      const inner = buildSchedule<In>(policy, node.val.inner, props, elapsed)
       const factor = node.val.factor
       return erase(
         Schedule.modifyDelay(inner, ({ duration: delay }) =>
@@ -351,25 +503,35 @@ const buildSchedule = <In>(
       )
     }
     case "filtered-on": {
-      const inner = buildSchedule<In>(policy, node.val.inner, props)
+      const inner = buildSchedule<In>(policy, node.val.inner, props, elapsed)
       const subPredicate = node.val.predicate
       return erase(
-        Schedule.while(inner, ({ input }) => evaluatePredicate(subPredicate, props(input))),
+        Schedule.fromStep(
+          Effect.map(
+            Schedule.toStep(inner),
+            (step) => (now: number, input: In) =>
+              Effect.suspend(() =>
+                evaluateSchedulePredicate(subPredicate, props(input))
+                  ? step(now, input)
+                  : Cause.done(undefined),
+              ),
+          ),
+        ),
       )
     }
     case "and-then": {
-      const left = buildSchedule<In>(policy, node.val[0], props)
-      const right = buildSchedule<In>(policy, node.val[1], props)
+      const left = buildSchedule<In>(policy, node.val[0], props, elapsed)
+      const right = buildSchedule<In>(policy, node.val[1], props, elapsed)
       return erase(Schedule.concat(left, right))
     }
     case "policy-union": {
-      const left = buildSchedule<In>(policy, node.val[0], props)
-      const right = buildSchedule<In>(policy, node.val[1], props)
+      const left = buildSchedule<In>(policy, node.val[0], props, elapsed)
+      const right = buildSchedule<In>(policy, node.val[1], props, elapsed)
       return erase(Schedule.min([left, right]) as Schedule.Schedule<Duration.Duration, In>)
     }
     case "policy-intersect": {
-      const left = buildSchedule<In>(policy, node.val[0], props)
-      const right = buildSchedule<In>(policy, node.val[1], props)
+      const left = buildSchedule<In>(policy, node.val[0], props, elapsed)
+      const right = buildSchedule<In>(policy, node.val[1], props, elapsed)
       return erase(Schedule.max([left, right]) as Schedule.Schedule<Duration.Duration, In>)
     }
   }
@@ -378,15 +540,13 @@ const buildSchedule = <In>(
 const withinElapsed = <Out, In, E, R>(
   inner: Schedule.Schedule<Out, In, E, R>,
   limit: Duration.Duration,
+  elapsed: () => number,
 ): Schedule.Schedule<Out, In, E, R> =>
   Schedule.fromStep(
     Effect.map(Schedule.toStep(inner), (step) => {
       const limitMillis = Duration.toMillis(limit)
-      let start: number | undefined
-      return (now: number, input: In) => {
-        if (start === undefined) start = now
-        return now - start > limitMillis ? Cause.done(undefined as Out) : step(now, input)
-      }
+      return (now: number, input: In) =>
+        elapsed() >= limitMillis ? Cause.done(undefined as Out) : step(now, input)
     }),
   )
 
