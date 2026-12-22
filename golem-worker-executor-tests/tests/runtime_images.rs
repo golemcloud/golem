@@ -278,6 +278,106 @@ async fn a_restart_restores_the_last_runtime_image_and_replays_only_the_tail(
     assert_settled(&executor, &worker_id).await
 }
 
+/// An executor that did not capture an image restores it from the oplog alone, and its next
+/// image is a link on the restored one that a third executor restores in turn. The first
+/// executor is released, so no memory base it built survives into the second.
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn a_second_executor_restores_the_image_and_links_its_next_image_on_it(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let fixture = start_image_fixture(deps, last_unique_id, agent_sdk_rust).await?;
+    let agent_id = agent_key!("SnapshotLoadProbe", "moved");
+    let worker_id = fixture
+        .executor
+        .keyed_agent_id(fixture.component.environment_id, &agent_id)?;
+
+    increment(&fixture, &agent_id, 1, 4).await?;
+    let oplog = fixture
+        .executor
+        .wait_for_oplog(
+            &worker_id,
+            SNAPSHOT_TIMEOUT,
+            "the runtime images of the first executor",
+            |oplog| image_records(oplog).len() == 2,
+        )
+        .await?;
+    let first_executor_image = image_records(&oplog)[1].0;
+
+    let ImageFixture {
+        executor,
+        component,
+    } = fixture;
+    let second = ImageFixture {
+        executor: executor.restart(Teardown::Release).await?,
+        component,
+    };
+    let mut events = second.executor.capture_output(&worker_id).await?;
+    second.executor.resume(&worker_id, false).await?;
+    increment(&second, &agent_id, 5, 6).await?;
+    assert_eq!(
+        kept_recovery(&mut events).await,
+        first_executor_image,
+        "the second executor restores the image of the first"
+    );
+    let oplog = second
+        .executor
+        .wait_for_oplog(
+            &worker_id,
+            SNAPSHOT_TIMEOUT,
+            "the runtime image of the second executor",
+            |oplog| image_records(oplog).len() == 3,
+        )
+        .await?;
+    let second_executor_image = image_records(&oplog)[2].0;
+    let base = oplog
+        .iter()
+        .find_map(|entry| match &entry.entry {
+            PublicOplogEntry::Snapshot(params) if entry.oplog_index == second_executor_image => {
+                match &params.state {
+                    PublicSnapshotState::RuntimeImage(image) => Some(image.base.clone()),
+                    PublicSnapshotState::Application(_) => None,
+                }
+            }
+            _ => None,
+        })
+        .expect("the image record of the second executor");
+    assert_eq!(
+        base,
+        RuntimeImageBase::Link(golem_common::model::oplog::RuntimeImageLink {
+            base: first_executor_image
+        }),
+        "the second executor links its image on the image it restored"
+    );
+
+    let third = second.executor.restart(Teardown::Release).await?;
+    let mut events = third.capture_output(&worker_id).await?;
+    third.resume(&worker_id, false).await?;
+    third
+        .wait_for_status(&worker_id, AgentStatus::Idle, STATUS_TIMEOUT)
+        .await?;
+    let status = status(&third, &second.component, &agent_id).await?;
+    assert_eq!(
+        kept_recovery(&mut events).await,
+        second_executor_image,
+        "the third executor restores the link that the second executor wrote"
+    );
+    assert_eq!(status.value, 6, "the link holds all six increments");
+    assert_eq!(
+        status.load_calls_now, 0,
+        "no restore runs the guest's load-snapshot"
+    );
+    assert_eq!(
+        status.constructor_calls_now, 1,
+        "the constructor ran once, on the first executor"
+    );
+    assert_settled(&third, &worker_id).await
+}
+
 /// An image whose bytes do not match the digest its record holds is a miss: the start rejects
 /// the record and restores the image before it.
 #[test]
