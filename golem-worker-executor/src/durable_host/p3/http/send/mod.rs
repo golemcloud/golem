@@ -857,9 +857,6 @@ where
                     .await
                 {
                     let status = response.status().as_u16();
-                    // The rejected response's connection may hold undrained bytes; keep the
-                    // pool from reusing it (same as the inline-retry and p2 status paths).
-                    poison_p3_pooled_connection(&pooled_connection);
                     let properties = http_retry_properties(
                         store,
                         &retry_method,
@@ -874,6 +871,8 @@ where
                         retry_task_ctx.current_retry_policy_state.as_ref(),
                         retry_task_ctx.retry_point,
                     ) {
+                        // The discarded response may hold undrained bytes.
+                        poison_p3_pooled_connection(&pooled_connection);
                         let error = semantic_trap_retry_override_error(
                             semantic_override,
                             HostFailureKind::Transient,

@@ -60,6 +60,99 @@ const DRAIN_UPLOAD_FAILURE: &str = "injected request-body recording outage";
 #[test]
 #[timeout("2m")]
 #[tracing::instrument]
+async fn observational_status_give_up_keeps_connection(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("http_tests")] http_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    for status_policy in [false, true] {
+        let connections = Arc::new(AtomicUsize::new(0));
+        let requests = Arc::new(AtomicUsize::new(0));
+        let (errors, mut received) = tokio::sync::mpsc::unbounded_channel::<anyhow::Result<()>>();
+        let server = RawHttpServer::serve(errors, {
+            let connections = connections.clone();
+            let requests = requests.clone();
+            move |mut stream| {
+                connections.fetch_add(1, Ordering::SeqCst);
+                let requests = requests.clone();
+                async move {
+                    loop {
+                        if stream.peek(&mut [0]).await? == 0 {
+                            return Ok(());
+                        }
+                        read_request(&mut stream).await?;
+                        requests.fetch_add(1, Ordering::SeqCst);
+                        stream
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                            .await?;
+                    }
+                }
+            }
+        })
+        .await?;
+        let context = TestContext::new(last_unique_id);
+        let executor = start_with_overrides(
+            deps,
+            &context,
+            TestExecutorOverrides {
+                retry_policies: Some(if status_policy {
+                    vec![NamedRetryPolicy {
+                        name: "only-503".into(),
+                        priority: 20,
+                        predicate: Predicate::PropEq {
+                            property: "error-type".into(),
+                            value: PredicateValue::Text("http-status".into()),
+                        },
+                        policy: RetryPolicy::FilteredOn {
+                            predicate: Predicate::PropEq {
+                                property: "status-code".into(),
+                                value: PredicateValue::Integer(503),
+                            },
+                            inner: Box::new(RetryPolicy::Immediate),
+                        },
+                    }]
+                } else {
+                    Vec::new()
+                }),
+                ..Default::default()
+            },
+        )
+        .await?;
+        let component = executor
+            .component_dep(&context.default_environment_id, http_tests)
+            .store()
+            .await?;
+        let name = agent_key!("HttpClient4");
+        let worker = executor
+            .start_agent_with(&component.id, name.clone(), server.env(), Vec::new())
+            .await?;
+        for _ in 0..2 {
+            let result = executor
+                .invoke_and_await_agent(
+                    &component,
+                    &name,
+                    "p3_terminal_post_in_custom_operation",
+                    data_value!(),
+                )
+                .await?;
+            assert_eq!(result.into_typed::<String>()?, "200 ok");
+        }
+        assert_eq!(requests.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            connections.load(Ordering::SeqCst),
+            1,
+            "status_policy={status_policy}"
+        );
+        assert!(received.try_recv().is_err(), "the HTTP peer failed");
+        executor.check_oplog_is_queryable(&worker).await?;
+    }
+    Ok(())
+}
+
+#[test]
+#[timeout("2m")]
+#[tracing::instrument]
 async fn status_retry_selects_agent_type_before_stepping(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
