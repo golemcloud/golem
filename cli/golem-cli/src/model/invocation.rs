@@ -218,9 +218,11 @@ impl TextOutput for InvocationTraceView {
         log_trace_node(&self.0.root, "");
         if !self.0.complete {
             logln("");
-            logln(format_warn(
-                "The trace reached --max-nodes; the nodes marked partial can have more calls",
-            ));
+            logln(format_warn(&format!(
+                "The trace reached --max-nodes or the depth limit of {} calls; the nodes marked \
+                 partial can have more calls",
+                crate::call_tree::MAX_CALL_TREE_DEPTH
+            )));
         }
     }
 }

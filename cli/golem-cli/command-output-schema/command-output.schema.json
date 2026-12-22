@@ -1943,7 +1943,7 @@
     },
     "invocation.trace": {
       "type": "object",
-      "description": "The call tree below an invocation, which `golem invocation trace` builds from the oplogs of the agents. A node that the reader may not read is `opaque`. `complete` is false when the tree reached `--max-nodes`.",
+      "description": "The call tree below an invocation, which `golem invocation trace` builds from the oplogs of the agents. A node that the reader may not read is `opaque`. `complete` is false when the tree reached `--max-nodes`, or the depth limit of 50 calls below the invocation.",
       "x-golem-output-mode": "single",
       "x-golem-command": "invocation trace",
       "required": ["$type", "root", "complete"],
