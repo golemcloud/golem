@@ -2,18 +2,22 @@
 //! runtime image recipe tests. Each `hold_*` method makes resources as an agent does and keeps
 //! them; the test records and recreates them on the host.
 
+use crate::golem_host_api::gated_host_bindings::golem::permissions::{derive, types, wallet};
 use golem_rust::bindings::golem::agent::host::WasmRpc;
-use golem_rust::bindings::golem::api::context::{InvocationContext, Span, current_context, start_span};
+use golem_rust::bindings::golem::api::context::{
+    InvocationContext, Span, current_context, start_span,
+};
 use golem_rust::bindings::golem::api::oplog::{GetOplog, SearchOplog};
 use golem_rust::quota::{QuotaToken, Reservation};
 use golem_rust::retry::{
     CountBoxConfig, NamedRetryPolicy, PolicyNode, PredicateNode, RetryPolicy, RetryPolicyGuard,
     RetryPredicate, use_retry_policy,
 };
+use golem_rust::schema::wit::wire::PermissionCard;
 use golem_rust::wasip3::filesystem::preopens as p3_preopens;
 use golem_rust::wasip3::filesystem::types as p3_types;
 use golem_rust::{SchemaValue, agent_definition, agent_implementation};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use wasi::filesystem::types::{
     Descriptor, DescriptorFlags, DirectoryEntryStream, OpenFlags, PathFlags,
 };
@@ -82,6 +86,14 @@ enum Held {
     Reservation(Reservation),
     Quota(QuotaToken),
     Rpc(WasmRpc),
+    ScopeCard(PermissionCard),
+}
+
+/// What `hold_golem` saw of the open span and the invocation context it keeps.
+struct GolemMarks {
+    span_started_at: (i64, u32),
+    trace_id: String,
+    span_id: String,
 }
 
 #[agent_definition(snapshotting = "enabled")]
@@ -120,6 +132,20 @@ pub trait HeldResources {
     /// context, a retry policy scope, a quota token of `resource` with a reservation of 3, and
     /// an RPC client of the `HeldResources` agent `peer`.
     async fn hold_golem(&self, resource: String, peer: String) -> Result<(), String>;
+    /// Uses what `hold_golem` keeps: calls `bump` on the peer through the kept RPC client, sets
+    /// an attribute on the open span, and reserves 1 on the quota token. Gives whether the open
+    /// span still starts when it started, and whether the invocation context still has the trace
+    /// and the span that it had.
+    async fn use_held_golem(&self) -> Result<(bool, bool), String>;
+    /// Counts the calls of `bump`, and gives the count.
+    fn bump(&self) -> u32;
+    /// The count of `bump` calls.
+    fn bumps(&self) -> u32;
+    /// Keeps the scope card that the caller lends to this invocation, and gives whether a scope
+    /// card derived from it is permitted during this invocation.
+    fn hold_lent_scope_card(&self) -> Result<bool, String>;
+    /// Whether a scope card derived from the kept lent scope card is permitted.
+    fn derive_from_held_scope_card(&self) -> Result<bool, String>;
     fn held(&self) -> u32;
     /// Reads up to `len` bytes from the input stream at `index` of the ones the agent keeps. A
     /// failed read gives the debug string of its error, or `closed`.
@@ -136,6 +162,8 @@ pub trait HeldResources {
 
 pub struct HeldResourcesImpl {
     held: RefCell<Vec<Held>>,
+    marks: RefCell<Option<GolemMarks>>,
+    bumps: Cell<u32>,
 }
 
 impl HeldResourcesImpl {
@@ -157,6 +185,8 @@ impl HeldResources for HeldResourcesImpl {
     fn new(_name: String) -> Self {
         Self {
             held: RefCell::new(Vec::new()),
+            marks: RefCell::new(None),
+            bumps: Cell::new(0),
         }
     }
 
@@ -364,7 +394,7 @@ impl HeldResources for HeldResourcesImpl {
                 ],
             },
         });
-        let token = QuotaToken::new(&resource, 10);
+        let mut token = QuotaToken::new(&resource, 10);
         let reservation = token.reserve(3).map_err(error)?;
         let rpc = WasmRpc::upsert(
             "HeldResources",
@@ -375,15 +405,25 @@ impl HeldResources for HeldResourcesImpl {
         )
         .map_err(error)?;
         rpc.invoke_and_await(
-            "held".to_string(),
+            "bump".to_string(),
             golem_rust::encode_schema_value(&SchemaValue::Record { fields: vec![] })
                 .map_err(error)?,
             None,
         )
-            .await
-            .map_err(error)?;
+        .await
+        .map_err(error)?;
+        // After the call, the live lease has earned credit that replay does not see.
+        let child = token.split(3);
+        token.merge(QuotaToken::new(&resource, 4));
+        let started_at = span.started_at();
+        *self.marks.borrow_mut() = Some(GolemMarks {
+            span_started_at: (started_at.seconds, started_at.nanoseconds),
+            trace_id: context.trace_id(),
+            span_id: context.span_id(),
+        });
         self.keep(Held::Rpc(rpc));
         self.keep(Held::Reservation(reservation));
+        self.keep(Held::Quota(child));
         self.keep(Held::Quota(token));
         self.keep(Held::RetryScope(scope));
         self.keep(Held::Context(context));
@@ -394,6 +434,101 @@ impl HeldResources for HeldResourcesImpl {
         self.keep(Held::OplogSearch(search));
         self.keep(Held::OplogRead(read));
         Ok(())
+    }
+
+    async fn use_held_golem(&self) -> Result<(bool, bool), String> {
+        let index = self
+            .held
+            .borrow()
+            .iter()
+            .position(|held| matches!(held, Held::Rpc(_)))
+            .ok_or("the agent keeps no RPC client")?;
+        // The client leaves the list during the call, so no borrow lasts across the await.
+        let Held::Rpc(rpc) = self.held.borrow_mut().remove(index) else {
+            unreachable!("the position is of an RPC client")
+        };
+        let called = rpc
+            .invoke_and_await(
+                "bump".to_string(),
+                golem_rust::encode_schema_value(&SchemaValue::Record { fields: vec![] })
+                    .map_err(error)?,
+                None,
+            )
+            .await
+            .map_err(error);
+        self.held.borrow_mut().insert(index, Held::Rpc(rpc));
+        called?;
+        let held = self.held.borrow();
+        let marks = self.marks.borrow();
+        let marks = marks.as_ref().ok_or("hold_golem did not run")?;
+        // `hold_golem` keeps the finished span first and the open span last.
+        let span = held
+            .iter()
+            .rev()
+            .find_map(|held| match held {
+                Held::Span(span) => Some(span),
+                _ => None,
+            })
+            .ok_or("the agent keeps no span")?;
+        let started_at = span.started_at();
+        span.set_attribute(
+            "used",
+            &golem_rust::bindings::golem::api::context::AttributeValue::String("yes".to_string()),
+        );
+        let context = held
+            .iter()
+            .find_map(|held| match held {
+                Held::Context(context) => Some(context),
+                _ => None,
+            })
+            .ok_or("the agent keeps no invocation context")?;
+        let token = held
+            .iter()
+            .rev()
+            .find_map(|held| match held {
+                Held::Quota(token) => Some(token),
+                _ => None,
+            })
+            .ok_or("the agent keeps no quota token")?;
+        let _ = token.reserve(1).map_err(error)?;
+        Ok((
+            (started_at.seconds, started_at.nanoseconds) == marks.span_started_at,
+            context.trace_id() == marks.trace_id && context.span_id() == marks.span_id,
+        ))
+    }
+
+    fn bump(&self) -> u32 {
+        self.bumps.set(self.bumps.get() + 1);
+        self.bumps.get()
+    }
+
+    fn bumps(&self) -> u32 {
+        self.bumps.get()
+    }
+
+    fn hold_lent_scope_card(&self) -> Result<bool, String> {
+        let card = wallet::self_wallet()
+            .into_iter()
+            .find_map(|card| match card {
+                types::WalletCard::Scope(card) => Some(card),
+                _ => None,
+            })
+            .ok_or("the caller lends no scope card")?;
+        let derivable = derive::derive_scope(&[&card], &[], &[], &[], &[]).is_ok();
+        self.keep(Held::ScopeCard(card));
+        Ok(derivable)
+    }
+
+    fn derive_from_held_scope_card(&self) -> Result<bool, String> {
+        let held = self.held.borrow();
+        let card = held
+            .iter()
+            .find_map(|held| match held {
+                Held::ScopeCard(card) => Some(card),
+                _ => None,
+            })
+            .ok_or("the agent keeps no scope card")?;
+        Ok(derive::derive_scope(&[card], &[], &[], &[], &[]).is_ok())
     }
 
     fn held(&self) -> u32 {

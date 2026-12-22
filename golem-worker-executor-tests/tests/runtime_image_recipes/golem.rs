@@ -28,9 +28,12 @@ inherit_test_dep!(Tracing);
 
 /// An oplog read and an oplog search that each gave a batch, an agent listing that gave a batch,
 /// a promise result, an open and a finished span, the invocation context, a retry policy scope,
-/// a quota token with a reservation and an RPC client come back as replay makes them. The
-/// readers are past their first batch, a span is finished and the token has a reservation, so a
-/// recipe that recreates a resource as new differs.
+/// a quota token with a reservation, a token split off it and a token merged into it, and an RPC
+/// client come back as replay makes them. The readers are past their first batch, a span is
+/// finished, and the split and the merge run after the live lease earned credit that replay does
+/// not see, so a recipe that recreates a resource as new, or a token with its live credit, differs.
+/// The span records carry the spans of the agent's invocation context, so a recipe that leaves
+/// them out differs too.
 #[test]
 #[timeout("4m")]
 async fn golem_api_resources_are_recreated_as_replay_reconstructs_them(
@@ -59,7 +62,7 @@ async fn golem_api_resources_are_recreated_as_replay_reconstructs_them(
         ("golem:api/span", 2),
         ("golem:api/invocation-context", 1),
         ("golem:api/retry-policy-scope", 1),
-        ("golem:quota/quota-token", 1),
+        ("golem:quota/quota-token", 2),
         ("golem:quota/reservation", 1),
         ("golem:agent/wasm-rpc", 1),
     ] {
@@ -69,10 +72,20 @@ async fn golem_api_resources_are_recreated_as_replay_reconstructs_them(
             "{count} {recipe} recorded"
         );
     }
+    let tokens = observed
+        .live_of("golem:quota/quota-token")
+        .iter()
+        .map(|token| token.rep)
+        .collect::<Vec<_>>();
+    let reservation = &observed.live_of("golem:quota/reservation")[0];
     assert_eq!(
-        observed.live_of("golem:quota/reservation")[0].depends,
-        vec![observed.live_of("golem:quota/quota-token")[0].rep],
-        "the reservation names its token"
+        reservation.depends.len(),
+        1,
+        "the reservation names one token"
+    );
+    assert!(
+        tokens.contains(&reservation.depends[0]),
+        "the reservation names a held token"
     );
     observed.assert_recreated_as_replayed();
     Ok(())

@@ -162,7 +162,7 @@ async fn permission_ignite() -> DockerIgniteRdb {
 /// names its account, application and environment.
 const TEST_ENVIRONMENT_OWNER: &str = "test@golem/test-app/test-env";
 
-fn scope_card_initial_permissions() -> Vec<PolymorphicPermissionPattern> {
+pub(crate) fn scope_card_initial_permissions() -> Vec<PolymorphicPermissionPattern> {
     vec![
         parse_polymorphic_permission("card(*) @ * : derive : *").unwrap(),
         parse_polymorphic_permission("card(*) @ * : inspect : *").unwrap(),
