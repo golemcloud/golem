@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::fmt::Debug;
 use std::ops::Bound;
 
@@ -573,6 +573,11 @@ pub struct SerializableTcpStreamFailure {
     pub message: String,
 }
 
+/// HTTP headers in their order: each name once, in the order of its first value, with its values
+/// in their order. This is the order in which a `HeaderMap` gives its entries, so a replay that
+/// appends them in this order gives the guest the headers in the order of the live run.
+pub type SerializableHttpHeaders = Vec<(String, Vec<Vec<u8>>)>;
+
 #[derive(
     Debug,
     Clone,
@@ -584,7 +589,7 @@ pub struct SerializableTcpStreamFailure {
 #[desert(evolution())]
 pub struct SerializableResponseHeaders {
     pub status: u16,
-    pub headers: HashMap<String, Vec<Vec<u8>>>,
+    pub headers: SerializableHttpHeaders,
 }
 
 #[derive(
@@ -723,7 +728,7 @@ pub struct SerializableP3HttpClientSend {
     pub scheme: Option<SerializableP3HttpScheme>,
     pub authority: Option<String>,
     pub path_with_query: Option<String>,
-    pub headers: HashMap<String, Vec<Vec<u8>>>,
+    pub headers: SerializableHttpHeaders,
     pub options: Option<SerializableP3HttpRequestOptions>,
     pub substitutions: Vec<SecretSubstitution>,
 }
@@ -883,7 +888,7 @@ pub enum SerializableP3HttpClientSendResult {
 )]
 #[desert(evolution())]
 pub enum SerializableP3HttpConsumeBodyResult {
-    Trailers(Option<HashMap<String, Vec<Vec<u8>>>>),
+    Trailers(Option<SerializableHttpHeaders>),
     HttpError(SerializableHttpErrorCode),
 }
 
@@ -962,7 +967,7 @@ pub enum SerializableP3HttpWriteOutcome {
 #[desert(evolution())]
 pub enum SerializableP3HttpRequestBodyFrame {
     Data { offset: u64, bytes: Vec<u8> },
-    Trailers(Option<HashMap<String, Vec<Vec<u8>>>>),
+    Trailers(Option<SerializableHttpHeaders>),
     End,
     Error(SerializableHttpErrorCode),
 }

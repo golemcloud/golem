@@ -140,7 +140,8 @@ pub(in crate::durable_host::p3::http) async fn resume_recorded_response<
     delivered_bytes: u64,
     delivered: &blake3::Hasher,
 ) -> ResumeOutcome {
-    let guest_range = has_guest_range_header(resend.request.headers.keys().map(String::as_str));
+    let guest_range =
+        has_guest_range_header(resend.request.headers.iter().map(|(name, _)| name.as_str()));
     let range_headers = if guest_range {
         Vec::new()
     } else {

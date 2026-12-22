@@ -608,11 +608,12 @@ mod tests {
     }
 
     fn head(headers: &[(&str, &str)], path_with_query: &str) -> SerializableP3HttpClientSend {
-        let mut map: HashMap<String, Vec<Vec<u8>>> = HashMap::new();
+        let mut map: Vec<(String, Vec<Vec<u8>>)> = Vec::new();
         for (name, value) in headers {
-            map.entry(name.to_string())
-                .or_default()
-                .push(value.as_bytes().to_vec());
+            match map.iter_mut().find(|(known, _)| known == name) {
+                Some((_, values)) => values.push(value.as_bytes().to_vec()),
+                None => map.push((name.to_string(), vec![value.as_bytes().to_vec()])),
+            }
         }
         SerializableP3HttpClientSend {
             method: SerializableHttpMethod::Post,
