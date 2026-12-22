@@ -849,6 +849,11 @@ async fn test_agent_secret_environment_restore(#[dimension(postgres_variant)] de
 }
 
 #[test]
+async fn test_agent_secret_expected_revision(#[dimension(postgres_variant)] deps: &Deps) {
+    crate::repo::common::test_agent_secret_expected_revision(deps).await;
+}
+
+#[test]
 async fn test_retry_policy_and_agent_secret_natural_key_lookups(
     #[dimension(postgres_variant)] deps: &Deps,
 ) {

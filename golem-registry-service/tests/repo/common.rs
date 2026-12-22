@@ -128,7 +128,7 @@ use golem_registry_service::repo::model::account_usage::{
     MonthlyUsageAttribution, UsageTracking, UsageType,
 };
 use golem_registry_service::repo::model::agent_secrets::{
-    AgentSecretCreationRecord, AgentSecretRevisionRecord,
+    AgentSecretCreationRecord, AgentSecretRepoError, AgentSecretRevisionRecord,
 };
 use golem_registry_service::repo::model::application::{
     ApplicationExtRevisionRecord, ApplicationRepoError, ApplicationRevisionRecord,
@@ -4584,6 +4584,83 @@ fn agent_secret_creation(
     )
 }
 
+/// A write names the revision that it follows. The repository refuses it when another write already
+/// moved the secret, and leaves the stored value unchanged.
+pub async fn test_agent_secret_expected_revision(deps: &Deps) {
+    use golem_registry_service::repo::model::agent_secrets::AgentSecretDestinations;
+
+    let context = create_test_agent_secret(deps).await;
+    let actor = AccountId(context.owner.revision.account_id);
+    let update = |id: Uuid, revision_id: i64, value: &str| AgentSecretRevisionRecord {
+        agent_secret_id: id,
+        revision_id,
+        secret_value: Some(Blob::new(SchemaValue::String(value.to_string()))),
+        destinations: AgentSecretDestinations::Copy,
+        audit: DeletableRevisionAuditFields::new(actor.0),
+    };
+    let delete = |id: Uuid, current: AgentSecretRevision| {
+        AgentSecretRevisionRecord::delete(AgentSecretId(id), current, actor).unwrap()
+    };
+    let initial = AgentSecretRevision::INITIAL;
+    let first = initial.next().unwrap();
+
+    let creation = agent_secret_creation(&context, AgentSecretOwner::Environment, "expected");
+    let id = creation.revision.agent_secret_id;
+    let _ = deps.agent_secret_repo.create(creation).await.unwrap();
+    let _ = deps
+        .agent_secret_repo
+        .update(update(id, 1, "first"))
+        .await
+        .unwrap();
+
+    for revision_id in [1, 3] {
+        assert!(
+            matches!(
+                deps.agent_secret_repo
+                    .update(update(id, revision_id, "refused"))
+                    .await,
+                Err(AgentSecretRepoError::ConcurrentModification)
+            ),
+            "update to revision {revision_id}"
+        );
+    }
+    assert!(matches!(
+        deps.agent_secret_repo.delete(delete(id, initial)).await,
+        Err(AgentSecretRepoError::ConcurrentModification)
+    ));
+    let stored = deps
+        .agent_secret_repo
+        .get_by_id(id)
+        .await
+        .unwrap()
+        .unwrap()
+        .agent_secret
+        .revision;
+    assert_eq!(stored.revision_id, 1);
+    assert_eq!(
+        stored.secret_value.map(Blob::into_value),
+        Some(SchemaValue::String("first".to_string()))
+    );
+
+    let _ = deps
+        .agent_secret_repo
+        .delete(delete(id, first))
+        .await
+        .unwrap();
+    assert!(matches!(
+        deps.agent_secret_repo
+            .update(update(id, 3, "refused"))
+            .await,
+        Err(AgentSecretRepoError::ConcurrentModification)
+    ));
+    assert!(matches!(
+        deps.agent_secret_repo
+            .delete(delete(id, first.next().unwrap()))
+            .await,
+        Err(AgentSecretRepoError::ConcurrentModification)
+    ));
+}
+
 pub async fn test_agent_secret_owner_constraints(deps: &Deps) {
     let context = create_test_agent_secret(deps).await;
     let id = context.id.0;
@@ -4599,7 +4676,7 @@ pub async fn test_agent_secret_owner_constraints(deps: &Deps) {
     for (fields, valid) in cases {
         let inserted_id = AgentId::from_parts(7, new_repo_uuid().as_u64_pair().1.into()).0;
         let sql = format!(
-            "INSERT INTO agent_secrets (agent_secret_id, environment_id, path, agent_secret_data, created_at, updated_at, deleted_at, modified_by, current_revision_id, owner_kind, agent_id, agent_fingerprint, agent_type, tool_name) SELECT $2, environment_id, $3, agent_secret_data, created_at, updated_at, deleted_at, modified_by, current_revision_id, {fields} FROM agent_secrets WHERE agent_secret_id = $1"
+            "INSERT INTO managed_values (managed_value_id, kind, environment_id, path, schema_data, created_at, updated_at, deleted_at, modified_by, current_revision_id, owner_kind, agent_id, agent_fingerprint, agent_type, tool_name) SELECT $2, kind, environment_id, $3, schema_data, created_at, updated_at, deleted_at, modified_by, current_revision_id, {fields} FROM managed_values WHERE managed_value_id = $1"
         );
         let result = match &deps.test_db {
             TestDb::Postgres(pool) => pool
@@ -4630,7 +4707,7 @@ pub async fn test_agent_secret_owner_constraints(deps: &Deps) {
         }
     }
     // The DB cannot verify the tag embedded in an issued ID; row decoding must do so.
-    let sql = "UPDATE agent_secrets SET owner_kind = 'agent', agent_id = $2, agent_fingerprint = $2, agent_type = 8 WHERE agent_secret_id = $1";
+    let sql = "UPDATE managed_values SET owner_kind = 'agent', agent_id = $2, agent_fingerprint = $2, agent_type = 8 WHERE managed_value_id = $1";
     match &deps.test_db {
         TestDb::Postgres(pool) => pool
             .with_rw("test", "mismatched_secret_owner")
@@ -4758,11 +4835,7 @@ pub async fn test_agent_secret_revision_destinations(deps: &Deps) {
         .unwrap();
     revision.revision_id += 1;
     revision.destinations = AgentSecretDestinations::Copy;
-    revision.agent_secret_revision_data = Blob::new(
-        golem_registry_service::repo::model::agent_secrets::AgentSecretRevisionData {
-            secret_value: Some(SchemaValue::String("changed".to_string())),
-        },
-    );
+    revision.secret_value = Some(Blob::new(SchemaValue::String("changed".to_string())));
     let _ = deps
         .agent_secret_repo
         .update(revision.clone())
@@ -4795,12 +4868,7 @@ pub async fn test_agent_secret_revision_destinations(deps: &Deps) {
                 == AgentSecretDestinations::Set(vec![destination.parse().unwrap()])
         );
         assert!(
-            found
-                .revision
-                .agent_secret_revision_data
-                .value()
-                .secret_value
-                == Some(SchemaValue::String(value.to_string()))
+            found.revision.secret_value == Some(Blob::new(SchemaValue::String(value.to_string())))
         );
     }
     let current = deps
@@ -4863,8 +4931,8 @@ pub async fn test_agent_secret_revision_destinations(deps: &Deps) {
         if mode == AgentSecretReadMode::Historical {
             let old = old.unwrap();
             assert_eq!(
-                old.revision.agent_secret_revision_data.value().secret_value,
-                Some(SchemaValue::String("original".to_string()))
+                old.revision.secret_value,
+                Some(Blob::new(SchemaValue::String("original".to_string())))
             );
             assert_eq!(
                 old.revision.destinations,
@@ -4874,10 +4942,10 @@ pub async fn test_agent_secret_revision_destinations(deps: &Deps) {
             assert!(old.is_none());
         }
     }
-    let sql = "SELECT destinations FROM agent_secret_revisions WHERE agent_secret_id = $1 AND revision_id = $2";
-    let (destinations,): (sqlx::types::Json<Vec<String>>,) = match &deps.test_db {
+    let sql = "SELECT COUNT(*) FROM secret_revision_values WHERE managed_value_id = $1 AND revision_id = $2";
+    let (payload_rows,): (i64,) = match &deps.test_db {
         TestDb::Postgres(pool) => pool
-            .with_ro("test", "deleted_secret_destinations")
+            .with_ro("test", "deleted_secret_payload")
             .fetch_one_as(
                 sqlx::query_as(sql)
                     .bind(id.0)
@@ -4886,7 +4954,7 @@ pub async fn test_agent_secret_revision_destinations(deps: &Deps) {
             .await
             .unwrap(),
         TestDb::Sqlite(pool) => pool
-            .with_ro("test", "deleted_secret_destinations")
+            .with_ro("test", "deleted_secret_payload")
             .fetch_one_as(
                 sqlx::query_as(sql)
                     .bind(id.0)
@@ -4895,7 +4963,7 @@ pub async fn test_agent_secret_revision_destinations(deps: &Deps) {
             .await
             .unwrap(),
     };
-    assert!(destinations.0.is_empty());
+    assert_eq!(payload_rows, 0);
 }
 
 pub async fn test_agent_secret_owner_lookups(deps: &Deps) {
@@ -5086,12 +5154,8 @@ pub async fn test_agent_secret_environment_restore(deps: &Deps) {
                 if restored || mode == AgentSecretReadMode::Historical {
                     let found = found.unwrap();
                     assert!(
-                        found
-                            .revision
-                            .agent_secret_revision_data
-                            .value()
-                            .secret_value
-                            == Some(SchemaValue::String("original".to_string()))
+                        found.revision.secret_value
+                            == Some(Blob::new(SchemaValue::String("original".to_string())))
                     );
                     assert_eq!(
                         found.revision.destinations,

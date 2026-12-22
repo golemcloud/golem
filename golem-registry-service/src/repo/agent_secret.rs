@@ -17,9 +17,11 @@ use super::model::agent_secrets::{
     AgentSecretExtRevisionRecord, AgentSecretRepoError, AgentSecretRevisionRecord,
 };
 use super::registry_change::{RequiresNotificationSignal, RequiresSignalExt};
-use crate::repo::model::BindFields;
+use crate::repo::managed_value::DbManagedValueRepo;
 pub use crate::repo::model::account::AccountRecord;
-use crate::repo::model::agent_secrets::AgentSecretRecord;
+use crate::repo::model::managed_values::{
+    ManagedValueCreationRecord, ManagedValueKind, ManagedValueRecord,
+};
 use crate::repo::registry_change::{DbRegistryChangeRepo, NewRegistryChangeEvent};
 use async_trait::async_trait;
 use conditional_trait_gen::trait_gen;
@@ -32,8 +34,8 @@ use golem_common::model::type_id::TypeId;
 use golem_common::model::{AgentFingerprint, AgentId};
 use golem_service_base::db::postgres::PostgresPool;
 use golem_service_base::db::sqlite::SqlitePool;
-use golem_service_base::db::{LabelledPoolApi, Pool, PoolApi};
-use golem_service_base::repo::{PoolLabelledTransaction, ResultExt};
+use golem_service_base::db::{Pool, PoolApi};
+use golem_service_base::repo::PoolLabelledTransaction;
 use indoc::indoc;
 use tracing::{Instrument, Span, info_span};
 use uuid::Uuid;
@@ -253,193 +255,123 @@ impl<DBP: Pool> DbAgentSecretRepo<DBP> {
 
 #[trait_gen(PostgresPool -> PostgresPool, SqlitePool)]
 impl DbAgentSecretRepo<PostgresPool> {
-    async fn insert_revision(
+    async fn insert_value(
         tx: &mut PoolLabelledTransaction<PostgresPool>,
         revision: AgentSecretRevisionRecord,
     ) -> Result<AgentSecretRevisionRecord, AgentSecretRepoError> {
-        if matches!(&revision.destinations, AgentSecretDestinations::Set(destinations) if !destinations.is_empty())
-        {
-            let (owner_kind,): (String,) = tx
-                .fetch_one_as(
-                    sqlx::query_as(
-                        "SELECT owner_kind FROM agent_secrets WHERE agent_secret_id = $1",
-                    )
-                    .bind(revision.agent_secret_id),
-                )
-                .await?;
-            if owner_kind != "environment" {
-                return Err(AgentSecretRepoError::DestinationsRequireEnvironmentOwner);
-            }
-        }
-        let destinations = if revision.audit.deleted {
-            AgentSecretDestinations::Set(vec![])
-        } else {
-            revision.destinations
-        };
-        let query = match destinations {
+        let query = match revision.destinations {
             AgentSecretDestinations::Copy => sqlx::query_as(indoc! { r#"
-                INSERT INTO agent_secret_revisions
-                (agent_secret_id, revision_id, agent_secret_revision_data, created_at, created_by, deleted, destinations)
-                SELECT $1, $2, $3, $4, $5, $6, cur.destinations
-                FROM agent_secrets sec
-                JOIN agent_secret_revisions cur ON cur.agent_secret_id = sec.agent_secret_id
-                    AND cur.revision_id = sec.current_revision_id
-                WHERE sec.agent_secret_id = $1
-                RETURNING agent_secret_id, revision_id, agent_secret_revision_data, created_at, created_by, deleted, destinations
-            "# }).bind(revision.agent_secret_id)
-                .bind(revision.revision_id)
-                .bind(revision.agent_secret_revision_data)
-                .bind_deletable_revision_audit(revision.audit),
-            AgentSecretDestinations::Set(destinations) => {
-                let canonical = normalize_destinations(destinations)?;
-                sqlx::query_as(indoc! { r#"
-                    INSERT INTO agent_secret_revisions
-                    (agent_secret_id, revision_id, agent_secret_revision_data, created_at, created_by, deleted, destinations)
-                    VALUES ($1, $2, $3, $4, $5, $6, $7)
-                    RETURNING agent_secret_id, revision_id, agent_secret_revision_data, created_at, created_by, deleted, destinations
-                "# }).bind(revision.agent_secret_id)
-                    .bind(revision.revision_id)
-                    .bind(revision.agent_secret_revision_data)
-                    .bind_deletable_revision_audit(revision.audit)
-                    .bind(sqlx::types::Json(canonical))
-            }
+                INSERT INTO secret_revision_values (managed_value_id, revision_id, value_data, destinations)
+                SELECT $1, $2, $3, prev.destinations
+                FROM secret_revision_values prev
+                WHERE prev.managed_value_id = $1 AND prev.revision_id = $4
+                RETURNING destinations
+            "# })
+            .bind(revision.agent_secret_id)
+            .bind(revision.revision_id)
+            .bind(revision.secret_value.clone())
+            .bind(revision.revision_id - 1),
+            AgentSecretDestinations::Set(destinations) => sqlx::query_as(indoc! { r#"
+                INSERT INTO secret_revision_values (managed_value_id, revision_id, value_data, destinations)
+                VALUES ($1, $2, $3, $4)
+                RETURNING destinations
+            "# })
+            .bind(revision.agent_secret_id)
+            .bind(revision.revision_id)
+            .bind(revision.secret_value.clone())
+            .bind(sqlx::types::Json(normalize_destinations(destinations)?)),
         };
-        let revision: AgentSecretRevisionRecord = tx
-            .fetch_one_as(query)
-            .await
-            .to_error_on_unique_violation(AgentSecretRepoError::ConcurrentModification)?;
+        let destinations: AgentSecretDestinations = tx.fetch_one_as(query).await?;
 
-        Ok(revision)
+        Ok(AgentSecretRevisionRecord {
+            destinations,
+            ..revision
+        })
+    }
+
+    async fn record_change(
+        tx: &mut PoolLabelledTransaction<PostgresPool>,
+        value: &ManagedValueRecord,
+    ) -> Result<(), AgentSecretRepoError> {
+        if AgentSecretOwner::try_from(&value.owner)? == AgentSecretOwner::Environment {
+            let change_event = NewRegistryChangeEvent::agent_secret_changed(value.environment_id);
+            DbRegistryChangeRepo::<PostgresPool>::create_change_event_in_tx(tx, &change_event)
+                .await?;
+        }
+        Ok(())
     }
 
     pub async fn create_within_transaction(
         tx: &mut PoolLabelledTransaction<PostgresPool>,
         record: AgentSecretCreationRecord,
     ) -> Result<AgentSecretExtRevisionRecord, AgentSecretRepoError> {
-        let owner = AgentSecretOwner::try_from(&record.owner)?;
-        if owner != AgentSecretOwner::Environment
-            && matches!(&record.revision.destinations, AgentSecretDestinations::Set(destinations) if !destinations.is_empty())
-        {
-            return Err(AgentSecretRepoError::DestinationsRequireEnvironmentOwner);
-        }
-        let agent_secret_record: AgentSecretRecord = tx
-            .fetch_one_as(
-                sqlx::query_as(indoc! {r#"
-                    INSERT INTO agent_secrets (agent_secret_id, environment_id, path, agent_secret_data, created_at, updated_at, deleted_at, modified_by, current_revision_id, owner_kind, agent_id, agent_fingerprint, agent_type, tool_name)
-                    VALUES ($1, $2, $3, $4, $5, $5, NULL, $6, $7, $8, $9, $10, $11, $12)
-                    RETURNING agent_secret_id, environment_id, path, agent_secret_data, created_at, updated_at, deleted_at, modified_by, current_revision_id, owner_kind, agent_id, agent_fingerprint, agent_type, tool_name
-                "#})
-                    .bind(record.revision.agent_secret_id)
-                    .bind(record.environment_id)
-                    .bind(&record.path)
-                    .bind(&record.agent_secret_data)
-                    .bind(&record.revision.audit.created_at)
-                    .bind(record.revision.audit.created_by)
-                    .bind(record.revision.revision_id)
-                    .bind(record.owner.owner_kind)
-                    .bind(record.owner.agent_id)
-                    .bind(record.owner.agent_fingerprint)
-                    .bind(record.owner.agent_type)
-                    .bind(record.owner.tool_name)
-            )
-            .await
-            .to_error_on_unique_violation(AgentSecretRepoError::SecretViolatesUniqueness)?;
+        record.revision.destinations.check_owner(&record.owner)?;
 
-        let revision = Self::insert_revision(tx, record.revision).await?;
+        let value = DbManagedValueRepo::<PostgresPool>::create_within_transaction(
+            tx,
+            ManagedValueCreationRecord {
+                managed_value_id: record.revision.agent_secret_id,
+                kind: ManagedValueKind::Secret,
+                environment_id: record.environment_id,
+                path: record.path,
+                owner: record.owner,
+                schema_data: record.secret_type,
+                revision_id: record.revision.revision_id,
+                audit: record.revision.audit.clone(),
+            },
+        )
+        .await?;
+        let revision = Self::insert_value(tx, record.revision).await?;
+        Self::record_change(tx, &value).await?;
 
-        if owner == AgentSecretOwner::Environment {
-            let change_event = NewRegistryChangeEvent::agent_secret_changed(record.environment_id);
-            DbRegistryChangeRepo::<PostgresPool>::create_change_event_in_tx(tx, &change_event)
-                .await?;
-        }
-
-        Ok(AgentSecretExtRevisionRecord {
-            environment_id: agent_secret_record.environment_id,
-            path: agent_secret_record.path,
-            owner: agent_secret_record.owner,
-            agent_secret_data: agent_secret_record.agent_secret_data,
-            entity_created_at: agent_secret_record.audit.created_at,
-            revision,
-        })
+        Ok(AgentSecretExtRevisionRecord::new(value, revision))
     }
 
     pub async fn update_within_transaction(
-        tx: &mut <<PostgresPool as Pool>::LabelledApi as LabelledPoolApi>::LabelledTransaction,
+        tx: &mut PoolLabelledTransaction<PostgresPool>,
         revision: AgentSecretRevisionRecord,
     ) -> Result<AgentSecretExtRevisionRecord, AgentSecretRepoError> {
-        let revision = Self::insert_revision(tx, revision).await?;
+        let value = DbManagedValueRepo::<PostgresPool>::advance_within_transaction(
+            tx,
+            ManagedValueKind::Secret,
+            revision.agent_secret_id,
+            revision.revision_id,
+            revision.audit.clone().ensure_new(),
+        )
+        .await?;
+        revision.destinations.check_owner(&value.owner)?;
+        let revision = Self::insert_value(tx, revision).await?;
+        Self::record_change(tx, &value).await?;
 
-        let agent_secret_record: AgentSecretRecord = tx
-            .fetch_optional_as(
-                sqlx::query_as(indoc! {r#"
-                    UPDATE agent_secrets
-                    SET updated_at = $1, modified_by = $2, current_revision_id = $3
-                    WHERE agent_secret_id = $4
-                    RETURNING agent_secret_id, environment_id, path, agent_secret_data, created_at, updated_at, deleted_at, modified_by, current_revision_id, owner_kind, agent_id, agent_fingerprint, agent_type, tool_name
-                "#})
-                    .bind(&revision.audit.created_at)
-                    .bind(revision.audit.created_by)
-                    .bind(revision.revision_id)
-                    .bind(revision.agent_secret_id)
-            ).await?
-            .ok_or(AgentSecretRepoError::ConcurrentModification)?;
-
-        if AgentSecretOwner::try_from(&agent_secret_record.owner)? == AgentSecretOwner::Environment
-        {
-            let change_event =
-                NewRegistryChangeEvent::agent_secret_changed(agent_secret_record.environment_id);
-            DbRegistryChangeRepo::<PostgresPool>::create_change_event_in_tx(tx, &change_event)
-                .await?;
-        }
-
-        Ok(AgentSecretExtRevisionRecord {
-            environment_id: agent_secret_record.environment_id,
-            path: agent_secret_record.path,
-            owner: agent_secret_record.owner,
-            agent_secret_data: agent_secret_record.agent_secret_data,
-            entity_created_at: agent_secret_record.audit.created_at,
-            revision,
-        })
+        Ok(AgentSecretExtRevisionRecord::new(value, revision))
     }
 
     pub async fn delete_within_transaction(
-        tx: &mut <<PostgresPool as Pool>::LabelledApi as LabelledPoolApi>::LabelledTransaction,
+        tx: &mut PoolLabelledTransaction<PostgresPool>,
         revision: AgentSecretRevisionRecord,
     ) -> Result<AgentSecretExtRevisionRecord, AgentSecretRepoError> {
-        let revision = Self::insert_revision(tx, revision.clone()).await?;
+        let audit = revision.audit.ensure_deletion();
+        let value = DbManagedValueRepo::<PostgresPool>::advance_within_transaction(
+            tx,
+            ManagedValueKind::Secret,
+            revision.agent_secret_id,
+            revision.revision_id,
+            audit.clone(),
+        )
+        .await?;
+        revision.destinations.check_owner(&value.owner)?;
+        Self::record_change(tx, &value).await?;
 
-        let agent_secret_record: AgentSecretRecord = tx
-            .fetch_optional_as(
-                sqlx::query_as(indoc! {r#"
-                    UPDATE agent_secrets
-                    SET updated_at = $1, deleted_at = $1, modified_by = $2, current_revision_id = $3
-                    WHERE agent_secret_id = $4
-                    RETURNING agent_secret_id, environment_id, path, agent_secret_data, created_at, updated_at, deleted_at, modified_by, current_revision_id, owner_kind, agent_id, agent_fingerprint, agent_type, tool_name
-                "#})
-                .bind(&revision.audit.created_at)
-                .bind(revision.audit.created_by)
-                .bind(revision.revision_id)
-                .bind(revision.agent_secret_id),
-            )
-            .await?
-            .ok_or(AgentSecretRepoError::ConcurrentModification)?;
-
-        if AgentSecretOwner::try_from(&agent_secret_record.owner)? == AgentSecretOwner::Environment
-        {
-            let change_event =
-                NewRegistryChangeEvent::agent_secret_changed(agent_secret_record.environment_id);
-            DbRegistryChangeRepo::<PostgresPool>::create_change_event_in_tx(tx, &change_event)
-                .await?;
-        }
-
-        Ok(AgentSecretExtRevisionRecord {
-            environment_id: agent_secret_record.environment_id,
-            path: agent_secret_record.path,
-            owner: agent_secret_record.owner,
-            agent_secret_data: agent_secret_record.agent_secret_data,
-            entity_created_at: agent_secret_record.audit.created_at,
-            revision,
-        })
+        // A deletion revision has no payload row.
+        Ok(AgentSecretExtRevisionRecord::new(
+            value,
+            AgentSecretRevisionRecord {
+                secret_value: None,
+                destinations: AgentSecretDestinations::Set(vec![]),
+                audit,
+                ..revision
+            },
+        ))
     }
 }
 
@@ -493,22 +425,23 @@ impl AgentSecretRepo for DbAgentSecretRepo<PostgresPool> {
         let result: Option<AgentSecretAuthExtRevisionRecord> = self.with_ro("get_by_id")
             .fetch_optional_as(
                 sqlx::query_as(indoc! {r#"
-                    SELECT sec.environment_id, sec.path, sec.agent_secret_data, sec.created_at AS entity_created_at, secr.agent_secret_id, secr.revision_id, secr.agent_secret_revision_data, secr.created_at, secr.created_by, secr.deleted, secr.destinations,
+                    SELECT sec.environment_id, sec.path, sec.schema_data AS secret_type, sec.created_at AS entity_created_at, secr.managed_value_id AS agent_secret_id, secr.revision_id, val.value_data AS secret_value, secr.created_at, secr.created_by, secr.deleted, val.destinations,
                         sec.owner_kind, sec.agent_id, sec.agent_fingerprint, sec.agent_type, sec.tool_name,
                         er.name AS environment_name,
                         ap.name AS application_name,
                         ap.application_id,
                         a.email AS owner_account_email,
                         a.account_id AS owner_account_id
-                    FROM agent_secrets sec
+                    FROM managed_values sec
                     JOIN environments e ON e.environment_id = sec.environment_id
                     JOIN environment_revisions er
                         ON er.environment_id = e.environment_id
                         AND er.revision_id = e.current_revision_id
                     JOIN applications ap ON ap.application_id = e.application_id
                     JOIN accounts a ON a.account_id = ap.account_id
-                    JOIN agent_secret_revisions secr ON secr.agent_secret_id = sec.agent_secret_id AND secr.revision_id = sec.current_revision_id
-                    WHERE sec.agent_secret_id = $1
+                    JOIN managed_value_revisions secr ON secr.managed_value_id = sec.managed_value_id AND secr.revision_id = sec.current_revision_id
+                    JOIN secret_revision_values val ON val.managed_value_id = secr.managed_value_id AND val.revision_id = secr.revision_id
+                    WHERE sec.managed_value_id = $1
                         AND sec.deleted_at IS NULL
                         AND e.deleted_at IS NULL
                         AND ap.deleted_at IS NULL
@@ -528,10 +461,11 @@ impl AgentSecretRepo for DbAgentSecretRepo<PostgresPool> {
         let results: Vec<AgentSecretExtRevisionRecord> = self.with_ro("get_for_environment")
             .fetch_all_as(
                 sqlx::query_as(indoc! {r#"
-                    SELECT sec.environment_id, sec.path, sec.agent_secret_data, sec.created_at AS entity_created_at, secr.agent_secret_id, secr.revision_id, secr.agent_secret_revision_data, secr.created_at, secr.created_by, secr.deleted, secr.destinations,
+                    SELECT sec.environment_id, sec.path, sec.schema_data AS secret_type, sec.created_at AS entity_created_at, secr.managed_value_id AS agent_secret_id, secr.revision_id, val.value_data AS secret_value, secr.created_at, secr.created_by, secr.deleted, val.destinations,
                         sec.owner_kind, sec.agent_id, sec.agent_fingerprint, sec.agent_type, sec.tool_name
-                    FROM agent_secrets sec
-                    JOIN agent_secret_revisions secr ON secr.agent_secret_id = sec.agent_secret_id AND secr.revision_id = sec.current_revision_id
+                    FROM managed_values sec
+                    JOIN managed_value_revisions secr ON secr.managed_value_id = sec.managed_value_id AND secr.revision_id = sec.current_revision_id
+                    JOIN secret_revision_values val ON val.managed_value_id = secr.managed_value_id AND val.revision_id = secr.revision_id
                     WHERE sec.environment_id = $1 AND sec.deleted_at IS NULL AND sec.owner_kind = 'environment'
                 "#})
                     .bind(environment_id),
@@ -547,10 +481,11 @@ impl AgentSecretRepo for DbAgentSecretRepo<PostgresPool> {
         path: Vec<String>,
     ) -> Result<Option<AgentSecretExtRevisionRecord>, AgentSecretRepoError> {
         Ok(self.with_ro("get_for_environment_and_path").fetch_optional_as(sqlx::query_as(indoc! {r#"
-            SELECT sec.environment_id, sec.path, sec.agent_secret_data, sec.created_at AS entity_created_at, secr.agent_secret_id, secr.revision_id, secr.agent_secret_revision_data, secr.created_at, secr.created_by, secr.deleted, secr.destinations,
+            SELECT sec.environment_id, sec.path, sec.schema_data AS secret_type, sec.created_at AS entity_created_at, secr.managed_value_id AS agent_secret_id, secr.revision_id, val.value_data AS secret_value, secr.created_at, secr.created_by, secr.deleted, val.destinations,
                 sec.owner_kind, sec.agent_id, sec.agent_fingerprint, sec.agent_type, sec.tool_name
-            FROM agent_secrets sec
-            JOIN agent_secret_revisions secr ON secr.agent_secret_id = sec.agent_secret_id AND secr.revision_id = sec.current_revision_id
+            FROM managed_values sec
+            JOIN managed_value_revisions secr ON secr.managed_value_id = sec.managed_value_id AND secr.revision_id = sec.current_revision_id
+            JOIN secret_revision_values val ON val.managed_value_id = secr.managed_value_id AND val.revision_id = secr.revision_id
             WHERE sec.environment_id = $1 AND sec.path = $2 AND sec.deleted_at IS NULL AND sec.owner_kind = 'environment'
         "#}).bind(environment_id).bind(sqlx::types::Json(path))).await?)
     }
@@ -562,10 +497,11 @@ impl AgentSecretRepo for DbAgentSecretRepo<PostgresPool> {
         fingerprint: AgentFingerprint,
     ) -> Result<Vec<AgentSecretExtRevisionRecord>, AgentSecretRepoError> {
         Ok(self.with_ro("get_for_agent_owner").fetch_all_as(sqlx::query_as(indoc! {r#"
-            SELECT sec.environment_id, sec.path, sec.agent_secret_data, sec.created_at AS entity_created_at, secr.agent_secret_id, secr.revision_id, secr.agent_secret_revision_data, secr.created_at, secr.created_by, secr.deleted, secr.destinations,
+            SELECT sec.environment_id, sec.path, sec.schema_data AS secret_type, sec.created_at AS entity_created_at, secr.managed_value_id AS agent_secret_id, secr.revision_id, val.value_data AS secret_value, secr.created_at, secr.created_by, secr.deleted, val.destinations,
                 sec.owner_kind, sec.agent_id, sec.agent_fingerprint, sec.agent_type, sec.tool_name
-            FROM agent_secrets sec
-            JOIN agent_secret_revisions secr ON secr.agent_secret_id = sec.agent_secret_id AND secr.revision_id = sec.current_revision_id
+            FROM managed_values sec
+            JOIN managed_value_revisions secr ON secr.managed_value_id = sec.managed_value_id AND secr.revision_id = sec.current_revision_id
+            JOIN secret_revision_values val ON val.managed_value_id = secr.managed_value_id AND val.revision_id = secr.revision_id
             JOIN environments e ON e.environment_id = sec.environment_id
             JOIN applications ap ON ap.application_id = e.application_id
             JOIN accounts a ON a.account_id = ap.account_id
@@ -581,10 +517,11 @@ impl AgentSecretRepo for DbAgentSecretRepo<PostgresPool> {
         type_id: TypeId,
     ) -> Result<Vec<AgentSecretExtRevisionRecord>, AgentSecretRepoError> {
         Ok(self.with_ro("get_for_agent_type").fetch_all_as(sqlx::query_as(indoc! {r#"
-            SELECT sec.environment_id, sec.path, sec.agent_secret_data, sec.created_at AS entity_created_at, secr.agent_secret_id, secr.revision_id, secr.agent_secret_revision_data, secr.created_at, secr.created_by, secr.deleted, secr.destinations,
+            SELECT sec.environment_id, sec.path, sec.schema_data AS secret_type, sec.created_at AS entity_created_at, secr.managed_value_id AS agent_secret_id, secr.revision_id, val.value_data AS secret_value, secr.created_at, secr.created_by, secr.deleted, val.destinations,
                 sec.owner_kind, sec.agent_id, sec.agent_fingerprint, sec.agent_type, sec.tool_name
-            FROM agent_secrets sec
-            JOIN agent_secret_revisions secr ON secr.agent_secret_id = sec.agent_secret_id AND secr.revision_id = sec.current_revision_id
+            FROM managed_values sec
+            JOIN managed_value_revisions secr ON secr.managed_value_id = sec.managed_value_id AND secr.revision_id = sec.current_revision_id
+            JOIN secret_revision_values val ON val.managed_value_id = secr.managed_value_id AND val.revision_id = secr.revision_id
             JOIN environments e ON e.environment_id = sec.environment_id
             JOIN applications ap ON ap.application_id = e.application_id
             JOIN accounts a ON a.account_id = ap.account_id
@@ -614,14 +551,15 @@ impl AgentSecretRepo for DbAgentSecretRepo<PostgresPool> {
             self.with_ro("get_revision")
                 .fetch_optional_as(
                     sqlx::query_as(indoc! {r#"
-                        SELECT sec.environment_id, sec.path, sec.agent_secret_data, sec.created_at AS entity_created_at, secr.agent_secret_id, secr.revision_id, secr.agent_secret_revision_data, secr.created_at, secr.created_by, secr.deleted, secr.destinations,
+                        SELECT sec.environment_id, sec.path, sec.schema_data AS secret_type, sec.created_at AS entity_created_at, secr.managed_value_id AS agent_secret_id, secr.revision_id, val.value_data AS secret_value, secr.created_at, secr.created_by, secr.deleted, val.destinations,
                             sec.owner_kind, sec.agent_id, sec.agent_fingerprint, sec.agent_type, sec.tool_name
-                        FROM agent_secrets sec
+                        FROM managed_values sec
                         JOIN environments e ON e.environment_id = sec.environment_id
                         JOIN applications ap ON ap.application_id = e.application_id
                         JOIN accounts a ON a.account_id = ap.account_id
-                        JOIN agent_secret_revisions secr ON secr.agent_secret_id = sec.agent_secret_id AND secr.revision_id = COALESCE($4, sec.current_revision_id)
-                        WHERE sec.environment_id = $1 AND sec.agent_secret_id = $2 AND sec.path = $3 AND secr.deleted = FALSE
+                        JOIN managed_value_revisions secr ON secr.managed_value_id = sec.managed_value_id AND secr.revision_id = COALESCE($4, sec.current_revision_id)
+                        JOIN secret_revision_values val ON val.managed_value_id = secr.managed_value_id AND val.revision_id = secr.revision_id
+                        WHERE sec.environment_id = $1 AND sec.managed_value_id = $2 AND sec.path = $3 AND secr.deleted = FALSE
                     "#})
                         .bind(environment_id)
                         .bind(agent_secret_id.0)
@@ -633,14 +571,15 @@ impl AgentSecretRepo for DbAgentSecretRepo<PostgresPool> {
             self.with_ro("get_revision")
                 .fetch_optional_as(
                     sqlx::query_as(indoc! {r#"
-                        SELECT sec.environment_id, sec.path, sec.agent_secret_data, sec.created_at AS entity_created_at, secr.agent_secret_id, secr.revision_id, secr.agent_secret_revision_data, secr.created_at, secr.created_by, secr.deleted, secr.destinations,
+                        SELECT sec.environment_id, sec.path, sec.schema_data AS secret_type, sec.created_at AS entity_created_at, secr.managed_value_id AS agent_secret_id, secr.revision_id, val.value_data AS secret_value, secr.created_at, secr.created_by, secr.deleted, val.destinations,
                             sec.owner_kind, sec.agent_id, sec.agent_fingerprint, sec.agent_type, sec.tool_name
-                        FROM agent_secrets sec
+                        FROM managed_values sec
                         JOIN environments e ON e.environment_id = sec.environment_id
                         JOIN applications ap ON ap.application_id = e.application_id
                         JOIN accounts a ON a.account_id = ap.account_id
-                        JOIN agent_secret_revisions secr ON secr.agent_secret_id = sec.agent_secret_id AND secr.revision_id = COALESCE($4, sec.current_revision_id)
-                        WHERE sec.environment_id = $1 AND sec.agent_secret_id = $2 AND sec.path = $3 AND secr.deleted = FALSE
+                        JOIN managed_value_revisions secr ON secr.managed_value_id = sec.managed_value_id AND secr.revision_id = COALESCE($4, sec.current_revision_id)
+                        JOIN secret_revision_values val ON val.managed_value_id = secr.managed_value_id AND val.revision_id = secr.revision_id
+                        WHERE sec.environment_id = $1 AND sec.managed_value_id = $2 AND sec.path = $3 AND secr.deleted = FALSE
                             AND sec.deleted_at IS NULL
                             AND e.deleted_at IS NULL
                             AND ap.deleted_at IS NULL
