@@ -90,7 +90,9 @@ If replay fails, inspect the first difference reported by the update. The old re
 
 ## Optional exercise — interrupt a report
 
-The local project above denies all outbound HTTP. For this exercise, let the household contact only the rate provider. In `golem.yaml`, change only the `Household` entry. Remove its network veto and replace its whole entry under `agents` with the following. Leave the dashboard’s policy in place.
+How much was October’s spending in euros? The household has the dollar amounts. All it needs from the outside is an exchange rate. You can run this exercise as soon as you have imported the statements and tested the blocked upload. The budget is optional.
+
+The local project denies all outbound HTTP. For this exercise, let the household contact only the local rate provider. In `golem.yaml`, change only the `Household` entry. Remove its network veto and replace its whole entry under `agents` with the following. Leave the dashboard’s policy in place.
 
 ```yaml copy
   Household:
@@ -123,7 +125,9 @@ echo 1.24 > rate.txt
 golem actor simulate-crash -L -Y 'Household("demo")'
 ```
 
-The report returns **1.08**. Look for one `GET /rate` in the test server log. The completed request was recorded. A request still in flight can repeat, so use [idempotency keys](/v1.6/concepts/durable-execution#execution-guarantees) for external writes. This single-server exercise tests replay locally. Failover to another machine requires a cluster.
+The report returns **€1148.15**. Golem reuses the recorded rate of $1.08 per euro, so the actor divides October’s $1,240 by 1.08. A fresh lookup at $1.24 per euro would have given you €1,000. The dollar amounts in the tracker stay the same.
+
+Look for one `GET /rate` in the test server log. The completed request was recorded. A request still in flight can repeat, so use [idempotency keys](/v1.6/concepts/durable-execution#execution-guarantees) for external writes. This single-server exercise tests replay locally. Failover to another machine requires a cluster.
 
 ## Leave and return
 

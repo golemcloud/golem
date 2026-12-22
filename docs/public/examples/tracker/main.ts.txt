@@ -40,11 +40,15 @@ export const household = Household.implement({
       }
     },
     async report() {
+      const october = this.rows.get('October');
+      if (!october) return 'Import October first';
+      const dollars = october.reduce((sum, amount) => sum + amount, 0);
       try {
         const rate = await (await fetch('http://127.0.0.1:8182/rate')).text();
         console.log('Rate recorded', rate);
         await new Promise(resolve => setTimeout(resolve, 30000));
-        return rate;
+        const euros = dollars / Number(rate);
+        return '€' + euros.toFixed(2);
       } catch (error) {
         return String(error);
       }

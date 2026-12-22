@@ -35,7 +35,7 @@ export const lifecycle = [
     status: "Suspended",
     state: "3 invoices",
     compute: "0 CPU · 0 RAM",
-    copy: "Golem unloads the actor. Its history stays in storage without a running server for this account.",
+    copy: "Golem unloads this account’s actor automatically. Its invoices stay in storage.",
   },
   {
     label: "Return",
@@ -43,7 +43,7 @@ export const lifecycle = [
     status: "Active",
     state: "4 invoices",
     compute: "Processing",
-    copy: "The next invoice wakes the same actor. It adds the new invoice to the three it already remembers.",
+    copy: "The next invoice wakes the same actor. It adds the fourth invoice without anyone having to restart a server.",
   },
 ];
 

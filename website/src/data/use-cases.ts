@@ -17,16 +17,16 @@ export const cases = [
   {
     id: "disposable",
     label: "Disposable apps",
-    title: "A check-in desk for a single afternoon.",
+    title: "One ticket. Two arrivals.",
     story:
-      "You vibe-code an app for Saturday’s workshop. You have an hour to get it online and no time to audit every line. The app needs a guest list, and your company directory is off limits.",
+      "Two guests share a family ticket for Saturday’s workshop. One arrives at nine, the other after lunch. You ask AI for a check-in app that admits both, even if the desk restarts between scans.",
     design:
-      "Give it a list of ticket codes for this event. Keep directory credentials out of the app and deny outbound network access. A single actor remembers which tickets were scanned, even if the server restarts. After the event, take the route offline and delete the data when you’re done.",
-    caption: "Saturday workshop · Check-in",
+      "Give the app just the workshop’s ticket codes and deny outbound network access. An actor remembers the admission count for each ticket across server restarts. After the event, take the route offline and delete the data when you’re done.",
+    caption: "Family ticket · Saturday",
     events: [
-      ["Scan ticket 104", "Checked in"],
-      ["Access directory", "Blocked"],
-      ["Rescan after restart", "Already used"],
+      ["First guest", "1 of 2"],
+      ["Next guest after restart", "2 of 2"],
+      ["Third scan", "Denied"],
     ],
     action: "Set limits on generated code",
     href: learn + "/concepts/permissions",
