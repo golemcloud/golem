@@ -27,8 +27,9 @@ pub fn decode_canonical_input(@tool-core.ToolDef, Int32, @types.TypedSchemaValue
 
 pub fn decode_invocation_input(@types.TypedSchemaValue, Int32, String) -> Array[@schema_model.SchemaValue] raise @types.ToolError
 
-pub fn[E : @tool-core.ToolErrorSchema] decode_named_function_error(String, @schema_model.TypedSchemaValue) -> Result[E, String]?
 pub fn[T, E] decode_invocation_output(@types.InvocationOutput, (@common.InvocationResult) -> Result[T, ToolError[E]]) -> Result[T, ToolError[E]]
+
+pub fn[E : @tool-core.ToolErrorSchema] decode_named_function_error(String, @schema_model.TypedSchemaValue) -> Result[E, String]?
 
 pub fn[E : @tool-core.ToolErrorSchema] decode_named_tool_error(String, @schema_model.TypedSchemaValue) -> Result[E, String]?
 
@@ -70,8 +71,9 @@ pub fn forward_canonical_input(Array[@tool-core.CanonicalInputValue], @tool-core
 
 pub fn function_name(@common.Tool) -> Result[String, @tool-core.ToolBuildError]
 
-pub fn get_registered_function(String) -> Result[@common.Tool, @types.ToolError]
 pub fn[T, E] get_invocation(@rpc.InvocationId, (String, @types.TypedSchemaValue) -> Result[E, String]?, (@common.InvocationResult) -> Result[T, ToolError[E]]) -> @rpc.Invocation[Result[T, ToolError[E]]]
+
+pub fn get_registered_function(String) -> Result[@common.Tool, @types.ToolError]
 
 pub fn get_registered_tool(String) -> Result[@common.Tool, @types.ToolError]
 
