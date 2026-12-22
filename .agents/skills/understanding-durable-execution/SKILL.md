@@ -4268,6 +4268,16 @@ reconstruction of its type and adds no behaviour of its own:
 - A scope-card handle is recorded once the cleanup after its invocation's drain has retired it
   (the export's return only cuts off the lent authority). A live custom durable invocation, a
   custom invocation context and a scope-card handle that is not retired yet decline.
+- Key-value and blob storage values come back without a live authorization permit, as replay
+  rebuilds them; a key-value cache future is recorded only after the guest took its result. An
+  RDBMS connection comes back from its pool key without a pool, a closed transaction from its
+  pool key, ID and begin index (an open one declines), and a result stream as the lost stream
+  that replay makes, whose reads report `resource-lost`.
+- A Postgres lazy value shares its children's table entries with the handles that its `get`
+  gave the guest. `Recipe::record_among` gets the representations that the image's handles
+  hold: a held child is a dependency of its parent, an unheld child is inside the parent's
+  record, and an unheld child of two parents declines, because a restore cannot give both one
+  entry.
 
 A payload holds no representation. A record names the resources it refers to (the socket of a
 stream, the stream of a pollable) only in `depends`, by their capture-time representations, and

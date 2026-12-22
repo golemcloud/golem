@@ -464,7 +464,7 @@ pub(crate) struct CacheFillState {
 }
 
 pub struct IncomingValueEntry {
-    body: Arc<RwLock<Vec<u8>>>,
+    pub(super) body: Arc<RwLock<Vec<u8>>>,
 }
 
 impl IncomingValueEntry {
