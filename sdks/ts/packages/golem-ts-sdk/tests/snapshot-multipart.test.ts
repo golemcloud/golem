@@ -257,6 +257,39 @@ describe('explicit multipart snapshots', () => {
     },
   );
 
+  it('rejects multipart omission when the validator reuses its output object', async () => {
+    const sdk = await import('../src');
+    const result = { label: '' };
+    const schema: StandardSchemaV1<{ tag?: undefined }, { label: string }> = {
+      '~standard': {
+        version: 1,
+        vendor: 'reused-output',
+        validate(value) {
+          result.label = Object.hasOwn(value as object, 'tag') ? 'present' : 'absent';
+          return { value: result };
+        },
+      },
+    };
+    sdk
+      .defineAgent({
+        name: 'ReusedOutputParts',
+        id: {},
+        methods: {},
+        snapshotting: { multipart: { state: schema } },
+      })
+      .implement({
+        init: () => ({}),
+        methods: {},
+        snapshot: {
+          save: () => ({ state: { tag: undefined }, parts: new Map() }),
+          load: () => ({}),
+        },
+      });
+    selectSelfAgent('ReusedOutputParts');
+    await sdk.golemAgent200Guest.initialize('ReusedOutputParts', input);
+    await expect(sdk.saveSnapshot.save()).rejects.toContain('the restored state differs');
+  });
+
   it('persists schema input, restores transformed output into independent live state, and installs no principal', async () => {
     let initCalls = 0;
     let loads = 0;
