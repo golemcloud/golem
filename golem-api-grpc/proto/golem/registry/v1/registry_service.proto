@@ -755,8 +755,6 @@ message RegistryReloadRequired {
 
 // One registry change. Each event carries exactly one payload variant.
 message RegistryInvalidationEvent {
-  reserved 2;
-  reserved "cursor_expired";
   uint64 event_id = 1;
   oneof payload {
     DeploymentChangedEvent deployment_changed = 3;
