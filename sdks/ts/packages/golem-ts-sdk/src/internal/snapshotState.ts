@@ -48,13 +48,21 @@ export function encodeSnapshotState(
   return encoded;
 }
 
-/** Copy encoder-checked input without omitting keys before a validator can mutate it. */
-export function copySnapshotState(value: unknown): unknown {
-  if (Array.isArray(value)) return value.map(copySnapshotState);
+/** Copy acyclic encoder-checked input, keeping aliases and undefined keys for validation. */
+export function copySnapshotState(
+  value: unknown,
+  copies = new WeakMap<object, unknown>(),
+): unknown {
   if (value === null || typeof value !== 'object') return value;
-  return Object.fromEntries(
-    Object.entries(value).map(([key, item]) => [key, copySnapshotState(item)]),
-  );
+  const existing = copies.get(value);
+  if (existing !== undefined) return existing;
+  const copy = Array.isArray(value)
+    ? value.map((item) => copySnapshotState(item, copies))
+    : Object.fromEntries(
+        Object.entries(value).map(([key, item]) => [key, copySnapshotState(item, copies)]),
+      );
+  copies.set(value, copy);
+  return copy;
 }
 
 export function decodeSnapshotState(value: unknown): unknown {

@@ -354,6 +354,7 @@ describe('snapshot — typed state', () => {
   it('omits optional undefined object fields when saving and restoring typed state', async () => {
     const state = z.object({
       items: z.array(z.object({ text: z.string(), tag: z.string().optional(), count: z.number() })),
+      labels: z.record(z.string(), z.string().optional()),
     });
     const name = 'OptionalUndefinedSnapshot';
     let seen: unknown;
@@ -368,23 +369,27 @@ describe('snapshot — typed state', () => {
           { text: 'untagged', tag: undefined, count: -0 },
           { text: 'tagged', tag: 'x', count: 3 },
         ],
+        labels: { constructor: undefined, text: 'keep me' },
       }),
       methods: {
         check() {
-          seen = this.items;
+          seen = { items: this.items, labels: this.labels };
         },
       },
     });
     const snapshot = simpleSnapshot(await (await initiate(name)).saveSnapshot());
-    const expected = [
-      { text: 'untagged', count: 0 },
-      { text: 'tagged', tag: 'x', count: 3 },
-    ];
-    expect(jsonOf(snapshot.data)).toStrictEqual({ items: expected });
+    const expected = {
+      items: [
+        { text: 'untagged', count: 0 },
+        { text: 'tagged', tag: 'x', count: 3 },
+      ],
+      labels: { text: 'keep me' },
+    };
+    expect(jsonOf(snapshot.data)).toStrictEqual(expected);
     const restored = await restore(name, snapshot.data);
     await restored.invoke('check', schemaValueToWit(v.record([])), { tag: 'anonymous' });
     expect(seen).toStrictEqual(expected);
-    expect(state.safeParse({ items: seen }).success).toBe(true);
+    expect(state.safeParse(seen).success).toBe(true);
   });
 
   it.each([
