@@ -67,7 +67,7 @@ export function copySnapshotState(
         !Object.prototype.propertyIsEnumerable.call(value, key) ||
         (Array.isArray(value) && (!arrayIndex.test(key) || Number(key) >= value.length))
       ) {
-        throw `Snapshot ${path}.${String(key)} cannot be copied without losing input properties; use plain enumerable object properties and array elements.`;
+        throw `Snapshot ${path}.${String(key)} cannot be copied without losing properties; use plain enumerable object properties and array elements.`;
       }
     }
   }
@@ -82,6 +82,9 @@ export function copySnapshotState(
         ]),
       );
   copies.set(value, copy);
+  if (Object.isFrozen(value)) Object.freeze(copy);
+  else if (Object.isSealed(value)) Object.seal(copy);
+  else if (!Object.isExtensible(value)) Object.preventExtensions(copy);
   return copy;
 }
 
