@@ -29,6 +29,7 @@
 /// ported subset of the Rust `SchemaError` (it intentionally omits
 /// `QuantityMinGreaterThanMax`, `QuantityComparisonOverflow`, and
 /// `InvalidTextRegex` — see the file header for the rationale).
+#derive(Debug, Eq)
 pub suberror SchemaError {
   DuplicateTypeId(String)
   DanglingRef(String)
@@ -53,7 +54,7 @@ pub suberror SchemaError {
   UnionAmbiguousDiscriminators(
     tag_a~ : String,
     tag_b~ : String,
-    reason~ : String
+    reason~ : String,
   )
   InvalidRegex(tag~ : String, regex~ : String, message~ : String)
   TextLengthRangeInverted
@@ -62,7 +63,7 @@ pub suberror SchemaError {
   /// JSON wire (option-of-option, option-of-union-with-nullable-branch,
   /// option-of-ref-resolving-to-nullable). `inner` is a short description.
   NullableNesting(inner~ : String)
-} derive(Debug, Eq)
+}
 
 // ============================================================
 // Driver
@@ -680,7 +681,7 @@ fn classify_discriminator_pair(
 ///|
 fn discriminator_classification_kind(
   value : DiscriminatorPairClassification,
-) -> Int {
+) -> Int32 {
   match value {
     Reject(_) => 0
     Disjoint => 1
@@ -692,7 +693,7 @@ fn discriminator_classification_kind(
 test "discriminator_pair_classification_matches_portable_matrix" {
   let fe = (name, literal) => @types.FieldEquals({ field_name: name, literal, })
   let cases : Array[
-    (String, @types.DiscriminatorRule, @types.DiscriminatorRule, Int),
+    (String, @types.DiscriminatorRule, @types.DiscriminatorRule, Int32),
   ] = [
     ("prefix_prefix_nested_reject", @types.Prefix("a"), @types.Prefix("ab"), 0),
     ("prefix_prefix_disjoint", @types.Prefix("a"), @types.Prefix("b"), 1),

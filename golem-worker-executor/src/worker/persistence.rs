@@ -93,6 +93,25 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             .await
             .map_err(|refusal| self.refused_by(refusal).into())
     }
+    /// [`Self::get_repaired_status`] for a caller that deletion or a lost shard can race. A stopped
+    /// actor gives the deletion's refusal or the lost shard's retirement error instead of a panic.
+    /// A failed rebuild gives its refusal as [`Self::get_repaired_status`] does.
+    pub(crate) async fn try_get_repaired_status(
+        &self,
+    ) -> Result<Arc<AgentStatusRecord>, WorkerExecutorError> {
+        match self.state_actor.observe_repaired_status().await {
+            Ok(Some(status)) => Ok(status),
+            Ok(None) if self.retired_for_lost_shard() => Err(self.retirement_error()),
+            Ok(None) if self.deletion_owns_retirement().await => Err(
+                WorkerExecutorError::invalid_request("Worker is being deleted"),
+            ),
+            Ok(None) => Err(WorkerExecutorError::runtime("Worker status actor stopped")),
+            Err(error) => {
+                self.retire_if_shard_lost(&error);
+                Err(error)
+            }
+        }
+    }
     /// Whether the published status is detached from the oplog: a rebuild runs, or one failed.
     pub(crate) fn last_known_status_detached(&self) -> bool {
         self.last_known_status_detached.load(Ordering::Acquire)
@@ -259,6 +278,15 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     /// Every other storage failure keeps the fail-stop behaviour of
     /// [`Self::add_to_oplog_or_retire`].
     pub async fn add_and_commit_oplog(&self, entry: OplogEntry) -> Result<OplogIndex, OplogError> {
+        // Failure publication and manual-update admission share one order. Appending outside
+        // the status job would let admission observe healthy status ahead of an accepted failure.
+        if matches!(entry, OplogEntry::Error { .. } | OplogEntry::Exited { .. }) {
+            return self
+                .state_actor
+                .append_failure(entry)
+                .await
+                .map_err(|error| self.retire_if_fenced(error));
+        }
         let index = self.add_to_oplog(entry).await?;
         self.commit_oplog_and_update_state(CommitLevel::Always)
             .await?;

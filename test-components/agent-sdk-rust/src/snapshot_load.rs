@@ -7,6 +7,101 @@ use std::sync::atomic::{AtomicU32, Ordering};
 static CONSTRUCTOR_CALLS: AtomicU32 = AtomicU32::new(0);
 static LOAD_CALLS: AtomicU32 = AtomicU32::new(0);
 
+#[agent_definition(snapshotting = "enabled")]
+trait SnapshotSaveFailure {
+    fn new() -> Self;
+    fn increment(&mut self) -> u32;
+}
+
+struct SnapshotSaveFailureImpl {
+    count: u32,
+}
+
+#[agent_implementation]
+impl SnapshotSaveFailure for SnapshotSaveFailureImpl {
+    fn new() -> Self {
+        Self { count: 0 }
+    }
+
+    fn increment(&mut self) -> u32 {
+        self.count += 1;
+        self.count
+    }
+
+    async fn save_snapshot(&self) -> Result<Vec<u8>, String> {
+        for line in 0..256 {
+            eprintln!("snapshot save stderr line {line}");
+        }
+        eprintln!("snapshot save stderr detail");
+        panic!("snapshot save exploded");
+    }
+
+    async fn load_snapshot(
+        _bytes: Vec<u8>,
+        _context: SnapshotRestoreContext,
+    ) -> Result<Self, String> {
+        Err("the failing save writes no snapshot".to_string())
+    }
+}
+
+/// An agent whose save hook writes `stderr_lines` lines of stderr and panics once its value
+/// reaches 2, and whose load hook attempts a write for any value from 1. The restart after the
+/// failed save therefore rejects the snapshot of value 1 before it replays the second increment.
+#[agent_definition(snapshotting = "enabled")]
+trait FailedSaveRecoveryProbe {
+    fn new(stderr_lines: u32) -> Self;
+    fn increment(&mut self) -> u64;
+}
+
+struct FailedSaveRecoveryProbeImpl {
+    value: u64,
+    stderr_lines: u32,
+}
+
+#[agent_implementation]
+impl FailedSaveRecoveryProbe for FailedSaveRecoveryProbeImpl {
+    fn new(stderr_lines: u32) -> Self {
+        Self {
+            value: 0,
+            stderr_lines,
+        }
+    }
+
+    fn increment(&mut self) -> u64 {
+        self.value += 1;
+        self.value
+    }
+
+    async fn save_snapshot(&self) -> Result<Vec<u8>, String> {
+        if self.value >= 2 {
+            for line in 0..self.stderr_lines {
+                eprintln!("failed save stderr {line}");
+            }
+            panic!("failed save detail");
+        }
+        let mut bytes = self.value.to_be_bytes().to_vec();
+        bytes.extend(self.stderr_lines.to_be_bytes());
+        Ok(bytes)
+    }
+
+    async fn load_snapshot(
+        bytes: Vec<u8>,
+        _context: SnapshotRestoreContext,
+    ) -> Result<Self, String> {
+        let bytes: [u8; 12] = bytes
+            .try_into()
+            .map_err(|bytes: Vec<u8>| format!("invalid snapshot size: {}", bytes.len()))?;
+        let value = u64::from_be_bytes(bytes[..8].try_into().unwrap());
+        if value >= 1 {
+            let _ = create_promise();
+        }
+        Ok(Self {
+            value,
+            stderr_lines: u32::from_be_bytes(bytes[8..].try_into().unwrap()),
+        })
+    }
+}
+
 #[derive(ConfigSchema)]
 pub struct SnapshotLoadProbeConfig {
     pub marker: String,

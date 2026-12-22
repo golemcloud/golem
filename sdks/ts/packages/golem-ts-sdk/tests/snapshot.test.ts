@@ -179,6 +179,13 @@ defineAgent({
     },
     load(bytes, ctx) {
       separationRestoreCount += 1;
+      expect(ctx.actorId).toBe(ctx.agentId);
+      expect(Object.getOwnPropertyDescriptor(ctx, 'actorId')?.enumerable).toBe(false);
+      expect(Object.keys(ctx)).toEqual(['id', 'agentId', 'principal', 'phantomId', 'config']);
+      expect({ ...ctx }).not.toHaveProperty('actorId');
+      expect(
+        JSON.parse(JSON.stringify(ctx, (key, value) => (key === 'config' ? undefined : value))),
+      ).not.toHaveProperty('actorId');
       restoredPrincipal = ctx.principal;
       restoredId = ctx.id;
       restoredAgentId = ctx.agentId;
@@ -342,6 +349,161 @@ describe('snapshot — typed state', () => {
     const snap = simpleSnapshot(await agent.saveSnapshot());
     expect(snap.mimeType).toBe('application/json');
     expect(jsonOf(snap.data)).toEqual({ count: 7 });
+  });
+
+  it('omits optional undefined object fields when saving and restoring typed state', async () => {
+    const state = z.object({
+      items: z.array(z.object({ text: z.string(), tag: z.string().optional(), count: z.number() })),
+      labels: z.record(z.string(), z.string().optional()),
+    });
+    const name = 'OptionalUndefinedSnapshot';
+    let seen: unknown;
+    defineAgent({
+      name,
+      id: { name: z.string() },
+      snapshotting: { state },
+      methods: { check: method({ input: {}, returns: z.void() }) },
+    }).implement({
+      init: () => ({
+        items: [
+          { text: 'untagged', tag: undefined, count: -0 },
+          { text: 'tagged', tag: 'x', count: 3 },
+        ],
+        labels: { constructor: undefined, text: 'keep me' },
+      }),
+      methods: {
+        check() {
+          seen = { items: this.items, labels: this.labels };
+        },
+      },
+    });
+    const snapshot = simpleSnapshot(await (await initiate(name)).saveSnapshot());
+    const expected = {
+      items: [
+        { text: 'untagged', count: 0 },
+        { text: 'tagged', tag: 'x', count: 3 },
+      ],
+      labels: { text: 'keep me' },
+    };
+    expect(jsonOf(snapshot.data)).toStrictEqual(expected);
+    const restored = await restore(name, snapshot.data);
+    await restored.invoke('check', schemaValueToWit(v.record([])), { tag: 'anonymous' });
+    expect(seen).toStrictEqual(expected);
+    expect(state.safeParse(seen).success).toBe(true);
+  });
+
+  it.each([
+    ['undefined', z.undefined()],
+    ['union', z.union([z.string(), z.undefined()])],
+  ])('rejects typed snapshots that omit a required %s key', async (label, tag) => {
+    const name = `RequiredUndefinedSnapshot${label}`;
+    defineAgent({
+      name,
+      id: { name: z.string() },
+      snapshotting: { state: z.object({ items: z.array(z.object({ tag })) }) },
+      methods: {},
+    }).implement({
+      init: () => ({ items: [{ tag: undefined }] }),
+      methods: {},
+    });
+    await expect((await initiate(name)).saveSnapshot()).rejects.toContain(
+      'snapshot state does not match its declared schema',
+    );
+  });
+
+  it('rejects an omission that selects a schema branch which discards defined state', async () => {
+    const name = 'UndefinedSnapshotUnionBranch';
+    defineAgent({
+      name,
+      id: { name: z.string() },
+      snapshotting: {
+        state: z.object({
+          item: z.union([z.object({ tag: z.undefined(), text: z.string() }), z.object({})]),
+        }),
+      },
+      methods: {},
+    }).implement({
+      init: () => ({ item: { tag: undefined, text: 'keep me' } }),
+      methods: {},
+    });
+    await expect((await initiate(name)).saveSnapshot()).rejects.toContain(
+      'snapshot state does not match its declared schema',
+    );
+  });
+
+  it('rejects typed omission when the validator reuses its output object', async () => {
+    const output = { tag: undefined, text: '' };
+    const state = z
+      .object({ tag: z.undefined().optional(), text: z.string() })
+      .transform((input) => {
+        output.text = Object.hasOwn(input, 'tag') ? input.text : 'fallback';
+        return output;
+      });
+    const name = 'ReusedTypedOutput';
+    defineAgent({
+      name,
+      id: { name: z.string() },
+      snapshotting: { state },
+      methods: {},
+    }).implement({
+      init: () => ({ tag: undefined, text: 'keep me' }),
+      methods: {},
+    });
+    await expect((await initiate(name)).saveSnapshot()).rejects.toContain(
+      'the restored state differs',
+    );
+  });
+
+  it.each(['absent', 'defined'])(
+    'validates once per typed save when the optional field is %s',
+    async (tag) => {
+      let validations = 0;
+      const name = `UnchangedSnapshotProjection${tag}`;
+      defineAgent({
+        name,
+        id: { name: z.string() },
+        snapshotting: {
+          state: z.object({
+            items: z
+              .array(z.object({ text: z.string(), tag: z.string().optional() }))
+              .superRefine(() => {
+                validations++;
+              }),
+          }),
+        },
+        methods: {},
+      }).implement({
+        init: () => ({
+          items: [tag === 'absent' ? { text: 'keep me' } : { text: 'keep me', tag }],
+        }),
+        methods: {},
+      });
+      const agent = await initiate(name);
+      validations = 0;
+      const snapshot = simpleSnapshot(await agent.saveSnapshot());
+      expect(jsonOf(snapshot.data)).toStrictEqual({
+        items: [tag === 'absent' ? { text: 'keep me' } : { text: 'keep me', tag }],
+      });
+      expect(validations).toBe(1);
+    },
+  );
+
+  it('lets a custom loader rebuild a required key omitted from typed snapshot JSON', async () => {
+    const name = 'CustomRequiredUndefinedSnapshot';
+    defineAgent({
+      name,
+      id: { name: z.string() },
+      snapshotting: { state: z.object({ tag: z.undefined() }) },
+      methods: {},
+    }).implement({
+      init: () => ({ tag: undefined }),
+      methods: {},
+      snapshot: { load: () => ({ tag: undefined }) },
+    });
+    const snapshot = simpleSnapshot(await (await initiate(name)).saveSnapshot());
+    expect(jsonOf(snapshot.data)).toStrictEqual({});
+    const restored = await restore(name, snapshot.data);
+    expect(jsonOf(simpleSnapshot(await restored.saveSnapshot()).data)).toStrictEqual({});
   });
 
   it('rejects ordinary state fields missing from the declared snapshot schema', async () => {

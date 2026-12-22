@@ -1,13 +1,13 @@
 ---
 name: golem-add-http-endpoint-rust
-description: "Exposing a Rust Golem agent over HTTP. Use when the user asks to add HTTP endpoints, mount an agent to a URL path, or expose agent methods as a REST API."
+description: "Exposing a Rust Golem actor (agent) over HTTP. Use when the user asks to add HTTP endpoints, mount an actor to a URL path, or expose actor methods as a REST API."
 ---
 
-# Adding HTTP Endpoints to a Rust Golem Agent
+# Adding HTTP Endpoints to a Rust Golem Actor
 
 ## Overview
 
-Golem agents can be exposed over HTTP using code-first route definitions. This involves:
+Golem actors can be exposed over HTTP using code-first route definitions. This involves:
 1. Adding a `mount` parameter to `#[agent_definition]`
 2. Annotating trait methods with `#[endpoint(...)]`
 3. Adding an `httpApi` deployment section to `golem.yaml` (load the `golem-configure-api-domain` skill)
@@ -17,7 +17,7 @@ Golem agents can be exposed over HTTP using code-first route definitions. This i
 | Skill | When to Load |
 |---|---|
 | `golem-http-params-rust` | Path/query/header variable mapping, body mapping, supported types, response mapping |
-| `golem-make-http-request-rust` | Making outgoing HTTP requests from agent code, especially when calling other Golem agent endpoints (required for correct JSON body formatting) |
+| `golem-make-http-request-rust` | Making outgoing HTTP requests from actor code, especially when calling other Golem actor endpoints (required for correct JSON body formatting) |
 | `golem-add-http-auth-rust` | Enabling authentication |
 | `golem-add-cors-rust` | Configuring CORS allowed origins |
 | `golem-configure-api-domain` | Setting up `httpApi` in `golem.yaml`, security schemes, domain deployments, and `subdomain` versus `domain` choices |
@@ -103,15 +103,15 @@ fn events(&mut self, input: AgentStream<u8>) -> AgentStream<u8>;
 - The live-reader limit is 1 through 16 and applies to long-poll and SSE. The append limit must be positive and cannot be set when external writes are disabled. A route-local limit rejection is `429` with `Retry-After: 1`.
 - Limits are maintained per route and worker-service node, not as a cluster-wide quota.
 
-## Phantom Agents
+## Phantom Actors
 
-Set `phantom_agent = true` to create a new agent instance for each HTTP request, enabling fully parallel processing:
+Set `phantom_agent = true` to create a new actor instance for each HTTP request, enabling fully parallel processing:
 
 ```rust
 #[agent_definition(mount = "/gateway/{name}", phantom_agent = true)]
 pub trait GatewayAgent {
     fn new(name: String) -> Self;
-    // Each HTTP request gets its own agent instance
+    // Each HTTP request gets its own actor instance
 }
 ```
 

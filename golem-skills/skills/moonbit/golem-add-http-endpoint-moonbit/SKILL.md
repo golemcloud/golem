@@ -1,14 +1,14 @@
 ---
 name: golem-add-http-endpoint-moonbit
-description: "Exposing a MoonBit Golem agent over HTTP with mount paths and endpoint annotations. Use when the user asks to add HTTP endpoints, REST APIs, or web interfaces to an agent."
+description: "Exposing a MoonBit Golem actor (agent) over HTTP with mount paths and endpoint annotations. Use when the user asks to add HTTP endpoints, REST APIs, or web interfaces to an actor."
 ---
 
-# Adding HTTP Endpoints to a MoonBit Golem Agent
+# Adding HTTP Endpoints to a MoonBit Golem Actor
 
 ## Overview
 
-Golem agents can be exposed over HTTP using code-first route definitions. This involves:
-1. Adding `#derive.mount("/path/{param}")` to the agent struct
+Golem actors can be exposed over HTTP using code-first route definitions. This involves:
+1. Adding `#derive.mount("/path/{param}")` to the actor struct
 2. Annotating methods with `#derive.endpoint(get="/path")` (or `post`, `put`, `delete`)
 3. Adding an `httpApi` deployment section to `golem.yaml` (load the `golem-configure-api-domain` skill)
 
@@ -16,13 +16,13 @@ Golem agents can be exposed over HTTP using code-first route definitions. This i
 
 | Skill | When to Load |
 |---|---|
-| `golem-add-agent-moonbit` | Creating a new agent from scratch before adding HTTP endpoints |
+| `golem-add-agent-moonbit` | Creating a new actor from scratch before adding HTTP endpoints |
 | `golem-http-params-moonbit` | Path/query/header variable mapping, body mapping, supported types, response mapping |
 | `golem-configure-api-domain` | Setting up `httpApi` in `golem.yaml`, security schemes, domain deployments, and `subdomain` versus `domain` choices |
 
 ## Steps
 
-1. Add `#derive.mount("/path/{param}")` to the agent struct (below `#derive.agent`)
+1. Add `#derive.mount("/path/{param}")` to the actor struct (below `#derive.agent`)
 2. Add `#derive.endpoint(get="/...")` (or `post`, `put`, `delete`) to public methods
 3. Optionally add `#derive.mount_auth(false)` to disable authentication
 4. Optionally add `#derive.mount_cors("https://origin.com")` to configure CORS
@@ -31,7 +31,7 @@ Golem agents can be exposed over HTTP using code-first route definitions. This i
 
 ## Mount Path
 
-The `#derive.mount("/path")` annotation on the agent struct defines the base HTTP path. Path variables in `{braces}` map to constructor parameters:
+The `#derive.mount("/path")` annotation on the actor struct defines the base HTTP path. Path variables in `{braces}` map to constructor parameters:
 
 ```moonbit
 #derive.agent
@@ -186,18 +186,20 @@ All types used in endpoint parameters and return values must be annotated with `
 
 ```moonbit
 #derive.golem_schema
+#derive(ToJson, @json.FromJson)
 pub(all) struct Task {
   id : String
   title : String
   done : Bool
-} derive(ToJson, @json.FromJson)
+}
 
 #derive.golem_schema
+#derive(Eq, ToJson, @json.FromJson)
 pub(all) enum Priority {
   Low
   Medium
   High
-} derive(Eq, ToJson, @json.FromJson)
+}
 ```
 
 ## Return Type to HTTP Response Mapping
@@ -257,30 +259,32 @@ Load `golem-http-params-moonbit` for unstructured request bodies.
 ///|
 /// Priority level for tasks
 #derive.golem_schema
+#derive(Eq, ToJson, @json.FromJson)
 pub(all) enum Priority {
   Low
   Medium
   High
-} derive(Eq, ToJson, @json.FromJson)
+}
 
 ///|
 /// A task record
 #derive.golem_schema
+#derive(ToJson, @json.FromJson)
 pub(all) struct Task {
   id : String
   title : String
   priority : Priority
   mut done : Bool
-} derive(ToJson, @json.FromJson)
+}
 
 ///|
-/// A task management agent exposed over HTTP
+/// A task management actor exposed over HTTP
 #derive.agent
 #derive.mount("/task-agents/{name}")
 #derive.mount_auth(false)
 struct TaskAgent {
   name : String
-  mut tasks : Array[Task]
+  tasks : Array[Task]
 }
 
 ///|
@@ -342,7 +346,7 @@ httpApi:
 
 ## Key Constraints
 
-- `#derive.mount("/path")` is required on the agent struct before any `#derive.endpoint(...)` annotations can be used
+- `#derive.mount("/path")` is required on the actor struct before any `#derive.endpoint(...)` annotations can be used
 - All user-supplied identity parameters must be provided via mount path variables; host-injected Principal and Config parameters must not be bound
 - Path/query/header variable names must exactly match method parameter names
 - The endpoint path must start with `/`

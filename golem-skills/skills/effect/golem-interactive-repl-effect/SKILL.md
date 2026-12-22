@@ -1,11 +1,11 @@
 ---
 name: golem-interactive-repl-effect
-description: "Using the Golem TypeScript REPL with Effect-based agents for interactive testing and scripts. Use when asked to test Effect agents interactively, run a REPL, or execute test scripts against deployed agents."
+description: "Using the Golem TypeScript REPL with Effect-based actors (agents) for interactive testing and scripts. Use when asked to test Effect actors interactively, run a REPL, or execute test scripts against deployed actors."
 ---
 
 # Golem Interactive REPL (Effect)
 
-The `golem repl` command starts an interactive TypeScript REPL for testing and scripting agents.
+The `golem repl` command starts an interactive TypeScript REPL for testing and scripting actors.
 It supports both interactive and script execution modes.
 
 Effect components intentionally use the **TypeScript REPL and generated TypeScript Bridge SDK**.
@@ -24,8 +24,8 @@ golem repl
 For an Effect application, Golem automatically selects the TypeScript REPL. To select it
 explicitly, use `--language ts` or `--language typescript`, not `--language effect`.
 
-The REPL puts the generated agent client classes in the global scope. A client's class name is the
-agent's exact `defineAgent` `name`. For example, the default Effect project defines an agent named
+The REPL puts the generated actor client classes in the global scope. A client's class name is the
+actor's exact `defineAgent` `name`. For example, the default Effect project defines an actor named
 `CounterAgent`, so its client is `CounterAgent`:
 
 ```typescript
@@ -35,7 +35,7 @@ await c1.increment()
 const value = await c1.value()
 ```
 
-No imports are needed. `get(...)` gets or creates a durable agent, and generated client methods
+No imports are needed. `get(...)` gets or creates a durable actor, and generated client methods
 return promises, so await both client creation and method calls.
 
 ### TypeScript Names and Values

@@ -1878,7 +1878,12 @@ impl BuildCommand {
 
     pub fn targets(&self) -> Vec<String> {
         match self {
-            BuildCommand::External(cmd) => cmd.targets.clone(),
+            BuildCommand::External(cmd) => cmd
+                .targets
+                .iter()
+                .chain(cmd.moonbit_artifact.iter())
+                .cloned()
+                .collect(),
             BuildCommand::QuickJSCrate(cmd) => vec![cmd.generate_quickjs_crate.clone()],
             BuildCommand::QuickJSDTS(cmd) => vec![cmd.generate_quickjs_dts.clone()],
             BuildCommand::InjectToPrebuiltQuickJs(cmd) => vec![cmd.into.clone()],
@@ -1891,6 +1896,9 @@ impl BuildCommand {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ExternalCommand {
     pub command: String,
+    /// Stage the single Wasm artifact reported by `moon build --output-json` at this path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moonbit_artifact: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dir: Option<String>,
     #[serde(default, skip_serializing_if = "IndexMap::is_empty")]

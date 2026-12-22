@@ -313,9 +313,10 @@ fn generate_directory<T: TemplateGeneratorTargetFs>(
                     (true, "build.sbt") => vec![Transform::ScalaSdk, Transform::ApplicationName],
                     (true, "plugins.sbt") => vec![Transform::ScalaSdk],
                     (true, "build.properties") => vec![Transform::ScalaSdk],
-                    (true, "moon.mod.json") => {
+                    (true, "moon.mod") => {
                         vec![Transform::MoonBitSdk, Transform::ApplicationName]
                     }
+                    (true, "moon.work") => vec![Transform::MoonBitSdk],
                     (true, _) => vec![],
                     (false, "golem.yaml") => {
                         vec![
@@ -469,10 +470,7 @@ fn transform(
                     "GOLEM_MOONBIT_DEP_SDK_VERSION",
                     versions::sdk::MOONBIT.to_string(),
                 );
-                replacements.insert(
-                    "GOLEM_MOONBIT_DEP_TOOLS_BIN_DEPS",
-                    sdk_overrides.moonbit_sdk_tools_bin_deps(),
-                );
+                replacements.insert("GOLEM_MOONBIT_WORKSPACE", sdk_overrides.moonbit_workspace());
                 replacements.insert(
                     "GOLEM_MOONBIT_BUILD_TOOLS_CMD",
                     sdk_overrides.moonbit_sdk_tools_cmd(),

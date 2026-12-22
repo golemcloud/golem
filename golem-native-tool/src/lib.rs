@@ -14,6 +14,24 @@ pub use golem_schema::schema::{
 
 pub use golem_common::base_model::tool::TOOL_METADATA_WIT_VERSION as TOOL_METADATA_VERSION;
 
+pub use self::{
+    NativeToolCancellation as NativeFunctionCancellation,
+    NativeToolCancellationObserver as NativeFunctionCancellationObserver,
+    NativeToolDefinition as NativeFunctionDefinition, NativeToolFuture as NativeFunctionFuture,
+    NativeToolInvocation as NativeFunctionInvocation, NativeToolInvoker as NativeFunctionInvoker,
+    NativeToolOutput as NativeFunctionOutput, NativeToolOutputHandle as NativeFunctionOutputHandle,
+    NativeToolReadFuture as NativeFunctionReadFuture, NativeToolRpcError as NativeFunctionRpcError,
+    NativeToolRpcResult as NativeFunctionRpcResult, NativeToolStdin as NativeFunctionStdin,
+    NativeToolStdinHandle as NativeFunctionStdinHandle,
+    NativeToolStructuredResult as NativeFunctionStructuredResult,
+    TOOL_METADATA_VERSION as FUNCTION_METADATA_VERSION, Tool as Function,
+    ToolError as FunctionError, agentic as actor,
+};
+pub use golem_rust_macro::{
+    native_function_definition as function_definition,
+    native_function_implementation as function_implementation,
+};
+
 /// Complete identity shared by registry provisioning and executor installation.
 #[derive(Clone, Debug, PartialEq)]
 pub struct NativeToolDefinition {
@@ -25,6 +43,10 @@ pub struct NativeToolDefinition {
 }
 
 impl NativeToolDefinition {
+    pub fn function(&self) -> &Tool {
+        &self.tool
+    }
+
     pub fn new(
         id: impl Into<String>,
         implementation_version: impl Into<String>,
@@ -73,11 +95,13 @@ impl NativeToolDefinition {
 
 pub mod agentic {
     pub use golem_tool_metadata::native_tool_value_schema as tool_value_schema;
+    pub use golem_tool_metadata::native_tool_value_schema as function_value_schema;
     pub use golem_tool_metadata::*;
 }
 
 #[doc(hidden)]
 pub mod schema {
+    pub use self::tool as function;
     pub use golem_schema::schema::*;
 
     pub mod tool {
@@ -490,3 +514,46 @@ pub fn encode_result<T: IntoSchema + ?Sized>(
 
 #[cfg(test)]
 test_r::enable!();
+
+#[cfg(test)]
+mod terminology_tests {
+    use super::*;
+    use test_r::test;
+
+    #[derive(FunctionError)]
+    enum Failure {
+        #[function_error(kind = "usage-error", exit_code = 2)]
+        Invalid,
+    }
+
+    #[function_definition]
+    trait SynonymNative<Ctx: Send> {
+        fn echo(&self, context: &mut Ctx, value: String) -> String;
+    }
+
+    struct Implementation;
+
+    #[function_implementation]
+    impl SynonymNative<()> for Implementation {
+        fn echo(&self, _context: &mut (), value: String) -> String {
+            value
+        }
+    }
+
+    #[test]
+    fn native_function_aliases_preserve_metadata_and_types() {
+        let invoker = Implementation.native_function_invoker();
+        let definition: NativeFunctionDefinition =
+            invoker.definition("synonym-native", "1").unwrap();
+        let original: NativeToolDefinition = definition.clone();
+        assert_eq!(definition.function(), &original.tool);
+        assert_eq!(FUNCTION_METADATA_VERSION, TOOL_METADATA_VERSION);
+        assert_eq!(definition.metadata_digest, original.metadata_digest);
+        let _: schema::function::Function = original.tool;
+        let _: NativeFunctionCancellation = NativeToolCancellation::unavailable();
+        let _: Option<actor::FunctionLiteral> = None::<agentic::ToolLiteral>;
+        let cases = <Failure as actor::FunctionErrorSchema>::error_cases().unwrap();
+        assert_eq!(cases[0].name, "invalid");
+        let _ = Failure::Invalid;
+    }
+}

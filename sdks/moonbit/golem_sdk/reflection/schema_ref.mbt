@@ -5,16 +5,17 @@
 /// can omit. They apply only to the JSON surface (`pack_json` and
 /// `to_json_schema`); the graph, the root, and value validation stay the
 /// unchanged record.
+#derive(Debug, Eq)
 pub struct SchemaRef {
   graph : @model.SchemaGraph
   root : @model.SchemaType
   priv root_defaults : Map[String, @model.SchemaValue]
-} derive(Debug, Eq)
+}
 
 ///|
 fn SchemaRef::new(
   graph : @model.SchemaGraph,
-  root_defaults? : Map[String, @model.SchemaValue] = Map([]),
+  root_defaults~ : Map[String, @model.SchemaValue] = Map([]),
 ) -> SchemaRef {
   { root: graph.root, graph, root_defaults, }
 }
@@ -708,7 +709,7 @@ fn json_int64_string(value : Json) -> Int64 raise ReflectError {
   guard re"^(?:0|-[1-9][0-9]*|[1-9][0-9]*)$".execute(text) is Some(_) else {
     raise json_error("expected a canonical signed integer string")
   }
-  @string.parse_int64(text.view(), base=10) catch {
+  @string.parse_int64(text[:], radix=10) catch {
     _ => raise json_error("signed integer is outside the s64 range")
   }
 }
@@ -719,7 +720,7 @@ fn json_uint64_string(value : Json) -> UInt64 raise ReflectError {
   guard re"^(?:0|[1-9][0-9]*)$".execute(text) is Some(_) else {
     raise json_error("expected a canonical unsigned integer string")
   }
-  @string.parse_uint64(text.view(), base=10) catch {
+  @string.parse_uint64(text[:], radix=10) catch {
     _ => raise json_error("unsigned integer is outside the u64 range")
   }
 }
@@ -737,7 +738,7 @@ fn required_field(
 
 ///|
 fn binary_to_json(bytes : FixedArray[Byte]) -> String {
-  @base64.encode(Bytes::from_array(bytes).view(), padding=false)
+  @base64.encode(Bytes::from_array(bytes)[:], padding=false)
   .replace_all(old="+", new="-")
   .replace_all(old="/", new="_")
 }
@@ -761,7 +762,7 @@ fn binary_from_json(encoded : String) -> FixedArray[Byte] raise ReflectError {
 }
 
 ///|
-fn find_string_index(values : Array[String], expected : String) -> Int? {
+fn find_string_index(values : Array[String], expected : String) -> Int32? {
   for index in 0..<values.length() {
     if values[index] == expected {
       return Some(index)
@@ -774,7 +775,7 @@ fn find_string_index(values : Array[String], expected : String) -> Int? {
 fn find_variant_index(
   values : Array[@model.VariantCaseType],
   expected : String,
-) -> Int? {
+) -> Int32? {
   for index in 0..<values.length() {
     if values[index].name == expected {
       return Some(index)

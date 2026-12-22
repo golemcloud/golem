@@ -20,6 +20,7 @@ use super::{
 use crate::durable_host::DurabilityHost;
 use crate::durable_host::DurableWorkerCtx;
 use crate::durable_host::IdempotencyKeyPosition;
+use crate::durable_host::InternalRetryResult;
 use crate::durable_host::authorization::targets::agent_method_target;
 use crate::durable_host::concurrent::CallReplayOutcome;
 use crate::durable_host::concurrent::DurableCallSession;
@@ -27,6 +28,7 @@ use crate::durable_host::concurrent::NotCancellable;
 use crate::durable_host::concurrent::ResolvedCall;
 use crate::durable_host::concurrent::finish_span_in_memory;
 use crate::durable_host::durability::HostFailureKind;
+use crate::durable_host::golem::agent::ConstructorInputError;
 use crate::preview2::golem::agent::host::RpcError;
 use crate::services::oplog::OplogOps;
 use crate::services::rpc::Rpc;
@@ -44,6 +46,7 @@ use golem_common::model::OplogIndex;
 use golem_common::model::OwnedAgentId;
 use golem_common::model::account::AccountId;
 use golem_common::model::agent::AgentConfigEntryDto;
+use golem_common::model::agent::AgentTypeName;
 use golem_common::model::agent::InvocationFreshnessDisposition;
 use golem_common::model::agent::ParsedAgentId;
 use golem_common::model::card::AgentVerb;
@@ -59,9 +62,14 @@ use golem_common::model::oplog::AttributeMap;
 use golem_common::model::oplog::DurableFunctionType;
 use golem_common::model::oplog::HostPayloadPair;
 use golem_common::model::oplog::HostRequest;
+use golem_common::model::oplog::HostRequestGolemAgentGetAgentType;
 use golem_common::model::oplog::HostRequestGolemRpcActivate;
+use golem_common::model::oplog::HostResponseGolemAgentAgentType;
 use golem_common::model::oplog::HostResponseGolemRpcActivate;
+use golem_common::model::oplog::HostResponseGolemRpcAgentTypeImplementer;
+use golem_common::model::oplog::HostResponseGolemRpcAgentTypeResolution;
 use golem_common::model::oplog::HostResponseGolemRpcCreate;
+use golem_common::model::oplog::HostResponseGolemRpcInvalidConstructor;
 use golem_common::model::oplog::OplogEntry;
 use golem_common::model::oplog::SpanFinished;
 use golem_common::model::oplog::SpanKind;
@@ -69,9 +77,12 @@ use golem_common::model::oplog::SpanOutcome;
 use golem_common::model::oplog::SpanStarted;
 use golem_common::model::oplog::host_functions::GolemRpcWasmRpcActivate;
 use golem_common::model::oplog::host_functions::GolemRpcWasmRpcNew;
+use golem_common::model::oplog::host_functions::GolemRpcWasmRpcResolveAgentType;
+use golem_common::model::oplog::host_functions::HostFunctionName;
 use golem_common::model::oplog::payload::HostRequestGolemRpcCreate;
 use golem_common::model::oplog::types::SerializableRpcError;
 use golem_common::schema::agent::AgentTypeSchema;
+use golem_common::schema::agent::RegisteredAgentTypeSchema;
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_service_base::model::auth::AuthCtx;
 use std::collections::BTreeMap;
@@ -845,4 +856,183 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         };
         Ok(Ok(RpcTargetAdmission::Recorded))
     }
+}
+
+/// Durably selects the implementer of `agent_type_name` for an RPC client or agent id. The `End`
+/// records only the implementer, never the agent type schema. Live execution retains the discovered
+/// schema; replay loads it from the recorded component revision, without consulting discovery.
+///
+/// The full-schema format, which 1.6.4 and 1.6.5 executors write, records this resolution as the
+/// reflection call `golem::agent::get_agent_type`, with the full schema in its `End`. Replay claims
+/// such a `Start` too and returns its recorded schema, and the live completion of an incomplete one
+/// records the full schema again, so the history stays in the shape its `Start` names.
+pub(crate) async fn resolve_rpc_agent_type<Ctx: WorkerCtx>(
+    ctx: &mut DurableWorkerCtx<Ctx>,
+    agent_type_name: &AgentTypeName,
+) -> anyhow::Result<Option<RegisteredAgentTypeSchema>> {
+    resolve_and_validate_rpc_agent_type(ctx, agent_type_name, |_, _| Ok(()))
+        .await?
+        .map(|registered| registered.map(|(registered, ())| registered))
+        .map_err(|error| {
+            anyhow::anyhow!("Unexpected constructor rejection in type lookup: {error}")
+        })
+}
+
+/// Validation uses the authoritative discovery schema before completing a new resolution. Its
+/// rejection shares that End with the selection, so a crash cannot lose the rejection and force
+/// replay to load metadata before returning InvalidInput. The End records the redacted rejection,
+/// which holds no caller data. Existing compact and legacy Ends record no validation outcome, so
+/// they validate after the resolution and return the detailed rejection that the guest received
+/// when they were recorded.
+pub(crate) async fn resolve_and_validate_rpc_agent_type<Ctx: WorkerCtx, T>(
+    ctx: &mut DurableWorkerCtx<Ctx>,
+    agent_type_name: &AgentTypeName,
+    validate: impl FnOnce(
+        &mut DurableWorkerCtx<Ctx>,
+        &golem_common::schema::agent::AgentTypeSchema,
+    ) -> Result<T, ConstructorInputError>,
+) -> anyhow::Result<Result<Option<(RegisteredAgentTypeSchema, T)>, String>> {
+    let mut validate = Some(validate);
+    let mut live_registered = None;
+    let mut validated = None;
+    let mut handle = DurableCallSession::<GolemRpcWasmRpcResolveAgentType, NotCancellable>::start(
+        ctx,
+        HostRequestGolemAgentGetAgentType {
+            agent_type_name: agent_type_name.clone(),
+        },
+        DurableFunctionType::ReadRemote,
+    )
+    .await?;
+
+    let response = 'result: {
+        let mut legacy_start = false;
+        if !handle.is_live() {
+            match handle.replay(ctx).await? {
+                CallReplayOutcome::Replayed(replayed) => break 'result replayed,
+                CallReplayOutcome::Incomplete(live) => {
+                    handle = live;
+                    legacy_start = matches!(
+                        handle.claimed_function_name(),
+                        Some(HostFunctionName::GolemAgentGetAgentType)
+                    );
+                }
+            }
+        }
+
+        let owner_component_id = ctx.owner_component_metadata().id;
+        let owner_component_revision = ctx.owner_component_metadata().revision;
+        let result = loop {
+            let result = ctx
+                .agent_types_service()
+                .get(
+                    ctx.owned_agent_id.environment_id,
+                    owner_component_id,
+                    owner_component_revision,
+                    agent_type_name,
+                )
+                .await
+                .map_err(|err| err.to_string());
+            match handle
+                .try_trigger_retry_or_loop(ctx, &result, |_| HostFailureKind::Transient)
+                .await?
+            {
+                InternalRetryResult::Persist => break result,
+                InternalRetryResult::RetryInternally => continue,
+            }
+        };
+        let response = if legacy_start {
+            HostResponseGolemRpcAgentTypeResolution::Legacy(Box::new(
+                HostResponseGolemAgentAgentType { result },
+            ))
+        } else if let Ok(Some(registered)) = result {
+            let validation =
+                validate.take().expect("validation runs once")(ctx, &registered.agent_type)
+                    .map_err(|error| error.redacted());
+            let response = match &validation {
+                Ok(_) => HostResponseGolemRpcAgentTypeResolution::Implementer(
+                    HostResponseGolemRpcAgentTypeImplementer {
+                        result: Ok(Some(registered.implemented_by.clone())),
+                    },
+                ),
+                Err(error) => HostResponseGolemRpcAgentTypeResolution::InvalidConstructor(
+                    HostResponseGolemRpcInvalidConstructor {
+                        implemented_by: registered.implemented_by.clone(),
+                        error: error.clone(),
+                    },
+                ),
+            };
+            live_registered = Some(registered);
+            validated = Some(validation);
+            response
+        } else {
+            HostResponseGolemRpcAgentTypeResolution::Implementer(
+                HostResponseGolemRpcAgentTypeImplementer {
+                    result: result
+                        .map(|registered| registered.map(|registered| registered.implemented_by)),
+                },
+            )
+        };
+        handle.complete(ctx, response).await?
+    };
+
+    let registered = match response {
+        HostResponseGolemRpcAgentTypeResolution::Legacy(legacy) => {
+            let registered = legacy.result.map_err(|err| anyhow::anyhow!(err))?;
+            if let Some(registered) = &registered
+                && registered.agent_type.type_name != *agent_type_name
+            {
+                return Err(WorkerExecutorError::unexpected_oplog_entry(
+                    format!("End of the {agent_type_name} agent type resolution"),
+                    format!(
+                        "End with the {} agent type schema",
+                        registered.agent_type.type_name
+                    ),
+                )
+                .into());
+            }
+            registered
+        }
+        HostResponseGolemRpcAgentTypeResolution::InvalidConstructor(rejected) => {
+            return Ok(Err(rejected.error));
+        }
+        HostResponseGolemRpcAgentTypeResolution::Implementer(implementer) => {
+            match live_registered {
+                Some(registered) => Some(registered),
+                None => match implementer.result.map_err(|err| anyhow::anyhow!(err))? {
+                    Some(implemented_by) => {
+                        let component = ctx
+                            .component_service()
+                            .get_metadata(
+                                implemented_by.component_id,
+                                Some(implemented_by.component_revision),
+                            )
+                            .await?;
+                        let agent_type = component
+                            .metadata
+                            .find_agent_type_by_name(agent_type_name)
+                            .ok_or_else(|| {
+                                anyhow::anyhow!(
+                                    "Agent type {agent_type_name} is missing from component {} revision {}",
+                                    implemented_by.component_id,
+                                    implemented_by.component_revision
+                                )
+                            })?;
+                        Some(RegisteredAgentTypeSchema {
+                            agent_type,
+                            implemented_by,
+                        })
+                    }
+                    None => None,
+                },
+            }
+        }
+    };
+    let Some(registered) = registered else {
+        return Ok(Ok(None));
+    };
+    let validation = validated.unwrap_or_else(|| {
+        validate.take().expect("validation runs once")(ctx, &registered.agent_type)
+            .map_err(|error| error.to_string())
+    });
+    Ok(validation.map(|input| Some((registered, input))))
 }

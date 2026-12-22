@@ -1,7 +1,7 @@
 ///|
 pub fn decode_invocation_input(
   input : @types.TypedSchemaValue,
-  arity : Int,
+  arity : Int32,
   context : String,
 ) -> Array[@model.SchemaValue] raise @types.ToolError {
   decode_invocation_input_with_resource_drops(
@@ -15,7 +15,7 @@ pub fn decode_invocation_input(
 ///|
 fn decode_invocation_input_with_resource_drops(
   input : @types.TypedSchemaValue,
-  arity : Int,
+  arity : Int32,
   context : String,
   drops : @model.SchemaValueResourceDrops,
 ) -> Array[@model.SchemaValue] raise @types.ToolError {
@@ -49,7 +49,7 @@ fn decode_invocation_input_with_resource_drops(
 ///|
 fn validate_invocation_input_graph(
   graph : @model.SchemaGraph,
-  arity : Int,
+  arity : Int32,
   context : String,
 ) -> Unit raise @types.ToolError {
   if @model.validate_graph(graph).length() > 0 {
@@ -76,7 +76,7 @@ fn resolved_record_field_count(
   graph : @model.SchemaGraph,
   type_ : @model.SchemaType,
   visited : Map[String, Unit],
-) -> Int? {
+) -> Int32? {
   match type_.body {
     @model.SchemaTypeBody::Record(fields) => Some(fields.length())
     @model.SchemaTypeBody::Ref(id) =>
@@ -411,7 +411,7 @@ fn record_field_index(
   graph : @model.SchemaGraph,
   type_ : @model.SchemaType,
   field_name : String,
-) -> Int? {
+) -> Int32? {
   match resolve_type(graph, type_) {
     Some(type_) =>
       match type_.body {
@@ -443,7 +443,7 @@ fn resolve_type(
 ///|
 pub fn[T : @schema.FromSchema] decode_param(
   fields : Array[@model.SchemaValue],
-  index : Int,
+  index : Int32,
   context : String,
 ) -> T raise @types.ToolError {
   decode_param_with_resource_drops(
@@ -457,7 +457,7 @@ pub fn[T : @schema.FromSchema] decode_param(
 ///|
 fn[T : @schema.FromSchema] decode_param_with_resource_drops(
   fields : Array[@model.SchemaValue],
-  index : Int,
+  index : Int32,
   context : String,
   drops : @model.SchemaValueResourceDrops,
 ) -> T raise @types.ToolError {

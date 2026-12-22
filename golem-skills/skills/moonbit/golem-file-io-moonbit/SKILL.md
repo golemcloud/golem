@@ -1,9 +1,9 @@
 ---
 name: golem-file-io-moonbit
-description: "Reading and writing files from MoonBit Golem agent code. Use when the user asks to read files, write files, or access the filesystem from a MoonBit agent."
+description: "Reading and writing files from MoonBit Golem actor (agent) code. Use when the user asks to read files, write files, or access the filesystem from a MoonBit actor."
 ---
 
-# File I/O in MoonBit Golem Agents
+# File I/O in MoonBit Golem Actors
 
 Use `golemcloud/golem_sdk/filesystem` for Preview 3 filesystem access. Provision
 initial files through `golem.yaml`; load `golem-add-initial-files` for that setup.
@@ -67,7 +67,7 @@ does not guarantee one. `read_string` decodes UTF-8 with replacement for invalid
 sequences. Use `read_bytes` and a strict UTF-8 decoder to detect malformed text.
 Writes create or truncate a file. Provisioned read-only files cannot be written.
 
-## Complete Agent Example
+## Complete Actor Example
 
 ```moonbit
 #derive.agent
@@ -76,7 +76,7 @@ struct FileReader {
 }
 
 fn FileReader::new(name : String) -> FileReader {
-  { name }
+  { name, }
 }
 
 pub async fn FileReader::read_text(self : Self, path : String) -> Result[String, String] {
@@ -105,12 +105,10 @@ pub async fn FileReader::list_dir(self : Self, path : String) -> Result[Array[St
     Err(_) => Err("Directory listing failed")
   }
 }
-
-fn main {}
 ```
 
-The agent maps the raw WASI error enum to a schema-supported application error
-(`String`) instead of exposing `@fsTypes.ErrorCode` in its public agent interface.
+The actor maps the raw WASI error enum to a schema-supported application error
+(`String`) instead of exposing `@fsTypes.ErrorCode` in its public actor interface.
 
 ## Low-Level Streams and Resource Ownership
 
@@ -147,8 +145,8 @@ an entry stream and completion future, not the removed `DirectoryEntryStream`.
 
 ## Persistence
 
-- Filesystems are isolated per agent instance.
-- File changes persist across invocations of a durable agent.
+- Filesystems are isolated per actor instance.
+- File changes persist across invocations of a durable actor.
 - Read-only provisioned files remain read-only; writable files need the correct
   provisioning permissions.
 - Use SDK wrappers unless partial-read or streaming behavior is required. Their

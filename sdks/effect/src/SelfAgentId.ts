@@ -38,3 +38,5 @@ export const SelfAgentId: Effect.Effect<CoreTypes.AgentId, never, AgentHostClien
     return yield* Effect.sync(() => host.getSelfMetadata().agentId)
   },
 )
+/** Running actor identity effect. @since 1.6.0 @category host services */
+export { SelfAgentId as SelfActorId } from "./SelfAgentId.js"

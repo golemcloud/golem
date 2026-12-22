@@ -65,7 +65,7 @@ pub async fn MoonBitLifecycleGol40::finish_after_input(
   ignore(stdin.read(1))
   try stdout.finish() catch {
     @toolStreams.StreamWriteError::Closed(
-      @toolStreams.ByteStreamCloseCause::ConsumerCancelled
+      @toolStreams.ByteStreamCloseCause::ConsumerCancelled,
     ) => "consumer-cancelled"
     error => "unexpected:" + repr(error)
   } noraise {
@@ -323,9 +323,4 @@ pub async fn MoonBitLifecycleGol40Caller::dropped_observer(
     streamTerminal,
     resultTerminal: "observer-dropped",
   }
-}
-
-///|
-fn main {
-
 }

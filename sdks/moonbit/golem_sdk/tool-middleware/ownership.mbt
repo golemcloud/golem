@@ -1,12 +1,13 @@
 ///|
 /// Capability classes that can occur in a schema value carried across a tool
 /// middleware boundary.
+#derive(Eq, Debug)
 pub(all) enum ResourceKind {
   Secret
   QuotaToken
   PermissionCard
   SchemaValueStream
-} derive(Eq, Debug)
+}
 
 ///|
 /// One candidate resource observed while scanning a newly acquired wire
@@ -14,7 +15,7 @@ pub(all) enum ResourceKind {
 /// is guest-boundary plumbing, not an authoring API.
 pub struct ResourceCandidate {
   priv kind : ResourceKind
-  priv raw_index : Int
+  priv raw_index : Int32
   priv drop_raw : () -> Unit
 }
 
@@ -22,7 +23,7 @@ pub struct ResourceCandidate {
 #doc(hidden)
 pub fn resource_candidate(
   kind : ResourceKind,
-  raw_index : Int,
+  raw_index : Int32,
   drop_raw : () -> Unit,
 ) -> ResourceCandidate {
   { kind, raw_index, drop_raw, }
@@ -32,20 +33,22 @@ pub fn resource_candidate(
 /// Exact identity of one locally acquired owned-resource lifetime. A raw
 /// canonical-ABI table index can be reused, so the local generation is part of
 /// the identity even though the token's fields remain private.
+#derive(Eq, Debug)
 pub struct ResourceAcquisitionToken {
   priv kind : ResourceKind
-  priv raw_index : Int
-  priv generation : Int
-} derive(Eq, Debug)
+  priv raw_index : Int32
+  priv generation : Int32
+}
 
 ///|
+#derive(Eq)
 priv enum ResourceOwnershipState {
   ResourceAvailable
   ResourceTransferredLocal
   ResourceTransferredUnderlying
   ResourceTransferredFinal
   ResourceDropped
-} derive(Eq)
+}
 
 ///|
 priv struct ResourceAcquisition {
@@ -56,10 +59,10 @@ priv struct ResourceAcquisition {
 
 ///|
 priv struct InvocationOwnershipState {
-  mut active_calls : Int
+  mut active_calls : Int32
   mut revoked : Bool
   mut raw_dropped : Bool
-  mut next_generation : Int
+  mut next_generation : Int32
   drop_raw : () -> Unit
   acquisitions : Array[ResourceAcquisition]
   cleanups : Array[() -> Unit]
@@ -151,7 +154,7 @@ fn OwnershipContext::find_exact_acquisition(
 fn OwnershipContext::find_available_acquisition(
   self : OwnershipContext,
   kind : ResourceKind,
-  raw_index : Int,
+  raw_index : Int32,
 ) -> ResourceAcquisition? {
   for acquisition in self.state.val.acquisitions {
     if acquisition.token.kind == kind &&
@@ -167,7 +170,7 @@ fn OwnershipContext::find_available_acquisition(
 fn contains_resource_key(
   tokens : Array[ResourceAcquisitionToken],
   kind : ResourceKind,
-  raw_index : Int,
+  raw_index : Int32,
 ) -> Bool {
   for token in tokens {
     if token.kind == kind && token.raw_index == raw_index {
@@ -336,11 +339,12 @@ pub fn ResourceCarrierOwnership::drop(
 }
 
 ///|
+#derive(Eq)
 priv enum StdinOwnershipState {
   StdinAvailable
   StdinTransferredUnderlying
   StdinDropped
-} derive(Eq)
+}
 
 ///|
 priv struct MiddlewareStdinState {
@@ -446,12 +450,13 @@ pub fn MiddlewareStdin::drop(self : MiddlewareStdin) -> Result[Unit, String] {
 }
 
 ///|
+#derive(Eq)
 priv enum InvocationResultOwnershipState {
   ResultAvailable
   ResultProjected
   ResultTransferredFinal
   ResultDropped
-} derive(Eq)
+}
 
 ///|
 priv struct OwnedInvocationResultState {

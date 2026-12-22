@@ -907,12 +907,43 @@ enum WorkerInterruptState {
     TerminalClaimed,
 }
 
+/// The durable invocation that the invocation loop of a generation took, from its recheck until
+/// its `AgentInvocationStarted` is committed or its execution returns without one. Until then
+/// the invocation stays pending, so an interrupt sees the work in the status; a cancellation of
+/// it waits for the release, so `Started` stays the point after which it cannot be cancelled.
+#[derive(Debug, Default)]
+pub(crate) struct TakenDurableInvocation {
+    key: tokio::sync::Mutex<Option<IdempotencyKey>>,
+    released: tokio::sync::Notify,
+}
+
+impl TakenDurableInvocation {
+    pub(crate) async fn release(&self) {
+        *self.key.lock().await = None;
+        self.released.notify_waiters();
+    }
+
+    /// Registers for the release of the taken invocation, then gives up the lock on its key.
+    /// The registration comes first, so a release right after the lock is given up still wakes
+    /// the returned future.
+    pub(crate) fn wait_for_release(
+        &self,
+        key: tokio::sync::MutexGuard<'_, Option<IdempotencyKey>>,
+    ) -> std::pin::Pin<Box<tokio::sync::futures::Notified<'_>>> {
+        let mut released = Box::pin(self.released.notified());
+        released.as_mut().enable();
+        drop(key);
+        released
+    }
+}
+
 #[derive(Debug)]
 struct RunningWorker {
     handle: Option<JoinHandle<()>>,
     sender: UnboundedSender<WorkerCommand>,
     queue: Arc<RwLock<VecDeque<QueuedWorkerInvocation>>>,
     waiting_for_command: Arc<AtomicBool>,
+    durable_invocation_taken: Arc<TakenDurableInvocation>,
     concurrent_agent_permit_held: Arc<AtomicBool>,
     filesystem_activity: Arc<StdMutex<Option<ResidentFilesystemActivity>>>,
     /// The filesystem snapshots of the generation that runs.

@@ -1,13 +1,13 @@
 ---
 name: golem-wait-for-external-input-ts
-description: "Waiting for external input using Golem promises in a TypeScript Golem project. Use when the user asks about promises, waiting for external events, human-in-the-loop workflows, pausing an agent until an external signal, or suspending execution until data arrives from outside."
+description: "Waiting for external input using Golem promises in a TypeScript Golem project. Use when the user asks about promises, waiting for external events, human-in-the-loop workflows, pausing an actor (agent) until an external signal, or suspending execution until data arrives from outside."
 ---
 
 # Waiting for External Input with Golem Promises (TypeScript)
 
 ## Overview
 
-A **Golem promise** lets an agent suspend its execution until an external event completes it. The agent creates a promise, passes the promise ID to an external system (another agent, a webhook, a UI, an HTTP API call), and then awaits the result. Creation does not suspend the agent. For durable agents awaiting a pending promise, suspension can occur after the suspension policy delay when all active work permits it. Suspension frees guest execution resources; persisted state and other resources remain.
+A **Golem promise** lets an actor suspend its execution until an external event completes it. The actor creates a promise, passes the promise ID to an external system (another actor, a webhook, a UI, an HTTP API call), and then awaits the result. Creation does not suspend the actor. For durable actors awaiting a pending promise, suspension can occur after the suspension policy delay when all active work permits it. Suspension frees guest execution resources; persisted state and other resources remain.
 
 ## API
 
@@ -34,12 +34,12 @@ import type { PromiseId } from '@golemcloud/golem-ts-sdk';
 const promiseId = createPromise();
 // Pass promiseId to an external system...
 
-// Awaiting can suspend the durable agent after the suspension policy delay
+// Awaiting can suspend the durable actor after the suspension policy delay
 const resultBytes = await awaitPromise(promiseId);
 const result = new TextDecoder().decode(resultBytes);
 ```
 
-### 2. Complete a Promise from Another Agent
+### 2. Complete a Promise from Another Actor
 
 ```typescript
 const data = new TextEncoder().encode(JSON.stringify({ status: "approved" }));
@@ -56,7 +56,7 @@ const decision = JSON.parse(new TextDecoder().decode(bytes));
 
 ## PromiseId Structure
 
-A `PromiseId` contains an `agentId` and an `oplogIdx`. To let an external system complete the promise via the Golem REST API, the agent must expose both fields. The external caller then sends:
+A `PromiseId` contains an `agentId` and an `oplogIdx`. To let an external system complete the promise via the Golem REST API, the actor must expose both fields. The external caller then sends:
 
 ```
 POST /v1/components/{component_id}/workers/{agent_name}/complete
@@ -88,7 +88,7 @@ export const WorkflowAgentImpl = WorkflowAgent.implement({
       const promiseId = createPromise();
 
       // 2. Pass promiseId.oplogIdx to an external system.
-      // Creation does not suspend the agent; awaiting can suspend it after the policy delay.
+      // Creation does not suspend the actor; awaiting can suspend it after the policy delay.
 
       // 3. Wait for external completion
       const bytes = await awaitPromise(promiseId);
@@ -106,5 +106,5 @@ export const WorkflowAgentImpl = WorkflowAgent.implement({
 
 - **Human-in-the-loop**: Pause a workflow until a human approves or rejects
 - **Webhook callbacks**: Wait for an external HTTP callback to arrive
-- **Inter-agent synchronization**: One agent creates a promise, another completes it
+- **Inter-actor synchronization**: One actor creates a promise, another completes it
 - **External event ingestion**: Suspend until an IoT sensor, payment gateway, or third-party API sends a signal

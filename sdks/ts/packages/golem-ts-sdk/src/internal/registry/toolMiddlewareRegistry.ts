@@ -23,7 +23,10 @@ import type {
 import type { UnderlyingTool } from 'golem:tool/underlying@0.1.0';
 import type { ToolOutputWriter } from 'golem:tool/streams@0.1.0';
 import type { Principal } from '../../principal';
-import type { UniversalToolMiddlewareInvoke } from '../../tool';
+import type {
+  UniversalToolMiddlewareInvocationView,
+  UniversalToolMiddlewareInvoke,
+} from '../../tool';
 import type { ExtendedToolRuntime, ExtendedToolType } from '../tool';
 import { encodeTool } from '../tool';
 import { schemaGraphToWit, t, v } from '../schema-model';
@@ -51,7 +54,7 @@ export interface MonomorphicToolMiddlewareSource extends ToolMiddlewareSourceBas
 
 export interface UniversalToolMiddlewareSource extends ToolMiddlewareSourceBase {
   readonly kind: 'universal';
-  readonly invoke: UniversalToolMiddlewareInvoke;
+  readonly invoke: UniversalToolMiddlewareInvoke<{}, UniversalToolMiddlewareInvocationView>;
 }
 
 export type ToolMiddlewareSource = MonomorphicToolMiddlewareSource | UniversalToolMiddlewareSource;

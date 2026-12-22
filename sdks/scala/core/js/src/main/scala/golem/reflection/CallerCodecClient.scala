@@ -63,6 +63,11 @@ final class AgentClientDefinition[Capability <: AgentClientCapability, Construct
   def client(implicit full: Capability <:< Full): CallerCodecClientFactory[Constructor, Config] =
     new CallerCodecClientFactory(this.asInstanceOf[AgentClientDefinition[Full, Constructor, Config]])
 
+  def actorId(
+    input: Constructor,
+    phantomId: Option[UUID] = None
+  )(implicit full: Capability <:< Full): Either[GolemReflectError, ParsedAgentId] = agentId(input, phantomId)
+
   def agentId(
     input: Constructor,
     phantomId: Option[UUID] = None
@@ -172,7 +177,9 @@ final case class CallerCodecPhantomClient(
   agentId: ParsedAgentId,
   phantomId: UUID,
   client: CallerCodecAgentClient
-)
+) {
+  def actorId: ParsedAgentId = agentId
+}
 
 final class CallerCodecClientFactory[Constructor, Config] private[reflection] (
   definition: AgentClientDefinition[Full, Constructor, Config]

@@ -1,7 +1,8 @@
 ///|
+#derive(Debug)
 pub suberror ComponentRoleError {
   ComponentRoleError(String)
-} derive(Debug)
+}
 
 ///|
 fn component_role_fail(message : String) -> Unit raise ComponentRoleError {
@@ -16,16 +17,18 @@ pub fn raise_component_role_error(
 }
 
 ///|
+#derive(Debug, Eq)
 pub(all) struct AgentsCommandOptions {
   project_root : String
   component_dir : String
-} derive(Debug, Eq)
+}
 
 ///|
+#derive(Debug, Eq)
 pub(all) struct ReexportsCommandOptions {
   sdk_path : String
   target_dir : String
-} derive(Debug, Eq)
+}
 
 ///|
 fn set_cli_option(
@@ -40,6 +43,7 @@ fn set_cli_option(
 }
 
 ///|
+#alias(parse_actors_command_args)
 pub fn parse_agents_command_args(
   args : Array[String],
 ) -> AgentsCommandOptions raise ComponentRoleError {
@@ -86,10 +90,7 @@ pub fn parse_reexports_command_args(
 
 ///|
 fn is_middleware_attribute(attr : @attribute.Attribute) -> Bool {
-  attr.raw == "#derive.tool_middleware" ||
-  attr.raw.has_prefix("#derive.tool_middleware(") ||
-  attr.raw == "#derive.universal_tool_middleware" ||
-  attr.raw.has_prefix("#derive.universal_tool_middleware(")
+  middleware_annotation_kind(attr) is Some(_)
 }
 
 ///|

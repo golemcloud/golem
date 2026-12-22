@@ -1,22 +1,22 @@
 ---
 name: golem-debug-agent-history
-description: "Querying the operation log. Use when dumping or searching the oplog, or debugging agent behavior from its recorded history."
+description: "Querying the operation log. Use when dumping or searching the oplog, or debugging actor (agent) behavior from its recorded history."
 ---
 
-# Debugging Agent History
+# Debugging Actor History
 
 Both `golem` and `golem-cli` can be used — all commands below work with either binary.
 
-The `<AGENT_ID>` format depends on the agent's language — refer to the language-specific invocation skills for the exact syntax.
+The `<AGENT_ID>` format depends on the actor's language — refer to the language-specific invocation skills for the exact syntax.
 
-To check agent metadata and status, load the `golem-get-agent-metadata` skill. To revert agent state, load the `golem-undo-agent-state` skill.
+To check actor metadata and status, load the `golem-get-agent-metadata` skill. To revert actor state, load the `golem-undo-agent-state` skill.
 
-## `agent oplog` — Query the Operation Log
+## `actor oplog` — Query the Operation Log
 
-Stream or search an agent's operation log (oplog). The oplog records every operation the agent has performed — invocations, side effects, persistence boundaries, etc.
+Stream or search an actor's operation log (oplog). The oplog records every operation the actor has performed — invocations, side effects, persistence boundaries, etc.
 
 ```shell
-golem agent oplog <AGENT_ID> [OPTIONS]
+golem actor oplog <AGENT_ID> [OPTIONS]
 ```
 
 ### Flags
@@ -26,7 +26,7 @@ golem agent oplog <AGENT_ID> [OPTIONS]
 | `--from <INDEX>` | Start from a specific oplog entry index. Cannot be combined with `--query`. |
 | `--query <LUCENE_QUERY>` | Search oplog entries using a Lucene query string. Cannot be combined with `--from`. |
 | `--omit-payloads` | Show the entries that oplog pages omit only by their type, timestamp and size. Oplog pages omit an entry whose encoded form is larger than a server limit (1 MiB by default), for example an entry with a large snapshot, invocation input or host call response. Without this flag the CLI reads each omitted entry in full. |
-| `--serve` | Serve an interactive HTML viewer on a local port and open it in the default browser. The viewer loads the oplog page by page through the API, runs Lucene queries on the server and can follow a running agent, so it works for oplogs of any size. `--from` and `--query` set the initial position and query. Runs until interrupted. |
+| `--serve` | Serve an interactive HTML viewer on a local port and open it in the default browser. The viewer loads the oplog page by page through the API, runs Lucene queries on the server and can follow a running actor, so it works for oplogs of any size. `--from` and `--query` set the initial position and query. Runs until interrupted. |
 | `--port <PORT>` | Port of the served viewer. A free port is chosen when omitted. Requires `--serve`. |
 | `--no-open` | Do not open the served viewer in a browser. Requires `--serve`. |
 | `--html <FILE>` | Write the selected entries into a self-contained interactive HTML viewer at `FILE` instead of printing them. Every entry is embedded, so prefer `--serve` for large oplogs. Can be combined with `--from` or `--query`. In structured formats the entries are still emitted on stdout. |
@@ -36,20 +36,20 @@ If neither `--from` nor `--query` is provided, the entire oplog is streamed.
 
 ### Output
 
-Each text entry is printed with its index (e.g. `#00042:`) followed by a labeled header and fields. In structured formats (`json`, `yaml`, `toon`), `agent oplog` emits one output document per entry with `$type: "agent.oplog"`, `index`, `attribution`, and `entry`; parse stdout as a sequence of documents, not as one array or object. The entry types rendered are:
+Each text entry is printed with its index (e.g. `#00042:`) followed by a labeled header and fields. In structured formats (`json`, `yaml`, `toon`), `actor oplog` emits one output document per entry with `$type: "agent.oplog"`, `index`, `attribution`, and `entry`; parse stdout as a sequence of documents, not as one array or object. The entry types rendered are:
 
 | Entry | Description |
 |-------|-------------|
-| `CREATE` | Agent creation — shows timestamp, component revision, env vars, parent, initial plugins |
+| `CREATE` | Actor creation — shows timestamp, component revision, env vars, parent, initial plugins |
 | `START` / `END` / `CANCELLED` | Durable host call — `START` shows the function name, input, and parent start index; `END` shows the result and the start index it completes; `CANCELLED` marks a call that will not complete. Span start, finish, and attributes are shown on these entries |
-| `COMPLETION DELIVERED` / `COMPLETION DISCARDED` | Whether a completed host call's result was consumed by the agent |
-| `INVOKE` | Agent method invocation started — shows method name, idempotency key, and input |
+| `COMPLETION DELIVERED` / `COMPLETION DISCARDED` | Whether a completed host call's result was consumed by the actor |
+| `INVOKE` | Actor method invocation started — shows method name, idempotency key, and input |
 | `INVOKE COMPLETED` | Invocation finished — shows consumed fuel and result |
 | `ENQUEUED INVOCATION` | Pending method invocation — shows method name and idempotency key |
-| `ENQUEUED AGENT INITIALIZATION` | Pending agent initialization |
+| `ENQUEUED AGENT INITIALIZATION` | Pending actor initialization |
 | `ENQUEUED SAVE SNAPSHOT` / `ENQUEUED LOAD SNAPSHOT` | Pending snapshot operations |
 | `ENQUEUED MANUAL UPDATE` | Pending manual update — shows target revision |
-| `SUSPEND` | Agent suspended |
+| `SUSPEND` | Actor suspended |
 | `ERROR` | Error with retry info — shows retry-from index and error details |
 | `LOG` | Log entry — shows level and message |
 | `GROW MEMORY` | Memory growth — shows size increase |
@@ -61,39 +61,39 @@ Each text entry is printed with its index (e.g. `#00042:`) followed by a labeled
 | `BEGIN REMOTE TRANSACTION` / `COMMITTED REMOTE TRANSACTION` / `ROLLED BACK REMOTE TRANSACTION` | Remote transaction lifecycle |
 | `SNAPSHOT` | Snapshot data — shows mime type and data (JSON or binary size), and the filesystem snapshot name when the record has one |
 | `SNAPSHOT CONFIRMED` | The named filesystem snapshot is in the store — shows the filesystem snapshot name |
-| `OPLOG PROCESSOR CHECKPOINT` | Plugin oplog processor checkpoint — shows plugin, target agent, confirmed/sending indices |
+| `OPLOG PROCESSOR CHECKPOINT` | Plugin oplog processor checkpoint — shows plugin, target actor, confirmed/sending indices |
 | `SET RETRY POLICY` / `REMOVE RETRY POLICY` | Retry policy changes |
-| `RESTART` | Agent restart |
-| `INTERRUPTED` / `EXITED` | Agent interrupted or exited |
+| `RESTART` | Actor restart |
+| `INTERRUPTED` / `EXITED` | Actor interrupted or exited |
 | `JUMP` | Oplog jump — shows from/to indices |
 | `CARD INSTALLED` / `CARD DERIVED` / `CARD REVOKED` / `CARD EXPIRED` / `CARD TRANSFER STARTED` / … | Permission card lifecycle |
 | `STREAM REGISTERED` / `STREAM ITEMS` / `STREAM END` / `STREAM CANCEL` / `STREAM SESSION` | Streaming invocation events |
-| `ENQUEUED EXTERNAL TOOL` / `INVOKE EXTERNAL TOOL` | External tool invocations on the agent |
+| `ENQUEUED EXTERNAL TOOL` / `INVOKE EXTERNAL TOOL` | External function invocations on the actor |
 | `OMITTED ENTRY` | Only with `--omit-payloads`, or when the CLI could not read the full entry: an entry too large for an oplog page — shows its entry type, timestamp and size in bytes. In structured formats its `entry` has `type: "Omitted"` |
 
 ### Examples
 
 Stream the full oplog:
 ```shell
-golem agent oplog <AGENT_ID>
+golem actor oplog <AGENT_ID>
 ```
 
 Dump starting from entry 100:
 ```shell
-golem agent oplog <AGENT_ID> --from 100
+golem actor oplog <AGENT_ID> --from 100
 ```
 
 Search for specific entries:
 ```shell
-golem agent oplog <AGENT_ID> --query "error"
+golem actor oplog <AGENT_ID> --query "error"
 ```
 
 Explore the oplog in an interactive viewer (grouped by invocation, with foldable host calls, filters, server-side queries, decoded payloads and a follow mode) served locally and opened in the browser:
 ```shell
-golem agent oplog <AGENT_ID> --serve
+golem actor oplog <AGENT_ID> --serve
 ```
 
 Write the viewer into a self-contained HTML file with the entries embedded, and open it:
 ```shell
-golem agent oplog <AGENT_ID> --html oplog.html --open
+golem actor oplog <AGENT_ID> --html oplog.html --open
 ```

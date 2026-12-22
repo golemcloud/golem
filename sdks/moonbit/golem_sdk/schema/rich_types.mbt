@@ -1,7 +1,8 @@
 ///|
+#derive(Debug, Eq, Hash)
 pub(all) struct Path {
   value : String
-} derive(Debug, Eq, Hash)
+}
 
 ///|
 pub fn Path::new(value : String) -> Path {
@@ -9,9 +10,10 @@ pub fn Path::new(value : String) -> Path {
 }
 
 ///|
+#derive(Debug, Eq, Hash)
 pub(all) struct Url {
   value : String
-} derive(Debug, Eq, Hash)
+}
 
 ///|
 pub fn Url::new(value : String) -> Url {
@@ -22,17 +24,18 @@ pub fn Url::new(value : String) -> Url {
 pub(open) trait TextSpec {
   fn type_id() -> String
   fn languages() -> Array[String]
-  fn min_length() -> UInt?
-  fn max_length() -> UInt?
+  fn min_length() -> UInt32?
+  fn max_length() -> UInt32?
   fn regex() -> String?
 }
 
 ///|
+#derive(Debug, Eq)
 #warnings("-unused_type_variable")
 pub struct Text[S] {
   value : String
   language : String?
-} derive(Debug, Eq)
+}
 
 ///|
 pub fn[S] Text::new(value : String, language? : String) -> Text[S] {
@@ -50,9 +53,10 @@ pub fn[S] Text::language(self : Text[S]) -> String? {
 }
 
 ///|
+#derive(Debug, Eq, Hash)
 pub(all) struct Duration {
   nanoseconds : Int64
-} derive(Debug, Eq, Hash)
+}
 
 ///|
 pub fn Duration::new(nanoseconds : Int64) -> Duration {
@@ -62,15 +66,20 @@ pub fn Duration::new(nanoseconds : Int64) -> Duration {
 ///|
 /// A universally unique identifier (RFC 9562), stored as its 128 bits. `Show`
 /// and `Uuid::to_string` print the lowercase hyphenated form.
+#derive(Eq, Compare, Hash)
 pub struct Uuid {
   priv high_bits : UInt64
   priv low_bits : UInt64
-} derive(Eq, Compare, Hash)
+}
 
 ///|
+pub extend Uuid with Show::{to_string}
+
+///|
+#derive(Debug, Eq)
 pub suberror UuidParseError {
   UuidParseError(String)
-} derive(Debug, Eq)
+}
 
 ///|
 pub fn Uuid::from_bits(high_bits : UInt64, low_bits : UInt64) -> Uuid {
@@ -155,7 +164,7 @@ pub fn Uuid::parse(value : String) -> Uuid raise UuidParseError {
 }
 
 ///|
-fn uuid_write_hex(logger : &Logger, value : UInt64, digits : Int) -> Unit {
+fn uuid_write_hex(logger : &Logger, value : UInt64, digits : Int32) -> Unit {
   for i = digits - 1; i >= 0; i = i - 1 {
     let nibble = ((value >> (i * 4)) & 0xFUL).to_int()
     logger.write_char("0123456789abcdef".unsafe_get(nibble).unsafe_to_char())
@@ -188,12 +197,13 @@ pub(open) trait QuantityUnit {
 }
 
 ///|
+#derive(Debug, Eq)
 #warnings("-unused_type_variable")
 pub struct Quantity[U] {
   mantissa : Int64
-  scale : Int
+  scale : Int32
   unit : String
-} derive(Debug, Eq)
+}
 
 ///|
 pub fn[U : QuantityUnit] unit_allowed(_tag : TypeTag[U], unit : String) -> Bool {
@@ -208,7 +218,7 @@ pub fn[U : QuantityUnit] unit_allowed(_tag : TypeTag[U], unit : String) -> Bool 
 ///|
 pub fn[U : QuantityUnit] Quantity::new(
   mantissa : Int64,
-  scale : Int,
+  scale : Int32,
   unit : String,
 ) -> Quantity[U] raise FromSchemaError {
   let tag : TypeTag[U] = type_tag()
@@ -522,10 +532,11 @@ pub impl[U : QuantityUnit] WireSchema for Quantity[U] with fn append_wire_type(
 ///|
 /// The `binary` kind with its optional MIME type. `Bytes` maps to the same
 /// kind but drops the MIME type.
+#derive(Debug, Eq)
 pub(all) struct AgentBinary {
   bytes : Bytes
   mime_type : String?
-} derive(Debug, Eq)
+}
 
 ///|
 pub impl IntoSchema for AgentBinary with fn type_id() {

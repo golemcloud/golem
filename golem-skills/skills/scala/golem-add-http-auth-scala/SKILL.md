@@ -7,7 +7,7 @@ description: "Enabling authentication on Scala HTTP endpoints. Use when the user
 
 ## Overview
 
-Golem supports authentication on HTTP endpoints via OIDC providers. Authentication is enabled in the agent code and configured via security schemes in `golem.yaml`. Load the `golem-configure-api-domain` skill for details on setting up security schemes and domain deployments, including when to use `subdomain` versus `domain`.
+Golem supports authentication on HTTP endpoints via OIDC providers. Authentication is enabled in the actor code and configured via security schemes in `golem.yaml`. Load the `golem-configure-api-domain` skill for details on setting up security schemes and domain deployments, including when to use `subdomain` versus `domain`.
 
 ## Enabling Auth on All Endpoints (Mount Level)
 

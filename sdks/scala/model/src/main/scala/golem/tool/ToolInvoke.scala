@@ -29,6 +29,8 @@ import scala.concurrent.{ExecutionContext, Future}
  * representation at the guest-export boundary.
  */
 sealed trait ToolInvokeError[+E] extends Product with Serializable {
+  def mapFunction[E2](f: E => E2): ToolInvokeError[E2] = mapTool(f)
+
   def mapTool[E2](f: E => E2): ToolInvokeError[E2] =
     this match {
       case ToolInvokeError.Tool(error)                => ToolInvokeError.Tool(f(error))
@@ -47,6 +49,13 @@ sealed trait ToolInvokeError[+E] extends Product with Serializable {
 }
 
 object ToolInvokeError {
+  type InvalidFunctionName = InvalidToolName
+  val InvalidFunctionName: InvalidToolName.type = InvalidToolName
+  type Function[E] = Tool[E]
+  val Function: Tool.type = Tool
+  type UnknownFunctionError = UnknownToolError
+  val UnknownFunctionError: UnknownToolError.type = UnknownToolError
+
   final case class InvalidToolName(name: String)                             extends ToolInvokeError[Nothing]
   final case class InvalidCommandPath(path: List[String])                    extends ToolInvokeError[Nothing]
   final case class InvalidInput(message: String)                             extends ToolInvokeError[Nothing]
@@ -123,6 +132,7 @@ trait ToolInvokeEnv {
   def stderr: Option[ToolOutputStream]
   def invokerFor(toolName: String): Option[ToolInvokeHandler]
   def extendedToolFor(toolName: String): Option[ExtendedToolType]
+  def extendedFunctionFor(functionName: String): Option[ExtendedToolType] = extendedToolFor(functionName)
 }
 
 /** The per-invocation context handed to a method binding's run function. */
@@ -152,7 +162,9 @@ final case class ToolMethodBinding(
 final case class ToolSubtreeForward(
   pathPrefix: List[String],
   childToolName: String
-)
+) {
+  def childFunctionName: String = childToolName
+}
 
 /**
  * Everything the tool-implementation macro produces for one implemented tool:

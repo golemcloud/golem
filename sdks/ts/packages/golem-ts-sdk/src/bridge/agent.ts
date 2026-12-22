@@ -2,6 +2,7 @@
 // Licensed under the Golem Source License v1.1
 
 import { makeAgentId, WasmRpc } from 'golem:agent/host@2.0.0';
+import { nonEnumerableAliases } from '../internal/nonEnumerableAliases';
 import type { SchemaValueTree } from 'golem:core/types@2.0.0';
 import type {
   CancellationToken,
@@ -258,12 +259,17 @@ export interface RemoteAgentHandle<Value = SchemaValue> {
   ): CancelableScheduledInvocationReceipt;
 }
 
-const wireRemotes = new WeakMap<RemoteAgentHandle, RemoteAgentHandle<SchemaValueTree>>();
+/** SDK-produced remote handle with forwarding actor aliases. */
+export interface RemoteAgentHandleView<Value = SchemaValue> extends RemoteAgentHandle<Value> {
+  readonly actorId: string;
+}
+
+const wireRemotes = new WeakMap<RemoteAgentHandle, RemoteAgentHandleView<SchemaValueTree>>();
 
 /** Internal companion transport for prepared, capability-free invocation codecs. */
 export function wireRemoteAgent(
   remote: RemoteAgentHandle,
-): RemoteAgentHandle<SchemaValueTree> | undefined {
+): RemoteAgentHandleView<SchemaValueTree> | undefined {
   return wireRemotes.get(remote);
 }
 
@@ -273,7 +279,7 @@ export function resolveRemoteAgent(
   phantomId?: Uuid,
   configEntries: readonly AgentConfigEntry[] = [],
   mode: 'durable' | 'ephemeral' = 'durable',
-): RemoteAgentHandle {
+): RemoteAgentHandleView {
   return resolveRemoteAgentWith(
     agentTypeName,
     constructorValue,
@@ -291,7 +297,7 @@ export function resolveRemoteAgentFallibly(
   phantomId?: Uuid,
   configEntries: readonly AgentConfigEntry[] = [],
   mode: 'durable' | 'ephemeral' = 'durable',
-): RemoteAgentHandle {
+): RemoteAgentHandleView {
   return resolveRemoteAgentWith(
     agentTypeName,
     constructorValue,
@@ -312,7 +318,7 @@ function resolveRemoteAgentWith(
   configEntries: readonly AgentConfigEntry[],
   mode: 'durable' | 'ephemeral',
   create: RemoteAgentCreation,
-): RemoteAgentHandle {
+): RemoteAgentHandleView {
   const constructorTree = schemaValueToWit(constructorValue);
   const agentId =
     mode === 'ephemeral' ? agentTypeName : makeAgentId(agentTypeName, constructorTree, phantomId);
@@ -364,7 +370,7 @@ function remoteTransport<Value>(
   encodeAsync: (value: Value) => Promise<SchemaValueTree>,
   decode: (value: SchemaValueTree) => Value,
   failure: (context: string, error: RpcError) => Error,
-): RemoteAgentHandle<Value> {
+): RemoteAgentHandleView<Value> {
   const mapRpcError = <T>(context: string, operation: () => T): T => {
     try {
       return operation();
@@ -422,46 +428,52 @@ function remoteTransport<Value>(
       );
     }
   };
-  return {
-    agentId,
-    invokeAndAwait: async (method, params, signal, scopeCard) =>
-      (await awaitInvocation(method, params, signal, scopeCard)).value,
-    invokeAndAwaitWithMetadata: awaitInvocation,
-    invoke(method, params) {
-      mapRpcError(`Remote agent ${agentId}.${method} errored`, () =>
-        rpc.invoke(method, encode(params), undefined),
-      );
+  return nonEnumerableAliases<RemoteAgentHandleView<Value>>(
+    {
+      agentId,
+      get actorId() {
+        return this.agentId;
+      },
+      invokeAndAwait: async (method, params, signal, scopeCard) =>
+        (await awaitInvocation(method, params, signal, scopeCard)).value,
+      invokeAndAwaitWithMetadata: awaitInvocation,
+      invoke(method, params) {
+        mapRpcError(`Remote agent ${agentId}.${method} errored`, () =>
+          rpc.invoke(method, encode(params), undefined),
+        );
+      },
+      invokeWithMetadata(method, params) {
+        const metadata = mapRpcError(`Remote agent ${agentId}.${method} errored`, () =>
+          rpc.invoke(method, encode(params), undefined),
+        );
+        return snapshotInvocationMetadata(metadata);
+      },
+      schedule(at, method, params) {
+        mapRpcError(`Scheduling remote agent ${agentId}.${method} failed`, () =>
+          rpc.scheduleInvocation(at, method, encode(params), undefined),
+        );
+      },
+      scheduleWithMetadata(at, method, params) {
+        const receipt = mapRpcError(`Scheduling remote agent ${agentId}.${method} failed`, () =>
+          rpc.scheduleInvocation(at, method, encode(params), undefined),
+        );
+        return Object.freeze({ metadata: snapshotInvocationMetadata(receipt.metadata) });
+      },
+      scheduleCancelable(at, method, params) {
+        return mapRpcError(`Scheduling remote agent ${agentId}.${method} failed`, () =>
+          rpc.scheduleCancelableInvocation(at, method, encode(params), undefined),
+        ).cancellationToken;
+      },
+      scheduleCancelableWithMetadata(at, method, params) {
+        const receipt = mapRpcError(`Scheduling remote agent ${agentId}.${method} failed`, () =>
+          rpc.scheduleCancelableInvocation(at, method, encode(params), undefined),
+        );
+        return Object.freeze({
+          metadata: snapshotInvocationMetadata(receipt.metadata),
+          cancellationToken: receipt.cancellationToken,
+        });
+      },
     },
-    invokeWithMetadata(method, params) {
-      const metadata = mapRpcError(`Remote agent ${agentId}.${method} errored`, () =>
-        rpc.invoke(method, encode(params), undefined),
-      );
-      return snapshotInvocationMetadata(metadata);
-    },
-    schedule(at, method, params) {
-      mapRpcError(`Scheduling remote agent ${agentId}.${method} failed`, () =>
-        rpc.scheduleInvocation(at, method, encode(params), undefined),
-      );
-    },
-    scheduleWithMetadata(at, method, params) {
-      const receipt = mapRpcError(`Scheduling remote agent ${agentId}.${method} failed`, () =>
-        rpc.scheduleInvocation(at, method, encode(params), undefined),
-      );
-      return Object.freeze({ metadata: snapshotInvocationMetadata(receipt.metadata) });
-    },
-    scheduleCancelable(at, method, params) {
-      return mapRpcError(`Scheduling remote agent ${agentId}.${method} failed`, () =>
-        rpc.scheduleCancelableInvocation(at, method, encode(params), undefined),
-      ).cancellationToken;
-    },
-    scheduleCancelableWithMetadata(at, method, params) {
-      const receipt = mapRpcError(`Scheduling remote agent ${agentId}.${method} failed`, () =>
-        rpc.scheduleCancelableInvocation(at, method, encode(params), undefined),
-      );
-      return Object.freeze({
-        metadata: snapshotInvocationMetadata(receipt.metadata),
-        cancellationToken: receipt.cancellationToken,
-      });
-    },
-  };
+    'actorId',
+  );
 }

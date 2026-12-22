@@ -113,6 +113,8 @@ the member, and the next scan requests the delete again. A delete request that a
 queue refuses is counted as a leaked clean-up: the scan still removes the member, and no later
 scan asks again.
 
+An ephemeral promise wait cannot suspend its agent. Its `ephemeral_max_sleep` deadline counts from the latest wait on that `PromiseHandle`. Older waits recheck the timestamp when their timers fire. Starting a wait on another promise does not extend the deadline. A guest that leaves host waits running and keeps re-awaiting the same promise can accumulate outstanding waits until completion, expiry or interruption.
+
 Two persistence steps matter for every crash window: **append** puts an entry in the oplog
 buffer; **commit** makes it recoverable (`commit_oplog_and_update_state(CommitLevel)`). The
 buffer is a performance trade-off (no storage round trip per append). `CommitLevel`
@@ -278,7 +280,21 @@ this executor and never restarted — and the executor that now holds the shard 
 Eviction (`EvictionClass::{LoadedIdle, WarmRunnable}`) never unloads a
 worker that is executing or holds non-durable in-memory work. A `WarmRunnable` eviction starts the
 worker again in a spawned task (`stop_if_evictable_with_outcome`): the callers of its pending
-invocations already started it and only wait, and the start waits for memory admission. Ephemeral agents are fail-stop:
+invocations already started it and only wait, and the start waits for memory admission.
+Memory admission (`services/active_agents/admission/mod.rs`) evicts idle, then warm, once per
+attempt. The measured RSS shows the freed memory only after a delay, so when that eviction
+reclaimed bytes but the reservation still does not fit, admission re-checks the atomic reservation
+every 10 ms until one 150 ms deadline after the eviction, without evicting again. A rejected
+start then backs off for `acquire_retry_delay`; a memory grow (`ActiveAgents::try_acquire`) can
+await the same window but has no backoff loop, and its rejection traps with `WorkerOutOfMemory`.
+Each victim's stop (`stop_if_evictable`: fence entity admission, stop, then reopen or restart)
+runs in its own task, so a caller that cancels the admission, such as a durable-stream attempt
+whose deadline passed, cannot leave the victim fenced or half stopped. A durable-stream attempt
+checks its deadline again after admission returns, before it reads the result or charges HTTP
+quota, because `timeout_at` polls admission before its timer. A tool attachment write keeps one
+memory reservation while it stays accepted, so a consumed chunk or Pending → Live does not start
+its admission again.
+Ephemeral agents are fail-stop:
 `reconstructed_ephemeral` rebuilds only for observation and result lookup, "but the instance must
 never be started again" (`worker/mod.rs`, `INACTIVE_EPHEMERAL_AGENT_ERROR`).
 
@@ -1781,6 +1797,12 @@ a later delivery cannot postpone the mismatch, since the changed guest may never
 If a sibling already drained that Start into retained history, reject the mismatch before
 waiting at the cursor's next delivery boundary: retained calls precede that boundary.
 This lets incompatible automatic updates fail instead of parking behind their own old history.
+When no `Start` has the invocation id at all, the end of the replayed invocation (its
+`AgentInvocationFinished`, indexed with the delivery markers) bounds the wait instead: the
+invocation's own deliveries still come first, but a delivery of a later invocation cannot
+postpone the divergence, because the cursor reaches it only after the guest call returns. A
+snapshot whose load makes the next invocation call something it did not call live therefore
+fails and falls back instead of hanging.
 
 **Invocation ids.** Scan-ahead alone cannot tell apart concurrent calls with the same function:
 their host tasks reach the claim in an order that depends on host scheduling (a replayed 600 s
@@ -2115,6 +2137,40 @@ one. Recorded calls, including incomplete repairs, retain admission without re-a
    identity is `ephemeral_invocation_phantom_id` = UUIDv5 of the idempotency key — deterministic,
    never random.
 
+### RPC target resolution
+`WasmRpc.create` resolves its target in its own `ReadRemote` call before the
+`wasm-rpc::new` connection `Start`: `golem::rpc::wasm-rpc::resolve-agent-type`
+(`rpc/target.rs::resolve_and_validate_rpc_agent_type`). Live execution validates the constructor
+against the discovery schema before completing the resolution. Its `End` records the selected
+`RegisteredAgentTypeImplementer` (component id, exact revision, component name, account id and
+email), plus a redacted validation error if the constructor is invalid (failing value paths and
+counts, never input values; `ConstructorInputError::redacted`), never the agent type schema.
+Full-schema and older compact `End`s record no validation outcome: the constructor is validated
+after the resolution and returns the detailed text that their executors returned, so replay
+reproduces the recorded guest result.
+Replay of a recorded rejection decodes the owned input to release resources, including unreachable
+streams, then returns the recorded error without discovery or provider metadata. Successful
+resolutions load the schema from the pinned revision during replay; valid constructors still need
+that revision's method stream metadata. Deployment registers agent types unchanged from component
+metadata. A completed resolution never consults current discovery or the latest revision again;
+an incomplete one finishes live through ordinary read repair. The
+caller's own revision cannot pin the selection, because a later deployment can keep the caller
+revision and change the target revision. `make-agent-id` (which generated Rust and TS clients call
+before `create`) and `parse-agent-id` for a type the caller does not declare use the same
+resolution, since they need the schema only to type the constructor. Guest reflection
+(`get-agent-type`, `get-all-agent-types`, `get-agent-type-by-agent-id`) keeps recording full
+schemas.
+
+The full-schema format, which 1.6.4 and 1.6.5 executors write, records this resolution as the
+reflection call `golem::agent::get_agent_type`, with the full schema in its `End`. The resolution claim also takes
+a `Start` with that name (`StartClaim::legacy_function_name`); a replayed legacy `End`
+returns its recorded schema without loading metadata, and the live completion of an incomplete
+legacy `Start` records the full schema again, so every `End` has the shape its `Start` names. This
+is the only claim with a legacy name. Existing compact implementer responses also keep their
+encoding and remain readable. They contain no validation outcome, so replay of an old compact
+invalid-constructor call still needs pinned metadata. The metadata-independent rejection guarantee
+applies to new rejection records. Compatibility supports upgrades, not rollback or mixed executors.
+
 ### Pending RPC waits and proactive suspension
 `OwnerExecution` shares one `OwnerSuspension` authority across the primary, entity and native
 participants (`worker/instance/mod.rs`, `worker/suspension.rs`). A current runtime blocked witness
@@ -2152,6 +2208,8 @@ supported"); an entity body's synchronous call into its owner must pass
 ## Snapshots and updates
 
 `Idle` is an oplog status and does not imply a resident invocation loop. For an automatic update of an `Idle` or `Running` agent, `Worker::update` requests `Restart` after committing `PendingUpdate`. Unless `disable_wakeup` is set, it also calls `start_if_needed` so an unloaded agent can apply the update without an invocation. Test this with metadata reads alone: invoking a method would wake the agent and hide a missing start.
+
+Manual updates require the source instance to save a snapshot: dispatch and the serialized admission job refuse them for failed and exited agents before queueing, even with `disable_wakeup`. Dispatch refuses before it fetches the target revision's metadata, so a slow registry or a target that changes the agent's mode does not delay or replace the refusal. An unloaded agent whose failed start left a cached startup error gives the same refusal, not that error, when its repaired status is `Failed` or `Exited`. Error and exit entries that `Worker::add_and_commit_oplog` writes append and commit through the same actor queue, including recovery failures, so a failure queued first is published before manual admission checks health. An invocation rejection (`PermissionDenied`) appends its error directly, because it does not fail the agent. The status actor never acquires the lifecycle lock. A failed agent can recover with `revert` or an automatic update. An exited agent refuses updates in either mode.
 
 `EveryNInvocation` counts per agent, not per residency. The status fold increments `AgentStatusRecord::invocations_since_snapshot` for each surviving `AgentInvocationFinished` and resets it at each surviving `Snapshot`. Constructors and returned method errors count; traps, failed manual updates and duplicate queue removal do not. Deleted history does not count, but history skipped during snapshot recovery does. The cached count and checkpoints are reconstructed from the oplog when unavailable, so loop rebuilds and executor restart preserve it. A blocked or failed save retries after the next completed invocation, not in an idle loop. A trapped save reconstructs the Store before the next invocation. The oplog format is unchanged.
 
@@ -2330,14 +2388,42 @@ the start outcome decides: `UPDATE_REPLAY_FAILED` for `AutomaticUpdate`, a diver
 failure for `AssistedUpdate`, a rejection or a pass-through for `PeriodicRecovery`. An
 `Interrupt` trap takes its fixed decision; the replay writes no `Interrupted` entry and no
 `FailedUpdate`. During the startup replay the folded status is the status before the restart.
-For an idle agent it stays `Idle`, and `worker/lifecycle.rs::interrupt_decision` ignores an API
-interrupt (`Attempted interrupting worker which is idle`): nothing reaches the replay, no
+For an idle agent without work the status does not show (below) it stays `Idle`, and
+`worker/lifecycle.rs::interrupt_decision` ignores an API interrupt (`Attempted interrupting worker
+which is idle`): nothing reaches the replay, no
 `Interrupted` entry and no `FailedUpdate` are written, and the update completes without a resume
 (`tests/hot_update.rs::an_interrupt_during_the_full_replay_of_a_pending_automatic_update_of_an_idle_agent_is_ignored_and_the_update_completes`).
-Only a status of `Running`, `Suspended` or `Retrying` lets the interrupt through; then the
-invocation loop records the request after the start as at the end of any generation
+Only a status of `Running`, `Suspended` or `Retrying`, or `Idle` with such work (below), lets the
+interrupt through; then the invocation loop records the request after the start as at the end of any generation
 (`InvocationLoop::record_retry_interrupt_failure`). A lost shard writes nothing, and the new owner
 runs the attempt again. The trap path is the same for all three purposes.
+An idle status does not ignore an interrupt when the agent has pending invocations.
+`Worker::interrupt` reads both from one status snapshot, because `AgentInvocationStarted` moves the
+status to `Running` and removes the pending entry in one fold. This includes a durable invocation
+the inner loop took before its `Started` is committed: it stays pending until then, because
+`Worker::cancel_invocation` waits for it. The loop records the key of the taken invocation
+(`RunningWorker::durable_invocation_taken`) and checks that the selected entry is still pending
+under the same lock that `cancel_invocation` holds until its withdrawal is committed. The selection
+read the pending invocations before it took the queue lock, so a cancellation committed before the
+check ends the attempt without starting it. A cancellation after the check finds the key and waits
+until the loop releases it: when `Started` is committed (`Worker::release_taken_durable_invocation`)
+or when the execution returns without one. The loop task also releases it when it ends, after the
+panic cleanup of a loop that unwound stopped the generation. Then it withdraws the invocation if it is still
+pending, for example after an interrupt stopped the loop before the start, and otherwise reports it
+as not found, as for a running invocation. `Started` thus stays the point after which an
+invocation cannot be cancelled. The loop removes the pending entry of a taken duplicate that
+already has a result itself (`Worker::discard_pending_duplicate`), because a cancellation would wait
+on the loop. The interrupt then goes through as for `Running`. Taken after `Started`, it reaches
+the guest at its next epoch check and the invocation ends `Interrupted`. Taken before, the loop
+stops without starting it. Whichever side claims the terminal stop writes `Interrupted` for an idle
+agent with pending invocations and fails their waiters with the interrupt, as an interrupt of a
+running agent does (`fail_pending_invocations_on_interrupt`): the loop in
+`record_retry_interrupt_failure`; the loop of an agent without a Store, such as one waiting for its
+permit, in `handle_unloaded_interrupt` or `interrupted_before_instance`; or
+`commit_pending_terminal_stop` in the retiring owner when no loop claimed it. A durable agent keeps the pending invocations, and a
+resume runs them. An ephemeral agent is fail-stop, so the interrupt is terminal for it even before
+its first execution: its reconstruction is inactive, and its pending invocations never run
+(`tests/api/interruption/lifecycle/windows/pickup.rs`).
 The purpose is `None` again when the replay finishes. No retry counter exists. Once
 `S` is selected, an attempt never tries another record or a full replay. On success the fold sets
 `authoritative_snapshot` to `{ S, SnapshotAssistedAutomatic { filesystem_snapshot } }` and
@@ -2708,6 +2794,8 @@ pending snapshot. A save hook must not write files of the
 agent: a boundary that writes no record is not replayed. A start from the initial files of the
 source revision of a manual update counts as an install, not a restore of saved times
 (`RestoreTree::gives_saved_times`), so the check after it can still find a tree of initial files.
+
+A failed periodic save writes no snapshot record. The executor logs `Periodic snapshot save function failed; restarting worker to recover the store` with `agent_id` and a fixed `error_kind`: `guest_error` or `invocation_error`. This warning contains no guest error text or stderr. The agent's event stream carries the detailed error and retained stderr at Warn level with the `save-snapshot` context; reading that stream requires `AgentVerb::View`. If stderr evicts its invocation start from the bounded event history, the `save-snapshot` agent event still carries the most recent retained stderr. The restart reuses the event history, but the error of its snapshot load, also when the load starts during replay, ends at that load's invocation start and carries none of the save's error or stderr. `snapshot_guest_for_periodic` returns `RetryDecision::Immediate` through `BreakInnerLoop`: the outer loop discards the Store and reconstructs the agent from its usable baseline and oplog. The warning does not change this recovery decision.
 
 A failed save of a manual update writes `FailedUpdate`, except after a lost shard, and the agent
 stays on its source revision and on its instance: a deterministic trap, a guest error or an exit

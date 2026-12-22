@@ -1,6 +1,6 @@
-# Streaming Agent Methods in Scala
+# Streaming Actor Methods in Scala
 
-Use `golem.schema.AgentStream[A]` anywhere in an agent method's input or output graph. Streams may
+Use `golem.schema.AgentStream[A]` anywhere in an actor method's input or output graph. Streams may
 be direct values or nested in case classes, tuples, options, either/results, collections, and other
 stream items. Each endpoint travels with its containing value; do not model streams as fixed slots.
 
@@ -70,7 +70,7 @@ ownership, so the original cannot be pulled, closed, or sent again.
 - Closing cannot interrupt arbitrary producer work already running, and remote cleanup need not
   complete before a later invocation.
 
-## Calling Through Agent RPC
+## Calling Through Actor RPC
 
 Definition-derived and generated guest clients accept and return `AgentStream` recursively:
 
@@ -102,7 +102,7 @@ output is a lifecycle-document sequence. A CLI disconnect detaches rather than c
 durable invocation; save and resume the session to reconnect.
 
 MCP uses Streamable HTTP, but currently excludes every method whose schema recursively contains an
-agent stream. Add a bounded, stream-free adapter if the same capability must be exposed over MCP.
+actor stream. Add a bounded, stream-free adapter if the same capability must be exposed over MCP.
 
 ## Start and Verify
 

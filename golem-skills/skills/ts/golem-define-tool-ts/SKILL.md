@@ -1,9 +1,9 @@
 ---
 name: golem-define-tool-ts
-description: "Defines and implements a typed Golem tool in TypeScript. Use when creating a tool provider or command schema."
+description: "Defines and implements a typed Golem function (tool) in TypeScript. Use when creating a function provider or command schema."
 ---
 
-# Define a Golem tool in TypeScript
+# Define a Golem function in TypeScript
 
 Build a definition with `toolDefinition(...).body(...)`, then register one implementation object:
 

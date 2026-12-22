@@ -308,11 +308,18 @@ object SourceDiscovery {
 
   // ── Annotation detection ───────────────────────────────────────────────────
 
+  private def matchesAnnotation(full: String, name: String): Boolean = {
+    val synonym = name.replace("agent", "actor").replace("Tool", "Function").replace("tool", "function")
+    full == name || full.endsWith(s".$name") || full == synonym ||
+    (synonym != name && List("golem", "golem.runtime.annotations", "_root_.golem", "_root_.golem.runtime.annotations")
+      .exists(owner => full == s"$owner.$synonym"))
+  }
+
   private def hasAnnotation(mods: List[Mod], annotName: String): Boolean =
     mods.exists {
       case Mod.Annot(init) =>
         val full = init.tpe.syntax
-        full == annotName || full.endsWith(s".$annotName")
+        matchesAnnotation(full, annotName)
       case _ => false
     }
 
@@ -346,9 +353,7 @@ object SourceDiscovery {
     mods.collectFirst {
       case Mod.Annot(init) if {
             val full = init.tpe.syntax
-            full == "agentDefinition" || full.endsWith(".agentDefinition") || full == "httpRouter" || full.endsWith(
-              ".httpRouter"
-            )
+            matchesAnnotation(full, "agentDefinition") || matchesAnnotation(full, "httpRouter")
           } =>
         init
     }.flatMap { init =>
@@ -390,7 +395,7 @@ object SourceDiscovery {
     mods.collectFirst {
       case Mod.Annot(init) if {
             val full = init.tpe.syntax
-            full == "agentDefinition" || full.endsWith(".agentDefinition")
+            matchesAnnotation(full, "agentDefinition")
           } =>
         init
     }.flatMap { init =>
@@ -487,7 +492,7 @@ object SourceDiscovery {
     mods.collect {
       case Mod.Annot(init) if {
             val full = init.tpe.syntax
-            full == annotName || full.endsWith(s".$annotName")
+            matchesAnnotation(full, annotName)
           } =>
         init
     }
@@ -1354,10 +1359,16 @@ object SourceDiscovery {
     val expanded   = if (rooted) normalized else expandImportedTypeRef(normalized, imports)
     expanded == "golem.tool.UniversalToolMiddleware" || expanded.startsWith(
       "golem.tool.UniversalToolMiddleware.WithParameters["
+    ) || expanded == "golem.function.UniversalFunctionMiddleware" || expanded.startsWith(
+      "golem.function.UniversalFunctionMiddleware.WithParameters["
     ) ||
     (expanded == "UniversalToolMiddleware" &&
       wildcardImports.exists(wildcard =>
         wildcard.pkg == "golem.tool" && !wildcard.excludes.contains("UniversalToolMiddleware")
+      )) ||
+    (expanded == "UniversalFunctionMiddleware" &&
+      wildcardImports.exists(wildcard =>
+        wildcard.pkg == "golem.function" && !wildcard.excludes.contains("UniversalFunctionMiddleware")
       ))
   }
 

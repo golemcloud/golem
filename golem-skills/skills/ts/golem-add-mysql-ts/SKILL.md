@@ -1,9 +1,9 @@
 ---
 name: golem-add-mysql-ts
-description: "Using golem:rdbms/mysql from a TypeScript Golem agent. Use when the user asks to connect to MySQL, run SQL, or use MySQL from TypeScript agent code."
+description: "Using golem:rdbms/mysql from a TypeScript Golem actor (agent). Use when the user asks to connect to MySQL, run SQL, or use MySQL from TypeScript actor code."
 ---
 
-# Using MySQL from a TypeScript Agent
+# Using MySQL from a TypeScript Actor
 
 The TypeScript SDK ships a typed MySQL helper built on the
 `golem:rdbms/mysql@1.5.0` host interface. Connection queries and transaction

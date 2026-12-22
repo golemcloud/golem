@@ -1,17 +1,17 @@
 ---
 name: golem-fire-and-forget-go
-description: "Fire-and-forget agent invocations in Go with Trigger. Use when the user wants to enqueue work without awaiting a result, send a notification to another agent, fan out to many agents, or kick off background work in a Go Golem project."
+description: "Fire-and-forget actor (agent) invocations in Go with Trigger. Use when the user wants to enqueue work without awaiting a result, send a notification to another actor, fan out to many actors, or kick off background work in a Go Golem project."
 ---
 
 # Fire-and-Forget Invocations in Go (`Trigger`)
 
 ## Overview
 
-`Method.Trigger(client, in)` enqueues an invocation **without waiting for its result** and returns an `InvocationID`, or an error if the invocation could not be enqueued (`MustTrigger` panics instead). Use it for notifications, fan-out, or handing work to a background/worker agent. Unlike a synchronous `Call`, `Trigger` does not block — so it is also safe for an agent to message **itself** (a synchronous self-`Call` would deadlock, since one instance handles one invocation at a time).
+`Method.Trigger(client, in)` enqueues an invocation **without waiting for its result** and returns an `InvocationID`, or an error if the invocation could not be enqueued (`MustTrigger` panics instead). Use it for notifications, fan-out, or handing work to a background/worker actor. Unlike a synchronous `Call`, `Trigger` does not block — so it is also safe for an actor to message **itself** (a synchronous self-`Call` would deadlock, since one instance handles one invocation at a time).
 
 ## Steps
 
-1. **Import the target agent's definition package.**
+1. **Import the target actor's definition package.**
 2. **Get a client** with `Agent.Get(id)`.
 3. **Trigger the method**: `Target.Method.MustTrigger(client, in)` — returns immediately.
 
@@ -43,7 +43,7 @@ func init() {
 }
 ```
 
-Fanning out is just a loop of `Trigger` calls — each runs independently on its target agent.
+Fanning out is just a loop of `Trigger` calls — each runs independently on its target actor.
 
 ## Trigger vs Call
 
@@ -64,4 +64,4 @@ The returned `InvocationID` is an opaque handle to the enqueued invocation; you 
 |-------|--------------|
 | `golem-call-another-agent-go` | You need the callee's result (sync `Call` / async `CallAsync`) |
 | `golem-recurring-task-go` | Schedule a future/self invocation at a specific time |
-| `golem-add-agent-go` | Define the agent being triggered |
+| `golem-add-agent-go` | Define the actor being triggered |

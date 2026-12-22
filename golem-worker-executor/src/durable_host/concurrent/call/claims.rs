@@ -218,7 +218,12 @@ impl<Pair: HostPayloadPair, P: DropPolicy, Ctx: WorkerCtx> BegunCall<Pair, P, Ct
             })
             .await?;
             let replay_ended = match outcome {
-                ReplayStartClaimOutcome::Claimed { handle, .. } => return Ok(Some(handle)),
+                ReplayStartClaimOutcome::Claimed { mut handle, entry } => {
+                    if let OplogEntry::Start { function_name, .. } = *entry {
+                        handle.set_claimed_function_name(function_name);
+                    }
+                    return Ok(Some(handle));
+                }
                 ReplayStartClaimOutcome::ReplayEnded => true,
                 ReplayStartClaimOutcome::DeletedRegion
                 | ReplayStartClaimOutcome::StoreAlreadyLive => false,

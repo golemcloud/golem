@@ -524,9 +524,9 @@ pub fn lookup_command(
     args.extend(global_args.iter().cloned());
     args.extend(
         [
-            "tool",
+            "function",
             "invoke",
-            "--agent",
+            "--actor",
             agent,
             "--lookup",
             "--idempotency-key",
@@ -1190,7 +1190,7 @@ mod tests {
                 "k-1",
                 "bash"
             ),
-            "golem --profile 'my profile' tool invoke --agent 'A(\"m1\")' --lookup \
+            "golem --profile 'my profile' function invoke --actor 'A(\"m1\")' --lookup \
              --idempotency-key k-1 bash -- run"
         );
     }

@@ -1900,3 +1900,167 @@ async fn deletion_dirty_listing_is_stable_for_resume_and_refreshes_next_walk() {
     assert!(resume.is_none());
     assert!(keys.is_empty());
 }
+
+/// A sweep over more cold files than the cache holds, which scans them and then inspects the
+/// last id of each, must not evict the pool of an active agent, and must close the pools that it
+/// opens.
+#[test]
+#[test_r::timeout("60s")]
+async fn scanning_cold_files_keeps_warm_pools_cached() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = MultiSqliteIndexedStorage::new(dir.path(), 1, false);
+    let cold_count = MULTI_SQLITE_CACHED_DATABASES + 6;
+    let mut cold = Vec::new();
+    for agent in 0..cold_count {
+        let ns = oplog_namespace(&format!("cold-{agent}"));
+        storage
+            .append(
+                "test",
+                "append",
+                "entry",
+                ns.clone(),
+                "key",
+                1,
+                vec![1],
+                None,
+            )
+            .await
+            .unwrap();
+        cold.push((storage.namespace_to_db(&ns).await, ns));
+    }
+    for (db, _) in &cold {
+        storage.root.cache.remove(db).await;
+    }
+    let warm_ns = oplog_namespace("warm");
+    storage
+        .append(
+            "test",
+            "append",
+            "entry",
+            warm_ns.clone(),
+            "key",
+            1,
+            vec![1],
+            None,
+        )
+        .await
+        .unwrap();
+    let warm_db = storage.namespace_to_db(&warm_ns).await;
+    let warm_pool = storage.root.cache.get(&warm_db).await.unwrap();
+
+    let meta = IndexedStorageMetaNamespace::Oplog {
+        agent_mode: AgentMode::Durable,
+    };
+    let (_, keys) = storage
+        .scan_stable("test", "scan", meta, None, None, 1000)
+        .await
+        .unwrap();
+
+    assert_eq!(keys.len(), cold_count + 1);
+    for (_, ns) in &cold {
+        let last = storage
+            .inspect_last_id("test", "inspect", "entry", ns.clone(), "key")
+            .await
+            .unwrap();
+        assert_eq!(last, Some(1));
+    }
+
+    let cached = storage.root.cache.get(&warm_db).await.unwrap();
+    assert!(
+        Arc::ptr_eq(&cached, &warm_pool),
+        "the warm pool was replaced"
+    );
+    for (db, _) in &cold {
+        assert!(storage.root.cache.get(db).await.is_none(), "{db} is cached");
+        FileLifetime::get(storage.root.root_dir.join(db))
+            .wait_retired()
+            .await;
+    }
+}
+
+/// A database that the cache evicts for capacity reopens with its rows and its writer epoch.
+#[test]
+#[test_r::timeout("60s")]
+async fn capacity_eviction_reopens_with_rows_and_fence() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = MultiSqliteIndexedStorage::new(dir.path(), 1, false);
+    let ns = oplog_namespace("evicted");
+    storage
+        .set_key_epoch("test", "epoch", ns.clone(), "key", ShardEpoch(7))
+        .await
+        .unwrap();
+    storage
+        .append(
+            "test",
+            "append",
+            "entry",
+            ns.clone(),
+            "key",
+            1,
+            vec![37],
+            Some(ShardEpoch(7)),
+        )
+        .await
+        .unwrap();
+    let db = storage.namespace_to_db(&ns).await;
+    assert!(storage.root.cache.get(&db).await.is_some());
+
+    for agent in 0..MULTI_SQLITE_CACHED_DATABASES {
+        storage
+            .append(
+                "test",
+                "append",
+                "entry",
+                oplog_namespace(&format!("other-{agent}")),
+                "key",
+                1,
+                vec![1],
+                None,
+            )
+            .await
+            .unwrap();
+    }
+    assert!(storage.root.cache.get(&db).await.is_none());
+    FileLifetime::get(storage.root.root_dir.join(&db))
+        .wait_retired()
+        .await;
+
+    assert_eq!(
+        storage
+            .read("test", "read", "entry", ns.clone(), "key", 1, 1)
+            .await
+            .unwrap(),
+        vec![(1, vec![37])]
+    );
+    assert!(matches!(
+        storage
+            .append(
+                "test",
+                "stale",
+                "entry",
+                ns.clone(),
+                "key",
+                2,
+                vec![2],
+                Some(ShardEpoch(6)),
+            )
+            .await,
+        Err(IndexedStorageError::Fenced {
+            actual: Some(ShardEpoch(7)),
+            ..
+        })
+    ));
+    storage
+        .append(
+            "test",
+            "append",
+            "entry",
+            ns,
+            "key",
+            2,
+            vec![2],
+            Some(ShardEpoch(7)),
+        )
+        .await
+        .unwrap();
+}

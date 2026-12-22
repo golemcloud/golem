@@ -2301,14 +2301,8 @@ impl ComponentLayerApplyContext {
             _ => None,
         };
 
-        // Subpath, relative to `_build/wasm/<profile>/build/`, where `moon build`
-        // emits the .wasm artifact for this component. `moon build` writes either
-        // `<root_pkg>.wasm` for a root-level package or `<dir>/<last-segment>.wasm`
-        // for a sub-package, where the package name is the last segment of the
-        // package directory, not the whole directory path. By convention the moon
-        // module name equals the application name, which equals the part of
-        // `componentName` before `:`. Pre-computing this here lets the moonbit
-        // template avoid embedding that branching.
+        // Stable staging subpath for the artifact reported by Moon. It is independent
+        // of the module name and Moon's effective workspace output directory.
         let moonbit_build_package_path = match (
             component_dir_rel.as_deref(),
             component_name.as_ref().map(|n| n.0.as_str()),

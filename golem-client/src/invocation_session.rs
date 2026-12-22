@@ -4101,6 +4101,11 @@ fn stream_lane(graph: &SchemaGraph, ty: &SchemaType) -> Result<StreamLane, Strin
     })
 }
 
+pub use self::{
+    AgentBinary as ActorBinary, AgentStream as ActorStream, AgentStreamError as ActorStreamError,
+    AgentStreamOutput as ActorStreamOutput,
+};
+
 #[derive(Debug, thiserror::Error)]
 pub enum AgentStreamError {
     #[error("stream producer failed: {0}")]

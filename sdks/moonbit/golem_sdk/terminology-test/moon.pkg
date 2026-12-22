@@ -1,0 +1,13 @@
+import {
+  "golemcloud/golem_sdk/actors",
+  "golemcloud/golem_sdk/agents",
+  "golemcloud/golem_sdk/function",
+  "golemcloud/golem_sdk/function-core" @core,
+  "golemcloud/golem_sdk/function-middleware" @middleware,
+  "golemcloud/golem_sdk/tool",
+  "golemcloud/golem_sdk/schema",
+  "golemcloud/golem_sdk/api",
+  "golemcloud/golem_sdk/reflection",
+} for "test"
+
+supported_targets = "+wasm"

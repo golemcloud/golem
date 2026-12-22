@@ -1,6 +1,6 @@
 ---
 name: golem-add-llm-moonbit
-description: "Adding LLM and AI capabilities to a MoonBit Golem agent. Use when the user wants to add LLM chat, embeddings, or any AI provider integration to a MoonBit agent."
+description: "Adding LLM and AI capabilities to a MoonBit Golem actor (agent). Use when the user wants to add LLM chat, embeddings, or any AI provider integration to a MoonBit actor."
 ---
 
 # Adding LLM and AI Capabilities (MoonBit)
@@ -52,9 +52,10 @@ async fn send_request(request : @http.Request) -> Result[@http.Response, @http.E
 To implement a provider adapter:
 
 1. Serialize a structured JSON object, not interpolated JSON text. For OpenAI
-   Chat Completions use `{"model": model.to_json(), "messages": [{"role": "user",
-   "content": prompt.to_json()}]}` as a MoonBit `Json` value and call `.stringify()`.
-   String literals have a JSON literal overload; String variables require `.to_json()`.
+   Chat Completions use `{"model": ToJson::to_json(model), "messages": [{"role": "user",
+   "content": ToJson::to_json(prompt)}]}` as a MoonBit `Json` value and call `.stringify()`.
+   String literals have a JSON literal overload; String variables require `ToJson::to_json(value)`
+   (a trait method, so `value.to_json()` does not compile).
 2. Encode the JSON with `@utf8.encode(body[:])`. Do not use `String::to_bytes()`;
    it produces UTF-16LE, not HTTP UTF-8.
 3. Build a Preview 3 `Request` with method POST, scheme HTTPS, authority
@@ -76,8 +77,8 @@ the helper and every caller async:
 ```moonbit
 async fn provider_chat(model : String, credential : String, prompt : String) -> Result[String, String] {
   let body : Json = {
-    "model": model.to_json(),
-    "messages": [{ "role": "user", "content": prompt.to_json() }],
+    "model": ToJson::to_json(model),
+    "messages": [{ "role": "user", "content": ToJson::to_json(prompt) }],
   }
   let encoded = Bytes::to_fixedarray(@utf8.encode(body.stringify()[:]))
   let headers = @http.Fields::from_list([
@@ -146,13 +147,11 @@ pub async fn ChatAgent::ask(self : Self, question : String) -> Result[String, St
   }
   provider_chat(cfg.model, credential, question)
 }
-
-fn main {}
 ```
 
 This example exposes RPC only. If HTTP access is required, first add
 `#derive.mount("/chats/{chat_name}")` to `ChatAgent`, then
-`#derive.endpoint(post="/ask")` to `ask`, and deploy the agent through `httpApi`
+`#derive.endpoint(post="/ask")` to `ask`, and deploy the actor through `httpApi`
 in `golem.yaml`. Config is injected and has no mount variable. Load
 `golem-add-http-endpoint-moonbit` for deployment and authentication setup.
 

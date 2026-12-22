@@ -6,8 +6,19 @@ Golem is a distributed computing platform built in Rust. It uses `cargo-make` fo
 
 ## Backward Compatibility
 
-Golem development currently makes no backward-compatibility guarantees. Until this section is
-explicitly revised, **do not perform backward-compatibility work**.
+Golem development currently makes no backward-compatibility guarantees. Except for the terminology
+synonyms below, **do not perform backward-compatibility work**.
+
+- On `1.6.x`, additive public CLI and SDK synonyms for Golem agents → actors and tools → functions
+  are permitted. Keep existing names, behavior, type/value identity, and registration paths. Include
+  the corresponding macros, annotations, module paths, and generated clients. Keep record fields,
+  enum cases, wire/ABI contracts, user-defined names, messages, and versioned docs unchanged. This
+  exception permits terminology synonyms only, not protocol fallbacks or other compatibility work.
+  In the CLI, the actor and function spellings are the canonical command and flag names, and the
+  agent and tool spellings remain hidden aliases that select the same commands. The TypeScript REPL
+  accepts the alias spellings of CLI-derived commands without listing them. The bundled skills use
+  the actor and function terminology in prose and CLI commands, and keep SDK identifiers, skill
+  names, and configuration keys unchanged.
 
 - Make breaking changes directly and update every in-tree producer, consumer, test, fixture,
   generated artifact, and document to the new contract in the same change.
@@ -18,6 +29,13 @@ explicitly revised, **do not perform backward-compatibility work**.
 - Do not expand the scope of a task to accommodate older clients, servers, deployments, or stored
   data. If a task appears to require backward compatibility, treat it as conflicting with this
   repository policy rather than implementing it.
+
+One approved exception exists on the 1.6.x branch: keep RPC agent type resolution histories
+replayable across patch upgrades. Accept both the full-schema records written as
+`golem::agent::get_agent_type`, which 1.6.4 and 1.6.5 executors write, and existing compact
+implementer records when extending the resolution response. It covers this one contract and
+upgrades only, not rollback or executors of mixed versions. Do not extend it to other contracts
+without a new approval.
 
 ## Prerequisites
 

@@ -1,9 +1,9 @@
 ---
 name: golem-define-tool-scala
-description: "Defines and implements a typed Golem tool in Scala. Use when creating a tool provider or command schema."
+description: "Defines and implements a typed Golem function (tool) in Scala. Use when creating a function provider or command schema."
 ---
 
-# Define a Golem tool in Scala
+# Define a Golem function in Scala
 
 Annotate the definition trait and implementation class. The build plugin generates registration,
 metadata, and typed client sources:

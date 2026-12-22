@@ -23,16 +23,18 @@ pub struct AgentStreamWriter[T] {
 
 ///|
 /// Result of transferring one or more values to an agent stream.
+#derive(Debug, Eq)
 pub(all) enum AgentStreamWriteOutcome {
   /// The transport accepted every value in the write.
   Accepted
   /// The readable endpoint was dropped before every value was accepted.
   PeerDropped
-} derive(Debug, Eq)
+}
 
 ///|
 /// Failures specific to consuming a typed agent stream. Canonical operation
 /// cancellation is propagated unchanged rather than wrapped in this error.
+#derive(Debug, Eq)
 pub suberror AgentStreamReadError {
   /// The affine readable endpoint was already transferred or dropped.
   Ownership(String)
@@ -44,7 +46,7 @@ pub suberror AgentStreamReadError {
   ItemDecode(FromSchemaError)
   /// Direct wire decoding rejected the declared item shape or ownership.
   DirectDecode(WireError)
-} derive(Debug, Eq)
+}
 
 ///|
 fn[T] AgentStream::from_reader(

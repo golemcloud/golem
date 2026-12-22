@@ -15,6 +15,8 @@
 use golem_schema_derive::{FromSchema, IntoSchema};
 use serde::{Deserialize, Serialize};
 
+pub use AgentId as ActorId;
+
 /// Native counterpart of `golem:core/types@2.0.0::uuid`.
 pub type Uuid = uuid::Uuid;
 

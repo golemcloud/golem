@@ -167,6 +167,7 @@ impl<C: Serialize> TemplateRender<C> for app_raw::ExternalCommand {
     fn render(&self, env: &Environment, ctx: &C) -> Result<Self, Error> {
         Ok(app_raw::ExternalCommand {
             command: self.command.render(env, ctx)?,
+            moonbit_artifact: self.moonbit_artifact.render(env, ctx)?,
             dir: self.dir.render(env, ctx)?,
             env: self.env.render(env, ctx)?,
             rmdirs: self.rmdirs.render(env, ctx)?,

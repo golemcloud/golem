@@ -175,6 +175,7 @@ pub(super) fn live_unfinished_handle<P: DropPolicy>(
     DurableCallSession {
         start_idx,
         is_live: true,
+        claimed_function_name: None,
         persisted: true,
         request_upload: PendingUpload::already_durable(),
         replay: None,
@@ -230,6 +231,7 @@ fn synthetic_finished_handle_with_scope<P: DropPolicy>(
     DurableCallSession {
         start_idx,
         is_live: true,
+        claimed_function_name: None,
         persisted: true,
         request_upload: PendingUpload::already_durable(),
         replay: None,

@@ -401,43 +401,43 @@ impl ByteAttachment {
         }
         let bytes = bytes.into_boxed_slice().into_vec();
         let allocation_bytes = bytes.capacity();
-        let charge = loop {
-            let notified = self.changed.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            let plan = {
-                let state = self.state.lock().unwrap();
-                if let Some(cause) = &state.terminal {
-                    return Err(StreamWriteError::Closed(cause.clone()));
-                }
-                if self.memory.tracking_pending() {
-                    WritePlan::Wait
-                } else {
-                    match state.mode {
-                        AttachmentMode::Discard => WritePlan::Discard,
-                        AttachmentMode::Pending | AttachmentMode::Live => WritePlan::Accept,
-                        AttachmentMode::Completion { .. } => {
-                            if len > self.limit.saturating_sub(state.accepted_completion_bytes) {
-                                WritePlan::ResourceExhausted
-                            } else {
-                                WritePlan::Accept
-                            }
-                        }
-                        AttachmentMode::TerminalOnly => {
-                            unreachable!("terminal-only attachments always have a terminal")
-                        }
+        let plan = || {
+            let state = self.state.lock().unwrap();
+            if let Some(cause) = &state.terminal {
+                return Err(StreamWriteError::Closed(cause.clone()));
+            }
+            if self.memory.tracking_pending() {
+                return Ok(WritePlan::Wait);
+            }
+            Ok(match state.mode {
+                AttachmentMode::Discard => WritePlan::Discard,
+                AttachmentMode::Pending | AttachmentMode::Live => WritePlan::Accept,
+                AttachmentMode::Completion { .. } => {
+                    if len > self.limit.saturating_sub(state.accepted_completion_bytes) {
+                        WritePlan::ResourceExhausted
+                    } else {
+                        WritePlan::Accept
                     }
                 }
-            };
-
-            match plan {
-                WritePlan::Discard => return Ok(None),
-                WritePlan::ResourceExhausted => {
-                    return Ok(Some(PreparedAttachmentWrite {
-                        operation: Some(operation),
-                        content: Some(PreparedWriteContent::ResourceExhausted),
-                    }));
+                AttachmentMode::TerminalOnly => {
+                    unreachable!("terminal-only attachments always have a terminal")
                 }
+            })
+        };
+        let resource_exhausted = |operation| {
+            Ok(Some(PreparedAttachmentWrite {
+                operation: Some(operation),
+                content: Some(PreparedWriteContent::ResourceExhausted),
+            }))
+        };
+        let notified = self.changed.notified();
+        tokio::pin!(notified);
+        let charge = 'admission: loop {
+            notified.set(self.changed.notified());
+            notified.as_mut().enable();
+            match plan()? {
+                WritePlan::Discard => return Ok(None),
+                WritePlan::ResourceExhausted => return resource_exhausted(operation),
                 WritePlan::Accept => {}
                 WritePlan::Wait => {
                     notified.as_mut().await;
@@ -445,21 +445,31 @@ impl ByteAttachment {
                 }
             }
 
+            // One reservation serves the write until its plan changes. A notification that
+            // leaves the plan accepting, such as a consumed chunk, keeps the reservation, so an
+            // admission waiting for evicted memory is not started again and does not evict again.
             let reservation = self.memory.reserve(allocation_bytes);
             tokio::pin!(reservation);
-            let charge = tokio::select! {
-                charge = &mut reservation => charge,
-                () = &mut notified => continue,
+            let outcome = loop {
+                tokio::select! {
+                    outcome = &mut reservation => break outcome,
+                    () = &mut notified => {}
+                }
+                notified.set(self.changed.notified());
+                notified.as_mut().enable();
+                if !matches!(plan()?, WritePlan::Accept) {
+                    continue 'admission;
+                }
             };
-            let reservation = match charge {
+            // The state can change in the poll that resolved the reservation; a write that is no
+            // longer accepted drops what it reserved.
+            if !matches!(plan()?, WritePlan::Accept) {
+                continue;
+            }
+            let reservation = match outcome {
                 AttachmentReservationOutcome::Reserved(reservation) => reservation,
                 AttachmentReservationOutcome::Pending => continue,
-                AttachmentReservationOutcome::Rejected => {
-                    return Ok(Some(PreparedAttachmentWrite {
-                        operation: Some(operation),
-                        content: Some(PreparedWriteContent::ResourceExhausted),
-                    }));
-                }
+                AttachmentReservationOutcome::Rejected => return resource_exhausted(operation),
             };
             break AttachmentCharge::new(reservation, self.charged_bytes.clone());
         };

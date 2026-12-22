@@ -22,14 +22,16 @@ pub type TypeId = String
 
 ///|
 /// A schema type node: a structural body plus its metadata envelope.
+#derive(Debug, Eq)
 pub(all) struct SchemaType {
   body : SchemaTypeBody
   metadata : @types.MetadataEnvelope
-} derive(Debug, Eq)
+}
 
 ///|
 /// The structural body of a recursive schema type. Recursive positions hold
 /// nested `SchemaType`s directly (the flat carrier holds indices instead).
+#derive(Debug, Eq)
 pub(all) enum SchemaTypeBody {
   /// Reference to a named definition in the enclosing `SchemaGraph`.
   Ref(TypeId)
@@ -54,7 +56,7 @@ pub(all) enum SchemaTypeBody {
   Flags(Array[String])
   Tuple(Array[SchemaType])
   List(SchemaType)
-  FixedList(SchemaType, UInt)
+  FixedList(SchemaType, UInt32)
   Map(SchemaType, SchemaType)
   Option(SchemaType)
   // ok, err (each optional: unit ok/err omit the payload)
@@ -77,37 +79,41 @@ pub(all) enum SchemaTypeBody {
   // WASI P3 asynchronous values
   Future(SchemaType?)
   Stream(SchemaType?)
-} derive(Debug, Eq)
+}
 
 ///|
+#derive(Debug, Eq)
 pub(all) struct NamedFieldType {
   name : String
   body : SchemaType
   metadata : @types.MetadataEnvelope
-} derive(Debug, Eq)
+}
 
 ///|
+#derive(Debug, Eq)
 pub(all) struct VariantCaseType {
   name : String
   payload : SchemaType?
   metadata : @types.MetadataEnvelope
-} derive(Debug, Eq)
+}
 
 ///|
+#derive(Debug, Eq)
 pub(all) struct UnionBranch {
   /// Logical branch name (carried in `union` values).
   tag : String
   body : SchemaType
   discriminator : @types.DiscriminatorRule
   metadata : @types.MetadataEnvelope
-} derive(Debug, Eq)
+}
 
 ///|
+#derive(Debug, Eq)
 pub(all) struct SecretSpec {
   /// Revealed payload type carried by this secret handle.
   inner : SchemaType
   category : String?
-} derive(Debug, Eq)
+}
 
 // ============================================================
 // Schema graph (recursive, self-contained)
@@ -116,12 +122,13 @@ pub(all) struct SecretSpec {
 ///|
 /// A named type definition inside a `SchemaGraph`. `id` is the stable
 /// identifier `Ref` bodies point at; `name` is display-only.
+#derive(Debug, Eq)
 pub(all) struct SchemaTypeDef {
   id : TypeId
   /// Optional human-readable qualified name (display only).
   name : String?
   body : SchemaType
-} derive(Debug, Eq)
+}
 
 ///|
 /// A self-contained schema graph: an ordered registry of named definitions
@@ -129,10 +136,11 @@ pub(all) struct SchemaTypeDef {
 /// `id`. Definition order is the first-seen / commit order produced by the
 /// recursive walk (it mirrors the Rust `golem-schema` `Vec<SchemaTypeDef>`);
 /// it is deterministic and is NOT sorted.
+#derive(Debug, Eq)
 pub(all) struct SchemaGraph {
   defs : Array[SchemaTypeDef]
   root : SchemaType
-} derive(Debug, Eq)
+}
 
 // ============================================================
 // Schema value (recursive)
@@ -141,16 +149,17 @@ pub(all) struct SchemaGraph {
 ///|
 /// A recursive schema value. Always conceptually paired with a `SchemaGraph`
 /// (see `TypedSchemaValue`).
+#derive(Debug, Eq)
 pub(all) enum SchemaValue {
   // Primitives
   Bool(Bool)
-  S8(Int)
-  S16(Int)
-  S32(Int)
+  S8(Int32)
+  S16(Int32)
+  S32(Int32)
   S64(Int64)
   U8(Byte)
-  U16(UInt)
-  U32(UInt)
+  U16(UInt32)
+  U32(UInt32)
   U64(UInt64)
   F32(Float)
   F64(Double)
@@ -159,8 +168,8 @@ pub(all) enum SchemaValue {
   // Structural composites
   Record(Array[SchemaValue])
   // case index, optional payload
-  Variant(UInt, SchemaValue?)
-  Enum(UInt)
+  Variant(UInt32, SchemaValue?)
+  Enum(UInt32)
   Flags(Array[Bool])
   Tuple(Array[SchemaValue])
   List(Array[SchemaValue])
@@ -192,13 +201,14 @@ pub(all) enum SchemaValue {
   Stream(GuestSchemaValueStreamHandle)
   // owned `permission-card` resource carried as an opaque, affine handle
   PermissionCard(@card.GuestPermissionCardHandle)
-} derive(Debug, Eq)
+}
 
 ///|
+#derive(Debug, Eq)
 pub(all) struct SchemaMapEntry {
   key : SchemaValue
   value : SchemaValue
-} derive(Debug, Eq)
+}
 
 // ============================================================
 // Wire carrier (recursive)
@@ -207,10 +217,11 @@ pub(all) struct SchemaMapEntry {
 ///|
 /// A typed value: a self-contained schema graph paired with a value built
 /// against that schema.
+#derive(Debug, Eq)
 pub(all) struct TypedSchemaValue {
   graph : SchemaGraph
   value : SchemaValue
-} derive(Debug, Eq)
+}
 
 ///|
 /// Host-provided cleanup for owned resources rejected at a schema-value
@@ -306,7 +317,7 @@ pub fn empty_metadata() -> @types.MetadataEnvelope {
 /// Wrap a body into a `SchemaType` node, defaulting to empty metadata.
 pub fn schema_type(
   body : SchemaTypeBody,
-  metadata? : @types.MetadataEnvelope = empty_metadata(),
+  metadata~ : @types.MetadataEnvelope = empty_metadata(),
 ) -> SchemaType {
   { body, metadata, }
 }
@@ -316,7 +327,7 @@ pub fn schema_type(
 pub fn field(
   name : String,
   body : SchemaType,
-  metadata? : @types.MetadataEnvelope = empty_metadata(),
+  metadata~ : @types.MetadataEnvelope = empty_metadata(),
 ) -> NamedFieldType {
   { name, body, metadata, }
 }
@@ -326,7 +337,7 @@ pub fn field(
 pub fn variant_case(
   name : String,
   payload? : SchemaType,
-  metadata? : @types.MetadataEnvelope = empty_metadata(),
+  metadata~ : @types.MetadataEnvelope = empty_metadata(),
 ) -> VariantCaseType {
   { name, payload, metadata, }
 }

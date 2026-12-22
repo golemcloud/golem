@@ -1,13 +1,13 @@
 ---
 name: golem-add-http-endpoint-scala
-description: "Exposing a Scala Golem agent over HTTP. Use when the user asks to add HTTP endpoints, mount an agent to a URL path, or expose agent methods as a REST API."
+description: "Exposing a Scala Golem actor (agent) over HTTP. Use when the user asks to add HTTP endpoints, mount an actor to a URL path, or expose actor methods as a REST API."
 ---
 
-# Adding HTTP Endpoints to a Scala Golem Agent
+# Adding HTTP Endpoints to a Scala Golem Actor
 
 ## Overview
 
-Golem agents can be exposed over HTTP using code-first route definitions. This involves:
+Golem actors can be exposed over HTTP using code-first route definitions. This involves:
 1. Adding a `mount` parameter to `@agentDefinition`
 2. Annotating methods with `@endpoint`
 3. Adding an `httpApi` deployment section to `golem.yaml` (load the `golem-configure-api-domain` skill)
@@ -17,7 +17,7 @@ Golem agents can be exposed over HTTP using code-first route definitions. This i
 | Skill | When to Load |
 |---|---|
 | `golem-http-params-scala` | Path/query/header variable mapping, body mapping, supported types, response mapping |
-| `golem-make-http-request-scala` | Making outgoing HTTP requests from agent code, especially when calling other Golem agent endpoints (required for correct JSON body formatting) |
+| `golem-make-http-request-scala` | Making outgoing HTTP requests from actor code, especially when calling other Golem actor endpoints (required for correct JSON body formatting) |
 | `golem-add-http-auth-scala` | Enabling authentication |
 | `golem-add-cors-scala` | Configuring CORS allowed origins |
 | `golem-configure-api-domain` | Setting up `httpApi` in `golem.yaml`, security schemes, domain deployments, and `subdomain` versus `domain` choices |
@@ -141,9 +141,9 @@ Import `durableStreamSlot` and `durableStreams` from `golem.runtime.annotations`
 - Omit either numeric argument to use the worker-service default. An explicit live-reader limit must be 1 through 16 and applies to long-poll and SSE. An explicit append limit must be positive and cannot be set when external writes are disabled. A route-local limit rejection is `429` with `Retry-After: 1`.
 - Limits are maintained per route and worker-service node, not as a cluster-wide quota.
 
-## Phantom Agents
+## Phantom Actors
 
-Set `phantomAgent = true` to create a new agent instance for each HTTP request, enabling fully parallel processing:
+Set `phantomAgent = true` to create a new actor instance for each HTTP request, enabling fully parallel processing:
 
 ```scala
 @agentDefinition(
@@ -152,7 +152,7 @@ Set `phantomAgent = true` to create a new agent instance for each HTTP request, 
 )
 trait WebhookHandler extends BaseAgent {
   class Id(val value: String)
-  // Each HTTP request gets its own agent instance
+  // Each HTTP request gets its own actor instance
 }
 ```
 
@@ -210,9 +210,9 @@ override def download(name: String): Future[Either[String, Option[UnstructuredBi
   })
 ```
 
-Generated RPC clients copy method signatures but not the imports of the agent trait's file, so use
+Generated RPC clients copy method signatures but not the imports of the actor trait's file, so use
 the fully qualified `golem.schema.UnstructuredBinary` / `golem.schema.UnstructuredText` names in the
-agent trait. Load `golem-http-params-scala` for unstructured request bodies.
+actor trait. Load `golem-http-params-scala` for unstructured request bodies.
 
 ## Complete Example
 

@@ -26,10 +26,11 @@ pub(all) struct AgentConfigEntry {
 
 ///|
 /// Response of a `POST /v1/agents/create-agent` request.
+#derive(Debug)
 pub(all) struct CreateAgentResponse {
   agent_id : AgentId
   component_revision : UInt64?
-} derive(Debug)
+}
 
 ///|
 /// Response of a `POST /v1/agents/invoke-agent` request.

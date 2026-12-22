@@ -1,6 +1,6 @@
 ---
 name: golem-add-transactions-ts
-description: "Adding saga-pattern transactions with compensation to a TypeScript Golem agent. Use when the user asks about transactions, sagas, compensation, rollback, or multi-step operations that need undo logic."
+description: "Adding saga-pattern transactions with compensation to a TypeScript Golem actor (agent). Use when the user asks about transactions, sagas, compensation, rollback, or multi-step operations that need undo logic."
 ---
 
 # Saga-Pattern Transactions (TypeScript)
@@ -64,7 +64,7 @@ const outcome = await fallibleSaga<{ reservation: string; charge: string }, stri
 
 ## Infallible Sagas
 
-`infallibleSaga` compensates successful steps in reverse order after a failure, then asks the host policy whether another attempt is allowed. Resolve verb `saga`, noun the agent URN, with `attempt` and `error-kind`. `next-retry-delay` uses the existing host evaluator and opaque binary continuation; the SDK uses durable clocks and timers. No matching policy selects the agent default. Unbounded policies are rejected rather than silently capped. Count/time/never exhaustion and selector/evaluator errors produce `SagaRetryFailure`, retaining the original failure. New attempts append history without rewinding. Here `saga.execute(step, input)` returns the step's success value directly:
+`infallibleSaga` compensates successful steps in reverse order after a failure, then asks the host policy whether another attempt is allowed. Resolve verb `saga`, noun the actor URN, with `attempt` and `error-kind`. `next-retry-delay` uses the existing host evaluator and opaque binary continuation; the SDK uses durable clocks and timers. No matching policy selects the actor default. Unbounded policies are rejected rather than silently capped. Count/time/never exhaustion and selector/evaluator errors produce `SagaRetryFailure`, retaining the original failure. New attempts append history without rewinding. Here `saga.execute(step, input)` returns the step's success value directly:
 
 ```typescript
 import { infallibleSaga } from '@golemcloud/golem-ts-sdk';
@@ -77,7 +77,7 @@ const result = await infallibleSaga(async (saga) => {
 // Resolves on success; handle SagaRetryFailure on exhaustion, policy error or partial rollback.
 ```
 
-## Using a Saga Inside an Agent Method
+## Using a Saga Inside an Actor Method
 
 ```typescript
 import { z } from 'zod';

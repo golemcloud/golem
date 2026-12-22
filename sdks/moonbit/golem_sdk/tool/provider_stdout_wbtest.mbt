@@ -95,7 +95,7 @@ test "provider stdout writes, finishes, and drops exactly once" {
 test "provider stdout batches bytes in bounded 64 KiB writes" {
   run_provider_async(() => {
     for use_bytes in [false, true] {
-      let lengths : Array[Int] = []
+      let lengths : Array[Int32] = []
       let stdout = provider_output_from_callbacks(
         bytes => {
           lengths.push(bytes.length())
@@ -195,7 +195,7 @@ test "provider stdout closes when the host writer is already closed" {
     )
     try stdout.write([1]) catch {
       @toolStreams.StreamWriteError::Closed(
-        @toolStreams.ByteStreamCloseCause::ConsumerCancelled
+        @toolStreams.ByteStreamCloseCause::ConsumerCancelled,
       ) => ()
       _ => fail("unexpected provider stdout write error")
     } noraise {
@@ -219,7 +219,7 @@ test "provider stdout closes when the host writer is already closed" {
     )
     try finish_stdout.finish() catch {
       @toolStreams.StreamWriteError::Closed(
-        @toolStreams.ByteStreamCloseCause::Finished
+        @toolStreams.ByteStreamCloseCause::Finished,
       ) => ()
       _ => fail("unexpected finish close cause")
     } noraise {
@@ -242,7 +242,7 @@ test "provider stdout closes when the host writer is already closed" {
     )
     try fail_stdout.fail(@toolCore.ToolStreamError::Abandoned) catch {
       @toolStreams.StreamWriteError::Closed(
-        @toolStreams.ByteStreamCloseCause::ConsumerCancelled
+        @toolStreams.ByteStreamCloseCause::ConsumerCancelled,
       ) => ()
       _ => fail("unexpected fail close cause")
     } noraise {

@@ -163,6 +163,7 @@ fn encode_output_schema(
 /// resulting indices are installed as `NamedField.schema` /
 /// `OutputSchema::Single` / `AgentConfigDeclaration.value_type`, and the encoded
 /// pool becomes `AgentType.schema`.
+#alias(to_actor_type)
 pub fn AgentTypeDef::to_agent_type(
   self : AgentTypeDef,
 ) -> @common.AgentType raise @model.SchemaModelError {

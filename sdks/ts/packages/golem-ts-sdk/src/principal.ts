@@ -79,6 +79,10 @@ class AgentPrincipal extends BasePrincipal {
   get agentId() {
     return this.inner.agentId;
   }
+
+  get actorId() {
+    return this.agentId;
+  }
 }
 
 class GolemUserPrincipal extends BasePrincipal {

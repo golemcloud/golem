@@ -1,13 +1,13 @@
 ---
 name: golem-http-params-moonbit
-description: "Mapping path, query, header, and body parameters for HTTP endpoints in MoonBit Golem agents. Use when configuring how HTTP request data maps to agent method parameters."
+description: "Mapping path, query, header, and body parameters for HTTP endpoints in MoonBit Golem actors (agents). Use when configuring how HTTP request data maps to actor method parameters."
 ---
 
 # HTTP Request and Response Parameter Mapping (MoonBit)
 
 ## Overview
 
-When an agent is exposed over HTTP, Golem maps parts of each HTTP request to constructor and method parameters. This skill covers how path segments, query parameters, headers, and request bodies are mapped, which types are supported for each, and how return types map to HTTP responses.
+When an actor is exposed over HTTP, Golem maps parts of each HTTP request to constructor and method parameters. This skill covers how path segments, query parameters, headers, and request bodies are mapped, which types are supported for each, and how return types map to HTTP responses.
 
 ## Path Variables
 
@@ -15,7 +15,7 @@ Path variables `{var_name}` in mount or endpoint paths map to parameters by name
 
 ```moonbit
 ///|
-/// A task management agent
+/// A task management actor
 #derive.agent
 #derive.mount("/api/tasks/{task_name}")
 pub(all) struct TaskAgent {
@@ -24,7 +24,7 @@ pub(all) struct TaskAgent {
 
 ///|
 fn TaskAgent::new(task_name : String) -> TaskAgent {
-  { task_name }
+  { task_name, }
 }
 
 ///|
@@ -221,11 +221,12 @@ All custom structs and enums used as parameters or return types must be annotate
 
 ```moonbit
 #derive.golem_schema
+#derive(Eq)
 pub(all) enum Priority {
   Low
   Medium
   High
-} derive(Eq)
+}
 
 #derive.golem_schema
 pub(all) struct TaskInfo {
@@ -239,7 +240,7 @@ pub(all) struct TaskInfo {
 
 ```moonbit
 ///|
-/// A REST API agent exposing weather data via HTTP endpoints
+/// A REST API actor exposing weather data via HTTP endpoints
 #derive.agent
 #derive.mount("/api/{city}/weather")
 pub(all) struct WeatherAgent {
@@ -280,4 +281,4 @@ pub fn WeatherAgent::set_temperature(
 
 ## Related Skills
 
-- Load `golem-add-http-endpoint-moonbit` for the high-level workflow of defining and mounting HTTP endpoints on an agent
+- Load `golem-add-http-endpoint-moonbit` for the high-level workflow of defining and mounting HTTP endpoints on an actor

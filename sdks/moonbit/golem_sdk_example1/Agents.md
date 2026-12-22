@@ -21,10 +21,10 @@ Key concepts:
 
 ```
 golem.yaml                        # Root application manifest
-moon.mod.json                     # Module definition (deps, preferred-target: wasm)
+moon.mod                          # Module definition (imports, preferred_target = "wasm")
 moon.pkg                          # Root package config
 golem_moonbit_examples/           # Component package (each becomes a WASM component)
-  moon.pkg                        # Package config (imports, is-main, link exports)
+  moon.pkg                        # Package config (imports, foreign_library, link exports)
   counter.mbt                     # Counter agent definition
   task_manager.mbt                # TaskManager agent + custom types
   multimodal_agent.mbt            # VisionAgent with multimodal input
@@ -191,7 +191,7 @@ pub fn Counter::get_value(self : Self) -> UInt64 {
 }
 ```
 
-The `fn main {}` block must exist in the main package (can be empty). Multiple agents can coexist in the same package — each gets registered in the generated `fn init {}` block.
+Set `pkgtype(kind: "foreign_library")` in the component's `moon.pkg` and omit `fn main`. Executable packages emit WASI Preview 1 imports and `_start`, which fail component initialization. Multiple agents can coexist in the same package — each gets registered in the generated `fn init {}` block.
 
 ### Ephemeral Agents
 
@@ -412,7 +412,7 @@ golem agent invoke -L '<agent-id>' 'method' args   # Invoke method directly
 - Do NOT manually edit generated files (`golem_reexports.mbt`, `golem_agents.mbt`, `golem_derive.mbt`, `golem_clients.mbt`)
 - Do NOT manually edit files in `wit/` directories — they are managed by the SDK
 - `golem-temp/` and `_build/` are gitignored build artifacts
-- The `fn main {}` block must exist in the main package (can be empty)
+- Component packages use `pkgtype(kind: "foreign_library")` in `moon.pkg` and have no `fn main`
 - Multiple agents can coexist in the same package
 
 ## Coding Convention

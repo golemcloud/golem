@@ -33,7 +33,7 @@
 pub async fn Conn::from_http_client(
   conn : @http.Client,
   path : StringView,
-  extra_headers? : @http.Headers = Map([]),
+  extra_headers~ : @http.Headers = Map([]),
   required_subprotocol? : String,
 ) -> Conn {
   // Ref : https://datatracker.ietf.org/doc/html/rfc6455#section-4.1
@@ -124,7 +124,7 @@ fn selected_subprotocol_is_valid(
 #as_free_fn
 pub async fn Conn::connect(
   url : String,
-  headers? : @http.Headers = Map([]),
+  headers~ : @http.Headers = Map([]),
   proxy? : @http.Client,
   required_subprotocol? : String,
 ) -> Conn {

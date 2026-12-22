@@ -111,7 +111,7 @@ use golem_worker_executor::preview2::golem::agent::host::{
 };
 use golem_worker_executor::preview2::{golem_api_1_x, golem_durability};
 use golem_worker_executor::services::HasWorker;
-use golem_worker_executor::services::active_agents::memory_probe::FixedProbe;
+use golem_worker_executor::services::active_agents::memory_probe::{FixedProbe, MemoryProbe};
 use golem_worker_executor::services::active_agents::{ActiveAgents, InvocationLoops};
 use golem_worker_executor::services::agent_types::AgentTypesService;
 use golem_worker_executor::services::agent_webhooks::AgentWebhooksService;
@@ -1766,19 +1766,27 @@ impl TestWorkerExecutor {
             .await
     }
 
+    /// Stores the component at `source_path` under `name` with the given id, as the first
+    /// revision. Agent types without an entry in `agent_type_provision_configs` get the default
+    /// test provisioning, with a new initial permission card.
     pub async fn store_component_with_id(
         &self,
+        source_path: &Path,
         name: &str,
         component_id: &ComponentId,
+        agent_type_provision_configs: BTreeMap<
+            golem_common::model::agent::AgentTypeName,
+            golem_common::base_model::component_metadata::AgentTypeProvisionConfig,
+        >,
         environment_id: &EnvironmentId,
     ) -> anyhow::Result<Component> {
-        let source_path = self.deps.component_directory.join(format!("{name}.wasm"));
         self.deps
             .component_writer
             .add_component_with_id(
-                &source_path,
+                source_path,
                 component_id,
                 name,
+                agent_type_provision_configs,
                 *environment_id,
                 self.context.application_id,
                 self.context.account_id,
@@ -2664,6 +2672,7 @@ type WrapWorkerProxyFn = dyn Fn(Arc<dyn WorkerProxy>) -> Arc<dyn WorkerProxy> + 
 type CreateCardServiceFn = dyn Fn() -> Arc<dyn CardService> + Send + Sync;
 type CreateDirectInvocationAuthFn = dyn Fn() -> Arc<dyn DirectInvocationAuthService> + Send + Sync;
 type WrapShardServiceFn = dyn Fn(Arc<dyn ShardService>) -> Arc<dyn ShardService> + Send + Sync;
+type CreateMemoryProbeFn = dyn Fn(u64) -> Box<dyn MemoryProbe> + Send + Sync;
 
 #[derive(Clone, Default)]
 pub struct TestExecutorOverrides {
@@ -2690,6 +2699,10 @@ pub struct TestExecutorOverrides {
     pub wrap_shard_service: Option<Arc<WrapShardServiceFn>>,
     pub wrap_worker_proxy: Option<Arc<WrapWorkerProxyFn>>,
     pub create_card_service: Option<Arc<CreateCardServiceFn>>,
+    /// Creates the memory probe of measured admission from the limit that
+    /// `system_memory_override` pins, in place of a fixed probe that reports no usage. A test
+    /// uses it to control the usage that admission reads. Needs `system_memory_override`.
+    pub create_memory_probe: Option<Arc<CreateMemoryProbeFn>>,
     pub create_direct_invocation_auth: Option<Arc<CreateDirectInvocationAuthFn>>,
     pub environment_state_service: Option<Arc<dyn EnvironmentStateService>>,
     /// Replaces the named quota service so tests can assert the owner environment used by
@@ -2971,6 +2984,63 @@ pub async fn agent_oplog_length(
             &owned_agent_id.agent_id.to_redis_key(),
         )
         .await?)
+}
+
+/// The entries of the agent's durable oplog as stored, with their oplog indexes, read without
+/// going through any executor.
+pub async fn agent_oplog_entries(
+    deps: &WorkerExecutorTestDependencies,
+    context: &TestContext,
+    owned_agent_id: &OwnedAgentId,
+) -> anyhow::Result<Vec<(u64, Vec<u8>)>> {
+    let storage = sqlite_indexed_storage(deps, context).await?;
+    Ok(storage
+        .read(
+            "oplog",
+            "test_read",
+            "entry",
+            IndexedStorageNamespace::OpLog {
+                agent_id: owned_agent_id.agent_id(),
+                agent_mode: AgentMode::Durable,
+            },
+            &owned_agent_id.agent_id.to_redis_key(),
+            0,
+            i64::MAX as u64,
+        )
+        .await?)
+}
+
+/// Writes `entries`, as [`agent_oplog_entries`] returns them, into the agent's empty durable
+/// oplog. It restores the entries only: no shard epoch, no status record and no payload stored
+/// outside the oplog, so the executor rebuilds the agent's state from the entries. The storage
+/// is reached as by [`take_agent_oplog_over_at_epoch`], so no executor may run on it meanwhile.
+pub async fn restore_agent_oplog(
+    deps: &WorkerExecutorTestDependencies,
+    context: &TestContext,
+    owned_agent_id: &OwnedAgentId,
+    entries: &[(u64, Vec<u8>)],
+) -> anyhow::Result<()> {
+    let storage = sqlite_indexed_storage(deps, context).await?;
+    let namespace = IndexedStorageNamespace::OpLog {
+        agent_id: owned_agent_id.agent_id(),
+        agent_mode: AgentMode::Durable,
+    };
+    let key = owned_agent_id.agent_id.to_redis_key();
+    for (id, entry) in entries {
+        storage
+            .append(
+                "oplog",
+                "test_restore",
+                "entry",
+                namespace.clone(),
+                &key,
+                *id,
+                entry.clone(),
+                None,
+            )
+            .await?;
+    }
+    Ok(())
 }
 
 fn apply_sqlite_storage_config(
@@ -4295,7 +4365,13 @@ impl Bootstrap<TestWorkerCtx> for TestServerBootstrap {
         shutdown_token: tokio_util::sync::CancellationToken,
     ) -> anyhow::Result<Arc<ActiveAgents<TestWorkerCtx>>> {
         Ok(Arc::new(
-            in_process_active_agents(golem_config, initial_files_service, shutdown_token).await?,
+            in_process_active_agents(
+                golem_config,
+                initial_files_service,
+                shutdown_token,
+                self.overrides.create_memory_probe.as_deref(),
+            )
+            .await?,
         ))
     }
 
@@ -4550,16 +4626,24 @@ struct ProductionContextTestServerBootstrap {
 /// test, so a process-RSS probe cannot see this executor's footprint. Measured admission is off
 /// for ordinary tests. A test that pins a limit with `system_memory_override` keeps admission,
 /// with a fixed probe that reports that limit and no usage, so admission depends only on the
-/// granted accounting against the pinned limit; `worker_memory_ratio` still applies.
+/// granted accounting against the pinned limit; `worker_memory_ratio` still applies. A test
+/// that supplies `create_memory_probe` gets its probe for the pinned limit instead.
 async fn in_process_active_agents<Ctx: WorkerCtx>(
     golem_config: &GolemConfig,
     initial_files_service: Arc<InitialAgentFilesService>,
     shutdown_token: tokio_util::sync::CancellationToken,
+    create_memory_probe: Option<&CreateMemoryProbeFn>,
 ) -> anyhow::Result<ActiveAgents<Ctx>> {
+    if create_memory_probe.is_some() && golem_config.memory.system_memory_override.is_none() {
+        return Err(anyhow!("create_memory_probe needs system_memory_override"));
+    }
     Ok(match golem_config.memory.system_memory_override {
         Some(limit) => {
             ActiveAgents::new_with_probe(
-                Box::new(FixedProbe::new(limit, 0)),
+                create_memory_probe.map_or_else(
+                    || Box::new(FixedProbe::new(limit, 0)) as Box<dyn MemoryProbe>,
+                    |create| create(limit),
+                ),
                 &golem_config.active_agents,
                 &golem_config.memory,
                 &golem_config.filesystem_storage,
@@ -4674,7 +4758,8 @@ impl Bootstrap<golem_worker_executor::workerctx::default::Context>
         shutdown_token: tokio_util::sync::CancellationToken,
     ) -> anyhow::Result<Arc<ActiveAgents<golem_worker_executor::workerctx::default::Context>>> {
         let active_agents = Arc::new(
-            in_process_active_agents(golem_config, initial_files_service, shutdown_token).await?,
+            in_process_active_agents(golem_config, initial_files_service, shutdown_token, None)
+                .await?,
         );
         self.active_agents
             .set(active_agents.clone())
@@ -5622,9 +5707,9 @@ async fn start_with_mutable_agent_storage_quota_and_metering_on_managed_xfs(
 /// A `ResourceLimits` implementation that enforces fixed per-invocation HTTP and RPC
 /// call limits while keeping fuel, memory, and table elements unlimited.
 /// Used by per-invocation call-limit tests.
-struct FixedInvocationLimitResourceLimits {
-    per_invocation_http_call_limit: u64,
-    per_invocation_rpc_call_limit: u64,
+pub struct FixedInvocationLimitResourceLimits {
+    pub per_invocation_http_call_limit: u64,
+    pub per_invocation_rpc_call_limit: u64,
 }
 
 #[async_trait]

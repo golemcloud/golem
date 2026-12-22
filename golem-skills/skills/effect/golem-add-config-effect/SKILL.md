@@ -1,12 +1,12 @@
 ---
 name: golem-add-config-effect
-description: "Adding typed configuration to an Effect-based Golem agent. Use when an @golemcloud/effect-golem agent needs settings or parameters supplied through golem.yaml, the CLI, or RPC overrides."
+description: "Adding typed configuration to an Effect-based Golem actor (agent). Use when an @golemcloud/effect-golem actor needs settings or parameters supplied through golem.yaml, the CLI, or RPC overrides."
 ---
 
-# Adding Typed Configuration to an Effect Golem Agent
+# Adding Typed Configuration to an Effect Golem Actor
 
-Effect agents model configuration as an Effect service created by `defineConfig`. Each field is
-declared with Effect Schema, and the service is attached to the agent definition with the
+Effect actors model configuration as an Effect service created by `defineConfig`. Each field is
+declared with Effect Schema, and the service is attached to the actor definition with the
 `config` property. The runtime supplies the service to the constructor Effect and every method
 handler.
 
@@ -15,11 +15,11 @@ handler.
 1. Define nested configuration records with `Schema.Struct`.
 2. Create a config service class with `defineConfig(name, fields)`.
 3. Attach the class to `defineAgent` as `config: MyAgentConfig`.
-4. Keep durable identity in `id`; config is not a agent id field.
+4. Keep durable identity in `id`; config is not an actor id field.
 5. Yield the config service and its field Effects inside method handlers.
-6. Set values in `golem.yaml`, at agent creation, or through typed RPC overrides.
+6. Set values in `golem.yaml`, at actor creation, or through typed RPC overrides.
 
-## Agent with Typed Config
+## Actor with Typed Config
 
 ```typescript
 import { Effect, Schema } from "effect";
@@ -102,7 +102,7 @@ and read from a fresh config service on the next invocation.
 
 ## Providing Config Values
 
-Set defaults under the agent in `golem.yaml`:
+Set defaults under the actor in `golem.yaml`:
 
 ```yaml
 agents:
@@ -115,18 +115,18 @@ agents:
         port: 8080
 ```
 
-Override values when creating an individual agent. Dot-separated keys address nested fields:
+Override values when creating an individual actor. Dot-separated keys address nested fields:
 
 ```shell
-golem agent new 'MyAgent("agent-1")' \
+golem actor new 'MyAgent("agent-1")' \
   --config 'appName="CLI Application"' \
   --config maxRetries=5 \
   --config 'server.host="example.com"' \
   --config server.port=8443
 ```
 
-For an RPC-created remote agent, use the typed `overrides` option. Overrides are recursively
-partial, apply when the remote agent is first created, and cannot override secret fields:
+For an RPC-created remote actor, use the typed `overrides` option. Overrides are recursively
+partial, apply when the remote actor is first created, and cannot override secret fields:
 
 ```typescript
 const program = Effect.gen(function* () {
@@ -154,8 +154,8 @@ const program = Effect.gen(function* () {
   `Option.Option<T>` rather than trapping when the key is absent.
 - Config keys retain TypeScript camelCase in `golem.yaml` and CLI paths.
 - Config source precedence is `componentTemplates` → `components` → `agents`, with presets
-  resolved within each template, component, and agent layer. Agent-creation or RPC overrides take
+  resolved within each template, component, and actor layer. Actor-creation or RPC overrides take
   precedence over manifest defaults.
 - Do not use `Config<T>` from `@golemcloud/golem-ts-sdk`, manually provide a config Layer, or
   implement handlers as plain `async` functions.
-- Run `golem build` after changing the schemas or agent definition.
+- Run `golem build` after changing the schemas or actor definition.

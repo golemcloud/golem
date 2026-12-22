@@ -224,7 +224,7 @@ fn emit_constructed_agent(
   buf : StringBuilder,
   indent : String,
   snapshot_format : String?,
-  multipart? : Bool = false,
+  multipart~ : Bool = false,
 ) -> Unit {
   let (snapshottable, format) = match snapshot_format {
     None => ("None", "None")
@@ -478,6 +478,7 @@ fn emit_snapshottable(buf : StringBuilder, agent : AgentInfo) -> Unit {
 /// Generates all agent registration code: the `init` block calling
 /// `register_agent`, the `RawAgent` dispatch impls, and snapshot savers for
 /// JSON-deriving agents.
+#alias(generate_actor_registration)
 pub fn generate_agent_registration(
   agents : Array[AgentInfo],
 ) -> @list.List[@syntax.Impl] {

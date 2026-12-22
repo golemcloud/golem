@@ -7,7 +7,8 @@ use golem_rust::bindings::wasi::keyvalue::eventual::{Bucket, get};
 use golem_rust::retry::{NamedPolicy, Policy, set_named_policy};
 use golem_rust::{
     ConfigSchema, FromSchema, FromWire, IntoSchema, IntoWire, PromiseId, SchemaValue, Uuid,
-    WireSchema, agent_definition, agent_implementation, encode_schema_value, oplog_commit,
+    WireSchema, actor_definition, actor_implementation, agent_definition, agent_implementation,
+    encode_schema_value, oplog_commit,
 };
 use std::future::Future;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -45,6 +46,9 @@ pub trait RustParent {
     async fn spawn_child(&self, data: String) -> Uuid;
     async fn call_ts_agent(&self, name: String) -> f64;
     fn inspect_missing_rpc_type(&self) -> String;
+    fn inspect_invalid_rpc_constructor(&self) -> String;
+    fn inspect_mistyped_rpc_constructor(&self) -> String;
+    async fn inspect_invalid_rpc_constructor_streams(&self, unreachable: bool) -> (String, bool);
 }
 
 struct RustParentImpl {
@@ -81,6 +85,45 @@ impl RustParent for RustParentImpl {
             Ok(_) => "unexpected success".to_string(),
             Err(error) => format!("{error:?}"),
         }
+    }
+
+    fn inspect_invalid_rpc_constructor(&self) -> String {
+        let constructor = encode_schema_value(&SchemaValue::Record { fields: Vec::new() })
+            .expect("failed to encode empty RPC constructor");
+        match WasmRpc::create("RustChild", constructor, None, Vec::new()) {
+            Ok(_) => "unexpected success".to_string(),
+            Err(error) => format!("{error:?}"),
+        }
+    }
+
+    fn inspect_mistyped_rpc_constructor(&self) -> String {
+        match WasmRpc::create("RustChild", encode_single_parameter(true), None, Vec::new()) {
+            Ok(_) => "unexpected success".to_string(),
+            Err(error) => format!("{error:?}"),
+        }
+    }
+
+    async fn inspect_invalid_rpc_constructor_streams(&self, unreachable: bool) -> (String, bool) {
+        let (mut writer, stream) = AgentStream::<u32>::new();
+        let mut constructor = golem_rust::schema::wit::encode_value_async(&SchemaValue::Record {
+            fields: vec![SchemaValue::Stream(stream.into_schema_stream())],
+        })
+        .await
+        .expect("failed to encode stream constructor");
+        if unreachable {
+            constructor.root = constructor.value_nodes.len() as i32;
+            constructor.value_nodes.push(
+                golem_rust::schema::wit::wire::SchemaValueNode::RecordValue(Vec::new()),
+            );
+        }
+        let rejection = match WasmRpc::create("RustChild", constructor, None, Vec::new()) {
+            Ok(_) => "unexpected success".to_string(),
+            Err(error) => format!("{error:?}"),
+        };
+        // The native consumer can acknowledge the item it consumes before discovering that
+        // publication was cancelled. The next write observes the closed reader.
+        let _ = writer.write_one(7).await;
+        (rejection, writer.write_one(11).await.is_err())
     }
 }
 
@@ -1580,7 +1623,7 @@ impl RpcCaller for RpcCallerImpl {
     }
 }
 
-#[agent_definition]
+#[actor_definition]
 pub trait RpcBlockingCounter {
     fn new(name: String) -> Self;
     fn inc_by(&mut self, value: u64);
@@ -1880,7 +1923,7 @@ impl RpcAuthTester for RpcAuthTesterImpl {
     }
 }
 
-#[agent_implementation]
+#[actor_implementation]
 impl CancelTester for CancelTesterImpl {
     fn new(name: String) -> Self {
         Self { _name: name }

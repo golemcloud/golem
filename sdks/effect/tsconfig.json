@@ -21,7 +21,8 @@
     "types": ["node"],
     "baseUrl": ".",
     "paths": {
-      "@golemcloud/effect-golem": ["./src/index.ts"]
+      "@golemcloud/effect-golem": ["./src/index.ts"],
+      "@golemcloud/effect-golem/middleware": ["./src/Middleware.ts"]
     }
   },
   "include": ["src/**/*", "test/**/*", "golem-types/**/*"],

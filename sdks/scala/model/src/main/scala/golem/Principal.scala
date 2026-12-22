@@ -23,6 +23,9 @@ import java.util.UUID
 sealed trait Principal extends Product with Serializable
 
 object Principal {
+  type Actor = Agent
+  val Actor: Agent.type = Agent
+
   final case class Oidc(
     sub: String,
     issuer: String,

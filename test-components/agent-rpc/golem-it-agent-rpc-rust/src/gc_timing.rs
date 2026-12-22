@@ -137,6 +137,10 @@ pub trait GcTimingCaller {
     /// snapshot it makes a different call instead: `extra` makes one more call first,
     /// `function` triggers instead of awaiting, `owner` calls another target.
     fn misbehave_then_await(&mut self, kind: String, promise_id: PromiseId) -> u64;
+    /// Makes no host call in the live run. When the agent was restored from a snapshot it
+    /// increments the target first, like a cache that the snapshot does not keep and the
+    /// restored agent warms again.
+    fn warm_after_restore(&mut self) -> u64;
     /// Starts `inc_after_promise(gate)` on the blocking counter without awaiting it, records a
     /// positional `RemoveRetryPolicy` entry, increments the target, drops the un-awaited future at
     /// the scheduled point, then awaits `promise_id`.
@@ -373,6 +377,13 @@ impl GcTimingCaller for GcTimingCallerImpl {
         }
         golem_rust::blocking_await_promise(&promise_id);
         self.completed += 1;
+        self.completed
+    }
+
+    fn warm_after_restore(&mut self) -> u64 {
+        if self.restored {
+            increment(&target(&self.name));
+        }
         self.completed
     }
 

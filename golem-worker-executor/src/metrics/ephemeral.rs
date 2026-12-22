@@ -19,7 +19,7 @@ use prometheus::*;
 lazy_static! {
     static ref EPHEMERAL_PROMISE_WAITING: Gauge = register_gauge!(
         "ephemeral_promise_waiting",
-        "Number of ephemeral agents currently waiting on promises"
+        "Number of outstanding host waits on promises from ephemeral agents"
     )
     .unwrap();
     static ref EPHEMERAL_NON_SUSPENDING_FAILURE_TOTAL: CounterVec = register_counter_vec!(

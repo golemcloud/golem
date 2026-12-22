@@ -1,11 +1,11 @@
 ---
 name: golem-permission-card-ts
-description: "Managing permission cards in a TypeScript Golem agent: the wallet, deriving narrower cards, inspecting, revoking, installing cards on other agents, scope cards on RPC calls, and passing cards through agent and tool schemas. Use when delegated authority is created, narrowed, sent, or withdrawn."
+description: "Managing permission cards in a TypeScript Golem actor (agent): the wallet, deriving narrower cards, inspecting, revoking, installing cards on other actors, scope cards on RPC calls, and passing cards through actor and function schemas. Use when delegated authority is created, narrowed, sent, or withdrawn."
 ---
 
 # Permission cards in TypeScript
 
-A permission card is an unforgeable capability held by an agent. The `permissions` namespace of
+A permission card is an unforgeable capability held by an actor. The `permissions` namespace of
 `@golemcloud/golem-ts-sdk` manages cards over `golem:permissions@0.1.0`:
 
 ```typescript
@@ -17,20 +17,20 @@ import { permissions, Duration, type PermissionCard } from '@golemcloud/golem-ts
 There are three card types, each with its own class. The SDK has no conversion API between them
 other than encoding and decoding a `PermissionCard` or `PolymorphicPermissionCard` through a
 schema: a decoded card takes the type that the schema declares, and the host keeps the card's real
-kind (see [Cards in agent and tool schemas](#cards-in-agent-and-tool-schemas)). A `ScopeCard`
+kind (see [Cards in actor and function schemas](#cards-in-actor-and-function-schemas)). A `ScopeCard`
 cannot be encoded:
 
 | Type | What it is |
 | --- | --- |
 | `PermissionCard` | A concrete card: every grant names concrete owners and resources. |
-| `PolymorphicPermissionCard` | A template card: its grants may contain slot variables (`?agent`, `?env`, ...), which resolve for each holder. An agent's initial card is a template. |
+| `PolymorphicPermissionCard` | A template card: its grants may contain slot variables (`?agent`, `?env`, ...), which resolve for each holder. An actor's initial card is a template. |
 | `ScopeCard` | An invocation-local card for one awaited RPC call. See [Scope cards](#scope-cards-on-rpc-calls). |
 
 `PermissionCard` and `PolymorphicPermissionCard` have the same operations. `derive` on either
 returns `PermissionCard | PolymorphicPermissionCard`, labelled by the host. A template card is a
-`derive` or `deriveScope` parent only while it is in this agent's wallet, where the host resolves
-it for this agent; a template card received from
-another agent returns `not-permitted` there.
+`derive` or `deriveScope` parent only while it is in this actor's wallet, where the host resolves
+it for this actor; a template card received from
+another actor returns `not-permitted` there.
 
 ## Grants and bounds
 
@@ -40,7 +40,7 @@ manifest as `class(owner) @ recipient : verb : resourceId`.
 ```typescript
 const readSecretEnv: permissions.PatternGrant = {
   class: 'env',
-  owner: '*/*/*/*/*', // any agent
+  owner: '*/*/*/*/*', // any actor
   recipient: '*',
   verb: 'read',
   resourceId: 'API_TOKEN',
@@ -67,7 +67,7 @@ Explicit derivation inherits the parent's exact denials and adds the requested d
 derivation takes complete bounds. Slot-bearing denials cannot prove universal attenuation, so
 the host may conservatively refuse a request; concrete inherited denials remain.
 Scope cards stay concrete: requested slots fail with `invalid-pattern` and an explicit message.
-For a slot-bearing tool owner, the host does not resolve aliases against caller metadata and
+For a slot-bearing function owner, the host does not resolve aliases against caller metadata and
 rejects metadata-dependent short flags. Use primary names.
 
 ## Operations
@@ -78,7 +78,7 @@ traps stay traps.
 
 | Call | Effect on the card |
 | --- | --- |
-| `permissions.wallet()` | Returns the owned cards in this agent's wallet as `WalletCard` entries. `release()` the ones you do not keep. |
+| `permissions.wallet()` | Returns the owned cards in this actor's wallet as `WalletCard` entries. `release()` the ones you do not keep. |
 | `permissions.walletVersion()` | Wallet version; changes whenever the set of installed cards changes. |
 | `permissions.deriveFromWallet(bounds, lifespan?)` | New card from a single wallet card. |
 | `permissions.deriveScope(parents, bounds)` | New invocation-local `ScopeCard`. Borrows the parents (persistent or scope cards). |
@@ -86,8 +86,8 @@ traps stay traps.
 | `card.inspect()` | Borrow. Returns the `CardView` (four grant lists). Needs `card:inspect`. |
 | `card.derive(bounds, lifespan?)` | Borrow. New narrower child card. Needs `card:derive`. |
 | `card.revoke()` | **Moves** the card. Revokes it and every card derived from it; returns the revoked count. |
-| `card.install(holder)` | **Moves** the card into another agent's wallet. |
-| `card.release()` | **Moves** the card. Drops this agent's handle without revoking it. |
+| `card.install(holder)` | **Moves** the card into another actor's wallet. |
+| `card.release()` | **Moves** the card. Drops this actor's handle without revoking it. |
 | `permissions.listModules()`, `permissions.validateGrant(grant)` | Kernel classes, verbs and grant validation. |
 
 `inspect`, `derive`, `deriveScope` and `install` on a card that is revoked or expired return a
@@ -113,7 +113,7 @@ for (const entry of permissions.wallet()) {
 ```
 
 The `scope` entry is listed only during an invocation that received a scope card, and only when
-this agent holds `card:inspect`. It is valid only during the current invocation.
+this actor holds `card:inspect`. It is valid only during the current invocation.
 
 ```typescript
 const parent = permissions.deriveFromWallet({ lowerPositive: [readSecretEnv] }).unwrap();
@@ -134,7 +134,7 @@ year, month and week units are rejected.
 the placeholder `CardId(<redacted>)`. The SDK interns IDs, so compare them with `===` or `equals`
 and use them as `Map` / `Set` keys.
 
-## Installing a card on another agent
+## Installing a card on another actor
 
 ```typescript
 import { getSelfMetadata } from '@golemcloud/golem-ts-sdk';
@@ -145,11 +145,11 @@ const target = permissions.Holder.agent({
 });
 const installed = card.install(target); // card is moved, even on error
 if (installed.isErr() && installed.unwrapErr().kind === 'install-recipient-mismatch') {
-  // the card's recipient patterns do not cover the target agent
+  // the card's recipient patterns do not cover the target actor
 }
 ```
 
-The caller needs `card:install` for the target. The host supports only agent holders today:
+The caller needs `card:install` for the target. The host supports only actor holders today:
 `Holder.account` and `Holder.app` targets return `not-permitted`.
 
 ## Scope cards on RPC calls
@@ -160,7 +160,7 @@ Only awaited calls carry a scope card; `trigger` and `schedule` never do. The ca
 the card, so it stays usable.
 
 A scope card is valid only during the invocation that derived it. Do not keep it, or a client
-whose default is it, in agent state: in a later invocation the awaited calls fail with a
+whose default is it, in actor state: in a later invocation the awaited calls fail with a
 `denied` `RemoteCallError`. It also stops authorizing at `scope.expiresAt()`, the earliest expiry
 of its root cards. A scope card has `id`, `parents`, `expiresAt`, `inspect` and `release`; it
 cannot be revoked, installed, used as the parent of a persistent card, or sent as an RPC argument.
@@ -198,7 +198,7 @@ Reflected and dynamic clients take the scope card as a trailing argument:
 `method.invokeValue(input, signal, scope)`. `agentId.client(Def, config, { scopeCard })` sets a
 default on a client bound to an existing identity.
 
-## Cards in agent and tool schemas
+## Cards in actor and function schemas
 
 Narrow a persistent derivation result before sending it through a concrete card schema:
 
@@ -236,4 +236,4 @@ const delegate = toolDefinition('delegate').body((body) =>
   Nothing turns a `CardId`, a grant or other data into a card.
 - Switch on `WalletCard.tag` to get each card with its own type; do not cast one card type to
   another.
-- Do not keep a card after `revoke`, `install`, `release`, or after sending it to another agent.
+- Do not keep a card after `revoke`, `install`, `release`, or after sending it to another actor.

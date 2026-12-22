@@ -5,7 +5,7 @@ description: "Managing Golem plugins — listing available plugins, installing a
 
 # Managing Golem Plugins
 
-Plugins extend component and agent behavior without modifying application code. Currently, the only plugin type is **Oplog Processor** — a WASM component that receives and processes the operation log entries produced by agents (e.g., exporting traces, logs, or metrics).
+Plugins extend component and actor behavior without modifying application code. Currently, the only plugin type is **Oplog Processor** — a WASM component that receives and processes the operation log entries produced by actors (e.g., exporting traces, logs, or metrics).
 
 ## Built-in Plugins
 
@@ -13,7 +13,7 @@ Golem ships with the following built-in plugins, automatically registered and av
 
 | Plugin Name | Type | Description |
 |-------------|------|-------------|
-| `golem-otlp-exporter` | Oplog Processor | Exports agent telemetry (traces, logs, metrics) to any OTLP-compatible collector (Jaeger, Grafana, Datadog, etc.) |
+| `golem-otlp-exporter` | Oplog Processor | Exports actor telemetry (traces, logs, metrics) to any OTLP-compatible collector (Jaeger, Grafana, Datadog, etc.) |
 
 ### golem-otlp-exporter Parameters
 
@@ -22,11 +22,11 @@ Golem ships with the following built-in plugins, automatically registered and av
 | `endpoint` | Yes | OTLP collector endpoint URL (must start with `http://` or `https://`) |
 | `headers` | No | Comma-separated `key=value` pairs sent as HTTP headers (e.g., `x-api-key=secret,auth=token`) |
 | `signals` | No | Comma-separated telemetry types to export: `traces`, `logs`, `metrics`. Default: `traces` |
-| `service-name-mode` | No | How to set the `service.name` attribute: `agent-id` (default) uses `<component UUID>/<agent identity>`, `agent-type` extracts the agent type name from the identity |
+| `service-name-mode` | No | How to set the `service.name` attribute: `agent-id` (default) uses `<component UUID>/<agent identity>`, `agent-type` extracts the actor type name from the identity |
 
 ## Installing Plugins via golem.yaml
 
-Add plugins to a component or agent in `golem.yaml` using the `plugins` field:
+Add plugins to a component or actor in `golem.yaml` using the `plugins` field:
 
 ```yaml
 components:
@@ -193,4 +193,4 @@ When multiple plugins are installed, the order in the manifest's `plugins` list 
 
 ## Related Skills
 
-- For enabling the built-in `golem-otlp-exporter` plugin and exporting telemetry from agents, load the language-specific skill: `golem-enable-otlp-rust`, `golem-enable-otlp-ts`, `golem-enable-otlp-scala`, or `golem-enable-otlp-moonbit`
+- For enabling the built-in `golem-otlp-exporter` plugin and exporting telemetry from actors, load the language-specific skill: `golem-enable-otlp-rust`, `golem-enable-otlp-ts`, `golem-enable-otlp-scala`, or `golem-enable-otlp-moonbit`

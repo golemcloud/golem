@@ -1,6 +1,6 @@
 ---
 name: golem-retry-policies-go
-description: "Configuring semantic retry policies for a Go Golem agent. Use when the user asks about retry policies, retry strategies, exponential backoff, transient error recovery, retry predicates, the retry subpackage, Named/Set/With, Policy or Predicate builders, jitter, MaxRetries, Clamp, AndThen, retrying the agent's own code with retry.Schedule, or customizing how failures are retried in a Go Golem project."
+description: "Configuring semantic retry policies for a Go Golem actor (agent). Use when the user asks about retry policies, retry strategies, exponential backoff, transient error recovery, retry predicates, the retry subpackage, Named/Set/With, Policy or Predicate builders, jitter, MaxRetries, Clamp, AndThen, retrying the actor's own code with retry.Schedule, or customizing how failures are retried in a Go Golem project."
 ---
 
 # Configuring Semantic Retry Policies (Go)
@@ -16,7 +16,7 @@ Rules come from three tiers, and the Go `retry` subpackage
 
 - **Manifest** (`golem.yaml`) or CLI — operator-tuned base rules; the code reads
   them back.
-- **Code-owned** — `retry.Set(...)` registers a rule that persists for the agent.
+- **Code-owned** — `retry.Set(...)` registers a rule that persists for the actor.
 - **Per-call** — `retry.With(...)` overrides a rule for one call, restored on return.
 
 ## Steps
@@ -189,7 +189,7 @@ to cover everything.
 
 ### Apply: `Set` (code-owned) and `With` (per-call)
 
-`retry.Set` registers/overwrites a rule and **persists** it for the agent (it
+`retry.Set` registers/overwrites a rule and **persists** it for the actor (it
 takes precedence over a manifest/CLI rule of the same name). Reach for it when the
 code owns the rule — often in the constructor. Both `Set` and `With` **panic** on
 an invalid policy (check first with `NamedPolicy.Validate()`).
@@ -265,7 +265,7 @@ error, or nil).
 ## 4. Live-Editing Policies via CLI
 
 Retry policies can be managed at runtime without redeployment (takes effect
-immediately for running agents):
+immediately for running actors):
 
 ```shell
 golem retry-policy create http-transient \
@@ -283,7 +283,7 @@ golem retry-policy delete http-transient
 
 A host policy retries host operations (an HTTP request, an RPC call). To retry a
 piece of your own code — an operation that fails with your own error, or a
-response the host treats as a success — run a policy in the agent with
+response the host treats as a success — run a policy in the actor with
 `Policy.Schedule()`:
 
 ```go
@@ -309,7 +309,7 @@ body, err := sched.RetryValue(func() (string, error) { return fetchQuote(id) })
 - `Retry` runs the operation at least once, then again until it returns nil or
   the policy gives up, and returns the operation's **last error unchanged**.
 - It installs no named policy and the host keeps no retry state: the loop is
-  ordinary agent code. Its sleeps (`time.Sleep`) and the operation's host calls
+  ordinary actor code. Its sleeps (`time.Sleep`) and the operation's host calls
   are durable, so a replay neither sleeps nor calls again.
 - `WithProperties` projects each failure to the properties the `OnlyWhen`
   predicates read; it runs after every failure. A predicate that needs a missing

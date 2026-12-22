@@ -1,13 +1,13 @@
-# Triggering a Fire-and-Forget Effect Agent Invocation
+# Triggering a Fire-and-Forget Effect Actor Invocation
 
 Both `golem` and `golem-cli` can be used — all commands below work with either binary. Effect
-agents use the ordinary Golem CLI; do not replace a requested shell operation with an in-agent
+actors use the ordinary Golem CLI; do not replace a requested shell operation with an in-actor
 typed-client call.
 
 ## Usage
 
 ```shell
-golem agent invoke --trigger <AGENT_ID> <FUNCTION_NAME> [ARGUMENTS...]
+golem actor invoke --trigger <AGENT_ID> <FUNCTION_NAME> [ARGUMENTS...]
 ```
 
 The `--trigger` (or `-t`) flag submits the invocation and returns after Golem accepts it. The
@@ -15,14 +15,14 @@ target method executes asynchronously; the command does not wait for its result 
 side effects are already visible.
 
 Use trigger mode when the caller does not need the return value, such as for background work,
-long-running operations, fan-out, or notifications. Use regular `golem agent invoke` when the
+long-running operations, fan-out, or notifications. Use regular `golem actor invoke` when the
 caller needs the method result or must know that the invocation finished.
 
-## Effect Agent Names and Arguments
+## Effect Actor Names and Arguments
 
-For an agent declared with `defineAgent` and `method`:
+For an actor declared with `defineAgent` and `method`:
 
-- The agent type name is exactly the `name` passed to `defineAgent`.
+- The actor type name is exactly the `name` passed to `defineAgent`.
 - Constructor arguments follow the declaration order in `id`.
 - The function name is exactly the key declared in `methods`, including TypeScript casing.
 - Method arguments follow the declaration order in that method's `input`.
@@ -44,10 +44,10 @@ export const CounterAgent = defineAgent({
 });
 ```
 
-Trigger that starter agent as `CounterAgent("c1")`:
+Trigger that starter actor as `CounterAgent("c1")`:
 
 ```shell
-golem agent invoke --trigger 'CounterAgent("c1")' increment
+golem actor invoke --trigger 'CounterAgent("c1")' increment
 ```
 
 Pass one native TypeScript literal per user-supplied `input` field in declaration order. Skip host-injected `Principal` fields; do not supply a principal value or placeholder. Do not wrap them in the named input
@@ -64,20 +64,20 @@ Load [`golem-invoke-agent-effect`](/next/how-to-guides/effect/golem-invoke-agent
 ### Trigger a method with an argument
 
 ```shell
-golem agent invoke --trigger 'MyAgent()' startBackgroundJob '"job-123"'
+golem actor invoke --trigger 'MyAgent()' startBackgroundJob '"job-123"'
 ```
 
 ### Trigger in a specific environment
 
 ```shell
-golem agent invoke --trigger \
+golem actor invoke --trigger \
   'staging/MyAgent("user-123")' sendNotification '"Your order is ready"'
 ```
 
 ### Trigger with an explicit idempotency key
 
 ```shell
-golem agent invoke --trigger -i 'job-run-2026-07-19' \
+golem actor invoke --trigger -i 'job-run-2026-07-19' \
   'BatchProcessor()' runDailyReport
 ```
 
@@ -97,7 +97,7 @@ read-only method whose contract exposes the relevant state.
 | ----------------------------- | -------------------------------------------------------------- |
 | `-t, --trigger`               | Trigger without waiting for the method result                  |
 | `-i, --idempotency-key <KEY>` | Set an idempotency key; use `"-"` for an auto-generated key    |
-| `--no-stream`                 | Disable live streaming of agent stdout, stderr, and logs       |
+| `--no-stream`                 | Disable live streaming of actor stdout, stderr, and logs       |
 | `--schedule-at <DATETIME>`    | Schedule for an ISO 8601 / RFC 3339 time; requires `--trigger` |
 
 If the component is not deployed and the command runs from its application directory, the CLI
@@ -105,7 +105,7 @@ can automatically build and deploy it before submitting the invocation.
 
 ## Effect CLI Value Syntax
 
-Effect components report TypeScript as their source language, so agent IDs and method arguments
+Effect components report TypeScript as their source language, so actor IDs and method arguments
 use **TypeScript syntax** even though contracts are declared with Effect Schema:
 
 - Field names use `camelCase`.
@@ -123,13 +123,13 @@ This example assumes `input: { request: Schema.Struct({ to: Schema.String, subje
 The unquoted fields belong to the single `request` value, not to the input map:
 
 ```shell
-golem agent invoke --trigger 'MyAgent("user-123")' sendEmail \
+golem actor invoke --trigger 'MyAgent("user-123")' sendEmail \
   '{ to: "alice@example.com", subject: "Hello", body: "World" }'
 ```
 
 ## CLI Triggering vs Effect SDK Triggering
 
-This skill covers invocation from a shell. Inside Effect agent code, a typed remote method instead
+This skill covers invocation from a shell. Inside Effect actor code, a typed remote method instead
 provides `remote.method.trigger(input)`, for example `remote.increment.trigger({})`. That returns a
 lazy `Effect` and must be executed by composing or yielding it. It is not an alternative CLI
-syntax for `golem agent invoke --trigger`.
+syntax for `golem actor invoke --trigger`.
