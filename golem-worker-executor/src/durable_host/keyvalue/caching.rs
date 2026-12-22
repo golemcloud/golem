@@ -53,45 +53,45 @@ use crate::preview2::wasi::keyvalue::cache::{
 use crate::workerctx::WorkerCtx;
 
 pub struct CacheFutureGetResultEntry {
-    handle: Arc<Mutex<Option<DurableCallSession<P3KeyvalueCacheGet, Cancellable>>>>,
-    environment_id: EnvironmentId,
-    key: Key,
-    denied: Option<HostResponseKVGet>,
+    pub(super) handle: Arc<Mutex<Option<DurableCallSession<P3KeyvalueCacheGet, Cancellable>>>>,
+    pub(super) environment_id: EnvironmentId,
+    pub(super) key: Key,
+    pub(super) denied: Option<HostResponseKVGet>,
 }
 
 pub struct CacheFutureExistsResultEntry {
-    handle: Arc<Mutex<Option<DurableCallSession<P3KeyvalueCacheExists, Cancellable>>>>,
-    environment_id: EnvironmentId,
-    key: Key,
-    denied: Option<HostResponseKVDelete>,
+    pub(super) handle: Arc<Mutex<Option<DurableCallSession<P3KeyvalueCacheExists, Cancellable>>>>,
+    pub(super) environment_id: EnvironmentId,
+    pub(super) key: Key,
+    pub(super) denied: Option<HostResponseKVDelete>,
 }
 
 pub struct CacheFutureResultEntry {
-    operation: CacheFutureResultOperation,
+    pub(super) operation: CacheFutureResultOperation,
 }
 
 pub struct CacheFutureGetOrSetResultEntry {
-    handle: Arc<Mutex<Option<DurableCallSession<P3KeyvalueCacheGetOrSet, Cancellable>>>>,
-    environment_id: EnvironmentId,
-    key: Key,
-    permit: Option<LiveAuthorizationPermit>,
-    denied: Option<HostResponseKVGet>,
+    pub(super) handle: Arc<Mutex<Option<DurableCallSession<P3KeyvalueCacheGetOrSet, Cancellable>>>>,
+    pub(super) environment_id: EnvironmentId,
+    pub(super) key: Key,
+    pub(super) permit: Option<LiveAuthorizationPermit>,
+    pub(super) denied: Option<HostResponseKVGet>,
 }
 
 pub struct CacheVacancyEntry {
-    environment_id: EnvironmentId,
-    key: Key,
-    claim: Arc<Mutex<CacheVacancyClaim>>,
-    permit: Option<LiveAuthorizationPermit>,
+    pub(super) environment_id: EnvironmentId,
+    pub(super) key: Key,
+    pub(super) claim: Arc<Mutex<CacheVacancyClaim>>,
+    pub(super) permit: Option<LiveAuthorizationPermit>,
 }
 
-enum CacheVacancyClaim {
+pub(super) enum CacheVacancyClaim {
     Available,
     Claimed,
     Started,
 }
 
-enum CacheFutureResultOperation {
+pub(super) enum CacheFutureResultOperation {
     Set {
         handle: Arc<Mutex<Option<DurableCallSession<P3KeyvalueCacheSet, Cancellable>>>>,
         environment_id: EnvironmentId,
