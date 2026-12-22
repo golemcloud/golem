@@ -261,7 +261,7 @@ fn evaluate_named_policy_step_at(
 /// disables retrying altogether.
 ///
 /// We only do this fallback for `InvalidState`; other evaluation errors
-/// (e.g. `PropertyNotFound`, `CoercionFailed`) are real errors and must
+/// (e.g. `CoercionFailed`) are real errors and must
 /// surface as before.
 pub(crate) fn evaluate_named_policy_step_resetting_on_invalid_state(
     named_policy: &NamedRetryPolicy,
@@ -499,36 +499,52 @@ pub(crate) async fn try_trigger_host_trap_retry(
     // one match for every property set; there is no legacy `RetryConfig`
     // path any more.
     let policies = ctx.named_retry_policies().await;
-    let named_policy =
-        match NamedRetryPolicy::resolve_applicable_treating_missing_properties_as_no_match(
-            &policies,
-            &properties,
-        ) {
-            Ok(Some(named_policy)) => named_policy,
-            Ok(None) => {
-                warn!(
-                    retry_path = "host-trap",
-                    "No named retry policy matched (including the synthesized default); giving up"
-                );
-                return Ok(());
-            }
-            Err(error) => {
-                warn!(
-                    ?error,
-                    retry_path = "host-trap",
-                    "Failed resolving semantic host-trap retry policy; giving up"
-                );
-                return Ok(());
-            }
-        };
+    let named_policy = match NamedRetryPolicy::resolve(&policies, &properties) {
+        Ok(Some(named_policy)) => named_policy,
+        Ok(None) => {
+            warn!(
+                retry_path = "host-trap",
+                "No named retry policy matched (including the synthesized default); giving up"
+            );
+            return Ok(());
+        }
+        Err(error) => {
+            warn!(
+                ?error,
+                retry_path = "host-trap",
+                "Failed resolving semantic host-trap retry policy; giving up"
+            );
+            return Ok(());
+        }
+    };
 
     let current_state = ctx.current_retry_state_for(current_retry_point).await;
-    let total_attempts = current_state.as_ref().map(|s| s.retry_count()).unwrap_or(0);
-
-    match evaluate_named_policy_step_resetting_on_invalid_state(
+    match evaluate_host_trap_retry(
         named_policy,
         &properties,
         current_state.as_ref(),
+        current_retry_point,
+    ) {
+        Some(payload) => Err(anyhow::Error::new(SemanticTrapRetryOverrideMarker {
+            payload,
+            inner: failure,
+        })),
+        None => Ok(()),
+    }
+}
+
+pub(crate) fn evaluate_host_trap_retry(
+    named_policy: &NamedRetryPolicy,
+    properties: &RetryProperties,
+    current_state: Option<&RetryPolicyState>,
+    retry_point: OplogIndex,
+) -> Option<SemanticTrapRetryOverride> {
+    let total_attempts = current_state.map(|s| s.retry_count()).unwrap_or(0);
+
+    match evaluate_named_policy_step_resetting_on_invalid_state(
+        named_policy,
+        properties,
+        current_state,
     ) {
         Ok((new_state, RetryVerdict::Retry(delay))) => {
             debug!(
@@ -543,16 +559,12 @@ pub(crate) async fn try_trigger_host_trap_retry(
             // Attach the resolved verdict to the failure so the post-trap recovery path can honour
             // it directly without re-resolving from an impoverished trap context (e.g. missing HTTP
             // `status-code`).
-            let payload = SemanticTrapRetryOverride {
-                retry_from: current_retry_point,
+            Some(SemanticTrapRetryOverride {
+                retry_from: retry_point,
                 policy_name: named_policy.name.clone(),
                 verdict: SemanticTrapRetryVerdict::Retry(delay),
                 retry_policy_state: new_state,
-            };
-            Err(anyhow::Error::new(SemanticTrapRetryOverrideMarker {
-                payload,
-                inner: failure,
-            }))
+            })
         }
         Ok((_new_state, RetryVerdict::GiveUp)) => {
             debug!(
@@ -563,7 +575,7 @@ pub(crate) async fn try_trigger_host_trap_retry(
                 attempt = total_attempts + 1,
                 "Semantic host-trap retry: exhausted"
             );
-            Ok(())
+            None
         }
         Ok((_new_state, RetryVerdict::Error(error))) => {
             warn!(
@@ -573,7 +585,7 @@ pub(crate) async fn try_trigger_host_trap_retry(
                 fallback_reason = "eval-error",
                 "Semantic host-trap retry evaluation returned an error verdict; giving up"
             );
-            Ok(())
+            None
         }
         Err(error) => {
             warn!(
@@ -583,7 +595,7 @@ pub(crate) async fn try_trigger_host_trap_retry(
                 fallback_reason = "eval-error",
                 "Failed evaluating semantic host-trap retry policy; giving up"
             );
-            Ok(())
+            None
         }
     }
 }

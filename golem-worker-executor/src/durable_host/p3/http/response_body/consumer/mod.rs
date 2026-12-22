@@ -668,8 +668,14 @@ where
                             break;
                         }
 
-                        let properties =
-                            RetryContext::http_with_response(method, uri, None, "transient");
+                        let properties = http_retry_properties::<Ctx, U>(
+                            accessor,
+                            method,
+                            uri,
+                            None,
+                            "transient",
+                            &resend.request.method,
+                        );
                         if resume_retry_ctx.is_none() {
                             resume_retry_ctx = Some(
                                 make_p3_http_retry_task_context::<Ctx, U>(

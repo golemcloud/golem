@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use anyhow::Context;
 use golem_test_framework::local_http::{RawHttpServer, read_request_headers};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -20,6 +21,23 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::spawn;
 use tokio::sync::{Notify, mpsc};
 use tracing::Instrument;
+
+pub(crate) async fn read_request(stream: &mut tokio::net::TcpStream) -> anyhow::Result<Vec<u8>> {
+    let mut request = read_request_headers(stream).await?;
+    let header_end = request
+        .windows(4)
+        .position(|bytes| bytes == b"\r\n\r\n")
+        .context("request closed before the end of its headers")?
+        + 4;
+    let content_length =
+        parse_content_length(&String::from_utf8_lossy(&request[..header_end])).unwrap_or(0);
+    let received = request.len();
+    if received < header_end + content_length {
+        request.resize(header_end + content_length, 0);
+        stream.read_exact(&mut request[received..]).await?;
+    }
+    Ok(request)
+}
 
 /// Parses the `Content-Length` header from raw HTTP request header text.
 /// Returns `Some(0)` if the header is present but malformed, mirroring the
