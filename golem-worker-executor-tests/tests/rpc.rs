@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use crate::Tracing;
+use crate::rpc::guest_invocation_handles::RpcCallOutcome;
 use anyhow::anyhow;
 use async_trait::async_trait;
 use axum::Router;
@@ -12207,12 +12208,10 @@ async fn cancel_pending_triggered_rpc_withdraws_it(
             "cancel_pending_trigger",
             data_value!(target_name, promise.clone()),
         )
-        .await?;
-    // `(true, RpcCallOutcome::Cancelled { .. })`
+        .await?
+        .into_typed::<(bool, RpcCallOutcome)>()?;
     assert!(
-        matches!(result.value(), Some(SchemaValue::Tuple { elements })
-            if matches!(elements.as_slice(), [SchemaValue::Bool(true), SchemaValue::Variant(outcome)]
-                if outcome.case == 6)),
+        matches!(result, (true, RpcCallOutcome::Cancelled { .. })),
         "{result:?}"
     );
 

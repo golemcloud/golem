@@ -4582,21 +4582,26 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
 
     async fn drop_cancelled_fire_and_forget_stdin(&self) {
         let (writer, stdin, closed) = tool_host::create_stdin();
-        drop(
-            ToolRpc::create("streaming")
-                .expect("tool RPC creation failed")
-                .start_stdout_drained(
-                    &["run".to_string()],
-                    raw_input("early-stdin-close"),
-                    Some(stdin),
-                )
-                .await,
-        );
+        // The tool body makes no asynchronous host call, so replay reaches the closed stdin and
+        // the end of this method without running the body.
+        let call = ToolRpc::create("streaming")
+            .expect("tool RPC creation failed")
+            .start_nested(
+                &["read-input".to_string()],
+                raw_no_stream_input("unread"),
+                Some(stdin),
+                None,
+                None,
+            );
+        call.started().await;
         assert!(matches!(
             closed.wait().await,
             tool_host::ByteStreamCloseCause::ConsumerCancelled
         ));
         drop(writer);
+        spawn_local(async move {
+            call.observe().await.expect("unread stdin call succeeds");
+        });
     }
 
     async fn abandon_stdin_and_wait_closed(&self) -> String {

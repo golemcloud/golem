@@ -3037,6 +3037,9 @@ impl Streaming for StreamingImpl {
         value: String,
         mut stdin: InputStream,
     ) -> Result<String, StreamingError> {
+        if value == "unread" {
+            return Ok(value);
+        }
         let mut bytes = Vec::new();
         if value != "ignore" {
             while let Some(chunk) = stdin.next().await {
