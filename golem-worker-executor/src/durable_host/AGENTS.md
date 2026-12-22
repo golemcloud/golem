@@ -154,7 +154,7 @@ stays. An import that keeps the calling invocation waiting for another agent mus
 invocation for its wait (`ResidentWork::hold`), as the creating path of `upsert` does
 (`upsert_access`), so a call back from that agent is refused and not left to hang.
 `reentrant-call` is permanent. Every call that requests an invocation (an awaited call, a trigger,
-a schedule and a create) also names its parent: `outgoing_parent_invocation()`, the invocation
+a schedule and a create, and the trigger and the schedule of a tool) also names its parent: `outgoing_parent_invocation()`, the invocation
 that `current_invocation_id()` gives, or `AgentWork` of the own agent. That is the invocation that
 the host call is attributed to, also a settled invocation whose task still runs, because the
 attributed lookup reads its retained record; for a tool body it is the owner invocation. A
