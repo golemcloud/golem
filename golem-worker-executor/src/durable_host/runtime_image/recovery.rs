@@ -21,11 +21,11 @@
 //! that its payload must have and the index that the image stands at. A miss is found before the
 //! first write into the instance; a failure after it leaves the instance broken. The caller
 //! treats both as a failed load, which rejects the record, and the next start runs on a new
-//! instance.
+//! instance. A restore that succeeds also sets the agent-wide host state that the image carries.
 
 use super::agent::AgentImages;
 use super::codec::{
-    FORMAT_VERSION, ImageBase, ImageBinding, ImageMiss, MAX_CHAIN_LEN, MAX_MEMORY_BYTES,
+    FORMAT_VERSION, HostState, ImageBase, ImageBinding, ImageMiss, MAX_CHAIN_LEN, MAX_MEMORY_BYTES,
     RuntimeImage,
 };
 use super::recipes;
@@ -221,7 +221,25 @@ async fn restore_with<Ctx: WorkerCtx>(
             recipe.discard(ctx, info.rep);
         }
     }
+    restore_host_state(ctx, &last.host_state);
     Ok(())
+}
+
+/// The agent-wide host state of `ctx` that an image carries.
+pub(crate) fn host_state<Ctx: WorkerCtx>(ctx: &DurableWorkerCtx<Ctx>) -> HostState {
+    HostState {
+        retry_policy_mutations: ctx.state.runtime_retry_policy_mutations.clone(),
+        forward_trace_context_headers: ctx.state.forward_trace_context_headers,
+    }
+}
+
+/// Sets the agent-wide host state of `ctx` to the state of an image, which replaces what the
+/// core initializer set before the image.
+fn restore_host_state<Ctx: WorkerCtx>(ctx: &mut DurableWorkerCtx<Ctx>, state: &HostState) {
+    ctx.state
+        .runtime_retry_policy_mutations
+        .clone_from(&state.retry_policy_mutations);
+    ctx.state.forward_trace_context_headers = state.forward_trace_context_headers;
 }
 
 /// Reads the image record at `index` and the records it is based on, back to a full image, and

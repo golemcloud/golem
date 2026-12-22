@@ -591,6 +591,7 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
                 &recipes,
                 &pending.host_handles,
             )?;
+            pending.image.host_state = recovery::host_state(store.data().durable_ctx());
             Ok(pending)
         });
         match result {
