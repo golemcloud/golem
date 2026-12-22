@@ -80,8 +80,9 @@ fn spawn_increment(
     spawn_invocation(executor, component, name, key, "increment", data_value!())
 }
 
-/// Starts an interrupt and waits until it has queued its terminal stop or has returned. The stop
-/// of an agent whose loop is held cannot finish, so the interrupt may still be running.
+/// Starts an interrupt and waits until it has queued its terminal stop. The stop of an agent
+/// whose loop is held cannot finish, so an interrupt that returns first fails the test with its
+/// result. The caller joins the returned task and checks its result after it releases the loop.
 async fn interrupt_queued(
     executor: &TestWorkerExecutor,
     environment_id: EnvironmentId,
@@ -100,12 +101,17 @@ async fn interrupt_queued(
     });
     tokio::time::timeout(Duration::from_secs(10), async {
         tokio::select! {
-            _ = terminal.wait_for(|pending| *pending) => {}
-            _ = &mut interrupt => {}
+            queued = terminal.wait_for(|pending| *pending) => {
+                queued.context("the terminal interrupt signal closed")?;
+                anyhow::Ok(())
+            }
+            returned = &mut interrupt => Err(anyhow::anyhow!(
+                "the interrupt returned before it queued its terminal stop: {returned:?}"
+            )),
         }
     })
     .await
-    .context("the interrupt neither queued nor returned")?;
+    .context("the interrupt did not queue its terminal stop")??;
     Ok(interrupt)
 }
 
@@ -244,11 +250,9 @@ async fn interrupt_after_pickup_before_started_stops_the_invocation(
             );
         }
         drop(started);
-        if !interrupt.is_finished() {
-            tokio::time::timeout(Duration::from_secs(10), &mut interrupt)
-                .await
-                .context("the interrupt did not complete")???;
-        }
+        tokio::time::timeout(Duration::from_secs(10), &mut interrupt)
+            .await
+            .context("the interrupt did not complete")???;
         // The held loop was past its last check before `Started`, so the invocation started and
         // the interrupt stopped it: a cancellation finds nothing pending to withdraw, whether it
         // waited for the start (`CancelThenInterrupt`) or is sent after the stop
@@ -323,11 +327,9 @@ async fn interrupt_during_hydration_of_a_taken_invocation_keeps_it_from_running(
 
     let mut interrupt = interrupt_queued(&executor, context.default_environment_id, &id).await?;
     drop(release);
-    if !interrupt.is_finished() {
-        tokio::time::timeout(Duration::from_secs(10), &mut interrupt)
-            .await
-            .context("the interrupt did not complete")???;
-    }
+    tokio::time::timeout(Duration::from_secs(10), &mut interrupt)
+        .await
+        .context("the interrupt did not complete")???;
     executor
         .wait_for_status(&id, AgentStatus::Interrupted, Duration::from_secs(10))
         .await?;
@@ -352,6 +354,66 @@ async fn interrupt_during_hydration_of_a_taken_invocation_keeps_it_from_running(
         .await?
         .into_typed::<u32>()?;
     assert_eq!(result, 4, "both held increments run once, after the resume");
+    Ok(())
+}
+
+/// An interrupt with `recover_immediately` while the invocation loop hydrates the invocation it
+/// took restarts the agent instead of stopping it. The taken invocation stays pending through the
+/// restart and then runs once, without a resume, and its waiter gets the result. A restart that
+/// stops the agent like an interrupt, loses the taken invocation, or runs it twice fails the test.
+/// A restart records no oplog entry, so the test does not tell a handled restart from an ignored
+/// one.
+#[test]
+#[timeout("60s")]
+async fn restart_during_hydration_of_a_taken_invocation_runs_it_once(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_counters)
+        .store()
+        .await?;
+    let name = agent_id!("Counter", "restart-during-hydration");
+    let (id, started_before, pending_index) = idle_counter(&executor, &component, &name).await?;
+
+    let (entered, release) = executor.gate_next_oplog_read(&id, pending_index);
+    let taken = spawn_increment(&executor, &component, &name, &IdempotencyKey::fresh());
+    tokio::time::timeout(Duration::from_secs(10), entered)
+        .await
+        .context("the taken invocation was not hydrated")??;
+
+    let mut restart = tokio::spawn({
+        let executor = executor.clone();
+        let id = id.clone();
+        async move { executor.interrupt_with_optional_recovery(&id, true).await }
+    });
+    // The agent has no running instance, so the restart answers once it is queued and does not
+    // wait for the held loop. The loop handles it after the release.
+    tokio::time::timeout(Duration::from_secs(10), &mut restart)
+        .await
+        .context("the restart did not answer while the loop held the invocation")???;
+    drop(release);
+
+    let result = tokio::time::timeout(Duration::from_secs(10), taken)
+        .await
+        .context("the waiter of the taken invocation was not told")???
+        .into_typed::<u32>()?;
+    assert_eq!(
+        result, 2,
+        "the taken invocation did not run once after the restart"
+    );
+    executor
+        .wait_for_status(&id, AgentStatus::Idle, Duration::from_secs(10))
+        .await?;
+    assert_eq!(
+        invocation_starts(&executor.get_oplog(&id, OplogIndex::INITIAL).await?),
+        started_before + 1,
+        "the taken invocation did not start exactly once"
+    );
     Ok(())
 }
 
@@ -402,11 +464,9 @@ async fn cancel_and_interrupt_during_hydration_withdraw_the_taken_invocation(
     );
     let mut interrupt = interrupt_queued(&executor, context.default_environment_id, &id).await?;
     drop(release);
-    if !interrupt.is_finished() {
-        tokio::time::timeout(Duration::from_secs(10), &mut interrupt)
-            .await
-            .context("the interrupt did not complete")???;
-    }
+    tokio::time::timeout(Duration::from_secs(10), &mut interrupt)
+        .await
+        .context("the interrupt did not complete")???;
     assert!(
         tokio::time::timeout(Duration::from_secs(10), cancel)
             .await

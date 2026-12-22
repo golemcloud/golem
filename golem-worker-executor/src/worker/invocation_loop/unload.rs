@@ -72,8 +72,7 @@ impl<Ctx: WorkerCtx> InvocationLoop<Ctx> {
                         .await;
                 }
             } else if matches!(kind, InterruptKind::Interrupt(_))
-                && status.status == AgentStatus::Idle
-                && !status.pending_invocations.is_empty()
+                && crate::worker::lifecycle::idle_with_pending_invocations(&status)
             {
                 // The same notification as when the retiring owner claims the stop of an idle
                 // agent with pending invocations (`commit_pending_terminal_stop`).

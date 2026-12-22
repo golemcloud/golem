@@ -53,6 +53,19 @@ enum UpdateDecision {
     QueueAndRestart,
 }
 
+/// Whether an `Idle` agent has pending invocations. An interrupt stops such an agent as it stops
+/// a running one. A pending manual update alone is not such work, so an interrupt of an idle
+/// agent whose only pending entry is a manual update stays ignored.
+pub(in crate::worker) fn idle_with_pending_invocations(
+    status: &golem_common::model::AgentStatusRecord,
+) -> bool {
+    status.status == AgentStatus::Idle
+        && status
+            .pending_invocations
+            .iter()
+            .any(|pending| !pending.is_manual_update())
+}
+
 /// `has_work` is whether an `Idle` agent has work that its status does not show yet: pending
 /// invocations, or one the invocation loop has taken before its `AgentInvocationStarted` entry.
 fn interrupt_decision(
@@ -232,8 +245,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         // that replays the history of an idle agent without pending invocations is not such
         // work and stays ignored.
         let metadata = worker.get_latest_worker_metadata().await;
-        let idle_with_work = metadata.last_known_status.status == AgentStatus::Idle
-            && !metadata.last_known_status.pending_invocations.is_empty();
+        let idle_with_work = idle_with_pending_invocations(&metadata.last_known_status);
         let decision = interrupt_decision(
             &metadata.last_known_status.status,
             idle_with_work,
@@ -728,6 +740,37 @@ mod tests {
             assert_eq!(interrupt_decision(&status, true, false), expected);
             assert_eq!(interrupt_decision(&status, true, true), expected_recovering);
         }
+    }
+
+    /// An idle agent whose only pending entry is a manual update has no work that an interrupt
+    /// stops; a pending invocation next to it is such work.
+    #[test]
+    fn a_pending_manual_update_alone_is_not_work_for_an_idle_interrupt() {
+        use golem_common::model::agent::PendingInvocationRef;
+        use golem_common::model::oplog::OplogIndex;
+
+        let manual_update = PendingInvocationRef {
+            timestamp: Timestamp::now_utc(),
+            oplog_index: OplogIndex::from_u64(5),
+            idempotency_key: None,
+            manual_update_target_revision: Some(ComponentRevision::new(1).unwrap()),
+        };
+        let invocation = PendingInvocationRef {
+            timestamp: Timestamp::now_utc(),
+            oplog_index: OplogIndex::from_u64(6),
+            idempotency_key: Some(IdempotencyKey::fresh()),
+            manual_update_target_revision: None,
+        };
+        let mut status = AgentStatusRecord {
+            status: AgentStatus::Idle,
+            pending_invocations: vec![manual_update],
+            ..AgentStatusRecord::default()
+        };
+        assert!(!idle_with_pending_invocations(&status));
+        status.pending_invocations.push(invocation);
+        assert!(idle_with_pending_invocations(&status));
+        status.status = AgentStatus::Running;
+        assert!(!idle_with_pending_invocations(&status));
     }
 
     #[test]

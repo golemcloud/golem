@@ -13,9 +13,8 @@ impl<Ctx: WorkerCtx> InvocationLoop<Ctx> {
         // before its `AgentInvocationStarted`. The invocation stays pending; the `Interrupted`
         // entry keeps it from running before a resume, and its waiters are told as for an
         // interrupt of a running agent.
-        if status.status == AgentStatus::Idle
-            && matches!(kind, InterruptKind::Interrupt(_))
-            && !status.pending_invocations.is_empty()
+        if matches!(kind, InterruptKind::Interrupt(_))
+            && crate::worker::lifecycle::idle_with_pending_invocations(&status)
         {
             match self
                 .parent

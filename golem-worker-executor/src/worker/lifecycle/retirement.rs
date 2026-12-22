@@ -276,9 +276,8 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         // An agent stopped without a resident invocation loop can still be idle with pending
         // invocations; its `Interrupted` entry keeps them from running before a resume, and
         // their waiters are told as for an interrupt of a running agent.
-        let idle_with_pending_invocations = status.status == AgentStatus::Idle
-            && matches!(pending.kind, InterruptKind::Interrupt(_))
-            && !status.pending_invocations.is_empty();
+        let idle_with_pending_invocations = matches!(pending.kind, InterruptKind::Interrupt(_))
+            && super::idle_with_pending_invocations(&status);
         if !idle_with_pending_invocations
             && !matches!(
                 status.status,

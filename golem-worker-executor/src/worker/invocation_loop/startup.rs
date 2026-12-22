@@ -91,7 +91,7 @@ impl<Ctx: WorkerCtx> InvocationLoop<Ctx> {
             InterruptKind::Interrupt(_) => {
                 let status = self.parent.get_last_known_status().await;
                 let idle_with_pending_invocations =
-                    status.status == AgentStatus::Idle && !status.pending_invocations.is_empty();
+                    crate::worker::lifecycle::idle_with_pending_invocations(&status);
                 if self
                     .parent
                     .add_and_commit_oplog(OplogEntry::interrupted())
