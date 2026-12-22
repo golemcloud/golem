@@ -4170,7 +4170,8 @@ pub(crate) async fn invoke_result_from_trap<Ctx: WorkerCtx>(
         if !frames.is_empty() {
             trap.push_str(&format!(
                 "\nCore Wasm frames without names, as module:function: {frames}\n\
-                 For a JavaScript component built with a `preinitializeJs` step, resolve them with \
+                 For a JavaScript component built with a `preinitializeJs` step, resolve them with the \
+                 `wasm-rquickjs` CLI 0.5.8 or later: \
                  `wasm-rquickjs decode-names --input <component.wasm> --table <guest.names.json> \
                  --table-digest <BLAKE3 of the table> {frames}`, using the name table published next \
                  to the guest template of the component's SDK version, such as \

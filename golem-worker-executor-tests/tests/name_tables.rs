@@ -153,8 +153,11 @@ async fn stripped_trap_lists_its_unnamed_frames_live_on_retry_and_for_later_work
         .split_once(HINT)
         .unwrap_or_else(|| panic!("no hint in:\n{live}"));
     assert!(trap.contains("<unknown>!<wasm function "), "{live}");
+    // The decoder exists only from this CLI release; older ones reject the subcommand.
     assert!(
-        live.contains("`wasm-rquickjs decode-names --input <component.wasm>"),
+        live.contains(
+            "`wasm-rquickjs` CLI 0.5.8 or later: `wasm-rquickjs decode-names --input <component.wasm>"
+        ),
         "{live}"
     );
     // The listed frames are the stack of the panic: the table of the named twin resolves the

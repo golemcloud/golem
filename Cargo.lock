@@ -4389,6 +4389,7 @@ dependencies = [
  "camino",
  "golem-common",
  "golem-component-host",
+ "serde_json",
  "tempfile",
  "test-r",
  "tokio",

@@ -45,7 +45,14 @@ import golem.codegen.pipeline.CodegenPipeline
  */
 object GolemPlugin extends AutoPlugin {
 
-  private final case class GuestArtifact(fileName: String)
+  private final case class GuestArtifact(fileName: String) {
+
+    /**
+     * The name table that `wasm-rquickjs decode-names` reads for components
+     * built from this template.
+     */
+    def nameTableFileName: String = fileName.stripSuffix(".wasm") + ".names.json"
+  }
 
   private val AgentGuestArtifact          = GuestArtifact("agent_guest.wasm")
   private val OplogProcessorGuestArtifact = GuestArtifact("oplog_processor_guest.wasm")
@@ -92,12 +99,12 @@ object GolemPlugin extends AutoPlugin {
     }
   }
 
-  private def embeddedGuestWasmBytes(
-    artifact: GuestArtifact,
+  private def embeddedGuestBytes(
+    fileName: String,
     cl: ClassLoader,
     repoRootFallback: File
   ): Array[Byte] = {
-    val resourcePath = s"golem/wasm/${artifact.fileName}"
+    val resourcePath = s"golem/wasm/$fileName"
     Option(cl.getResourceAsStream(resourcePath)) match {
       case Some(in) =>
         val bos = new ByteArrayOutputStream()
@@ -107,7 +114,7 @@ object GolemPlugin extends AutoPlugin {
       case None =>
         // Fallback for monorepo builds, where the plugin source is compiled into the meta-build.
         val candidate =
-          repoRootFallback / "golem" / "sbt" / "src" / "main" / "resources" / "golem" / "wasm" / artifact.fileName
+          repoRootFallback / "golem" / "sbt" / "src" / "main" / "resources" / "golem" / "wasm" / fileName
         if (candidate.exists()) IO.readBytes(candidate)
         else
           sys.error(
@@ -116,12 +123,32 @@ object GolemPlugin extends AutoPlugin {
     }
   }
 
-  private def writeGuestWasm(out: File, bytes: Array[Byte]): Unit = {
+  private def writeGuestFile(out: File, bytes: Array[Byte]): Unit = {
     IO.createDirectory(out.getParentFile)
     val fos = new FileOutputStream(out)
     try fos.write(bytes)
     finally fos.close()
   }
+
+  private def nameTableFile(artifact: GuestArtifact, wasm: File): File =
+    wasm.getParentFile / artifact.nameTableFileName
+
+  /** Writes the guest runtime WASM to `out` and its name table next to it. */
+  private def writeGuestWasm(artifact: GuestArtifact, out: File, cl: ClassLoader, repoRootFallback: File): Unit = {
+    writeGuestFile(out, embeddedGuestBytes(artifact.fileName, cl, repoRootFallback))
+    writeGuestFile(
+      nameTableFile(artifact, out),
+      embeddedGuestBytes(artifact.nameTableFileName, cl, repoRootFallback)
+    )
+  }
+
+  /** Whether `out` and the name table next to it match the embedded copies. */
+  private def guestWasmCurrent(artifact: GuestArtifact, out: File, cl: ClassLoader, repoRootFallback: File): Boolean =
+    sameSha256(out, sha256(embeddedGuestBytes(artifact.fileName, cl, repoRootFallback))) &&
+      sameSha256(
+        nameTableFile(artifact, out),
+        sha256(embeddedGuestBytes(artifact.nameTableFileName, cl, repoRootFallback))
+      )
 
   private def ensureGuestWasm(
     artifact: GuestArtifact,
@@ -130,11 +157,10 @@ object GolemPlugin extends AutoPlugin {
     repoRootFallback: File,
     log: sbt.util.Logger
   ): File = {
-    val bytes = embeddedGuestWasmBytes(artifact, cl, repoRootFallback)
-    if (!sameSha256(out, sha256(bytes))) {
+    if (!guestWasmCurrent(artifact, out, cl, repoRootFallback)) {
       val reason = if (!out.exists() || out.length() == 0) "missing" else "out-of-date"
       log.info(s"[golem] ${artifact.fileName} is $reason at ${out.getAbsolutePath}; writing embedded copy.")
-      writeGuestWasm(out, bytes)
+      writeGuestWasm(artifact, out, cl, repoRootFallback)
     }
     out
   }
@@ -217,11 +243,12 @@ object GolemPlugin extends AutoPlugin {
 
         val repoRootFallback = (LocalRootProject / baseDirectory).value
         val artifact         = guestArtifact.value
-        val bytes            = embeddedGuestWasmBytes(artifact, getClass.getClassLoader, repoRootFallback)
 
-        writeGuestWasm(out, bytes)
+        writeGuestWasm(artifact, out, getClass.getClassLoader, repoRootFallback)
 
-        log.info(s"[golem] Wrote embedded ${artifact.fileName} to ${out.getAbsolutePath}")
+        log.info(
+          s"[golem] Wrote embedded ${artifact.fileName} and ${artifact.nameTableFileName} to ${out.getParentFile.getAbsolutePath}"
+        )
         out
       },
       golemEnsureAgentGuestWasm := {
@@ -229,10 +256,8 @@ object GolemPlugin extends AutoPlugin {
           val out              = golemAgentGuestWasmFile.value
           val repoRootFallback = (LocalRootProject / baseDirectory).value
           val artifact         = guestArtifact.value
-          val bytes            = embeddedGuestWasmBytes(artifact, getClass.getClassLoader, repoRootFallback)
-          val expectedSha      = sha256(bytes)
 
-          if (sameSha256(out, expectedSha)) Def.task(out)
+          if (guestWasmCurrent(artifact, out, getClass.getClassLoader, repoRootFallback)) Def.task(out)
           else
             Def.task {
               val reason = if (!out.exists() || out.length() == 0) "missing" else "out-of-date"
@@ -257,13 +282,11 @@ object GolemPlugin extends AutoPlugin {
           val log = streams.value.log
 
           agentWasmOpt.foreach { p =>
-            val target   = file(p)
-            val artifact = guestArtifact.value
-            val bytes    =
-              embeddedGuestWasmBytes(artifact, getClass.getClassLoader, (LocalRootProject / baseDirectory).value)
-            val sha = sha256(bytes)
-            if (!sameSha256(target, sha)) {
-              writeGuestWasm(target, bytes)
+            val target           = file(p)
+            val artifact         = guestArtifact.value
+            val repoRootFallback = (LocalRootProject / baseDirectory).value
+            if (!guestWasmCurrent(artifact, target, getClass.getClassLoader, repoRootFallback)) {
+              writeGuestWasm(artifact, target, getClass.getClassLoader, repoRootFallback)
               log.info(s"[golem] Wrote embedded ${artifact.fileName} to ${target.getAbsolutePath}")
             }
           }

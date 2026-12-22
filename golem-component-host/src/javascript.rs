@@ -88,6 +88,47 @@ pub async fn preinitialize_js(
     result.map_err(|error| preinitialization_error(component_name, error))
 }
 
+/// An application module that satisfies the guest slot of the agent and oplog processor templates
+/// of TypeScript (default export), Effect and Scala (named exports). Initialization only evaluates
+/// it.
+const NAME_TABLE_STUB_APPLICATION: &str = r#"
+export const golemAgent200Guest = {};
+export const guest = golemAgent200Guest;
+export const golemTool010Guest = {};
+export const tool = golemTool010Guest;
+export const toolMiddlewareGuest = {};
+export const golemTool010ToolMiddlewareGuest = toolMiddlewareGuest;
+export const saveSnapshot = {};
+export const loadSnapshot = {};
+export const oplogProcessor = {};
+export default { guest, tool, toolMiddlewareGuest, saveSnapshot, loadSnapshot };
+"#;
+
+/// Extracts the name table of a JavaScript guest template, such as `agent_guest.wasm`.
+///
+/// It preinitializes the template like [`preinitialize_js`] with a stub application, keeping the
+/// core names. The table depends only on the template, so `wasm-rquickjs decode-names` resolves the
+/// trap frames of every application that the same optimizer preinitialized from it.
+pub async fn template_name_table(
+    template: &Utf8Path,
+) -> anyhow::Result<wasm_rquickjs::names::ExtractedNames> {
+    let directory = tempfile::tempdir().context("Failed to create a temporary directory")?;
+    let named = Utf8Path::from_path(directory.path())
+        .with_context(|| format!("Non-UTF-8 temporary path {}", directory.path().display()))?
+        .join("named.wasm");
+    preinitialize_js(
+        &ComponentName("name-table:guest".to_string()),
+        template,
+        &named,
+        NAME_TABLE_STUB_APPLICATION.to_string(),
+        None,
+        false,
+    )
+    .await?;
+    let bytes = std::fs::read(&named).with_context(|| format!("Failed to read {named}"))?;
+    wasm_rquickjs::names::extract(&bytes)
+}
+
 fn preinitialization_error(component_name: &ComponentName, error: anyhow::Error) -> anyhow::Error {
     let failed = format!("Failed to pre-initialize component {component_name}");
     if error.downcast_ref::<wasmtime::WasmBacktrace>().is_none() {
