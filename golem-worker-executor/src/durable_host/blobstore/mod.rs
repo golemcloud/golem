@@ -13,6 +13,7 @@
 // limitations under the License.
 
 pub mod container;
+pub(crate) mod recipe;
 pub mod types;
 
 use golem_common::model::oplog::{
