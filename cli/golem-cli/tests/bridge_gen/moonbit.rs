@@ -3393,6 +3393,37 @@ async fn accepted_streaming_invocation_recovers_with_takeover() {
     let window = "Within(10000)";
     const STABLE: &str = "5000";
     for (mode, expected_error, reconnect, stable) in [
+        ("output-mapping-replay", "", window, STABLE),
+        (
+            "mapping-channel-rebound",
+            "stream-conflict: stream channel rebound",
+            window,
+            STABLE,
+        ),
+        (
+            "mapping-token-rebound",
+            "stream-conflict: stream token received two channels",
+            window,
+            STABLE,
+        ),
+        (
+            "mapping-direction-rebound",
+            "stream-conflict: stream channel rebound",
+            window,
+            STABLE,
+        ),
+        (
+            "mapping-duplicate",
+            "invalid-channel: duplicate channel mapping",
+            window,
+            STABLE,
+        ),
+        (
+            "input-registration-rebound",
+            "stream-conflict: input stream token rebound",
+            window,
+            STABLE,
+        ),
         ("success", "", window, STABLE),
         ("success-id", "", window, STABLE),
         ("success-key-known", "", window, STABLE),
