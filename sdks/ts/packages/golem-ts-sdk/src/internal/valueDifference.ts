@@ -64,13 +64,13 @@ export function valueDifference(
   }
   const left = saved as Record<string, unknown>;
   const right = restored as Record<string, unknown>;
-  const keys = new Set(
-    [...Object.keys(left), ...Object.keys(right)].filter(
-      (key) => left[key] !== undefined || right[key] !== undefined,
-    ),
-  );
+  const keys = new Set([...Object.keys(left), ...Object.keys(right)]);
   for (const key of keys) {
-    const nested = valueDifference(left[key], right[key], [...path, key]);
+    const nested = valueDifference(
+      Object.hasOwn(left, key) ? left[key] : undefined,
+      Object.hasOwn(right, key) ? right[key] : undefined,
+      [...path, key],
+    );
     if (nested !== undefined) return nested;
   }
   return undefined;

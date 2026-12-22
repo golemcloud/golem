@@ -221,6 +221,42 @@ describe('explicit multipart snapshots', () => {
     );
   });
 
+  it.each(['object', 'array'])(
+    'rejects multipart omission that changes scalar output from a shared %s',
+    async (kind) => {
+      const sdk = await import('../src');
+      const shared = kind === 'object' ? { text: 'keep me' } : [{ text: 'keep me' }];
+      const savedState = { first: shared, second: shared, tag: undefined };
+      const schema = z
+        .object({ first: z.unknown(), second: z.unknown(), tag: z.string().optional() })
+        .transform(({ first, second }) => ({ label: first === second ? 'shared' : 'separate' }));
+      expect(schema.parse(savedState)).toEqual({ label: 'shared' });
+      expect(schema.parse(JSON.parse(JSON.stringify(savedState)))).toEqual({ label: 'separate' });
+      sdk
+        .defineAgent({
+          name: 'SharedParts',
+          id: {},
+          methods: {},
+          snapshotting: { multipart: { state: schema } },
+        })
+        .implement({
+          init: () => ({}),
+          methods: {},
+          snapshot: {
+            save: () => ({ state: savedState, parts: new Map() }),
+            load: () => ({}),
+          },
+        });
+      selectSelfAgent('SharedParts');
+      await sdk.golemAgent200Guest.initialize('SharedParts', input);
+      await expect(sdk.saveSnapshot.save()).rejects.toContain('the restored state differs');
+      expect(savedState.first).toBe(savedState.second);
+      expect(savedState.first).toStrictEqual(
+        kind === 'object' ? { text: 'keep me' } : [{ text: 'keep me' }],
+      );
+    },
+  );
+
   it('persists schema input, restores transformed output into independent live state, and installs no principal', async () => {
     let initCalls = 0;
     let loads = 0;
