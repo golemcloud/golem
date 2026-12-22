@@ -2173,15 +2173,13 @@ pub(in crate::worker) struct AppendAdmission {
         golem_common::model::component::ComponentRevision,
     )>,
     /// The invocations of this agent that the request's call tree lists.
-    pub ancestors_here: std::collections::BTreeSet<golem_common::base_model::AncestorInvocation>,
+    pub ancestors_here: golem_common::base_model::LocalAncestors,
     pub operation: golem_common::model::InvocationOperation,
     /// Whether the caller waits for the result: false for a call that returns an invocation
     /// handle, such as a trigger.
     pub caller_waits: bool,
-    /// Whether a snapshot load or save of the agent runs, read when the job runs.
-    pub agent_work_runs: Arc<std::sync::atomic::AtomicBool>,
-    /// The invocations of the agent that wait in a synchronous import, read when the job runs.
-    pub held: Arc<crate::worker::invocation_loop::HeldInvocations>,
+    /// The agent's call-tree state, read when the job runs.
+    pub call_tree: Arc<crate::worker::invocation_loop::AgentCallTree>,
     pub pending_bound: std::num::NonZeroUsize,
     pub pending_bound_retry_after: std::time::Duration,
 }
@@ -2202,8 +2200,8 @@ impl AppendAdmission {
                     operation: &self.operation,
                     caller_waits: self.caller_waits,
                 },
-                self.agent_work_runs.load(Ordering::Acquire),
-                &self.held,
+                self.call_tree.agent_work_runs(),
+                self.call_tree.held(),
                 self.pending_bound,
                 now,
             ),
@@ -2808,7 +2806,7 @@ mod tests {
         let key = InvocationId(Uuid::new_v4());
         let mut status = AgentStatusRecord {
             oplog_idx: OplogIndex::from_u64(100),
-            pending_invocations: vec![pending_invocation(InvocationId(Uuid::new_v4()))],
+            pending_invocations: vec![pending_invocation(InvocationId(Uuid::new_v4()))].into(),
             ..AgentStatusRecord::default()
         };
         let result_generation = status.invocation_results.change_generation();
@@ -2851,7 +2849,7 @@ mod tests {
         let result_generation = status.invocation_results.change_generation();
         let revert_generation = status.invocation_results.revert_generation();
 
-        status.pending_invocations = vec![pending_invocation(key)];
+        status.pending_invocations = vec![pending_invocation(key)].into();
         assert!(!can_append_invocation(
             &status,
             &key,

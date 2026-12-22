@@ -392,37 +392,15 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
         Ok(selected)
     }
 
-    /// Every due pending invocation waits when the loop selects no work. One whose call tree
-    /// lists an invocation that occupies the agent, and whose caller waits for it, waits for work
-    /// that waits for it, so it is ended with `reentrant-call`. The append job refuses most of
-    /// them; this catches the ones that became due after their caller began to wait. One whose
-    /// caller does not wait, such as a trigger, waits for its turn and is not ended. An `await()`
-    /// on its handle is a cycle only through the awaiter's own call tree: such an awaiter is
-    /// refused alone, and the invocation stays for its other awaiters.
+    /// Ends the pending invocations, and refuses the awaits, that wait for their own call tree
+    /// ([`super::AgentCallTree::sweep`]) when the loop selects no work: every due pending
+    /// invocation then waits.
     async fn end_reentrant_waits(
         &self,
         status: &AgentStatusRecord,
         now: Timestamp,
     ) -> Result<(), WorkerExecutorError> {
-        let agent_work_runs = self.parent.agent_work_runs();
-        let reenters = |ancestors_here: &std::collections::BTreeSet<_>| {
-            occupies(ancestors_here, &status.running, agent_work_runs)
-        };
-        let mut reentrant = Vec::new();
-        for pending in status
-            .pending_invocations
-            .iter()
-            .filter(|pending| pending.is_due(now))
-        {
-            let Some(key) = pending.idempotency_key() else {
-                continue;
-            };
-            if pending.caller_waits && reenters(&pending.ancestors_here) {
-                reentrant.push(*key);
-            } else {
-                self.parent.refuse_reentrant_awaits(key, reenters);
-            }
-        }
+        let reentrant = self.parent.call_tree().sweep(status, now);
         if reentrant.is_empty() {
             return Ok(());
         }

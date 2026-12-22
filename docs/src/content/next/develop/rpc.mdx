@@ -984,7 +984,7 @@ An awaited call is a single call: there is no form that starts a call now and aw
 
 ### Calls back into the call tree
 
-Golem records, for every invocation, the invocations it descends from: an awaited call, a trigger and a create add the calling invocation to the list that the caller itself carries. A schedule, a request from outside Golem and a webhook delivery start an empty list. Background work that runs after an invocation returned its result carries the list of that invocation.
+Golem records, for every invocation, the invocations it descends from: an awaited call, a trigger and a create add the calling invocation to the list that the caller itself carries, and leave out the invocations of the calling agent that the agent's status shows have ended there. An agent with many finished invocations keeps exact results only for its recent ones, so an invocation that ended long ago can stay in the list. A listed invocation that ended never makes a call wait, so this changes only the size of the list. A schedule, a request from outside Golem and a webhook delivery start an empty list. Background work that runs after an invocation returned its result carries the list of that invocation.
 
 A call that would wait for one of its own ancestors can never start. When its caller waits for it, Golem refuses it at once with the `reentrant-call` RPC error. It is never retried:
 
@@ -994,7 +994,7 @@ A call that would wait for one of its own ancestors can never start. When its ca
 - A **trigger** is accepted on every agent: nothing waits for it, so it waits for its turn and runs once its ancestors allow it, for example after the agent's current invocation or after the constructor.
 - Awaiting the result of an invocation handle that has not started yet fails with `reentrant-call` when that invocation would wait for the awaiting invocation or one of its ancestors. A trigger back into the call tree is such an invocation while it waits for its turn.
 
-To call back an agent up the call tree, trigger the call instead of awaiting it, or schedule it. A scheduled invocation starts a new call tree; it runs once the agent's current invocations allow it. Schedule a self-loop with `schedule` rather than `trigger`: each triggered step carries the full list of its predecessors, while each scheduled step starts with an empty one.
+To call back an agent up the call tree, trigger the call instead of awaiting it, or schedule it. A scheduled invocation starts a new call tree; it runs once the agent's current invocations allow it. Schedule a self-loop with `schedule` rather than `trigger`: a triggered step stays in the call tree of the call that started the loop, so a serial agent above the loop refuses an awaited call from it, while each scheduled step starts with an empty list.
 
 ### Busy targets
 

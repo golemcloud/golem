@@ -101,7 +101,8 @@ fn a_terminal_standalone_startup_failure_ends_only_its_unanswered_invocation() {
             pending_invocations: vec![
                 pending(invocation, 2, not_before),
                 pending(other, 3, not_before),
-            ],
+            ]
+            .into(),
             ..AgentStatusRecord::default()
         };
         let pending_state = if not_before.is_some() {
@@ -236,7 +237,7 @@ fn a_queued_duplicate_of_a_key_that_exhausted_its_retries_is_not_listed() {
     let status = AgentStatusRecord {
         status: AgentStatus::Idle,
         oplog_idx: index(5),
-        pending_invocations: vec![pending(gave_up, 5, None)],
+        pending_invocations: vec![pending(gave_up, 5, None)].into(),
         ..AgentStatusRecord::default()
     };
 
@@ -320,7 +321,7 @@ fn a_rejection_of_the_running_invocation_ends_it() {
 fn a_queued_duplicate_of_a_finished_invocation_is_listed_as_its_result() {
     let finished = key(1);
     let status = AgentStatusRecord {
-        pending_invocations: vec![pending(finished, 5, None)],
+        pending_invocations: vec![pending(finished, 5, None)].into(),
         ..AgentStatusRecord::default()
     };
 
@@ -363,7 +364,7 @@ fn a_background_failure_lists_at_its_give_up_and_outranks_the_older_result() {
 fn a_scheduled_invocation_becomes_pending_at_its_deadline_without_moving() {
     let scheduled = key(1);
     let status = AgentStatusRecord {
-        pending_invocations: vec![pending(scheduled, 2, Some(1_000))],
+        pending_invocations: vec![pending(scheduled, 2, Some(1_000))].into(),
         ..AgentStatusRecord::default()
     };
 
@@ -384,7 +385,7 @@ fn invocations_are_ordered_by_their_last_change_then_by_id() {
         status: AgentStatus::Suspended,
         // Started before `cancelled` was withdrawn, but suspended after it.
         running: running(waiting, 2, 9),
-        pending_invocations: vec![pending(low, 7, None)],
+        pending_invocations: vec![pending(low, 7, None)].into(),
         ..AgentStatusRecord::default()
     };
     let results = HashMap::from([

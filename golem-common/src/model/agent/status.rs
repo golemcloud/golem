@@ -21,7 +21,7 @@ use desert_rust::{
 };
 use im::{OrdMap, Vector};
 
-use super::{AgentMode, OwnedAgentId, PendingInvocationRef};
+use super::{AgentMode, OwnedAgentId, PendingInvocations};
 use crate::model::account::{AccountEmail, AccountId};
 use crate::model::agent::TypedAgentConfigEntry;
 use crate::model::card::{CardId, ReceivedCardTransferIndex, SourceCardTransferIndex};
@@ -1126,7 +1126,7 @@ pub struct AgentStatusRecord {
     pub suspend_index: Option<OplogIndex>,
     pub skipped_regions: DeletedRegions,
     pub overridden_retry_config: Option<RetryConfig>,
-    pub pending_invocations: Vec<PendingInvocationRef>,
+    pub pending_invocations: PendingInvocations,
     pub pending_card_events: Vec<PendingCardEventRef>,
     pub pending_updates: VecDeque<PendingUpdateRef>,
     pub failed_updates: Vec<FailedUpdateRecord>,
@@ -1253,7 +1253,7 @@ impl Default for AgentStatusRecord {
             suspend_index: None,
             skipped_regions: DeletedRegions::new(),
             overridden_retry_config: None,
-            pending_invocations: Vec::new(),
+            pending_invocations: PendingInvocations::default(),
             pending_card_events: Vec::new(),
             pending_updates: VecDeque::new(),
             failed_updates: Vec::new(),
@@ -1878,6 +1878,15 @@ impl AgentStatusRecord {
     /// Whether the invocation `key` started and has no result yet.
     pub fn is_executing(&self, key: &InvocationId) -> bool {
         self.running.is_executing(key)
+    }
+
+    /// Whether the invocation `key` ended for good: its result is recorded, and it neither runs
+    /// nor settles. Only `true` is certain. A status that lags can miss an end, and once the
+    /// result membership is indexed it keeps only the recent results exactly, so an end that
+    /// later results evicted is missed too. A missed end keeps the invocation in an outgoing call
+    /// tree, which is safe because an ended invocation never occupies the agent again.
+    pub fn has_ended(&self, key: &InvocationId) -> bool {
+        self.invocation_results.contains_key(key) && self.running.get(key).is_none()
     }
 
     /// Whether a start of the agent may run. A never-live agent runs only to replay its history

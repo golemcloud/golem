@@ -29,13 +29,13 @@
 //! update) runs while the instance is prepared, before the loop selects any work, so the gate
 //! needs no rule here.
 
+use super::call_tree::{HeldInvocations, occupies};
 use crate::durable_host::replay_state::InvocationOverlap;
-use golem_common::base_model::AncestorInvocation;
+use golem_common::base_model::LocalAncestors;
 use golem_common::model::{
     AgentStatusRecord, InvocationId, InvocationOperation, PendingInvocationRef, RunningInvocations,
     Timestamp,
 };
-use std::collections::BTreeSet;
 use std::num::NonZeroUsize;
 
 /// What the agent runs when the loop selects its next work.
@@ -119,7 +119,7 @@ pub enum AppendCheck {
 #[derive(Debug, Clone, Copy)]
 pub struct AppendRequest<'a> {
     /// The invocations of this agent that the request's call tree lists.
-    pub ancestors_here: &'a BTreeSet<AncestorInvocation>,
+    pub ancestors_here: &'a LocalAncestors,
     /// What the request runs.
     pub operation: &'a InvocationOperation,
     /// Whether the caller waits for the result. A call that returns an invocation handle, such
@@ -294,17 +294,12 @@ impl AdmissionPolicy {
         &self,
         status: &AgentStatusRecord,
         key: &InvocationId,
-        ancestors_here: &BTreeSet<AncestorInvocation>,
+        ancestors_here: &LocalAncestors,
         agent_work_runs: bool,
         held: &HeldInvocations,
         now: Timestamp,
     ) -> bool {
-        if held.holds_any(ancestors_here)
-            && status
-                .pending_invocations
-                .iter()
-                .any(|pending| pending.has_idempotency_key(key))
-        {
+        if held.holds_any(ancestors_here) && status.pending_invocations.get(key).is_some() {
             return true;
         }
         if !occupies(ancestors_here, &status.running, agent_work_runs) {
@@ -364,145 +359,6 @@ impl AdmissionPolicy {
     }
 }
 
-/// The invocations of an agent that wait in a synchronous host import, such as `upsert`
-/// waiting for the constructor of the agent it creates. No other code of the agent's Store runs
-/// until the import returns, so a call that descends from such an invocation and must start
-/// before the import returns never starts. The set is resident: it describes the running Store,
-/// and a reconstructed Store starts with none.
-#[derive(Debug, Default)]
-pub struct HeldInvocations(std::sync::Mutex<std::collections::BTreeMap<InvocationId, usize>>);
-
-impl HeldInvocations {
-    /// Marks `invocation` as held until the returned guard drops.
-    pub fn hold(self: &std::sync::Arc<Self>, invocation: InvocationId) -> HeldInvocation {
-        *self.0.lock().unwrap().entry(invocation).or_default() += 1;
-        HeldInvocation {
-            held: self.clone(),
-            invocation,
-        }
-    }
-
-    /// Whether one of `ancestors_here` is an invocation held in a synchronous import.
-    pub fn holds_any(&self, ancestors_here: &BTreeSet<AncestorInvocation>) -> bool {
-        let held = self.0.lock().unwrap();
-        ancestors_here.iter().any(|ancestor| match ancestor {
-            AncestorInvocation::Invocation(id) => held.contains_key(id),
-            AncestorInvocation::AgentWork => false,
-        })
-    }
-}
-
-/// An invocation held in a synchronous import; see [`HeldInvocations::hold`].
-pub struct HeldInvocation {
-    held: std::sync::Arc<HeldInvocations>,
-    invocation: InvocationId,
-}
-
-impl Drop for HeldInvocation {
-    fn drop(&mut self) {
-        let mut held = self.held.0.lock().unwrap();
-        if let Some(count) = held.get_mut(&self.invocation) {
-            *count -= 1;
-            if *count == 0 {
-                held.remove(&self.invocation);
-            }
-        }
-    }
-}
-
-/// The `await()` calls on invocation handles that wait for pending invocations of the agent,
-/// with the part of each awaiter's call tree that names the agent. An await is a cycle only
-/// through its own call tree, so the invocation loop refuses a cyclic awaiter alone
-/// ([`Self::refuse_reentrant`]) and leaves the pending invocation for its other awaiters. The set
-/// is resident: an awaiter whose wait broke awaits again and is checked again.
-#[derive(Debug, Default)]
-pub struct AwaitedInvocations(std::sync::Mutex<AwaitersByInvocation>);
-
-#[derive(Debug, Default)]
-struct AwaitersByInvocation {
-    next: u64,
-    awaiters: std::collections::BTreeMap<InvocationId, Vec<Awaiter>>,
-}
-
-#[derive(Debug)]
-struct Awaiter {
-    id: u64,
-    ancestors_here: BTreeSet<AncestorInvocation>,
-    refuse: Option<tokio::sync::oneshot::Sender<()>>,
-}
-
-impl AwaitedInvocations {
-    /// Marks an await on the pending invocation `invocation` from a call tree that lists
-    /// `ancestors_here` on this agent, until the returned guard drops.
-    pub fn begin(
-        self: &std::sync::Arc<Self>,
-        invocation: InvocationId,
-        ancestors_here: BTreeSet<AncestorInvocation>,
-    ) -> Awaiting {
-        let (refuse, refused) = tokio::sync::oneshot::channel();
-        let mut state = self.0.lock().unwrap();
-        let id = state.next;
-        state.next += 1;
-        state.awaiters.entry(invocation).or_default().push(Awaiter {
-            id,
-            ancestors_here,
-            refuse: Some(refuse),
-        });
-        Awaiting {
-            awaited: self.clone(),
-            invocation,
-            id,
-            refused,
-        }
-    }
-
-    /// Refuses each await on `invocation` whose call tree `reenters` reports as occupying the
-    /// agent: the invocation waits for that call tree, which waits for the await.
-    pub fn refuse_reentrant(
-        &self,
-        invocation: &InvocationId,
-        reenters: impl Fn(&BTreeSet<AncestorInvocation>) -> bool,
-    ) {
-        let mut state = self.0.lock().unwrap();
-        for awaiter in state.awaiters.get_mut(invocation).into_iter().flatten() {
-            if reenters(&awaiter.ancestors_here)
-                && let Some(refuse) = awaiter.refuse.take()
-            {
-                let _ = refuse.send(());
-            }
-        }
-    }
-}
-
-/// An await marked in [`AwaitedInvocations`]; dropping it removes the mark.
-pub struct Awaiting {
-    awaited: std::sync::Arc<AwaitedInvocations>,
-    invocation: InvocationId,
-    id: u64,
-    refused: tokio::sync::oneshot::Receiver<()>,
-}
-
-impl Awaiting {
-    /// Completes when the invocation loop refuses this await as reentrant.
-    pub async fn refused(&mut self) {
-        if (&mut self.refused).await.is_err() {
-            std::future::pending::<()>().await;
-        }
-    }
-}
-
-impl Drop for Awaiting {
-    fn drop(&mut self) {
-        let mut state = self.awaited.0.lock().unwrap();
-        if let Some(awaiters) = state.awaiters.get_mut(&self.invocation) {
-            awaiters.retain(|awaiter| awaiter.id != self.id);
-            if awaiters.is_empty() {
-                state.awaiters.remove(&self.invocation);
-            }
-        }
-    }
-}
-
 /// Whether the agent has `pending_bound` due pending invocations, not counting manual updates.
 pub fn pending_bound_full(
     status: &AgentStatusRecord,
@@ -511,63 +367,19 @@ pub fn pending_bound_full(
 ) -> bool {
     status
         .pending_invocations
-        .iter()
-        .filter(|pending| pending.is_due(now) && !pending.is_manual_update())
-        .count()
-        >= pending_bound.get()
-}
-
-/// Whether one of `ancestors_here` occupies the agent: a listed invocation runs or settles, or
-/// listed agent work runs while `agent_work_runs`.
-pub fn occupies(
-    ancestors_here: &BTreeSet<AncestorInvocation>,
-    running: &RunningInvocations,
-    agent_work_runs: bool,
-) -> bool {
-    ancestors_here.iter().any(|ancestor| match ancestor {
-        AncestorInvocation::Invocation(id) => running.get(id).is_some(),
-        AncestorInvocation::AgentWork => agent_work_runs,
-    })
+        .due_count_reaches(pending_bound.get(), now)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use golem_common::base_model::AncestorInvocation;
     use golem_common::model::component::ComponentRevision;
     use golem_common::model::{
         InvocationEnd, InvocationId, InvocationRequestRef, InvocationResultPosition, OplogIndex,
     };
     use test_r::test;
     use uuid::Uuid;
-
-    /// Two awaits on one pending invocation: only the one whose call tree the loop finds
-    /// occupying the agent is refused, so the invocation stays awaited by the other one. A
-    /// dropped await leaves no mark.
-    #[test]
-    fn only_the_awaiter_whose_call_tree_reenters_is_refused() {
-        use futures::FutureExt;
-
-        let awaited = std::sync::Arc::new(AwaitedInvocations::default());
-        let key = InvocationId(Uuid::from_u128(9));
-        let occupant = AncestorInvocation::Invocation(InvocationId(Uuid::from_u128(1)));
-        let mut cyclic = awaited.begin(key, BTreeSet::from([occupant]));
-        let mut outside = awaited.begin(key, BTreeSet::new());
-
-        awaited.refuse_reentrant(&key, |ancestors_here| ancestors_here.contains(&occupant));
-        assert!(cyclic.refused().now_or_never().is_some());
-        assert!(
-            outside.refused().now_or_never().is_none(),
-            "an awaiter outside the call tree keeps waiting"
-        );
-
-        drop(outside);
-        drop(cyclic);
-        let mut later = awaited.begin(key, BTreeSet::new());
-        awaited.refuse_reentrant(&key, |_| true);
-        assert!(later.refused().now_or_never().is_some());
-        drop(later);
-        assert!(awaited.0.lock().unwrap().awaiters.is_empty());
-    }
 
     fn pending(index: u64, not_before: Option<u64>) -> PendingInvocationRef {
         PendingInvocationRef {
@@ -831,7 +643,7 @@ mod tests {
             AncestorInvocation::Invocation(InvocationId(Uuid::from_u128(index as u128)))
         }
 
-        fn listing(ancestors: &[AncestorInvocation]) -> BTreeSet<AncestorInvocation> {
+        fn listing(ancestors: &[AncestorInvocation]) -> LocalAncestors {
             ancestors.iter().cloned().collect()
         }
 
@@ -839,7 +651,7 @@ mod tests {
         fn status(pending: Vec<PendingInvocationRef>) -> AgentStatusRecord {
             AgentStatusRecord {
                 running: started_invocations(&[method()]),
-                pending_invocations: pending,
+                pending_invocations: pending.into(),
                 ..Default::default()
             }
         }
@@ -898,7 +710,11 @@ mod tests {
         #[test]
         fn a_call_from_an_invocation_held_in_a_synchronous_import_is_reentrant() {
             let idle = status(vec![]);
-            let held = std::sync::Arc::new(HeldInvocations::default());
+            let tree = std::sync::Arc::new(
+                crate::worker::invocation_loop::call_tree::AgentCallTree::new(
+                    golem_common::model::AgentId::from_parts(7, 1),
+                ),
+            );
             let check_held = |ancestors: &[AncestorInvocation]| {
                 overlapping(2).check_append(
                     &idle,
@@ -908,19 +724,19 @@ mod tests {
                         caller_waits: true,
                     },
                     false,
-                    &held,
+                    tree.held(),
                     bound(),
                     Timestamp::from(NOW),
                 )
             };
             // With room on an agent that is not serial, a call back from invocation 1 starts.
             assert_eq!(check_held(&[invocation(1)]), AppendCheck::Append);
-            let hold = held.hold(InvocationId(Uuid::from_u128(1)));
+            let hold = tree.hold(InvocationId(Uuid::from_u128(1)));
             // While invocation 1 waits in a synchronous import, the call back never starts.
             assert_eq!(check_held(&[invocation(1)]), AppendCheck::ReentrantCall);
             // A call tree that lists another invocation is not refused.
             assert_eq!(check_held(&[invocation(2)]), AppendCheck::Append);
-            let second = held.hold(InvocationId(Uuid::from_u128(1)));
+            let second = tree.hold(InvocationId(Uuid::from_u128(1)));
             drop(hold);
             assert_eq!(check_held(&[invocation(1)]), AppendCheck::ReentrantCall);
             drop(second);
