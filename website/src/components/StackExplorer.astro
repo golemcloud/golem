@@ -5,12 +5,10 @@ import StackDiagram from "./StackDiagram.astro";
 ---
 
 <section id="stack" class="frame pad" aria-labelledby="stack-title">
-  <p class="kicker">The cloud stack</p>
-  <h2 id="stack-title">More in your app. Less to manage.</h2>
-  <p class="lead" id="stack-intro">
-    Choose a service to see what you can do with actors and functions alone.
-  </p>
-  <div class="explorer" role="radiogroup" aria-labelledby="stack-intro">
+  <p class="kicker">Infrastructure</p>
+  <h2 id="stack-title">An entire cloud stack in two primitives.</h2>
+  <p class="lead">So simple to deploy and operate, even the agent that wrote your app can do it.</p>
+  <div class="explorer" role="radiogroup" aria-label="Explore infrastructure by service">
     {
       services.map((item, i) => (
         <>

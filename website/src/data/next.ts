@@ -16,7 +16,7 @@ export const hero = {
   headline: ["A cloud for", "every app,", "whoever wrote it."],
   description: site.description,
   intro:
-    "Run apps for a million people or just twelve this Saturday. Even if AI wrote every line, Golem enforces the permissions you set and resumes work after a crash.",
+    "Your app can scale to zero and pick up where it left off. Golem enforces the permissions you set, even if AI wrote every line.",
   primary: "Start building",
   secondary: "Try the demo",
   alt: "The Golem mascot holds a floating orange cube above the mountains.",
@@ -116,8 +116,9 @@ export const model = {
 
 export const uses = {
   label: "What you can build",
-  title: "One app for a million people. Or one per person.",
-  intro: "At five minutes of setup per app, a million apps would take over 80,000 hours.",
+  title: "A cloud for a billion apps.",
+  intro:
+    "AI makes it practical to build an app for one person, one project, or one afternoon. Golem makes it practical to run it.",
   personal: `${learn}/workloads#personal-apps`,
   items: cases.flatMap(({ label, home }) => (home ? [{ label, ...home }] : [])),
 };
