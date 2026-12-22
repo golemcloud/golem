@@ -345,8 +345,10 @@ impl<
                     return value;
                 }
                 Item::Pending { tx, .. } => {
-                    record_cache_hit(self.name);
+                    // Counted as a hit only once the wait returns a result: a waiter of an
+                    // abandoned fill goes on to fill again and is counted as a miss then.
                     if let Some(value) = Self::wait_for_fill(tx).await {
+                        record_cache_hit(self.name);
                         return value;
                     }
                     // The owner was cancelled before it sent a value: fill again.
@@ -455,8 +457,6 @@ impl<
                                // `read_only_invocation` span in the worker executor for the
                                // shape: capture a `TraceOrigin` and link, do not nest.
                         );
-                    } else {
-                        record_cache_hit(self.name);
                     }
 
                     // Test-only seam: let a test delay the subscription until the
@@ -476,7 +476,13 @@ impl<
                     // Owner and all waiters subscribe to the same watch and
                     // receive the spawned future's `Result<V, E>`.
                     match Self::wait_for_fill(tx).await {
-                        Some(value) => return value,
+                        Some(value) => {
+                            // A waiter is counted as a hit only once the wait returns a result.
+                            if !owner {
+                                record_cache_hit(self.name);
+                            }
+                            return value;
+                        }
                         None if owner => panic!("cache watch sender dropped without sending"),
                         // An inline owner of this entry was cancelled: fill again.
                         None => {}
