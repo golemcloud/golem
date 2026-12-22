@@ -26,6 +26,7 @@ use test_r::{inherit_test_dep, test, timeout};
 
 inherit_test_dep!(WorkerExecutorTestDependencies);
 inherit_test_dep!(LastUniqueId);
+inherit_test_dep!(CountersV2);
 inherit_test_dep!(
     #[tagged_as("agent_update_v1")]
     PrecompiledComponent
@@ -162,6 +163,7 @@ async fn a_snapshot_based_update_runs_a_target_initializer_that_makes_durable_ca
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
+    counters_v2: &CountersV2,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let ExecutorTest {
@@ -178,7 +180,7 @@ async fn a_snapshot_based_update_runs_a_target_initializer_that_makes_durable_ca
         .await?;
 
     let target = executor
-        .update_component(&component.id, COUNTERS_V2)
+        .update_component(&component.id, counters_v2.0)
         .await?;
     executor
         .manual_update_worker(&worker_id, target.revision, false)
@@ -268,6 +270,7 @@ async fn a_restart_right_after_a_snapshot_based_update_recovers_the_target_initi
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
+    counters_v2: &CountersV2,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let ExecutorTest {
@@ -283,7 +286,7 @@ async fn a_restart_right_after_a_snapshot_based_update_recovers_the_target_initi
         .invoke_and_await_agent(&component, &agent_id, "increment", data_value!())
         .await?;
     let target = executor
-        .update_component(&component.id, COUNTERS_V2)
+        .update_component(&component.id, counters_v2.0)
         .await?;
     executor
         .manual_update_worker(&worker_id, target.revision, false)
@@ -341,6 +344,7 @@ async fn a_periodic_snapshot_after_a_snapshot_based_update_recovers_from_that_sn
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
+    counters_v2: &CountersV2,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let ExecutorTest {
@@ -363,7 +367,7 @@ async fn a_periodic_snapshot_after_a_snapshot_based_update_recovers_from_that_sn
         .await?;
 
     let target = executor
-        .update_component(&component.id, COUNTERS_V2)
+        .update_component(&component.id, counters_v2.0)
         .await?;
     executor
         .manual_update_worker(&worker_id, target.revision, false)
@@ -435,6 +439,7 @@ async fn a_failed_snapshot_based_update_keeps_the_source_and_its_initializer_sta
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
+    counters_v2: &CountersV2,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let outage = Arc::new(ComponentServiceOutage::default());
@@ -466,7 +471,7 @@ async fn a_failed_snapshot_based_update_keeps_the_source_and_its_initializer_sta
         .await?;
 
     let target = executor
-        .update_component(&component.id, COUNTERS_V2)
+        .update_component(&component.id, counters_v2.0)
         .await?;
     // The start of the update loads the target only after the update entry is committed. The
     // entry then gives an empty snapshot, which the load of the update refuses after the
@@ -636,6 +641,7 @@ async fn an_interrupted_snapshot_based_update_attempt_replays_its_initializer_ca
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
+    counters_v2: &CountersV2,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let ExecutorTest {
@@ -651,7 +657,7 @@ async fn an_interrupted_snapshot_based_update_attempt_replays_its_initializer_ca
         .invoke_and_await_agent(&component, &agent_id, "increment", data_value!())
         .await?;
     let target = executor
-        .update_component(&component.id, COUNTERS_V2)
+        .update_component(&component.id, counters_v2.0)
         .await?;
 
     let first_attempt =
@@ -858,6 +864,7 @@ async fn a_divergent_bootstrap_block_fails_the_snapshot_based_update(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
+    counters_v2: &CountersV2,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let ExecutorTest {
@@ -881,7 +888,7 @@ async fn a_divergent_bootstrap_block_fails_the_snapshot_based_update(
         )
         .await?;
     let target = executor
-        .update_component(&component.id, COUNTERS_V2)
+        .update_component(&component.id, counters_v2.0)
         .await?;
 
     let first_attempt =
@@ -1016,6 +1023,7 @@ async fn a_snapshot_assisted_update_replays_the_source_initializer_block_for_its
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
+    counters_v2: &CountersV2,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
@@ -1047,7 +1055,7 @@ async fn a_snapshot_assisted_update_replays_the_source_initializer_block_for_its
         .await?;
 
     let target = executor
-        .update_component(&component.id, COUNTERS_V2)
+        .update_component(&component.id, counters_v2.0)
         .await?;
     executor
         .auto_update_worker(&worker_id, target.revision, false)
@@ -1173,6 +1181,7 @@ async fn a_snapshot_assisted_update_requested_right_after_its_record_recovers_th
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
+    counters_v2: &CountersV2,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
@@ -1192,7 +1201,7 @@ async fn a_snapshot_assisted_update_requested_right_after_its_record_recovers_th
     .await?;
 
     let target = executor
-        .update_component(&component.id, COUNTERS_V2)
+        .update_component(&component.id, counters_v2.0)
         .await?;
     executor
         .auto_update_worker(&worker_id, target.revision, false)
@@ -1283,6 +1292,7 @@ async fn a_failed_snapshot_assisted_update_keeps_the_source_and_its_initializer_
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
+    counters_v2: &CountersV2,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
@@ -1307,7 +1317,7 @@ async fn a_failed_snapshot_assisted_update_keeps_the_source_and_its_initializer_
         .await?;
 
     let target = executor
-        .update_component(&component.id, COUNTERS_V2)
+        .update_component(&component.id, counters_v2.0)
         .await?;
     executor
         .auto_update_worker(&worker_id, target.revision, false)

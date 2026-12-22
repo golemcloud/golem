@@ -27,6 +27,8 @@ pub mod error_code {
     pub const AUTH_UNAUTHORIZED: &str = "AUTH_UNAUTHORIZED";
     /// The audit record of an allowed management read or control cannot be written; retry later.
     pub const AUDIT_UNAVAILABLE: &str = "AUDIT_UNAVAILABLE";
+    /// An agent asked to delete, revert or crash itself through a management surface.
+    pub const SELF_TARGET: &str = "SELF_TARGET";
     pub const BUILTIN_PLUGIN_GRANT_CANNOT_BE_DELETED: &str =
         "BUILTIN_PLUGIN_GRANT_CANNOT_BE_DELETED";
     pub const FEATURE_DISABLED: &str = "FEATURE_DISABLED";
@@ -96,6 +98,7 @@ pub mod error_code {
     pub const CREATE_IDEMPOTENCY_KEY_CONFLICT: &str = "CREATE_IDEMPOTENCY_KEY_CONFLICT";
     pub const INVOCATION_CANCELLED: &str = "INVOCATION_CANCELLED";
     pub const CANNOT_CANCEL_RUNNING_INVOCATION: &str = "CANNOT_CANCEL_RUNNING_INVOCATION";
+    pub const TOO_MANY_PENDING_INVOCATIONS: &str = "TOO_MANY_PENDING_INVOCATIONS";
     pub const NOT_AN_AGENT: &str = "NOT_AN_AGENT";
     pub const AGENT_CONFIG_DUPLICATE_VALUE: &str = "AGENT_CONFIG_DUPLICATE_VALUE";
     pub const AGENT_CONFIG_NOT_DECLARED: &str = "AGENT_CONFIG_NOT_DECLARED";
@@ -218,7 +221,6 @@ pub mod error_code {
             "RESET_OVERRIDE_REQUIRES_COMPATIBILITY_CHECK_DISABLED";
         pub const INCOMPATIBLE_CONSTRUCTOR_CHANGE: &str = "INCOMPATIBLE_CONSTRUCTOR_CHANGE";
         pub const TOOL_UNSUPPORTED_GUEST_EXPORT: &str = "TOOL_UNSUPPORTED_GUEST_EXPORT";
-        pub const TOOL_DEFINITION_NAME_MISMATCH: &str = "TOOL_DEFINITION_NAME_MISMATCH";
         pub const INVALID_TOOL: &str = "INVALID_TOOL";
         pub const DUPLICATE_TOOL_IMPLEMENTATION: &str = "DUPLICATE_TOOL_IMPLEMENTATION";
         pub const TOOL_SOURCE_COLLISION: &str = "TOOL_SOURCE_COLLISION";
@@ -293,7 +295,8 @@ pub mod error_code {
     pub const RETRY_POLICY_INVALID_PREDICATE_JSON: &str = "RETRY_POLICY_INVALID_PREDICATE_JSON";
     pub const RESOURCE_LIMIT_TYPE_IMMUTABLE: &str = "RESOURCE_LIMIT_TYPE_IMMUTABLE";
     /// An oplog read refuses its cursor: the cursor points past the end of the agent's oplog, or
-    /// it came from the pages of another query. The caller starts again without a cursor.
+    /// it came from the pages of another query or of another incarnation of the agent. The caller
+    /// starts again without a cursor.
     pub const STALE_CURSOR: &str = "STALE_CURSOR";
     /// An oplog read reaches below the retained start of the agent's oplog, and the oplog keeps no
     /// entry before that start. The error names where the oplog starts.

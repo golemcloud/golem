@@ -1,0 +1,5 @@
+import {
+  "golemcloud/golem_sdk/tool-middleware" @middleware,
+}
+
+supported_targets = "+wasm+wasm-gc"

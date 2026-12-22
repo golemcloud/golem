@@ -13,7 +13,6 @@
 // limitations under the License.
 
 use async_trait::async_trait;
-use golem_common::cache::{BackgroundEvictionMode, Cache, FullCacheEvictionMode, SimpleCache};
 use golem_common::model::agent::AgentTypeName;
 use golem_common::model::agent_secret::{
     AgentSecretId, AgentSecretOwner, AgentSecretReadMode, AgentSecretRevisionSelector,
@@ -22,7 +21,7 @@ use golem_common::model::agent_secret::{
 use golem_common::model::card::owner::EnvironmentOwnerPattern;
 use golem_common::model::component::{ComponentId, ComponentRevision};
 use golem_common::model::deployment::DeploymentRevision;
-use golem_common::model::environment::EnvironmentId;
+use golem_common::model::environment::{EnvironmentId, EnvironmentIdentity};
 use golem_common::model::mcp_import::McpImportSource;
 use golem_common::model::retry_policy::NamedRetryPolicy;
 pub use golem_common::model::tool::{ToolActivationSnapshot, ToolDispatchTarget};
@@ -35,6 +34,9 @@ use golem_service_base::model::agent_secret::AgentSecret;
 use golem_service_base::model::auth::AuthCtx;
 use golem_service_base::model::environment::EnvironmentState;
 use golem_service_base::model::mcp_import::McpImportObservation;
+use golem_service_support::cache::{
+    BackgroundEvictionMode, Cache, FullCacheEvictionMode, SimpleCache,
+};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::error::Error;
 use std::fmt::{Display, Formatter};
@@ -142,7 +144,7 @@ pub enum ToolDiscoveryError {
 }
 
 impl ToolDiscoveryError {
-    fn dangling_binding(owner: &ToolBindingOwner, tool_name: &ToolName) -> Self {
+    pub(crate) fn dangling_binding(owner: &ToolBindingOwner, tool_name: &ToolName) -> Self {
         Self::InconsistentSnapshot {
             details: format!("binding for {owner:?} references missing tool '{tool_name}'"),
         }
@@ -204,7 +206,7 @@ pub fn tool_activation_from_mcp(
     protocol_version: String,
     tool: golem_mcp_import::tool::ProjectedTool,
     deployment: &ToolDeploymentState,
-    owner: &golem_service_base::model::component::Component,
+    owner: &EnvironmentIdentity,
     binding_owner: &ToolBindingOwner,
 ) -> Result<ToolActivationSnapshot, ToolDiscoveryError> {
     golem_service_base::model::mcp_import::tool_activation_from_mcp(
@@ -234,100 +236,22 @@ pub fn get_tool_activation_from_deployment(
         .and_then(|bindings| bindings.get(tool_name));
     let registered_tool = deployment.registered_tools.get(tool_name);
 
-    let Some(registered_tool) = registered_tool else {
+    let Some(_) = registered_tool else {
         return match binding {
             Some(_) => Err(ToolDiscoveryError::dangling_binding(owner, tool_name)),
             None => Ok(ToolActivationOutcome::NotRegistered),
         };
     };
-    let Some(binding) = binding else {
+    let Some(_) = binding else {
         return Ok(ToolActivationOutcome::NotBound);
     };
-    let middleware_chain = deployment
-        .tool_middleware_chains
-        .get(owner)
-        .and_then(|chains| chains.get(tool_name));
-
-    let consistent = registered_tool.registration.deployment_revision
-        == deployment.deployment_revision
-        && registered_tool
-            .registration
-            .definition
-            .name()
-            .is_some_and(|name| name == tool_name.as_str())
-        && binding.deployment_revision == deployment.deployment_revision
-        && binding.owner == *owner
-        && binding.tool_name == *tool_name
-        && binding.version == registered_tool.registration.definition.version
-        && binding.metadata_version == registered_tool.registration.metadata_version
-        && binding.release_id == registered_tool.registration.release_id
-        && binding.metadata_digest == registered_tool.registration.metadata_digest
-        && binding.account_id == registered_tool.registration.owner_account_id
-        && binding.account_email == registered_tool.registration.owner_account_email
-        && binding.source == registered_tool.registration.source
-        && binding
-            .secret_keys_revealable
-            .is_subset_of(&binding.secret_keys_readable);
-
-    if !consistent {
-        return Err(ToolDiscoveryError::InconsistentSnapshot {
-            details: format!(
-                "registration and binding for agent type '{owner:?}' and tool '{}' do not describe one deployment activation",
-                tool_name
-            ),
-        });
-    }
-
-    if let Some(chain) = middleware_chain {
-        let chain_consistent = chain.deployment_revision == deployment.deployment_revision
-            && chain.owner == *owner
-            && chain.tool_name == *tool_name
-            && chain.occurrences.iter().all(|occurrence| {
-                occurrence.middleware.deployment_revision == deployment.deployment_revision
-                    && golem_common::model::tool_middleware::ToolMiddlewareName::try_from(
-                        occurrence.middleware.definition.name.as_str(),
-                    )
-                    .ok()
-                    .and_then(|name| deployment.registered_tool_middlewares.get(&name))
-                        == Some(&occurrence.middleware)
-                    && occurrence
-                        .secret_keys_readable
-                        .is_subset_of(&binding.secret_keys_readable)
-                    && occurrence
-                        .secret_keys_revealable
-                        .is_subset_of(&binding.secret_keys_revealable)
-                    && occurrence
-                        .secret_keys_revealable
-                        .is_subset_of(&occurrence.secret_keys_readable)
-            });
-        if !chain_consistent {
-            return Err(ToolDiscoveryError::InconsistentSnapshot {
-                details: format!(
-                    "middleware chain for agent type '{owner:?}' and tool '{}' does not describe one deployment activation",
-                    tool_name
-                ),
-            });
-        }
-    }
-
-    let filesystem = golem_common::model::tool::filesystem_capability(
-        binding.filesystem_access,
-        &registered_tool.registration.provision,
-        registered_tool.registration.definition.requires_filesystem,
-    )
-    .map_err(|details| ToolDiscoveryError::InconsistentSnapshot {
-        details: format!("tool '{tool_name}' cannot be activated: {details}"),
-    })?;
-
-    Ok(ToolActivationOutcome::Ready(Box::new(
-        ToolActivationSnapshot {
-            filesystem,
-            registered_tool: registered_tool.registration.clone(),
-            binding: binding.clone(),
-            mcp_import: None,
-            middleware_chain: middleware_chain.cloned(),
-        },
-    )))
+    deployment
+        .declaration_activation(tool_name, owner)
+        .map(|activation| match activation {
+            Some(activation) => ToolActivationOutcome::Ready(Box::new(activation)),
+            None => ToolActivationOutcome::NotRegistered,
+        })
+        .map_err(|details| ToolDiscoveryError::InconsistentSnapshot { details })
 }
 
 impl From<ToolDeploymentState> for ToolDiscoverySnapshot {
@@ -335,7 +259,7 @@ impl From<ToolDeploymentState> for ToolDiscoverySnapshot {
         let ToolDeploymentState {
             registered_tools,
             tool_bindings,
-            tool_middleware_chains,
+            tool_declaration_middleware_chains,
             ..
         } = value;
 
@@ -343,7 +267,7 @@ impl From<ToolDeploymentState> for ToolDiscoverySnapshot {
             .iter()
             .filter_map(|(owner, bindings)| {
                 let missing = bindings
-                    .keys()
+                    .iter()
                     .filter(|name| !registered_tools.contains_key(*name))
                     .cloned()
                     .collect::<BTreeSet<_>>();
@@ -354,15 +278,12 @@ impl From<ToolDeploymentState> for ToolDiscoverySnapshot {
             .into_iter()
             .map(|(owner, bindings)| {
                 let tools = bindings
-                    .into_keys()
+                    .into_iter()
                     .filter_map(|name| {
                         registered_tools.get(&name).map(|registered| {
                             let mut discovered: DiscoveredTool = registered.clone().into();
                             discovered.lookup_name = name.to_string();
-                            if let Some(chain) = tool_middleware_chains
-                                .get(&owner)
-                                .and_then(|chains| chains.get(&name))
-                            {
+                            if let Some(chain) = tool_declaration_middleware_chains.get(&name) {
                                 discovered.definition = chain.effective_definition.clone();
                             }
                             (name, Arc::new(discovered))
@@ -438,6 +359,15 @@ pub fn get_accessible_tool_from_deployment(
 
 #[async_trait]
 pub trait EnvironmentStateService: Send + Sync {
+    async fn get_environment_identity(
+        &self,
+        _environment_id: EnvironmentId,
+    ) -> Result<Option<EnvironmentIdentity>, WorkerExecutorError> {
+        Err(WorkerExecutorError::unknown(
+            "environment identity lookup is unavailable",
+        ))
+    }
+
     /// Resolve current ownership without the deployment cache or an environment View grant.
     /// The caller must subsequently authorize the concrete resource, before reading its value.
     async fn get_environment_owner(
@@ -462,6 +392,15 @@ pub trait EnvironmentStateService: Send + Sync {
         environment_id: EnvironmentId,
     ) -> Result<HashMap<CanonicalAgentSecretPath, AgentSecret>, WorkerExecutorError>;
 
+    /// The cached environment secret at `path`, without copying the other secrets.
+    async fn get_agent_secret(
+        &self,
+        environment_id: EnvironmentId,
+        path: &CanonicalAgentSecretPath,
+    ) -> Result<Option<AgentSecret>, WorkerExecutorError> {
+        Ok(self.get_agent_secrets(environment_id).await?.remove(path))
+    }
+
     async fn get_agent_secret_revision(
         &self,
         environment_id: EnvironmentId,
@@ -482,6 +421,13 @@ pub trait EnvironmentStateService: Send + Sync {
         _environment_id: EnvironmentId,
         _component_id: ComponentId,
         _component_revision: ComponentRevision,
+    ) -> Result<Option<Arc<ToolDeploymentState>>, ToolDiscoveryError> {
+        Ok(None)
+    }
+
+    async fn get_current_tool_deployment_state(
+        &self,
+        _environment_id: EnvironmentId,
     ) -> Result<Option<Arc<ToolDeploymentState>>, ToolDiscoveryError> {
         Ok(None)
     }
@@ -511,21 +457,25 @@ pub trait EnvironmentStateService: Send + Sync {
     async fn resolve_fresh_tool_activation(
         &self,
         deployment: &ToolDeploymentState,
-        component: &golem_service_base::model::component::Component,
+        consumer: &EnvironmentIdentity,
         name: &ToolName,
         auth: &AuthCtx,
     ) -> Result<(golem_common::model::type_id::TypeId, ToolActivationOutcome), ToolDiscoveryError>
     {
-        let owner = ToolBindingOwner::ComponentBaseline {
-            component_id: component.id,
-        };
-        let fixed = get_tool_activation_from_deployment(Some(deployment), &owner, name)?;
+        let owner = ToolBindingOwner::Declaration;
         if let Some(registered) = deployment.registered_tools.get(name) {
-            return Ok((registered.type_id, fixed));
+            let activation = deployment
+                .declaration_activation(name, &owner)
+                .map_err(|details| ToolDiscoveryError::InconsistentSnapshot { details })?
+                .ok_or_else(|| ToolDiscoveryError::dangling_binding(&owner, name))?;
+            return Ok((
+                registered.type_id,
+                ToolActivationOutcome::Ready(Box::new(activation)),
+            ));
         }
         for index in 0..deployment.mcp_imports.len() {
             let source = McpImportSource {
-                environment_id: component.environment_id,
+                environment_id: consumer.environment_id,
                 deployment_revision: deployment.deployment_revision,
                 import_index: index.try_into().map_err(|_| {
                     ToolDiscoveryError::InconsistentSnapshot {
@@ -548,11 +498,11 @@ pub trait EnvironmentStateService: Send + Sync {
                     observation.protocol_version,
                     tool,
                     deployment,
-                    component,
+                    consumer,
                     &owner,
                 )?;
                 let type_id = self
-                    .resolve_tool_type_id(component.environment_id, name)
+                    .resolve_tool_type_id(consumer.environment_id, name)
                     .await?
                     .ok_or_else(|| ToolDiscoveryError::InconsistentSnapshot {
                         details: format!("dynamic tool '{name}' has no registered type ID"),
@@ -742,6 +692,16 @@ impl EnvironmentStateService for GrpcEnvironmentStateService {
         &self,
         environment_id: EnvironmentId,
     ) -> Result<Option<EnvironmentOwnerPattern>, WorkerExecutorError> {
+        Ok(self
+            .get_environment_identity(environment_id)
+            .await?
+            .map(|identity| identity.owner_pattern()))
+    }
+
+    async fn get_environment_identity(
+        &self,
+        environment_id: EnvironmentId,
+    ) -> Result<Option<EnvironmentIdentity>, WorkerExecutorError> {
         match self.client.get_environment_owner(environment_id).await {
             Ok(owner) => Ok(Some(owner)),
             Err(RegistryServiceError::NotFound(_)) => Ok(None),
@@ -807,6 +767,15 @@ impl EnvironmentStateService for GrpcEnvironmentStateService {
         Ok(environment_state.agent_secrets.clone())
     }
 
+    async fn get_agent_secret(
+        &self,
+        environment_id: EnvironmentId,
+        path: &CanonicalAgentSecretPath,
+    ) -> Result<Option<AgentSecret>, WorkerExecutorError> {
+        let environment_state = self.get_environment_state(environment_id).await?;
+        Ok(environment_state.agent_secrets.get(path).cloned())
+    }
+
     async fn get_agent_secret_revision(
         &self,
         environment_id: EnvironmentId,
@@ -842,6 +811,18 @@ impl EnvironmentStateService for GrpcEnvironmentStateService {
             .get_tool_deployment_snapshot(environment_id, component_id, component_revision)
             .await?
             .map(|deployment| deployment.state.clone()))
+    }
+
+    async fn get_current_tool_deployment_state(
+        &self,
+        environment_id: EnvironmentId,
+    ) -> Result<Option<Arc<ToolDeploymentState>>, ToolDiscoveryError> {
+        Ok(self
+            .get_environment_state(environment_id)
+            .await?
+            .tool_deployment
+            .clone()
+            .map(Arc::new))
     }
 
     async fn get_tool_deployment_state_at_revision(
@@ -891,11 +872,17 @@ impl EnvironmentStateService for GrpcEnvironmentStateService {
         let snapshot = self
             .get_tool_deployment_snapshot(environment_id, component_id, component_revision)
             .await?;
-        get_tool_activation_from_deployment(
-            snapshot.as_deref().map(|snapshot| snapshot.state.as_ref()),
-            owner,
-            tool_name,
-        )
+        let Some(snapshot) = snapshot else {
+            return Ok(ToolActivationOutcome::NotRegistered);
+        };
+        snapshot
+            .state
+            .declaration_activation(tool_name, owner)
+            .map(|activation| match activation {
+                Some(activation) => ToolActivationOutcome::Ready(Box::new(activation)),
+                None => ToolActivationOutcome::NotRegistered,
+            })
+            .map_err(|details| ToolDiscoveryError::InconsistentSnapshot { details })
     }
 
     async fn get_accessible_tools(

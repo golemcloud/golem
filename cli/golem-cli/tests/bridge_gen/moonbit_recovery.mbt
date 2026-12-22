@@ -27,6 +27,10 @@ fn recovery_agent() -> ResolvedAgent {
 
 ///|
 async fn run_recovery() -> Unit {
+  if "__MODE__" == "input-registration-rebound" {
+    run_input_registration_rebound()
+    return
+  }
   let codec = public_value_codec(
     "{\"root\":{\"kind\":\"tuple\",\"value\":{\"elements\":[]}}}",
   )
@@ -171,6 +175,40 @@ async test "streaming recovery rejects or completes" {
   } noraise {
     _ => assert_eq(expected, "")
   }
+}
+
+///|
+async fn run_input_registration_rebound() -> Unit {
+  let context = StreamEncodeContext::new()
+  let references = []
+  for _ in 0..<2 {
+    let source : AgentStream[String] = AgentStream::from_next(fn() { None })
+    references.push(
+      register_input_stream(
+        context,
+        source,
+        value => StringValue(value),
+        public_value_codec("{\"root\":{\"kind\":\"string\",\"value\":{}}}"),
+      ),
+    )
+  }
+  let unit = public_value_codec(
+    "{\"root\":{\"kind\":\"tuple\",\"value\":{\"elements\":[]}}}",
+  )
+  let inputs = public_value_codec(
+    "{\"root\":{\"kind\":\"tuple\",\"value\":{\"elements\":[{\"kind\":\"stream\",\"value\":{\"inner\":{\"kind\":\"string\",\"value\":{}}}},{\"kind\":\"stream\",\"value\":{\"inner\":{\"kind\":\"string\",\"value\":{}}}}]}}}",
+  )
+  ignore(
+    invoke_streaming_agent(
+      context,
+      unit,
+      inputs,
+      unit,
+      recovery_agent(),
+      "run",
+      TupleValue(references),
+    ),
+  )
 }
 
 ///|

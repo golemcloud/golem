@@ -59,6 +59,11 @@ use super::memory_probe::{MemoryProbe, MemorySnapshot};
 use async_trait::async_trait;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+use tokio::time::Instant;
+
+const POST_EVICTION_POLL_INTERVAL: Duration = Duration::from_millis(10);
+const POST_EVICTION_WAIT: Duration = Duration::from_millis(150);
 
 /// Why an eviction candidate is worth evicting, in priority order. Lower
 /// variants are evicted first.
@@ -236,9 +241,10 @@ impl AdmissionController {
     ///
     /// Eviction is attempted idle-first, then warm, and only up to the shortfall
     /// (never evicts when headroom already suffices). After eviction the
-    /// headroom is re-measured against ground truth; the request is admitted only
-    /// if the real headroom now covers it, otherwise it is rejected. On admit the
-    /// request is added to the in-flight reservation.
+    /// headroom is re-measured against ground truth. When eviction reports
+    /// reclaimed bytes, the probe gets a bounded observation window before
+    /// rejection, without another eviction pass. The request is admitted only
+    /// if measured headroom covers it. On admit the request is reserved.
     async fn try_admit(
         &self,
         request_bytes: u64,
@@ -255,23 +261,32 @@ impl AdmissionController {
         // Reclaim resident, idle-then-warm work up to the shortfall.
         let shortfall = request_bytes.saturating_sub(headroom);
         let mut remaining = shortfall;
+        let mut reclaimed = false;
 
         for priority in [EvictionPriority::Idle, EvictionPriority::Warm] {
             if remaining == 0 {
                 break;
             }
             let freed = source.evict_at_most(priority, remaining).await;
+            reclaimed |= freed > 0;
             remaining = remaining.saturating_sub(freed);
         }
 
         // Re-measure against ground truth rather than trusting the freed tally:
-        // the probe is the authority, and other activity may have moved usage
-        // in either direction while we were evicting. The check-and-reserve is
-        // atomic so a concurrent admission cannot slip in between.
-        if self.try_reserve(request_bytes).is_ok() {
-            AdmissionDecision::Admit
-        } else {
-            AdmissionDecision::Reject
+        // cached readings and resident-page release can lag eviction. Only poll
+        // the reservation here, so that lag does not cause more evictions. The
+        // atomic check still arbitrates concurrent admissions without crediting
+        // estimated freed bytes as measured capacity.
+        let deadline = Instant::now() + POST_EVICTION_WAIT;
+        loop {
+            if self.try_reserve(request_bytes).is_ok() {
+                return AdmissionDecision::Admit;
+            }
+            let now = Instant::now();
+            if !reclaimed || now >= deadline {
+                return AdmissionDecision::Reject;
+            }
+            tokio::time::sleep_until((now + POST_EVICTION_POLL_INTERVAL).min(deadline)).await;
         }
     }
 

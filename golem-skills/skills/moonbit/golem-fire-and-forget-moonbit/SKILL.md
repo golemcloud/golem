@@ -1,13 +1,13 @@
 ---
 name: golem-fire-and-forget-moonbit
-description: "Triggering a MoonBit Golem agent invocation without waiting for the result. Use when the user asks to fire-and-forget, trigger asynchronously, or enqueue an agent call from within agent code."
+description: "Triggering a MoonBit Golem actor (agent) invocation without waiting for the result. Use when the user asks to fire-and-forget, trigger asynchronously, or enqueue an actor call from within actor code."
 ---
 
-# Fire-and-Forget Agent Invocation (MoonBit)
+# Fire-and-Forget Actor Invocation (MoonBit)
 
 ## Overview
 
-A **fire-and-forget** call enqueues a method invocation on the target agent and continues without waiting for the result. It returns once the target has durably accepted the invocation. The target agent processes the invocation asynchronously. This is for **agent-to-agent calls from code**, not from the CLI.
+A **fire-and-forget** call enqueues a method invocation on the target actor and continues without waiting for the result. It returns once the target has durably accepted the invocation. The target actor processes the invocation asynchronously. This is for **actor-to-actor calls from code**, not from the CLI.
 
 For CLI fire-and-forget, see the `golem-trigger-agent-moonbit` skill.
 
@@ -45,24 +45,24 @@ CounterAgentClient::scoped_upsert("my-counter", async fn(client) {
   // ...
 })
 
-// In a later invocation of this agent, rebuild the handle from the ID (no remote call):
+// In a later invocation of this actor, rebuild the handle from the ID (no remote call):
 let again = CounterAgentClient::get_increment_invocation(@rpc.InvocationId::parse(stored))
 defer again.drop()
 ```
 
 - `await_result()` waits without starting or resubmitting the invocation. It raises `RpcError::Cancelled` when the invocation was cancelled.
 - `cancel()` returns `true` when it withdrew an invocation that had not started, `false` when it already finished or was already cancelled, and raises `RpcError::CannotCancelRunning` while it runs.
-- The ID only locates the invocation. Only the agent that triggered it, or a caller with management permission, can read its status, await it or cancel it; others get `RpcError::Denied`.
+- The ID only locates the invocation. Only the actor that triggered it, or a caller with management permission, can read its status, await it or cancel it; others get `RpcError::Denied`.
 - `trigger_` never lends a scope card.
 
 ## When to Use
 
-- **Breaking RPC cycles**: If agent A calls agent B and B needs to call back to A, use `trigger_` for the callback to avoid deadlocks
-- **Background work**: Enqueue work on another agent without blocking the current agent
-- **Fan-out**: Trigger work on many agents in parallel without waiting for all results
-- **Event-driven patterns**: Notify other agents about events without coupling to their processing time
+- **Breaking RPC cycles**: If actor A calls actor B and B needs to call back to A, use `trigger_` for the callback; an awaited callback fails with `reentrant-call`
+- **Background work**: Enqueue work on another actor without blocking the current actor
+- **Fan-out**: Trigger work on many actors in parallel without waiting for all results
+- **Event-driven patterns**: Notify other actors about events without coupling to their processing time
 
-## Example: Breaking a Deadlock
+## Example: Calling Back the Caller
 
 ```moonbit
 // In AgentA — calls AgentB and waits
@@ -71,11 +71,13 @@ AgentBClient::scoped_upsert("b1", async fn(client) {
   // ...
 })
 
-// In AgentB — notifies AgentA without waiting for its result (would deadlock if awaited)
+// In AgentB — notifies AgentA without waiting for its result (an awaited call here fails with reentrant-call)
 AgentAClient::scoped_upsert("a1", async fn(client) {
   client.trigger_on_work_done(result).drop() // OK: waits only for acceptance
 })
 ```
+
+The direction matters. If A *triggers* B instead, an awaited call from B back to a serial A is refused with `reentrant-call`, even after A's invocation finished: trigger or schedule that call too.
 
 ## Example: Fan-Out
 
@@ -93,7 +95,7 @@ for region in regions {
 From the command line, use `--trigger`:
 
 ```shell
-golem agent invoke --trigger 'CounterAgent("my-counter")' increment
+golem actor invoke --trigger 'CounterAgent("my-counter")' increment
 ```
 
 See the `golem-trigger-agent-moonbit` skill for full CLI details.

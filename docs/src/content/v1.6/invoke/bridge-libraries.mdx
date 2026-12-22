@@ -3,7 +3,7 @@ import { Tabs } from "@/components/tabs"
 
 # External Bridge Libraries
 
-Bridge libraries let you invoke Golem agents from **non-Golem applications** in a type-safe way. Golem generates self-contained Rust crates, Node.js TypeScript and Effect TypeScript npm packages, Scala sbt projects, MoonBit modules, and Go modules that implement a fully typed client for specific agents.
+Bridge libraries let you invoke Golem actors from **non-Golem applications** in a type-safe way. Golem generates self-contained Rust crates, Node.js TypeScript and Effect TypeScript npm packages, Scala sbt projects, MoonBit modules, and Go modules that implement a fully typed client for specific actors.
 
 Methods without streams use the existing REST invocation API and remain compatible with previously generated clients. A method whose input or output contains a stream instead opens the public streaming WebSocket endpoint described below.
 
@@ -39,7 +39,7 @@ This will generate TypeScript packages for `InboxAgent` and `EscalationAgent`, a
 
 ## Using Bridge Libraries
 
-Once generated, you can use the bridge libraries like any other typed client. First configure the connection, then interact with agents:
+Once generated, you can use the bridge libraries like any other typed client. First configure the connection, then interact with actors:
 
 <Tabs items={["TypeScript", "Effect TypeScript", "Rust", "Scala", "MoonBit", "Go"]} storageKey="nextra-tabs-language-sdk">
 <Tabs.Tab>
@@ -145,7 +145,7 @@ func run(ctx context.Context) error {
 
 ## Streaming Methods
 
-Generated clients preserve streams wherever they occur in a method's typed input or output, including nested values and multiple sibling streams. The examples below assume a `MediaAgent` with input-only `upload`, output-only `transcribe`, and mixed `transform` methods. The generated method names and parameter order follow the agent definition; there is no separate streaming method suffix.
+Generated clients preserve streams wherever they occur in a method's typed input or output, including nested values and multiple sibling streams. The examples below assume a `MediaAgent` with input-only `upload`, output-only `transcribe`, and mixed `transform` methods. The generated method names and parameter order follow the actor definition; there is no separate streaming method suffix.
 
 <Tabs items={["TypeScript", "Effect TypeScript", "Rust", "Scala", "MoonBit", "Go"]} storageKey="nextra-tabs-language-sdk">
 <Tabs.Tab>
@@ -403,6 +403,6 @@ The TypeScript, Effect TypeScript, Rust, Scala, MoonBit and Go bridge libraries 
 
 ## Type Safety
 
-The generated libraries define all custom data types used in parameters and return types of agent methods. This means you get full compile-time type checking and IDE autocompletion when interacting with agents from external applications.
+The generated libraries define all custom data types used in parameters and return types of actor methods. This means you get full compile-time type checking and IDE autocompletion when interacting with actors from external applications.
 
-Bridge libraries follow the same conventions as agent-to-agent RPC, providing `get`, `getPhantom`, and `newPhantom` constructors for agent instances.
+Bridge libraries follow the same conventions as actor-to-actor RPC, providing `get`, `getPhantom`, and `newPhantom` constructors for actor instances.

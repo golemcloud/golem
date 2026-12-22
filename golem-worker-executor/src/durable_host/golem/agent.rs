@@ -12,17 +12,22 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::durable_host::attribution::with_import_access;
 use crate::durable_host::authorization::targets::{
     agent_method_target, agent_owner, config_segments_target,
 };
 use crate::durable_host::concurrent::{
-    AccessClaimOptions, CallReplayOutcome, DurableCallSession, NotCancellable, ResolvedCall,
-    SharedDurableContext, authorize_live_permissions_at_serialized_access,
+    AccessClaimOptions, CallReplayOutcome, CompletionDelivery, DeferredCallReplayOutcome,
+    DurableCallSession, InvocationIdSource, NotCancellable, ResolvedCall, SharedDurableContext,
+    access_invocation_id, authorize_live_permissions_at_serialized_access,
 };
 use crate::durable_host::durability::HostFailureKind;
+use crate::durable_host::execution_state::InvocationExecutionState;
 use crate::durable_host::secrets::secret_hold_target_for_path;
 use crate::durable_host::{DurableWorkerCtx, InternalRetryResult};
-use crate::preview2::golem::agent::host::{ConfigValueError, Host, RpcError, WebhookError};
+use crate::preview2::golem::agent::host::{
+    ConfigValueError, Host, HostWithStore, RpcError, WebhookError,
+};
 use crate::workerctx::WorkerCtx;
 use anyhow::anyhow;
 
@@ -44,8 +49,7 @@ use golem_common::model::oplog::{
     HostResponseGolemAgentAgentTypes, HostResponseGolemAgentGetConfigValue,
     HostResponseGolemAgentWebhookUrl,
 };
-use golem_common::model::{AgentId, PromiseId};
-use golem_common::schema::agent::wit::{encode_registered_agent_type, wire};
+use golem_common::model::{PromiseId, RetryProperties};
 use golem_common::schema::agent::{AgentTypeSchema, RegisteredAgentTypeSchema};
 use golem_common::schema::graph::SchemaGraph;
 use golem_common::schema::graph::TypedSchemaValue;
@@ -53,8 +57,11 @@ use golem_common::schema::schema_type::{NamedFieldType, SchemaType};
 use golem_common::schema::schema_value::{SchemaValue, SecretValuePayload};
 use golem_common::schema::validation::subtyping::is_equivalent_cross_graph;
 use golem_common::schema::validation::value::validate_value;
+use golem_component_host::agent::{encode_registered_agent_type, wire};
 use golem_schema::schema::wit::wire as core_wire;
 use golem_schema::schema::wit::{decode_graph, decode_value_with, encode_value, encode_value_with};
+use golem_service_base::error::worker_executor::WorkerExecutorError;
+use wasmtime::component::{Accessor, HasSelf};
 
 const WEBHOOK_PERMISSION_DENIED: &str = "permission denied";
 
@@ -172,7 +179,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             let Some(owner) = self
                 .state
                 .environment_state_service
-                .get_environment_owner(self.owner_component_metadata().environment_id)
+                .get_environment_owner(self.owner_environment_identity().environment_id)
                 .await?
             else {
                 return Ok(true);
@@ -208,7 +215,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             return Ok(Vec::new());
         }
 
-        config_segments_target(agent_owner(self), path)
+        config_segments_target(agent_owner(self).map_err(|_| ())?, path)
             .map_err(|_| ())
             .map(|target| vec![target])
     }
@@ -217,14 +224,17 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         match self.owner_context() {
             ResolvedOwnerContext::Agent(agent_id) => self
                 .owner_component_metadata()
-                .metadata
-                .find_agent_type_by_name(&agent_id.agent_type)
+                .and_then(|component| {
+                    component
+                        .metadata
+                        .find_agent_type_by_name(&agent_id.agent_type)
+                })
                 .is_some_and(|agent_type| {
                     agent_type.config.iter().any(|entry| {
                         entry.path == path && entry.source == AgentConfigSource::Secret
                     })
                 }),
-            ResolvedOwnerContext::ComponentBaseline | ResolvedOwnerContext::OplogProcessor => false,
+            ResolvedOwnerContext::StandaloneTool(_) | ResolvedOwnerContext::OplogProcessor => false,
         }
     }
 
@@ -273,7 +283,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         declared_type: &SchemaType,
     ) -> impl Future<Output = anyhow::Result<SchemaValue>> + Send + 'static + use<Ctx> {
         let service = self.state.environment_state_service.clone();
-        let environment_id = self.owner_component_metadata().environment_id;
+        let environment_id = self.owner_environment_identity().environment_id;
         let path_str = path_str.to_string();
         let declared_graph = declared_graph.clone();
         let declared_type = declared_type.clone();
@@ -398,12 +408,15 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             ResolvedOwnerContext::Agent(agent_id) => {
                 let agent_type = self
                     .owner_component_metadata()
-                    .metadata
-                    .find_agent_type_by_name(&agent_id.agent_type)
+                    .and_then(|component| {
+                        component
+                            .metadata
+                            .find_agent_type_by_name(&agent_id.agent_type)
+                    })
                     .expect("Active agent type of agent was not declared in component metadata");
                 (agent_type.config, agent_type.schema)
             }
-            ResolvedOwnerContext::ComponentBaseline | ResolvedOwnerContext::OplogProcessor => {
+            ResolvedOwnerContext::StandaloneTool(_) | ResolvedOwnerContext::OplogProcessor => {
                 (Vec::new(), SchemaGraph::empty())
             }
         };
@@ -442,152 +455,79 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         Box::pin(std::future::ready(result))
     }
 
-    /// Durable lookup of all registered agent types, returning the schema-native
-    /// [`RegisteredAgentTypeSchema`] model directly. The WIT wire form is
-    /// produced at the host-import boundary in [`Host::get_all_agent_types`].
-    pub(crate) async fn get_all_agent_types_model(
+    fn resolve_processor_config(
         &mut self,
-    ) -> anyhow::Result<Vec<RegisteredAgentTypeSchema>> {
-        let mut handle = DurableCallSession::<GolemAgentGetAllAgentTypes, NotCancellable>::start(
-            self,
-            HostRequestNoInput {},
-            DurableFunctionType::ReadRemote,
+        path: &[String],
+        expected: &SchemaGraph,
+    ) -> anyhow::Result<Result<core_wire::SchemaValueTree, ConfigValueError>> {
+        let in_entity_invocation = self.entity_invocation_scope().is_some();
+        Self::resolve_processor_config_for_invocation(
+            self.state.own_invocation_state_mut().as_deref(),
+            in_entity_invocation,
+            path,
+            expected,
         )
-        .await?;
+    }
 
-        let response = 'result: {
-            if !handle.is_live() {
-                match handle.replay(self).await? {
-                    CallReplayOutcome::Replayed(replayed) => break 'result replayed,
-                    CallReplayOutcome::Incomplete(live) => handle = live,
-                }
-            }
-
-            let owner_component_id = self.owner_component_metadata().id;
-            let result = loop {
-                let result = self
-                    .agent_types_service()
-                    .get_all(
-                        self.owned_agent_id.environment_id,
-                        owner_component_id,
-                        self.owner_component_metadata().revision,
-                    )
-                    .await
-                    .map_err(|err| err.to_string());
-                match handle
-                    .try_trigger_retry_or_loop(self, &result, |_| HostFailureKind::Transient)
-                    .await?
-                {
-                    InternalRetryResult::Persist => break result,
-                    InternalRetryResult::RetryInternally => continue,
-                }
-            };
-            handle
-                .complete(self, HostResponseGolemAgentAgentTypes { result })
-                .await?
-        };
-
-        match response.result {
-            Ok(result) => Ok(result),
-            Err(err) => Err(anyhow!(err)),
+    fn resolve_processor_config_for_invocation(
+        invocation: Option<&InvocationExecutionState>,
+        in_entity_invocation: bool,
+        path: &[String],
+        expected: &SchemaGraph,
+    ) -> anyhow::Result<Result<core_wire::SchemaValueTree, ConfigValueError>> {
+        if in_entity_invocation {
+            return Ok(Err(ConfigValueError::PermissionDenied));
         }
-    }
-
-    /// Durable lookup of a single registered agent type by name, returning the
-    /// schema-native model persisted in the oplog.
-    /// The deployed agent type of the name, with its type ID. The lookup is durable, so replay
-    /// sees the type that the live call saw.
-    pub(crate) async fn get_agent_type_schema_model(
-        &mut self,
-        agent_type_name: AgentTypeName,
-    ) -> anyhow::Result<Option<RegisteredAgentType>> {
-        let mut handle = DurableCallSession::<GolemAgentGetAgentType, NotCancellable>::start(
-            self,
-            HostRequestGolemAgentGetAgentType {
-                agent_type_name: agent_type_name.clone(),
-            },
-            DurableFunctionType::ReadRemote,
-        )
-        .await?;
-
-        let response = 'result: {
-            if !handle.is_live() {
-                match handle.replay(self).await? {
-                    CallReplayOutcome::Replayed(replayed) => break 'result replayed,
-                    CallReplayOutcome::Incomplete(live) => handle = live,
-                }
-            }
-
-            let component_revision = self.owner_component_metadata().revision;
-            let owner_component_id = self.owner_component_metadata().id;
-            let result = loop {
-                let result = self
-                    .agent_types_service()
-                    .get(
-                        self.owned_agent_id.environment_id,
-                        owner_component_id,
-                        component_revision,
-                        &agent_type_name,
-                    )
-                    .await
-                    .map_err(|err| err.to_string());
-                match handle
-                    .try_trigger_retry_or_loop(self, &result, |_| HostFailureKind::Transient)
-                    .await?
-                {
-                    InternalRetryResult::Persist => break result,
-                    InternalRetryResult::RetryInternally => continue,
-                }
-            };
-            handle.complete(self, agent_type_response(result)).await?
+        let Some(config) = invocation.and_then(InvocationExecutionState::processor_config) else {
+            return Ok(Err(ConfigValueError::PermissionDenied));
         };
 
-        registered_agent_type_from_response(response)
+        // The batch input is already durable. Recording the value again as a host-call
+        // result would also expose it through processor oplog projection.
+        let key = path.join(".");
+        let Some(entry) = config.iter().find(|entry| entry.path == path) else {
+            return if matches!(
+                resolve_schema_ref(expected, &expected.root),
+                SchemaType::Option { .. }
+            ) {
+                Ok(Ok(encode_value(&SchemaValue::Option { inner: None })?))
+            } else {
+                Err(anyhow!("required processor config key {key} is missing"))
+            };
+        };
+        if !schema_types_compatible(
+            entry.value.graph(),
+            entry.value.root_type(),
+            expected,
+            &expected.root,
+        ) {
+            return Err(anyhow!(
+                "declared and expected type for processor config key {key} are not compatible"
+            ));
+        }
+        Ok(Ok(encode_value(entry.value.value())?))
     }
 
-    /// The deployed agent type that the type tag of `agent_id` names, whether or not the agent
-    /// exists. The lookup is durable.
-    pub(crate) async fn get_agent_type_by_agent_id(
-        &mut self,
-        agent_id: AgentId,
-    ) -> anyhow::Result<Option<RegisteredAgentType>> {
-        let mut handle =
-            DurableCallSession::<GolemAgentGetAgentTypeByAgentId, NotCancellable>::start(
-                self,
-                HostRequestGolemAgentGetAgentTypeByAgentId { agent_id },
-                DurableFunctionType::ReadRemote,
-            )
-            .await?;
-
-        let response = 'result: {
-            if !handle.is_live() {
-                match handle.replay(self).await? {
-                    CallReplayOutcome::Replayed(replayed) => break 'result replayed,
-                    CallReplayOutcome::Incomplete(live) => handle = live,
-                }
-            }
-
-            let result = loop {
-                let result = match agent_id.type_id() {
-                    Some(type_id) => self
-                        .agent_types_service()
-                        .get_by_type_id(self.owned_agent_id.environment_id, type_id)
-                        .await
-                        .map_err(|err| err.to_string()),
-                    None => Ok(None),
-                };
-                match handle
-                    .try_trigger_retry_or_loop(self, &result, |_| HostFailureKind::Transient)
-                    .await?
-                {
-                    InternalRetryResult::Persist => break result,
-                    InternalRetryResult::RetryInternally => continue,
-                }
-            };
-            handle.complete(self, agent_type_response(result)).await?
-        };
-
-        registered_agent_type_from_response(response)
+    /// The component whose deployment answers agent-type lookups: the owner's component, or the
+    /// pinned implementation component of a standalone tool. It is resolved before the durable
+    /// call opens, so a missing component never drops an unfinished call.
+    pub(crate) fn agent_type_lookup_component(
+        &self,
+    ) -> Result<
+        (
+            golem_common::model::component::ComponentId,
+            golem_common::model::component::ComponentRevision,
+        ),
+        golem_service_base::error::worker_executor::WorkerExecutorError,
+    > {
+        self.owner_component_metadata()
+            .or_else(|| self.executable_component_metadata())
+            .map(|component| (component.id, component.revision))
+            .ok_or_else(|| {
+                golem_service_base::error::worker_executor::WorkerExecutorError::invalid_request(
+                    "operation requires a component owner",
+                )
+            })
     }
 }
 
@@ -613,7 +553,7 @@ fn agent_type_response(
     }
 }
 
-fn registered_agent_type_from_response(
+pub(crate) fn registered_agent_type_from_response(
     response: HostResponseGolemAgentAgentType,
 ) -> anyhow::Result<Option<RegisteredAgentType>> {
     match response.result.map_err(|err| anyhow!(err))? {
@@ -684,142 +624,6 @@ fn validate_secret_config_result_shape(
 }
 
 impl<Ctx: WorkerCtx> Host for DurableWorkerCtx<Ctx> {
-    async fn get_all_agent_types(&mut self) -> anyhow::Result<Vec<wire::RegisteredAgentType>> {
-        self.get_all_agent_types_model()
-            .await?
-            .into_iter()
-            .map(encode_registered_agent_type_schema_wire)
-            .collect()
-    }
-
-    async fn get_agent_type(
-        &mut self,
-        agent_type_name: String,
-    ) -> anyhow::Result<Option<wire::RegisteredAgentType>> {
-        self.get_agent_type_schema_model(AgentTypeName(agent_type_name))
-            .await?
-            .map(encode_registered_agent_type_wire)
-            .transpose()
-    }
-
-    async fn get_agent_type_by_agent_id(
-        &mut self,
-        agent_id: core_wire::AgentId,
-    ) -> anyhow::Result<Option<wire::RegisteredAgentType>> {
-        DurableWorkerCtx::get_agent_type_by_agent_id(self, agent_id.into())
-            .await?
-            .map(encode_registered_agent_type_wire)
-            .transpose()
-    }
-
-    async fn lookup_agent_id(
-        &mut self,
-        agent_type_name: String,
-        input: core_wire::SchemaValueTree,
-    ) -> anyhow::Result<Result<Option<core_wire::AgentId>, RpcError>> {
-        self.lookup_keyed_agent_id(agent_type_name, input).await
-    }
-
-    async fn create_webhook(
-        &mut self,
-        promise_id: core_wire::PromiseId,
-    ) -> anyhow::Result<Result<String, WebhookError>> {
-        let promise_id: PromiseId = promise_id.into();
-        let begun = DurableCallSession::<GolemAgentCreateWebhook, NotCancellable>::begin(
-            self,
-            DurableFunctionType::ReadRemote,
-        )
-        .await?;
-
-        let response = 'result: {
-            let mut handle = match begun.resolve(self).await? {
-                ResolvedCall::Live(begun) => {
-                    let denied = match agent_method_target(
-                        agent_owner(self),
-                        AgentVerb::Invoke,
-                        "create-webhook",
-                    ) {
-                        Ok(target) => self.authorize_live_permission(&target).await?.is_err(),
-                        Err(_) => true,
-                    };
-                    let request = HostRequestGolemApiPromiseId {
-                        promise_id: promise_id.clone(),
-                    };
-                    if denied {
-                        break 'result begun
-                            .start_live_denied(self, request, WEBHOOK_PERMISSION_DENIED.to_string())
-                            .await?;
-                    }
-                    begun.start_live(self, request).await?
-                }
-                ResolvedCall::Replay(handle) => handle,
-            };
-            if !handle.is_live() {
-                match handle.replay(self).await? {
-                    CallReplayOutcome::Replayed(replayed) => break 'result replayed,
-                    CallReplayOutcome::Incomplete(live) => handle = live,
-                }
-            }
-
-            if promise_id.agent_id.type_id() != self.agent_id().type_id() {
-                let error = "Attempted to create a webhook for a promise not created by an agent of the current agent type".to_string();
-                break 'result handle
-                    .complete(
-                        self,
-                        HostResponseGolemAgentWebhookUrl { result: Err(error) },
-                    )
-                    .await?;
-            }
-
-            let agent_type = match self.state.owner_context.agent() {
-                Some(agent_id) => agent_id.agent_type.clone(),
-                None => {
-                    let error = "Creating webhook urls is only supported for agentic components"
-                        .to_string();
-                    break 'result handle
-                        .complete(
-                            self,
-                            HostResponseGolemAgentWebhookUrl { result: Err(error) },
-                        )
-                        .await?;
-                }
-            };
-
-            let webhook_url = match self
-                .state
-                .agent_webhooks_service
-                .get_agent_webhook_url_for_promise(
-                    self.owner_component_metadata().environment_id,
-                    &agent_type,
-                    &promise_id,
-                )
-                .await
-            {
-                Ok(webhook_url) => webhook_url,
-                Err(err) => {
-                    return Err(handle.trap(err));
-                }
-            };
-
-            let Some(webhook_url) = webhook_url else {
-                return Err(handle.trap(anyhow!(
-                    "Agent is not currently deployed as part of an http api. Only deployed agents can create webhook urls"
-                )));
-            };
-
-            handle
-                .complete(
-                    self,
-                    HostResponseGolemAgentWebhookUrl {
-                        result: Ok(webhook_url),
-                    },
-                )
-                .await?
-        };
-
-        Ok(response.result.map_err(webhook_error))
-    }
-
     async fn get_config_value(
         &mut self,
         path: Vec<String>,
@@ -829,6 +633,10 @@ impl<Ctx: WorkerCtx> Host for DurableWorkerCtx<Ctx> {
         let expected_graph = decode_graph(&expected).map_err(|e| {
             anyhow!("Expected config type for path {path_str} is not a valid schema graph: {e}")
         })?;
+
+        if matches!(self.owner_context(), ResolvedOwnerContext::OplogProcessor) {
+            return self.resolve_processor_config(&path, &expected_graph);
+        }
 
         self.process_pending_replay_events().await?;
         let begun = DurableCallSession::<GolemAgentGetConfigValue, NotCancellable>::begin(
@@ -896,6 +704,345 @@ impl<Ctx: WorkerCtx> Host for DurableWorkerCtx<Ctx> {
     }
 }
 
+impl<U: Send + 'static, Ctx: WorkerCtx> HostWithStore<U> for HasSelf<DurableWorkerCtx<Ctx>> {
+    async fn lookup_agent_id(
+        accessor: &Accessor<U, Self>,
+        agent_type_name: String,
+        input: core_wire::SchemaValueTree,
+    ) -> anyhow::Result<Result<Option<core_wire::AgentId>, RpcError>> {
+        crate::durable_host::rpc::lookup_keyed_agent_id_access(accessor, agent_type_name, input)
+            .await
+    }
+
+    async fn get_agent_type(
+        accessor: &Accessor<U, Self>,
+        agent_type_name: String,
+    ) -> anyhow::Result<Option<wire::RegisteredAgentType>> {
+        let name = AgentTypeName(agent_type_name);
+        let (service, environment, (component, revision)) =
+            with_import_access(accessor, |mut access| {
+                let ctx = access.get();
+                anyhow::Ok((
+                    ctx.agent_types_service().clone(),
+                    ctx.owned_agent_id.environment_id,
+                    ctx.agent_type_lookup_component()?,
+                ))
+            })?;
+        let (response, delivery) = lookup_agent_type_access::<_, _, GolemAgentGetAgentType, _, _>(
+            accessor,
+            access_invocation_id(accessor, accessor.getter())?,
+            HostRequestGolemAgentGetAgentType {
+                agent_type_name: name.clone(),
+            },
+            move || {
+                let service = service.clone();
+                let name = name.clone();
+                async move {
+                    service
+                        .get(environment, component, revision, &name)
+                        .await
+                        .map_err(|error| error.to_string())
+                }
+            },
+            agent_type_response,
+        )
+        .await?;
+        let result = registered_agent_type_from_response(response)?
+            .map(encode_registered_agent_type_wire)
+            .transpose()?;
+        delivery.deliver_at_accessor_terminal(accessor).await?;
+        Ok(result)
+    }
+
+    async fn get_agent_type_by_agent_id(
+        accessor: &Accessor<U, Self>,
+        agent_id: core_wire::AgentId,
+    ) -> anyhow::Result<Option<wire::RegisteredAgentType>> {
+        let agent_id = golem_component_host::agent::decode_agent_id(agent_id);
+        let (service, environment) = with_import_access(accessor, |mut access| {
+            let ctx = access.get();
+            (
+                ctx.agent_types_service().clone(),
+                ctx.owned_agent_id.environment_id,
+            )
+        });
+        let (response, delivery) =
+            lookup_agent_type_access::<_, _, GolemAgentGetAgentTypeByAgentId, _, _>(
+                accessor,
+                access_invocation_id(accessor, accessor.getter())?,
+                HostRequestGolemAgentGetAgentTypeByAgentId { agent_id },
+                move || {
+                    let service = service.clone();
+                    async move {
+                        match agent_id.type_id() {
+                            Some(type_id) => service
+                                .get_by_type_id(environment, type_id)
+                                .await
+                                .map_err(|error| error.to_string()),
+                            None => Ok(None),
+                        }
+                    }
+                },
+                agent_type_response,
+            )
+            .await?;
+        let result = registered_agent_type_from_response(response)?
+            .map(encode_registered_agent_type_wire)
+            .transpose()?;
+        delivery.deliver_at_accessor_terminal(accessor).await?;
+        Ok(result)
+    }
+
+    async fn get_all_agent_types(
+        accessor: &Accessor<U, Self>,
+    ) -> anyhow::Result<Vec<wire::RegisteredAgentType>> {
+        let invocation_id = access_invocation_id(accessor, accessor.getter())?;
+        let (service, environment, (component, revision), captured, activity) =
+            with_import_access(accessor, |mut access| {
+                let ctx = access.get();
+                anyhow::Ok((
+                    ctx.agent_types_service().clone(),
+                    ctx.owned_agent_id.environment_id,
+                    ctx.agent_type_lookup_component()?,
+                    ctx.attribution.capture(),
+                    ctx.tail_work_tracker().activity(),
+                ))
+            })?;
+        let (send, receive) = tokio::sync::oneshot::channel();
+        accessor.spawn(async move |accessor| {
+            captured
+                .run(async move {
+                    let _activity = activity;
+                    let result = async {
+                        let mut handle = DurableCallSession::<
+                            GolemAgentGetAllAgentTypes,
+                            NotCancellable,
+                        >::start_access_with_options(
+                            accessor,
+                            accessor.getter(),
+                            DurableFunctionType::ReadRemote,
+                            AccessClaimOptions {
+                                invocation_id,
+                                ..Default::default()
+                            },
+                            HostRequestNoInput {},
+                        )
+                        .await?;
+                        if !handle.is_live() {
+                            match handle
+                                .replay_access_deferred(accessor, accessor.getter())
+                                .await?
+                            {
+                                DeferredCallReplayOutcome::Replayed(response, delivery) => {
+                                    return Ok((response, delivery));
+                                }
+                                DeferredCallReplayOutcome::Incomplete(live) => handle = live,
+                            }
+                        }
+                        let result = loop {
+                            let result = service
+                                .get_all(environment, component, revision)
+                                .await
+                                .map_err(|error| error.to_string());
+                            match handle
+                                .try_trigger_retry_or_loop_context(
+                                    accessor,
+                                    accessor.getter(),
+                                    &result,
+                                    |_| HostFailureKind::Transient,
+                                    RetryProperties::new(),
+                                )
+                                .await?
+                            {
+                                InternalRetryResult::Persist => break result,
+                                InternalRetryResult::RetryInternally => continue,
+                            }
+                        };
+                        Ok(handle
+                            .complete_access_deferred(
+                                accessor,
+                                accessor.getter(),
+                                HostResponseGolemAgentAgentTypes { result },
+                            )
+                            .await?)
+                    }
+                    .await;
+                    match send.send(result) {
+                        Ok(()) | Err(Ok(_)) => Ok(()),
+                        Err(Err(error)) => Err(wasmtime::Error::from_anyhow(error)),
+                    }
+                })
+                .await
+        })?;
+        let (response, delivery) = receive.await.map_err(|_| {
+            WorkerExecutorError::runtime("agent-type discovery continuation ended without a result")
+        })??;
+        let result = response
+            .result
+            .map_err(|error| anyhow!(error))?
+            .into_iter()
+            .map(encode_registered_agent_type_schema_wire)
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        delivery.deliver_at_accessor_terminal(accessor).await?;
+        Ok(result)
+    }
+
+    async fn create_webhook(
+        accessor: &Accessor<U, Self>,
+        promise_id: core_wire::PromiseId,
+    ) -> anyhow::Result<Result<String, WebhookError>> {
+        let promise_id: PromiseId = golem_component_host::agent::decode_promise_id(promise_id);
+        let invocation_id = access_invocation_id(accessor, accessor.getter())?;
+        let (environment, service, same_type, agent_type, targets, captured, activity) =
+            with_import_access(accessor, |mut access| {
+                let ctx = access.get();
+                anyhow::Ok((
+                    ctx.owner_environment_identity().environment_id,
+                    ctx.state.agent_webhooks_service.clone(),
+                    promise_id.agent_id.type_id() == ctx.agent_id().type_id(),
+                    ctx.state
+                        .owner_context
+                        .agent()
+                        .map(|id| id.agent_type.clone()),
+                    agent_method_target(agent_owner(ctx)?, AgentVerb::Invoke, "create-webhook")
+                        .map(|target| vec![target])
+                        .map_err(|_| WEBHOOK_PERMISSION_DENIED.to_string()),
+                    ctx.attribution.capture(),
+                    ctx.tail_work_tracker().activity(),
+                ))
+            })?;
+        let (send, receive) = tokio::sync::oneshot::channel();
+        accessor.spawn(async move |accessor| {
+            captured.run(async move {
+                let _activity = activity;
+                let result = async {
+                    let (mut handle, decision) = DurableCallSession::<GolemAgentCreateWebhook, NotCancellable>::start_authorized_access(
+                        accessor, accessor.getter(), DurableFunctionType::ReadRemote,
+                        AccessClaimOptions { invocation_id, ..Default::default() },
+                        HostRequestGolemApiPromiseId { promise_id: promise_id.clone() }, targets,
+                    ).await?;
+                    if !handle.is_live() {
+                        match handle.replay_access_deferred(accessor, accessor.getter()).await? {
+                            DeferredCallReplayOutcome::Replayed(response, delivery) => return Ok((response, delivery)),
+                            DeferredCallReplayOutcome::Incomplete(live) => handle = live,
+                        }
+                    }
+                    let result = if decision.is_some_and(|decision| decision.is_err()) {
+                        Err(WEBHOOK_PERMISSION_DENIED.to_string())
+                    } else if !same_type {
+                        Err("Attempted to create a webhook for a promise not created by an agent of the current agent type".to_string())
+                    } else if let Some(agent_type) = agent_type {
+                        match service.get_agent_webhook_url_for_promise(environment, &agent_type, &promise_id).await {
+                            Ok(Some(url)) => Ok(url),
+                            Ok(None) => return Err(handle.trap(anyhow!(
+                                "Agent is not currently deployed as part of an http api. Only deployed agents can create webhook urls"
+                            ))),
+                            Err(error) => return Err(handle.trap(error)),
+                        }
+                    } else {
+                        Err("Creating webhook urls is only supported for agentic components".to_string())
+                    };
+                    Ok(handle.complete_access_deferred(
+                        accessor, accessor.getter(), HostResponseGolemAgentWebhookUrl { result },
+                    ).await?)
+                }.await;
+                match send.send(result) {
+                    Ok(()) | Err(Ok(_)) => Ok(()),
+                    Err(Err(error)) => Err(wasmtime::Error::from_anyhow(error)),
+                }
+            }).await
+        })?;
+        let (response, delivery) = receive.await.map_err(|_| {
+            WorkerExecutorError::runtime("webhook creation continuation ended without a result")
+        })??;
+        delivery.deliver_at_accessor_terminal(accessor).await?;
+        Ok(response.result.map_err(webhook_error))
+    }
+}
+
+pub(crate) async fn lookup_agent_type_access<U, Ctx, Pair, Lookup, LookupFuture>(
+    accessor: &Accessor<U, HasSelf<DurableWorkerCtx<Ctx>>>,
+    invocation_id: InvocationIdSource,
+    request: Pair::Req,
+    mut lookup: Lookup,
+    respond: fn(Result<Option<RegisteredAgentType>, String>) -> Pair::Resp,
+) -> anyhow::Result<(Pair::Resp, CompletionDelivery)>
+where
+    U: Send + 'static,
+    Ctx: WorkerCtx,
+    Pair: golem_common::model::oplog::payload::HostPayloadPair + Sync,
+    Lookup: FnMut() -> LookupFuture + Send + 'static,
+    LookupFuture: Future<Output = Result<Option<RegisteredAgentType>, String>> + Send,
+{
+    let (captured, activity) = with_import_access(accessor, |mut access| {
+        let ctx = access.get();
+        (
+            ctx.attribution.capture(),
+            ctx.tail_work_tracker().activity(),
+        )
+    });
+    let (send, receive) = tokio::sync::oneshot::channel();
+    accessor.spawn(async move |accessor| {
+        captured
+            .run(async move {
+                let _activity = activity;
+                let result = async {
+                    let mut handle =
+                        DurableCallSession::<Pair, NotCancellable>::start_access_with_options(
+                            accessor,
+                            accessor.getter(),
+                            DurableFunctionType::ReadRemote,
+                            AccessClaimOptions {
+                                invocation_id,
+                                ..Default::default()
+                            },
+                            request,
+                        )
+                        .await?;
+                    if !handle.is_live() {
+                        match handle
+                            .replay_access_deferred(accessor, accessor.getter())
+                            .await?
+                        {
+                            DeferredCallReplayOutcome::Replayed(response, delivery) => {
+                                return Ok((response, delivery));
+                            }
+                            DeferredCallReplayOutcome::Incomplete(live) => handle = live,
+                        }
+                    }
+                    let result = loop {
+                        let result = lookup().await;
+                        match handle
+                            .try_trigger_retry_or_loop_context(
+                                accessor,
+                                accessor.getter(),
+                                &result,
+                                |_| HostFailureKind::Transient,
+                                RetryProperties::new(),
+                            )
+                            .await?
+                        {
+                            InternalRetryResult::Persist => break result,
+                            InternalRetryResult::RetryInternally => continue,
+                        }
+                    };
+                    Ok(handle
+                        .complete_access_deferred(accessor, accessor.getter(), respond(result))
+                        .await?)
+                }
+                .await;
+                match send.send(result) {
+                    Ok(()) | Err(Ok(_)) => Ok(()),
+                    Err(Err(error)) => Err(wasmtime::Error::from_anyhow(error)),
+                }
+            })
+            .await
+    })?;
+    receive.await.map_err(|_| {
+        WorkerExecutorError::runtime("agent-type lookup continuation ended without a result")
+    })?
+}
+
 impl<Ctx: WorkerCtx> SharedDurableContext<Ctx> {
     async fn config_value_denied(
         &self,
@@ -907,7 +1054,7 @@ impl<Ctx: WorkerCtx> SharedDurableContext<Ctx> {
             (
                 ctx.config_permission_targets(path, is_secret_config, check_wallet),
                 is_secret_config,
-                ctx.owner_component_metadata().environment_id,
+                ctx.owner_environment_identity().environment_id,
                 ctx.state.environment_state_service.clone(),
             )
         });
@@ -945,6 +1092,12 @@ impl<Ctx: WorkerCtx> SharedDurableContext<Ctx> {
                 path.join(".")
             )
         })?;
+        if let Some(result) = self.with_ctx(|ctx| {
+            matches!(ctx.owner_context(), ResolvedOwnerContext::OplogProcessor)
+                .then(|| ctx.resolve_processor_config(&path, &expected_graph))
+        }) {
+            return result;
+        }
         let store = self.clone();
         let mut denied = None;
         let mut call = DurableCallSession::<GolemAgentGetConfigValue, NotCancellable>::start_context_with_options(
@@ -1005,7 +1158,66 @@ impl<Ctx: WorkerCtx> SharedDurableContext<Ctx> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::workerctx::default::Context;
+    use golem_common::model::agent::TypedAgentConfigEntry;
+    use golem_common::schema::IntoTypedSchemaValue;
+    use golem_schema::schema::wit::decode_value;
     use test_r::test;
+
+    #[test]
+    fn processor_config_is_denied_outside_a_batch() {
+        let path = vec!["limit".into()];
+        let value = 7u32.into_typed_schema_value().unwrap();
+        let mut invocation = InvocationExecutionState::default();
+        invocation.authorize_by_operator(true);
+        invocation.set_processor_config(vec![TypedAgentConfigEntry {
+            path: path.clone(),
+            value: value.clone(),
+        }]);
+        invocation.authorize_by_operator(false);
+        invocation.authorize_by_operator(true);
+        assert!(invocation.processor_config().unwrap().is_empty());
+        invocation.authorize_by_operator(false);
+
+        for invocation in [None, Some(&invocation)] {
+            let result = DurableWorkerCtx::<Context>::resolve_processor_config_for_invocation(
+                invocation,
+                false,
+                &path,
+                value.graph(),
+            )
+            .unwrap();
+            assert!(matches!(result, Err(ConfigValueError::PermissionDenied)));
+        }
+    }
+
+    #[test]
+    fn processor_config_is_denied_inside_a_nested_entity_invocation() {
+        let path = vec!["limit".into()];
+        let value = 7u32.into_typed_schema_value().unwrap();
+        let mut batch = InvocationExecutionState::default();
+        batch.authorize_by_operator(true);
+        batch.set_processor_config(vec![TypedAgentConfigEntry {
+            path: path.clone(),
+            value: value.clone(),
+        }]);
+
+        let read = |in_entity_invocation| {
+            DurableWorkerCtx::<Context>::resolve_processor_config_for_invocation(
+                Some(&batch),
+                in_entity_invocation,
+                &path,
+                value.graph(),
+            )
+            .unwrap()
+        };
+        let result = read(false).expect("the batch itself may read the value");
+        assert_eq!(&decode_value(&result).unwrap(), value.value());
+        assert!(matches!(
+            read(true),
+            Err(ConfigValueError::PermissionDenied)
+        ));
+    }
 
     fn secret_snapshot_value() -> SchemaValue {
         SchemaValue::Secret(SecretValuePayload {

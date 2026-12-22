@@ -28,7 +28,7 @@ import (
 	"github.com/golemcloud/golem/sdks/go/core/values"
 	types "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_core_types"
 	toolCommon "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_tool_common"
-	witTypes "go.bytecodealliance.org/pkg/wit/types"
+	witTypes "github.com/golemcloud/golem/sdks/go/golem/internal/wittypes"
 )
 
 // Tool definitions.
@@ -970,6 +970,7 @@ func flagSpecOf(a boundArg) toolCommon.FlagSpec {
 
 func (d *definitions) buildCommandBody(g *engine.GraphBuilder, ce *commandEntry, l *commandLayout) toolCommon.CommandBody {
 	body := toolCommon.CommandBody{
+		PromptHint:  witTypes.None[string](),
 		Positionals: toolCommon.Positionals{Tail: witTypes.None[toolCommon.TailPositional]()},
 		Constraints: l.constraints,
 		Stdin:       witTypes.None[toolCommon.StreamSpec](),
@@ -1018,6 +1019,9 @@ func (d *definitions) buildCommandBody(g *engine.GraphBuilder, ce *commandEntry,
 	}
 
 	st := ce.spec.settings
+	if st.promptHint != nil {
+		body.PromptHint = witTypes.Some(*st.promptHint)
+	}
 	if l.stdin != nil {
 		body.Stdin = witTypes.Some(toolCommon.StreamSpec{
 			Doc: l.stdin.doc.toWit(), Mime: slices.Clone(l.stdin.mime), Required: !l.stdin.optional,

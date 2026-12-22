@@ -14,6 +14,7 @@
 
 use crate::metrics::oplog::record_oplog_rate_limited;
 use crate::model::ExecutionStatus;
+use crate::read_only_lock;
 use crate::services::oplog::retention::OplogRetention;
 use crate::services::oplog::{
     CommitLevel, DurableStreamBatchBuilder, IndexedReservedStartBuilder, Oplog, OplogAddReceipt,
@@ -33,7 +34,6 @@ use golem_common::model::type_id::TypeId;
 use golem_common::model::{
     AgentFingerprint, AgentId, AgentMetadata, AgentStatusRecord, OwnedAgentId, ScanCursor,
 };
-use golem_common::read_only_lock;
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use governor::{DefaultDirectRateLimiter, Quota, RateLimiter};
 use nonzero_ext::nonzero;
@@ -728,6 +728,18 @@ impl OplogService for RateLimitedOplogService {
             .await
     }
 
+    async fn delete_raw_payload(
+        &self,
+        owned_agent_id: &OwnedAgentId,
+        agent_mode: AgentMode,
+        payload_id: PayloadId,
+        md5_hash: Vec<u8>,
+    ) -> Result<(), String> {
+        self.inner
+            .delete_raw_payload(owned_agent_id, agent_mode, payload_id, md5_hash)
+            .await
+    }
+
     async fn download_raw_payload_classified(
         &self,
         owned_agent_id: &OwnedAgentId,
@@ -749,6 +761,7 @@ impl OplogService for RateLimitedOplogService {
 mod tests {
     use super::*;
     use crate::model::ExecutionStatus;
+    use crate::read_only_lock;
     use crate::services::oplog::PrimaryOplogService;
     use crate::services::resource_limits::ResourceLimits;
     use crate::storage::indexed::memory::InMemoryIndexedStorage;
@@ -759,7 +772,6 @@ mod tests {
     use golem_common::model::{
         AgentFingerprint, AgentId, AgentMetadata, AgentStatusRecord, OwnedAgentId, Timestamp,
     };
-    use golem_common::read_only_lock;
     use golem_service_base::error::worker_executor::WorkerExecutorError;
     use golem_service_base::storage::blob::memory::InMemoryBlobStorage;
     use std::sync::RwLock;
@@ -775,7 +787,9 @@ mod tests {
     ) -> AgentMetadata {
         AgentMetadata {
             standalone_tool: None,
-            component_id: golem_common::model::component::ComponentId(uuid::Uuid::nil()),
+            component_id: Some(golem_common::model::component::ComponentId(
+                uuid::Uuid::nil(),
+            )),
             agent_type_name: None,
             canonical_key: None,
             agent_id,

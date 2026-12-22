@@ -39,9 +39,11 @@ pub(crate) use authorization::context::{
     agent_effective_surface_from_component_metadata, agent_initial_card_from_component_metadata,
     agent_monomorphization_context, apply_invocation_wallet_pin, authority_snapshot_is_current_at,
     authorize_effective_surface, card_holder_is_agent, next_drainable_card_events,
-    owner_effective_surface_from_component_metadata, owner_monomorphization_context,
-    owner_revoked_card_ids, record_permission_decisions, remove_wallet_card, remove_wallet_cards,
-    replace_wallet_cards, transfer_started_removes_source_membership,
+    owner_effective_surface, owner_effective_surface_from_component_metadata,
+    owner_monomorphization_context, owner_revoked_card_ids, record_permission_decisions,
+    remove_wallet_card, remove_wallet_cards, replace_wallet_cards,
+    standalone_effective_surface_from_wallet, standalone_initial_card,
+    transfer_started_removes_source_membership,
 };
 #[cfg(test)]
 use authorization::context::{
@@ -86,6 +88,7 @@ mod cli;
 mod clocks;
 pub(crate) mod concurrent;
 mod config;
+mod deferred_bytes;
 pub mod durability;
 pub mod durable_session;
 pub mod durable_stream;
@@ -255,6 +258,7 @@ use crate::workerctx::{
 use anyhow::anyhow;
 use async_trait::async_trait;
 
+use crate::resource_runtime::{ResourceStore, Uri};
 pub(crate) use concurrent::{CallReplayOutcome, DurableCallSession, NotCancellable};
 pub use durability::*;
 use golem_common::base_model::oplog::QueuedCardEvent;
@@ -279,7 +283,6 @@ use golem_common::model::invocation_context::{
 use golem_common::model::oplog::host_functions::HostFunctionName;
 use golem_common::model::oplog::payload::types::{
     SerializableToolAdmissionRefusal, SerializableToolPositionalRequest,
-    SerializableWebsocketReconstructionPolicy,
 };
 use golem_common::model::oplog::{
     AgentError, AgentResourceId, DurableFunctionType, DurableInvocationId,
@@ -288,16 +291,13 @@ use golem_common::model::oplog::{
 };
 use golem_common::model::regions::OplogRegion;
 use golem_common::model::retry_policy::NamedRetryPolicy;
-use golem_common::model::type_id::TypeId;
 use golem_common::model::{
-    AgentFilter, AgentId, AgentInvocation, AgentInvocationOutput, AgentInvocationResult,
-    AgentMetadata, AgentStatus, AgentStatusRecord, IdempotencyKey, OwnedAgentId,
-    PendingCardEventRef, PendingUpdateRef, RetryContext, RetryVerdict, ScanCursor, ScheduledAction,
-    Timestamp,
+    AgentId, AgentInvocation, AgentInvocationOutput, AgentInvocationResult, AgentStatus,
+    AgentStatusRecord, IdempotencyKey, OwnedAgentId, PendingCardEventRef, PendingUpdateRef,
+    RetryContext, RetryVerdict, ScheduledAction, Timestamp,
 };
 use golem_common::model::{PredicateValue, RetryPolicyState, RetryProperties};
-use golem_common::resource_runtime::Uri;
-use golem_common::resource_runtime::{ResourceStore, ResourceTypeId};
+use golem_common::resource_runtime::ResourceTypeId;
 use golem_service_base::error::worker_executor::{GolemSpecificWasmTrap, WorkerExecutorError};
 use golem_service_base::model::component::Component;
 use golem_service_base::model::{
@@ -638,7 +638,9 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                 parent,
                 call_mode,
                 activation: scope.activation().clone(),
-                caller: self.invocation_caller(),
+                caller: self
+                    .invocation_caller()
+                    .map_err(|error| WorkerExecutorError::runtime(format!("{error:#}")))?,
                 descriptor: golem_common::model::entity::EntityInvocationDescriptor::Tool(
                     golem_common::model::entity::ToolInvocationDescriptor {
                         attempt_ordinal: 0,
@@ -852,8 +854,26 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         self.execution_status.read().unwrap().agent_mode()
     }
 
-    pub fn component_metadata(&self) -> &Component {
-        &self.state.component_metadata
+    pub fn component_metadata(&self) -> Option<&Component> {
+        self.state.component_metadata.as_ref()
+    }
+
+    pub fn require_component_metadata(&self) -> Result<&Component, WorkerExecutorError> {
+        self.component_metadata().ok_or_else(|| {
+            WorkerExecutorError::invalid_request("operation requires a component executable")
+        })
+    }
+
+    pub fn component_revision(&self) -> golem_common::model::component::ComponentRevision {
+        self.component_metadata()
+            .map(|component| component.revision)
+            .unwrap_or(golem_common::model::component::ComponentRevision::INITIAL)
+    }
+
+    pub fn owner_environment_identity(
+        &self,
+    ) -> &golem_common::model::environment::EnvironmentIdentity {
+        &self.state.environment_identity
     }
 
     pub fn executable_component_metadata(&self) -> Option<&Component> {
@@ -863,15 +883,23 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         }
     }
 
-    pub fn owner_component_metadata(&self) -> &Component {
-        match &self.runtime {
-            OwnerRuntime::Agent => &self.state.component_metadata,
-            OwnerRuntime::Entity(_) => self
-                .state
-                .owner_component_metadata
-                .as_deref()
-                .expect("Entity Store must pin owner component metadata at dispatch"),
+    pub fn owner_component_metadata(&self) -> Option<&Component> {
+        if matches!(
+            self.owner_context(),
+            ResolvedOwnerContext::StandaloneTool(_)
+        ) {
+            return None;
         }
+        match &self.runtime {
+            OwnerRuntime::Agent => self.state.component_metadata.as_ref(),
+            OwnerRuntime::Entity(_) => self.state.owner_component_metadata.as_deref(),
+        }
+    }
+
+    pub fn require_owner_component_metadata(&self) -> Result<&Component, WorkerExecutorError> {
+        self.owner_component_metadata().ok_or_else(|| {
+            WorkerExecutorError::invalid_request("operation requires a component owner")
+        })
     }
 
     pub(crate) fn selected_tool_owner_failure(
@@ -884,7 +912,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
 
     pub fn agent_type_provision_config(&self) -> Option<&AgentTypeProvisionConfig> {
         self.state.owner_context.agent().and_then(|agent_id| {
-            self.owner_component_metadata()
+            self.owner_component_metadata()?
                 .metadata
                 .agent_type_provision_config(&agent_id.agent_type)
         })
@@ -963,15 +991,21 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             );
         logging::policy::emit_log_event_with_state::<Ctx>(
             event,
-            self.owner_component_metadata()
-                .metadata
-                .has_oplog_processor(),
+            match self.owner_context() {
+                ResolvedOwnerContext::StandaloneTool(accepted) => {
+                    accepted.activation.processor_plugins().next().is_some()
+                }
+                _ => self
+                    .owner_component_metadata()
+                    .is_some_and(|component| component.metadata.has_oplog_processor()),
+            },
             &self.owned_agent_id,
             &self.public_state,
             &self.state.replay_state,
             &self.state.oplog,
             self.state.is_live(),
             self.entity_parent_start_index(),
+            self.log_invocation_anchor(),
             trace_context,
         )
         .await;
@@ -1005,50 +1039,6 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             &*self.execution_status.read().unwrap(),
             ExecutionStatus::Interrupting { .. }
         )
-    }
-
-    /// `recorded_start` is the `Start` of a replayed connect: its recorded substitution metadata
-    /// is loaded only when the connection actually reconnects.
-    pub(crate) fn register_open_websocket(
-        &mut self,
-        rep: u32,
-        request: golem_common::model::oplog::HostRequestWebsocketConnect,
-        recorded_start: Option<OplogIndex>,
-    ) {
-        self.state.open_websocket_connections.insert(
-            rep,
-            OpenWebSocketConnection {
-                request,
-                recorded_start,
-            },
-        );
-    }
-
-    pub(crate) fn adopt_recorded_websocket_substitutions(
-        &mut self,
-        rep: u32,
-        substitutions: Vec<golem_common::model::oplog::payload::types::SecretSubstitution>,
-    ) {
-        if let Some(state) = self.state.open_websocket_connections.get_mut(&rep) {
-            state.request.substitutions = substitutions;
-            state.recorded_start = None;
-        }
-    }
-
-    pub(crate) fn unregister_open_websocket(&mut self, rep: u32) {
-        self.state.open_websocket_connections.remove(&rep);
-    }
-
-    pub(crate) fn websocket_connection_info(&self, rep: u32) -> Option<WebSocketConnectionInfo> {
-        self.state
-            .open_websocket_connections
-            .get(&rep)
-            .map(|state| WebSocketConnectionInfo {
-                url: state.request.url.clone(),
-                headers: state.request.headers.clone(),
-                reconstruction_policy: state.request.reconstruction_policy,
-                recorded_start: state.recorded_start,
-            })
     }
 }
 
@@ -1139,19 +1129,6 @@ pub(crate) enum TcpSocketStreamDirection {
     Receive,
 }
 
-#[derive(Debug, Clone)]
-pub(crate) struct WebSocketConnectionInfo {
-    pub url: String,
-    pub headers: Option<Vec<(String, String)>>,
-    pub reconstruction_policy: SerializableWebsocketReconstructionPolicy,
-    pub recorded_start: Option<OplogIndex>,
-}
-
-struct OpenWebSocketConnection {
-    request: golem_common::model::oplog::HostRequestWebsocketConnect,
-    recorded_start: Option<OplogIndex>,
-}
-
 struct PrivateDurableWorkerState {
     // IMPORTANT: commits to the oplog must go via self.public_state.worker().commit_oplog_and_update_state
     oplog_service: Arc<dyn OplogService>,
@@ -1180,6 +1157,9 @@ struct PrivateDurableWorkerState {
     attribution: attribution::InvocationAttribution,
     /// The execution state of each invocation of this Store; see [`execution_state`].
     invocations: execution_state::Invocations,
+    /// The callers of this Store's invocations, kept for their tasks that outlive them; see
+    /// [`outgoing_caller::InvocationCallers`].
+    invocation_callers: outgoing_caller::InvocationCallers,
     /// Store-local child positions under an entity seed.
     entity_logical_key_position: Option<OplogIndex>,
     rpc: Arc<dyn Rpc>,
@@ -1208,9 +1188,6 @@ struct PrivateDurableWorkerState {
     /// Transmission wiring and future identities for P3 HTTP bodies. Host transfers preserve
     /// their recorded result while the recipient owns any later guest delivery boundary.
     pub(crate) p3_http_transmissions: crate::durable_host::p3::http::HttpTransmissionRegistry,
-
-    /// WebSocket connection state indexed by websocket resource rep.
-    open_websocket_connections: HashMap<u32, OpenWebSocketConnection>,
 
     /// The file streams of `write-via-stream` and `append-via-stream`, by the rep of their
     /// resource. The durable host runs their operations.
@@ -1244,7 +1221,8 @@ struct PrivateDurableWorkerState {
     /// restart it still points at a change that no later automatic snapshot record holds.
     last_state_change: Option<OplogIndex>,
 
-    component_metadata: Component,
+    component_metadata: Option<Component>,
+    environment_identity: golem_common::model::environment::EnvironmentIdentity,
     owner_component_metadata: Option<Arc<Component>>,
     owner_wallet: Arc<crate::worker::owner_wallet::OwnerWallet>,
     entity_replay_wallet: Option<Arc<crate::worker::owner_wallet::EntityReplayWallet>>,
@@ -1726,8 +1704,9 @@ impl PrivateDurableWorkerState {
     /// Refuses a native operation that would reach a peer, such as a TCP connect or a name
     /// lookup, for a never-live owner. The caller decides when the operation executes: a TCP
     /// connect, a name lookup and an HTTP send call this only when the operation executes now,
-    /// after their recorded result replays; the quota throttle calls it on every path, because
-    /// a recorded throttle also schedules a `Resume` and suspends.
+    /// after their recorded result replays. Quota throttle checks before suspending or
+    /// scheduling a `Resume`; a durable throttle leaves the reserve incomplete, so its
+    /// never-live replay stops before it reaches this check.
     pub(crate) fn refuse_native_peer_effect(
         &self,
         boundary: &str,
@@ -1757,7 +1736,6 @@ impl PrivateDurableWorkerState {
                 | HostFunctionName::GolemApiInstallCard
                 | HostFunctionName::GolemPermissionsDerivePersist
                 | HostFunctionName::GolemPermissionsRevokePersist
-                | HostFunctionName::GolemPermissionsInstallChildPersist
                 | HostFunctionName::GolemPermissionsInstallTransfer
                 | HostFunctionName::GolemPermissionsInspectDecision
                 | HostFunctionName::GolemPermissionsDeriveDecision
@@ -1810,6 +1788,16 @@ impl PrivateDurableWorkerState {
         self.invocations.owner_key(self.attribution.resolve())
     }
 
+    /// Whether the running host code is attributed to `invocation_key` and that invocation's
+    /// entry is still open, so that [`Self::authority_mut`] is its authority.
+    pub fn attributed_to_open_invocation(
+        &self,
+        invocation_key: golem_common::model::InvocationId,
+    ) -> bool {
+        let key = attribution::InvocationKey::Invocation(invocation_key);
+        self.attributed_key() == key && self.invocations.is_open(key)
+    }
+
     /// Begins the invocation the invocation loop runs next.
     pub fn set_current_idempotency_key(
         &mut self,
@@ -1822,10 +1810,11 @@ impl PrivateDurableWorkerState {
         self.tail_work.end_invocation();
     }
 
-    /// Makes the open invocation `invocation_key` the one the invocation loop acts on; see
+    /// Makes the open invocation `invocation_key` the one the invocation loop acts on, and
+    /// returns whether the loop's entry holds its state; see
     /// [`execution_state::Invocations::focus`].
-    fn focus_invocation(&mut self, invocation_key: attribution::InvocationKey) {
-        self.invocations.focus(invocation_key);
+    fn focus_invocation(&mut self, invocation_key: attribution::InvocationKey) -> bool {
+        self.invocations.focus(invocation_key)
     }
 
     /// Makes the agent-level entry the one the invocation loop acts on; see
@@ -1936,28 +1925,6 @@ impl PrivateDurableWorkerState {
     /// The execution state of the invocation the invocation loop runs.
     pub fn loop_invocation_state_mut(&mut self) -> &mut execution_state::InvocationExecutionState {
         self.invocations.loop_entry_mut()
-    }
-
-    pub async fn get_workers(
-        &self,
-        type_id: TypeId,
-        filter: Option<AgentFilter>,
-        cursor: ScanCursor,
-        count: u64,
-        precise: bool,
-    ) -> Result<(Option<ScanCursor>, Vec<AgentMetadata>), WorkerExecutorError> {
-        self.worker_enumeration_service
-            .get(
-                &self.owned_agent_id.environment_id,
-                type_id,
-                filter,
-                cursor,
-                count,
-                precise,
-                None,
-            )
-            .await
-            .map(|listing| (listing.cursor, listing.agents))
     }
 }
 

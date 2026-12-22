@@ -1,6 +1,6 @@
 # Retries: individual call repair
 
-Owner: `durable_host/durability.rs`, `durable_host/mod.rs::on_invocation_failure`,
+Owner: `durable_host/durability/retry/mod.rs`, `durable_host/mod.rs::on_invocation_failure`,
 `worker/invocation_loop.rs` and the status fold.
 
 ## Two paths, one budget
@@ -21,14 +21,18 @@ elapsed, and `elapsed >= limit` gives up.
 
 ## Inline retry eligibility
 
-`InFunctionRetryState::decide_retry_with_properties` permits inline retry only if:
+All four function types can retry transient failures inline. Protocols can exclude operations
+such as RDBMS transaction statements. For calls that enter the loop,
+`InFunctionRetryState::decide_retry_with_properties` checks that:
 
-1. The call type is `ReadLocal`, `ReadRemote`, `WriteLocal`, or `WriteRemote`.
-   Batched/transactional children require their owner's recovery rules.
-2. A named policy matches the available `RetryProperties` and returns `Retry(delay)`.
-3. The delay is at most `max_in_function_retry_delay`, or the call waits durably
-   (`DurableExecutionState::durable_wait`). Longer waits of other calls fall back to
-   reconstruction rather than holding an idle Store.
+1. A named policy matches the available `RetryProperties` and returns `Retry(delay)`.
+2. The delay is at most `max_in_function_retry_delay`, or the call waits durably
+   (`DurableExecutionState::durable_wait`) and the delay is at most `MAX_DURABLE_RETRY_WAIT`.
+
+Inline retry does not authorize repair of an incomplete child call. On replay,
+`can_reexecute_on_incomplete_replay` checks whether the call has no parent or its protocol owner
+authorized repair. See `transient_failures_retry_inline_for_all_top_level_function_types` and
+`child_repair_requires_owner_authorization_for_every_function_type` in `durability/retry/tests.rs`.
 
 Resolution selects the highest-priority applicable policy with one three-valued predicate evaluator:
 match, no match, or missing property. `And` and `Or` short-circuit on a decisive left operand;
@@ -43,7 +47,7 @@ policy. Other predicate evaluation errors still fail resolution.
 ## Durable backoff wait
 
 A call waits durably when it runs through an accessor with a runtime activity, on a durable
-agent outside snapshotting mode. Such a call waits out a backoff of any length in-function
+agent outside snapshotting mode. Such a call can wait beyond the normal delay threshold in-function
 (`wait_retry_backoff`): the wait is a runtime timer of the call's activity, as a guest sleep is.
 Sibling tasks keep running, and the suspension coordinator sees the wait as passive, so it can
 suspend the agent and schedule its wakeup at the deadline instead of holding an idle Store. The

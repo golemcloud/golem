@@ -15,6 +15,7 @@ import { createRequire } from 'node:module';
 import nodeResolve from '@rollup/plugin-node-resolve';
 import { rollup } from 'rollup';
 import ts from 'typescript';
+import { templateMatrix } from './template-matrix.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 // Rollup reports resolved paths; on macOS the temporary directory is behind a symlink.
@@ -41,10 +42,15 @@ try {
       name,
     );
   }
-  assert.equal(
-    readFileSync(join(installed, 'wasm/agent_guest.wasm')).subarray(0, 4).toString('hex'),
-    '0061736d',
-  );
+  for (const { wasmFile } of templateMatrix) {
+    assert.equal(
+      readFileSync(join(installed, 'wasm', wasmFile))
+        .subarray(0, 4)
+        .toString('hex'),
+      '0061736d',
+      wasmFile,
+    );
+  }
   const nodeTypesRange = manifest.peerDependencies['@types/node'];
   assert.equal(nodeTypesRange, manifest.devDependencies['@types/node']);
   assert.match(nodeTypesRange, /^\^\d+\.\d+\.\d+$/);

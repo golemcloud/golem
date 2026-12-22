@@ -2,9 +2,9 @@ import { Callout } from "nextra/components"
 
 # Exposing Durable Streams over HTTP
 
-Golem exposes an HTTP-annotated agent method in **Durable Streams mode** whenever the method has a top-level stream input or a stream-bearing result. No Durable Streams annotation is required. The method's HTTP path becomes the base of a protocol-compatible URL family; the method schema fixes the available slots and their representations.
+Golem exposes an HTTP-annotated actor method in **Durable Streams mode** whenever the method has a top-level stream input or a stream-bearing result. No Durable Streams annotation is required. The method's HTTP path becomes the base of a protocol-compatible URL family; the method schema fixes the available slots and their representations.
 
-This is useful when a browser, service, or an unmodified Durable Streams client needs to drive a long-running agent invocation without holding one HTTP request open.
+This is useful when a browser, service, or an unmodified Durable Streams client needs to drive a long-running actor invocation without holding one HTTP request open.
 
 For self-hosted proxy buffering, idle timeouts, and SSE keep-alives, see
 [HTTP Gateway](/next/operate/http-gateway#long-lived-connections).
@@ -13,7 +13,7 @@ For self-hosted proxy buffering, idle timeouts, and SSE keep-alives, see
 
 [Durable Streams](https://durablestreams.com/) is an open HTTP protocol for ordered, replayable streams. Clients append data to a stream URL, read its history, and resume from an opaque offset after a disconnect. Catch-up reads, long-polling, and Server-Sent Events (SSE) use the same stream resource. See the [official protocol specification](https://github.com/durable-streams/durable-streams/blob/main/PROTOCOL.md) for the HTTP methods, headers, offsets, and closure rules.
 
-Golem implements this protocol for the input and output streams of an agent invocation. It supplies the stream URLs and validates data against the method's schema; it is not an arbitrary-path stream store. See [Compatibility and limitations](/next/invoke/making-custom-apis/durable-streams/compatibility) for supported operations, Golem extensions, and differences from a generic Durable Streams server.
+Golem implements this protocol for the input and output streams of an actor invocation. It supplies the stream URLs and validates data against the method's schema; it is not an arbitrary-path stream store. See [Compatibility and limitations](/next/invoke/making-custom-apis/durable-streams/compatibility) for supported operations, Golem extensions, and differences from a generic Durable Streams server.
 
 Durable Streams over HTTP and the [invocation-session WebSocket protocol](/next/stream-session-public-protocol-v1)
 are separate supported transports. Use this page for stream URLs, catch-up reads,
@@ -31,12 +31,12 @@ For a method mounted at `{base}`, Golem provides:
 | Session | `{base}/invocations/{session}` | Create, inspect, or cancel one invocation session. |
 | Stream slot | `{base}/invocations/{session}/streams/{slot}` | Create, read, append to, or delete a declared stream. |
 | Direct result | `{base}/invocations/{session}/streams/$result` | Read a direct stream result or the single non-stream method result. |
-| Fork session | `{base}/forks/{fork}/invocations/{session}` | Inspect an exact-prefix agent fork. |
-| Fork stream | `{base}/forks/{fork}/invocations/{session}/streams/{slot}` | Create or use a stream on the forked agent. |
+| Fork session | `{base}/forks/{fork}/invocations/{session}` | Inspect an exact-prefix actor fork. |
+| Fork stream | `{base}/forks/{fork}/invocations/{session}/streams/{slot}` | Create or use a stream on the forked actor. |
 
-Session and fork IDs contain 1–128 ASCII letters, digits, `.`, `_`, or `-`. A session identifies one invocation and all of its input, output, and result slots. A direct `stream<T>` result is `$result`; when a result record contains streams, each field is a separate output slot and there is no aggregate `$result`. A non-stream result is a single JSON value in `$result`. Unit results have no result slot.
+A session ID is a canonical lowercase UUID, such as `6f1d2c3e-4b5a-4c7d-8e9f-0a1b2c3d4e5f`. A creating `PUT` with any other session ID returns `400`, and every other request returns `404`. Fork names contain 1–128 ASCII letters, digits, `.`, `_`, or `-`. A session identifies one invocation and all of its input, output, and result slots. A direct `stream<T>` result is `$result`; when a result record contains streams, each field is a separate output slot and there is no aggregate `$result`. A non-stream result is a single JSON value in `$result`. Unit results have no result slot.
 
-A session ID is scoped to its route in the deployment that serves it, not to the caller, so every client of the route reads and writes the same session. A creating `PUT` must repeat the original request, including its caller: a `PUT` from a different caller, or with different arguments, returns `422`. A new deployment of the environment serves new routes: session IDs from the previous deployment do not resolve there, and reusing one creates a new session.
+A session ID is scoped to its route in the deployment that serves it, not to the caller, so every client of the route reads and writes the same session. A creating `PUT` that repeats the original method, arguments and attached card returns the same invocation, whichever client sends it. A `PUT` with different arguments returns `422` with an `application/problem+json` body whose `error` is `idempotency-key-conflict`. A new deployment of the environment serves new routes: session IDs from the previous deployment do not resolve there, and reusing one creates a new session.
 
 Top-level `stream<u8>` slots are opaque byte streams. They use `application/octet-stream` by default and offsets advance through bytes. All other slots are typed JSON streams using `application/json`; each array member in a read response is one logical item. A custom opaque MIME type is available only for direct byte streams. Golem has no native `text/plain` mode for `stream<string>`.
 
@@ -44,7 +44,7 @@ See [Customizing Durable Stream Routes](/next/invoke/making-custom-apis#customiz
 
 ## Official client libraries
 
-Use the [official client libraries](https://github.com/durable-streams/durable-streams#client-libraries) from a browser or external application; the client language does not need to match the agent's SDK. The project maintains clients for [TypeScript and JavaScript](https://durablestreams.com/typescript-client), [Python](https://github.com/durable-streams/durable-streams/tree/main/packages/client-py), [Go](https://github.com/durable-streams/durable-streams/tree/main/packages/client-go), [Rust](https://github.com/durable-streams/durable-streams/tree/main/packages/client-rust), and other languages listed in that catalog.
+Use the [official client libraries](https://github.com/durable-streams/durable-streams#client-libraries) from a browser or external application; the client language does not need to match the actor's SDK. The project maintains clients for [TypeScript and JavaScript](https://durablestreams.com/typescript-client), [Python](https://github.com/durable-streams/durable-streams/tree/main/packages/client-py), [Go](https://github.com/durable-streams/durable-streams/tree/main/packages/client-go), [Rust](https://github.com/durable-streams/durable-streams/tree/main/packages/client-rust), and other languages listed in that catalog.
 
 The TypeScript reference package, [`@durable-streams/client`](https://github.com/durable-streams/durable-streams/tree/main/packages/client), provides:
 
@@ -64,13 +64,13 @@ This example assumes an `echo` method with a JSON input slot named `input` and a
 # Create the invocation. Non-stream arguments use the endpoint's normal
 # path, query, header, and body bindings.
 curl -i -X PUT \
-  https://api.example.com/echo/invocations/demo-1 \
+  https://api.example.com/echo/invocations/6f1d2c3e-4b5a-4c7d-8e9f-0a1b2c3d4e5f \
   -H 'Authorization: Bearer …' \
   -H 'Stream-TTL: 300'
 
 # Append two items and close the input atomically.
 curl -i -X POST \
-  https://api.example.com/echo/invocations/demo-1/streams/input \
+  https://api.example.com/echo/invocations/6f1d2c3e-4b5a-4c7d-8e9f-0a1b2c3d4e5f/streams/input \
   -H 'Authorization: Bearer …' \
   -H 'Content-Type: application/json' \
   -H 'Producer-Id: upload-1' \
@@ -82,7 +82,7 @@ curl -i -X POST \
 # Read everything produced so far. Keep the returned Stream-Next-Offset
 # opaque and pass it back unchanged when resuming.
 curl -i \
-  'https://api.example.com/echo/invocations/demo-1/streams/%24result?offset=-1'
+  'https://api.example.com/echo/invocations/6f1d2c3e-4b5a-4c7d-8e9f-0a1b2c3d4e5f/streams/%24result?offset=-1'
 ```
 
 Slot `PUT` and input `POST` can create a missing session only when every non-stream method argument is bound in the route path or query. Otherwise create the session first. Base and session creation consume the endpoint's normal request body; do not assume it is always a JSON argument object.
@@ -101,6 +101,20 @@ Slot `PUT` and input `POST` can create a missing session only when every non-str
 Offsets are opaque `StreamOffsetV1` values. Their hexadecimal representation is a transport token, not an integer or item count. Store and echo it exactly. A read returns `Stream-Next-Offset`, `Stream-Up-To-Date`, and terminal metadata as applicable. JSON catch-up and long-poll bodies are arrays; byte bodies are exact bytes. SSE control events carry `streamNextOffset`, `upToDate`, and either `streamClosed: true` or a string `streamCursor`.
 
 `HEAD` returns the same committed stream metadata without a body. Closed pages can use `ETag` and conditional `GET`; other responses are normally `Cache-Control: no-store`.
+
+### The session manifest
+
+`GET` on a session returns a JSON manifest. It has the `session` ID, one entry in `streams` for each slot, `closed` (true when every slot is closed or deleted), and `fork` for a fork target. Each stream entry has the slot's URL `name`, `contentType`, `nextOffset`, `closed`, `cancelled` and `deleted`. A closed or deleted stream slot also has `terminal`, the way its stream ended:
+
+```json
+{ "kind": "finished" }
+{ "kind": "failed", "error": { "kind": "trapped", "message": "..." } }
+{ "kind": "consumer-cancelled", "details": null }
+```
+
+The `error` of a failed stream is one of `failed` (with the declared error `value`), `trapped`, `cancelled`, `abandoned`, `interrupted` or `resource-exhausted`. A value slot, and a slot that closed only because its invocation failed, have no `terminal`.
+
+Once the invocation has ended, the manifest also has `outcome`: `{"kind":"completed"}`, or `{"kind":"failed","error":"..."}` with the same error text as a read of the invocation's result. A stream's terminal and the invocation's outcome are independent: an invocation can complete while one of its streams failed. When an invocation fails, its open slots read as closed.
 
 ## Appending and idempotent producers
 
@@ -137,8 +151,8 @@ Send `DELETE {base}/invocations/{session}` to cooperatively cancel all open stre
 Cancellation retains history. Readers consume recorded and buffered items before reaching the cancellation terminal, which reports `Stream-Closed: true` and `Stream-Cancelled: true` at EOF. Recorded guest observations replay unchanged.
 
 <Callout type="warning">
-  Session deletion does not interrupt or terminate the agent invocation or roll
-  back state or external effects. Agent code can continue computing, changing
+  Session deletion does not interrupt or terminate the actor invocation or roll
+  back state or external effects. Actor code can continue computing, changing
   state, performing I/O, and producing a result unless it stops in response to
   cancelled stream operations. A `204` acknowledges durable stream cancellation
   only.
@@ -150,7 +164,7 @@ The invocation-session URL and cooperative cancellation are Golem extensions. Th
 
 Send `DELETE {base}/invocations/{session}/streams/{slot}` to atomically cancel that slot and write a durable tombstone. The successful deletion returns `204`.
 
-For an input, cancellation closes the external producer side; the agent's input reader observes EOF after already-buffered items. For an output or `$result`, it records that the consumer has gone away. A write already accepted by the guest transport can still report success without entering durable history; subsequent writes fail when the producer observes the closed consumer. Transport acceptance is not acknowledgment of durable publication.
+For an input, cancellation closes the external producer side; the actor's input reader observes EOF after already-buffered items. For an output or `$result`, it records that the consumer has gone away. A write already accepted by the guest transport can still report success without entering durable history; subsequent writes fail when the producer observes the closed consumer. Transport acceptance is not acknowledgment of durable publication.
 
 Deletion is a soft delete. After deletion, authenticated requests admitted by load limits return `410 Gone` for `GET`, `HEAD`, `POST`, and repeated `DELETE`; `PUT` returns `409 Conflict`. The tombstone and oplog history survive recovery, and the URL remains reserved for that session's lifetime. Deletion never removes durable history. See [Expiry](#expiry) for reuse of a public session ID for a new invocation, and [retained history and capacity](/next/operate/durable_streams#retained-history-and-capacity) for storage planning.
 
@@ -161,9 +175,9 @@ Creation `PUT`, lazy slot `PUT`, lazy input `POST`, and fork creation support on
 - `Stream-TTL: <seconds>` is a sliding idle timeout in whole seconds.
 - `Stream-Expires-At: <RFC3339 timestamp>` is an absolute future deadline.
 
-The headers are mutually exclusive; malformed, duplicated, past, or conflicting policies in one request return `400`. A Session `PUT` or a lazy create whose policy differs from the policy of the live session returns `422`. A Slot `PUT` on an existing slot whose policy differs returns `409`. The policy belongs to the entire session, not one slot. `HEAD` reports the configured value. A new origin `GET` and an accepted or duplicate `POST` refresh a sliding TTL; refresh records are coalesced until they extend the deadline by at least 10% of the TTL. `HEAD`, replayed `PUT`, subsequent activity inside an already-open live response, and agent output do not refresh it.
+The headers are mutually exclusive; malformed, duplicated, past, or conflicting policies in one request return `400`. A Session `PUT` or a lazy create whose policy differs from the policy of the live session returns `422`. A Slot `PUT` on an existing slot whose policy differs returns `409`. The policy belongs to the entire session, not one slot. `HEAD` reports the configured value. A new origin `GET` and an accepted or duplicate `POST` refresh a sliding TTL; refresh records are coalesced until they extend the deadline by at least 10% of the TTL. `HEAD`, replayed `PUT`, subsequent activity inside an already-open live response, and actor output do not refresh it.
 
-Expiry cooperatively cancels open streams, retires the whole URL family to `404`, and—on the normal durable-agent path—allows an explicit session `PUT` or eligible slot `PUT` to create a new invocation with the same public session ID and fresh stream identities. Lazy `POST` does not recreate an expired session. Ephemeral agents cannot release their key-derived identity and require a new session ID (a `PUT` with the expired ID returns `422`); expired fork targets also cannot be recreated.
+Expiry cooperatively cancels open streams and retires the whole URL family to `404`. The session ID stays bound to its expired invocation, so every later request for it, a creating `PUT` included, returns `404`. To start again, use a new session ID. Expired fork targets also cannot be recreated.
 
 ## Authentication and browsers
 
@@ -177,8 +191,8 @@ The deployment-specific OpenAPI document is authoritative for the concrete slots
 
 | Resource and method | Success | Important failures | Main request / response headers |
 | --- | --- | --- | --- |
-| Base `PUT` | `201`; idempotent existing invocation `200` | `400` arguments/expiry; `409` identity, arguments, or policy conflict | Request expiry; response `Location` |
-| Session `PUT` | `201` / `200` | `400`; `404`; `409`; `422` when the session ID was already used for a different request; `503` | Request expiry; response `Location` when supplied by the concrete contract |
+| Base `PUT` | `201` | `400` arguments/expiry | Request expiry; response `Location` |
+| Session `PUT` | `201` / `200` | `400`; `404`; `422` `idempotency-key-conflict` when the session ID was already used for a different request; `503` | Request expiry; response `Location` when supplied by the concrete contract |
 | Session `GET` / `HEAD` | `200` manifest / bodyless metadata | `404`; `503` | `Stream-Closed`, `Cache-Control`; `HEAD` also expiry policy |
 | Session `DELETE` | First and repeated cancellation `204` | Unknown `404`; disabled `405`; `503` | `Allow`, `Retry-After` when applicable |
 | Slot `PUT` | Created `201`; existing `200` | Invalid lazy create/body `400`; unknown `404`; tombstone/type/policy conflict `409`; lazy create that conflicts with the session `422`; `503` | Request expiry and optional matching `Content-Type`; response metadata |

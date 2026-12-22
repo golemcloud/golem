@@ -1,6 +1,6 @@
 # Enabling Authentication on Effect HTTP Endpoints
 
-Effect Golem agents publish authentication requirements as route metadata through the `Http`
+Effect Golem actors publish authentication requirements as route metadata through the `Http`
 namespace from `@golemcloud/effect-golem`. The Golem host authenticates requests and supplies the
 caller; do not add application-side authentication middleware or parse authentication headers
 inside handlers.
@@ -133,14 +133,12 @@ The principal kinds are `user` (with `claims`), `account`, `agent`, `tool` and `
 with `kind`. A `Principal` or `Caller` is a live value: it cannot be a method input, a result or part
 of a value type. To remember who called, for example the creator in `init`, store
 `caller.original.ref` as an `InvocationContext.PrincipalRefSchema` value and compare it later with
-`equals`. The default snapshot cannot restore a `PrincipalRefSchema` value yet, so with it keep
-`ref.toString()` in a `Schema.String` field and parse it back with
-`InvocationContext.PrincipalRef.parse` when you use it.
+`equals`. A default snapshot saves it and restores a `PrincipalRef` that compares equal.
 
 ## Deployment Configuration
 
 Code-level `auth` metadata must be paired with authentication configuration for the deployed
-agent in `golem.yaml`. For production OIDC, reference a configured security scheme:
+actor in `golem.yaml`. For production OIDC, reference a configured security scheme:
 
 ```yaml
 httpApi:
@@ -164,7 +162,7 @@ httpApi:
             testSessionHeaderName: X-Test-Auth
 ```
 
-Preserve unrelated deployments and agent entries when editing the manifest. Use the test-session
+Preserve unrelated deployments and actor entries when editing the manifest. Use the test-session
 header only for development; configure an OIDC security scheme for production.
 
 ## Key Constraints
@@ -176,5 +174,5 @@ header only for development; configure an OIDC security scheme for production.
 - Endpoint `auth` omission inherits the mount; an explicit `true` or `false` overrides it.
 - Read the current caller with `yield* InvocationContext.InvocationContext` inside the Effect handler.
 - Do not bind the caller to an HTTP variable or trust a caller-supplied identity field.
-- Keep handlers as Effects and import the implemented agent module from `src/main.ts`.
+- Keep handlers as Effects and import the implemented actor module from `src/main.ts`.
 - Run `golem build` after changing route metadata, then redeploy the application.

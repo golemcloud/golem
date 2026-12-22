@@ -14,9 +14,9 @@
 
 use crate::sharding::leader_election::LeaseLost;
 use crate::sharding::model::ExecutorId;
-use golem_common::retriable_error::IsRetriableError;
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_service_base::repo::RepoError;
+use golem_service_support::retriable_error::IsRetriableError;
 use std::error::Error as _;
 use std::fmt::Debug;
 
@@ -394,7 +394,7 @@ mod tests {
     };
     use crate::sharding::etcd_retry::never_reached_etcd;
     use crate::sharding::model::ExecutorId;
-    use golem_common::retriable_error::IsRetriableError;
+    use golem_service_support::retriable_error::IsRetriableError;
 
     #[test]
     // `with_retries` re-invokes with the same arguments, so a retry of any of these can only

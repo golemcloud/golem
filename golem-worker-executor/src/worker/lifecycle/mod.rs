@@ -33,6 +33,10 @@ use golem_common::model::{
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use tracing::{debug, info, warn};
 
+/// How long the scheduled resume of a revert waits before it retries the start that the revert
+/// runs at once.
+const REVERT_START_RETRY_DELAY: jiff::SignedDuration = jiff::SignedDuration::from_secs(10);
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum UpdateMode {
     Automatic,
@@ -57,13 +61,13 @@ enum ResumeDecision {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum UpdateDecision {
-    Ignore,
+    Refuse(UpdateRefusal),
     Queue,
     QueueAndStart,
     QueueAndRestart,
 }
 
-fn interrupt_decision(status: &AgentStatus, recover_immediately: bool) -> InterruptDecision {
+fn interrupt_decision(status: &AgentStatus, simulates_crash: bool) -> InterruptDecision {
     match status {
         AgentStatus::Exited
         | AgentStatus::Idle
@@ -71,7 +75,7 @@ fn interrupt_decision(status: &AgentStatus, recover_immediately: bool) -> Interr
         | AgentStatus::Interrupted
         | AgentStatus::Sandboxed => InterruptDecision::Ignore,
         AgentStatus::Running | AgentStatus::Suspended | AgentStatus::Retrying
-            if recover_immediately =>
+            if simulates_crash =>
         {
             InterruptDecision::Restart
         }
@@ -102,10 +106,47 @@ fn resume_decision(
     }
 }
 
+/// Why a worker's status refuses an update.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum UpdateRefusal {
+    /// A manual update runs its save hook in the failed instance. An automatic update replays
+    /// the history on the target instead, so only a manual update is refused.
+    Failed,
+    Exited,
+    Sandboxed,
+}
+
+impl UpdateRefusal {
+    /// The refusal of a manual update by `status`, or `None` when the status admits one.
+    pub(super) fn of_manual_update(status: AgentStatus) -> Option<Self> {
+        match status {
+            AgentStatus::Failed => Some(Self::Failed),
+            AgentStatus::Exited => Some(Self::Exited),
+            AgentStatus::Running
+            | AgentStatus::Idle
+            | AgentStatus::Suspended
+            | AgentStatus::Interrupted
+            | AgentStatus::Retrying
+            | AgentStatus::Sandboxed => None,
+        }
+    }
+
+    pub(super) fn error(self) -> WorkerExecutorError {
+        WorkerExecutorError::invalid_request(match self {
+            Self::Failed => {
+                "Cannot manually update a failed worker. Use revert or an automatic update to recover it"
+            }
+            Self::Exited => "Cannot update an exited worker",
+            Self::Sandboxed => "Cannot update a sandboxed worker",
+        })
+    }
+}
+
 fn update_decision(status: &AgentStatus, mode: UpdateMode, disable_wakeup: bool) -> UpdateDecision {
     match mode {
         UpdateMode::Automatic => match status {
-            AgentStatus::Exited | AgentStatus::Sandboxed => UpdateDecision::Ignore,
+            AgentStatus::Exited => UpdateDecision::Refuse(UpdateRefusal::Exited),
+            AgentStatus::Sandboxed => UpdateDecision::Refuse(UpdateRefusal::Sandboxed),
             AgentStatus::Interrupted
             | AgentStatus::Suspended
             | AgentStatus::Retrying
@@ -118,13 +159,11 @@ fn update_decision(status: &AgentStatus, mode: UpdateMode, disable_wakeup: bool)
             }
             AgentStatus::Running | AgentStatus::Idle => UpdateDecision::QueueAndRestart,
         },
-        UpdateMode::Manual => {
-            if disable_wakeup {
-                UpdateDecision::Queue
-            } else {
-                UpdateDecision::QueueAndStart
-            }
-        }
+        UpdateMode::Manual => match UpdateRefusal::of_manual_update(*status) {
+            Some(refusal) => UpdateDecision::Refuse(refusal),
+            None if disable_wakeup => UpdateDecision::Queue,
+            None => UpdateDecision::QueueAndStart,
+        },
     }
 }
 
@@ -133,7 +172,7 @@ fn update_decision(status: &AgentStatus, mode: UpdateMode, disable_wakeup: bool)
 /// except for an exited agent and with `disable_wakeup`.
 fn never_live_update_decision(status: &AgentStatus, disable_wakeup: bool) -> UpdateDecision {
     match status {
-        AgentStatus::Exited => UpdateDecision::Ignore,
+        AgentStatus::Exited => UpdateDecision::Refuse(UpdateRefusal::Exited),
         _ if disable_wakeup => UpdateDecision::Queue,
         _ => UpdateDecision::QueueAndStart,
     }
@@ -203,22 +242,42 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         }
     }
 
-    /// Interrupts the agent, or with `recover_immediately` simulates its crash. An interrupt
-    /// without a `requester` is internal work, whose `Interrupted` names no requester. A simulated
-    /// crash always names its requester.
+    /// Interrupts the agent as Golem's own work. Its `Interrupted` records only its time.
     pub async fn interrupt<T>(
         deps: &T,
         owned_agent_id: &OwnedAgentId,
-        recover_immediately: bool,
         expected_fingerprint: Option<AgentFingerprint>,
-        requester: Option<Caller>,
     ) -> Result<(), WorkerExecutorError>
     where
         T: HasAll<Ctx> + Send + Sync + Clone + 'static,
     {
-        if recover_immediately && requester.is_none() {
-            return Err(WorkerExecutorError::invalid_request("caller is missing"));
-        }
+        Self::interrupt_or_crash(deps, owned_agent_id, expected_fingerprint, None).await
+    }
+
+    /// Simulates a crash of the agent, with `requester` as the requester of its
+    /// `SimulatedCrash`.
+    pub async fn request_simulated_crash<T>(
+        deps: &T,
+        owned_agent_id: &OwnedAgentId,
+        expected_fingerprint: Option<AgentFingerprint>,
+        requester: Caller,
+    ) -> Result<(), WorkerExecutorError>
+    where
+        T: HasAll<Ctx> + Send + Sync + Clone + 'static,
+    {
+        Self::interrupt_or_crash(deps, owned_agent_id, expected_fingerprint, Some(requester)).await
+    }
+
+    /// Interrupts the agent, or simulates its crash when a `crash_requester` asks for one.
+    async fn interrupt_or_crash<T>(
+        deps: &T,
+        owned_agent_id: &OwnedAgentId,
+        expected_fingerprint: Option<AgentFingerprint>,
+        crash_requester: Option<Caller>,
+    ) -> Result<(), WorkerExecutorError>
+    where
+        T: HasAll<Ctx> + Send + Sync + Clone + 'static,
+    {
         let worker = match Self::get_existing_suspended(deps, owned_agent_id).await {
             Ok(worker) => worker,
             Err(WorkerExecutorError::AgentNotFound { .. }) => return Ok(()),
@@ -244,7 +303,10 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             ));
         }
 
-        let decision = interrupt_decision(&metadata.last_known_status.status, recover_immediately);
+        let decision = interrupt_decision(
+            &metadata.last_known_status.status,
+            crash_requester.is_some(),
+        );
         if decision == InterruptDecision::Ignore {
             match metadata.last_known_status.status {
                 AgentStatus::Exited => warn!("Attempted interrupting worker which already exited"),
@@ -274,21 +336,16 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             InterruptDecision::Restart => InterruptKind::Restart,
             InterruptDecision::Ignore => unreachable!(),
         };
-        if decision == InterruptDecision::Interrupt {
-            // The `Interrupted` that records this interrupt's stop reads its requester from the
-            // shell's retirement.
-            if let Some(requester) = requester {
-                worker.record_requested_retirement(interrupt_kind, requester);
+        match crash_requester {
+            Some(requester) if decision == InterruptDecision::Restart => {
+                if let Some(mut await_interruption) = worker.simulate_crash(requester).await? {
+                    await_interruption.recv().await.unwrap();
+                }
             }
-            worker
-                .interrupt_and_drain_projections(interrupt_kind)
-                .await?;
-        } else {
-            let Some(requester) = requester else {
-                return Err(WorkerExecutorError::invalid_request("caller is missing"));
-            };
-            if let Some(mut await_interruption) = worker.simulate_crash(requester).await? {
-                await_interruption.recv().await.unwrap();
+            _ => {
+                worker
+                    .interrupt_and_drain_projections(interrupt_kind)
+                    .await?;
             }
         }
         Ok(())
@@ -360,6 +417,19 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         }
     }
 
+    /// Starts or wakes the agent for a management resume by `requester`. The start runs in its
+    /// own task, so a request dropped once it is polled still finishes it: a stored `Resumed` or
+    /// `ResumeRequested` always gets its effect, the publish of the resume and the start or wake.
+    pub(in crate::worker) async fn start_for_resume(
+        self: Arc<Self>,
+        requester: Caller,
+    ) -> Result<(), WorkerExecutorError> {
+        tokio::spawn(Self::start_if_needed_by(self, 0, None, Some(requester)))
+            .await
+            .map_err(|error| WorkerExecutorError::runtime(format!("Resume failed: {error}")))?
+            .map(|_| ())
+    }
+
     pub async fn resume<T>(
         deps: &T,
         owned_agent_id: &OwnedAgentId,
@@ -426,8 +496,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                     ),
                     _ => unreachable!(),
                 }
-                Self::start_if_needed_by(worker, 0, None, Some(requester)).await?;
-                Ok(())
+                worker.start_for_resume(requester).await
             }
             ResumeDecision::Reject => Err(WorkerExecutorError::invalid_request(format!(
                 "Worker {agent_id} is not suspended, interrupted, idle, or retrying",
@@ -488,6 +557,18 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             ));
         }
 
+        // No target revision can make a refused source run an update, so the refusal does not
+        // wait for the target's metadata. A source that fails after this decision is refused by
+        // the admission's recheck in the state actor.
+        let decision = if never_live {
+            never_live_update_decision(&status.status, disable_wakeup)
+        } else {
+            update_decision(&status.status, mode, disable_wakeup)
+        };
+        if let UpdateDecision::Refuse(refusal) = decision {
+            return Err(refusal.error());
+        }
+
         // A worker's durable agent mode selects its oplog namespace and cannot change across
         // component revisions. Unknown revisions are still queued so the update loop records the
         // canonical FailedUpdate entry. Automatic updates defer every target lookup until their
@@ -495,7 +576,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         if mode != UpdateMode::Automatic
             && let Ok(target_component_metadata) = deps
                 .component_service()
-                .get_metadata(metadata.component_id, Some(target_revision))
+                .get_metadata(worker.require_component_id()?, Some(target_revision))
                 .await
             && let Some(agent_type_name) = &metadata.agent_type_name
             && let Some(target_agent_type) = target_component_metadata
@@ -544,15 +625,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             }
         }
 
-        let decision = if never_live {
-            never_live_update_decision(&status.status, disable_wakeup)
-        } else {
-            update_decision(&status.status, mode, disable_wakeup)
-        };
         match (mode, decision) {
-            (UpdateMode::Automatic, UpdateDecision::Ignore) => Err(
-                WorkerExecutorError::invalid_request("Cannot update an exited worker"),
-            ),
             (UpdateMode::Automatic, decision) => {
                 debug!("Enqueuing update");
                 let update_attempt_index = worker
@@ -578,7 +651,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                             Self::activate_admitted_update(worker, update_attempt_index).await?;
                         }
                     }
-                    UpdateDecision::Ignore => unreachable!(),
+                    UpdateDecision::Refuse(_) => unreachable!(),
                 }
                 Ok(update_attempt_index)
             }
@@ -594,7 +667,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                     UpdateDecision::QueueAndStart => {
                         Self::start_if_needed(worker).await?;
                     }
-                    UpdateDecision::Ignore | UpdateDecision::QueueAndRestart => unreachable!(),
+                    UpdateDecision::Refuse(_) | UpdateDecision::QueueAndRestart => unreachable!(),
                 }
                 Ok(update_attempt_index)
             }
@@ -620,6 +693,65 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         worker
             .revert_internal(target, resolved_revert, requester)
             .await
+    }
+
+    /// Called by a revert after it retired this generation, when the status after the revert
+    /// leaves work that only a start runs (`AgentStatusRecord::needs_start`). Only the invocation
+    /// loop runs durable pending work, so the generation that replaces this one must start.
+    ///
+    /// A `ScheduledAction::StartPendingWork` of this incarnation is committed first. It retries
+    /// the start when the start request fails, for example when the successor cannot be loaded,
+    /// when a later revert retires the successor before it starts, or when the executor stops
+    /// before the start. The start itself runs in the background, so the revert does not wait for
+    /// a cold load. Both starts check `needs_start` again under the startup instance lock
+    /// (`Worker::start_for_pending_work`), so neither resumes an agent that was interrupted
+    /// meanwhile. The task cancels the scheduled start once its start request is decided.
+    async fn start_after_revert(self: &Arc<Self>) {
+        let scheduler = self.deps.scheduler_service();
+        let retry = scheduler
+            .schedule(
+                jiff::Timestamp::now() + REVERT_START_RETRY_DELAY,
+                golem_common::model::ScheduledAction::StartPendingWork {
+                    owned_agent_id: self.owned_agent_id.clone(),
+                    target_worker_fingerprint: self.initial_worker_metadata.fingerprint,
+                },
+            )
+            .await;
+        let retired = self.clone();
+        tokio::spawn(async move {
+            let mut successor = None;
+            let started = async {
+                let worker = retired.clone().unretired_generation().await?;
+                successor = Some(worker.clone());
+                Self::start_for_pending_work(worker).await
+            }
+            .await;
+            let Err(error) = started else {
+                scheduler.cancel(retry).await;
+                return;
+            };
+            // A deletion or a lost shard decides the start instead. A later revert that retired
+            // the successor may have rejected its cut without a start of its own, so the
+            // scheduled start stays to start the generation after it.
+            let decided_elsewhere = match &successor {
+                _ if matches!(error, WorkerExecutorError::AgentNotFound { .. }) => true,
+                Some(worker) => {
+                    worker.retired_for_lost_shard() || worker.deletion_owns_retirement().await
+                }
+                None => retired.retired_for_lost_shard(),
+            };
+            if decided_elsewhere {
+                debug!(%error, "A later lifecycle change decides the start after the revert");
+                scheduler.cancel(retry).await;
+            } else if successor
+                .as_ref()
+                .is_some_and(|worker| worker.owner_retirement_requested.is_cancelled())
+            {
+                debug!(%error, "The successor retired before the start after the revert; the scheduled start retries it");
+            } else {
+                warn!(%error, "Failed to start a reverted worker; the scheduled start retries it");
+            }
+        });
     }
 
     pub async fn resolve_revert_last_invocations<T>(
@@ -733,7 +865,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         let component_metadata = deps
             .component_service()
             .get_metadata(
-                metadata.component_id,
+                worker.require_component_id()?,
                 Some(metadata.last_known_status.component_revision),
             )
             .await?;
@@ -930,8 +1062,8 @@ mod tests {
             UpdateDecision::QueueAndStart,
             UpdateDecision::QueueAndStart,
             UpdateDecision::QueueAndStart,
-            UpdateDecision::Ignore,
-            UpdateDecision::Ignore,
+            UpdateDecision::Refuse(UpdateRefusal::Exited),
+            UpdateDecision::Refuse(UpdateRefusal::Sandboxed),
         ];
         let automatic_without_wakeup = [
             UpdateDecision::QueueAndRestart,
@@ -940,28 +1072,46 @@ mod tests {
             UpdateDecision::Queue,
             UpdateDecision::Queue,
             UpdateDecision::Queue,
-            UpdateDecision::Ignore,
-            UpdateDecision::Ignore,
+            UpdateDecision::Refuse(UpdateRefusal::Exited),
+            UpdateDecision::Refuse(UpdateRefusal::Sandboxed),
+        ];
+        let manual = [
+            UpdateDecision::QueueAndStart,
+            UpdateDecision::QueueAndStart,
+            UpdateDecision::QueueAndStart,
+            UpdateDecision::QueueAndStart,
+            UpdateDecision::QueueAndStart,
+            UpdateDecision::Refuse(UpdateRefusal::Failed),
+            UpdateDecision::Refuse(UpdateRefusal::Exited),
+            UpdateDecision::QueueAndStart,
+        ];
+        let manual_without_wakeup = [
+            UpdateDecision::Queue,
+            UpdateDecision::Queue,
+            UpdateDecision::Queue,
+            UpdateDecision::Queue,
+            UpdateDecision::Queue,
+            UpdateDecision::Refuse(UpdateRefusal::Failed),
+            UpdateDecision::Refuse(UpdateRefusal::Exited),
+            UpdateDecision::Queue,
         ];
 
-        for ((status, expected), expected_without_wakeup) in
-            STATUSES.iter().zip(automatic).zip(automatic_without_wakeup)
-        {
+        for (i, status) in STATUSES.iter().enumerate() {
             assert_eq!(
                 update_decision(status, UpdateMode::Automatic, false),
-                expected
+                automatic[i]
             );
             assert_eq!(
                 update_decision(status, UpdateMode::Automatic, true),
-                expected_without_wakeup
+                automatic_without_wakeup[i]
             );
             assert_eq!(
                 update_decision(status, UpdateMode::Manual, false),
-                UpdateDecision::QueueAndStart
+                manual[i]
             );
             assert_eq!(
                 update_decision(status, UpdateMode::Manual, true),
-                UpdateDecision::Queue
+                manual_without_wakeup[i]
             );
         }
     }
@@ -1406,6 +1556,81 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         }
     }
 
+    /// Ends each due pending invocation of `keys` whose caller waits for it and whose call tree
+    /// lists an invocation that occupies the agent, as the invocation loop found them waiting:
+    /// records its cancellation
+    /// with the `ReentrantCall` rejection and gives its waiters the `reentrant-call` error. Each
+    /// key is checked again against a repaired status under the instance lock, so an entry that a
+    /// cancel withdrew or the loop started meanwhile is left alone.
+    pub(in crate::worker) async fn end_reentrant_pending_invocations(
+        &self,
+        keys: &[InvocationId],
+    ) -> Result<(), WorkerExecutorError> {
+        let ended = {
+            // The running loop must not wait for a stopping instance to join this loop.
+            let instance = self.instance.lock().await;
+            if !matches!(instance.state(), super::WorkerInstance::Running(_))
+                || self.owner_retirement_requested.is_cancelled()
+            {
+                return Ok(());
+            }
+            let status = self.get_repaired_status().await?;
+            let now = Timestamp::now_utc();
+            let agent_work_runs = self.agent_work_runs();
+            let error = WorkerExecutorError::reentrant_call(&self.owned_agent_id.agent_id);
+            let mut ended = Vec::new();
+            for key in keys {
+                let reentrant = status.pending_invocations.iter().any(|pending| {
+                    pending.has_idempotency_key(key)
+                        && pending.is_due(now)
+                        && pending.caller_waits
+                        && super::invocation_loop::occupies(
+                            &pending.ancestors_here,
+                            &status.running,
+                            agent_work_runs,
+                        )
+                });
+                if !reentrant {
+                    continue;
+                }
+                // The pair of a request that never started, as a rejection records it.
+                self.add_to_oplog(OplogEntry::cancel_pending_invocation(*key, None, None))
+                    .await?;
+                self.add_and_commit_oplog_internal(
+                    &instance,
+                    OplogEntry::error(
+                        None,
+                        OplogErrorKind::Invocation,
+                        Some(*key),
+                        super::outcome::recovery_agent_error(&error),
+                        OplogIndex::INITIAL,
+                        None,
+                        None,
+                        None,
+                    ),
+                    Some(WorkerCommand::WorkAvailable),
+                )
+                .await?;
+                ended.push(*key);
+            }
+            if ended.is_empty() {
+                return Ok(());
+            }
+            (ended, error)
+        };
+        let (ended, error) = ended;
+        {
+            let mut hydrated = self.hydrated_invocation_results.write().await;
+            for key in &ended {
+                hydrated.remove(key);
+            }
+        }
+        for key in &ended {
+            self.publish_completion(key, Err(error.clone()));
+        }
+        Ok(())
+    }
+
     /// Withdraws validated pending work while its instance is locked against starting. A scheduled
     /// method on a never-started ephemeral target also owns the constructor reservation. Returns
     /// the withdrawn keys, after their cancellation is committed.
@@ -1436,13 +1661,14 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             self.add_to_oplog(OplogEntry::cancel_pending_invocation(
                 initialization_key,
                 requester.clone(),
+                None,
             ))
             .await?;
             withdrawn.push(initialization_key);
         }
         self.add_and_commit_oplog_internal(
             instance_guard,
-            OplogEntry::cancel_pending_invocation(idempotency_key, requester),
+            OplogEntry::cancel_pending_invocation(idempotency_key, requester, None),
             Some(WorkerCommand::WorkAvailable),
         )
         .await?;
@@ -1483,7 +1709,17 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             {
                 return Err(WorkerExecutorError::runtime("Worker owner is retiring"));
             }
+            // A rejected cut restores execution only when this revert stopped it. The instance
+            // lock covers the cancel, so no start can begin between the check and the cancel.
+            let instance_guard = worker.lock_non_stopping_worker().await;
+            let stopped_execution = !matches!(
+                instance_guard.state(),
+                WorkerInstance::Unloaded { .. }
+                    | WorkerInstance::Inactive(_)
+                    | WorkerInstance::CleanupFailed(_)
+            );
             worker.owner_retirement_requested.cancel();
+            drop(instance_guard);
             worker.set_interrupting(InterruptKind::Restart).await?;
             worker.durable_stream_producer.fence();
             let forwarding = downcast_oplog::<ForwardingOplog>(&worker.oplog);
@@ -1510,6 +1746,10 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             }
             worker.durable_stream_attachment_reconciler.stop().await;
             retirement.await?;
+            // Producers that outlive the stopped Store, such as a memory reconciliation whose
+            // caller was dropped with it, append through this fence. Join them before the
+            // lifecycle drain, so the revert reads a tip that none of them extends afterwards.
+            worker.runtime_append_tasks().seal_and_wait().await;
             worker.state_actor.drain_lifecycle().await?;
             if let Some(forwarding) = &forwarding {
                 forwarding.drain_forwarding().await;
@@ -1521,6 +1761,15 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 .append_revert(last_oplog_index, number_of_invocations, requester)
                 .await;
             drop(instance_guard);
+            let needs_start = worker.agent_mode() == AgentMode::Durable
+                && (result.is_ok() || stopped_execution)
+                && match worker.state_actor.try_status().await {
+                    Ok(status) => status.needs_start(Timestamp::now_utc()),
+                    Err(error) => {
+                        debug!(%error, "No status to decide the start after the revert");
+                        false
+                    }
+                };
 
             // Even rejected cuts retire this shell. A subsequent request reconstructs its
             // producer and status, while the open oplog generation remains reusable.
@@ -1528,7 +1777,12 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             worker.status_checkpointer.begin_delete().await;
             worker.remove_from_active_agents().await;
             *cleanup = OwnerCleanupState::Retired;
-            result.map(|reverted| revert_hold.delete_snapshots(reverted))
+            let result = result.map(|reverted| revert_hold.delete_snapshots(reverted));
+            drop(cleanup);
+            if needs_start {
+                worker.start_after_revert().await;
+            }
+            result
         })
         .await
         .map_err(|error| WorkerExecutorError::runtime(format!("Worker revert failed: {error}")))?
@@ -1543,7 +1797,8 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     /// stale. Entries appended after the resolution that neither start nor drop an invocation keep
     /// the cut, such as the settlement of the last invocation; the revert then applies. When the
     /// last `Revert` of the stopped oplog already drops everything after `last_oplog_index` and no
-    /// invocation started after it, a revert to the same cut already applied, such as an earlier
+    /// invocation that was queued after it has started, a revert to the same cut already applied
+    /// (an invocation that the revert left pending may have started since), such as an earlier
     /// dispatch of the same resolution (a repaired guest call or a retried request): it succeeds
     /// without writing, and returns the snapshot names that the applied revert made unused, in
     /// case that dispatch stopped before it deleted them.
@@ -1565,6 +1820,10 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             .read_exact(OplogIndex::INITIAL, region_end.as_u64())
             .await?;
         if let Some(number_of_invocations) = number_of_invocations {
+            // An invocation that the revert left pending and that started after it is progress
+            // of the applied revert, not a new request: only an invocation whose
+            // `PendingAgentInvocation` follows the `Revert` makes the resolution stale.
+            let mut started_after = std::collections::HashSet::new();
             let applied_region = entries
                 .values()
                 .rev()
@@ -1573,7 +1832,15 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                         (dropped_region.start == last_oplog_index.next())
                             .then(|| dropped_region.clone()),
                     ),
-                    OplogEntry::AgentInvocationStarted { .. } => Some(None),
+                    OplogEntry::AgentInvocationStarted { invocation_id, .. } => {
+                        started_after.insert(*invocation_id);
+                        None
+                    }
+                    OplogEntry::PendingAgentInvocation { invocation_id, .. }
+                        if started_after.contains(invocation_id) =>
+                    {
+                        Some(None)
+                    }
                     _ => None,
                 })
                 .flatten();
@@ -1700,6 +1967,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             );
             let retained_status = AgentStatusRecord {
                 invocation_results: self.config().invocation_results.membership(),
+                finished_targets: self.config().invocation_results.finished_targets(),
                 ..Default::default()
             };
             // The entries come from storage, where an external payload keeps no decoded value.
@@ -1794,7 +2062,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                             .is_some_and(|session| session.prepared.is_some())
                     {
                         entries.push(DurableStreamOplogRecord::InlineEntry(
-                            OplogEntry::cancel_pending_invocation(*key, None),
+                            OplogEntry::cancel_pending_invocation(*key, None, None),
                         ));
                         cut_cancelled.push(*key);
                     }
@@ -1820,7 +2088,8 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             self.commit_oplog_and_update_state(CommitLevel::Always)
                 .await?;
             self.hydrated_invocation_results.write().await.clear();
-            self.current_component.store(Arc::new(restored_component));
+            self.current_component
+                .store(restored_component.map(Arc::new));
             self.publish_cancelled(&cancelled_by_cut).await;
             Ok(reverted)
         }
@@ -1828,14 +2097,17 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     pub(in crate::worker) async fn preflight_revert_restoration(
         &self,
         status: &AgentStatusRecord,
-    ) -> Result<golem_service_base::model::component::Component, WorkerExecutorError> {
+    ) -> Result<Option<golem_service_base::model::component::Component>, WorkerExecutorError> {
+        let Some(component_id) = self.component_id() else {
+            return Ok(None);
+        };
         let checked_head = revert_checked_head(status);
         let active_revision = checked_head
             .map(|update| update.target_revision)
             .unwrap_or(status.component_revision);
         let (_, active_component) = self
             .component_service()
-            .get(&self.engine(), self.component_id(), active_revision)
+            .get(&self.engine(), component_id, active_revision)
             .await?;
 
         let selection = self.select_start(status);
@@ -1844,7 +2116,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             active_component.clone()
         } else {
             self.component_service()
-                .get_metadata(self.component_id(), Some(replay_revision))
+                .get_metadata(component_id, Some(replay_revision))
                 .await?
         };
 
@@ -1896,7 +2168,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         .await
         .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?;
 
-        Ok(active_component)
+        Ok(Some(active_component))
     }
     pub(in crate::worker) async fn preflight_snapshot_update_payload(
         &self,

@@ -1,42 +1,53 @@
-# Updating agents to newer versions of components
+# Updating actors to newer versions of components
 
-As described in the general [Agents](/v1.6/concepts/agents) page, each agent runs on a specific version of the component it is based on, but it is possible to **update** an agent to a different version of the same component.
+**New actors** start on the deployed revision. **Existing actors** keep their code by default, even when they receive new calls. You can run several revisions side by side and [choose when to update each actor](/v1.6/concepts/agent-lifecycle#updated-to-new-code).
+
+## Update one actor
+
+First [deploy the new component](/v1.6/usage#check-the-plan) without requesting a bulk update. Choose a test actor with a known state. Replace `<ENV>` with the target environment and `<ACTOR_ID>` with its [quoted ID](/v1.6/invoke/cli#specifying-what-to-invoke). Run each command separately.
+
+```shell
+golem -E <ENV> actor get <ACTOR_ID>
+golem -E <ENV> actor update <ACTOR_ID> auto --await
+golem -E <ENV> actor get <ACTOR_ID>
+```
+
+Compare the revisions and check the result of a read method. If the update failed, use the [failure code](#failure-codes) to choose the next step. A change can pass on one actor and fail on another. For example, if you change a method’s return value, an actor that must replay that method can fail the check. An actor that never called it has no such result to reproduce.
+
+Use [automatic update](#automatic-update) when the new code can reproduce the recorded calls and results. Consider [manual update](#manual-snapshot-based-update) when the state needs to change shape and the SDK supports it. To practice diagnosing a mismatch, [try an incompatible change](#try-an-incompatible-change).
 
 ## Automatic update
 
-The **automatic update** mode works as described in the general [Agents](/v1.6/concepts/agents) page.
+An automatic update checks the new code against the portion of the actor’s history it must replay. The sequence of durable calls and recorded method results must match.
 
-```shell copy
-golem agent update <AGENT_ID> auto --await
-```
-
-Golem restarts the agent at once. When the agent is loaded and an upload of its newest automatic snapshot is in progress, the agent first waits for that upload, for at most a limit that the operator sets, 60 seconds by default. A stop or an interrupt of the agent ends the wait earlier. Then the update can use that snapshot. When the update gets to the head of the update queue, Golem selects the strategy of the update and writes it into the oplog before the update runs. After that, the strategy does not change. A restart or a retry of the update uses the same strategy.
-
-The replay continues through the source history that the agent committed before it stopped. It does not stop at the update request. So the work that the agent committed after the request stays, and an invocation that was in progress continues on the target revision. `--await` returns only after the update writes `SuccessfulUpdate` or `FailedUpdate`. Golem writes `SuccessfulUpdate` before the target revision does live work.
+1. **Prepare the update.** Golem restarts the actor for the update. If a loaded actor is uploading its latest automatic snapshot, it first waits for the upload so it can use that snapshot. The operator sets the limit, which defaults to 60 seconds. A stop or interrupt ends the wait early.
+2. **Choose the replay strategy.** When the request reaches the front of the update queue, Golem records the strategy in the operation log (oplog). Retries and restarts use that same strategy.
+3. **Replay committed work.** Replay includes work the actor committed after the update request and before it stopped. On success, an invocation that was in progress continues on the target revision.
+4. **Check the outcome.** With `--await`, the CLI waits for `SuccessfulUpdate` or `FailedUpdate`. Golem records success before the target revision does live work.
 
 ### The snapshot-assisted strategy
 
-When the agent has a usable automatic snapshot, the update starts from it and replays only the history after it. Golem looks at two automatic snapshot records: the last record, and the usable record before it. It selects the first record that obeys all these rules:
+Golem can load an automatic snapshot and replay only the work recorded after it. It checks the latest automatic snapshot record, then the preceding usable record. It selects the first one that meets all of these conditions.
 
-- The record is usable: a confirmation record follows it, or it has no filesystem snapshot name.
-- The record has the current revision of the agent, and the target revision is newer than the current revision.
-- Golem did not reject the record. Golem rejects a record when a start without a pending update could not load its snapshot or diverged in the replay after it, and when an update found that the store lost its snapshot.
-- The record is before each snapshot-based manual update that waits in the update queue.
-- The record has no filesystem snapshot name, or the executor has [filesystem snapshots](/v1.6/develop/snapshotting#agent-files-and-snapshots).
-- No earlier update to the same target revision from the same source failed with `UPDATE_SNAPSHOT_INCOMPATIBLE`. See [Failure codes](#failure-codes).
+- The record has a confirmation or has no filesystem snapshot name.
+- The record belongs to the actor’s current revision and the target revision is newer.
+- Golem has not rejected the record. A start without a pending update can reject a snapshot if loading fails or subsequent replay diverges. An update can reject a snapshot that the store has lost.
+- The record predates every queued snapshot-based manual update.
+- If the record names a filesystem snapshot, the executor supports [filesystem snapshots](/v1.6/develop/snapshotting#actor-files-and-snapshots).
+- No previous attempt between the same source and target revisions failed with `UPDATE_SNAPSHOT_INCOMPATIBLE`. See [Failure codes](#failure-codes).
 
-The record can be newer than the update request. When no record obeys the rules, the strategy is a full replay. The target revision then replays all the history after the authoritative recovery baseline: the snapshot of the last successful manual update or snapshot-assisted update, or the start of the oplog.
+The selected record can be newer than the update request. If neither record qualifies, Golem performs a full replay from the recovery baseline. That baseline is the snapshot of the last successful manual or snapshot-assisted update, or the beginning of the oplog if no such update exists.
 
-### How the update restores the agent's files
+### How the update restores the actor's files
 
-An application snapshot does not hold the agent's files. So the update uses the application snapshot of a record only together with the files of the same record:
+An application snapshot does not contain the actor’s files. Golem pairs the application state and files from the same snapshot record.
 
-1. Golem restores the filesystem snapshot that the record names. A record without a filesystem snapshot name gives the initial files of the source revision, because Golem writes such a record only while the agent's files are its initial files.
-2. The target revision loads the application snapshot of the record.
-3. The target revision replays the history after the record. During this replay, the agent sees the configuration, the environment and the initial files of the source revision, as during a full replay.
-4. At the update point, Golem applies the initial files of the target revision, as a full replay does. If the target revision changes the declaration of an initial file at a path where the agent wrote, changed or deleted a file, the update fails. The rule is the same as for a [manual update](#manual-snapshot-based-update).
+1. Restore the named filesystem snapshot. If the record has no filesystem snapshot name, use the source revision’s initial files. Golem creates such a record only when the files still match those initial files.
+2. Load the application snapshot into the target revision.
+3. Replay the remaining source history using the source revision’s configuration, environment and initial files, as in a full replay.
+4. At the update point, apply the target revision’s initial files. If the actor wrote, changed or deleted an initial file and the new revision changes its declaration, the update fails. [Manual updates](#manual-snapshot-based-update) use the same rule.
 
-Deleting an initial file does not cause a conflict if the target revision no longer declares it. An agent file that blocks a directory required by a new initial file does cause a conflict. These rules also apply to manual snapshot-based updates; a conflicting update fails and leaves the agent on its source revision.
+Deleting an initial file does not cause a conflict if the target revision no longer declares it. An actor file that blocks a directory required by a new initial file does cause a conflict. These rules also apply to manual snapshot-based updates; a conflicting update fails and leaves the actor on its source revision.
 
 After a successful update, the selected record is the authoritative recovery baseline. A later start can use a newer automatic snapshot. When the start cannot use that snapshot, it restores the files of the selected record, loads its application snapshot and replays the history after it, in the same order as the update. It never replays the history before the selected record. Golem does not delete the filesystem snapshot of the selected record while the successful update stays in the oplog.
 
@@ -46,46 +57,78 @@ The snapshot-assisted strategy limits the **replayed history** to the history af
 
 ### When an automatic update fails
 
-When an attempt fails, Golem writes one `FailedUpdate` and starts the agent again on the source revision. This is also true when a full replay diverges at a host call: the update fails with `UPDATE_REPLAY_FAILED`, and the agent runs on its source revision. There is one exception. A full replay starts from the authoritative recovery baseline. When the filesystem snapshot of that baseline is lost, does not restore, or needs filesystem snapshots that the executor does not have, the start of the agent fails with a visible cause, as every start from that baseline does, and Golem writes no `FailedUpdate`. In the same attempt, Golem does not try another snapshot record, and it does not change to a full replay. The details of some failures start with a code that tells you what to do next. See [Failure codes](#failure-codes).
+Check `golem actor get <ACTOR_ID>` for the update outcome. A failed update, a pending update and a failure to restore the actor require different actions.
 
-Some failures do not fail the update. When the component service does not answer, when blob storage has a temporary error, or when the executor has no free memory for the agent, Golem writes no `FailedUpdate`. The update stays pending, and Golem tries the start again with the same strategy.
+- **Failed update.** Golem records one `FailedUpdate` and the actor resumes on its source revision. If a full replay diverges at a host call, look for `UPDATE_REPLAY_FAILED`. Use the [failure code](#failure-codes) to decide what to correct.
+- **Pending update.** If the component service is unavailable, blob storage has a temporary error or the executor lacks memory, Golem retries the start with the same strategy. It writes no `FailedUpdate` for those temporary conditions.
+- **Actor cannot start.** Full replay needs the authoritative recovery baseline. If its filesystem snapshot is missing, cannot be restored or requires unsupported filesystem snapshots, the actor cannot start. Golem reports the cause without writing `FailedUpdate`. It cannot skip that baseline or select an earlier snapshot during the attempt. Restore access to the required snapshot or use an executor with the required capabilities.
 
-While the start replays the history for a pending automatic update, the agent keeps the status that it had before the restart. An idle agent keeps the status `Idle`, so Golem ignores an interrupt of the agent during that replay. Golem writes no `Interrupted` entry and no `FailedUpdate`, and the update completes. You do not need to resume the agent. When another executor takes over the agent during the replay, that executor runs the update attempt again.
+During replay for a pending automatic update, the actor keeps its status from before the restart. If that status was `Idle`, Golem ignores an interrupt, writes no `Interrupted` entry and continues the update. You do not need to resume the actor. If another executor takes over during replay, it retries the update with the same strategy.
+
+## Try an incompatible change
+
+This optional exercise shows how to correct a failed update without deleting an actor’s data. Use a fresh local [spending tracker project](/v1.6/spending-tracker#start-with-the-permissions) on Golem 1.6.5. Follow the tutorial through [Import three statements](/v1.6/spending-tracker#import-three-statements), including the summary request. Stop before adding a budget. The original actor’s summary must have no `budget` field.
+
+In the project directory, run `git apply budget.patch` once. In `src/main.ts`, deliberately change `budget: undefined as number | undefined` to `budget: 0 as number | undefined`. The new code returns zero where the original response omitted a field.
+
+Deploy the change. Run the commands one at a time. Expect the update to fail.
+
+```shell
+golem deploy -L
+golem actor update -L 'Household("demo")' auto --await
+golem actor get -L 'Household("demo")'
+golem actor oplog -L 'Household("demo")'
+golem actor invoke -L 'Household("demo")' summary
+```
+
+Look for `FAILED UPDATE` and `UPDATE_REPLAY_FAILED`. Compare the expected and actual summary in the error. The actor resumes on its original revision. Its summary still contains all three months and omits the budget.
+
+Restore the initializer to `undefined`. The new code can now reproduce the earlier summaries. Deploy it, update the same actor and test the new method.
+
+```shell copy
+golem deploy -L
+golem actor update -L 'Household("demo")' auto --await
+golem actor get -L 'Household("demo")'
+golem actor invoke -L 'Household("demo")' setBudget 1500
+golem actor invoke -L 'Household("demo")' summary
+```
+
+Check for a successful update and a new component revision. The summary should now include a budget of 1500, all three months and the original October total of 1240.
 
 ## Manual snapshot-based update
 
-Use a manual snapshot-based update when the target revision cannot replay the agent's history. The source revision saves the agent's state, and the target revision loads that snapshot instead of replaying the earlier history.
+Use a manual snapshot-based update when the target revision cannot replay the actor's history. The source revision saves the actor's state, and the target revision loads that snapshot instead of replaying the earlier history.
 
 See [Snapshotting](/v1.6/develop/snapshotting) for the default and custom snapshot implementations. Before updating, check [Evolving the state schema](/v1.6/develop/snapshotting#evolving-the-state-schema) for loading requirements and SDK-specific limitations.
 
-After making a change that requires a manual update, you need to build and deploy the updated component. Then, to update a specific agent, run the following command:
+After making a change that requires a manual update, you need to build and deploy the updated component. Then, to update a specific actor, run the following command:
 
 ```shell copy
-golem agent update <AGENT_ID> manual
+golem actor update <ACTOR_ID> manual
 ```
 
-Alternatively, you can update all agents when deploying the updated component:
+Alternatively, you can update all actors when deploying the updated component:
 
 ```shell copy
-golem deploy --update-agents manual
+golem deploy --update-actors manual
 ```
 
 ### When a manual update fails
 
-The target revision loads the snapshot when the agent starts on it. Golem writes `SuccessfulUpdate` only after the load is complete. When the load returns an error, Golem writes one `FailedUpdate` and starts the agent again on its source revision. This is also true when the agent exits during the load: the details of the `FailedUpdate` say that the agent exited during the snapshot load.
+The target revision loads the snapshot when the actor starts on it. Golem writes `SuccessfulUpdate` only after the load is complete. When the load returns an error, Golem writes one `FailedUpdate` and starts the actor again on its source revision. This is also true when the actor exits during the load: the details of the `FailedUpdate` say that the actor exited during the snapshot load.
 
-When an interrupt stops the load, for example a suspension of the agent or a move of the agent to another executor, Golem writes no `FailedUpdate` and no `SuccessfulUpdate`. The update stays pending, and the next start of the agent loads the snapshot again.
+When an interrupt stops the load, for example a suspension of the actor or a move of the actor to another executor, Golem writes no `FailedUpdate` and no `SuccessfulUpdate`. The update stays pending, and the next start of the actor loads the snapshot again.
 
 ## Failure codes
 
-When an update fails, Golem writes a `FailedUpdate` entry. For the causes below, the details of the entry start with a code. The cause of the failure follows the code and its text. `golem agent get <AGENT_ID>` shows the details in the update history of the agent, and `golem agent oplog <AGENT_ID>` shows them as the error of the `FAILED UPDATE` entry. In each case, the agent stays on its source revision.
+When an update fails, Golem writes a `FailedUpdate` entry. For the causes below, the details of the entry start with a code. The cause of the failure follows the code and its text. `golem actor get <ACTOR_ID>` shows the details in the update history of the actor, and `golem actor oplog <ACTOR_ID>` shows them as the error of the `FAILED UPDATE` entry. In each case, the actor stays on its source revision.
 
 | Code | Update mode | Cause | What to do |
 | --- | --- | --- | --- |
 | `UPDATE_SNAPSHOT_UNAVAILABLE` | Automatic | The store lost the filesystem snapshot or the application snapshot of the selected record. Golem rejects the record. | Request the update again. Golem uses an earlier snapshot record, or a full replay. |
-| `UPDATE_SNAPSHOT_INCOMPATIBLE` | Automatic | The target revision could not load the selected snapshot, or the replay of the history after it diverged. | Request the update again. A new request for the same target revision from the same source revision replays the full history. If the target revision cannot replay the history of the agent, use a manual update. |
-| `UPDATE_REPLAY_FAILED` | Automatic | The target revision could not replay the history of the agent in a full replay, from the authoritative recovery baseline or from the start of the oplog. A missing application snapshot of that baseline gives this code too. | Use a manual update. |
-| `UPDATE_NEEDS_FILESYSTEM_SNAPSHOTS` | Manual | The executor has no filesystem snapshots, and the agent's files are not its initial files. Golem cannot take a snapshot for the update. | Run the update on an executor with filesystem snapshots. |
+| `UPDATE_SNAPSHOT_INCOMPATIBLE` | Automatic | The target revision could not load the selected snapshot, or the replay of the history after it diverged. | Request the update again. A new request for the same target revision from the same source revision replays the full history. If the target revision cannot replay the history of the actor, use a manual update. |
+| `UPDATE_REPLAY_FAILED` | Automatic | The target revision could not replay the history of the actor in a full replay, from the authoritative recovery baseline or from the start of the oplog. A missing application snapshot of that baseline gives this code too. | Correct the incompatible code and deploy again, or use a manual update if the new code must change past behavior. |
+| `UPDATE_NEEDS_FILESYSTEM_SNAPSHOTS` | Manual | The executor has no filesystem snapshots, and the actor's files are not its initial files. Golem cannot take a snapshot for the update. | Run the update on an executor with filesystem snapshots. |
 | `UPDATE_SNAPSHOT_UNAVAILABLE` | Manual | The store lost the filesystem snapshot of the manual update. | Request the manual update again. It takes a new snapshot. |
 | `UPDATE_RESTORE_NEEDS_FILESYSTEM_SNAPSHOTS` | Automatic, manual | The snapshot of the update names a filesystem snapshot, and the executor that starts the update has no filesystem snapshots. | Run the update on an executor with filesystem snapshots. |
 | `UPDATE_SNAPSHOT_RESTORE_FAILED` | Automatic, manual | The filesystem snapshot of the update did not restore on this executor. When the text says that the local disk of the executor is full, the disk has no space for the files. | Request the update again. When the disk is full, request it again after the executor has space. |
@@ -93,4 +136,4 @@ When an update fails, Golem writes a `FailedUpdate` entry. For the causes below,
 | `UPDATE_TARGET_NOT_FOUND` | Automatic, manual | The target revision does not exist. | Request an update to a revision that exists. |
 | `UPDATE_TARGET_REFUSED` | Automatic, manual | The component service refused the target revision. The text names the kind of the refusal, for example `unauthorized` or `missing binary`. | Make sure that the executor has access to the component service and that the target revision is correct. Then request the update again. |
 
-Other failures have no code. Their details give the cause, for example a change of the agent mode in the target revision, a conflict of the initial files at the update point, or a failure of the target revision to start.
+Other failures have no code. Their details give the cause, for example a change of the actor mode in the target revision, a conflict of the initial files at the update point, or a failure of the target revision to start.

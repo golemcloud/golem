@@ -13,8 +13,8 @@
 // limitations under the License.
 
 use crate::model::oplog::payload::{
-    HostRequestGolemApiOplogRead, HostResponseGolemApiAgentMetadata, HostResponseGolemApiFork,
-    HostResponseGolemApiOplogChunk,
+    HostRequestGolemApiOplogRead, HostResponseGolemAgentWebhookUrl,
+    HostResponseGolemApiAgentMetadata, HostResponseGolemApiFork, HostResponseGolemApiOplogChunk,
 };
 
 super::denied_with_message! {
@@ -22,8 +22,14 @@ super::denied_with_message! {
     self_metadata => HostResponseGolemApiSelfAgentMetadata,
     agents => HostResponseGolemApiAgents,
     oplog_entries => HostResponseGolemApiOplogEntries,
-    webhook_url => HostResponseGolemAgentWebhookUrl,
     config_get => HostResponseConfigGetResponse,
+}
+
+/// Webhook callers use the canonical denial to distinguish it from an internal error.
+pub fn webhook_url<R>(_request: &R, _denial: &str) -> HostResponseGolemAgentWebhookUrl {
+    HostResponseGolemAgentWebhookUrl {
+        result: Err("permission denied".to_string()),
+    }
 }
 
 /// A denied agent metadata lookup reports that the agent does not exist.
@@ -50,5 +56,6 @@ pub fn oplog_chunk(
             .current_component_revision
             .unwrap_or(crate::model::component::ComponentRevision::INITIAL),
         last_oplog_index: None,
+        fingerprint: None,
     }
 }

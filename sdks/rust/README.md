@@ -1,11 +1,8 @@
 # golem-rust
 
-This repository contains Rust crates that help writing [Golem](https://golem.cloud) programs.
-
-## golem-rust
-
-The `golem-rust` crate contains Rust wrappers for Golem's runtime API, including
-the [transaction API](https://learn.golem.cloud/docs/transaction-api).
+The `golem-rust` crate provides Rust bindings for the [Golem](https://golem.cloud/) runtime.
+Use the [transaction helpers](https://learn.golem.cloud/next/develop/transactions) to register
+compensating actions for steps in a workflow.
 
 The `golem-rust` crate uses the shared `golem-rust-macro` and
 `golem-tool-metadata` authoring crates from the repository's root workspace.
@@ -46,7 +43,7 @@ remote tool failures.
 ```rust,ignore
 use golem_rust::agentic::reflection::get_tool_type;
 
-let command = get_tool_type("weather")?.command(&["forecast"])?;
+let command = get_tool_type("weather").await?.command(&["forecast"])?;
 let result = command
     .invoke_json(&serde_json::json!({ "city": "Budapest" }))
     .await?;

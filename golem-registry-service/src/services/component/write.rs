@@ -18,6 +18,7 @@ use crate::repo::component::ComponentRepo;
 use crate::repo::model::card::CardRecord;
 use crate::repo::model::component::{ComponentRepoError, ComponentRevisionRecord};
 use crate::services::account_usage::AccountUsageService;
+use crate::services::card::prepare_initial_card_for_minting;
 use crate::services::component::utils::{ComponentFilesArchiveReader, map_archive_stream_error};
 use crate::services::component_compilation::ComponentCompilationService;
 use crate::services::component_object_store::ComponentObjectStore;
@@ -45,23 +46,25 @@ use golem_common::model::card::owner::ComponentOwnerPattern;
 use golem_common::model::card::{
     CardManagedBy, CardManagedByAgentInitial, CardManagedByComponentInitial, ClassPermissionTarget,
     ComponentResourcePattern, ComponentVerb, DelegationSurface, EnvironmentVerb, PermissionTarget,
-    PolymorphicCard, permission_card_envelope,
+    PolymorphicCard,
 };
 use golem_common::model::component::{
     AgentFilePath, ArchiveFilePath, ComponentCreation, ComponentId, ComponentName,
     ComponentPackageMetadata, ComponentRevision, ComponentUpdate, ConfigBindingDto,
-    InitialAgentFile, InstalledPlugin, PluginComponentSource, PluginInstallation,
-    PluginInstallationAction, PluginInstallationId, PluginInstallationSource,
+    InitialAgentFile, InstalledPlugin, PluginComponentSource, PluginGrantSource,
+    PluginInstallation, PluginInstallationAction, PluginInstallationId, PluginInstallationSource,
     ToolDeploymentConfigCreation, ToolDeploymentConfigUpdate, ToolProvisionConfigCreation,
     ToolProvisionConfigUpdate,
 };
 use golem_common::model::component::{
     AgentTypeProvisionConfigCreation, AgentTypeProvisionConfigUpdate,
 };
-use golem_common::model::component_metadata::{ComponentMetadata, ComponentProcessingError};
+use golem_common::model::component_metadata::{ComponentMetadata, OplogProcessorConfigDeclaration};
 use golem_common::model::environment::{Environment, EnvironmentId};
 use golem_common::model::environment_plugin_grant::EnvironmentPluginGrantId;
-use golem_common::model::tool::{ToolDeploymentMetadata, ToolName, ToolProvisionConfig};
+use golem_common::model::tool::{
+    ToolDeclarationConfig, ToolDeploymentMetadata, ToolName, ToolProvisionConfig,
+};
 use golem_common::model::tool_middleware::{ToolMiddlewareDeploymentMetadata, ToolMiddlewareName};
 use golem_common::schema::SchemaValue;
 use golem_common::schema::agent::{AgentTypeSchema, typed_schema_value_with_projected_defs};
@@ -70,6 +73,7 @@ use golem_common::schema::tool::Tool;
 use golem_common::schema::tool::ToolMiddleware;
 use golem_common::schema::tool::validation::{validate_tool, validate_tool_middleware};
 use golem_common::schema::validation::{is_equivalent_cross_graph, validate_value};
+use golem_component_analysis::ComponentProcessingError;
 use golem_schema::schema::render::from_untrusted_json_value;
 use golem_service_base::model::auth::{AuthCtx, AuthorizationError};
 use golem_service_base::model::component::Component;
@@ -436,6 +440,7 @@ impl ComponentWriteService {
         let component_metadata = analyze_and_validate_component_wasm(
             component_provision_config,
             component_creation.agent_types,
+            component_creation.oplog_processor_config,
             wasm.clone(),
             provision_configs,
             tool_deployment_metadata,
@@ -542,6 +547,7 @@ impl ComponentWriteService {
             package_metadata,
             component_provision_config,
             agent_types: agent_type_update,
+            oplog_processor_config,
             agent_type_provision_config_updates,
             tools: tool_update,
             tool_deployment_config_updates,
@@ -565,6 +571,11 @@ impl ComponentWriteService {
             package_metadata.as_ref(),
             new_wasm.as_deref(),
         )?;
+        if new_wasm.is_none() && oplog_processor_config.is_some() {
+            return Err(ComponentError::InvalidComponentConfig(
+                "processor config declaration requires a Wasm upload".into(),
+            ));
+        }
 
         refuse_self_installation(
             &component_name,
@@ -613,8 +624,11 @@ impl ComponentWriteService {
         let mut final_component_provision_config =
             component.metadata.component_provision_config().clone();
 
-        let (tool_definitions, mut final_tool_deployment_metadata) =
-            tool_state_for_update(component.metadata.tools(), tool_update)?;
+        let (tool_definitions, mut final_tool_deployment_metadata) = tool_state_for_update(
+            component.metadata.tools(),
+            tool_update,
+            tool_deployment_config_updates.as_ref(),
+        )?;
         let (tool_middleware_definitions, mut final_tool_middleware_deployment_metadata) =
             tool_middleware_state_for_update(
                 component.metadata.tool_middlewares(),
@@ -752,14 +766,19 @@ impl ComponentWriteService {
         if let Some(updates) = tool_deployment_config_updates {
             tool_deployment_configs_changed = true;
             for (tool_name, update) in updates {
-                let definition = tool_definitions.get(&tool_name).ok_or_else(|| {
-                    ComponentError::UndeclaredToolInDeploymentConfig(tool_name.clone())
-                })?;
-                let existing = final_tool_deployment_metadata.remove(&tool_name);
+                let existing = final_tool_deployment_metadata
+                    .remove(&tool_name)
+                    .or_else(|| component.metadata.tools().get(&tool_name).cloned());
+                let definition = selected_tool_definition_for_update(
+                    &tool_name,
+                    &tool_definitions,
+                    existing.as_ref(),
+                    &update,
+                )?;
                 let updated = self
                     .apply_tool_deployment_config_update(
                         &tool_name,
-                        definition.clone(),
+                        definition,
                         existing,
                         update,
                         &uploaded_files,
@@ -768,14 +787,6 @@ impl ComponentWriteService {
                     )
                     .await?;
                 final_tool_deployment_metadata.insert(tool_name, updated);
-            }
-        }
-
-        for tool_name in tool_definitions.keys() {
-            if !final_tool_deployment_metadata.contains_key(tool_name) {
-                return Err(ComponentError::MissingToolDeploymentConfig(
-                    tool_name.clone(),
-                ));
             }
         }
 
@@ -842,6 +853,7 @@ impl ComponentWriteService {
             let metadata = analyze_and_validate_component_wasm(
                 final_component_provision_config.clone(),
                 agent_types,
+                oplog_processor_config,
                 new_wasm.clone(),
                 final_provision_configs,
                 final_tool_deployment_metadata,
@@ -859,6 +871,7 @@ impl ComponentWriteService {
             let metadata = analyze_and_validate_component_wasm(
                 final_component_provision_config.clone(),
                 agent_types,
+                component.metadata.oplog_processor_config().cloned(),
                 Arc::from(old_data),
                 final_provision_configs,
                 final_tool_deployment_metadata,
@@ -1090,6 +1103,9 @@ impl ComponentWriteService {
                 EnvironmentPluginGrantError::EnvironmentPluginGrantNotFound(id) => {
                     ComponentError::EnvironmentPluginNotFound(id)
                 }
+                EnvironmentPluginGrantError::Unauthorized(error) => {
+                    ComponentError::Unauthorized(error)
+                }
                 other => other.into(),
             })?;
 
@@ -1115,7 +1131,93 @@ impl ComponentWriteService {
             processors.insert(component_name, component);
         }
 
-        Ok(ResolvedPluginSources { grants, processors })
+        let mut granted_processors = HashMap::new();
+        for grant in grants.values() {
+            if let (Some(id), Some(revision)) = (
+                grant.plugin.oplog_processor_component_id(),
+                grant.plugin.oplog_processor_component_revision(),
+            ) {
+                let component = self.installed_processor_revision(id, revision).await?;
+                granted_processors.insert(grant.id, component);
+            }
+        }
+        Ok(ResolvedPluginSources {
+            grants,
+            processors,
+            granted_processors,
+        })
+    }
+
+    pub(crate) async fn validate_remote_processor_installations(
+        &self,
+        environment: &Environment,
+        plugins: &[InstalledPlugin],
+        previous: &[InstalledPlugin],
+        auth: &AuthCtx,
+    ) -> Result<(), ComponentError> {
+        let mut new = Vec::new();
+        for plugin in plugins {
+            if let Some(prior) = previous
+                .iter()
+                .find(|prior| prior.installation_id == plugin.installation_id)
+            {
+                validate_processor_pin(plugin, prior)?;
+                if plugin.parameters != prior.parameters {
+                    let (Some(id), Some(revision)) = (
+                        prior.oplog_processor_component_id,
+                        prior.oplog_processor_component_revision,
+                    ) else {
+                        return Err(ComponentError::InvalidOplogProcessorPlugin);
+                    };
+                    let component = self.installed_processor_revision(id, revision).await?;
+                    validate_processor_installation(
+                        &component,
+                        &plugin.installation_name,
+                        &plugin.parameters,
+                    )?;
+                }
+            } else {
+                let environment_plugin_grant_id = plugin
+                    .environment_plugin_grant_id
+                    .ok_or(ComponentError::InvalidOplogProcessorPlugin)?;
+                new.push((
+                    plugin,
+                    PluginInstallation {
+                        installation_name: plugin.installation_name.clone(),
+                        source: PluginInstallationSource::Grant(PluginGrantSource {
+                            environment_plugin_grant_id,
+                        }),
+                        priority: plugin.priority,
+                        parameters: plugin.parameters.clone(),
+                    },
+                ));
+            }
+        }
+        let sources = self
+            .resolve_plugin_sources(
+                environment,
+                new.iter().map(|(_, installation)| installation),
+                auth,
+            )
+            .await?;
+        for (plugin, installation) in new {
+            let resolved = sources.installed_plugin(&installation, auth.access_account_id())?;
+            validate_processor_pin(plugin, &resolved)?;
+        }
+        Ok(())
+    }
+
+    async fn installed_processor_revision(
+        &self,
+        id: ComponentId,
+        revision: ComponentRevision,
+    ) -> Result<Component, ComponentError> {
+        let record = self
+            .component_repo
+            .get_by_id_and_revision(id.0, revision.into())
+            .await?
+            .ok_or(ComponentError::ComponentNotFound(id))?;
+        Ok(record.record.try_into_model()?)
     }
 
     async fn update_plugin_installations(
@@ -1151,6 +1253,7 @@ impl ComponentWriteService {
                     // Fetch the environment_grant_here if you want to restrict that.
 
                     let plugin = updated.get_mut(plugin_index).unwrap();
+                    let config_changed = inner.new_parameters.is_some();
 
                     if let Some(new_priority) = inner.new_priority {
                         plugin.priority = new_priority;
@@ -1191,6 +1294,18 @@ impl ComponentWriteService {
                         if !refreshed.has_same_source(plugin) {
                             *plugin = refreshed;
                         }
+                    } else if config_changed
+                        && let (Some(id), Some(revision)) = (
+                            plugin.oplog_processor_component_id,
+                            plugin.oplog_processor_component_revision,
+                        )
+                    {
+                        let component = self.installed_processor_revision(id, revision).await?;
+                        validate_processor_installation(
+                            &component,
+                            &plugin.installation_name,
+                            &plugin.parameters,
+                        )?;
                     }
 
                     // An update keeps `installed_by`: the account that installed the plugin stays
@@ -1369,16 +1484,18 @@ impl ComponentWriteService {
         tool_name: &ToolName,
         definition: Tool,
         existing: Option<ToolDeploymentMetadata>,
-        update: ToolDeploymentConfigUpdate,
+        mut update: ToolDeploymentConfigUpdate,
         uploaded_files: &HashMap<ArchiveFilePath, (AgentFileContentHash, u64)>,
         environment: &Environment,
         auth: &AuthCtx,
     ) -> Result<ToolDeploymentMetadata, ComponentError> {
-        let provision = match update.provision {
+        let provision = match update.provision.take() {
             Some(update) => {
                 self.apply_tool_provision_config_update(
                     tool_name,
-                    existing.as_ref().map(|metadata| metadata.provision.clone()),
+                    existing
+                        .as_ref()
+                        .map(|metadata| metadata.configuration.provision.clone()),
                     update,
                     uploaded_files,
                     environment,
@@ -1388,30 +1505,11 @@ impl ComponentWriteService {
             }
             None => existing
                 .as_ref()
-                .map(|metadata| metadata.provision.clone())
+                .map(|metadata| metadata.configuration.provision.clone())
                 .ok_or_else(|| ComponentError::MissingToolDeploymentConfig(tool_name.clone()))?,
         };
 
-        let old_environment_binding = existing
-            .as_ref()
-            .and_then(|metadata| metadata.environment_binding.clone());
-        let old_agent_bindings = existing
-            .as_ref()
-            .map(|metadata| metadata.agent_bindings.clone())
-            .unwrap_or_default();
-        let old_component_bindings = existing
-            .map(|metadata| metadata.component_bindings)
-            .unwrap_or_default();
-
-        Ok(ToolDeploymentMetadata {
-            definition,
-            provision,
-            environment_binding: update
-                .environment_binding
-                .compute_new_value(old_environment_binding),
-            component_bindings: update.component_bindings.unwrap_or(old_component_bindings),
-            agent_bindings: update.agent_bindings.unwrap_or(old_agent_bindings),
-        })
+        updated_tool_deployment_metadata(tool_name, definition, existing, update, provision)
     }
 
     async fn apply_tool_provision_config_update(
@@ -1501,33 +1599,121 @@ type ToolState = (
     BTreeMap<ToolName, ToolDeploymentMetadata>,
 );
 
+fn selected_tool_definition_for_update(
+    declaration: &ToolName,
+    definitions: &BTreeMap<ToolName, Tool>,
+    existing: Option<&ToolDeploymentMetadata>,
+    update: &ToolDeploymentConfigUpdate,
+) -> Result<Tool, ComponentError> {
+    let selected = update
+        .tool
+        .clone()
+        .or_else(|| {
+            existing.and_then(|metadata| {
+                metadata
+                    .definition
+                    .name()
+                    .and_then(|name| ToolName::try_from(name).ok())
+            })
+        })
+        .ok_or_else(|| {
+            ComponentError::InvalidComponentConfig(format!(
+                "tool declaration '{declaration}' requires an explicit source tool"
+            ))
+        })?;
+    definitions
+        .get(&selected)
+        .cloned()
+        .ok_or(ComponentError::UndeclaredToolInDeploymentConfig(selected))
+}
+
+fn updated_tool_deployment_metadata(
+    declaration: &ToolName,
+    definition: Tool,
+    existing: Option<ToolDeploymentMetadata>,
+    update: ToolDeploymentConfigUpdate,
+    provision: ToolProvisionConfig,
+) -> Result<ToolDeploymentMetadata, ComponentError> {
+    let binding = update
+        .binding
+        .or_else(|| {
+            existing
+                .as_ref()
+                .map(|metadata| metadata.configuration.binding.clone())
+        })
+        .ok_or_else(|| ComponentError::MissingToolDeploymentConfig(declaration.clone()))?;
+    let initial_permissions = update
+        .initial_permissions
+        .or_else(|| {
+            existing
+                .as_ref()
+                .map(|metadata| metadata.configuration.initial_permissions.clone())
+        })
+        .ok_or_else(|| ComponentError::MissingToolDeploymentConfig(declaration.clone()))?;
+    Ok(ToolDeploymentMetadata {
+        definition,
+        configuration: ToolDeclarationConfig {
+            provision,
+            binding,
+            initial_permissions,
+            tools: existing
+                .as_ref()
+                .map(|metadata| metadata.configuration.tools.clone())
+                .unwrap_or_default(),
+        },
+        components: update.components.unwrap_or_else(|| {
+            existing
+                .as_ref()
+                .map(|metadata| metadata.components.clone())
+                .unwrap_or_default()
+        }),
+        agents: update.agents.unwrap_or_else(|| {
+            existing
+                .as_ref()
+                .map(|metadata| metadata.agents.clone())
+                .unwrap_or_default()
+        }),
+    })
+}
+
 fn tool_state_for_update(
     existing: &BTreeMap<ToolName, ToolDeploymentMetadata>,
     replacement: Option<Vec<Tool>>,
+    updates: Option<&BTreeMap<ToolName, ToolDeploymentConfigUpdate>>,
 ) -> Result<ToolState, ComponentError> {
-    match replacement {
-        None => Ok((
-            existing
-                .iter()
-                .map(|(name, metadata)| (name.clone(), metadata.definition.clone()))
-                .collect(),
+    let (definitions, mut metadata): ToolState = match replacement {
+        None => (
+            tool_definitions_by_name(
+                existing
+                    .values()
+                    .map(|metadata| metadata.definition.clone())
+                    .unique_by(|definition| definition.name().map(str::to_owned))
+                    .collect(),
+            )?,
             existing.clone(),
-        )),
+        ),
         Some(tools) => {
             let definitions = tool_definitions_by_name(tools)?;
             let metadata = existing
                 .iter()
                 .filter_map(|(name, metadata)| {
-                    definitions.get(name).map(|definition| {
-                        let mut metadata = metadata.clone();
-                        metadata.definition = definition.clone();
-                        (name.clone(), metadata)
-                    })
+                    definitions
+                        .get(&ToolName::try_from(metadata.definition.name()?).ok()?)
+                        .map(|definition| {
+                            let mut metadata = metadata.clone();
+                            metadata.definition = definition.clone();
+                            (name.clone(), metadata)
+                        })
                 })
                 .collect();
-            Ok((definitions, metadata))
+            (definitions, metadata)
         }
+    };
+    // An explicit declaration map selects the declarations to keep. Omission preserves them.
+    if let Some(updates) = updates {
+        metadata.retain(|name, _| updates.contains_key(name));
     }
+    Ok((definitions, metadata))
 }
 
 fn tool_middleware_definitions_by_name(
@@ -1631,7 +1817,7 @@ fn resolve_tool_middleware_deployment_metadata_for_creation(
 
 fn resolve_tool_deployment_metadata_for_creation(
     tools: Vec<Tool>,
-    mut configs: BTreeMap<ToolName, ToolDeploymentConfigCreation>,
+    configs: BTreeMap<ToolName, ToolDeploymentConfigCreation>,
     uploaded_files: &HashMap<ArchiveFilePath, (AgentFileContentHash, u64)>,
     resolved_grants: &ResolvedPluginSources,
     installed_by: AccountId,
@@ -1639,10 +1825,10 @@ fn resolve_tool_deployment_metadata_for_creation(
     let definitions = tool_definitions_by_name(tools)?;
     let mut result = BTreeMap::new();
 
-    for (name, definition) in definitions {
-        let config = configs
-            .remove(&name)
-            .ok_or_else(|| ComponentError::MissingToolDeploymentConfig(name.clone()))?;
+    for (name, config) in configs {
+        let definition = definitions
+            .get(&config.tool)
+            .ok_or_else(|| ComponentError::UndeclaredToolInDeploymentConfig(config.tool.clone()))?;
         let provision = resolve_tool_provision_config_for_creation(
             &name,
             config.provision,
@@ -1653,17 +1839,17 @@ fn resolve_tool_deployment_metadata_for_creation(
         result.insert(
             name,
             ToolDeploymentMetadata {
-                definition,
-                provision,
-                environment_binding: config.environment_binding,
-                component_bindings: config.component_bindings,
-                agent_bindings: config.agent_bindings,
+                definition: definition.clone(),
+                configuration: ToolDeclarationConfig {
+                    provision,
+                    binding: config.binding,
+                    initial_permissions: config.initial_permissions,
+                    tools: Default::default(),
+                },
+                components: config.components,
+                agents: config.agents,
             },
         );
-    }
-
-    if let Some((name, _)) = configs.into_iter().next() {
-        return Err(ComponentError::UndeclaredToolInDeploymentConfig(name));
     }
 
     Ok(result)
@@ -1811,33 +1997,6 @@ fn prepare_agent_initial_card_for_minting(
             message,
         }
     })
-}
-
-fn prepare_initial_card_for_minting(
-    initial_permissions: &golem_common::model::component::AgentTypeInitialPermissions,
-    delegation_surface: &DelegationSurface,
-) -> Result<PolymorphicCard, String> {
-    let mut card = initial_permissions.to_polymorphic_card();
-    let envelope = permission_card_envelope(
-        &card.lower_positive,
-        &card.lower_negative,
-        &card.upper_positive,
-        &card.upper_negative,
-    )?;
-    delegation_surface
-        .validate_attenuation(
-            &envelope.lower_positive,
-            &envelope.lower_negative,
-            &envelope.upper_positive,
-            &envelope.upper_negative,
-        )
-        .map_err(|error| {
-            format!("card derivation is not allowed by the creator's cards: {error:?}")
-        })
-        .map(|parent_ids| {
-            card.parent_ids = parent_ids;
-        })?;
-    Ok(card)
 }
 
 fn resolve_files_for_creation(
@@ -1992,6 +2151,38 @@ fn installs_of(updates: &[PluginInstallationAction]) -> impl Iterator<Item = &Pl
 struct ResolvedPluginSources {
     grants: HashMap<EnvironmentPluginGrantId, EnvironmentPluginGrantWithDetails>,
     processors: HashMap<ComponentName, Component>,
+    granted_processors: HashMap<EnvironmentPluginGrantId, Component>,
+}
+
+fn validate_processor_pin(
+    plugin: &InstalledPlugin,
+    expected: &InstalledPlugin,
+) -> Result<(), ComponentError> {
+    if plugin.environment_plugin_grant_id != expected.environment_plugin_grant_id
+        || plugin.plugin_registration_id != expected.plugin_registration_id
+        || plugin.plugin_name != expected.plugin_name
+        || plugin.plugin_version != expected.plugin_version
+        || plugin.oplog_processor_component_id != expected.oplog_processor_component_id
+        || plugin.oplog_processor_component_revision != expected.oplog_processor_component_revision
+    {
+        return Err(ComponentError::InvalidOplogProcessorPlugin);
+    }
+    Ok(())
+}
+
+fn validate_processor_installation(
+    component: &Component,
+    name: &str,
+    parameters: &BTreeMap<String, String>,
+) -> Result<(), ComponentError> {
+    let declaration = component
+        .metadata
+        .oplog_processor_config()
+        .ok_or(ComponentError::InvalidOplogProcessorPlugin)?;
+    declaration
+        .fill(parameters, name)
+        .map_err(|error| ComponentError::InvalidComponentConfig(error.to_string()))?;
+    Ok(())
 }
 
 impl ResolvedPluginSources {
@@ -2018,6 +2209,13 @@ impl ResolvedPluginSources {
                 let grant = self.grants.get(&source.environment_plugin_grant_id).ok_or(
                     ComponentError::EnvironmentPluginNotFound(source.environment_plugin_grant_id),
                 )?;
+                if let Some(component) = self.granted_processors.get(&grant.id) {
+                    validate_processor_installation(
+                        component,
+                        &installation.installation_name,
+                        &installation.parameters,
+                    )?;
+                }
                 Ok(InstalledPlugin {
                     environment_plugin_grant_id: Some(grant.id),
                     plugin_registration_id: Some(grant.plugin.id),
@@ -2034,6 +2232,11 @@ impl ResolvedPluginSources {
                 let component = self.processors.get(&source.component_name).ok_or_else(|| {
                     ComponentError::ComponentByNameNotFound(source.component_name.clone())
                 })?;
+                validate_processor_installation(
+                    component,
+                    &installation.installation_name,
+                    &installation.parameters,
+                )?;
                 Ok(InstalledPlugin {
                     plugin_name: component.component_name.0.clone(),
                     plugin_version: component.hash.to_string(),
@@ -2206,6 +2409,7 @@ fn validate_package_metadata(
 async fn analyze_and_validate_component_wasm(
     component_provision_config: ComponentProvisionConfig,
     agent_types: Vec<AgentTypeSchema>,
+    oplog_processor_config: Option<OplogProcessorConfigDeclaration>,
     wasm: Arc<[u8]>,
     agent_type_provision_configs: BTreeMap<AgentTypeName, AgentTypeProvisionConfig>,
     tool_deployment_metadata: BTreeMap<ToolName, ToolDeploymentMetadata>,
@@ -2221,19 +2425,37 @@ async fn analyze_and_validate_component_wasm(
         validate_agent_config_declarations(agent_type)?;
     }
 
-    let component_metadata = run_cpu_bound_work(move || {
-        ComponentMetadata::analyse_component_with_config(
+    run_cpu_bound_work(move || {
+        let mut metadata = golem_component_analysis::analyse_component_with_config(
             &wasm,
             component_provision_config,
             agent_types,
             agent_type_provision_configs,
             tool_deployment_metadata,
             tool_middleware_deployment_metadata,
-        )
+        )?;
+        match (metadata.has_oplog_processor(), oplog_processor_config) {
+            (true, Some(declaration)) => {
+                declaration
+                    .validate()
+                    .map_err(|error| ComponentError::InvalidComponentConfig(error.to_string()))?;
+                metadata.set_oplog_processor_config(declaration);
+            }
+            (true, None) => {
+                return Err(ComponentError::InvalidComponentConfig(
+                    "missing processor config declaration".into(),
+                ));
+            }
+            (false, Some(_)) => {
+                return Err(ComponentError::InvalidComponentConfig(
+                    "processor config declaration requires an oplog processor export".into(),
+                ));
+            }
+            (false, None) => {}
+        }
+        Ok(metadata)
     })
-    .await?;
-
-    Ok(component_metadata)
+    .await
 }
 
 fn provision_configs_for_agent_types(
@@ -2303,16 +2525,10 @@ fn validate_component_metadata_invariants(
     }
 
     for (name, tool_metadata) in metadata.tools() {
-        let definition_name = tool_metadata
+        tool_metadata
             .definition
             .name()
             .ok_or(ComponentError::MissingToolName)?;
-        if definition_name != name.as_str() {
-            return Err(ComponentError::ToolDefinitionNameMismatch {
-                key: name.clone(),
-                definition_name: definition_name.to_string(),
-            });
-        }
         if let Err(errors) = validate_tool(&tool_metadata.definition) {
             return Err(ComponentError::InvalidTool {
                 tool: name.to_string(),
@@ -2817,10 +3033,14 @@ mod tests {
     fn deployment_metadata(definition: Tool) -> ToolDeploymentMetadata {
         ToolDeploymentMetadata {
             definition,
-            provision: ToolProvisionConfig::default(),
-            environment_binding: None,
-            component_bindings: BTreeMap::new(),
-            agent_bindings: BTreeMap::new(),
+            configuration: golem_common::model::tool::ToolDeclarationConfig {
+                provision: ToolProvisionConfig::default(),
+                binding: Default::default(),
+                initial_permissions: Default::default(),
+                tools: Default::default(),
+            },
+            components: Default::default(),
+            agents: Default::default(),
         }
     }
 
@@ -2905,7 +3125,7 @@ mod tests {
                     let mut json =
                         serde_json::to_value(AgentTypeInitialPermissions::default()).unwrap();
                     json[bound][polarity] =
-                        serde_json::json!([format!("tool(*/*/*/*/*) @ * : invoke : {resource}")]);
+                        serde_json::json!([format!("tool(*/*/*/*) @ * : invoke : {resource}")]);
                     assert_eq!(
                         serde_json::from_value::<AgentTypeInitialPermissions>(json).is_ok(),
                         valid,
@@ -2969,37 +3189,36 @@ mod tests {
     }
 
     #[test]
-    fn tool_creation_requires_an_exact_definition_config_bijection() {
+    fn tool_creation_uses_explicit_sources_and_does_not_select_unrequested_exports() {
         let grep = tool("grep", "1");
         let grep_name = ToolName::try_from("grep").unwrap();
 
-        let missing = resolve_tool_deployment_metadata_for_creation(
+        let unselected = resolve_tool_deployment_metadata_for_creation(
             vec![grep.clone()],
             BTreeMap::new(),
             &HashMap::new(),
             &super::ResolvedPluginSources::default(),
             AccountId::new(),
         )
-        .unwrap_err();
-        assert!(matches!(
-            missing,
-            ComponentError::MissingToolDeploymentConfig(name) if name == grep_name
-        ));
+        .unwrap();
+        assert!(unselected.is_empty());
 
         let orphan = resolve_tool_deployment_metadata_for_creation(
             Vec::new(),
             BTreeMap::from([(
                 grep_name.clone(),
                 ToolDeploymentConfigCreation {
+                    tool: grep_name.clone(),
                     provision: ToolProvisionConfigCreation {
                         config: NormalizedJsonValue::new(serde_json::json!({})),
                         env: BTreeMap::new(),
                         plugin_installations: Vec::new(),
                         files: BTreeMap::new(),
                     },
-                    environment_binding: None,
-                    component_bindings: BTreeMap::new(),
-                    agent_bindings: BTreeMap::new(),
+                    binding: Default::default(),
+                    initial_permissions: Default::default(),
+                    components: Default::default(),
+                    agents: Default::default(),
                 },
             )]),
             &HashMap::new(),
@@ -3013,27 +3232,219 @@ mod tests {
         ));
     }
 
+    fn declaration_config(source: &str, marker: &str) -> ToolDeploymentConfigCreation {
+        ToolDeploymentConfigCreation {
+            tool: ToolName::try_from(source).unwrap(),
+            provision: ToolProvisionConfigCreation {
+                config: NormalizedJsonValue::new(serde_json::json!({"marker": marker})),
+                env: BTreeMap::from([("MARKER".into(), marker.into())]),
+                plugin_installations: Vec::new(),
+                files: BTreeMap::new(),
+            },
+            binding: golem_common::model::tool::ToolBindingInput {
+                parameters: NormalizedJsonValue::new(serde_json::json!({"marker": marker})),
+                ..Default::default()
+            },
+            initial_permissions: Default::default(),
+            components: [super::ComponentName(format!("component-{marker}"))].into(),
+            agents: [AgentTypeName(format!("Agent{marker}"))].into(),
+        }
+    }
+
+    fn declaration_update(source: Option<&str>) -> super::ToolDeploymentConfigUpdate {
+        super::ToolDeploymentConfigUpdate {
+            tool: source.map(|name| ToolName::try_from(name).unwrap()),
+            provision: None,
+            binding: None,
+            initial_permissions: None,
+            components: None,
+            agents: None,
+        }
+    }
+
+    #[test]
+    fn tool_creation_keeps_two_independent_declarations_of_one_source() {
+        let first = ToolName::try_from("first").unwrap();
+        let second = ToolName::try_from("second").unwrap();
+        let mut first_config = declaration_config("grep", "first");
+        first_config.initial_permissions = external_owner_initial_permissions(true, false);
+        let second_config = declaration_config("grep", "second");
+        let metadata = resolve_tool_deployment_metadata_for_creation(
+            vec![tool("grep", "1"), tool("other", "2")],
+            BTreeMap::from([
+                (first.clone(), first_config.clone()),
+                (second.clone(), second_config.clone()),
+            ]),
+            &HashMap::new(),
+            &super::ResolvedPluginSources::default(),
+            AccountId::new(),
+        )
+        .unwrap();
+        assert_eq!(metadata.len(), 2);
+        for (name, config) in [(first, first_config), (second, second_config)] {
+            let actual = &metadata[&name];
+            assert_eq!(actual.definition, tool("grep", "1"));
+            assert_eq!(
+                actual.configuration.provision.config,
+                config.provision.config
+            );
+            assert_eq!(actual.configuration.provision.env, config.provision.env);
+            assert_eq!(actual.configuration.binding, config.binding);
+            assert_eq!(
+                actual.configuration.initial_permissions,
+                config.initial_permissions
+            );
+            assert_eq!(actual.components, config.components);
+            assert_eq!(actual.agents, config.agents);
+        }
+
+        // A sole definition is not a fallback for a missing explicitly selected source.
+        assert!(matches!(
+            resolve_tool_deployment_metadata_for_creation(
+                vec![tool("grep", "1")],
+                BTreeMap::from([(
+                    ToolName::try_from("alias").unwrap(),
+                    declaration_config("missing", "x")
+                )]),
+                &HashMap::new(),
+                &super::ResolvedPluginSources::default(),
+                AccountId::new(),
+            ),
+            Err(ComponentError::UndeclaredToolInDeploymentConfig(_))
+        ));
+    }
+
+    #[test]
+    fn tool_update_preserves_aliases_by_source_and_removes_unselected_declarations() {
+        let first = ToolName::try_from("first").unwrap();
+        let second = ToolName::try_from("second").unwrap();
+        let gone = ToolName::try_from("gone").unwrap();
+        let existing = BTreeMap::from([
+            (first.clone(), deployment_metadata(tool("grep", "1"))),
+            (second.clone(), deployment_metadata(tool("grep", "1"))),
+            (gone.clone(), deployment_metadata(tool("old", "1"))),
+        ]);
+        let (_, preserved) = tool_state_for_update(&existing, None, None).unwrap();
+        assert_eq!(preserved, existing);
+        let (_, replaced) = tool_state_for_update(
+            &existing,
+            Some(vec![tool("grep", "2"), tool("unused", "1")]),
+            None,
+        )
+        .unwrap();
+        assert_eq!(replaced.len(), 2);
+        assert!(!replaced.contains_key(&gone));
+        for name in [&first, &second] {
+            assert_eq!(replaced[name].definition, tool("grep", "2"));
+            assert_eq!(replaced[name].configuration, existing[name].configuration);
+        }
+        let updates = BTreeMap::from([(second.clone(), declaration_update(None))]);
+        let (_, selected) = tool_state_for_update(&existing, None, Some(&updates)).unwrap();
+        assert_eq!(
+            selected,
+            BTreeMap::from([(
+                second,
+                existing[&ToolName::try_from("second").unwrap()].clone()
+            )])
+        );
+        assert!(
+            tool_state_for_update(&existing, None, Some(&BTreeMap::new()))
+                .unwrap()
+                .1
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn tool_update_reselects_source_and_changes_reachability_without_copying_configuration() {
+        let alias = ToolName::try_from("alias").unwrap();
+        let mut existing = deployment_metadata(tool("grep", "1"));
+        existing
+            .configuration
+            .provision
+            .env
+            .insert("KEEP".into(), "value".into());
+        existing
+            .components
+            .insert(super::ComponentName("old-component".into()));
+        let definitions = tool_definitions_by_name(vec![tool("find", "2")]).unwrap();
+        let mut update = declaration_update(Some("find"));
+        update.components = Some(Default::default());
+        update.agents = Some([AgentTypeName("NewAgent".into())].into());
+        let definition = super::selected_tool_definition_for_update(
+            &alias,
+            &definitions,
+            Some(&existing),
+            &update,
+        )
+        .unwrap();
+        let actual = super::updated_tool_deployment_metadata(
+            &alias,
+            definition,
+            Some(existing.clone()),
+            update,
+            existing.configuration.provision.clone(),
+        )
+        .unwrap();
+        assert_eq!(actual.definition, tool("find", "2"));
+        assert_eq!(actual.configuration, existing.configuration);
+        assert!(actual.components.is_empty());
+        assert_eq!(actual.agents, [AgentTypeName("NewAgent".into())].into());
+
+        assert!(
+            super::selected_tool_definition_for_update(
+                &alias,
+                &definitions,
+                None,
+                &declaration_update(None)
+            )
+            .is_err()
+        );
+        assert!(
+            super::selected_tool_definition_for_update(
+                &alias,
+                &definitions,
+                Some(&existing),
+                &declaration_update(Some("missing"))
+            )
+            .is_err()
+        );
+        let mut update = declaration_update(Some("find"));
+        update.binding = Some(actual.configuration.binding.clone());
+        update.initial_permissions = Some(actual.configuration.initial_permissions.clone());
+        let added = super::updated_tool_deployment_metadata(
+            &alias,
+            actual.definition.clone(),
+            None,
+            update,
+            ToolProvisionConfig::default(),
+        )
+        .unwrap();
+        assert_eq!(added.definition, tool("find", "2"));
+        assert_eq!(added.configuration.binding, actual.configuration.binding);
+    }
+
     #[test]
     fn tool_update_distinguishes_omitted_and_explicit_empty_replacement() {
         let name = ToolName::try_from("grep").unwrap();
         let existing = BTreeMap::from([(name.clone(), deployment_metadata(tool("grep", "1")))]);
 
         let (preserved_definitions, preserved_metadata) =
-            tool_state_for_update(&existing, None).unwrap();
+            tool_state_for_update(&existing, None, None).unwrap();
         assert_eq!(preserved_definitions.len(), 1);
         assert_eq!(preserved_metadata, existing);
 
         let (cleared_definitions, cleared_metadata) =
-            tool_state_for_update(&existing, Some(Vec::new())).unwrap();
+            tool_state_for_update(&existing, Some(Vec::new()), None).unwrap();
         assert!(cleared_definitions.is_empty());
         assert!(cleared_metadata.is_empty());
 
         let (replaced_definitions, replaced_metadata) =
-            tool_state_for_update(&existing, Some(vec![tool("grep", "2")])).unwrap();
+            tool_state_for_update(&existing, Some(vec![tool("grep", "2")]), None).unwrap();
         assert_eq!(replaced_definitions[&name].version, "2");
         assert_eq!(replaced_metadata[&name].definition.version, "2");
         assert_eq!(
-            replaced_metadata[&name].provision,
+            replaced_metadata[&name].configuration.provision,
             ToolProvisionConfig::default()
         );
     }
@@ -3114,7 +3525,7 @@ mod tests {
 
     #[test]
     fn tool_metadata_requires_exact_supported_guest_export() {
-        let name = ToolName::try_from("grep").unwrap();
+        let name = ToolName::try_from("alias").unwrap();
         let tools = BTreeMap::from([(name, deployment_metadata(tool("grep", "1")))]);
 
         for export in [None, Some("golem:tool/guest@0.2.0".to_string())] {

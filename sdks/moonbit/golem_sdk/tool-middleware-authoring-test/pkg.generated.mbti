@@ -5,8 +5,11 @@ import {
   "golemcloud/golem_sdk/async-core",
   "golemcloud/golem_sdk/caller",
   "golemcloud/golem_sdk/interface/golem/core/types",
+  "golemcloud/golem_sdk/interface/wasi/clocks/system-clock",
+  "golemcloud/golem_sdk/rpc",
   "golemcloud/golem_sdk/schema",
   "golemcloud/golem_sdk/schema_model",
+  "golemcloud/golem_sdk/tool",
   "golemcloud/golem_sdk/tool-core",
   "golemcloud/golem_sdk/tool-middleware",
 }
@@ -49,14 +52,59 @@ pub async fn Policy::value(PresentedUnderlying, String) -> Result[Int32, @tool-m
 pub async fn Policy::value_stdout(PresentedUnderlying, String) -> Result[(Int32, @async-core.Stream[Byte]), @tool-middleware.ToolInvokeError[@tool-core.NoToolError]]
 
 type Presented
-pub fn Presented::abandon_stdout(@async-core.Sink[Byte]) -> Unit
+pub fn Presented::abandon_stdout(@tool.ProviderOutput) -> Unit
 pub fn Presented::admin(Bool) -> Unit
-pub fn Presented::io(@async-core.Stream[Byte], @async-core.Sink[Byte], @caller.InvocationContext) -> Result[String, RunError]
+pub fn Presented::io(@async-core.Stream[Byte], @tool.ProviderOutput, @caller.InvocationContext) -> Result[String, RunError]
 pub fn Presented::retry(String) -> Int32
-pub fn Presented::stdout(@async-core.Sink[Byte]) -> Unit
+pub fn Presented::stdout(@tool.ProviderOutput) -> Unit
 pub fn Presented::unit() -> Unit
 pub fn Presented::value(String) -> Int32
-pub fn Presented::value_stdout(String, @async-core.Sink[Byte]) -> Int32
+pub fn Presented::value_stdout(String, @tool.ProviderOutput) -> Int32
+
+pub(all) struct PresentedAdminClient {
+  client : @tool.ToolClient
+  prefix : Array[&@schema.IntoWire]
+}
+pub fn PresentedAdminClient::drop(Self) -> Unit
+pub fn PresentedAdminClient::get_run_invocation(Self, @rpc.InvocationId) -> @rpc.Invocation[Result[String, @tool.ToolError[@tool-core.NoToolError]]]
+pub async fn PresentedAdminClient::run(Self, String) -> Result[String, @tool.ToolError[@tool-core.NoToolError]]
+pub async fn PresentedAdminClient::schedule_run(Self, @system-clock.Instant, String) -> Result[@rpc.Invocation[Result[String, @tool.ToolError[@tool-core.NoToolError]]], @tool.ToolError[@tool-core.NoToolError]]
+pub async fn PresentedAdminClient::trigger_run(Self, String) -> Result[@rpc.Invocation[Result[String, @tool.ToolError[@tool-core.NoToolError]]], @tool.ToolError[@tool-core.NoToolError]]
+
+pub(all) struct PresentedClient {
+  client : @tool.ToolClient
+}
+pub async fn PresentedClient::abandon_stdout(Self) -> Result[@tool.TypedToolInvocation[Unit, @tool-core.NoToolError], @tool.ToolError[@tool-core.NoToolError]]
+pub fn PresentedClient::admin(Self, Bool) -> PresentedAdminClient
+pub fn PresentedClient::drop(Self) -> Unit
+pub fn PresentedClient::get_abandon_stdout_invocation(Self, @rpc.InvocationId) -> @rpc.Invocation[Result[Unit, @tool.ToolError[@tool-core.NoToolError]]]
+pub fn PresentedClient::get_io_invocation(Self, @rpc.InvocationId) -> @rpc.Invocation[Result[String, @tool.ToolError[RunError]]]
+pub fn PresentedClient::get_retry_invocation(Self, @rpc.InvocationId) -> @rpc.Invocation[Result[Int32, @tool.ToolError[@tool-core.NoToolError]]]
+pub fn PresentedClient::get_stdout_invocation(Self, @rpc.InvocationId) -> @rpc.Invocation[Result[Unit, @tool.ToolError[@tool-core.NoToolError]]]
+pub fn PresentedClient::get_unit_invocation(Self, @rpc.InvocationId) -> @rpc.Invocation[Result[Unit, @tool.ToolError[@tool-core.NoToolError]]]
+pub fn PresentedClient::get_value_invocation(Self, @rpc.InvocationId) -> @rpc.Invocation[Result[Int32, @tool.ToolError[@tool-core.NoToolError]]]
+pub fn PresentedClient::get_value_stdout_invocation(Self, @rpc.InvocationId) -> @rpc.Invocation[Result[Int32, @tool.ToolError[@tool-core.NoToolError]]]
+pub async fn PresentedClient::io(Self, @async-core.Stream[Byte]) -> Result[@tool.TypedToolInvocation[String, RunError], @tool.ToolError[RunError]]
+pub fn PresentedClient::new() -> Self
+pub fn PresentedClient::new_for(String) -> Self
+pub async fn PresentedClient::retry(Self, String) -> Result[Int32, @tool.ToolError[@tool-core.NoToolError]]
+pub async fn PresentedClient::schedule_abandon_stdout(Self, @system-clock.Instant) -> Result[@rpc.Invocation[Result[Unit, @tool.ToolError[@tool-core.NoToolError]]], @tool.ToolError[@tool-core.NoToolError]]
+pub async fn PresentedClient::schedule_retry(Self, @system-clock.Instant, String) -> Result[@rpc.Invocation[Result[Int32, @tool.ToolError[@tool-core.NoToolError]]], @tool.ToolError[@tool-core.NoToolError]]
+pub async fn PresentedClient::schedule_stdout(Self, @system-clock.Instant) -> Result[@rpc.Invocation[Result[Unit, @tool.ToolError[@tool-core.NoToolError]]], @tool.ToolError[@tool-core.NoToolError]]
+pub async fn PresentedClient::schedule_unit(Self, @system-clock.Instant) -> Result[@rpc.Invocation[Result[Unit, @tool.ToolError[@tool-core.NoToolError]]], @tool.ToolError[@tool-core.NoToolError]]
+pub async fn PresentedClient::schedule_value(Self, @system-clock.Instant, String) -> Result[@rpc.Invocation[Result[Int32, @tool.ToolError[@tool-core.NoToolError]]], @tool.ToolError[@tool-core.NoToolError]]
+pub async fn PresentedClient::schedule_value_stdout(Self, @system-clock.Instant, String) -> Result[@rpc.Invocation[Result[Int32, @tool.ToolError[@tool-core.NoToolError]]], @tool.ToolError[@tool-core.NoToolError]]
+pub async fn PresentedClient::stdout(Self) -> Result[@tool.TypedToolInvocation[Unit, @tool-core.NoToolError], @tool.ToolError[@tool-core.NoToolError]]
+pub async fn PresentedClient::trigger_abandon_stdout(Self) -> Result[@rpc.Invocation[Result[Unit, @tool.ToolError[@tool-core.NoToolError]]], @tool.ToolError[@tool-core.NoToolError]]
+pub async fn PresentedClient::trigger_io(Self, @async-core.Stream[Byte]) -> Result[@rpc.Invocation[Result[String, @tool.ToolError[RunError]]], @tool.ToolError[RunError]]
+pub async fn PresentedClient::trigger_retry(Self, String) -> Result[@rpc.Invocation[Result[Int32, @tool.ToolError[@tool-core.NoToolError]]], @tool.ToolError[@tool-core.NoToolError]]
+pub async fn PresentedClient::trigger_stdout(Self) -> Result[@rpc.Invocation[Result[Unit, @tool.ToolError[@tool-core.NoToolError]]], @tool.ToolError[@tool-core.NoToolError]]
+pub async fn PresentedClient::trigger_unit(Self) -> Result[@rpc.Invocation[Result[Unit, @tool.ToolError[@tool-core.NoToolError]]], @tool.ToolError[@tool-core.NoToolError]]
+pub async fn PresentedClient::trigger_value(Self, String) -> Result[@rpc.Invocation[Result[Int32, @tool.ToolError[@tool-core.NoToolError]]], @tool.ToolError[@tool-core.NoToolError]]
+pub async fn PresentedClient::trigger_value_stdout(Self, String) -> Result[@rpc.Invocation[Result[Int32, @tool.ToolError[@tool-core.NoToolError]]], @tool.ToolError[@tool-core.NoToolError]]
+pub async fn PresentedClient::unit(Self) -> Result[Unit, @tool.ToolError[@tool-core.NoToolError]]
+pub async fn PresentedClient::value(Self, String) -> Result[Int32, @tool.ToolError[@tool-core.NoToolError]]
+pub async fn PresentedClient::value_stdout(Self, String) -> Result[@tool.TypedToolInvocation[Int32, @tool-core.NoToolError], @tool.ToolError[@tool-core.NoToolError]]
 
 pub struct PresentedUnderlying {
   // private fields
@@ -86,6 +134,17 @@ pub impl @tool-core.ToolErrorSchema for RunError
 
 type Storage
 pub fn Storage::fetch(String) -> String
+
+pub(all) struct StorageClient {
+  client : @tool.ToolClient
+}
+pub fn StorageClient::drop(Self) -> Unit
+pub async fn StorageClient::fetch(Self, String) -> Result[String, @tool.ToolError[@tool-core.NoToolError]]
+pub fn StorageClient::get_fetch_invocation(Self, @rpc.InvocationId) -> @rpc.Invocation[Result[String, @tool.ToolError[@tool-core.NoToolError]]]
+pub fn StorageClient::new() -> Self
+pub fn StorageClient::new_for(String) -> Self
+pub async fn StorageClient::schedule_fetch(Self, @system-clock.Instant, String) -> Result[@rpc.Invocation[Result[String, @tool.ToolError[@tool-core.NoToolError]]], @tool.ToolError[@tool-core.NoToolError]]
+pub async fn StorageClient::trigger_fetch(Self, String) -> Result[@rpc.Invocation[Result[String, @tool.ToolError[@tool-core.NoToolError]]], @tool.ToolError[@tool-core.NoToolError]]
 
 pub struct StorageUnderlying {
   // private fields

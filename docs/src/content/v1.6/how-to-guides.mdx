@@ -2,7 +2,22 @@ import { Cards } from "nextra/components"
 
 # How-To Guides
 
-Practical, step-by-step guides for building with Golem. Each guide covers a specific task with code examples and best practices.
+## Choose a task
+
+| I want to | Start here |
+| --- | --- |
+| Build a browser app | [Spending tracker](/v1.6/spending-tracker) · [HTTP routers](/v1.6/invoke/making-custom-apis/http-routers) · [Sign-in](/v1.6/invoke/making-custom-apis/authentication) |
+| Keep state | [Actors](/v1.6/concepts/agents) · [Files](/v1.6/develop/agent-filesystem) · [SQLite](/v1.6/develop/embedded-databases) |
+| Run a function | [Request handlers and tools](/v1.6/concepts/tools) · [Write a command-line function](/v1.6/develop/tool-authoring) |
+| Control access | [Permissions](/v1.6/concepts/permissions) · [Tool security](/v1.6/develop/tool-security) |
+| Wait for approval | [Promises](/v1.6/develop/promises) · [Webhooks](/v1.6/develop/webhooks) |
+| Build an AI assistant | [Harnesses](/v1.6/concepts/harnesses) · [Providers](/v1.6/develop/ai) |
+| Release a change | [Deploy and update](/v1.6/usage) · [Roll back a deployment](/v1.6/how-to-guides/common/golem-rollback) |
+| Fix a failed request | [Find and verify a fix](/v1.6/debug#fix-a-failed-request) · [Execution history](/v1.6/how-to-guides/common/golem-debug-agent-history) · [Live logs](/v1.6/how-to-guides/common/golem-view-agent-logs) |
+
+## Browse by SDK
+
+These recipes use the actor and function names available in Golem 1.6.5. If your generated project uses `agent` or `tool`, [check the SDK version and equivalent names](/v1.6/terminology) before editing. Keep declared names such as `CounterAgent` unchanged.
 
 <Cards num={2}>
   <Cards.Card title="General (33)" href="how-to-guides/common" />

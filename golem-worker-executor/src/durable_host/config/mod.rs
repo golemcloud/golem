@@ -58,7 +58,7 @@ impl<Ctx: WorkerCtx> Host for DurableWorkerCtx<Ctx> {
         .await?;
         let mut call = match begun.resolve(self).await? {
             ResolvedCall::Live(begun) => {
-                let denied = match config_segments_target(agent_owner(self), &path) {
+                let denied = match config_segments_target(agent_owner(self)?, &path) {
                     Ok(target) => self.authorize_live_permission(&target).await?.is_err(),
                     Err(_) => true,
                 };
@@ -102,9 +102,10 @@ impl<Ctx: WorkerCtx> Host for DurableWorkerCtx<Ctx> {
         let (mut call, admitted_entries) = match begun.resolve(self).await? {
             ResolvedCall::Live(begun) => {
                 let paths: Vec<_> = self.state.agent_config.keys().cloned().collect();
+                let owner = agent_owner(self)?;
                 let targets = paths
                     .iter()
-                    .map(|path| config_segments_target(agent_owner(self), path))
+                    .map(|path| config_segments_target(owner.clone(), path))
                     .collect::<Result<Vec<_>, _>>();
                 let admitted = match targets {
                     Ok(targets) => self.filter_live_permissions(&targets).await?,

@@ -28,6 +28,7 @@ pub(all) struct AgentsCommandOptions {
 pub(all) struct ReexportsCommandOptions {
   sdk_path : String
   target_dir : String
+  oplog_processor : Bool
 }
 
 ///|
@@ -43,6 +44,7 @@ fn set_cli_option(
 }
 
 ///|
+#alias(parse_actors_command_args)
 pub fn parse_agents_command_args(
   args : Array[String],
 ) -> AgentsCommandOptions raise ComponentRoleError {
@@ -78,21 +80,22 @@ pub fn parse_reexports_command_args(
 ) -> ReexportsCommandOptions raise ComponentRoleError {
   if args.length() < 2 {
     component_role_fail(
-      "Usage: golem_sdk_tools reexports <sdk-path> <target-dir>",
+      "Usage: golem_sdk_tools reexports <sdk-path> <target-dir> [--oplog-processor]",
     )
   }
-  if args.length() > 2 {
-    component_role_fail("Unknown reexports option '" + args[2] + "'")
+  let mut oplog_processor = false
+  for i in 2..<args.length() {
+    guard args[i] == "--oplog-processor" && !oplog_processor else {
+      component_role_fail("Unexpected reexports option '" + args[i] + "'")
+    }
+    oplog_processor = true
   }
-  { sdk_path: args[0], target_dir: args[1], }
+  { sdk_path: args[0], target_dir: args[1], oplog_processor, }
 }
 
 ///|
 fn is_middleware_attribute(attr : @attribute.Attribute) -> Bool {
-  attr.raw == "#derive.tool_middleware" ||
-  attr.raw.has_prefix("#derive.tool_middleware(") ||
-  attr.raw == "#derive.universal_tool_middleware" ||
-  attr.raw.has_prefix("#derive.universal_tool_middleware(")
+  middleware_annotation_kind(attr) is Some(_)
 }
 
 ///|

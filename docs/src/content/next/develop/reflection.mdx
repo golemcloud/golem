@@ -1,26 +1,26 @@
-# Agent reflection
+# Actor reflection
 
 import { Tabs } from "@/components/tabs"
 
-Use reflection when your application selects an agent type or method at runtime. You can discover deployed types, inspect and validate their schemas, address agents by key or agent ID, and invoke methods without importing the target's definition.
+Use reflection when your application selects an actor type or method at runtime. You can discover deployed types, inspect and validate their schemas, address actors by key or actor ID, and invoke methods without importing the target's definition.
 
-For ordinary application code, prefer [Agent-to-Agent communication](/next/develop/rpc), including generated guest bridges between components. Reflection is useful for gateways and adapters whose target is not known at build time.
+For ordinary application code, prefer [Actor-to-Actor communication](/next/develop/rpc), including generated guest bridges between components. Reflection is useful for gateways and adapters whose target is not known at build time.
 
 | Client approach | Use it when | What validates the call |
 | --- | --- | --- |
 | **Normal RPC** | The target is known at build time through a definition or generated guest client | Generated static codecs validate typed inputs and decode outputs |
 | **Caller-defined static client** | The caller knows a stable interface but does not share the producer's source definition | Caller-owned schemas and codecs validate the fields they describe |
-| **Discovered client** | The caller selects an agent, method, tool, or command from the current environment | An immutable discovery snapshot automatically validates inputs and declared outputs |
+| **Discovered client** | The caller selects an actor, method, function, or command from the current environment | An immutable discovery snapshot automatically validates inputs and declared outputs |
 | **Fully dynamic client** | Infrastructure already transports packed schema-native values | The caller explicitly owns packing and validation; the host still validates authorization and the deployed target |
 
 Normal RPC is not reflection. It provides the strongest compile-time experience with the least setup, through a source definition or a generated guest client.
 
 Caller-defined static clients are useful for integrations that deliberately
-own a typed view of another component. A full agent definition can create and
-address agents and validate known configuration declarations. A method-only
-definition can connect to an existing durable agent by its agent ID, but cannot
+own a typed view of another component. A full actor definition can create and
+address actors and validate known configuration declarations. A method-only
+definition can connect to an existing durable actor by its actor ID, but cannot
 validate a constructor or configuration declarations it does not describe. Caller-defined
-tool definitions similarly provide typed access to a selected tool surface.
+function definitions similarly provide typed access to a selected function surface.
 
 Discovered clients are the default choice when the deployed environment is the
 source of truth. Discovery reads visible metadata and returns a client backed
@@ -28,16 +28,18 @@ by that snapshot. The snapshot does not change under the caller: rediscover
 explicitly when a newer deployment should be used.
 
 Fully dynamic clients are the lowest-level option. They invoke an existing
-durable agent or an explicit tool command using schema-native values.
+durable actor or an explicit function command using schema-native values.
 Use them for gateways, adapters, and other infrastructure that intentionally
 keeps schema selection, packing, and result validation separate from
 transport.
 
-The examples below use a durable `CounterAgent` with constructor field `name: string` and method `add(by: signed 32-bit integer)`, returning a signed 32-bit integer. Later snippets reuse variables from the discovery example. Run calls inside an agent method; these are guest SDK APIs, not external REST clients.
+The examples below use a durable `CounterAgent` with constructor field `name: string` and method `add(by: signed 32-bit integer)`, returning a signed 32-bit integer. Later snippets reuse variables from the discovery example. Run calls inside an actor method; these are guest SDK APIs, not external REST clients.
 
-## Discover, inspect, and call an agent
+## Discover, inspect, and call an actor
 
 List the visible types or look up one by name. A discovered type exposes its name, description, lifecycle mode, whether it is serial (`serial`; see [serial and overlapping invocations](/next/develop/defining-components#serial-and-overlapping-invocations)), source language, implementing component, constructor schema, methods, and configuration declarations. Each method exposes its name, description, input schema, and optional output schema. Input schemas contain caller-supplied fields only; the invocation context and configuration are not inputs.
+
+Agent-type enumeration is asynchronous. Individual-type lookup and metadata inspection remain synchronous.
 
 Discovered calls validate inputs before RPC and validate declared outputs after the call. A unit-returning method has no output schema or returned value; invocation metadata is still available.
 
@@ -51,8 +53,8 @@ import {
 } from "@golemcloud/golem-ts-sdk"
 
 export async function inspectAndCallCounter() {
-  const available = getAllAgentTypes()
-  const counterType = getReflectedAgentType("CounterAgent")
+  const available = await getAllAgentTypes()
+  const counterType = await getReflectedAgentType("CounterAgent")
   if (!counterType || counterType.mode !== "durable") {
     throw new Error("CounterAgent unavailable or not durable")
   }
@@ -63,7 +65,7 @@ export async function inspectAndCallCounter() {
   if (!checked.success) throw new Error(JSON.stringify(checked.issues))
   console.log(available.map(type => type.name), add.input.toJsonSchema())
 
-  const client = counterType.client.upsert({ name: "main" })
+  const client = await counterType.client.upsert({ name: "main" })
   const result = await client.method("add").invoke(args)
   console.log(result.value, result.metadata.agentId)
   return result
@@ -107,15 +109,15 @@ Inside an async function returning `Result<_, GolemReflectError>`:
 use golem_rust::{get_agent_type, get_all_agent_types, GolemReflectError};
 use golem_rust::serde_json::json;
 
-let available = get_all_agent_types()?;
-let counter_type = get_agent_type("CounterAgent")?;
+let available = get_all_agent_types().await?;
+let counter_type = get_agent_type("CounterAgent").await?;
 let add = counter_type.method("add")?;
 let args = json!({ "by": 5 });
 let input_schema = add.input().to_json_schema(true)?;
 let output_schema = add.output().map(|schema| schema.to_json_schema(true)).transpose()?;
 let constructor_schema = counter_type.constructor_input().to_json_schema(true)?;
 
-let client = counter_type.client().upsert_json(&json!({ "name": "main" }))?;
+let client = counter_type.client().upsert_json(&json!({ "name": "main" })).await?;
 let result = client.method("add")?.invoke_json(&args).await?;
 println!("{:?}: {:?}", result.metadata, result.value);
 ```
@@ -126,7 +128,7 @@ Malformed JSON examples in schema metadata make `to_json_schema` return `GolemRe
   </Tabs.Tab>
   <Tabs.Tab>
 
-Inside agent code with an implicit `scala.concurrent.ExecutionContext`:
+Inside actor code with an implicit `scala.concurrent.ExecutionContext`:
 
 ```scala
 import golem.reflection.*
@@ -135,26 +137,26 @@ import zio.blocks.schema.json.Json
 val constructor = Json.Object("name" -> Json.String("main"))
 val args = Json.Object("by" -> Json.Number(BigDecimal(5)))
 val available = Reflection.getAllAgentTypes()
-val prepared = for {
-  counterType <- Reflection.getAgentType("CounterAgent").flatMap(
+val prepared = Reflection.getAgentType("CounterAgent").map(_.flatMap(
     _.toRight(GolemReflectError.Discovery("CounterAgent unavailable"))
-  )
-  add <- counterType.method("add").toRight(
-    GolemReflectError.Discovery("add unavailable")
-  )
-} yield (counterType, add)
+  ).flatMap { counterType =>
+    counterType.method("add")
+      .toRight(GolemReflectError.Discovery("add unavailable"))
+      .map(add => (counterType, add))
+  })
 
-val call = for {
-  pair <- prepared
-  client <- pair._1.client.upsert(constructor)
-  method <- client.method("add")
-} yield {
-  println(pair._2.input.toJsonSchema())
-  method.invokeJson(args)
+val call = prepared.flatMap {
+  case Left(error) => scala.concurrent.Future.successful(Left(error))
+  case Right((counterType, add)) =>
+    println(add.input.toJsonSchema())
+    counterType.client.upsert(constructor).flatMap(_.flatMap(_.method("add")) match {
+      case Left(error) => scala.concurrent.Future.successful(Left(error))
+      case Right(method) => method.invokeJson(args)
+    })
 }
 ```
 
-Discovery returns `Either[GolemReflectError, Option[AgentType]]`. Metadata method lookup returns `Option`. `call` is an `Either` containing a `Future[Either[...]]`: await the future in your agent method and handle both error boundaries. Inspect `constructorInput`, `methods`, `config`, `mode`, and `implementedBy`.
+Discovery returns `Future[Either[GolemReflectError, Option[AgentType]]]`. Metadata method lookup returns `Option`. `call` is a `Future[Either[...]]`: await it in your actor method and handle its error boundary. Inspect `constructorInput`, `methods`, `config`, `mode`, and `implementedBy`.
   </Tabs.Tab>
   <Tabs.Tab>
 
@@ -168,7 +170,7 @@ import {
 }
 ```
 
-Inside an async agent method, with no `await` keyword:
+Inside an async actor method, with no `await` keyword:
 
 ```moonbit
 let available = @reflection.get_all_agent_types()
@@ -199,7 +201,7 @@ import (
     "github.com/golemcloud/golem/sdks/go/golem/reflection"
 )
 
-// Inside an agent handler:
+// Inside an actor handler:
 available := reflection.DiscoverAgentTypes()
 counterType, found := reflection.DiscoverAgentType("CounterAgent")
 if !found {
@@ -227,7 +229,7 @@ Discovery and method lookup return a `found` boolean. Other operations return er
 
 ## Caller-defined static clients
 
-A full client describes the type name, constructor, lifecycle, and methods using caller-owned codecs. A method-only client describes just methods and connects to an existing durable agent by an agent ID supplied by the caller. Neither performs discovery. Method-only clients cannot validate constructor or configuration declarations they do not describe.
+A full client describes the type name, constructor, lifecycle, and methods using caller-owned codecs. A method-only client describes just methods and connects to an existing durable actor by an actor ID supplied by the caller. Neither performs discovery. Method-only clients cannot validate constructor or configuration declarations they do not describe.
 
 <Tabs items={["TypeScript", "Effect TypeScript", "Rust", "Scala", "MoonBit", "Go"]} storageKey="nextra-tabs-language-sdk">
   <Tabs.Tab>
@@ -246,9 +248,9 @@ export const Counter = defineAgentClient({
 export const CounterMethods = defineAgentClient({ methods: Counter.methods })
 
 export async function callCounter() {
-  const full = Counter.client.upsert({ name: "main" })
+  const full = await Counter.client.upsert({ name: "main" })
   const agentId = await full.agentId()
-  const methodOnly = CounterMethods.getById(agentId)
+  const methodOnly = await CounterMethods.getById(agentId)
   return [await full.add({ by: 5 }), await methodOnly.add({ by: 5 })]
 }
 ```
@@ -293,9 +295,9 @@ trait CounterMethods {
 }
 
 // Inside an async function returning Result:
-let full = CounterApiClient::upsert("main".to_string())?;
+let full = CounterApiClient::upsert("main".to_string()).await?;
 let total = full.add(5).await?;
-let methods = CounterMethodsClient::get_by_id(&existing_id)?;
+let methods = CounterMethodsClient::get_by_id(&existing_id).await?;
 let other = methods.add(5).await?;
 ```
 
@@ -319,11 +321,14 @@ val methods = AgentClientDefinition.methodOnly
 val methodAdd = methods.method(
   "add", InputRecordCodec.single[Int]("by"), OutputCodec.single[Int]
 )
-val fullCall = full.client.upsert("main").map(_.method(fullAdd).invoke(5))
+val fullCall = full.client.upsert("main").flatMap {
+  case Left(error) => scala.concurrent.Future.successful(Left(error))
+  case Right(client) => client.method(fullAdd).invoke(5)
+}
 val methodClient = methods.getById(existingId)
 ```
 
-`existingId` is a `golem.AgentId`. `fullCall` is an `Either` containing a `Future`; a successful invocation contains the typed `value`. `getById` returns an `Either` with the method-only client at once.
+`existingId` is a `golem.AgentId`. `fullCall` is a `Future[Either[...]]`; a successful invocation contains the typed `value`. Method-only `getById` returns a `Future[Either[...]]` with the client.
   </Tabs.Tab>
   <Tabs.Tab>
 
@@ -341,7 +346,7 @@ struct AddInput {
 }
 ```
 
-Inside an async agent method:
+Inside an async actor method:
 
 ```moonbit
 let full = @reflection.FullAgentClient::upsert(
@@ -374,7 +379,7 @@ var (
     MethodAdd = Methods.Method[AddInput, int32]("add")
 )
 
-// Inside an agent handler:
+// Inside an actor handler:
 full := golem.Must(Counter.Upsert(CounterID{Name: "main"}))
 total := golem.Must(Add.Call(full, AddInput{By: 5}))
 id := golem.Must(full.AgentID())
@@ -386,11 +391,11 @@ Use the SDK's patched Go toolchain, which supports generic methods.
   </Tabs.Tab>
 </Tabs>
 
-## Get, parse, and bind agent IDs
+## Get, parse, and bind actor IDs
 
-An agent ID is a UUID that Golem issues when it creates the agent. It carries a tag of the agent type, but not the constructor values, so the SDK cannot compute it offline: ask a client for the ID of its agent, or parse a saved ID. On a client of `upsert`, asking for the ID creates the keyed agent when it is missing. Looking up the agent type of an ID reads its type tag and does not check that the agent exists. Binding by ID (`getById`) never creates an agent: an unknown ID, or the ID of an agent of another type, fails with a not-found error.
+An actor ID is a UUID that Golem issues when it creates the actor. It carries a tag of the actor type, but not the constructor values, so the SDK cannot compute it offline: ask a client for the ID of its actor, or parse a saved ID. Awaiting `upsert` creates and initializes the keyed actor when it is missing. Looking up the actor type of an ID reads its type tag and does not check that the actor exists. Binding by ID (`getById`) never creates an actor: an unknown ID, or the ID of an actor of another type, fails with a not-found error.
 
-A full or discovered client checks the type name and constructor of the agents it creates; a method-only or fully dynamic client has no such local schema authority.
+A full or discovered client checks the type name and constructor of the actors it creates; a method-only or fully dynamic client has no such local schema authority.
 
 <Tabs items={["TypeScript", "Effect TypeScript", "Rust", "Scala", "MoonBit", "Go"]} storageKey="nextra-tabs-language-sdk">
   <Tabs.Tab>
@@ -398,14 +403,15 @@ A full or discovered client checks the type name and constructor of the agents i
 ```typescript
 import { AgentId, getAgentTypeByAgentId } from "@golemcloud/golem-ts-sdk"
 
-const id = await counterType.client.upsert({ name: "main" }).agentId()
+const client = await counterType.client.upsert({ name: "main" })
+const id = await client.agentId()
 const saved: string = id
 const parsed = AgentId.parse(saved)
-const currentType = getAgentTypeByAgentId(parsed)
+const currentType = await getAgentTypeByAgentId(parsed)
 if (!currentType || currentType.mode !== "durable") {
   throw new Error("Agent type unavailable or not durable")
 }
-const rebound = currentType.client.getById(parsed)
+const rebound = await currentType.client.getById(parsed)
 ```
 
 `AgentId.parse` checks only the UUID text form.
@@ -433,30 +439,31 @@ const rebound = yield* currentType.client.getById(parsed)
 ```rust
 use golem_rust::get_agent_type_for;
 
-let client = counter_type.client().upsert_json(&json!({ "name": "main" }))?;
+let client = counter_type.client().upsert_json(&json!({ "name": "main" })).await?;
 let id = client.agent_id().await?;
-let current_type = get_agent_type_for(&id)?;
-let rebound = current_type.client().get_by_id(&id)?;
+let current_type = get_agent_type_for(&id).await?;
+let rebound = current_type.client().get_by_id(&id).await?;
 ```
 
-`golem_rust::AgentId::new(uuid)` wraps a saved `golem_rust::Uuid`. `counter_type.lookup_agent_id_json(&constructor)` returns the ID of an existing keyed agent, or `None`, and never creates it.
+`golem_rust::AgentId::new(uuid)` wraps a saved `golem_rust::Uuid`. `counter_type.lookup_agent_id_json(&constructor).await` returns the ID of an existing keyed actor, or `None`, and never creates it.
   </Tabs.Tab>
   <Tabs.Tab>
 
 With an implicit `ExecutionContext`:
 
 ```scala
-val rebound = prepared.flatMap { case (counterType, _) =>
-  counterType.client.upsert(constructor)
-}.map { client =>
-  client.agentId().map {
-    case Left(error) => Left(error)
-    case Right(id) =>
-      Reflection.getAgentTypeFor(id) match {
+val rebound = prepared.flatMap {
+  case Left(error) => scala.concurrent.Future.successful(Left(error))
+  case Right((counterType, _)) => counterType.client.upsert(constructor).flatMap {
+    case Left(error) => scala.concurrent.Future.successful(Left(error))
+    case Right(client) => client.agentId().flatMap {
+      case Left(error) => scala.concurrent.Future.successful(Left(error))
+      case Right(id) => Reflection.getAgentTypeFor(id).flatMap {
         case Right(Some(currentType)) => currentType.getById(id)
-        case Right(None) => Left(GolemReflectError.Discovery("Agent type unavailable"))
-        case Left(error) => Left(error)
+        case Right(None) => scala.concurrent.Future.successful(Left(GolemReflectError.Discovery("Agent type unavailable")))
+        case Left(error) => scala.concurrent.Future.successful(Left(error))
       }
+    }
   }
 }
 ```
@@ -492,15 +499,15 @@ if !found {
 rebound := golem.Must(currentType.GetByID(parsed))
 ```
 
-`counterType.LookupID(constructor)` returns the ID of an existing keyed agent, or `None`, and never creates it.
+`counterType.LookupID(constructor)` returns the ID of an existing keyed actor, or `None`, and never creates it.
   </Tabs.Tab>
 </Tabs>
 
-## Agents without a key and ephemeral agents
+## Actors without a key and ephemeral actors
 
-`create` makes a new durable agent without a key and with a new agent ID. Save its ID and address it later with `getById`. With the `keyed` option, `create` makes the keyed agent of the constructor values instead, and fails with a conflict error when that agent exists.
+`create` makes a new durable actor without a key and with a new actor ID. Save its ID and address it later with `getById`. With the `keyed` option, `create` makes the keyed actor of the constructor values instead, and fails with a conflict error when that actor exists.
 
-An ephemeral agent type offers only `upsert` (in MoonBit reflection, `ephemeral_json` and `ephemeral_value`): the client is a logical handle, and each invocation runs on a new one-shot instance. Invocation metadata records the final agent ID and the invocation ID. Do not address a completed ephemeral agent ID for another call.
+An ephemeral actor type offers only `upsert` (in MoonBit reflection, `ephemeral_json` and `ephemeral_value`): the client is a logical handle, and each invocation runs on a new one-shot instance. Invocation metadata records the final actor ID and the invocation ID. Do not address a completed ephemeral actor ID for another call.
 
 <Tabs items={["TypeScript", "Effect TypeScript", "Rust", "Scala", "MoonBit", "Go"]} storageKey="nextra-tabs-language-sdk">
   <Tabs.Tab>
@@ -508,18 +515,18 @@ An ephemeral agent type offers only `upsert` (in MoonBit reflection, `ephemeral_
 ```typescript
 const fresh = await counterType.client.create({ name: "main" })
 const id = await fresh.agentId()
-const known = counterType.client.getById(id)
+const known = await counterType.client.getById(id)
 const result = await known.method("add").invoke({ by: 5 })
 ```
 
 For an ephemeral discovered type, use `upsert`. For example:
 
 ```typescript
-const requestType = getReflectedAgentType("RequestAgent")
+const requestType = await getReflectedAgentType("RequestAgent")
 if (!requestType || requestType.mode !== "ephemeral") {
   throw new Error("RequestAgent unavailable or not ephemeral")
 }
-const request = requestType.client.upsert({ route: "summarize" })
+const request = await requestType.client.upsert({ route: "summarize" })
 const result = await request.method("run").invoke({ text: "hello" })
 console.log(result.metadata.agentId, result.metadata.invocationId)
 ```
@@ -557,7 +564,7 @@ let fresh = counter_type
     .create_json(&json!({ "name": "main" }), Default::default())
     .await?;
 let id = fresh.agent_id().await?;
-let known = counter_type.client().get_by_id(&id)?;
+let known = counter_type.client().get_by_id(&id).await?;
 let result = known.method("add")?.invoke_json(&args).await?;
 ```
 
@@ -568,14 +575,14 @@ For an ephemeral type, use `upsert_json`; `create_json` and `get_by_id` fail.
 With an implicit `ExecutionContext`:
 
 ```scala
-val known = prepared match {
+val known = prepared.flatMap {
   case Left(error) => Future.successful(Left(error))
   case Right((counterType, _)) =>
     counterType.client.create(constructor).flatMap {
       case Left(error) => Future.successful(Left(error))
       case Right(fresh) =>
-        fresh.agentId().map {
-          case Left(error) => Left(error)
+        fresh.agentId().flatMap {
+          case Left(error) => Future.successful(Left(error))
           case Right(id)   => counterType.client.getById(id)
         }
     }
@@ -611,7 +618,7 @@ known := golem.Must(counterType.GetByID(id))
 
 ## Creation-time configuration
 
-You can override declared local configuration values, not secrets, with the `config` option of `create`. Unknown paths and invalid values fail before RPC. `upsert` takes no overrides, and calling an existing agent does not replace its persisted configuration.
+You can override declared local configuration values, not secrets, with the `config` option of `create`. Unknown paths and invalid values fail before RPC. `upsert` takes no overrides, and calling an existing actor does not replace its persisted configuration.
 
 These examples assume that `CounterAgent` declares a local signed 32-bit value at `limits.max`.
 
@@ -696,9 +703,11 @@ Use `WithConfigValue` for a native value. `Create` also takes `reflection.Keyed(
 
 ## Trigger, schedule, and cancel calls
 
-Awaited calls return results and invocation metadata. Metadata contains the target agent ID and the invocation ID. Triggered and scheduled calls return an invocation handle once the target has durably accepted the invocation, without waiting for its result. The handle's ID identifies the invocation; its status, await-result and cancel operations observe or withdraw it, as described in [Invocation handles](/next/develop/rpc#invocation-handles). Cancel returns `true` when it withdrew an invocation that had not started, `false` when it already finished or was already cancelled, and fails with `cannot-cancel-running` while it runs. Only the caller that started the invocation, or a manager, can use the handle; dropping it only detaches.
+Awaited calls return results and invocation metadata. Metadata contains the target actor ID and the invocation ID. Triggered and scheduled calls return an invocation handle once the target has durably accepted the invocation, without waiting for its result. The handle's ID identifies the invocation; its status, await-result and cancel operations observe or withdraw it, as described in [Invocation handles](/next/develop/rpc#invocation-handles). Cancel returns `true` when it withdrew an invocation that had not started, `false` when it already finished or was already cancelled, and fails with `cannot-cancel-running` while it runs. Only the caller that started the invocation, or a manager, can use the handle; dropping it only detaches.
 
 These examples use an application-supplied absolute time `at`. Abandoning a running call does not undo remote side effects or prove that the invocation never ran.
+
+Reflected calls follow the same call-tree rules as typed clients: a call that would wait for one of its own ancestor invocations fails with the `reentrant-call` RPC error, and a full target is retried no sooner than its `Retry-After`. See [Calls back into the call tree](/next/develop/rpc#calls-back-into-the-call-tree).
 
 <Tabs items={["TypeScript", "Effect TypeScript", "Rust", "Scala", "MoonBit", "Go"]} storageKey="nextra-tabs-language-sdk">
   <Tabs.Tab>
@@ -751,20 +760,26 @@ let again = method.invocation(scheduled.id()); // rebuilds the handle; no remote
   <Tabs.Tab>
 
 ```scala
-val method = for {
-  pair <- prepared
-  client <- pair._1.client.upsert(constructor)
-  add <- client.method("add")
-} yield add
+val method = prepared.flatMap {
+  case Left(error) => Future.successful(Left(error))
+  case Right((counterType, _)) => counterType.client.upsert(constructor)
+    .map(_.flatMap(_.method("add")))
+}
 
-val triggered = method.map(_.triggerJson(args))
-val withdrawn = method.map(_.scheduleJson(at, args).flatMap {
-  case Right(scheduled) => scheduled.cancel()
-  case Left(error)      => Future.failed(new RuntimeException(error.message))
-})
+val triggered = method.flatMap {
+  case Left(error) => Future.successful(Left(error))
+  case Right(add) => add.triggerJson(args)
+}
+val withdrawn = method.flatMap {
+  case Left(error) => Future.successful(Left(error))
+  case Right(add) => add.scheduleJson(at, args).flatMap {
+    case Right(scheduled) => scheduled.cancel()
+    case Left(error) => Future.successful(Left(error))
+  }
+}
 ```
 
-`at` is `golem.Datetime`. Awaited reflected agent calls return a `Future`, with no public pending-call cancellation handle. Trigger and schedule complete with a `golem.runtime.rpc.Invocation` handle once the target has durably accepted the invocation; `cancel()` withdraws an invocation that has not started.
+`at` is `golem.Datetime`. Awaited reflected actor calls return a `Future`, with no public pending-call cancellation handle. Trigger and schedule complete with a `golem.runtime.rpc.Invocation` handle once the target has durably accepted the invocation; `cancel()` withdraws an invocation that has not started.
   </Tabs.Tab>
   <Tabs.Tab>
 
@@ -824,11 +839,10 @@ let result = client.method("add")?
   <Tabs.Tab>
 
 ```scala
-val lentCall = for {
-  pair <- prepared
-  client <- pair._1.client.upsert(constructor)
-  method <- client.method("add")
-} yield method.invokeJson(args, Some(scopeCard))
+val lentCall = method.flatMap {
+  case Left(error) => Future.successful(Left(error))
+  case Right(add) => add.invokeJson(args, Some(scopeCard))
+}
 ```
   </Tabs.Tab>
   <Tabs.Tab>
@@ -851,7 +865,7 @@ result, invocation, err := client.Call(
 
 ## Fully dynamic calls and native values
 
-Fully dynamic clients connect to an existing agent by its agent ID without discovering a schema or validating inputs and outputs against one. Keep a discovered snapshot alongside the client when you want explicit validation. Packing input with that snapshot does not attach its output-validation policy to the dynamic client.
+Fully dynamic clients connect to an existing actor by its actor ID without discovering a schema or validating inputs and outputs against one. Keep a discovered snapshot alongside the client when you want explicit validation. Packing input with that snapshot does not attach its output-validation policy to the dynamic client.
 
 These examples pack `add`'s JSON input, invoke dynamically, and validate and decode the native result. For streaming methods, use native value APIs, transfer owned inputs only once, and consume or close returned streams before releasing the client or scope. JSON helpers cannot transport streams, futures, or opaque capabilities. Prefer a typed client when the streaming contract is known at build time.
 
@@ -861,9 +875,10 @@ These examples pack `add`'s JSON input, invoke dynamically, and validate and dec
 With `DynamicAgentClient` imported from the SDK:
 
 ```typescript
-const id = await counterType.client.upsert({ name: "main" }).agentId()
+const client = await counterType.client.upsert({ name: "main" })
+const id = await client.agentId()
 const input = add.input.packJson({ by: 5 })
-const dynamic = DynamicAgentClient.getById(id)
+const dynamic = await DynamicAgentClient.getById(id)
 const result = await dynamic.method("add").invokeValue(input)
 if (!add.output || result.value === undefined) {
   throw new Error("add must return a value")
@@ -897,9 +912,10 @@ Dynamic methods also expose `trigger` and `schedule`, both taking native values.
   <Tabs.Tab>
 
 ```rust
-let id = counter_type.client().upsert_json(&json!({ "name": "main" }))?.agent_id().await?;
+let client = counter_type.client().upsert_json(&json!({ "name": "main" })).await?;
+let id = client.agent_id().await?;
 let input = add.input().pack_json(&args)?;
-let dynamic = golem_rust::DynamicAgentClient::from_agent_id(&id)?;
+let dynamic = golem_rust::DynamicAgentClient::from_agent_id(&id).await?;
 let result = dynamic.method("add").invoke_value(input).await?;
 let output = add.output().ok_or_else(|| {
     GolemReflectError::MalformedRemoteOutput("add declares unit output".into())
@@ -915,26 +931,28 @@ Dynamic methods also expose `trigger_value` and `schedule_value`, which return a
   </Tabs.Tab>
   <Tabs.Tab>
 
-With an implicit `ExecutionContext` and an agent ID `id`, for example from a client's `agentId()`, the outer `Either` prepares a `Future`:
+With an implicit `ExecutionContext` and an actor ID `id`, for example from a client's `agentId()`, compose discovery, binding and invocation as futures:
 
 ```scala
-val dynamicCall = for {
-  pair <- prepared.left.map(_.message)
-  input <- pair._2.input.packJson(args).left.map(_.message)
-} yield DynamicAgentClient.getById(id) match {
+val dynamicCall = prepared.flatMap {
   case Left(error) => Future.successful(Left(error.message))
-  case Right(dynamic) =>
-    dynamic.method("add").invokeValue(input).map {
-      _.left.map(_.message).flatMap { result =>
-        for {
-          output <- pair._2.output.toRight("add declares unit output")
-          value <- result.value.toRight("add returned no value")
-          _ <- output.validateValue(value)
-            .left.map(_.map(_.message).mkString("; "))
-          total <- output.unpackJson(value).left.map(_.message)
-        } yield total
+  case Right(pair) => pair._2.input.packJson(args) match {
+    case Left(error) => Future.successful(Left(error.message))
+    case Right(input) => DynamicAgentClient.getById(id).flatMap {
+      case Left(error) => Future.successful(Left(error.message))
+      case Right(dynamic) => dynamic.method("add").invokeValue(input).map {
+        _.left.map(_.message).flatMap { result =>
+          for {
+            output <- pair._2.output.toRight("add declares unit output")
+            value <- result.value.toRight("add returned no value")
+            _ <- output.validateValue(value)
+              .left.map(_.map(_.message).mkString("; "))
+            total <- output.unpackJson(value).left.map(_.message)
+          } yield total
+        }
       }
     }
+  }
 }
 ```
 
@@ -991,11 +1009,11 @@ Dynamic clients also expose `Trigger` and `Schedule` with native inputs; both re
 
 Reflected non-awaited calls have additional restrictions for live streams. Do not use the JSON, trigger, or schedule snippets above as streaming examples; use awaited native calls and follow the SDK's resource rules.
 
-## Discover and call tools
+## Discover and call functions
 
-Reflection also exposes native tools. A tool contains a command tree, not agent methods. Inspect the selected command's arguments, input schema, result schema, and stream requirements. A namespace can contain subcommands without having a callable body.
+Reflection also exposes native functions. A function contains a command tree, not actor methods. Inspect the selected command's arguments, input schema, result schema, and stream requirements. A namespace can contain subcommands without having a callable body.
 
-These examples assume a visible tool named `reports` with a callable `summary` command that accepts `name` and requires no input or output streams. Tool errors remain structured and are distinct from remote agent errors.
+These examples assume a visible function named `reports` with a callable `summary` command that accepts `name` and requires no input or output streams. Function errors remain structured and are distinct from remote actor errors.
 
 <Tabs items={["TypeScript", "Effect TypeScript", "Rust", "Scala", "MoonBit", "Go"]} storageKey="nextra-tabs-language-sdk">
   <Tabs.Tab>
@@ -1003,14 +1021,14 @@ These examples assume a visible tool named `reports` with a callable `summary` c
 ```typescript
 import { getReflectedToolType } from "@golemcloud/golem-ts-sdk"
 
-const reports = getReflectedToolType("reports")
+const reports = await getReflectedToolType("reports")
 const summary = reports?.command(["summary"])
 if (!summary?.inputSchema) throw new Error("summary command unavailable")
 console.log(summary.inputSchema.toJsonSchema())
 const result = await summary.invokeJson({ name: "main" })
 ```
 
-Use `invokeValue` for native values. `startJson`/`startValue` expose separate `stdout`, `stderr`, result, collection, and cancellation handles; consume or cancel a started operation. For caller-owned codecs and fully dynamic tool clients, see [Calling tools](/next/how-to-guides/ts/golem-call-tool-ts).
+Use `invokeValue` for native values. `startJson`/`startValue` expose separate `stdout`, `stderr`, result, collection, and cancellation handles; consume or cancel a started operation. For caller-owned codecs and fully dynamic function clients, see [Calling functions](/next/how-to-guides/ts/golem-call-tool-ts).
   </Tabs.Tab>
   <Tabs.Tab>
 
@@ -1023,31 +1041,33 @@ const summary = reports.client.command(["summary"])
 const result = yield* summary.invokeJson({ name: "main" })
 ```
 
-`Reflection.getAllToolTypes()` lists visible tools. Use `invokeValue` for native inputs. `startJson`/`startValue` expose output, result, collection, and cancellation Effects. Keep stream consumption inside the scope; see [Effect tools and middleware](/next/how-to-guides/effect/golem-tools-middleware-effect).
+`Reflection.getAllToolTypes()` lists visible functions. Use `invokeValue` for native inputs. `startJson`/`startValue` expose output, result, collection, and cancellation Effects. Keep stream consumption inside the scope; see [Effect functions and middleware](/next/how-to-guides/effect/golem-tools-middleware-effect).
   </Tabs.Tab>
   <Tabs.Tab>
 
-Inside an async function whose error type can contain tool reflection errors:
+Inside an async function whose error type can contain function reflection errors:
 
 ```rust
-let reports = golem_rust::get_tool_type("reports")?;
+let reports = golem_rust::get_tool_type("reports").await?;
 let summary = reports.command(&["summary"])?;
 let input_schema = summary.input_schema().to_json_schema(true)?;
 let result = summary.invoke_json(&json!({ "name": "main" })).await?;
 ```
 
-`get_all_tool_types` lists visible tools. Use native value and started-invocation APIs for streams and explicit cancellation; see [Calling tools](/next/how-to-guides/rust/golem-call-tool-rust).
+`get_all_tool_types` lists visible functions. Use native value and started-invocation APIs for streams and explicit cancellation; see [Calling functions](/next/how-to-guides/rust/golem-call-tool-rust).
   </Tabs.Tab>
   <Tabs.Tab>
 
 ```scala
-val toolCall = for {
-  reports <- Reflection.getToolType("reports")
-  summary <- reports.command(List("summary"))
-} yield summary.invokeJson(Json.Object("name" -> Json.String("main")))
+val toolCall = Reflection.getToolType("reports").map { found =>
+  for {
+    reports <- found
+    summary <- reports.command(List("summary"))
+  } yield summary.invokeJson(Json.Object("name" -> Json.String("main")))
+}
 ```
 
-`Reflection.getAllToolTypes()` lists visible tools. Check that a selected node has a command body before invocation. Started calls expose output streams and cancellation; see [Calling tools](/next/how-to-guides/scala/golem-call-tool-scala).
+`Reflection.getAllToolTypes()` lists visible functions. Check that a selected node has a command body before invocation. Started calls expose output streams and cancellation; see [Calling functions](/next/how-to-guides/scala/golem-call-tool-scala).
   </Tabs.Tab>
   <Tabs.Tab>
 
@@ -1060,7 +1080,7 @@ let result = summary.invoke_json(
 )
 ```
 
-`get_all_tool_types()` lists visible tools; `is_callable()` distinguishes namespace nodes. A started tool invocation exposes output streams, `get`, `collect`, `cancel`, and `drop`; see [Calling tools](/next/how-to-guides/moonbit/golem-call-tool-moonbit).
+`get_all_tool_types()` lists visible functions; `is_callable()` distinguishes namespace nodes. A started function invocation exposes output streams, `get`, `collect`, `cancel`, and `drop`; see [Calling functions](/next/how-to-guides/moonbit/golem-call-tool-moonbit).
   </Tabs.Tab>
   <Tabs.Tab>
 
@@ -1076,7 +1096,7 @@ if !found || !summary.Callable() {
 result, err := reports.Bind().Call(summary.Path(), map[string]any{"name": "main"})
 ```
 
-`reflection.DiscoverTools()` lists visible tools. Use `Start` for output streams and cancellation, and native values for dynamic calls; see [Calling tools](/next/how-to-guides/go/golem-call-tool-go).
+`reflection.DiscoverTools()` lists visible functions. Use `Start` for output streams and cancellation, and native values for dynamic calls; see [Calling functions](/next/how-to-guides/go/golem-call-tool-go).
   </Tabs.Tab>
 </Tabs>
 
@@ -1084,7 +1104,7 @@ result, err := reports.Bind().Call(summary.Path(), map[string]any{"name": "main"
 
 Static and discovered clients validate what they know before opening RPC.
 Discovered schemas include numeric and text restrictions, nested structures,
-defaults, and tool command constraints. Reflected JSON helpers provide
+defaults, and function command constraints. Reflected JSON helpers provide
 canonical JSON conversion, and JSON Schema projections make the same shape
 available to JSON-based integrations. An omitted optional record field and an
 explicit `null` both decode as absent; re-encoding may include the field with
@@ -1104,13 +1124,13 @@ Schema projection is unsatisfiable.
 The host remains authoritative for visibility, authorization, effective
 configuration, durable identity resolution, and the deployed target schema.
 Awaited calls also verify whether an output is required and whether the
-returned value matches the declared schema. Remote agent failures, tool
+returned value matches the declared schema. Remote actor failures, function
 failures, and custom error payloads remain structured so callers can handle
 them without parsing messages.
 
-Configuration overrides apply when `create` creates an agent. Connecting to an
-existing durable agent with `upsert` or `getById` does not reconfigure that
-agent; it keeps its persisted initial configuration.
+Configuration overrides apply when `create` creates an actor. Connecting to an
+existing durable actor with `upsert` or `getById` does not reconfigure that
+actor; it keeps its persisted initial configuration.
 
 ## Further examples
 

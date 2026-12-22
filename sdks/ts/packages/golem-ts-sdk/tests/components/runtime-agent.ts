@@ -30,11 +30,11 @@ counter.implement({
   init: () => ({}),
   methods: {
     scalar: ({ value }) => value + 1,
-    remote: ({ value }) => counter.client.upsert({}).scalar({ value }),
+    remote: async ({ value }) => (await counter.client.upsert({})).scalar({ value }),
     principalRef: ({ who }) => who,
     unitResult: ({ result }) => result,
-    configured() {
-      return `${this.config.group?.title ?? 'absent'}:${this.config.key.get()}`;
+    async configured() {
+      return `${this.config.group?.title ?? 'absent'}:${await this.config.key.get()}`;
     },
     stream({ values, suffix }) {
       return AgentStream.from(

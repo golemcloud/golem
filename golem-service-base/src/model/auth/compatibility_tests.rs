@@ -477,7 +477,7 @@ impl From<AuthorizationError> for Answer {
 }
 
 #[test]
-fn hide_denial_hides_a_denial_and_keeps_an_unavailable_audit() {
+fn hide_denial_hides_a_denial_and_keeps_an_unavailable_audit_and_a_self_target_refusal() {
     let denial = AuthorizationError::SystemOnlyActionNotAllowed("delete".to_string());
     assert!(matches!(
         denial.hide_denial(|| Answer::Hidden),
@@ -490,5 +490,10 @@ fn hide_denial_hides_a_denial_and_keeps_an_unavailable_audit() {
     assert!(matches!(
         unavailable.hide_denial(|| Answer::Hidden),
         Answer::Kept(AuthorizationError::AuditUnavailable(_))
+    ));
+
+    assert!(matches!(
+        AuthorizationError::SelfTarget.hide_denial(|| Answer::Hidden),
+        Answer::Kept(AuthorizationError::SelfTarget)
     ));
 }

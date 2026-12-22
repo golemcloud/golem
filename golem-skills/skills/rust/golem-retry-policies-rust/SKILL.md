@@ -1,11 +1,11 @@
 ---
 name: golem-retry-policies-rust
-description: "Configuring semantic retry policies for a Rust Golem agent. Use when the user asks about retry policies, retry strategies, exponential backoff, error handling retries, transient error recovery, retry predicates, withRetryPolicy, with_named_policy, NamedPolicy, Policy composition, jitter, countBox, timeBox, andThen, or customizing how failures are retried."
+description: "Configuring semantic retry policies for a Rust Golem actor (agent). Use when the user asks about retry policies, retry strategies, exponential backoff, error handling retries, transient error recovery, retry predicates, withRetryPolicy, with_named_policy, NamedPolicy, Policy composition, jitter, countBox, timeBox, andThen, or customizing how failures are retried."
 ---
 
 # Configuring Semantic Retry Policies (Rust)
 
-Golem provides a composable, per-environment retry policy system. Policies are evaluated against error context properties and can be defined in the application manifest, managed via CLI, or created/overridden at runtime from agent code using the SDK.
+Golem provides a composable, per-environment retry policy system. Policies are evaluated against error context properties and can be defined in the application manifest, managed via CLI, or created/overridden at runtime from actor code using the SDK.
 
 Do not predicate on `is-idempotent`; the host no longer supplies that property. The explicit
 `golem:api/host.trap` function raises a deterministic trap and is never retried, even by a catch-all policy. Host retry
@@ -112,8 +112,9 @@ Context-specific properties:
 
 | Property                | Populated in                                          |
 |-------------------------|-------------------------------------------------------|
-| `status-code`           | outgoing HTTP **response** only                       |
+| `status-code`           | outgoing HTTP **response**; RPC call refused by a full pending bound (`429`) |
 | `error-type`            | outgoing HTTP **response** only                       |
+| `error-kind`            | RPC call refused by a full pending bound (`pending-bound-full`) |
 | `function`              | worker-to-worker RPC call                             |
 | `target-component-id`   | worker-to-worker RPC call                             |
 | `target-agent-type`     | worker-to-worker RPC call                             |
@@ -125,6 +126,13 @@ fires for HTTP responses. The trap path **does not** see `status-code` and silen
 policy — it does **not** error out. Likewise, a `trap-type`-keyed policy only fires from the
 trap path. Design one policy per context (or use `or`/`and` to make a policy explicitly match
 multiple contexts) rather than expecting a single policy to apply everywhere.
+
+**Back pressure of an RPC target.** When the target actor of an RPC call has too many pending
+invocations, it refuses the call, and the caller retries it with the same idempotency key under its
+retry policy. Such a refusal sets `status-code` to `429` and `error-kind` to `pending-bound-full`.
+The default policy stops after a few attempts; a policy that matches `error-kind` =
+`pending-bound-full` with no `countBox` or `timeBox` (for example a `periodic` policy) keeps
+retrying until the target has room, so the call is never lost to a full queue.
 
 ### `error-type` values
 
@@ -167,7 +175,7 @@ http-5xx-retry:
 
 ## 2. SDK: Build and Apply Retry Policies at Runtime
 
-Use `golem_rust::retry` to construct and apply retry policies from agent code:
+Use `golem_rust::retry` to construct and apply retry policies from actor code:
 
 ```rust
 use golem_rust::retry::*;
@@ -188,10 +196,10 @@ let policy = NamedPolicy::named(
 ### Scoped Usage with `with_named_policy`
 
 Apply a policy for a block of code. The block runs inside a retry policy scope: the policy
-overrides the agent-wide policy with the same name for the host calls of the current task,
+overrides the actor-wide policy with the same name for the host calls of the current task,
 including every future the task polls meanwhile (joined futures and futures spawned with
 `spawn_local`), until the block exits. The scope
-changes no agent-wide policy, applies to no other invocation, and records no oplog entry:
+changes no actor-wide policy, applies to no other invocation, and records no oplog entry:
 
 ```rust
 with_named_policy(&policy, || {
@@ -245,7 +253,7 @@ Predicate::and(vec![
 
 ## 3. Querying Retry Policies at Runtime
 
-Use the query API to inspect active policies from agent code:
+Use the query API to inspect active policies from actor code:
 
 ```rust
 use golem_rust::retry::{get_retry_policies, get_retry_policy_by_name};
@@ -302,6 +310,6 @@ When no user-defined retry policies are set, Golem activates a default catch-all
 - Policies are defined **per-environment** — different environments can have different retry behaviors
 - Policy names must be unique within an environment
 - Higher priority policies are evaluated first; the first matching predicate wins
-- `with_named_policy` is scoped — the scope ends when the closure exits, and the agent-wide policies never change
+- `with_named_policy` is scoped — the scope ends when the closure exits, and the actor-wide policies never change
 - Inline retries (automatic transparent retries for transient network errors) already use the semantic retry policy system
-- Changes made via CLI or REST API take effect immediately for running agents
+- Changes made via CLI or REST API take effect immediately for running actors

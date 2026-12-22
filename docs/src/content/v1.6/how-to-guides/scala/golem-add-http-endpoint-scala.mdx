@@ -1,9 +1,9 @@
-# Adding HTTP Endpoints to a Scala Golem Agent
+# Adding HTTP Endpoints to a Scala Golem Actor
 
 ## Overview
 
-Golem agents can be exposed over HTTP using code-first route definitions. This involves:
-1. Adding a `mount` parameter to `@agentDefinition`
+Golem actors can be exposed over HTTP using code-first route definitions. This involves:
+1. Adding a `mount` parameter to `@actorDefinition`
 2. Annotating methods with `@endpoint`
 3. Adding an `httpApi` deployment section to `golem.yaml` (See the [`golem-configure-api-domain`](/v1.6/how-to-guides/common/golem-configure-api-domain) guide)
 
@@ -11,28 +11,28 @@ Golem agents can be exposed over HTTP using code-first route definitions. This i
 | Guide | Description |
 |---|---|
 | [`golem-http-params-scala`](/v1.6/how-to-guides/scala/golem-http-params-scala) | Path/query/header variable mapping, body mapping, supported types, response mapping |
-| [`golem-make-http-request-scala`](/v1.6/how-to-guides/scala/golem-make-http-request-scala) | Making outgoing HTTP requests from agent code, especially when calling other Golem agent endpoints (required for correct JSON body formatting) |
+| [`golem-make-http-request-scala`](/v1.6/how-to-guides/scala/golem-make-http-request-scala) | Making outgoing HTTP requests from actor code, especially when calling other Golem actor endpoints (required for correct JSON body formatting) |
 | [`golem-add-http-auth-scala`](/v1.6/how-to-guides/scala/golem-add-http-auth-scala) | Enabling authentication |
 | [`golem-add-cors-scala`](/v1.6/how-to-guides/scala/golem-add-cors-scala) | Configuring CORS allowed origins |
 | [`golem-configure-api-domain`](/v1.6/how-to-guides/common/golem-configure-api-domain) | Setting up `httpApi` in `golem.yaml`, security schemes, domain deployments, and `subdomain` versus `domain` choices |
 
 ## Steps
 
-1. Add `mount = "/path/{param}"` to `@agentDefinition(...)`
+1. Add `mount = "/path/{param}"` to `@actorDefinition(...)`
 2. Add `@endpoint(method = "GET", path = "/...")` to trait methods
 3. Add `httpApi` deployment to `golem.yaml` (see [`golem-configure-api-domain`](/v1.6/how-to-guides/common/golem-configure-api-domain) guide)
 4. Build and deploy
 
 ## Mount Path
 
-The `mount` parameter on `@agentDefinition` defines the base HTTP path. Path variables in `{braces}` map to constructor parameters defined in the `class Id(...)`:
+The `mount` parameter on `@actorDefinition` defines the base HTTP path. Path variables in `{braces}` map to constructor parameters defined in the `class Id(...)`:
 
 ```scala
-import golem.runtime.annotations.{agentDefinition, endpoint}
+import golem.runtime.annotations.{actorDefinition, endpoint}
 import golem.BaseAgent
 import scala.concurrent.Future
 
-@agentDefinition(mount = "/api/tasks/{name}")
+@actorDefinition(mount = "/api/tasks/{name}")
 trait TaskAgent extends BaseAgent {
   class Id(val name: String)
 
@@ -50,13 +50,13 @@ The path variable names must **exactly** match the `class Id` parameter names �
 
 ```scala
 // ✅ Correct — path variable matches parameter name exactly
-@agentDefinition(mount = "/api/tasks/{taskName}")
+@actorDefinition(mount = "/api/tasks/{taskName}")
 trait TaskAgent extends BaseAgent {
   class Id(val taskName: String)
 }
 
 // ❌ Wrong — {task-name} does not match parameter name taskName
-@agentDefinition(mount = "/api/tasks/{task-name}")
+@actorDefinition(mount = "/api/tasks/{task-name}")
 trait TaskAgent extends BaseAgent {
   class Id(val taskName: String)
 }
@@ -66,7 +66,7 @@ trait TaskAgent extends BaseAgent {
 // Named parameters with @id annotation
 import golem.runtime.annotations.id
 
-@agentDefinition(mount = "/api/catalog/{region}/{catalog}")
+@actorDefinition(mount = "/api/catalog/{region}/{catalog}")
 trait CatalogAgent extends BaseAgent {
   @id
   class CatalogParams(val region: String, val catalog: String)
@@ -99,7 +99,7 @@ def deleteItem(id: String): Future[Unit]
 
 Endpoint paths are relative to the mount path. Supported HTTP methods: `GET`, `POST`, `PUT`, `DELETE`, `PATCH`, `HEAD`, `OPTIONS`, `CONNECT`, `TRACE`, or any custom string.
 
-For details on how path variables, query parameters, headers, and request bodies map to method parameters, See the [`golem-http-params-scala`](/v1.6/how-to-guides/scala/golem-http-params-scala) guide.
+For details on how path variables, query parameters, headers, and request bodies map to method parameters, see the [`golem-http-params-scala`](/v1.6/how-to-guides/scala/golem-http-params-scala) guide.
 
 ## Durable Stream Route Customization
 
@@ -135,18 +135,18 @@ Import `durableStreamSlot` and `durableStreams` from `golem.runtime.annotations`
 - Omit either numeric argument to use the worker-service default. An explicit live-reader limit must be 1 through 16 and applies to long-poll and SSE. An explicit append limit must be positive and cannot be set when external writes are disabled. A route-local limit rejection is `429` with `Retry-After: 1`.
 - Limits are maintained per route and worker-service node, not as a cluster-wide quota.
 
-## Phantom Agents
+## Phantom Actors
 
-Set `phantomAgent = true` to create a new agent instance for each HTTP request, enabling fully parallel processing:
+Set `phantomAgent = true` to create a new actor instance for each HTTP request, enabling fully parallel processing:
 
 ```scala
-@agentDefinition(
+@actorDefinition(
   mount = "/webhook/{agent-type}/{value}",
   phantomAgent = true
 )
 trait WebhookHandler extends BaseAgent {
   class Id(val value: String)
-  // Each HTTP request gets its own agent instance
+  // Each HTTP request gets its own actor instance
 }
 ```
 
@@ -204,21 +204,21 @@ override def download(name: String): Future[Either[String, Option[UnstructuredBi
   })
 ```
 
-Generated RPC clients copy method signatures but not the imports of the agent trait's file, so use
+Generated RPC clients copy method signatures but not the imports of the actor trait's file, so use
 the fully qualified `golem.schema.UnstructuredBinary` / `golem.schema.UnstructuredText` names in the
-agent trait. Load [`golem-http-params-scala`](/v1.6/how-to-guides/scala/golem-http-params-scala) for unstructured request bodies.
+actor trait. See [HTTP Request and Response Parameter Mapping (Scala)](/v1.6/how-to-guides/scala/golem-http-params-scala) for unstructured request bodies.
 
 ## Complete Example
 
 ```scala
-import golem.runtime.annotations.{agentDefinition, agentImplementation, endpoint, header}
+import golem.runtime.annotations.{actorDefinition, actorImplementation, endpoint, header}
 import golem.BaseAgent
 import zio.blocks.schema.Schema
 import scala.concurrent.Future
 
 final case class Task(id: String, title: String, done: Boolean) derives Schema
 
-@agentDefinition(mount = "/task-agents/{name}")
+@actorDefinition(mount = "/task-agents/{name}")
 trait TaskAgent extends BaseAgent {
   class Id(val name: String)
 
@@ -237,10 +237,10 @@ trait TaskAgent extends BaseAgent {
 ```
 
 ```scala
-import golem.runtime.annotations.agentImplementation
+import golem.runtime.annotations.actorImplementation
 import scala.concurrent.Future
 
-@agentImplementation()
+@actorImplementation()
 final class TaskAgentImpl(private val name: String) extends TaskAgent {
   private var tasks: List[Task] = Nil
 
@@ -273,7 +273,7 @@ httpApi:
 
 ## Key Constraints
 
-- A `mount` path is required on `@agentDefinition` before any `@endpoint` annotations can be used
+- A `mount` path is required on `@actorDefinition` before any `@endpoint` annotations can be used
 - All constructor parameters (from `class Id`) must be provided via mount path variables
 - Path/query variable names must exactly match method parameter names
 - Header parameters use `@header("Header-Name")` annotation on individual method parameters

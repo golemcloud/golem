@@ -300,9 +300,11 @@ Golem schema, as OpenAI `text.format` and Anthropic `output_format`),
 **Stubs (`src/stubs.rs`)** type-check callers and `unimplemented!()` at
 runtime:
 
-- `bash_tool_guest_client::BashClient` (`new()`, `run(script, cwd,
-  timeout) -> Result<BashResult, ToolError<Infallible>>`): the client
-  `golem build` generates for the built-in `bash@0.2.1` release.
+- `bash_tool_guest_client::BashClient` (`new()`, async `run(script, cwd,
+  timeout, stdin: Option<InputStream>) -> Result<ToolInvocation<BashResult,
+  BashRunError>, ToolError<BashRunError>>`, where `collect().await` gives
+  the result, stdout and stderr and `BashResult` is `{ exit_code, cwd }`):
+  the client `golem build` generates for the built-in `bash@0.4.0` release.
 - `research_agent_guest_client::{ResearchAgent, Facts}` and
   `slack_agent_guest_client::SlackAgent`: guest clients for agents in other
   components (`get(..) -> Result<Self, ClientError>`, awaited methods, and
@@ -369,7 +371,7 @@ description in the descriptor.
   `#[tool_definition(requires_filesystem = true)]` line. `outline` is a
   sync tool method returning `Result<Headings, AppError>` (TS returns
   `ok(...)`); `async` would push the signature past 68 columns. A non-zero
-  bash exit returns `Err(run.stderr.into())` where TS throws.
+  bash exit returns `Err("build failed".into())` where TS throws.
 - tools/requests: `revealedKey` is `revealed_key` (Rust naming); 2 marked
   lines (the request builder and `http::send`) for TS's one `fetch`.
 - tools/publish: shows the `use` line for the generated crate, as the TS
@@ -473,7 +475,7 @@ description in the descriptor.
   request; `Regex::new(..)?`). TS's `request.method !== 'GET' || !m` is a
   `let Some(m) = m.filter(|_| request.method == "GET") else { 404 }`.
   TS `Analyst.client.upsert({ chat }).exportCsv({ id })` is
-  `AnalystAgentClient::upsert(chat)?.export_csv(id).await?` (the generated
+  `AnalystAgentClient::upsert(chat).await?.export_csv(id).await?` (the generated
   client from the prelude's `#[agent_client]` trait). The 200 response
   puts `status` and `headers: vec![` on one line and closes with `], body:
   csv })` (height); the `body` marker is on that closing line.
@@ -617,7 +619,7 @@ schema taken from `T`.
   (`golem-rust-macro/src/lib.rs:118`; a `new` constructor requires
   `type_name`, `golem-rust-macro/src/agentic/agent_client_impl.rs:164`),
   documented in `docs/src/content/v1.6/develop/reflection.mdx`
-  (`XClient::upsert(..)?` then `.method(..).await?`).
+  (`XClient::upsert(..).await?` then `.method(..).await?`).
 - Caller (`sdks/rust/golem-rust/src/caller.rs`): `InvocationContext::caller()
   -> &Caller` (`:637`), `Caller::original() -> &Principal` (`:587`), the
   enum `Principal` with `User(UserPrincipal)` (`:446-447`),

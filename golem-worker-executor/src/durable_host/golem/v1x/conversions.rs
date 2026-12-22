@@ -207,7 +207,7 @@ impl TryFrom<AgentAnyFilter> for golem_common::model::AgentFilter {
 impl From<AgentMetadataForGuests> for golem_api_1_x::host::AgentMetadata {
     fn from(value: AgentMetadataForGuests) -> Self {
         Self {
-            agent_id: value.agent_id.into(),
+            agent_id: golem_component_host::agent::encode_agent_id(value.agent_id),
             agent_type_name: value.agent_type_name.map(|name| name.0),
             fingerprint: value.fingerprint.0.into(),
             args: vec![],
@@ -242,7 +242,7 @@ mod tests {
         let component_id = ComponentId::new();
         AgentMetadata {
             standalone_tool: None,
-            component_id,
+            component_id: Some(component_id),
             agent_type_name: None,
             canonical_key: None,
             agent_id: AgentId::from_parts(7, 1),

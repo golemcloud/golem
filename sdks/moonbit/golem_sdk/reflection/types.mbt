@@ -23,6 +23,8 @@ pub(all) enum AgentRpcError {
   Denied(String)
   NotFound(String)
   RemoteInternal(String)
+  RemoteTool(@types.ToolError)
+  ResourceExhausted(String)
   InvalidInput(String)
   InvalidMethod(String)
   InvalidType(String)
@@ -34,6 +36,9 @@ pub(all) enum AgentRpcError {
   Cancelled(String)
   /// A cancellation found the invocation already running.
   CannotCancelRunning(String)
+  /// The call would wait for an invocation of its target that the call itself
+  /// descends from, so it would never run.
+  ReentrantCall(String)
 }
 
 ///|
@@ -61,7 +66,7 @@ pub(all) struct InvocationOutput[T] {
 }
 
 ///|
-fn agent_error_message(error : @common.AgentError) -> String {
+fn agent_error_message(error : @types.AgentError) -> String {
   match error {
     InvalidInput(message) => "invalid input: " + message
     InvalidMethod(message) => "invalid method: " + message
@@ -72,19 +77,22 @@ fn agent_error_message(error : @common.AgentError) -> String {
 }
 
 ///|
-fn rpc_error(error : @agentHost.RpcError) -> ReflectError {
+fn rpc_error(error : @types.RpcError) -> ReflectError {
   Remote(
     match error {
       ProtocolError(message) => AgentRpcError::Protocol(message)
       Denied(message) => AgentRpcError::Denied(message)
       NotFound(message) => AgentRpcError::NotFound(message)
       RemoteInternalError(message) => AgentRpcError::RemoteInternal(message)
+      RemoteToolError(error) => AgentRpcError::RemoteTool(error)
+      ResourceExhausted(message) => AgentRpcError::ResourceExhausted(message)
       Conflict(message) => AgentRpcError::Conflict(message)
       Cancelled(message) => AgentRpcError::Cancelled(message)
       CannotCancelRunning(message) =>
         AgentRpcError::CannotCancelRunning(message)
+      ReentrantCall(message) => AgentRpcError::ReentrantCall(message)
       RemoteAgentError(error) =>
-        match error {
+        match @model.sanitize_agent_error(error) {
           InvalidInput(message) => AgentRpcError::InvalidInput(message)
           InvalidMethod(message) => AgentRpcError::InvalidMethod(message)
           InvalidType(message) => AgentRpcError::InvalidType(message)

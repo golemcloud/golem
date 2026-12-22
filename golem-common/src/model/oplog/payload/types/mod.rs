@@ -19,7 +19,6 @@ use std::ops::Bound;
 use bigdecimal::BigDecimal;
 use bit_vec::BitVec;
 use desert_rust::BinaryCodec;
-use golem_schema::schema::wit::wire::ValueNodeIndex as NodeIndex;
 use jiff::{
     Timestamp,
     civil::{Date, DateTime, Time},
@@ -27,7 +26,6 @@ use jiff::{
 use mac_address::MacAddress;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
-use wasmtime_wasi::p2::bindings::sockets::network::ErrorCode as SocketErrorCode;
 
 use crate::base_model::TransactionId;
 use crate::base_model::durable_stream::{
@@ -47,6 +45,8 @@ use crate::model::{AgentId, AgentStatus, RdbmsPoolKey};
 use crate::schema::TypedSchemaValue;
 use crate::schema::schema_value::{SchemaValue, SecretOwner};
 use crate::schema::tool::DiscoveredTool;
+
+type NodeIndex = i32;
 
 #[derive(
     Debug,
@@ -383,8 +383,47 @@ pub enum SerializableP3FsErrorCode {
     Other(Option<String>),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SerializableFsErrorCode(wasmtime_wasi::p2::bindings::filesystem::types::ErrorCode);
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum SerializableFsErrorCode {
+    Access = 0,
+    WouldBlock = 1,
+    Already = 2,
+    BadDescriptor = 3,
+    Busy = 4,
+    Deadlock = 5,
+    Quota = 6,
+    Exist = 7,
+    FileTooLarge = 8,
+    IllegalByteSequence = 9,
+    InProgress = 10,
+    Interrupted = 11,
+    Invalid = 12,
+    Io = 13,
+    IsDirectory = 14,
+    Loop = 15,
+    TooManyLinks = 16,
+    MessageSize = 17,
+    NameTooLong = 18,
+    NoDevice = 19,
+    NoEntry = 20,
+    NoLock = 21,
+    InsufficientMemory = 22,
+    InsufficientSpace = 23,
+    NotDirectory = 24,
+    NotEmpty = 25,
+    NotRecoverable = 26,
+    Unsupported = 27,
+    NoTty = 28,
+    NoSuchDevice = 29,
+    Overflow = 30,
+    NotPermitted = 31,
+    Pipe = 32,
+    ReadOnly = 33,
+    InvalidSeek = 34,
+    TextFileBusy = 35,
+    CrossDevice = 36,
+}
 
 #[derive(
     Debug,
@@ -401,8 +440,31 @@ pub enum SerializableSocketError {
     Generic(String),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SerializableSocketErrorCode(SocketErrorCode);
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum SerializableSocketErrorCode {
+    Unknown = 0,
+    AccessDenied = 1,
+    NotSupported = 2,
+    InvalidArgument = 3,
+    OutOfMemory = 4,
+    Timeout = 5,
+    ConcurrencyConflict = 6,
+    NotInProgress = 7,
+    WouldBlock = 8,
+    InvalidState = 9,
+    NewSocketLimit = 10,
+    AddressNotBindable = 11,
+    AddressInUse = 12,
+    RemoteUnreachable = 13,
+    ConnectionRefused = 14,
+    ConnectionReset = 15,
+    ConnectionAborted = 16,
+    DatagramTooLarge = 17,
+    NameUnresolvable = 18,
+    TemporaryResolverFailure = 19,
+    PermanentResolverFailure = 20,
+}
 
 /// The error of a P2 TCP stream operation. A trap is never recorded.
 #[derive(
@@ -1149,6 +1211,12 @@ pub enum SerializableRpcError {
     RemoteAgentError {
         error: Box<crate::model::agent::AgentError>,
     },
+    RemoteToolError {
+        error: Box<crate::model::tool::SerializableToolError>,
+    },
+    ResourceExhausted {
+        details: String,
+    },
     Conflict {
         details: String,
     },
@@ -1158,6 +1226,10 @@ pub enum SerializableRpcError {
     },
     /// A cancellation found the invocation already running.
     CannotCancelRunning {
+        details: String,
+    },
+    /// The call would wait for an invocation of its target that it descends from.
+    ReentrantCall {
         details: String,
     },
 }
@@ -1228,6 +1300,21 @@ pub struct SerializableToolResultValue {
 #[desert(evolution())]
 pub struct SerializableToolStructuredResult {
     pub result: Option<SerializableToolResultValue>,
+}
+
+/// A handle observes the structured terminal without owning the invocation's attachments.
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    BinaryCodec,
+    golem_schema_derive::IntoSchema,
+    golem_schema_derive::FromSchema,
+)]
+#[desert(evolution())]
+pub enum SerializableInvocationOutput {
+    Agent(SchemaValue),
+    Tool(SerializableToolInvocationResult),
 }
 
 #[derive(

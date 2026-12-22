@@ -13,9 +13,8 @@
 // limitations under the License.
 
 use self::standalone_fixture::{
-    ARCHIVE_LAST_INDEX, BaselineToolDeployment, EXTENDED_FAILURE_RETENTION, FAILURE_LOOKUP_TIMEOUT,
-    INITIAL_FAILURE_RETENTION, InvocationIdInput, REJECTED_OPERATION_CUT, StandaloneFixture,
-    StandaloneSetup, ToolModeInput, ToolValueInput, wait_for_retention_deletion,
+    ARCHIVE_LAST_INDEX, BaselineToolDeployment, InvocationIdInput, REJECTED_OPERATION_CUT,
+    StandaloneFixture, StandaloneSetup, ToolModeInput, ToolValueInput, wait_for_retention_deletion,
 };
 use crate::Tracing;
 use crate::execution_observations::WorkerObservations;
@@ -41,7 +40,6 @@ use golem_api_grpc::proto::golem::workerexecutor::v1::{
 };
 use golem_common::agent_key;
 use golem_common::model::account::{AccountEmail, AccountId};
-use golem_common::model::agent::extraction::extract_component_metadata;
 use golem_common::model::agent::{AgentMode, AgentTypeName, OwnerKind};
 use golem_common::model::agent::{RevertToOplogIndex, RevertWorkerTarget};
 use golem_common::model::application::ApplicationId;
@@ -88,6 +86,7 @@ use golem_common::{
     data_value,
     model::{AgentInvocationResult, AgentStatus, IdempotencyKey, OwnedAgentId, PromiseId},
 };
+use golem_component_host::extraction::extract_component_metadata;
 use golem_mcp_import::tool::{Limits, ProjectedTool};
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_service_base::model::component::Component as ComponentMetadata;
@@ -165,6 +164,7 @@ mod python_sidecar;
 mod rdbms_drop;
 mod retention_storage;
 mod rust_sdk_tool_clients;
+mod schedule;
 mod sdk_child_process_tools;
 mod single_store_probe;
 mod snapshot_attachments;
@@ -172,9 +172,13 @@ mod standalone_and_ephemeral_owners;
 pub mod standalone_fixture;
 mod standalone_middleware;
 pub(crate) mod support;
+mod tool_observer_replay;
+mod tool_observer_trap;
 mod tool_result_delivery;
 mod trapped_leaf_observers;
 mod traps_and_stdin_reconstruction;
+mod trigger;
+mod trigger_remote;
 
 inherit_test_dep!(WorkerExecutorTestDependencies);
 inherit_test_dep!(LastUniqueId);
@@ -186,6 +190,10 @@ inherit_test_dep!(
 );
 inherit_test_dep!(
     #[tagged_as("tool_streaming_rust_caller")]
+    PrecompiledComponent
+);
+inherit_test_dep!(
+    #[tagged_as("agent_rpc_rust")]
     PrecompiledComponent
 );
 inherit_test_dep!(

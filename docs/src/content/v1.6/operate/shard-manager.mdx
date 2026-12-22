@@ -327,19 +327,19 @@ Replicas of an earlier version, whose standbys keep their gRPC port closed, writ
 
 ## Oplog fencing and storage
 
-Every shard has an **epoch**, an ownership generation that advances when the shard moves. Indexed storage records the epoch allowed to write an agent's oplog. Once the new owner raises that record, writes from an older owner are rejected atomically. The same protection applies to oplog deletion and archive metadata.
+Every shard has an **epoch**, an ownership generation that advances when the shard moves. Indexed storage records the epoch allowed to write an actor's oplog. Once the new owner raises that record, writes from an older owner are rejected atomically. The same protection applies to oplog deletion and archive metadata.
 
 This protection has limits:
 
 - **It needs an epoch record.** A new or recreated oplog is claimed by the first opener. Leases remain necessary to prevent stale executors from admitting work.
-- **It protects the oplog, not every agent write.** Do not infer the same guarantee for key-value data, status blobs, or arbitrary blob payloads.
+- **It protects the oplog, not every actor write.** Do not infer the same guarantee for key-value data, status blobs, or arbitrary blob payloads.
 - **It cannot undo external effects.** A call that reached an external service before its oplog entry was recorded can run again after recovery, as it can after a crash.
 
 Executors that share shards need shared indexed storage, such as PostgreSQL or Redis. A local SQLite file serves one executor. Redis failover that loses recent writes can also lose fencing records; Redis Cluster is not supported. See [Persistence](/v1.6/operate/persistence) for storage configuration.
 
 ## Restore shard-manager state carefully
 
-Shard epochs and indexed-storage fencing records must agree. Replacing, wiping, or restoring the shard-manager store can produce epochs lower than those already recorded in oplogs. The affected agents then cannot write.
+Shard epochs and indexed-storage fencing records must agree. Replacing, wiping, or restoring the shard-manager store can produce epochs lower than those already recorded in oplogs. The affected actors then cannot write.
 
 Treat this as coordinated storage recovery, not a routine restart:
 

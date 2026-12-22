@@ -3,7 +3,7 @@ import { Tabs } from "@/components/tabs"
 
 # MCP Server
 
-Any Golem application can be automatically exposed through **MCP** (Model Context Protocol). It requires no code — MCP is available for any agent automatically — but it must be enabled in the application manifest.
+Any Golem application can be automatically exposed through **MCP** (Model Context Protocol). It requires no code — MCP is available for any actor automatically — but it must be enabled in the application manifest.
 
 <Callout type="info">
 The MCP server uses port **9007** by default, separate from the HTTP API gateway on port 9006.
@@ -17,7 +17,7 @@ For self-hosted ingress, shared ports, and SSE keep-alives, see
 
 ## Enabling MCP
 
-Add an `mcp` section to `golem.yaml` choosing which agents to deploy to which subdomains per environment:
+Add an `mcp` section to `golem.yaml` choosing which actors to deploy to which subdomains per environment:
 
 ```yaml
 mcp:
@@ -44,11 +44,11 @@ The MCP server serves the protocol revisions `2025-03-26`, `2025-06-18`, `2025-1
 - A closed response stream does not cancel a call. The server accepts `notifications/cancelled` and ignores it. The call runs to its end.
 - The server sends no log notifications and no `notifications/tools/list_changed`.
 
-When a native tool call fails and the domain has a different deployment from the one that served the call, the call fails with the JSON-RPC error `-32602` `tool set changed; list tools again`. The client lists again and then repeats the request.
+When a native function call fails and the domain has a different deployment from the one that served the call, the call fails with the JSON-RPC error `-32602` `tool set changed; list tools again`. The client lists again and then repeats the request.
 
-## Exporting native tools
+## Exporting native functions
 
-Native Golem tools can be exported without deploying an agent. A complete tools-only application declares the implementation, binds it to an owner component, and selects commands for the MCP deployment:
+Native Golem functions can be exported without deploying an actor. A functions-only application declares the function and selects commands for the MCP deployment:
 
 ```yaml
 app: mcp-tools-demo
@@ -56,15 +56,12 @@ app: mcp-tools-demo
 environments:
   local:
     server: local
+    tools:
+      defaults: []
 
 components:
   my-app:file-tools:
     componentWasm: build/file-tools.wasm
-
-  my-app:tool-owner:
-    componentWasm: build/tool-owner.wasm
-    tools:
-      file-tools: {}
 
 tools:
   file-tools:
@@ -76,39 +73,38 @@ mcp:
       - subdomain: mcp-demo
         tools:
           file-tools:
-            ownerComponent: my-app:tool-owner
             include:
               - read-file
               - list **
 ```
 
-The top-level declaration provisions the `file-tools` implementation. The `components.my-app:tool-owner.tools` binding authorizes each fresh owner to invoke it; an agent-only binding is insufficient. Component bindings also become defaults for real agents exported by that component, where agent bindings and presets can narrow or remove them. Use a separate component with no agents as the owner when those defaults are not wanted. The implementation component and owner component may be different, as above.
+The top-level declaration selects and provisions the `file-tools` implementation. The MCP export resolves that declaration by its consumer-local name and uses its configuration and middleware. No component or actor needs to list the declaration merely to export it.
 
-Finally, `mcp.deployments.local[].tools.file-tools` exports the selected executable commands. The deployment must contain at least one agent or tool. All security scheme references in it must agree; that scheme protects the whole domain.
+Finally, `mcp.deployments.local[].tools.file-tools` exports the selected executable commands. The deployment must contain at least one actor or function. All security scheme references in it must agree; that scheme protects the whole domain.
 
 For a remote release, put its exact `release` reference in the top-level declaration instead of `component`. The target environment must have a grant for that release. An application deployment plans and automatically reconciles grants derived from its remote declarations when the deploy actor has permission; separately managed grants are not removed.
 
-Each call creates a fresh **ephemeral owner** using that component's configuration, permissions, files, and tool bindings. It instantiates the deployed component, including its core initializers, but does not select an agent type or call an agent constructor. Tool and middleware bodies run through native invocation queueing and permission checks. Accepted execution is not restarted after owner loss, including interruption during core initialization. To invoke a tool on an existing real agent, use the native REST API or `golem tool invoke --agent`, not MCP.
+Each call starts a **standalone invocation** pinned to the accepted declaration revision and activation. The declaration supplies its configuration, permissions, files and middleware. A component-backed function loads its pinned implementation without selecting an actor type or calling an actor constructor; a host-only function needs no implementation component. Function and middleware bodies use the standalone invocation queue and permission checks. MCP admission permits only the selected declaration and canonical command; it does not supply execution authority to the function body. To invoke a function on an existing real actor, use the native REST API or `golem function invoke --actor`, not MCP.
 
 ### Commands and schemas
 
-Only commands with bodies become MCP tools; a parent with its own body is exported alongside its executable descendants. An MCP tool name is `<tool>_<command path>` in snake_case. Tool names and command names are lowercase kebab-case. To make the MCP tool name, Golem replaces each hyphen with `_` and joins the names with `_`. Thus `file-tools read-file` becomes `file_tools_read_file`, and the nested command path `file-tools index search-items` becomes `file_tools_index_search_items`. Aliases produce additional tools that invoke the same canonical command. When two commands project to the same name, the deployment fails, and the error names the two commands.
+Only commands with bodies become MCP tools; a parent with its own body is exported alongside its executable descendants. An MCP tool name is `<tool>_<command path>` in snake_case. Function names and command names are lowercase kebab-case. To make the MCP tool name, Golem replaces each hyphen with `_` and joins the names with `_`. Thus `file-tools read-file` becomes `file_tools_read_file`, and the nested command path `file-tools index search-items` becomes `file_tools_index_search_items`. Aliases produce additional tools that invoke the same canonical command. When two commands project to the same name, the deployment fails, and the error names the two commands.
 
 Golem projects argument names to snake_case with the same rule. Thus the option `--dry-run` becomes the argument `dry_run`. The projection keeps these argument names for itself: `_stdin`, `idempotency_key`, `_agent` and `_agent_id`. When an exported command has an argument that projects to one of these names, for example an `--idempotency-key` option, the deployment fails, and the error names the command and the argument. Golem does this check only on the commands that an MCP deployment exports. A command that no MCP deployment exports can have an `--idempotency-key` option.
 
-Use either `include` or `exclude`, never both. Patterns are space-separated command paths without the tool prefix: `*` matches one segment and `**` matches any depth. Selecting a canonical command includes its aliases; excluding it also removes its aliases.
+Use either `include` or `exclude`, never both. Patterns are space-separated command paths without the function prefix: `*` matches one segment and `**` matches any depth. Selecting a canonical command includes its aliases; excluding it also removes its aliases.
 
-Inputs use the human-readable JSON shapes advertised by `tools/list`, including defaults and repeated collections. Constraints are enforced before invocation and by native tool dispatch. Host-managed capabilities and nested typed streams cannot be exported. Standard annotations become `readOnlyHint`, `destructiveHint`, `idempotentHint`, and `openWorldHint`; these hints do not change permissions or execution semantics.
+Inputs use the human-readable JSON shapes advertised by `tools/list`, including defaults and repeated collections. Constraints are enforced before invocation and by native function dispatch. Host-managed capabilities and nested typed streams cannot be exported. Standard annotations become `readOnlyHint`, `destructiveHint`, `idempotentHint`, and `openWorldHint`; these hints do not change permissions or execution semantics.
 
 ### Finite stdin, stdout, and stderr
 
-MCP buffers each byte stream, with a separate **16 MiB limit for stdin, stdout, and stderr**. Exceeding any limit fails the MCP call; Golem does not truncate stream data. Declared stdin becomes an `_stdin` string argument, required only when the tool requires stdin. It contains UTF-8 text when every declared MIME type is textual, or base64 otherwise. Stdout and stderr are drained concurrently while stdin is being sent. Each becomes text, image, audio, or an embedded resource according to its declared MIME type. An output declared only with `text/*` MIME types must contain valid UTF-8 or the MCP call fails.
+MCP buffers each byte stream, with a separate **16 MiB limit for stdin, stdout, and stderr**. Exceeding any limit fails the MCP call; Golem does not truncate stream data. Declared stdin becomes an `_stdin` string argument, required only when the function requires stdin. It contains UTF-8 text when every declared MIME type is textual, or base64 otherwise. Stdout and stderr are drained concurrently while stdin is being sent. Each becomes text, image, audio, or an embedded resource according to its declared MIME type. An output declared only with `text/*` MIME types must contain valid UTF-8 or the MCP call fails.
 
-MCP has no native fd 2, so successful content lists stdout before stderr and tags every projected block with `_meta["golem.cloud/tool-channel"]` set to `"stdout"` or `"stderr"`. Binary resources use distinct `/stdout` and `/stderr` URIs. This order does not imply cross-channel byte ordering, and stderr content alone does not set `isError`. On tool failure Golem still drains both outputs but omits their content, matching the existing stdout limitation.
+MCP has no native fd 2, so successful content lists stdout before stderr and tags every projected block with `_meta["golem.cloud/tool-channel"]` set to `"stdout"` or `"stderr"`. Binary resources use distinct `/stdout` and `/stderr` URIs. This order does not imply cross-channel byte ordering, and stderr content alone does not set `isError`. On function failure Golem still drains both outputs but omits their content, matching the existing stdout limitation.
 
 Structured results are returned as `structuredContent` matching the advertised output schema, with a `value` wrapper when needed to produce a root object.
 
-Invalid parameters, constraint violations, and invalid results produce JSON-RPC `-32602` errors. Tool execution and custom errors produce `isError: true`. For a custom error, the result has one text block with this JSON envelope. `error` is the name of the custom error case, and `payload` is its payload:
+Invalid parameters, constraint violations, and invalid results produce JSON-RPC `-32602` errors. Function execution and custom errors produce `isError: true`. For a custom error, the result has one text block with this JSON envelope. `error` is the name of the custom error case, and `payload` is its payload:
 
 ```json
 { "error": "not-found", "payload": { "id": "42" } }
@@ -120,15 +116,15 @@ Listings and calls are tied to a deployment definition. After a deployment chang
 
 ## Automatic Mapping
 
-Agent methods are automatically mapped to MCP entities based on the agent type and method signature:
+Actor methods are automatically mapped to MCP entities based on the actor type and method signature:
 
-| Agent | Method | MCP entity |
+| Actor | Method | MCP entity |
 | --- | --- | --- |
 | Singleton | No parameters | Resource |
 | Non-singleton | No parameters | Resource template |
 | Any | Has parameters | Tool |
 
-Singleton agents (those with no constructor parameters) expose parameterless methods as **MCP resources** — static pieces of data that can be read by the client. Non-singleton agents expose parameterless methods as **MCP resource templates**, where the constructor parameters become template variables. Any method that takes parameters is exposed as an **MCP tool** that can be invoked by the AI model.
+Singleton actors (those with no constructor parameters) expose parameterless methods as **MCP resources** — static pieces of data that can be read by the client. Non-singleton actors expose parameterless methods as **MCP resource templates**, where the constructor parameters become template variables. Any method that takes parameters is exposed as an **MCP tool** that can be invoked by the AI model.
 
 ## Method metadata
 
@@ -270,7 +266,7 @@ Golem provides special data types that map naturally to MCP content types:
   - a URL binary part becomes a resource link;
   - a data part becomes its JSON text.
 
-These types allow agents to exchange rich content with MCP clients beyond simple JSON values.
+These types allow actors to exchange rich content with MCP clients beyond simple JSON values.
 
 MoonBit exposes `@schema.UnstructuredText[L]` and `@schema.UnstructuredBinary[M]`
 from `golemcloud/golem_sdk/schema`, including inline and URL constructors.
@@ -288,13 +284,13 @@ You can test your MCP server using the [MCP Inspector](https://github.com/modelc
 npx @modelcontextprotocol/inspector node build/index.js
 ```
 
-The inspector provides a web UI to browse available tools and resources, invoke them, and inspect the responses — useful for verifying your agent's MCP interface before connecting it to an AI model.
+The inspector provides a web UI to browse available tools and resources, invoke them, and inspect the responses — useful for verifying your actor's MCP interface before connecting it to an AI model.
 
 ## Importing tools from another MCP server
 
-`mcp.deployments` exposes Golem agents to external clients. In the opposite direction,
-`mcp.imports` makes an external MCP server's tools available to Golem agents through
-the ordinary tool APIs and generated tool clients.
+`mcp.deployments` exposes Golem actors to external clients. In the opposite direction,
+`mcp.imports` makes an external MCP server's tools available to Golem actors through
+the ordinary function APIs and generated function clients.
 
 For example, import the page-fetching tool from the public
 [Microsoft Learn MCP server](https://learn.microsoft.com/en-us/training/support/mcp).
@@ -312,22 +308,23 @@ mcp:
 
 Upstream names are sanitized to kebab-case before filtering. The prefix is joined
 with `-`, so `microsoft_docs_fetch` becomes `learn-microsoft-docs-fetch`. Use either `include` or
-`exclude`, not both. Application tools and the selected environment's ambient native
-tools take precedence over imports; among imports, earlier entries win. Imports do
+`exclude`, not both. Application function declarations, including explicitly selected native
+releases, take precedence over imports; among imports, earlier entries win. Native releases
+require an explicit environment grant and declaration. Imports do
 not need top-level `tools` declarations.
-The name of a [default tool](/next/app-manifest#default-tools), such as `bash`, is
-reserved: when the deployment has a tool with that name, a deployment is refused if an
+The name of a [default function](/next/app-manifest#default-functions), such as `bash`, is
+reserved: when the deployment has a function with that name, a deployment is refused if an
 import lists a tool with the same name at deploy time. If the tools of the imports cannot
 be read at deploy time, the deployment is refused when an import can supply that name;
 an import with a `prefix`, or with a filter that leaves the name out, cannot.
-The optional `version` selects the MCP protocol revision, not a tool release.
+The optional `version` selects the MCP protocol revision, not a function release.
 The supported import protocol is currently `2026-07-28` Streamable HTTP.
 
 ### Generate typed clients
 
-Follow [Generate typed clients for existing tools](/next/how-to-guides/common/golem-generating-tool-clients#generate-an-mcp-imported-tool-client) for the generated package setup. Client generation selects a schema; a deployed binding and the calling agent's permissions authorize invocation.
+Follow [Generate typed clients for existing functions](/next/how-to-guides/common/golem-generating-tool-clients#generate-an-mcp-imported-function-client) for the generated package setup. Client generation selects a schema; a deployed binding and the calling actor's permissions authorize invocation.
 
-Add the projected name to a component's tool dependencies, using the component's
+Add the projected name to a component's function dependencies, using the component's
 normal language template:
 
 ```yaml
@@ -336,19 +333,18 @@ components:
     # Keep the component's existing dir, templates and build settings.
     dependencies:
       tools: [learn-microsoft-docs-fetch]
-    tools:
-      learn-microsoft-docs-fetch: {}
+    tools: [learn-microsoft-docs-fetch]
 ```
 
 The dependency automatically selects client generation in the consumer's language;
 no `bridge.<language>.internal.tools` entry is needed. The separate `tools` binding
 exposes the import for invocation. A dependency does not add a binding, and a
-binding alone does not generate a client. Configure the calling agent's runtime
+binding alone does not generate a client. Configure the calling actor's runtime
 permissions separately.
 
 `golem build` resolves the current manifest's imports before automatically generating
 the dependency clients. It does not use an older deployment's declarations.
-Rust, TypeScript, Effect, Scala, MoonBit and Go use their existing tool-client APIs.
+Rust, TypeScript, Effect, Scala, MoonBit and Go use their existing function-client APIs.
 Unavailable metadata fails client generation rather than silently generating
 stale types. A changed projection causes regeneration on the next build.
 The generated client calls the projected canonical Golem name through `tool-rpc`;
@@ -366,7 +362,7 @@ concurrently.
 
 ### Call the imported tool
 
-These helpers fetch the Azure Functions overview. Call the helper from an agent
+These helpers fetch the Azure Functions overview. Call the helper from an actor
 method after `golem build` generates the client. Add the generated package to your
 language's dependencies as described in the client generation guide above.
 The empty map supplies additional input properties; this tool needs only `url`.
@@ -549,7 +545,7 @@ import. Alternatively, configure `auth.bearer` or `auth.basic` (`user` and
 Keep credentials out of committed manifests and use environment-variable templates
 for secret values.
 
-The calling agent needs network permission for the MCP endpoint and, when OAuth
+The calling actor needs network permission for the MCP endpoint and, when OAuth
 tokens must be refreshed, the provider's token endpoint. Discovery and refresh
 consume the environment owner's HTTP quota.
 
@@ -567,7 +563,7 @@ golem api mcp-import status catalog --manifest
 The optional `name` is CLI metadata and must match `[a-z][a-z0-9_-]*`, unique within
 the environment. Without a name, use the exact resolved full URL as the selector.
 If several imports share a URL, add distinct names and select one. Names do not
-change tool precedence, reach the server, or isolate OAuth grants.
+change function precedence, reach the server, or isolate OAuth grants.
 URL selection ignores declarations whose URLs cannot be rendered when exactly
 one successfully rendered URL matches. If none matches, the CLI reports which
 declarations could not be rendered.
@@ -608,7 +604,7 @@ of the changed configuration. Identical deployed configurations cannot be select
 unambiguously even with distinct CLI names; use distinct configurations.
 
 Omitting `--revision` selects the environment's current deployment. Inspection
-shows that import's projected definitions before native and earlier-import
+shows that import's projected definitions before application-declaration and earlier-import
 precedence, plus reasons for excluded definitions. Explicit refresh reports
 upstream failures; ordinary reads can retain usable last-successful metadata.
 Cache misses fetch on demand, so periodic refresh is only an optimization.
@@ -616,11 +612,11 @@ Cache misses fetch on demand, so periodic refresh is only an optimization.
 Deployment attempts best-effort discovery using the operator's permissions. It
 reports excluded definitions, collisions and unavailable metadata as warnings,
 without blocking a valid deployment or dropping its import declarations. These
-warnings do not guarantee that a later agent call has the necessary permissions
+warnings do not guarantee that a later actor call has the necessary permissions
 or that the upstream definitions remain unchanged.
 
 Durable invocations select imports from the deployment associated with the running
-agent and record the dynamic definition used. Completed tool calls replay their
+actor and record the dynamic definition used. Completed function calls replay their
 recorded results without contacting the MCP server or OAuth provider. An
 interrupted, incomplete call may be retried with the same derived idempotency key;
 avoiding duplicate upstream effects still requires the provider to honor that key.

@@ -21,12 +21,12 @@ use super::{
     moonbit_char_option_literal, moonbit_string_literal,
 };
 use crate::bridge_gen::tool_bridge_client_directory_name;
-use crate::bridge_gen::tool_common::{
-    command_path, field_names, global_surfaces, idx_to_usize, synthetic_agent_type,
-};
+use crate::bridge_gen::tool_common::{ToolPlan, idx_to_usize, synthetic_agent_type};
 use crate::fs;
 use anyhow::{Context, anyhow};
 use camino::{Utf8Path, Utf8PathBuf};
+use golem_common::schema::agent::contains_stream_in_graph;
+use golem_common::schema::find_host_managed_type;
 use golem_common::schema::graph::{SchemaGraph, reachable_defs};
 use golem_common::schema::tool::canonical::{CanonicalInputField, CanonicalSurfaceRef};
 use golem_common::schema::tool::{CommandBody, CommandNode, Tool};
@@ -38,7 +38,6 @@ use std::collections::{BTreeMap, BTreeSet};
 struct ClientNode {
     index: usize,
     struct_name: String,
-    provided: Vec<CanonicalSurfaceRef>,
 }
 
 type CollectedNames = (
@@ -49,7 +48,7 @@ type CollectedNames = (
 
 /// Generates a MoonBit guest tool-client module.
 pub struct MoonBitToolBridgeGenerator {
-    tool: Tool,
+    plan: ToolPlan,
     tool_name: String,
     rpc_tool_name: String,
     target_path: Utf8PathBuf,
@@ -77,9 +76,10 @@ impl MoonBitToolBridgeGenerator {
             .name()
             .map(str::to_owned)
             .ok_or_else(|| anyhow!("tool command tree must contain a root command"))?;
-        let (clients, error_names, reserved) = collect_names(&tool, &tool_name)?;
-        let mut synthetic = synthetic_agent_type(&tool, &tool_name)?;
-        add_error_multimodal_collection_methods(&tool, &mut synthetic);
+        let plan = ToolPlan::new(tool, |_| anyhow!("child command index out of bounds"))?;
+        let (clients, error_names, reserved) = collect_names(&plan, &tool_name);
+        let mut synthetic = synthetic_agent_type(&plan, &tool_name)?;
+        add_error_multimodal_collection_methods(&plan.tool, &mut synthetic);
         let inner = MoonBitBridgeGenerator::new_guest_with_extra_reserved_names(
             synthetic,
             target_path,
@@ -87,7 +87,7 @@ impl MoonBitToolBridgeGenerator {
             reserved,
         )?;
         Ok(Self {
-            tool,
+            plan,
             tool_name,
             rpc_tool_name,
             target_path: target_path.to_path_buf(),
@@ -131,6 +131,11 @@ impl MoonBitToolBridgeGenerator {
                 "\"golemcloud/golem_sdk/schema_model_host\" @model_host",
             ),
             ("@tool.", "\"golemcloud/golem_sdk/tool\""),
+            ("@rpc.", "\"golemcloud/golem_sdk/rpc\""),
+            (
+                "@systemClock.",
+                "\"golemcloud/golem_sdk/interface/wasi/clocks/system-clock\" @systemClock",
+            ),
         ]
         .into_iter()
         .filter_map(|(usage, import)| content.contains(usage).then_some(import))
@@ -230,11 +235,36 @@ impl MoonBitToolBridgeGenerator {
             }
         }
         let names = unique_idents_with_reserved(preferred, &["new", "drop"]);
+        let mut generated_names = BTreeSet::from(["new".to_string(), "drop".to_string()]);
+        for ((index, accessor), name) in planned.iter().zip(&names) {
+            let mut surfaces = vec![name.clone()];
+            if !accessor {
+                let body = self.node(*index)?.body.as_ref().context("missing body")?;
+                surfaces.push(format!("trigger_{name}"));
+                surfaces.push(format!("get_{name}_invocation"));
+                if !body.stdin.as_ref().is_some_and(|s| s.required) {
+                    surfaces.push(format!("schedule_{name}"));
+                }
+            }
+            for surface in surfaces {
+                if !generated_names.insert(surface.clone()) {
+                    return Err(anyhow!(
+                        "generated MoonBit tool client method collision: {surface}"
+                    ));
+                }
+            }
+        }
         for ((index, accessor), name) in planned.into_iter().zip(names) {
             if accessor {
                 self.accessor_method(writer, index, client, &name)?;
             } else {
-                self.leaf_method(writer, index, client, &name)?;
+                self.leaf_method(writer, index, client, &name, None)?;
+                let body = self.node(index)?.body.as_ref().context("missing body")?;
+                let scheduled = !body.stdin.as_ref().is_some_and(|s| s.required);
+                self.leaf_method(writer, index, client, &name, Some(false))?;
+                if scheduled {
+                    self.leaf_method(writer, index, client, &name, Some(true))?;
+                }
             }
             writer.blank();
         }
@@ -254,11 +284,9 @@ impl MoonBitToolBridgeGenerator {
             .cloned()
             .context("missing child client")?;
         let child = self.node(child_index)?.clone();
-        let fields = global_surfaces(&self.tool, child_index)
-            .into_iter()
-            .filter(|surface| !parent.provided.contains(surface))
-            .map(|surface| self.field(child_index, surface))
-            .collect::<anyhow::Result<Vec<_>>>()?;
+        let fields = self
+            .plan
+            .accessor_fields(child_index, |s| self.field(child_index, s))?;
         let param_names = self.param_names(&fields);
         let params = self.param_decls(&fields, &param_names)?;
 
@@ -310,33 +338,42 @@ impl MoonBitToolBridgeGenerator {
         command_index: usize,
         client: &ClientNode,
         method_name: &str,
+        accepted: Option<bool>,
     ) -> anyhow::Result<()> {
         let node = self.node(command_index)?.clone();
         let body = node
             .body
             .as_ref()
             .context("leaf method needs command body")?;
-        let (_, remaining_fields) = self.leaf_fields(command_index, &client.provided)?;
+        let remaining_fields = self
+            .plan
+            .leaf_fields(command_index, |s| self.field(command_index, s))?
+            .remaining;
         let model = self.canonical_model_expr(command_index)?;
         let param_names = self.param_names(&remaining_fields);
         let mut params = self.param_decls(&remaining_fields, &param_names)?;
-        let stdin = match &body.stdin {
-            Some(stdin) if stdin.required => {
+        let stdin = match (&body.stdin, accepted) {
+            (_, Some(true)) => "None",
+            (Some(stdin), _) if stdin.required => {
                 params.push("stdin : @asyncCore.Stream[Byte]".to_string());
                 "Some(stdin)"
             }
-            Some(_) => {
+            (Some(_), _) => {
                 params.push("stdin : @asyncCore.Stream[Byte]?".to_string());
                 "stdin"
             }
-            None => "None",
+            (None, _) => "None",
         };
         let error_type = self.error_type(command_index, body);
         let success_type = self.success_type(body)?;
         let has_stdout = body.stdout.is_some();
         let has_stderr = body.stderr.is_some();
-        let has_output = has_stdout || has_stderr;
-        let client_success_type = if has_output {
+        let has_output = accepted.is_none() && (has_stdout || has_stderr);
+        let handle_type =
+            format!("@rpc.Invocation[Result[{success_type}, @tool.ToolError[{error_type}]]]");
+        let client_success_type = if accepted.is_some() {
+            handle_type.clone()
+        } else if has_output {
             format!("@tool.TypedToolInvocation[{success_type}, {error_type}]")
         } else {
             success_type.clone()
@@ -345,11 +382,18 @@ impl MoonBitToolBridgeGenerator {
         write_doc(writer, &node);
         writer.line("///|");
         writer.line("#warnings(\"-unused_try\")");
+        let emitted_name = match accepted {
+            None => method_name.to_string(),
+            Some(false) => format!("trigger_{method_name}"),
+            Some(true) => format!("schedule_{method_name}"),
+        };
+        if accepted == Some(true) {
+            params.insert(0, "__golem_scheduled_at : @systemClock.Instant".to_string());
+        }
         writer.line(format!(
-            "pub {}fn {}::{}(self : {}{}) -> Result[{}, @tool.ToolError[{}]] {{",
-            if has_output { "" } else { "async " },
+            "pub async fn {}::{}(self : {}{}) -> Result[{}, @tool.ToolError[{}]] {{",
             client.struct_name,
-            method_name,
+            emitted_name,
             client.struct_name,
             format_params(&params),
             client_success_type,
@@ -389,12 +433,7 @@ impl MoonBitToolBridgeGenerator {
         writer.dedent();
         writer.line("}");
 
-        let path = moonbit_string_array(
-            &command_path(&self.tool, command_index)?
-                .into_iter()
-                .skip(1)
-                .collect::<Vec<_>>(),
-        );
+        let path = moonbit_string_array(&self.plan.path(command_index)[1..]);
         let error_decoder = if body.errors.is_empty() {
             "fn(_, _) { None }".to_string()
         } else {
@@ -404,14 +443,85 @@ impl MoonBitToolBridgeGenerator {
                     .context("missing error enum")?,
             )
         };
+        let wire_error_decoder = if body.errors.is_empty() {
+            "fn(_, _) { None }".to_string()
+        } else {
+            let names = moonbit_string_array(
+                &body
+                    .errors
+                    .iter()
+                    .map(|error| error.name.clone())
+                    .collect::<Vec<_>>(),
+            );
+            format!(
+                "fn(name, payload) {{ if !{names}.contains(name) {{ return None }}; let decoded = @model_host.typed_schema_value_from_wit(payload) catch {{ error => return Some(Err(repr(error))) }}; let outcome = {error_decoder}(name, decoded); if outcome is Some(Err(_)) {{ decoded.value.release_resources(@model_host.resource_drops()) }}; outcome }}"
+            )
+        };
+        if let Some(scheduled) = accepted {
+            let call = if scheduled {
+                format!(
+                    "self.client.schedule(__golem_scheduled_at, {path}, input, {error_decoder})"
+                )
+            } else {
+                format!("self.client.trigger({path}, input, {stdin}, {error_decoder})")
+            };
+            writer.line(format!("match {call} {{"));
+            writer.indent();
+            writer.line("Err(error) => Err(error)");
+            writer.line("Ok(invocation) => Ok(invocation.map(fn(outcome) {");
+            writer.indent();
+            writer.line("outcome.bind(fn(result) {");
+            writer.indent();
+            self.result_decode(writer, body, false)?;
+            writer.dedent();
+            writer.line("})");
+            writer.dedent();
+            writer.line("}))");
+            writer.dedent();
+            writer.line("}");
+            writer.dedent();
+            writer.line("}");
+            if !scheduled {
+                writer.blank();
+                writer.line("///|");
+                writer.line(format!("pub fn {}::get_{}_invocation(_self : {}, id : @rpc.InvocationId) -> {handle_type} {{", client.struct_name, method_name, client.struct_name));
+                writer.indent();
+                writer.line(format!(
+                    "@tool.get_invocation(id, {wire_error_decoder}, fn(result) {{"
+                ));
+                writer.indent();
+                self.result_decode(writer, body, true)?;
+                writer.dedent();
+                writer.line("})");
+                writer.dedent();
+                writer.line("}");
+            }
+            return Ok(());
+        }
         if has_output {
-            writer.line("let input = try @model.typed_schema_value_to_wit(input) catch {");
+            writer.line("let input = try {");
+            writer.indent();
+            writer.line("errdefer {");
+            writer.indent();
+            writer.line("input.value.rollback_input_resources(@model_host.resource_drops())");
+            if let Some(spec) = &body.stdin {
+                writer.line(if spec.required {
+                    "@asyncCore.protect_from_cancel(() => { stdin.drop() })"
+                } else {
+                    "if stdin is Some(stream) { @asyncCore.protect_from_cancel(() => { stream.drop() }) }"
+                });
+            }
+            writer.dedent();
+            writer.line("}");
+            writer.line("@model.typed_schema_value_to_wit_async(input)");
+            writer.dedent();
+            writer.line("} catch {");
             writer.indent();
             writer.line("error => return Err(@tool.tool_protocol_error(\"failed to encode tool input: \" + repr(error)))");
             writer.dedent();
             writer.line("}");
             writer.line(format!(
-                "match self.client.start({path}, input, {stdin}, {has_stdout}, {has_stderr}, {error_decoder}) {{"
+                "match self.client.start({path}, input, {stdin}, {has_stdout}, {has_stderr}, {wire_error_decoder}) {{"
             ));
             writer.indent();
             writer.line("Err(error) => Err(error)");
@@ -514,9 +624,20 @@ impl MoonBitToolBridgeGenerator {
                 .as_ref()
                 .context("error enum command has no body")?;
             let variants = error_variant_names(body);
-            let wire_error = body.stdout.is_some();
+            // Streams and host-managed values (secrets, quota tokens, permission cards) have
+            // no `Eq`, so an error that carries one cannot derive it.
+            let mut comparable = true;
+            for payload in body.errors.iter().filter_map(|case| case.payload.as_ref()) {
+                if contains_stream_in_graph(&self.plan.tool.schema, payload)
+                    || find_host_managed_type(&self.plan.tool.schema, payload)?.is_some()
+                {
+                    comparable = false;
+                }
+            }
             writer.line("///|");
-            writer.line("#derive(Eq)");
+            if comparable {
+                writer.line("#derive(Eq)");
+            }
             writer.line(format!("pub(all) enum {error_name} {{"));
             writer.indent();
             for (case, variant) in body.errors.iter().zip(&variants) {
@@ -532,27 +653,19 @@ impl MoonBitToolBridgeGenerator {
             writer.dedent();
             writer.line("}");
             writer.blank();
-            writer.line(format!(
-                "pub extend {error_name} with Eq::{{equal, not_equal}}"
-            ));
-            writer.blank();
+            if comparable {
+                writer.line(format!(
+                    "pub extend {error_name} with Eq::{{equal, not_equal}}"
+                ));
+                writer.blank();
+            }
 
             writer.line("///|");
             writer.line(format!(
-                "fn {}(name : String, value : {}.TypedSchemaValue) -> Result[{error_name}, String]? {{",
-                error_decoder_name(error_name), if wire_error { "@types" } else { "@model" }
+                "fn {}(name : String, value : @model.TypedSchemaValue) -> Result[{error_name}, String]? {{",
+                error_decoder_name(error_name)
             ));
             writer.indent();
-            if wire_error {
-                writer
-                    .line("let value = try @model_host.typed_schema_value_from_wit(value) catch {");
-                writer.indent();
-                writer.line(
-                    "error => return Some(Err(\"failed to decode tool error: \" + repr(error)))",
-                );
-                writer.dedent();
-                writer.line("}");
-            }
             writer.line("match name {");
             writer.indent();
             let mut grouped = BTreeMap::<&str, Vec<_>>::new();
@@ -622,6 +735,7 @@ impl MoonBitToolBridgeGenerator {
 
     fn canonical_model_expr(&self, command_index: usize) -> anyhow::Result<String> {
         let model = self
+            .plan
             .tool
             .canonical_input_model(command_index)
             .map_err(|error| anyhow!("failed to build canonical tool input model: {error}"))?;
@@ -630,7 +744,7 @@ impl MoonBitToolBridgeGenerator {
             .iter()
             .map(|field| FieldGraph {
                 graph: SchemaGraph {
-                    defs: reachable_defs(&self.tool.schema, &field.type_),
+                    defs: reachable_defs(&self.plan.tool.schema, &field.type_),
                     root: field.type_.clone(),
                 },
             })
@@ -656,37 +770,10 @@ impl MoonBitToolBridgeGenerator {
         ))
     }
 
-    fn leaf_fields(
-        &self,
-        command_index: usize,
-        provided: &[CanonicalSurfaceRef],
-    ) -> anyhow::Result<(Vec<CanonicalInputField>, Vec<CanonicalInputField>)> {
-        let provided_fields = provided
-            .iter()
-            .map(|surface| self.field(command_index, *surface))
-            .collect::<anyhow::Result<Vec<_>>>()?;
-        let provided_names = provided_fields
-            .iter()
-            .flat_map(field_names)
-            .collect::<BTreeSet<_>>();
-        let mut remaining = Vec::new();
-        for surface in self.tool.canonical_input_surfaces(command_index) {
-            let field = self.field(command_index, surface)?;
-            if provided.contains(&surface)
-                || field_names(&field)
-                    .into_iter()
-                    .any(|name| provided_names.contains(&name))
-            {
-                continue;
-            }
-            remaining.push(field);
-        }
-        Ok((provided_fields, remaining))
-    }
-
     fn param_names(&self, fields: &[CanonicalInputField]) -> Vec<String> {
         let mut reserved = vec![
             "self",
+            "__golem_scheduled_at",
             "stdin",
             "client",
             "inherited",
@@ -759,7 +846,8 @@ impl MoonBitToolBridgeGenerator {
     }
 
     fn node(&self, index: usize) -> anyhow::Result<&CommandNode> {
-        self.tool
+        self.plan
+            .tool
             .commands
             .nodes
             .get(index)
@@ -779,7 +867,8 @@ impl MoonBitToolBridgeGenerator {
         command_index: usize,
         surface: CanonicalSurfaceRef,
     ) -> anyhow::Result<CanonicalInputField> {
-        self.tool
+        self.plan
+            .tool
             .canonical_field_for_surface(command_index, surface)
             .ok_or_else(|| {
                 anyhow!("canonical surface {surface:?} did not resolve for command {command_index}")
@@ -869,7 +958,7 @@ fn is_identifier_char(ch: char) -> bool {
     ch.is_ascii_alphanumeric() || ch == '_'
 }
 
-fn collect_names(tool: &Tool, tool_name: &str) -> anyhow::Result<CollectedNames> {
+fn collect_names(plan: &ToolPlan, tool_name: &str) -> CollectedNames {
     let mut clients = BTreeMap::new();
     let mut error_names = BTreeMap::new();
     let mut reserved = BTreeSet::new();
@@ -877,86 +966,23 @@ fn collect_names(tool: &Tool, tool_name: &str) -> anyhow::Result<CollectedNames>
         .into_iter()
         .map(str::to_string)
         .collect();
-    collect_node_names(
-        tool,
-        tool_name,
-        0,
-        Vec::new(),
-        Vec::new(),
-        &mut clients,
-        &mut error_names,
-        &mut used,
-        &mut reserved,
-    )?;
-    Ok((clients, error_names, reserved.into_iter().collect()))
-}
-
-#[allow(clippy::too_many_arguments)]
-fn collect_node_names(
-    tool: &Tool,
-    tool_name: &str,
-    index: usize,
-    path: Vec<String>,
-    provided: Vec<CanonicalSurfaceRef>,
-    clients: &mut BTreeMap<usize, ClientNode>,
-    error_names: &mut BTreeMap<usize, String>,
-    used: &mut BTreeSet<String>,
-    reserved: &mut BTreeSet<String>,
-) -> anyhow::Result<()> {
-    let node = tool
-        .commands
-        .nodes
-        .get(index)
-        .context("command index out of bounds")?;
-    if !node.subcommands.is_empty() || index == 0 {
-        let struct_name = unique_name(client_struct_name(tool_name, &path), used);
-        reserved.insert(struct_name.clone());
-        clients.insert(
-            index,
-            ClientNode {
-                index,
-                struct_name,
-                provided: provided.clone(),
-            },
-        );
+    for (index, node, path) in plan.preorder() {
+        if !node.subcommands.is_empty() || index == 0 {
+            let struct_name = unique_name(client_struct_name(tool_name, path), &mut used);
+            reserved.insert(struct_name.clone());
+            clients.insert(index, ClientNode { index, struct_name });
+        }
+        if node
+            .body
+            .as_ref()
+            .is_some_and(|body| !body.errors.is_empty())
+        {
+            let error_name = unique_name(error_enum_name(tool_name, path), &mut used);
+            reserved.insert(error_name.clone());
+            error_names.insert(index, error_name);
+        }
     }
-    if node
-        .body
-        .as_ref()
-        .is_some_and(|body| !body.errors.is_empty())
-    {
-        let error_name = unique_name(error_enum_name(tool_name, &path), used);
-        reserved.insert(error_name.clone());
-        error_names.insert(index, error_name);
-    }
-    for child_index in &node.subcommands {
-        let child_index = idx_to_usize(*child_index)?;
-        let child = tool
-            .commands
-            .nodes
-            .get(child_index)
-            .context("child command index out of bounds")?;
-        let mut child_path = path.clone();
-        child_path.push(child.name.clone());
-        let mut child_provided = provided.clone();
-        child_provided.extend(
-            global_surfaces(tool, child_index)
-                .into_iter()
-                .filter(|surface| !provided.contains(surface)),
-        );
-        collect_node_names(
-            tool,
-            tool_name,
-            child_index,
-            child_path,
-            child_provided,
-            clients,
-            error_names,
-            used,
-            reserved,
-        )?;
-    }
-    Ok(())
+    (clients, error_names, reserved.into_iter().collect())
 }
 
 fn client_struct_name(tool_name: &str, path: &[String]) -> String {
@@ -1003,7 +1029,7 @@ mod tests {
         CommandBody, CommandIndex, CommandTree, Doc, ErrorCase, ErrorKind, Formatter, Globals,
         OptionShape, OptionSpec, Positional, Positionals, ResultSpec, StreamSpec,
     };
-    use golem_common::schema::{MetadataEnvelope, Role, SchemaType};
+    use golem_common::schema::{MetadataEnvelope, Role, SchemaType, SecretSpec};
     use test_r::test;
 
     fn doc(summary: &str) -> Doc {
@@ -1016,6 +1042,7 @@ mod tests {
 
     fn body() -> CommandBody {
         CommandBody {
+            prompt_hint: None,
             positionals: Positionals::default(),
             options: vec![],
             flags: vec![],
@@ -1217,9 +1244,9 @@ mod tests {
             "pub(all) struct SearchClient",
             "pub(all) struct SearchAdminClient",
             "pub(all) enum SearchError",
-            "pub fn SearchClient::search(",
+            "pub async fn SearchClient::search(",
             "pub fn SearchClient::admin(",
-            "pub fn SearchAdminClient::reset(",
+            "pub async fn SearchAdminClient::reset(",
             "self.client.start([],",
             "self.client.start([\"admin\", \"reset\"],",
             "self.client.start([\"required-pair\"],",
@@ -1251,16 +1278,114 @@ mod tests {
         let source = std::fs::read_to_string(target.join("client/client.mbt")).unwrap();
         for expected in [
             "pub(all) struct SearchClient",
-            "pub fn SearchClient::search(",
+            "pub async fn SearchClient::search(",
             "pub fn SearchClient::admin(",
-            "pub fn SearchAdminClient::reset(",
-            "pub(all) enum SearchError",
+            "pub async fn SearchAdminClient::reset(",
+            "#derive(Eq)\npub(all) enum SearchError",
+            "pub extend SearchError with Eq::{equal, not_equal}",
             "@tool.build_canonical_input(model, values)",
             "@tool.CanonicalInputModel::{ fields:",
             "@asyncCore.Stream[Byte]?",
             "pub fn SearchAdminClient::drop",
+            "pub async fn SearchClient::trigger_value_only(",
+            "pub async fn SearchClient::schedule_value_only(",
+            "pub fn SearchClient::get_value_only_invocation(",
+            "@rpc.Invocation[Result[UInt64, @tool.ToolError[@tool.NoToolError]]]",
+            "self.client.trigger([\"value-only\"],",
+            "self.client.schedule(__golem_scheduled_at, [\"value-only\"],",
+            "@model.typed_schema_value_to_wit_async(input)",
         ] {
             assert!(source.contains(expected), "missing {expected}:\n{source}");
+        }
+        assert!(source.contains("::trigger_required_pair("));
+        assert!(source.contains("::schedule_required_pair("));
+        assert!(source.contains("::get_required_pair_invocation("));
+        assert!(!source.contains("async_invoke_and_await"));
+        let package = std::fs::read_to_string(target.join("client/moon.pkg")).unwrap();
+        assert!(package.contains("golemcloud/golem_sdk/rpc"));
+        assert!(package.contains("golemcloud/golem_sdk/interface/wasi/clocks/system-clock"));
+    }
+
+    #[test]
+    fn tool_generation_accepts_required_outputs_and_preserves_stdin_restrictions() {
+        for (stdout, stderr) in [(true, false), (false, true), (true, true)] {
+            for required_stdin in [false, true] {
+                let dir = tempfile::TempDir::new().unwrap();
+                let target = Utf8Path::from_path(dir.path()).unwrap();
+                let mut tool = test_tool();
+                let body = tool.commands.nodes[0].body.as_mut().unwrap();
+                let output = StreamSpec {
+                    doc: doc("output"),
+                    mime: vec![],
+                    required: true,
+                };
+                body.stdout = stdout.then(|| output.clone());
+                body.stderr = stderr.then_some(output);
+                body.stdin.as_mut().unwrap().required = required_stdin;
+                let mut generator = MoonBitToolBridgeGenerator::new(tool, target, true).unwrap();
+                generator.generate().unwrap();
+                let source = std::fs::read_to_string(target.join("client/client.mbt")).unwrap();
+                assert!(source.contains("::trigger_search("));
+                assert!(source.contains("::get_search_invocation("));
+                assert_eq!(source.contains("::schedule_search("), !required_stdin);
+                assert!(
+                    source.contains("self.client.trigger([], input, Some(stdin),")
+                        || !required_stdin
+                );
+                assert!(source.contains("@tool.get_invocation(id,"));
+            }
+        }
+    }
+
+    #[test]
+    fn tool_generation_preserves_deadline_arguments_and_prehost_stdin_cleanup() {
+        for required in [false, true] {
+            let dir = tempfile::TempDir::new().unwrap();
+            let target = Utf8Path::from_path(dir.path()).unwrap();
+            let mut tool = test_tool();
+            let body = tool.commands.nodes[0].body.as_mut().unwrap();
+            body.stdin.as_mut().unwrap().required = required;
+            body.positionals
+                .fixed
+                .push(positional("scheduled_at", SchemaType::string()));
+            body.positionals
+                .fixed
+                .push(positional("__golem_scheduled_at", SchemaType::string()));
+            let mut generator = MoonBitToolBridgeGenerator::new(tool, target, true).unwrap();
+            generator.generate().unwrap();
+            let source = std::fs::read_to_string(target.join("client/client.mbt")).unwrap();
+            assert!(source.contains("scheduled_at : String"), "{source}");
+            if !required {
+                assert!(
+                    source.contains("__golem_scheduled_at : @systemClock.Instant"),
+                    "{source}"
+                );
+                assert!(
+                    !source.contains("__golem_scheduled_at : String"),
+                    "{source}"
+                );
+            }
+            let start = source.find("pub async fn SearchClient::search(").unwrap();
+            let end = source[start..].find("match self.client.start").unwrap() + start;
+            let prehost = &source[start..end];
+            assert!(prehost.contains("errdefer {"), "{prehost}");
+            assert!(
+                prehost.contains(if required {
+                    "@asyncCore.protect_from_cancel(() => { stdin.drop() })"
+                } else {
+                    "if stdin is Some(stream) { @asyncCore.protect_from_cancel(() => { stream.drop() }) }"
+                }),
+                "{prehost}"
+            );
+            assert!(!prehost.contains("drop_sync"), "{prehost}");
+            assert!(
+                source.contains(".contains(name) { return None }"),
+                "{source}"
+            );
+            assert!(
+                source.contains("if outcome is Some(Err(_)) { decoded.value.release_resources"),
+                "{source}"
+            );
         }
     }
 
@@ -1337,6 +1462,60 @@ mod tests {
         generator
             .generate()
             .expect("valid multimodal tool error payload should generate");
+    }
+
+    #[test]
+    fn tool_generation_omits_eq_for_error_payloads_without_eq() {
+        for (name, error, payload) in [
+            (
+                "echo-secret",
+                "EchoSecretError",
+                SchemaType::secret(SecretSpec::default()),
+            ),
+            (
+                "echo-stream",
+                "EchoStreamError",
+                SchemaType::stream(Some(SchemaType::u32())),
+            ),
+        ] {
+            let mut root = node(name);
+            root.body = Some(CommandBody {
+                errors: vec![ErrorCase {
+                    name: "returned".to_string(),
+                    doc: doc("returned"),
+                    kind: ErrorKind::RuntimeError,
+                    exit_code: 1,
+                    payload: Some(payload),
+                }],
+                ..body()
+            });
+            let tool = Tool {
+                version: "1".to_string(),
+                requires_filesystem: false,
+                http_mount: None,
+                commands: CommandTree { nodes: vec![root] },
+                schema: SchemaGraph::empty(),
+            };
+            validate_tool(&tool).expect("valid tool error payload");
+
+            let dir = tempfile::TempDir::new().unwrap();
+            let target = Utf8Path::from_path(dir.path()).unwrap();
+            let mut generator = MoonBitToolBridgeGenerator::new(tool, target, true).unwrap();
+            generator.generate().unwrap();
+            let source = std::fs::read_to_string(target.join("client/client.mbt")).unwrap();
+            assert!(
+                source.contains(&format!("pub(all) enum {error}")),
+                "{source}"
+            );
+            assert!(
+                !source.contains(&format!("#derive(Eq)\npub(all) enum {error}")),
+                "{source}"
+            );
+            assert!(
+                !source.contains(&format!("pub extend {error} with Eq")),
+                "{source}"
+            );
+        }
     }
 
     #[test]

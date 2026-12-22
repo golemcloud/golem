@@ -15,10 +15,15 @@
 use super::*;
 
 impl RemoteInvocationRpc {
-    pub fn new(worker_proxy: Arc<dyn WorkerProxy>, shard_service: Arc<dyn ShardService>) -> Self {
+    pub fn new(
+        worker_proxy: Arc<dyn WorkerProxy>,
+        shard_service: Arc<dyn ShardService>,
+        environment_state_service: Arc<dyn EnvironmentStateService>,
+    ) -> Self {
         Self {
             worker_proxy,
             _shard_service: shard_service,
+            environment_state_service,
         }
     }
 }
@@ -27,28 +32,74 @@ impl RemoteInvocationRpc {
 #[async_trait]
 #[golem_async_trait::region_simple]
 impl Rpc for RemoteInvocationRpc {
+    async fn admit_external_tool(
+        &self,
+        start: InvocationStart,
+    ) -> Result<InvocationAccepted, RpcError> {
+        let request = InvocationRequest {
+            request: Some(invocation_request::Request::Start(start)),
+        };
+        let mut state = InvocationSessionState::default();
+        state
+            .validate_trusted_request(&request)
+            .map_err(|details| RpcError::ProtocolError { details })?;
+        let mut inbound = self
+            .worker_proxy
+            .invoke_agent_session(Box::pin(tokio_stream::iter([request])))
+            .await?;
+        let response = inbound
+            .next()
+            .await
+            .ok_or_else(|| RpcError::RemoteInternalError {
+                details: "tool invocation ended before committed acceptance".into(),
+            })?
+            .map_err(session_transport_failure)?;
+        state
+            .validate_response(&response)
+            .map_err(|details| RpcError::ProtocolError { details })?;
+        match response.response {
+            Some(invocation_response::Response::Accepted(accepted)) => Ok(accepted),
+            Some(invocation_response::Response::Rejected(rejected)) => {
+                Err(rpc_error_from_rejection(rejected))
+            }
+            Some(invocation_response::Response::Finished(finished)) => {
+                Err(rpc_error_from_invocation_finished(finished))
+            }
+            _ => Err(RpcError::ProtocolError {
+                details: "unexpected response before tool acceptance".into(),
+            }),
+        }
+    }
+
     async fn invocation_handle(
         &self,
         invocation_id: &golem_common::model::OwnedInvocationId,
         caller: &Caller,
+        ancestors: &golem_common::base_model::InvocationAncestors,
         operation: InvocationHandleOperation,
         auth: &AuthCtx,
     ) -> Result<InvocationHandleSuccess, WorkerExecutorError> {
         let environment_id = invocation_handle_environment(&caller.immediate)?;
-        let owner = invocation_handle_owner(invocation_id)?;
+        let owner = invocation_handle_owner(
+            invocation_id,
+            environment_id,
+            self.environment_state_service.as_ref(),
+        )
+        .await?;
         self.worker_proxy
             .invocation_handle(
                 golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleRequest {
-                    agent_id: Some((*owner).into()),
+                    agent_id: Some(owner.into()),
                     environment_id: Some(environment_id.into()),
                     invocation_id: Some(invocation_id.id().0.into()),
                     caller: Some(caller.clone().into()),
                     auth_ctx: Some(auth.clone().into()),
                     operation: operation as i32,
+                    ancestors: Some(ancestors.into()),
                 },
             )
             .await
-            .map_err(Into::into)
+            .map_err(|error| tool_handle_error(invocation_id, error.into()))
     }
 
     async fn wake_waiter(
@@ -149,6 +200,7 @@ impl Rpc for RemoteInvocationRpc {
         self_env: &[(String, String)],
         self_stack: InvocationContextStack,
         caller: &Caller,
+        ancestors: &InvocationAncestors,
         config: Vec<AgentConfigEntryDto>,
         auth_ctx: &AuthCtx,
         idempotency_key: IdempotencyKey,
@@ -164,6 +216,7 @@ impl Rpc for RemoteInvocationRpc {
                 self_stack,
                 config,
                 caller.clone(),
+                ancestors,
                 auth_ctx,
                 Some(idempotency_key),
             )
@@ -190,6 +243,7 @@ impl Rpc for RemoteInvocationRpc {
         self_env: &[(String, String)],
         self_stack: InvocationContextStack,
         caller: &Caller,
+        ancestors: &InvocationAncestors,
         config: Vec<AgentConfigEntryDto>,
         auth_ctx: &AuthCtx,
         idempotency_key: Option<IdempotencyKey>,
@@ -211,6 +265,7 @@ impl Rpc for RemoteInvocationRpc {
                 self_stack,
                 config,
                 caller,
+                ancestors,
                 auth_ctx,
                 // The receiving executor checks a fresh ephemeral instance against the same owner
                 // key the caller derived it from.
@@ -239,6 +294,7 @@ impl Rpc for RemoteInvocationRpc {
         self_env: &[(String, String)],
         self_stack: InvocationContextStack,
         caller: &Caller,
+        ancestors: &InvocationAncestors,
         config: Vec<AgentConfigEntryDto>,
         auth_ctx: &AuthCtx,
         scope_card: Option<ScopeCard>,
@@ -261,6 +317,7 @@ impl Rpc for RemoteInvocationRpc {
                 self_stack,
                 config,
                 caller,
+                ancestors,
                 owned_agent_id.environment_id,
                 auth_ctx,
                 scope_card,
@@ -294,6 +351,7 @@ impl Rpc for RemoteInvocationRpc {
         self_env: &[(String, String)],
         self_stack: InvocationContextStack,
         caller: &Caller,
+        ancestors: &InvocationAncestors,
         config: Vec<AgentConfigEntryDto>,
         auth_ctx: &AuthCtx,
         scope_card: Option<ScopeCard>,
@@ -337,6 +395,7 @@ impl Rpc for RemoteInvocationRpc {
                     .transpose()
                     .map_err(|details| RpcError::ProtocolError { details })?,
                 external_tool: None,
+                ancestors: Some(ancestors.into()),
             })),
         };
         let mut accepted_inputs = Some(accepted_inputs);
@@ -559,6 +618,7 @@ impl Rpc for RemoteInvocationRpc {
         self_env: &[(String, String)],
         self_stack: InvocationContextStack,
         caller: &Caller,
+        ancestors: &InvocationAncestors,
         config: Vec<AgentConfigEntryDto>,
         auth_ctx: &AuthCtx,
     ) -> Result<(), RpcError> {
@@ -579,6 +639,7 @@ impl Rpc for RemoteInvocationRpc {
                 self_stack,
                 config,
                 caller,
+                ancestors,
                 owned_agent_id.environment_id,
                 auth_ctx,
                 None,
@@ -614,10 +675,14 @@ fn session_transport_failure(status: tonic::Status) -> RpcError {
 
 pub(super) fn rpc_error_from_rejection(rejected: InvocationRejected) -> RpcError {
     // A reused key of a cancelled invocation is rejected before acceptance; it keeps the
-    // permanent `cancelled` error of a finished one.
+    // permanent `cancelled` error of a finished one. A reentrant call is permanent too, and a
+    // full pending bound is transient, so the caller repairs it with the same key.
     if let Some(worker_error) = &rejected.worker_error
-        && let Ok(error @ WorkerExecutorError::InvocationCancelled) =
-            WorkerExecutorError::try_from(worker_error.clone())
+        && let Ok(
+            error @ (WorkerExecutorError::InvocationCancelled
+            | WorkerExecutorError::ReentrantCall { .. }
+            | WorkerExecutorError::PendingBoundFull { .. }),
+        ) = WorkerExecutorError::try_from(worker_error.clone())
     {
         return error.into();
     }
@@ -737,6 +802,8 @@ pub(super) fn scheduled_invocation_start(
             .transpose()
             .map_err(|details| RpcError::ProtocolError { details })?,
         external_tool: None,
+        // A scheduled invocation runs on its own: it descends from no running call.
+        ancestors: None,
     };
     Ok((start, idempotency_key))
 }

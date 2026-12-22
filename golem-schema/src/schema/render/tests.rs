@@ -1073,7 +1073,9 @@ fn schema_type_corpus_preserves_json_and_structural_values() {
                 defs: defs.clone(),
                 root: serde_json::from_value(types[type_name].clone()).unwrap(),
             };
-            validate_graph(&graph).unwrap_or_else(|error| panic!("{id}: {error:?}"));
+            if valid {
+                exercised_types.insert(type_name);
+            }
             let json_schema = to_json_schema(&graph, &graph.root).unwrap();
             let validator = jsonschema::validator_for(&json_schema)
                 .unwrap_or_else(|error| panic!("{id}: JSON Schema: {error}"));
@@ -1082,9 +1084,26 @@ fn schema_type_corpus_preserves_json_and_structural_values() {
                 valid,
                 "{id}: JSON Schema"
             );
+            #[cfg(not(feature = "regex"))]
+            if let SchemaType::Union { spec, .. } = &graph.root
+                && spec.branches.iter().any(|branch| {
+                    matches!(
+                        branch.discriminator,
+                        crate::schema::DiscriminatorRule::Regex { .. }
+                    )
+                })
+            {
+                assert!(matches!(
+                    validate_graph(&graph).unwrap_err().as_slice(),
+                    [crate::schema::validation::SchemaError::UnsupportedFeature(
+                        "regex"
+                    )]
+                ));
+                continue;
+            }
+            validate_graph(&graph).unwrap_or_else(|error| panic!("{id}: {error:?}"));
             let decoded = super::from_untrusted_json_value(&graph, &graph.root, &case["json"]);
             if valid {
-                exercised_types.insert(type_name);
                 let expected = structural_type_corpus_value(case["wire"].clone());
                 validate_value(&graph, &graph.root, &expected)
                     .unwrap_or_else(|error| panic!("{id}: {error:?}"));

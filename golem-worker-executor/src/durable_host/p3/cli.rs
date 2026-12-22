@@ -350,6 +350,7 @@ async fn emit_stdio_event_access<Ctx: WorkerCtx, U: 'static>(
         oplog,
         is_live,
         parent_start_index,
+        invocation,
         trace_context,
     ) = accessor.with(|mut access| {
         let ctx = durable_worker_ctx::<Ctx, U>(access.data_mut());
@@ -372,14 +373,14 @@ async fn emit_stdio_event_access<Ctx: WorkerCtx, U: 'static>(
         (
             event,
             ctx.owner_component_metadata()
-                .metadata
-                .has_oplog_processor(),
+                .is_some_and(|component| component.metadata.has_oplog_processor()),
             ctx.owned_agent_id.clone(),
             ctx.public_state.clone(),
             ctx.state.replay_state.clone(),
             ctx.state.oplog.clone(),
             ctx.state.is_live(),
             ctx.entity_parent_start_index(),
+            ctx.log_invocation_anchor(),
             trace_context,
         )
     });
@@ -393,6 +394,7 @@ async fn emit_stdio_event_access<Ctx: WorkerCtx, U: 'static>(
         &oplog,
         is_live,
         parent_start_index,
+        invocation,
         trace_context,
     )
     .await;

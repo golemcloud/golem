@@ -1,13 +1,13 @@
 ---
 name: golem-annotate-agent-scala
-description: "Adding prompt and description annotations to Scala agent methods. Use when the user asks to add descriptions, prompts, or documentation metadata to agent methods for AI/LLM discovery."
+description: "Adding prompt and description annotations to Scala actor (agent) methods. Use when the user asks to add descriptions, prompts, or documentation metadata to actor methods for AI/LLM discovery."
 ---
 
-# Annotating Agent Methods (Scala)
+# Annotating Actor Methods (Scala)
 
 ## Overview
 
-Golem agents can annotate methods with `@prompt` and `@description` annotations. These provide metadata for AI/LLM tool discovery — agents with annotated methods can be used as tools by LLM-based systems.
+Golem actors can annotate methods with `@prompt` and `@description` annotations. These provide metadata for AI/LLM tool discovery — actors with annotated methods can be used as tools by LLM-based systems.
 
 ## Annotations
 

@@ -16,6 +16,7 @@ use super::*;
 use crate::durable_host::durable_stream::registration::registered_stream;
 use crate::durable_host::durable_stream::tests::{TestIdentity, identity, registration};
 use crate::model::ExecutionStatus;
+use crate::read_only_lock;
 use crate::services::golem_config::GolemConfig;
 use crate::services::oplog::retention::OplogRetention;
 use crate::services::oplog::tests::{ReadCountingBlobStorage, ReadCountingIndexedStorage};
@@ -32,7 +33,6 @@ use golem_common::model::durable_stream::{
     StreamRegistrationInvocation, StreamRootKind, StreamSessionMappingUpdateRecord,
 };
 use golem_common::model::{AgentMetadata, AgentStatusRecord, RetryConfig, Timestamp};
-use golem_common::read_only_lock;
 use golem_schema::schema::{SchemaGraph, SchemaType, SchemaValue, TypedSchemaValue};
 use test_r::{test, timeout};
 
@@ -105,7 +105,9 @@ impl Fixture {
             standalone_tool: None,
             owner_kind: golem_common::model::agent::OwnerKind::ComponentAgent,
             agent_id: identity.agent_id,
-            component_id: golem_common::model::component::ComponentId(uuid::Uuid::nil()),
+            component_id: Some(golem_common::model::component::ComponentId(
+                uuid::Uuid::nil(),
+            )),
             agent_type_name: None,
             canonical_key: None,
             env: vec![],
@@ -129,7 +131,9 @@ impl Fixture {
         let create = OplogEntry::create(Box::new(golem_common::model::oplog::CreateParameters {
             standalone_tool: None,
             agent_id: identity.agent_id,
-            component_id: golem_common::model::component::ComponentId(uuid::Uuid::nil()),
+            component_id: Some(golem_common::model::component::ComponentId(
+                uuid::Uuid::nil(),
+            )),
             agent_type_name: None,
             canonical_key: None,
             owner_kind: golem_common::model::agent::OwnerKind::ComponentAgent,
@@ -1136,7 +1140,7 @@ async fn persisted_producer_cold_load_pages_only_requested_payloads() {
     for _ in 0..2100 {
         fixture
             .oplog
-            .add(OplogEntry::interrupted(None))
+            .add(OplogEntry::interrupted())
             .await
             .expect("oplog write");
     }
@@ -1482,7 +1486,7 @@ async fn archived_projection_extends_nested_chunk_and_replays_lazily() {
     for _ in 0..1021 {
         fixture
             .oplog
-            .add(OplogEntry::interrupted(None))
+            .add(OplogEntry::interrupted())
             .await
             .expect("oplog write");
     }

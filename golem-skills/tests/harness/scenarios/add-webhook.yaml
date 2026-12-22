@@ -76,7 +76,7 @@ steps:
         and returning `Schema.Void`.
 
         Implement `POST /send` with `HttpClient`, `HttpClientRequest`, `HttpClientResponse`, and
-        `FetchHttpClient.layer` from `effect/unstable/http`. Accept the unbound camelCase JSON
+        `FetchHttpClient.layer` from `effect/http`. Accept the unbound camelCase JSON
         `message` string. If no URL has been received yet, return false without sending a request.
         Otherwise POST to the stored public webhook URL with `message` as the plain-text request
         body, execute it through `HttpClient`, require a successful status with
@@ -96,6 +96,7 @@ steps:
         - "golem-add-webhook-ts"
       effect:
         - "golem-add-webhook-effect"
+        - "golem-fire-and-forget-effect"
         - "golem-make-http-request-effect"
       scala:
         - "golem-add-webhook-scala"

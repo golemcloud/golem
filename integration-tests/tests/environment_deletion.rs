@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use golem_common::tracing::{TracingConfig, init_tracing_with_default_debug_env_filter};
+use golem_service_support::tracing::{TracingConfig, init_tracing_with_default_debug_env_filter};
 use golem_test_framework::config::{
     DbType, EnvBasedTestDependencies, EnvBasedTestDependenciesConfig, TestDependencies,
 };
@@ -122,7 +122,6 @@ mod tests {
         WorkerClientLive, WorkerError,
     };
     use golem_client::model::GetOplogResponse;
-    use golem_common::config::DbPostgresConfig;
     use golem_common::model::api::error_code;
     use golem_common::model::component::ComponentDto;
     use golem_common::model::environment::Environment;
@@ -132,16 +131,13 @@ mod tests {
     };
     use golem_common::serialization::{deserialize, serialize};
     use golem_common::{agent_key, data_value};
-    use golem_test_framework::components::rdb::DbInfo;
     use golem_test_framework::config::dsl_impl::TestUserContext;
     use golem_test_framework::dsl::{TestDsl, TestDslExtended, poll_until, within};
     use golem_test_framework::local_http::LocalHttpServer;
-    use golem_worker_executor::services::golem_config::KeyValueStoragePostgresConfig;
     use golem_worker_executor::services::oplog::retention::OplogRetention;
-    use golem_worker_executor::storage::keyvalue::multi_sqlite::MultiSqliteKeyValueStorage;
-    use golem_worker_executor::storage::keyvalue::postgres::PostgresKeyValueStorage;
     use golem_worker_executor::storage::keyvalue::{KeyValueStorage, KeyValueStorageNamespace};
     use integration_tests::api_error::assert_api_error;
+    use integration_tests::executor_storage::executor_key_value_storage;
     use pretty_assertions::assert_eq;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -497,40 +493,6 @@ mod tests {
         assert_api_error(&result, 404, error_code::AGENT_NOT_FOUND);
 
         Ok(())
-    }
-
-    /// The key-value storage that the worker executors of `deps` keep their records in.
-    async fn executor_key_value_storage(
-        deps: &EnvBasedTestDependencies,
-    ) -> anyhow::Result<Arc<dyn KeyValueStorage + Send + Sync>> {
-        // The PostgreSQL schema that the test framework gives the worker executors.
-        const NAMESPACE: &str = "golem_worker_executor";
-        match deps.rdb().info() {
-            // A SQLite state store keeps the key-values of the worker executors in one database
-            // per namespace under `kv-store` in the data directory.
-            DbInfo::Sqlite(path) => Ok(Arc::new(MultiSqliteKeyValueStorage::new(
-                &path.join("kv-store"),
-                1,
-                false,
-            ))),
-            DbInfo::Postgres(postgres) => Ok(Arc::new(
-                PostgresKeyValueStorage::configured(&KeyValueStoragePostgresConfig {
-                    postgres: DbPostgresConfig {
-                        host: postgres.public_host.clone(),
-                        database: postgres.database_name.clone(),
-                        username: postgres.username.clone(),
-                        password: postgres.password.clone(),
-                        port: postgres.public_port,
-                        max_connections: 1,
-                        schema: Some(NAMESPACE.to_string()),
-                        acquire_timeout: None,
-                    },
-                })
-                .await
-                .map_err(|error| anyhow!(error))?,
-            )),
-            DbInfo::Mysql(_) => anyhow::bail!("worker executors do not store key-values in MySQL"),
-        }
     }
 
     /// The last index of the status that the worker executors stored for the agent incarnation

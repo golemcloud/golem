@@ -27,6 +27,9 @@ use crate::model::invocation::{
     InvocationCancelView, InvocationGetMatchesView, InvocationGetView, InvocationListView,
     InvocationTraceView,
 };
+use crate::model::oplog_diff::InvocationDiffView;
+use crate::model::timeline::InvocationTimelineView;
+use crate::oplog_diff::{DiffAlignment, DiffCursor, DiffOperand};
 use crate::oplog_export::export::DEFAULT_MAX_ENTRY_BYTES;
 use anyhow::{anyhow, bail};
 use golem_client::api::InvocationClient;
@@ -74,6 +77,19 @@ impl InvocationCommandHandler {
                 invocation_id,
                 max_nodes,
             } => self.cmd_trace(invocation_id, max_nodes).await,
+            InvocationSubcommand::Timeline {
+                invocation_id,
+                cursor,
+            } => self.cmd_timeline(invocation_id, cursor).await,
+            InvocationSubcommand::Diff {
+                a,
+                b,
+                align,
+                cursor,
+            } => {
+                self.cmd_diff(a, b, align, cursor.map(|cursor| *cursor))
+                    .await
+            }
         }
     }
 
@@ -190,6 +206,76 @@ impl InvocationCommandHandler {
         Ok(())
     }
 
+    async fn cmd_timeline(
+        &self,
+        invocation_id: String,
+        cursor: Option<crate::timeline::TimelineCursor>,
+    ) -> anyhow::Result<()> {
+        let invocation_id = invocation_id
+            .parse::<OwnedInvocationId>()
+            .map_err(|error| anyhow!(error))?;
+        let Some(agent_id) = invocation_id.agent_id() else {
+            bail!("the timeline of a standalone tool invocation is not available yet");
+        };
+        let environment = self
+            .ctx
+            .environment_handler()
+            .resolve_environment(EnvironmentResolveMode::Any)
+            .await?;
+        let page = crate::timeline::read_timeline_page(
+            &self.ctx.golem_clients().await?.worker,
+            &environment.environment_id,
+            agent_id,
+            Some(invocation_id.id()),
+            cursor.as_ref(),
+            self.ctx.http_batch_size(),
+        )
+        .await?;
+        self.ctx
+            .log_handler()
+            .log_output(InvocationTimelineView(page.into()))
+    }
+
+    async fn cmd_diff(
+        &self,
+        a: String,
+        b: String,
+        align: DiffAlignment,
+        cursor: Option<DiffCursor>,
+    ) -> anyhow::Result<()> {
+        let environment = self
+            .ctx
+            .environment_handler()
+            .resolve_environment(EnvironmentResolveMode::Any)
+            .await?;
+        let mut operands = Vec::new();
+        for invocation_id in [a, b] {
+            let invocation_id = invocation_id
+                .parse::<OwnedInvocationId>()
+                .map_err(|error| anyhow!(error))?;
+            let Some(agent_id) = invocation_id.agent_id() else {
+                bail!("the diff of a standalone tool invocation is not available yet");
+            };
+            operands.push(DiffOperand {
+                environment_id: environment.environment_id,
+                agent_id: *agent_id,
+                invocation: Some(invocation_id.id()),
+            });
+        }
+        let page = crate::oplog_diff::read_diff_page(
+            &self.ctx.golem_clients().await?.worker,
+            &operands[0],
+            &operands[1],
+            align,
+            cursor.as_ref(),
+            self.ctx.http_batch_size(),
+        )
+        .await?;
+        self.ctx
+            .log_handler()
+            .log_output(InvocationDiffView(page.into()))
+    }
+
     /// The environment and the invocation ID that a selector names. A key that several
     /// operations used is ambiguous here.
     async fn resolve(&self, selector: InvocationSelector) -> anyhow::Result<(Uuid, String)> {
@@ -229,7 +315,9 @@ impl InvocationCommandHandler {
             return Ok((environment.environment_id.0, vec![invocation_id]));
         }
         let Some(idempotency_key) = idempotency_key else {
-            bail!("select an invocation by its ID, or by --agent or --tool and --idempotency-key");
+            bail!(
+                "select an invocation by its ID, or by --actor or --function and --idempotency-key"
+            );
         };
         let (environment_id, agent_id) = if let Some(agent) = agent {
             let (environment_id, agent_id) = self.resolve_agent(agent).await?;

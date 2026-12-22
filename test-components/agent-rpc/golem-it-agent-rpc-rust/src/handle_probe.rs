@@ -29,6 +29,13 @@ pub enum HandleAnswer {
     Cancel { withdrawn: bool },
     /// The operation failed with this error
     Error { error: RpcCallOutcome },
+    /// The operation returned a shared remote tool error.
+    RemoteToolError { details: String },
+    /// A tool payload carried a usable secret handle, without exposing its material.
+    ToolPayload {
+        error: Option<String>,
+        secret_id: Vec<u8>,
+    },
 }
 
 #[agent_definition(snapshotting = "enabled")]
@@ -65,7 +72,7 @@ pub trait HandleProbe {
         nanoseconds: u32,
     ) -> String;
     /// The runs of the ephemeral target's constructor and of its `inc`.
-    fn ephemeral_effects(&self, target_name: String) -> (u64, u64);
+    async fn ephemeral_effects(&self, target_name: String) -> (u64, u64);
     /// Triggers a `CancelTester.inc_after_stdout` with an unknown mode, which fails, and
     /// returns its ID.
     async fn trigger_failing(&self, tester_name: String, counter_name: String) -> String;
@@ -85,6 +92,10 @@ pub trait HandleProbe {
 
     async fn status(&self, id: String) -> HandleAnswer;
     async fn await_value(&self, id: String) -> HandleAnswer;
+    /// Awaits a symbolic tool owner through the shared host resource.
+    async fn await_tool(&self, tool: String, invocation_id: String) -> HandleAnswer;
+    /// Reads the secret identity in a tool success or declared error through the raw host.
+    async fn await_tool_payload(&self, id: String) -> HandleAnswer;
     async fn await_unit(&self, id: String) -> HandleAnswer;
     async fn cancel(&self, id: String) -> HandleAnswer;
     #[read_only]
@@ -153,6 +164,12 @@ fn failure(error: GolemReflectError) -> HandleAnswer {
         GolemReflectError::CannotCancelRunning(details) => {
             RpcCallOutcome::CannotCancelRunning { details }
         }
+        GolemReflectError::RemoteTool(error) => {
+            return HandleAnswer::RemoteToolError {
+                details: error.to_string(),
+            };
+        }
+        GolemReflectError::ReentrantCall(details) => RpcCallOutcome::ReentrantCall { details },
         other => RpcCallOutcome::RemoteInternalError {
             details: format!("{other:?}"),
         },
@@ -221,7 +238,7 @@ impl HandleProbe for HandleProbeImpl {
     }
 
     async fn trigger_blocked(&mut self, counter_name: String, promise_id: PromiseId) -> String {
-        let mut counter = RpcBlockingCounterClient::upsert(counter_name);
+        let mut counter = RpcBlockingCounterClient::upsert(counter_name).await;
         let invocation = counter
             .trigger_inc_after_promise(promise_id)
             .await
@@ -232,7 +249,7 @@ impl HandleProbe for HandleProbeImpl {
     }
 
     async fn trigger_inc_by(&self, counter_name: String, value: u64) -> String {
-        let mut counter = RpcBlockingCounterClient::upsert(counter_name);
+        let mut counter = RpcBlockingCounterClient::upsert(counter_name).await;
         counter
             .trigger_inc_by(value)
             .await
@@ -248,7 +265,7 @@ impl HandleProbe for HandleProbeImpl {
         seconds: u64,
         nanoseconds: u32,
     ) -> String {
-        let mut counter = RpcBlockingCounterClient::upsert(counter_name);
+        let mut counter = RpcBlockingCounterClient::upsert(counter_name).await;
         counter
             .schedule_inc_after_promise(promise_id, at(seconds, nanoseconds))
             .await
@@ -264,7 +281,7 @@ impl HandleProbe for HandleProbeImpl {
         seconds: u64,
         nanoseconds: u32,
     ) -> String {
-        let mut server = ScheduledInvocationServerClient::upsert(server_name);
+        let mut server = ScheduledInvocationServerClient::upsert(server_name).await;
         server
             .schedule_inc_global_by(value, at(seconds, nanoseconds))
             .await
@@ -280,7 +297,7 @@ impl HandleProbe for HandleProbeImpl {
         seconds: u64,
         nanoseconds: u32,
     ) -> String {
-        let target = ScheduledEphemeralTargetClient::upsert(target_name);
+        let target = ScheduledEphemeralTargetClient::upsert(target_name).await;
         target
             .schedule_inc(hold_ms, at(seconds, nanoseconds))
             .await
@@ -289,15 +306,15 @@ impl HandleProbe for HandleProbeImpl {
             .to_string()
     }
 
-    fn ephemeral_effects(&self, target_name: String) -> (u64, u64) {
+    async fn ephemeral_effects(&self, target_name: String) -> (u64, u64) {
         (
-            read_effect(&format!("constructed:{target_name}")),
-            read_effect(&format!("inc:{target_name}")),
+            read_effect(&format!("constructed:{target_name}")).await,
+            read_effect(&format!("inc:{target_name}")).await,
         )
     }
 
     async fn trigger_failing(&self, tester_name: String, counter_name: String) -> String {
-        let tester = CancelTesterClient::upsert(tester_name);
+        let tester = CancelTesterClient::upsert(tester_name).await;
         tester
             .trigger_inc_after_stdout(counter_name, "unknown-mode".to_string())
             .await
@@ -307,8 +324,12 @@ impl HandleProbe for HandleProbeImpl {
     }
 
     async fn trigger_stream_output(&self, target_name: String) -> HandleAnswer {
-        let rpc = WasmRpc::upsert("StreamingRpcTarget", encode_single_parameter(target_name))
-            .expect("failed to create the RPC client");
+        let rpc = WasmRpc::upsert(
+            "StreamingRpcTarget".into(),
+            encode_single_parameter(target_name),
+        )
+        .await
+        .expect("failed to create the RPC client");
         rpc_answer(
             rpc.trigger(
                 "produce".to_string(),
@@ -319,8 +340,12 @@ impl HandleProbe for HandleProbeImpl {
     }
 
     async fn schedule_stream_output(&self, target_name: String) -> HandleAnswer {
-        let rpc = WasmRpc::upsert("StreamingRpcTarget", encode_single_parameter(target_name))
-            .expect("failed to create the RPC client");
+        let rpc = WasmRpc::upsert(
+            "StreamingRpcTarget".into(),
+            encode_single_parameter(target_name),
+        )
+        .await
+        .expect("failed to create the RPC client");
         rpc_answer(
             rpc.schedule(
                 at(0, 0),
@@ -332,8 +357,12 @@ impl HandleProbe for HandleProbeImpl {
     }
 
     async fn schedule_unknown_method(&self, target_name: String) -> HandleAnswer {
-        let rpc = WasmRpc::upsert("StreamingRpcTarget", encode_single_parameter(target_name))
-            .expect("failed to create the RPC client");
+        let rpc = WasmRpc::upsert(
+            "StreamingRpcTarget".into(),
+            encode_single_parameter(target_name),
+        )
+        .await
+        .expect("failed to create the RPC client");
         rpc_answer(
             rpc.schedule(
                 at(0, 0),
@@ -345,8 +374,12 @@ impl HandleProbe for HandleProbeImpl {
     }
 
     async fn schedule_mismatched_input(&self, target_name: String) -> HandleAnswer {
-        let rpc = WasmRpc::upsert("StreamingRpcTarget", encode_single_parameter(target_name))
-            .expect("failed to create the RPC client");
+        let rpc = WasmRpc::upsert(
+            "StreamingRpcTarget".into(),
+            encode_single_parameter(target_name),
+        )
+        .await
+        .expect("failed to create the RPC client");
         rpc_answer(
             rpc.schedule(
                 at(0, 0),
@@ -375,6 +408,47 @@ impl HandleProbe for HandleProbeImpl {
 
     async fn await_value(&self, id: String) -> HandleAnswer {
         value_of(&Invocation::<u64>::get(&id_of(&id))).await
+    }
+
+    async fn await_tool(&self, tool: String, invocation_id: String) -> HandleAnswer {
+        use golem_rust::bindings::golem::agent::host;
+        use golem_rust::schema::wit::wire;
+        let (high_bits, low_bits) = golem_rust::Uuid::parse_str(&invocation_id)
+            .expect("invalid invocation UUID")
+            .as_u64_pair();
+        let invocation = host::Invocation::get(&wire::InvocationId {
+            owner: wire::InvocationOwner::Tool(tool),
+            id: wire::Uuid {
+                high_bits,
+                low_bits,
+            },
+        });
+        match invocation.await_().await {
+            Ok(host::InvocationOutput::Tool(Some(_))) => HandleAnswer::Unit,
+            Ok(output) => panic!("expected a structured tool success, got {output:?}"),
+            Err(error) => rpc_answer::<()>(Err(error)),
+        }
+    }
+
+    async fn await_tool_payload(&self, id: String) -> HandleAnswer {
+        use golem_rust::bindings::golem::{agent::host, secrets::types};
+        use golem_rust::schema::wit::{GuestSecretHandle, direct, wire};
+
+        let invocation = host::Invocation::get(&(&id_of(&id)).into());
+        let (error, payload) = match invocation.await_().await {
+            Ok(host::InvocationOutput::Tool(Some(payload))) => (None, payload),
+            Err(host::RpcError::RemoteToolError(wire::ToolError::CustomError(error))) => {
+                (Some(error.name), error.payload)
+            }
+            Err(error) => return rpc_answer::<()>(Err(error)),
+            Ok(output) => panic!("expected a tool payload, got {output:?}"),
+        };
+        let (secret,): (GuestSecretHandle,) = direct::decode(payload.value)
+            .expect("the tool payload must preserve its secret handle");
+        let secret_id = secret
+            .with_handle(|handle| types::id(handle).bytes)
+            .expect("the received secret handle must be owned");
+        HandleAnswer::ToolPayload { error, secret_id }
     }
 
     async fn await_unit(&self, id: String) -> HandleAnswer {

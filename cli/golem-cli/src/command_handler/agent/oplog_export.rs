@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! `golem agent oplog --obfuscate`: the export over the REST oplog reads of the CLI.
+//! `golem actor oplog --obfuscate`: the export over the REST oplog reads of the CLI.
 
 use crate::command::shared_args::{OplogExportArgs, OplogViewerArgs};
 use crate::command_handler::Handlers;
@@ -23,17 +23,20 @@ use crate::fs;
 use crate::log::{LogColorize, log_action, log_warn};
 use crate::model::agent::RawAgentId;
 use crate::model::agent::oplog_export_view::{
-    AgentOplogExportCoverageView, AgentOplogExportEntryView, AgentOplogExportHeaderView,
+    AgentOplogExportAgentView, AgentOplogExportCoverageView, AgentOplogExportEntryView,
+    AgentOplogExportHeaderView, AgentOplogExportLinkView,
 };
 use crate::model::agent::oplog_html::OplogExportHtmlWriter;
 use crate::oplog_export::export::{
     OplogExportError, OplogExportOptions, OplogExportSink, OplogPage, OplogRange, OplogRangePage,
-    OplogReads, export_oplog, export_oplog_range,
+    OplogReads, ReadError, export_oplog, export_oplog_range,
 };
+use crate::oplog_export::graph::{FollowOptions, OplogReadsFactory, export_graph};
 use crate::oplog_export::model::{
-    OplogExportCoverage, OplogExportHeader, OplogExportReport, ReportEntry,
+    OplogExportCoverage, OplogExportHeader, OplogExportReport, ReportAgentDocument, ReportEntry,
+    ReportLink,
 };
-use crate::oplog_export::obfuscator::{KeepFlags, TokenKey};
+use crate::oplog_export::obfuscator::{ExportMode, KeepFlags, TokenKey};
 use async_trait::async_trait;
 use golem_client::api::WorkerClient;
 use golem_common::base_model::api::error_code;
@@ -44,6 +47,7 @@ use golem_common::model::oplog::{OplogCursor, OplogScanAllowance, PublicOplogEnt
 use jiff::Timestamp;
 use std::path::PathBuf;
 use std::sync::Arc;
+use uuid::Uuid;
 
 /// The oplog reads of one agent through the worker service.
 pub struct RestOplogReads {
@@ -60,7 +64,8 @@ impl OplogReads for RestOplogReads {
         count: u64,
         cursor: Option<&OplogCursor>,
         query: Option<&str>,
-    ) -> anyhow::Result<OplogPage> {
+        expected_fingerprint: Option<Uuid>,
+    ) -> Result<OplogPage, ReadError> {
         let clients = self.ctx.golem_clients().await.map_err(read_failed)?;
         let response = clients
             .worker
@@ -73,7 +78,7 @@ impl OplogReads for RestOplogReads {
                 query,
                 // An export never asks for claims.
                 None,
-                None,
+                expected_fingerprint.as_ref(),
                 None,
                 None,
                 None,
@@ -95,7 +100,8 @@ impl OplogReads for RestOplogReads {
         count: u64,
         cursor: Option<&OplogCursor>,
         allowance: Option<OplogScanAllowance>,
-    ) -> anyhow::Result<OplogRangePage> {
+        expected_fingerprint: Option<Uuid>,
+    ) -> Result<OplogRangePage, ReadError> {
         let clients = self.ctx.golem_clients().await.map_err(read_failed)?;
         let response = clients
             .worker_range_reads
@@ -108,7 +114,7 @@ impl OplogReads for RestOplogReads {
                 None,
                 // An export never asks for claims.
                 None,
-                None,
+                expected_fingerprint.as_ref(),
                 Some(to),
                 allowance.map(|allowance| allowance.entries),
                 allowance.map(|allowance| allowance.millis),
@@ -116,7 +122,9 @@ impl OplogReads for RestOplogReads {
             .await
             .map_service_error()
             .map_err(read_failed)?;
-        let scan = response.scan.ok_or(OplogExportError::RangePageInvalid)?;
+        let scan = response
+            .scan
+            .ok_or_else(|| ReadError::Other(OplogExportError::RangePageInvalid.into()))?;
         Ok(OplogRangePage {
             entries: response.entries,
             next: response.next,
@@ -128,9 +136,10 @@ impl OplogReads for RestOplogReads {
         &self,
         oplog_index: u64,
         component_revision: ComponentRevision,
-    ) -> anyhow::Result<PublicOplogEntryWithIndex> {
+        expected_fingerprint: Option<Uuid>,
+    ) -> Result<PublicOplogEntryWithIndex, ReadError> {
         let clients = self.ctx.golem_clients().await.map_err(read_failed)?;
-        Ok(clients
+        clients
             .worker
             .get_oplog_entry(
                 &self.environment_id.0,
@@ -139,19 +148,26 @@ impl OplogReads for RestOplogReads {
                 Some(component_revision.into()),
                 // An export never asks for claims.
                 None,
+                expected_fingerprint.as_ref(),
+                // The component revision of the omission saves the server a scan.
+                None,
+                None,
                 None,
             )
             .await
             .map_service_error()
-            .map_err(read_failed)?)
+            .map_err(read_failed)?
+            .into_entry()
+            .map_err(|error| read_failed(anyhow::Error::msg(error)))
     }
 }
 
-/// The error of a failed read of the export: a fixed text with the HTTP status, if any. The raw
-/// error stays out of the report and the command output, because its text can quote the agent
-/// ID, the component and environment IDs or other upstream text. A debug log shows it on the
-/// user's own terminal, for example to tell an auth, TLS or DNS failure apart.
-pub fn read_failed(error: impl Into<anyhow::Error>) -> anyhow::Error {
+/// The error of a failed read of the export: [`ReadError::Unavailable`] for a 403 or a 404, else
+/// a fixed text with the HTTP status, if any. The raw error stays out of the report and the
+/// command output, because its text can quote the agent ID, the component and environment IDs
+/// or other upstream text. A debug log shows it on the user's own terminal, for example to tell
+/// an auth, TLS or DNS failure apart.
+pub fn read_failed(error: impl Into<anyhow::Error>) -> ReadError {
     let error = error.into();
     tracing::debug!(
         error = format!("{error:#}"),
@@ -159,7 +175,7 @@ pub fn read_failed(error: impl Into<anyhow::Error>) -> anyhow::Error {
     );
     let service_error = error.downcast_ref::<ServiceError>();
     if service_error.and_then(ServiceError::error_code) == Some(error_code::STALE_CURSOR) {
-        return OplogExportError::StaleCursor.into();
+        return ReadError::Other(OplogExportError::StaleCursor.into());
     }
     let status = service_error.and_then(|error| match &error.kind {
         ServiceErrorKind::ErrorResponse(response) => Some(response.status_code),
@@ -170,8 +186,9 @@ pub fn read_failed(error: impl Into<anyhow::Error>) -> anyhow::Error {
         | ServiceErrorKind::SerdeError(_) => None,
     });
     match status {
-        Some(status) => OplogExportError::ReadFailed { status }.into(),
-        None => OplogExportError::ReadFailedWithoutResponse.into(),
+        Some(status @ (403 | 404)) => ReadError::Unavailable { status },
+        Some(status) => ReadError::Other(OplogExportError::ReadFailed { status }.into()),
+        None => ReadError::Other(OplogExportError::ReadFailedWithoutResponse.into()),
     }
 }
 
@@ -220,6 +237,27 @@ impl OplogExportSink for CliExportSink {
         Ok(())
     }
 
+    fn agent(&mut self, agent: &ReportAgentDocument) -> anyhow::Result<()> {
+        if self.html.is_some() {
+            anyhow::bail!("The HTML viewer shows one agent only");
+        }
+        if self.print {
+            self.ctx
+                .log_handler()
+                .log_output(AgentOplogExportAgentView(agent.clone()))?;
+        }
+        Ok(())
+    }
+
+    fn link(&mut self, link: &ReportLink) -> anyhow::Result<()> {
+        if self.print {
+            self.ctx
+                .log_handler()
+                .log_output(AgentOplogExportLinkView(link.clone()))?;
+        }
+        Ok(())
+    }
+
     fn entry(&mut self, entry: &ReportEntry) -> anyhow::Result<()> {
         if let Some(writer) = &mut self.html {
             writer.entry(entry)?;
@@ -246,6 +284,57 @@ impl OplogExportSink for CliExportSink {
     }
 }
 
+/// Makes the oplog reads of each agent of a graph export through the worker service.
+struct RestOplogReadsFactory {
+    ctx: Arc<Context>,
+}
+
+impl OplogReadsFactory for RestOplogReadsFactory {
+    type Reads = RestOplogReads;
+
+    fn for_agent(&self, environment_id: EnvironmentId, agent_id: AgentId) -> RestOplogReads {
+        RestOplogReads {
+            ctx: self.ctx.clone(),
+            environment_id,
+            agent_id,
+        }
+    }
+}
+
+/// Exports the oplog of one agent and of the agents that its links reach to stdout: obfuscated
+/// with `obfuscate`, else in clear.
+pub async fn cmd_oplog_graph_export(
+    ctx: Arc<Context>,
+    environment_id: EnvironmentId,
+    agent_id: AgentId,
+    options: OplogExportOptions,
+    follow: FollowOptions,
+    obfuscate: bool,
+) -> anyhow::Result<()> {
+    let mode = if obfuscate {
+        ExportMode::Tokens(TokenKey::process())
+    } else {
+        ExportMode::Raw
+    };
+    let mut sink = CliExportSink {
+        ctx: ctx.clone(),
+        print: true,
+        html_path: None,
+        html: None,
+        entry_count: 0,
+    };
+    export_graph(
+        &RestOplogReadsFactory { ctx },
+        environment_id,
+        agent_id,
+        mode,
+        options,
+        follow,
+        &mut sink,
+    )
+    .await
+}
+
 /// Exports the obfuscated oplog of one agent to stdout and, with `--html`, to a viewer page.
 pub async fn cmd_oplog_export(
     ctx: Arc<Context>,
@@ -267,7 +356,13 @@ pub async fn cmd_oplog_export(
         html: None,
         entry_count: 0,
     };
-    export_oplog(reads, TokenKey::process(), options, &mut sink).await?;
+    export_oplog(
+        reads,
+        ExportMode::Tokens(TokenKey::process()),
+        options,
+        &mut sink,
+    )
+    .await?;
 
     if let Some(html_path) = viewer.html {
         log_action(
@@ -326,7 +421,7 @@ pub async fn oplog_export_report(
     };
     export_oplog_range(
         reads,
-        TokenKey::process(),
+        ExportMode::Tokens(TokenKey::process()),
         options,
         range,
         limit_bytes,
@@ -339,6 +434,7 @@ pub async fn oplog_export_report(
 mod tests {
     use super::read_failed;
     use crate::error::service::{ServiceError, ServiceErrorKind, ServiceErrorResponse};
+    use crate::oplog_export::export::ReadError;
     use test_r::test;
 
     #[test]
@@ -353,13 +449,38 @@ mod tests {
             }),
         };
         let error = read_failed(anyhow::Error::from(error).context("reading MARKER-7"));
+        assert!(matches!(error, ReadError::Other(_)));
         assert_eq!(
-            format!("{error:#}"),
+            format!("{:#}", anyhow::Error::from(error)),
             "A read of the agent failed with HTTP status 400"
         );
         assert_eq!(
-            format!("{:#}", read_failed(anyhow::anyhow!("MARKER-7"))),
+            format!(
+                "{:#}",
+                anyhow::Error::from(read_failed(anyhow::anyhow!("MARKER-7")))
+            ),
             "A read of the agent failed before the server answered"
         );
+    }
+
+    #[test]
+    fn a_refused_or_missing_agent_is_unavailable() {
+        for status in [403, 404] {
+            let error = ServiceError {
+                service_name: "Worker",
+                kind: ServiceErrorKind::ErrorResponse(ServiceErrorResponse {
+                    status_code: status,
+                    errors: vec!["MARKER-7".to_string()],
+                    code: None,
+                    additional_fields: Default::default(),
+                }),
+            };
+            let error = read_failed(error);
+            assert!(matches!(error, ReadError::Unavailable { status: s } if s == status));
+            assert_eq!(
+                format!("{:#}", anyhow::Error::from(error)),
+                format!("A read of the agent failed with HTTP status {status}")
+            );
+        }
     }
 }

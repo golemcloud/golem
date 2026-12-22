@@ -1,76 +1,76 @@
-# Debugging agents
+# Debugging actors
 
-There are many scenarios where looking into an agent's state can be useful. It is possible that an agent ran into a **failed state**, for example. Although transient errors are automatically retried, it is possible that an agent gets permanently failed due to a programming error. It is also possible that the agent is running, but not behaving as expected.
+## Fix a failed request
 
-There are several tools available in Golem to help in these situations.
+You or a coding agent can use an actor’s execution history to find the cause of a failure and test a fix. Start with the environment, actor ID, approximate time and expected result. If the caller supplied an idempotency key, use it to identify the invocation.
 
-### Querying the agent state
+1. **Check the running code.** Use `golem actor get <ACTOR_ID>` to find the actor’s component revision. An existing actor can still be running an earlier release.
+2. **Find the first unexpected result.** Read the operation log (oplog) with `golem actor oplog <ACTOR_ID>`. Match the input to the failing request and follow its calls in order. Compare each response with what the code expected.
+3. **Reproduce the failure safely.** Turn the failing input and expected output into a test. Replace private values with test data and simulate external writes. Confirm that the test fails on the original revision.
+4. **Fix and verify.** Correct the code or configuration, run the test again and check the resulting state. For an external write, verify the effect with the receiving service before retrying.
 
-By querying the agent state you can get some basic information about whether the agent is running, is suspended or failed, how many pending invocations it has, and what was the error message if it failed.
+Give a coding agent only the evidence and source access it needs to prepare a patch and a regression test. The raw oplog can contain user data. Keep permission to deploy the patch separate.
 
-To query the agent state using the `golem` command line tool, you can use the following command:
+## Querying the actor state
 
-```shell copy
-golem agent get <agent_id>
+Select the environment where the request ran. Replace `<ACTOR_ID>` with the [actor address](/next/cli/agents#addressing-actors), quoted for your shell.
+
+```shell
+golem actor get <ACTOR_ID>
 ```
 
-### Getting the agent's logs
+Check the status, pending invocations, error message and update history. If you have an invocation ID, [inspect its result and trace its calls](/next/cli/agents#inspecting-and-cancelling-invocations). A suspended actor may be waiting for a timer or another actor. A running actor can still return the wrong value. In either case, inspect the invocation before deciding what to change.
 
-An agent can log messages in various ways:
+## Getting an actor's oplog
 
-- Writing to the standard output (stdout)
-- Writing to the standard error (stderr)
-- Using logging APIs
+The **operation log** records invocations, host calls and their results. Replace `<ACTOR_ID>` with the quoted address of the actor that handled the request. It is the same history Golem uses for recovery. Run the first command for terminal output or the second for a local viewer.
 
-All of these log sources are preserved and can be streamed live by **connecting** to the agent:
-
-```shell copy
-golem agent stream <agent_id>
+```shell
+golem actor oplog <ACTOR_ID>
+golem actor oplog <ACTOR_ID> --serve --no-open
 ```
 
-There are also parameters for *invocation* that capture logs of the agent while an invocation is running. For more information see the [CLI agent reference](/next/cli/agents).
+Open the printed URL. The viewer loads entries one page at a time and groups them by invocation. Expand a call to see its inputs and result. Use `--query` to search by idempotency key or error, or `--from` to start at a known index. See the [CLI reference](/next/cli/agents#oplog-query) for the search syntax.
 
-### Getting an agent's oplog
+For a short history, `--html report.html` creates a self-contained viewer with the entries embedded. To prepare a bug report, add `--obfuscate` to replace customer values with tokens. Review [what the export includes](/next/debug/oplog-export) before sharing it.
 
-The oplog of an agent is a journal of all the operations and events happened during the agent's lifetime. It is possible to retrieve an agent's oplog, as well as to filter it with search expressions.
+### Decide whether a retry is safe
 
-To get the whole oplog of an agent, you can use the following command:
+For example, suppose your app asked a mail service to send a message and the recipient never received it. Find the outgoing HTTP call in the actor’s history.
 
-```shell copy
-golem agent oplog <agent_id>
+| Evidence | What to do |
+| --- | --- |
+| Golem denied the connection | That attempt never left the runtime. Check the destination against the intended policy. Correct a wrong address before considering a permission change. |
+| The provider returned HTTP 202 | The provider accepted the request. Check delivery with the provider’s message ID before sending again. |
+| The request started but there is no recorded reply | The outcome is unknown. Check the provider’s records. If it supports idempotent retries, reuse the original key. |
+
+## Getting the actor's logs
+
+Actor logs include standard output, standard error and messages written through logging APIs. Read recorded output with `golem actor log <ACTOR_ID>`. This works even for a failed or unloaded actor. To watch new output live, connect to the actor.
+
+```shell
+golem actor stream <ACTOR_ID>
 ```
 
-For longer oplogs it is easier to explore the journal in a browser. The `--serve` parameter starts a local interactive viewer that groups the entries by invocation, folds host calls, decodes payloads, supports filtering and searching, and loads the oplog page by page:
+You can also capture logs while invoking a method. See the [CLI actor reference](/next/cli/agents) for streaming options.
 
-```shell copy
-golem agent oplog <agent_id> --serve
-```
+## Applying changes to an actor
 
-The `--html` parameter writes the same viewer into a self-contained HTML file with the entries embedded, which is useful for sharing a moderately sized oplog.
+Deploy the fix to a test environment first. For a bug that depends on earlier calls, recreate that sequence on the original revision and [update the test actor](/next/develop/updating). Check the update outcome and component revision with `golem actor get`. A deployment alone can leave an existing actor on its old code.
 
-The raw oplog holds the values of your users. To attach an oplog to a bug report, add `--obfuscate`: the CLI then replaces the customer values with tokens before it writes the report. See [Sharing an Oplog](/next/debug/oplog-export) for what the report keeps and what it removes.
+Run a **new** test invocation with the original failing input. A previously used idempotency key can return a recorded result without exercising the fix. Use a fresh key only for an independent test with safe data. Check the result and read the actor’s state. If you added logging, confirm that the new invocation produced the expected entry.
 
-See the [CLI agent reference](/next/cli/agents) for more information about how to search the oplog. One debugging scenario can be to look for all oplog entries belonging to a given **idempotency key** that was provided with an invocation that did not behave as expected. Another can be looking for occurrences of external HTTP requests or log entries.
+## Reverting changes to an actor
 
-### Applying changes to an agent
+**Reverting permanently discards part of one actor’s history.** It cannot undo an external payment, email or database write. Fixing the code and rolling back a deployment are separate operations.
 
-If the available information is not enough, it often helps to add more log lines to the agent. Recompiling the agent, updating the component and then updating the faulty agent will always succeed, if the only change was adding or removing log lines.
+Before reverting, check the environment, actor ID and history. Stop new requests to the actor while you select a recovery point. Choose **one** form and replace the placeholders with values from that history.
 
-### Reverting changes to an agent
+- `golem actor revert <ACTOR_ID> --number-of-invocations <N>` restores the state before the last `N` invocations.
+- `golem actor revert <ACTOR_ID> --last-oplog-index <INDEX>` selects the last log entry to keep.
 
-The final tool available is **reverting** the agent. This can be done in two different ways:
+After confirmation, inspect the actor’s status and history. Check a known value with a read method before allowing new requests. Reconcile external effects separately.
 
-1. **Undoing a given number of invocations**. In this case we specify a number (N), and the last N invocations will be treated as if they never happened. The agent's state will be restored to the point before these last N invocations.
-2. **Reverting to a specific oplog index**. A more advanced use case is to revert the agent to a specific point in the oplog. This can be used to force rerunning some side effects such as external HTTP requests or database operations.
+## Verify the repair in production
 
-To revert an agent using the `golem` command line interface, you can use the following command:
-
-```shell copy
-golem agent revert <agent_id> --number-of-invocations 3
-```
-
-or
-
-```shell copy
-golem agent revert <agent_id> --last-oplog-index 12345
-```
+After deploying a tested fix, confirm that the affected actor is on the intended revision. Check the next real request against the expected result. If a request still fails, capture its invocation key and the first unexpected result for the next investigation.

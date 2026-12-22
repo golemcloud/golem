@@ -12,6 +12,8 @@ import {MultiPlatformCommand} from "@/components/multi-platform-command"
 
 # Golem Application Manifest Reference
 
+The `golem.yaml` manifest defines your application, components, environments and deployments. In 1.6 the [actor](/v1.6/concepts/agents) settings use the key `agents`. Keep that spelling in YAML and use `?agent` in permission grants.
+
 ## JSON schema
 
 For the application manifest format we also publish _JSON schemas_. The current version (1.6.0) is available [here](https://schema.golem.cloud/app/golem/1.6.0/golem.schema.json).
@@ -86,7 +88,7 @@ Declare component-implemented tools by their logical names in the top-level `too
 
 ### Tools-only component
 
-A component can implement tools without exporting an agent:
+A component can implement tools without exporting an actor:
 
 ```yaml
 components:
@@ -101,7 +103,7 @@ tools:
       LOG_LEVEL: info
 ```
 
-### Component containing tools and agents
+### Component containing tools and actors
 
 Declarations are matched to metadata discovered from the built components, so one component can provide both kinds of export:
 
@@ -119,9 +121,9 @@ tools:
 
 In this example, `build/assistant.wasm` must export both `SupportAgent` and the `search` tool.
 
-### Component and agent bindings
+### Component and actor bindings
 
-Tool bindings select which deployed tools an owner can invoke and provide invocation parameters. A component binding authorizes fresh owners such as tools-only MCP calls and is also inherited as a default by real agents exported by that component. Agent bindings alone do not authorize a fresh component owner. Use the automatically selected `app-env:<environment>` agent preset to vary real-agent bindings by environment. Map merge modes are `upsert` (the default), `replace`, or `remove`; parameter maps use the same modes.
+Tool bindings select which deployed tools an owner can invoke and provide invocation parameters. A component binding authorizes fresh owners such as tools-only MCP calls and is also inherited as a default by actors exported by that component. Actor bindings alone do not authorize a fresh component owner. Use the automatically selected `app-env:<environment>` actor preset to vary actor bindings by environment. Map merge modes are `upsert` (the default), `replace`, or `remove`; parameter maps use the same modes.
 
 ```yaml
 environments:
@@ -153,13 +155,13 @@ agents:
       search: {}
 ```
 
-`RestrictedAgent` opts out of the inherited `search` binding. If no agent should inherit a tool, prefer a separate agentless owner component rather than adding the binding to a component that exports agents.
+`RestrictedAgent` opts out of the inherited `search` binding. If no actor should inherit a tool, prefer a separate agentless owner component rather than adding the binding to a component that exports actors.
 
 For a component-implemented tool, `version` can be omitted to use the version discovered from the component. When specified, it must match that version. The optional `account` must be the account that owns the locally deployed implementing component.
 
 ### Initial tool permissions
 
-Bindings expose a tool; `initialCard` supplies runtime authority. Components and agents accept a card with `lowerBound` and `upperBound`, each containing `positive` and `negative` permission lists. For an agent with a bound Git tool:
+Bindings expose a tool; `initialCard` supplies runtime authority. Components and actors accept a card with `lowerBound` and `upperBound`, each containing `positive` and `negative` permission lists. For an actor with a bound Git tool:
 
 ```yaml
 agents:
@@ -180,7 +182,7 @@ agents:
 
 This tool-permission fragment permits `status` with a matching `cwd`, including additional flags, but rejects calls containing both `short` and `null` regardless of their order or other flags. It does not grant filesystem access; supply the separate resource permissions required by the tool. Initial cards must also fit the deployer's delegable authority.
 
-The `env` grant lets the agent read its own `GOLEM_AGENT_ID`, which the Rust, TypeScript, Go, MoonBit and Effect SDKs read. An explicit card replaces the default card, so it must contain this grant, and an upper bound with positive grants must contain it too. This also applies to a card on a component, a component template or a component preset, because every agent of the component that sets no card of its own gets that card. See [Default and explicit permissions](/v1.6/concepts/permissions#default-and-explicit-permissions).
+The `env` grant lets the actor read its own `GOLEM_AGENT_ID`, which the Rust, TypeScript, Go, MoonBit and Effect SDKs read. An explicit card replaces the default card, so it must contain this grant, and an upper bound with positive grants must contain it too. This also applies to a card on a component, a component template or a component preset, because every actor of the component that sets no card of its own gets that card. See [Default and explicit permissions](/v1.6/concepts/permissions#default-and-explicit-permissions).
 
 Use primary command and long-option names in manifests. Runtime derivation can resolve aliases against durably selected metadata, but initial-card validation has no such definition context. Values are attached with `=`; `*` and `**` are anchored value globs, while an entire resource of `*` permits any command. Positive repeated-option constraints require a matching occurrence, not that all occurrences are allowed. See [Tool permission patterns](/v1.6/develop/tool-security#tool-permission-patterns) for quoting, positional prefixes, denials, and opaque streams.
 
@@ -204,7 +206,7 @@ tools:
         allowedPrefix: /documents
 ```
 
-As with tools, `release: { releaseId: "..." }` is the exact-ID alternative to the `account`, `name`, and `version` coordinates. A remote declaration causes deployment to reconcile an automatically managed grant for the selected environment. Administrators can manage grants independently with `golem tool middleware grant create`, `list`, `get`, `delete`, and `restore`. Release lifecycle commands are under `golem tool middleware release`. Consumers can read the granted middleware descriptor but not the publisher's component identity, configuration, environment, files, or plugins.
+As with tools, `release: { releaseId: "..." }` is the exact-ID alternative to the `account`, `name`, and `version` coordinates. A remote declaration causes deployment to reconcile an automatically managed grant for the selected environment. Administrators can manage grants independently with `golem function middleware grant create`, `list`, `get`, `delete`, and `restore`. Release lifecycle commands are under `golem function middleware release`. Consumers can read the granted middleware descriptor but not the publisher's component identity, configuration, environment, files, or plugins.
 
 Publish a local middleware from an environment deployment with `toolMiddlewareReleases`:
 
@@ -216,7 +218,7 @@ toolMiddlewareReleases:
 
 Publication and lifecycle follow tool releases: publication is committed atomically with deployment, the environment's `deployment.versionCheck` controls immutability, and removing an entry does not de-publish it. Existing deployment snapshots remain pinned when a release or grant changes.
 
-Universal means schema-agnostic, not environment-wide: universal middleware preserves the tool shape and can be installed either for the whole environment or on selected tool bindings. The environment-wide list accepts only universal middleware; per-tool lists accept both universal and monomorphic middleware. Per-tool middleware can be added at the environment, component, and agent binding layers. Lists preserve order and duplicate occurrences; each occurrence may have separate parameters and filesystem access:
+Universal means schema-agnostic, not environment-wide: universal middleware preserves the tool shape and can be installed either for the whole environment or on selected tool bindings. The environment-wide list accepts only universal middleware; per-tool lists accept both universal and monomorphic middleware. Per-tool middleware can be added at the environment, component, and actor binding layers. Lists preserve order and duplicate occurrences; each occurrence may have separate parameters and filesystem access:
 
 ```yaml
 environments:
@@ -241,7 +243,7 @@ agents:
         middlewareMergeMode: replace
 ```
 
-The effective chain is the environment-wide list `U`, followed by the merged per-tool list `P`, followed by the leaf tool: `U ++ P ++ [leaf]`, outermost first. On agent tool bindings, `middlewareMergeMode` is `prepend` by default and can be `append` or `replace`; it changes only `P`. Environment tool bindings cannot set it. In the example, replacing `P` removes `path-policy` for `SupportAgent`, but both `audit` occurrences remain. To apply `audit` only to `search`, install it under that tool's `middleware` instead of the environment-wide list. Compact entries such as `path-policy@1.2.0` are also accepted. An installation's `account` and `version`, when present, assert the selected declaration rather than selecting another release.
+The effective chain is the environment-wide list `U`, followed by the merged per-tool list `P`, followed by the leaf tool: `U ++ P ++ [leaf]`, outermost first. On actor tool bindings, `middlewareMergeMode` is `prepend` by default and can be `append` or `replace`; it changes only `P`. Environment tool bindings cannot set it. In the example, replacing `P` removes `path-policy` for `SupportAgent`, but both `audit` occurrences remain. To apply `audit` only to `search`, install it under that tool's `middleware` instead of the environment-wide list. Compact entries such as `path-policy@1.2.0` are also accepted. An installation's `account` and `version`, when present, assert the selected declaration rather than selecting another release.
 
 `deployment.toolCompatibilityMode` controls monomorphic middleware edge checks. `structural-subtype` (the default) accepts compatible projections and emits deployment warnings for input fields that a middleware discards. `strict-equality` requires equal runtime shapes while ignoring documentation and schema-version metadata. `nominal` requires the named command and its named input and error structures to match, then dynamically checks runtime values against those shapes. Universal middleware does not declare expected or presented schemas and leaves the next layer's tool definition unchanged.
 
@@ -249,7 +251,7 @@ Like the other deployment options, `toolCompatibilityMode` is an environment pro
 
 ### Secret policy
 
-`secretKeysReadable` and `secretKeysRevealable` accept either `"*"` or a list of secret paths. Policies are narrowing-only across an agent's binding layers, and revealable keys outside the effective readable scope are dropped with a deployment warning. The only supported secret merge mode is `intersect`, which is also the default.
+`secretKeysReadable` and `secretKeysRevealable` accept either `"*"` or a list of secret paths. Policies are narrowing-only across an actor's binding layers, and revealable keys outside the effective readable scope are dropped with a deployment warning. The only supported secret merge mode is `intersect`, which is also the default.
 
 ```yaml
 environments:
@@ -319,7 +321,7 @@ agents:
 
 Registry subjects can use `releaseId` instead of the `account`, `name`, and `version` coordinate. A release ID remains pinned to that release. A coordinate-following grant moves to a replacement release published at the same coordinate when the publisher environment has `versionCheck` disabled; an ID-pinned grant stays on the previous release. Environments with `versionCheck` enabled accept only immutable releases and prevent mutable coordinate replacement while an active coordinate-following grant exists. Deployment planning shows the automatic grant changes implied by registry-backed tool declarations. Deployment creates missing grants before reading registry metadata or building bridge clients, and removes obsolete automatically managed grants. Protected system grants and grants created separately by an administrator are retained. The deploy actor must have permission to make the planned grant changes.
 
-`toolReleases` is additive. Removing a name from the manifest does not de-publish its release, and rolling a deployment back does not undo publication. Manage lifecycle explicitly with `golem tool release list`, `get`, `de-publish`, and `restore`. De-publishing makes a release unavailable to new deployments but retains its grants; those grants become available again when the same release is restored. A deployment cannot restore or replace a de-published coordinate—you must restore it explicitly first. Superseded releases cannot be de-published or restored.
+`toolReleases` is additive. Removing a name from the manifest does not de-publish its release, and rolling a deployment back does not undo publication. Manage lifecycle explicitly with `golem function release list`, `get`, `de-publish`, and `restore`. De-publishing makes a release unavailable to new deployments but retains its grants; those grants become available again when the same release is restored. A deployment cannot restore or replace a de-published coordinate—you must restore it explicitly first. Superseded releases cannot be de-published or restored.
 
 Tool publication changes are planned separately from staged deployment state. The CLI's staged/current `SAME` or `DIFFERENT` comparison excludes tool publications; check the tool publication section of the deployment plan for those changes.
 
@@ -329,20 +331,20 @@ Runtime discovery and admission use the consumer deployment snapshot and the cal
 
 ### System-provided tools
 
-Golem can ship two kinds of system-provided tool. A component-implemented built-in tool is a protected, immutable, grantable release. It behaves like any other registry release at consumption time: select its exact published coordinate with `tools.<name>.release`, then add a separate `agents.<agent-type>.tools.<name>` binding to make it available to that agent. Selecting a release does not itself bind the tool to an agent.
+Golem can ship two kinds of system-provided tool. A component-implemented built-in tool is a protected, immutable, grantable release. It behaves like any other registry release at consumption time: select its exact published coordinate with `tools.<name>.release`, then add a separate `agents.<agent-type>.tools.<name>` binding to make it available to that actor. Selecting a release does not itself bind the tool to an actor.
 
 The [default tools](#default-tools) are the exception: the CLI selects and binds them automatically.
 
-A native tool is compiled into the Golem host and provisioned as ambient. Do not declare it in the top-level `tools` map and do not specify a release coordinate. It is available to agents in the environment by default; an agent binding with the native tool's name can narrow its parameters and policies.
+A native tool is compiled into the Golem host and provisioned as ambient. Do not declare it in the top-level `tools` map and do not specify a release coordinate. It is available to actors in the environment by default; an actor binding with the native tool's name can narrow its parameters and policies.
 
-Ambient tool names must not collide with application tools or selected account-owned tool releases. If a later Golem release adds an ambient tool with a name your application already uses, existing deployment snapshots remain unchanged, but preparing the next deployment fails until you resolve the name collision. Golem does not silently choose one implementation over another. This check applies to the entire ambient catalog, even when the manifest has no agent binding for that name.
+Ambient tool names must not collide with application tools or selected account-owned tool releases. If a later Golem release adds an ambient tool with a name your application already uses, existing deployment snapshots remain unchanged, but preparing the next deployment fails until you resolve the name collision. Golem does not silently choose one implementation over another. This check applies to the entire ambient catalog, even when the manifest has no actor binding for that name.
 
-Both kinds use the normal effective binding policy. In particular, `configKeysReadable` is narrowing-only: the effective scope is the intersection of the system or environment binding and the agent binding. Calls made by a native implementation through Golem's config host helper are checked against that effective scope; running in the host does not grant unrestricted config access.
+Both kinds use the normal effective binding policy. In particular, `configKeysReadable` is narrowing-only: the effective scope is the intersection of the system or environment binding and the actor binding. Calls made by a native implementation through Golem's config host helper are checked against that effective scope; running in the host does not grant unrestricted config access.
 
-Golem currently ships these component-implemented built-ins:
+The local Golem 1.6.5 server includes these component-implemented tools. Check which releases your target server provides.
 
-- `read-file@0.3.0`, `write-file@0.3.0`, and `edit-file@0.3.0` provide filesystem operations. Their agent bindings must grant `filesystemAccess: allowed`.
-- `web-fetch@0.1.0` performs read-only HTTP and HTTPS GET requests. It requires no filesystem grant and is marked open-world because it contacts external services.
+- `read-file@0.4.2`, `write-file@0.4.2`, and `edit-file@0.4.2` provide filesystem operations. Their actor bindings must grant `filesystemAccess: allowed`.
+- `web-fetch@0.1.3` performs read-only HTTP and HTTPS GET requests. It requires no filesystem grant and is marked open-world because it contacts external services.
 
 For example, select and bind `web-fetch` as follows:
 
@@ -352,7 +354,7 @@ tools:
     release:
       account: builtin-tool-owner@golem.cloud
       name: web-fetch
-      version: 0.1.0
+      version: 0.1.3
 
 agents:
   ResearchAgent:
@@ -368,9 +370,9 @@ Completed results and typed errors are durable and replay without another HTTP r
 
 ### Default tools
 
-`golem deploy` automatically adds the built-in `bash` tool to every deployment. It selects the release `bash@0.2.1` of `builtin-tool-owner@golem.cloud`, grants it to the environment, and binds it to every agent type with `filesystemAccess: allowed` and no `configKeysReadable`, `secretKeysReadable` or `secretKeysRevealable` scope, so the binding does not limit the agent's config keys and secrets. The `bash` tool reads neither today: it works with the agent's files and environment variables. [`golem ssh`](/v1.6/cli/ssh) connects to this tool.
+`golem deploy` automatically adds the built-in `bash` tool to every deployment. In 1.6.5 it selects the release `bash@0.3.3` of `builtin-tool-owner@golem.cloud`, grants it to the environment, and binds it to every actor type with `filesystemAccess: allowed` and no `configKeysReadable`, `secretKeysReadable` or `secretKeysRevealable` scope, so the binding does not limit the actor's config keys and secrets. The `bash` tool reads neither today: it works with the actor's files and environment variables. [`golem ssh`](/v1.6/cli/ssh) connects to this tool.
 
-With the default tools on, everyone who may invoke an agent of the environment can run shell commands on it. Those commands can read and change the agent's files, and they can read all environment variables of the agent, also a secret that is kept in one. A key scope of a binding does not hide an environment variable. To turn the default tools off for an environment, set `defaults` under its `tools` to an empty list:
+With the default tools on, everyone who may invoke an actor of the environment can run shell commands on it. Those commands can read and change the actor's files, and they can read all environment variables of the actor, also a secret that is kept in one. A key scope of a binding does not hide an environment variable. To turn the default tools off for an environment, set `defaults` under its `tools` to an empty list:
 
 ```yaml
 environments:
@@ -388,7 +390,7 @@ environments:
 
 `bash` is the only default tool now. A name that is not a default tool is a manifest error.
 
-The same `tools` block holds the binding of a default tool. A binding named `bash` under `environments.<environment-name>.tools` merges with the default binding and applies to every agent type of that environment. For `filesystemAccess`, `denied` wins:
+The same `tools` block holds the binding of a default tool. A binding named `bash` under `environments.<environment-name>.tools` merges with the default binding and applies to every actor type of that environment. For `filesystemAccess`, `denied` wins:
 
 ```yaml
 environments:
@@ -402,7 +404,7 @@ environments:
 
 `defaults` and `middleware` are the two reserved names of this block: each other name is the name of a tool.
 
-Such a binding can also set the key scopes `configKeysReadable`, `secretKeysReadable` and `secretKeysRevealable`. A key scope limits what a tool reads from the agent's config and secrets. The `bash` tool reads neither today, so a key scope changes nothing for it now. Each scope has three forms:
+Such a binding can also set the key scopes `configKeysReadable`, `secretKeysReadable` and `secretKeysRevealable`. A key scope limits what a tool reads from the actor's config and secrets. The `bash` tool reads neither today, so a key scope changes nothing for it now. Each scope has three forms:
 
 - No text, or `"*"`: no limit on that scope. This is the default.
 - `[]`: no key of that scope.
@@ -433,7 +435,7 @@ environments:
           - credentials.github.token
 ```
 
-A binding named `bash` under `agents.<agent-type>.tools` is optional. An agent type without one uses the environment binding. An agent type with one gets only what both bindings allow, so it can narrow the environment binding and cannot widen it:
+A binding named `bash` under `agents.<agent-type>.tools` is optional. An actor type without one uses the environment binding. An actor type with one gets only what both bindings allow, so it can narrow the environment binding and cannot widen it:
 
 ```yaml
 environments:
@@ -453,9 +455,9 @@ agents:
           - credentials.github.token
 ```
 
-If the binding of an agent type lists a key that the environment binding does not allow, `golem deploy` prints a warning that names the key, and the tool does not get it. Add the key to the environment binding first. An environment binding with no text for a scope allows every key of that scope. The CLI gives the same warning when an agent type sets `filesystemAccess: allowed` and the environment binding denies the files.
+If the binding of an actor type lists a key that the environment binding does not allow, `golem deploy` prints a warning that names the key, and the tool does not get it. Add the key to the environment binding first. An environment binding with no text for a scope allows every key of that scope. The CLI gives the same warning when an actor type sets `filesystemAccess: allowed` and the environment binding denies the files.
 
-A `tools.bash` declaration in the manifest replaces the default as a whole. The CLI then adds no release and no binding for `bash`: the manifest selects the release and binds it to each agent type, as for every other registry release.
+A `tools.bash` declaration in the manifest replaces the default as a whole. The CLI then adds no release and no binding for `bash`: the manifest selects the release and binds it to each actor type, as for every other registry release.
 
 An [MCP import](/v1.6/invoke/mcp#importing-tools-from-another-mcp-server) cannot supply a tool with the name of a default tool when the deployment has a tool with that name: the default tool, a tool named `bash` that the manifest declares, or a native `bash` of the server, which is in each deployment. `golem deploy` reads the tools of the imports before it changes anything, and it stops with a message when one of them is named `bash`. The server makes the same comparison when it makes the deployment, with the tools that the import lists at that moment, and it refuses the deployment. Give the import a `prefix`, exclude the tool from the import, or leave `bash` out of `tools.defaults`. With a native `bash` of the server, only the first two help.
 
@@ -463,17 +465,17 @@ This comparison uses the tools that an import lists at deploy time. If the tools
 
 One case stays possible: the MCP server adds a tool named `bash` after the deployment. The tool of the deployment then keeps the name, and the imported tool is not available under it.
 
-An ambient native tool of the server with the name of a default tool takes the place of the default tool, because it can be another version of the tool. The CLI then makes no grant for the default tool, and it prints one line that says so. The server keeps its own environment binding for a native tool, so the CLI applies a binding named `bash` under `environments.<environment-name>.tools` to every agent type, and prints one line that says so. A limit that the manifest sets for the environment, such as `filesystemAccess: denied`, stays in force. A binding named `bash` under an agent type narrows the tool further, as it does for the default tool.
+An ambient native tool of the server with the name of a default tool takes the place of the default tool, because it can be another version of the tool. The CLI then makes no grant for the default tool, and it prints one line that says so. The server keeps its own environment binding for a native tool, so the CLI applies a binding named `bash` under `environments.<environment-name>.tools` to every actor type, and prints one line that says so. A limit that the manifest sets for the environment, such as `filesystemAccess: denied`, stays in force. A binding named `bash` under an actor type narrows the tool further, as it does for the default tool.
 
 The grant for a default tool is a part of the environment tool grant plan, as for every other registry release. A normal `golem deploy` shows the plan, asks for confirmation (`--yes` gives it) and makes the grant before it builds the deployment. `golem deploy --plan` and `golem deploy --stage` make no grant: on an environment that has no grant for the tool yet, `--plan` shows the grant plan and stops there, and `--stage` is refused. One normal deployment makes the grant. If the server does not have the release, the deployment stops and removes no grant; to deploy without the tool, leave it out of `tools.defaults`.
 
-An agent that exists already gets a default tool on its next call after the deployment, as long as the deployment contains the agent's component revision. An agent on an older component revision gets it when the agent is updated, for example with `golem deploy --update-agents auto`.
+An actor that exists already gets a default tool on its next call after the deployment, as long as the deployment contains the actor's component revision. An actor on an older component revision gets it when the actor is updated, for example with `golem deploy --update-actors auto`.
 
 A build does not select deployment default tools. `bridge.<language>.internal.tools: "*"` includes application tools and the selected environment's visible ambient native and MCP imported tools, not registry releases added only by deployment defaults. To generate a client for the default registry release of `bash`, declare `tools.bash` and select it for generation. An explicit declaration replaces the default, so also supply the consumer's binding. See [Generate typed clients for existing tools](/v1.6/how-to-guides/common/golem-generating-tool-clients) for a complete example.
 
 ### Bridge generation
 
-Prefer component tool dependencies for clients used by a consumer. `golem build` automatically generates each client's guest SDK in the consumer's language, as it does for agent dependencies. Keep the component's language template. For a custom template, set `componentTemplates.<template-name>.guestLanguage` and apply that template to the consumer. No additional `bridge.<language>.internal.tools` selection is needed.
+Prefer component tool dependencies for clients used by a consumer. `golem build` automatically generates each client's guest SDK in the consumer's language, as it does for actor dependencies. Keep the component's language template. For a custom template, set `componentTemplates.<template-name>.guestLanguage` and apply that template to the consumer. No additional `bridge.<language>.internal.tools` selection is needed.
 
 Declared local and registry-backed tools resolve from the application; otherwise the name is resolved from the selected environment's ambient catalog and then from its MCP imports. Ambient and MCP imported names need no top-level `tools` declaration, release grant, or local implementation component. The CLI must be authenticated to read the selected environment's metadata:
 
@@ -488,7 +490,7 @@ components:
       catalog-search: {}
 ```
 
-Dependencies select client generation; component or agent tool bindings expose the tool for invocation. A dependency does not create a binding, and a binding alone does not generate a client. The calling agent still needs the required runtime permissions. For a local tool, the provider builds before the consumer. A component cannot depend on its own guest bridge SDK; use the language SDK's definition-owned client for a tool in the same component.
+Dependencies select client generation; component or actor tool bindings expose the tool for invocation. A dependency does not create a binding, and a binding alone does not generate a client. The calling actor still needs the required runtime permissions. For a local tool, the provider builds before the consumer. A component cannot depend on its own guest bridge SDK; use the language SDK's definition-owned client for a tool in the same component.
 
 Use an explicit bridge selection when you need a separate generation target, such as another language or output directory:
 
@@ -503,7 +505,7 @@ bridge:
 
 Generated clients always invoke the canonical Golem tool name through `tool-rpc`. They contain no native host implementation ID, MCP endpoint, transport, or credentials. Native provision, binding, and middleware configuration is deployment-only and does not change the generated API or generation cache identity.
 
-Run `golem build` to generate selected tool clients. `golem generate-bridge` does not expose a tool selector. Generation does not add a deployment binding or grant the calling agent runtime permissions. The [generation guide](/v1.6/how-to-guides/common/golem-generating-tool-clients) shows generated output paths, consumer imports, typed calls, and regeneration for built-in tools and MCP imports in the supported languages.
+Run `golem build` to generate selected tool clients. `golem generate-bridge` does not expose a tool selector. Generation does not add a deployment binding or grant the calling actor runtime permissions. The [generation guide](/v1.6/how-to-guides/common/golem-generating-tool-clients) shows generated output paths, consumer imports, typed calls, and regeneration for built-in tools and MCP imports in the supported languages.
 
 For registry-backed tools, the generator reads only the release's safe tool definition and metadata digest. It does not require the publisher's WASM or permission to inspect the publisher component. Release identity and metadata digest are included in generation cache markers, so changing the selected release invalidates generated output. A missing grant is planned and created before metadata access; planning fails clearly when the deploy actor lacks permission to reconcile the grant.
 
@@ -612,13 +614,13 @@ For registry-backed tools, the generator reads only the release's safe tool defi
   <Field meta={{
     path: "localServer.systemMemoryOverride",
   }}>
-    ***Optional positive byte-size string*** that overrides detected system memory for local agent admission and eviction, leaving room for other applications. For example, `2GiB` sets a 2 GiB budget; the executor uses 80% for admission and reserves 20% for host overhead. The flag and the manifest accept the same case-insensitive units: `1mb` and `1MB` mean 1,000,000 bytes; `1MiB` means 1,048,576 bytes. Whole-number quantities and ASCII spaces are accepted; use `1536 MiB` instead of `1.5 GiB`. Quote unitless byte values in YAML. Precedence is `--system-memory-override`, then the `GOLEM__WORKER_EXECUTOR__MEMORY__SYSTEM_MEMORY_OVERRIDE` environment variable (in bytes), then `worker_executor.memory.system_memory_override` in the `golem server run --config` file, then this field, then automatic host/cgroup memory detection. The value maps to the executor's `memory.system_memory_override`. This is not a hard process RSS limit: compilation and other host allocations can exceed the budget.
+    ***Optional positive byte-size string*** that overrides detected system memory for local actor admission and eviction, leaving room for other applications. For example, `2GiB` sets a 2 GiB budget; the executor uses 80% for admission and reserves 20% for host overhead. The flag and the manifest accept the same case-insensitive units: `1mb` and `1MB` mean 1,000,000 bytes; `1MiB` means 1,048,576 bytes. Whole-number quantities and ASCII spaces are accepted; use `1536 MiB` instead of `1.5 GiB`. Quote unitless byte values in YAML. Precedence is `--system-memory-override`, then the `GOLEM__WORKER_EXECUTOR__MEMORY__SYSTEM_MEMORY_OVERRIDE` environment variable (in bytes), then `worker_executor.memory.system_memory_override` in the `golem server run --config` file, then this field, then automatic host/cgroup memory detection. The value maps to the executor's `memory.system_memory_override`. This is not a hard process RSS limit: compilation and other host allocations can exceed the budget.
   </Field>
 
   <Field meta={{
     path: "localServer.agentFilesystemRoot",
   }}>
-    ***Optional root directory*** for deterministic agent filesystem directories, laid out as `<root>/<environment_id>/<component_id>/<agent_segment>/`. The agent segment is the agent name with each character that is not an ASCII letter, a digit, `-` or `_` replaced by `_`, cut to 32 characters, then `-` and the BLAKE3 hash of the agent id. On macOS, the local server keeps agent files on `Apfs` storage at this root, and the default root is `<data_dir>/agents`, where `<data_dir>` is the resolved `localServer.dataDir`.
+    ***Optional root directory*** for deterministic actor filesystem directories, laid out as `<root>/<environment_id>/<component_id>/<agent_segment>/`. The actor segment is the actor name with each character that is not an ASCII letter, a digit, `-` or `_` replaced by `_`, cut to 32 characters, then `-` and the BLAKE3 hash of the actor id. On macOS, the local server keeps actor files on `Apfs` storage at this root, and the default root is `<data_dir>/agents`, where `<data_dir>` is the resolved `localServer.dataDir`.
   </Field>
 
   <Field meta={{
@@ -626,7 +628,7 @@ For registry-backed tools, the generator reads only the release's safe tool defi
     since: Release.R_1_5_0
   }}>
     ***Optional object*** for defining HTTP API deployments.
-    Deployments can be defined in multiple manifests, and they are merged during deployment. Entries that resolve to the same domain in one environment become one deployment with the agents of all entries. Their `scheme`, `webhookUrl` and `openapiEndpoint` must be the same, and an agent type that is in more than one of them must have the same options in each.
+    Deployments can be defined in multiple manifests, and they are merged during deployment. Entries that resolve to the same domain in one environment become one deployment with the actors of all entries. Their `scheme`, `webhookUrl` and `openapiEndpoint` must be the same, and an actor type that is in more than one of them must have the same options in each.
   </Field>
 
   <Field meta={{
@@ -680,21 +682,21 @@ For registry-backed tools, the generator reads only the release's safe tool defi
     path: "httpApi.deployments.<environment-name>[*].agents",
     since: Release.R_1_5_0
   }}>
-    ***Optional map of HTTP API deployment options*** by **agent type name**. An agent type can be listed in only one HTTP API deployment per environment, because the webhook URL of the agent type uses a single domain. One deployment can serve many agent types. To serve the same functionality on another domain, define a separate agent type for that domain that calls the original agent.
+    ***Optional map of HTTP API deployment options*** by **actor type name**. An actor type can be listed in only one HTTP API deployment per environment, because the webhook URL of the actor type uses a single domain. One deployment can serve many actor types. To serve the same functionality on another domain, define a separate actor type for that domain that calls the original actor.
   </Field>
 
   <Field meta={{
     path: "httpApi.deployments.<environment-name>[*].agents.<agent-type-name>.securityScheme",
     since: Release.R_1_5_0
   }}>
-    ***Optional security scheme*** for the agent in this deployment. Mutually exclusive with `testSessionHeaderName`.
+    ***Optional security scheme*** for the actor in this deployment. Mutually exclusive with `testSessionHeaderName`.
   </Field>
 
   <Field meta={{
     path: "httpApi.deployments.<environment-name>[*].agents.<agent-type-name>.testSessionHeaderName",
     since: Release.R_1_5_0
   }}>
-    ***Optional test session header name*** for the agent in this deployment. Mutually exclusive with `securityScheme`.
+    ***Optional test session header name*** for the actor in this deployment. Mutually exclusive with `securityScheme`.
   </Field>
 
   <Field meta={{
@@ -715,7 +717,7 @@ For registry-backed tools, the generator reads only the release's safe tool defi
     path: "mcp.deployments.<environment-name>",
     since: Release.R_1_5_0
   }}>
-    ***Optional list of MCP deployments*** for the environment. Entries that resolve to the same domain become one deployment with the agents and tools of all entries; an agent type or tool that is in more than one of them must have the same options in each.
+    ***Optional list of MCP deployments*** for the environment. Entries that resolve to the same domain become one deployment with the actors and tools of all entries; an actor type or tool that is in more than one of them must have the same options in each.
   </Field>
 
   <Field meta={{
@@ -736,14 +738,14 @@ For registry-backed tools, the generator reads only the release's safe tool defi
     path: "mcp.deployments.<environment-name>[*].agents",
     since: Release.R_1_5_0
   }}>
-    ***Optional map of MCP deployment options*** by **agent type name**.
+    ***Optional map of MCP deployment options*** by **actor type name**.
   </Field>
 
   <Field meta={{
     path: "mcp.deployments.<environment-name>[*].agents.<agent-type-name>.securityScheme",
     since: Release.R_1_5_0
   }}>
-    ***Optional security scheme*** for the agent in this MCP deployment.
+    ***Optional security scheme*** for the actor in this MCP deployment.
   </Field>
 
   <Field meta={{
@@ -813,13 +815,13 @@ For registry-backed tools, the generator reads only the release's safe tool defi
   <Field meta={{
     path: "mcp.deployments.<environment-name>[*].tools",
   }}>
-    ***Optional map of tools-only MCP exports*** indexed by logical tool name. These calls have a component owner rather than an agent owner.
+    ***Optional map of tools-only MCP exports*** indexed by logical tool name. These calls have a component owner rather than an actor owner.
   </Field>
 
   <Field meta={{
     path: "mcp.deployments.<environment-name>[*].tools.<tool-name>.ownerComponent",
   }}>
-    ***Required owner component name*** for calls to this tool. The component must bind the tool; an agent binding alone does not authorize these calls.
+    ***Required owner component name*** for calls to this tool. The component must bind the tool; an actor binding alone does not authorize these calls.
   </Field>
 
   <Field meta={{
@@ -948,7 +950,7 @@ For registry-backed tools, the generator reads only the release's safe tool defi
     path: "environments.<environment-name>.cli.redeployAgents",
     since: Release.R_1_4_0
   }}>
-    ***Optional boolean*** which when set enables *redeploy-agents* flag by default.
+    ***Optional boolean*** which when set enables *redeploy-actors* flag by default.
   </Field>
 
   <Field meta={{
@@ -988,13 +990,13 @@ For registry-backed tools, the generator reads only the release's safe tool defi
   <Field meta={{
     path: "environments.<environment-name>.tools.defaults",
   }}>
-    ***Optional `"*"` or list of default tool names***, `"*"` by default. Selects the [default tools](#default-tools) that the CLI adds to every deployment of the environment and binds to every agent type: `"*"` for all of them, `[]` for none, or a list of names for only those tools. An entry with the name of a default tool in the same `tools` block is the binding of that tool for the environment.
+    ***Optional `"*"` or list of default tool names***, `"*"` by default. Selects the [default tools](#default-tools) that the CLI adds to every deployment of the environment and binds to every actor type: `"*"` for all of them, `[]` for none, or a list of names for only those tools. An entry with the name of a default tool in the same `tools` block is the binding of that tool for the environment.
   </Field>
 
   <Field meta={{
     path: "toolReleases.<environment-name>",
   }}>
-    ***Optional additive map of local tool names*** to publish as grantable releases when this environment is deployed. Each value is an empty object. Publication records the exact source and metadata of the deployed local tool and follows the environment's `deployment.versionCheck` policy. Removing a name does not de-publish an existing release; use `golem tool release de-publish <release-id>` for that explicit lifecycle action.
+    ***Optional additive map of local tool names*** to publish as grantable releases when this environment is deployed. Each value is an empty object. Publication records the exact source and metadata of the deployed local tool and follows the environment's `deployment.versionCheck` policy. Removing a name does not de-publish an existing release; use `golem function release de-publish <release-id>` for that explicit lifecycle action.
   </Field>
 
   <Field meta={{
@@ -1052,7 +1054,7 @@ For registry-backed tools, the generator reads only the release's safe tool defi
 
     A _preset_ overrides component layer properties such as build steps, paths, configuration, tools and router mappings. It cannot contain `dir`, `templates`, or nested `presets`. Presets can also specify a <FieldLink path="components.<component-name>.presets.<preset-name>.default"/> flag to mark it as the default preset for selection.
 
-    A component with custom presets always applies at least one custom preset. If no preset selected by the environment or the CLI matches this component, it applies the custom preset marked `default: true`. If none is marked, it applies the first custom preset in declaration order. The same rule applies independently to each component template and agent with custom presets.
+    A component with custom presets always applies at least one custom preset. If no preset selected by the environment or the CLI matches this component, it applies the custom preset marked `default: true`. If none is marked, it applies the first custom preset in declaration order. The same rule applies independently to each component template and actor with custom presets.
 
     Presets named `app-env:<environment-name>` are environment presets, not custom presets. They apply only for the matching environment and do not participate in default selection.
 
@@ -1069,7 +1071,7 @@ For registry-backed tools, the generator reads only the release's safe tool defi
               RUST_LOG: debug
     ```
 
-    The `standard` preset adds no overrides. The `debug` preset applies only when selected by `componentPresets: debug` in the environment or by `-P debug` on the CLI. Use the same empty-default pattern under a template's or agent's `presets` to keep its other presets opt-in.
+    The `standard` preset adds no overrides. The `debug` preset applies only when selected by `componentPresets: debug` in the environment or by `-P debug` on the CLI. Use the same empty-default pattern under a template's or actor's `presets` to keep its other presets opt-in.
   </Field>
 
   <Field meta={{
@@ -1227,7 +1229,7 @@ For registry-backed tools, the generator reads only the release's safe tool defi
   <Field meta={{
     path: "components.<component-name>.initialCard",
   }}>
-    ***Optional initial permission card***. The `lowerBound` and `upperBound` objects each accept `positive` and `negative` lists of permission strings. Omitted bounds and lists are empty. Component templates and presets can also set this field. Every agent of the component that sets no card of its own gets this card. The card of the most specific layer replaces the cards of the layers above it completely; cards are never merged. See [Initial tool permissions](#initial-tool-permissions) for an example and validation rules.
+    ***Optional initial permission card***. The `lowerBound` and `upperBound` objects each accept `positive` and `negative` lists of permission strings. Omitted bounds and lists are empty. Component templates and presets can also set this field. Every actor of the component that sets no card of its own gets this card. The card of the most specific layer replaces the cards of the layers above it completely; cards are never merged. See [Initial tool permissions](#initial-tool-permissions) for an example and validation rules.
   </Field>
 
   <Field meta={{
@@ -1239,7 +1241,7 @@ For registry-backed tools, the generator reads only the release's safe tool defi
   <Field meta={{
     path: "components.<component-name>.tools",
   }}>
-    ***Optional map of tool bindings*** inherited by agents exported by the component and used as the authorization baseline for fresh component owners, including tools-only MCP calls. Bindings do not generate clients; use <FieldLink path="components.<component-name>.dependencies.tools"/> for automatic client generation.
+    ***Optional map of tool bindings*** inherited by actors exported by the component and used as the authorization baseline for fresh component owners, including tools-only MCP calls. Bindings do not generate clients; use <FieldLink path="components.<component-name>.dependencies.tools"/> for automatic client generation.
   </Field>
 
   <Field meta={{
@@ -1256,7 +1258,7 @@ For registry-backed tools, the generator reads only the release's safe tool defi
   <Field meta={{
     path: "components.<component-name>.dependencies.agents",
   }}>
-    ***Optional list of agent dependencies***. Each entry is `component-name/AgentTypeName` or `{ component: component-name, name: AgentTypeName }`. The provider builds before the consumer, and `golem build` generates guest clients in the consumer's language. Agent names are case-sensitive. A component cannot depend on itself.
+    ***Optional list of actor dependencies***. Each entry is `component-name/AgentTypeName` or `{ component: component-name, name: AgentTypeName }`. The provider builds before the consumer, and `golem build` generates guest clients in the consumer's language. Actor names are case-sensitive. A component cannot depend on itself.
 
     ```yaml
     components:
@@ -1271,7 +1273,7 @@ For registry-backed tools, the generator reads only the release's safe tool defi
   <Field meta={{
     path: "components.<component-name>.dependencies.tools",
   }}>
-    ***Optional canonical tool names or component/name references*** whose guest clients the component consumes. `golem build` automatically generates these clients in the consumer's language. No explicit bridge selection is required. A declared local tool creates a component build dependency; a declared registry-backed tool uses its selected release. A name with no declaration is resolved from the selected environment's ambient native tools first and MCP imports second, without requiring a local implementation component or release grant. Dependencies do not add runtime bindings; configure <FieldLink path="components.<component-name>.tools"/> or the calling agent's tools separately. A local dependency cannot refer to the consumer itself.
+    ***Optional canonical tool names or component/name references*** whose guest clients the component consumes. `golem build` automatically generates these clients in the consumer's language. No explicit bridge selection is required. A declared local tool creates a component build dependency; a declared registry-backed tool uses its selected release. A name with no declaration is resolved from the selected environment's ambient native tools first and MCP imports second, without requiring a local implementation component or release grant. Dependencies do not add runtime bindings; configure <FieldLink path="components.<component-name>.tools"/> or the calling actor's tools separately. A local dependency cannot refer to the consumer itself.
   </Field>
 
   <Field meta={{
@@ -1966,14 +1968,14 @@ For registry-backed tools, the generator reads only the release's safe tool defi
     path: "agents",
     since: Release.R_1_5_0
   }}>
-    ***Optional map of agents*** by **agent type name**.
+    ***Optional map of actors*** by **actor type name**.
   </Field>
 
   <Field meta={{
     path: "agents.<agent-type-name>.templates",
     since: Release.R_1_5_0
   }}>
-    ***Optional template name or list of template names*** which will be used for creating the agent fields.
+    ***Optional template name or list of template names*** which will be used for creating the actor fields.
 
     As for components, every template may be inherited only through a single path: e.g. listing a template
     together with another template that inherits it is rejected.
@@ -1983,26 +1985,26 @@ For registry-backed tools, the generator reads only the release's safe tool defi
     path: "agents.<agent-type-name>.config",
     since: Release.R_1_5_0
   }}>
-    ***Optional configuration*** for the agent.
+    ***Optional configuration*** for the actor.
   </Field>
 
   <Field meta={{
     path: "agents.<agent-type-name>.env",
     since: Release.R_1_5_0
   }}>
-    ***Optional string map*** of environment variables for the agent. Names must be uppercase; `GOLEM_` names are reserved.
+    ***Optional string map*** of environment variables for the actor. Names must be uppercase; `GOLEM_` names are reserved.
   </Field>
 
   <Field meta={{
     path: "agents.<agent-type-name>.initialCard",
   }}>
-    ***Optional initial permission card*** with the same shape as <FieldLink path="components.<component-name>.initialCard"/>. Agent templates and presets can also set this field. The layers apply in this order: component template, component, component preset, agent template, agent, agent preset. The most specific layer that sets a card wins, and its card replaces the inherited card completely; cards are never merged. When no layer sets a card, the agent gets the default card. `golem component manifest-trace` shows which layer set the card of each agent type of a built component; pass `--build` to build the component first.
+    ***Optional initial permission card*** with the same shape as <FieldLink path="components.<component-name>.initialCard"/>. Actor templates and presets can also set this field. The layers apply in this order: component template, component, component preset, actor template, actor, actor preset. The most specific layer that sets a card wins, and its card replaces the inherited card completely; cards are never merged. When no layer sets a card, the actor gets the default card. `golem component manifest-trace` shows which layer set the card of each actor type of a built component; pass `--build` to build the component first.
   </Field>
 
   <Field meta={{
     path: "agents.<agent-type-name>.tools",
   }}>
-    ***Optional map of tool bindings*** merged over bindings inherited from the implementing component. Agent bindings affect real agents only and cannot authorize fresh component owners.
+    ***Optional map of tool bindings*** merged over bindings inherited from the implementing component. Actor bindings affect real actors only and cannot authorize fresh component owners.
   </Field>
 
   <Field meta={{
@@ -2027,7 +2029,7 @@ For registry-backed tools, the generator reads only the release's safe tool defi
     path: "agents.<agent-type-name>.plugins",
     since: Release.R_1_5_0
   }}>
-    ***Optional list of plugin installations*** for the agent.
+    ***Optional list of plugin installations*** for the actor.
   </Field>
 
   <Field meta={{
@@ -2074,7 +2076,7 @@ For registry-backed tools, the generator reads only the release's safe tool defi
     path: "agents.<agent-type-name>.files",
     since: Release.R_1_5_0
   }}>
-    ***Optional list of files entries*** for defining the _Initial File System_ for the agent.
+    ***Optional list of files entries*** for defining the _Initial File System_ for the actor.
   </Field>
 
   <Field meta={{
@@ -2124,22 +2126,22 @@ For registry-backed tools, the generator reads only the release's safe tool defi
     path: "agents.<agent-type-name>.presets",
     since: Release.R_1_5_0
   }}>
-    ***Optional map of presets*** for the agent.
+    ***Optional map of presets*** for the actor.
 
-    An agent with custom presets always applies at least one custom preset. If no selected preset name matches this agent, it applies the custom preset marked `default: true`, or the first custom preset in declaration order if none is marked. Environment presets (`app-env:<environment-name>`) apply only for the matching environment and do not participate in default selection. To keep other custom presets opt-in, add an empty preset marked `default: true`, as shown for <FieldLink path="components.<component-name>.presets"/>.
+    An actor with custom presets always applies at least one custom preset. If no selected preset name matches this actor, it applies the custom preset marked `default: true`, or the first custom preset in declaration order if none is marked. Environment presets (`app-env:<environment-name>`) apply only for the matching environment and do not participate in default selection. To keep other custom presets opt-in, add an empty preset marked `default: true`, as shown for <FieldLink path="components.<component-name>.presets"/>.
   </Field>
 
   <Field meta={{
     path: "agents.<agent-type-name>.presets.<preset-name>.default",
     since: Release.R_1_5_0
   }}>
-    ***Optional boolean*** which when set to true marks the custom preset as the default for selection. The default applies when no selected preset name matches this agent. If no custom preset is marked `default: true`, the first custom preset in declaration order is the default, even if it is the only custom preset. Environment presets (`app-env:<environment-name>`) do not participate in default selection.
+    ***Optional boolean*** which when set to true marks the custom preset as the default for selection. The default applies when no selected preset name matches this actor. If no custom preset is marked `default: true`, the first custom preset in declaration order is the default, even if it is the only custom preset. Environment presets (`app-env:<environment-name>`) do not participate in default selection.
   </Field>
 
   <Field meta={{
     path: "tools",
   }}>
-    ***Optional map of canonical tool declarations*** indexed by the tool's lower-kebab-case logical name. A declaration either matches a locally discovered implementation, selects one with `component`, or selects an exact published release with `release`. Release coordinates are specified only here; agents, component dependencies, bridge generation, and other consumers refer to the logical name. Provision fields such as `config`, `env`, `plugins`, and `files` belong to the consuming deployment.
+    ***Optional map of canonical tool declarations*** indexed by the tool's lower-kebab-case logical name. A declaration either matches a locally discovered implementation, selects one with `component`, or selects an exact published release with `release`. Release coordinates are specified only here; actors, component dependencies, bridge generation, and other consumers refer to the logical name. Provision fields such as `config`, `env`, `plugins`, and `files` belong to the consuming deployment.
   </Field>
 
   <Field meta={{
@@ -2175,7 +2177,7 @@ For registry-backed tools, the generator reads only the release's safe tool defi
   <Field meta={{
     path: "agents.<agent-type-name>.tools.<tool-name>.middlewareMergeMode",
   }}>
-    ***Optional agent per-tool middleware list merge mode***: `prepend` (the default), `append`, or `replace`. It is not valid on environment tool bindings and never changes the environment-wide middleware list.
+    ***Optional actor per-tool middleware list merge mode***: `prepend` (the default), `append`, or `replace`. It is not valid on environment tool bindings and never changes the environment-wide middleware list.
   </Field>
 
   <Field meta={{
@@ -2209,7 +2211,7 @@ For registry-backed tools, the generator reads only the release's safe tool defi
   <Field meta={{
     path: "bridge.<language>.external",
   }}>
-    ***Optional target object*** for clients that invoke agents from outside Golem. Supports `agents` and `outputDir`, not `tools`.
+    ***Optional target object*** for clients that invoke actors from outside Golem. Supports `agents` and `outputDir`, not `tools`.
   </Field>
 
   <Field meta={{
@@ -2221,13 +2223,13 @@ For registry-backed tools, the generator reads only the release's safe tool defi
   <Field meta={{
     path: "bridge.<language>.external.agents",
   }}>
-    ***Optional agent selection***: an agent type name, component matcher, list of these, or `"*"` for all application agents. Defaults to an empty selection.
+    ***Optional actor selection***: an actor type name, component matcher, list of these, or `"*"` for all application actors. Defaults to an empty selection.
   </Field>
 
   <Field meta={{
     path: "bridge.<language>.internal.agents",
   }}>
-    ***Optional agent selection*** with the same syntax and empty default as <FieldLink path="bridge.<language>.external.agents"/>.
+    ***Optional actor selection*** with the same syntax and empty default as <FieldLink path="bridge.<language>.external.agents"/>.
   </Field>
 
   <Field meta={{
@@ -2245,7 +2247,7 @@ For registry-backed tools, the generator reads only the release's safe tool defi
   <Field meta={{
     path: "bridge.rust.<target>.additionalDerives",
   }}>
-    ***Optional list of Rust derive paths*** for generated agent types, independently for `external` and `internal` targets. Requires a nonempty `agents` selection.
+    ***Optional list of Rust derive paths*** for generated actor types, independently for `external` and `internal` targets. Requires a nonempty `agents` selection.
   </Field>
 
   <Field meta={{

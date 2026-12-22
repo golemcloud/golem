@@ -710,7 +710,7 @@ async fn all_off_ready_close_spawns_no_task_and_releases_its_permit() {
 async fn window_releases_its_permit_before_the_stopping_state_changes() {
     let (window, mut contender, metrics) = unmetered_window().await;
     let instance = WorkerInstance::Stopping(super::super::StoppingWorker {
-        notify: golem_common::one_shot::OneShotEvent::new(),
+        notify: crate::one_shot::OneShotEvent::new(),
         final_state: super::super::FinalWorkerState::Unloaded {
             startup_failure: None,
         },
@@ -930,7 +930,7 @@ fn non_running_monthly_lifecycles(
                 start_attempt: attempt,
             }),
             WorkerInstance::Stopping(super::super::StoppingWorker {
-                notify: golem_common::one_shot::OneShotEvent::new(),
+                notify: crate::one_shot::OneShotEvent::new(),
                 final_state: super::super::FinalWorkerState::Unloaded {
                     startup_failure: None,
                 },

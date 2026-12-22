@@ -961,13 +961,71 @@ async fn a_listing_gives_the_saved_capture_and_each_listed_file_reads() {
 }
 
 #[test]
-async fn a_listing_of_a_path_that_a_read_refuses_is_an_invalid_target() {
+async fn a_listing_gives_each_name_in_its_escaped_form() {
+    let scratch = scratch_directory().await;
+    let restore = CaptureRestore::new(
+        &[
+            ("logs/two\nlines.log", b"a"),
+            ("logs/back\\slash.log", b"b"),
+            ("logs/a*b.log", b"c"),
+            ("logs/*", b"d"),
+        ],
+        &record(
+            &[],
+            serde_json::json!([]),
+            serde_json::json!([{
+                "first": "logs/two\nlines.log",
+                "others": ["logs/tab\there.log", "new\u{85}dir/x.log"]
+            }]),
+        ),
+        1,
+    );
+    #[cfg(unix)]
+    for name in [&b"bad\xff.log"[..], b"bad\xfe.log"] {
+        use std::os::unix::ffi::OsStrExt;
+        let path = restore.capture.path().join("tree/logs");
+        std::fs::write(path.join(std::ffi::OsStr::from_bytes(name)), b"e").unwrap();
+    }
+    let mut names = Vec::new();
+    for path in ["/", "/logs", "/logs/*"] {
+        names.push(match list(&scratch, &restore, path).await.unwrap() {
+            GetFileSystemNodeResult::Ok(nodes) => nodes.into_iter().map(|node| node.name).collect(),
+            GetFileSystemNodeResult::File(node) => vec![node.name],
+            GetFileSystemNodeResult::NotFound => Vec::new(),
+        });
+    }
+
+    let mut logs = vec![
+        "\\*",
+        "a\\*b.log",
+        "back\\\\slash.log",
+        "tab\\there.log",
+        "two\\nlines.log",
+    ];
+    if cfg!(unix) {
+        // Two names that are not UTF-8 stay apart.
+        logs.splice(3..3, ["bad\\xfe.log", "bad\\xff.log"]);
+    }
+    assert_eq!(
+        names,
+        vec![
+            vec!["logs".to_string(), "new\\xc2\\x85dir".to_string()],
+            logs.into_iter().map(String::from).collect(),
+            vec!["\\*".to_string()],
+        ]
+    );
+}
+
+#[test]
+async fn a_listing_and_a_read_take_the_raw_name_and_refuse_a_noncanonical_path() {
+    let store = InitialFileStore::new().await;
     let scratch = scratch_directory().await;
     let restore = CaptureRestore::new(
         &[
             ("logs/ordinary.log", b"saved"),
-            ("logs/two\nlines.log", b"other"),
-            ("logs/back\\slash.log", b"other"),
+            ("logs/two\nlines.log", b"two"),
+            ("logs/back\\slash.log", b"back"),
+            ("logs/del\u{7f}\u{85}.log", b"del"),
         ],
         &record(
             &[],
@@ -976,29 +1034,78 @@ async fn a_listing_of_a_path_that_a_read_refuses_is_an_invalid_target() {
         ),
         1,
     );
-    let refused_paths = ["/bad\ndir", "/logs/two\nlines.log", "/logs/back\\slash.log"];
+    let refused_paths = [
+        "/logs/../logs/ordinary.log",
+        "/logs//ordinary.log",
+        "/logs/./x",
+        "/a\0b",
+    ];
 
     let mut listed = Vec::new();
-    for path in refused_paths {
-        listed.push((path, list(&scratch, &restore, path).await.map(drop)));
+    for path in [
+        "/bad\ndir",
+        "/logs/two\nlines.log",
+        "/logs/back\\slash.log",
+        "/logs/del\u{7f}\u{85}.log",
+    ] {
+        let names = match list(&scratch, &restore, path).await.unwrap() {
+            GetFileSystemNodeResult::Ok(nodes) => nodes.into_iter().map(|node| node.name).collect(),
+            GetFileSystemNodeResult::File(node) => vec![node.name],
+            GetFileSystemNodeResult::NotFound => Vec::new(),
+        };
+        listed.push((path, names));
     }
-    let ordinary = list(&scratch, &restore, "/logs/ordinary.log").await;
+    let mut contents = Vec::new();
+    for path in [
+        "/logs/two\nlines.log",
+        "/logs/back\\slash.log",
+        "/logs/del\u{7f}\u{85}.log",
+        "/bad\ndir/x.log",
+    ] {
+        let response = read(&store, &scratch, &restore, path).await.unwrap();
+        contents.push((path, content(response).await.unwrap()));
+    }
+    let mut refused = Vec::new();
+    for path in refused_paths {
+        refused.push((
+            path,
+            list(&scratch, &restore, path).await.map(drop),
+            read(&store, &scratch, &restore, path).await.map(drop),
+        ));
+    }
 
-    // The snapshot holds each of these paths, and the record makes "/bad\ndir" a directory, but a
-    // listing refuses them before it looks in the snapshot, as a read does.
+    // The path of a read and a listing is the raw path, which the worker service unescaped.
     assert_eq!(
         listed,
+        vec![
+            ("/bad\ndir", vec!["x.log".to_string()]),
+            ("/logs/two\nlines.log", vec!["two\\nlines.log".to_string()]),
+            (
+                "/logs/back\\slash.log",
+                vec!["back\\\\slash.log".to_string()]
+            ),
+            (
+                "/logs/del\u{7f}\u{85}.log",
+                vec!["del\\x7f\\xc2\\x85.log".to_string()]
+            ),
+        ]
+    );
+    assert_eq!(
+        contents,
+        vec![
+            ("/logs/two\nlines.log", b"two".to_vec()),
+            ("/logs/back\\slash.log", b"back".to_vec()),
+            ("/logs/del\u{7f}\u{85}.log", b"del".to_vec()),
+            ("/bad\ndir/x.log", b"saved".to_vec()),
+        ]
+    );
+    let invalid = || Err(SnapshotReadFailure::Read(FileReadError::InvalidTarget));
+    assert_eq!(
+        refused,
         refused_paths
             .into_iter()
-            .map(|path| (
-                path,
-                Err(SnapshotReadFailure::Read(FileReadError::InvalidTarget))
-            ))
+            .map(|path| (path, invalid(), invalid()))
             .collect::<Vec<_>>()
-    );
-    assert!(
-        matches!(ordinary, Ok(GetFileSystemNodeResult::File(ref node)) if node.name == "ordinary.log"),
-        "{ordinary:?}"
     );
 }
 

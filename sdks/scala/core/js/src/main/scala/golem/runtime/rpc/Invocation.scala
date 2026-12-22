@@ -41,7 +41,10 @@ object InvocationStatus {
   /** Started and waiting to retry after a failure. */
   case object Retrying extends InvocationStatus
 
-  /** Started, and its agent was interrupted by an operator. */
+  /**
+   * Started, and Golem interrupted its agent, for example to clean up an
+   * unfinished HTTP request.
+   */
   case object Interrupted extends InvocationStatus
 
   /** Finished with a result. */
@@ -76,8 +79,8 @@ object InvocationStatus {
 }
 
 /**
- * The handle of an accepted invocation of an agent method, which `trigger` and
- * `scheduleAt` return.
+ * The handle of an accepted invocation of an agent method or tool, which
+ * `trigger` and `scheduleAt` return.
  *
  * The ID only locates the invocation; it is not authority. Only the caller that
  * started the invocation, or a caller with the applicable management
@@ -87,17 +90,17 @@ object InvocationStatus {
  * Dropping the handle, or abandoning the `Future` of [[awaitResult]], only
  * detaches: the invocation keeps running.
  *
- * `trigger` and `scheduleAt` reject methods with stream inputs or outputs, and
- * never lend a scope card. Cancelling a running invocation is not supported:
- * [[cancel]] fails with [[AgentRpcError.CannotCancelRunning]].
+ * Agent `trigger` and `scheduleAt` reject stream inputs or outputs and never
+ * lend a scope card. Tool trigger can supply stdin; tool schedule is
+ * structured-only. Cancelling a running invocation is not supported: [[cancel]]
+ * fails with [[AgentRpcError.CannotCancelRunning]].
  *
  * Every operation fails with an [[AgentRpcException]] when the host reports an
  * `rpc-error`.
  */
 final class Invocation[+Out] private (
   val id: InvocationId,
-  backend: Invocation.Backend,
-  decode: Option[JsSchemaValueTree] => Future[Out]
+  backend: Invocation.Backend[Out]
 ) {
 
   /**
@@ -113,7 +116,7 @@ final class Invocation[+Out] private (
    * was cancelled before it started.
    */
   def awaitResult(): Future[Out] =
-    backend.awaitRaw().flatMap(decode)(GolemExecutionContext.global)
+    backend.awaitRaw()
 
   /**
    * Withdraws the invocation if it has not started yet, and returns `true`.
@@ -125,17 +128,27 @@ final class Invocation[+Out] private (
 
   /** The handle of the same invocation, with `f` applied to its result. */
   private[golem] def mapResult[B](f: Out => B): Invocation[B] =
-    new Invocation[B](id, backend, raw => decode(raw).map(f)(GolemExecutionContext.global))
+    flatDecode(value => Future.successful(f(value)))
+
+  private def flatDecode[B](f: Out => Future[B]): Invocation[B] =
+    new Invocation[B](
+      id,
+      new Invocation.Backend[B] {
+        def status(): Future[InvocationStatus] = backend.status()
+        def cancel(): Future[Boolean]          = backend.cancel()
+        def awaitRaw(): Future[B]              = backend.awaitRaw().flatMap(f)(GolemExecutionContext.global)
+      }
+    )
 
   override def toString: String = s"Invocation($id)"
 }
 
 object Invocation {
 
-  /** The host operations of a handle; results are raw value trees. */
-  private[golem] trait Backend {
+  /** The host operations of a handle, with its result decoder. */
+  private[golem] trait Backend[+Out] {
     def status(): Future[InvocationStatus]
-    def awaitRaw(): Future[Option[JsSchemaValueTree]]
+    def awaitRaw(): Future[Out]
     def cancel(): Future[Boolean]
   }
 
@@ -145,23 +158,46 @@ object Invocation {
    * the `Unit` output.
    */
   def get[Out](id: InvocationId)(implicit decoder: FromSchema[Out]): Invocation[Out] =
-    new Invocation(id, hostBackend(WasmRpcApi.getInvocation(id)), decodeWith(decoder))
+    fromHost(WasmRpcApi.getInvocation(id)).flatDecode(decodeWith(decoder))
 
-  private[golem] def apply(id: InvocationId, backend: Backend): Invocation[Option[JsSchemaValueTree]] =
-    new Invocation(id, backend, Future.successful)
+  private[golem] def apply[Out](id: InvocationId, backend: Backend[Out]): Invocation[Out] =
+    new Invocation(id, backend)
 
   /** The handle of a host `invocation` resource. */
   private[golem] def fromHost(raw: WasmRpcApi.RawInvocation): Invocation[Option[JsSchemaValueTree]] =
-    apply(WasmRpcApi.invocationIdFromJs(raw.id()), hostBackend(raw))
-
-  private def hostBackend(raw: WasmRpcApi.RawInvocation): Backend =
-    new Backend {
-      def status(): Future[InvocationStatus] =
-        call(raw.status()).map(InvocationStatus.fromHost)(GolemExecutionContext.global)
-      def awaitRaw(): Future[Option[JsSchemaValueTree]] =
-        call(raw.await_()).map(_.toOption)(GolemExecutionContext.global)
-      def cancel(): Future[Boolean] = call(raw.cancel())
+    fromHostDecoded(raw) { output =>
+      if (output.tag == "agent")
+        Future.successful(output.value.asInstanceOf[js.UndefOr[JsSchemaValueTree]].toOption)
+      else
+        Future.failed(
+          AgentRpcException(AgentRpcError.Protocol(s"expected an agent invocation output, got ${output.tag}"))
+        )
     }
+
+  private[golem] def fromHostDecoded[Out](raw: WasmRpcApi.RawInvocation)(
+    decode: WasmRpcApi.RawInvocationOutput => Future[Out],
+    reject: Any => Future[Out] = error =>
+      Future.failed(AgentRpcException(AgentRpcError.fromRpcError(WasmRpcApi.decodeRpcError(error))))
+  ): Invocation[Out] =
+    apply(
+      WasmRpcApi.invocationIdFromJs(raw.id()),
+      new Backend[Out] {
+        def status(): Future[InvocationStatus] =
+          call(raw.status()).map(InvocationStatus.fromHost)(GolemExecutionContext.global)
+        def awaitRaw(): Future[Out] = {
+          implicit val ec = GolemExecutionContext.global
+          val awaited     =
+            try golem.FutureInterop.fromPromise(raw.await_())
+            catch { case NonFatal(error) => Future.failed(error) }
+          awaited.transformWith {
+            case scala.util.Success(output)                        => decode(output)
+            case scala.util.Failure(js.JavaScriptException(error)) => reject(error)
+            case scala.util.Failure(error)                         => Future.failed(error)
+          }
+        }
+        def cancel(): Future[Boolean] = call(raw.cancel())
+      }
+    )
 
   private def call[A](promise: => js.Promise[A]): Future[A] = {
     implicit val ec = GolemExecutionContext.global

@@ -26,11 +26,10 @@ use crate::model::{
     AccountEmail, AccountId, AgentFilter, AgentFingerprint, AgentId, AgentMetadata, AgentMode,
     AgentStatus, AgentStatusRecord, ComponentId, DEFAULT_INVOCATION_RESULT_BLOOM_BITS,
     DEFAULT_INVOCATION_RESULT_BLOOM_HASHES, DEFAULT_RECENT_INVOCATION_RESULTS_CAPACITY,
-    DurableStreamPublicBinding, DurableStreamSessionIndex, DurableStreamSessionStatus,
-    ExportForkAdmissions, FilterComparator, IdempotencyKey, InvocationId, InvocationResultBloom,
-    InvocationResultMembership, InvocationResultPosition, PendingInvocationRef, PendingUpdateKind,
-    PendingUpdateRef, ReceivedCardTransferIndex, ReceivedCardTransferState, StringFilterComparator,
-    Timestamp,
+    DurableStreamSessionIndex, DurableStreamSessionStatus, ExportForkAdmissions, FilterComparator,
+    IdempotencyKey, InvocationId, InvocationResultBloom, InvocationResultMembership,
+    InvocationResultPosition, PendingInvocationRef, PendingUpdateKind, PendingUpdateRef,
+    ReceivedCardTransferIndex, ReceivedCardTransferState, StringFilterComparator, Timestamp,
 };
 use desert_rust::BinaryCodec;
 use serde::{Deserialize, Serialize};
@@ -81,17 +80,9 @@ fn durable_stream_route_scope_is_canonical_and_preserves_tuple_boundaries() {
     }
 }
 
-fn fold_public_binding(
-    current: &mut Option<DurableStreamPublicBinding>,
-    record: &StreamSessionRecord,
-) {
-    *current = DurableStreamPublicBinding::fold(current.as_ref(), record);
-}
-
 #[test]
-fn durable_stream_public_binding_is_incarnation_and_deadline_fenced() {
+fn durable_stream_session_expiry_is_deadline_fenced() {
     let first = durable_stream_test_session_key(1);
-    let second = durable_stream_test_session_key(2);
     let public = "report-42";
     let initialize = |invocation: &StreamInvocationId, deadline| {
         StreamSessionRecord::ExportForkInitialized(StreamExportForkInitializedRecord {
@@ -138,58 +129,32 @@ fn durable_stream_public_binding_is_incarnation_and_deadline_fenced() {
         assert_eq!(decoded, record);
     }
 
-    let mut binding = None;
-    fold_public_binding(&mut binding, &initialize(&first, 10_000));
-    fold_public_binding(&mut binding, &initialize(&first, 5_000));
-    fold_public_binding(&mut binding, &refresh(&first, 9_999, 20_000));
-    assert!(matches!(
-        binding.as_ref(),
-        Some(DurableStreamPublicBinding::Live {
-            session_key,
-            expiry_deadline_millis: Some(10_000),
-            ..
-        }) if session_key == &first.idempotency_key
-    ));
-
-    fold_public_binding(&mut binding, &refresh(&first, 10_000, 20_000));
-    fold_public_binding(&mut binding, &initialize(&first, 15_000));
-    fold_public_binding(&mut binding, &expire(&first, 10_000));
-    assert!(matches!(
-        binding.as_ref(),
-        Some(DurableStreamPublicBinding::Live {
-            expiry_deadline_millis: Some(20_000),
-            ..
-        })
-    ));
-
-    fold_public_binding(&mut binding, &expire(&first, 20_000));
-    fold_public_binding(&mut binding, &initialize(&first, 30_000));
-    assert!(matches!(
-        binding.as_ref(),
-        Some(DurableStreamPublicBinding::Retired { session_key })
-            if session_key == &first.idempotency_key
-    ));
-
-    fold_public_binding(&mut binding, &initialize(&second, 30_000));
-    fold_public_binding(&mut binding, &expire(&first, 20_000));
-    fold_public_binding(&mut binding, &initialize(&first, 40_000));
-    assert!(matches!(
-        binding.as_ref(),
-        Some(DurableStreamPublicBinding::Live {
-            session_key,
-            expiry_deadline_millis: Some(30_000),
-            ..
-        }) if session_key == &second.idempotency_key
-    ));
-
-    let bytes = crate::serialization::serialize(binding.as_ref().unwrap()).unwrap();
-    let decoded: DurableStreamPublicBinding = crate::serialization::deserialize(&bytes).unwrap();
-    assert_eq!(Some(decoded), binding);
-
     let mut status = DurableStreamSessionStatus::default();
-    status.apply_record(OplogIndex::from_u64(1), &initialize(&first, 10_000));
-    status.apply_record(OplogIndex::from_u64(2), &initialize(&first, 20_000));
+    let mut index = 0;
+    let mut apply = |status: &mut DurableStreamSessionStatus, record: StreamSessionRecord| {
+        index += 1;
+        status.apply_record(OplogIndex::from_u64(index), &record);
+    };
+    apply(&mut status, initialize(&first, 10_000));
+    // The first initialization wins; a later one changes nothing.
+    apply(&mut status, initialize(&first, 5_000));
+    apply(&mut status, refresh(&first, 9_999, 20_000));
     assert_eq!(status.expiry_deadline_millis, Some(10_000));
+    assert!(!status.expired);
+
+    apply(&mut status, refresh(&first, 10_000, 20_000));
+    apply(&mut status, initialize(&first, 15_000));
+    apply(&mut status, expire(&first, 10_000));
+    assert_eq!(status.expiry_deadline_millis, Some(20_000));
+    assert!(!status.expired);
+
+    apply(&mut status, expire(&first, 20_000));
+    assert!(status.expired);
+    // An expired session stays expired: neither a refresh nor an initialization revives it.
+    apply(&mut status, refresh(&first, 20_000, 30_000));
+    apply(&mut status, initialize(&first, 30_000));
+    assert!(status.expired);
+    assert_eq!(status.expiry_deadline_millis, Some(20_000));
 }
 
 #[test]
@@ -221,20 +186,6 @@ fn durable_stream_absolute_expiry_cannot_be_refreshed_past_its_fixed_deadline() 
     });
     index.apply_record(OplogIndex::from_u64(1), &initialized);
     index.apply_record(OplogIndex::from_u64(2), &refreshed);
-    let mut binding = None;
-    fold_public_binding(&mut binding, &initialized);
-    fold_public_binding(&mut binding, &refreshed);
-
-    assert!(matches!(
-        binding,
-        Some(DurableStreamPublicBinding::Live {
-            expiry_policy: StreamSessionExpiryPolicy::Absolute {
-                expires_at_millis: 10_000
-            },
-            expiry_deadline_millis: Some(10_000),
-            ..
-        })
-    ));
     assert_eq!(
         index
             .get(&invocation.idempotency_key)
@@ -681,6 +632,215 @@ fn durable_stream_session_index_serialization_stays_bounded() {
         crate::serialization::serialize(&index).unwrap().len(),
         bounded_size
     );
+}
+
+#[test]
+fn durable_stream_session_index_distinguishes_invocation_end_from_success() {
+    use crate::model::oplog::{
+        AgentError, FinishedResult, OplogEntry, OplogErrorKind, OplogPayload,
+    };
+
+    let key = invocation_id(16);
+    let at = OplogIndex::from_u64(10);
+    let failed = |entity_parent_start_index| OplogEntry::AgentInvocationFailed {
+        timestamp: Timestamp::now_utc(),
+        entity_parent_start_index,
+        invocation_id: key,
+        error: AgentError::Unknown("failed".into()),
+        start_index: OplogIndex::from_u64(2),
+        awaits_settlement: false,
+    };
+    let error = |invocation_id, parent, kind, error| {
+        OplogEntry::error(
+            parent,
+            kind,
+            invocation_id,
+            error,
+            OplogIndex::from_u64(2),
+            None,
+            None,
+            None,
+        )
+    };
+    let success = OplogEntry::AgentInvocationFinished {
+        timestamp: Timestamp::now_utc(),
+        invocation_id: key,
+        result: FinishedResult::Payload(OplogPayload::Inline(Box::new(
+            crate::model::AgentInvocationResult::AgentInitialization,
+        ))),
+        method_name: None,
+        consumed_fuel: 0,
+        component_revision: ComponentRevision::INITIAL,
+        awaits_settlement: false,
+    };
+    let cases = [
+        ("success", success, true, true),
+        ("failure", failed(None), true, false),
+        (
+            "cancel",
+            OplogEntry::cancel_pending_invocation(key, None, None),
+            true,
+            false,
+        ),
+        (
+            "invalid request",
+            error(
+                Some(key),
+                None,
+                OplogErrorKind::Invocation,
+                AgentError::InvalidRequest("invalid".into()),
+            ),
+            true,
+            false,
+        ),
+        (
+            "permission denied",
+            error(
+                Some(key),
+                None,
+                OplogErrorKind::Invocation,
+                AgentError::PermissionDenied("denied".into()),
+            ),
+            true,
+            false,
+        ),
+        (
+            "entity failure",
+            failed(Some(OplogIndex::from_u64(3))),
+            false,
+            false,
+        ),
+        (
+            "entity error",
+            error(
+                Some(key),
+                Some(OplogIndex::from_u64(3)),
+                OplogErrorKind::Invocation,
+                AgentError::InvalidRequest("invalid".into()),
+            ),
+            false,
+            false,
+        ),
+        (
+            "retryable root error",
+            error(
+                Some(key),
+                None,
+                OplogErrorKind::Invocation,
+                AgentError::Unknown("retry".into()),
+            ),
+            false,
+            false,
+        ),
+        (
+            "unnamed rejection",
+            error(
+                None,
+                None,
+                OplogErrorKind::Invocation,
+                AgentError::PermissionDenied("denied".into()),
+            ),
+            false,
+            false,
+        ),
+        (
+            "recovery error",
+            error(
+                None,
+                None,
+                OplogErrorKind::Recovery,
+                AgentError::InvalidRequest("invalid".into()),
+            ),
+            false,
+            false,
+        ),
+    ];
+    for (name, entry, ended, successful) in cases {
+        let mut status = AgentStatusRecord::default();
+        status.durable_stream_sessions.insert(
+            key,
+            DurableStreamSessionStatus {
+                session_key: Some(key),
+                prepared: Some(OplogIndex::from_u64(2)),
+                ..Default::default()
+            },
+        );
+        status
+            .durable_stream_sessions
+            .apply_oplog_entry(at, &entry)
+            .unwrap();
+        let session = status.durable_stream_sessions.get(&key).unwrap();
+        assert_eq!(session.invocation_ended, ended, "{name}");
+        assert_eq!(
+            session.invocation_result,
+            successful.then_some(at),
+            "{name}"
+        );
+        assert_eq!(
+            status.has_pending_stream_session_completion(),
+            ended,
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn pending_stream_session_completion_requires_unfinished_prepared_session() {
+    use crate::model::oplog::OplogErrorKind;
+
+    let key = invocation_id(17);
+    for (owner, error_kind, ended, result, expected) in [
+        (AgentStatus::Idle, None, false, None, false),
+        (AgentStatus::Idle, None, true, None, true),
+        (
+            AgentStatus::Idle,
+            None,
+            false,
+            Some(OplogIndex::from_u64(3)),
+            true,
+        ),
+        (
+            AgentStatus::Failed,
+            Some(OplogErrorKind::Invocation),
+            false,
+            None,
+            true,
+        ),
+        (AgentStatus::Exited, None, false, None, true),
+        (
+            AgentStatus::Failed,
+            Some(OplogErrorKind::Recovery),
+            false,
+            None,
+            false,
+        ),
+    ] {
+        for prepared in [None, Some(OplogIndex::from_u64(2))] {
+            for finished in [None, Some(OplogIndex::from_u64(4))] {
+                let mut status = AgentStatusRecord {
+                    status: owner,
+                    last_error_kind: error_kind,
+                    ..Default::default()
+                };
+                status.durable_stream_sessions.insert(
+                    key,
+                    DurableStreamSessionStatus {
+                        session_key: Some(key),
+                        prepared,
+                        finished,
+                        invocation_ended: ended,
+                        invocation_result: result,
+                        ..Default::default()
+                    },
+                );
+                assert_eq!(
+                    status.has_pending_stream_session_completion(),
+                    expected && prepared.is_some() && finished.is_none(),
+                    "owner={owner:?}, kind={error_kind:?}, ended={ended}, result={result:?}, prepared={prepared:?}, finished={finished:?}"
+                );
+            }
+        }
+    }
 }
 
 fn stream_acceptance(key: InvocationId) -> crate::model::durable_stream::StreamSessionAcceptance {
@@ -1605,7 +1765,7 @@ fn worker_filter_matches() {
     let worker_metadata = AgentMetadata {
         standalone_tool: None,
         owner_kind: crate::model::agent::OwnerKind::ComponentAgent,
-        component_id,
+        component_id: Some(component_id),
         agent_type_name: Some(AgentTypeName("Worker".to_string())),
         canonical_key: Some("worker-1".to_string()),
         constructor_parameters: Some("".to_string()),
@@ -1817,7 +1977,7 @@ fn sandbox_metadata(never_live: bool, status: AgentStatus) -> AgentMetadata {
     let component_id = ComponentId(uuid!("15d70aa5-2e23-4ee3-b65c-4e1d702836a3"));
     AgentMetadata {
         standalone_tool: None,
-        component_id,
+        component_id: Some(component_id),
         agent_type_name: None,
         canonical_key: None,
         constructor_parameters: None,
@@ -1969,12 +2129,14 @@ fn agent_metadata_dto_keeps_the_underlying_status_through_the_proto() {
 fn agent_status_record_has_pending_work_for_pending_invocations() {
     let mut status = AgentStatusRecord::default();
     status.pending_invocations.push(PendingInvocationRef {
+        ancestors_here: Default::default(),
         timestamp: Timestamp::now_utc(),
         not_before: None,
         oplog_index: OplogIndex::INITIAL,
         idempotency_key: None,
         manual_update_target_revision: Some(ComponentRevision::INITIAL),
         operation: None,
+        caller_waits: true,
     });
 
     assert!(status.has_pending_work(Timestamp::now_utc()));
@@ -1985,12 +2147,14 @@ fn scheduled_invocations_become_pending_work_only_when_due() {
     let deadline = Timestamp::from(2000);
     let status = AgentStatusRecord {
         pending_invocations: vec![PendingInvocationRef {
+            ancestors_here: Default::default(),
             timestamp: Timestamp::from(1000),
             not_before: Some(deadline),
             oplog_index: OplogIndex::INITIAL,
             idempotency_key: Some(InvocationId::new()),
             manual_update_target_revision: None,
             operation: None,
+            caller_waits: true,
         }],
         ..Default::default()
     };
@@ -2017,6 +2181,75 @@ fn agent_status_record_has_pending_work_for_pending_updates() {
 #[test]
 fn agent_status_record_has_pending_work_is_false_without_pending_queues() {
     assert!(!AgentStatusRecord::default().has_pending_work(Timestamp::now_utc()));
+}
+
+#[test]
+fn needs_start_covers_every_status_and_kind_of_work() {
+    let now = Timestamp::from(10_000);
+    let invocation = |not_before| PendingInvocationRef {
+        ancestors_here: Default::default(),
+        timestamp: Timestamp::from(1_000),
+        not_before,
+        oplog_index: OplogIndex::from_u64(4),
+        idempotency_key: Some(InvocationId::new()),
+        manual_update_target_revision: None,
+        operation: None,
+        caller_waits: false,
+    };
+    let status = |agent_status, never_live, due, not_due, pending_update| {
+        let mut status = AgentStatusRecord {
+            status: agent_status,
+            never_live,
+            ..Default::default()
+        };
+        if due {
+            status.pending_invocations.push(invocation(None));
+        }
+        if not_due {
+            status
+                .pending_invocations
+                .push(invocation(Some(Timestamp::from(20_000))));
+        }
+        if pending_update {
+            status.pending_updates.push_back(PendingUpdateRef {
+                timestamp: Timestamp::from(1_000),
+                oplog_index: OplogIndex::from_u64(5),
+                admission_index: OplogIndex::from_u64(5),
+                target_revision: ComponentRevision::INITIAL,
+                kind: PendingUpdateKind::Automatic,
+            });
+        }
+        status
+    };
+    // (status, without work, with due work)
+    let cases = [
+        (AgentStatus::Running, true, true),
+        (AgentStatus::Idle, false, true),
+        (AgentStatus::Suspended, false, true),
+        (AgentStatus::Interrupted, false, false),
+        (AgentStatus::Retrying, true, true),
+        (AgentStatus::Failed, false, true),
+        (AgentStatus::Exited, false, true),
+        (AgentStatus::Sandboxed, false, true),
+    ];
+
+    for (agent_status, without_work, with_due_work) in cases {
+        let check = |never_live, due, not_due, pending_update, expected| {
+            assert_eq!(
+                status(agent_status, never_live, due, not_due, pending_update).needs_start(now),
+                expected,
+                "{agent_status:?}, never live {never_live}, due invocation {due}, \
+                 invocation not due {not_due}, pending update {pending_update}"
+            );
+        };
+        check(false, false, false, false, without_work);
+        check(false, false, true, false, without_work);
+        check(false, true, false, false, with_due_work);
+        check(false, false, false, true, with_due_work);
+        check(true, false, false, false, false);
+        check(true, true, false, false, false);
+        check(true, false, false, true, true);
+    }
 }
 
 #[test]
@@ -2248,8 +2481,9 @@ fn agent_invocation_payload_round_trip_preserves_scope_card() {
         invocation_context: InvocationContextStack::fresh(),
         caller: sample_caller(),
         scope_card: Some(scope_card.clone()),
+        ancestors: Default::default(),
     };
-    let (_, payload, _) = invocation.into_parts();
+    let (_, payload, _, _) = invocation.into_parts();
     let encoded = serialize(&payload).unwrap();
     let decoded: AgentInvocationPayload = deserialize(&encoded).unwrap();
 
@@ -2286,7 +2520,7 @@ fn manual_update_payload_round_trips_the_requester() {
     };
     assert_eq!(invocation.caller(), None);
 
-    let (idempotency_key, payload, invocation_context) = invocation.clone().into_parts();
+    let (idempotency_key, payload, invocation_context, ancestors) = invocation.clone().into_parts();
     assert_eq!(
         payload,
         AgentInvocationPayload::ManualUpdate {
@@ -2304,7 +2538,8 @@ fn manual_update_payload_round_trips_the_requester() {
         original_claims_json(&sample_caller())
     );
 
-    let rebuilt = AgentInvocation::from_parts(idempotency_key, decoded, invocation_context);
+    let rebuilt =
+        AgentInvocation::from_parts(idempotency_key, decoded, invocation_context, ancestors);
     assert_eq!(rebuilt, invocation);
     let decoded: AgentInvocation = deserialize(&serialize(&invocation).unwrap()).unwrap();
     assert_eq!(decoded, invocation);

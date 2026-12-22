@@ -35,6 +35,7 @@ fn sample() -> (PackageConfig, BTreeMap<String, Vec<u8>>) {
             PackageComponent {
                 wasm: wasm.digest,
                 metadata: ExtractedComponentMetadata {
+                    oplog_processor_config: None,
                     agent_types: vec![AgentTypeSchema {
                         kind: AgentTypeKind::Regular,
                         type_name: AgentTypeName(format!("{name}Agent")),
@@ -152,7 +153,7 @@ struct MemoryEffects {
 }
 
 #[async_trait::async_trait]
-impl PackageEffects for MemoryEffects {
+impl PackageReader for MemoryEffects {
     fn authorize(&self, _: &str, _: &FilePin) -> anyhow::Result<()> {
         ensure!(!self.deny_source, "Source denied");
         Ok(())
@@ -161,12 +162,16 @@ impl PackageEffects for MemoryEffects {
         Ok(self.cache.get(digest).cloned())
     }
     async fn fetch(&mut self, _: &FilePin, _: u64) -> anyhow::Result<Vec<u8>> {
-        self.source.take().context("Source is unavailable")
+        self.source.clone().context("Source is unavailable")
     }
     async fn cache(&mut self, digest: &str, bytes: &[u8]) -> anyhow::Result<()> {
         self.cache.insert(digest.into(), bytes.into());
         Ok(())
     }
+}
+
+#[async_trait::async_trait]
+impl PackageEffects for MemoryEffects {
     async fn create_dir(&mut self, root: &Path, relative: &Path) -> anyhow::Result<()> {
         assert_eq!(root, Path::new("unpack"));
         assert!(
@@ -266,19 +271,44 @@ async fn expansion_verifies_cache_and_materializes_ordinary_declarations() {
     let pins = Pins::from([("example".into(), pin)]);
     let root = Path::new("unpack");
     let mut effects = MemoryEffects {
-        cache: BTreeMap::from([(digest.clone(), wrong)]),
+        cache: BTreeMap::from([(digest.clone(), wrong.clone())]),
         source: Some(bytes.clone()),
         ..Default::default()
     };
-    let expanded = expand(&pins, &pins, &BTreeMap::new(), root, &mut effects)
+    let inspection = inspect(&pins, &pins, &BTreeMap::new(), &mut effects)
         .await
         .unwrap();
+    assert!(effects.files.is_empty());
+    assert_eq!(effects.cache[&digest], bytes);
+    let repeated = inspect(&pins, &pins, &BTreeMap::new(), &mut effects)
+        .await
+        .unwrap();
+    assert_eq!(inspection.identity().unwrap(), repeated.identity().unwrap());
+    assert_eq!(inspection.assets(), repeated.assets());
+
+    effects.cache.insert(digest.clone(), wrong.clone());
+    effects.source = Some(wrong.clone());
+    assert!(materialize(&inspection, root, &mut effects).await.is_err());
+    assert!(effects.files.is_empty());
+    assert_eq!(effects.cache[&digest], wrong);
+    effects.source = Some(bytes.clone());
+    populate_cache(&inspection, &mut effects).await.unwrap();
+    assert_eq!(effects.cache[&digest], bytes);
+    assert!(effects.files.is_empty());
+    let warm = inspect(&pins, &pins, &BTreeMap::new(), &mut effects)
+        .await
+        .unwrap();
+    let mut no_sources = MemoryEffects::default();
+    populate_cache(&warm, &mut no_sources).await.unwrap();
+    assert!(no_sources.cache.is_empty());
+    assert!(no_sources.files.is_empty());
+    materialize(&inspection, root, &mut effects).await.unwrap();
+    let expanded = inspection.bind(root);
     assert_eq!(
         expanded.calls["example"],
         BTreeSet::from([AgentTypeName("SupportCall".into())])
     );
     assert_eq!(effects.cache[&digest], bytes);
-    assert!(effects.source.is_none());
     let declaration = serde_json::to_value(expanded.declarations).unwrap();
     for (name, byte) in [("first", 1), ("second", 2)] {
         let component = &declaration["components"][name];
@@ -286,6 +316,19 @@ async fn expansion_verifies_cache_and_materializes_ordinary_declarations() {
         let path = Path::new(component["componentWasm"].as_str().unwrap());
         assert!(path.starts_with("example/wasm"));
         assert_eq!(effects.files[path], [byte]);
+        assert_eq!(
+            expanded.components[&ComponentName(name.into())].wasm_path,
+            root.join(path)
+        );
+        assert_eq!(
+            inspection.assets()[path],
+            PackageAsset::File {
+                layer: spec.components[&ComponentName(name.into())].wasm.clone(),
+                entry: None,
+                digest: format!("sha256:{:x}", Sha256::digest([byte])),
+                size: 1,
+            }
+        );
     }
     effects.files.clear();
     assert!(
@@ -295,6 +338,12 @@ async fn expansion_verifies_cache_and_materializes_ordinary_declarations() {
     );
     effects.files.clear();
     effects.deny_source = true;
+    let cached = effects.cache.clone();
+    assert!(matches!(
+        populate_cache(&inspection, &mut effects).await.unwrap_err(),
+        ExpandError::Source { name, .. } if name == "example"
+    ));
+    assert_eq!(effects.cache, cached);
     assert!(
         expand(&pins, &pins, &BTreeMap::new(), root, &mut effects)
             .await

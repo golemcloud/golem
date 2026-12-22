@@ -229,10 +229,6 @@ pub struct ToolMiddlewareConfiguration {
     pub compatibility_mode: crate::schema::tool::compatibility::ToolCompatibilityMode,
     pub environment_bindings:
         std::collections::BTreeMap<ToolName, crate::model::tool::ToolBindingInput>,
-    pub agent_bindings: std::collections::BTreeMap<
-        crate::model::agent::AgentTypeName,
-        std::collections::BTreeMap<ToolName, crate::model::tool::ToolBindingInput>,
-    >,
 }
 
 /// One pinned middleware invocation in a compiled tool chain.
@@ -253,6 +249,19 @@ pub struct CompiledToolMiddlewareOccurrence {
     pub presented_definition: Option<Tool>,
     pub next_effective_definition: Tool,
     pub compatibility: Option<CompiledToolCompatibility>,
+}
+
+/// The canonical middleware chain for one declaration in a deployment, independent of callers.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "full", derive(desert_rust::BinaryCodec))]
+#[cfg_attr(feature = "full", desert(evolution()))]
+#[serde(rename_all = "camelCase")]
+#[allow(clippy::derive_partial_eq_without_eq)]
+pub struct CompiledToolDeclarationMiddlewareChain {
+    pub deployment_revision: DeploymentRevision,
+    pub tool_name: ToolName,
+    pub effective_definition: Tool,
+    pub occurrences: Vec<CompiledToolMiddlewareOccurrence>,
 }
 
 /// The immutable middleware chain selected for one agent/tool activation.

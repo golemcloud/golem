@@ -5,27 +5,27 @@ declare module 'golem:agent/host@2.0.0' {
   /**
    * Gets all the registered agent types
    */
-  export function getAllAgentTypes(): RegisteredAgentType[];
+  export function getAllAgentTypes(): Promise<RegisteredAgentType[]>;
   /**
    * Get a specific registered agent type by name
    */
-  export function getAgentType(agentTypeName: string): RegisteredAgentType | undefined;
+  export function getAgentType(agentTypeName: string): Promise<RegisteredAgentType | undefined>;
   /**
    * Gets the deployed agent type that the type tag of an agent ID names. Returns `none`
    * when no deployed agent type has that tag.
    */
-  export function getAgentTypeByAgentId(agentId: AgentId): RegisteredAgentType | undefined;
+  export function getAgentTypeByAgentId(agentId: AgentId): Promise<RegisteredAgentType | undefined>;
   /**
    * @throws WebhookError
    */
-  export function createWebhook(promiseId: PromiseId): string;
+  export function createWebhook(promiseId: PromiseId): Promise<string>;
   /**
    * Gets the ID of the keyed agent of the given type and constructor parameters, or
    * `none` when no such agent exists. Never creates the agent.
    * `input` is a value tree whose root encodes the constructor's parameter list.
    * @throws RpcError
    */
-  export function lookupAgentId(agentTypeName: string, input: SchemaValueTree): AgentId | undefined;
+  export function lookupAgentId(agentTypeName: string, input: SchemaValueTree): Promise<AgentId | undefined>;
   /**
    * @throws ConfigValueError
    */
@@ -42,13 +42,13 @@ declare module 'golem:agent/host@2.0.0' {
      * constructor's parameter list.
      * @throws RpcError
      */
-    static upsert(agentTypeName: string, constructor: SchemaValueTree): WasmRpc;
+    static upsert(agentTypeName: string, constructor: SchemaValueTree): Promise<WasmRpc>;
     /**
      * Creates an RPC client connecting to the existing agent with the given ID. Never
      * creates the agent. Fails with `not-found` when no agent of the given type has the ID.
      * @throws RpcError
      */
-    static getById(agentTypeName: string, agentId: AgentId): WasmRpc;
+    static getById(agentTypeName: string, agentId: AgentId): Promise<WasmRpc>;
     /**
      * Creates a durable agent of the given type, and returns after its successful
      * initialization. The creation is durable: replay returns the same agent.
@@ -71,13 +71,14 @@ declare module 'golem:agent/host@2.0.0' {
      * Normal RPC client construction reuses an initialized agent without running
      * its constructor again, but waits if initialization is still in progress.
      * Calling it on self from the constructor would therefore deadlock.
-     * Binding does not make awaited self-calls reentrant. Scheduled work runs
-     * after construction finishes. Method calls still require method authority.
+     * A call to self that would wait for an invocation of its own call tree,
+     * any call to self on a serial agent included, fails with `reentrant-call`.
+     * Scheduled work runs after construction finishes. Method calls still require method authority.
      * Typed clients must validate the returned agent type. The returned ID and
      * connection preserve the recorded incarnation during replay.
      * @throws RpcError
      */
-    static bindSelf(): [AgentId, WasmRpc];
+    static bindSelf(): Promise<[AgentId, WasmRpc]>;
     /**
      * Invokes a remote method with the given parameters, and awaits the result.
      * `input` encodes the method's parameter list. The returned result is
@@ -118,11 +119,12 @@ declare module 'golem:agent/host@2.0.0' {
     status(): Promise<InvocationStatus>;
     /**
      * Awaits the result of the invocation, without starting, resuming or resubmitting it.
-     * The result is `none` for a `unit` output and `some(value)` for a `single` output.
+     * An agent result is `none` for a `unit` output and `some(value)` for a `single`
+     * output. A tool result retains its schema and any declared error payload.
      * Fails with `cancelled` when the invocation was cancelled before it started.
      * @throws RpcError
      */
-    await_(): Promise<SchemaValueTree | undefined>;
+    await_(): Promise<InvocationOutput>;
     /**
      * Withdraws the invocation if it has not started yet, and returns `true`.
      * Returns `false` when the invocation already finished or was already cancelled,
@@ -139,8 +141,9 @@ declare module 'golem:agent/host@2.0.0' {
   export type SchemaValueTree = golemCore200Types.SchemaValueTree;
   export type PermissionCard = golemCore200Types.PermissionCard;
   export type InvocationId = golemCore200Types.InvocationId;
+  export type InvocationOutput = golemCore200Types.InvocationOutput;
+  export type RpcError = golemCore200Types.RpcError;
   export type Datetime = wasiClocks030SystemClock.Instant;
-  export type AgentError = golemAgent200Common.AgentError;
   export type AgentType = golemAgent200Common.AgentType;
   export type RegisteredAgentType = golemAgent200Common.RegisteredAgentType;
   export type TypedAgentConfigValue = golemAgent200Common.TypedAgentConfigValue;
@@ -159,53 +162,6 @@ declare module 'golem:agent/host@2.0.0' {
   } |
   {
     tag: 'internal-error'
-    val: string
-  };
-  /**
-   * Possible failures of an RPC call
-   */
-  export type RpcError =
-  /** Protocol level error */
-  {
-    tag: 'protocol-error'
-    val: string
-  } |
-  /** Access denied */
-  {
-    tag: 'denied'
-    val: string
-  } |
-  /** Target agent or function not found */
-  {
-    tag: 'not-found'
-    val: string
-  } |
-  /** Internal error on the remote side */
-  {
-    tag: 'remote-internal-error'
-    val: string
-  } |
-  /** The remote endpoint returned an agent-domain error */
-  {
-    tag: 'remote-agent-error'
-    val: AgentError
-  } |
-  /**
-   * A keyed create found an agent that already has the key, or the agent at the ID
-   * that a key derives has another key
-   */
-  {
-    tag: 'conflict'
-    val: string
-  } |
-  /** The awaited invocation was cancelled before it started */
-  {
-    tag: 'cancelled'
-    val: string
-  } |
-  /** A cancellation found the invocation already running */
-  {
-    tag: 'cannot-cancel-running'
     val: string
   };
   /**

@@ -481,8 +481,8 @@ fi
 # Resolve the user's installation before running snapshot or tests as root.
 if ! resolved_cargo_test_r=$(run_vm_cargo bash -c 'command -v "$1"' bash "${cargo_test_r}"); then
   echo "missing required command: ${cargo_test_r}" >&2
-  echo "Install cargo-test-r 2.2.14 in the build user's PATH (inside the VM when using Lima)." >&2
-  echo "Run as that user: cargo install --locked cargo-test-r --version 2.2.14" >&2
+  echo "Install cargo-test-r 2.2.15 in the build user's PATH (inside the VM when using Lima)." >&2
+  echo "Run as that user: cargo install --locked cargo-test-r --version 2.2.15" >&2
   exit 1
 fi
 cargo_test_r=${resolved_cargo_test_r}

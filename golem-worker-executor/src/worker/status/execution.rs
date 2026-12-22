@@ -25,6 +25,7 @@ pub(super) fn calculate_latest_worker_status(
     entries: &BTreeMap<OplogIndex, OplogEntry>,
     terminal_failure_at: &mut Option<Timestamp>,
     terminal_failure_index: &mut Option<OplogIndex>,
+    suspend_index: &mut Option<OplogIndex>,
 ) -> LatestWorkerStatus {
     for (idx, entry) in entries {
         // Retained errors still count when replay skips their region.
@@ -81,7 +82,9 @@ pub(super) fn calculate_latest_worker_status(
                 && invocation_id.is_some()
                 && matches!(
                     error,
-                    AgentError::InvalidRequest(_) | AgentError::PermissionDenied(_)
+                    AgentError::InvalidRequest(_)
+                        | AgentError::PermissionDenied(_)
+                        | AgentError::ReentrantCall(_)
                 )
             {
                 current_status = idle_unless_running(running_after, *idx);
@@ -218,6 +221,11 @@ pub(super) fn calculate_latest_worker_status(
             OplogEntry::SecretStandInCreated { .. } => {}
             OplogEntry::RpcWaiterRegistered { .. } => {}
             OplogEntry::RpcWaitersWoken { .. } => {}
+            OplogEntry::WebhookCreated { .. } => {}
+            OplogEntry::PromiseCreated { .. } => {}
+            OplogEntry::WebhookClosed { .. } => {}
+            OplogEntry::PromiseCompleted { .. } => {}
+            OplogEntry::WebhookGate { .. } => {}
             OplogEntry::OplogProcessorCheckpoint { .. } => {}
             OplogEntry::CardEventQueued { .. } => {}
             OplogEntry::CardInstalled { .. } => {}
@@ -296,6 +304,11 @@ pub(super) fn calculate_latest_worker_status(
             *terminal_failure_at = None;
             *terminal_failure_index = None;
         }
+        if current_status != AgentStatus::Suspended {
+            *suspend_index = None;
+        } else if matches!(entry, OplogEntry::Suspend { .. }) {
+            *suspend_index = Some(*idx);
+        }
     }
     (
         current_status,
@@ -350,5 +363,6 @@ pub(super) fn is_worker_error_retriable(
         AgentError::EphemeralCannotSuspend(_) => false,
         AgentError::ReadOnlyViolation(_) => false,
         AgentError::PermissionDenied(_) => false,
+        AgentError::ReentrantCall(_) => false,
     }
 }

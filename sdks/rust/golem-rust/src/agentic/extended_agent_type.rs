@@ -12,15 +12,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::agentic::schema_graph_root;
+use crate::agentic::{ExtendedAgentConfigDeclaration, schema_graph_root};
 use crate::golem_agentic::golem::agent::common::AgentConfigDeclaration;
 use crate::golem_agentic::golem::agent::common::{
-    A2aDetails, AgentConfigSource, AgentConstructor, AgentDependency, AgentMethod, AgentMode,
-    AgentType, AgentTypeKind, FieldSource, HttpEndpointDetails, HttpMountDetails, InputSchema,
-    NamedField, OutputSchema, ReadOnlyConfig, Snapshotting,
+    A2aDetails, AgentConstructor, AgentDependency, AgentMethod, AgentMode, AgentType,
+    AgentTypeKind, FieldSource, HttpEndpointDetails, HttpMountDetails, InputSchema, NamedField,
+    OutputSchema, ReadOnlyConfig, Snapshotting,
 };
 use crate::schema::wit::GraphEncoder;
-use crate::schema::{MetadataEnvelope, SchemaGraph, SchemaValue, merge_agent_graphs};
+use crate::schema::{MetadataEnvelope, SchemaGraph, merge_agent_graphs};
 
 // An enriched representation is a different view of the agent type that decodes each schema
 // graph once. The agent registry holds it for the generated `initiate`, `invoke` and rpc calls.
@@ -45,16 +45,15 @@ pub struct ExtendedAgentType {
     pub sorted_method_indices: Vec<usize>,
 }
 
-#[derive(Clone)]
-pub struct ExtendedAgentConfigDeclaration {
-    pub source: AgentConfigSource,
-    pub path: Vec<String>,
-    pub value_type: SchemaGraph,
-    /// Native static data. An absent default differs from an option-none value.
-    pub default_value: Option<SchemaValue>,
-}
-
 impl ExtendedAgentType {
+    pub fn from_actor_type(actor: AgentType) -> Result<Self, crate::schema::wit::DecodeError> {
+        Self::from_agent_type(actor)
+    }
+
+    pub fn to_actor_type(&self) -> AgentType {
+        self.to_agent_type()
+    }
+
     pub fn from_agent_type(agent: AgentType) -> Result<Self, crate::schema::wit::DecodeError> {
         let decoder = crate::schema::wit::GraphDecoder::new(&agent.schema)?;
         let defs = decoder.decode_defs()?;
@@ -200,6 +199,14 @@ pub struct EnrichedAgentMethod {
 }
 
 impl EnrichedAgentMethod {
+    pub fn to_actor_method(
+        &self,
+        input_schema: InputSchema,
+        output_schema: OutputSchema,
+    ) -> AgentMethod {
+        self.to_agent_method(input_schema, output_schema)
+    }
+
     pub fn to_agent_method(
         &self,
         input_schema: InputSchema,
@@ -226,6 +233,10 @@ pub struct ExtendedAgentConstructor {
 }
 
 impl ExtendedAgentConstructor {
+    pub fn to_actor_constructor(&self, input_schema: InputSchema) -> AgentConstructor {
+        self.to_agent_constructor(input_schema)
+    }
+
     pub fn to_agent_constructor(&self, input_schema: InputSchema) -> AgentConstructor {
         AgentConstructor {
             name: self.name.clone(),

@@ -558,12 +558,15 @@ impl AdapterState {
         self.application = Some(started.application.0.clone());
         self.environment = Some(started.environment.0.clone());
         self.identity = Some(SessionAgentIdentity {
-            component_id: started.component_id.0,
-            component_revision: matches!(
+            component_id: started.component_id.map(|id| id.0),
+            component_revision: if matches!(
                 started.target,
                 SessionInvocationTarget::ExternalTool { .. }
-            )
-            .then_some(started.component_revision.get()),
+            ) {
+                started.component_revision.map(|revision| revision.get())
+            } else {
+                None
+            },
             agent_id: started.agent_id,
             target: started.target.clone(),
         });
@@ -2355,7 +2358,8 @@ async fn translate_private_response(
                 None => PublicServerMessage::InvocationRejected {
                     attempt_id: Some(attempt_id),
                     code,
-                    message: safe_rejection_message(code),
+                    message: pending_bound_message(rejected.worker_error.as_ref())
+                        .unwrap_or_else(|| safe_rejection_message(code)),
                     retryable: matches!(
                         code,
                         PublicErrorCode::ResourceExhausted | PublicErrorCode::RoutingMiss
@@ -3274,7 +3278,10 @@ fn rejection_code(rejected: &InvocationRejected) -> PublicErrorCode {
         }
         Ok(InvocationRejectionReason::InputConflict) => PublicErrorCode::InputConflict,
         Ok(InvocationRejectionReason::InputGap) => PublicErrorCode::InputGap,
-        Ok(InvocationRejectionReason::ResourceExhausted) => PublicErrorCode::ResourceExhausted,
+        Ok(
+            InvocationRejectionReason::ResourceExhausted
+            | InvocationRejectionReason::PendingBoundFull,
+        ) => PublicErrorCode::ResourceExhausted,
         // The unary and agent-RPC paths reroute on a routing miss; a session client is told the
         // same thing so it can retry instead of surfacing a server fault.
         Ok(InvocationRejectionReason::Internal) if is_routing_miss(rejected) => {
@@ -3336,6 +3343,20 @@ fn stderr_tail(stderr: String) -> String {
         start += 1;
     }
     stderr[start..].to_string()
+}
+
+/// The message of a rejection by the target's pending bound, which names when to retry. The
+/// public frame has no field for the delay, so the message carries it.
+fn pending_bound_message(worker_error: Option<&WorkerExecutionError>) -> Option<String> {
+    match WorkerExecutorError::try_from(worker_error?.clone()).ok()? {
+        WorkerExecutorError::PendingBoundFull {
+            retry_after_seconds,
+            ..
+        } => Some(format!(
+            "the agent has too many pending invocations; retry after {retry_after_seconds} seconds"
+        )),
+        _ => None,
+    }
 }
 
 fn safe_rejection_message(code: PublicErrorCode) -> String {
@@ -4432,6 +4453,38 @@ mod tests {
         assert_eq!(PublicErrorCode::RoutingMiss.as_str(), "routing-miss");
     }
 
+    /// A refusal by the target's pending bound is the retryable `resource-exhausted` code, and its
+    /// message carries the delay the executor named, which the public frame has no field for.
+    #[test]
+    fn a_pending_bound_rejection_is_resource_exhausted_with_its_delay() {
+        let error: WorkerExecutionError = WorkerExecutorError::PendingBoundFull {
+            agent_id: session_agent_id(),
+            retry_after_seconds: 5,
+        }
+        .into();
+        let rejected = InvocationRejected {
+            reason: InvocationRejectionReason::PendingBoundFull as i32,
+            error: String::new(),
+            idempotency_key: None,
+            agent_id: None,
+            component_revision: None,
+            worker_error: Some(error.clone()),
+        };
+
+        assert_eq!(
+            rejection_code(&rejected),
+            PublicErrorCode::ResourceExhausted
+        );
+        assert_eq!(
+            pending_bound_message(Some(&error)).as_deref(),
+            Some("the agent has too many pending invocations; retry after 5 seconds")
+        );
+        assert_eq!(
+            pending_bound_message(Some(&WorkerExecutorError::unknown("boom").into())),
+            None
+        );
+    }
+
     /// A failure of the agent reaches the caller with the agent's error text and stderr, which
     /// survive the private wire; a platform error keeps the generic text of its public code.
     #[test]
@@ -4924,7 +4977,7 @@ mod tests {
             state.standalone_tool = standalone;
             state.graph = Some(SchemaGraph::empty());
             state.identity = Some(SessionAgentIdentity {
-                component_id: Uuid::from_u128(20),
+                component_id: (!standalone).then_some(Uuid::from_u128(20)),
                 component_revision: Some(12),
                 agent_id: session_agent_id(),
                 target: if native {
@@ -4988,7 +5041,7 @@ mod tests {
                 format!(
                     "{}.{}",
                     if standalone {
-                        "tool".to_string()
+                        "tool:tool".to_string()
                     } else {
                         session_agent_id().to_string()
                     },
@@ -5011,7 +5064,7 @@ mod tests {
                 format!(
                     "{}.{idempotency_key}",
                     if standalone {
-                        "tool".to_string()
+                        "tool:tool".to_string()
                     } else {
                         accepted_agent_id.to_string()
                     }
@@ -5074,7 +5127,7 @@ mod tests {
         for terminal in [true, false] {
             let mut state = AdapterState::new();
             state.identity = Some(SessionAgentIdentity {
-                component_id: Uuid::from_u128(20),
+                component_id: None,
                 component_revision: Some(12),
                 agent_id: session_agent_id(),
                 target: SessionInvocationTarget::ExternalTool {
@@ -5179,7 +5232,7 @@ mod tests {
         let bindings = token_bindings(&AuthCtx::system());
         let mut state = AdapterState::new();
         state.identity = Some(SessionAgentIdentity {
-            component_id: Uuid::from_u128(20),
+            component_id: Some(Uuid::from_u128(20)),
             component_revision: Some(12),
             agent_id: session_agent_id(),
             target: SessionInvocationTarget::Method {
@@ -5482,7 +5535,7 @@ mod tests {
         });
         state.output_schema = Some(SchemaType::stream(Some(SchemaType::f64())));
         state.identity = Some(SessionAgentIdentity {
-            component_id: Uuid::from_u128(20),
+            component_id: Some(Uuid::from_u128(20)),
             component_revision: None,
             agent_id: session_agent_id(),
             target: SessionInvocationTarget::Method {
@@ -6055,7 +6108,7 @@ mod tests {
         state.graph = Some(graph);
         state.output_schema = Some(SchemaType::stream(Some(SchemaType::u8())));
         state.identity = Some(SessionAgentIdentity {
-            component_id: Uuid::from_u128(20),
+            component_id: Some(Uuid::from_u128(20)),
             component_revision: Some(12),
             agent_id: session_agent_id(),
             target: SessionInvocationTarget::Method {
@@ -6357,7 +6410,7 @@ mod tests {
         let bindings = token_bindings(&AuthCtx::system());
         let logical_invocation_id = Uuid::from_u128(10);
         let identity = SessionAgentIdentity {
-            component_id: Uuid::from_u128(20),
+            component_id: Some(Uuid::from_u128(20)),
             component_revision: Some(12),
             agent_id: session_agent_id(),
             target: SessionInvocationTarget::Method {
@@ -6445,7 +6498,7 @@ mod tests {
         let bindings = token_bindings(&AuthCtx::system());
         let logical_invocation_id = Uuid::from_u128(10);
         let identity = SessionAgentIdentity {
-            component_id: Uuid::from_u128(20),
+            component_id: Some(Uuid::from_u128(20)),
             component_revision: Some(12),
             agent_id: session_agent_id(),
             target: SessionInvocationTarget::Method {

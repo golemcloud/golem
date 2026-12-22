@@ -360,12 +360,14 @@ fn future_invocations_do_not_block_ready_work_or_idle() {
     use super::{AgentStatusRecord, PendingInvocationRef, ResidentQueue, SelectedWork};
     let deadline = Timestamp::from(2000);
     let future = PendingInvocationRef {
+        ancestors_here: Default::default(),
         timestamp: Timestamp::from(1000),
         not_before: Some(deadline),
         oplog_index: OplogIndex::from_u64(3),
         idempotency_key: Some(InvocationId(Uuid::from_u128(3))),
         manual_update_target_revision: None,
         operation: None,
+        caller_waits: true,
     };
     let ready = PendingInvocationRef {
         not_before: None,
@@ -421,12 +423,14 @@ fn a_busy_period_answers_reads_and_admits_nothing_while_an_update_waits() {
     );
     let running = Occupancy::Running(std::num::NonZeroUsize::new(1).unwrap());
     let call = PendingInvocationRef {
+        ancestors_here: Default::default(),
         timestamp: Timestamp::from(1000),
         not_before: None,
         oplog_index: OplogIndex::from_u64(3),
         idempotency_key: Some(InvocationId(Uuid::from_u128(3))),
         manual_update_target_revision: None,
         operation: None,
+        caller_waits: true,
     };
     let mut queue = ResidentQueue::default();
     queue.push_snapshot_front();
@@ -797,7 +801,7 @@ async fn idle_over_limit_update_publishes_suspend_only_after_cleanup() {
 fn complete_stopping(final_state: FinalWorkerState) -> FinalWorkerState {
     let (final_state, notify) = complete_stopping_worker(
         StoppingWorker {
-            notify: golem_common::one_shot::OneShotEvent::new(),
+            notify: crate::one_shot::OneShotEvent::new(),
             final_state: FinalWorkerState::Unloaded {
                 startup_failure: None,
             },

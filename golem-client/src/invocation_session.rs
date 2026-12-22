@@ -4512,6 +4512,11 @@ fn stream_lane(graph: &SchemaGraph, ty: &SchemaType) -> Result<StreamLane, Strin
     })
 }
 
+pub use self::{
+    AgentBinary as ActorBinary, AgentStream as ActorStream, AgentStreamError as ActorStreamError,
+    AgentStreamOutput as ActorStreamOutput,
+};
+
 #[derive(Debug, thiserror::Error)]
 pub enum AgentStreamError {
     #[error("stream producer failed: {0}")]
@@ -4992,9 +4997,7 @@ mod tests {
             idempotency_key: "tool-invocation-key".to_string(),
             tool_name: "tool".to_string(),
             command_path: Vec::new(),
-            target: PublicNativeToolTarget::Component {
-                component_id: uuid::Uuid::new_v4(),
-            },
+            target: PublicNativeToolTarget::Standalone {},
             input: Box::new(PublicTypedValue {
                 graph: SchemaGraph::anonymous(SchemaType::u8()),
                 value: serde_json::json!({"kind": "u8", "value": 7}),

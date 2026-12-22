@@ -3,10 +3,10 @@ import { Tabs } from "@/components/tabs"
 
 # Quotas / Resource Limits
 
-Golem 1.5 introduces resource quotas to control and limit resource usage across agents within an environment. Quotas can enforce rate limits, capacity limits, or concurrency limits with configurable enforcement actions.
+Golem 1.5 introduces resource quotas to control and limit resource usage across actors within an environment. Quotas can enforce rate limits, capacity limits, or concurrency limits with configurable enforcement actions.
 
 <Callout>
-  Quotas are configured at the environment level and apply to all agents deployed in that environment.
+  Quotas are configured at the environment level and apply to all actors deployed in that environment.
 </Callout>
 
 ### Resource limit types
@@ -27,7 +27,7 @@ Each quota has an enforcement action that determines what happens when the limit
 | ----------- | ------------------------------------------------- |
 | `reject`    | Reject requests exceeding the limit               |
 | `throttle`  | Slow down requests exceeding the limit            |
-| `terminate` | Terminate the agent when the limit is exceeded    |
+| `terminate` | Terminate the actor when the limit is exceeded    |
 
 ### Configuring quotas in golem.yaml
 
@@ -69,20 +69,20 @@ golem resource update api-calls --limit '{"type":"Rate","value":200,"period":"mi
 
 The update replaces the whole limit, including `max` for a `Rate` limit. A limit cannot change its type. Usage already spent stays spent. For a `Rate` limit, a smaller `max` lowers the available burst to at most the new `max`, and a larger `max` grants no new burst: the budget refills at the new rate. For a `Capacity` limit, the available amount changes by the difference between the new and the old `value`.
 
-### Using quotas from an agent
+### Using quotas from an actor
 
-Configuring a resource defines its limit; your agent must reserve units before doing the work that uses it. Acquire a token using the resource's name, reserve the amount you expect to use, then commit the actual usage. The token's expected-use argument helps the runtime allocate credits; it does not consume units by itself.
+Configuring a resource defines its limit; your actor must reserve units before doing the work that uses it. Acquire a token using the resource's name, reserve the amount you expect to use, then commit the actual usage. The token's expected-use argument helps the runtime allocate credits; it does not consume units by itself.
 
-These examples use the `api-calls` rate quota above to limit a greeting endpoint. Call the helper from an agent method. Each successful reservation permits one request, and the reservation helper commits one unit after preparing the response. If the resource rejects the reservation, the handler does not prepare the response.
+These examples use the `api-calls` rate quota above to limit a greeting endpoint. Call the helper from an actor method. Each successful reservation permits one request, and the reservation helper commits one unit after preparing the response. If the resource rejects the reservation, the handler does not prepare the response.
 
 <Tabs items={["TypeScript", "Effect TypeScript", "Rust", "Scala", "MoonBit", "Go"]} storageKey="nextra-tabs-language-sdk">
   <Tabs.Tab>
 ```typescript
 import { acquireQuotaToken, withReservation } from "@golemcloud/golem-ts-sdk"
 
-export function greet(name: string): string {
+export async function greet(name: string): Promise<string> {
   const token = acquireQuotaToken("api-calls", 1n)
-  const result = withReservation(token, 1n, () => ({
+  const result = await withReservation(token, 1n, () => ({
     used: 1n,
     value: `Hello, ${name}`,
   }))
@@ -107,22 +107,23 @@ export const greet = (name: string) => Effect.gen(function* () {
 })
 ```
 
-Return this Effect from the agent handler. Rejection remains in the error channel as `FailedReservationError`; the helper scopes the reservation automatically.
+Return this Effect from the actor handler. Rejection remains in the error channel as `FailedReservationError`; the helper scopes the reservation automatically.
   </Tabs.Tab>
   <Tabs.Tab>
 ```rust
 use golem_rust::quota::{FailedReservation, QuotaToken, with_reservation};
 
-fn greet(name: &str) -> Result<String, FailedReservation> {
+async fn greet(name: &str) -> Result<String, FailedReservation> {
     let token = QuotaToken::new("api-calls", 1);
     with_reservation(&token, 1, |_reservation| {
         let response = format!("Hello, {name}");
         (1, response)
     })
+    .await
 }
 ```
 
-Handle `Err(FailedReservation)` in the agent method instead of continuing the request.
+Await the helper from an async actor method, and handle `Err(FailedReservation)` instead of continuing the request.
   </Tabs.Tab>
   <Tabs.Tab>
 ```scala
@@ -137,13 +138,13 @@ def greet(name: String): Future[Either[QuotaApi.FailedReservation, String]] = {
 }
 ```
 
-Handle `Left(FailedReservation)` in the agent method. `Right` contains the response.
+Handle `Left(FailedReservation)` in the actor method. `Right` contains the response.
   </Tabs.Tab>
   <Tabs.Tab>
 Import `golemcloud/golem_sdk/quota` as `@quota` in `moon.pkg`.
 
 ```moonbit
-fn greet(name : String) -> Result[String, @quota.FailedReservation] {
+async fn greet(name : String) -> Result[String, @quota.FailedReservation] {
   let token = @quota.QuotaToken::new("api-calls", 1UL)
   defer token.drop()
 
@@ -154,7 +155,7 @@ fn greet(name : String) -> Result[String, @quota.FailedReservation] {
 }
 ```
 
-Handle `Err(FailedReservation)` in the agent method. `Ok` contains the response.
+Call the helper from an async actor method, and handle `Err(FailedReservation)`. `Ok` contains the response.
   </Tabs.Tab>
   <Tabs.Tab>
 ```go
@@ -171,11 +172,11 @@ func Greet(name string) (string, error) {
 }
 ```
 
-Handle the returned error in the agent method. A rejected reservation returns `*golem.FailedReservation`.
+Handle the returned error in the actor method. A rejected reservation returns `*golem.FailedReservation`.
   </Tabs.Tab>
 </Tabs>
 
-For variable usage, reserve an estimate and report the actual amount when committing: unused reserved units are returned, while usage above the reservation incurs debt. If no work consumed the resource, commit zero. For example, a rejected request must not run the protected work. With `throttle`, reservation waits instead of returning a rejection; with `terminate`, exceeding the quota terminates the agent.
+For variable usage, reserve an estimate and report the actual amount when committing: unused reserved units are returned, while usage above the reservation incurs debt. If no work consumed the resource, commit zero. For example, a rejected request must not run the protected work. With `throttle`, reservation waits instead of returning a rejection; with `terminate`, exceeding the quota terminates the actor.
 
 ### Managing quotas via REST API
 

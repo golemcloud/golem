@@ -1,5 +1,6 @@
 ---
 title: "An Evening With Golem"
+description: "Hivemind Technologies gave its engineers a day to try Golem. See how the team approached an enterprise problem with durable computing."
 author: "Kamau Muiruri, Sarah O'Toole, Neal Milstein, Daniel Roy"
 tags: ["Durable Computing", "WebAssembly", "Serverless", "Cloud Computing", "Golem Platform"]
 slug: "an-evening-with-golem"

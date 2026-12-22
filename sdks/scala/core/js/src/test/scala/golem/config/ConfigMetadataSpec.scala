@@ -78,6 +78,57 @@ object ConfigMetadataSpec extends ZIOSpecDefault {
   // ---------------------------------------------------------------------------
 
   override def spec = suite("ConfigMetadataSpec")(
+    test("config reveal keeps its fresh capability until the promise resolves or rejects") {
+      zio.ZIO.fromFuture { _ =>
+        import golem.concurrent.Implicits.global
+        import golem.host.SchemaWireInterop
+        import golem.schema.{GuestSecretHandle, SchemaValue}
+        import golem.schema.wire.SchemaWire
+        import scala.scalajs.js
+        var drops                              = 0
+        var finish: js.Function1[js.Any, Unit] = null
+        var refuse: js.Function1[Any, Unit]    = null
+        val raw                                = js.Dynamic.literal()
+        js.Dynamic.global.Reflect
+          .set(raw, js.Dynamic.global.Symbol.selectDynamic("dispose"), (() => { drops += 1 }): js.Function0[Unit])
+        def handleTree = SchemaWireInterop.valueTreeToJs(
+          SchemaWire.schemaValueToWit(SchemaValue.SecretValue(GuestSecretHandle.fromRaw(raw)))
+        )
+        val valueTree =
+          SchemaWireInterop.valueTreeToJs(SchemaWire.schemaValueToWit(SchemaValue.StringValue("selected-revision")))
+        js.Dynamic.global.globalThis.updateDynamic("__golemScalaTestHost")(
+          js.Dynamic.literal(
+            getConfigValue = ((path: js.Any, graph: js.Any) => handleTree): js.Function2[js.Any, js.Any, js.Any],
+            reveal = (
+              (resource: js.Any, graph: js.Any) =>
+                new js.Promise[js.Any]((yes, no) => {
+                  finish = value => { yes(value); () }
+                  refuse = error => { no(error); () }
+                })
+            ): js.Function2[js.Any, js.Any, js.Promise[js.Any]]
+          )
+        )
+        val secret             = ConfigLoader.loadSecret[String](List("secret"))
+        val pending            = secret.get
+        val aliveBeforeSuccess = drops == 0
+        finish(valueTree)
+        pending.flatMap { result =>
+          val releasedSuccess    = drops == 1
+          val failed             = secret.get
+          val aliveBeforeFailure = drops == 1
+          refuse(new js.Error("unavailable"))
+          failed.failed.map { _ =>
+            assertTrue(
+              result == "selected-revision",
+              aliveBeforeSuccess,
+              releasedSuccess,
+              aliveBeforeFailure,
+              drops == 2
+            )
+          }
+        }
+      }
+    },
     suite("agent with config")(
       test("metadata has non-empty config declarations") {
         assertTrue(configMeta.config.nonEmpty)

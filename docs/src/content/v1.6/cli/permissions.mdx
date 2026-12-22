@@ -11,7 +11,7 @@ Golem has three related permission-management surfaces:
 
 - **API tokens** authenticate automation that calls Golem APIs.
 - **Permission shares** grant bounded card authority from one account to another.
-- **Cards** carry authority in account and agent wallets.
+- **Cards** carry authority in account and actor wallets.
 
 For the underlying model, see [Permissions](/v1.6/concepts/permissions) and the [cards reference](/v1.6/develop/cards).
 
@@ -58,7 +58,7 @@ Permission strings use `class(owner) @ recipient : verb : resource`. For example
 ### Create a share
 
 ```shell copy
-golem account permission-share new recipient@example.com deployers \
+golem account permission-share new recipient@example.com viewers \
   --lower-positive 'application(owner@example.com/shop) @ recipient@example.com : view :'
 ```
 
@@ -82,7 +82,7 @@ Get a share by ID or by its owner-scoped name:
 
 ```shell copy
 golem account permission-share get <permission-share-id>
-golem account permission-share get-by-name deployers
+golem account permission-share get-by-name viewers
 ```
 
 ### Update or delete a share
@@ -99,6 +99,52 @@ On update, omitting `--name`, `--lower-positive`, or `--lower-negative` preserve
 
 Every successful update creates a replacement managed card and revokes the previous card and all its descendants, even when only the share name changes. Deleting the share revokes its managed card and descendants without replacement.
 
+## Scope a builder to one environment
+
+Suppose `owner@example.com` owns an application named `shop` with two existing, isolated environments, `test` and `control`. Give a coding agent a separate account, `builder@example.com`. This exercise checks that it can plan changes to `test` and cannot plan changes to `control`. The share also grants component and deployment actions in `test`, so use a disposable test app. Keep production credentials out of its configuration. Replace the example addresses and names with your own. Run this command as the owner on the server that hosts the application.
+
+```shell
+golem account permission-share new builder@example.com shop-test \
+  --lower-positive 'environment(owner@example.com/shop/test) @ builder@example.com : view :' \
+  --lower-positive 'environment(owner@example.com/shop/test) @ builder@example.com : view-deployment-plan :' \
+  --lower-positive 'environment(owner@example.com/shop/test) @ builder@example.com : view-deployment :' \
+  --lower-positive 'environment(owner@example.com/shop/test) @ builder@example.com : deploy :' \
+  --lower-positive 'application(owner@example.com/shop) @ builder@example.com : view :' \
+  --lower-positive 'component(owner@example.com/shop/test/*) @ builder@example.com : view : *' \
+  --lower-positive 'component(owner@example.com/shop/test/*) @ builder@example.com : create : *' \
+  --lower-positive 'component(owner@example.com/shop/test/*) @ builder@example.com : update : *'
+```
+
+Test this with a component-only app in two dedicated environments. Omit public routes, secrets and tool dependencies. A deployment can remove resources missing from its manifest, so start with empty environments. This test ends at the plan. It uses no production resources.
+
+In the builder’s `golem.yaml`, keep the component definition and set the app and environments as follows. Naming the owner avoids selecting the builder’s own app. Disable the default shell in both environments so the first plan can reach the component diff without requesting a tool grant.
+
+```yaml
+app: shop
+environments:
+  test:
+    account: owner@example.com
+    server: cloud
+    tools:
+      defaults: []
+  control:
+    account: owner@example.com
+    server: cloud
+    tools:
+      defaults: []
+```
+
+Sign in as the builder. From the project directory, check the [selected server and environment](/v1.6/cli/envs_and_profiles) for each plan.
+
+```shell
+golem -E test deploy --plan
+golem -E control deploy --plan
+```
+
+The first plan should show the owner’s `shop/test` deployment. The second should fail because the builder lacks access to `shop/control`. A missing local manifest entry or a connection failure proves nothing about the grant. If both plans succeed, inspect the selected account and its other cards before sharing credentials. [Remove the test share](#update-or-delete-a-share) as the owner when the exercise ends.
+
+**Before delegating a deployment**, review the [initial cards](/v1.6/concepts/permissions#default-and-explicit-permissions) for both the component and its actors. The builder must be allowed to issue the grants they contain. Omitting a card can request broad defaults even with the shell disabled. The example share alone does not grant that authority. Have the owner narrow the cards and authorize only what the app needs. A successful plan does not prove the builder can deploy.
+
 ## Inspect and revoke cards
 
 List all managed card kinds owned by the selected account:
@@ -111,18 +157,18 @@ When any include flag is present, only the selected kinds are returned:
 
 ```shell copy
 golem card list --include-root --include-permission-shares
-golem card list --include-environment-defaults --include-agent-initials
+golem card list --include-environment-defaults --include-actor-initials
 ```
 
 The account scope flags `--account <email>` and `--account-id <uuid>` are mutually exclusive.
 
-To inspect an agent's active wallet instead, use an agent reference. This activates the agent if necessary:
+To inspect an actor's active wallet instead, use an actor reference. This activates the actor if necessary:
 
 ```shell copy
-golem card list --agent <agent-reference>
+golem card list --actor <actor-reference>
 ```
 
-Agent wallet listing cannot be combined with account scope or include flags.
+Actor wallet listing cannot be combined with account scope or include flags.
 
 Inspect one card:
 

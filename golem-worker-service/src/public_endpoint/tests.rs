@@ -365,7 +365,7 @@ async fn real_mcp_endpoint_with_body_limit(
         vec![],
     );
     let pool = crate::custom_api::oidc::session_store::migrated_sqlite_pool(
-        &golem_common::config::DbSqliteConfig {
+        &golem_service_support::config::DbSqliteConfig {
             database: db.path().to_string_lossy().into_owned(),
             max_connections: 1,
             foreign_keys: false,

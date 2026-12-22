@@ -41,11 +41,16 @@ pub trait DurableStreamAgent {
     #[endpoint(put = "/trapped-output")]
     fn trapped_output(&self, input: AgentStream<String>) -> AgentStream<String>;
 
+    /// Forwards the output of `trapped_output` on a sibling agent, which traps, and reads its own
+    /// input until the input ends or fails. The invocation itself completes.
+    #[endpoint(put = "/forwarded-trap")]
+    async fn forwarded_trap(&self, input: AgentStream<String>) -> AgentStream<String>;
+
     #[endpoint(put = "/delayed-output/{handle_delay_ms}?delay_ms={delay_ms}")]
     async fn delayed_output(&self, handle_delay_ms: u64, delay_ms: u64) -> AgentStream<String>;
 
     #[endpoint(put = "/create-output-gate")]
-    fn create_output_gate(&mut self) -> u64;
+    async fn create_output_gate(&mut self) -> u64;
 
     #[endpoint(put = "/gated-output")]
     async fn gated_output(&self) -> AgentStream<String>;
@@ -166,6 +171,20 @@ impl DurableStreamAgent for DurableStreamAgentImpl {
         stream
     }
 
+    async fn forwarded_trap(&self, mut input: AgentStream<String>) -> AgentStream<String> {
+        let (mut writer, callee_input) = AgentStream::new();
+        spawn_local(async move {
+            let _ = writer.write_one("trap".to_string()).await;
+            let _ = writer.close().await;
+        });
+        spawn_local(async move { while let Some(Ok(_)) = input.next().await {} });
+        let callee = format!("{}-callee", golem_rust::agentic::get_agent_id().uuid);
+        DurableStreamAgentClient::upsert(callee)
+            .await
+            .trapped_output(callee_input)
+            .await
+    }
+
     async fn delayed_output(&self, handle_delay_ms: u64, delay_ms: u64) -> AgentStream<String> {
         golem_rust::wasip3::clocks::monotonic_clock::wait_for(
             handle_delay_ms.saturating_mul(1_000_000),
@@ -186,8 +205,8 @@ impl DurableStreamAgent for DurableStreamAgentImpl {
         stream
     }
 
-    fn create_output_gate(&mut self) -> u64 {
-        let gate = golem_rust::create_promise();
+    async fn create_output_gate(&mut self) -> u64 {
+        let gate = golem_rust::create_promise().await;
         let index = gate.oplog_idx;
         self.output_gate = Some(gate);
         index
@@ -406,6 +425,8 @@ pub trait EphemeralStreamAgent {
 
     #[endpoint(put = "/identity/{label}")]
     fn identity(&self, label: String) -> AgentStream<String>;
+
+    async fn reserve_quota(&self, resource: String);
 }
 
 struct EphemeralStreamAgentImpl;
@@ -425,6 +446,16 @@ impl EphemeralStreamAgent for EphemeralStreamAgentImpl {
             [label, golem_rust::agentic::get_agent_id().uuid.to_string()],
             0,
         )
+    }
+
+    async fn reserve_quota(&self, resource: String) {
+        let token = golem_rust::quota::QuotaToken::new(&resource, 1);
+        token
+            .reserve(1)
+            .await
+            .expect("reserve one unit")
+            .commit(1)
+            .await;
     }
 }
 

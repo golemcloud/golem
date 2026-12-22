@@ -34,7 +34,7 @@ use std::collections::BTreeMap;
 use std::fmt::Debug;
 use std::sync::{Arc, Mutex};
 
-use golem_common::tracing::{TracingConfig, init_tracing};
+use golem_service_support::tracing::{TracingConfig, init_tracing};
 use tracing::field::{Field, Visit};
 use tracing::span::{Attributes, Id, Record};
 use tracing::subscriber::DefaultGuard;
@@ -84,7 +84,9 @@ impl Tracing {
         let open_callsites = Dispatch::new(OpenCallsites);
         init_tracing(
             &TracingConfig::test("worker-executor-unit-tests"),
-            |_output| golem_common::tracing::filter::boxed::debug_env_with_directives(Vec::new()),
+            |_output| {
+                golem_service_support::tracing::filter::boxed::debug_env_with_directives(Vec::new())
+            },
         );
         Self {
             _open_callsites: open_callsites,

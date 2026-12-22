@@ -24,6 +24,7 @@ use super::{
     OplogRetention, read_stored_oplog_retention, remove_oplog_retention, restore_oplog_retention,
 };
 use crate::model::ExecutionStatus;
+use crate::read_only_lock;
 use crate::services::oplog::{
     CommitLevel, DurableStreamBatchBuilder, IndexedReservedStartBuilder, Oplog,
     OplogAddPairReceipt, OplogAddReceipt, OplogCloseCompletion, OplogError, OplogLifecycleGuard,
@@ -42,7 +43,6 @@ use golem_common::model::{
     AgentFingerprint, AgentId, AgentMetadata, AgentStatusRecord, OwnedAgentId, ScanCursor,
     ShardEpoch,
 };
-use golem_common::read_only_lock;
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use std::collections::BTreeMap;
 use std::fmt::{Debug, Formatter};
@@ -698,6 +698,18 @@ impl OplogService for RetentionOplogService {
     ) -> Result<Vec<u8>, String> {
         self.inner
             .download_raw_payload(owned_agent_id, agent_mode, payload_id, md5_hash)
+            .await
+    }
+
+    async fn delete_raw_payload(
+        &self,
+        owned_agent_id: &OwnedAgentId,
+        agent_mode: AgentMode,
+        payload_id: PayloadId,
+        md5_hash: Vec<u8>,
+    ) -> Result<(), String> {
+        self.inner
+            .delete_raw_payload(owned_agent_id, agent_mode, payload_id, md5_hash)
             .await
     }
 

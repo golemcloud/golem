@@ -74,12 +74,15 @@ use wasmtime_wasi_http::WasiHttp;
 use wasmtime_wasi_http::p3::bindings::http::client;
 use wasmtime_wasi_http::p3::bindings::http::types::{ErrorCode, Request, Response};
 
+mod egress;
 mod headers;
 mod observation;
 mod retry;
 pub mod runtime;
 mod transport;
 
+pub use egress::recheck_recorded_values;
+pub use egress::{PhysicalSecrets, SendEgress};
 pub(super) use headers::*;
 pub(super) use observation::*;
 pub(super) use retry::*;
@@ -194,6 +197,9 @@ where
         };
         ctx.idempotency_key_position(logical)
     });
+    // Stand-ins are found in the head the guest built; they are resolved only in the live
+    // initiation below, so replay of a completed send makes no secret lookup.
+    let egress = SendEgress::new(&serialized_request);
     // Concurrent sends are told apart by their invocation id.
     let host_request = HostRequestP3HttpClientSend {
         request: serialized_request.clone(),
@@ -246,6 +252,7 @@ where
         .register_send_terminal(lifecycle.clone())
         .map_err(HttpError::trap)?;
     let span_started_at = golem_common::model::Timestamp::now_utc();
+    let mut physical_secrets = PhysicalSecrets::None;
     // Start admission itself can await a replay claim while the guest drops this send.
     // Keep request cleanup owned by the Store until either replay or live send takes it.
     let (disarm_leak_guard_tx, disarm_leak_guard_rx) = oneshot::channel();
@@ -257,6 +264,7 @@ where
             function_type.clone(),
             claim_options,
             host_request.clone(),
+            egress.clone(),
             move |start_index| {
                 let (owned_agent_id, trace_id, trace_states, parent_span_id) = span_seed;
                 Ok(SpanStarted {
@@ -286,9 +294,24 @@ where
             "p3 HTTP send permission decision channel closed",
         ))
     })?;
-    let denied = match decision {
-        Some(Err(denial)) => Some(P3HttpClientSend::denied(&host_request, &denial)),
-        Some(Ok(_)) | None => None,
+    let egress_outcome = egress.take_outcome();
+    let denied = match (decision, egress_outcome) {
+        // A send that carries stand-ins without network authority is an egress-auth refusal.
+        (Some(Err(denial)), _) => Some(match egress.network_refusal() {
+            Some(refusal) => HostResponseP3HttpClientSendResult {
+                result: SerializableP3HttpClientSendResult::HttpError(refusal),
+            },
+            None => P3HttpClientSend::denied(&host_request, &denial),
+        }),
+        (_, Some(Err(refusal))) => Some(HostResponseP3HttpClientSendResult {
+            result: SerializableP3HttpClientSendResult::HttpError(refusal),
+        }),
+        (_, Some(Ok(resolved))) => {
+            serialized_request.substitutions = resolved.substitutions;
+            physical_secrets = PhysicalSecrets::Resolved(resolved.values);
+            None
+        }
+        (Some(Ok(_)) | None, None) => None,
     };
 
     let span_started = if handle.is_persisted() {
@@ -530,6 +553,10 @@ where
                     })?
                     .request
                     .substitutions;
+                if egress.has_stand_ins() {
+                    physical_secrets =
+                        PhysicalSecrets::Recorded(Box::new(serialized_request.clone()));
+                }
                 let continuation = replayed_request_body_drain
                     .as_ref()
                     .and_then(|drain| drain.progress.take_continuation());
@@ -723,6 +750,7 @@ where
         recording_enabled,
         restored_body,
         restored_transmission,
+        physical_secrets,
     )
     .await
     {
@@ -1335,6 +1363,8 @@ pub(super) struct PhysicalSendRequest<Ctx: WorkerCtx> {
     headers: HeaderMap,
     body: DurableRequestBody,
     options: Option<wasmtime_wasi_http::RequestOptions>,
+    /// The values already substituted into `uri` and `headers`, kept to redact transport errors.
+    secrets: Option<Arc<crate::durable_host::http::egress::SubstitutionValues>>,
     final_transmission_tx: oneshot::Sender<Result<(), ErrorCode>>,
     _phantom: PhantomData<fn() -> Ctx>,
 }

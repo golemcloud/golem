@@ -54,6 +54,26 @@ object ToolRpcErrorSpec extends ZIOSpecDefault {
     implicitly[IntoSchema[String]].toTyped(text)
 
   def spec = suite("ToolRpcErrorSpec")(
+    test("shared errors retain conflict, running cancellation and agent custom payloads") {
+      val original = payload("agent failure")
+      val custom   = golem.host.SchemaWireInterop.typedToJs(SchemaWire.typedSchemaValueToWit(original))
+      val remote   = variant("remote-agent-error", variant("custom-error", custom))
+      val expected = golem.tool.RpcError.RemoteAgent("custom-error", None, Some(original))
+      assertTrue(
+        ToolHostApi.decodeRpcFailure(variant("conflict", "duplicate")) ==
+          ToolRpcFailure.Shared(golem.tool.RpcError.Conflict("duplicate")),
+        ToolHostApi.decodeWireRpcFailure(variant("cannot-cancel-running", "running")) ==
+          WireToolRpcFailure.Shared(golem.tool.RpcError.CannotCancelRunning("running")),
+        ToolHostApi.decodeRpcFailure(variant("reentrant-call", "self")) ==
+          ToolRpcFailure.Shared(golem.tool.RpcError.ReentrantCall("self")),
+        ToolHostApi.decodeWireRpcFailure(variant("reentrant-call", "self")) ==
+          WireToolRpcFailure.Shared(golem.tool.RpcError.ReentrantCall("self")),
+        ToolHostApi.decodeRpcFailure(remote) == ToolRpcFailure.Shared(expected),
+        ToolHostApi.decodeWireRpcFailure(remote) == WireToolRpcFailure.Shared(expected),
+        ToolHostApi.decodeRpcFailure(variant("cancelled", "withdrawn")) == ToolRpcFailure.Cancelled("withdrawn"),
+        ToolHostApi.decodeWireRpcFailure(variant("cancelled", "withdrawn")) == WireToolRpcFailure.Cancelled("withdrawn")
+      )
+    },
     test("decodes the string-carrying error cases") {
       assertTrue(
         ToolHostApi.decodeRpcFailure(variant("protocol-error", "bad frame")) ==
@@ -63,7 +83,11 @@ object ToolRpcErrorSpec extends ZIOSpecDefault {
         ToolHostApi.decodeRpcFailure(variant("not-found", "missing")) ==
           ToolRpcFailure.NotFound("missing"),
         ToolHostApi.decodeRpcFailure(variant("remote-internal-error", "boom")) ==
-          ToolRpcFailure.RemoteInternalError("boom")
+          ToolRpcFailure.RemoteInternalError("boom"),
+        ToolHostApi.decodeRpcFailure(variant("resource-exhausted", "quota")) ==
+          ToolRpcFailure.ResourceExhausted("quota"),
+        ToolHostApi.decodeWireRpcFailure(variant("resource-exhausted", "quota")) ==
+          WireToolRpcFailure.ResourceExhausted("quota")
       )
     },
     test("decodes remote-tool-error preserving the custom-error payload") {
@@ -161,7 +185,7 @@ object ToolRpcErrorSpec extends ZIOSpecDefault {
       val transport = new JsWireToolRpcTransport(
         null.asInstanceOf[ToolHostApi.RawToolRpc],
         _ => Future.failed(new RuntimeException("codec failed")),
-        () => (null.asInstanceOf[ToolHostApi.RawToolOutput], stream)
+        () => Future.successful((null.asInstanceOf[ToolHostApi.RawToolOutput], stream))
       )
       val started = transport
         .start(Nil, null.asInstanceOf[WitTypedSchemaValue], None, stdout = true, stderr = false)

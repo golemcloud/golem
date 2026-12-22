@@ -22,6 +22,11 @@ harness = false
 required-features = ["export_golem_agentic"]
 
 [[test]]
+name = "installation_config"
+harness = false
+required-features = ["export_oplog_processor", "macro"]
+
+[[test]]
 name = "caller"
 harness = false
 required-features = ["export_golem_agentic"]
@@ -56,6 +61,11 @@ harness = false
 [[test]]
 name = "schema_reexport"
 harness = false
+
+[[test]]
+name = "terminology_synonyms"
+harness = false
+required-features = ["export_golem_agentic"]
 
 [[bench]]
 name = "agent_registry_bench"
@@ -110,9 +120,10 @@ bit_vec = ["dep:bit-vec", "golem-schema/bit_vec"]
 bytes = ["golem-schema/bytes"]
 jiff = ["dep:jiff", "golem-schema/jiff"]
 durability = []
+export_golem_actor = ["export_golem_agentic"]
 export_golem_agentic = ["export_load_snapshot", "export_save_snapshot", "dep:ctor", "dep:async-trait", "dep:heck", "dep:serde", "dep:serde_json"]
 export_load_snapshot = []
-export_oplog_processor = []
+export_oplog_processor = ["dep:heck", "dep:serde_json"]
 export_save_snapshot = []
 json = ["dep:serde", "dep:serde_json"]
 macro = ["dep:golem-rust-macro", "golem-schema/derive"]

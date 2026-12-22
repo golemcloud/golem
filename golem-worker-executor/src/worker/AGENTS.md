@@ -17,10 +17,74 @@ rewinding a cursor.
 - An invocation is accepted only after its `PendingAgentInvocation` entry is committed
   (`enqueue_worker_invocation_with_effect`). Never report acceptance to a caller — local or
   remote — before that commit.
+- A webhook delivery or a promise send goes through `Worker::send_to_owner` only: it acquires the
+  existing owner without creating it, and one status job (`StatusJob::AppendSend`) checks the
+  webhook or promise record (`send_decision`), appends and commits with `CommitLevel::Always` before
+  it answers. When the status after the send tracks the owner for recovery and the current status
+  does not (`send_starts_tracking`), the job adds the owner to `RunningWorkers` before the append,
+  so a crash after the commit cannot lose its start. A failed index write fails the send before
+  anything is stored. The send runs in a `TaskScope` bound to the owner's `WorkerTasks`, so a
+  deletion or a final retirement stops it before it stops the owner's oplog. Only after the commit
+  is a running owner signalled or the start of a sleeping one requested, without awaiting it. The
+  first send to a promise wins; a later send is `PromiseAlreadySent` and requests the start again,
+  because the start of the first send can be lost after its commit. Recovery after a shard
+  assignment also starts a suspended owner with a promise value after its `Suspend` entry
+  (`AgentStatusRecord::suspend_index`). A never-live owner refuses a new send with `AgentNeverLive`.
+  Unlike other admission, it does not refuse a failed owner: the send is kept, the owner is not
+  started for it and stays failed. Recovery after a shard assignment does not start a failed or
+  exited owner for a delivery or a promise value alone
+  (`AgentStatusRecord::has_pending_work_to_recover`).
+- A webhook delivery is deduplicated like keyed admission. Before the upload,
+  `try_lookup_invocation_result` reads every result of the owner: a known invocation ID with the
+  same request is `AlreadyAccepted`, and another request is an `IdempotencyConflict`. Then a
+  never-live owner and the webhook's record on the repaired status refuse a new delivery, before
+  the upload. The append job asks for a new lookup when the result generations changed, or another
+  send stored the delivery, after it (`append_delivery_if_version`). When the job refuses a
+  delivery or a promise value after its upload, fails before its append
+  (`SendAppendError::NotStored`, such as a failed index write), or the lifecycle lock fails after
+  the upload, the send deletes the upload (`Oplog::delete_raw_payload`). A failed append or commit
+  keeps it (`SendAppendError::MaybeStored`), because its commit outcome is unknown.
+- The status keeps only the open promises, the open webhooks, the closed or used webhooks with a
+  queued delivery, and the queued deliveries, each in a split field of its own. A promise finishes
+  at its first send, and a webhook when it is closed or used and no delivery of it is queued. The
+  finished record moves to `AgentStatusRecord::finished_targets`, which keeps the
+  `invocation_results.finished_webhooks_and_promises_capacity` latest ones of a durable owner. A
+  send that the status refuses as unknown is answered from the webhook and promise index
+  (`KeyValueStorageNamespace::AgentWebhookAndPromiseIndex`) when the status evicted a finished
+  record. The index answers only when it covers the status and has its revert generation; an
+  index that is still incomplete after one catch-up is a transient error, never `UnknownWebhook`
+  or `UnknownPromise`. A catch-up that needs an entry the oplog no longer keeps fails as
+  expired, because a fold from the retained start would miss the creation of a target.
 - Dedupe by invocation ID before appending (`lookup_invocation_result` ≠ `LookupResult::New`
   returns the existing invocation). Same invocation ID = same invocation, never new work. The
   same raw idempotency key from another caller scope or for another operation is a different
   invocation.
+- The append job (`state_actor`, `AppendAdmission`) decides admission after the dedupe, against
+  the folded status, for a new method or tool invocation of a durable agent without `not_before`
+  (`AdmissionPolicy::check_append` in `invocation_loop/admission.rs`). A request whose call tree
+  (`InvocationAncestors`, persisted as `ancestors_here` in the fold) lists this agent and whose
+  caller does not wait (`caller_waits` false: a trigger, `requires_own_record`) is appended on
+  every agent and waits for its turn; it counts against the pending bound only when no listed
+  invocation occupies the agent or is held. Any other such request is a `reentrant-call` on a
+  serial agent. A request that lists an invocation held in an import
+  (`HeldInvocations`, held by the creating `upsert` while the target's constructor runs) is also
+  a `reentrant-call`.
+  On an agent that is not serial it is a `reentrant-call` only when a listed invocation runs or
+  settles here, or listed agent work runs (`agent_work_window`), and `would_wait` holds it behind
+  the due entries ahead; otherwise it is appended and never counts against the pending bound.
+  Every other request gets `PendingBoundFull` when the due pending invocations reach
+  `limits.max_pending_invocations_per_agent`; a schedule is never refused and accepted work is
+  never removed. `Worker::await_reenters` applies the same rule to `await()` on a pending handle.
+  The decision is made once, live, and stored as a refusal or an entry; replay never makes it
+  again. The selection-time guard (`end_reentrant_pending_invocations`) ends a due entry that the
+  loop finds still occupied when it selects `Idle`, with the `CancelPendingInvocation` and
+  rejection `Error` pair, only when its own caller waits for it (the persisted `caller_waits` of
+  the entry). An `await()` on its handle is a cycle only through the awaiter's call tree: the
+  await is marked with that call tree before its own check (`AwaitedInvocations`), and the guard
+  refuses that awaiter alone with `reentrant-call`, leaving the entry for its other awaiters. The
+  call tree, `caller_waits`, `AgentWorkWindow`, `HeldInvocations` and the marked awaits with
+  their call trees are the only inputs; do not add another resident input or decide admission
+  elsewhere.
 - Successful completion appends `AgentInvocationFinished`, then waits for the state actor's commit
   receipt before notifying waiters (`on_agent_invocation_success`; failures go through
   `on_invocation_failure`). Durable agents use `CommitLevel::Always`, so the receipt follows
@@ -160,14 +224,41 @@ replay tail with the anchor open and settles it live. A revert of the last N inv
 resolved to a cut before it stops the agent; after the stop, `append_revert` recomputes the cut
 from the stopped oplog, skipping regions that earlier reverts dropped, and rejects the revert as
 stale unless it equals the authorized one. A repeated dispatch of a resolution that already
-applied (the last `Revert` drops everything after the cut, and no invocation started after it)
-succeeds without writing.
+applied (the last `Revert` drops everything after the cut, and no invocation that was queued
+after it has started) succeeds without writing. An invocation that was queued before the `Revert`
+and started after it is progress of the applied revert, not a new request.
+
+A revert stops and retires the generation, also when it then rejects the cut, and only the
+invocation loop runs durable pending work. So after the retirement the revert starts the
+generation that replaces it when the status after the revert leaves work for it
+(`AgentStatusRecord::needs_start`): a due pending invocation or a pending update, a promise
+value sent after the `Suspend` of a suspended agent, or an invocation that is running or retrying
+at the cut. A failed or exited agent does not start for a webhook delivery alone
+(`has_pending_work_to_recover`). Assignment recovery uses the same rule and
+also restarts an `Idle` agent without due work. A revert does not start an ephemeral agent, an
+`Interrupted` agent, or a never-live agent without a pending update. A rejected cut starts the
+agent only when the revert stopped execution that was active or starting, so an unloaded agent
+stays unloaded. A revert refused before it stops the agent starts nothing.
+
+The revert does not wait for the start. It first schedules a `ScheduledAction::StartPendingWork`
+of the incarnation, then starts the successor in a background task and cancels the scheduled
+start once the start request is decided. When that request fails, for example because the
+successor's component metadata cannot be loaded or a later revert retired the successor first,
+the scheduled start retries it. A deletion or a lost shard decides the start instead, and the
+task logs that at debug level. Both starts use `Worker::start_for_pending_work`, which checks
+`needs_start` under the startup instance lock with the status that the start reads. So neither
+start resumes an agent that an interrupt stopped after the revert; do not schedule a plain
+`ScheduledAction::Resume` for this, because its delivery resumes an `Interrupted` agent.
 
 ## Never-live agents
 
 A never-live agent (`AgentStatusRecord::never_live`) starts only for a pending update and never
 publishes Live. Do not add a start, wake or recovery path that skips `may_start()` or
-`Worker::stop_marked_unless_update_pending`. A never-live agent executes a durable call only if
+`Worker::stop_marked_unless_update_pending`. No management read starts a never-live agent, also
+while an update is pending: a file read and a listing read the filesystem snapshot that
+`filesystem_snapshot_of_start` selects (`grpc/filesystem.rs::without_start`), and
+`get_existing_running` refuses wallet reads and `Live` file reads and listings with
+`AgentNeverLive` before `start_if_needed`. A never-live agent executes a durable call only if
 its function type is `ReadLocal` and it is not `Custom` (`durable_host/never_live/mod.rs::admits`);
 give a new function `ReadLocal` only if it writes nothing and reaches no peer. Every new guest import or host-side effect that has no durable call is
 either a native peer boundary, which calls `refuse_native_peer_effect` before the native call,

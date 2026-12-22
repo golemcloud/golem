@@ -96,7 +96,7 @@ async fn invoke(ctx: &mut TestContext, name: &str, method: &str, args: &[&str]) 
 
 #[test]
 #[timeout("20m")]
-async fn chunk_f_config_manifest_runtime_matrix_intersects_inherited_concrete_empty_and_broadened_scopes()
+async fn chunk_f_config_declaration_presets_intersect_inherited_concrete_empty_and_broadened_scopes()
  {
     let mut ctx = TestContext::new();
     prepare_fixture(&mut ctx);
@@ -106,8 +106,8 @@ async fn chunk_f_config_manifest_runtime_matrix_intersects_inherited_concrete_em
 
     struct Case {
         name: &'static str,
-        environment: Value,
-        agent: Option<Value>,
+        declaration: Value,
+        preset: Option<Value>,
         expected_allowed: &'static str,
         expected_denied: &'static str,
         expected_outside: &'static str,
@@ -116,32 +116,32 @@ async fn chunk_f_config_manifest_runtime_matrix_intersects_inherited_concrete_em
     let cases = [
         Case {
             name: "inherited",
-            environment: json!(["allowed", "denied"]),
-            agent: None,
+            declaration: json!(["allowed", "denied"]),
+            preset: None,
             expected_allowed: "owner-allowed",
             expected_denied: "owner-denied",
             expected_outside: "denied",
         },
         Case {
             name: "concrete",
-            environment: json!(["allowed", "denied"]),
-            agent: Some(json!(["allowed"])),
+            declaration: json!(["allowed", "denied"]),
+            preset: Some(json!(["allowed"])),
             expected_allowed: "owner-allowed",
             expected_denied: "denied",
             expected_outside: "denied",
         },
         Case {
             name: "empty",
-            environment: json!(["allowed", "denied"]),
-            agent: Some(json!([])),
+            declaration: json!(["allowed", "denied"]),
+            preset: Some(json!([])),
             expected_allowed: "denied",
             expected_denied: "denied",
             expected_outside: "denied",
         },
         Case {
             name: "attempted-broadening",
-            environment: json!(["allowed"]),
-            agent: Some(json!("*")),
+            declaration: json!(["allowed"]),
+            preset: Some(json!("*")),
             expected_allowed: "owner-allowed",
             expected_denied: "denied",
             expected_outside: "denied",
@@ -150,16 +150,12 @@ async fn chunk_f_config_manifest_runtime_matrix_intersects_inherited_concrete_em
 
     for case in cases {
         update_manifest(&ctx, |manifest| {
-            let environment =
-                &mut manifest["environments"]["local"]["tools"]["chunk-f-config-probe"];
-            environment["configKeysReadable"] = case.environment.clone();
-            let agent =
-                &mut manifest["agents"]["ChunkFPolicyAgent"]["tools"]["chunk-f-config-probe"];
-            match case.agent.clone() {
-                Some(scope) => agent["configKeysReadable"] = scope,
-                None => {
-                    agent.as_object_mut().unwrap().remove("configKeysReadable");
-                }
+            let declaration = &mut manifest["tools"]["chunk-f-config-probe"];
+            declaration["configKeysReadable"] = case.declaration.clone();
+            let preset = &mut declaration["presets"]["app-env:local"];
+            *preset = json!({});
+            if let Some(scope) = case.preset.clone() {
+                preset["configKeysReadable"] = scope;
             }
         });
         let deployed = deploy(&mut ctx).await;
@@ -201,19 +197,12 @@ async fn chunk_f_filesystem_manifest_runtime_matrix_enforces_policy_provisioning
     ] {
         update_manifest(&ctx, |manifest| {
             if access == "unset" {
-                manifest["environments"]["local"]["tools"]["chunk-f-filesystem-probe"]
-                    .as_object_mut()
-                    .unwrap()
-                    .remove("filesystemAccess");
-                manifest["agents"]["ChunkFPolicyAgent"]["tools"]["chunk-f-filesystem-probe"]
+                manifest["tools"]["chunk-f-filesystem-probe"]
                     .as_object_mut()
                     .unwrap()
                     .remove("filesystemAccess");
             } else {
-                manifest["environments"]["local"]["tools"]["chunk-f-filesystem-probe"]["filesystemAccess"] =
-                    json!("allowed");
-                manifest["agents"]["ChunkFPolicyAgent"]["tools"]["chunk-f-filesystem-probe"]["filesystemAccess"] =
-                    json!(access);
+                manifest["tools"]["chunk-f-filesystem-probe"]["filesystemAccess"] = json!(access);
             }
             let provider = &mut manifest["components"]["chunk-f:provider"];
             if provisioned {

@@ -150,13 +150,12 @@ async fn standalone_tool_invocations_survive_service_restart_and_keep_caller_sco
         tool_deployment_config_updates: Some(BTreeMap::from([(
             "streaming".try_into().unwrap(),
             ToolDeploymentConfigUpdate {
+                tool: None,
                 provision: None,
-                environment_binding: Default::default(),
-                component_bindings: Some(BTreeMap::from([(
-                    caller.component_name.clone(),
-                    Default::default(),
-                )])),
-                agent_bindings: None,
+                binding: Some(Default::default()),
+                initial_permissions: Some(Default::default()),
+                components: Some([caller.component_name.clone()].into()),
+                agents: None,
             },
         )])),
         ..component_update(component.revision)
@@ -187,6 +186,7 @@ async fn standalone_tool_invocations_survive_service_restart_and_keep_caller_sco
             format!("component({prefix}/*) @ {grantee} : view : *"),
             format!("agent({prefix}/*/*) @ {grantee} : view : *"),
             format!("agent({prefix}/*/*) @ {grantee} : invoke : *"),
+            format!("tool({prefix}/streaming) @ {grantee} : invoke : *"),
         ],
     )
     .await?;
@@ -212,7 +212,6 @@ async fn standalone_tool_invocations_survive_service_restart_and_keep_caller_sco
                 .header("Idempotency-Key", "shared-key")
                 .json(&json!({
                     "agentId": hosted.then_some(agent.agent_id),
-                    "componentId": (!hosted).then_some(caller.id),
                     "toolName": "streaming", "commandPath": ["no-stream"],
                     "input": input, "mode": "await",
                 }))
@@ -239,11 +238,16 @@ async fn standalone_tool_invocations_survive_service_restart_and_keep_caller_sco
     let ToolInvocationReceipt {
         invocation_id: id,
         body: receipt,
-    } = invoke(&user.token, false).await?;
+    } = invoke(&user.token, false)
+        .await
+        .map_err(|err| anyhow!("owner standalone invocation: {err}"))?;
     // Completed standalone invocation → public tool owner and identical result after restart.
     assert_eq!(
         id,
-        format!("streaming.{}", receipt["idempotencyKey"].as_str().unwrap())
+        format!(
+            "tool:streaming.{}",
+            receipt["idempotencyKey"].as_str().unwrap()
+        )
     );
     let client = service.invocation_http_client(&user.token).await;
     verify_standalone_result_after_service_restart(&service, &client, env.id.0, &id).await?;
@@ -266,7 +270,9 @@ async fn standalone_tool_invocations_survive_service_restart_and_keep_caller_sco
     let ToolInvocationReceipt {
         invocation_id: other_id,
         ..
-    } = invoke(&other.token, false).await?;
+    } = invoke(&other.token, false)
+        .await
+        .map_err(|err| anyhow!("other-user standalone invocation: {err}"))?;
     assert_ne!(other_id, id);
     assert_eq!(
         other_client
@@ -287,7 +293,9 @@ async fn standalone_tool_invocations_survive_service_restart_and_keep_caller_sco
     let ToolInvocationReceipt {
         invocation_id: hosted_id,
         ..
-    } = invoke(&user.token, true).await?;
+    } = invoke(&user.token, true)
+        .await
+        .map_err(|err| anyhow!("owner hosted invocation: {err}"))?;
     assert!(hosted_id.starts_with(&format!("{}.", agent.agent_id)));
     let hosted = list_invocations(
         &client,
@@ -369,7 +377,8 @@ async fn verify_invocation_history_after_tool_removal(
     agent_id: Uuid,
 ) -> anyhow::Result<()> {
     service.restart().await;
-    // Tool removed after acceptance → get/cancel/full-key lookup work; partial lookup stays invalid.
+    // Full-key history survives removal. Partial standalone lookup hides removed declarations;
+    // an authorized agent lookup can explain that the command is required.
     assert_eq!(
         client
             .get_invocation(&environment_id, id, None)
@@ -397,6 +406,11 @@ async fn verify_invocation_history_after_tool_removal(
             )
             .await?;
         assert_eq!(found.invocations[0].invocation_id, expected);
+        let (status, code) = if owner.is_some() {
+            (400, error_code::TYPE_CHECKER_ERROR)
+        } else {
+            (404, error_code::INVOCATION_NOT_FOUND)
+        };
         assert_api_error(
             &client
                 .lookup_invocations(
@@ -408,8 +422,8 @@ async fn verify_invocation_history_after_tool_removal(
                     "shared-key",
                 )
                 .await,
-            400,
-            error_code::TYPE_CHECKER_ERROR,
+            status,
+            code,
         );
     }
     Ok(())

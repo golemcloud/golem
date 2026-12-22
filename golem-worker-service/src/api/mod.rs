@@ -30,7 +30,7 @@ pub type Apis = (HealthcheckApi, WorkerApi, AgentsApi, InvocationApi);
 pub fn make_open_api_service(services: &Services) -> OpenApiService<Apis, ()> {
     OpenApiService::new(
         (
-            HealthcheckApi,
+            HealthcheckApi::new(services.golem_issuer.clone()),
             WorkerApi::new(
                 services.worker_service.clone(),
                 services.auth_service.clone(),

@@ -161,6 +161,11 @@ pub fn debug_render_oplog_entry(entry: &PublicOplogEntry) -> String {
                     let _ = writeln!(result, "{pad}target revision:   {}", inner.target_revision,);
                     write_requester(&mut result, pad, &inner.requester);
                 }
+                PublicAgentInvocation::WebhookDelivery(inner) => {
+                    let _ = writeln!(result, "{pad}type:              webhook delivery");
+                    let _ = writeln!(result, "{pad}webhook:           {}", inner.webhook_number);
+                    let _ = writeln!(result, "{pad}invocation id:     {}", inner.invocation_id);
+                }
             }
             if let Some(caller) = params.invocation.caller() {
                 let _ = writeln!(result, "{pad}original caller:   {}", caller.original);
@@ -181,6 +186,9 @@ pub fn debug_render_oplog_entry(entry: &PublicOplogEntry) -> String {
             );
             if let Some(scope_card_id) = params.wallet_pin.scope_card_id {
                 let _ = writeln!(result, "{pad}scope card:        {scope_card_id}");
+            }
+            for ancestors in &params.ancestors {
+                let _ = writeln!(result, "{pad}ancestors:         {ancestors}");
             }
         }
         PublicOplogEntry::AgentInvocationReturned(params) => {
@@ -236,9 +244,6 @@ pub fn debug_render_oplog_entry(entry: &PublicOplogEntry) -> String {
         PublicOplogEntry::Interrupted(params) => {
             let _ = writeln!(result, "INTERRUPTED");
             let _ = writeln!(result, "{pad}at:                {}", params.timestamp);
-            if let Some(requester) = &params.requester {
-                write_requester(&mut result, pad, requester);
-            }
         }
         PublicOplogEntry::Exited(params) => {
             let _ = writeln!(result, "EXITED");
@@ -300,10 +305,27 @@ pub fn debug_render_oplog_entry(entry: &PublicOplogEntry) -> String {
                     );
                     write_requester(&mut result, pad, &inner_params.requester);
                 }
+                PublicAgentInvocation::WebhookDelivery(inner_params) => {
+                    let _ = writeln!(result, "ENQUEUED WEBHOOK DELIVERY");
+                    let _ = writeln!(result, "{pad}at:                {}", params.timestamp);
+                    let _ = writeln!(
+                        result,
+                        "{pad}webhook:           {}",
+                        inner_params.webhook_number
+                    );
+                    let _ = writeln!(
+                        result,
+                        "{pad}request bytes:     {}",
+                        inner_params.request.size_bytes()
+                    );
+                }
             }
             if let Some(caller) = params.invocation.caller() {
                 let _ = writeln!(result, "{pad}original caller:   {}", caller.original);
                 let _ = writeln!(result, "{pad}immediate caller:  {}", caller.immediate);
+            }
+            for ancestors in &params.ancestors {
+                let _ = writeln!(result, "{pad}ancestors:         {ancestors}");
             }
         }
         PublicOplogEntry::PendingUpdate(params) => {
@@ -442,6 +464,9 @@ pub fn debug_render_oplog_entry(entry: &PublicOplogEntry) -> String {
             if let Some(requester) = &params.requester {
                 write_requester(&mut result, pad, requester);
             }
+            if let Some(reason) = params.removal_reason {
+                let _ = writeln!(result, "{pad}removal reason:    {reason}");
+            }
         }
         PublicOplogEntry::BeginRemoteTransaction(params) => {
             let _ = writeln!(result, "BEGIN REMOTE TRANSACTION");
@@ -553,6 +578,43 @@ pub fn debug_render_oplog_entry(entry: &PublicOplogEntry) -> String {
             let _ = writeln!(result, "RPC WAITERS WOKEN");
             let _ = writeln!(result, "{pad}at:                {}", params.timestamp);
             let _ = writeln!(result, "{pad}invocation id:     {}", params.invocation_id);
+        }
+        PublicOplogEntry::WebhookCreated(params) => {
+            let _ = writeln!(result, "WEBHOOK CREATED");
+            let _ = writeln!(result, "{pad}at:                {}", params.timestamp);
+            let _ = writeln!(result, "{pad}number:            {}", params.number);
+            let _ = writeln!(result, "{pad}kind:              {}", params.kind);
+            let _ = writeln!(
+                result,
+                "{pad}methods:           {}",
+                params.options.methods.join(", ")
+            );
+        }
+        PublicOplogEntry::PromiseCreated(params) => {
+            let _ = writeln!(result, "PROMISE CREATED");
+            let _ = writeln!(result, "{pad}at:                {}", params.timestamp);
+            let _ = writeln!(result, "{pad}number:            {}", params.number);
+            let _ = writeln!(
+                result,
+                "{pad}created by:        {}",
+                params.creating_invocation_id
+            );
+        }
+        PublicOplogEntry::WebhookClosed(params) => {
+            let _ = writeln!(result, "WEBHOOK CLOSED");
+            let _ = writeln!(result, "{pad}at:                {}", params.timestamp);
+            let _ = writeln!(result, "{pad}number:            {}", params.number);
+        }
+        PublicOplogEntry::PromiseCompleted(params) => {
+            let _ = writeln!(result, "PROMISE COMPLETED");
+            let _ = writeln!(result, "{pad}at:                {}", params.timestamp);
+            let _ = writeln!(result, "{pad}number:            {}", params.number);
+        }
+        PublicOplogEntry::WebhookGate(params) => {
+            let _ = writeln!(result, "WEBHOOK GATE");
+            let _ = writeln!(result, "{pad}at:                {}", params.timestamp);
+            let _ = writeln!(result, "{pad}number:            {}", params.number);
+            let _ = writeln!(result, "{pad}open:              {}", params.open);
         }
         PublicOplogEntry::OplogProcessorCheckpoint(params) => {
             let _ = writeln!(result, "OPLOG PROCESSOR CHECKPOINT");

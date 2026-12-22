@@ -35,6 +35,11 @@ fn read(config: &Config<AppConfig>) -> Result<u32, ConfigValueError> {
 }
 ```
 
+An oplog processor can use the same `ConfigSchema` derive with `export_oplog_processor`
+instead of `export_golem_agentic`. Return `oplog_processor::installation_config_schema::<T>()`
+from `describe_installation_config` and read the installation's values with
+`Config::<T>::new().get()`. Installation config accepts static fields, not secret fields.
+
 Each `Config::get()` calls the whole config loader and reads the host's captured
 values. It returns a `Result` and adds no SDK value cache. It does not evaluate a factory
 or supply an SDK-local default. Config-backed `Secret::get()` still fetches and
@@ -163,7 +168,7 @@ Golem WASI p3 runtime, not a native socket executor.
 
 ## Self metadata and restrictive permissions
 
-`get_self_metadata()` returns `Result<AgentMetadata, AgentOperationError>`. Handle
+`get_self_metadata().await` returns `Result<AgentMetadata, AgentOperationError>`. Handle
 `AgentOperationError::PermissionDenied` as a denied `get-self-metadata` operation:
 view permission on the running agent (`agent(?agent) @ ?agent : view : *`) must be
 admitted by the effective permission card and permitted by the `initialCard` upper
@@ -268,8 +273,9 @@ use golem_rust::durable_streams::{
 };
 
 async fn copy(source_url: String, target_url: String) -> Result<(), Box<dyn std::error::Error>> {
-    let mut input = ExternalDurableStream::<Vec<u64>>::json(source_url, ReadOptions::default());
-    let mut output = DurableStreamWriter::new(target_url, "application/json", WriteOptions::default())?;
+    let mut input = ExternalDurableStream::<Vec<u64>>::json(source_url, ReadOptions::default()).await;
+    let mut output =
+        DurableStreamWriter::new(target_url, "application/json", WriteOptions::default()).await?;
     while let Some(value) = input.next().await? {
         // Each array is one logical JSON message, not a flattened batch.
         output.append_json(&[value], false).await?;

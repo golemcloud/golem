@@ -17,7 +17,7 @@ use crate::config::WebSocketTransportLimits;
 use crate::transport_test_support::server;
 use futures::{SinkExt, StreamExt};
 use golem_common::model::AgentId;
-use golem_common::tracing::TraceOrigin;
+use golem_service_support::tracing::TraceOrigin;
 use poem::web::Data;
 use poem::web::websocket::WebSocket;
 use poem::{EndpointExt, IntoResponse};

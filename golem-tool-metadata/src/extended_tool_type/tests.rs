@@ -256,6 +256,7 @@ fn sample_tool() -> ExtendedToolType {
                     }),
                     errors: vec![],
                     annotations: None,
+                    prompt_hint: None,
                     positional_plan: vec![],
                 }),
             },
@@ -780,6 +781,7 @@ fn tool_with_inherited_global_and_body_option(
                     result: None,
                     errors: vec![],
                     annotations: None,
+                    prompt_hint: None,
                     positional_plan: vec![],
                 }),
             },
@@ -1294,6 +1296,7 @@ fn empty_body() -> ExtendedCommandBody {
         result: None,
         errors: vec![],
         annotations: None,
+        prompt_hint: None,
         positional_plan: vec![],
     }
 }

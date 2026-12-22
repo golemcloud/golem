@@ -51,7 +51,7 @@ async fn invocation_commands_get_list_and_cancel(_tracing: &Tracing) {
             panic!("constructor rejected");
         }
         if name == "blocked-constructor" {
-            let promise = golem_rust::create_promise();
+            let promise = golem_rust::create_promise().await;
             golem_rust::await_promise(&promise).await;
         }
         Self {
@@ -449,6 +449,11 @@ async fn invocation_commands_show_a_background_failure(_tracing: &Tracing) {
 
             app: {app_name}
 
+            tools:
+              bash:
+                release: {{ account: builtin-tool-owner@golem.cloud, name: bash, version: "{bash_version}" }}
+                filesystemAccess: allowed
+
             environments:
               local:
                 server: local
@@ -457,7 +462,7 @@ async fn invocation_commands_show_a_background_failure(_tracing: &Tracing) {
             components:
               {app_name}:rust-main:
                 templates: rust
-        "#, MANIFEST_VERSION = golem_cli::versions::sdk::MANIFEST },
+        "#, MANIFEST_VERSION = golem_cli::versions::sdk::MANIFEST, bash_version = golem_common::model::tool::BUILTIN_BASH_TOOL_VERSION },
     )
     .unwrap();
     golem_cli::fs::write_str(

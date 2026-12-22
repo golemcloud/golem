@@ -48,7 +48,7 @@ use golem_common::model::oplog::host_functions::GolemRpcWasmRpcInvokeAndAwaitRes
 use golem_common::model::oplog::payload::denied;
 use golem_common::model::oplog::payload::types::RecordedRpcResult;
 use golem_common::model::oplog::types::SerializableRpcError;
-use golem_common::model::{AgentFingerprint, OwnedAgentId, OwnedInvocationId};
+use golem_common::model::{AgentFingerprint, OplogIndex, OwnedAgentId, OwnedInvocationId};
 use golem_common::schema::schema_value::SchemaValue;
 use golem_schema::schema::wit::PermissionCardHandleRep;
 use golem_schema::schema::wit::wire as core_wire;
@@ -82,11 +82,12 @@ pub async fn invoke_and_await<U: Send + 'static, Ctx: WorkerCtx>(
             denial,
         } => {
             let outcome = complete_denied(accessor, handle, span_id, denial).await?;
-            deliver(accessor, outcome).await
+            deliver(accessor, outcome, None).await
         }
         RpcCallOpening::Open { handle, call } => {
+            let call_start = handle.is_persisted().then(|| handle.start_index());
             let outcome = resolve(accessor, handle, call, &this).await?;
-            deliver(accessor, outcome).await
+            deliver(accessor, outcome, call_start).await
         }
     }
 }
@@ -280,12 +281,15 @@ async fn dispatch<U: Send + 'static, Ctx: WorkerCtx>(
     let prepared = call.prepared();
     let remote_target = call.dispatch_target();
     let retry_properties = call.retry_properties();
+    // The caller is read once, when the call is made, so that every retry of the call carries it.
+    let caller = with_import_access(accessor, |mut access| access.get().outgoing_caller())
+        .map_err(|error| handle.trap(error))?;
     let spawn = |handle: &InvokeAndAwaitCall| {
         with_import_access(accessor, |mut access| {
             let ctx = access.get();
             // An ephemeral target wakes nobody, so its caller polls.
             let wake_target = (!prepared.is_ephemeral())
-                .then(|| rpc_wait_target(ctx, final_id.clone(), auth_ctx.clone()));
+                .then(|| rpc_wait_target(ctx, final_id.clone(), auth_ctx.clone(), caller.clone()));
             match &streaming {
                 Some(params) => spawn_streaming_invoke_and_await_task(
                     ctx,
@@ -299,7 +303,9 @@ async fn dispatch<U: Send + 'static, Ctx: WorkerCtx>(
                     call.span_id(),
                     scope_card.clone(),
                     auth_ctx.clone(),
+                    caller.clone(),
                     wake_target,
+                    call.ancestors().clone(),
                 ),
                 None => spawn_invoke_and_await_task(
                     ctx,
@@ -318,7 +324,9 @@ async fn dispatch<U: Send + 'static, Ctx: WorkerCtx>(
                     InvocationFreshnessDisposition::MayExist,
                     scope_card.clone(),
                     auth_ctx.clone(),
+                    caller.clone(),
                     wake_target,
+                    call.ancestors().clone(),
                 ),
             }
         })
@@ -331,14 +339,14 @@ async fn dispatch<U: Send + 'static, Ctx: WorkerCtx>(
         final_id.clone(),
         auth_ctx.clone(),
         streams.clone(),
+        caller.clone(),
     );
-    let result = await_task(
-        accessor,
-        handle,
-        spawn,
-        streaming.is_none().then(|| retry_properties.clone()),
-    )
-    .await;
+    let retry = if streaming.is_none() {
+        TaskRetry::Transient
+    } else {
+        TaskRetry::AdmissionOnly
+    };
+    let result = await_task(accessor, handle, spawn, retry, retry_properties.clone()).await;
     withdrawal.disarm();
     let result = admit_rpc_result_secret_holds(accessor, result?)
         .await
@@ -394,15 +402,25 @@ async fn streaming_task_params<U: Send + 'static, Ctx: WorkerCtx>(
     }))
 }
 
+/// Which failures of an awaited call's task are sent again after a durable backoff.
+enum TaskRetry {
+    /// Every transient failure.
+    Transient,
+    /// Only a target's full pending bound, which refused the call before it accepted anything.
+    /// A streaming call has no other retry: its streams may be bound once the target accepted.
+    AdmissionOnly,
+}
+
 /// Awaits the call's RPC task. The wait lets the agent suspend while the call is long, and an
 /// interrupt of the agent traps the call. A hard failure of the task, after its in-task retries,
-/// also traps: the `Start` stays incomplete for repair. With `retry_properties`, a transient
-/// failure whose backoff can be waited durably sends the call again with its key.
+/// also traps: the `Start` stays incomplete for repair. A failure that `retry` covers, whose
+/// backoff can be waited durably, sends the call again with its key.
 async fn await_task<U: Send + 'static, Ctx: WorkerCtx>(
     accessor: &Accessor<U, HasSelf<DurableWorkerCtx<Ctx>>>,
     handle: &mut InvokeAndAwaitCall,
     spawn: impl Fn(&InvokeAndAwaitCall) -> RpcTask,
-    retry_properties: Option<golem_common::model::RetryProperties>,
+    retry: TaskRetry,
+    retry_properties: golem_common::model::RetryProperties,
 ) -> anyhow::Result<Result<SchemaValue, InternalRpcError>> {
     loop {
         let mut task = spawn(handle);
@@ -414,13 +432,15 @@ async fn await_task<U: Send + 'static, Ctx: WorkerCtx>(
                 return Err(handle.trap(interrupt));
             }
         };
-        let retry = match &retry_properties {
-            Some(properties) => {
-                retry_after_backoff(accessor, handle, properties.clone(), &result).await?
+        let covered = match retry {
+            TaskRetry::Transient => true,
+            TaskRetry::AdmissionOnly => {
+                matches!(result, Err(InternalRpcError::PendingBoundFull { .. }))
             }
-            None => false,
         };
-        if !retry {
+        if !covered
+            || !retry_after_backoff(accessor, handle, retry_properties.clone(), &result).await?
+        {
             return Ok(result);
         }
     }
@@ -445,6 +465,7 @@ async fn resolve_result(
 async fn deliver<U: Send + 'static, Ctx: WorkerCtx>(
     accessor: &Accessor<U, HasSelf<DurableWorkerCtx<Ctx>>>,
     outcome: CallOutcome,
+    call_start: Option<OplogIndex>,
 ) -> anyhow::Result<Result<InvocationResultWithMetadata, RpcError>> {
     let CallOutcome {
         result,
@@ -453,18 +474,20 @@ async fn deliver<U: Send + 'static, Ctx: WorkerCtx>(
         span_id,
     } = outcome;
     deliver_rpc_result(accessor, delivery, Some(&span_id), |ctx| {
-        Ok(match invoke_and_await_response_to_wire(result, ctx)? {
-            Ok(result) => {
-                let final_id = final_id.ok_or_else(|| {
-                    anyhow::anyhow!("a successful RPC result has no final invocation identity")
-                })?;
-                Ok(InvocationResultWithMetadata {
-                    metadata: invocation_metadata(&final_id)?,
-                    result,
-                })
-            }
-            Err(error) => Err(error),
-        })
+        Ok(
+            match invoke_and_await_response_to_wire(result, ctx, call_start)? {
+                Ok(result) => {
+                    let final_id = final_id.ok_or_else(|| {
+                        anyhow::anyhow!("a successful RPC result has no final invocation identity")
+                    })?;
+                    Ok(InvocationResultWithMetadata {
+                        metadata: invocation_metadata(&final_id)?,
+                        result,
+                    })
+                }
+                Err(error) => Err(error),
+            },
+        )
     })
     .await
 }
@@ -510,9 +533,8 @@ async fn materialize_input<U: Send + 'static, Ctx: WorkerCtx>(
     streams: &StreamSession,
     prepared: &PreparedRpcInvocation,
 ) -> anyhow::Result<crate::durable_host::durable_session::SessionValue> {
-    let caller_revision = with_import_access(accessor, |mut access| {
-        access.get().owner_component_metadata().revision
-    });
+    let caller_revision =
+        with_import_access(accessor, |mut access| access.get().component_revision());
     streams
         .materialize_agent_input(
             &prepared.input_value,
@@ -548,11 +570,9 @@ impl PendingWithdrawal {
         invocation_id: OwnedInvocationId,
         auth_ctx: AuthCtx,
         streams: Option<StreamSession>,
+        caller: Caller,
     ) -> Self {
-        let (rpc, caller) = with_import_access(accessor, |mut access| {
-            let ctx = access.get();
-            (ctx.rpc(), ctx.outgoing_caller())
-        });
+        let rpc = with_import_access(accessor, |mut access| access.get().rpc());
         Self {
             armed: Some(Withdrawal {
                 rpc,
@@ -594,6 +614,7 @@ impl Drop for PendingWithdrawal {
                 .invocation_handle(
                     &withdrawal.invocation_id,
                     &withdrawal.caller,
+                    &Default::default(),
                     InvocationHandleOperation::Cancel,
                     &withdrawal.auth_ctx,
                 )

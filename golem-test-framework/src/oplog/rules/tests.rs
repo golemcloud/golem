@@ -31,6 +31,7 @@ use test_r::test;
 
 fn started() -> PublicOplogEntry {
     PublicOplogEntry::AgentInvocationStarted(AgentInvocationStartedParams {
+        ancestors: Default::default(),
         timestamp: Timestamp::now_utc(),
         invocation_id: InvocationId::new(),
         invocation: PublicAgentInvocation::SaveSnapshot(SaveSnapshotParameters {
@@ -54,6 +55,7 @@ fn finished() -> PublicOplogEntry {
         method_name: None,
         consumed_fuel: 0,
         component_revision: ComponentRevision::INITIAL,
+        awaits_settlement: false,
     })
 }
 

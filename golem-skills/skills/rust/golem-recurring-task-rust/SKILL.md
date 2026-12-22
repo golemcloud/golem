@@ -1,12 +1,12 @@
 ---
 name: golem-recurring-task-rust
-description: "Implements recurring Rust agent work by self-scheduling future invocations. Use for periodic jobs, polling loops, heartbeats, cleanup, or retry backoff."
+description: "Implements recurring Rust actor (agent) work by self-scheduling future invocations. Use for periodic jobs, polling loops, heartbeats, cleanup, or retry backoff."
 ---
 
 # Recurring tasks via self-scheduling (Rust)
 
-A durable agent can schedule its own next invocation after completing each tick. Scheduled
-invocations survive recovery and execute sequentially with the agent's other invocations.
+A durable actor can schedule its own next invocation after completing each tick. Scheduled
+invocations survive recovery and execute sequentially with the actor's other invocations.
 
 Use the current `#[agent_definition]` and `#[agent_implementation]` macros, construct a
 `golem_rust::ScheduledTime`, pass method arguments before the scheduled time, and handle the
@@ -51,7 +51,7 @@ impl PollerAgent for PollerAgentImpl {
 
         do_work(&endpoint).await;
 
-        let me = PollerAgentClient::upsert(self.name.clone());
+        let me = PollerAgentClient::upsert(self.name.clone()).await;
         me.schedule_poll(endpoint, after(Duration::from_secs(60)))
             .await
             .expect("failed to schedule next poll");
@@ -68,7 +68,7 @@ always last.
 
 ## Backoff
 
-Store the consecutive failure count in agent state. Reset it after success; otherwise compute a
+Store the consecutive failure count in actor state. Reset it after success; otherwise compute a
 capped delay and schedule one next invocation. For example:
 
 ```rust
@@ -81,15 +81,20 @@ let delay = if succeeded {
 };
 
 PollerAgentClient::upsert(self.name.clone())
+    .await
     .schedule_poll(endpoint, after(Duration::from_secs(delay)))
     .await
     .expect("failed to schedule retry");
 ```
 
+Use `schedule_<method>`, not `trigger_<method>`, for a self-loop, even to run the next step at once
+(`after(Duration::ZERO)`). Every step of a trigger chain carries the full list of its predecessors in
+its call tree, so the list grows with every step. A scheduled invocation starts a new call tree.
+
 ## Cancel the pending tick
 
 `schedule_<method>` returns the handle of the scheduled invocation. Store its ID, a
-`golem_rust::OwnedInvocationId`, in agent state, and rebuild the handle with
+`golem_rust::OwnedInvocationId`, in actor state, and rebuild the handle with
 `golem_rust::Invocation::<R>::get` when a later invocation must cancel the tick:
 
 ```rust
@@ -97,6 +102,7 @@ use golem_rust::{Invocation, OwnedInvocationId};
 
 // In `poll`, after scheduling the next tick (`self.pending: Option<OwnedInvocationId>`):
 let next = PollerAgentClient::upsert(self.name.clone())
+    .await
     .schedule_poll(endpoint, after(Duration::from_secs(60)))
     .await
     .expect("failed to schedule next poll");
@@ -114,8 +120,8 @@ if let Some(id) = self.pending.take() {
 
 `cancel` returns `true` when it withdrew the tick before it started and `false` when the tick
 already finished or was already cancelled. It fails with `GolemReflectError::CannotCancelRunning`
-for a running invocation; the agent runs one invocation at a time, so its own pending tick is not
-running while `stop` runs. The agent that scheduled the tick may cancel it; other callers need
+for a running invocation; the actor runs one invocation at a time, so its own pending tick is not
+running while `stop` runs. The actor that scheduled the tick may cancel it; other callers need
 management permission. Keep the state flag as well: a tick whose ID is not in `self.pending`,
 for example one started from the CLI, still exits without doing work. Keep only one pending tick
 unless overlapping schedules are intentional.

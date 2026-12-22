@@ -1,13 +1,13 @@
 ---
 name: golem-add-cors-moonbit
-description: "Configuring CORS allowed origins for HTTP endpoints in MoonBit Golem agents. Use when the user asks to enable CORS, allow cross-origin requests, or configure allowed origins."
+description: "Configuring CORS allowed origins for HTTP endpoints in MoonBit Golem actors (agents). Use when the user asks to enable CORS, allow cross-origin requests, or configure allowed origins."
 ---
 
 # Configuring CORS for MoonBit HTTP Endpoints
 
 ## Mount-Level CORS
 
-Set `#derive.mount_cors(...)` on the agent struct to apply allowed origins to **all** endpoints:
+Set `#derive.mount_cors(...)` on the actor struct to apply allowed origins to **all** endpoints:
 
 ```moonbit
 #derive.agent

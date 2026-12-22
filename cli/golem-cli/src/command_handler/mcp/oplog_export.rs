@@ -40,7 +40,7 @@ pub const OPLOG_EXPORT_TOOL: &str = "agent_oplog_export";
 
 /// The instruction of an export that is too large or that its scan budget does not cover.
 pub const NARROW_THE_RANGE: &str =
-    "Narrow `from`/`to`, or run `golem agent oplog --obfuscate` in a terminal.";
+    "Narrow `from`/`to`, or run `golem actor oplog --obfuscate` in a terminal.";
 
 /// The arguments of one call. `null` counts as absent, as for the other tools.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -217,11 +217,13 @@ pub fn export_failure(error: &anyhow::Error) -> Option<(&'static str, String, Ma
         }
         OplogExportError::StaleCursor => ("stale-cursor", Map::new()),
         OplogExportError::RootChanged
+        | OplogExportError::RootUnavailable
         | OplogExportError::CreateTooLarge { .. }
         | OplogExportError::CreateMissing
         | OplogExportError::ReadFailed { .. }
         | OplogExportError::ReadFailedWithoutResponse
-        | OplogExportError::RangePageInvalid => ("command-failed", Map::new()),
+        | OplogExportError::RangePageInvalid
+        | OplogExportError::GraphReadsFailed { .. } => ("command-failed", Map::new()),
     };
     Some((code, message, details))
 }

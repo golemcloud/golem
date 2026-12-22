@@ -1,21 +1,27 @@
 import { Callout } from "nextra/components"
 import { Tabs } from "@/components/tabs"
-import { ThemedImage } from "@/components/themed-image"
 
-# Artifacts
+# Serve apps, APIs, files and streams
 
-Agents produce things that people use: an API, a web front-end, a report to download, live progress to watch. Golem calls these **artifacts** and serves them from the agents that produce them, so an application needs no separate web server, file host, or streaming service.
+A browser can load a dashboard, call a method and watch a report finish through one Golem deployment. Start with the interface you need.
 
-For example, a `ReportAgent` writes its front-end into its own filesystem and serves it as live files. The front-end's buttons call the agent's HTTP endpoints, progress streams back to the page while the agent works, and the finished report, a file the agent wrote, is served from the agent's filesystem. The front-end, the API, the stream, and the file all come from the agent, and the agent is durable.
+| What the user needs | What to expose |
+| --- | --- |
+| A UI and its assets | [Static files on a router](/v1.6/invoke/making-custom-apis/http-routers) or a request handler that returns HTML |
+| An operation on one actor, such as reading a counter’s value | An HTTP endpoint on an actor method |
+| A report that changes as work proceeds | A live file from the actor’s filesystem |
+| Progress after reconnecting | A [durable stream](/v1.6/invoke/making-custom-apis/durable-streams) with a saved position |
 
-## HTTP endpoints for agent methods
+[Build a complete dashboard](/v1.6/spending-tracker) or [connect an existing app](#keeping-an-existing-web-app).
 
-An agent type can declare an HTTP mount path, and its methods can declare endpoints under it. The mount path contains every constructor parameter, so the URL identifies the agent. With this declaration, `POST /counters/alice/increment` calls `increment` on `CounterAgent("alice")`:
+## HTTP endpoints for actor methods
+
+An actor type can declare an HTTP mount path, and its methods can declare endpoints under it. The mount path contains every constructor parameter, so the URL identifies the actor. With this declaration, `POST /counters/alice/increment` calls `increment` on `CounterAgent("alice")`:
 
 <Tabs items={["TypeScript", "Effect TypeScript", "Rust", "Scala", "MoonBit", "Go"]} storageKey="nextra-tabs-language-sdk">
   <Tabs.Tab>
 ```typescript
-export const CounterAgent = defineAgent({
+export const CounterAgent = defineActor({
   name: "CounterAgent",
   id: { name: z.string() },
   http: http.mount("/counters/{name}"),
@@ -31,7 +37,7 @@ export const CounterAgent = defineAgent({
   </Tabs.Tab>
   <Tabs.Tab>
 ```typescript
-export const CounterAgent = defineAgent({
+export const CounterAgent = defineActor({
   name: "CounterAgent",
   mode: "durable",
   id: { name: Schema.String },
@@ -48,7 +54,7 @@ export const CounterAgent = defineAgent({
   </Tabs.Tab>
   <Tabs.Tab>
 ```rust
-#[agent_definition(mount = "/counters/{name}")]
+#[actor_definition(mount = "/counters/{name}")]
 pub trait CounterAgent {
     fn new(name: String) -> Self;
 
@@ -59,8 +65,8 @@ pub trait CounterAgent {
   </Tabs.Tab>
   <Tabs.Tab>
 ```scala
-@agentDefinition(mount = "/counters/{name}")
-trait CounterAgent extends BaseAgent {
+@actorDefinition(mount = "/counters/{name}")
+trait CounterAgent extends BaseActor {
   class Id(val name: String)
 
   @endpoint(method = "POST", path = "/increment")
@@ -70,7 +76,7 @@ trait CounterAgent extends BaseAgent {
   </Tabs.Tab>
   <Tabs.Tab>
 ```moonbit
-#derive.agent
+#derive.actor
 #derive.mount("/counters/{name}")
 struct CounterAgent {
   name : String
@@ -92,7 +98,7 @@ pub fn CounterAgent::increment(self : Self) -> UInt64 {
 ```go
 type ID struct{ Name string }
 
-var Agent = golem.DefineAgent[ID](golem.Spec{
+var Agent = golem.DefineActor[ID](golem.Spec{
 	Name: "CounterAgent",
 	HTTP: &golem.Mount{Path: "/counters/{name}"},
 })
@@ -149,11 +155,11 @@ impl HttpRouter for EchoRouter {
   <Tabs.Tab>
 ```scala
 @httpRouter(typeName = "EchoRouter", mount = "/echo")
-trait EchoRouter extends BaseAgent {
+trait EchoRouter extends BaseActor {
   @httpHandler def serve(request: HttpRequest): Future[HttpResponse]
 }
 
-@agentImplementation()
+@actorImplementation()
 final class EchoRouterImpl extends EchoRouter {
   def serve(request: HttpRequest): Future[HttpResponse] =
     Future.successful(HttpResponse(UShort(200), Nil, request.body))
@@ -204,56 +210,47 @@ func init() {
   </Tabs.Tab>
 </Tabs>
 
-A router calls agents through their clients, so one router can serve a single-page app while typed endpoints answer its API calls on the same origin.
+A router calls actors through their clients, so one router can serve a single-page app while typed endpoints answer its API calls on the same origin.
 
 ## Interactive apps
 
-A web app on Golem is interactive, not static output: its JavaScript runs in the browser and calls the agents' HTTP endpoints, which expose durable agent code with the agent's state and permissions. An agent can generate an app at runtime: it writes HTML and JavaScript into its own filesystem, serves them as live files, and the page calls the agent's endpoints. What Golem does not run is a long-lived server process, such as a development server, inside a tool.
+A web app on Golem is interactive, not static output: its JavaScript runs in the browser and calls the actors' HTTP endpoints, which expose durable actor code with the actor's state and permissions. An actor can generate an app at runtime: it writes HTML and JavaScript into its own filesystem, serves them as live files, and the page calls the actor's endpoints. What Golem does not run is a long-lived server process, such as a development server, inside a tool.
 
 ## Live files
 
-A durable agent serves files from its own current filesystem, such as a page it generated or a report it just wrote. Serving a live file does not run a method, and live files are never cached. A live file is never served half-written: the read waits until the agent's current method call finishes.
+A durable actor serves files from its own current filesystem, such as a page it generated or a report it just wrote. Serving a live file does not run a method, and live files are never cached. A live file is never served half-written: the read waits until the actor's current method call finishes.
 
-Content that no agent produces, such as a fixed front-end bundle shipped with the application, can instead be deployed as a router's static files, served without running any agent and revalidated with an `ETag`; see [HTTP routers and files](/v1.6/invoke/making-custom-apis/http-routers).
+Content that no actor produces, such as a fixed front-end bundle shipped with the application, can instead be deployed as a router's static files, served without running any actor and revalidated with an `ETag`; see [HTTP routers and files](/v1.6/invoke/making-custom-apis/http-routers).
 
 ## Cached read-only responses
 
-Methods marked read-only can be answered from a cache without loading the agent. On a `GET` endpoint, the response carries an `ETag`, and a client that already has the current version gets `304 Not Modified`.
+Methods marked read-only can be answered from a cache without loading the actor. On a `GET` endpoint, the response carries an `ETag`, and a client that already has the current version gets `304 Not Modified`.
 
 ## Streams that survive reconnects
 
-A method that returns a stream, mounted on an HTTP endpoint, is served using the **Durable Streams** protocol, an open HTTP protocol for resumable streams. The stream belongs to the agent, not to the HTTP connection, so a browser tab that reloads continues from the last position it read. Existing Durable Streams clients work with these endpoints.
+A method that returns a stream, mounted on an HTTP endpoint, is served using the **Durable Streams** protocol, an open HTTP protocol for resumable streams. The stream belongs to the actor, not to the HTTP connection, so a browser tab that reloads continues from the last position it read. Existing Durable Streams clients work with these endpoints.
 
 ## Login
 
-Endpoints can require authentication. A single-page app can sign users in with the OAuth2 authorization code flow with PKCE, and Golem checks the token before any agent code runs.
+Endpoints can require authentication. A single-page app can sign users in with the OAuth2 authorization code flow with PKCE, and Golem checks the token before any actor code runs.
 
 <Callout type="warning">
-  Authentication tells an agent who is calling; it does not decide which agents a user may reach.
-  A user can put any agent's name in a URL, so a method that serves user data should read the
+  Authentication tells an actor who is calling; it does not decide which actors a user may reach.
+  A user can put any actor's name in a URL, so a method that serves user data should read the
   authenticated caller (the principal) and check it against the application's access rules.
 </Callout>
 
 ## Keeping an existing web app
 
-You do not have to serve your front-end from Golem. An existing application, such as a Next.js app, can call agents from its server through a client library generated for its language or through the REST API, and keep its own UI and hosting.
+You do not have to serve your front-end from Golem. An existing application, such as a Next.js app, can call actors from its server through a client library generated for its language or through the REST API, and keep its own UI and hosting.
 
-## One agent, many entry points
+## One actor, many entry points
 
-The same agent can be reached from a browser, an MCP client, the CLI, a generated client library in your own application, the REST API, and other agents. Endpoints are declared in agent code, and they become reachable over HTTP or MCP only when an `httpApi` or `mcp` deployment in `golem.yaml` publishes them.
-
-<ThemedImage
-  lightSrc="/images/getting-started/agent-surfaces-light.webp"
-  darkSrc="/images/getting-started/agent-surfaces-dark.webp"
-  alt={`Clients reaching one agent, ReportAgent("acme", "q3"), which has one identity, one state, and one oplog. A browser and an MCP client connect through public endpoints that exist only because an httpApi or mcp deployment in golem.yaml lists the agent. The CLI and REPL, a bridge library in your application, the REST API, and other agents connect through Golem's own interfaces.`}
-  caption="Public endpoints exist only where the manifest declares them. Every entry point reaches the same agent."
-  width={1536}
-  height={1024}
-/>
+The same actor can be reached from a browser, an MCP client, the CLI, a generated client library in your own application, the REST API, and other actors. Endpoints are declared in actor code, and they become reachable over HTTP or MCP only when an `httpApi` or `mcp` deployment in `golem.yaml` publishes them.
 
 ## Next
 
-[Agent lifecycle](/v1.6/concepts/agent-lifecycle): how agents are created, suspended, updated, inspected, and scaled.
+[Build an AI harness](/v1.6/concepts/harnesses) shows how to run a model loop inside an actor.
 
 Related guides:
 

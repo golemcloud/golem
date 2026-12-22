@@ -17,6 +17,7 @@ pub mod default;
 use crate::durable_host::websocket::WebSocketConnectionPool;
 use crate::durable_host::{DurableWorkerCtxView, SnapshotBoundaryBlocker};
 use crate::model::{AgentConfig, ExecutionStatus, HydratedUpdate, LastError, TrapType};
+use crate::resource_runtime::ResourceStore;
 use crate::services::active_agents::ActiveAgents;
 use crate::services::agent_filesystem::{FilesystemGenerationHandle, OpenNode};
 use crate::services::agent_types::AgentTypesService;
@@ -50,6 +51,7 @@ use golem_common::base_model::component_metadata::AgentTypeProvisionConfig;
 use golem_common::model::InterruptKind;
 use golem_common::model::account::{AccountEmail, AccountId};
 use golem_common::model::agent::{AgentMode, ParsedAgentKey, ResolvedOwnerContext};
+use golem_common::model::caller::Caller;
 use golem_common::model::component::ComponentRevision;
 use golem_common::model::entity::{
     EntityInvocationScope, FilesystemCapability, InvocationExecutionMode, OwnerRuntime,
@@ -59,10 +61,10 @@ use golem_common::model::oplog::{
     AgentError, HostResponseEntityInvocation, OplogEntry, SnapshotAssistedUpdateDetails,
 };
 use golem_common::model::regions::OplogRegion;
+use golem_common::model::tool::CompiledToolBinding;
 use golem_common::model::{
     AgentId, AgentInvocationOutput, AgentStatusRecord, InvocationId, OplogIndex, OwnedAgentId,
 };
-use golem_common::resource_runtime::ResourceStore;
 use golem_common::schema::SchemaValue;
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_service_base::model::component::Component;
@@ -150,6 +152,10 @@ pub enum ReplayAdmissionStage {
     AfterScope,
     /// After the call claimed its own `Start`, before it resolves the recorded result.
     AfterStart,
+    /// After an owned tool observer takes its replay claim, before it resolves history.
+    BeforeToolObserverReplayResolution,
+    /// After observer history is incomplete, before its cancellable repair readiness wait.
+    BeforeToolObserverRepairReadiness,
     /// After a live call built its request, before it appends its `Start`.
     BeforeLiveStart,
     /// Before a deferred call is prepared, on both live execution and replay.
@@ -165,8 +171,8 @@ pub enum ReplayAdmissionStage {
 }
 
 /// Test-harness coordination at the host-scheduling boundaries of durable call replay: where a
-/// replaying accessor call is admitted to claim its recorded `Start`, and where a direct
-/// (Store-holding) call begins waiting for its recorded terminal.
+/// replaying accessor call is admitted to claim its recorded `Start`, and where a replayed
+/// durable call begins waiting for its recorded terminal. Production installs no hook.
 #[doc(hidden)]
 #[async_trait]
 pub trait ReplayAdmissionHook: Send + Sync {
@@ -174,9 +180,9 @@ pub trait ReplayAdmissionHook: Send + Sync {
     /// recovery stage. Deferred-call stages also run on live execution.
     async fn before_replay_access_start(&self, function: &'static str, stage: ReplayAdmissionStage);
 
-    /// Runs synchronously on the Store-holding direct call right before it waits for its
-    /// recorded terminal.
-    fn before_direct_replay_wait(&self, function: &'static str, start_index: OplogIndex);
+    /// Runs synchronously right before a replayed durable call waits for its recorded terminal,
+    /// on the Store-holding direct path and on the deferred path of accessor and context calls.
+    fn before_replay_wait(&self, function: &'static str, start_index: OplogIndex);
 
     /// Runs after normal card replay advancement, before consuming the owner's audit receipt.
     async fn before_runtime_card_audit_lookup(&self, start_index: OplogIndex);
@@ -353,7 +359,19 @@ pub trait WorkerCtx:
     fn executable_component_metadata(&self) -> Option<&Component>;
 
     /// Metadata for the owning component.
-    fn component_metadata(&self) -> &Component;
+    fn component_metadata(&self) -> Option<&Component>;
+
+    fn require_component_metadata(&self) -> Result<&Component, WorkerExecutorError> {
+        self.component_metadata().ok_or_else(|| {
+            WorkerExecutorError::invalid_request("operation requires a component executable")
+        })
+    }
+
+    fn component_revision(&self) -> ComponentRevision {
+        self.component_metadata()
+            .map(|component| component.revision)
+            .unwrap_or(ComponentRevision::INITIAL)
+    }
 
     fn agent_type_provision_config(&self) -> Option<&AgentTypeProvisionConfig>;
 
@@ -381,11 +399,34 @@ pub trait WorkerCtx:
     fn max_disk_space(&self) -> u64;
 }
 
+/// The identity of a call into an entity Store: the caller of the call, and the tool that the
+/// entity wraps when it is a middleware layer. The Store installs both with the invocation, before
+/// it starts the component, and removes both with it.
+#[derive(Clone, Debug)]
+pub struct EntityCallIdentity {
+    /// The caller that the code of the invocation reads.
+    pub caller: Caller,
+    /// The tool that a middleware layer wraps. The layer's own calls carry its identity.
+    pub middleware_wrapped_tool: Option<CompiledToolBinding>,
+}
+
+impl EntityCallIdentity {
+    /// The identity of a call into an entity that is not a middleware layer.
+    pub fn new(caller: Caller) -> Self {
+        Self {
+            caller,
+            middleware_wrapped_tool: None,
+        }
+    }
+}
+
 /// Installs the per-call identity used while a transient entity Store executes.
 pub trait EntityInvocationManagement {
+    /// Installs the entity invocation that the Store runs, with the identity of its call, before
+    /// the Store starts the component; or removes the invocation with that identity.
     fn set_entity_invocation_scope(
         &mut self,
-        scope: Option<EntityInvocationScope>,
+        scope: Option<(EntityInvocationScope, EntityCallIdentity)>,
     ) -> Result<(), WorkerExecutorError>;
 
     fn entity_invocation_scope(&self) -> Option<&EntityInvocationScope>;

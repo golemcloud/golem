@@ -348,10 +348,22 @@ impl RustRuntimeConfig {
                         pub value: T,
                     }
 
+                    impl<T> EphemeralInvocationResult<T> {
+                        pub fn actor_id(&self) -> &golem_common::model::AgentId {
+                            &self.agent_id
+                        }
+                    }
+
                     #[derive(Debug, Clone)]
                     pub struct EphemeralInvocationReceipt {
                         pub agent_id: golem_common::model::AgentId,
                         pub idempotency_key: uuid::Uuid,
+                    }
+
+                    impl EphemeralInvocationReceipt {
+                        pub fn actor_id(&self) -> &golem_common::model::AgentId {
+                            &self.agent_id
+                        }
                     }
 
                     pub mod schema {
@@ -391,6 +403,9 @@ impl RustRuntimeConfig {
                         /// The invocation is already running, and running invocations cannot be
                         /// cancelled.
                         CannotCancelRunning { message: String },
+                        /// The call would wait for an invocation of its target that the call
+                        /// itself descends from, so it would never run.
+                        ReentrantCall { message: String },
                     }
 
                     impl From<golem_rust::golem_agentic::golem::agent::host::RpcError> for ClientError {
@@ -407,6 +422,7 @@ impl RustRuntimeConfig {
                                 golem_rust::GolemReflectError::Denied(message) => ClientError::PermissionDenied { message },
                                 golem_rust::GolemReflectError::Cancelled(message) => ClientError::Cancelled { message },
                                 golem_rust::GolemReflectError::CannotCancelRunning(message) => ClientError::CannotCancelRunning { message },
+                                golem_rust::GolemReflectError::ReentrantCall(message) => ClientError::ReentrantCall { message },
                                 golem_rust::GolemReflectError::SchemaEncode(message) => ClientError::SchemaEncodeFailed { message },
                                 golem_rust::GolemReflectError::SchemaDecode(message) => ClientError::SchemaDecodeFailed { message },
                                 error => ClientError::RpcFailed { message: error.to_string() },
@@ -810,6 +826,16 @@ impl RustBridgeGenerator {
         } else {
             "Addresses the agent type; each invocation runs on a new one-shot instance."
         };
+        let actor_id_method_name = durable.then(|| {
+            let mut names = ParameterNaming::new();
+            for method in &self.agent_type.methods {
+                names.reserve(self.method_ident(method).to_string());
+                names.reserve(self.trigger_method_ident(method).to_string());
+                names.reserve(self.schedule_method_ident(method).to_string());
+                names.reserve(self.internal_method_ident(method).to_string());
+            }
+            Self::ident_from_name(names.fresh("actor_id"))
+        });
         let durable_constructors = durable.then(|| {
             quote! {
                 /// Creates an agent, and returns after its initialization.
@@ -868,6 +894,11 @@ impl RustBridgeGenerator {
                     ).await?;
                     let agent_id = golem_common::model::AgentId(reference.agent_id);
                     Ok(*self.agent_id.get_or_init(|| agent_id))
+                }
+
+                /// Returns the ID of the actor; the same as `agent_id`.
+                pub async fn #actor_id_method_name(&self) -> Result<golem_common::model::AgentId, crate::__golem_bridge_runtime::ClientError> {
+                    self.agent_id().await
                 }
             }
         });
@@ -1073,6 +1104,8 @@ impl RustBridgeGenerator {
             durable.then(|| Self::ident_from_name(impl_names.fresh("get_by_id")));
         let agent_id_method_name =
             durable.then(|| Self::ident_from_name(impl_names.fresh("agent_id")));
+        let actor_id_method_name =
+            durable.then(|| Self::ident_from_name(impl_names.fresh("actor_id")));
         let with_scope_card_method_name =
             Self::ident_from_name(impl_names.fresh("with_scope_card"));
         let set_default_scope_card_method_name =
@@ -1178,6 +1211,7 @@ impl RustBridgeGenerator {
             let create_method_name = create_method_name.as_ref().expect("durable agents allocate create");
             let get_by_id_method_name = get_by_id_method_name.as_ref().expect("durable agents allocate get_by_id");
             let agent_id_method_name = agent_id_method_name.as_ref().expect("durable agents allocate agent_id");
+            let actor_id_method_name = actor_id_method_name.as_ref().expect("durable agents allocate actor_id");
             quote! {
                 /// Creates a durable agent, and returns after its successful initialization.
                 ///
@@ -1210,8 +1244,9 @@ impl RustBridgeGenerator {
                 /// Connects to the existing agent with the ID. It never creates the agent: an
                 /// unknown ID, or the ID of an agent of another type, fails with
                 /// [`golem_rust::GolemReflectError::RemoteNotFound`].
-                pub fn #get_by_id_method_name(agent_id: &golem_rust::AgentId) -> Result<Self, crate::__golem_bridge_runtime::ClientError> {
+                pub async fn #get_by_id_method_name(agent_id: &golem_rust::AgentId) -> Result<Self, crate::__golem_bridge_runtime::ClientError> {
                     let wasm_rpc = golem_rust::agentic::__get_agent_by_id(#agent_type_name, agent_id)
+                        .await
                         .map_err(crate::__golem_bridge_runtime::ClientError::from)?;
                     Ok(#new_client)
                 }
@@ -1222,6 +1257,11 @@ impl RustBridgeGenerator {
                     golem_rust::agentic::__agent_id(&self.wasm_rpc)
                         .await
                         .map_err(crate::__golem_bridge_runtime::ClientError::from)
+                }
+
+                /// Returns the ID of the actor; the same as the agent ID accessor.
+                pub async fn #actor_id_method_name(&self) -> Result<golem_rust::AgentId, crate::__golem_bridge_runtime::ClientError> {
+                    self.#agent_id_method_name().await
                 }
             }
         });
@@ -1253,9 +1293,10 @@ impl RustBridgeGenerator {
 
             impl #client_struct_name {
                 #[doc = #upsert_doc]
-                pub fn #upsert_method_name(#(#constructor_param_defs),*) -> Result<Self, crate::__golem_bridge_runtime::ClientError> {
+                pub async fn #upsert_method_name(#(#constructor_param_defs),*) -> Result<Self, crate::__golem_bridge_runtime::ClientError> {
                     let constructor_value = #constructor_params_value;
                     let wasm_rpc = golem_rust::agentic::__upsert_agent(#agent_type_name, constructor_value)
+                        .await
                         .map_err(crate::__golem_bridge_runtime::ClientError::from)?;
                     Ok(#new_client)
                 }
@@ -5213,6 +5254,41 @@ mod tests {
             "external config must use the application-JSON renderer:\n{lib_rs}"
         );
         assert!(!lib_rs.contains("golem_rust"));
+    }
+
+    #[test]
+    fn terminology_synonyms_actor_identity_avoids_user_methods() {
+        let mut agent_type = minimal_agent_type("AlphaAgent");
+        agent_type.mode = AgentMode::Durable;
+        agent_type.methods.push(AgentMethodSchema {
+            name: "actor_id".to_string(),
+            description: String::new(),
+            prompt_hint: None,
+            input_schema: InputSchema::parameters(vec![]),
+            output_schema: OutputSchema::Unit,
+            http_endpoint: vec![],
+            read_only: None,
+        });
+        for external in [true, false] {
+            let mut generator = if external {
+                RustBridgeGenerator::new(agent_type.clone(), Utf8Path::new("."), true).unwrap()
+            } else {
+                RustBridgeGenerator::new_guest_with_extra_reserved_names(
+                    agent_type.clone(),
+                    Utf8Path::new("."),
+                    true,
+                    std::iter::empty::<String>(),
+                )
+                .unwrap()
+            };
+            let rendered = prettyplease::unparse(
+                &syn::parse2(generator.generate_lib_rs_tokens().unwrap()).unwrap(),
+            );
+            assert!(rendered.contains("pub async fn actor_id("), "{rendered}");
+            assert!(rendered.contains("pub async fn actor_id1("), "{rendered}");
+            assert!(rendered.contains("self.agent_id().await"), "{rendered}");
+            assert!(rendered.contains("pub async fn agent_id("), "{rendered}");
+        }
     }
 
     #[test]

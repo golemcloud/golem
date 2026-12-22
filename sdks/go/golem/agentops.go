@@ -20,7 +20,7 @@ import (
 	"time"
 
 	apiHost "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_api_host"
-	witTypes "go.bytecodealliance.org/pkg/wit/types"
+	witTypes "github.com/golemcloud/golem/sdks/go/golem/internal/wittypes"
 )
 
 // Agent management: reading agents' metadata, listing them, and updating,
@@ -36,19 +36,27 @@ const (
 	AgentOperationPermissionDenied AgentOperationErrorKind = iota
 	// AgentOperationBackendError means the host failed to carry it out.
 	AgentOperationBackendError
+	// AgentOperationAgentNotFound means the agent does not exist, or an oplog
+	// read found another incarnation of the agent than the one its first
+	// batch read: the agent was deleted and created again under the same ID.
+	AgentOperationAgentNotFound
 )
 
 // AgentOperationError is the failure of an operation on an agent: forking,
 // updating, reverting, reading metadata or listing agents.
 type AgentOperationError struct {
 	Kind AgentOperationErrorKind
-	// Message is the backend's message; empty for a denied permission.
+	// Message is the backend's message; empty for a denied permission and a
+	// missing agent.
 	Message string
 }
 
 func (e *AgentOperationError) Error() string {
-	if e.Kind == AgentOperationPermissionDenied {
+	switch e.Kind {
+	case AgentOperationPermissionDenied:
 		return "golem: agent operation: permission denied"
+	case AgentOperationAgentNotFound:
+		return "golem: agent operation: agent not found"
 	}
 	return "golem: agent operation: " + e.Message
 }

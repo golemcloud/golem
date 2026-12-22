@@ -16,16 +16,11 @@ use super::schema_graph::{self, SchemaGraphRegistry};
 use super::{RustBridgeGenerator, RustBridgeMode, RustRuntimeConfig, dep};
 use crate::bridge_gen::parameter_naming::ParameterNaming;
 use crate::bridge_gen::tool_bridge_client_directory_name;
-use crate::bridge_gen::tool_common::{
-    command_path, field_names, global_surfaces, idx_to_usize, synthetic_agent_type,
-};
+use crate::bridge_gen::tool_common::{ToolPlan, idx_to_usize, synthetic_agent_type};
 use crate::sdk_overrides::{RustDependency, sdk_overrides, workspace_root};
 use anyhow::{Context, anyhow};
 use camino::{Utf8Path, Utf8PathBuf};
-use golem_common::schema::graph::{SchemaGraph, reachable_defs};
-use golem_common::schema::tool::canonical::{
-    CanonicalInputField, CanonicalSurfaceRef, record_schema_from_field_graphs,
-};
+use golem_common::schema::tool::canonical::{CanonicalInputField, CanonicalSurfaceRef};
 use golem_common::schema::tool::{CommandBody, CommandNode, Tool};
 use heck::ToUpperCamelCase;
 use proc_macro2::{Ident, Span, TokenStream};
@@ -38,7 +33,6 @@ use tracing::debug;
 struct ClientNode {
     index: usize,
     struct_name: String,
-    provided: Vec<CanonicalSurfaceRef>,
 }
 
 type CollectedNames = (
@@ -49,7 +43,7 @@ type CollectedNames = (
 
 /// Generates a Rust guest TOOL client crate.
 pub struct RustToolBridgeGenerator {
-    tool: Tool,
+    plan: ToolPlan,
     tool_name: String,
     rpc_tool_name: String,
     target_path: Utf8PathBuf,
@@ -83,8 +77,9 @@ impl RustToolBridgeGenerator {
             .first()
             .map(|node| node.name.clone())
             .ok_or_else(|| anyhow!("tool command tree must contain a root command"))?;
-        let (clients, error_names, reserved) = collect_names(&tool, &tool_name)?;
-        let synthetic = synthetic_agent_type(&tool, &tool_name)?;
+        let plan = ToolPlan::new(tool, |_| anyhow!("child command index out of bounds"))?;
+        let (clients, error_names, reserved) = collect_names(&plan, &tool_name);
+        let synthetic = synthetic_agent_type(&plan, &tool_name)?;
         let inner = RustBridgeGenerator::new_guest_with_extra_reserved_names(
             synthetic,
             target_path,
@@ -92,7 +87,7 @@ impl RustToolBridgeGenerator {
             reserved,
         )?;
         Ok(Self {
-            tool,
+            plan,
             tool_name,
             rpc_tool_name,
             target_path: target_path.to_path_buf(),
@@ -229,7 +224,7 @@ impl RustToolBridgeGenerator {
                 quote! {
                     pub fn new() -> Self {
                         Self {
-                            rpc: golem_rust::golem_agentic::golem::tool::host::ToolRpc::new(#tool_name),
+                            rpc: golem_rust::agentic::ambient_tool_rpc::AmbientToolRpc::new(#tool_name),
                             inherited: Vec::new(),
                         }
                     }
@@ -250,7 +245,7 @@ impl RustToolBridgeGenerator {
             items.push(quote! {
                 #(#doc)*
                 pub struct #struct_ident {
-                    rpc: golem_rust::golem_agentic::golem::tool::host::ToolRpc,
+                    rpc: golem_rust::agentic::ambient_tool_rpc::AmbientToolRpc,
                     inherited: Vec<std::rc::Rc<dyn __WireParameter>>,
                 }
 
@@ -299,9 +294,16 @@ impl RustToolBridgeGenerator {
         let mut methods = Vec::new();
         for (index, is_accessor, ident) in planned {
             if is_accessor {
-                methods.push(self.accessor_method(index, client, ident)?);
+                methods.push(self.accessor_method(index, ident)?);
             } else {
-                methods.push(self.leaf_method(index, client, ident)?);
+                let handle_names = ["trigger", "schedule", "invocation"].map(|suffix| {
+                    self::ident(method_naming.fresh(format!(
+                        "{}_{}",
+                        ident.to_string().trim_start_matches("r#"),
+                        suffix
+                    )))
+                });
+                methods.push(self.leaf_method(index, ident, handle_names)?);
             }
         }
         Ok(methods)
@@ -334,7 +336,6 @@ impl RustToolBridgeGenerator {
     fn accessor_method(
         &mut self,
         child_index: usize,
-        parent: &ClientNode,
         method_ident: Ident,
     ) -> anyhow::Result<TokenStream> {
         let child_client = self
@@ -349,11 +350,10 @@ impl RustToolBridgeGenerator {
         naming.reserve_many(["self", "stdin"]);
         let mut param_defs = Vec::new();
         let mut encodes = Vec::new();
-        for surface in global_surfaces(&self.tool, child_index)
-            .into_iter()
-            .filter(|surface| !parent.provided.contains(surface))
+        for field in self
+            .plan
+            .accessor_fields(child_index, |s| self.field(child_index, s))?
         {
-            let field = self.field(child_index, surface)?;
             let param_name = naming.fresh(self.inner.to_rust_ident(&field.name));
             let param_ident = ident(&param_name);
             let param_type = self.inner.type_reference(&field.type_, false)?;
@@ -370,7 +370,7 @@ impl RustToolBridgeGenerator {
                 let mut inherited = self.inherited.clone();
                 #(#encodes)*
                 #child_struct {
-                    rpc: golem_rust::golem_agentic::golem::tool::host::ToolRpc::new(#tool_name),
+                    rpc: golem_rust::agentic::ambient_tool_rpc::AmbientToolRpc::new(#tool_name),
                     inherited,
                 }
             }
@@ -380,8 +380,8 @@ impl RustToolBridgeGenerator {
     fn leaf_method(
         &mut self,
         command_index: usize,
-        client: &ClientNode,
         method_ident: Ident,
+        handle_names: [Ident; 3],
     ) -> anyhow::Result<TokenStream> {
         let node = self.node(command_index)?.clone();
         let body = node
@@ -389,11 +389,11 @@ impl RustToolBridgeGenerator {
             .as_ref()
             .context("leaf method needs command body")?;
         let doc = self.doc_attrs(&node.doc.summary, &node.doc.description);
-        let (provided_fields, remaining_fields) =
-            self.leaf_fields(command_index, &client.provided)?;
-        let mut all_fields = provided_fields.clone();
-        all_fields.extend(remaining_fields.clone());
-        let schema = self.record_schema(&all_fields)?;
+        let fields = self
+            .plan
+            .leaf_fields(command_index, |surface| self.field(command_index, surface))?;
+        let schema = self.plan.record_schema(&fields)?;
+        let remaining_fields = fields.remaining;
         let schema = schema_graph::graph_clone(self.schema_graphs.intern(schema));
 
         let mut naming = ParameterNaming::new();
@@ -410,6 +410,8 @@ impl RustToolBridgeGenerator {
                 __parameters.push(#capture);
             });
         }
+        let schedule_param_defs = param_defs.clone();
+        let at = ident(naming.fresh("__golem_at"));
         let stdin_expr = match &body.stdin {
             Some(stdin) if stdin.required => {
                 param_defs.push(quote! { stdin: golem_rust::agentic::InputStream });
@@ -422,8 +424,10 @@ impl RustToolBridgeGenerator {
             None => quote! { None },
         };
 
-        let path_tokens: Vec<_> = command_path(&self.tool, command_index)?
-            .into_iter()
+        let path_tokens: Vec<_> = self
+            .plan
+            .path(command_index)
+            .iter()
             .skip(1)
             .map(|segment| quote! { #segment.to_string() })
             .collect();
@@ -455,21 +459,61 @@ impl RustToolBridgeGenerator {
                 #decode
             }
         };
+        let input = quote! {
+            let mut __parameters = self.inherited.clone();
+            #(#field_encodes)*
+            let mut __resources = golem_rust::schema::wit::direct::WirePreflight::asynchronous();
+            for parameter in &__parameters { parameter.preflight(&mut __resources).map_err(golem_rust::agentic::tool_protocol_error)?; }
+            for parameter in &__parameters { parameter.prepare().await.map_err(golem_rust::agentic::tool_protocol_error)?; }
+            let mut __writer = golem_rust::schema::wit::direct::WireWriter::default();
+            let mut __fields = Vec::with_capacity(__parameters.len());
+            for parameter in &__parameters { __fields.push(parameter.encode(&mut __writer).map_err(golem_rust::agentic::tool_protocol_error)?); }
+            let __root = __writer.push(__wire::SchemaValueNode::RecordValue(__fields));
+            let __input = __wire::TypedSchemaValue { graph: #schema, value: __writer.finish(__root) };
+        };
+        let result_type = match &body.result {
+            Some(result) => self.inner.type_reference(&result.type_, false)?,
+            None => quote! { () },
+        };
+        let handle_type = quote! {
+            golem_rust::agentic::reflection::Invocation<Result<#result_type, golem_rust::agentic::ToolError<#error_type>>>
+        };
+        let decode = self.started_result_decode(body)?;
+        let (recognizes, decode_error) = self.error_decoder(command_index, body)?;
+        let [trigger, schedule, invocation] = handle_names;
+        let schedule_method = if body.stdin.as_ref().is_some_and(|stdin| stdin.required) {
+            quote! {}
+        } else {
+            quote! {
+                pub async fn #schedule(&self, #at: golem_rust::ScheduledTime, #(#schedule_param_defs),*) -> Result<#handle_type, golem_rust::agentic::ToolError<#error_type>> {
+                    #input
+                    golem_rust::agentic::schedule_tool_invocation_direct_input(
+                        &self.rpc, #at, &[#(#path_tokens),*], __input,
+                        #decode, #recognizes, #decode_error,
+                    ).await
+                }
+            }
+        };
 
         Ok(quote! {
             #(#doc)*
             pub #asyncness fn #method_ident(&self, #(#param_defs),*) -> #return_type {
-                let mut __parameters = self.inherited.clone();
-                #(#field_encodes)*
-                let mut __resources = golem_rust::schema::wit::direct::WirePreflight::asynchronous();
-                for parameter in &__parameters { parameter.preflight(&mut __resources).map_err(golem_rust::agentic::tool_protocol_error)?; }
-                for parameter in &__parameters { parameter.prepare().await.map_err(golem_rust::agentic::tool_protocol_error)?; }
-                let mut __writer = golem_rust::schema::wit::direct::WireWriter::default();
-                let mut __fields = Vec::with_capacity(__parameters.len());
-                for parameter in &__parameters { __fields.push(parameter.encode(&mut __writer).map_err(golem_rust::agentic::tool_protocol_error)?); }
-                let __root = __writer.push(__wire::SchemaValueNode::RecordValue(__fields));
-                let __input = __wire::TypedSchemaValue { graph: #schema, value: __writer.finish(__root) };
+                #input
                 #completion
+            }
+
+            pub async fn #trigger(&self, #(#param_defs),*) -> Result<#handle_type, golem_rust::agentic::ToolError<#error_type>> {
+                #input
+                golem_rust::agentic::trigger_tool_invocation_direct_input(
+                    &self.rpc, &[#(#path_tokens),*], __input, #stdin_expr,
+                    #decode, #recognizes, #decode_error,
+                ).await
+            }
+
+            #schedule_method
+
+            pub fn #invocation(&self, id: &golem_rust::agentic::reflection::OwnedInvocationId) -> #handle_type {
+                golem_rust::agentic::tool_invocation(id, #decode, #recognizes, #decode_error)
             }
         })
     }
@@ -652,49 +696,6 @@ impl RustToolBridgeGenerator {
         }
     }
 
-    fn leaf_fields(
-        &self,
-        command_index: usize,
-        provided: &[CanonicalSurfaceRef],
-    ) -> anyhow::Result<(Vec<CanonicalInputField>, Vec<CanonicalInputField>)> {
-        let provided_fields = provided
-            .iter()
-            .map(|surface| self.field(command_index, *surface))
-            .collect::<anyhow::Result<Vec<_>>>()?;
-        let provided_names = provided_fields
-            .iter()
-            .flat_map(field_names)
-            .collect::<BTreeSet<_>>();
-        let mut remaining = Vec::new();
-        for surface in self.tool.canonical_input_surfaces(command_index) {
-            let field = self.field(command_index, surface)?;
-            if provided.contains(&surface)
-                || field_names(&field)
-                    .into_iter()
-                    .any(|name| provided_names.contains(&name))
-            {
-                continue;
-            }
-            remaining.push(field);
-        }
-        Ok((provided_fields, remaining))
-    }
-
-    fn record_schema(&self, fields: &[CanonicalInputField]) -> anyhow::Result<SchemaGraph> {
-        let field_graphs = fields
-            .iter()
-            .map(|field| FieldGraph {
-                name: field.name.clone(),
-                graph: SchemaGraph {
-                    defs: reachable_defs(&self.tool.schema, &field.type_),
-                    root: field.type_.clone(),
-                },
-            })
-            .collect::<Vec<_>>();
-        record_schema_from_field_graphs(field_graphs.iter().map(|f| (f.name.as_str(), &f.graph)))
-            .map_err(|e| anyhow!("failed to build tool input record schema: {e}"))
-    }
-
     fn error_items(&mut self) -> anyhow::Result<Vec<TokenStream>> {
         let mut items = Vec::new();
         for (command_index, enum_name) in self.error_names.clone() {
@@ -750,7 +751,8 @@ impl RustToolBridgeGenerator {
     }
 
     fn node(&self, index: usize) -> anyhow::Result<&CommandNode> {
-        self.tool
+        self.plan
+            .tool
             .commands
             .nodes
             .get(index)
@@ -770,7 +772,8 @@ impl RustToolBridgeGenerator {
         command_index: usize,
         surface: CanonicalSurfaceRef,
     ) -> anyhow::Result<CanonicalInputField> {
-        self.tool
+        self.plan
+            .tool
             .canonical_field_for_surface(command_index, surface)
             .ok_or_else(|| {
                 anyhow!("canonical surface {surface:?} did not resolve for command {command_index}")
@@ -778,96 +781,28 @@ impl RustToolBridgeGenerator {
     }
 }
 
-struct FieldGraph {
-    name: String,
-    graph: SchemaGraph,
-}
-
-fn collect_names(tool: &Tool, tool_name: &str) -> anyhow::Result<CollectedNames> {
+fn collect_names(plan: &ToolPlan, tool_name: &str) -> CollectedNames {
     let mut clients = BTreeMap::new();
     let mut error_names = BTreeMap::new();
     let mut reserved = BTreeSet::new();
     let mut used = BTreeSet::new();
-    collect_node_names(
-        tool,
-        tool_name,
-        0,
-        Vec::new(),
-        Vec::new(),
-        &mut clients,
-        &mut error_names,
-        &mut used,
-        &mut reserved,
-    )?;
-    Ok((clients, error_names, reserved.into_iter().collect()))
-}
-
-#[allow(clippy::too_many_arguments)]
-fn collect_node_names(
-    tool: &Tool,
-    tool_name: &str,
-    index: usize,
-    path: Vec<String>,
-    provided: Vec<CanonicalSurfaceRef>,
-    clients: &mut BTreeMap<usize, ClientNode>,
-    error_names: &mut BTreeMap<usize, String>,
-    used: &mut BTreeSet<String>,
-    reserved: &mut BTreeSet<String>,
-) -> anyhow::Result<()> {
-    let node = tool
-        .commands
-        .nodes
-        .get(index)
-        .context("command index out of bounds")?;
-    if !node.subcommands.is_empty() || index == 0 {
-        let struct_name = unique_name(client_struct_name(tool_name, &path), used);
-        reserved.insert(struct_name.clone());
-        clients.insert(
-            index,
-            ClientNode {
-                index,
-                struct_name,
-                provided: provided.clone(),
-            },
-        );
+    for (index, node, path) in plan.preorder() {
+        if !node.subcommands.is_empty() || index == 0 {
+            let struct_name = unique_name(client_struct_name(tool_name, path), &mut used);
+            reserved.insert(struct_name.clone());
+            clients.insert(index, ClientNode { index, struct_name });
+        }
+        if node
+            .body
+            .as_ref()
+            .is_some_and(|body| !body.errors.is_empty())
+        {
+            let error_name = unique_name(error_enum_name(tool_name, path), &mut used);
+            reserved.insert(error_name.clone());
+            error_names.insert(index, error_name);
+        }
     }
-    if node
-        .body
-        .as_ref()
-        .is_some_and(|body| !body.errors.is_empty())
-    {
-        let error_name = unique_name(error_enum_name(tool_name, &path), used);
-        reserved.insert(error_name.clone());
-        error_names.insert(index, error_name);
-    }
-    for child_index in &node.subcommands {
-        let child_index = idx_to_usize(*child_index)?;
-        let mut child_path = path.clone();
-        let child = tool
-            .commands
-            .nodes
-            .get(child_index)
-            .context("child command index out of bounds")?;
-        child_path.push(child.name.clone());
-        let mut child_provided = provided.clone();
-        child_provided.extend(
-            global_surfaces(tool, child_index)
-                .into_iter()
-                .filter(|surface| !provided.contains(surface)),
-        );
-        collect_node_names(
-            tool,
-            tool_name,
-            child_index,
-            child_path,
-            child_provided,
-            clients,
-            error_names,
-            used,
-            reserved,
-        )?;
-    }
-    Ok(())
+    (clients, error_names, reserved.into_iter().collect())
 }
 
 fn client_struct_name(tool_name: &str, path: &[String]) -> String {
@@ -922,184 +857,13 @@ fn ident(name: impl AsRef<str>) -> Ident {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use golem_common::schema::graph::SchemaTypeDef;
-    use golem_common::schema::metadata::TypeId;
+    use crate::bridge_gen::tool_test_fixture::{body, doc, grep_tool, node, positional};
     use golem_common::schema::schema_type::SchemaType;
     use golem_common::schema::tool::{
-        BoolFlagShape, CommandBody, CommandIndex, CommandTree, Doc, ErrorCase, ErrorKind,
-        FlagShape, FlagSpec, Globals, OptionShape, OptionSpec, Positional, Positionals, ResultSpec,
-        StreamSpec, TailPositional,
+        CommandBody, CommandIndex, OptionShape, OptionSpec, Positionals, StreamSpec,
     };
+    use quote::ToTokens;
     use test_r::test;
-
-    fn doc(summary: &str) -> Doc {
-        Doc {
-            summary: summary.to_string(),
-            description: String::new(),
-            examples: vec![],
-        }
-    }
-
-    fn body() -> CommandBody {
-        CommandBody {
-            positionals: Positionals::default(),
-            options: vec![],
-            flags: vec![],
-            constraints: vec![],
-            stdin: None,
-            stdout: None,
-            stderr: None,
-            result: None,
-            errors: vec![],
-            annotations: None,
-        }
-    }
-
-    fn node(name: &str) -> CommandNode {
-        CommandNode {
-            name: name.to_string(),
-            aliases: vec![],
-            doc: doc(name),
-            http: None,
-            globals: Globals::default(),
-            subcommands: vec![],
-            body: None,
-        }
-    }
-
-    fn positional(name: &str, type_: SchemaType) -> Positional {
-        Positional {
-            name: name.to_string(),
-            doc: doc(name),
-            value_name: None,
-            type_,
-            default: None,
-            required: true,
-            accepts_stdio: false,
-        }
-    }
-
-    fn option(long: &str, shape: OptionShape) -> OptionSpec {
-        OptionSpec {
-            long: long.to_string(),
-            short: None,
-            aliases: vec![],
-            doc: doc(long),
-            value_name: None,
-            shape,
-            default: None,
-            required: false,
-            env_var: None,
-        }
-    }
-
-    fn flag(long: &str, shape: FlagShape) -> FlagSpec {
-        FlagSpec {
-            long: long.to_string(),
-            short: None,
-            aliases: vec![],
-            doc: doc(long),
-            shape,
-            env_var: None,
-        }
-    }
-
-    fn grep_tool() -> Tool {
-        let color_type = TypeId::from("color-mode");
-        let color_ref = SchemaType::ref_to(color_type.clone());
-        let mut root = node("grep");
-        root.globals = Globals {
-            options: vec![option("color", OptionShape::Scalar(color_ref))],
-            flags: vec![flag(
-                "case-sensitive",
-                FlagShape::BoolFlag(BoolFlagShape {
-                    default: false,
-                    negatable: false,
-                }),
-            )],
-        };
-        root.subcommands = vec![CommandIndex(1)];
-        root.body = Some(CommandBody {
-            positionals: Positionals {
-                fixed: vec![positional("pattern", SchemaType::string())],
-                tail: Some(TailPositional {
-                    name: "files".to_string(),
-                    doc: doc("files"),
-                    value_name: None,
-                    item_type: SchemaType::string(),
-                    min: 0,
-                    max: None,
-                    separator: None,
-                    verbatim: false,
-                    accepts_stdio: false,
-                }),
-            },
-            options: vec![option(
-                "max-count",
-                OptionShape::OptionalScalar(SchemaType::u32()),
-            )],
-            flags: vec![flag("verbosity", FlagShape::CountFlag(None))],
-            result: Some(ResultSpec {
-                type_: SchemaType::list(SchemaType::string()),
-                doc: doc("matches"),
-                formatters: vec![],
-                default_formatter: String::new(),
-            }),
-            errors: vec![
-                ErrorCase {
-                    name: "bad-pattern".to_string(),
-                    doc: doc("bad pattern"),
-                    kind: ErrorKind::UsageError,
-                    exit_code: 2,
-                    payload: Some(SchemaType::string()),
-                },
-                ErrorCase {
-                    name: "io".to_string(),
-                    doc: doc("io"),
-                    kind: ErrorKind::RuntimeError,
-                    exit_code: 1,
-                    payload: None,
-                },
-            ],
-            ..body()
-        });
-        let mut replace = node("replace");
-        replace.body = Some(CommandBody {
-            positionals: Positionals {
-                fixed: vec![
-                    positional("pattern", SchemaType::string()),
-                    positional("replacement", SchemaType::string()),
-                ],
-                tail: None,
-            },
-            stdout: Some(StreamSpec {
-                doc: doc("stdout"),
-                mime: vec![],
-                required: true,
-            }),
-            ..body()
-        });
-        Tool {
-            version: "1".to_string(),
-            requires_filesystem: false,
-            http_mount: None,
-            commands: CommandTree {
-                nodes: vec![root, replace],
-            },
-            schema: SchemaGraph {
-                defs: vec![SchemaTypeDef {
-                    id: color_type,
-                    name: None,
-                    body: SchemaType::r#enum(vec![
-                        "never".to_string(),
-                        "always".to_string(),
-                        "auto".to_string(),
-                    ]),
-                }],
-                root: SchemaType::record(vec![]),
-            },
-        }
-    }
 
     fn generate(tool: Tool, dir_name: &str) -> (tempfile::TempDir, Utf8PathBuf) {
         let dir = tempfile::TempDir::new().unwrap();
@@ -1116,7 +880,13 @@ mod tests {
         for shape in [
             "pub struct GrepClient",
             "pub async fn grep(",
+            "pub async fn grep_trigger(",
+            "pub async fn grep_schedule(",
+            "pub fn grep_invocation(",
             "pub async fn replace(",
+            "pub async fn replace_trigger(",
+            "pub async fn replace_schedule(",
+            "pub fn replace_invocation(",
             "pub enum GrepError",
             "fn new()",
         ] {
@@ -1144,9 +914,194 @@ mod tests {
         assert!(lib_rs.contains("pub struct GrepClient"), "{lib_rs}");
         let compact = lib_rs.split_whitespace().collect::<String>();
         assert!(
-            compact.contains("ToolRpc::new(\"lookup-tool\",)"),
+            compact.contains("AmbientToolRpc::new(\"lookup-tool\",)"),
             "{lib_rs}"
         );
-        assert!(!compact.contains("ToolRpc::new(\"grep\",)"), "{lib_rs}");
+        assert!(
+            !compact.contains("AmbientToolRpc::new(\"grep\",)"),
+            "{lib_rs}"
+        );
+    }
+
+    fn generated_methods(tool: Tool) -> Vec<syn::ImplItemFn> {
+        let mut generator = RustToolBridgeGenerator::new(tool, Utf8Path::new("."), true).unwrap();
+        let file: syn::File = syn::parse2(generator.generate_lib_rs_tokens().unwrap()).unwrap();
+        file.items
+            .into_iter()
+            .filter_map(|item| match item {
+                syn::Item::Impl(item) => Some(item.items),
+                _ => None,
+            })
+            .flatten()
+            .filter_map(|item| match item {
+                syn::ImplItem::Fn(method) => Some(method),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn method<'a>(methods: &'a [syn::ImplItemFn], name: &str) -> &'a syn::ImplItemFn {
+        methods
+            .iter()
+            .find(|method| method.sig.ident == name)
+            .unwrap()
+    }
+
+    fn compact(tokens: impl ToTokens) -> String {
+        tokens
+            .to_token_stream()
+            .to_string()
+            .split_whitespace()
+            .collect()
+    }
+
+    fn input_names(method: &syn::ImplItemFn) -> Vec<String> {
+        method
+            .sig
+            .inputs
+            .iter()
+            .filter_map(|arg| match arg {
+                syn::FnArg::Typed(arg) => Some(compact(&arg.pat)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn tool_handles_preserve_typed_results_and_errors_without_output_readers() {
+        let mut tool = grep_tool();
+        let stream = StreamSpec {
+            doc: doc("stream"),
+            mime: vec![],
+            required: true,
+        };
+        tool.commands.nodes[0].body.as_mut().unwrap().stdin = Some(StreamSpec {
+            required: false,
+            ..stream.clone()
+        });
+        let replace = tool.commands.nodes[1].body.as_mut().unwrap();
+        replace.stdin = Some(StreamSpec {
+            required: false,
+            ..stream.clone()
+        });
+        replace.stderr = Some(stream);
+        let methods = generated_methods(tool);
+        for (name, result, error) in [
+            ("grep", "Vec<String>", "GrepError"),
+            ("replace", "()", "std::convert::Infallible"),
+        ] {
+            let trigger = method(&methods, &format!("{name}_trigger"));
+            let schedule = method(&methods, &format!("{name}_schedule"));
+            let invocation = method(&methods, &format!("{name}_invocation"));
+            assert!(input_names(trigger).contains(&"stdin".to_string()));
+            assert!(!input_names(schedule).contains(&"stdin".to_string()));
+            assert_eq!(input_names(invocation), ["id"]);
+            let handle = format!(
+                "golem_rust::agentic::reflection::Invocation<Result<{result},golem_rust::agentic::ToolError<{error}>>>"
+            );
+            assert_eq!(compact(&invocation.sig.output), format!("->{handle}"));
+            for starter in [trigger, schedule] {
+                assert_eq!(
+                    compact(&starter.sig.output),
+                    format!("->Result<{handle},golem_rust::agentic::ToolError<{error}>>")
+                );
+                let body = compact(&starter.block);
+                assert!(body.contains("self.inherited.clone()"));
+                assert!(!body.contains("start_tool_invocation_direct_input"));
+                assert!(!body.contains("create_output"));
+            }
+            assert!(invocation.sig.asyncness.is_none());
+            assert!(compact(&invocation.block).contains("tool_invocation(id,"));
+        }
+        assert!(compact(&method(&methods, "grep_trigger").block).contains("__input,stdin,"));
+        assert!(compact(&method(&methods, "grep_trigger").block).contains("\"bad-pattern\""));
+        assert!(
+            compact(&method(&methods, "replace_trigger").block)
+                .contains("decode_direct_result_empty")
+        );
+        assert!(
+            compact(&method(&methods, "replace").sig.output)
+                .contains("ToolInvocation<(),std::convert::Infallible>")
+        );
+        assert!(
+            compact(&method(&methods, "grep").block)
+                .contains("invoke_and_await_direct_with_error_decoder")
+        );
+    }
+
+    #[test]
+    fn nested_tool_handles_keep_captured_globals_and_authored_method_names() {
+        let mut tool = grep_tool();
+        let mut group = node("group");
+        group.globals.options.push(OptionSpec {
+            long: "region".to_string(),
+            short: None,
+            aliases: vec![],
+            doc: doc("region"),
+            value_name: None,
+            shape: OptionShape::Scalar(SchemaType::string()),
+            default: None,
+            required: false,
+            env_var: None,
+        });
+        group.subcommands = vec![CommandIndex(2), CommandIndex(3)];
+        group.body = Some(body());
+        let mut run = node("run");
+        run.body = Some(CommandBody {
+            positionals: Positionals {
+                fixed: vec![positional("local", SchemaType::u32())],
+                tail: None,
+            },
+            ..body()
+        });
+        let mut collision = node("run-trigger");
+        collision.body = Some(body());
+        tool.commands.nodes[1] = group;
+        tool.commands.nodes.extend([run, collision]);
+        let methods = generated_methods(tool);
+        assert_eq!(input_names(method(&methods, "run")), ["local"]);
+        assert_eq!(
+            input_names(method(&methods, "run_trigger")),
+            Vec::<String>::new()
+        );
+        assert_eq!(input_names(method(&methods, "run_trigger1")), ["local"]);
+        assert_eq!(
+            input_names(method(&methods, "run_schedule")),
+            ["__golem_at", "local"]
+        );
+        for name in ["run", "run_trigger1", "run_schedule"] {
+            let body = compact(&method(&methods, name).block);
+            assert!(body.contains("self.inherited.clone()"));
+            assert_eq!(body.matches("__parameters.push(").count(), 1);
+            assert!(body.contains("&[\"group\".to_string(),\"run\".to_string()]"));
+        }
+        method(&methods, "group_trigger");
+        method(&methods, "group_schedule");
+        method(&methods, "group_invocation");
+    }
+
+    #[test]
+    fn required_stdin_tool_commands_do_not_expose_schedule() {
+        let mut tool = grep_tool();
+        for node in &mut tool.commands.nodes {
+            node.body.as_mut().unwrap().stdin = Some(StreamSpec {
+                doc: doc("stdin"),
+                mime: vec![],
+                required: true,
+            });
+        }
+        let methods = generated_methods(tool);
+        for name in ["grep", "replace"] {
+            assert!(
+                !methods
+                    .iter()
+                    .any(|method| method.sig.ident == format!("{name}_schedule"))
+            );
+            assert!(
+                compact(&method(&methods, &format!("{name}_trigger")).block)
+                    .contains("Some(stdin)")
+            );
+            method(&methods, &format!("{name}_invocation"));
+        }
     }
 }

@@ -41,13 +41,14 @@ use syn::{
     TraitItem, Type,
 };
 
-const HELPER_ATTRS: [&str; 6] = [
+const HELPER_ATTRS: [&str; 7] = [
     "arg",
     "command",
     "constraint",
     "result",
     "example",
     "endpoint",
+    "prompt",
 ];
 
 pub fn tool_definition_impl(
@@ -883,8 +884,11 @@ fn is_injected_context_type(ty: &Type) -> bool {
     let segments = segments.iter().map(String::as_str).collect::<Vec<_>>();
     matches!(
         segments.as_slice(),
-        ["golem_rust", "agentic" | "tool", "InvocationContext"]
-            | ["golem_native_tool" | "crate", "Caller"]
+        [
+            "golem_rust",
+            "agentic" | "tool" | "actor" | "function",
+            "InvocationContext"
+        ] | ["golem_native_tool" | "crate", "Caller"]
     )
 }
 
@@ -953,11 +957,20 @@ fn build_command_ir(method: &syn::TraitItemFn) -> Result<CommandIr, Error> {
     let mut constraints = Vec::new();
     let mut result = None;
     let mut http = None;
+    let mut prompt_hint = None;
 
     for attr in &method.attrs {
         let path = attr.path();
         if path.is_ident("command") {
             parse_command_into(attr, &mut command_attr, &mut command_seen)?;
+        } else if path.is_ident("prompt") {
+            if prompt_hint.is_some() {
+                return Err(Error::new_spanned(
+                    attr,
+                    "duplicate #[prompt(...)] attribute",
+                ));
+            }
+            prompt_hint = Some(attr.parse_args::<syn::LitStr>()?.value());
         } else if path.is_ident("endpoint") {
             if http.replace(attr.clone()).is_some() {
                 return Err(Error::new_spanned(
@@ -983,10 +996,17 @@ fn build_command_ir(method: &syn::TraitItemFn) -> Result<CommandIr, Error> {
 
     let params = collect_params(&method.sig)?;
     validate_arg_bindings(&args, &params)?;
+    if command_attr.subtree.is_some() && prompt_hint.is_some() {
+        return Err(Error::new_spanned(
+            method,
+            "#[prompt(...)] is not valid on a subtree group method",
+        ));
+    }
 
     Ok(CommandIr {
         method_ident: method.sig.ident.clone(),
         doc: parse_doc_full(&method.attrs)?,
+        prompt_hint,
         aliases: command_attr.aliases,
         name_override: command_attr.name_override,
         annotations: command_attr.annotations,
@@ -1063,6 +1083,12 @@ fn reject_misplaced_method_helper_attrs(item_trait: &ItemTrait) -> Result<(), Er
     fn reject_method_only(attrs: &[Attribute]) -> Result<(), Error> {
         const METHOD_ONLY: [&str; 4] = ["arg", "command", "constraint", "result"];
         for attr in attrs {
+            if attr.path().is_ident("prompt") {
+                return Err(Error::new_spanned(
+                    attr,
+                    "#[prompt] may only be used on tool methods",
+                ));
+            }
             if METHOD_ONLY.iter().any(|name| attr.path().is_ident(name)) {
                 return Err(Error::new(
                     attr.span(),
@@ -1567,5 +1593,73 @@ mod tests {
         "#)
         .unwrap_err();
         assert!(err.to_string().contains("example"));
+    }
+
+    #[test]
+    fn prompt_preserves_empty_and_absent_and_is_stripped() {
+        let mut item: ItemTrait = syn::parse_quote! {
+            trait T {
+                #[prompt("hint")]
+                fn hinted(&self);
+                #[prompt("")]
+                fn empty(&self);
+                fn absent(&self);
+            }
+        };
+        let def = build_tool_definition_ir(&item, None).unwrap();
+        assert_eq!(def.commands[0].prompt_hint.as_deref(), Some("hint"));
+        assert_eq!(def.commands[1].prompt_hint.as_deref(), Some(""));
+        assert_eq!(def.commands[2].prompt_hint, None);
+        strip_helper_attrs(&mut item);
+        assert!(!item.to_token_stream().to_string().contains("prompt"));
+    }
+
+    #[test]
+    fn malformed_or_duplicate_prompt_is_error() {
+        for attrs in [
+            "#[prompt]",
+            "#[prompt()]",
+            "#[prompt = \"text\"]",
+            "#[prompt(42)]",
+            "#[prompt(\"one\", \"two\")]",
+            "#[prompt(\"one\",)]",
+            "#[prompt(\"\")] #[prompt(\"two\")]",
+        ] {
+            assert!(
+                ir(&format!("trait T {{ {attrs} fn run(&self); }}")).is_err(),
+                "{attrs}"
+            );
+        }
+    }
+
+    #[test]
+    fn misplaced_prompt_is_error() {
+        for src in [
+            r#"#[prompt("hint")] trait T { fn run(&self); }"#,
+            r#"trait T { #[prompt("hint")] type State; }"#,
+            r#"trait T { #[prompt("hint")] const VALUE: u32; }"#,
+            r#"trait T { #[prompt("hint")] items!(); }"#,
+            r#"trait T { fn run(#[prompt("hint")] &self); }"#,
+            r#"trait T { fn run(&self, #[prompt("hint")] value: String); }"#,
+        ] {
+            assert!(
+                ir(src)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("may only be used on tool methods"),
+                "{src}"
+            );
+        }
+    }
+
+    #[test]
+    fn subtree_group_prompt_is_error() {
+        let error = ir(r#"trait T {
+            #[command(subtree = Child)]
+            #[prompt("")]
+            fn child(&self) -> ChildHandle;
+        }"#)
+        .unwrap_err();
+        assert!(error.to_string().contains("subtree group method"));
     }
 }

@@ -16,12 +16,14 @@ use super::{PreparedRpcInvocation, RpcCallKind, WasmRpcEntry};
 use crate::durable_host::DurableWorkerCtx;
 use crate::durable_host::concurrent::{CompletionDelivery, finish_span_in_memory};
 use crate::durable_host::durable_session::strip_streams;
+use crate::durable_host::schema_value_stream::StoreValueResolver;
 use crate::durable_host::with_import_access;
 use crate::preview2::golem::agent::host::RpcError;
 use crate::services::rpc::RpcError as InternalRpcError;
 use crate::workerctx::WorkerCtx;
 use golem_common::model::IdempotencyKey;
 use golem_common::model::InvocationRequestKey;
+use golem_common::model::OplogIndex;
 use golem_common::model::OwnedAgentId;
 use golem_common::model::card::ScopeCard;
 use golem_common::model::durable_stream::StreamInvocationId;
@@ -53,7 +55,7 @@ where
 }
 
 pub fn discard_owned_rpc_config<D>(
-    config: Vec<golem_common::schema::agent::bindings::golem::agent::common::TypedAgentConfigValue>,
+    config: Vec<golem_component_host::bindings::golem::agent::common::TypedAgentConfigValue>,
     dropper: &mut D,
 ) where
     D: QuotaTokenHandleDropper + SecretHandleDropper + PermissionCardHandleDropper,
@@ -70,6 +72,7 @@ impl PreparedRpcInvocation {
         idempotency_key: &IdempotencyKey,
         scope_card: Option<&ScopeCard>,
         logical_streaming_origin: Option<StreamInvocationId>,
+        ancestors: golem_common::base_model::InvocationAncestors,
     ) -> HostRequestGolemRpcInvoke {
         HostRequestGolemRpcInvoke {
             remote_agent_id: remote_agent_id.agent_id(),
@@ -80,6 +83,7 @@ impl PreparedRpcInvocation {
             remote_agent_type: None,
             remote_agent_parameters: None,
             scope_card: scope_card.cloned(),
+            ancestors,
         }
     }
 
@@ -179,7 +183,7 @@ pub fn prepare_rpc_invocation<Ctx: WorkerCtx>(
     let input_value =
         match resolve_method_and_lift_input(&remote_agent_type, &method_name, input, ctx) {
             Ok(input_value) => input_value,
-            Err(err) => return Ok(Err(err.into())),
+            Err(err) => return Ok(Err(err.into_wit(ctx))),
         };
     let method = remote_agent_type
         .methods
@@ -194,27 +198,21 @@ pub fn prepare_rpc_invocation<Ctx: WorkerCtx>(
         )));
     }
 
-    if kind != RpcCallKind::Scheduled
+    // A call back to the agent itself reaches the target's admission checks like any call; an
+    // entity body's awaited call into its blocked owner would deadlock the owner's call graph.
+    if kind == RpcCallKind::Awaited
         && ephemeral.is_none()
         && logical_remote_agent_id == own_agent_id
-    {
-        match ctx.runtime() {
-            golem_common::model::entity::OwnerRuntime::Agent => {
-                return Err(anyhow::anyhow!(
-                    "RPC calls to the same agent are not supported"
-                ));
-            }
+        && matches!(
+            ctx.runtime(),
             golem_common::model::entity::OwnerRuntime::Entity(_)
-                if kind == RpcCallKind::Awaited =>
-            {
-                let caller = ctx.owner_invocation_id()?;
-                ctx.owner_execution
-                    .lane()
-                    .ensure_synchronous_owner_call(&caller)
-                    .map_err(|error| anyhow::anyhow!(error.to_string()))?;
-            }
-            golem_common::model::entity::OwnerRuntime::Entity(_) => {}
-        }
+        )
+    {
+        let caller = ctx.owner_invocation_id()?;
+        ctx.owner_execution
+            .lane()
+            .ensure_synchronous_owner_call(&caller)
+            .map_err(|error| anyhow::anyhow!(error.to_string()))?;
     }
 
     Ok(Ok(PreparedRpcInvocation {
@@ -310,7 +308,7 @@ fn resolve_method_and_lift_input<Ctx: WorkerCtx>(
 /// caller's guest as an opaque, unforgeable resource handle.
 pub fn schema_value_to_wire_output<Ctx: WorkerCtx>(
     value: &SchemaValue,
-    resolver: &mut DurableWorkerCtx<Ctx>,
+    resolver: &mut StoreValueResolver<'_, Ctx>,
 ) -> Result<Option<core_wire::SchemaValueTree>, EncodeError> {
     match value {
         SchemaValue::Tuple { elements } if elements.is_empty() => Ok(None),
@@ -321,12 +319,16 @@ pub fn schema_value_to_wire_output<Ctx: WorkerCtx>(
 pub fn invoke_and_await_response_to_wire<Ctx: WorkerCtx>(
     result: Result<SchemaValue, SerializableRpcError>,
     ctx: &mut DurableWorkerCtx<Ctx>,
+    call_start: Option<OplogIndex>,
 ) -> anyhow::Result<Result<Option<core_wire::SchemaValueTree>, RpcError>> {
     match result {
-        Ok(value) => Ok(Ok(schema_value_to_wire_output(&value, ctx)?)),
+        Ok(value) => Ok(Ok(schema_value_to_wire_output(
+            &value,
+            &mut StoreValueResolver::for_rpc_reply(ctx, call_start),
+        )?)),
         Err(error) => {
             let rpc_error: InternalRpcError = error.into();
-            Ok(Err(rpc_error.into()))
+            Ok(Err(rpc_error.into_wit_for_reply(ctx, call_start)))
         }
     }
 }

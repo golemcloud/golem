@@ -19,7 +19,7 @@ use crate::durable_host::revision_update::{
 use crate::durable_host::{
     add_wallet_card, adopt_recorded_wallet_generation, agent_initial_card_from_component_metadata,
     apply_invocation_wallet_pin, card_holder_is_agent, remove_wallet_card, remove_wallet_cards,
-    replace_wallet_cards, transfer_started_removes_source_membership,
+    replace_wallet_cards, standalone_initial_card, transfer_started_removes_source_membership,
 };
 use crate::services::card::CardState;
 use crate::services::card_interest::{
@@ -152,7 +152,7 @@ pub(crate) struct WalletSnapshot {
     pub(crate) cards: WalletCards,
     pub(crate) generation: u64,
     pub(crate) wallet_id_hash: [u8; 32],
-    pub(crate) metadata: Arc<Component>,
+    pub(crate) metadata: Option<Arc<Component>>,
 }
 
 pub(crate) struct WalletReplayProjection {
@@ -367,16 +367,34 @@ impl WalletSnapshot {
         Ok(())
     }
 
-    pub(crate) fn initial(
+    pub(crate) fn initial<'a>(
         owner_id: &OwnedAgentId,
         owner_context: &ResolvedOwnerContext,
-        metadata: &Component,
+        metadata: impl Into<Option<&'a Component>>,
     ) -> Result<Self, WorkerExecutorError> {
-        let card = initial_card(owner_context, metadata)?;
+        let metadata = metadata.into();
+        let card = if let ResolvedOwnerContext::StandaloneTool(invocation) = owner_context {
+            standalone_initial_card(invocation)?
+        } else {
+            Some(initial_card(
+                owner_context,
+                metadata.ok_or_else(|| {
+                    WorkerExecutorError::invalid_request("component owner wallet has no metadata")
+                })?,
+            )?)
+        };
         Ok(Self {
-            cards: WalletCards::from(vec![(card.card_id(), Arc::new(card))]),
+            cards: WalletCards::from(
+                card.into_iter()
+                    .map(|card| (card.card_id(), Arc::new(card)))
+                    .collect::<Vec<_>>(),
+            ),
             generation: 0,
-            metadata: Arc::new(metadata.clone()),
+            metadata: if matches!(owner_context, ResolvedOwnerContext::StandaloneTool(_)) {
+                None
+            } else {
+                metadata.cloned().map(Arc::new)
+            },
             wallet_id_hash: CardHolder::Agent(AgentCardHolder {
                 environment_id: owner_id.environment_id,
                 agent_id: owner_id.agent_id,
@@ -489,7 +507,17 @@ impl WalletSnapshot {
                 target_revision, ..
             } if !skipped => {
                 let metadata = component_service
-                    .get_metadata(self.metadata.id, Some(*target_revision))
+                    .get_metadata(
+                        self.metadata
+                            .as_ref()
+                            .ok_or_else(|| {
+                                WorkerExecutorError::invalid_request(
+                                    "componentless owner cannot update a component",
+                                )
+                            })?
+                            .id,
+                        Some(*target_revision),
+                    )
                     .await?;
                 if owner_context.agent().is_some() {
                     let card = initial_card(owner_context, &metadata)?;
@@ -499,7 +527,7 @@ impl WalletSnapshot {
                         WalletCards::from(vec![(card.card_id(), Arc::new(card))]),
                     )?;
                 }
-                self.metadata = Arc::new(metadata);
+                self.metadata = Some(Arc::new(metadata));
             }
             _ => {}
         }
@@ -529,18 +557,19 @@ fn initial_card(
     metadata: &Component,
 ) -> Result<StoredCard, WorkerExecutorError> {
     match owner_context {
+        ResolvedOwnerContext::StandaloneTool(_) => Err(WorkerExecutorError::invalid_request(
+            "standalone owners have no component wallet card",
+        )),
         ResolvedOwnerContext::Agent(agent_id) => {
             agent_initial_card_from_component_metadata(metadata, agent_id)
         }
-        ResolvedOwnerContext::ComponentBaseline | ResolvedOwnerContext::OplogProcessor => {
-            Ok(StoredCard::Polymorphic(
-                metadata
-                    .metadata
-                    .component_provision_config()
-                    .initial_permissions
-                    .clone(),
-            ))
-        }
+        ResolvedOwnerContext::OplogProcessor => Ok(StoredCard::Polymorphic(
+            metadata
+                .metadata
+                .component_provision_config()
+                .initial_permissions
+                .clone(),
+        )),
     }
 }
 
@@ -550,7 +579,7 @@ pub(crate) struct WalletBaseline {
     owner_id: OwnedAgentId,
     owner_context: ResolvedOwnerContext,
     component_service: Arc<dyn ComponentService>,
-    metadata: Arc<Component>,
+    metadata: Option<Arc<Component>>,
     snapshot: WalletSnapshot,
     through: OplogIndex,
     initial_agent_config: Vec<TypedAgentConfigEntry>,
@@ -561,15 +590,20 @@ impl WalletBaseline {
         &self.owner_context
     }
 
-    pub(crate) async fn new(
+    pub(crate) async fn new<'a>(
         owner_id: OwnedAgentId,
         owner_context: ResolvedOwnerContext,
         component_service: Arc<dyn ComponentService>,
-        metadata: &Component,
+        metadata: impl Into<Option<&'a Component>>,
         oplog: &dyn Oplog,
         snapshot_index: Option<OplogIndex>,
         initial_agent_config: Vec<TypedAgentConfigEntry>,
     ) -> Result<Self, WorkerExecutorError> {
+        let metadata = if matches!(owner_context, ResolvedOwnerContext::StandaloneTool(_)) {
+            None
+        } else {
+            metadata.into()
+        };
         let (snapshot, through) = match snapshot_index {
             Some(index) => match oplog.read(index).await? {
                 OplogEntry::Snapshot {
@@ -583,7 +617,7 @@ impl WalletBaseline {
                             .map(|card| (card.card_id(), Arc::new(card)))
                             .collect(),
                         generation: wallet_generation,
-                        metadata: Arc::new(metadata.clone()),
+                        metadata: metadata.cloned().map(Arc::new),
                         wallet_id_hash: CardHolder::Agent(AgentCardHolder {
                             environment_id: owner_id.environment_id,
                             agent_id: owner_id.agent_id,
@@ -606,7 +640,7 @@ impl WalletBaseline {
             owner_id,
             owner_context,
             component_service,
-            metadata: Arc::new(metadata.clone()),
+            metadata: metadata.cloned().map(Arc::new),
             snapshot,
             through,
             initial_agent_config,
@@ -622,7 +656,7 @@ impl WalletBaseline {
             self.owner_id.clone(),
             self.owner_context.clone(),
             self.component_service.clone(),
-            &self.metadata,
+            self.metadata.as_deref(),
             oplog,
             snapshot_index,
             self.initial_agent_config.clone(),
@@ -631,11 +665,75 @@ impl WalletBaseline {
     }
 }
 
+/// The wallet cards that authorize revokes in flight. A revoke pins its authorizing cards under
+/// the card-event boundary and then releases the boundary, so card events do not wait for the
+/// card service. A transfer of a pinned card out of the wallet waits outside the boundary until
+/// the revoke that the card authorizes has ended.
+#[derive(Default)]
+pub(crate) struct RevokePins {
+    pinned: std::sync::Mutex<HashMap<CardId, usize>>,
+    released: tokio::sync::Notify,
+}
+
+impl RevokePins {
+    pub(crate) fn pin(self: &Arc<Self>, card_ids: Vec<CardId>) -> RevokePin {
+        let mut pinned = self.pinned.lock().unwrap();
+        for card_id in &card_ids {
+            *pinned.entry(*card_id).or_default() += 1;
+        }
+        RevokePin {
+            pins: self.clone(),
+            card_ids,
+        }
+    }
+
+    pub(crate) fn is_pinned(&self, card_id: CardId) -> bool {
+        self.pinned.lock().unwrap().contains_key(&card_id)
+    }
+
+    /// Completes once no revoke in flight pins `card_id`.
+    pub(crate) async fn until_unpinned(&self, card_id: CardId) {
+        loop {
+            let released = self.released.notified();
+            tokio::pin!(released);
+            released.as_mut().enable();
+            if !self.is_pinned(card_id) {
+                return;
+            }
+            released.await;
+        }
+    }
+}
+
+/// The pin of one revoke in flight; dropping it releases the cards.
+pub(crate) struct RevokePin {
+    pins: Arc<RevokePins>,
+    card_ids: Vec<CardId>,
+}
+
+impl Drop for RevokePin {
+    fn drop(&mut self) {
+        let mut pinned = self.pins.pinned.lock().unwrap();
+        for card_id in &self.card_ids {
+            if let Some(count) = pinned.get_mut(card_id) {
+                *count -= 1;
+                if *count == 0 {
+                    pinned.remove(card_id);
+                }
+            }
+        }
+        drop(pinned);
+        self.pins.released.notify_waiters();
+    }
+}
+
 /// The only live wallet writer for one resident replay generation.
 pub(crate) struct OwnerWallet {
     snapshot: ArcSwap<WalletSnapshot>,
+    local_initial_card: Option<StoredCard>,
     latest_replay: std::sync::Mutex<WalletReplayReceipt>,
-    /// Receipts and consumed IDs live until their primary invocation or entity body ends.
+    /// The audits of runtime-card creations. An entity body's audits live until the body ends; a
+    /// parent-less audit lives until an invocation close after its consumption.
     derivations: std::sync::Mutex<HashMap<CardId, ReplayDerivationEntry>>,
     entity_prefixes: std::sync::Mutex<HashMap<OplogIndex, Arc<EntityReplayWallet>>>,
     replay_published: AtomicBool,
@@ -646,6 +744,7 @@ pub(crate) struct OwnerWallet {
     pub(crate) replay_preparations:
         std::sync::Mutex<crate::durable_host::replay_application::ReplayPreparationOrder>,
     card_boundary: Arc<tokio::sync::Mutex<()>>,
+    pub(crate) revoke_pins: Arc<RevokePins>,
     pub(crate) baseline: WalletBaseline,
     pub(crate) append_tasks: Arc<RuntimeAppendTasks>,
     pub(crate) interest: Arc<CardInterestGeneration>,
@@ -668,6 +767,20 @@ impl OwnerWallet {
         card_interest_index: Arc<CardInterestIndex>,
     ) -> Result<Arc<Self>, WorkerExecutorError> {
         let snapshot = baseline.snapshot.clone();
+        // Only an MCP import's transport card exists outside the registry; every issued card
+        // takes part in revocation.
+        let local_initial_card = match &baseline.owner_context {
+            ResolvedOwnerContext::StandaloneTool(invocation)
+                if invocation
+                    .activation
+                    .mcp_import
+                    .as_ref()
+                    .is_some_and(|import| import.issued_initial_card.is_none()) =>
+            {
+                standalone_initial_card(invocation)?
+            }
+            _ => None,
+        };
         let projection = Arc::new(WalletReplayProjection {
             wallet: snapshot.clone(),
             update: None,
@@ -680,6 +793,7 @@ impl OwnerWallet {
         let interest = card_interest_index.generation(baseline.owner_id.clone());
         Ok(Arc::new(Self {
             snapshot: ArcSwap::from_pointee(snapshot),
+            local_initial_card,
             latest_replay: std::sync::Mutex::new(latest_replay),
             derivations: Default::default(),
             entity_prefixes: Default::default(),
@@ -690,6 +804,7 @@ impl OwnerWallet {
             active: AtomicBool::new(true),
             replay_preparations: Default::default(),
             card_boundary,
+            revoke_pins: Default::default(),
             baseline,
             append_tasks,
             interest,
@@ -698,8 +813,27 @@ impl OwnerWallet {
 
     pub(crate) async fn activate_interest(&self) {
         self.interest
-            .activate(&self.snapshot().cards.keys().copied().collect::<Vec<_>>())
+            .activate(
+                &self
+                    .registry_card_ids(&self.snapshot().cards)
+                    .collect::<Vec<_>>(),
+            )
             .await;
+    }
+
+    /// The accepted standalone activation supplies this card without registry issuance.
+    pub(crate) fn is_local_initial_card(&self, card: &StoredCard) -> bool {
+        self.local_initial_card.as_ref() == Some(card)
+    }
+
+    pub(crate) fn registry_card_ids<'a>(
+        &'a self,
+        cards: &'a WalletCards,
+    ) -> impl Iterator<Item = CardId> + 'a {
+        cards
+            .values()
+            .filter(|card| !self.is_local_initial_card(card))
+            .map(|card| card.card_id())
     }
 
     pub(crate) fn latest_replay_receipt(&self) -> WalletReplayReceipt {
@@ -831,12 +965,26 @@ impl OwnerWallet {
                 drop(previous);
                 let update = match &event {
                     ReplayEvent::UpdateReplayed { new_revision }
-                        if *new_revision > wallet.metadata.revision =>
+                        if wallet
+                            .metadata
+                            .as_ref()
+                            .is_some_and(|metadata| *new_revision > metadata.revision) =>
                     {
                         let update = prepare_revision_update(
                             RevisionUpdateInputs {
                                 component_service: owner.baseline.component_service.clone(),
-                                component_id: owner.baseline.metadata.id,
+                                component_id: Some(
+                                    owner
+                                        .baseline
+                                        .metadata
+                                        .as_ref()
+                                        .ok_or_else(|| {
+                                            WorkerExecutorError::invalid_request(
+                                                "componentless owner cannot update a component",
+                                            )
+                                        })?
+                                        .id,
+                                ),
                             },
                             *new_revision,
                             || AgentInputs {
@@ -967,7 +1115,8 @@ impl OwnerWallet {
             self.retire();
             return Err(failure);
         }
-        self.interest.set_wallet(snapshot.cards.keys().copied());
+        self.interest
+            .set_wallet(self.registry_card_ids(&snapshot.cards));
         self.snapshot.store(snapshot);
         Ok(())
     }
@@ -1181,6 +1330,11 @@ impl OwnerWallet {
             else {
                 continue;
             };
+            // The boundary must not wait for a revoke's card-service call, so a retry whose
+            // source card authorizes a revoke in flight is left to a later boundary.
+            if !retry.started && self.revoke_pins.is_pinned(retry.source_card_id) {
+                continue;
+            }
             if !retry.started {
                 self.commit(
                     worker,
@@ -1361,11 +1515,17 @@ impl OwnerWallet {
         Ok(())
     }
 
+    /// Removes the consumed audits that have no entity parent. Audits are keyed by their card id,
+    /// which is unique to one runtime-card creation. A parent-less `CardDerived` cannot be
+    /// attributed to its invocation, so a close removes only consumed audits: an unconsumed one
+    /// can still belong to an overlapping invocation that has not reached its creation yet. A
+    /// consumed audit stays until the next close, so a second consumption or a duplicate audit of
+    /// its card is still refused.
     pub(crate) fn finish_replayed_invocation(&self) {
         self.derivations
             .lock()
             .unwrap()
-            .retain(|_, entry| entry.parent.is_some());
+            .retain(|_, entry| entry.parent.is_some() || entry.evidence.is_some());
     }
 
     pub(crate) fn finish_replayed_entity(&self, start_index: OplogIndex) {
@@ -1409,5 +1569,57 @@ impl OwnerWallet {
         }
         audit.receipt.result.await?;
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CardId, RevokePins};
+    use std::sync::Arc;
+    use std::task::Poll;
+    use test_r::test;
+    use uuid::Uuid;
+
+    fn card(n: u128) -> CardId {
+        CardId(Uuid::from_u128(n))
+    }
+
+    #[test]
+    async fn a_transfer_waits_until_every_revoke_that_pins_its_card_has_ended() {
+        let pins = Arc::new(RevokePins::default());
+        let first_revoke = pins.pin(vec![card(1), card(2)]);
+        let second_revoke = pins.pin(vec![card(1)]);
+        let mut transfer = Box::pin(pins.until_unpinned(card(1)));
+        assert!(
+            futures::poll!(&mut transfer).is_pending(),
+            "a pinned card waits"
+        );
+
+        drop(first_revoke);
+        assert!(
+            futures::poll!(&mut transfer).is_pending(),
+            "the card still authorizes the second revoke"
+        );
+        assert!(
+            !pins.is_pinned(card(2)),
+            "the end of the first revoke releases the card that only it pinned"
+        );
+
+        drop(second_revoke);
+        assert_eq!(
+            futures::poll!(&mut transfer),
+            Poll::Ready(()),
+            "the transfer goes on once no revoke pins the card"
+        );
+    }
+
+    #[test]
+    async fn a_card_that_no_revoke_pins_does_not_wait() {
+        let pins = Arc::new(RevokePins::default());
+        let _revoke = pins.pin(vec![card(1)]);
+        assert_eq!(
+            futures::poll!(Box::pin(pins.until_unpinned(card(2)))),
+            Poll::Ready(())
+        );
     }
 }

@@ -49,6 +49,48 @@ test_r::enable!();
 #[cfg(feature = "export_golem_agentic")]
 #[test_r::sequential]
 mod canonical {
+    #[allow(dead_code)]
+    #[golem_rust::tool_definition]
+    trait PromptHints {
+        #[prompt("Use this command for a report.")]
+        fn prompt_hints(&self);
+        #[prompt("")]
+        fn empty(&self);
+        fn absent(&self);
+    }
+
+    #[test_r::test]
+    #[test_r::never_capture]
+    fn prompt_hints_are_body_local_in_wire_metadata() {
+        use golem_rust::agentic::{ToolBuildCtx, WireToolSchema};
+        let arena = WireToolSchema::default();
+        let wire = __golem_wire_tool_descriptor_for_PromptHints(&mut ToolBuildCtx::new(), &arena)
+            .unwrap()
+            .into_wire(arena)
+            .unwrap();
+        let dynamic = __golem_tool_descriptor_for_PromptHints(&mut ToolBuildCtx::new())
+            .unwrap()
+            .try_to_tool()
+            .unwrap();
+        let prepared = __golem_prepared_tool_descriptor_for_PromptHints().unwrap();
+        let prepared_wire = prepared.wire();
+        for tool in [&wire, &dynamic, &prepared_wire] {
+            for (name, expected) in [
+                ("prompt-hints", Some("Use this command for a report.")),
+                ("empty", Some("")),
+                ("absent", None),
+            ] {
+                let node = tool
+                    .commands
+                    .nodes
+                    .iter()
+                    .find(|node| node.name == name)
+                    .unwrap();
+                assert_eq!(node.body.as_ref().unwrap().prompt_hint.as_deref(), expected);
+            }
+        }
+    }
+
     #[test_r::test]
     #[test_r::never_capture]
     fn wire_descriptors_match_dynamic_metadata() {
@@ -355,8 +397,14 @@ mod canonical {
         #[tool_definition(version = "2.0.0")]
         trait Grep {
             /// Search files for a regex pattern. Bare `grep` runs this body.
-            #[arg(case_sensitive = "global", short = 'i', kind = "flag")]
-            #[arg(color = "global", default = "auto")]
+            #[prompt("Search the files for the supplied pattern.")]
+            #[arg(
+                case_sensitive = "global",
+                short = 'i',
+                kind = "flag",
+                env = "GREP_CASE_SENSITIVE"
+            )]
+            #[arg(color = "global", default = "auto", env = "GREP_COLOR")]
             #[arg(pattern = "positional", regex = r"^.+$")]
             #[arg(
                 extra_patterns = "option",
@@ -364,7 +412,7 @@ mod canonical {
                 repeatable = "either",
                 delim = ','
             )]
-            #[arg(max_count = "option", short = 'n', min = 1)]
+            #[arg(max_count = "option", short = 'n', min = 1, env = "GREP_MAX_COUNT")]
             #[arg(files = "tail", accepts_stdio = true)]
             fn grep(
                 &self,
@@ -437,6 +485,33 @@ mod canonical {
             let wire = get_tool_by_name("grep").expect("get-tool resolves grep");
             assert_eq!(wire.version, "2.0.0");
             assert_eq!(wire.commands.nodes[0].name, "grep");
+            let root = &wire.commands.nodes[0];
+            let body = root.body.as_ref().unwrap();
+            assert_eq!(
+                body.prompt_hint.as_deref(),
+                Some("Search the files for the supplied pattern.")
+            );
+            assert_eq!(
+                root.globals.options[0].env_var.as_deref(),
+                Some("GREP_COLOR")
+            );
+            assert_eq!(
+                root.globals.flags[0].env_var.as_deref(),
+                Some("GREP_CASE_SENSITIVE")
+            );
+            let max_count = body
+                .options
+                .iter()
+                .find(|option| option.long == "max-count")
+                .unwrap();
+            assert_eq!(max_count.env_var.as_deref(), Some("GREP_MAX_COUNT"));
+            let replace = wire
+                .commands
+                .nodes
+                .iter()
+                .find(|node| node.name == "replace")
+                .unwrap();
+            assert_eq!(replace.body.as_ref().unwrap().prompt_hint, None);
         }
 
         #[test]

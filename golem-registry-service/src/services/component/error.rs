@@ -23,13 +23,13 @@ use crate::services::plugin_registration::PluginRegistrationError;
 use golem_common::model::agent::AgentTypeName;
 use golem_common::model::component::{ArchiveFilePath, PluginPriority};
 use golem_common::model::component::{ComponentId, ComponentName};
-use golem_common::model::component_metadata::ComponentProcessingError;
 use golem_common::model::deployment::DeploymentRevision;
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::environment_plugin_grant::EnvironmentPluginGrantId;
 use golem_common::model::tool::ToolName;
 use golem_common::model::tool_middleware::ToolMiddlewareName;
 use golem_common::{IntoAnyhow, SafeDisplay, error_forwarding};
+use golem_component_analysis::ComponentProcessingError;
 use golem_service_base::model::auth::AuthorizationError;
 use golem_service_base::repo::RepoError;
 
@@ -116,13 +116,6 @@ pub enum ComponentError {
     UndeclaredToolInDeploymentConfig(ToolName),
     #[error("Tool '{0}' has no deployment config")]
     MissingToolDeploymentConfig(ToolName),
-    #[error(
-        "Tool deployment metadata key '{key}' does not match definition root name '{definition_name}'"
-    )]
-    ToolDefinitionNameMismatch {
-        key: ToolName,
-        definition_name: String,
-    },
     #[error(
         "Tool file with archive path '{archive_path}' not found in the uploaded archive (tool: {tool})"
     )]
@@ -248,7 +241,6 @@ impl SafeDisplay for ComponentError {
             Self::ToolsRequireSupportedGuestExport { .. } => self.to_string(),
             Self::UndeclaredToolInDeploymentConfig(_) => self.to_string(),
             Self::MissingToolDeploymentConfig(_) => self.to_string(),
-            Self::ToolDefinitionNameMismatch { .. } => self.to_string(),
             Self::ToolFileNotFoundInArchive { .. } => self.to_string(),
             Self::ConflictingToolFileTarget { .. } => self.to_string(),
             Self::InvalidToolMiddlewareName { .. } => self.to_string(),

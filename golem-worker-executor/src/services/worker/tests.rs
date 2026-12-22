@@ -17,6 +17,7 @@ use golem_common::model::InvocationId;
 
 use super::*;
 use crate::model::ExecutionStatus;
+use crate::read_only_lock;
 use crate::services::golem_config::ScanBudget;
 use crate::services::oplog::Oplog;
 use crate::services::oplog::ScanPage;
@@ -33,6 +34,7 @@ use golem_common::model::InvocationRequestOperation;
 use golem_common::model::StoredAgentInvocationPayload;
 use golem_common::model::Timestamp;
 use golem_common::model::account::AccountId;
+use golem_common::model::agent::{FinishedTarget, PromiseState};
 use golem_common::model::application::ApplicationId;
 use golem_common::model::card::{
     Card, CardId, InvocationWalletPin, StoredCard, WalletVersionToken,
@@ -46,7 +48,6 @@ use golem_common::model::{
     AgentInvocationResult, AgentMetadata, PendingInvocationRef, PendingUpdateKind,
     PendingUpdateRef, ScanCursor, ShardEpoch,
 };
-use golem_common::read_only_lock;
 use golem_service_base::model::component::Component;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -63,6 +64,7 @@ struct IndexTestOplogService {
     pause_next_read: AtomicBool,
     read_started: Notify,
     resume_read: Notify,
+    retained_start: std::sync::atomic::AtomicU64,
 }
 
 impl IndexTestOplogService {
@@ -75,7 +77,13 @@ impl IndexTestOplogService {
             pause_next_read: AtomicBool::new(false),
             read_started: Notify::new(),
             resume_read: Notify::new(),
+            retained_start: std::sync::atomic::AtomicU64::new(OplogIndex::INITIAL.as_u64()),
         }
+    }
+
+    /// Makes the retained oplog start at `start`. The entries keep their indexes.
+    fn retain_from(&self, start: u64) {
+        self.retained_start.store(start, Ordering::Release);
     }
 
     fn pause_next_read(&self) {
@@ -188,7 +196,10 @@ impl OplogService for IndexTestOplogService {
         _owned_agent_id: &OwnedAgentId,
         _agent_mode: AgentMode,
     ) -> Result<OplogRetention, UnreadableOplog> {
-        Ok(OplogRetention::FULL)
+        Ok(OplogRetention::at_boundary(
+            OplogIndex::from_u64(self.retained_start.load(Ordering::Acquire)),
+            ComponentRevision::INITIAL,
+        ))
     }
 
     async fn delete(
@@ -332,6 +343,51 @@ impl ComponentService for IndexTestComponentService {
     async fn invalidate_all_metadata_for_environment(&self, _environment_id: EnvironmentId) {}
 }
 
+struct UnavailableComponentService;
+
+#[async_trait]
+#[golem_async_trait::region_simple]
+impl ComponentService for UnavailableComponentService {
+    async fn get(
+        &self,
+        _engine: &wasmtime::Engine,
+        _component_id: ComponentId,
+        _component_revision: ComponentRevision,
+    ) -> Result<(wasmtime::component::Component, Component), WorkerExecutorError> {
+        Err(WorkerExecutorError::runtime(
+            "component service is unavailable",
+        ))
+    }
+
+    async fn get_metadata(
+        &self,
+        _component_id: ComponentId,
+        _forced_revision: Option<ComponentRevision>,
+    ) -> Result<Component, WorkerExecutorError> {
+        Err(WorkerExecutorError::runtime(
+            "component metadata is unavailable",
+        ))
+    }
+
+    async fn resolve_component(
+        &self,
+        _component_reference: String,
+        _resolving_environment: EnvironmentId,
+        _resolving_application: ApplicationId,
+        _resolving_account: AccountId,
+    ) -> Result<Option<ComponentId>, WorkerExecutorError> {
+        Err(WorkerExecutorError::runtime(
+            "component resolution is unavailable",
+        ))
+    }
+
+    async fn all_cached_metadata(&self) -> Vec<Component> {
+        Vec::new()
+    }
+
+    async fn invalidate_all_metadata_for_environment(&self, _environment_id: EnvironmentId) {}
+}
+
 fn invocation_pair(
     entries: &mut BTreeMap<OplogIndex, OplogEntry>,
     started_at: u64,
@@ -340,6 +396,7 @@ fn invocation_pair(
     entries.insert(
         OplogIndex::from_u64(started_at),
         OplogEntry::AgentInvocationStarted {
+            ancestors: Default::default(),
             timestamp: Timestamp::now_utc(),
             invocation_id: *key,
             operation: Box::new(InvocationRequestOperation::ManualUpdate {
@@ -462,6 +519,15 @@ fn index_test_service_with(
 
 #[test]
 async fn get_recovers_non_agent_standalone_tool_owner() {
+    assert_recovers_standalone_tool_owner(false).await;
+}
+
+#[test]
+async fn get_recovers_componentless_host_standalone_tool_owner() {
+    assert_recovers_standalone_tool_owner(true).await;
+}
+
+async fn assert_recovers_standalone_tool_owner(host_only: bool) {
     use golem_common::model::entity::FilesystemCapability;
     use golem_common::model::oplog::StandaloneToolInvocation;
     use golem_common::model::tool::{
@@ -477,14 +543,24 @@ async fn get_recovers_non_agent_standalone_tool_owner() {
         invocation_id,
     );
     let tool_name = ToolName::try_from("stored-tool").unwrap();
-    let source = ToolSource::Component {
-        component_id,
-        component_revision: ComponentRevision::INITIAL,
-        component_name: "test:tool".parse().unwrap(),
+    let source = if host_only {
+        ToolSource::Host {
+            host_tool_id: "test-host".to_string().try_into().unwrap(),
+            implementation_version: "1".into(),
+        }
+    } else {
+        ToolSource::Component {
+            component_id,
+            component_revision: ComponentRevision::INITIAL,
+            component_name: "test:tool".parse().unwrap(),
+        }
     };
     let account_id = AccountId::new();
     let activation = ToolActivationSnapshot {
+        declaration_revision: golem_common::model::tool::ToolDeclarationRevision::INITIAL,
         registered_tool: ToolRegistration {
+            shell: false,
+            name: tool_name.clone(),
             deployment_revision: golem_common::model::deployment::DeploymentRevision::INITIAL,
             release_id: None,
             definition: golem_common::schema::tool::Tool {
@@ -494,18 +570,23 @@ async fn get_recovers_non_agent_standalone_tool_owner() {
                 commands: golem_common::schema::tool::CommandTree { nodes: vec![] },
                 schema: golem_common::schema::SchemaGraph::empty(),
             },
-            provision: Default::default(),
+            configuration: golem_common::model::tool::ToolDeclarationConfig {
+                tools: Default::default(),
+                provision: Default::default(),
+                binding: Default::default(),
+                initial_permissions: Default::default(),
+            },
             source: source.clone(),
             owner_account_id: account_id,
             owner_account_email: "test@golem".into(),
             metadata_version: String::new(),
             metadata_digest: Default::default(),
-            component_bindings: Default::default(),
+            initial_card: None,
         },
         binding: CompiledToolBinding {
             deployment_revision: golem_common::model::deployment::DeploymentRevision::INITIAL,
             release_id: None,
-            owner: ToolBindingOwner::ComponentBaseline { component_id },
+            owner: ToolBindingOwner::Declaration,
             tool_name: tool_name.clone(),
             version: "1.0.0".into(),
             metadata_version: String::new(),
@@ -527,10 +608,12 @@ async fn get_recovers_non_agent_standalone_tool_owner() {
         mcp_import: None,
     };
     let owned_agent_id = OwnedAgentId::new(environment_id, &agent_id);
+    let consumer = crate::test_tools::consumer_identity(environment_id);
     let create = OplogEntry::Create {
         timestamp: Timestamp::now_utc(),
         parameters: Box::new(golem_common::model::oplog::CreateParameters {
             standalone_tool: Some(Box::new(StandaloneToolInvocation {
+                consumer: consumer.clone(),
                 tool_name,
                 command_path: vec![],
                 invocation_id,
@@ -538,7 +621,7 @@ async fn get_recovers_non_agent_standalone_tool_owner() {
                 activation,
             })),
             agent_id,
-            component_id,
+            component_id: (!host_only).then_some(component_id),
             agent_type_name: None,
             canonical_key: None,
             owner_kind: golem_common::model::agent::OwnerKind::StandaloneTool,
@@ -546,9 +629,9 @@ async fn get_recovers_non_agent_standalone_tool_owner() {
             component_revision: ComponentRevision::INITIAL,
             env: Vec::new(),
             environment_id,
-            created_by: AccountId::new(),
+            created_by: consumer.account_id,
             parent: None,
-            component_size: 1,
+            component_size: u64::from(!host_only),
             initial_total_linear_memory_size: 0,
             initial_active_plugins: HashSet::new(),
             local_agent_config: Vec::new(),
@@ -572,13 +655,30 @@ async fn get_recovers_non_agent_standalone_tool_owner() {
             OplogIndex::INITIAL,
             create,
         )]))),
-        Arc::new(IndexTestComponentService),
+        Arc::new(UnavailableComponentService),
         Arc::new(GolemConfig::default()),
     );
 
     let result = service.get(&owned_agent_id).await.unwrap().unwrap();
 
     assert_eq!(result.initial_worker_metadata.agent_id, agent_id);
+    assert_eq!(
+        result.initial_worker_metadata.component_id,
+        (!host_only).then_some(component_id)
+    );
+    let accepted = result
+        .initial_worker_metadata
+        .standalone_tool
+        .as_ref()
+        .unwrap();
+    assert_eq!(
+        result.initial_worker_metadata.created_by_email,
+        accepted.consumer.account_email
+    );
+    assert_ne!(
+        accepted.consumer.account_id,
+        accepted.activation.registered_tool.owner_account_id
+    );
     assert!(result.last_known_status.is_some());
 }
 
@@ -1041,7 +1141,137 @@ fn sample_status() -> AgentStatusRecord {
         },
         bootstrap: None,
     });
+    status.webhooks.insert(
+        3,
+        WebhookRecord {
+            kind: golem_common::model::webhook::WebhookKind::Multishot,
+            options: golem_common::model::webhook::WebhookOptions {
+                methods: vec!["POST".to_string()],
+                max_body_bytes: 1024,
+                buffered_count: 4,
+            },
+            state: golem_common::model::agent::WebhookState::Closed,
+            pending_count: 1,
+            pending_bytes: 9,
+            gate_open: false,
+            removed_by_age: 0,
+            removed_after_failure: 0,
+        },
+    );
     status
+        .promises
+        .insert(4, promise_record(PromiseState::Open));
+    status.webhook_deliveries.insert(
+        idempotency_key("delivery"),
+        QueuedWebhookDelivery {
+            webhook_number: 3,
+            request_bytes: 9,
+        },
+    );
+    status.finished_targets.insert(
+        2,
+        OplogIndex::from_u64(12),
+        FinishedTarget::Promise(promise_record(PromiseState::Sent(OplogIndex::from_u64(12)))),
+        true,
+    );
+    status.latest_promise_send = Some(OplogIndex::from_u64(12));
+    status
+}
+
+fn promise_record(state: PromiseState) -> PromiseRecord {
+    PromiseRecord {
+        schema_entry: OplogIndex::from_u64(11),
+        state,
+        creating_invocation_id: idempotency_key("creator"),
+    }
+}
+
+/// Each open webhook, open promise and queued delivery has a field of its own, and the finished
+/// records share one field. So the core does not grow with them, and a status change that
+/// touches none of them writes the core only.
+#[test]
+fn webhook_and_promise_records_stay_out_of_the_core() {
+    let previous = sample_status();
+    let mut crowded = previous.clone();
+    for number in 100..300 {
+        crowded
+            .promises
+            .insert(number, promise_record(PromiseState::Open));
+        crowded.finished_targets.insert(
+            number + 1000,
+            OplogIndex::from_u64(number),
+            FinishedTarget::Promise(promise_record(PromiseState::Sent(OplogIndex::from_u64(
+                number,
+            )))),
+            true,
+        );
+    }
+    assert_eq!(
+        serialize(&status_core(&crowded)).unwrap().len(),
+        serialize(&status_core(&previous)).unwrap().len(),
+        "the core does not grow with the records"
+    );
+
+    let mut store = HashMap::new();
+    {
+        let mut core = previous.clone();
+        let parts = split_status(&mut core);
+        let (sets, _) = compute_status_field_writes(None, &[], &core, &parts).unwrap();
+        for (field, bytes) in sets {
+            store.insert(field, bytes);
+        }
+    }
+    let written = |previous: &AgentStatusRecord, new: &AgentStatusRecord| {
+        let mut core = new.clone();
+        let parts = split_status(&mut core);
+        compute_status_field_writes(Some(previous), &[], &core, &parts).unwrap()
+    };
+
+    let mut unrelated = previous.clone();
+    unrelated.oplog_idx = OplogIndex::from_u64(50);
+    unrelated.status = AgentStatus::Idle;
+    let (sets, dels) = written(&previous, &unrelated);
+    assert_eq!(
+        sets.iter()
+            .map(|(field, _)| field.as_str())
+            .collect::<Vec<_>>(),
+        vec![STATUS_CORE_FIELD],
+        "an unrelated change writes the core only"
+    );
+    assert!(dels.is_empty());
+    assert_eq!(
+        apply_and_reassemble(&mut store, sets, dels).as_ref(),
+        Some(&unrelated)
+    );
+
+    let mut finished = unrelated.clone();
+    finished.oplog_idx = OplogIndex::from_u64(51);
+    finished.promises.remove(&4);
+    finished.finished_targets.insert(
+        4,
+        OplogIndex::from_u64(51),
+        FinishedTarget::Promise(promise_record(PromiseState::Sent(OplogIndex::from_u64(51)))),
+        true,
+    );
+    finished.latest_promise_send = Some(OplogIndex::from_u64(51));
+    finished.webhooks.get_mut(&3).unwrap().gate_open = true;
+    let (sets, dels) = written(&unrelated, &finished);
+    assert_eq!(
+        sets.iter()
+            .map(|(field, _)| field.as_str())
+            .collect::<HashSet<_>>(),
+        HashSet::from([STATUS_CORE_FIELD, STATUS_FINISHED_TARGETS_FIELD, "wh:3"]),
+        "a changed record writes its own field"
+    );
+    assert_eq!(
+        dels,
+        vec!["pr:4".to_string()],
+        "a finished promise leaves its field"
+    );
+    assert_eq!(
+        apply_and_reassemble(&mut store, sets, dels).as_ref(),
+        Some(&finished)
+    );
 }
 
 /// Applies a computed `(sets, dels)` to a field map simulating the per-worker hash, then
@@ -1362,6 +1592,540 @@ async fn invocation_result_index_resumes_across_calls_and_chunks() {
             .map(positions_only)
             .unwrap(),
         InvocationResultIndexLookup::Found(result_at(5))
+    );
+}
+
+fn promise_created_entry(number: u64) -> OplogEntry {
+    OplogEntry::promise_created(
+        number,
+        OplogPayload::Inline(Box::new(golem_common::schema::SchemaGraph::anonymous(
+            golem_common::schema::SchemaType::u64(),
+        ))),
+        idempotency_key("creator"),
+        None,
+    )
+}
+
+fn promise_completed_entry(number: u64) -> OplogEntry {
+    OplogEntry::promise_completed(
+        number,
+        OplogPayload::Inline(Box::new(golem_common::schema::TypedSchemaValue::new(
+            golem_common::schema::SchemaGraph::anonymous(golem_common::schema::SchemaType::u64()),
+            golem_common::schema::SchemaValue::U64(number),
+        ))),
+    )
+}
+
+async fn lookup_finished_target(
+    service: &DefaultWorkerService,
+    owned_agent_id: &OwnedAgentId,
+    status: &AgentStatusRecord,
+    number: u64,
+) -> FinishedTargetLookup {
+    service
+        .lookup_webhook_and_promise_index(
+            owned_agent_id,
+            invocation_index_fingerprint(),
+            status,
+            number,
+        )
+        .await
+        .unwrap()
+}
+
+/// The catch-up carries the open webhooks and promises and the queued deliveries from chunk to
+/// chunk, so a target created in one chunk and finished in a later one is indexed. A close of a
+/// used one-shot webhook in a later chunk than its finish makes the indexed webhook closed.
+#[test]
+async fn webhook_and_promise_index_resumes_across_chunks_and_keeps_a_later_close() {
+    use golem_common::model::agent::WebhookState;
+    use golem_common::model::webhook::{WebhookKind, WebhookOptions, WebhookRequest};
+
+    let delivery = idempotency_key("delivery");
+    let request = WebhookRequest {
+        method: "POST".to_string(),
+        headers: Vec::new(),
+        body: b"one".to_vec(),
+    };
+    // The chunk size is 2, so the chunks are 1-2, 3-4, 5-6, 7-8 and 9.
+    let entries: BTreeMap<_, _> = [
+        OplogEntry::recovery_succeeded(),
+        OplogEntry::webhook_created(
+            0,
+            WebhookKind::OneShot,
+            Box::new(WebhookOptions {
+                methods: vec!["POST".to_string()],
+                max_body_bytes: 1024,
+                buffered_count: 1,
+            }),
+            None,
+        ),
+        promise_created_entry(1),
+        OplogEntry::pending_agent_invocation(
+            None,
+            delivery,
+            Box::new(InvocationRequestOperation::WebhookDelivery {
+                webhook_number: 0,
+                request_bytes: request.size_bytes(),
+            }),
+            OplogPayload::Inline(Box::new(StoredAgentInvocationPayload::WebhookDelivery {
+                accepted_at: Timestamp::from(1_000),
+                request: Box::new(request),
+                caller: golem_common::model::caller::Caller::anonymous(),
+            })),
+            TraceId::generate(),
+            Vec::new(),
+            Vec::new(),
+            Box::default(),
+            false,
+        ),
+        promise_completed_entry(1),
+        promise_created_entry(2),
+        OplogEntry::cancel_pending_invocation(delivery, None, None),
+        OplogEntry::recovery_succeeded(),
+        OplogEntry::webhook_closed(0),
+    ]
+    .into_iter()
+    .zip(1..)
+    .map(|(entry, index)| (OplogIndex::from_u64(index), entry))
+    .collect();
+    let (service, _oplog, owned_agent_id) = index_test_service(entries);
+    let status = invocation_status(9, 2, &[], 0, DeletedRegions::new());
+
+    assert_eq!(
+        lookup_finished_target(&service, &owned_agent_id, &status, 1).await,
+        FinishedTargetLookup::Incomplete,
+        "the index answers nothing before its catch-up"
+    );
+    service
+        .catch_up_webhook_and_promise_index(
+            &owned_agent_id,
+            AgentMode::Durable,
+            invocation_index_fingerprint(),
+            &status,
+        )
+        .await
+        .unwrap();
+
+    let FinishedTargetLookup::Found(promise) =
+        lookup_finished_target(&service, &owned_agent_id, &status, 1).await
+    else {
+        panic!("the sent promise is indexed");
+    };
+    assert_eq!(promise.finished_at, OplogIndex::from_u64(5));
+    assert!(matches!(
+        promise.target,
+        FinishedTarget::Promise(PromiseRecord {
+            state: PromiseState::Sent(sent_at),
+            schema_entry,
+            ..
+        }) if sent_at == OplogIndex::from_u64(5) && schema_entry == OplogIndex::from_u64(3)
+    ));
+    let FinishedTargetLookup::Found(webhook) =
+        lookup_finished_target(&service, &owned_agent_id, &status, 0).await
+    else {
+        panic!("the used webhook is indexed");
+    };
+    assert_eq!(webhook.finished_at, OplogIndex::from_u64(7));
+    let FinishedTarget::Webhook(webhook) = webhook.target else {
+        panic!("number 0 is a webhook");
+    };
+    assert_eq!(webhook.state, WebhookState::Closed);
+    for open_or_unknown in [2, 3] {
+        assert_eq!(
+            lookup_finished_target(&service, &owned_agent_id, &status, open_or_unknown).await,
+            FinishedTargetLookup::DefinitiveMiss
+        );
+    }
+    assert_eq!(
+        lookup_finished_target(
+            &service,
+            &owned_agent_id,
+            &invocation_status(10, 2, &[], 0, DeletedRegions::new()),
+            1
+        )
+        .await,
+        FinishedTargetLookup::Incomplete,
+        "the index answers only for a status that it covers"
+    );
+}
+
+/// A revert makes the index of the earlier revert generation unusable. The catch-up rebuilds it
+/// with the dropped region, so the reverted send is a miss and the later send is found.
+#[test]
+async fn webhook_and_promise_index_is_rebuilt_after_a_revert() {
+    let entries: BTreeMap<_, _> = [
+        OplogEntry::recovery_succeeded(),
+        promise_created_entry(0),
+        promise_completed_entry(0),
+        OplogEntry::revert(
+            OplogRegion::from_index_range(OplogIndex::from_u64(3)..=OplogIndex::from_u64(3)),
+            ComponentRevision::INITIAL,
+            Box::new(golem_common::model::caller::Caller::anonymous()),
+        ),
+        promise_completed_entry(0),
+    ]
+    .into_iter()
+    .zip(1..)
+    .map(|(entry, index)| (OplogIndex::from_u64(index), entry))
+    .collect();
+    let (service, _oplog, owned_agent_id) = index_test_service(entries);
+    let catch_up = |status: AgentStatusRecord| {
+        let service = service.clone();
+        let owned_agent_id = owned_agent_id.clone();
+        async move {
+            service
+                .catch_up_webhook_and_promise_index(
+                    &owned_agent_id,
+                    AgentMode::Durable,
+                    invocation_index_fingerprint(),
+                    &status,
+                )
+                .await
+                .unwrap();
+        }
+    };
+    let finished_at = |lookup: FinishedTargetLookup| match lookup {
+        FinishedTargetLookup::Found(record) => Some(record.finished_at),
+        FinishedTargetLookup::DefinitiveMiss => None,
+        FinishedTargetLookup::Incomplete => panic!("the index is incomplete"),
+    };
+    let dropped = || {
+        DeletedRegions::from_regions([OplogRegion::from_index_range(
+            OplogIndex::from_u64(3)..=OplogIndex::from_u64(3),
+        )])
+    };
+
+    let before = invocation_status(3, 2, &[], 0, DeletedRegions::new());
+    catch_up(before.clone()).await;
+    assert_eq!(
+        finished_at(lookup_finished_target(&service, &owned_agent_id, &before, 0).await),
+        Some(OplogIndex::from_u64(3))
+    );
+
+    let reverted = invocation_status(4, 2, &[], 1, dropped());
+    assert_eq!(
+        lookup_finished_target(&service, &owned_agent_id, &reverted, 0).await,
+        FinishedTargetLookup::Incomplete,
+        "an index of an earlier revert generation answers nothing"
+    );
+    catch_up(reverted.clone()).await;
+    assert_eq!(
+        finished_at(lookup_finished_target(&service, &owned_agent_id, &reverted, 0).await),
+        None,
+        "the revert dropped the send"
+    );
+
+    let sent_again = invocation_status(5, 2, &[], 1, dropped());
+    catch_up(sent_again.clone()).await;
+    assert_eq!(
+        finished_at(lookup_finished_target(&service, &owned_agent_id, &sent_again, 0).await),
+        Some(OplogIndex::from_u64(5))
+    );
+}
+
+/// A revert that drops the start of the only delivery of a one-shot webhook finishes the webhook
+/// as used at that start. The index keeps the record after the status evicts it, also when the
+/// index is rebuilt, so a send gets the same refusal before and after the eviction.
+#[test]
+async fn webhook_and_promise_index_keeps_a_used_webhook_whose_delivery_start_was_reverted() {
+    use golem_common::model::agent::{FinishedTargets, WebhookState};
+    use golem_common::model::webhook::{WebhookKind, WebhookOptions, WebhookRequest};
+
+    let delivery = idempotency_key("delivery");
+    let request = WebhookRequest {
+        method: "POST".to_string(),
+        headers: Vec::new(),
+        body: b"one".to_vec(),
+    };
+    let operation = InvocationRequestOperation::WebhookDelivery {
+        webhook_number: 0,
+        request_bytes: request.size_bytes(),
+    };
+    let payload = OplogPayload::Inline(Box::new(StoredAgentInvocationPayload::WebhookDelivery {
+        accepted_at: Timestamp::from(1_000),
+        request: Box::new(request),
+        caller: golem_common::model::caller::Caller::anonymous(),
+    }));
+    let started_at = OplogIndex::from_u64(4);
+    let entries: BTreeMap<_, _> = [
+        OplogEntry::recovery_succeeded(),
+        OplogEntry::webhook_created(
+            0,
+            WebhookKind::OneShot,
+            Box::new(WebhookOptions {
+                methods: vec!["POST".to_string()],
+                max_body_bytes: 1024,
+                buffered_count: 1,
+            }),
+            None,
+        ),
+        OplogEntry::pending_agent_invocation(
+            None,
+            delivery,
+            Box::new(operation.clone()),
+            payload.clone(),
+            TraceId::generate(),
+            Vec::new(),
+            Vec::new(),
+            Box::default(),
+            false,
+        ),
+        OplogEntry::AgentInvocationStarted {
+            ancestors: Default::default(),
+            timestamp: Timestamp::now_utc(),
+            invocation_id: delivery,
+            operation: Box::new(operation),
+            payload,
+            trace_id: TraceId::generate(),
+            trace_states: Vec::new(),
+            invocation_context: Vec::new(),
+            wallet_pin: Box::new(InvocationWalletPin {
+                wallet_token: WalletVersionToken {
+                    wallet_id_hash: [0; 32],
+                    generation: 0,
+                },
+                pinned_card_ids: Vec::new(),
+                scope_card_id: None,
+            }),
+        },
+        OplogEntry::revert(
+            OplogRegion::from_index_range(started_at..=started_at),
+            ComponentRevision::INITIAL,
+            Box::new(golem_common::model::caller::Caller::anonymous()),
+        ),
+        promise_created_entry(1),
+        promise_completed_entry(1),
+    ]
+    .into_iter()
+    .zip(1..)
+    .map(|(entry, index)| (OplogIndex::from_u64(index), entry))
+    .collect();
+    // The status keeps one finished target.
+    let fold = |through: u64| {
+        crate::worker::status::update_status_with_new_entries(
+            AgentMode::Durable,
+            AgentStatusRecord {
+                finished_targets: FinishedTargets::new(1),
+                ..AgentStatusRecord::default()
+            },
+            entries
+                .range(..=OplogIndex::from_u64(through))
+                .map(|(index, entry)| (*index, entry.clone()))
+                .collect(),
+            &golem_common::model::RetryConfig::default(),
+        )
+        .unwrap()
+        .unwrap()
+    };
+    let used_at_the_reverted_start = |record: &FinishedTargetRecord| {
+        record.finished_at == started_at
+            && matches!(
+                &record.target,
+                FinishedTarget::Webhook(webhook) if webhook.state == WebhookState::Used
+            )
+    };
+    let catch_up = |service: Arc<DefaultWorkerService>,
+                    owned_agent_id: OwnedAgentId,
+                    status: AgentStatusRecord| async move {
+        service
+            .catch_up_webhook_and_promise_index(
+                &owned_agent_id,
+                AgentMode::Durable,
+                invocation_index_fingerprint(),
+                &status,
+            )
+            .await
+            .unwrap();
+    };
+
+    let reverted = fold(5);
+    let recent = reverted
+        .finished_targets
+        .get(0)
+        .expect("the status keeps the used webhook in its recent set");
+    assert!(used_at_the_reverted_start(recent));
+
+    let evicted = fold(7);
+    assert!(
+        evicted.finished_targets.get(0).is_none() && evicted.finished_targets.evicted(),
+        "the sent promise evicts the webhook from the recent set"
+    );
+
+    let (service, _oplog, owned_agent_id) = index_test_service(entries.clone());
+    catch_up(service.clone(), owned_agent_id.clone(), reverted).await;
+    catch_up(service.clone(), owned_agent_id.clone(), evicted.clone()).await;
+    let FinishedTargetLookup::Found(indexed) =
+        lookup_finished_target(&service, &owned_agent_id, &evicted, 0).await
+    else {
+        panic!("the index that followed the status keeps the used webhook");
+    };
+    assert!(used_at_the_reverted_start(&indexed));
+
+    let (rebuilt, _oplog, owned_agent_id) = index_test_service(entries);
+    catch_up(rebuilt.clone(), owned_agent_id.clone(), evicted.clone()).await;
+    let FinishedTargetLookup::Found(indexed) =
+        lookup_finished_target(&rebuilt, &owned_agent_id, &evicted, 0).await
+    else {
+        panic!("the index rebuilt from the oplog keeps the used webhook");
+    };
+    assert!(used_at_the_reverted_start(&indexed));
+}
+
+/// The retained oplog starts after the creation of promise 2 and keeps its completion. A
+/// rebuild of the index from the retained start would miss the creation and answer promise 2 as
+/// unknown, so the catch-up fails as expired. The `Create` entry alone is not needed, and an
+/// index that already covers the dropped entries continues.
+#[test]
+async fn webhook_and_promise_index_catch_up_fails_as_expired_without_a_needed_entry() {
+    let entries: BTreeMap<_, _> = [
+        OplogEntry::recovery_succeeded(),
+        promise_created_entry(2),
+        promise_created_entry(3),
+        promise_completed_entry(2),
+        promise_completed_entry(3),
+    ]
+    .into_iter()
+    .zip(1..)
+    .map(|(entry, index)| (OplogIndex::from_u64(index), entry))
+    .collect();
+    let status = invocation_status(5, 2, &[], 0, DeletedRegions::new());
+    let catch_up = |service: Arc<DefaultWorkerService>,
+                    owned_agent_id: OwnedAgentId,
+                    status: AgentStatusRecord| async move {
+        service
+            .catch_up_webhook_and_promise_index(
+                &owned_agent_id,
+                AgentMode::Durable,
+                invocation_index_fingerprint(),
+                &status,
+            )
+            .await
+    };
+    let found = |lookup: FinishedTargetLookup| matches!(lookup, FinishedTargetLookup::Found(_));
+
+    let (without_create, oplog, owned_agent_id) = index_test_service(entries.clone());
+    oplog.retain_from(2);
+    catch_up(
+        without_create.clone(),
+        owned_agent_id.clone(),
+        status.clone(),
+    )
+    .await
+    .expect("the fold does not need the Create entry");
+    assert!(found(
+        lookup_finished_target(&without_create, &owned_agent_id, &status, 2).await
+    ));
+
+    let (without_creation, oplog, owned_agent_id) = index_test_service(entries.clone());
+    oplog.retain_from(3);
+    let expired = catch_up(
+        without_creation.clone(),
+        owned_agent_id.clone(),
+        status.clone(),
+    )
+    .await;
+    assert!(
+        matches!(
+            expired,
+            Err(WorkerExecutorError::OplogFailed {
+                failure: golem_service_base::error::worker_executor::OplogFailure::Expired {
+                    retained_start,
+                },
+                ..
+            }) if retained_start == OplogIndex::from_u64(3)
+        ),
+        "the catch-up needs the creation of promise 2: {expired:?}"
+    );
+    assert_eq!(
+        lookup_finished_target(&without_creation, &owned_agent_id, &status, 2).await,
+        FinishedTargetLookup::Incomplete,
+        "the index never answers promise 2 as unknown"
+    );
+
+    let (covered, oplog, owned_agent_id) = index_test_service(entries);
+    catch_up(
+        covered.clone(),
+        owned_agent_id.clone(),
+        invocation_status(2, 2, &[], 0, DeletedRegions::new()),
+    )
+    .await
+    .unwrap();
+    oplog.retain_from(3);
+    catch_up(covered.clone(), owned_agent_id.clone(), status.clone())
+        .await
+        .expect("the index already covers the entries that the oplog dropped");
+    assert!(found(
+        lookup_finished_target(&covered, &owned_agent_id, &status, 2).await
+    ));
+}
+
+/// A lookup of the sent promise 0 reads the coverage of the index, the record and its close.
+/// The open promises are in a field of their own, so unrelated open promises do not change the
+/// bytes that the lookup reads.
+#[test]
+async fn webhook_and_promise_index_lookup_reads_no_open_promise() {
+    let indexed_with = |unrelated: u64| async move {
+        let mut history = vec![
+            OplogEntry::recovery_succeeded(),
+            promise_created_entry(0),
+            promise_completed_entry(0),
+        ];
+        history.extend((1..=unrelated).map(promise_created_entry));
+        let last = history.len() as u64;
+        let entries: BTreeMap<_, _> = history
+            .into_iter()
+            .zip(1..)
+            .map(|(entry, index)| (OplogIndex::from_u64(index), entry))
+            .collect();
+        let faults = KeyValueStorageFaults::default();
+        let storage = Arc::new(FaultInjectingKeyValueStorage::new(
+            Arc::new(InMemoryKeyValueStorage::new()),
+            faults.clone(),
+        ));
+        let service = index_test_service_with(
+            storage.clone(),
+            Arc::new(IndexTestOplogService::new(entries)),
+        );
+        let owned_agent_id = OwnedAgentId::new(EnvironmentId::new(), &AgentId::from_parts(7, 1));
+        let status = invocation_status(last, 2, &[], 0, DeletedRegions::new());
+        service
+            .catch_up_webhook_and_promise_index(
+                &owned_agent_id,
+                AgentMode::Durable,
+                invocation_index_fingerprint(),
+                &status,
+            )
+            .await
+            .unwrap();
+        let before = faults.bytes_read("lookup_webhook_and_promise_index");
+        assert!(matches!(
+            lookup_finished_target(&service, &owned_agent_id, &status, 0).await,
+            FinishedTargetLookup::Found(_)
+        ));
+        let read_by_lookup = faults.bytes_read("lookup_webhook_and_promise_index") - before;
+        let open = storage
+            .with_entity("test", "read_webhook_and_promise_index", "open")
+            .get_raw(
+                DefaultWorkerService::webhook_and_promise_index_namespace(
+                    &owned_agent_id,
+                    invocation_index_fingerprint(),
+                ),
+                WEBHOOK_AND_PROMISE_INDEX_OPEN_FIELD,
+            )
+            .await
+            .unwrap()
+            .map_or(0, |value| value.len());
+        (read_by_lookup, open)
+    };
+
+    let (read_with_none, open_with_none) = indexed_with(0).await;
+    let (read_with_many, open_with_many) = indexed_with(100).await;
+    assert!(read_with_none > 0, "the lookup reads the index");
+    assert_eq!(read_with_many, read_with_none);
+    assert!(
+        open_with_many > open_with_none + 100,
+        "the open state holds the unrelated promises: {open_with_none} and {open_with_many} bytes"
     );
 }
 
@@ -2137,14 +2901,14 @@ async fn deletion_without_current_oplog_cleans_only_the_requested_incarnation() 
 
     assert_eq!(
         service
-            .read_cached_status(&owned_agent_id, first)
+            .read_cached_status(&owned_agent_id, first, AgentMode::Durable)
             .await
             .unwrap(),
         None
     );
     assert_eq!(
         service
-            .read_cached_status(&owned_agent_id, second)
+            .read_cached_status(&owned_agent_id, second, AgentMode::Durable)
             .await
             .unwrap(),
         Some(second_status.clone())
@@ -2192,6 +2956,7 @@ fn tracks_workers_with_pending_invocations_for_assignment_recovery() {
         ..AgentStatusRecord::default()
     };
     status.pending_invocations.push(PendingInvocationRef {
+        ancestors_here: Default::default(),
         timestamp: Timestamp::now_utc(),
         not_before: None,
         oplog_index: OplogIndex::INITIAL,
@@ -2200,6 +2965,7 @@ fn tracks_workers_with_pending_invocations_for_assignment_recovery() {
             golem_common::model::component::ComponentRevision::INITIAL,
         ),
         operation: None,
+        caller_waits: true,
     });
 
     assert!(DefaultWorkerService::should_track_for_assignment_recovery(
@@ -2288,6 +3054,105 @@ fn does_not_track_idle_workers_without_pending_work() {
     };
 
     assert!(!DefaultWorkerService::should_track_for_assignment_recovery(
+        &status
+    ));
+}
+
+#[test]
+fn tracks_unfinished_stream_session_completion_for_assignment_recovery() {
+    use golem_common::model::DurableStreamSessionStatus;
+    use golem_common::model::oplog::OplogErrorKind;
+
+    let key = test_invocation_id("stream-completion".into());
+    for (owner, error_kind, ended, expected) in [
+        (AgentStatus::Idle, None, false, false),
+        (AgentStatus::Idle, None, true, true),
+        (
+            AgentStatus::Failed,
+            Some(OplogErrorKind::Invocation),
+            false,
+            true,
+        ),
+        (AgentStatus::Exited, None, false, true),
+        (
+            AgentStatus::Failed,
+            Some(OplogErrorKind::Recovery),
+            false,
+            false,
+        ),
+    ] {
+        for never_live in [false, true] {
+            for finished in [None, Some(OplogIndex::from_u64(4))] {
+                let mut status = AgentStatusRecord {
+                    status: owner,
+                    last_error_kind: error_kind,
+                    never_live,
+                    ..Default::default()
+                };
+                status.durable_stream_sessions.insert(
+                    key,
+                    DurableStreamSessionStatus {
+                        session_key: Some(key),
+                        prepared: Some(OplogIndex::from_u64(2)),
+                        invocation_ended: ended,
+                        finished,
+                        ..Default::default()
+                    },
+                );
+                assert_eq!(
+                    DefaultWorkerService::should_track_for_assignment_recovery(&status),
+                    expected && !never_live && finished.is_none(),
+                    "owner={owner:?}, kind={error_kind:?}, ended={ended}, never_live={never_live}, finished={finished:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn stream_session_completion_survives_recent_invocation_result_eviction() {
+    use golem_common::model::DurableStreamSessionStatus;
+
+    let key = test_invocation_id("cancelled-stream".into());
+    let mut initial = AgentStatusRecord {
+        invocation_results: InvocationResultMembership::new(1, 128, 3),
+        ..Default::default()
+    };
+    initial.durable_stream_sessions.insert(
+        key,
+        DurableStreamSessionStatus {
+            session_key: Some(key),
+            prepared: Some(OplogIndex::INITIAL),
+            ..Default::default()
+        },
+    );
+    let mut entries = BTreeMap::from([
+        (OplogIndex::INITIAL, OplogEntry::recovery_succeeded()),
+        (
+            OplogIndex::from_u64(2),
+            OplogEntry::cancel_pending_invocation(key, None, None),
+        ),
+    ]);
+    invocation_pair(&mut entries, 3, &test_invocation_id("later-one".into()));
+    invocation_pair(&mut entries, 5, &test_invocation_id("later-two".into()));
+    let status = crate::worker::status::update_status_with_new_entries(
+        AgentMode::Durable,
+        initial,
+        entries,
+        &golem_common::model::RetryConfig::default(),
+    )
+    .unwrap()
+    .unwrap();
+
+    assert_eq!(status.status, AgentStatus::Idle);
+    assert!(!status.invocation_results.is_exact_complete());
+    assert!(status.invocation_results.position(&key).is_none());
+    assert!(status.invocation_results.might_contain(&key));
+    let session = status.durable_stream_sessions.get(&key).unwrap();
+    assert!(session.invocation_ended);
+    assert!(session.invocation_result.is_none());
+    assert!(status.has_pending_stream_session_completion());
+    assert!(DefaultWorkerService::should_track_for_assignment_recovery(
         &status
     ));
 }
@@ -2809,7 +3674,9 @@ fn test_create_entry(
     OplogEntry::create(Box::new(golem_common::model::oplog::CreateParameters {
         standalone_tool: None,
         agent_id: owned_agent_id.agent_id,
-        component_id: golem_common::model::component::ComponentId(uuid::Uuid::nil()),
+        component_id: Some(golem_common::model::component::ComponentId(
+            uuid::Uuid::nil(),
+        )),
         agent_type_name: None,
         canonical_key: None,
         owner_kind: golem_common::model::agent::OwnerKind::ComponentAgent,
@@ -3637,11 +4504,13 @@ async fn invocation_result_index_keeps_a_result_when_a_later_chunk_withdraws_its
             TraceId::generate(),
             Vec::new(),
             Vec::new(),
+            Default::default(),
+            true,
         ),
     );
     entries.insert(
         OplogIndex::from_u64(5),
-        OplogEntry::cancel_pending_invocation(key, None),
+        OplogEntry::cancel_pending_invocation(key, None, None),
     );
     // Chunks of two entries: the result is indexed before the chunk that withdraws the duplicate.
     let (service, _oplog, owned_agent_id) = index_test_service(entries);
@@ -3744,11 +4613,13 @@ async fn a_user_cancellation_of_a_bloom_positive_key_is_not_a_definitive_index_m
             TraceId::generate(),
             Vec::new(),
             Vec::new(),
+            Default::default(),
+            true,
         ),
     );
     entries.insert(
         OplogIndex::from_u64(9),
-        OplogEntry::cancel_pending_invocation(cancelled, None),
+        OplogEntry::cancel_pending_invocation(cancelled, None, None),
     );
     let (service, _oplog, owned_agent_id) = index_test_service(entries.clone());
 
@@ -3762,12 +4633,14 @@ async fn a_user_cancellation_of_a_bloom_positive_key_is_not_a_definitive_index_m
         oplog_idx: OplogIndex::from_u64(8),
         invocation_results,
         pending_invocations: vec![PendingInvocationRef {
+            ancestors_here: Default::default(),
             timestamp: Timestamp::now_utc(),
             not_before: None,
             oplog_index: OplogIndex::from_u64(8),
             idempotency_key: Some(cancelled),
             manual_update_target_revision: None,
             operation: None,
+            caller_waits: true,
         }],
         ..AgentStatusRecord::default()
     };
@@ -4013,6 +4886,8 @@ async fn a_background_failure_after_newer_results_is_not_answered_from_an_older_
             TraceId::generate(),
             Vec::new(),
             Vec::new(),
+            Default::default(),
+            true,
         )
     };
 
@@ -4029,11 +4904,11 @@ async fn a_background_failure_after_newer_results_is_not_answered_from_an_older_
     entries.insert(OplogIndex::from_u64(5), pending(&second_cancelled));
     entries.insert(
         OplogIndex::from_u64(6),
-        OplogEntry::cancel_pending_invocation(first_cancelled, None),
+        OplogEntry::cancel_pending_invocation(first_cancelled, None, None),
     );
     entries.insert(
         OplogIndex::from_u64(7),
-        OplogEntry::cancel_pending_invocation(second_cancelled, None),
+        OplogEntry::cancel_pending_invocation(second_cancelled, None, None),
     );
     entries.insert(
         OplogIndex::from_u64(8),

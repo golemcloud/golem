@@ -2,30 +2,30 @@ import { Callout, Steps } from "nextra/components"
 
 # Forking Durable Streams
 
-A Durable Streams fork is an **agent fork at an exact stream prefix**. Golem copies the source agent oplog through the cut, appends a fork boundary, and continues as an independently addressable agent. The source is unchanged.
+A Durable Streams fork is an **actor fork at an exact stream prefix**. Golem copies the source actor oplog through the cut, appends a fork boundary, and continues as an independently addressable actor. The source is unchanged.
 
 Shared prefix offsets remain valid on both branches. Reads from `-1` return the shared prefix followed by that branch's continuation in one JSON array or byte sequence. New source writes never wake or appear on the fork, and fork writes never appear on the source.
 
 ## What the fork inherits
 
-The target inherits agent state and stream history through the selected cut, stream schemas and content types, and—unless creation headers override it—the source session's expiry policy. The selected stream's terminal is reset at the cut, so a closed input can reopen unless fork initialization closes it again; other slots retain their cut-time state. Open output code continues on the forked agent, and open input slots receive writable fork URLs.
+The target inherits actor state and stream history through the selected cut, stream schemas and content types, and—unless creation headers override it—the source session's expiry policy. The selected stream's terminal is reset at the cut, so a closed input can reopen unless fork initialization closes it again; other slots retain their cut-time state. Open output code continues on the forked actor, and open input slots receive writable fork URLs.
 
 The target does **not** inherit the source's live attachment, external HTTP producer deduplication table, post-cut tombstones, or post-cut items. Its producer table starts fresh, so the same producer tuple can be accepted independently on source and fork. Long-poll and SSE readers attach to one branch only.
 
-External Durable Streams consumed by agent code are different: copied agent state retains the same remote URL and reader checkpoint, and copied writers retain the same producer identity and pending request. That does not fork the external service. See [External Durable Streams](/next/develop/durable-streams#producer-identity-and-idempotency).
+External Durable Streams consumed by actor code are different: copied actor state retains the same remote URL and reader checkpoint, and copied writers retain the same producer identity and pending request. That does not fork the external service. See [External Durable Streams](/next/develop/durable-streams#producer-identity-and-idempotency).
 
 ## Create and navigate a fork
 
 Given this source stream:
 
 ```text
-/echo/invocations/order-7/streams/input
+/echo/invocations/3b9e7a41-2c6d-4f8a-9b1e-5d7c0a2f4e68/streams/input
 ```
 
 the fork target is:
 
 ```text
-/echo/forks/retry-a/invocations/order-7/streams/input
+/echo/forks/retry-a/invocations/3b9e7a41-2c6d-4f8a-9b1e-5d7c0a2f4e68/streams/input
 ```
 
 <Steps>
@@ -36,7 +36,7 @@ Read the source and retain the opaque `Stream-Next-Offset` returned immediately 
 
 ```shell
 curl -i \
-  'https://api.example.com/echo/invocations/order-7/streams/input?offset=-1'
+  'https://api.example.com/echo/invocations/3b9e7a41-2c6d-4f8a-9b1e-5d7c0a2f4e68/streams/input?offset=-1'
 ```
 
 ### Create the fork
@@ -45,8 +45,8 @@ curl -i \
 
 ```shell
 curl -i -X PUT \
-  https://api.example.com/echo/forks/retry-a/invocations/order-7/streams/input \
-  -H 'Stream-Forked-From: /echo/invocations/order-7/streams/input' \
+  https://api.example.com/echo/forks/retry-a/invocations/3b9e7a41-2c6d-4f8a-9b1e-5d7c0a2f4e68/streams/input \
+  -H 'Stream-Forked-From: /echo/invocations/3b9e7a41-2c6d-4f8a-9b1e-5d7c0a2f4e68/streams/input' \
   -H 'Stream-Fork-Offset: 000000000000000000000000000000000000000000000000' \
   -H 'Content-Type: application/json' \
   --data '["fork-only"]'
@@ -60,32 +60,32 @@ Append to the source and fork URLs independently, then read each from `-1`. Both
 
 ### Inspect provenance
 
-`GET /echo/forks/retry-a/invocations/order-7` returns a manifest with every slot and a `fork` object containing `sourcePath`, `forkOffset`, and `subOffset`. Fork provenance is intentionally not repeated as response headers.
+`GET /echo/forks/retry-a/invocations/3b9e7a41-2c6d-4f8a-9b1e-5d7c0a2f4e68` returns a manifest with every slot and a `fork` object containing `sourcePath`, `forkOffset`, and `subOffset`. Fork provenance is intentionally not repeated as response headers.
 
 </Steps>
 
 The example offset is only a shape placeholder—always use the exact offset returned by the source.
 
-## Selecting the root agent
+## Selecting the root actor
 
-An [explicit mount selector](/next/invoke/making-custom-apis#selecting-an-agent-by-its-id) chooses the root agent **before** Durable Streams resolves sessions and named forks. Suppose `instance` is an optional query selector and the selected agent ID is `dc7f9909-2975-82b3-9635-2f5ba7c73782`:
+An [explicit mount selector](/next/invoke/making-custom-apis#selecting-an-actor-by-its-id) chooses the root actor **before** Durable Streams resolves sessions and named forks. Suppose `instance` is an optional query selector and the selected actor ID is `dc7f9909-2975-82b3-9635-2f5ba7c73782`:
 
 ```shell
 curl -i -X PUT \
-  'https://api.example.com/echo/forks/retry-a/invocations/order-7/streams/input?instance=dc7f9909-2975-82b3-9635-2f5ba7c73782' \
-  -H 'Stream-Forked-From: /echo/invocations/order-7/streams/input' \
+  'https://api.example.com/echo/forks/retry-a/invocations/3b9e7a41-2c6d-4f8a-9b1e-5d7c0a2f4e68/streams/input?instance=dc7f9909-2975-82b3-9635-2f5ba7c73782' \
+  -H 'Stream-Forked-From: /echo/invocations/3b9e7a41-2c6d-4f8a-9b1e-5d7c0a2f4e68/streams/input' \
   -H 'Content-Type: application/json'
 ```
 
-This forks `order-7` from the selected agent, not from the keyed agent. The source header is still a **path only**, as required by the Durable Streams fork protocol. It inherits the target URL's selected root; do not put the query selector in `Stream-Forked-From`. Cross-root source references are not supported. With a path selector, retain the same selector segment in source and target paths.
+This forks session `3b9e7a41-2c6d-4f8a-9b1e-5d7c0a2f4e68` from the selected actor, not from the keyed actor. The source header is still a **path only**, as required by the Durable Streams fork protocol. It inherits the target URL's selected root; do not put the query selector in `Stream-Forked-From`. Cross-root source references are not supported. With a path selector, retain the same selector segment in source and target paths.
 
 Returned `Location` and stream URLs retain the canonical selector. For example, the fork URL above retains `?instance=dc7f9909-2975-82b3-9635-2f5ba7c73782`; following that link stays within the same root. Other Durable Streams controls such as `offset` can be added to the query normally.
 
-The public fork name `retry-a` is **not** an agent ID. Golem derives the fork's agent ID from the root agent's ID and the public name. Two roots using `retry-a` and `order-7` therefore address different forks. A fork-of-fork still resolves both public fork names within the same selected root namespace.
+The public fork name `retry-a` is **not** an actor ID. Golem derives the fork's actor ID from the root actor's ID and the public name. Two roots that both use `retry-a` therefore address different forks. A fork-of-fork still resolves both public fork names within the same selected root namespace.
 
-If you already know a Durable Streams fork's actual agent ID, selecting it on a non-`/forks/` URL addresses that exact agent and can read its published sessions, provided the agent type, method and slot match. `/forks/<that-uuid>` does something different: it treats the UUID text as a public fork name and derives another agent ID. A further named fork from a directly selected fork agent uses that agent as its new root namespace.
+If you already know a Durable Streams fork's actual actor ID, selecting it on a non-`/forks/` URL addresses that exact actor and can read its published sessions, provided the actor type, method and slot match. `/forks/<that-uuid>` does something different: it treats the UUID text as a public fork name and derives another actor ID. A further named fork from a directly selected fork actor uses that actor as its new root namespace.
 
-SDK agent self-forks also copy agent state, but do not automatically publish inherited Durable Streams sessions. Durable Streams fork creation separately publishes the exported sessions and creation receipt. Selecting the agent ID of an SDK fork does not replace this publication step, and root `PUT` creation/reattachment is not the same operation as fork `PUT` export/retry. Existing cuts, receipts, retries and stream protocol behavior are unchanged by root selection.
+SDK actor self-forks also copy actor state, but do not automatically publish inherited Durable Streams sessions. Durable Streams fork creation separately publishes the exported sessions and creation receipt. Selecting the actor ID of an SDK fork does not replace this publication step, and root `PUT` creation/reattachment is not the same operation as fork `PUT` export/retry. Existing cuts, receipts, retries and stream protocol behavior are unchanged by root selection.
 
 ## Cuts and sub-offsets
 
@@ -96,7 +96,7 @@ SDK agent self-forks also copy agent state, but do not automatically publish inh
 - `403` — initial content or closure was supplied for a read-only output slot.
 - `409` — conflicting retry, soft-deleted source/target, or `max_forks_per_session` reached.
 - `413` — copied oplog prefix or initial body exceeds its limit.
-- `429` — per-agent fork rate exceeded; honor `Retry-After` when present.
+- `429` — per-actor fork rate exceeded; honor `Retry-After` when present.
 
 The worker-service settings and defaults are documented in [Operating Durable Streams](/next/operate/durable_streams#gateway-configuration). A deleted fork slot remains tombstoned and cannot be recreated.
 

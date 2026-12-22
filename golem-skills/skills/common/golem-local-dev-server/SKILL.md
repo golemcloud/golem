@@ -1,6 +1,6 @@
 ---
 name: golem-local-dev-server
-description: "Starting, configuring, and debugging the local Golem development server with `golem server`. Use when asked to start, stop, clean, or configure the local Golem server, or when you need to enable debug logs, find a useful tracing target, or diagnose runtime behavior of a deployed agent (e.g. status-code retry not firing, semantic trap retry decisions, durability events)."
+description: "Starting, configuring, and debugging the local Golem development server with `golem server`. Use when asked to start, stop, clean, or configure the local Golem server, or when you need to enable debug logs, find a useful tracing target, or diagnose runtime behavior of a deployed actor (agent) (e.g. status-code retry not firing, semantic trap retry decisions, durability events)."
 ---
 
 # Local Golem Development Server (`golem server`)
@@ -32,13 +32,13 @@ golem server run
 | `--data-dir <PATH>` | Directory to store data in | Platform-specific (see below) |
 | `--system-memory-override <SIZE>` | Override detected system memory, e.g. `2GiB`; not a hard RSS limit | Environment variable, config file, manifest, then host/cgroup detection |
 | `--clean` | Clean the data directory before starting | `false` |
-| `--agent-filesystem-root <PATH>` | Override the default root of the agent filesystems. Layout: `<root>/<environment_id>/<component_id>/<agent_segment>/`; the agent segment is the agent name with each character that is not an ASCII letter, a digit, `-` or `_` replaced by `_`, cut to 32 characters, then `-` and the BLAKE3 hash of the agent id | `<data_dir>/agents` on macOS; temporary directories on other platforms |
+| `--actor-filesystem-root <PATH>` | Override the default root of the actor filesystems. Layout: `<root>/<environment_id>/<component_id>/<agent_segment>/`; the actor segment is the actor name with each character that is not an ASCII letter, a digit, `-` or `_` replaced by `_`, cut to 32 characters, then `-` and the BLAKE3 hash of the actor id | `<data_dir>/agents` on macOS; temporary directories on other platforms |
 
-On macOS, the native local server defaults to `Apfs` storage at `<data_dir>/agents` with filesystem snapshots enabled. APFS is for local development and tests only. It provides no per-agent disk limits or filesystem usage metering. To disable snapshots, set `filesystem_snapshots.enabled = false` or `GOLEM__FILESYSTEM_SNAPSHOTS__ENABLED=false`. Snapshots use blob storage at `<data_dir>/blobs`. With snapshots enabled, the server generates and retains a repository key in `<data_dir>/filesystem-snapshots.repository-key` when no key is configured.
+On macOS, the native local server defaults to `Apfs` storage at `<data_dir>/agents` with filesystem snapshots enabled. APFS is for local development and tests only. It provides no per-actor disk limits or filesystem usage metering. To disable snapshots, set `filesystem_snapshots.enabled = false` or `GOLEM__FILESYSTEM_SNAPSHOTS__ENABLED=false`. Snapshots use blob storage at `<data_dir>/blobs`. With snapshots enabled, the server generates and retains a repository key in `<data_dir>/filesystem-snapshots.repository-key` when no key is configured.
 
-On other platforms, the default storage is `Temporary` and filesystem snapshots are disabled. Supplying `--agent-filesystem-root` selects `Directory` storage there, with filesystem snapshots still disabled.
+On other platforms, the default storage is `Temporary` and filesystem snapshots are disabled. Supplying `--actor-filesystem-root` selects `Directory` storage there, with filesystem snapshots still disabled.
 
-The filesystem settings are `[advanced.worker_executor.filesystem_storage]` and `[filesystem_snapshots]` in the `--config` file, or the `GOLEM_ADVANCED__WORKER_EXECUTOR__FILESYSTEM_STORAGE__*` and `GOLEM__FILESYSTEM_SNAPSHOTS__*` environment variables; see [Configuration File](#configuration-file). They override the platform defaults and `localServer.agentFilesystemRoot`, and `--agent-filesystem-root` overrides them. A storage mode that another layer selects does not keep the root of the replaced mode, so give `root` together with `type`. To use `Directory` or `Temporary`, keep `filesystem_snapshots.enabled = false`.
+The filesystem settings are `[advanced.worker_executor.filesystem_storage]` and `[filesystem_snapshots]` in the `--config` file, or the `GOLEM_ADVANCED__WORKER_EXECUTOR__FILESYSTEM_STORAGE__*` and `GOLEM__FILESYSTEM_SNAPSHOTS__*` environment variables; see [Configuration File](#configuration-file). They override the platform defaults and `localServer.agentFilesystemRoot`, and `--actor-filesystem-root` overrides them. A storage mode that another layer selects does not keep the root of the replaced mode, so give `root` together with `type`. To use `Directory` or `Temporary`, keep `filesystem_snapshots.enabled = false`.
 
 #### Examples
 
@@ -60,10 +60,10 @@ Start fresh, deleting all previous state:
 golem server run --clean
 ```
 
-Start with a custom data directory and deterministic agent filesystems:
+Start with a custom data directory and deterministic actor filesystems:
 
 ```shell
-golem server run --data-dir ./my-data --agent-filesystem-root ./agent-fs
+golem server run --data-dir ./my-data --actor-filesystem-root ./agent-fs
 ```
 
 Write port information to a file (useful for scripting and CI):
@@ -98,14 +98,14 @@ The application manifest can configure the built-in local preset in its `localSe
 
 #### Memory Budget
 
-Override detected system memory to leave room for other applications and control how much memory a local server uses for agent admission and eviction. This is useful for everyday development, smaller machines, and running multiple servers. Without an override, Golem detects host or cgroup memory; on macOS, a local server sees the full host RAM.
+Override detected system memory to leave room for other applications and control how much memory a local server uses for actor admission and eviction. This is useful for everyday development, smaller machines, and running multiple servers. Without an override, Golem detects host or cgroup memory; on macOS, a local server sees the full host RAM.
 
 ```shell
 golem server run --system-memory-override 2GiB
 GOLEM_ADVANCED__WORKER_EXECUTOR__MEMORY__SYSTEM_MEMORY_OVERRIDE=2147483648 golem server run
 ```
 
-The flag and the manifest field use the same positive byte-size format. Units are case-insensitive: `1mb` and `1MB` mean 1,000,000 bytes; `1MiB` means 1,048,576 bytes. Whole-number quantities and ASCII spaces are accepted; use `1536 MiB` instead of `1.5 GiB`. A value without a unit means bytes. Quote unitless values in YAML. The environment variable and the config file field `advanced.worker_executor.memory.system_memory_override` take a number of bytes. Precedence is the `--system-memory-override` flag, then the environment variable, then the config file, then `localServer.systemMemoryOverride` in the manifest, then automatic detection. All of them set the executor's `memory.system_memory_override`. The executor uses 80% for agent admission and eviction, leaving 20% for host overhead. This is not an OS-enforced process RSS limit; compilation and other host allocations can exceed it. Check the startup log's measured memory limit and monitor RSS under load.
+The flag and the manifest field use the same positive byte-size format. Units are case-insensitive: `1mb` and `1MB` mean 1,000,000 bytes; `1MiB` means 1,048,576 bytes. Whole-number quantities and ASCII spaces are accepted; use `1536 MiB` instead of `1.5 GiB`. A value without a unit means bytes. Quote unitless values in YAML. The environment variable and the config file field `advanced.worker_executor.memory.system_memory_override` take a number of bytes. Precedence is the `--system-memory-override` flag, then the environment variable, then the config file, then `localServer.systemMemoryOverride` in the manifest, then automatic detection. All of them set the executor's `memory.system_memory_override`. The executor uses 80% for actor admission and eviction, leaving 20% for host overhead. This is not an OS-enforced process RSS limit; compilation and other host allocations can exceed it. Check the startup log's measured memory limit and monitor RSS under load.
 
 ```yaml
 localServer:
@@ -114,7 +114,13 @@ localServer:
 
 #### Manual Testing with Free Ports
 
-For manual testing in temporary apps, pass `0` directly as `golem server run` flags to let the OS assign free ports:
+For manual testing in temporary apps, pass `0` directly as `golem server run` flags to let the OS assign free ports. Run both blocks in the application root. Stop any earlier server that uses `.golem/data` in this directory, then remove any stale ports file:
+
+```shell
+rm -f .golem/ports.json
+```
+
+Start the server only if `rm` exits with status 0:
 
 ```shell
 golem server run \
@@ -125,7 +131,7 @@ golem server run \
   --data-dir .golem/data
 ```
 
-The `0` flag values request OS-assigned free ports. The `--ports-file` path records the actual bound ports and is also the readiness signal; wait for `.golem/ports.json` before sending requests.
+The `0` flag values request OS-assigned free ports. The `--ports-file` path records the actual bound ports and is also the readiness signal; wait for `.golem/ports.json` before sending requests. The server does not remove the ports file when it stops, and `--clean` removes only the data directory. A ports file from an earlier run ends the wait before the server is ready and contains the ports of the earlier run. If the server process exits before the ports file appears, stop waiting. When `golem` finds the application manifest in a parent directory, it resolves the relative `--ports-file` and `--data-dir` paths from the application root, and `rm` resolves its path from the current directory.
 
 Do not put `0` in manifest `localServer` port fields. Manifest `localServer.customRequestPort` and `localServer.mcpPort` values are used for deployment `subdomain` expansion and must be stable nonzero ports.
 
@@ -224,11 +230,11 @@ max_connections = 10
 
 Supply the password through `GOLEM__POSTGRES__PASSWORD`. For S3, set `blob_store = "s3"` at the top level and the `components_bucket` and `data_bucket` fields in `[object_storage]`. Namespace prefixes keep blob kinds separate, so the buckets can be the same. The same settings reach every service. Plan quotas are in `[advanced.registry_service.initial_plans.default]`, and OAuth2 login is `[advanced.registry_service.login]`.
 
-In the default SQLite setup, all state is in the data directory: `registry.db`, `shard_manager.db`, `scheduler.db` and `gateway-sessions.db`, one database per agent in `kv-store/*.db`, and the blobs in `blobs/`.
+In the default SQLite setup, all state is in the data directory: `registry.db`, `shard_manager.db`, `scheduler.db` and `gateway-sessions.db`, one database per actor in `kv-store/*.db`, and the blobs in `blobs/`.
 
-#### Warning: `--agent-filesystem-root`
+#### Warning: `--actor-filesystem-root`
 
-**Do not use `--agent-filesystem-root` unless you have a specific reason.** On macOS, the local server already keeps agent files on `Apfs` storage at `<data_dir>/agents`, and this option moves that root. The new root must be on a volume that can clone files, or the server fails to start. On other platforms, this option replaces the default random temporary directories with deterministic paths. Manually modifying files under this root while agents are running can break durable execution guarantees — Golem relies on controlling the agent filesystem to ensure consistency across restarts and replays. This flag is intended for advanced debugging and inspection scenarios only.
+**Do not use `--actor-filesystem-root` unless you have a specific reason.** On macOS, the local server already keeps actor files on `Apfs` storage at `<data_dir>/agents`, and this option moves that root. The new root must be on a volume that can clone files, or the server fails to start. On other platforms, this option replaces the default random temporary directories with deterministic paths. Manually modifying files under this root while actors are running can break durable execution guarantees — Golem relies on controlling the actor filesystem to ensure consistency across restarts and replays. This flag is intended for advanced debugging and inspection scenarios only.
 
 ### `golem server clean`
 
@@ -238,23 +244,23 @@ Deletes the local server's data directory without starting the server.
 golem server clean
 ```
 
-This removes all stored state including deployed components, agent data, and operation logs.
+This removes all stored state including deployed components, actor data, and operation logs.
 
 This removes the data directory that `golem server run` uses with the same configuration: `data_dir` from the `--config` file or the `GOLEM__DATA_DIR` environment variable, then `localServer.dataDir` of a discovered manifest, then the platform default data directory. It refuses when a store keeps state outside the data directory, for example a Postgres database, S3 blob storage, or a path that leaves the data directory through `..` or a symlink, because deleting the directory would not delete the server state. It also refuses when the data directory itself is a symlink, because deleting a symlink does not delete its target. `golem server run --clean` refuses in the same cases. Pass `-X` to ignore a discovered manifest. The CLI displays the resolved absolute path and asks for confirmation before deleting it; filesystem roots are always rejected.
 
 ## Important Notes
 
-- **Cleanup deletes all state**: Both `golem server clean` and `golem server run --clean` delete all existing agents, deployed components, and data from the resolved directory. Never run either command without explicitly asking the user for confirmation first. In a non-interactive workflow, pass `--yes` only after the user approves the exact target path.
-- **The server runs in the foreground**: It blocks the terminal. Run it in a separate terminal or background process before deploying or invoking agents.
+- **Cleanup deletes all state**: Both `golem server clean` and `golem server run --clean` delete all existing actors, deployed components, and data from the resolved directory. Never run either command without explicitly asking the user for confirmation first. In a non-interactive workflow, pass `--yes` only after the user approves the exact target path.
+- **The server runs in the foreground**: It blocks the terminal. Run it in a separate terminal or background process before deploying or invoking actors.
 - **Stop the server with Ctrl+C or SIGTERM**: See [Stopping the Server](#stopping-the-server).
-- **Deploy after starting**: Components must be deployed with `golem deploy` after the server is running before agents can be invoked.
+- **Deploy after starting**: Components must be deployed with `golem deploy` after the server is running before actors can be invoked.
 - **File limits**: On startup the server automatically attempts to increase the OS file descriptor limit to 1,000,000 for better performance.
 
 ## Typical Development Workflow
 
 1. Start the server: `golem server run`
 2. In another terminal, deploy: `golem deploy --yes`
-3. Invoke agents or use the REPL: `golem repl`
+3. Invoke actors or use the REPL: `golem repl`
 4. After code changes, redeploy: `golem deploy --yes --reset`
 
 ## Stopping the Server

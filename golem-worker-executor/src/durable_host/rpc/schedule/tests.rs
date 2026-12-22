@@ -80,6 +80,7 @@ impl WorkerProxy for ScheduleSession {
         _: InvocationContextStack,
         _: Vec<AgentConfigEntryDto>,
         _: Caller,
+        _: &golem_common::base_model::InvocationAncestors,
         _: &AuthCtx,
         _: Option<IdempotencyKey>,
         _: InvocationFreshnessDisposition,
@@ -95,6 +96,7 @@ impl WorkerProxy for ScheduleSession {
         _: InvocationContextStack,
         _: Vec<AgentConfigEntryDto>,
         _: Caller,
+        _: &golem_common::base_model::InvocationAncestors,
         _: &AuthCtx,
         _: Option<IdempotencyKey>,
     ) -> Result<AgentFingerprint, WorkerProxyError> {
@@ -115,6 +117,7 @@ impl WorkerProxy for ScheduleSession {
         _: InvocationContextStack,
         _: Vec<AgentConfigEntryDto>,
         _: Caller,
+        _: &golem_common::base_model::InvocationAncestors,
         _: EnvironmentId,
         _: &AuthCtx,
         _: Option<ScopeCard>,
@@ -240,7 +243,7 @@ impl WorkerProxy for ScheduleSession {
         _: ComponentRevision,
         _: InvocationId,
         _: AccountId,
-        _: Vec<(String, String)>,
+        _: Vec<golem_api_grpc::proto::golem::worker::TypedAgentConfigEntry>,
         _: golem_api_grpc::proto::golem::worker::AgentMetadata,
         _: OplogIndex,
         _: Vec<golem_api_grpc::proto::golem::worker::RawOplogEntry>,
@@ -264,12 +267,14 @@ async fn remote_schedule(
     let rpc = RemoteInvocationRpc::new(
         Arc::new(ScheduleSession(answer(final_id.id()))),
         Arc::new(ShardServiceDefault::new()),
+        Arc::new(crate::services::rpc::protocol_tests::HandleEnvironments),
     );
     rpc.schedule_invocation(
         &target,
         fingerprint,
         request_key,
         AgentInvocation::AgentMethod {
+            ancestors: Default::default(),
             idempotency_key: final_id.id(),
             method_name: "increment".to_string(),
             input: SchemaValue::Tuple {

@@ -15,9 +15,9 @@
 use desert_rust::BinaryCodec;
 use golem_api_grpc::proto::golem;
 use golem_common::SafeDisplay;
-use golem_common::metrics::api::ApiErrorDetails;
 use golem_common::model::component::{ComponentId, ComponentRevision};
 use golem_common::model::environment::EnvironmentId;
+use golem_common::model::error::ApiErrorDetails;
 use golem_common::model::oplog::{AgentError, ReplayDivergence};
 use golem_common::model::quota::ResourceName;
 use golem_common::model::{
@@ -191,7 +191,9 @@ pub enum WorkerExecutorError {
     /// not supported yet; until it is, this typed answer replaces the spec's `202`.
     CannotCancelRunningInvocation,
     /// The agent is a never-live sandbox fork. It runs only to replay its history for a pending
-    /// automatic update, so it refuses new work and reads that need a running instance.
+    /// automatic update, so it refuses new work and the reads that need a running instance:
+    /// wallet reads, and file reads and listings in `Live` mode. Other file reads and listings
+    /// give its filesystem snapshot.
     AgentNeverLive {
         agent_id: AgentId,
     },
@@ -200,6 +202,17 @@ pub enum WorkerExecutorError {
     /// raised as a trap and fails the update as not replayable.
     NeverLiveEffectRefused {
         boundary: String,
+    },
+    /// The target agent has as many due pending invocations as its pending bound allows. The
+    /// request was not accepted; the caller may retry it after `retry_after_seconds`.
+    PendingBoundFull {
+        agent_id: AgentId,
+        retry_after_seconds: u64,
+    },
+    /// The call would wait for an invocation of its target that the call itself descends from,
+    /// so it would never run. The request was not accepted, or was ended before it started.
+    ReentrantCall {
+        details: String,
     },
 }
 
@@ -225,7 +238,8 @@ pub enum StaleCursorReason {
     /// made up.
     PastEnd { last_oplog_index: OplogIndex },
     /// The cursor came from the pages of another query: a search of another query, a search for
-    /// a read without a query, or a read without a query for a search.
+    /// a read without a query, or a read without a query for a search. Or it came from the pages
+    /// of another incarnation of the agent, which was deleted and created again under the same ID.
     QueryMismatch,
 }
 
@@ -353,6 +367,14 @@ impl WorkerExecutorError {
     pub fn permission_denied(details: impl Into<String>) -> Self {
         Self::PermissionDenied {
             details: details.into(),
+        }
+    }
+
+    pub fn reentrant_call(agent_id: &AgentId) -> Self {
+        Self::ReentrantCall {
+            details: format!(
+                "the call to agent {agent_id} would wait for an invocation it descends from"
+            ),
         }
     }
 
@@ -629,7 +651,8 @@ impl Display for WorkerExecutorError {
             } => write!(
                 f,
                 "Stale oplog cursor: the cursor to index {next_oplog_index} of the oplog of \
-                 {agent_id} comes from the pages of another query"
+                 {agent_id} comes from the pages of another query or of another incarnation \
+                 of the agent"
             ),
             Self::InvocationCancelled => write!(f, "Invocation was cancelled before execution"),
             Self::CannotCancelRunningInvocation => {
@@ -638,13 +661,23 @@ impl Display for WorkerExecutorError {
             Self::AgentNeverLive { agent_id } => write!(
                 f,
                 "Agent {agent_id} is a never-live sandbox fork. It does not accept invocations, \
-                 and its files and wallet cannot be read."
+                 and its wallet and its live files cannot be read; a file read or a listing gives \
+                 the files of its filesystem snapshot."
             ),
             Self::NeverLiveEffectRefused { boundary } => write!(
                 f,
                 "A never-live agent cannot execute {boundary}: replaying its history needs an \
                  effect on a peer"
             ),
+            Self::PendingBoundFull {
+                agent_id,
+                retry_after_seconds,
+            } => write!(
+                f,
+                "Agent {agent_id} has too many pending invocations; retry after \
+                 {retry_after_seconds} seconds"
+            ),
+            Self::ReentrantCall { details } => write!(f, "Reentrant call: {details}"),
         }
     }
 }
@@ -701,6 +734,8 @@ impl Error for WorkerExecutorError {
             Self::CannotCancelRunningInvocation => "Cannot cancel a running invocation yet",
             Self::AgentNeverLive { .. } => "Agent is a never-live sandbox fork",
             Self::NeverLiveEffectRefused { .. } => "A never-live agent refused a peer effect",
+            Self::PendingBoundFull { .. } => "Too many pending invocations",
+            Self::ReentrantCall { .. } => "Reentrant call",
         }
     }
 }
@@ -749,6 +784,8 @@ impl ApiErrorDetails for WorkerExecutorError {
             Self::CannotCancelRunningInvocation => "CannotCancelRunningInvocation",
             Self::AgentNeverLive { .. } => "AgentNeverLive",
             Self::NeverLiveEffectRefused { .. } => "NeverLiveEffectRefused",
+            Self::PendingBoundFull { .. } => "PendingBoundFull",
+            Self::ReentrantCall { .. } => "ReentrantCall",
         }
     }
 
@@ -769,6 +806,8 @@ impl ApiErrorDetails for WorkerExecutorError {
             | Self::InvocationCancelled
             | Self::CannotCancelRunningInvocation
             | Self::AgentNeverLive { .. }
+            | Self::PendingBoundFull { .. }
+            | Self::ReentrantCall { .. }
             | Self::ComponentNotFound { .. } => true,
             Self::InvalidRequest { .. }
             | Self::AgentCreationFailed { .. }
@@ -857,14 +896,16 @@ impl From<WorkerExecutorError> for Status {
             | WorkerExecutorError::CreateIdempotencyKeyConflict { .. }
             | WorkerExecutorError::InvocationCancelled
             | WorkerExecutorError::CannotCancelRunningInvocation
+            | WorkerExecutorError::PendingBoundFull { .. }
+            | WorkerExecutorError::ReentrantCall { .. }
             | WorkerExecutorError::AgentKeyCollision { .. }
             | WorkerExecutorError::AgentNeverLive { .. }
             | WorkerExecutorError::NeverLiveEffectRefused { .. }
             | WorkerExecutorError::AgentAlreadyExists { .. }) => {
-                let code = if matches!(error, WorkerExecutorError::AgentAlreadyExists { .. }) {
-                    tonic::Code::AlreadyExists
-                } else {
-                    tonic::Code::FailedPrecondition
+                let code = match error {
+                    WorkerExecutorError::AgentAlreadyExists { .. } => tonic::Code::AlreadyExists,
+                    WorkerExecutorError::PendingBoundFull { .. } => tonic::Code::ResourceExhausted,
+                    _ => tonic::Code::FailedPrecondition,
                 };
                 let message = error.to_string();
                 let details = golem::worker::v1::WorkerExecutionError::from(error).encode_to_vec();
@@ -1264,6 +1305,26 @@ impl From<WorkerExecutorError> for golem::worker::v1::WorkerExecutionError {
                     ),
                 ),
             },
+            WorkerExecutorError::PendingBoundFull {
+                agent_id,
+                retry_after_seconds,
+            } => Self {
+                error: Some(
+                    golem::worker::v1::worker_execution_error::Error::PendingBoundFull(
+                        golem::worker::v1::PendingBoundFull {
+                            agent_id: Some(agent_id.into()),
+                            retry_after_seconds,
+                        },
+                    ),
+                ),
+            },
+            WorkerExecutorError::ReentrantCall { details } => Self {
+                error: Some(
+                    golem::worker::v1::worker_execution_error::Error::ReentrantCall(
+                        golem::worker::v1::ReentrantCall { details },
+                    ),
+                ),
+            },
             // The client cannot act on the epochs; what it can do is what it does for a lapsed
             // lease - refresh its routing table and retry on the owner. A fence can land in the
             // middle of an invocation, and the retry is still one invocation, not a second: the
@@ -1631,6 +1692,20 @@ impl TryFrom<golem::worker::v1::WorkerExecutionError> for WorkerExecutorError {
             )) => Ok(Self::NeverLiveEffectRefused {
                 boundary: error.boundary,
             }),
+            Some(golem::worker::v1::worker_execution_error::Error::PendingBoundFull(error)) => {
+                Ok(Self::PendingBoundFull {
+                    agent_id: error
+                        .agent_id
+                        .ok_or("Missing agent_id")?
+                        .try_into()?,
+                    retry_after_seconds: error.retry_after_seconds,
+                })
+            }
+            Some(golem::worker::v1::worker_execution_error::Error::ReentrantCall(error)) => {
+                Ok(Self::ReentrantCall {
+                    details: error.details,
+                })
+            }
         }
     }
 }
@@ -1652,6 +1727,7 @@ pub enum GolemSpecificWasmTrap {
         environment_id: EnvironmentId,
         resource_name: ResourceName,
         timestamp: Timestamp,
+        retry_at: Option<jiff::Timestamp>,
     },
     /// A read-only agent method attempted to perform a side effect (outgoing HTTP or RPC)
     /// while the worker context's invocation strictness mode was set to `ReadOnly`.
@@ -1765,6 +1841,7 @@ mod read_only_violation_trap_tests {
             WorkerExecutorError::NeverLiveEffectRefused {
                 boundary: "golem::rpc::wasm-rpc::invoke-and-await".to_string(),
             },
+            WorkerExecutorError::reentrant_call(&golem_common::model::AgentId::from_parts(7, 4)),
         ] {
             let status: Status = expected.clone().into();
             assert_eq!(status.code(), tonic::Code::FailedPrecondition);
@@ -1773,6 +1850,16 @@ mod read_only_violation_trap_tests {
                 Some(expected)
             );
         }
+        let expected = WorkerExecutorError::PendingBoundFull {
+            agent_id: golem_common::model::AgentId::from_parts(7, 5),
+            retry_after_seconds: 3,
+        };
+        let status: Status = expected.clone().into();
+        assert_eq!(status.code(), tonic::Code::ResourceExhausted);
+        assert_eq!(
+            WorkerExecutorError::from_status_details(&status),
+            Some(expected)
+        );
         let expected = WorkerExecutorError::worker_already_exists(
             golem_common::model::AgentId::from_parts(7, 2),
         );

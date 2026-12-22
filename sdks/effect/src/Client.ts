@@ -17,6 +17,7 @@ import type { Invocation, InvocationId } from "./InvocationId.js"
 import { AgentHostClient } from "./host/AgentHostClient.js"
 import { RpcClient, type RpcConnection } from "./host/RpcClient.js"
 import { agentIdFromWit, agentIdToWit } from "./internal/agentId.js"
+import { nonEnumerableAliases } from "./internal/nonEnumerableAliases.js"
 import {
   awaitInvocation,
   scheduleInvocation,
@@ -41,20 +42,24 @@ import { decodeFromWire, type UnsupportedSchemaError } from "./WitCodec.js"
 type AnyMethodSpec = MethodSpec<any, any, any>
 export type RpcError = Exclude<
   AgentHost.RpcError,
-  { readonly tag: "cancelled" } | { readonly tag: "cannot-cancel-running" }
+  | { readonly tag: "cancelled" }
+  | { readonly tag: "cannot-cancel-running" }
+  | { readonly tag: "reentrant-call" }
 >
 /**
  * Failures of remote calls and client construction. `RpcCallError` carries the host
  * `rpc-error`: `not-found` for an unknown agent ID, an ID of another agent type, or an unknown
  * invocation; `denied` for a caller that is neither the starter of an invocation nor a manager;
  * and `conflict` for a keyed create whose key is current. `RpcCancelled` means the awaited
- * invocation was cancelled before it started, and `RpcCannotCancelRunning` that a cancellation
- * found the invocation already running.
+ * invocation was cancelled before it started, `RpcCannotCancelRunning` that a cancellation
+ * found the invocation already running, and `RpcReentrantCall` that the call would wait for an
+ * invocation of its target that the call itself descends from, so it would never run.
  */
 export type RemoteCallError =
   | { readonly _tag: "RpcCallError"; readonly cause: RpcError }
   | { readonly _tag: "RpcCancelled"; readonly reason: string }
   | { readonly _tag: "RpcCannotCancelRunning"; readonly reason: string }
+  | { readonly _tag: "RpcReentrantCall"; readonly reason: string }
   | { readonly _tag: "InvalidUuidError"; readonly value: string; readonly reason: string }
   | { readonly _tag: "RemoteResponseError"; readonly reason: string }
   | { readonly _tag: "ScopeCardUnavailableError"; readonly reason: string }
@@ -159,10 +164,12 @@ export interface EphemeralRemoteMethod<
  * cannot be called through a typed client.
  */
 const agentIdMember = "agentId"
+const actorIdMember = "actorId"
 
 /**
  * A client of one durable agent. `agentId` reads the ID of the agent from the host; on a client
- * of `upsert` it creates the agent when it is missing, without invoking a method.
+ * of `upsert` it creates the agent when it is missing, without invoking a method. `actorId` is the
+ * same Effect, unless the agent declares a method named `actorId`.
  */
 export type RemoteAgent<Methods extends Record<string, AnyMethodSpec>> = {
   readonly [K in Exclude<keyof Methods, typeof agentIdMember>]: Methods[K] extends MethodSpec<
@@ -172,7 +179,11 @@ export type RemoteAgent<Methods extends Record<string, AnyMethodSpec>> = {
   >
     ? RemoteMethod<P, S, E>
     : never
-} & { readonly agentId: Effect.Effect<AgentId, RemoteCallError> }
+} & {
+  readonly agentId: Effect.Effect<AgentId, RemoteCallError>
+} & (typeof actorIdMember extends keyof Methods
+    ? unknown
+    : { readonly actorId: Effect.Effect<AgentId, RemoteCallError> })
 export type EphemeralRemoteAgent<Methods extends Record<string, AnyMethodSpec>> = {
   readonly [K in keyof Methods]: Methods[K] extends MethodSpec<infer P, infer S, infer E>
     ? EphemeralRemoteMethod<P, S, E>
@@ -379,7 +390,7 @@ export const registeredTypeOf = (id: AgentId) =>
   Effect.gen(function* () {
     const raw = yield* witAgentId(id)
     const host = yield* AgentHostClient
-    const registered = yield* Effect.try({
+    const registered = yield* Effect.tryPromise({
       try: () => host.getAgentTypeByAgentId(raw),
       catch: wrapHostThrow,
     })
@@ -477,7 +488,13 @@ const buildRemote = (
       awaited(input, card)
     remote[name] = Object.assign(call, { trigger, schedule, withScopeCard })
   }
-  if (!ephemeral) remote[agentIdMember] = connectionAgentId(rpc)
+  if (!ephemeral) {
+    remote[agentIdMember] = connectionAgentId(rpc)
+    if (!Object.hasOwn(remote, actorIdMember)) {
+      remote[actorIdMember] = remote[agentIdMember]
+      nonEnumerableAliases(remote, actorIdMember)
+    }
+  }
   return remote
 }
 
@@ -771,3 +788,10 @@ export const clientFor = <
     (def.mode ?? "durable") === "ephemeral" ? { upsert } : { bindSelf, upsert, create, getById }
   ) as AgentClient<C, Methods, Mode, F>
 }
+/** Actor client synonyms. @since 1.6.0 @category models */
+export {
+  defineAgentClient as defineActorClient,
+  type RemoteAgent as RemoteActor,
+  type EphemeralRemoteAgent as EphemeralRemoteActor,
+  type AgentClient as ActorClient,
+} from "./Client.js"

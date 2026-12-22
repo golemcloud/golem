@@ -1,5 +1,6 @@
 ---
 title: "Golem is Heading to KubeCon 2025"
+description: "Learn why Golem joined KubeCon 2025 and what the team had planned for developers interested in Kubernetes and distributed computing."
 date: "2025-04-16"
 # date sourced from site-deploy timestamp "Wed Apr 16 2025" embedded in first wayback snapshot of post (web.archive.org/web/20250426171811/https://www.golem.cloud/post/golem-is-heading-to-kubecon-2025)
 author: "Golem Cloud"

@@ -1,28 +1,32 @@
 import { Cards } from "nextra/components"
 import { BookOpen, Code, LibraryBig, Rocket, SquareFunction, Terminal } from "lucide-react"
-import { GolemIcon } from "@/components/golem-logo"
 
-# Golem documentation
+# Build an app on Golem
 
-Golem is an open-source runtime for AI agents. Each agent is a long-lived, isolated instance with its own memory and filesystem that survives crashes, restarts, and deployments without repeating finished work. The same deployment runs the agents' tools, such as a shell, Node.js, npm, and the TypeScript compiler, and serves what they produce: APIs, web front-ends, files, and live streams. Permission cards limit what each agent may do.
+Golem is an application cloud for software you write or ask a coding agent to build. Run a check-in desk for one afternoon, a service for thousands of devices or an AI agent that waits for approval. The runtime enforces access limits, recovers interrupted work and releases compute when idle actors unload.
 
-You can run Golem on your machine from a single binary, on your own infrastructure, or on Golem Cloud.
-
-## Get started
-
-<Cards num={3}>
-  <Cards.Card title="What is Golem?" href="/v1.6/what-is-golem" icon={<GolemIcon />} />
-  <Cards.Card title="Quickstart" href="/v1.6/quickstart" icon={<Rocket />} />
-  <Cards.Card title="Concepts" href="/v1.6/concepts/agents" icon={<BookOpen />} />
-</Cards>
-
-Comparing Golem with a durable execution engine, an actor platform, an agent framework, or a sandbox service? Read [How Golem compares](/v1.6/comparison).
-
-## Guides and references
+## Try it locally
 
 <Cards num={2}>
-  <Cards.Card title="Develop" href="/v1.6/develop" icon={<Code />} />
-  <Cards.Card title="Invoke" href="/v1.6/invoke" icon={<SquareFunction />} />
-  <Cards.Card title="CLI" href="/v1.6/cli" icon={<Terminal />} />
-  <Cards.Card title="REST API" href="/v1.6/rest-api" icon={<LibraryBig />} />
+  <Cards.Card title="Build the spending tracker" href="/v1.6/spending-tracker" icon={<Rocket />} />
+  <Cards.Card title="Recover a counter after a restart" href="/v1.6/quickstart" icon={<Terminal />} />
 </Cards>
+
+The TypeScript tracker lets you verify what an app can do with sample data. Block an upload, recover an interrupted report and add a budget without losing transactions. The quickstart shows recovery in TypeScript, Effect, Rust, Scala, MoonBit or Go.
+
+## Choose your path
+
+<Cards num={2}>
+  <Cards.Card title="How an app works" href="/v1.6/what-is-golem" icon={<BookOpen />} />
+  <Cards.Card title="Limit what code can do" href="/v1.6/concepts/permissions" icon={<SquareFunction />} />
+  <Cards.Card title="Build and serve an app" href="/v1.6/develop" icon={<Code />} />
+  <Cards.Card title="Build an AI agent" href="/v1.6/concepts/harnesses" icon={<Code />} />
+  <Cards.Card title="Limit a builder to one environment" href="/v1.6/cli/permissions#scope-a-builder-to-one-environment" icon={<Terminal />} />
+  <Cards.Card title="Find a recipe" href="/v1.6/how-to-guides" icon={<LibraryBig />} />
+</Cards>
+
+Explore [temporary apps, personal apps, distributed services and workflows](/v1.6/workloads). If you already have an app, [connect your backend](/v1.6/concepts/artifacts#keeping-an-existing-web-app) or [compare runtimes](/v1.6/comparison).
+
+[Deploy an application](/v1.6/usage) to a running Golem server, [explore Golem Cloud](/v1.6/deploy/golem-cloud) or [host Golem yourself](/v1.6/deploy).
+
+Earlier guides call actors *agents*. Golem 1.6.5 accepts both CLI names. See [names in 1.6.x](/v1.6/terminology) for the SDK and manifest spellings.

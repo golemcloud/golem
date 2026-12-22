@@ -31,7 +31,7 @@ use super::model::{
 use crate::custom_api::model::OidcSession;
 use async_trait::async_trait;
 use golem_common::error_forwarding;
-use golem_common::redis::RedisError;
+use golem_redis::RedisError;
 use golem_service_base::repo::RepoError;
 
 #[derive(Debug, thiserror::Error)]

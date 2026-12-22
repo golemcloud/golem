@@ -40,6 +40,16 @@ import scala.scalajs.js.JSConverters._
  */
 object ToolWireInterop {
 
+  def functionMiddlewareToJs(middleware: ToolMiddlewareDescriptor): JsToolMiddleware   = toolMiddlewareToJs(middleware)
+  def functionMiddlewareFromJs(middleware: JsToolMiddleware): ToolMiddlewareDescriptor = toolMiddlewareFromJs(
+    middleware
+  )
+  def functionToJs(function: WitTool): JsTool                          = toolToJs(function)
+  def functionFromJs(function: JsTool): WitTool                        = toolFromJs(function)
+  def functionErrorToJs(error: WitToolError): JsToolError              = toolErrorToJs(error)
+  def functionErrorToJsAsync(error: WitToolError): Future[JsToolError] = toolErrorToJsAsync(error)
+  def functionErrorFromJs(error: JsToolError): WitToolError            = toolErrorFromJs(error)
+
   // ===========================================================================
   // Public entry points
   // ===========================================================================
@@ -522,7 +532,8 @@ object ToolWireInterop {
       b.stderr.map(streamSpecToJs).orUndefined,
       b.result.map(resultSpecToJs).orUndefined,
       b.errors.map(errorCaseToJs).toJSArray,
-      b.annotations.map(annotationsToJs).orUndefined
+      b.annotations.map(annotationsToJs).orUndefined,
+      b.promptHint.orUndefined
     )
 
   private def commandBodyFromJs(j: JsCommandBody): WitCommandBody =
@@ -536,7 +547,8 @@ object ToolWireInterop {
       j.stderr.toOption.map(streamSpecFromJs),
       j.result.toOption.map(resultSpecFromJs),
       j.errors.toList.map(errorCaseFromJs),
-      j.annotations.toOption.map(annotationsFromJs)
+      j.annotations.toOption.map(annotationsFromJs),
+      j.promptHint.toOption
     )
 
   private def commandNodeToJs(n: WitCommandNode): JsCommandNode =

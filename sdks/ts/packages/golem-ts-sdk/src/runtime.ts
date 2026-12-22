@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+import { nonEnumerableAliases } from './internal/nonEnumerableAliases';
 // Self-contained SDK runtime, built ONLY on the new schema model: it compiles
 // id/method schemas to `SchemaCodec`s, assembles the WIT `AgentType` via
 // `GraphEncoder`, and dispatches decode → handler (`this` = state) → encode.
@@ -21,7 +22,6 @@
 import {
   AgentConstructor,
   AgentDependency,
-  AgentError,
   A2aDetails,
   AgentMethod,
   AgentType,
@@ -30,7 +30,7 @@ import {
   Snapshotting,
 } from 'golem:agent/common@2.0.0';
 import { Result } from 'golem:agent/host@2.0.0';
-import { SchemaValueTree } from 'golem:core/types@2.0.0';
+import { AgentError, SchemaValueTree } from 'golem:core/types@2.0.0';
 import {
   emptyMetadata,
   GraphEncoder,
@@ -50,19 +50,26 @@ import { AgentInitiatorRegistry } from './internal/registry/agentInitiatorRegist
 import { getSelfAgentId } from './host/hostapi';
 import { createCustomError, invalidInput, invalidMethod } from './internal/agentError';
 import type { InvocationContext } from './caller';
+import { valueDifference } from './internal/valueDifference';
 import { assertNotLiveValue } from './liveValues';
 import type { AgentId } from './agentId';
 import { isSqliteResource, restoreDatabases, takeDatabases } from './internal/databaseSnapshot';
 import { MultipartPart } from './internal/multipart';
 import type { SnapshotTransport } from './internal/resolvedAgent';
-import { decodeSnapshotState, encodeSnapshotState } from './internal/snapshotState';
+import {
+  copySnapshotState,
+  decodeSnapshotState,
+  encodeSnapshotState,
+} from './internal/snapshotState';
 import {
   MultipartSnapshot,
   normalizeContentType,
   SnapshotError,
   validatePartName,
 } from './snapshot';
-import { compileSchema } from './schema/adapter';
+import { compileSchema, compileSchemaWithMarkers } from './schema/adapter';
+import { fromCanonicalJson, toCanonicalJson } from './schema/render';
+import type { JsonValue } from './schema/ref';
 import { SchemaCodec, SchemaValueWriter, invocationSchemaValueReader } from './schema/codec';
 import { StandardSchemaV1 } from './schema/standardSchema';
 import type {
@@ -72,6 +79,7 @@ import type {
   IdRecord,
   MethodsRecord,
   SnapshotPolicy,
+  SnapshotRestoreContextView,
   SnapshottingSpec,
 } from './defineAgent';
 import { MethodSpec, ReadOnlyOption } from './method';
@@ -155,6 +163,8 @@ export interface AgentRuntime {
   >;
   configAccessor(): ReturnType<typeof buildConfigAccessor>;
   snapshotStateSchema?: StandardSchemaV1;
+  /** Codec of a state schema that holds an SDK marker, such as `s.principalRef()`. */
+  snapshotStateCodec?: SchemaCodec;
   multipartSnapshotSchema?: StandardSchemaV1;
 }
 
@@ -943,11 +953,44 @@ class ResolvedAgentImpl {
       }
       // Standard Schema validates input but has no reverse encoder. Persist the
       // original JSON, not transformed output that may not validate on load.
-      const stateJson = JSON.stringify(encodeSnapshotState(saved.state));
-      await validateSnapshotState(
+      let omitted = false;
+      const stateJson = JSON.stringify(
+        encodeSnapshotState(saved.state, () => {
+          omitted = true;
+        }),
+      );
+      let state: unknown = omitted
+        ? await validateSnapshotState(
+            this.reg.multipartSnapshotSchema,
+            copySnapshotState(saved.state, 'input'),
+          )
+        : undefined;
+      if (omitted) {
+        // Check and detach the output before the validator can reuse it.
+        try {
+          encodeSnapshotState(state);
+        } catch {
+          throw 'snapshot state does not match its declared schema: the schema output cannot be compared after omitting undefined fields; leave undefined keys out of the saved input or return plain schema output';
+        }
+        state = copySnapshotState(state, 'output', 'schema output');
+      }
+      let restored: unknown = await validateSnapshotState(
         this.reg.multipartSnapshotSchema,
         decodeSnapshotState(JSON.parse(stateJson)),
       );
+      if (omitted) {
+        // The comparison only supports values whose contents the encoder can inspect.
+        try {
+          encodeSnapshotState(restored);
+        } catch {
+          throw 'snapshot state does not match its declared schema: the schema output cannot be compared after omitting undefined fields; leave undefined keys out of the saved input or return plain schema output';
+        }
+        restored = copySnapshotState(restored, 'output', 'schema output');
+        const difference = valueDifference(state, restored, [], true);
+        if (difference !== undefined) {
+          throw `snapshot state does not match its declared schema: the restored state differs at ${difference}`;
+        }
+      }
       const parts: MultipartPart[] = Array.from(saved.parts, ([name, part]) => {
         validatePartName(name);
         if (!(part.bytes instanceof Uint8Array))
@@ -977,12 +1020,36 @@ class ResolvedAgentImpl {
       assertNoNestedSnapshotResources(val, k);
     }
 
-    const state = await validateSnapshotState(this.reg.snapshotStateSchema, ordinary, true);
-    const encodedState = encodeSnapshotState(state);
+    const state = this.reg.snapshotStateCodec
+      ? ordinary
+      : await validateSnapshotState(this.reg.snapshotStateSchema, ordinary, true);
+    let omitted = false;
+    const encodedState = this.reg.snapshotStateCodec
+      ? encodeCodecSnapshotState(this.reg.snapshotStateCodec, state)
+      : encodeSnapshotState(state, () => {
+          omitted = true;
+        });
 
-    const stateJson = new TextEncoder().encode(JSON.stringify(encodedState));
+    const stateJson = JSON.stringify(encodedState);
+    if (omitted && !this.customSnapshot && !this.reg.snapshotStateCodec) {
+      const comparisonState = copySnapshotState(state);
+      const restored = await validateSnapshotState(
+        this.reg.snapshotStateSchema,
+        decodeSnapshotState(JSON.parse(stateJson)),
+      );
+      encodeSnapshotState(restored);
+      const difference = valueDifference(comparisonState, restored, []);
+      if (difference !== undefined) {
+        throw `snapshot state does not match its declared schema: the restored state differs at ${difference}`;
+      }
+    }
     if (databaseParts.length === 0) {
-      return { kind: 'json', data: stateJson, mimeType: 'application/json', fileDatabases };
+      return {
+        kind: 'json',
+        data: new TextEncoder().encode(stateJson),
+        mimeType: 'application/json',
+        fileDatabases,
+      };
     }
     return { kind: 'multipart', state: encodedState, parts: databaseParts, fileDatabases };
   }
@@ -1006,6 +1073,37 @@ function assertNoNestedSnapshotResources(
     assertNoNestedSnapshotResources(nested, `${path}.${key}`, ancestors);
   }
   ancestors.delete(value);
+}
+
+/**
+ * Encode snapshot state through the codec of its schema, as canonical JSON. A
+ * `PrincipalRef` field becomes the record `{ issuer, subject }`. The codec does
+ * not check leaf types and drops keys that its schema does not declare, so the
+ * encoded JSON is decoded as restoration reads it and compared with the state:
+ * state that restoration would refuse or change is refused here.
+ */
+function encodeCodecSnapshotState(codec: SchemaCodec, state: Record<string, unknown>): JsonValue {
+  let json: JsonValue;
+  let restored: unknown;
+  try {
+    json = toCanonicalJson(codec.graph, codec.graph.root, codec.toValue(state));
+    restored = decodeCodecSnapshotState(codec, JSON.parse(JSON.stringify(json)));
+  } catch (e) {
+    throw `snapshot state does not match its declared schema: ${errorMessage(e)}`;
+  }
+  const difference = valueDifference(state, restored, []);
+  if (difference !== undefined) {
+    throw `snapshot state does not match its declared schema: the restored state differs at ${difference}`;
+  }
+  return json;
+}
+
+/** Decode canonical JSON snapshot state through the codec of its schema. */
+function decodeCodecSnapshotState(codec: SchemaCodec, json: JsonValue): Record<string, unknown> {
+  return codec.fromValue(fromCanonicalJson(codec.graph, codec.graph.root, json)) as Record<
+    string,
+    unknown
+  >;
 }
 
 /**
@@ -1055,11 +1153,16 @@ export function registerAgentInitiator(
     MethodsRecord,
     ConfigSpec,
     object,
-    boolean | StandardSchemaV1
+    boolean | StandardSchemaV1,
+    SnapshotRestoreContextView<IdRecord, ConfigSpec>
   >,
 ): void {
   if (AgentInitiatorRegistry.exists(reg.name)) {
     throw new Error(`Agent "${reg.name}" already has an implementation`);
+  }
+  // A custom save hook owns the snapshot format, so only the default save needs the codec.
+  if (reg.snapshotStateSchema !== undefined && typeof impl.snapshot?.save !== 'function') {
+    reg.snapshotStateCodec = compileSchemaWithMarkers(reg.snapshotStateSchema);
   }
   const resolveContext = (
     constructorInput: SchemaValueTree | { readonly tag: 'record'; readonly fields: readonly [] },
@@ -1176,16 +1279,23 @@ export function registerAgentInitiator(
               MethodsRecord,
               ConfigSpec,
               object,
-              StandardSchemaV1
+              StandardSchemaV1,
+              SnapshotRestoreContextView<IdRecord, ConfigSpec>
             >['snapshot']
           ).load;
           state = await load(
             { state: savedState, parts },
-            withCaller(ctx, {
-              id: idRecord as never,
-              agentId: resolved.val.agentId,
-              config,
-            }),
+            nonEnumerableAliases(
+              withCaller(ctx, {
+                id: idRecord as never,
+                agentId: resolved.val.agentId,
+                get actorId() {
+                  return resolved.val.agentId;
+                },
+                config,
+              }),
+              'actorId',
+            ),
           );
         } else {
           if (parts.size > 0) {
@@ -1199,17 +1309,29 @@ export function registerAgentInitiator(
             MethodsRecord,
             ConfigSpec,
             object,
-            boolean
+            boolean,
+            SnapshotRestoreContextView<IdRecord, ConfigSpec>
           >['snapshot'];
           if (snapshot?.load) {
             const load = snapshot.load;
             state = await load(
               bytes,
-              withCaller(ctx, {
-                id: idRecord as never,
-                agentId: resolved.val.agentId,
-                config,
-              }),
+              nonEnumerableAliases(
+                withCaller(ctx, {
+                  id: idRecord as never,
+                  agentId: resolved.val.agentId,
+                  get actorId() {
+                    return resolved.val.agentId;
+                  },
+                  config,
+                }),
+                'actorId',
+              ),
+            );
+          } else if (reg.snapshotStateCodec) {
+            state = decodeCodecSnapshotState(
+              reg.snapshotStateCodec,
+              JSON.parse(new TextDecoder().decode(bytes)),
             );
           } else if (reg.snapshotStateSchema) {
             state = await validateSnapshotState(

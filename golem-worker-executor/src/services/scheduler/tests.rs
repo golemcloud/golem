@@ -31,7 +31,6 @@ use crate::storage::scheduler::{ClaimedScheduledAction, SchedulerStorage, Schedu
 use async_trait::async_trait;
 
 use futures::FutureExt;
-use golem_common::config::DbSqliteConfig;
 use golem_common::model::account::AccountId;
 use golem_common::model::agent::AgentMode;
 use golem_common::model::environment::EnvironmentId;
@@ -43,6 +42,7 @@ use golem_common::model::{
 use golem_common::serialization::serialize;
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_service_base::storage::blob::memory::InMemoryBlobStorage;
+use golem_service_support::config::DbSqliteConfig;
 use proptest::prelude::*;
 use std::collections::{HashMap, HashSet};
 use std::panic::AssertUnwindSafe;
@@ -459,6 +459,7 @@ impl SchedulerWorkerAccess for ActiveWorkerAccessMock {
         let kind = match delivery {
             ExactExistingDelivery::WakeInvocation(_) => "wake_invocation",
             ExactExistingDelivery::Resume => "resume",
+            ExactExistingDelivery::StartPendingWork => "start_pending_work",
             ExactExistingDelivery::CompletePromise(id) => {
                 self.promise_service
                     .complete_without_wakeup(owned_agent_id.environment_id, id, vec![])
@@ -2062,7 +2063,16 @@ async fn retention_registration_rechecks_authority_after_recreation_and_repairs_
     use golem_common::model::tool::{ToolBindingOwner, ToolSource};
 
     for pause_before_read in [true, false] {
-        let owner = OwnedAgentId::new(EnvironmentId::new(), &AgentId::from_parts(42, 3));
+        let environment_id = EnvironmentId::new();
+        let invocation_id = InvocationId::new();
+        let owner = OwnedAgentId::new(
+            environment_id,
+            &AgentId::standalone_tool_invocation(
+                environment_id,
+                42u32.try_into().unwrap(),
+                invocation_id,
+            ),
+        );
         let a = AgentFingerprint::new();
         let b = AgentFingerprint::new();
         let old = AgentFingerprint::new();
@@ -2082,15 +2092,15 @@ async fn retention_registration_rechecks_authority_after_recreation_and_repairs_
             let mut activation = crate::test_tools::tool_activation(
                 "registration-race".try_into().unwrap(),
                 source,
-                ToolBindingOwner::ComponentBaseline { component_id },
+                ToolBindingOwner::Declaration,
                 account_id,
             );
             activation.registered_tool.metadata_version = "0.1.0".into();
             activation.binding.metadata_version = "0.1.0".into();
-            activation.registered_tool.provision.config =
+            activation.registered_tool.configuration.provision.config =
                 NormalizedJsonValue::new(serde_json::json!({"retention": "weekly"}));
             OplogEntry::create(Box::new(CreateParameters {
-                component_id,
+                component_id: Some(component_id),
                 agent_type_name: None,
                 canonical_key: None,
                 constructor_parameters: None,
@@ -2115,9 +2125,13 @@ async fn retention_registration_rechecks_authority_after_recreation_and_repairs_
                 ),
                 standalone_tool: Some(Box::new(
                     golem_common::model::oplog::StandaloneToolInvocation {
+                        consumer: golem_common::model::environment::EnvironmentIdentity {
+                            account_id,
+                            ..crate::test_tools::consumer_identity(owner.environment_id)
+                        },
                         tool_name: "registration-race".to_string().try_into().unwrap(),
                         command_path: vec![],
-                        invocation_id: InvocationId::new(),
+                        invocation_id,
                         caller: Caller::anonymous(),
                         activation,
                     },

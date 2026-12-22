@@ -2,7 +2,9 @@
 
 #[cfg(target_arch = "wasm32")]
 use bash_shell::commands::CommandDescriptor;
-use bash_shell::commands::{CommandFuture, CommandInvoker, CommandOutput, PreparedCommand};
+use bash_shell::commands::{
+    CommandFuture, CommandInvoker, CommandOutput, OutputWriter, PreparedCommand,
+};
 #[cfg(target_arch = "wasm32")]
 use bash_shell::session::Session;
 use golem_rust::bindings::golem::tool::streams::{
@@ -20,8 +22,9 @@ use std::collections::{BTreeMap, HashMap};
 #[cfg(target_arch = "wasm32")]
 use std::sync::Arc;
 
+/// The most stdin a bound command takes; its output has no limit and streams as it arrives.
 #[cfg(target_arch = "wasm32")]
-pub(crate) const MAX_ATTACHMENT_BYTES: usize = 16 * 1024 * 1024;
+pub(crate) const MAX_STDIN_ATTACHMENT_BYTES: usize = 16 * 1024 * 1024;
 
 pub(crate) struct Catalog {
     tools: BTreeMap<String, Tool>,
@@ -120,16 +123,21 @@ impl PreparedCommand for Invocation {
         self.stdin
     }
 
-    fn invoke(&self, stdin: Option<Vec<u8>>) -> CommandFuture<'_> {
+    fn invoke<'a>(
+        &'a self,
+        stdin: Option<Vec<u8>>,
+        stdout: OutputWriter<'a>,
+        stderr: OutputWriter<'a>,
+    ) -> CommandFuture<'a> {
         Box::pin(async move {
             #[cfg(target_arch = "wasm32")]
             {
-                transport::invoke(self, stdin).await
+                transport::invoke(self, stdin, stdout, stderr).await
             }
             #[cfg(not(target_arch = "wasm32"))]
             {
-                let _ = stdin;
-                failure(1, "bound tools require a Golem host")
+                let _ = (stdin, stdout, stderr);
+                Ok(failure(1, "bound tools require a Golem host"))
             }
         })
     }
@@ -140,25 +148,45 @@ impl PreparedCommand for Invocation {
 /// A custom error's payload is rendered redacted and never debug-printed: it may carry
 /// capabilities.
 fn rpc_failure(
-    error: golem_rust::schema::wit::wire::ToolRpcError,
+    error: golem_rust::schema::wit::wire::RpcError,
     declared: &BTreeMap<String, u8>,
 ) -> (u8, String) {
-    use golem_rust::schema::wit::wire::{ToolError, ToolRpcError};
+    use golem_rust::schema::wit::wire::{AgentError, RpcError, ToolError};
     match error {
-        ToolRpcError::Denied(message) => (3, message),
-        ToolRpcError::NotFound(message) => (127, message),
-        ToolRpcError::Cancelled => (130, "Cancelled".into()),
-        ToolRpcError::RemoteToolError(
+        RpcError::Denied(message) => (3, message),
+        RpcError::NotFound(message) => (127, message),
+        RpcError::Cancelled(message) => (130, message),
+        RpcError::RemoteToolError(
             ToolError::InvalidInput(message) | ToolError::ConstraintViolation(message),
         ) => (2, message),
-        ToolRpcError::RemoteToolError(ToolError::CustomError(custom)) => {
+        RpcError::RemoteToolError(ToolError::CustomError(custom)) => {
             let payload = golem_rust::decode_typed_schema_value(&custom.payload).ok();
             render_custom_error(&custom.name, payload.as_ref(), declared)
         }
-        ToolRpcError::ProtocolError(message)
-        | ToolRpcError::RemoteInternalError(message)
-        | ToolRpcError::ResourceExhausted(message) => (1, message),
-        other => (1, format!("{other:?}")),
+        RpcError::RemoteToolError(ToolError::InvalidToolName(name)) => {
+            (1, format!("invalid tool name: {name}"))
+        }
+        RpcError::RemoteToolError(ToolError::InvalidCommandPath(path)) => {
+            (1, format!("invalid command path: {}", path.join(" ")))
+        }
+        RpcError::ProtocolError(message)
+        | RpcError::RemoteInternalError(message)
+        | RpcError::Conflict(message)
+        | RpcError::ReentrantCall(message)
+        | RpcError::CannotCancelRunning(message)
+        | RpcError::ResourceExhausted(message)
+        | RpcError::RemoteToolError(ToolError::InvalidResult(message))
+        | RpcError::RemoteAgentError(
+            AgentError::InvalidInput(message)
+            | AgentError::InvalidMethod(message)
+            | AgentError::InvalidType(message)
+            | AgentError::InvalidAgentId(message),
+        ) => (1, message),
+        // A tool call cannot return an agent's custom error. Do not debug-print its payload:
+        // the shared RPC error can carry capabilities here as well.
+        RpcError::RemoteAgentError(AgentError::CustomError(_)) => {
+            (1, "unexpected remote agent custom error".into())
+        }
     }
 }
 
@@ -170,32 +198,19 @@ fn command_label(name: &str, path: &[String]) -> String {
         .join(" ")
 }
 
-/// Why an output channel of a bound command ended before all of its bytes arrived.
-enum OutputFailure {
-    /// The stream ended with a failure item.
-    Stream(ByteStreamFailure),
-    /// The channel passed the 16 MiB limit, and the shell stopped reading it.
-    LimitExceeded,
-}
-
-/// The stderr line for an output channel that did not end cleanly. A crashed tool's streams and
-/// its call error carry the same text, and the call error follows on stderr, so the line leaves
-/// out a text that `call_error` repeats.
+/// The stderr line for an output channel that ended with a failure item. A crashed tool's
+/// streams and its call error carry the same text, and the call error follows on stderr, so the
+/// line leaves out a text that `call_error` repeats.
 fn output_failure_line(
     command: &str,
     channel: &str,
-    failure: &OutputFailure,
+    failure: &ByteStreamFailure,
     call_error: Option<&str>,
 ) -> String {
-    match failure {
-        OutputFailure::LimitExceeded => format!("{command}: {channel} attachment limit exceeded"),
-        OutputFailure::Stream(failure) => {
-            format!(
-                "{command}: {channel}: {}",
-                stream_failure_text(failure, call_error)
-            )
-        }
-    }
+    format!(
+        "{command}: {channel}: {}",
+        stream_failure_text(failure, call_error)
+    )
 }
 
 /// The stderr line for a write to a bound command's stdin that failed.
@@ -269,11 +284,11 @@ fn failure(exit_code: u8, message: impl std::fmt::Display) -> CommandOutput {
 }
 
 #[cfg(target_arch = "wasm32")]
-pub(crate) fn install(session: &mut Session) -> Result<Vec<String>, String> {
+pub(crate) async fn install(session: &mut Session) -> Result<Vec<String>, String> {
     use golem_rust::bindings::golem::tool::host;
     use golem_schema::tool::wit::decode_tool;
     let mut tools = BTreeMap::new();
-    for registered in host::get_all_tools() {
+    for registered in host::get_all_tools().await {
         let tool = decode_tool(registered.definition).map_err(|error| {
             log::error!("tool discovery failed: {error:?}");
             format!("tool discovery failed: {error:?}")

@@ -43,6 +43,34 @@ object ToolMacroCompileErrorsSpec extends ZIOSpecDefault {
 
   override def spec: Spec[TestEnvironment, Any] =
     suite("ToolMacroCompileErrorsSpec")(
+      test("grouping methods cannot carry prompt hints") {
+        val errors = errorsOf(prelude + """
+          @toolDefinition trait Child { def run(): Unit }
+          @toolDefinition trait Parent {
+            @prompt("") def child(): Child
+          }
+          ToolDefinitionMacro.metadata[Parent]
+          """)
+        assertTrue(errors.exists(_.contains("@prompt is only allowed on callable command bodies")))
+      },
+      test("env metadata is rejected on fixed and tail positionals") {
+        val fixed = errorsOf(prelude + """
+          @toolDefinition trait Fixed {
+            @arg("value", env = "VALUE") def run(value: String): Unit
+          }
+          ToolDefinitionMacro.metadata[Fixed]
+          """)
+        val tail = errorsOf(prelude + """
+          @toolDefinition trait Tail {
+            @arg("values", scope = "tail", env = "VALUES") def run(values: Seq[String]): Unit
+          }
+          ToolDefinitionMacro.metadata[Tail]
+          """)
+        assertTrue(
+          fixed.exists(_.contains("`env` is not valid on a positional")),
+          tail.exists(_.contains("`env` is not valid on a tail positional"))
+        )
+      },
       test("@arg referring to an unknown parameter") {
         val errors = errorsOf(
           prelude + """

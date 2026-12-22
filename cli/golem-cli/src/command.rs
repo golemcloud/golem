@@ -467,7 +467,7 @@ impl GolemCliCommand {
                             [] => Some(GolemCliCommandPartialMatch::AppHelp),
                             ["exec"] => Some(GolemCliCommandPartialMatch::AppMissingSubcommandHelp),
                             ["component"] => Some(GolemCliCommandPartialMatch::ComponentHelp),
-                            ["agent"] => Some(GolemCliCommandPartialMatch::AgentHelp),
+                            ["agent" | "actor"] => Some(GolemCliCommandPartialMatch::AgentHelp),
                             _ => None,
                         }
                     }
@@ -536,13 +536,13 @@ impl GolemCliCommand {
     fn invalid_arg_matchers() -> Vec<InvalidArgMatcher> {
         vec![
             InvalidArgMatcher {
-                subcommands: vec!["agent", "invoke"],
+                subcommands: vec!["actor", "invoke"],
                 found_positional_args: vec![],
                 missing_positional_arg: "agent_id",
                 to_partial_match: |_| GolemCliCommandPartialMatch::AgentInvokeMissingAgentName,
             },
             InvalidArgMatcher {
-                subcommands: vec!["agent", "invoke"],
+                subcommands: vec!["actor", "invoke"],
                 found_positional_args: vec!["agent_id"],
                 missing_positional_arg: "function_name",
                 to_partial_match: |args| {
@@ -586,14 +586,22 @@ impl GolemCliCommand {
                 continue;
             }
 
-            if !positional_args.starts_with(&matcher.subcommands) {
+            let mut command = &command;
+            let matches_subcommands =
+                positional_args
+                    .iter()
+                    .zip(&matcher.subcommands)
+                    .all(|(actual, expected)| {
+                        let subcommand = command.find_subcommand(expected).unwrap();
+                        let matches = *actual == subcommand.get_name()
+                            || subcommand.get_all_aliases().any(|alias| alias == *actual);
+                        command = subcommand;
+                        matches
+                    });
+            if !matches_subcommands {
                 continue;
             }
 
-            let mut command = &command;
-            for subcommand in &matcher.subcommands {
-                command = command.find_subcommand(subcommand).unwrap();
-            }
             let positional_arg_ids_to_idx = command
                 .get_arguments()
                 .filter(|arg| arg.is_positional())
@@ -737,8 +745,12 @@ pub enum GolemCliSubcommand {
         /// Optional filter for component names; can be defined multiple times
         #[clap(long)]
         component_name: Vec<ComponentName>,
-        /// Optional filter for agent type names; can be defined multiple times
-        #[clap(long)]
+        /// Optional filter for actor type names; can be defined multiple times
+        #[clap(
+            long = "actor-type-name",
+            alias = "agent-type-name",
+            value_name = "ACTOR_TYPE_NAME"
+        )]
         agent_type_name: Vec<AgentTypeName>,
         /// Optional output directory for the generated SDK. When not
         /// specified, generated code is written to per-component temporary
@@ -825,7 +837,7 @@ pub enum GolemCliSubcommand {
     /// `exit N` ends the session.
     #[command(after_help = crate::command_examples::SSH)]
     Ssh {
-        /// The existing agent, in the same forms `tool invoke --agent` accepts
+        /// The existing actor, in the same forms `function invoke --actor` accepts
         agent_id: RawAgentId,
         /// Run this script once and exit with its status instead of opening a prompt. Its stdout
         /// and stderr are passed through unchanged; status 255 means it did not run, or that its
@@ -837,8 +849,13 @@ pub enum GolemCliSubcommand {
             allow_hyphen_values = true
         )]
         command: Option<String>,
-        /// The tool binding to use; any tool whose `run` operation matches bash's works
-        #[arg(long, value_name = "NAME", default_value = "bash")]
+        /// The function binding to use; any function whose `run` operation matches bash's works
+        #[arg(
+            long = "function",
+            alias = "tool",
+            value_name = "NAME",
+            default_value = "bash"
+        )]
         tool: ToolName,
         /// The directory the first command starts in; defaults to the agent's starting directory
         #[arg(long, value_name = "DIR")]
@@ -907,8 +924,8 @@ pub enum GolemCliSubcommand {
         #[command(flatten)]
         component_name: OptionalComponentNames,
     },
-    /// Try to automatically update all existing agents of the application to the current version
-    #[command(after_help = crate::command_examples::UPDATE_AGENTS)]
+    /// Try to automatically update all existing actors of the application to the current version
+    #[command(name = "update-actors", alias = "update-agents", after_help = crate::command_examples::UPDATE_AGENTS)]
     UpdateAgents {
         #[command(flatten)]
         component_name: OptionalComponentNames,
@@ -922,8 +939,8 @@ pub enum GolemCliSubcommand {
         #[arg(long, default_value_t = false)]
         disable_wakeup: bool,
     },
-    /// Redeploy all agents of the application using the current version
-    #[command(after_help = crate::command_examples::REDEPLOY_AGENTS)]
+    /// Redeploy all actors of the application using the current version
+    #[command(name = "redeploy-actors", alias = "redeploy-agents", after_help = crate::command_examples::REDEPLOY_AGENTS)]
     RedeployAgents {
         #[command(flatten)]
         component_name: OptionalComponentNames,
@@ -947,7 +964,8 @@ pub enum GolemCliSubcommand {
         #[clap(subcommand)]
         subcommand: EnvironmentSubcommand,
     },
-    /// Manage tools
+    /// Manage functions
+    #[command(name = "function", alias = "tool")]
     Tool {
         #[clap(subcommand)]
         subcommand: ToolSubcommand,
@@ -957,8 +975,8 @@ pub enum GolemCliSubcommand {
         #[clap(subcommand)]
         subcommand: ComponentSubcommand,
     },
-    /// Invoke and manage agents
-    #[command(after_help = crate::command_glossary::AGENT_GROUP_AFTER)]
+    /// Invoke and manage actors
+    #[command(name = "actor", alias = "agent", after_help = crate::command_glossary::AGENT_GROUP_AFTER)]
     Agent {
         #[clap(subcommand)]
         subcommand: AgentSubcommand,
@@ -968,7 +986,8 @@ pub enum GolemCliSubcommand {
         #[clap(subcommand)]
         subcommand: InvocationSubcommand,
     },
-    /// Manage deployed agent types
+    /// Manage deployed actor types
+    #[command(name = "actor-type", alias = "agent-type")]
     AgentType {
         #[clap(subcommand)]
         subcommand: AgentTypeSubcommand,
@@ -1202,9 +1221,33 @@ pub mod shared_args {
             long,
             value_name = "N",
             default_value_t = crate::oplog_export::export::DEFAULT_MAX_ENTRY_BYTES,
-            requires = "obfuscate"
+            requires = "export"
         )]
         pub max_entry_bytes: u64,
+        /// Follow the agent calls that the oplog records, up to DEPTH calls deep (1 without a
+        /// value). At each followed call, the export shows the invocation that the call started in
+        /// the callee, nested at the call. Without `--obfuscate`, the report shows the values in
+        /// clear.
+        #[arg(
+            long,
+            num_args = 0..=1,
+            default_missing_value = "1",
+            require_equals = true,
+            value_name = "DEPTH",
+            conflicts_with_all = ["html", "serve"],
+            hide = true
+        )]
+        pub follow_rpc: Option<u32>,
+        /// The largest number of actors that `--follow-rpc` exports, the root included. Default: 20.
+        #[arg(
+            long = "max-actors",
+            alias = "max-agents",
+            value_name = "N",
+            requires = "follow_rpc",
+            value_parser = clap::value_parser!(u32).range(1..=100),
+            hide = true
+        )]
+        pub max_agents: Option<u32>,
     }
 
     #[derive(Debug, Args)]
@@ -1237,13 +1280,23 @@ pub mod shared_args {
     #[derive(Debug, Args, Clone)]
     #[group(id = "post_deploy_action", multiple = false)]
     pub struct PostDeployArgs {
-        /// Update existing agents with auto or manual update mode. Mutually exclusive with `--redeploy-agents` and `--reset`.
-        #[clap(long, value_name = "UPDATE_MODE", short, group = "post_deploy_action")]
+        /// Update existing actors with auto or manual update mode. Mutually exclusive with `--redeploy-actors` and `--reset`.
+        #[clap(
+            long = "update-actors",
+            alias = "update-agents",
+            value_name = "UPDATE_MODE",
+            short,
+            group = "post_deploy_action"
+        )]
         pub update_agents: Option<AgentUpdateMode>,
-        /// DESTRUCTIVE: Deletes and recreates existing agents, losing their state. This action is irreversible. Mutually exclusive with `--update-agents` and `--reset`.
-        #[clap(long, group = "post_deploy_action")]
+        /// DESTRUCTIVE: Deletes and recreates existing actors, losing their state. This action is irreversible. Mutually exclusive with `--update-actors` and `--reset`.
+        #[clap(
+            long = "redeploy-actors",
+            alias = "redeploy-agents",
+            group = "post_deploy_action"
+        )]
         pub redeploy_agents: bool,
-        /// DESTRUCTIVE: Deploys, then deletes existing agents of the deployed components. All state of these agents is lost. The environment is retained: domains, HTTP and MCP deployments, secrets, retry policies, and plugins are not cleared. Deployment can still update these resources, including replacing incompatible agent secrets. This action is irreversible. Mutually exclusive with `--update-agents` and `--redeploy-agents`.
+        /// DESTRUCTIVE: Deploys, then deletes existing agents of the deployed components. All state of these agents is lost. The environment is retained: domains, HTTP and MCP deployments, secrets, retry policies, and plugins are not cleared. Deployment can still update these resources, including replacing incompatible agent secrets. This action is irreversible. Mutually exclusive with `--update-actors` and `--redeploy-actors`.
         #[clap(long, short, group = "post_deploy_action")]
         pub reset: bool,
     }
@@ -1382,7 +1435,6 @@ pub mod tool {
     use golem_common::base_model::tool_middleware_release::ToolMiddlewareReleaseId;
     use golem_common::base_model::tool_release::ToolReleaseId;
     use golem_common::model::IdempotencyKey;
-    use golem_common::model::component::ComponentName;
     use jiff::Timestamp;
 
     #[derive(Debug, Subcommand)]
@@ -1506,14 +1558,10 @@ pub mod tool {
     }
 
     #[derive(Debug, Args)]
-    #[command(group(ArgGroup::new("target").required(true).multiple(false).args(["agent", "component"])))]
     pub struct ToolInvokeArgs {
-        /// Existing agent
-        #[arg(long)]
+        /// Existing actor to host the invocation; omit for a standalone invocation
+        #[arg(long = "actor", alias = "agent", value_name = "ACTOR")]
         pub agent: Option<RawAgentId>,
-        /// Component used as the baseline of a standalone tool invocation
-        #[arg(long)]
-        pub component: Option<ComponentName>,
         /// Deployed tool name
         pub tool_name: ToolName,
         /// Tool subcommands, arguments and options after `--`; use `-- --help` for tool help
@@ -1639,8 +1687,8 @@ pub mod component {
             /// Optional component revision to get
             revision: Option<ComponentRevision>,
         },
-        /// Try to automatically update all existing agents of the selected component to the current version
-        #[command(after_help = crate::command_examples::COMPONENT_UPDATE_AGENTS)]
+        /// Try to automatically update all existing actors of the selected component to the current version
+        #[command(name = "update-actors", alias = "update-agents", after_help = crate::command_examples::COMPONENT_UPDATE_AGENTS)]
         UpdateAgents {
             #[command(flatten)]
             component_name: OptionalComponentName,
@@ -1654,8 +1702,8 @@ pub mod component {
             #[arg(long, default_value_t = false)]
             disable_wakeup: bool,
         },
-        /// Redeploy all agents of the selected component using the current version
-        #[command(after_help = crate::command_examples::COMPONENT_REDEPLOY_AGENTS)]
+        /// Redeploy all actors of the selected component using the current version
+        #[command(name = "redeploy-actors", alias = "redeploy-agents", after_help = crate::command_examples::COMPONENT_REDEPLOY_AGENTS)]
         RedeployAgents {
             #[command(flatten)]
             component_name: OptionalComponentName,
@@ -1681,7 +1729,8 @@ pub mod worker {
         AgentFunctionArgument, AgentFunctionName, AgentIdArgs, OplogExportArgs, OplogViewerArgs,
         PostDeployArgs, StreamArgs,
     };
-    use crate::model::agent::{AgentListCursor, AgentListMode, AgentUpdateMode};
+    use crate::model::agent::{AgentListCursor, AgentListMode, AgentUpdateMode, RawAgentId};
+    use crate::oplog_diff::{DiffAlignment, DiffCursor};
     use clap::{Subcommand, ValueEnum};
     use golem_common::model::IdempotencyKey;
     use golem_common::model::agent::AgentConfigEntryDto;
@@ -1748,7 +1797,7 @@ pub mod worker {
             /// Fuzzy/kebab-case matching is also accepted (e.g. `get-status`).
             ///
             /// Discover available functions for an agent type with:
-            ///   `golem-cli agent-type get <AGENT_TYPE>`
+            ///   `golem-cli actor-type get <AGENT_TYPE>`
             function_name: AgentFunctionName,
             #[arg(
                 help = crate::command_glossary::INVOKE_ARGS_SHORT,
@@ -1907,6 +1956,34 @@ pub mod worker {
             #[command(flatten)]
             stream_args: StreamArgs,
         },
+        /// Read the agent's recorded output: its stdout, stderr and log channels as its oplog
+        /// recorded them, from the retained start of the oplog. The read never loads the agent,
+        /// so it also reads an unloaded or failed agent. Use `actor stream` to follow the live
+        /// output. Each entry names the invocation that wrote it: background work that an
+        /// invocation left running names that invocation, also when it writes after that
+        /// invocation ended and `actor stream` showed the write with another invocation or with
+        /// none. Structured
+        /// formats emit one `agent.log` document per recorded write or log record; with
+        /// `--page`, one `agent.log-page` document with one page of entries and the cursor of the
+        /// next page. An entry larger than an oplog page holds is shown as omitted, with its
+        /// oplog index; `actor oplog --from <index>` reads it.
+        #[command(after_help = crate::command_examples::AGENT_LOG)]
+        Log {
+            #[command(flatten)]
+            agent_id: AgentIdArgs,
+            /// Read one page of the recorded output and print it as one `agent.log-page`
+            /// document, with the `cursor` of the next page when the oplog has entries after the
+            /// page. A page ends early when the server's scan budget ends the read, so a page with
+            /// a cursor can have fewer entries, or none.
+            #[arg(long)]
+            page: bool,
+            /// The `cursor` of the previous page: reads the page after it. Pass it back unchanged.
+            /// A cursor of another read, such as `actor oplog`, or one past the end of the oplog,
+            /// is refused as stale (`STALE_CURSOR`). A cursor below the retained start of the
+            /// oplog is expired (`OPLOG_EXPIRED`).
+            #[arg(long, requires = "page")]
+            cursor: Option<OplogCursor>,
+        },
         /// Like stream, but for helping Bridge SDK-based REPLs. Shows the output of the
         /// invocation whose accepted ID, `<AGENT_ID>.<INVOCATION_ID>`, arrives as the first line
         /// of stdin, then exits.
@@ -1933,13 +2010,7 @@ pub mod worker {
             #[arg(long, default_value_t = false)]
             disable_wakeup: bool,
         },
-        /// Interrupts a running agent
-        #[command(after_help = crate::command_examples::AGENT_INTERRUPT)]
-        Interrupt {
-            #[command(flatten)]
-            agent_id: AgentIdArgs,
-        },
-        /// Resume an interrupted agent
+        /// Resume a suspended, interrupted or retrying agent
         #[command(after_help = crate::command_examples::AGENT_RESUME)]
         Resume {
             #[command(flatten)]
@@ -1947,7 +2018,9 @@ pub mod worker {
         },
         /// Simulates a crash on an agent for testing purposes.
         ///
-        /// The agent starts recovering and resuming immediately.
+        /// A durable agent recovers from its oplog and continues its running invocation. An
+        /// ephemeral agent cannot recover, so the invocation that it runs fails. Use `-Y/--yes` to
+        /// skip the interactive confirmation.
         #[command(after_help = crate::command_examples::AGENT_SIMULATE_CRASH)]
         SimulateCrash {
             #[command(flatten)]
@@ -1960,6 +2033,11 @@ pub mod worker {
         /// `agent.oplog-page` document with one page of entries and the cursor of the next page.
         /// With `--obfuscate`, structured formats emit one header document, one document per entry and one coverage document.
         #[command(after_help = crate::command_examples::AGENT_OPLOG)]
+        #[command(group(
+            clap::ArgGroup::new("export")
+                .args(["obfuscate", "follow_rpc"])
+                .multiple(true)
+        ))]
         Oplog {
             #[command(flatten)]
             agent_id: AgentIdArgs,
@@ -1978,23 +2056,23 @@ pub mod worker {
             /// Oplog pages omit an entry whose encoded form is larger than a server limit (1 MiB by
             /// default), for example an entry with a large snapshot, invocation input or host call
             /// response. By default the CLI reads each omitted entry in full.
-            #[arg(long, conflicts_with = "obfuscate")]
+            #[arg(long, conflicts_with_all = ["obfuscate", "follow_rpc"])]
             omit_payloads: bool,
             /// Show the verified claims of the users among the callers of each invocation. The
             /// server shows them only to a reader who may read the oplog. An obfuscated export
             /// never shows claims.
-            #[arg(long, conflicts_with = "obfuscate")]
+            #[arg(long, conflicts_with_all = ["obfuscate", "follow_rpc"])]
             show_claims: bool,
             /// Read one page of at most the HTTP batch size (50) entries and print it as one
             /// `agent.oplog-page` document, with the `cursor` of the next page when the oplog has
             /// entries after the page. A search page ends early when the server's scan budget ends
             /// the search, so a page with a cursor can have fewer entries, or none.
-            #[arg(long, conflicts_with_all = ["html", "serve", "obfuscate"])]
+            #[arg(long, conflicts_with_all = ["html", "serve", "obfuscate", "follow_rpc"])]
             page: bool,
             /// The `cursor` of the previous page: reads the page after it. Pass it back unchanged,
             /// with the same `--query`. The cursor is opaque; use `--from` to start at an oplog
-            /// index. A cursor of another query, or one past the end of the oplog, is refused as
-            /// stale (`STALE_CURSOR`). A cursor below the retained start of the oplog is expired
+            /// index. A cursor of another query or of another incarnation of the agent, or one
+            /// past the end of the oplog, is refused as stale (`STALE_CURSOR`). A cursor below the retained start of the oplog is expired
             /// (`OPLOG_EXPIRED`).
             #[arg(long, requires = "page")]
             cursor: Option<OplogCursor>,
@@ -2002,6 +2080,55 @@ pub mod worker {
             viewer: OplogViewerArgs,
             #[command(flatten)]
             export: OplogExportArgs,
+        },
+        /// Shows one page of the agent's timeline: its invocations, waits, outgoing calls,
+        /// controls with the principal that asked for each, and errors, in oplog order, each with
+        /// its timestamp and its invocation. The page has the `cursor` of the next page when the
+        /// oplog has entries after it. A page ends early when the server's scan budget ends the
+        /// search, so a page with a cursor can have fewer entries, or none. A page is also
+        /// `incomplete` when its scan budget ends before it finds the invocation of each entry;
+        /// its cursor then continues from the first entry that it did not show.
+        #[command(after_help = crate::command_examples::AGENT_TIMELINE)]
+        Timeline {
+            #[command(flatten)]
+            agent_id: AgentIdArgs,
+            /// The `cursor` of the previous page: reads the page after it. Pass it back
+            /// unchanged. A cursor of an earlier incarnation of the agent, which was deleted and
+            /// created again since, fails as not found. A cursor past the end of the oplog is
+            /// refused as stale (`STALE_CURSOR`), and one below the retained start of the oplog
+            /// is expired (`OPLOG_EXPIRED`).
+            #[arg(long)]
+            cursor: Option<crate::timeline::TimelineCursor>,
+        },
+        /// Shows one page of the diff of two agents: their oplogs aligned item by item from the
+        /// start, the length of their common part, and the items from the first position at
+        /// which they part, as pairs. Positions count items. Aligned by call (the default), an
+        /// item is a host call, from its `Start` to its `End`, or one other oplog entry. Aligned
+        /// by entry, each oplog entry is an item. Two items are the same when their kind, host
+        /// function, request and result are the same; their indexes, timestamps and IDs do not
+        /// count. A page reads one oplog page of each agent, and, aligned by call, at most one
+        /// more to find the end of an open call, and up to 32 single entries again for the
+        /// request body of an open HTTP `send`, each after one more read by its index when the
+        /// page has no cursor there, so a page with a cursor can have no pairs while
+        /// the common part goes on or a call stays open. The first page also reads the `Create`
+        /// entry of each agent. A page reads the start of an item by its index when it has no
+        /// cursor there, and the server scans the oplog for its component revision within one
+        /// scan budget for each operand on each page. When the budget ends first, the page is
+        /// `incomplete`, and its cursor continues the scan.
+        #[command(after_help = crate::command_examples::AGENT_DIFF)]
+        Diff {
+            #[arg(help = crate::command_glossary::AGENT_ID_SHORT)]
+            a: RawAgentId,
+            #[arg(help = crate::command_glossary::AGENT_ID_SHORT)]
+            b: RawAgentId,
+            #[arg(long, value_enum, default_value_t, help = crate::command_glossary::DIFF_ALIGN)]
+            align: DiffAlignment,
+            /// The `cursor` of the previous page: reads the page after it. Pass it back
+            /// unchanged, with the same agents and the same `--align`. A cursor holds the
+            /// incarnation of each agent that the first page read, so it fails as not found
+            /// (`AGENT_NOT_FOUND`) after either agent was deleted and created again.
+            #[arg(long, value_parser = crate::oplog_diff::DiffCursorParser)]
+            cursor: Option<Box<DiffCursor>>,
         },
         /// DESTRUCTIVE: Rewrites the agent's oplog by undoing recent operations. Reverted entries are lost. This action is irreversible. Use `-Y/--yes` to skip the interactive confirmation.
         #[command(after_help = crate::command_examples::AGENT_REVERT)]
@@ -2032,16 +2159,22 @@ pub mod worker {
         /// The path is resolved inside the agent's guest filesystem (the
         /// sandboxed filesystem visible to the agent's WASM component), NOT
         /// the host filesystem of the machine running the CLI.
+        ///
+        /// Each listed name is in its escaped form: `\\` for a backslash, `\*`
+        /// for an asterisk, `\n` and `\t`, and `\xNN` for each byte of another
+        /// control character or of a name that is not UTF-8.
         #[command(after_help = crate::command_examples::AGENT_FILES)]
         Files {
             #[command(flatten)]
             agent_id: AgentIdArgs,
             /// Absolute path inside the agent's guest filesystem (e.g. `/`,
-            /// `/data`). Always starts with `/`.
+            /// `/data`), in the escaped form of a listing. Always starts with `/`.
             #[arg(default_value = "/")]
             path: String,
-            /// List the live directory: load an unloaded agent instead of listing its newest
-            /// filesystem snapshot. A failed agent still lists the directory of its newest snapshot.
+            /// List the live directory: load an unloaded agent that can run instead of listing
+            /// its newest filesystem snapshot. A failed, exited or never-live agent still lists
+            /// the directory of its newest snapshot, or gives AGENT_FILES_NOT_RECONSTRUCTIBLE
+            /// without one.
             #[arg(long)]
             latest: bool,
         },
@@ -2056,16 +2189,21 @@ pub mod worker {
             #[command(flatten)]
             agent_id: AgentIdArgs,
             /// Absolute path inside the agent's guest filesystem (e.g.
-            /// `/data/state.json`). Always starts with `/`.
+            /// `/data/state.json`), in the escaped form of a listing, such as
+            /// `/logs/a\*b.log` for the file `a*b.log`. Always starts with `/`.
             path: String,
             /// Local (host) path (including filename) to save the file contents
             /// to. Use `-` to write the raw bytes to stdout. If omitted, the file
-            /// is saved in the current directory using the guest file basename,
-            /// or output.bin if no basename is available.
+            /// is saved in the current directory under the escaped text after the
+            /// last `/` of PATH, on every OS: `/logs/a\*b.log` saves as
+            /// `a\*b.log`. On Windows a backslash separates paths, so a name with
+            /// one fails and needs `--output`. If PATH has no file name, the file
+            /// is saved as output.bin.
             #[arg(long)]
             output: Option<String>,
-            /// Read the live file: load an unloaded agent instead of reading its newest
-            /// filesystem snapshot. A failed agent still gives the file of its newest snapshot.
+            /// Read the live file: load an unloaded agent that can run instead of reading its
+            /// newest filesystem snapshot. A failed, exited or never-live agent still gives the
+            /// file of its newest snapshot, or AGENT_FILES_NOT_RECONSTRUCTIBLE without one.
             #[arg(long)]
             latest: bool,
         },
@@ -2113,9 +2251,9 @@ pub mod mcp {
     pub enum McpSubcommand {
         /// Serve the management commands as MCP tools over stdio, for coding agents.
         ///
-        /// This is the management server: one tool for each `golem agent` command and each
-        /// other management command that does not need a terminal, such as `golem agent list`
-        /// and `golem agent oplog`. A tool takes the command's arguments, runs the command as the
+        /// This is the management server: one tool for each `golem actor` command and each
+        /// other management command that does not need a terminal, such as `golem actor list`
+        /// and `golem actor oplog`. A tool takes the command's arguments, runs the command as the
         /// CLI does, with the CLI's signed-in identity, and returns the command's JSON output.
         /// It is not the application MCP server that a deployment serves for its agents' tools.
         ///
@@ -2753,8 +2891,8 @@ pub mod config {
     pub enum ConfigSubcommand {
         /// List static field types, resolved fills and source layers
         List {
-            /// Limit inspection to one agent type, using its exact declared name
-            #[arg(long)]
+            /// Limit inspection to one actor type, using its exact declared name
+            #[arg(long = "actor-type", alias = "agent-type", value_name = "ACTOR_TYPE")]
             agent_type: Option<AgentTypeName>,
             /// Limit inspection to one component
             #[arg(long)]
@@ -2773,6 +2911,7 @@ pub mod config {
 
 pub mod invocation {
     use crate::model::agent::RawAgentId;
+    use crate::oplog_diff::{DiffAlignment, DiffCursor};
     use clap::{Args, Subcommand, ValueEnum};
     use jiff::Timestamp;
 
@@ -2793,9 +2932,11 @@ pub mod invocation {
         /// List the invocations of an agent, newest change first
         #[command(after_help = crate::command_examples::INVOCATION_LIST)]
         List {
-            /// The agent whose invocations are listed
+            /// The actor whose invocations are listed
             #[arg(
-                long,
+                long = "actor",
+                alias = "agent",
+                value_name = "ACTOR",
                 help = crate::command_glossary::AGENT_ID_SHORT,
                 long_help = crate::command_glossary::AGENT_ID_LONG,
                 verbatim_doc_comment,
@@ -2847,29 +2988,92 @@ pub mod invocation {
             #[arg(long, default_value_t = 100, value_parser = clap::value_parser!(u32).range(1..=1000))]
             max_nodes: u32,
         },
+        /// Shows one page of the timeline of an agent's invocation: the entries of the agent's
+        /// timeline that belong to the invocation, in oplog order. The page has the `cursor` of
+        /// the next page when the oplog has entries after it; a page with a cursor can have
+        /// fewer entries, or none. A page is also `incomplete` when its scan budget ends before
+        /// it finds the invocation of each entry; its cursor then continues from the first entry
+        /// that it did not show.
+        #[command(after_help = crate::command_examples::INVOCATION_TIMELINE)]
+        Timeline {
+            /// Invocation ID, `<agent ID>.<UUID>`. It is resolved in the current environment;
+            /// select another one with `--environment`. The timeline of a standalone tool
+            /// invocation is not available yet.
+            invocation_id: String,
+            /// The `cursor` of the previous page: reads the page after it. Pass it back
+            /// unchanged. A cursor of an earlier incarnation of the agent fails as not found.
+            #[arg(long)]
+            cursor: Option<crate::timeline::TimelineCursor>,
+        },
+        /// Shows one page of the diff of two invocations: the items of each invocation, as
+        /// `invocation timeline` attributes them, aligned item by item from the first, with the
+        /// length of their common part and the items from the first position at which they
+        /// part, as pairs. Positions count items. Aligned by call (the default), an item is a
+        /// host call, from its `Start` to its `End`, or one other oplog entry. Aligned by entry,
+        /// each oplog entry is an item. Two items are the same when their kind, host function,
+        /// request and result are the same. A page reads one oplog page of each invocation's
+        /// agent, and, aligned by call, at most one more to find the end of an open call, and up
+        /// to 32 single entries again for the request body of an open HTTP `send`, each after one
+        /// more read by its index when the page has no cursor there, so a page
+        /// with a cursor can have no pairs while the common part goes on or a call stays open.
+        /// Until it finds the first entry of an invocation, a page also searches the oplog of its
+        /// agent for the invocation ID: at most twice on the first page, and once on a later page.
+        /// A page also reads, one entry at a time, each owner of a call that is not on its oplog
+        /// page, up to the start of the invocation, and the start of an invocation that the
+        /// search finds at the end of the oplog. The server scans the oplog for the component
+        /// revision of each such entry within one scan budget for each operand on each page. When
+        /// the budget ends first, the page is `incomplete`: it ends before the first item whose
+        /// owner it did not find, and its cursor continues the scan. The first page also reads
+        /// the `Create` entry of each agent.
+        #[command(after_help = crate::command_examples::INVOCATION_DIFF)]
+        Diff {
+            /// The first invocation ID, `<agent ID>.<UUID>`. Both are resolved in the current
+            /// environment; select another one with `--environment`. The diff of a standalone
+            /// tool invocation is not available yet.
+            a: String,
+            /// The second invocation ID, `<agent ID>.<UUID>`.
+            b: String,
+            #[arg(long, value_enum, default_value_t, help = crate::command_glossary::DIFF_ALIGN)]
+            align: DiffAlignment,
+            /// The `cursor` of the previous page: reads the page after it. Pass it back
+            /// unchanged, with the same invocations and the same `--align`; a cursor of other
+            /// invocations is refused. A cursor holds the incarnation of each agent that the
+            /// first page read, so it fails as not found (`AGENT_NOT_FOUND`) after either agent
+            /// was deleted and created again.
+            #[arg(long, value_parser = crate::oplog_diff::DiffCursorParser)]
+            cursor: Option<Box<DiffCursor>>,
+        },
     }
 
     #[derive(Debug, Args)]
     pub struct InvocationSelector {
-        /// Invocation ID, `<agent ID>.<UUID>` or `<tool name>.<UUID>`.
+        /// Invocation ID, `<agent ID>.<UUID>` or `tool:<tool name>.<UUID>`.
         /// It is resolved in the current environment; select another one with
-        /// `--environment`. Mutually exclusive with `--agent` and `--idempotency-key`.
+        /// `--environment`. Mutually exclusive with `--actor` and `--idempotency-key`.
         #[arg(
             required_unless_present_any = ["agent", "tool"],
             conflicts_with_all = ["agent", "tool", "idempotency_key", "method", "command"]
         )]
         pub invocation_id: Option<String>,
-        /// The agent that received the invocation; requires `--idempotency-key`
+        /// The actor that received the invocation; requires `--idempotency-key`
         #[arg(
-            long,
+            long = "actor",
+            alias = "agent",
+            value_name = "ACTOR",
             requires = "idempotency_key",
             help = crate::command_glossary::AGENT_ID_SHORT,
             long_help = crate::command_glossary::AGENT_ID_LONG,
             verbatim_doc_comment,
         )]
         pub agent: Option<RawAgentId>,
-        /// The tool; with `--agent`, finds invocations hosted on that agent
-        #[arg(long, requires = "idempotency_key", conflicts_with = "method")]
+        /// The function; with `--actor`, finds invocations hosted on that actor
+        #[arg(
+            long = "function",
+            alias = "tool",
+            value_name = "FUNCTION",
+            requires = "idempotency_key",
+            conflicts_with = "method"
+        )]
         pub tool: Option<String>,
         /// The tool command path, for example `x y`; without it, finds every matching command
         #[arg(long, requires = "tool")]
@@ -3302,17 +3506,22 @@ pub mod account {
             #[command(flatten)]
             account: AccountScopeOptionalArgs,
 
-            /// Maximum storage per agent in bytes. Cannot exceed the plan ceiling.
+            /// Maximum storage per actor in bytes. Cannot exceed the plan ceiling.
             #[arg(
-                long,
+                long = "max-storage-per-actor",
+                alias = "max-storage-per-agent",
                 value_name = "BYTES",
                 required_unless_present = "max_memory_per_agent",
                 conflicts_with = "max_memory_per_agent"
             )]
             max_storage_per_agent: Option<u64>,
 
-            /// Maximum linear memory per agent in bytes.
-            #[arg(long, value_name = "BYTES")]
+            /// Maximum linear memory per actor in bytes.
+            #[arg(
+                long = "max-memory-per-actor",
+                alias = "max-memory-per-agent",
+                value_name = "BYTES"
+            )]
             max_memory_per_agent: Option<u64>,
         },
         /// Clear one per-agent resource override.
@@ -3321,16 +3530,17 @@ pub mod account {
             #[command(flatten)]
             account: AccountScopeOptionalArgs,
 
-            /// Clear the maximum storage per-agent override.
+            /// Clear the maximum storage per-actor override.
             #[arg(
-                long = "max-storage-per-agent",
+                long = "max-storage-per-actor",
+                alias = "max-storage-per-agent",
                 required_unless_present = "max_memory_per_agent",
                 conflicts_with = "max_memory_per_agent"
             )]
             max_storage_per_agent: bool,
 
-            /// Clear the maximum memory per-agent override.
-            #[arg(long)]
+            /// Clear the maximum memory per-actor override.
+            #[arg(long = "max-memory-per-actor", alias = "max-memory-per-agent")]
             max_memory_per_agent: bool,
         },
     }
@@ -3467,14 +3677,14 @@ pub mod card {
 
     #[derive(Debug, Subcommand)]
     pub enum CardSubcommand {
-        /// List cards owned by an account, or cards in an agent's wallet with --agent.
+        /// List cards owned by an account, or cards in an actor's wallet with --actor.
         #[command(after_help = crate::command_examples::CARD_LIST)]
         List {
             #[command(flatten)]
             account: AccountScopeOptionalArgs,
 
-            /// List cards in an agent's wallet instead of account-owned cards. Activates the agent if not already active.
-            #[arg(long, conflicts_with_all = ["account", "account_id"])]
+            /// List cards in an actor's wallet instead of account-owned cards. Activates the actor if not already active.
+            #[arg(long = "actor", alias = "agent", value_name = "ACTOR", conflicts_with_all = ["account", "account_id"])]
             agent: Option<RawAgentId>,
 
             /// Include account root cards. If no include flags are set, all account card kinds are included.
@@ -3489,8 +3699,12 @@ pub mod card {
             #[arg(long, conflicts_with = "agent")]
             include_environment_defaults: bool,
 
-            /// Include agent-initial cards. If no include flags are set, all account card kinds are included.
-            #[arg(long, conflicts_with = "agent")]
+            /// Include actor-initial cards. If no include flags are set, all account card kinds are included.
+            #[arg(
+                long = "include-actor-initials",
+                alias = "include-agent-initials",
+                conflicts_with = "agent"
+            )]
             include_agent_initials: bool,
         },
 
@@ -3528,7 +3742,7 @@ pub mod server {
         /// Overrides advanced.worker_executor.memory.system_memory_override and
         /// localServer.systemMemoryOverride. The executor reserves 20% for host overhead. This is
         /// not a hard RSS limit.
-        #[clap(long, value_parser = golem_common::config::byte_size::parse_positive)]
+        #[clap(long, value_parser = golem_service_support::config::byte_size::parse_positive)]
         pub system_memory_override: Option<std::num::NonZeroU64>,
 
         /// IP address to serve the main API on, defaults to 127.0.0.1. The server refuses an
@@ -3586,7 +3800,7 @@ pub mod server {
         /// The agent segment is the agent name, with each character that is not
         /// an ASCII letter, a digit, `-` or `_` replaced by `_`, cut to 32
         /// characters, then `-` and the BLAKE3 hash of the agent id.
-        #[clap(long)]
+        #[clap(long = "actor-filesystem-root", alias = "agent-filesystem-root")]
         pub agent_filesystem_root: Option<PathBuf>,
     }
 
@@ -3688,6 +3902,57 @@ mod test {
         assert_eq!(rust_dependency.len(), 2);
     }
 
+    /// A cursor that is not valid is refused without its text: a cursor is long and names where
+    /// the frames of a request body lie.
+    #[test]
+    fn a_diff_cursor_that_is_not_valid_is_refused_without_its_text() {
+        let given = "NOT_A_DIFF_CURSOR_GIVEN";
+        for command in ["agent", "invocation"] {
+            let error = GolemCliCommand::try_parse_from([
+                "golem", command, "diff", "a", "b", "--cursor", given,
+            ])
+            .expect_err("the cursor is not valid");
+            let text = error.to_string();
+            assert!(text.contains("Invalid diff cursor"), "{command}: {text}");
+            assert!(!text.contains(given), "{command}: {text}");
+        }
+    }
+
+    /// A valid cursor goes through `--cursor` of both diff commands with all its state.
+    #[test]
+    fn a_diff_cursor_that_is_valid_is_parsed_with_its_state() {
+        use crate::command::invocation::InvocationSubcommand;
+        use crate::oplog_diff::DiffCursor;
+        use std::str::FromStr;
+        let given = "entry.00000000-0000-0000-0000-0000000000f1.00000000-0000-0000-0000-0000000000f2.00000000-0000-0000-0000-00000000000a.n.5.4.f8.n.20.r.n.n.2:1,6:4.n.9-0.27=^21.n.n";
+        let expected = DiffCursor::from_str(given).unwrap();
+
+        let AgentSubcommand::Diff { cursor, .. } =
+            agent_subcommand(["diff", "a", "b", "--cursor", given])
+        else {
+            panic!("expected agent diff");
+        };
+        assert_eq!(cursor.as_deref(), Some(&expected));
+
+        let command = GolemCliCommand::try_parse_from([
+            "golem",
+            "invocation",
+            "diff",
+            "a",
+            "b",
+            "--cursor",
+            given,
+        ])
+        .unwrap_or_else(|error| panic!("{error}"));
+        let GolemCliSubcommand::Invocation {
+            subcommand: InvocationSubcommand::Diff { cursor, .. },
+        } = command.subcommand
+        else {
+            panic!("expected invocation diff");
+        };
+        assert_eq!(cursor.as_deref(), Some(&expected));
+    }
+
     #[test]
     fn agent_stream_ping_interval_rejects_zero_duration() {
         // A syntactically valid ISO-8601 zero would panic `tokio::time::interval`; it must
@@ -3772,6 +4037,124 @@ mod test {
     }
 
     #[test]
+    fn oplog_max_entry_bytes_with_follow_rpc_only() {
+        let export =
+            oplog_export_args(parse_oplog(&["--follow-rpc", "--max-entry-bytes", "1024"]).unwrap());
+        assert_eq!(export.follow_rpc, Some(1));
+        assert!(!export.obfuscate);
+        assert_eq!(export.max_entry_bytes, 1024);
+        let error = parse_oplog(&["--max-entry-bytes", "1024"]).unwrap_err();
+        assert_eq!(
+            error.kind(),
+            clap::error::ErrorKind::MissingRequiredArgument
+        );
+        assert!(parse_oplog(&["--max-entry-bytes", "1024", "--obfuscate"]).is_ok());
+        assert!(parse_oplog(&["--max-entry-bytes", "1024", "--obfuscate", "--follow-rpc"]).is_ok());
+    }
+
+    #[test]
+    fn oplog_omit_payloads_conflicts_with_follow_rpc() {
+        for flag in ["--omit-payloads", "--show-claims", "--page"] {
+            let error = parse_oplog(&[flag, "--follow-rpc"]).unwrap_err();
+            assert_eq!(
+                error.kind(),
+                clap::error::ErrorKind::ArgumentConflict,
+                "{flag}"
+            );
+        }
+    }
+
+    #[test]
+    fn oplog_keep_flags_need_obfuscate_with_follow_rpc() {
+        for flag in ["--keep-scalars", "--keep-shape", "--keep-error-text"] {
+            let error = parse_oplog(&["--follow-rpc", flag]).unwrap_err();
+            assert_eq!(
+                error.kind(),
+                clap::error::ErrorKind::MissingRequiredArgument,
+                "{flag}"
+            );
+            assert!(
+                parse_oplog(&["--follow-rpc", flag, "--obfuscate"]).is_ok(),
+                "{flag}"
+            );
+        }
+    }
+
+    #[test]
+    fn oplog_follow_rpc_conflicts_with_html_and_serve() {
+        for extra in [vec!["--html", "report.html"], vec!["--serve"]] {
+            for obfuscate in [false, true] {
+                let mut args = vec!["--follow-rpc"];
+                args.extend(extra.iter().copied());
+                if obfuscate {
+                    args.push("--obfuscate");
+                }
+                let error = parse_oplog(&args).unwrap_err();
+                assert_eq!(
+                    error.kind(),
+                    clap::error::ErrorKind::ArgumentConflict,
+                    "{args:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn oplog_follow_rpc_parses_depth() {
+        assert_eq!(
+            oplog_export_args(parse_oplog(&[]).unwrap()).follow_rpc,
+            None
+        );
+        assert_eq!(
+            oplog_export_args(parse_oplog(&["--follow-rpc"]).unwrap()).follow_rpc,
+            Some(1)
+        );
+        assert_eq!(
+            oplog_export_args(parse_oplog(&["--follow-rpc=3"]).unwrap()).follow_rpc,
+            Some(3)
+        );
+        let before_address = GolemCliCommand::try_parse_from([
+            "golem",
+            "agent",
+            "oplog",
+            "--follow-rpc",
+            "Agent(\"x\")",
+        ])
+        .unwrap();
+        match before_address.subcommand {
+            GolemCliSubcommand::Agent {
+                subcommand:
+                    crate::command::worker::AgentSubcommand::Oplog {
+                        agent_id, export, ..
+                    },
+            } => {
+                assert_eq!(export.follow_rpc, Some(1));
+                assert!(
+                    format!("{:?}", agent_id.agent_id).contains("Agent(\\\"x\\\")"),
+                    "{agent_id:?}"
+                );
+            }
+            _ => panic!("expected agent oplog"),
+        }
+        let export =
+            oplog_export_args(parse_oplog(&["--follow-rpc=2", "--max-agents", "100"]).unwrap());
+        assert_eq!(export.max_agents, Some(100));
+        for bad in ["0", "101"] {
+            let error = parse_oplog(&["--follow-rpc", "--max-agents", bad]).unwrap_err();
+            assert_eq!(
+                error.kind(),
+                clap::error::ErrorKind::ValueValidation,
+                "{bad}"
+            );
+        }
+        let error = parse_oplog(&["--max-agents", "5"]).unwrap_err();
+        assert_eq!(
+            error.kind(),
+            clap::error::ErrorKind::MissingRequiredArgument
+        );
+    }
+
+    #[test]
     fn oplog_omit_payloads_and_page_conflict_with_obfuscate() {
         for flag in ["--omit-payloads", "--page"] {
             let error = parse_oplog(&[flag, "--obfuscate"]).unwrap_err();
@@ -3785,10 +4168,12 @@ mod test {
     }
 
     #[test]
-    fn oplog_show_claims_conflicts_only_with_obfuscate() {
-        // An obfuscated export never shows claims.
-        let error = parse_oplog(&["--show-claims", "--obfuscate"]).unwrap_err();
-        assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
+    fn oplog_show_claims_conflicts_only_with_the_export() {
+        // An export never shows claims.
+        for export in ["--obfuscate", "--follow-rpc"] {
+            let error = parse_oplog(&["--show-claims", export]).unwrap_err();
+            assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
+        }
         // Every other output of the oplog takes the flag: the text and structured output, one
         // page, a search, the HTML export and the live viewer.
         for allowed in [
@@ -3843,6 +4228,254 @@ mod test {
     }
 
     #[test]
+    fn terminology_synonyms_select_the_existing_commands() {
+        for (old, new) in [
+            (vec!["agent", "list"], vec!["actor", "list"]),
+            (vec!["agent-type", "list"], vec!["actor-type", "list"]),
+            (vec!["tool", "list"], vec!["function", "list"]),
+            (
+                vec!["tool", "middleware", "list"],
+                vec!["function", "middleware", "list"],
+            ),
+            (vec!["update-agents"], vec!["update-actors"]),
+            (vec!["redeploy-agents"], vec!["redeploy-actors"]),
+            (
+                vec!["component", "update-agents"],
+                vec!["component", "update-actors"],
+            ),
+            (
+                vec!["component", "redeploy-agents"],
+                vec!["component", "redeploy-actors"],
+            ),
+            (
+                vec!["deploy", "--update-agents", "manual"],
+                vec!["deploy", "--update-actors", "manual"],
+            ),
+            (
+                vec!["deploy", "--redeploy-agents"],
+                vec!["deploy", "--redeploy-actors"],
+            ),
+            (
+                vec!["generate-bridge", "--agent-type-name", "Counter"],
+                vec!["generate-bridge", "--actor-type-name", "Counter"],
+            ),
+            (
+                vec!["card", "list", "--agent", "Counter(1)"],
+                vec!["card", "list", "--actor", "Counter(1)"],
+            ),
+            (
+                vec!["card", "list", "--include-agent-initials"],
+                vec!["card", "list", "--include-actor-initials"],
+            ),
+            (
+                vec!["account", "limits", "set", "--max-storage-per-agent", "123"],
+                vec!["account", "limits", "set", "--max-storage-per-actor", "123"],
+            ),
+            (
+                vec!["account", "limits", "unset", "--max-memory-per-agent"],
+                vec!["account", "limits", "unset", "--max-memory-per-actor"],
+            ),
+            (
+                vec!["ssh", "Counter(1)", "--tool", "bash"],
+                vec!["ssh", "Counter(1)", "--function", "bash"],
+            ),
+            (
+                vec![
+                    "tool",
+                    "invoke",
+                    "--agent",
+                    "Counter(1)",
+                    "bash",
+                    "--",
+                    "run",
+                    "--actor",
+                ],
+                vec![
+                    "function",
+                    "invoke",
+                    "--actor",
+                    "Counter(1)",
+                    "bash",
+                    "--",
+                    "run",
+                    "--actor",
+                ],
+            ),
+        ] {
+            let parse = |args: &[&str]| {
+                GolemCliCommand::try_parse_from(
+                    ["golem", "--format", "json"]
+                        .into_iter()
+                        .chain(args.iter().copied()),
+                )
+                .unwrap_or_else(|error| panic!("{args:?}: {error}"))
+            };
+            let old = parse(&old);
+            let new = parse(&new);
+            assert_eq!(format!("{old:?}"), format!("{new:?}"));
+            assert_eq!(new.global_flags.format, Some(Format::Json));
+        }
+    }
+
+    #[test]
+    fn terminology_synonyms_preserve_argument_conflicts() {
+        for args in [
+            vec!["deploy", "--update-agents", "auto", "--redeploy-actors"],
+            vec!["deploy", "--update-actors", "auto", "--reset"],
+            vec![
+                "deploy",
+                "--update-agents",
+                "auto",
+                "--update-actors",
+                "manual",
+            ],
+            vec![
+                "invocation",
+                "get",
+                "Counter(1).k",
+                "--agent",
+                "Counter(1)",
+                "--idempotency-key",
+                "k",
+            ],
+            vec!["card", "list", "--actor", "Counter(1)", "--include-root"],
+        ] {
+            let error =
+                GolemCliCommand::try_parse_from(["golem"].into_iter().chain(args.iter().copied()))
+                    .unwrap_err();
+            assert_eq!(
+                error.kind(),
+                clap::error::ErrorKind::ArgumentConflict,
+                "{args:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn actor_and_function_spellings_are_canonical_in_help() {
+        let root = GolemCliCommand::command();
+        let find = |path: &[&str]| {
+            path.iter().fold(&root, |command, name| {
+                command
+                    .find_subcommand(name)
+                    .unwrap_or_else(|| panic!("{path:?}"))
+            })
+        };
+        for (path, old) in [
+            (vec!["actor"], "agent"),
+            (vec!["actor-type"], "agent-type"),
+            (vec!["function"], "tool"),
+            (vec!["update-actors"], "update-agents"),
+            (vec!["redeploy-actors"], "redeploy-agents"),
+            (vec!["component", "update-actors"], "update-agents"),
+            (vec!["component", "redeploy-actors"], "redeploy-agents"),
+        ] {
+            let command = find(&path);
+            assert_eq!(command.get_name(), *path.last().unwrap());
+            assert_eq!(command.get_visible_aliases().count(), 0, "{path:?}");
+            assert!(
+                command.get_all_aliases().any(|alias| alias == old),
+                "{path:?}"
+            );
+        }
+        #[allow(unused_mut)]
+        let mut flags = vec![
+            (
+                vec!["generate-bridge"],
+                "actor-type-name",
+                "agent-type-name",
+            ),
+            (vec!["ssh"], "function", "tool"),
+            (vec!["deploy"], "update-actors", "update-agents"),
+            (vec!["deploy"], "redeploy-actors", "redeploy-agents"),
+            (vec!["function", "invoke"], "actor", "agent"),
+            (vec!["card", "list"], "actor", "agent"),
+            (
+                vec!["card", "list"],
+                "include-actor-initials",
+                "include-agent-initials",
+            ),
+            (
+                vec!["account", "limits", "set"],
+                "max-storage-per-actor",
+                "max-storage-per-agent",
+            ),
+            (
+                vec!["account", "limits", "set"],
+                "max-memory-per-actor",
+                "max-memory-per-agent",
+            ),
+            (
+                vec!["account", "limits", "unset"],
+                "max-storage-per-actor",
+                "max-storage-per-agent",
+            ),
+            (vec!["invocation", "get"], "actor", "agent"),
+            (vec!["invocation", "get"], "function", "tool"),
+            (vec!["invocation", "list"], "actor", "agent"),
+            (vec!["config", "list"], "actor-type", "agent-type"),
+        ];
+        #[cfg(feature = "server-commands")]
+        flags.push((
+            vec!["server", "run"],
+            "actor-filesystem-root",
+            "agent-filesystem-root",
+        ));
+        for (path, new, old) in flags {
+            let command = find(&path);
+            let arg = command
+                .get_arguments()
+                .find(|arg| arg.get_long() == Some(new))
+                .unwrap_or_else(|| panic!("{path:?} --{new}"));
+            assert!(
+                arg.get_all_aliases().unwrap_or_default().contains(&old),
+                "{path:?} --{old}"
+            );
+            let help = command.clone().render_long_help().to_string();
+            assert!(help.contains(&format!("--{new}")), "{path:?}:\n{help}");
+            assert!(!help.contains(&format!("--{old} ")), "{path:?}:\n{help}");
+        }
+        let help = root.clone().render_help().to_string();
+        for old in [
+            "agent ",
+            "agent-type ",
+            "tool ",
+            "update-agents ",
+            "redeploy-agents ",
+        ] {
+            assert!(
+                !help.lines().any(|line| line.trim_start().starts_with(old)),
+                "{old}:\n{help}"
+            );
+        }
+    }
+
+    #[test]
+    fn terminology_synonyms_preserve_partial_help() {
+        use super::{GolemCliCommandParseResult, GolemCliCommandPartialMatch};
+        for name in ["agent", "actor"] {
+            let parsed = GolemCliCommand::try_parse_from_lenient(["golem", name, "invoke"], false);
+            assert!(matches!(
+                parsed,
+                GolemCliCommandParseResult::ErrorWithPartialMatch {
+                    partial_match: GolemCliCommandPartialMatch::AgentInvokeMissingAgentName,
+                    ..
+                }
+            ));
+            let parsed = GolemCliCommand::try_parse_from_lenient(["golem", name, "--help"], false);
+            assert!(matches!(
+                parsed,
+                GolemCliCommandParseResult::ErrorWithPartialMatch {
+                    partial_match: GolemCliCommandPartialMatch::AgentHelp,
+                    ..
+                }
+            ));
+        }
+        let help = GolemCliCommand::command().render_long_help().to_string();
+        assert!(!help.contains("[aliases:"));
+    }
+
+    #[test]
     fn tool_commands_follow_deployment_release_and_grant_hierarchy() {
         for args in [
             vec!["golem", "tool", "list"],
@@ -3890,14 +4523,14 @@ mod test {
 
     #[test]
     fn tool_invoke_enforces_live_io_argument_ownership() {
-        let base = [
-            "golem",
-            "tool",
-            "invoke",
-            "--component",
-            "example:component",
-            "native",
-        ];
+        let base = ["golem", "tool", "invoke", "native"];
+        assert!(GolemCliCommand::try_parse_from(base).is_ok());
+        assert!(
+            GolemCliCommand::try_parse_from(
+                base.into_iter().chain(["--component", "example:component"])
+            )
+            .is_err()
+        );
         for suffix in [
             &["--trigger", "--stdin", "-"][..],
             &["--trigger", "--stdout"][..],
@@ -3978,20 +4611,8 @@ mod test {
     #[test]
     fn tool_invoke_passes_tool_options_after_separator_unchanged() {
         let parsed = GolemCliCommand::try_parse_from([
-            "golem",
-            "tool",
-            "invoke",
-            "--component",
-            "example:component",
-            "--stdout",
-            "native",
-            "--",
-            "query",
-            "--stdout",
-            "--help",
-            "-vv",
-            "--",
-            "-file",
+            "golem", "tool", "invoke", "--stdout", "native", "--", "query", "--stdout", "--help",
+            "-vv", "--", "-file",
         ])
         .unwrap();
         let GolemCliSubcommand::Tool {
@@ -4006,16 +4627,8 @@ mod test {
             ["query", "--stdout", "--help", "-vv", "--", "-file"]
         );
         assert!(
-            GolemCliCommand::try_parse_from([
-                "golem",
-                "tool",
-                "invoke",
-                "--component",
-                "example:component",
-                "native",
-                "query",
-            ])
-            .is_err()
+            GolemCliCommand::try_parse_from(["golem", "tool", "invoke", "native", "query",])
+                .is_err()
         );
     }
 

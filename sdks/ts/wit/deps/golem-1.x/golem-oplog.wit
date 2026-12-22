@@ -3,7 +3,7 @@ package golem:api@1.5.0;
 /// Host interface for enumerating and searching for agent oplogs
 interface oplog {
     use wasi:clocks/system-clock@0.3.0.{instant as datetime};
-    use golem:core/types@2.0.0.{account-id, card-id, schema-value-tree, typed-schema-value, tool-rpc-error};
+    use golem:core/types@2.0.0.{account-id, card-id, schema-graph, schema-value-tree, typed-schema-value, rpc-error};
 
     use host.{component-revision, oplog-index, environment-id, uuid, agent-id};
     use wasi:clocks/types@0.3.0.{duration};
@@ -305,6 +305,8 @@ interface oplog {
         invocation-id: uuid,
         invocation: agent-invocation,
         wallet-pin: public-invocation-wallet-pin,
+        /// The call-tree ancestry of the invocation, by agent.
+        ancestors: list<agent-ancestors>,
     }
 
     record agent-invocation-returned-parameters {
@@ -322,6 +324,10 @@ interface oplog {
         method-name: option<string>,
         consumed-fuel: s64,
         component-revision: u64,
+        /// The result was recorded at the export's return: the invocation's background work
+        /// drains after this entry, and an `agent-invocation-settled` entry closes the invocation.
+        /// When false, this entry closes the invocation.
+        awaits-settlement: bool,
     }
 
     record agent-invocation-failed-parameters {
@@ -329,6 +335,11 @@ interface oplog {
         invocation-id: uuid,
         error: string,
         start-index: oplog-index,
+        /// The error was recorded at the export's return: the invocation's background work
+        /// drains after this entry, and an `agent-invocation-settled` entry closes the invocation.
+        /// When false, this entry closes the invocation, unless an entity body recorded it: such
+        /// an entry ends only that entity body.
+        awaits-settlement: bool,
     }
 
     record agent-invocation-settled-parameters {
@@ -599,6 +610,29 @@ interface oplog {
         caller: public-caller,
     }
 
+    /// A header of a request that a webhook accepted
+    record webhook-header {
+        name: string,
+        value: list<u8>,
+    }
+
+    /// A request that a webhook accepted
+    record webhook-request {
+        method: string,
+        headers: list<webhook-header>,
+        body: list<u8>,
+    }
+
+    /// The delivery of a request that a webhook accepted
+    record webhook-delivery-parameters {
+        invocation-id: uuid,
+        webhook-number: u64,
+        accepted-at: datetime,
+        request: webhook-request,
+        /// The provenance of the sender
+        caller: public-caller,
+    }
+
     variant agent-invocation {
         agent-initialization(agent-initialization-parameters),
         agent-method-invocation(agent-method-invocation-parameters),
@@ -607,6 +641,7 @@ interface oplog {
         load-snapshot(load-snapshot-parameters),
         process-oplog-entries(process-oplog-entries-parameters),
         manual-update(manual-update-parameters),
+        webhook-delivery(webhook-delivery-parameters),
     }
 
     variant agent-invocation-result {
@@ -620,7 +655,7 @@ interface oplog {
     }
 
     record external-tool-result-parameters {
-        %result: result<tool-invocation-result, tool-rpc-error>,
+        %result: result<tool-invocation-result, rpc-error>,
     }
 
     record tool-invocation-result {
@@ -643,6 +678,8 @@ interface oplog {
         timestamp: datetime,
         invocation: agent-invocation,
         not-before: option<datetime>,
+        /// The call-tree ancestry of the invocation, by agent.
+        ancestors: list<agent-ancestors>,
     }
 
     variant update-description {
@@ -831,6 +868,8 @@ interface oplog {
 
     record log-parameters {
         timestamp: datetime,
+        /// The invocation that wrote the line; absent for a line written outside any invocation, such as in a snapshot save or load hook or in oplog processing.
+        invocation-id: option<uuid>,
         level: log-level,
         context: string,
         message: string,
@@ -866,12 +905,6 @@ interface oplog {
         requester: public-caller,
     }
 
-    record interrupted-parameters {
-        timestamp: datetime,
-        /// Who asked for the interrupt; none for an internal interrupt
-        requester: option<public-caller>,
-    }
-
     record resumed-parameters {
         timestamp: datetime,
         /// Who asked for the start with a management resume; none for a start that no resume
@@ -891,11 +924,21 @@ interface oplog {
         requester: public-caller,
     }
 
+    /// Why the owner removed a pending invocation without running it
+    enum pending-invocation-removal-reason {
+        /// The invocation waited longer than its webhook allows
+        age,
+        /// The invocation failed and has no rerun left
+        failed,
+    }
+
     record cancel-pending-invocation-parameters {
         timestamp: datetime,
         invocation-id: uuid,
         /// Who asked for the cancel; none for internal cleanup
         requester: option<public-caller>,
+        /// None for an ordinary cancellation or rejection
+        removal-reason: option<pending-invocation-removal-reason>,
     }
 
     record begin-remote-transaction-parameters {
@@ -1187,6 +1230,13 @@ interface oplog {
         command-path: list<string>,
     }
 
+    /// The webhook delivery that a request runs
+    record raw-webhook-delivery-operation {
+        webhook-number: u64,
+        /// The size of the request, for the pending accounting of the webhook
+        request-bytes: u64,
+    }
+
     /// What an accepted request runs. The request entries store it next to the payload, which
     /// does not repeat it.
     variant raw-invocation-request-operation {
@@ -1197,6 +1247,21 @@ interface oplog {
         load-snapshot,
         save-snapshot,
         process-oplog-entries,
+        webhook-delivery(raw-webhook-delivery-operation),
+    }
+
+    /// One invocation that a call descends from, on the agent it runs on.
+    variant ancestor-invocation {
+        /// An agent or constructor invocation.
+        invocation(uuid),
+        /// A snapshot save, a snapshot load or one of their hooks.
+        agent-work,
+    }
+
+    /// The invocations on one agent that an invocation descends from.
+    record agent-ancestors {
+        agent-id: agent-id,
+        invocations: list<ancestor-invocation>,
     }
 
     record raw-agent-invocation-started-parameters {
@@ -1208,6 +1273,8 @@ interface oplog {
         trace-states: list<string>,
         invocation-context: list<span-data>,
         wallet-pin: raw-invocation-wallet-pin,
+        /// The call-tree ancestry of the invocation, by agent.
+        ancestors: list<agent-ancestors>,
     }
 
     variant finished-result {
@@ -1230,6 +1297,10 @@ interface oplog {
         method-name: option<string>,
         consumed-fuel: s64,
         component-revision: u64,
+        /// The result was recorded at the export's return: the invocation's background work
+        /// drains after this entry, and an `agent-invocation-settled` entry closes the invocation.
+        /// When false, this entry closes the invocation.
+        awaits-settlement: bool,
     }
 
     record raw-agent-invocation-failed-parameters {
@@ -1237,6 +1308,11 @@ interface oplog {
         invocation-id: uuid,
         error: worker-error,
         start-index: oplog-index,
+        /// The error was recorded at the export's return: the invocation's background work
+        /// drains after this entry, and an `agent-invocation-settled` entry closes the invocation.
+        /// When false, this entry closes the invocation, unless an entity body recorded it: such
+        /// an entry ends only that entity body.
+        awaits-settlement: bool,
     }
 
     record raw-agent-invocation-settled-parameters {
@@ -1269,6 +1345,10 @@ interface oplog {
         trace-id: string,
         trace-states: list<string>,
         invocation-context: list<span-data>,
+        /// The call-tree ancestry of the invocation, by agent.
+        ancestors: list<agent-ancestors>,
+        /// Whether the caller waits for the result. A trigger does not.
+        caller-waits: bool,
     }
 
     /// Raw update description used in oplog entries
@@ -1337,6 +1417,18 @@ interface oplog {
         resource-type-id: resource-type-id,
     }
 
+    record raw-log-parameters {
+        timestamp: datetime,
+        /// The entity `start` that encloses the writer.
+        parent-start-index: option<oplog-index>,
+        /// The `agent-invocation-started` of the agent invocation that wrote the line with no enclosing entity `start`.
+        invocation: option<oplog-index>,
+        level: log-level,
+        context: string,
+        message: string,
+        trace-context: option<log-trace-context>,
+    }
+
     record raw-activate-plugin-parameters {
         timestamp: datetime,
         installation-id: plugin-installation-id,
@@ -1359,13 +1451,6 @@ interface oplog {
         restored-revision: component-revision,
         /// Who requested the revert, in the oplog's binary encoding of a caller
         requester: list<u8>,
-    }
-
-    record raw-interrupted-parameters {
-        timestamp: datetime,
-        /// Who asked for the interrupt, in the oplog's binary encoding of a caller; none for an
-        /// internal interrupt
-        requester: option<list<u8>>,
     }
 
     record raw-resumed-parameters {
@@ -1393,6 +1478,8 @@ interface oplog {
         /// Who asked for the cancel, in the oplog's binary encoding of a caller; none for internal
         /// cleanup
         requester: option<list<u8>>,
+        /// None for an ordinary cancellation or rejection
+        removal-reason: option<pending-invocation-removal-reason>,
     }
 
     record raw-begin-remote-transaction-parameters {
@@ -1433,6 +1520,78 @@ interface oplog {
         secret: string,
     }
 
+    enum webhook-kind {
+        /// Accepts one request
+        one-shot,
+        /// Accepts requests until it is closed
+        multishot,
+    }
+
+    record webhook-options {
+        /// The HTTP methods that the webhook accepts
+        methods: list<string>,
+        max-body-bytes: u64,
+        /// How many accepted requests the webhook keeps pending
+        buffered-count: u64,
+    }
+
+    record raw-webhook-created-parameters {
+        timestamp: datetime,
+        number: u64,
+        kind: webhook-kind,
+        options: webhook-options,
+        /// The serialized card that gives the creator `send` on the webhook
+        creation-card: option<list<u8>>,
+    }
+
+    record webhook-created-parameters {
+        timestamp: datetime,
+        number: u64,
+        kind: webhook-kind,
+        options: webhook-options,
+        creation-card-id: option<card-id>,
+    }
+
+    record raw-promise-created-parameters {
+        timestamp: datetime,
+        number: u64,
+        schema: oplog-payload,
+        creating-invocation-id: uuid,
+        /// The serialized card that gives the creator `send` on the promise
+        creation-card: option<list<u8>>,
+    }
+
+    record promise-created-parameters {
+        timestamp: datetime,
+        number: u64,
+        schema: schema-graph,
+        creating-invocation-id: uuid,
+        creation-card-id: option<card-id>,
+    }
+
+    record webhook-closed-parameters {
+        timestamp: datetime,
+        number: u64,
+    }
+
+    record raw-promise-completed-parameters {
+        timestamp: datetime,
+        number: u64,
+        value: oplog-payload,
+    }
+
+    record promise-completed-parameters {
+        timestamp: datetime,
+        number: u64,
+        value: typed-schema-value,
+    }
+
+    record webhook-gate-parameters {
+        timestamp: datetime,
+        number: u64,
+        open: bool,
+    }
+
     variant oplog-entry {
         /// The initial agent oplog entry
         create(raw-create-parameters),
@@ -1459,7 +1618,7 @@ interface oplog {
         recovery-succeeded(timestamp),
         /// Indicates that the agent has been interrupted at this point.
         /// Only used to recompute the agent's (cached) status, has no effect on execution.
-        interrupted(raw-interrupted-parameters),
+        interrupted(timestamp),
         /// Indicates that the agent has been exited using WASI's exit function.
         exited(timestamp),
         /// An invocation request arrived while the agent was busy
@@ -1478,7 +1637,7 @@ interface oplog {
         /// Dropped a resource instance
         drop-resource(raw-drop-resource-parameters),
         /// The agent emitted a log message
-        log(log-parameters),
+        log(raw-log-parameters),
         /// The agent has been restarted, forgetting all its history
         restart(timestamp),
         /// An unfinished durable invocation was admitted to resume
@@ -1554,7 +1713,17 @@ interface oplog {
         /// An accepted simulated crash and who requested it
         simulated-crash(raw-simulated-crash-parameters),
         /// An accepted management resume that continues no interrupted invocation, and who requested it
-        resume-requested(raw-resume-requested-parameters)
+        resume-requested(raw-resume-requested-parameters),
+        /// The owner created a webhook
+        webhook-created(raw-webhook-created-parameters),
+        /// The owner created a promise
+        promise-created(raw-promise-created-parameters),
+        /// The owner closed a webhook
+        webhook-closed(webhook-closed-parameters),
+        /// A sender completed a promise of the owner
+        promise-completed(raw-promise-completed-parameters),
+        /// The owner opened or closed the gate of a webhook
+        webhook-gate(webhook-gate-parameters)
     }
 
     variant public-oplog-entry {
@@ -1583,7 +1752,7 @@ interface oplog {
         recovery-succeeded(timestamp),
         /// Indicates that the agent has been interrupted at this point.
         /// Only used to recompute the agent's (cached) status, has no effect on execution.
-        interrupted(interrupted-parameters),
+        interrupted(timestamp),
         /// Indicates that the agent has been exited using WASI's exit function.
         exited(timestamp),
         /// An invocation request arrived while the agent was busy
@@ -1678,7 +1847,17 @@ interface oplog {
         /// An accepted simulated crash and who requested it
         simulated-crash(simulated-crash-parameters),
         /// An accepted management resume that continues no interrupted invocation, and who requested it
-        resume-requested(resume-requested-parameters)
+        resume-requested(resume-requested-parameters),
+        /// The owner created a webhook
+        webhook-created(webhook-created-parameters),
+        /// The owner created a promise
+        promise-created(promise-created-parameters),
+        /// The owner closed a webhook
+        webhook-closed(webhook-closed-parameters),
+        /// A sender completed a promise of the owner
+        promise-completed(promise-completed-parameters),
+        /// The owner opened or closed the gate of a webhook
+        webhook-gate(webhook-gate-parameters)
     }
 
     /// The kind of an entity that runs inside an agent
@@ -1751,11 +1930,16 @@ interface oplog {
     /// Enriches raw oplog entries into public oplog entries by resolving oplog payloads
     /// and augmenting entries with component metadata and attribution. The attribution can read
     /// the `start` entries of the entity invocations that own an entry, also when they are not
-    /// in `entries`, so the oplog grant of the caller must cover them.
-    enrich-oplog-entries: func(environment-id: environment-id, agent-id: agent-id, entries: list<tuple<oplog-index, oplog-entry>>, component-revision: component-revision) -> result<list<attributed-public-oplog-entry>, string>;
+    /// in `entries`, so the oplog grant of the caller must cover them. The call fails with the
+    /// error `the agent of the oplog read was not found` when the agent was deleted, or deleted
+    /// and created again under the same ID, after the grant check of the call.
+    enrich-oplog-entries: async func(environment-id: environment-id, agent-id: agent-id, entries: list<tuple<oplog-index, oplog-entry>>, component-revision: component-revision) -> result<list<attributed-public-oplog-entry>, string>;
 
     variant oplog-read-error {
         permission-denied,
+        /// The agent does not exist, or it is another incarnation than the one that the first
+        /// batch of the read read: the agent was deleted and created again under the same ID.
+        agent-not-found,
         internal-error(string),
     }
 
@@ -1763,13 +1947,16 @@ interface oplog {
         constructor(agent-id: agent-id, start: oplog-index);
         /// A batch is refused with `permission-denied` when the oplog grant of the caller does
         /// not cover an entry that the batch reads, also a `start` entry outside the batch that
-        /// the attribution of an entry reads.
-        get-next: func() -> result<option<list<attributed-public-oplog-entry>>, oplog-read-error>;
+        /// the attribution of an entry reads. A batch fails with `agent-not-found` when the
+        /// agent does not exist, or when it is another incarnation than the one that the first
+        /// batch read.
+        get-next: async func() -> result<option<list<attributed-public-oplog-entry>>, oplog-read-error>;
     }
 
     resource search-oplog {
         constructor(agent-id: agent-id, text: string);
-        /// A batch is refused with `permission-denied` like a batch of `get-oplog`.
-        get-next: func() -> result<option<list<tuple<oplog-index, attributed-public-oplog-entry>>>, oplog-read-error>;
+        /// A batch is refused with `permission-denied`, and fails with `agent-not-found`, like a
+        /// batch of `get-oplog`.
+        get-next: async func() -> result<option<list<tuple<oplog-index, attributed-public-oplog-entry>>>, oplog-read-error>;
     }
 }

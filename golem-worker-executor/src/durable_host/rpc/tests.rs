@@ -336,6 +336,7 @@ impl Rpc for ActivatingRpc {
         &self,
         _invocation_id: &golem_common::model::OwnedInvocationId,
         _caller: &golem_common::model::caller::Caller,
+        _ancestors: &golem_common::base_model::InvocationAncestors,
         _operation: golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleOperation,
         _auth: &AuthCtx,
     ) -> Result<
@@ -354,6 +355,7 @@ impl Rpc for ActivatingRpc {
         _self_env: &[(String, String)],
         _self_stack: InvocationContextStack,
         _caller: &Caller,
+        _ancestors: &golem_common::base_model::InvocationAncestors,
         _config: Vec<AgentConfigEntryDto>,
         _auth_ctx: &AuthCtx,
         _idempotency_key: IdempotencyKey,
@@ -389,6 +391,7 @@ impl Rpc for ActivatingRpc {
         _self_env: &[(String, String)],
         _self_stack: InvocationContextStack,
         _caller: &Caller,
+        _ancestors: &golem_common::base_model::InvocationAncestors,
         _config: Vec<AgentConfigEntryDto>,
         _auth_ctx: &AuthCtx,
         _idempotency_key: Option<IdempotencyKey>,
@@ -413,6 +416,7 @@ impl Rpc for ActivatingRpc {
         _self_env: &[(String, String)],
         _self_stack: InvocationContextStack,
         _caller: &Caller,
+        _ancestors: &golem_common::base_model::InvocationAncestors,
         _config: Vec<AgentConfigEntryDto>,
         _auth_ctx: &AuthCtx,
         _scope_card: Option<ScopeCard>,
@@ -435,6 +439,7 @@ impl Rpc for ActivatingRpc {
         _self_env: &[(String, String)],
         _self_stack: InvocationContextStack,
         _caller: &Caller,
+        _ancestors: &golem_common::base_model::InvocationAncestors,
         _config: Vec<AgentConfigEntryDto>,
         _auth_ctx: &AuthCtx,
     ) -> Result<(), ServiceRpcError> {
@@ -456,6 +461,7 @@ impl Rpc for RecordingScopeCardRpc {
         &self,
         _invocation_id: &golem_common::model::OwnedInvocationId,
         _caller: &golem_common::model::caller::Caller,
+        _ancestors: &golem_common::base_model::InvocationAncestors,
         _operation: golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleOperation,
         _auth: &AuthCtx,
     ) -> Result<
@@ -474,6 +480,7 @@ impl Rpc for RecordingScopeCardRpc {
         _self_env: &[(String, String)],
         _self_stack: InvocationContextStack,
         _caller: &Caller,
+        _ancestors: &golem_common::base_model::InvocationAncestors,
         _config: Vec<AgentConfigEntryDto>,
         _auth_ctx: &AuthCtx,
         _idempotency_key: IdempotencyKey,
@@ -508,6 +515,7 @@ impl Rpc for RecordingScopeCardRpc {
         _self_env: &[(String, String)],
         _self_stack: InvocationContextStack,
         _caller: &Caller,
+        _ancestors: &golem_common::base_model::InvocationAncestors,
         _config: Vec<AgentConfigEntryDto>,
         _auth_ctx: &AuthCtx,
         _idempotency_key: Option<IdempotencyKey>,
@@ -531,6 +539,7 @@ impl Rpc for RecordingScopeCardRpc {
         _self_env: &[(String, String)],
         _self_stack: InvocationContextStack,
         _caller: &Caller,
+        _ancestors: &golem_common::base_model::InvocationAncestors,
         _config: Vec<AgentConfigEntryDto>,
         _auth_ctx: &AuthCtx,
         scope_card: Option<ScopeCard>,
@@ -552,6 +561,7 @@ impl Rpc for RecordingScopeCardRpc {
         _self_env: &[(String, String)],
         _self_stack: InvocationContextStack,
         _caller: &Caller,
+        _ancestors: &golem_common::base_model::InvocationAncestors,
         _config: Vec<AgentConfigEntryDto>,
         _auth_ctx: &AuthCtx,
     ) -> Result<(), ServiceRpcError> {
@@ -583,6 +593,7 @@ async fn replay_pending_activation_makes_no_create_request() {
         AccountId::new(),
         agent_id(5),
         crate::test_callers::agent_caller(agent_id(5)),
+        Default::default(),
         vec![],
         vec![],
         InvocationContextStack::fresh(),
@@ -638,6 +649,7 @@ async fn await_dispatch_forwards_the_resolved_scope_card_to_the_rpc_layer() {
         AccountId::new(),
         agent_id(5),
         crate::test_callers::agent_caller(agent_id(5)),
+        Default::default(),
         vec![],
         vec![],
         InvocationContextStack::fresh(),
@@ -675,7 +687,7 @@ fn rejected_rpc_creation_drains_every_config_handle() {
         .into_iter()
         .enumerate()
         .map(|(index, handle)| {
-            golem_common::schema::agent::bindings::golem::agent::common::TypedAgentConfigValue {
+            golem_component_host::bindings::golem::agent::common::TypedAgentConfigValue {
                 path: vec![format!("config-{index}")],
                 value: core_wire::TypedSchemaValue {
                     graph: core_wire::SchemaGraph {
@@ -767,13 +779,19 @@ fn ephemeral_invocation_target_is_derived_from_the_host_call_key() {
         "run",
     );
     let metadata = invocation_metadata(&invocation_id).unwrap();
-    assert_eq!(AgentId::from(metadata.agent_id), first.agent_id());
+    assert_eq!(
+        golem_component_host::agent::decode_agent_id(metadata.agent_id),
+        first.agent_id()
+    );
     let golem_schema::schema::wit::wire::InvocationOwner::Agent(owner) =
         metadata.invocation_id.owner
     else {
         panic!("RPC invocation metadata must name the target agent as the owner");
     };
-    assert_eq!(AgentId::from(owner), first.agent_id());
+    assert_eq!(
+        golem_component_host::agent::decode_agent_id(owner),
+        first.agent_id()
+    );
     let id = Uuid::from(metadata.invocation_id.id);
     assert_eq!(id, invocation_id.uuid());
     assert_ne!(id.to_string(), first_key.value);
@@ -858,4 +876,354 @@ fn deferred_ephemeral_target_never_requests_replay_activation() {
         target.target_creation_data().0,
         vec![("KEY".to_string(), "value".to_string())]
     );
+}
+
+/// A reentrant call never runs however often it is sent, so it is the call's permanent result; a
+/// full pending bound drains, so the caller retries it with the same key, no sooner than the
+/// target's `Retry-After`.
+#[test]
+fn reentrant_call_is_permanent_and_a_full_pending_bound_is_transient() {
+    use super::execution::{classify_rpc_error, rpc_retry_floor};
+    use crate::durable_host::durability::HostFailureKind;
+    use crate::services::rpc::RpcError;
+    use golem_service_base::error::worker_executor::WorkerExecutorError;
+
+    let agent_id = AgentId::from_parts(7, 3);
+    assert_eq!(
+        classify_rpc_error(&RpcError::from(WorkerExecutorError::reentrant_call(
+            &agent_id
+        ))),
+        HostFailureKind::Permanent
+    );
+    assert_eq!(
+        classify_rpc_error(&RpcError::from(WorkerExecutorError::PendingBoundFull {
+            agent_id,
+            retry_after_seconds: 1,
+        })),
+        HostFailureKind::Transient
+    );
+    assert_eq!(
+        rpc_retry_floor(&RpcError::from(WorkerExecutorError::PendingBoundFull {
+            agent_id,
+            retry_after_seconds: 3,
+        })),
+        std::time::Duration::from_secs(3)
+    );
+    assert_eq!(
+        rpc_retry_floor(&RpcError::RemoteInternalError {
+            details: "unavailable".to_string(),
+        }),
+        std::time::Duration::ZERO,
+        "other transient failures keep the policy's delay"
+    );
+}
+
+/// A full pending bound is the only RPC failure with `status-code` 429 and `error-kind`
+/// `pending-bound-full`, so a user policy that selects either one, such as an unbounded retry,
+/// applies to the back pressure of the target and not to other transient failures.
+#[test]
+fn a_retry_policy_can_select_a_full_pending_bound() {
+    use super::execution::add_rpc_error_retry_properties;
+    use crate::services::rpc::RpcError;
+    use golem_common::model::RetryConfig;
+    use golem_common::model::{NamedRetryPolicy, Predicate, PredicateValue, RetryContext};
+    use golem_common::model::{RetryPolicy, RetryProperties};
+    use golem_service_base::error::worker_executor::WorkerExecutorError;
+
+    let base = RetryContext::rpc(
+        "invoke-and-await",
+        &OwnedAgentId::new(EnvironmentId::new(), &AgentId::from_parts(7, 3)),
+        ComponentId(Uuid::from_u128(1)),
+        &golem_common::model::agent::AgentTypeName("target".to_string()),
+        "route",
+    );
+    let properties_of = |error: &RpcError| {
+        let mut properties: RetryProperties = base.clone();
+        properties.set("error-type", PredicateValue::Text("transient".to_string()));
+        add_rpc_error_retry_properties(error, &mut properties);
+        properties
+    };
+    let full = properties_of(&RpcError::from(WorkerExecutorError::PendingBoundFull {
+        agent_id: AgentId::from_parts(7, 3),
+        retry_after_seconds: 1,
+    }));
+    let unavailable = properties_of(&RpcError::RemoteInternalError {
+        details: "unavailable".to_string(),
+    });
+
+    let unbounded = |name: &str, predicate: Predicate| NamedRetryPolicy {
+        name: name.to_string(),
+        priority: 10,
+        predicate,
+        policy: RetryPolicy::Periodic(std::time::Duration::from_secs(1)),
+    };
+    for user_policy in [
+        unbounded(
+            "by-error-kind",
+            Predicate::PropEq {
+                property: "error-kind".to_string(),
+                value: PredicateValue::Text("pending-bound-full".to_string()),
+            },
+        ),
+        unbounded(
+            "by-status-code",
+            Predicate::PropIn {
+                property: "status-code".to_string(),
+                values: vec![PredicateValue::Integer(429), PredicateValue::Integer(503)],
+            },
+        ),
+    ] {
+        let policies = vec![
+            NamedRetryPolicy::default_from_config(&RetryConfig::max_attempts_3()),
+            user_policy.clone(),
+        ];
+        let selected = |properties: &RetryProperties| {
+            NamedRetryPolicy::resolve(&policies, properties)
+                .unwrap()
+                .map(|policy| policy.name.clone())
+        };
+        assert_eq!(selected(&full), Some(user_policy.name.clone()));
+        assert!(!user_policy.policy.is_bounded());
+        assert_eq!(
+            selected(&unavailable),
+            Some("default".to_string()),
+            "{}: other transient failures keep the default policy",
+            user_policy.name
+        );
+    }
+}
+
+#[test]
+#[test_r::timeout("15s")]
+async fn cancelling_a_returned_binding_keeps_ownership_with_the_guest() -> anyhow::Result<()> {
+    use crate::durable_host::concurrent::{
+        DropEvent, InMemoryOplog, MarkerReceipt, await_marker_receipt, live_delivery_token,
+    };
+    use crate::services::oplog::Oplog;
+    use golem_common::model::OplogIndex;
+    use golem_common::model::oplog::OplogEntry;
+    use std::sync::atomic::AtomicUsize;
+    use wasmtime::component::{Component, Linker, ResourceType};
+
+    struct State {
+        table: ResourceTable,
+        constructed: bool,
+        cleanup: tokio::sync::mpsc::UnboundedReceiver<DropEvent>,
+        markers: Vec<MarkerReceipt>,
+        pool: Arc<tokio::sync::Semaphore>,
+        first_rep: Option<u32>,
+        drops: usize,
+    }
+
+    fn drain(state: &mut State) -> anyhow::Result<()> {
+        while let Ok(event) = state.cleanup.try_recv() {
+            match event {
+                DropEvent::AwaitCompletionMarker {
+                    receipt: Some(receipt),
+                    ..
+                } => {
+                    state.markers.push(receipt);
+                }
+                DropEvent::DiscardRpcBinding { cleanup } => {
+                    if let Some(rep) = cleanup.rep {
+                        drop(
+                            state.table.delete(
+                                Resource::<tokio::sync::OwnedSemaphorePermit>::new_own(rep),
+                            )?,
+                        );
+                    }
+                }
+                event => anyhow::bail!("unexpected cleanup: {event:?}"),
+            }
+        }
+        Ok(())
+    }
+
+    let mut config = wasmtime::Config::new();
+    config.concurrency_support(true);
+    let engine = wasmtime::Engine::new(&config)?;
+    let component = Component::new(
+        &engine,
+        r#"(component
+            (import "connection" (type $connection (sub resource)))
+            (import "connect" (func $connect async (result (own $connection))))
+            (import "constructed" (func $constructed (result bool)))
+            (import "drain" (func $drain))
+            (import "replacement" (func $replacement (result (own $connection))))
+            (core module $memory (memory (export "memory") 1))
+            (core instance $memory (instantiate $memory))
+            (core module $guest
+                (import "" "memory" (memory 1))
+                (import "" "connect" (func $connect (param i32) (result i32)))
+                (import "" "constructed" (func $constructed (result i32)))
+                (import "" "drain" (func $drain))
+                (import "" "replacement" (func $replacement (result i32)))
+                (import "" "cancel" (func $cancel (param i32) (result i32)))
+                (import "" "subtask-drop" (func $subtask-drop (param i32)))
+                (import "" "resource-drop" (func $resource-drop (param i32)))
+                (import "" "yield" (func $yield (result i32)))
+                (func (export "run") (param $delayed i32) (local $task i32)
+                    (local.set $task (call $connect (i32.const 0)))
+                    (if (i32.ne (i32.and (local.get $task) (i32.const 15)) (i32.const 1))
+                        (then unreachable))
+                    (local.set $task (i32.shr_u (local.get $task) (i32.const 4)))
+                    (block $ready (loop $wait
+                        (br_if $ready (call $constructed))
+                        (drop (call $yield))
+                        (br $wait)))
+                    (if (i32.ne (call $cancel (local.get $task)) (i32.const 2))
+                        (then unreachable))
+                    (call $subtask-drop (local.get $task))
+                    (if (local.get $delayed) (then (call $drain)))
+                    (call $resource-drop (i32.load (i32.const 0)))
+                    (i32.store (i32.const 0) (call $replacement))
+                    (call $drain)
+                    (call $resource-drop (i32.load (i32.const 0)))))
+            (core func $connect (canon lower (func $connect) async
+                (memory (core memory $memory "memory"))))
+            (core func $constructed (canon lower (func $constructed)))
+            (core func $drain (canon lower (func $drain)))
+            (core func $replacement (canon lower (func $replacement)))
+            (core func $cancel (canon subtask.cancel))
+            (core func $subtask-drop (canon subtask.drop))
+            (core func $resource-drop (canon resource.drop $connection))
+            (core func $yield (canon thread.yield))
+            (core instance $guest (instantiate $guest (with "" (instance
+                (export "memory" (memory $memory "memory"))
+                (export "connect" (func $connect))
+                (export "constructed" (func $constructed))
+                (export "drain" (func $drain))
+                (export "replacement" (func $replacement))
+                (export "cancel" (func $cancel))
+                (export "subtask-drop" (func $subtask-drop))
+                (export "resource-drop" (func $resource-drop))
+                (export "yield" (func $yield))))))
+            (func (export "run") async (param "delayed" bool)
+                (canon lift (core func $guest "run"))))"#,
+    )?;
+
+    for (delayed, persisted) in [(false, true), (true, true), (true, false)] {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let counter = Arc::new(AtomicUsize::new(0));
+        let oplog = Arc::new(InMemoryOplog::new());
+        let delivery = if persisted {
+            live_delivery_token(oplog.clone(), counter.clone(), tx.clone()).await
+        } else {
+            crate::durable_host::concurrent::CompletionDelivery::unarmed()
+        };
+        let delivery = Arc::new(Mutex::new(Some(delivery)));
+        let mut linker = Linker::<State>::new(&engine);
+        linker.root().resource(
+            "connection",
+            ResourceType::host::<tokio::sync::OwnedSemaphorePermit>(),
+            |mut store, rep| {
+                drop(
+                    store
+                        .data_mut()
+                        .table
+                        .delete(Resource::<tokio::sync::OwnedSemaphorePermit>::new_own(rep))?,
+                );
+                store.data_mut().drops += 1;
+                Ok(())
+            },
+        )?;
+        linker.root().func_wrap(
+            "constructed",
+            |store: wasmtime::StoreContextMut<'_, State>, (): ()| Ok((store.data().constructed,)),
+        )?;
+        linker.root().func_wrap(
+            "drain",
+            |mut store: wasmtime::StoreContextMut<'_, State>, (): ()| {
+                drain(store.data_mut()).map_err(wasmtime::Error::from_anyhow)?;
+                assert_eq!(
+                    store.data().pool.available_permits(),
+                    0,
+                    "the guest still owns the resource"
+                );
+                Ok(())
+            },
+        )?;
+        linker.root().func_wrap(
+            "replacement",
+            |mut store: wasmtime::StoreContextMut<'_, State>, (): ()| {
+                let state = store.data_mut();
+                let resource = state.table.push(state.pool.clone().try_acquire_owned()?)?;
+                assert_eq!(Some(resource.rep()), state.first_rep, "exercise rep reuse");
+                Ok((resource,))
+            },
+        )?;
+        linker
+            .root()
+            .func_wrap_concurrent("connect", move |accessor, (): ()| {
+                let sink = tx.clone();
+                let delivery = delivery.lock().unwrap().take().unwrap();
+                Box::pin(async move {
+                    tokio::task::yield_now().await;
+                    let ownership = UndeliveredRpcBinding {
+                        cleanup: Some(RpcBindingCleanup {
+                            invocation: None,
+                            span_id: SpanId::generate(),
+                            rep: None,
+                        }),
+                        rep: Arc::new(Mutex::new(None)),
+                        sink,
+                    };
+                    let rep = ownership.rep.clone();
+                    delivery
+                        .deliver_at_accessor_terminal_with_owned_result(
+                            accessor,
+                            || {
+                                accessor.with(|mut access| {
+                                    let state = access.get();
+                                    let resource = state
+                                        .table
+                                        .push(state.pool.clone().try_acquire_owned()?)?;
+                                    *rep.lock().unwrap() = Some(resource.rep());
+                                    state.first_rep = Some(resource.rep());
+                                    state.constructed = true;
+                                    Ok::<_, anyhow::Error>((resource,))
+                                })
+                            },
+                            Box::new(|_| {}),
+                            Some(Box::new(move || ownership.transferred())),
+                        )
+                        .await
+                        .map_err(wasmtime::Error::from_anyhow)
+                })
+            })?;
+        let pool = Arc::new(tokio::sync::Semaphore::new(1));
+        let mut store = wasmtime::Store::new(
+            &engine,
+            State {
+                table: ResourceTable::new(),
+                constructed: false,
+                cleanup: rx,
+                markers: Vec::new(),
+                pool: pool.clone(),
+                first_rep: None,
+                drops: 0,
+            },
+        );
+        let instance = linker.instantiate_async(&mut store, &component).await?;
+        let run = instance.get_typed_func::<(bool,), ()>(&mut store, "run")?;
+        store
+            .run_concurrent(async |accessor| run.call_concurrent(accessor, (delayed,)).await)
+            .await??;
+        assert_eq!(store.data().drops, 2);
+        assert_eq!(pool.available_permits(), 1);
+        drain(store.data_mut())?;
+        assert_eq!(store.data().markers.len(), usize::from(persisted));
+        for mut receipt in std::mem::take(&mut store.data_mut().markers) {
+            await_marker_receipt(&mut receipt).await?;
+        }
+        assert_eq!(counter.load(Ordering::Acquire), 0);
+        assert_eq!(oplog.length().await?, u64::from(persisted));
+        if persisted {
+            assert!(matches!(
+                oplog.read(OplogIndex::INITIAL).await?,
+                OplogEntry::CompletionDiscarded { .. }
+            ));
+        }
+    }
+    Ok(())
 }

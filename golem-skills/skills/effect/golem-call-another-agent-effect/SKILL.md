@@ -1,9 +1,9 @@
 ---
 name: golem-call-another-agent-effect
-description: "Calling another agent and awaiting its typed result in an Effect-based Golem project. Use for agent-to-agent RPC, remote agent handles, singleton calls, or typed remote failures with @golemcloud/effect-golem."
+description: "Calling another actor (agent) and awaiting its typed result in an Effect-based Golem project. Use for actor-to-actor RPC, remote actor handles, singleton calls, or typed remote failures with @golemcloud/effect-golem."
 ---
 
-# Calling Another Agent from an Effect Golem Agent
+# Calling Another Actor from an Effect Golem Actor
 
 Every value returned by `defineAgent(...)` has a typed `client`. For durable targets, obtain a remote handle by yielding
 `Target.client.upsert(id)`, then invoke one of its methods with the declared named-input
@@ -22,13 +22,13 @@ const registerCount = (name: string, count: number) =>
 ```
 
 The function-call form of `register(...)` invokes the target and suspends the caller until the
-typed result arrives. Agent handlers already receive the SDK's host services, so production handler
+typed result arrives. Actor handlers already receive the SDK's host services, so production handler
 code does not provide a separate RPC `Layer`.
 
 ## Define and Address the Target
 
 Define the target contract with `defineAgent`, `method`, and Effect Schema. The implemented value
-retains the same typed `client` as the unimplemented agent spec.
+retains the same typed `client` as the unimplemented actor spec.
 
 ```typescript
 import { Effect, Ref, Schema } from "effect";
@@ -99,10 +99,10 @@ const getRegistry = Effect.gen(function* () {
 });
 ```
 
-`upsert` addresses the keyed agent of the agent id fields and creates it when it is missing, so
-later calls with the same agent id fields address the same durable instance. To create a new agent
+`upsert` addresses the keyed actor of the actor id fields and creates it when it is missing, so
+later calls with the same actor id fields address the same durable instance. To create a new actor
 without a key instead, yield `Target.client.create(id)`; read its ID with `yield* remote.agentId`
-and reconnect later with `Target.client.getById(agentId)`, which never creates an agent. See
+and reconnect later with `Target.client.getById(agentId)`, which never creates an actor. See
 `golem-multi-instance-agent-effect`.
 
 ## Await a Remote Result in a Handler
@@ -136,7 +136,7 @@ use `try`/`catch` around an unexecuted Effect.
 ## Imports and Registration
 
 - Import local modules with their emitted `.js` suffix under the generated NodeNext/ESM setup.
-- Import the target's exported agent spec or implemented value to access `.client`.
+- Import the target's exported actor spec or implemented value to access `.client`.
 - Ensure `src/main.ts` imports every implementation module for side-effect registration.
 - For larger layouts, keep the `defineAgent(...)` spec in one module and call `.implement({ ... })` in
   a separate implementation module. Callers can then import the spec without registering another
@@ -144,7 +144,7 @@ use `try`/`catch` around an unexecuted Effect.
 
 ## SDK Boundary
 
-An agent ID in text form can be parsed once and bound to a typed definition:
+An actor ID in text form can be parsed once and bound to a typed definition:
 
 ```typescript
 import { AgentId, Client } from "@golemcloud/effect-golem";
@@ -156,13 +156,13 @@ const bindCounter = (text: string) => Effect.gen(function* () {
 });
 ```
 
-`Client.bind` reads the agent type of the ID from the host and connects through `getById`. It
-rejects a full definition of another agent type, and binding an ID to an ephemeral definition,
+`Client.bind` reads the actor type of the ID from the host and connects through `getById`. It
+rejects a full definition of another actor type, and binding an ID to an ephemeral definition,
 with `ClientBindingError`. An unknown ID fails with an `RpcCallError` whose cause is `not-found`.
 `AgentId.parse` checks only the UUID text form. Binding is not remote schema discovery and does not grant permissions: invocation
 still requires host authorization. Handle parse, binding, and invocation errors deliberately.
 
-For a separately deployed component, declare an agent dependency in the consuming component:
+For a separately deployed component, declare an actor dependency in the consuming component:
 
 ```yaml
 components:
@@ -183,6 +183,7 @@ Promises. Read the generated declarations for the exact constructor, method, and
 shapes; do not edit generated files.
 This guest bridge is distinct from the external REST bridge used by Node.js applications.
 
-Avoid awaited RPC cycles such as A waiting for B while B waits for A; sequential durable agents can
-deadlock. Use the real remote method's `.trigger(input)` form only when fire-and-forget semantics are
-acceptable and the result is not needed.
+Avoid awaited RPC cycles such as A waiting for B while B waits for A: Golem refuses the call back
+with the `reentrant-call` RPC error. Use the real remote method's `.trigger(input)` form for the call
+back when fire-and-forget semantics are acceptable and the result is not needed; see
+`golem-fire-and-forget-effect`.

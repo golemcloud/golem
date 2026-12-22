@@ -1,7 +1,7 @@
-const publishedDocs = "https://learn.golem.cloud/v1.6";
+import { learn as publishedDocs, urls } from "../site";
 
 export const golemLinks = {
-  docs: "https://learn.golem.cloud",
+  docs: urls.docs,
   quickstart: `${publishedDocs}/quickstart`,
   primitives: `${publishedDocs}/concepts/agents`,
   durability: `${publishedDocs}/concepts/durable-execution`,

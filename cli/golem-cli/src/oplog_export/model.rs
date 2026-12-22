@@ -128,7 +128,9 @@ pub struct CaseNode {
 pub struct ListNode {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub length: Option<u64>,
-    pub token: ReportToken,
+    /// The token of the list; absent in a raw report.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token: Option<ReportToken>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub elements: Option<Vec<ReportNode>>,
 }
@@ -138,7 +140,9 @@ pub struct ListNode {
 pub struct MapNode {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub length: Option<u64>,
-    pub token: ReportToken,
+    /// The token of the map; absent in a raw report.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token: Option<ReportToken>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub entries: Option<Vec<MapEntryNode>>,
 }
@@ -155,7 +159,12 @@ pub struct MapEntryNode {
 pub struct BytesNode {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub length: Option<u64>,
-    pub token: ReportToken,
+    /// The bytes, only in a raw report.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elements: Option<Vec<u8>>,
+    /// The token of the bytes; absent in a raw report.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token: Option<ReportToken>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -172,12 +181,14 @@ pub enum ScalarKind {
 #[serde(rename_all = "camelCase")]
 pub struct ScalarNode {
     pub scalar_kind: ScalarKind,
-    /// The value, only with `--keep-scalars`: a JSON number for integers and floats (a string
+    /// The value, only with `--keep-scalars` and in a raw report: a JSON number for integers and floats (a string
     /// for a non-finite float), a boolean, an RFC 3339 text for a datetime and nanoseconds for a
     /// duration.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub value: Option<serde_json::Value>,
-    pub token: ReportToken,
+    /// The token of the value; absent in a raw report.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token: Option<ReportToken>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -187,17 +198,20 @@ pub struct QuantityNode {
     pub mantissa: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scale: Option<i32>,
-    /// A declared unit of a typed quantity, only with `--keep-scalars`.
+    /// A declared unit of a typed quantity, only with `--keep-scalars`; every unit in a raw
+    /// report.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unit: Option<String>,
     /// The token of the free-text unit of a schema-less quantity, only with `--keep-scalars`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unit_token: Option<ReportToken>,
-    pub token: ReportToken,
+    /// The token of the quantity; absent in a raw report.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token: Option<ReportToken>,
 }
 
-/// A string. `value` shows only for error text with `--keep-error-text`; otherwise the node
-/// holds the token.
+/// A string. `value` shows only for error text with `--keep-error-text`, and for every string
+/// of a raw report; otherwise the node holds the token.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StrNode {
@@ -404,6 +418,8 @@ pub enum OmittedReason {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SchemaLessRpcValueRef {
+    /// The agent whose entry the item names.
+    pub agent_id: AgentId,
     pub index: u64,
     pub path: String,
 }
@@ -422,6 +438,8 @@ pub enum HostPayloadDirection {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HostTypeMismatchRef {
+    /// The agent whose entry the item names.
+    pub agent_id: AgentId,
     pub index: u64,
     pub direction: HostPayloadDirection,
 }
@@ -502,6 +520,8 @@ impl<T> CoverageList<T> {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OmittedEntryRef {
+    /// The agent whose entry the item names.
+    pub agent_id: AgentId,
     pub index: u64,
     pub kind: String,
     pub size: u64,
@@ -512,6 +532,8 @@ pub struct OmittedEntryRef {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StartUnknownRef {
+    /// The agent whose entry the item names.
+    pub agent_id: AgentId,
     pub index: u64,
     pub start_index: u64,
 }
@@ -526,6 +548,9 @@ pub struct OplogExportCoverage {
     pub schema_less_rpc_values: CoverageList<SchemaLessRpcValueRef>,
     pub host_type_mismatches: CoverageList<HostTypeMismatchRef>,
     pub notes: Vec<String>,
+    /// The coverage of the agent graph; only a graph export has it.
+    #[serde(flatten, default, skip_serializing_if = "Option::is_none")]
+    pub graph: Option<Box<GraphCoverage>>,
 }
 
 /// The note of `--keep-scalars` without `--keep-shape`.
@@ -540,6 +565,7 @@ impl OplogExportCoverage {
             schema_less_rpc_values: CoverageList::default(),
             host_type_mismatches: CoverageList::default(),
             notes,
+            graph: None,
         }
     }
 
@@ -562,4 +588,192 @@ impl OplogExportCoverage {
         self.incomplete =
             self.hydration_failures.discovered > 0 || self.start_unknown.discovered > 0;
     }
+}
+
+/// The note of a graph export that reads the root only in part, with `--from` or a query, and
+/// finds no link in the entries that it reads.
+pub const FILTER_WITHOUT_LINKS_NOTE: &str =
+    "The exported part of the root has no RPC links, so callees can be missing.";
+
+/// The note of a graph export whose root has no link.
+pub const ROOT_WITHOUT_LINKS_NOTE: &str = "The root has no RPC links.";
+
+/// The coverage of the agent graph of a graph export. The lists `notExported` and `notPaired`
+/// are capped summaries: the link documents carry the outcome of every link.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GraphCoverage {
+    pub follow_rpc: FollowRpcCoverage,
+    pub truncated_agents: CoverageList<TruncatedAgent>,
+    pub not_exported: CoverageList<NotExportedLink>,
+    pub links_unknown: CoverageList<LinksUnknownRef>,
+    pub not_paired: CoverageList<NotPairedCall>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FollowRpcCoverage {
+    /// The depth that the export was asked to follow.
+    pub requested: u32,
+    /// The largest depth of an exported invocation.
+    pub reached: u32,
+}
+
+/// An exported agent whose history, or whose callee invocation, the export read only up to
+/// `lastExportedIndex`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TruncatedAgent {
+    pub agent_id: AgentId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_exported_index: Option<u64>,
+    pub reason: TruncationReason,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TruncationReason {
+    /// The agent was deleted and created again during the export.
+    Changed,
+    /// A later read found no agent: the agent was deleted, or the user may no longer read it.
+    Unavailable,
+    /// A later read failed for another reason. The export exits with an error.
+    ReadFailed,
+}
+
+/// A link whose callee invocation the report does not hold.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NotExportedLink {
+    pub source_agent_id: AgentId,
+    pub oplog_index: u64,
+    pub target: AgentId,
+    pub kind: ReportLinkKind,
+    pub reason: NotExportedReason,
+}
+
+/// An entry that stayed omitted and can hold a link that the export could not read.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LinksUnknownRef {
+    pub agent_id: AgentId,
+    pub index: u64,
+    /// The entry type of the entry.
+    pub kind: String,
+}
+
+/// A call link without a paired callee invocation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NotPairedCall {
+    pub caller_agent_id: AgentId,
+    pub caller_index: u64,
+    pub reason: NotPairedReason,
+}
+
+/// The agent of the entries that follow in a graph export, up to the next agent document. The
+/// export walks depth first: after the entry of a call, the entries of the invocation that the
+/// call started follow, one level deeper. Then the agent document of the caller comes again,
+/// and the entries of the caller continue.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReportAgentDocument {
+    pub agent: ReportAgentRef,
+    /// The number of calls from the root to the invocation along the walk.
+    pub depth: u32,
+    /// The call that started the invocation whose entries follow; absent for the root.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call: Option<ReportCallRef>,
+}
+
+/// The entry of a call in the history of the caller.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReportCallRef {
+    pub caller_agent_id: AgentId,
+    /// The index of the call's `Start` entry.
+    pub caller_index: u64,
+}
+
+/// A link that an entry of the agent of the current agent document records to another agent,
+/// or to the agent itself. It follows the entry that records it; the link of a trigger or a
+/// schedule follows the `End` of the call. The callee invocation of a followed call follows the
+/// link.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReportLink {
+    pub target: AgentId,
+    /// The index of the entry that records the target.
+    pub oplog_index: u64,
+    pub kind: ReportLinkKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_exported: Option<NotExportedReason>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pairing: Option<Pairing>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ReportLinkKind {
+    RpcInvoke,
+    RpcScheduled,
+    RpcRejected,
+    RpcCreate,
+    RpcActivate,
+    Fork,
+    Parent,
+}
+
+/// Why the report does not hold the callee invocation of a link. A `create`, `activate`, `fork`
+/// or rejected link starts no invocation and has no reason.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum NotExportedReason {
+    /// The call is at the requested depth.
+    Depth,
+    /// The user may not read the target, or the target does not exist; the two look the same.
+    Unavailable,
+    /// The export reached the largest number of agents.
+    Limit,
+    /// The target's current incarnation, which the user may read, is not the incarnation that
+    /// the call reached: its fingerprint is not the one that the caller's history recorded
+    /// before the call, or it does not derive the invocation ID that the callee accepted.
+    Replaced,
+    /// A parent link. An oplog records the calling agent, but not the calling invocation, so the
+    /// export does not follow it.
+    NotFollowed,
+    /// The `Create` entry of the target is larger than `--max-entry-bytes`.
+    TooLarge,
+    /// A read of the target failed for another reason. The export exits with an error.
+    ReadFailed,
+}
+
+/// The callee invocation of a call link. The report makes no revision verdict.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum Pairing {
+    /// The callee invocation follows the link.
+    #[serde(rename_all = "camelCase")]
+    Paired {
+        /// The index of the callee's `AgentInvocationStarted` entry.
+        callee_index: u64,
+    },
+    NotPaired {
+        reason: NotPairedReason,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum NotPairedReason {
+    /// The link has `notExported`.
+    NotExported,
+    /// The export cannot tell which invocation the call started: it did not read the `End` of a
+    /// trigger or a schedule, the caller's history recorded no fingerprint of the callee before
+    /// an awaited call whose invocation the callee does not hold, or an entry that the export
+    /// needed stays omitted.
+    Incomplete,
+    /// The callee holds no start of the invocation of the call: it is pending or scheduled, or
+    /// it never arrived.
+    NoMatch,
 }

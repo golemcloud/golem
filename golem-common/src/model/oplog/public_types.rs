@@ -49,24 +49,50 @@ impl poem_openapi::types::ParseFromParameter for OplogCursor {
 
 #[cfg(test)]
 mod tests {
-    use super::OplogCursor;
+    use super::{OplogCursor, OplogRevisionScan};
+    use crate::base_model::OplogIndex;
+    use crate::model::AgentFingerprint;
+    use crate::model::component::ComponentRevision;
     use poem_openapi::types::ParseFromParameter;
     use test_r::test;
 
     #[test]
     fn an_oplog_cursor_round_trips_through_its_string_form() {
+        let fingerprint = AgentFingerprint(uuid::Uuid::from_u128(7));
         for query in [None, Some(""), Some("G1002 AND NOT pending")] {
             let cursor = OplogCursor {
                 next_oplog_index: 120,
                 current_component_revision: 3,
-                query_hash: OplogCursor::query_hash(query),
+                query_hash: OplogCursor::query_hash(fingerprint, query),
             };
             let parsed = OplogCursor::parse_from_parameter(&cursor.to_string()).unwrap();
             assert_eq!(parsed, cursor);
         }
-        // The hash stays the same across processes and releases: it is SHA-256, cut to 8 bytes.
-        assert_eq!(OplogCursor::query_hash(Some("")), "e3b0c44298fc1c14");
-        assert_eq!(OplogCursor::query_hash(None), "");
+    }
+
+    /// The hash stays the same across processes and releases: it is the SHA-256 of the
+    /// fingerprint, a marker byte and the query, cut to 8 bytes. It differs for another
+    /// incarnation, and for a read without a query and a search of the empty query.
+    #[test]
+    fn the_query_hash_names_the_incarnation_and_the_query() {
+        let fingerprint = AgentFingerprint(uuid::Uuid::from_u128(7));
+        let other = AgentFingerprint(uuid::Uuid::from_u128(8));
+        assert_eq!(
+            OplogCursor::query_hash(fingerprint, None),
+            "57448aae680a3831"
+        );
+        assert_eq!(
+            OplogCursor::query_hash(fingerprint, Some("")),
+            "55040b8052f1966b"
+        );
+        assert_ne!(
+            OplogCursor::query_hash(fingerprint, None),
+            OplogCursor::query_hash(fingerprint, Some(""))
+        );
+        assert_ne!(
+            OplogCursor::query_hash(fingerprint, Some("needle")),
+            OplogCursor::query_hash(other, Some("needle"))
+        );
     }
 
     #[test]
@@ -79,6 +105,22 @@ mod tests {
         ] {
             assert!(
                 OplogCursor::parse_from_parameter(invalid).is_err(),
+                "{invalid} must be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn a_revision_scan_round_trips_through_its_string_form() {
+        let scan = OplogRevisionScan {
+            next_oplog_index: OplogIndex::from_u64(120),
+            component_revision: ComponentRevision::new(3).unwrap(),
+        };
+        assert_eq!(scan.to_string(), "120-3");
+        assert_eq!("120-3".parse::<OplogRevisionScan>().unwrap(), scan);
+        for invalid in ["120", "120-", "-3", "120-3-1", "x-3"] {
+            assert!(
+                invalid.parse::<OplogRevisionScan>().is_err(),
                 "{invalid} must be refused"
             );
         }

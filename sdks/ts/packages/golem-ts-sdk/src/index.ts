@@ -118,6 +118,7 @@ export type {
   IdRecord,
   InitContext,
   SnapshotRestoreContext,
+  SnapshotRestoreContextView,
   MethodsRecord,
 } from './defineAgent';
 export { Secret } from './secret';
@@ -128,6 +129,8 @@ export { schemaFingerprintV1, SchemaFingerprintError } from './internal/schema-m
 export type { SchemaGraph, SchemaType } from './internal/schema-model/model';
 export { method } from './method';
 export type { InputRecord, MethodSpec } from './method';
+export { defineOplogProcessor } from './oplogProcessor';
+export type { OplogBatch } from './oplogProcessor';
 export type { StandardSchemaV1 } from './schema/standardSchema';
 export { Bytes, KeyValue, Path, Quantity, s, processExitStatusSchema } from './schema/markers';
 export type {
@@ -202,6 +205,7 @@ export type {
   ToolUnderlyingErrors,
   UniversalToolMiddlewareContext,
   UniversalToolMiddlewareInvocation,
+  UniversalToolMiddlewareInvocationView,
   UniversalToolMiddlewareInvoke,
   UniversalToolMiddlewareOptions,
   UniversalToolUnderlying,
@@ -224,6 +228,7 @@ export type {
   RemoteClientOptions,
   RemoteClient,
   RemoteClientFactory,
+  RemoteClientMethodName,
   RemoteCreateOptions,
 } from './client';
 export {
@@ -257,6 +262,101 @@ export type {
 } from './reflection';
 export type { CollectedToolInvocation, StartedToolInvocation } from './bridge/tool';
 export { ToolStreamError } from './internal/tool/startedToolInvocation';
+
+export { defineAgent as defineActor } from './defineAgent';
+export type {
+  AgentDefinition as ActorDefinition,
+  AgentSpec as ActorSpec,
+  AgentImpl as ActorImpl,
+  AgentImplementation as ActorImplementation,
+  AgentContext as ActorContext,
+  MethodOnlyAgentClientDefinition as MethodOnlyActorClientDefinition,
+  FullAgentClientDefinition as FullActorClientDefinition,
+} from './defineAgent';
+export { defineAgentClient as defineActorClient } from './client';
+export type {
+  FullAgentClientFactory as FullActorClientFactory,
+  MethodOnlyAgentClientSpec as MethodOnlyActorClientSpec,
+  FullAgentClientSpec as FullActorClientSpec,
+  AgentConfigEntry as ActorConfigEntry,
+  RemoteAgentError as RemoteActorError,
+  RemoteAgentIdAccessor as RemoteActorIdAccessor,
+} from './client';
+export { AgentId as ActorId } from './agentId';
+export { AgentPrincipal as ActorPrincipal, ToolPrincipal as FunctionPrincipal } from './caller';
+export { AgentClassName as ActorClassName } from './agentClassName';
+export { AgentTypeRegistry as ActorTypeRegistry } from './internal/registry/agentTypeRegistry';
+export { AgentStream as ActorStream } from './schema/agentStream';
+export {
+  toolDefinition as functionDefinition,
+  universalToolMiddleware as universalFunctionMiddleware,
+  ToolInvokeError as FunctionInvokeError,
+} from './tool';
+export {
+  toolClientDefinition as functionClientDefinition,
+  ToolCallError as FunctionCallError,
+} from './toolClient';
+export type {
+  ToolCallErrorCause as FunctionCallErrorCause,
+  ToolClientOptions as FunctionClientOptions,
+  ToolClientDefinition as FunctionClientDefinition,
+} from './toolClient';
+export type {
+  ImplementedTool as ImplementedFunction,
+  ImplementedToolMiddleware as ImplementedFunctionMiddleware,
+  ToolBodyModel as FunctionBodyModel,
+  ToolCommandModel as FunctionCommandModel,
+  ToolCommandModelOf as FunctionCommandModelOf,
+  ToolConstraint as FunctionConstraint,
+  ToolDefinition as FunctionDefinition,
+  ToolSubtreeModel as FunctionSubtreeModel,
+  ToolClient as FunctionClient,
+  ToolClientErrors as FunctionClientErrors,
+  ToolClientInvocationResult as FunctionClientInvocationResult,
+  ToolClientMethod as FunctionClientMethod,
+  ToolClientTransport as FunctionClientTransport,
+  ToolErr as FunctionErr,
+  ToolHandler as FunctionHandler,
+  ToolHelpError as FunctionHelpError,
+  ToolHelpResult as FunctionHelpResult,
+  ToolImplementation as FunctionImplementation,
+  ToolInputStream as FunctionInputStream,
+  ToolInvocationContext as FunctionInvocationContext,
+  ToolInvokeErrorCause as FunctionInvokeErrorCause,
+  ToolOk as FunctionOk,
+  ToolResult as FunctionResult,
+  ToolMiddlewareHandler as FunctionMiddlewareHandler,
+  ToolMiddlewareImplementation as FunctionMiddlewareImplementation,
+  ToolMiddlewareInvocationContext as FunctionMiddlewareInvocationContext,
+  ToolMiddlewareOptions as FunctionMiddlewareOptions,
+  ToolUnderlying as FunctionUnderlying,
+  ToolUnderlyingErrors as FunctionUnderlyingErrors,
+  UniversalToolMiddlewareContext as UniversalFunctionMiddlewareContext,
+  UniversalToolMiddlewareInvocation as UniversalFunctionMiddlewareInvocation,
+  UniversalToolMiddlewareInvocationView as UniversalFunctionMiddlewareInvocationView,
+  UniversalToolMiddlewareInvoke as UniversalFunctionMiddlewareInvoke,
+  UniversalToolMiddlewareOptions as UniversalFunctionMiddlewareOptions,
+  UniversalToolUnderlying as UniversalFunctionUnderlying,
+  UniversalToolUnderlyingInvoke as UniversalFunctionUnderlyingInvoke,
+} from './tool';
+export type {
+  CollectedToolInvocation as CollectedFunctionInvocation,
+  StartedToolInvocation as StartedFunctionInvocation,
+} from './bridge/tool';
+export { ToolStreamError as FunctionStreamError } from './internal/tool/startedToolInvocation';
+export {
+  AgentMethod as ReflectedActorMethodDefinition,
+  AgentType as ReflectedActorType,
+  DynamicAgentClient as DynamicActorClient,
+  DynamicAgentMethod as DynamicActorMethod,
+  ReflectedAgentClient as ReflectedActorClient,
+  ReflectedAgentClientFactory as ReflectedActorClientFactory,
+  ReflectedAgentMethod as ReflectedActorMethod,
+  getAgentTypeByAgentId as getActorTypeByActorId,
+  getAllAgentTypes as getAllActorTypes,
+  getAgentType as getReflectedActorType,
+  getToolType as getReflectedFunctionType,
+} from './reflection';
 
 let initializedAgent: { agent: ResolvedAgent } | undefined;
 

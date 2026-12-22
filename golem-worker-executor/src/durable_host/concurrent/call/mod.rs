@@ -37,6 +37,7 @@ mod execution;
 mod start;
 mod state;
 mod terminal;
+mod tool_observer;
 pub(crate) use access_start::access_invocation_id;
 pub(in crate::durable_host::concurrent) use access_start::guest_import_invocation_id;
 pub(crate) use access_start::import_invocation_id;
@@ -57,10 +58,12 @@ pub use state::{CallRecording, ResolvingReplay, SessionState};
 use terminal::encode_response;
 pub(crate) use terminal::end_durable_function_access;
 pub(crate) use terminal::end_durable_function_initiation;
+pub(crate) use terminal::finish_invocation_span_in_memory;
 pub(crate) use terminal::finish_span_in_memory;
 pub(crate) use terminal::record_released_resource_span;
 #[cfg(test)]
 use terminal::response_has_bounded_encoding_stack;
+pub(crate) use tool_observer::ToolObserverReplayWait;
 
 /// Compile-time policy describing what happens when a [`DurableCallSession`] is dropped without being
 /// explicitly finished or cancelled.
@@ -242,18 +245,12 @@ pub(crate) struct PreparedContextStart<Pair: HostPayloadPair, P: DropPolicy, Ctx
 }
 
 /// The request of an accessor call's `Start`.
-enum AccessRequest<
-    Req,
-    T: 'static,
-    D: HasData + ?Sized + 'static,
-    Ctx: WorkerCtx,
-    E = WorkerExecutorError,
-> {
+enum AccessRequest<Req, T: 'static, D: HasData + ?Sized + 'static, Ctx: WorkerCtx> {
     /// A request known when the call is made.
     Ready(Req),
     /// A request built between the durable-scope open and the `Start` write or claim; see
     /// [`DurableCallSession::start_access_with`].
-    Built(AccessRequestBuilder<Req, T, D, Ctx, E>),
+    Built(AccessRequestBuilder<Req, T, D, Ctx>),
     /// A request derived from the call's own `Start` index; see
     /// [`DurableCallSession::start_access_with_agent_authority_and_indexed_request`].
     Indexed(BuildIndexedRequestCallback<Req>),
@@ -279,11 +276,11 @@ type BuildIndexedRequestCallback<Req> = Box<
         > + Send,
 >;
 
-type AccessRequestBuilder<Req, T, D, Ctx, E> = Box<
+type AccessRequestBuilder<Req, T, D, Ctx> = Box<
     dyn for<'a> FnOnce(
             AccessStartContext,
             super::initiation_owner::InitiationRequestContext<'a, T, D, Ctx>,
-        ) -> BoxFuture<'a, Result<Req, E>>
+        ) -> BoxFuture<'a, wasmtime::Result<Req>>
         + Send,
 >;
 
@@ -316,15 +313,14 @@ struct OwnedAccessStart<
     T: 'static,
     D: HasData + ?Sized + 'static,
     Ctx: WorkerCtx,
-    E,
 > {
     stage: OwnedStartStage<Pair, P, Ctx>,
     get_ctx: fn(&mut T) -> &mut DurableWorkerCtx<Ctx>,
     requires_agent_authority: bool,
-    request: AccessRequest<Pair::Req, T, D, Ctx, E>,
+    request: AccessRequest<Pair::Req, T, D, Ctx>,
     build_span: Option<BuildSpanCallback>,
     span_observer: Option<Arc<dyn CallSpanObserver>>,
-    started: oneshot::Sender<Result<DurableCallSession<Pair, P>, E>>,
+    started: oneshot::Sender<wasmtime::Result<DurableCallSession<Pair, P>>>,
     _activity: crate::durable_host::tail_work::TailActivity,
 }
 
@@ -418,25 +414,58 @@ pub struct AccessClaimOptions {
     pub(crate) permission_check: Option<AccessPermissionCheck>,
 }
 
+/// The permission targets of a call. A denial in place of the targets is recorded as it is.
+pub(crate) enum PermissionTargets {
+    Ready(Result<Vec<PermissionTarget>, String>),
+    /// Targets that need a lookup, such as the owner of another agent. They are resolved only when
+    /// a claim resolves to new work, so a replayed or repaired call never looks them up. The
+    /// mutex makes the targets `Sync`, as statements that hold their claim options across an
+    /// await need; only the call's initiation takes the lookup out.
+    Deferred(std::sync::Mutex<DeferredPermissionTargets>),
+}
+
+type DeferredPermissionTargets =
+    BoxFuture<'static, Result<Result<Vec<PermissionTarget>, String>, WorkerExecutorError>>;
+
+impl PermissionTargets {
+    pub(crate) fn deferred(
+        lookup: impl Future<Output = Result<Result<Vec<PermissionTarget>, String>, WorkerExecutorError>>
+        + Send
+        + 'static,
+    ) -> Self {
+        Self::Deferred(std::sync::Mutex::new(Box::pin(lookup)))
+    }
+}
+
+/// The decision of an [`AccessPermissionCheck`]: `None` when the call claimed a recorded `Start`,
+/// which keeps its recorded decision.
+pub(crate) type PermissionDecision =
+    oneshot::Receiver<Option<Result<LiveAuthorizationPermit, String>>>;
+
 /// Authorization owned by call initiation, evaluated only after a claim resolves to new work.
 pub(crate) struct AccessPermissionCheck {
-    targets: Result<Vec<PermissionTarget>, String>,
+    targets: PermissionTargets,
     describe_denial: Option<Box<dyn FnOnce(String) -> String + Send + Sync>>,
+    /// The scope card that the call lends. A live call decides the lend at a synchronized
+    /// card-event boundary before it authorizes its targets, and records a refusal as its denial.
+    lend: Option<crate::durable_host::permissions::LentScopeHandle>,
     decision: oneshot::Sender<Option<Result<LiveAuthorizationPermit, String>>>,
 }
 
 impl AccessPermissionCheck {
     pub(crate) fn new(
         targets: Result<Vec<PermissionTarget>, String>,
-    ) -> (
-        Self,
-        oneshot::Receiver<Option<Result<LiveAuthorizationPermit, String>>>,
-    ) {
+    ) -> (Self, PermissionDecision) {
+        Self::with_targets(PermissionTargets::Ready(targets))
+    }
+
+    pub(crate) fn with_targets(targets: PermissionTargets) -> (Self, PermissionDecision) {
         let (decision, receive) = oneshot::channel();
         (
             Self {
                 targets,
                 describe_denial: None,
+                lend: None,
                 decision,
             },
             receive,
@@ -450,6 +479,16 @@ impl AccessPermissionCheck {
         describe: impl FnOnce(String) -> String + Send + Sync + 'static,
     ) -> Self {
         self.describe_denial = Some(Box::new(describe));
+        self
+    }
+
+    /// Makes the live decision also decide the lend of `lent`; see
+    /// [`crate::durable_host::permissions::decide_scope_card_lend`].
+    pub(crate) fn lending(
+        mut self,
+        lent: Option<crate::durable_host::permissions::LentScopeHandle>,
+    ) -> Self {
+        self.lend = lent;
         self
     }
 }
@@ -488,6 +527,11 @@ pub(crate) enum InvocationIdSource {
     /// [`access_invocation_id`] or [`import_invocation_id`] and passed to the task that makes the
     /// call. `None` means the import is not identified by an invocation id.
     Reserved(Option<DurableInvocationId>),
+    /// The issuing guest import ran inside the custom durable invocation whose `Start` is at this
+    /// index. The call records no id and records this index as its observational owner. A task
+    /// that the import spawns cannot read the guest's custom-invocation context, so the import
+    /// captures the owner when it is called.
+    Observed(OplogIndex),
     /// The call is made by a host task that no single guest import issued. It records no id, and
     /// replay claims it in oplog order.
     HostTask,
@@ -498,7 +542,15 @@ impl InvocationIdSource {
     pub(crate) fn reserved(self) -> Option<DurableInvocationId> {
         match self {
             Self::Reserved(invocation_id) => invocation_id,
-            Self::GuestImport | Self::HostTask => None,
+            Self::GuestImport | Self::Observed(_) | Self::HostTask => None,
+        }
+    }
+
+    /// The custom durable invocation that the issuing guest import ran inside, if it captured one.
+    pub(crate) fn observational_owner(self) -> Option<OplogIndex> {
+        match self {
+            Self::Observed(owner) => Some(owner),
+            Self::GuestImport | Self::Reserved(_) | Self::HostTask => None,
         }
     }
 }
@@ -823,20 +875,6 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
     pub(crate) fn close_span_on_cancellation(&mut self, span_id: SpanId) {
         self.cancellation_span_id = Some(span_id);
     }
-
-    fn ensure_accessor_terminal_supported(
-        &self,
-        operation: &str,
-    ) -> Result<(), WorkerExecutorError> {
-        if is_accessor_terminal_supported_function_type(self.retry.function_type()) {
-            Ok(())
-        } else {
-            Err(WorkerExecutorError::runtime(format!(
-                "{operation} supports only ReadLocal/WriteLocal/ReadRemote/WriteRemote durable calls, got {:?}",
-                self.retry.function_type()
-            )))
-        }
-    }
 }
 
 /// The recorded response payload a replayed delivery decodes.
@@ -911,21 +949,6 @@ async fn download_recorded_request(
 
 #[cfg(test)]
 mod response_encoding_tests;
-
-fn is_accessor_supported_function_type(function_type: &DurableFunctionType) -> bool {
-    matches!(
-        function_type,
-        DurableFunctionType::ReadLocal
-            | DurableFunctionType::WriteLocal
-            | DurableFunctionType::ReadRemote
-            | DurableFunctionType::WriteRemote
-    )
-}
-
-fn is_accessor_terminal_supported_function_type(function_type: &DurableFunctionType) -> bool {
-    is_accessor_supported_function_type(function_type)
-        || matches!(function_type, DurableFunctionType::WriteRemote)
-}
 
 #[cfg(test)]
 mod tests;

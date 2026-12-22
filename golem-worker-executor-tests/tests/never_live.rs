@@ -17,18 +17,27 @@
 
 use crate::Tracing;
 use anyhow::anyhow;
+use golem_common::model::agent_secret::{
+    AgentSecretId, AgentSecretOwner, AgentSecretReadMode, AgentSecretRevision,
+    AgentSecretRevisionSelector, CanonicalAgentSecretPath,
+};
 use golem_common::model::component::{ComponentDto, ComponentRevision};
+use golem_common::model::durable_stream::StreamSessionRecord;
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::oplog::public_oplog_entry::FailedUpdateParams;
 use golem_common::model::oplog::{PublicOplogEntry, PublicOplogEntryWithIndex, UpdateFailureClass};
 use golem_common::model::{AgentStatus, OplogIndex, OwnedAgentId};
+use golem_common::schema::{FromSchema, SchemaGraph, SchemaType, SchemaValue};
 use golem_common::{agent_key, data_value};
 use golem_service_base::error::worker_executor::WorkerExecutorError;
+use golem_service_base::model::agent_secret::AgentSecret;
 use golem_test_framework::dsl::TestDsl;
+use golem_test_framework::oplog::OplogView;
 use golem_worker_executor::services::golem_config::SnapshotPolicy;
 use golem_worker_executor::storage::keyvalue::fault_injecting::{
     FaultInjectingKeyValueStorage, KeyValueStorageFaults,
 };
+use golem_worker_executor_test_utils::agent_deployments_service::TestEnvironmentStateService;
 use golem_worker_executor_test_utils::{
     LastUniqueId, PrecompiledComponent, TestContext, TestExecutorOverrides, TestWorkerExecutor,
     WorkerExecutorTestDependencies, start_with_overrides,
@@ -796,9 +805,116 @@ async fn a_recorded_key_value_read_replays_on_a_never_live_fork_without_reaching
     Ok(())
 }
 
-/// A quota service whose every reservation is throttled, with the estimated wait it holds:
-/// a refill far in the future, or `None` as for a capacity resource.
-struct ThrottlingQuotaService(Option<u64>);
+#[test]
+#[timeout("2m")]
+async fn never_live_reveal_replays_completed_revisions_but_does_not_repair_a_start(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] guest: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let secrets = Arc::new(TestEnvironmentStateService::default());
+    let Fixture {
+        executor,
+        context,
+        component,
+        ..
+    } = Fixture::start(
+        last_unique_id,
+        deps,
+        guest,
+        TestExecutorOverrides {
+            configure: Some(Arc::new(|config| {
+                config.oplog.default_snapshotting = SnapshotPolicy::Disabled
+            })),
+            ..Default::default()
+        }
+        .with_environment_state(&secrets),
+    )
+    .await?;
+    secrets.set_agent_secret(AgentSecret {
+        id: AgentSecretId::new(),
+        owner: AgentSecretOwner::Environment,
+        environment_id: context.default_environment_id,
+        path: CanonicalAgentSecretPath(vec!["secretPath".to_string()]),
+        revision: AgentSecretRevision::INITIAL,
+        secret_type: SchemaGraph::anonymous(SchemaType::string()),
+        secret_value: Some(SchemaValue::String("snapshot-secret-value".to_string())),
+        destinations: vec![],
+    });
+    let source = agent_key!("SecretHandleAgent", "never-live-reveal");
+    let source_id = executor.start_agent(&component.id, source.clone()).await?;
+    let revealed: Result<String, String> = executor
+        .invoke_and_await_typed(&component, &source, "reveal_secret_digest", data_value!())
+        .await?;
+    assert_eq!(
+        revealed,
+        Ok("c9eed3660ac3700afe55aea22b486bf7e3cad726b90778ce4428f9bb472b8490".to_string())
+    );
+    let source_history = executor.get_oplog(&source_id, OplogIndex::INITIAL).await?;
+    let starts = source_history.starts_of("golem::secrets::reveal::reveal");
+    assert_eq!(starts.len(), 1);
+    let start = starts[0].oplog_index;
+    for (cut, completed) in [(tip(&executor, &source_id).await?, true), (start, false)] {
+        let before = secrets.agent_secret_revision_lookups();
+        let (fork, outcomes) =
+            marked_update(&executor, &source_id, cut, component.revision).await?;
+        assert_successes(&outcomes, 1);
+        assert_eq!(
+            executor.get_worker_metadata(&fork).await?.status,
+            AgentStatus::Sandboxed
+        );
+        let after = secrets.agent_secret_revision_lookups();
+        assert!(after.starts_with(&before));
+        let expected = if completed {
+            vec![(
+                AgentSecretRevisionSelector::Fixed(AgentSecretRevision::INITIAL),
+                AgentSecretReadMode::Historical,
+            )]
+        } else {
+            vec![]
+        };
+        assert_eq!(&after[before.len()..], &expected);
+        let fork_history = executor.get_oplog(&fork, OplogIndex::INITIAL).await?;
+        let fork_starts = fork_history.starts_of("golem::secrets::reveal::reveal");
+        assert_eq!(fork_starts.len(), 1);
+        assert_eq!(fork_starts[0].oplog_index, start);
+        let original = source_history.call(start);
+        let replayed = fork_history.call(start);
+        if completed {
+            assert_eq!(replayed.ends, original.ends);
+            assert_eq!(replayed.deliveries, original.deliveries);
+        } else {
+            assert_eq!(replayed.terminal_count(), 0);
+            assert!(replayed.deliveries.is_empty());
+        }
+        assert!(replayed.discards.is_empty());
+        assert!(replayed.cancellations.is_empty());
+        let appended: Vec<_> = fork_history
+            .iter()
+            .filter(|entry| entry.oplog_index > cut)
+            .collect();
+        let PublicOplogEntry::StreamSession(session) = &appended[0].entry else {
+            panic!("the fork must append its cut receipt first");
+        };
+        let StreamSessionRecord::ForkCut(receipt) =
+            StreamSessionRecord::from_value(session.record.value())?
+        else {
+            panic!("the first session record must describe the fork cut");
+        };
+        assert_eq!(receipt.cut_index, cut);
+        assert_only_update_entries(&entry_kinds(&fork_history, appended[0].oplog_index));
+    }
+    Ok(())
+}
+
+/// A quota service that throttles until capacity becomes available, with an estimated wait
+/// or `None` as for a capacity resource.
+struct ThrottlingQuotaService {
+    estimated_wait_nanos: Option<u64>,
+    calls: std::sync::Mutex<Vec<&'static str>>,
+    available: std::sync::atomic::AtomicBool,
+}
 
 #[async_trait::async_trait]
 impl golem_worker_executor::services::quota::QuotaService for ThrottlingQuotaService {
@@ -810,6 +926,7 @@ impl golem_worker_executor::services::quota::QuotaService for ThrottlingQuotaSer
         previous_credit: i64,
         previous_credit_at: Option<jiff::Timestamp>,
     ) -> golem_worker_executor::services::quota::LeaseInterest {
+        self.calls.lock().unwrap().push("acquire");
         golem_worker_executor::services::quota::QuotaService::acquire(
             &golem_worker_executor::services::quota::UnlimitedQuotaService,
             environment_id,
@@ -821,24 +938,34 @@ impl golem_worker_executor::services::quota::QuotaService for ThrottlingQuotaSer
         .await
     }
 
-    async fn try_reserve(
+    async fn reserve_grant(
         &self,
-        _interest: &mut golem_worker_executor::services::quota::LeaseInterest,
-        _amount: u64,
-    ) -> golem_common::model::quota::ReserveResult {
-        golem_common::model::quota::ReserveResult::InsufficientAllocation {
+        interest: golem_worker_executor::services::quota::LeaseInterest,
+        amount: u64,
+    ) -> golem_worker_executor::services::quota::QuotaAllocation {
+        self.calls.lock().unwrap().push("reserve");
+        if self.available.load(std::sync::atomic::Ordering::SeqCst) {
+            return golem_worker_executor::services::quota::QuotaService::reserve_grant(
+                &golem_worker_executor::services::quota::UnlimitedQuotaService,
+                interest,
+                amount,
+            )
+            .await;
+        }
+        golem_worker_executor::services::quota::QuotaAllocation::InsufficientAllocation {
             enforcement_action: golem_common::model::quota::EnforcementAction::Throttle,
-            estimated_wait_nanos: self.0,
+            estimated_wait_nanos: self.estimated_wait_nanos,
         }
     }
 
-    async fn commit(
+    async fn prepare_commit(
         &self,
-        interest: &mut golem_worker_executor::services::quota::LeaseInterest,
+        interest: golem_worker_executor::services::quota::LeaseInterest,
         reservation: golem_common::model::quota::Reservation,
         used: u64,
-    ) {
-        golem_worker_executor::services::quota::QuotaService::commit(
+    ) -> golem_worker_executor::services::quota::QuotaSettlement {
+        self.calls.lock().unwrap().push("commit");
+        golem_worker_executor::services::quota::QuotaService::prepare_commit(
             &golem_worker_executor::services::quota::UnlimitedQuotaService,
             interest,
             reservation,
@@ -950,20 +1077,18 @@ impl golem_worker_executor::storage::scheduler::SchedulerStorage for RecordingRe
     }
 }
 
-/// A source agent is throttled by a quota reservation with a wait estimate: the recorded result
-/// makes it schedule a `Resume` and suspend. A never-live fork of it replays that recorded
-/// throttle on each automatic update, also after a cold restart of the executor. The fork refuses
-/// the throttle, so the scheduler stores no `Resume` for it, and each update ends with one
-/// `NotReplayable` failure and appends only its update entries.
+/// A throttled source schedules a `Resume` and leaves its reserve incomplete. A never-live
+/// fork stops at that incomplete call without asking the allocator or scheduling a wake,
+/// including after a cold restart. Its automatic update succeeds without executing live.
 #[test]
 #[timeout("4m")]
-async fn a_replayed_quota_throttle_of_a_never_live_fork_schedules_no_resume(
+async fn an_incomplete_quota_reserve_of_a_never_live_fork_schedules_no_resume(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    replay_a_quota_throttle_on_a_never_live_fork(
+    replay_an_incomplete_quota_reserve_on_a_never_live_fork(
         last_unique_id,
         deps,
         host_api_tests,
@@ -972,22 +1097,26 @@ async fn a_replayed_quota_throttle_of_a_never_live_fork_schedules_no_resume(
     .await
 }
 
-/// A throttle without a wait estimate, as for a capacity resource, suspends the source without a
-/// `Resume`. A never-live fork refuses it too, so the replayed throttle does not suspend the fork
-/// in the middle of its update: each update ends with one `NotReplayable` failure, also after a
-/// cold restart of the executor.
+/// A throttle without a wait estimate suspends the source without scheduling a wake.
+/// Its never-live fork stops before executing the incomplete reserve and remains sandboxed.
 #[test]
 #[timeout("4m")]
-async fn a_replayed_quota_throttle_without_a_wait_does_not_suspend_a_never_live_fork(
+async fn an_incomplete_quota_reserve_without_a_wait_keeps_its_fork_never_live(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    replay_a_quota_throttle_on_a_never_live_fork(last_unique_id, deps, host_api_tests, None).await
+    replay_an_incomplete_quota_reserve_on_a_never_live_fork(
+        last_unique_id,
+        deps,
+        host_api_tests,
+        None,
+    )
+    .await
 }
 
-async fn replay_a_quota_throttle_on_a_never_live_fork(
+async fn replay_an_incomplete_quota_reserve_on_a_never_live_fork(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     host_api_tests: &PrecompiledComponent,
@@ -995,8 +1124,13 @@ async fn replay_a_quota_throttle_on_a_never_live_fork(
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
     let resumed = Arc::new(std::sync::Mutex::new(Vec::<OwnedAgentId>::new()));
+    let quota = Arc::new(ThrottlingQuotaService {
+        estimated_wait_nanos,
+        calls: Default::default(),
+        available: Default::default(),
+    });
     let overrides = TestExecutorOverrides {
-        quota_service: Some(Arc::new(ThrottlingQuotaService(estimated_wait_nanos))),
+        quota_service: Some(quota.clone()),
         wrap_scheduler_storage: Some(Arc::new({
             let resumed = resumed.clone();
             move |inner| {
@@ -1037,6 +1171,20 @@ async fn replay_a_quota_throttle_on_a_never_live_fork(
         "the source scheduled its resume only with a wait estimate"
     );
     let cut = tip(&executor, &source_id).await?;
+    let source_oplog = executor.get_oplog(&source_id, OplogIndex::INITIAL).await?;
+    let reserve = source_oplog.iter().find(|entry| matches!(&entry.entry,
+        PublicOplogEntry::Start(start) if start.function_name == "golem::quota::quota-token::reserve"))
+        .expect("the source started its reserve").oplog_index;
+    assert!(
+        !source_oplog.iter().any(|entry| match &entry.entry {
+            PublicOplogEntry::End(end) => end.start_index == reserve,
+            PublicOplogEntry::Cancelled(cancelled) => cancelled.start_index == reserve,
+            _ => false,
+        }),
+        "throttling leaves no reserve terminal to replay"
+    );
+    let source_calls = quota.calls.lock().unwrap().clone();
+    assert_eq!(source_calls, vec!["acquire", "reserve"]);
 
     let fork = executor.fork_worker_never_live(&source_id, cut).await?;
     let forked = tip(&executor, &fork).await?;
@@ -1044,7 +1192,8 @@ async fn replay_a_quota_throttle_on_a_never_live_fork(
         .auto_update_worker(&fork, component.revision, false)
         .await?;
     let outcomes = settled_update_outcomes(&executor, &fork, OplogIndex::NONE).await?;
-    assert_eq!(outcomes.len(), 1, "{outcomes:?}");
+    assert_successes(&outcomes, 1);
+    assert_eq!(*quota.calls.lock().unwrap(), source_calls);
     let first_outcome = outcomes[0].oplog_index;
     assert_only_update_entries(&entry_kinds(
         &executor.get_oplog(&fork, OplogIndex::INITIAL).await?,
@@ -1057,16 +1206,11 @@ async fn replay_a_quota_throttle_on_a_never_live_fork(
         .auto_update_worker(&fork, component.revision, false)
         .await?;
     let outcomes = wait_for_update_outcomes(&executor, &fork, OplogIndex::NONE, 2, true).await?;
-    assert_eq!(outcomes.len(), 2, "{outcomes:?}");
+    assert_successes(&outcomes, 2);
+    assert_eq!(*quota.calls.lock().unwrap(), source_calls);
     let oplog = executor.get_oplog(&fork, OplogIndex::INITIAL).await?;
     assert_only_update_entries(&entry_kinds(&oplog, first_outcome));
 
-    for outcome in outcomes {
-        let PublicOplogEntry::FailedUpdate(failed) = &outcome.entry else {
-            return Err(anyhow!("the update did not fail: {outcome:?}"));
-        };
-        assert_not_replayable(failed, Some("throttle-resume"));
-    }
     assert!(
         !resumed.lock().unwrap().contains(&fork),
         "the never-live fork scheduled a resume: {:?}",
@@ -1075,6 +1219,80 @@ async fn replay_a_quota_throttle_on_a_never_live_fork(
     assert_eq!(
         executor.get_worker_metadata(&fork).await?.status,
         AgentStatus::Sandboxed
+    );
+    Ok(())
+}
+
+#[test]
+#[timeout("120s")]
+async fn a_quota_throttle_wakes_and_retries_its_incomplete_reserve(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] guest: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let quota = Arc::new(ThrottlingQuotaService {
+        estimated_wait_nanos: Some(500_000_000),
+        calls: Default::default(),
+        available: Default::default(),
+    });
+    let executor = start_with_overrides(
+        deps,
+        &context,
+        TestExecutorOverrides {
+            quota_service: Some(quota.clone()),
+            ..Default::default()
+        },
+    )
+    .await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, guest)
+        .store()
+        .await?;
+    let agent = agent_key!("QuotaApi", "throttle-wake");
+    let worker = executor.start_agent(&component.id, agent.clone()).await?;
+    let key = golem_common::model::IdempotencyKey::fresh();
+    let args = data_value!("wake-quota".to_string(), 1u64, 1u64, 1u64);
+    executor
+        .invoke_agent_with_key(&component, &agent, &key, "reserve_and_commit", args.clone())
+        .await?;
+    executor
+        .wait_for_status(&worker, AgentStatus::Suspended, Duration::from_secs(30))
+        .await?;
+    quota
+        .available
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    // No caller resumes the agent: only the stored scheduler action can finish this invocation.
+    executor
+        .wait_for_status(&worker, AgentStatus::Idle, Duration::from_secs(30))
+        .await?;
+    golem_test_framework::dsl::within(
+        Duration::from_secs(30),
+        "the scheduled quota wake to retry and complete the original reserve",
+        executor.invoke_and_await_agent_with_key(
+            &component,
+            &agent,
+            &key,
+            "reserve_and_commit",
+            args,
+        ),
+    )
+    .await??;
+    let calls = quota.calls.lock().unwrap().clone();
+    assert!(calls.iter().filter(|call| **call == "reserve").count() >= 2);
+    assert_eq!(calls.iter().filter(|call| **call == "commit").count(), 1);
+    let entries = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+    let starts = entries.iter().filter(|entry| matches!(&entry.entry,
+        PublicOplogEntry::Start(start) if start.function_name == "golem::quota::quota-token::reserve")).collect::<Vec<_>>();
+    assert_eq!(starts.len(), 1, "wake repairs the original reserve Start");
+    assert_eq!(
+        entries
+            .iter()
+            .filter(|entry| matches!(&entry.entry,
+        PublicOplogEntry::End(end) if end.start_index == starts[0].oplog_index))
+            .count(),
+        1
     );
     Ok(())
 }

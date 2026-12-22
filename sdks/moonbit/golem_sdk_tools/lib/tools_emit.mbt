@@ -468,6 +468,9 @@ fn project_command(
 ) -> Array[ProjectedToolArg] raise ToolEmitError {
   let projected : Array[ProjectedToolArg] = []
   let names : Map[String, String] = Map([])
+  if force_globals && command.prompt_hint is Some(_) {
+    emit_fail("prompt_hint is not allowed on a subtree command without a body")
+  }
   let mut optional_positional = false
   let mut saw_tail = false
   if is_unit(command.success_type) && command.result is Some(_) {
@@ -1467,6 +1470,9 @@ fn emit_body(
   }) +
   ", annotations: " +
   annotations +
+  ", prompt_hint: " +
+  // Attribute string values retain their source escapes.
+  command.prompt_hint.map(hint => "Some(\"" + hint + "\")").unwrap_or("None") +
   " })"
 }
 
@@ -2823,6 +2829,7 @@ fn subtree_tool_sources(
 }
 
 ///|
+#alias(generate_function_registration)
 pub fn generate_tool_registration(
   tools : Array[ToolInfo],
 ) -> @list.List[@syntax.Impl] raise ToolEmitError {
@@ -3000,6 +3007,9 @@ fn emit_tool_client_method(
   captured : Array[ProjectedToolArg],
   has_prefix : Bool,
 ) -> Unit {
+  emit_accepted_tool_client_methods(
+    buf, receiver, command, args, path, fields, captured, has_prefix,
+  )
   let signature = args
     .map(arg => {
       arg.source +
@@ -3022,8 +3032,7 @@ fn emit_tool_client_method(
     success
   }
   buf.write_string(
-    "///|\npub " +
-    (if has_output { "fn " } else { "async fn " }) +
+    "///|\npub async fn " +
     receiver +
     "::" +
     command.source_name +
@@ -3041,7 +3050,7 @@ fn emit_tool_client_method(
     fields,
     captured,
     has_prefix,
-    !has_output,
+    true,
     input_stream_source(command),
     has_optional_input_stream(command),
   )
@@ -3146,6 +3155,7 @@ fn emit_client_scope(
   captured : Array[ProjectedToolArg],
   has_prefix : Bool,
 ) -> Unit raise ToolEmitError {
+  validate_tool_client_method_names(current)
   let captured_names = projected_identity_names(captured)
   let plans : Array[Array[ProjectedToolArg]] = []
   for command in current.commands {
@@ -3225,6 +3235,7 @@ fn emit_client_scope(
 }
 
 ///|
+#alias(generate_function_client_code)
 pub fn generate_tool_client_code(
   tools : Array[ToolInfo],
 ) -> @list.List[@syntax.Impl] raise ToolEmitError {

@@ -13,7 +13,7 @@ The currently supported databases are:
 ## SQL permissions and analysis
 
 Golem analyzes each SQL statement before it sends the statement to the database. It checks every
-directly identified table target against the agent's [permission cards](/v1.6/develop/cards#relational-database-grants).
+directly identified table target against the actor's [permission cards](/v1.6/develop/cards#relational-database-grants).
 Ordinary grants use `database.schema.table` resources, with `*` allowed in each component:
 
 ```text
@@ -64,7 +64,7 @@ authority rather than deterministic relation qualification. Row locks require a 
 tables, `FOR NO KEY UPDATE`, and `FOR KEY SHARE` are not supported.
 Unquoted PostgreSQL relation-modifier `ONLY` forms in `SELECT`, `UPDATE`, and `DELETE` require
 explicit `unanalyzed` authority. Supported `LOCK TABLE ONLY` remains available with ordinary grants.
-Parsing or target-analysis failures are denied before execution unless the agent
+Parsing or target-analysis failures are denied before execution unless the actor
 has an explicit grant for unanalyzed SQL on the connection's database:
 
 ```text
@@ -72,7 +72,7 @@ rdbms(?env) @ ?agent : unanalyzed : database(mydb)
 ```
 
 This capability requires the explicit `unanalyzed` verb and a `database(...)` resource.
-It is not included in the default agent card, wildcard table grants such as `mydb.*.*`, or wildcard
+It is not included in the default actor card, wildcard table grants such as `mydb.*.*`, or wildcard
 verbs. Prefer a concrete database name. `unanalyzed : database(*)` deliberately covers every
 connection database; it is not a table wildcard. Grant this capability only to trusted code that
 needs unsupported SQL.
@@ -134,12 +134,12 @@ by custom parameter or column types; those types and their implicit operations r
 The database namespace is also trusted administrator-controlled configuration. Administrators
 must control the schemas in the session's `search_path` and prevent untrusted objects from
 shadowing built-in types or routines. This applies to connection options and session changes,
-not only to the SQL submitted by the agent. Golem does not enforce a safe `search_path`.
+not only to the SQL submitted by the actor. Golem does not enforce a safe `search_path`.
 
 SQLx can issue internal metadata queries that do not pass through Golem's SQL analyzer. For
 example, its type discovery uses `oid::regtype::text`; a shadow `text` domain can run a constraint
 function during that query. Catalog qualification of the guest statement does not protect these
-driver queries. Permission cards do not isolate an agent from a hostile database namespace,
+driver queries. Permission cards do not isolate an actor from a hostile database namespace,
 even when its submitted statement belongs to the supported subset or has no table targets.
 
 ### Transactions and migrations
@@ -149,11 +149,11 @@ transaction only reads or touches one table. Statements inside the transaction a
 and authorized individually. An `unanalyzed` grant does not replace the transaction-start grants.
 
 Normal migrations that create or alter tables, create indexes, lock tables, or update migration
-tracking rows should use ordinary grants. Give the migration agent access to its tracking table
+tracking rows should use ordinary grants. Give the migration actor access to its tracking table
 and every application table it reads or changes. Add `unanalyzed` only if a required statement
 cannot be analyzed, such as `CREATE EXTENSION`, after reviewing its effects and database role.
 
-The Effect adapter works with `Migrator` from `effect/unstable/sql` through the canonical `SqlClient`
+The Effect adapter works with `Migrator` from `effect/sql` through the canonical `SqlClient`
 service. This path does not automatically grant broad permissions or bypass SQL analysis. See
 the [Effect PostgreSQL guide](/v1.6/how-to-guides/effect/golem-add-postgres-effect) for adapter setup.
 PostgreSQL `regclass` results, including Migrator's table-existence check, use the API's OID representation.
@@ -399,7 +399,7 @@ PostgreSQL `regclass` results, including Migrator's table-existence check, use t
     import { IgniteClient } from "@golemcloud/effect-golem/ignite2"
     ```
 
-    Each adapter implements the canonical `SqlClient` API from `effect/unstable/sql`, including tagged SQL, schema integration, streaming, and `withTransaction`.
+    Each adapter implements the canonical `SqlClient` API from `effect/sql`, including tagged SQL, schema integration, streaming, and `withTransaction`.
     </Tabs.Tab>
 
     <Tabs.Tab>
@@ -868,7 +868,7 @@ PostgreSQL `regclass` results, including Migrator's table-existence check, use t
 
 To execute an SQL statement with `golem-rdbms`, first create a `db-connection` resource and call `execute` on it:
 
-The Effect examples below run inside a Golem Effect agent, whose runtime supplies the database host services. Creating an Effect does not execute it. Database failures use the `SqlError` error channel; handle them or map them to the agent method's declared error type.
+The Effect examples below run inside a Golem Effect actor, whose runtime supplies the database host services. Creating an Effect does not execute it. Database failures use the `SqlError` error channel; handle them or map them to the actor method's declared error type.
 
 #### MySQL
 <Tabs items={["TypeScript", "Effect TypeScript", "Rust", "Scala", "MoonBit", "Go"]} storageKey="nextra-tabs-language-sdk">

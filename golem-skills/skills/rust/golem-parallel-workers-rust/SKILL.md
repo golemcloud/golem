@@ -1,16 +1,16 @@
 ---
 name: golem-parallel-workers-rust
-description: "Fan out work to multiple parallel agents and collect results in a Rust Golem project. Use when the user asks about parallel execution, fan-out/fan-in, spawning child agents for parallel work, forking, or aggregating results from multiple agents."
+description: "Fan out work to multiple parallel actors (agents) and collect results in a Rust Golem project. Use when the user asks about parallel execution, fan-out/fan-in, spawning child actors for parallel work, forking, or aggregating results from multiple actors."
 ---
 
 # Parallel Workers — Fan-Out / Fan-In (Rust)
 
 ## Overview
 
-Golem agents process invocations **sequentially**. Within one invocation, async I/O and stream tasks can overlap cooperatively; this is not CPU-thread parallelism. Distribute work across **multiple agent instances** for independent invocation execution. This skill covers two approaches:
+Golem actors process invocations **sequentially**. Within one invocation, async I/O and stream tasks can overlap cooperatively; this is not CPU-thread parallelism. Distribute work across **multiple actor instances** for independent invocation execution. This skill covers two approaches:
 
-1. **Child agents via `AgentClient::upsert(id)`** — spawn separate agent instances, dispatch work, and collect results
-2. **`fork()`** — clone the current agent at the current execution point for lightweight parallel execution
+1. **Child actors via `AgentClient::upsert(id)`** — spawn separate actor instances, dispatch work, and collect results
+2. **`fork()`** — clone the current actor at the current execution point for lightweight parallel execution
 
 Use the `futures_concurrency` crate for structured concurrency when aggregating results from multiple async operations.
 
@@ -23,9 +23,9 @@ Add `futures-concurrency` to your component's `Cargo.toml`:
 futures-concurrency = "7"
 ```
 
-## Approach 1: Child Agent Fan-Out
+## Approach 1: Child Actor Fan-Out
 
-Spawn child agents, dispatch work concurrently, and collect results with `Join` or `TryJoin`.
+Spawn child actors, dispatch work concurrently, and collect results with `Join` or `TryJoin`.
 
 ### Basic Pattern with `Join`
 
@@ -46,11 +46,11 @@ impl Coordinator for CoordinatorImpl {
     fn new() -> Self { Self }
 
     async fn fan_out(&mut self, items: Vec<String>) -> Vec<String> {
-        // Build a Vec of futures — one per child agent
+        // Build a Vec of futures — one per child actor
         let futures: Vec<_> = items.iter().enumerate().map(|(i, item)| {
             let child = WorkerClient::upsert(i as u64);
             let item = item.clone();
-            async move { child.process(item).await }
+            async move { child.await.process(item).await }
         }).collect();
 
         // Await all concurrently using futures_concurrency::Join
@@ -86,11 +86,14 @@ impl Coordinator for CoordinatorImpl {
 
     async fn dispatch_and_collect(&mut self, regions: Vec<String>) -> Vec<String> {
         // Create one promise per child
-        let promise_ids: Vec<PromiseId> = regions.iter().map(|_| create_promise()).collect();
+        let mut promise_ids = Vec::with_capacity(regions.len());
+        for _ in &regions {
+            promise_ids.push(create_promise().await);
+        }
 
         // Fire-and-forget: trigger each child with its promise ID
         for (region, pid) in regions.iter().zip(&promise_ids) {
-            let child = RegionWorkerClient::upsert(region.clone());
+            let child = RegionWorkerClient::upsert(region.clone()).await;
             // Waits until the child accepted the invocation, not until it finished.
             child.trigger_run_report(pid.clone()).await
                 .expect("failed to trigger the report");
@@ -111,7 +114,7 @@ impl Coordinator for CoordinatorImpl {
 #[agent_definition]
 pub trait RegionWorker {
     fn new(region: String) -> Self;
-    fn run_report(&mut self, promise_id: PromiseId);
+    async fn run_report(&mut self, promise_id: PromiseId);
 }
 
 struct RegionWorkerImpl { region: String }
@@ -120,9 +123,9 @@ struct RegionWorkerImpl { region: String }
 impl RegionWorker for RegionWorkerImpl {
     fn new(region: String) -> Self { Self { region } }
 
-    fn run_report(&mut self, promise_id: PromiseId) {
+    async fn run_report(&mut self, promise_id: PromiseId) {
         let report = format!("Report for {}: OK", self.region);
-        complete_promise(&promise_id, report.as_bytes());
+        complete_promise(&promise_id, report.as_bytes()).await;
     }
 }
 ```
@@ -160,7 +163,7 @@ async fn fan_out_strict(&mut self, items: Vec<String>) -> Result<Vec<String>, St
         let child = FallibleWorkerClient::upsert(i as u64);
         let item = item.clone();
         async move {
-            child.process(item).await
+            child.await.process(item).await
                 .map_err(|e| format!("Worker {i} failed: {e}"))
         }
     }).collect();
@@ -187,7 +190,7 @@ async fn fan_out_with_errors(&mut self, items: Vec<String>) -> (Vec<String>, Vec
         let item = item.clone();
         async move {
             // Collect domain errors without cancelling siblings.
-            match child.process(item.clone()).await {
+            match child.await.process(item.clone()).await {
                 Ok(v) => WorkResult::Success(v),
                 Err(e) => WorkResult::Failure(format!("Item {item} failed: {e}")),
             }
@@ -210,7 +213,7 @@ async fn fan_out_with_errors(&mut self, items: Vec<String>) -> (Vec<String>, Vec
 
 ## Approach 2: `fork()`
 
-`fork()` clones the current agent at the current execution point, creating a new agent instance without a key, with the same state but a new agent ID (`ForkDetails::forked_agent_id`). Only a durable agent can fork, and the forked agent is durable too. Use Golem promises to synchronize between the original and forked agents.
+`fork()` clones the current actor at the current execution point, creating a new actor instance without a key, with the same state but a new actor ID (`ForkDetails::forked_agent_id`). Only a durable actor can fork, and the forked actor is durable too. Use Golem promises to synchronize between the original and forked actors.
 
 ### Basic Fork Pattern
 
@@ -221,11 +224,11 @@ use golem_rust::{
 };
 
 async fn parallel_compute(&mut self) -> Result<String, String> {
-    let promise_id = create_promise();
+    let promise_id = create_promise().await;
 
-    Ok(match fork().map_err(|e| format!("Fork failed: {e:?}"))? {
+    Ok(match fork().await.map_err(|e| format!("Fork failed: {e:?}"))? {
         ForkResult::Original(_details) => {
-            // Wait for the forked agent to complete the promise
+            // Wait for the forked actor to complete the promise
             let bytes = await_promise(&promise_id).await;
             let forked_result = String::from_utf8(bytes).unwrap();
             format!("Combined: original + {forked_result}")
@@ -233,8 +236,8 @@ async fn parallel_compute(&mut self) -> Result<String, String> {
         ForkResult::Forked(_details) => {
             // Do work in the forked copy
             let result = "forked-result";
-            complete_promise(&promise_id, result.as_bytes());
-            "forked done".to_string() // Only seen by the forked agent
+            complete_promise(&promise_id, result.as_bytes()).await;
+            "forked done".to_string() // Only seen by the forked actor
         }
     })
 }
@@ -252,23 +255,26 @@ use golem_rust::{
 };
 
 async fn multi_fork(&mut self, n: u32) -> Result<Vec<String>, String> {
-    let promise_ids: Vec<PromiseId> = (0..n).map(|_| create_promise()).collect();
+    let mut promise_ids = Vec::with_capacity(n as usize);
+    for _ in 0..n {
+        promise_ids.push(create_promise().await);
+    }
 
     for i in 0..n {
-        match fork().map_err(|e| format!("Fork failed: {e:?}"))? {
+        match fork().await.map_err(|e| format!("Fork failed: {e:?}"))? {
             ForkResult::Original(_) => {
                 // Continue to next fork
             }
             ForkResult::Forked(_) => {
-                // Each forked agent does its slice of work
+                // Each forked actor does its slice of work
                 let output = format!("result-from-fork-{i}");
-                complete_promise(&promise_ids[i as usize], output.as_bytes());
-                return Ok(vec![]); // Forked agent exits here
+                complete_promise(&promise_ids[i as usize], output.as_bytes()).await;
+                return Ok(vec![]); // Forked actor exits here
             }
         }
     }
 
-    // Original agent collects all results concurrently
+    // Original actor collects all results concurrently
     let futures: Vec<_> = promise_ids.iter().map(|pid| async {
         let bytes = await_promise(pid).await;
         String::from_utf8(bytes).unwrap()
@@ -280,19 +286,19 @@ async fn multi_fork(&mut self, n: u32) -> Result<Vec<String>, String> {
 
 ## When to Use Which Approach
 
-| Criteria | Child Agents | `fork()` |
+| Criteria | Child Actors | `fork()` |
 |----------|-------------|----------|
 | Work is **independent** and stateless | ✅ Best fit | Works but overkill |
 | Need to **share current state** with workers | ❌ Must pass via args | ✅ Forked copy inherits state |
-| Workers need **persistent identity** | ✅ Each has own ID | ❌ Each forked agent gets a new agent ID and no key |
+| Workers need **persistent identity** | ✅ Each has own ID | ❌ Each forked actor gets a new actor ID and no key |
 | Number of parallel tasks is **dynamic** | ✅ Spawn as many as needed | ✅ Fork in a loop |
-| Need **domain error collection** | Return `Result` from the worker; RPC failures can still panic in the caller | Forked agent shares oplog lineage |
+| Need **domain error collection** | Return `Result` from the worker; RPC failures can still panic in the caller | Forked actor shares oplog lineage |
 
 ## Key Points
 
-- **No CPU threads**: Async tasks can interleave within an invocation; distribute CPU work across agent instances
+- **No CPU threads**: Async tasks can interleave within an invocation; distribute CPU work across actor instances
 - **Durability**: All RPC calls, promises, and fork operations are durably recorded — work survives crashes
-- **Deadlock avoidance**: Never have two agents awaiting each other synchronously — use `trigger_` to break cycles
-- **Cleanup**: Child agents persist after the coordinator finishes; delete them explicitly if they hold unwanted state
+- **Call cycles**: Two actors awaiting each other get a `reentrant-call` RPC error for the call back — use `trigger_` for it
+- **Cleanup**: Child actors persist after the coordinator finishes; delete them explicitly if they hold unwanted state
 - **`futures_concurrency`**: Use `Vec<Future>.join().await` to await all futures concurrently, or `.try_join().await` to short-circuit on the first error
 - **Always async**: Prefer `await_promise` / `await_promise_json` over blocking variants for all concurrent patterns

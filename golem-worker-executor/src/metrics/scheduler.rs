@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use golem_common::metrics::catalog;
+use golem_service_support::metrics::catalog;
 use lazy_static::lazy_static;
 use prometheus::*;
 use std::time::Duration;
@@ -77,5 +77,6 @@ pub fn action_kind_label(action: &golem_common::model::ScheduledAction) -> &'sta
         ScheduledAction::WakeInvocation { .. } => "wake_invocation",
         ScheduledAction::ExpireDurableStreamSession { .. } => "expire_stream_session",
         ScheduledAction::Resume { .. } => "resume",
+        ScheduledAction::StartPendingWork { .. } => "start_pending_work",
     }
 }

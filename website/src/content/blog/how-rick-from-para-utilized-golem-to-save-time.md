@@ -1,5 +1,6 @@
 ---
 title: "How Rick Rothenberg from Para Utilized Golem To Save Time"
+description: "Para engineer Rick Rothenberg explains where Golem saved development time on an AI application for personalized voice marketing."
 date: "2024-08-14"
 # date sourced from site-deploy timestamp "Wed Aug 14 2024" embedded in first wayback snapshot of post (web.archive.org/web/20240814*/https://www.golem.cloud/post/how-rick-from-para-utilized-golem-to-save-time)
 author: "Golem Cloud"

@@ -1,6 +1,6 @@
 ---
 name: golem-add-transactions-moonbit
-description: "Implements saga-pattern compensation in MoonBit Golem agents. Use when a workflow needs reverse-order compensation, domain failure reporting, or another attempt after compensation."
+description: "Implements saga-pattern compensation in MoonBit Golem actors (agents). Use when a workflow needs reverse-order compensation, domain failure reporting, or another attempt after compensation."
 ---
 
 # Saga-Pattern Transactions (MoonBit)
@@ -37,10 +37,10 @@ Register compensation only after a step succeeds. Preserve compensation failures
 not mistake partial compensation for a completed rollback. A permanent domain failure can loop
 forever; prefer a fallible workflow unless the application has an explicit retry decision.
 The SDK exposes `@api.resolve_retry_policy` and `@api.next_retry_delay`, not a saga runner.
-An application can resolve verb `saga`, noun the agent URN, with `attempt`/`error-kind` after
+An application can resolve verb `saga`, noun the actor URN, with `attempt`/`error-kind` after
 complete compensation. Pass the opaque binary continuation unchanged, measure elapsed work and
 waiting with durable clocks, and await delays with durable timers. No matching policy selects
-the agent default. Unbounded policies are rejected; exhaustion and policy errors must return a
+the actor default. Unbounded policies are rejected; exhaustion and policy errors must return a
 failure preserving the original error. Do not invent a MoonBit saga helper or reset the budget.
 
 ## Recovery rules

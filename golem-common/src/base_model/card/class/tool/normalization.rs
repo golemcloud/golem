@@ -212,6 +212,7 @@ mod tests {
                     globals: Globals::default(),
                     subcommands: vec![],
                     body: Some(CommandBody {
+                        prompt_hint: None,
                         positionals: Positionals::default(),
                         constraints: vec![],
                         stdin: None,
@@ -311,7 +312,7 @@ mod tests {
             ". --value='trailing\u{2003}'",
             r#"status -- \\ \" \'"#,
         ] {
-            let source = format!("tool(a/app/env/component/tool) @ * : invoke : {resource}");
+            let source = format!("tool(a/app/env/tool) @ * : invoke : {resource}");
             let parsed = parse_permission(&source).unwrap();
             assert_eq!(parse_permission(&parsed.render().unwrap()).unwrap(), parsed);
             assert_eq!(

@@ -29,7 +29,7 @@ import (
 	coreHTTP "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_core_http"
 	types "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_core_types"
 	toolCommon "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_tool_common"
-	witTypes "go.bytecodealliance.org/pkg/wit/types"
+	witTypes "github.com/golemcloud/golem/sdks/go/golem/internal/wittypes"
 )
 
 // The vcs tool below exercises every surface: globals on two levels, a group,
@@ -91,21 +91,22 @@ func declareVcs(r *toolRegistry, d *definitions) *vcsTool {
 	v.tool = defineToolInto[Vcs](r, d, "vcs", Spec{Version: "1.2.0", Summary: "A tiny version control tool", RequiresFilesystem: true}, false)
 	v.tool.Globals[VcsGlobals](func(g *VcsGlobals, s *GlobalsSpec) {
 		s.Option(&g.Dir).Short('C').Default(".").Doc("working directory")
-		s.CountFlag(&g.Verbose).Short('v').Max(3)
+		s.CountFlag(&g.Verbose).Short('v').Max(3).Env("VCS_VERBOSE")
 	})
 	v.errNothing = DefineToolError[golem.Unit](v.tool, "nothing-to-commit", ErrorSpec{Kind: RuntimeError, ExitCode: 1})
 	v.errReject = DefineToolError[Rejected](v.tool, "rejected", ErrorSpec{Kind: RuntimeError, ExitCode: 3})
 
 	v.commit = v.tool.Command[CommitArgs, CommitResult]("commit", func(a *CommitArgs, s *CommandSpec) {
 		s.Doc("Record changes")
+		s.PromptHint("Use to record changes, not to publish them.")
 		s.Aliases("ci")
-		amend := s.Flag(&a.Amend)
+		amend := s.Flag(&a.Amend).Env("VCS_AMEND")
 		message := s.Option(&a.Message).Short('m')
 		s.Tail(&a.Paths).ValueName("PATH")
 		branch := s.Positional(&a.Branch).Default("main")
 		author := s.Option(&a.Author).Env("VCS_AUTHOR")
-		include := s.List(&a.Include).Delimited(',')
-		s.Map(&a.Tags).LastKeyWins()
+		include := s.List(&a.Include).Delimited(',').Env("VCS_INCLUDE")
+		s.Map(&a.Tags).LastKeyWins().Env("VCS_TAGS")
 		s.Flag(&a.Signoff).Negatable().Default(true)
 		s.Formatter("text", "plain text")
 		s.Formatter("json", "")
@@ -131,6 +132,7 @@ func declareVcs(r *toolRegistry, d *definitions) *vcsTool {
 		s.Option(&g.Timeout).Default(30)
 	})
 	v.push = remote.OutputCommand[PushArgs, int32]("push", func(a *PushArgs, s *CommandSpec) {
+		s.PromptHint("Use to publish changes to a remote.")
 		s.Positional(&a.Name)
 		s.Flag(&a.Force).Short('f')
 		s.Stdin(&a.In).Optional().Mime("text/plain")
@@ -206,7 +208,7 @@ func loopback(t *testing.T, r *toolRegistry, d *definitions, caller golem.Caller
 		calls = append(calls, input)
 		e, ok := r.get(tool)
 		if !ok {
-			return toolCall{}, toolCallErrorFromWit(tool, path, types.MakeToolRpcErrorNotFound(tool))
+			return toolCall{}, toolCallErrorFromWit(tool, path, types.MakeRpcErrorNotFound(tool))
 		}
 		return localCall(d, e, path, input, stdin, streams, caller), nil
 	}
@@ -249,9 +251,9 @@ func localCall(
 	return toolCall{
 		stdout: replay(streams.Stdout, stdout),
 		stderr: replay(streams.Stderr, stderr),
-		wait: func() (witTypes.Option[types.TypedSchemaValue], *types.ToolRpcError) {
+		wait: func() (witTypes.Option[types.TypedSchemaValue], *types.RpcError) {
 			if res.Tag() == witTypes.ResultErr {
-				e := types.MakeToolRpcErrorRemoteToolError(res.Err())
+				e := types.MakeRpcErrorRemoteToolError(res.Err())
 				return witTypes.None[types.TypedSchemaValue](), &e
 			}
 			return res.Ok().Result, nil
@@ -398,6 +400,27 @@ func TestHTTPOptionsSurviveAuthoringToWire(t *testing.T) {
 }
 
 func TestToolMetadataDescribesTheCommandTree(t *testing.T) {
+	t.Run("independent prompt hints", func(t *testing.T) {
+		nodes := PromptHintsMetadata(t).wit.Commands.Nodes
+		for _, tc := range []struct {
+			index int
+			want  string
+			set   bool
+		}{{0, "Use the parent only.", true}, {1, "", false}, {2, "", true}, {4, "  Use the child.\nKeep this text.  ", true}} {
+			hint := nodes[tc.index].Body.Some().PromptHint
+			if hint.IsSome() != tc.set || tc.set && hint.Some() != tc.want {
+				t.Errorf("%s hint: %+v, want (%q, %v)", nodes[tc.index].Name, hint, tc.want, tc.set)
+			}
+		}
+		if nodes[3].Body.IsSome() {
+			t.Error("bodyless group gained a body")
+		}
+	})
+	for _, typ := range []reflect.Type{reflect.TypeFor[*PositionalArg[string]](), reflect.TypeFor[*TailArg[string]]()} {
+		if _, exists := typ.MethodByName("Env"); exists {
+			t.Errorf("%s must not support Env", typ)
+		}
+	}
 	_, r, d := newVcs(t)
 	e, _ := r.get("vcs")
 	tool, _ := d.buildTool(e)
@@ -419,6 +442,9 @@ func TestToolMetadataDescribesTheCommandTree(t *testing.T) {
 	if verbose := root.Globals.Flags[0].Shape; verbose.Tag() != toolCommon.FlagShapeCountFlag || verbose.CountFlag().Some() != 3 {
 		t.Errorf("verbose is not a count flag capped at 3")
 	}
+	if env := root.Globals.Flags[0].EnvVar; env.IsNone() || env.Some() != "VCS_VERBOSE" {
+		t.Errorf("verbose env: %+v", env)
+	}
 	if dir := root.Globals.Options[0]; dir.Required || dir.Default.IsNone() || dir.Short.Some() != 'C' {
 		t.Errorf("dir: %+v", dir)
 	}
@@ -432,6 +458,9 @@ func TestToolMetadataDescribesTheCommandTree(t *testing.T) {
 		t.Errorf("commit node: %+v", commit)
 	}
 	body := commit.Body.Some()
+	if body.PromptHint.IsNone() || body.PromptHint.Some() != "Use to record changes, not to publish them." {
+		t.Errorf("commit prompt hint: %+v", body.PromptHint)
+	}
 	fixed := body.Positionals.Fixed
 	if len(fixed) != 1 || fixed[0].Name != "branch" || fixed[0].Required || fixed[0].Default.IsNone() {
 		t.Errorf("positionals: %+v", fixed)
@@ -443,6 +472,12 @@ func TestToolMetadataDescribesTheCommandTree(t *testing.T) {
 		t.Errorf("options %v", got)
 	}
 	message, author, include, tags := body.Options[0], body.Options[1], body.Options[2], body.Options[3]
+	for i, want := range []string{"", "VCS_AUTHOR", "VCS_INCLUDE", "VCS_TAGS"} {
+		env := body.Options[i].EnvVar
+		if want == "" && env.IsSome() || want != "" && (env.IsNone() || env.Some() != want) {
+			t.Errorf("option %s env: %+v, want %q", body.Options[i].Long, env, want)
+		}
+	}
 	if !message.Required || message.Shape.Tag() != toolCommon.OptionShapeScalar {
 		t.Errorf("message: %+v", message)
 	}
@@ -459,6 +494,12 @@ func TestToolMetadataDescribesTheCommandTree(t *testing.T) {
 	}
 	if got := flagNames(body.Flags); !slices.Equal(got, []string{"amend", "signoff"}) {
 		t.Errorf("flags %v", got)
+	}
+	if env := body.Flags[0].EnvVar; env.IsNone() || env.Some() != "VCS_AMEND" {
+		t.Errorf("amend env: %+v", env)
+	}
+	if body.Flags[1].EnvVar.IsSome() {
+		t.Error("signoff gained an undeclared env")
 	}
 	if signoff := body.Flags[1].Shape.BoolFlag(); !signoff.Default || !signoff.Negatable {
 		t.Errorf("signoff: %+v", signoff)
@@ -499,6 +540,9 @@ func TestToolMetadataDescribesTheCommandTree(t *testing.T) {
 		t.Errorf("remote node: %+v", remote)
 	}
 	push := nodes[remote.Subcommands[0]].Body.Some()
+	if push.PromptHint.IsNone() || push.PromptHint.Some() != "Use to publish changes to a remote." {
+		t.Errorf("push prompt hint: %+v", push.PromptHint)
+	}
 	if push.Stdout.IsNone() || push.Stdout.Some().Doc.Summary != "the pushed bytes, upper-cased" {
 		t.Errorf("push stdout: %+v", push.Stdout)
 	}
@@ -875,6 +919,12 @@ func TestToolDeclarationErrors(t *testing.T) {
 		declare func(tool *Definition[Tst])
 		want    string
 	}{
+		"bodyless group prompt hint": {func(tool *Definition[Tst]) {
+			tool.Group("x", golem.HTTP(golem.Prefix("/x")), golem.PromptHint("Use x"))
+		}, "a tool command group cannot declare PromptHint"},
+		"bodyless group empty prompt hint": {func(tool *Definition[Tst]) {
+			tool.Group("x", golem.HTTP(golem.Prefix("/x")), golem.PromptHint(""))
+		}, "a tool command group cannot declare PromptHint"},
 		"unbound field": {func(tool *Definition[Tst]) {
 			c := tool.Command[SingleArgs, string]("x", nil)
 			_ = c.Handle(func(*Context, SingleArgs) (string, error) { return "", nil })

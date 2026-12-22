@@ -123,14 +123,14 @@ const decodeValue = <T>(schema: StandardSchemaV1, bytes: Uint8Array): T =>
  * re-validate. Decoding failures throw {@link KeyValueError}.
  */
 export interface SchemaBucket<T> {
-  get(key: string): T | undefined;
-  set(key: string, value: T): void;
-  delete(key: string): void;
-  exists(key: string): boolean;
-  getMany(keys: readonly string[]): Array<T | undefined>;
-  setMany(entries: ReadonlyArray<readonly [string, T]>): void;
-  deleteMany(keys: readonly string[]): void;
-  keys(): string[];
+  get(key: string): Promise<T | undefined>;
+  set(key: string, value: T): Promise<void>;
+  delete(key: string): Promise<void>;
+  exists(key: string): Promise<boolean>;
+  getMany(keys: readonly string[]): Promise<Array<T | undefined>>;
+  setMany(entries: ReadonlyArray<readonly [string, T]>): Promise<void>;
+  deleteMany(keys: readonly string[]): Promise<void>;
+  keys(): Promise<string[]>;
 }
 
 /**
@@ -138,34 +138,33 @@ export interface SchemaBucket<T> {
  * underlying WIT `bucket` resource has no explicit close method; dropping the
  * JS handle is enough (GC-managed lifetime).
  *
- * All host calls are synchronous, so these methods return plain values rather
- * than Promises.
+ * Single-key CRUD, batch operations and key enumeration return Promises.
  */
 export interface Bucket {
   readonly name: string;
 
   /** Get the bytes stored under `key`, or `undefined` if absent. */
-  get(key: string): Uint8Array | undefined;
+  get(key: string): Promise<Uint8Array | undefined>;
   /** Overwrite `key` with `value`, or insert if absent. */
-  set(key: string, value: Uint8Array): void;
+  set(key: string, value: Uint8Array): Promise<void>;
   /** Remove `key`. No-op if absent. */
-  delete(key: string): void;
+  delete(key: string): Promise<void>;
   /** Test whether `key` is present. */
-  exists(key: string): boolean;
+  exists(key: string): Promise<boolean>;
 
   /**
    * Batch-get. Returned array length === `keys.length`; missing keys surface
    * as `undefined`, positionally aligned with the request. All-or-nothing: a
    * storage-layer error fails the whole call.
    */
-  getMany(keys: readonly string[]): Array<Uint8Array | undefined>;
+  getMany(keys: readonly string[]): Promise<Array<Uint8Array | undefined>>;
   /** Batch-set. Per-entry order is not guaranteed; failure is partial. */
-  setMany(entries: ReadonlyArray<readonly [string, Uint8Array]>): void;
+  setMany(entries: ReadonlyArray<readonly [string, Uint8Array]>): Promise<void>;
   /** Batch-delete. Per-entry order is not guaranteed; failure is partial. */
-  deleteMany(keys: readonly string[]): void;
+  deleteMany(keys: readonly string[]): Promise<void>;
 
   /** All keys currently present in the bucket. Order undefined. */
-  keys(): string[];
+  keys(): Promise<string[]>;
 
   /**
    * Build a schema-typed view of this bucket. Values are JSON-encoded via the
@@ -193,29 +192,28 @@ const consumeIncoming = (iv: KvTypes.IncomingValue): Uint8Array =>
 // ---------------------------------------------------------------------------
 
 const makeSchemaBucket = <T>(bucket: Bucket, schema: StandardSchemaV1): SchemaBucket<T> => ({
-  get(key) {
-    const raw = bucket.get(key);
+  async get(key) {
+    const raw = await bucket.get(key);
     return raw === undefined ? undefined : decodeValue<T>(schema, raw);
   },
   set(key, value) {
-    bucket.set(key, encodeValue(schema, value));
+    return bucket.set(key, encodeValue(schema, value));
   },
   delete(key) {
-    bucket.delete(key);
+    return bucket.delete(key);
   },
   exists(key) {
     return bucket.exists(key);
   },
-  getMany(keys) {
-    return bucket
-      .getMany(keys)
-      .map((raw) => (raw === undefined ? undefined : decodeValue<T>(schema, raw)));
+  async getMany(keys) {
+    const values = await bucket.getMany(keys);
+    return values.map((raw) => (raw === undefined ? undefined : decodeValue<T>(schema, raw)));
   },
   setMany(entries) {
-    bucket.setMany(entries.map(([k, v]) => [k, encodeValue(schema, v)] as const));
+    return bucket.setMany(entries.map(([k, v]) => [k, encodeValue(schema, v)] as const));
   },
   deleteMany(keys) {
-    bucket.deleteMany(keys);
+    return bucket.deleteMany(keys);
   },
   keys() {
     return bucket.keys();
@@ -229,41 +227,77 @@ const makeSchemaBucket = <T>(bucket: Bucket, schema: StandardSchemaV1): SchemaBu
 const makeBucket = (name: string, handle: KvTypes.Bucket): Bucket => {
   const self: Bucket = {
     name,
-    get(key) {
-      const iv = wrap('eventual.get', () => KvEventual.get(handle, key));
-      if (iv === undefined || iv === null) return undefined;
-      return consumeIncoming(iv);
+    async get(key) {
+      try {
+        const iv = await KvEventual.get(handle, key);
+        if (iv === undefined || iv === null) return undefined;
+        return consumeIncoming(iv);
+      } catch (cause) {
+        if (cause instanceof KeyValueError) throw cause;
+        throw new KeyValueError(cause, 'eventual.get');
+      }
     },
-    set(key, value) {
+    async set(key, value) {
       const ov = writeOutgoing(value);
-      wrap('eventual.set', () => KvEventual.set(handle, key, ov));
+      try {
+        await KvEventual.set(handle, key, ov);
+      } catch (cause) {
+        if (cause instanceof KeyValueError) throw cause;
+        throw new KeyValueError(cause, 'eventual.set');
+      }
     },
-    delete(key) {
-      wrap('eventual.delete', () => KvEventual.delete_(handle, key));
+    async delete(key) {
+      try {
+        await KvEventual.delete_(handle, key);
+      } catch (cause) {
+        if (cause instanceof KeyValueError) throw cause;
+        throw new KeyValueError(cause, 'eventual.delete');
+      }
     },
-    exists(key) {
-      return wrap('eventual.exists', () => KvEventual.exists(handle, key));
+    async exists(key) {
+      try {
+        return await KvEventual.exists(handle, key);
+      } catch (cause) {
+        if (cause instanceof KeyValueError) throw cause;
+        throw new KeyValueError(cause, 'eventual.exists');
+      }
     },
-    getMany(keys) {
-      const raw = wrap(
-        'eventual-batch.get-many',
-        () =>
-          KvBatch.getMany(handle, [...keys]) as ReadonlyArray<KvTypes.IncomingValue | undefined>,
-      );
-      return raw.map((iv) => (iv === undefined || iv === null ? undefined : consumeIncoming(iv)));
+    async getMany(keys) {
+      try {
+        const raw = await KvBatch.getMany(handle, [...keys]);
+        return raw.map((iv) => (iv === undefined || iv === null ? undefined : consumeIncoming(iv)));
+      } catch (cause) {
+        if (cause instanceof KeyValueError) throw cause;
+        throw new KeyValueError(cause, 'eventual-batch.get-many');
+      }
     },
-    setMany(entries) {
+    async setMany(entries) {
       const pairs: Array<[string, KvTypes.OutgoingValue]> = entries.map(([k, v]) => [
         k,
         writeOutgoing(v),
       ]);
-      wrap('eventual-batch.set-many', () => KvBatch.setMany(handle, pairs));
+      try {
+        await KvBatch.setMany(handle, pairs);
+      } catch (cause) {
+        if (cause instanceof KeyValueError) throw cause;
+        throw new KeyValueError(cause, 'eventual-batch.set-many');
+      }
     },
-    deleteMany(keys) {
-      wrap('eventual-batch.delete-many', () => KvBatch.deleteMany(handle, [...keys]));
+    async deleteMany(keys) {
+      try {
+        await KvBatch.deleteMany(handle, [...keys]);
+      } catch (cause) {
+        if (cause instanceof KeyValueError) throw cause;
+        throw new KeyValueError(cause, 'eventual-batch.delete-many');
+      }
     },
-    keys() {
-      return wrap('eventual-batch.keys', () => KvBatch.keys(handle));
+    async keys() {
+      try {
+        return await KvBatch.keys(handle);
+      } catch (cause) {
+        if (cause instanceof KeyValueError) throw cause;
+        throw new KeyValueError(cause, 'eventual-batch.keys');
+      }
     },
     forSchema<S extends StandardSchemaV1>(schema: S) {
       // compileSchema validates the schema is a real, registered Standard

@@ -252,7 +252,8 @@
     "tool.refused": "refused Clank workflows",
     "child.shell": "sh -c and bash -c",
     "child.exec": "find -exec and xargs running shell commands",
-    "state.cross-call": "separate calls: only the working directory carries"
+    "state.cross-call": "separate calls: only the working directory carries",
+    "state.session": "an interactive session: commands read line by line from its input, with state kept between them"
   },
   "notApplicable": {
     "builtin.fc": "history editing needs an interactive shell",

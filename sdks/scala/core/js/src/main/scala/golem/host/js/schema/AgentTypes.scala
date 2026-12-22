@@ -31,7 +31,8 @@ import scala.scalajs.js
 // ---------------------------------------------------------------------------
 // `golem:agent@2.0.0` common JS facades (the schema-native subset).
 //
-// Mirrors `golem_agent_2_0_0_common.d.ts`. The records/variants that touch the
+// Mirrors `golem_agent_2_0_0_common.d.ts` and the agent error from
+// `golem_core_2_0_0_types.d.ts`. The records/variants that touch the
 // schema model live here; the HTTP / snapshotting / read-only facades are
 // reused from the `golem.host.js` package.
 //

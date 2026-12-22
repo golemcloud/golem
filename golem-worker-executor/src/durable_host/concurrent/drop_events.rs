@@ -158,10 +158,6 @@ impl DroppedCall {
         &self.function_type
     }
 
-    pub fn request_upload(&self) -> &PendingUpload {
-        &self.request_upload
-    }
-
     pub fn trap_context(&self) -> DurableCallTrapContext {
         self.trap_context
     }
@@ -287,10 +283,11 @@ pub enum DropEvent {
         /// Retained after the join so a torn removal window can requeue the cleanup.
         cancelled_start: Option<OplogIndex>,
     },
-    /// An invocation-context span whose owning resource was dropped from a synchronous host
-    /// context (e.g. a p3 HTTP response dropped before its body was consumed). Finish it from the
-    /// next drain point.
-    FinishSpan { span_id: SpanId },
+    /// Releases a binding whose host result the guest did not consume. Cleanup names its
+    /// original invocation and span, so a later invocation or a reused rep cannot inherit it.
+    DiscardRpcBinding {
+        cleanup: Box<crate::durable_host::rpc::RpcBindingCleanup>,
+    },
     /// Guest abandonment of a p3 HTTP send/response. Live cleanup records a span hint at the
     /// captured abandonment time; replay only releases resident state. Neither changes the
     /// remote send's terminal.
@@ -473,8 +470,9 @@ async fn record_dropped_call_event<Ctx: WorkerCtx>(
             }
             lifecycle.release_initiation();
         }
-        DropEvent::FinishSpan { span_id } => {
-            finish_span_in_memory(ctx, &span_id)
+        DropEvent::DiscardRpcBinding { cleanup } => {
+            cleanup
+                .finish(ctx)
                 .map_err(|err| TerminalCallError::new(err, ambient_trap_context(ctx)))?;
         }
         DropEvent::FinishP3HttpSpan { cleanup } => {
@@ -555,6 +553,34 @@ pub(crate) async fn cancel_dropped_durable_input_initiation<Ctx: WorkerCtx>(
         .cancel()
         .await
         .map_err(|error| error.into_worker_executor_error(WorkerExecutorError::runtime))
+}
+
+/// [`DurableWorkerCtx::continue_live_at_replay_tail`] for host code that reaches the Store
+/// through short access windows. Returns `false` when replay resumed instead.
+pub(crate) async fn continue_live_at_replay_tail_access<T, D, Ctx>(
+    store: &(impl DurableAccess<T, D> + ?Sized),
+    get_ctx: fn(&mut T) -> &mut DurableWorkerCtx<Ctx>,
+    replay_ended: bool,
+    expected: String,
+) -> Result<bool, WorkerExecutorError>
+where
+    T: 'static,
+    D: HasData + ?Sized,
+    Ctx: WorkerCtx,
+{
+    let transition = store.with(|mut access| {
+        get_ctx(access.data_mut()).prepare_live_continuation_at_replay_tail(replay_ended, expected)
+    });
+    match transition.await? {
+        BeginReplayToLive::ReplayResumed => Ok(false),
+        BeginReplayToLive::Pending(pending) => {
+            let primary = pending.role() == ReplayToLiveRole::PrimaryAgent;
+            finish_prepared_access_to_live_at(pending, primary, store, get_ctx, None)
+                .await?
+                .require_live()?;
+            Ok(true)
+        }
+    }
 }
 
 /// Waits for the natural end of replay and for an invocation that the recorded history did not
@@ -807,15 +833,15 @@ pub(in crate::durable_host) async fn drain_dropped_call_events_initiation<Ctx: W
                     lifecycle.release_initiation();
                 }
             }
-            DropEvent::FinishSpan { span_id } => {
-                let span_id = span_id.clone();
-                let finish_result = access
-                    .window(move |ctx| finish_span_in_memory(ctx, &span_id))
+            DropEvent::DiscardRpcBinding { cleanup } => {
+                let cleanup = cleanup.clone();
+                let result = access
+                    .window(move |ctx| cleanup.finish(ctx))
                     .await
                     .and_then(|result| result);
-                if let Err(err) = finish_result {
+                if let Err(error) = result {
                     if first_error.is_none() {
-                        first_error = Some(TerminalCallError::new(err, context));
+                        first_error = Some(TerminalCallError::new(error, context));
                     }
                 } else {
                     recorded += 1;

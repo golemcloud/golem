@@ -38,20 +38,6 @@ struct RecordingWorkerService {
 
 #[async_trait]
 impl WorkerService for RecordingWorkerService {
-    async fn lookup_durable_stream_public_binding(
-        &self,
-        _owned_agent_id: &OwnedAgentId,
-        _agent_mode: AgentMode,
-        _fingerprint: golem_common::model::AgentFingerprint,
-        _route_scope: &str,
-        _public_session_id: &str,
-    ) -> Result<
-        Option<golem_common::model::DurableStreamPublicBinding>,
-        crate::durable_host::durable_stream::SessionError,
-    > {
-        unimplemented!()
-    }
-
     async fn get(
         &self,
         _owned_agent_id: &OwnedAgentId,
@@ -125,6 +111,14 @@ impl WorkerService for RecordingWorkerService {
         Ok(status_value)
     }
 
+    async fn read_cached_status(
+        &self,
+        _owned_agent_id: &OwnedAgentId,
+        _fingerprint: AgentFingerprint,
+        _agent_mode: AgentMode,
+    ) -> Result<Option<AgentStatusRecord>, WorkerExecutorError> {
+        Ok(None)
+    }
     async fn read_status_checkpoint(
         &self,
         _owned_agent_id: &OwnedAgentId,
@@ -154,6 +148,14 @@ impl WorkerService for RecordingWorkerService {
         _owned_agent_id: &OwnedAgentId,
         _fingerprint: AgentFingerprint,
         _status_value: &AgentStatusRecord,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+
+    async fn track_for_assignment_recovery(
+        &self,
+        _owned_agent_id: &OwnedAgentId,
+        _fingerprint: AgentFingerprint,
     ) -> Result<(), String> {
         Ok(())
     }

@@ -41,6 +41,8 @@ Each corpus has a `description`, `tier` (`pr` or `sweep`) and `cases` array. Eac
 
 `oracleRace` holds the reason an oracle answer depends on timing. `check` still compares that case with its recorded golden; `stale` skips it. `stale` also skips full deliberate fixtures, whose live oracle answer is not the tool's contract. It does not skip stderr-only fixtures.
 
+`options.session` makes the script the input of an interactive session: the example runs the tool's `session` on it, and the oracle runs `bash --norc --noediting -i` with the script on stdin. Both use empty `PS1` and `PS2`, so no prompt appears in stdout or stderr. The harness drops the two lines that `bash -i` writes first when its input is not a terminal. `bash -i` reads its piped input ahead of the command it runs, so a session case must not read the session's input from a command, such as `read` or `cat` without a file. The `bash-shell` crate tests cover that, the prompt, `test -t` and history. A session case is one session, so it ignores `#--call--` markers. The golden's script hash includes the option.
+
 A line `#--call-- /some/directory` splits a script into separate calls. Each call starts a fresh shell. Our example carries the previous call's final cwd, as a caller passing back the tool's returned cwd does. The oracle starts the next call in the directory named by the marker (`/` if omitted). Outputs concatenate and the last call supplies the status. State other than cwd does not carry between shells.
 
 `features.json` lists language features, builtins, commands, explicit not-applicable reasons, qualifier tags and Unicode-aware ECMAScript syntax detectors. A case earns credit from its tags, syntax and command positions, and its command-prefixed name. `coverage` rejects unknown tags, uncovered applicable features, and differences between the checklist and the shell's actual `compgen` builtin/command registration. `printf` is a command that replaces a Bash builtin; `probe-tool` and `legacy-stdin` are example-only fixtures.
@@ -59,7 +61,7 @@ Goldens were recorded on arm64. Bash/GNU answers can differ on x86-64 because of
 
 ## Tiers and CI
 
-There are 2,254 `pr` cases and 15,755 additional `sweep` cases. `check` defaults to `pr`; `--tier all` checks both. Other commands select from both tiers. The sweep has no deliberate fixtures. `sweep-known-failures.json` lists its existing differences. `--known-failures FILE` rejects both new failures and selected listed cases that now pass. `--update-known-failures` rewrites that file from the selected run; use a full run to replace the full baseline.
+There are 2,266 `pr` cases and 15,755 additional `sweep` cases. `check` defaults to `pr`; `--tier all` checks both. Other commands select from both tiers. The sweep has no deliberate fixtures. `sweep-known-failures.json` lists its existing differences. `--known-failures FILE` rejects both new failures and selected listed cases that now pass. `--update-known-failures` rewrites that file from the selected run; use a full run to replace the full baseline.
 
 - `cargo make test-builtin-bash-pipelines` builds the example, checks types, lint and formatting, tests the harness, checks PR cases, and runs coverage.
 - `cargo make test-builtin-bash-sweep` runs Brush compatibility against its baseline and the full matrix against its known failures.

@@ -1,19 +1,19 @@
 ---
 name: golem-call-another-agent-moonbit
-description: "Calling another agent and awaiting the result in a MoonBit Golem project. Use when the user asks about agent-to-agent RPC, calling remote agents, or inter-component communication."
+description: "Calling another actor (agent) and awaiting the result in a MoonBit Golem project. Use when the user asks about actor-to-actor RPC, calling remote actors, or inter-component communication."
 ---
 
-# Calling Another Agent (MoonBit)
+# Calling Another Actor (MoonBit)
 
 ## Overview
 
-The `#derive.agent` code generation tool auto-generates a `<AgentName>Client` struct for each agent, enabling agent-to-agent communication via RPC. An awaited call blocks the calling agent until the target agent returns a result.
+The `#derive.agent` code generation tool auto-generates a `<AgentName>Client` struct for each actor, enabling actor-to-actor communication via RPC. An awaited call blocks the calling actor until the target actor returns a result.
 
 Cancelling the task that makes an awaited call withdraws the invocation on a best-effort basis while it has not started; once it runs, it keeps running. To withdraw work later, start it with `trigger_<m>` and call the handle's `cancel()`, which raises `RpcError::CannotCancelRunning` while the invocation runs.
 
 ## Getting a Client (Scoped)
 
-Use `<AgentName>Client::scoped_upsert(...)` with the target agent's constructor parameters and an async
+Use `<AgentName>Client::scoped_upsert(...)` with the target actor's constructor parameters and an async
 callback. Call it from an `async fn`; MoonBit has no `await` keyword. The client is automatically
 dropped when the callback returns:
 
@@ -28,7 +28,7 @@ CounterClient::scoped_upsert("my-counter", async fn(counter) {
 
 This is the **recommended** pattern — it ensures the client resource is cleaned up automatically.
 
-Note: agents with no constructor parameters omit the parameter from `scoped_upsert` / `upsert`.
+Note: actors with no constructor parameters omit the parameter from `scoped_upsert` / `upsert`.
 
 ## Getting a Client (Manual)
 
@@ -41,16 +41,16 @@ let value = counter.get_value()
 counter.drop()  // must call drop when done
 ```
 
-Both address the **keyed** agent of the constructor parameters. The host creates the agent when it is missing — on the first invocation, or on `agent_id()` — and reuses it otherwise.
+Both address the **keyed** actor of the constructor parameters. The host creates the actor when it is missing — on the first invocation, or on `agent_id()` — and reuses it otherwise.
 
-A durable agent's client also has:
+A durable actor's client also has:
 
-- `<AgentName>Client::create(params..., keyed?, config?, env?)` (async): creates a new agent and returns after its initialization. Without `keyed=true` the new agent has no key and a new agent ID; with it, it is the keyed agent, and an existing one raises `RpcError::Conflict`.
-- `<AgentName>Client::get_by_id(agent_id)`: addresses the existing agent with an `@schema.AgentId`. It never creates the agent; an unknown ID raises `RpcError::NotFound`.
-- `client.agent_id()` (async): the `@schema.AgentId` of the client's agent.
+- `<AgentName>Client::create(params..., keyed?, config?, env?)` (async): creates a new actor and returns after its initialization. Without `keyed=true` the new actor has no key and a new actor ID; with it, it is the keyed actor, and an existing one raises `RpcError::Conflict`.
+- `<AgentName>Client::get_by_id(agent_id)`: addresses the existing actor with an `@schema.AgentId`. It never creates the actor; an unknown ID raises `RpcError::NotFound`.
+- `client.agent_id()` (async): the `@schema.AgentId` of the client's actor.
 - `scoped_create(...)` and `scoped_get_by_id(...)`, the scoped forms of `create` and `get_by_id`.
 
-An ephemeral agent's client has only `upsert` and `scoped_upsert`; every invocation runs on a new one-shot instance.
+An ephemeral actor's client has only `upsert` and `scoped_upsert`; every invocation runs on a new one-shot instance.
 
 ## Awaited Call
 
@@ -64,11 +64,11 @@ CounterClient::scoped_upsert("my-counter", async fn(counter) {
 })
 ```
 
-The calling agent **blocks** until the target agent processes the request and returns. This is the standard RPC pattern.
+The calling actor **blocks** until the target actor processes the request and returns. This is the standard RPC pattern.
 
 ## Passing Complex Types
 
-Agent methods accept custom types defined in your agent code:
+Actor methods accept custom types defined in your actor code:
 
 ```moonbit
 TaskManagerClient::scoped_upsert(async fn(tm) {
@@ -83,13 +83,13 @@ TaskManagerClient::scoped_upsert(async fn(tm) {
 })
 ```
 
-## Agents Without a Key
+## Actors Without a Key
 
-To create multiple distinct instances with the same constructor parameters, use `create` without `keyed`: each call makes a new agent with a new agent ID. See the `golem-multi-instance-agent-moonbit` skill.
+To create multiple distinct instances with the same constructor parameters, use `create` without `keyed`: each call makes a new actor with a new actor ID. See the `golem-multi-instance-agent-moonbit` skill.
 
 ## Cross-Component RPC
 
-MoonBit does **not** currently support putting an agent definition in a shared package and importing its generated client from two separate components. `#derive.agent` describes the concrete implementation type, and `golem_sdk_tools agents` emits the registration, dispatch, and client code together in the component package.
+MoonBit does **not** currently support putting an actor definition in a shared package and importing its generated client from two separate components. `#derive.agent` describes the concrete implementation type, and `golem_sdk_tools agents` emits the registration, dispatch, and client code together in the component package.
 
 Use an internal guest bridge instead. The provider must build before the bridge exists. This
 example uses a TypeScript provider `example:weather` containing `WeatherAgent` and a MoonBit caller:
@@ -149,10 +149,10 @@ pub async fn ExampleAgent::weather_in_london(self : Self) -> String {
 }
 ```
 
-`scoped` addresses the keyed agent through `upsert` and drops the client afterwards. The generated client also has `upsert`, and for a durable provider `create` (async, with `keyed?`, one labelled optional per local config value, and `env?`), `get_by_id(agent_id)` and `agent_id()`.
+`scoped` addresses the keyed actor through `upsert` and drops the client afterwards. The generated client also has `upsert`, and for a durable provider `create` (async, with `keyed?`, one labelled optional per local config value, and `env?`), `get_by_id(agent_id)` and `agent_id()`.
 
 This client is generated from the built provider's discovered schema before the caller is compiled. It uses the guest RPC host API directly, not the external REST bridge transport. Do not import the provider component's executable MoonBit package into the caller.
 
-## Avoiding Deadlocks
+## Avoiding Call Cycles
 
-**Never create RPC cycles** where A awaits B and B awaits A — this deadlocks both agents. Use `trigger_` (fire-and-forget), which waits only until the target accepts the invocation, to break cycles. See the `golem-fire-and-forget-moonbit` skill.
+**Never create RPC cycles** where A awaits B and B awaits A — Golem refuses the call back with the `reentrant-call` RPC error. Use `trigger_` (fire-and-forget), which waits only until the target accepts the invocation, for the call back. See the `golem-fire-and-forget-moonbit` skill.

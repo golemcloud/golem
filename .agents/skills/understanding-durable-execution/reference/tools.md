@@ -48,8 +48,8 @@ There is no inverse projection from inner to outer permissions.
 - Authorization can await the synchronized authority boundary. The capability is checked again
   where the child operation is registered, so a use that loses the race with handler return is
   rejected with `Denied`, never admitted after revocation.
-- Every guest admission entry point (`underlying-tool.invoke`, and the `tool-rpc` methods
-  `invoke`, `async-invoke-and-await` and `invoke-and-await`) holds a `TailActivity`
+- Every nested guest admission entry point (`underlying-tool.invoke` and
+  `tool-rpc.invoke-and-await`) holds a `TailActivity`
   (`tool_admission_activity`) until the rejection is recorded or the execution is spawned.
   This is defensive ordering for raw-ABI or custom-scheduler guests, not a demonstrated
   normal-EXIT path through the supported SDKs: their runtimes retain pending imports or cancel
@@ -70,6 +70,15 @@ entity `Start`.
 
 - `set_entity_invocation_scope` installs the card as `inherited_invocation_scope`, separate from
   `invocation_scope_card`, so `self_wallet` never hands the caller's scope to middleware code.
+- `set_entity_invocation_scope` also installs the call's `EntityCallIdentity`: the tool call's
+  caller and, for a middleware layer, the wrapped tool from the pinned plan.
+  `instantiate_entity_with_scope` installs both before the component starts, so start-up code
+  (the core module's `_initialize`, which runs Rust constructors) can read the installed caller.
+  Every import that calls another agent is async and start-up code runs in the synchronous
+  `_initialize`, so start-up code cannot call out; the middleware body calls out as the wrapped
+  tool. Removing the scope removes both. The code of an open entity invocation
+  that has no caller gets `MissingCaller::into_host_error`, a permanent host error: the invocation
+  fails once and never acts as the agent.
 - The inherited scope applies as soon as it is installed. The entity's first live authority
   boundary checks its roots with the card service; an unknown root is an error, as in the primary
   Store after replay. A revoked or expired root removes the inherited scope, as it removes the
@@ -186,7 +195,7 @@ over live state. Live revocation and expiry checks remain part of authority sync
 
 Card events are hints positioned after the entry that precedes them, so replay can apply an event
 before a guest read that observed the wallet without it. Guest wallet reads are therefore recorded
-(`permissions/mod.rs`): `self-wallet` is a `ReadLocal` call whose `End` (`PermissionWallet`)
+(`permissions/wallet.rs`): `self-wallet` is a `ReadLocal` call whose `End` (`PermissionWallet`)
 holds every listed `StoredCard` and the lent `ScopeCard` when it was listed, and `self-version`
 records its `PermissionWalletVersion` token. Replay of a completed read returns the recorded view
 and reads neither the wallet nor the card registry. A read whose `Start` has no committed `End`
@@ -215,15 +224,16 @@ occurrence anywhere. Positive grants require definite coverage of opaque values;
 block possible matches. Anchored value globs distinguish `*` (no slash) from `**` (any character),
 both including empty strings. Size/work exhaustion returns an error, never an authorization.
 
-`permissions/mod.rs::normalize_tool_grants` normalizes all four vectors before runtime card,
-wallet, or scope derivation. Each derivation memoizes one `get_tool_model` observation per concrete
-tool name across those vectors; discovery is durable, so reconstruction uses the same effective
-definition. Stored parents are already canonical and are not reinterpreted. Without a definition,
-long names mean primary names and shorts are rejected; wildcard owners do not enumerate the catalog.
+`permissions/grants.rs::normalize_tool_grants_access` normalizes all four vectors before runtime
+card, wallet, or scope derivation. Each derivation memoizes one `get_tool_model_access` observation
+per concrete tool name across those vectors; discovery is durable, so reconstruction uses the same
+effective definition. Stored parents are already canonical and are not reinterpreted. Without a
+definition, long names mean primary names and shorts are rejected; wildcard owners do not enumerate
+the catalog.
 
 ### Durable discovery
 
-`get_all_tools_model` and `get_tool_model` record
+`get_all_tools_access` and `get_tool_model_access` record
 `SerializableToolDiscoverySnapshot { deployment_revision: Option<u64>, dynamic_tools:
 Vec<SerializableMcpImportDiscovery> }`. On a live call,
 `get_live_tool_deployment_state` selects the latest deployment containing the running owner's
@@ -333,12 +343,15 @@ journal. Replaying changed bytes, terminals, channel identities, or structured r
 An `ExternalTool` result invalidates read-only method caches even when it contains a tool error:
 the body may have mutated owner state before returning that error.
 
-Tool owners use the resolved component baseline, never an arbitrary exported agent schema. A
-standalone invocation persists `OwnerKind::StandaloneTool` (wire value 2)
+Tool owners use the accepted environment-scoped declaration, never an arbitrary exported agent
+schema or a component baseline policy. The consumer `EnvironmentIdentity` supplies ownership;
+an optional component identity selects executable code only. A standalone invocation persists
+`OwnerKind::StandaloneTool` (wire value 2)
 and a non-reserved tool type tag. Its T3 address derives from the environment, registered tool
 type ID and invocation's unique part; that unique part is also its `InvocationId`. `Create`
-records the tool name, command path, invocation ID, caller and full `ToolActivationSnapshot`,
-along with the component revision. Fresh creation validates the expected deployment and canonical
+records the consumer, tool name, command path, invocation ID, caller and full
+`ToolActivationSnapshot`, including the immutable declaration revision and optional executable
+revision. Fresh creation validates the expected deployment and canonical
 command before Create. Pending derives its activation from the returned owner's winning Create
 pin, never an independently resolved candidate. Before Pending is accepted, an expected deployment
 revision must match that winning pin, including Create-only recovery and concurrent creation.
@@ -349,6 +362,21 @@ selects a different invocation. Imported tool presentations come from current mi
 retained-owner routing needs no upstream discovery. Acceptance still requires committed Pending.
 Another component or argument set at the same address is an idempotency conflict, not another
 invocation.
+
+Standalone nested calls use the accepted declaration's consumer-local reachability list. Each
+new callee resolves its current declaration and records its own activation; replay uses that
+recorded activation. The list is not a transitive deployment snapshot. Hosted bodies keep the
+host agent's reachability and authority. A granted release without exact consumer wiring has an
+empty nested list; publisher-local names and mutable publisher deployments supply no fallback.
+
+The accepted declaration's `initial_permissions` initializes a deterministic local card. Its
+recipient and filesystem owner name the consumer declaration, not the implementation component
+or publisher. Environment-relative templates resolve under that consumer; agent/component-relative
+templates fail. Host-only owners need no component metadata or Wasm memory. Hosted bodies retain
+their agent wallet. Starter checks use the exact durable acceptance pin, including before Pending;
+declaration View or Invoke grants alone confer no access to an existing standalone invocation.
+
+The owner wallet excludes only the exact intrinsic initial card derived from its accepted standalone activation from registry liveness checks and wallet interest. Registry absence does not revoke this local card. An explicit MCP import `initialCard` replaces the intrinsic resource-host/port default, including when empty. Deployment derives and atomically persists an issued card against the deployer's delegation surface. Its activation retains that card's identity and parent IDs; the executor monomorphizes it without replacing its ancestry. Issued import cards remain registry-backed, so parent revocation or expiry removes their authority at the ordinary synchronization boundary. Unchanged imports retain the same issued card across reorder and redeployment without recreating revoked records. Same-ID local cards with different payloads and unrelated system cards also remain registry-backed. Scope roots always require registry validation, including a root with the local card's ID. Recorded removal and expiry still remove wallet membership; the local classification never reinstalls a card.
 
 Standalone processor selection uses that pin: tool installations, then each middleware occurrence's
 installations in chain order. Repeated environment grants share one checkpoint and use the first
@@ -400,8 +428,8 @@ retry decision, permit-reacquisition flag and queue disposition; fencing and fat
 priority. Typed stream-terminal storage errors remain infrastructure failures, not semantic stops.
 Dropping the generation uses the same owner teardown and outer-loop reconstruction as a Wasm primary. Completed external calls
 replay their recorded results; incomplete calls repair under their original Start and runtime
-authority. The component baseline supplies provenance and configuration, not a second execution
-or processor-selection path. Automatic snapshots remain disabled for standalone owners.
+authority. The accepted declaration supplies configuration and processor selection; executable
+metadata supplies no owner authority. Automatic snapshots remain disabled for standalone owners.
 
 ### Native host operations
 
@@ -461,6 +489,14 @@ Tests: tool-discovery crash recovery and
 reconstruction and count upstream effects as well as attempts.
 
 ### Pinned middleware traversal
+
+Ordinary tool clients use native async `tool-rpc.invoke-and-await` for nested work. The pending import owns cancellation: abandoning it cancels the nested operation, without a public future resource or batch-result API. Drive the wait, every output reader and any open stdin writer concurrently. Closing an output reader cancels that attachment's consumer role, not the operation. Completed replay retains the recorded terminal; cancellation does not undo completed effects.
+
+`tool/execution.rs::observe_tool_invoke_plans` separately records guest receipt of nested and middleware results. Its cancellation owner is armed before replay request validation and remains armed through result projection. Replay resolution transfers the unique claim synchronously to an attributed Store task, so guest cancellation cannot destroy the consuming resolver. The task resolves history before selecting cleanup: a recorded terminal is preserved, and an incomplete observer can record cancellation only at the natural replay tail. This cleanup cancels only observation; the nested import or explicit middleware cancellation owns the tool operation. Whole-Store teardown and tool-trap disposal leave incomplete observers for reconstruction. Explicit validation, resolution and storage failures remain traps.
+
+`tool-rpc.trigger` and `tool-rpc.schedule` instead admit independent top-level work and return the shared `invocation` resource from `golem:agent/host@2.0.0` after durable acceptance. They are not detached nested children. Dropping the handle or abandoning its result wait only detaches observation. Use its explicit `cancel` to withdraw pending work; running work cannot be cancelled through that handle. Trigger may accept finite stdin, but neither operation accepts stdout/stderr attachments, and schedule accepts no stdin. Structured stream values require native nested invoke-and-await.
+
+Agent, tool and middleware host operations use `golem:core/types.rpc-error`. The `invocation-output` variant carries only successful agent or tool values; `invocation.await` returns terminal failures in its outer result. Declared tool failures retain their typed name and payload in `remote-tool-error`. The await boundary authorizes secret holds in either a successful value or a declared error before recording the result. Delivery encodes resource handles in the receiving context, also during replay. The internal tool execution/oplog error remains tool-only; its boundary conversion preserves every case, with unit cancellation projected as `cancelled("tool invocation was cancelled")`.
 
 The root entity request records the complete resolved universal → monomorphic → leaf plan once.
 Each descendant request stores only the root `Start` and plan position; replay loads and validates

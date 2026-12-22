@@ -60,13 +60,14 @@ impl FaultMatrix for FaultMatrixImpl {
 pub trait FaultMatrixFixture {
     fn new(name: String) -> Self;
 
-    fn create_gate(&self) -> PromiseId;
+    async fn create_gate(&self) -> PromiseId;
 
     fn produce(&self, run: u32, count: u32, pause_after: u32, gate: PromiseId) -> AgentStream<u32>;
 
     #[endpoint(put = "/numbered/{run}/{count}?delay_ms={delay_ms}")]
     fn produce_paced(&self, run: u32, count: u32, delay_ms: u64) -> AgentStream<u32>;
 
+    #[endpoint(put = "/failing/{run}/{fail_after}")]
     fn produce_then_fail(&self, run: u32, fail_after: u32) -> AgentStream<u32>;
 
     async fn consume(&self, input: AgentStream<u32>) -> Vec<u32>;
@@ -93,8 +94,8 @@ impl FaultMatrixFixture for FaultMatrixFixtureImpl {
         Self
     }
 
-    fn create_gate(&self) -> PromiseId {
-        golem_rust::create_promise()
+    async fn create_gate(&self) -> PromiseId {
+        golem_rust::create_promise().await
     }
 
     fn produce(&self, run: u32, count: u32, pause_after: u32, gate: PromiseId) -> AgentStream<u32> {
@@ -138,9 +139,12 @@ impl FaultMatrixFixture for FaultMatrixFixtureImpl {
                     return;
                 }
             }
-            let error = golem_rust::schema::try_into_typed_schema_value(&"the producer failed".to_string())
-                .expect("a string has a schema");
-            let _ = writer.finish(Err(StreamError::Failed(Box::new(error)))).await;
+            let error =
+                golem_rust::schema::try_into_typed_schema_value(&"the producer failed".to_string())
+                    .expect("a string has a schema");
+            let _ = writer
+                .finish(Err(StreamError::Failed(Box::new(error))))
+                .await;
         });
         output
     }
@@ -171,7 +175,7 @@ impl FaultMatrixFixture for FaultMatrixFixtureImpl {
             }
             let _ = writer.close().await;
         });
-        let target = FaultMatrixFixtureClient::upsert(target);
+        let target = FaultMatrixFixtureClient::upsert(target).await;
         if keep >= count {
             target.consume(input).await
         } else {
@@ -188,6 +192,7 @@ impl FaultMatrixFixture for FaultMatrixFixtureImpl {
         gate: PromiseId,
     ) -> Vec<u32> {
         FaultMatrixFixtureClient::upsert(target)
+            .await
             .produce(run, count, pause_after, gate)
             .await
             .collect()

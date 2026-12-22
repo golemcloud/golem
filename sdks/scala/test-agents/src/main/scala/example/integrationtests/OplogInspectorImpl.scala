@@ -17,6 +17,7 @@
 package example.integrationtests
 
 import golem.HostApi
+import golem.concurrent.Implicits.global
 import golem.host.OplogApi
 import golem.runtime.annotations.agentImplementation
 import golem.schema.TypedSchemaValue
@@ -27,43 +28,45 @@ import scala.concurrent.Future
 @agentImplementation()
 final class OplogInspectorImpl(@unused private val name: String) extends OplogInspector {
 
-  override def inspectRecent(): Future[String] = Future.successful {
+  override def inspectRecent(): Future[String] = HostApi.getSelfMetadata().flatMap { meta =>
     val sb       = new StringBuilder
-    val meta     = HostApi.getSelfMetadata()
     val startIdx = BigInt(0)
 
     sb.append(s"=== Oplog Inspector (agent=${meta.agentId}) ===\n")
     sb.append(s"Reading from index $startIdx\n\n")
 
-    val oplog = OplogApi.GetOplog(meta.agentId, startIdx)
-    oplog.getNext() match {
+    OplogApi.GetOplog(meta.agentId, startIdx).getNext().map {
       case None =>
-        sb.append("No entries found.\n")
+        sb.append("No entries found.\n").toString()
       case Some(entries) =>
         entries.zipWithIndex.foreach { case (entry, i) =>
           sb.append(s"[$i] ${describeAttribution(entry.attribution)} ${describeEntry(entry.entry)}\n")
         }
+        sb.toString()
     }
-    sb.toString()
   }
 
-  override def searchOplog(text: String): Future[String] = Future.successful {
-    val sb   = new StringBuilder
-    val meta = HostApi.getSelfMetadata()
+  override def searchOplog(text: String): Future[String] = HostApi.getSelfMetadata().flatMap { meta =>
+    val sb = new StringBuilder
     sb.append(s"=== Searching oplog for '$text' ===\n")
 
     val search = OplogApi.SearchOplog(meta.agentId, text)
     // A page is empty when the search stops at its scan budget before a match, so read on until
     // a page has results or the search ends.
-    Iterator.continually(search.getNext()).find(_.forall(_.nonEmpty)).flatten match {
+    def firstResults(): Future[Option[List[(OplogApi.OplogIndex, OplogApi.AttributedOplogEntry)]]] =
+      search.getNext().flatMap {
+        case Some(results) if results.isEmpty => firstResults()
+        case page                             => Future.successful(page)
+      }
+    firstResults().map {
       case None =>
-        sb.append("No matching entries.\n")
+        sb.append("No matching entries.\n").toString()
       case Some(results) =>
         results.foreach { case (idx, entry) =>
           sb.append(s"  [oplog#$idx] ${describeAttribution(entry.attribution)} ${describeEntry(entry.entry)}\n")
         }
+        sb.toString()
     }
-    sb.toString()
   }
 
   private def describeAttribution(attribution: OplogApi.Attribution): String =
@@ -118,7 +121,7 @@ final class OplogInspectorImpl(@unused private val name: String) extends OplogIn
       case OplogApi.OplogEntry.Error(p)   =>
         s"ERROR @ $ts kind=${p.kind} '${p.error}' retryFrom=${p.retryFrom}"
       case OplogApi.OplogEntry.RecoverySucceeded(t)      => s"RECOVERY_SUCCEEDED @ ${t.seconds}s"
-      case OplogApi.OplogEntry.Interrupted(t)            => s"INTERRUPTED @ ${t.seconds}s"
+      case OplogApi.OplogEntry.Interrupted(_)            => s"INTERRUPTED @ $ts"
       case OplogApi.OplogEntry.Exited(t)                 => s"EXITED @ ${t.seconds}s"
       case OplogApi.OplogEntry.SetRetryPolicy(p)         => s"SET_RETRY_POLICY @ $ts name=${p.name}"
       case OplogApi.OplogEntry.RemoveRetryPolicy(p)      => s"REMOVE_RETRY_POLICY @ $ts name=${p.name}"
@@ -162,7 +165,9 @@ final class OplogInspectorImpl(@unused private val name: String) extends OplogIn
         }
         s"LOG @ $ts [$level] ${p.context}: ${p.message}"
       case OplogApi.OplogEntry.Restart(t)                      => s"RESTART @ ${t.seconds}s"
-      case OplogApi.OplogEntry.Resumed(t)                      => s"RESUMED @ ${t.seconds}s"
+      case OplogApi.OplogEntry.Resumed(_)                      => s"RESUMED @ $ts"
+      case OplogApi.OplogEntry.ResumeRequested(_)              => s"RESUME_REQUESTED @ $ts"
+      case OplogApi.OplogEntry.SimulatedCrash(_)               => s"SIMULATED_CRASH @ $ts"
       case OplogApi.OplogEntry.ActivatePlugin(p)               => s"ACTIVATE_PLUGIN @ $ts ${p.plugin.name}@${p.plugin.version}"
       case OplogApi.OplogEntry.DeactivatePlugin(p)             => s"DEACTIVATE_PLUGIN @ $ts ${p.plugin.name}@${p.plugin.version}"
       case OplogApi.OplogEntry.Revert(p)                       => s"REVERT @ $ts range=[${p.start},${p.end}]"
@@ -183,7 +188,7 @@ final class OplogInspectorImpl(@unused private val name: String) extends OplogIn
         s"FILESYSTEM_ORDERING_POINT @ ${t.seconds}s anchor=$anchor point=$point"
       case OplogApi.OplogEntry.RpcWaiterRegistered(t, inv, waiter, _, _) =>
         s"RPC_WAITER_REGISTERED @ ${t.seconds}s inv=$inv waiter=$waiter"
-      case OplogApi.OplogEntry.RpcWaitersWoken(t, inv) => s"RPC_WAITERS_WOKEN @ ${t.seconds}s inv=$inv"
+      case OplogApi.OplogEntry.RpcWaitersWoken(t, inv)     => s"RPC_WAITERS_WOKEN @ ${t.seconds}s inv=$inv"
       case OplogApi.OplogEntry.OplogProcessorCheckpoint(p) =>
         s"OPLOG_CHECKPOINT @ $ts plugin=${p.plugin.name} confirmed=${p.confirmedUpTo}"
     }

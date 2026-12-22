@@ -160,10 +160,10 @@ end
 private = true
 script_runner = "@duckscript"
 script = '''
-exec --fail-on-error cargo build --profile dev-ci --workspace --bins --tests
+exec --fail-on-error cargo build --profile dev-ci --workspace --features golem-common/engine --bins --tests
 mkdir ${CARGO_MAKE_CRATE_TARGET_DIRECTORY}/main-validation
 # nextest invokes cargo test: --bins would force test builds of test=false servers.
-metadata = exec --fail-on-error cargo nextest list --cargo-profile dev-ci --workspace --tests --list-type binaries-only --message-format json
+metadata = exec --fail-on-error cargo nextest list --cargo-profile dev-ci --workspace --features golem-common/engine --tests --list-type binaries-only --message-format json
 echo ${metadata.stderr}
 writefile ${CARGO_MAKE_CRATE_TARGET_DIRECTORY}/main-validation/general.json ${metadata.stdout}
 # Existing source generators consume debug paths.
@@ -187,8 +187,8 @@ script = '''
 rm ${MAIN_VALIDATION_REPORT_DIR}/executor-selection.digest
 rm ${MAIN_VALIDATION_REPORT_DIR}/executor-selection.json
 rm ${MAIN_VALIDATION_REPORT_DIR}/executor-executables.sha256
-exec --fail-on-error cargo build --profile dev-ci --tests -p golem-worker-executor -p golem-worker-executor-tests -p golem-common -p golem-size-analysis
-metadata = exec --fail-on-error cargo nextest list --cargo-profile dev-ci --tests -p golem-worker-executor -p golem-worker-executor-tests -p golem-common -p golem-size-analysis --list-type binaries-only --message-format json
+exec --fail-on-error cargo build --profile dev-ci --tests -p golem-worker-executor -p golem-worker-executor-tests -p golem-component-analysis -p golem-component-host -p golem-size-analysis
+metadata = exec --fail-on-error cargo nextest list --cargo-profile dev-ci --tests -p golem-worker-executor -p golem-worker-executor-tests -p golem-component-analysis -p golem-component-host -p golem-size-analysis --list-type binaries-only --message-format json
 assert_eq ${metadata.code} 0 "Executor metadata production failed: ${metadata.stderr}"
 echo ${metadata.stderr}
 writefile ${MAIN_VALIDATION_REPORT_DIR}/executor-produced-binaries.json ${metadata.stdout}
@@ -417,7 +417,7 @@ writefile ${MAIN_VALIDATION_REPORT_DIR}/cli.status ${failed}
 
 [tasks.main-validation-exclusive]
 private = true
-env = { MAIN_VALIDATION_TASKS = "check-configs diff-openapi check-docs-openapi check-docs-skills check-schema-conformance check-ai-contract check-builtin-artifacts check-clippy check-clippy-javascript-tool-process-bridge main-validation-schema main-validation-embedded check-rustfmt check-rustfmt-dev-tools check-rustfmt-javascript-tool-process-bridge check-wit test-javascript-tool-process-backend test-oplog-viewer check-shared-crates-versioning validate-sdk-rust-check validate-sdk-rust-tool validate-sdk-rust-ui test-component-middleware-unit-tests main-validation-bash dev-tools-tests check-clippy-dev-tools validate-sdk-go validate-skill-harness validate-sdk-scala validate-sdk-ts validate-sdk-effect validate-sdk-moonbit main-validation-scala main-validation-latency main-validation-xfs main-validation-docker" }
+env = { MAIN_VALIDATION_TASKS = "check-configs diff-openapi check-docs-openapi check-docs-skills check-schema-conformance check-ai-contract check-builtin-artifacts check-clippy check-clippy-javascript-tool-process-bridge main-validation-schema main-validation-embedded check-rustfmt check-rustfmt-dev-tools check-rustfmt-javascript-tool-process-bridge check-wit test-javascript-tool-process-backend test-oplog-viewer check-shared-crates-versioning validate-sdk-rust-check validate-sdk-rust-tool validate-sdk-rust-ui test-component-middleware-unit-tests main-validation-bash dev-tools-tests check-clippy-dev-tools validate-sdk-go validate-skill-harness validate-pr-dashboard validate-sdk-scala validate-sdk-ts validate-sdk-effect validate-sdk-moonbit main-validation-scala main-validation-latency main-validation-xfs main-validation-docker" }
 run_task = { name = ["main-validation-final-parallel", "main-validation-privileged"] }
 
 [tasks.main-validation-final-parallel]
@@ -449,7 +449,7 @@ run_task = "main-validation-check-tasks"
 
 [tasks.main-validation-language-checks]
 private = true
-env = { MAIN_VALIDATION_TASKS = "dev-tools-tests check-clippy-dev-tools validate-sdk-go validate-skill-harness validate-sdk-scala validate-sdk-ts validate-sdk-effect validate-sdk-moonbit main-validation-scala", MAIN_VALIDATION_CHECK_LANE = "language-checks", MAIN_VALIDATION_REQUIRES = "" }
+env = { MAIN_VALIDATION_TASKS = "dev-tools-tests check-clippy-dev-tools validate-sdk-go validate-skill-harness validate-pr-dashboard validate-sdk-scala validate-sdk-ts validate-sdk-effect validate-sdk-moonbit main-validation-scala", MAIN_VALIDATION_CHECK_LANE = "language-checks", MAIN_VALIDATION_REQUIRES = "" }
 run_task = "main-validation-check-tasks"
 
 [tasks.main-validation-privileged]
@@ -546,6 +546,7 @@ end
 private = true
 script_runner = "@duckscript"
 script = '''
+exec --fail-on-error node .github/scripts/check-model-boundaries.mjs
 failed = exec --get-exit-code node --test .github/scripts/release-channel.test.mjs
 if not eq ${CI} true
     assert_eq ${failed} 0 "Schema and release tooling validation failed"
@@ -556,6 +557,11 @@ if not eq ${CI} true
     assert_eq ${failed} 0 "Schema and release tooling validation failed"
 end
 code = exec --get-exit-code cargo build --target wasm32-wasip2 -p golem-schema --no-default-features --features guest
+failed = calc ${failed} + ${code}
+if not eq ${CI} true
+    assert_eq ${failed} 0 "Schema and release tooling validation failed"
+end
+code = exec --get-exit-code cargo test --locked -p golem-schema --no-default-features --lib -- schema_type_corpus_preserves_json_and_structural_values --report-time
 failed = calc ${failed} + ${code}
 if not eq ${CI} true
     assert_eq ${failed} 0 "Schema and release tooling validation failed"

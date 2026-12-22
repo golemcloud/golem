@@ -66,7 +66,7 @@ impl SessionTransport for WorkerService {
             AuthCtx::System,
             Surface::HttpRoute,
         );
-        let interrupt = self.interrupt(&agent, false, None, AuthCtx::System, Surface::HttpRoute);
+        let interrupt = self.interrupt(&agent);
         let (cancel, interrupt) = tokio::join!(cancel, interrupt);
         if cancel.is_ok() && interrupt.is_ok() {
             CleanupOutcome::FinishedUnconfirmed

@@ -8,6 +8,7 @@ import features from "./features.json" with { type: "json" }
 import {
   baselineChanges,
   type Case,
+  caseHash,
   Corpus,
   credited,
   decodeBytes,
@@ -20,6 +21,7 @@ import {
   hash,
   type Outcome,
   redundantFixture,
+  sessionStderr,
   splitCalls,
   ValidationError,
   wasmStatus
@@ -214,7 +216,9 @@ export const runOurs = (c: Case, compiled: string, wasmtime: string) =>
       command.push(compiled, "--status-file", "/.conformance/status")
       const calls = splitCalls(c.script)
       command.push(
-        ...(calls.length > 1
+        ...(c.options.session
+          ? ["--session", c.script]
+          : calls.length > 1
           ? ["--calls", ...calls.map((call) => call.script)]
           : [c.script])
       )
@@ -288,6 +292,35 @@ const oracle = Effect.fn("conformance.oracle")(function*(image: string) {
         `kill -9 -1 2>/dev/null; cd / || exit 1; for entry in $(ls -A /); do case " ${baseline} " in *" $entry "*) ;; *) rm -rf "/$entry" ;; esac; done; ` +
           (c.options.no_tmp ? "true" : "mkdir -m 1777 /tmp")
       )
+      const environment = Object.entries({ ...oracleEnv, ...golemEnv }).map(([k, v]) => `${k}=${v}`)
+      if (c.options.session) {
+        // The script is the input of `bash -i`, with empty prompts as the session's PS1 and PS2.
+        const result = yield* run(
+          [
+            "docker",
+            "exec",
+            "-i",
+            "-u",
+            oracleUser,
+            "-w",
+            "/",
+            name,
+            "env",
+            "-i",
+            ...environment,
+            "PS1=",
+            "PS2=",
+            "bash",
+            "--norc",
+            "--noediting",
+            "-i"
+          ],
+          c.options.timeout ?? 15,
+          c.script
+        )
+        const stderr = yield* attempt(() => sessionStderr(decodeBytes(result.stderr)))
+        return { ...result, stderr: encodeBytes(stderr) }
+      }
       let status = 0
       const stdout: Buffer[] = []
       const stderr: Buffer[] = []
@@ -303,9 +336,7 @@ const oracle = Effect.fn("conformance.oracle")(function*(image: string) {
             name,
             "env",
             "-i",
-            ...Object.entries({ ...oracleEnv, ...golemEnv }).map(
-              ([k, v]) => `${k}=${v}`
-            ),
+            ...environment,
             "bash",
             "-c",
             call.script
@@ -632,7 +663,7 @@ export const program = Effect.fn("conformance.program")(function*(argv: string[]
         )
         continue
       }
-      entries.set(c.name, { ...first, script: hash(c.script) })
+      entries.set(c.name, { ...first, script: caseHash(c) })
       recorded++
     }
     const data = {

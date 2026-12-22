@@ -1,6 +1,6 @@
 # Editing the Golem Application Manifest (golem.yaml)
 
-The `golem.yaml` file in the project root is the **Golem Application Manifest**. It defines the entire application: components, agents, build steps, environments, HTTP/MCP deployments, and more.
+The `golem.yaml` file in the project root is the **Golem Application Manifest**. It defines the entire application: components, actors, build steps, environments, HTTP/MCP deployments, and more.
 
 **Manifest version**: Every current manifest document, including included fragments, must use `manifestVersion: "2.0.0"`. The editor schema publication is `2.0.0-dev.1`, available at `https://schema.golem.cloud/app/golem/2.0.0-dev.1/golem.schema.json`. The manifest format marker, schema publication, and application deployment version are separate values.
 
@@ -29,10 +29,10 @@ componentTemplates:                # Reusable property layers (build, env, plugi
 components:                        # Component definitions by name (namespace:name)
   <ns:name>: { ... }
 
-tools:                             # Canonical tool implementation declarations
+tools:                             # Canonical function implementation declarations
   <tool-name>: { ... }
 
-agents:                            # Agent type definitions by PascalCase name
+agents:                            # Actor type definitions by PascalCase name
   <AgentName>: { ... }
 
 environments:                      # Deployment environments (local, cloud, custom)
@@ -82,8 +82,7 @@ components:
       - command: cargo build --target wasm32-wasip2
     env:                           # Environment variables
       LOG_LEVEL: info
-    tools:                         # Owner authorization; inherited by the component's agents
-      search: {}
+    tools: [search]                # Declaration names inherited by the component's actors
     plugins:                       # Plugin installations
       - installationName: otlp-exporter
         name: otlp-exporter
@@ -113,13 +112,12 @@ components:
 | `build` | array | Build commands (see Build Commands) |
 | `env` | map | Environment variables (string → string) |
 | `envMergeMode` | enum | `upsert` (default), `replace`, or `remove` |
-| `tools` | map | Tool bindings authorized for component owners and inherited by the component's agents |
-| `toolsMergeMode` | enum | `upsert` (default), `replace`, or `remove` |
+| `tools` | string[] | Declaration names; omission inherits, an explicit list replaces inherited reachability including defaults |
 | `plugins` | array | Plugin installations |
 | `pluginsMergeMode` | enum | `append` (default), `prepend`, or `replace` |
 | `files` | array | Initial filesystem entries |
 | `filesMergeMode` | enum | `append` (default), `prepend`, or `replace` |
-| `config` | any | Arbitrary configuration passed to agent |
+| `config` | any | Arbitrary configuration passed to actor |
 | `wasiConfig` | map | WASI configuration variables (string → string) |
 | `wasiConfigMergeMode` | enum | `upsert` (default), `replace`, or `remove` |
 | `customCommands` | map | Component-level custom commands |
@@ -143,13 +141,13 @@ components:
     dir: service
 ```
 
-Templates support the same fields as components except `dir`. Templates can themselves reference other templates via `templates:`, but a template may be inherited only through a single path: using two templates that both inherit the same template (e.g. `templates: [my-ts, ts-extra]` where both inherit `ts`) is rejected. The same applies to the `templates` lists of agents and tools. The built-in templates (`rust`, `ts`, `effect`, `scala` and `moonbit`) are provided by the CLI; don't define templates with these names.
+Templates support the same fields as components except `dir`. Templates can themselves reference other templates via `templates:`, but a template may be inherited only through a single path: using two templates that both inherit the same template (e.g. `templates: [my-ts, ts-extra]` where both inherit `ts`) is rejected. The same applies to the `templates` lists of actors and functions. The built-in templates (`rust`, `ts`, `effect`, `scala` and `moonbit`) are provided by the CLI; don't define templates with these names.
 
 Templates can declare the guest language of the components built with them via `guestLanguage` (`ts`, `effect`, `rust`, `scala`, `moonbit` or `go`). The built-in templates declare it, so templates inheriting them don't need to. A custom template that builds a component on its own (without inheriting a built-in template) should declare it, otherwise language-specific CLI features (dependency checks, bridge generation, REPL) are unavailable for its components. The templates applied to a component must not declare different languages.
 
-## Agents
+## Actors
 
-Agent types are keyed by PascalCase name. They support the same cascading property fields as components (env, plugins, files, config, wasiConfig) but NOT build-related fields. Agents can also inherit from templates via `templates:`.
+Actor types are keyed by PascalCase name. They support the same cascading property fields as components (env, plugins, files, config, wasiConfig) but NOT build-related fields. Actors can also inherit from templates via `templates:`.
 
 ```yaml
 agents:
@@ -173,34 +171,35 @@ agents:
 
 ### Initial permission cards
 
-Use `initialCard` on a component or agent, with `lowerBound` and `upperBound` containing `positive` and `negative` permission-string lists. Tool bindings expose tools but do not grant runtime permission. This fragment assumes the agent already has a Git binding; add its required filesystem permissions separately:
+Use `initialCard` on a component or actor, with `lowerBound` and `upperBound` containing `positive` and `negative` permission-string lists. Caller lists make declarations reachable but do not grant runtime permission. This fragment assumes a `git` declaration exists in the environment; add its required filesystem permissions separately:
 
 ```yaml
 agents:
   RepositoryAgent:
+    tools: [git]
     initialCard:
       lowerBound:
         positive:
           - "env(?agent) @ ?agent : read : GOLEM_AGENT_ID"
           - "env(?agent) @ ?agent : read : GOLEM_AGENT_TYPE"
-          - "tool(?component/git) @ ?agent : invoke : status --cwd=/workspace/**"
+          - "tool(?env/git) @ ?agent : invoke : status --cwd=/workspace/**"
         negative:
-          - "tool(?component/git) @ ?agent : invoke : status --short --null"
+          - "tool(?env/git) @ ?agent : invoke : status --short --null"
       upperBound:
         positive:
           - "env(?agent) @ ?agent : read : GOLEM_AGENT_ID"
           - "env(?agent) @ ?agent : read : GOLEM_AGENT_TYPE"
-          - "tool(?component/git) @ ?agent : invoke : status --cwd=/workspace/**"
+          - "tool(?env/git) @ ?agent : invoke : status --cwd=/workspace/**"
         negative: []
 ```
 
-An explicit `initialCard` replaces the default card. The Rust, TypeScript, Go, MoonBit and Effect SDKs read the agent's ID from `GOLEM_AGENT_ID` and the name of its agent type from `GOLEM_AGENT_TYPE`, and the agent sees these variables only when its card allows the read, so always include `env(?agent) @ ?agent : read : GOLEM_AGENT_ID` and `env(?agent) @ ?agent : read : GOLEM_AGENT_TYPE`, in the upper bound too when it has positive grants. Without them, Rust and TypeScript agents fail at their first call, and agents of all five SDKs fail when they load a snapshot. Add a grant for each other environment variable that the code reads.
+An explicit `initialCard` replaces the default card. The Rust, TypeScript, Go, MoonBit, Scala and Effect SDKs read the actor's ID from `GOLEM_AGENT_ID` and the name of its actor type from `GOLEM_AGENT_TYPE`, and the actor sees these variables only when its card allows the read, so always include `env(?agent) @ ?agent : read : GOLEM_AGENT_ID` and `env(?agent) @ ?agent : read : GOLEM_AGENT_TYPE`, in the upper bound too when it has positive grants. Without them, Rust and TypeScript actors fail at their first call, and actors of all six SDKs fail when they load a snapshot. Add a grant for each other environment variable that the code reads.
 
-Component templates, components, component presets, agent templates, agents and agent presets can all set `initialCard`, in this order from least to most specific. The most specific layer that sets a card wins and replaces the inherited card completely; cards are never merged. A card on a component, a component template or a component preset therefore reaches every agent of the component that sets no card of its own, so it needs the `GOLEM_AGENT_ID` and `GOLEM_AGENT_TYPE` read grants too. `golem component manifest-trace <component> --build` incrementally builds the component and shows which layer set each agent type's card. Without `--build`, the trace reads only the manifest and includes no agent types.
+Component templates, components, component presets, actor templates, actors and actor presets can all set `initialCard`, in this order from least to most specific. The most specific layer that sets a card wins and replaces the inherited card completely; cards are never merged. A card on a component, a component template or a component preset therefore reaches every actor of the component that sets no card of its own, so it needs the `GOLEM_AGENT_ID` and `GOLEM_AGENT_TYPE` read grants too. `golem component manifest-trace <component> --build` incrementally builds the component and shows which layer set each actor type's card. Without `--build`, the trace reads only the manifest and includes no actor types.
 
 Use primary command and long-option names in manifests and permission shares. Short aliases require effective metadata and are rejected at these context-free boundaries. Runtime derivation resolves aliases before attenuation and freezes their meaning durably.
 
-Tool command paths match exactly. `.` means the root command, and whole-resource `*` means any invocation; an empty resource is not an alternative. Flags are unordered requirements, positionals are ordered prefixes, and extra arguments do not defeat a match. Thus `status` allows that command with arguments, not only an empty argument list. Denying `status --short --null` blocks both flags together even when reordered or accompanied by extras.
+Function command paths match exactly. `.` means the root command, and whole-resource `*` means any invocation; an empty resource is not an alternative. Flags are unordered requirements, positionals are ordered prefixes, and extra arguments do not defeat a match. Thus `status` allows that command with arguments, not only an empty argument list. Denying `status --short --null` blocks both flags together even when reordered or accompanied by extras.
 
 Attach option values with `=`. Inside a value, `*` matches zero or more non-slash characters and `**` can cross slashes. `/workspace/**` includes `/workspace/project/src`, but not `/workspace` without its slash; matching does not normalize paths. Quote spaces (`--message="two words"`) or empty values (`--message=""`), and backslash-escape literal stars. Preserve those escapes through YAML or JSON encoding.
 
@@ -208,7 +207,7 @@ Repeated options retain every occurrence. A positive `--include=/workspace/**` r
 
 ## Config and WASI Config
 
-The `config` field accepts arbitrary YAML values (objects, arrays, scalars) passed as typed configuration to the agent at runtime. The `wasiConfig` field is a string-to-string map of WASI-level configuration variables.
+The `config` field accepts arbitrary YAML values (objects, arrays, scalars) passed as typed configuration to the actor at runtime. The `wasiConfig` field is a string-to-string map of WASI-level configuration variables.
 
 ```yaml
 components:
@@ -245,8 +244,8 @@ componentTemplates (including their selected presets)
 Each level can override or merge with its parent using merge modes:
 
 Presets apply within their owning layer, not after all other layers. Golem resolves the base
-component, including its template and component presets, before it applies agent overrides and
-agent presets.
+component, including its template and component presets, before it applies actor overrides and
+actor presets.
 
 | Property | Merge Mode Field | Type | Default | Options |
 |----------|-----------------|------|---------|---------|
@@ -255,28 +254,46 @@ agent presets.
 | `plugins` | `pluginsMergeMode` | vec | `append` | `append`, `prepend`, `replace` |
 | `files` | `filesMergeMode` | vec | `append` | `append`, `prepend`, `replace` |
 | `build` | `buildMergeMode` | vec | `append` | `append`, `prepend`, `replace` |
-| `tools` | `toolsMergeMode` | map | `upsert` | `upsert`, `replace`, `remove` |
 
-Component tool bindings authorize fresh component owners (including tools-only MCP calls) and default into real agents exported by that component. An agent-only binding does not authorize a fresh component owner. To opt an agent out of an inherited tool, remove it explicitly:
+Function reachability is a name list, not a map with a merge mode. Omission inherits the previous list; an explicit list replaces it completely, including environment defaults. Component and actor templates and presets follow the same rule. Use `[]` to remove all inherited functions:
 
 ```yaml
 components:
   my-app:service:
-    tools:
-      search: {}
+    tools: [search]
 
 agents:
   RestrictedAgent:
-    toolsMergeMode: remove
-    tools:
-      search: {}
+    tools: []
 ```
 
-When agents should not receive the defaults, prefer a separate component with no agents as the tool owner.
+Top-level `tools.<name>` owns function-specific binding `parameters`, implementation component local `config`, `initialCard`, filesystem and key scopes, and per-function middleware. `parameters` and provision `config` are distinct; do not substitute one for the other. Caller lists cannot override those settings. Declare separate names for different configurations of one implementation. Standalone invocation and MCP exports resolve declarations directly and need no caller list. Default Bash reachability requires an explicit `tools.bash.release` with `account: builtin-tool-owner@golem.cloud`, `name: bash`, `version: "0.4.0"`, and `filesystemAccess: allowed` on the consumer declaration. The CLI never adds an implicit release. Opt out with `environments.<environment>.tools.defaults: []` or explicit caller lists that omit Bash.
+
+## Local function declarations
+
+Functions discovered in application components have implicit declarations under their definition names. An explicit declaration with the same name replaces the implicit declaration. Set `component` to select a local implementation and optional `tool` to select its exported definition; without `tool`, the definition name is the declaration name. `tool` requires `component`. For published implementations, use `release` instead of a local component selector.
+
+Use separate declaration names to configure the same definition independently:
+
+```yaml
+tools:
+  documentation-search:
+    component: my-app:search-implementation
+    tool: search
+    parameters: { index: documentation }
+    config: { region: eu }
+  incident-search:
+    component: my-app:search-implementation
+    tool: search
+    parameters: { index: incidents }
+    config: { region: us }
+```
+
+This assumes that `search` accepts binding parameter `index` and its implementation component accepts local configuration `region`. Caller lists select `documentation-search` or `incident-search`, not the definition name.
 
 ## Presets
 
-Both components and agents support `presets` — named configurations that can override the properties allowed at that level. Component presets can override component-layer fields (build, env, plugins, files, config, wasiConfig, clean, customCommands); agent presets can override agent-layer fields (env, plugins, files, config, wasiConfig). Presets cannot override structural fields like `dir` or `templates`. Mark one preset as default with `default: true`.
+Both components and actors support `presets` — named configurations that can override the properties allowed at that level. Component presets can override component-layer fields (build, env, plugins, files, config, wasiConfig, clean, customCommands); actor presets can override actor-layer fields (env, plugins, files, config, wasiConfig). Presets cannot override structural fields like `dir` or `templates`. Mark one preset as default with `default: true`.
 
 ```yaml
 components:
@@ -371,7 +388,7 @@ environments:
     componentPresets: [release]    # Preset names to activate
     cli:
       format: json
-      redeployAgents: true         # Delete and recreate agents; agent state is lost
+      redeployAgents: true         # Delete and recreate actors; actor state is lost
     deployment:
       compatibilityCheck: true
       versionCheck: true
@@ -404,8 +421,8 @@ auth:
 |-------|-------------|
 | `format` | Default output: `text`, `json`, `yaml`, `pretty`, `pretty-json`, `pretty-yaml`, `toon` |
 | `autoConfirm` | Auto-confirm prompts (`true`) |
-| `redeployAgents` | Equivalent to `--redeploy-agents`: delete and recreate agents; agent state is lost |
-| `reset` | Equivalent to `--reset`: delete existing agents for the deployed components after deployment, losing their state, and enable incompatibility-replacement fallbacks; the environment itself is retained |
+| `redeployAgents` | Equivalent to `--redeploy-actors`: delete and recreate actors; actor state is lost |
+| `reset` | Equivalent to `--reset`: delete existing actors for the deployed components after deployment, losing their state, and enable incompatibility-replacement fallbacks; the environment itself is retained |
 
 Configure at most one destructive default. If both are enabled, `reset` takes precedence.
 
@@ -475,7 +492,7 @@ httpApi:
             securityScheme: prod-google-oidc
 ```
 
-Agent names use **PascalCase** matching the agent type name in code.
+Actor names use **PascalCase** matching the actor type name in code.
 
 ## MCP Deployments
 
@@ -490,10 +507,6 @@ Each deployment must define exactly one of:
 components:
   my-app:search-implementation:
     componentWasm: build/search-implementation.wasm
-  my-app:tool-owner:
-    componentWasm: build/tool-owner.wasm
-    tools:
-      search: {}
 
 tools:
   search:
@@ -505,17 +518,16 @@ mcp:
       - subdomain: my-mcp  # resolves to my-mcp.localhost:9007 by default
         tools:
           search:
-            ownerComponent: my-app:tool-owner
             include: [query]
 ```
 
-The MCP tool must also have a top-level implementation declaration and a `components.my-app:tool-owner.tools.search` binding. No agent is required. The implementation and owner components may differ; `include`/`exclude` selects exported commands. A remote declaration requires an environment grant, which application deployment automatically reconciles when the deploy actor has permission.
+The MCP tool selects the top-level declaration `tools.search`. No caller function list or actor is required. The declaration supplies the implementation, configuration and middleware; `include`/`exclude` selects exported commands. A remote declaration requires an environment grant, which application deployment automatically reconciles when the deploy actor has permission.
 
-## Tool Client Dependencies
+## Function Client Dependencies
 
 Prefer `dependencies.tools` for typed clients used by a component. Keep its
 language template; `golem build` automatically generates the
-clients in that language, like agent clients selected by `dependencies.agents`.
+clients in that language, like actor clients selected by `dependencies.agents`.
 For a custom template, set `componentTemplates.<template-name>.guestLanguage`
 and apply that template to the consumer.
 No additional `bridge.<language>.internal.tools` selection is needed.
@@ -526,16 +538,15 @@ components:
     # Keep the component's existing dir, templates and build settings.
     dependencies:
       tools: [search]
-    tools:
-      search: {}
+    tools: [search]
 ```
 
-The dependency selects client generation, while the component or agent binding
-exposes the tool at runtime. Neither entry supplies the other. A binding alone
+The dependency selects client generation, while the component or actor binding
+exposes the function at runtime. Neither entry supplies the other. A binding alone
 does not generate a client. Configure runtime permissions and consumer compiler
-imports separately. A local tool dependency builds its provider before the
+imports separately. A local function dependency builds its provider before the
 consumer; a component cannot depend on its own guest bridge SDK. Use the SDK's
-definition-owned client for a tool defined in the same component.
+definition-owned client for a function defined in the same component.
 
 Use explicit internal bridge selection only for a separate generation target,
 such as another language or output directory. Load [`golem-generating-tool-clients`](/next/how-to-guides/common/golem-generating-tool-clients)
@@ -543,19 +554,19 @@ for built-in release and MCP import examples.
 
 ## Bridge SDK Generation
 
-Generate typed client SDKs for calling agents from external code. The `agents` field accepts `"*"` (all agents), or a list of agent type names or component names (namespace:name).
+Generate typed client SDKs for calling actors from external code. The `agents` field accepts `"*"` (all actors), or a list of actor type names or component names (namespace:name).
 
 ```yaml
 bridge:
   ts:
     external:
-      agents: "*"                    # Generate for all agents
+      agents: "*"                    # Generate for all actors
       outputDir: ./bridge-sdk/ts     # Optional custom output directory
   rust:
     external:
       agents:
-        - MyAgent                    # Agent type name
-        - my-app:billing             # Component name (all agents in that component)
+        - MyAgent                    # Actor type name
+        - my-app:billing             # Component name (all actors in that component)
       outputDir: ./bridge-sdk/rust
       additionalDerives:
         - '^Order.*=PartialEq,Eq'
@@ -572,12 +583,12 @@ bridge:
           tag: v1.2.3                    # Use at most one of branch/tag/rev
   go:
     external:
-      agents: "*"                    # One Go module per agent type
+      agents: "*"                    # One Go module per actor type
 ```
 
 The languages are `ts`, `effect`, `rust`, `scala`, `moonbit` and `go`.
 
-`additionalDerives` entries are `<regex>=Trait,Trait`; every matching final generated Rust type name receives the merged, deduplicated derives. `additionalDependencies` accepts a version string or one source (`version`, `path`, or `git`) plus `package`, `features`, and `defaultFeatures`; git accepts one of `branch`, `tag`, or `rev`. Workspace and optional dependencies are not supported. These Rust-only fields are valid under `bridge.rust.external` and `bridge.rust.internal` for agent bridges only. An internal entry using them must select `agents`; tool bridge generation is unchanged.
+`additionalDerives` entries are `<regex>=Trait,Trait`; every matching final generated Rust type name receives the merged, deduplicated derives. `additionalDependencies` accepts a version string or one source (`version`, `path`, or `git`) plus `package`, `features`, and `defaultFeatures`; git accepts one of `branch`, `tag`, or `rev`. Workspace and optional dependencies are not supported. These Rust-only fields are valid under `bridge.rust.external` and `bridge.rust.internal` for actor bridges only. An internal entry using them must select `agents`; function bridge generation is unchanged.
 
 The low-level equivalent uses repeatable options and parses each dependency as Cargo TOML:
 
@@ -591,7 +602,7 @@ CLI paths are relative to the invocation directory; manifest paths are relative 
 
 ## Plugin Installations
 
-Plugins are installed at any cascade level (template, component, agent, preset).
+Plugins are installed at any cascade level (template, component, actor, preset).
 
 ```yaml
 plugins:
@@ -606,12 +617,12 @@ plugins:
 
 ## Initial Files
 
-Mount files into the agent's virtual filesystem.
+Mount files into the actor's virtual filesystem.
 
 ```yaml
 files:
   - sourcePath: ./data/config.json       # Local path or URL
-    targetPath: /etc/app/config.json      # Absolute path in agent filesystem
+    targetPath: /etc/app/config.json      # Absolute path in actor filesystem
     permissions: read-only                # read-only (default) or read-write
   - sourcePath: ./static-assets/          # Directory — recursively included
     targetPath: /var/www/static/
@@ -748,7 +759,7 @@ resourceDefaults:
 |--------|-------------|
 | `reject` | Reject requests exceeding the limit |
 | `throttle` | Slow down requests exceeding the limit |
-| `terminate` | Terminate the agent when limit is exceeded |
+| `terminate` | Terminate the actor when limit is exceeded |
 
 ## Common Edit Patterns
 
@@ -763,7 +774,7 @@ components:
     templates: [rust]
 ```
 
-### Add environment variables to an agent
+### Add environment variables to an actor
 
 ```yaml
 agents:
@@ -828,7 +839,7 @@ components:
 
 This table shows where each property can be defined:
 
-| Field | Root | Component Template | Component | Agent | Component Preset | Agent Preset |
+| Field | Root | Component Template | Component | Actor | Component Preset | Actor Preset |
 |-------|:----:|:------------------:|:---------:|:-----:|:----------------:|:------------:|
 | `templates` | — | ✅ | ✅ | ✅ | — | — |
 | `guestLanguage` | — | ✅ | — | — | — | — |
@@ -853,7 +864,7 @@ This table shows where each property can be defined:
 
 - **Do not invent fields**: most manifest objects use `additionalProperties: false` — only use fields documented above.
 - **Require `manifestVersion: "2.0.0"`**: use this marker for new documents. For versions `1.5.0` and `1.6.0`, use the CLI's confirmed upgrade described above instead of only changing the marker.
-- **Agent names use PascalCase**: matching the class/trait name in code (e.g., `MyAgent`, not `my-agent`).
+- **Actor names use PascalCase**: matching the class/trait name in code (e.g., `MyAgent`, not `my-agent`).
 - **Component names use `namespace:name`** format (e.g., `my-app:billing`).
 - **Only one `default: true` preset** per preset map.
 - **Merge modes are intentional**: `env`, `wasiConfig`, `plugins`, `files`, and `build` respect merge modes. Don't silently replace arrays/maps unless a merge mode of `replace` is set.

@@ -15,6 +15,7 @@
 use crate::Tracing;
 use crate::app::{Output, TestContext, cmd, flag};
 use golem_cli::{fs, versions};
+use golem_common::model::tool::BUILTIN_BASH_TOOL_VERSION as BASH_VERSION;
 use indoc::formatdoc;
 use serde::Deserialize;
 use test_r::{inherit_test_dep, test, timeout};
@@ -202,6 +203,10 @@ async fn installed_agent_calls_tools_as_the_installer() -> anyhow::Result<()> {
                 "",
             ),
             indoc::indoc! {r#"
+            tools:
+              principal-probe:
+                package: installed-agent
+                tool: principal-probe
             agents:
               InstalledPrincipalAgent:
                 package: installed-agent
@@ -210,8 +215,7 @@ async fn installed_agent_calls_tools_as_the_installer() -> anyhow::Result<()> {
                     targetPath: /installer.txt
                 env:
                   INSTALLER_MARKER: from-installer
-                tools:
-                  principal-probe: {}
+                tools: [principal-probe]
         "#},
         ),
     )?;
@@ -373,6 +377,28 @@ async fn installed_agent_static_config_uses_installer_layers() -> anyhow::Result
     );
     ctx.start_server().await;
 
+    let original = r#"InstalledConfigAgent("reader")"#;
+    let read_config = async |environment: &str, agent: &str| -> anyhow::Result<String> {
+        let invoked = ctx
+            .cli([
+                "--environment",
+                environment,
+                "--format",
+                "json",
+                cmd::AGENT,
+                cmd::INVOKE,
+                agent,
+                "read",
+                "--no-stream",
+            ])
+            .await;
+        assert!(invoked.success_or_dump(), "{environment}: {agent}");
+        let result = invoked.stdout_json::<InvokeResultView>();
+        Ok(String::from_value(
+            result[0].result_json.as_ref().unwrap().value(),
+        )?)
+    };
+
     for (environment, instructions, layer) in [
         ("local", "Installer instructions", "common"),
         ("preview", "Preview instructions", "environment-presets"),
@@ -451,26 +477,57 @@ async fn installed_agent_static_config_uses_installer_layers() -> anyhow::Result
                 .await
                 .success_or_dump()
         );
-        let invoked = ctx
-            .cli([
-                "--environment",
-                environment,
-                "--format",
-                "json",
-                cmd::AGENT,
-                cmd::INVOKE,
-                r#"InstalledConfigAgent("reader")"#,
-                "read",
-                "--no-stream",
-            ])
-            .await;
-        assert!(invoked.success_or_dump());
-        let result = invoked.stdout_json::<InvokeResultView>();
-        let value = String::from_value(result[0].result_json.as_ref().unwrap().value())?;
-        assert_eq!(value, format!("{instructions} / Package greeting"));
+        assert_eq!(
+            read_config(environment, original).await?,
+            format!("{instructions} / Package greeting"),
+            "initial deployment in {environment}"
+        );
     }
 
     let installed_manifest = fs::read_to_string(&manifest)?;
+    fs::write_str(
+        &manifest,
+        installed_manifest.replace(
+            "instructions: Installer instructions",
+            "instructions: Revised installer instructions",
+        ),
+    )?;
+    assert!(
+        ctx.cli(["--environment", "local", cmd::DEPLOY, flag::YES])
+            .await
+            .success_or_dump()
+    );
+    assert_eq!(
+        read_config("local", r#"InstalledConfigAgent("fresh-reader")"#).await?,
+        "Revised installer instructions / Package greeting",
+        "fresh agent after redeploy"
+    );
+    assert_eq!(
+        read_config("local", original).await?,
+        "Installer instructions / Package greeting",
+        "original agent after redeploy"
+    );
+    assert!(
+        ctx.cli([
+            "--environment",
+            "local",
+            flag::YES,
+            cmd::AGENT,
+            "update",
+            original,
+            "auto",
+            "--await",
+        ])
+        .await
+        .success_or_dump(),
+        "explicit update of the original agent"
+    );
+    assert_eq!(
+        read_config("local", original).await?,
+        "Revised installer instructions / Package greeting",
+        "original agent after explicit update"
+    );
+
     for (environment, valid_fill, path) in [
         ("local", "Installer instructions", "config.instructions"),
         (
@@ -539,6 +596,10 @@ async fn installed_package_has_no_http_route_until_declared() -> anyhow::Result<
         components:
           publisher:main:
             templates: ts
+        tools:
+          bash:
+            release: {{ account: builtin-tool-owner@golem.cloud, name: bash, version: "{BASH_VERSION}" }}
+            filesystemAccess: allowed
         {http_api}
     "#, versions::sdk::MANIFEST};
     fs::write_str(ctx.cwd_path_join("golem.yaml"), publisher)?;
@@ -561,6 +622,10 @@ async fn installed_package_has_no_http_route_until_declared() -> anyhow::Result<
         formatdoc! {r#"
             manifestVersion: {}
             app: installer
+            tools:
+              bash:
+                release: {{ account: builtin-tool-owner@golem.cloud, name: bash, version: "{BASH_VERSION}" }}
+                filesystemAccess: allowed
             environments:
               local:
                 server: local
@@ -673,6 +738,11 @@ async fn installed_tool_deploy_uploads_the_original_package_layer() -> anyhow::R
             "#},
         ),
     )?;
+    for component in ["tool", "owner"] {
+        let path = ctx.cwd_path_join(format!("{component}/Cargo.toml"));
+        let manifest = fs::read_to_string(&path)?;
+        fs::write_str(path, format!("{manifest}\n[workspace]\n"))?;
+    }
     assert!(ctx.cli([cmd::BUILD, flag::YES]).await.success_or_dump());
     assert!(ctx.cli(["package", "pack"]).await.success_or_dump());
     let package =
@@ -713,8 +783,7 @@ async fn installed_tool_deploy_uploads_the_original_package_layer() -> anyhow::R
           package-deploy:owner:
             dir: owner
             templates: rust
-            tools:
-              echo-tool: {}
+            tools: [echo-tool]
     "#};
     for (source, expected_provenance, provenance_changed) in [
         (None, None, false),
@@ -767,6 +836,7 @@ async fn installed_tool_deploy_uploads_the_original_package_layer() -> anyhow::R
                         (component_name): {
                             "wasmChanged": false,
                             "packageMetadataChanged": true,
+                            "oplogProcessorConfigChanged": false,
                             "componentConfigChanged": false,
                         }
                     },
@@ -829,8 +899,6 @@ async fn installed_tool_deploy_uploads_the_original_package_layer() -> anyhow::R
                     "json",
                     cmd::TOOL,
                     cmd::INVOKE,
-                    "--component",
-                    "package-deploy:owner",
                     "echo-tool",
                     "--",
                     "echo",
@@ -870,7 +938,7 @@ async fn installed_tool_deploy_uploads_the_original_package_layer() -> anyhow::R
             "{selected}: {{ package: package-deploy, tool: {selected} }}"
         ))?;
         configured["components"]["package-deploy:owner"]["tools"] =
-            serde_yaml::from_str(&format!("{selected}: {{}}"))?;
+            serde_yaml::to_value([selected])?;
         fs::write_str(&manifest_path, serde_yaml::to_string(&configured)?)?;
         assert!(ctx.cli([cmd::BUILD, flag::YES]).await.success_or_dump());
         assert!(ctx.cli([cmd::DEPLOY, flag::YES]).await.success_or_dump());
@@ -891,8 +959,6 @@ async fn installed_tool_deploy_uploads_the_original_package_layer() -> anyhow::R
                     "json",
                     cmd::TOOL,
                     cmd::INVOKE,
-                    "--component",
-                    "package-deploy:owner",
                     selected,
                     "--",
                     "echo",
@@ -922,8 +988,6 @@ async fn installed_tool_deploy_uploads_the_original_package_layer() -> anyhow::R
                     "json",
                     cmd::TOOL,
                     cmd::INVOKE,
-                    "--component",
-                    "package-deploy:owner",
                     excluded,
                     "--",
                     "echo",
@@ -944,7 +1008,7 @@ async fn installed_tool_deploy_uploads_the_original_package_layer() -> anyhow::R
         "local-echo: { package: package-deploy, tool: alternate-tool }\nplain-echo: { package: package-deploy, tool: echo-tool }",
     )?;
     configured["components"]["package-deploy:owner"]["tools"] =
-        serde_yaml::from_str("local-echo: {}\nplain-echo: {}")?;
+        serde_yaml::to_value(["local-echo", "plain-echo"])?;
     fs::write_str(&manifest_path, serde_yaml::to_string(&configured)?)?;
     assert!(ctx.cli([cmd::BUILD, flag::YES]).await.success_or_dump());
     assert!(ctx.cli([cmd::DEPLOY, flag::YES]).await.success_or_dump());
@@ -965,8 +1029,6 @@ async fn installed_tool_deploy_uploads_the_original_package_layer() -> anyhow::R
                 "json",
                 cmd::TOOL,
                 cmd::INVOKE,
-                "--component",
-                "package-deploy:owner",
                 tool,
                 "--",
                 "echo",
@@ -1035,8 +1097,6 @@ async fn installed_tool_deploy_uploads_the_original_package_layer() -> anyhow::R
                 "json",
                 cmd::TOOL,
                 cmd::INVOKE,
-                "--component",
-                "package-deploy:owner",
                 "echo-tool",
                 "--",
                 "echo",
@@ -1113,6 +1173,10 @@ fn write_manifest(
             components:
               staging-probe:main:
                 templates: ts
+            tools:
+              bash:
+                release: {{ account: builtin-tool-owner@golem.cloud, name: bash, version: "{BASH_VERSION}" }}
+                filesystemAccess: allowed
             {api_deployments}
         "#, manifest_version = versions::sdk::MANIFEST},
     )

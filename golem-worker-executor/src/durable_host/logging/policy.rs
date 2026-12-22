@@ -45,15 +45,18 @@ pub async fn emit_log_event_with_state<Ctx: WorkerCtx>(
     oplog: &Arc<dyn Oplog>,
     is_live: bool,
     parent_start_index: Option<OplogIndex>,
+    invocation: Option<OplogIndex>,
     trace_context: Option<LogTraceContext>,
 ) {
     if let Some(mut entry) = event.as_oplog_entry() {
         if let OplogEntry::Log {
             parent_start_index: recorded_parent,
+            invocation: recorded_invocation,
             ..
         } = &mut entry
         {
             *recorded_parent = parent_start_index;
+            *recorded_invocation = invocation;
         }
         if let OplogEntry::Log {
             trace_context: recorded_context,
@@ -75,7 +78,7 @@ pub async fn emit_log_event_with_state<Ctx: WorkerCtx>(
                 // Under `target::PLUGIN_LOG` rather than this module: the plugin
                 // decides how much of this there is, so an operator needs to be
                 // able to name it on its own.
-                use golem_common::tracing::target::PLUGIN_LOG;
+                use golem_service_support::tracing::target::PLUGIN_LOG;
                 match level {
                     LogLevel::Stdout | LogLevel::Debug | LogLevel::Trace => {
                         tracing::debug!(

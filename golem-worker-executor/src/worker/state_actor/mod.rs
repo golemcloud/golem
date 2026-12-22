@@ -49,6 +49,7 @@
 //! (`last_known_status`, an `ArcSwap`) and its `detached` flag; every other component reads them
 //! lock-free.
 
+use super::lifecycle::UpdateRefusal;
 use super::owner_wallet::{CardEventBoundary, OwnerWallet, WalletCommit, WalletPublicationFailure};
 use super::snapshot_selection::{kept_rejections, persisted_rejections};
 use super::status::{
@@ -64,6 +65,7 @@ use crate::services::linear_memory::LinearMemoryTracker;
 use crate::services::oplog::{
     CommitLevel, Oplog, OplogError, OplogFence, OplogRefusal, UnreadableOplog,
 };
+use crate::services::worker::DefaultWorkerService;
 use crate::services::{
     All, HasActiveAgents, HasConfig, HasSchedulerService, HasShardService, HasWorkerService,
 };
@@ -75,7 +77,7 @@ use futures::future::{BoxFuture, Shared};
 use golem_common::model::InterruptKind;
 use golem_common::model::InvocationId;
 use golem_common::model::account::AccountId;
-use golem_common::model::agent::AgentMode;
+use golem_common::model::agent::{AgentMode, FinishedTarget, WebhookState};
 use golem_common::model::oplog::{
     DurableStreamEventSummary, FilesystemSnapshotName, OplogEntry, OplogIndex,
 };
@@ -245,6 +247,148 @@ pub(super) enum InvocationAppendOutcome {
     Appended(StoredAppend),
 }
 
+pub(super) enum DeliveryAppendOutcome {
+    /// The invocation results changed, or another send stored the delivery, after the caller
+    /// looked it up; the caller looks it up again.
+    Retry,
+    Decided(SendOutcome),
+}
+
+/// A send job that failed.
+#[derive(Debug)]
+pub(super) enum SendAppendError {
+    /// The job failed before the append, so no entry holds the send and its upload can go.
+    NotStored(WorkerExecutorError),
+    /// The append or its commit failed. The commit can still have stored the send, so its
+    /// upload stays.
+    MaybeStored(WorkerExecutorError),
+}
+
+/// The invocation result generations of the status in which a caller looked up a delivery.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ResultGenerations {
+    pub change: u64,
+    pub revert: u64,
+}
+
+impl ResultGenerations {
+    pub(super) fn of(status: &AgentStatusRecord) -> Self {
+        Self {
+            change: status.invocation_results.change_generation(),
+            revert: status.invocation_results.revert_generation(),
+        }
+    }
+}
+
+/// The webhook or the promise of the owner that a send goes to.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum SendTarget {
+    /// A delivery to the webhook `number`, as the pending invocation `invocation_id`.
+    Webhook {
+        number: u64,
+        invocation_id: InvocationId,
+    },
+    Promise {
+        number: u64,
+    },
+}
+
+/// Why the owner did not accept a send.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SendRefusal {
+    UnknownWebhook,
+    /// The webhook is closed, or it is a one-shot webhook that accepted its request.
+    WebhookNotOpen(WebhookState),
+    UnknownPromise,
+    /// The promise holds the value of an earlier send.
+    PromiseAlreadySent,
+    /// The value does not match the schema of the promise.
+    ValueDoesNotMatchSchema(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SendOutcome {
+    /// A commit stored the send in the owner's oplog.
+    Accepted,
+    /// The owner already holds this webhook delivery; nothing was appended.
+    AlreadyAccepted,
+    Refused(SendRefusal),
+}
+
+/// The outcome of a send to `target` that the owner's `status` decides without an append, or
+/// `None` when the send is appended. A webhook delivery is checked for its invocation first, so
+/// the repeated delivery of a one-shot webhook's request is not refused as a second request.
+pub(super) fn send_decision(
+    status: &AgentStatusRecord,
+    target: &SendTarget,
+) -> Option<SendOutcome> {
+    match target {
+        SendTarget::Webhook {
+            number,
+            invocation_id,
+        } => {
+            if status.invocation_results.contains_key(invocation_id)
+                || status.is_executing(invocation_id)
+                || status
+                    .pending_invocations
+                    .iter()
+                    .any(|invocation| invocation.has_idempotency_key(invocation_id))
+            {
+                return Some(SendOutcome::AlreadyAccepted);
+            }
+            let state = match status.webhooks.get(number) {
+                Some(webhook) => webhook.state,
+                None => match status
+                    .finished_targets
+                    .get(*number)
+                    .map(|record| &record.target)
+                {
+                    Some(FinishedTarget::Webhook(webhook)) => webhook.state,
+                    _ => return Some(SendOutcome::Refused(SendRefusal::UnknownWebhook)),
+                },
+            };
+            (state != WebhookState::Open)
+                .then_some(SendOutcome::Refused(SendRefusal::WebhookNotOpen(state)))
+        }
+        SendTarget::Promise { number } => {
+            if status.promises.contains_key(number) {
+                return None;
+            }
+            match status
+                .finished_targets
+                .get(*number)
+                .map(|record| &record.target)
+            {
+                Some(FinishedTarget::Promise(_)) => {
+                    Some(SendOutcome::Refused(SendRefusal::PromiseAlreadySent))
+                }
+                _ => Some(SendOutcome::Refused(SendRefusal::UnknownPromise)),
+            }
+        }
+    }
+}
+
+/// Whether a send to `target` that `send_decision` admits makes the recovery index track the
+/// owner, when its `status` does not. The send keeps the folded status of the owner. A delivery
+/// adds pending work that is due at once, and a promise value counts only after a `Suspend`
+/// entry. A failed or exited owner is not started for either, and a never-live owner is started
+/// only for a pending update.
+pub(super) fn send_starts_tracking(status: &AgentStatusRecord, target: &SendTarget) -> bool {
+    if status.never_live
+        || matches!(
+            status.status,
+            golem_common::model::AgentStatus::Failed | golem_common::model::AgentStatus::Exited
+        )
+        || DefaultWorkerService::should_track_for_assignment_recovery(status)
+    {
+        return false;
+    }
+    match target {
+        SendTarget::Webhook { .. } => true,
+        SendTarget::Promise { .. } => status.suspend_index.is_some(),
+    }
+}
+
 /// A request processed by the status task, which exclusively owns the commit + status-fold
 /// transaction. Jobs are processed strictly in enqueue order, giving the same serialization the
 /// former `update_state_lock` mutex provided — without lock-ownership handoff to potentially
@@ -280,8 +424,30 @@ enum StatusJob {
         idempotency_key: InvocationId,
         expected_result_generation: u64,
         expected_revert_generation: u64,
+        admission: Option<Box<AppendAdmission>>,
         instance_guard: OwnedMutexGuard<WorkerLifecycle>,
         done: oneshot::Sender<Result<InvocationAppendOutcome, WorkerExecutorError>>,
+    },
+    /// Appends a send to a webhook or a promise and commits it, after `send_decision` admits it.
+    /// The check and the append run in this one job, so of two sends to one promise only the
+    /// first is appended. A failed owner keeps the send; it is not started for it. With
+    /// `expected_results`, the job appends nothing and asks for a retry when the invocation
+    /// results changed, or another send stored the delivery, after the caller looked it up.
+    AppendSend {
+        entry: Box<OplogEntry>,
+        target: SendTarget,
+        expected_results: Option<ResultGenerations>,
+        instance_guard: OwnedMutexGuard<WorkerLifecycle>,
+        done: oneshot::Sender<Result<DeliveryAppendOutcome, SendAppendError>>,
+    },
+    AppendManualUpdate {
+        entry: Box<OplogEntry>,
+        instance_guard: OwnedMutexGuard<WorkerLifecycle>,
+        done: oneshot::Sender<Result<StoredAppend, WorkerExecutorError>>,
+    },
+    AppendFailure {
+        entry: Box<OplogEntry>,
+        done: oneshot::Sender<Result<OplogIndex, OplogError>>,
     },
     /// Folds the entries that the oplog committed by itself, on its commit threshold, into the
     /// published status. Commits nothing. The oplog queues it through its auto-commit listener.
@@ -485,6 +651,8 @@ impl<Ctx: WorkerCtx> WorkerStateActor<Ctx> {
         let status_lifecycle_jobs = lifecycle_jobs.clone();
         let status_notification_queued = notification_queued.clone();
         let status_task = tokio::spawn(async move {
+            let notify_status =
+                || queue_status_notification(&status_lifecycle_jobs, &status_notification_queued);
             while let Some(job) = status_rx.recv().await {
                 match job {
                     StatusJob::Stop => break,
@@ -495,29 +663,10 @@ impl<Ctx: WorkerCtx> WorkerStateActor<Ctx> {
                     } => {
                         complete_status_job(
                             async {
-                                let changed = state
-                                    .commit_and_update_state(level, committed)
-                                    .await
-                                    .inspect_err(|refusal| {
-                                        // The entries are stored, but the status was not rebuilt.
-                                        // A caller that took the receipt may no longer wait for
-                                        // this reply, so the owner is woken to repair the detached
-                                        // status itself before it chooses more work.
-                                        if matches!(refusal, OplogRefusal::Unreadable(_)) {
-                                            queue_status_notification(
-                                                &status_lifecycle_jobs,
-                                                &status_notification_queued,
-                                            );
-                                        }
-                                    })?;
-                                let index = state.oplog.current_oplog_index().await;
-                                if changed {
-                                    queue_status_notification(
-                                        &status_lifecycle_jobs,
-                                        &status_notification_queued,
-                                    );
-                                }
-                                Ok(index)
+                                state
+                                    .commit_and_notify(level, committed, notify_status)
+                                    .await?;
+                                Ok(state.oplog.current_oplog_index().await)
                             },
                             done,
                         )
@@ -577,18 +726,14 @@ impl<Ctx: WorkerCtx> WorkerStateActor<Ctx> {
                         idempotency_key,
                         expected_result_generation,
                         expected_revert_generation,
+                        admission,
                         instance_guard,
                         done,
                     } => {
                         complete_status_job(
                             async {
-                                // A detached status is not a fold of the oplog, so the key is
-                                // checked only against a repaired one.
-                                if state.detached.load(Ordering::Acquire) {
-                                    state
-                                        .commit_and_update_state(CommitLevel::Always, None)
-                                        .await?;
-                                }
+                                // The key is checked only against a repaired status.
+                                state.repair_detached_status().await?;
                                 let status = state.last_known_status.load();
                                 if !can_append_invocation(
                                     &status,
@@ -608,6 +753,15 @@ impl<Ctx: WorkerCtx> WorkerStateActor<Ctx> {
                                     &status,
                                 )
                                 .await?;
+                                if let Some(admission) = admission {
+                                    // The policy belongs to the revision it was resolved for.
+                                    if admission.policy.as_ref().is_some_and(|(_, revision)| {
+                                        *revision != status.component_revision
+                                    }) {
+                                        return Ok(InvocationAppendOutcome::Retry);
+                                    }
+                                    admission.check(&status, &state.owned_agent_id.agent_id)?;
+                                }
                                 drop(status);
                                 let appended = if let Some(mut attachment) = attachment {
                                     state.oplog.add_pair(*entry, Box::new(move |index| {
@@ -619,11 +773,8 @@ impl<Ctx: WorkerCtx> WorkerStateActor<Ctx> {
                                 } else {
                                     state.oplog.add(*entry).await
                                 };
-                                let index = appended.inspect_err(|error| {
-                                    if let OplogError::Fenced(fence) = error {
-                                        state.retire_fenced_agent(fence.clone());
-                                    }
-                                })?;
+                                let index =
+                                    appended.inspect_err(|error| state.retire_if_fenced(error))?;
                                 // This commit establishes storage even if its report or fold fails.
                                 let stored = StoredAppend::of_commit(
                                     index,
@@ -635,6 +786,135 @@ impl<Ctx: WorkerCtx> WorkerStateActor<Ctx> {
                                     running.sender.send(WorkerCommand::WorkAvailable).unwrap();
                                 }
                                 Ok(InvocationAppendOutcome::Appended(stored))
+                            },
+                            done,
+                        )
+                        .await;
+                    }
+                    StatusJob::AppendSend {
+                        entry,
+                        target,
+                        expected_results,
+                        instance_guard,
+                        done,
+                    } => {
+                        complete_status_job(
+                            async {
+                                // Nothing before the append can store the send.
+                                let decided = async {
+                                    state.repair_detached_status().await?;
+                                    let status = state.last_known_status.load();
+                                    if let Some(expected) = expected_results {
+                                        let current = ResultGenerations::of(&status);
+                                        if current.change != expected.change
+                                            || current.revert != expected.revert
+                                        {
+                                            return Ok(Some(DeliveryAppendOutcome::Retry));
+                                        }
+                                    }
+                                    if let Some(outcome) = send_decision(&status, &target) {
+                                        // Another send stored this delivery after the caller's
+                                        // lookup. The caller looks it up again, so that it
+                                        // compares its request with the stored one.
+                                        if expected_results.is_some()
+                                            && outcome == SendOutcome::AlreadyAccepted
+                                        {
+                                            return Ok(Some(DeliveryAppendOutcome::Retry));
+                                        }
+                                        return Ok(Some(DeliveryAppendOutcome::Decided(outcome)));
+                                    }
+                                    // The index takes the owner before the send is stored, so a
+                                    // crash before the commit publishes its status does not hide
+                                    // the send from recovery. A failed write stores nothing.
+                                    let track = send_starts_tracking(&status, &target);
+                                    drop(status);
+                                    if track {
+                                        state
+                                            .status_flusher
+                                            .track_before_send()
+                                            .await
+                                            .map_err(WorkerExecutorError::runtime)?;
+                                    }
+                                    Ok::<_, WorkerExecutorError>(None)
+                                }
+                                .await
+                                .map_err(SendAppendError::NotStored)?;
+                                if let Some(outcome) = decided {
+                                    return Ok(outcome);
+                                }
+                                async {
+                                    let index = state
+                                        .oplog
+                                        .add(*entry)
+                                        .await
+                                        .inspect_err(|error| state.retire_if_fenced(error))?;
+                                    // An unreported commit stored the send, so it is accepted.
+                                    StoredAppend::of_commit(
+                                        index,
+                                        state
+                                            .commit_and_update_state(CommitLevel::Always, None)
+                                            .await,
+                                    )?;
+                                    if let WorkerInstance::Running(running) = instance_guard.state()
+                                    {
+                                        running.sender.send(WorkerCommand::WorkAvailable).unwrap();
+                                    }
+                                    Ok(DeliveryAppendOutcome::Decided(SendOutcome::Accepted))
+                                }
+                                .await
+                                .map_err(SendAppendError::MaybeStored)
+                            },
+                            done,
+                        )
+                        .await;
+                    }
+                    StatusJob::AppendManualUpdate {
+                        entry,
+                        instance_guard,
+                        done,
+                    } => {
+                        complete_status_job(
+                            async {
+                                // A failure stored before this job refuses the update, also
+                                // when the request decided on the status before the failure.
+                                state.repair_detached_status().await?;
+                                if let Some(refusal) = UpdateRefusal::of_manual_update(
+                                    state.last_known_status.load().status,
+                                ) {
+                                    return Err(refusal.error());
+                                }
+                                let index = state
+                                    .oplog
+                                    .add(*entry)
+                                    .await
+                                    .inspect_err(|error| state.retire_if_fenced(error))?;
+                                let stored = StoredAppend::of_commit(
+                                    index,
+                                    state
+                                        .commit_and_notify(CommitLevel::Always, None, notify_status)
+                                        .await,
+                                )?;
+                                if let WorkerInstance::Running(running) = instance_guard.state() {
+                                    running.sender.send(WorkerCommand::WorkAvailable).unwrap();
+                                }
+                                Ok(stored)
+                            },
+                            done,
+                        )
+                        .await;
+                    }
+                    StatusJob::AppendFailure { entry, done } => {
+                        complete_status_job(
+                            async {
+                                let index = state
+                                    .oplog
+                                    .add(*entry)
+                                    .await
+                                    .inspect_err(|error| state.retire_if_fenced(error))?;
+                                state
+                                    .commit_and_notify(CommitLevel::Always, None, notify_status)
+                                    .await?;
+                                Ok(index)
                             },
                             done,
                         )
@@ -657,10 +937,7 @@ impl<Ctx: WorkerCtx> WorkerStateActor<Ctx> {
                             Err(refusal) => matches!(refusal, OplogRefusal::Unreadable(_)),
                         };
                         if notify {
-                            queue_status_notification(
-                                &status_lifecycle_jobs,
-                                &status_notification_queued,
-                            );
+                            notify_status();
                         }
                     }
                     StatusJob::Status { done } => {
@@ -674,10 +951,7 @@ impl<Ctx: WorkerCtx> WorkerStateActor<Ctx> {
                                         .commit_and_update_state(CommitLevel::Always, None)
                                         .await?
                                 {
-                                    queue_status_notification(
-                                        &status_lifecycle_jobs,
-                                        &status_notification_queued,
-                                    );
+                                    notify_status();
                                 }
                                 Ok(state.last_known_status.load_full())
                             },
@@ -976,6 +1250,7 @@ impl<Ctx: WorkerCtx> WorkerStateActor<Ctx> {
         idempotency_key: InvocationId,
         expected_result_generation: u64,
         expected_revert_generation: u64,
+        admission: Option<AppendAdmission>,
         instance_guard: OwnedMutexGuard<WorkerLifecycle>,
     ) -> Result<InvocationAppendOutcome, WorkerExecutorError> {
         self.commit
@@ -985,7 +1260,81 @@ impl<Ctx: WorkerCtx> WorkerStateActor<Ctx> {
                 idempotency_key,
                 expected_result_generation,
                 expected_revert_generation,
+                admission: admission.map(Box::new),
                 instance_guard,
+                done,
+            })
+            .await
+    }
+
+    /// Appends and commits `entry`, a send to `target`, unless the owner's status decides it
+    /// first (`send_decision`).
+    pub(super) async fn append_send(
+        &self,
+        entry: OplogEntry,
+        target: SendTarget,
+        instance_guard: OwnedMutexGuard<WorkerLifecycle>,
+    ) -> Result<SendOutcome, SendAppendError> {
+        match self
+            .run_append_send(entry, target, None, instance_guard)
+            .await?
+        {
+            DeliveryAppendOutcome::Decided(outcome) => Ok(outcome),
+            DeliveryAppendOutcome::Retry => {
+                unreachable!("a send without expected result generations is never retried")
+            }
+        }
+    }
+
+    /// [`Self::append_send`] for the webhook delivery that the caller looked up, in a status with
+    /// the `expected` result generations, and found new.
+    pub(super) async fn append_delivery_if_version(
+        &self,
+        entry: OplogEntry,
+        target: SendTarget,
+        expected: ResultGenerations,
+        instance_guard: OwnedMutexGuard<WorkerLifecycle>,
+    ) -> Result<DeliveryAppendOutcome, SendAppendError> {
+        self.run_append_send(entry, target, Some(expected), instance_guard)
+            .await
+    }
+
+    async fn run_append_send(
+        &self,
+        entry: OplogEntry,
+        target: SendTarget,
+        expected_results: Option<ResultGenerations>,
+        instance_guard: OwnedMutexGuard<WorkerLifecycle>,
+    ) -> Result<DeliveryAppendOutcome, SendAppendError> {
+        self.commit
+            .run_status_job(|done| StatusJob::AppendSend {
+                entry: Box::new(entry),
+                target,
+                expected_results,
+                instance_guard,
+                done,
+            })
+            .await
+    }
+
+    pub(super) async fn append_manual_update(
+        &self,
+        entry: OplogEntry,
+        instance_guard: OwnedMutexGuard<WorkerLifecycle>,
+    ) -> Result<StoredAppend, WorkerExecutorError> {
+        self.commit
+            .run_status_job(|done| StatusJob::AppendManualUpdate {
+                entry: Box::new(entry),
+                instance_guard,
+                done,
+            })
+            .await
+    }
+
+    pub(super) async fn append_failure(&self, entry: OplogEntry) -> Result<OplogIndex, OplogError> {
+        self.commit
+            .run_status_job(|done| StatusJob::AppendFailure {
+                entry: Box::new(entry),
                 done,
             })
             .await
@@ -1478,6 +1827,47 @@ impl<Ctx: WorkerCtx> StatusState<Ctx> {
         }
     }
 
+    /// Rebuilds a detached status before a job decides on it: a detached status is not a fold of
+    /// the oplog.
+    async fn repair_detached_status(&self) -> Result<(), OplogRefusal> {
+        if self.detached.load(Ordering::Acquire) {
+            self.commit_and_update_state(CommitLevel::Always, None)
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Commits and folds, and calls `notify` when the status changed or was not rebuilt. When
+    /// the entries are stored but the status was not rebuilt, a caller that took the receipt may
+    /// no longer wait for the reply, so the owner is woken to repair the detached status itself
+    /// before it chooses more work.
+    async fn commit_and_notify(
+        &self,
+        commit_level: CommitLevel,
+        committed: Option<CommitReceipt>,
+        notify: impl Fn(),
+    ) -> Result<(), OplogRefusal> {
+        let changed = self
+            .commit_and_update_state(commit_level, committed)
+            .await
+            .inspect_err(|refusal| {
+                if matches!(refusal, OplogRefusal::Unreadable(_)) {
+                    notify();
+                }
+            })?;
+        if changed {
+            notify();
+        }
+        Ok(())
+    }
+
+    /// Retires the agent when an append was refused because its shard moved.
+    fn retire_if_fenced(&self, error: &OplogError) {
+        if let OplogError::Fenced(fence) = error {
+            self.retire_fenced_agent(fence.clone());
+        }
+    }
+
     /// Acts on a refusal of a commit and returns it. A fence retires the agent. A failed archive
     /// write is left to the next write of the agent, which the oplog refuses with the same error:
     /// that write fails the invocation, the start or the periodic work, and the agent stops with
@@ -1773,6 +2163,66 @@ fn is_authority_state_entry(entry: &OplogEntry) -> bool {
     )
 }
 
+/// The admission checks of a new invocation request, which the append job runs against the
+/// status it appends to: the reentrant call and the pending bound.
+pub(in crate::worker) struct AppendAdmission {
+    /// The admission policy of the agent at the component revision it was resolved for. Only a
+    /// request whose call tree lists the agent needs it; the pending bound alone does not.
+    pub policy: Option<(
+        crate::worker::invocation_loop::AdmissionPolicy,
+        golem_common::model::component::ComponentRevision,
+    )>,
+    /// The invocations of this agent that the request's call tree lists.
+    pub ancestors_here: std::collections::BTreeSet<golem_common::base_model::AncestorInvocation>,
+    pub operation: golem_common::model::InvocationOperation,
+    /// Whether the caller waits for the result: false for a call that returns an invocation
+    /// handle, such as a trigger.
+    pub caller_waits: bool,
+    /// Whether a snapshot load or save of the agent runs, read when the job runs.
+    pub agent_work_runs: Arc<std::sync::atomic::AtomicBool>,
+    /// The invocations of the agent that wait in an import, read when the job runs.
+    pub held: Arc<crate::worker::invocation_loop::HeldInvocations>,
+    pub pending_bound: std::num::NonZeroUsize,
+    pub pending_bound_retry_after: std::time::Duration,
+}
+
+impl AppendAdmission {
+    fn check(
+        &self,
+        status: &AgentStatusRecord,
+        agent_id: &golem_common::model::AgentId,
+    ) -> Result<(), WorkerExecutorError> {
+        use crate::worker::invocation_loop::{AppendCheck, AppendRequest, pending_bound_full};
+        let now = golem_common::model::Timestamp::now_utc();
+        let check = match &self.policy {
+            Some((policy, _)) => policy.check_append(
+                status,
+                AppendRequest {
+                    ancestors_here: &self.ancestors_here,
+                    operation: &self.operation,
+                    caller_waits: self.caller_waits,
+                },
+                self.agent_work_runs.load(Ordering::Acquire),
+                &self.held,
+                self.pending_bound,
+                now,
+            ),
+            None if pending_bound_full(status, self.pending_bound, now) => {
+                AppendCheck::PendingBoundFull
+            }
+            None => AppendCheck::Append,
+        };
+        match check {
+            AppendCheck::Append => Ok(()),
+            AppendCheck::ReentrantCall => Err(WorkerExecutorError::reentrant_call(agent_id)),
+            AppendCheck::PendingBoundFull => Err(WorkerExecutorError::PendingBoundFull {
+                agent_id: *agent_id,
+                retry_after_seconds: self.pending_bound_retry_after.as_secs(),
+            }),
+        }
+    }
+}
+
 fn can_append_invocation(
     status: &AgentStatusRecord,
     idempotency_key: &InvocationId,
@@ -2041,12 +2491,14 @@ mod tests {
 
     fn pending_invocation(key: InvocationId) -> PendingInvocationRef {
         PendingInvocationRef {
+            ancestors_here: Default::default(),
             timestamp: Timestamp::now_utc(),
             not_before: None,
             oplog_index: OplogIndex::INITIAL,
             idempotency_key: Some(key),
             manual_update_target_revision: None,
             operation: None,
+            caller_waits: true,
         }
     }
 

@@ -34,6 +34,7 @@ use crate::model::InvocationContext;
 use crate::services::card_interest::CardInterestContribution;
 use crate::worker::owner_lane::OwnerInvocationId;
 use golem_common::model::OwnedInvocationId;
+use golem_common::model::agent::TypedAgentConfigEntry;
 use golem_common::model::caller::Caller;
 use golem_common::model::card::{CardId, EffectiveSurface, ScopeCard, StoredCard};
 use golem_common::model::invocation_context::SpanId;
@@ -53,6 +54,10 @@ pub struct InvocationAuthority {
     /// The wallet handles the guest holds for cards of the scope, with the root cards each
     /// handle's card depends on. A handle whose roots stay live outlives a removed scope card.
     handles: HashMap<u32, Vec<CardId>>,
+    /// The scope-card handles that `derive-scope` calls of the invocation reserved when the
+    /// import was called, by reservation number, with the root cards each new card depends on.
+    reservations: HashMap<u64, ReservedScopeHandle>,
+    next_reservation: u64,
     /// The Store's interest in card events for the scope's roots.
     interest: Option<Arc<CardInterestContribution>>,
     /// The surface that authorizes the invocation's host calls.
@@ -64,6 +69,27 @@ pub struct InvocationAuthority {
     synchronization: Synchronization,
     /// The earliest expiry among the cards `surface` was derived from.
     next_expiration: Option<jiff::Timestamp>,
+}
+
+/// A scope-card handle that a `derive-scope` call reserved in its invocation's authority. The
+/// reservation stays while the call runs, so that the handle is held at delivery only if no root
+/// of the new card was revoked and the scope was not cleared or replaced in between. Dropping it
+/// drops the reservation, as when the guest discards the call's result.
+pub struct ScopeHandleReservation {
+    number: u64,
+    _alive: Arc<()>,
+}
+
+#[derive(Clone)]
+struct ReservedScopeHandle {
+    root_card_ids: Vec<CardId>,
+    alive: std::sync::Weak<()>,
+}
+
+impl ReservedScopeHandle {
+    fn stands(&self) -> bool {
+        self.alive.strong_count() > 0
+    }
 }
 
 /// Whether the scope card the invocation was admitted with bounds its calls.
@@ -338,6 +364,7 @@ impl InvocationAuthority {
             self.admitted_surface = None;
         }
         self.interest = None;
+        self.reservations.clear();
         ScopeRemoval {
             card_removed,
             handles: std::mem::take(&mut self.handles).into_keys().collect(),
@@ -368,6 +395,13 @@ impl InvocationAuthority {
             .map(|(rep, _)| *rep)
             .collect::<HashSet<_>>();
         self.handles.retain(|rep, _| !handles.contains(rep));
+        self.reservations.retain(|_, reserved| {
+            reserved.stands()
+                && !reserved
+                    .root_card_ids
+                    .iter()
+                    .any(|root_id| revoked_card_ids.contains(root_id))
+        });
         ScopeRemoval {
             card_removed,
             handles,
@@ -387,6 +421,41 @@ impl InvocationAuthority {
     /// Records a wallet handle the guest holds for a card that depends on `root_card_ids`.
     pub fn hold_scope_handle(&mut self, rep: u32, root_card_ids: Vec<CardId>) {
         self.handles.insert(rep, root_card_ids);
+    }
+
+    /// Reserves the handle of a scope card that a `derive-scope` call derives from parents that
+    /// depend on `root_card_ids`. A revocation of one of the roots, and a cleared or replaced
+    /// scope, withdraw the reservation.
+    pub fn reserve_scope_handle(&mut self, root_card_ids: Vec<CardId>) -> ScopeHandleReservation {
+        self.reservations.retain(|_, reserved| reserved.stands());
+        let number = self.next_reservation;
+        self.next_reservation += 1;
+        let alive = Arc::new(());
+        self.reservations.insert(
+            number,
+            ReservedScopeHandle {
+                root_card_ids,
+                alive: Arc::downgrade(&alive),
+            },
+        );
+        ScopeHandleReservation {
+            number,
+            _alive: alive,
+        }
+    }
+
+    /// The root cards that the standing scope-handle reservations depend on.
+    pub fn reserved_root_card_ids(&self) -> impl Iterator<Item = CardId> + '_ {
+        self.reservations
+            .values()
+            .filter(|reserved| reserved.stands())
+            .flat_map(|reserved| reserved.root_card_ids.iter().copied())
+    }
+
+    /// Takes the reservation of a scope-card handle at its delivery. Returns whether it still
+    /// stands, so that the handle is held.
+    pub fn take_scope_handle_reservation(&mut self, reservation: ScopeHandleReservation) -> bool {
+        self.reservations.remove(&reservation.number).is_some()
     }
 
     /// Forgets a wallet handle the guest dropped or the host took back.
@@ -428,12 +497,15 @@ impl InvocationAuthority {
 pub struct InvocationExecutionState {
     /// The `AgentInvocationStarted` index of a primary-Store invocation, once it is recorded.
     pub start_index: Option<OplogIndex>,
-    /// The caller of the running export call. The executor reads it through
-    /// `invocation_caller`, which falls back to the agent itself in both roles.
+    /// The caller of the invocation's call, from the start of the call until the invocation
+    /// finishes. The executor reads it through `invocation_caller`, which keeps it for the
+    /// invocation's tasks that outlive the invocation.
     pub caller: Option<Caller>,
     /// The tool that the running middleware layer wraps: the last layer of its call's plan.
     /// The layer's own calls carry its identity. It goes with the caller.
     pub middleware_wrapped_tool: Option<Box<golem_common::model::tool::CompiledToolBinding>>,
+    /// The call-tree ancestry of the running export call. It goes with the caller.
+    pub ancestors: golem_common::base_model::InvocationAncestors,
     /// The ID of the running export call, when it is an invocation with an invocation ID.
     pub invocation_id: Option<OwnedInvocationId>,
     /// The spans of the invocation's invocation context.
@@ -451,6 +523,8 @@ pub struct InvocationExecutionState {
     /// so the batch's host calls skip the agent's permission checks. Set only while the
     /// executor-created `ProcessOplogEntries` call is dispatched.
     operator_authorized: bool,
+    /// Installation config captured in the durable input of an oplog processor batch.
+    processor_config: Vec<TypedAgentConfigEntry>,
     /// The fallback retry point: the index attached to an `Error` entry for a trap that happens
     /// outside any in-flight durable call. `begin_function`, transaction begin and the explicit
     /// HTTP and RPC retry-point writes maintain it, so it normally tracks the last persisted side
@@ -504,6 +578,18 @@ impl InvocationExecutionState {
     /// of an oplog-processor batch.
     pub fn authorize_by_operator(&mut self, authorized: bool) {
         self.operator_authorized = authorized;
+        if !authorized {
+            self.processor_config.clear();
+        }
+    }
+
+    pub(crate) fn set_processor_config(&mut self, config: Vec<TypedAgentConfigEntry>) {
+        self.processor_config = config;
+    }
+
+    pub(crate) fn processor_config(&self) -> Option<&[TypedAgentConfigEntry]> {
+        self.operator_authorized
+            .then_some(self.processor_config.as_slice())
     }
 
     pub fn streams(&self) -> &InvocationStreams {
@@ -515,6 +601,35 @@ impl InvocationExecutionState {
     }
 }
 
+impl InvocationExecutionState {
+    /// Installs the caller of the export call. Removing it also removes the tool that a running
+    /// middleware layer wraps and the call-tree ancestry, so the agent-level entry that this
+    /// entry becomes at its close never lists the invocation's ancestors.
+    pub fn set_caller(&mut self, caller: Option<Caller>) {
+        if caller.is_none() {
+            self.middleware_wrapped_tool = None;
+            self.ancestors = golem_common::base_model::InvocationAncestors::default();
+        }
+        self.caller = caller;
+    }
+
+    /// The ancestry that a call made by the running export call carries to its target: the
+    /// export call's own ancestry, with `agent` and the export call's invocation added. Work
+    /// without an invocation ID, a snapshot save or load, adds the agent's own work.
+    pub fn outgoing_ancestors(
+        &self,
+        agent: golem_common::model::AgentId,
+    ) -> golem_common::base_model::InvocationAncestors {
+        let own = match &self.invocation_id {
+            Some(invocation_id) => {
+                golem_common::base_model::AncestorInvocation::Invocation(invocation_id.id())
+            }
+            None => golem_common::base_model::AncestorInvocation::AgentWork,
+        };
+        self.ancestors.extended_with(agent, own)
+    }
+}
+
 impl Default for InvocationExecutionState {
     fn default() -> Self {
         let invocation_context = InvocationContext::new(None);
@@ -523,12 +638,14 @@ impl Default for InvocationExecutionState {
             start_index: None,
             caller: None,
             middleware_wrapped_tool: None,
+            ancestors: golem_common::base_model::InvocationAncestors::default(),
             invocation_id: None,
             invocation_context,
             current_span_id,
             strictness: InvocationStrictness::Normal,
             read_only_method_name: None,
             operator_authorized: false,
+            processor_config: Vec::new(),
             retry_point: OplogIndex::INITIAL,
             http_call_count: 0,
             rpc_call_count: 0,
@@ -575,8 +692,10 @@ impl Invocations {
     /// invocation is not in flight is closed first: such an invocation ended without a
     /// settlement that closed it, for example by a failure. The new entry starts from the
     /// agent-level entry, which holds the state of the invocation that closed last, until the
-    /// loop sets the new invocation's own start index, context and caller. Beginning the loop's
-    /// invocation again after it closed reopens its entry unchanged.
+    /// loop sets the new invocation's own start index, context and caller. A new invocation
+    /// starts with the normal strictness: the invocation that closed last can be read-only, and
+    /// the end of its call does not reach the new entry. Beginning the loop's invocation again
+    /// after it closed reopens its entry unchanged.
     pub fn begin(&mut self, key: InvocationKey) {
         if key == self.loop_key && self.entries.contains_key(&key) {
             return;
@@ -618,7 +737,9 @@ impl Invocations {
             entry.tail_work.reopen();
         } else {
             entry.tail_work = TailWorkTracker::default();
-            entry.operator_authorized = false;
+            entry.authorize_by_operator(false);
+            entry.strictness = InvocationStrictness::Normal;
+            entry.read_only_method_name = None;
             entry.trap_retry_scopes.clear();
             entry.authority.rebind_scope();
             entry.replayed_terminal = None;
@@ -659,10 +780,15 @@ impl Invocations {
     /// of the loop's entry, and unattributed work, use its entry from now on. The loop focuses an
     /// invocation in flight before it records its result, drains its background work or ends its
     /// call.
-    pub fn focus(&mut self, key: InvocationKey) {
+    ///
+    /// Returns whether the loop's entry now holds the state of `key`: its open entry, or the
+    /// agent-level entry while `key` is the loop's invocation that closed. It is false when `key`
+    /// closed and a newer invocation began, so the loop's entry is the newer invocation's.
+    pub fn focus(&mut self, key: InvocationKey) -> bool {
         if self.is_open(key) {
             self.loop_key = key;
         }
+        self.loop_key == key
     }
 
     /// Makes the agent-level entry the one the loop acts on. Replay focuses it before it
@@ -895,6 +1021,91 @@ mod tests {
     }
 
     #[test]
+    fn a_call_carries_the_callers_ancestry_with_the_running_work_added() {
+        use golem_common::base_model::{AncestorInvocation, InvocationAncestors};
+        use golem_common::model::{AgentFingerprint, IdempotencyKey, OwnedInvocationId};
+
+        let agent = golem_common::model::AgentId::from_parts(1, 1);
+        let upstream = golem_common::model::AgentId::from_parts(1, 2);
+        let upstream_call = AncestorInvocation::Invocation(InvocationId(uuid::Uuid::from_u128(7)));
+        // The agent is already listed once: an earlier invocation of it is up the tree.
+        let earlier = AncestorInvocation::Invocation(InvocationId(uuid::Uuid::from_u128(8)));
+        let running = OwnedInvocationId::internal(
+            agent,
+            AgentFingerprint(uuid::Uuid::from_u128(9)),
+            "run",
+            &IdempotencyKey::from("running"),
+        );
+        let mut state = InvocationExecutionState {
+            ancestors: [(upstream, upstream_call), (agent, earlier)]
+                .into_iter()
+                .collect(),
+            invocation_id: Some(running.clone()),
+            ..Default::default()
+        };
+
+        let expected: InvocationAncestors = [
+            (upstream, upstream_call),
+            (agent, earlier),
+            (agent, AncestorInvocation::Invocation(running.id())),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(state.outgoing_ancestors(agent), expected);
+
+        // Work without an invocation ID, a snapshot save or load, adds the agent's own work.
+        state.invocation_id = None;
+        let expected: InvocationAncestors = [
+            (upstream, upstream_call),
+            (agent, earlier),
+            (agent, AncestorInvocation::AgentWork),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(state.outgoing_ancestors(agent), expected);
+    }
+
+    #[test]
+    fn the_ancestry_stays_until_the_caller_is_removed_and_later_work_never_inherits_it() {
+        use golem_common::base_model::{AncestorInvocation, InvocationAncestors};
+
+        let mut invocations = Invocations::default();
+        let first = invocation();
+        let second = invocation();
+        let ancestors: InvocationAncestors = [(
+            golem_common::model::AgentId::from_parts(1, 2),
+            AncestorInvocation::Invocation(InvocationId(uuid::Uuid::from_u128(3))),
+        )]
+        .into_iter()
+        .collect();
+
+        invocations.begin(first);
+        let entry = invocations.loop_entry_mut();
+        entry.set_caller(Some(Caller::anonymous()));
+        entry.ancestors = ancestors.clone();
+
+        // Background work of the invocation, attributed to it while it drains, reads the map.
+        assert_eq!(invocations.get(Some(first)).ancestors, ancestors);
+
+        invocations.loop_entry_mut().set_caller(None);
+        assert!(invocations.get(Some(first)).ancestors.is_empty());
+        invocations.close(first);
+
+        assert!(
+            invocations
+                .get(Some(InvocationKey::AgentLevel))
+                .ancestors
+                .is_empty(),
+            "agent-level work must not list the closed invocation's ancestors"
+        );
+        invocations.begin(second);
+        assert!(
+            invocations.get(Some(second)).ancestors.is_empty(),
+            "a new invocation starts without the previous invocation's ancestors"
+        );
+    }
+
+    #[test]
     fn work_of_the_closed_loop_invocation_reads_its_folded_state_until_the_next_begins() {
         let mut invocations = Invocations::default();
         let first = invocation();
@@ -968,6 +1179,53 @@ mod tests {
         invocations.begin(third);
         assert!(!invocations.is_open(second));
         assert_eq!(invocations.get(None).retry_point, OplogIndex::from_u64(7));
+    }
+
+    #[test]
+    fn the_late_end_of_a_replaced_invocation_cannot_focus_it() {
+        let mut invocations = Invocations::default();
+        let settled = invocation();
+        let newer = invocation();
+
+        invocations.begin(settled);
+        assert!(invocations.focus(settled));
+        invocations.close(settled);
+        // Until a newer invocation begins, the loop's entry holds the closed invocation's state.
+        assert!(invocations.focus(settled));
+
+        invocations.begin(newer);
+        invocations.loop_entry_mut().retry_point = OplogIndex::from_u64(7);
+        // The end of the settled call comes late: its focus fails, and the loop's entry stays
+        // the newer invocation's.
+        assert!(!invocations.focus(settled));
+        assert_eq!(invocations.key(None), newer);
+        assert_eq!(invocations.get(None).retry_point, OplogIndex::from_u64(7));
+    }
+
+    #[test]
+    fn a_new_invocation_starts_with_the_normal_strictness_after_a_read_only_one_closed() {
+        let mut invocations = Invocations::default();
+        let read_only = invocation();
+        let writer = invocation();
+
+        invocations.begin(read_only);
+        let entry = invocations.loop_entry_mut();
+        entry.strictness = InvocationStrictness::ReadOnly;
+        entry.read_only_method_name = Some("total".to_string());
+        invocations.close(read_only);
+
+        // Reopening the closed invocation keeps its strictness.
+        invocations.begin(read_only);
+        assert_eq!(
+            invocations.get(None).strictness,
+            InvocationStrictness::ReadOnly
+        );
+        invocations.close(read_only);
+
+        invocations.begin(writer);
+        let entry = invocations.get(None);
+        assert_eq!(entry.strictness, InvocationStrictness::Normal);
+        assert_eq!(entry.read_only_method_name, None);
     }
 
     fn scope_card(root_card_ids: Vec<CardId>) -> ScopeCard {
@@ -1206,5 +1464,88 @@ mod tests {
         assert_eq!(removal.handles, HashSet::from([7, 11]));
         assert!(authority.admitted_scope_card().is_none());
         assert!(authority.handles.is_empty());
+    }
+
+    #[test]
+    fn a_scope_handle_reservation_stands_until_its_delivery_takes_it() {
+        let root = CardId(uuid::Uuid::from_u128(1));
+        let mut authority = InvocationAuthority::default();
+        let _ = authority.install_scope(Some(scope_card(vec![root])), Vec::new(), None);
+        let reservation = authority.reserve_scope_handle(vec![root]);
+        let number = reservation.number;
+        assert_eq!(
+            authority.reserved_root_card_ids().collect::<Vec<_>>(),
+            vec![root],
+            "a standing reservation's roots are matched against revocations"
+        );
+
+        let removal = authority.remove_scope_for_revoked_roots(&[CardId(uuid::Uuid::from_u128(2))]);
+        assert!(!removal.card_removed);
+        assert!(
+            authority.take_scope_handle_reservation(reservation),
+            "an unrelated revocation keeps the reservation"
+        );
+        assert!(
+            !authority.reservations.contains_key(&number),
+            "the delivery takes the reservation"
+        );
+    }
+
+    #[test]
+    fn a_revoked_root_withdraws_only_the_reservations_that_depend_on_it() {
+        let revoked_root = CardId(uuid::Uuid::from_u128(1));
+        let unrelated_root = CardId(uuid::Uuid::from_u128(2));
+        let mut authority = InvocationAuthority::default();
+        let _ = authority.install_scope(Some(scope_card(vec![revoked_root])), Vec::new(), None);
+        let dependent = authority.reserve_scope_handle(vec![revoked_root, unrelated_root]);
+        let independent = authority.reserve_scope_handle(vec![unrelated_root]);
+
+        let _ = authority.remove_scope_for_revoked_roots(&[revoked_root]);
+        assert!(
+            !authority.take_scope_handle_reservation(dependent),
+            "a reservation whose card depends on a revoked root is withdrawn"
+        );
+        assert!(
+            authority.take_scope_handle_reservation(independent),
+            "a reservation whose roots stay live stands"
+        );
+    }
+
+    #[test]
+    fn a_cleared_or_replaced_scope_withdraws_every_reservation() {
+        let root = CardId(uuid::Uuid::from_u128(1));
+        let mut authority = InvocationAuthority::default();
+        let _ = authority.install_scope(Some(scope_card(vec![root])), Vec::new(), None);
+        let cleared = authority.reserve_scope_handle(vec![root]);
+        let _ = authority.clear_scope();
+        assert!(!authority.take_scope_handle_reservation(cleared));
+
+        let _ = authority.install_scope(Some(scope_card(vec![root])), Vec::new(), None);
+        let replaced = authority.reserve_scope_handle(vec![root]);
+        let _ = authority.install_scope(Some(scope_card(vec![root])), Vec::new(), None);
+        assert!(!authority.take_scope_handle_reservation(replaced));
+    }
+
+    #[test]
+    fn a_dropped_reservation_is_removed_and_never_taken() {
+        let root = CardId(uuid::Uuid::from_u128(1));
+        let mut authority = InvocationAuthority::default();
+        let _ = authority.install_scope(Some(scope_card(vec![root])), Vec::new(), None);
+        let dropped = authority.reserve_scope_handle(vec![root]);
+        let number = dropped.number;
+        drop(dropped);
+        assert_eq!(
+            authority.reserved_root_card_ids().count(),
+            0,
+            "a dropped reservation's roots are not matched"
+        );
+
+        let kept = authority.reserve_scope_handle(vec![root]);
+        assert!(
+            !authority.reservations.contains_key(&number),
+            "the next reservation removes a dropped one"
+        );
+        assert_ne!(kept.number, number, "a reservation number is never reused");
+        assert!(authority.take_scope_handle_reservation(kept));
     }
 }

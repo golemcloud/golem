@@ -1,13 +1,13 @@
 ---
 name: golem-add-http-endpoint-rust
-description: "Exposing a Rust Golem agent over HTTP. Use when the user asks to add HTTP endpoints, mount an agent to a URL path, or expose agent methods as a REST API."
+description: "Exposing a Rust Golem actor (agent) over HTTP. Use when the user asks to add HTTP endpoints, mount an actor to a URL path, or expose actor methods as a REST API."
 ---
 
-# Adding HTTP Endpoints to a Rust Golem Agent
+# Adding HTTP Endpoints to a Rust Golem Actor
 
 ## Overview
 
-Golem agents can be exposed over HTTP using code-first route definitions. This involves:
+Golem actors can be exposed over HTTP using code-first route definitions. This involves:
 1. Adding a `mount` parameter to `#[agent_definition]`
 2. Annotating trait methods with `#[endpoint(...)]`
 3. Adding an `httpApi` deployment section to `golem.yaml` (load the `golem-configure-api-domain` skill)
@@ -17,7 +17,7 @@ Golem agents can be exposed over HTTP using code-first route definitions. This i
 | Skill | When to Load |
 |---|---|
 | `golem-http-params-rust` | Path/query/header variable mapping, body mapping, supported types, response mapping |
-| `golem-make-http-request-rust` | Making outgoing HTTP requests from agent code, especially when calling other Golem agent endpoints (required for correct JSON body formatting) |
+| `golem-make-http-request-rust` | Making outgoing HTTP requests from actor code, especially when calling other Golem actor endpoints (required for correct JSON body formatting) |
 | `golem-add-http-auth-rust` | Enabling authentication |
 | `golem-add-cors-rust` | Configuring CORS allowed origins |
 | `golem-configure-api-domain` | Setting up `httpApi` in `golem.yaml`, security schemes, domain deployments, and `subdomain` versus `domain` choices |
@@ -50,9 +50,9 @@ Rules:
 - On a key mount, every ordinary `{variable}` must match a constructor parameter name
 - Catch-all `{*rest}` variables are **not** allowed in mount paths
 
-## Required Agent ID Mounts and Creation
+## Required Actor ID Mounts and Creation
 
-Use an ID mount to address an existing durable, non-router agent without constructor inputs in the URL:
+Use an ID mount to address an existing durable, non-router actor without constructor inputs in the URL:
 
 ```rust
 #[agent_definition(
@@ -64,9 +64,9 @@ Use an ID mount to address an existing durable, non-router agent without constru
 
 For query addressing, use `mount = "/tasks"` and `agent_id(query = "instance")`. The ID is required; there is no optional binding or keyed fallback. ID mounts cannot bind constructor fields or combine with `phantom_agent` or ephemeral mode. The query ID name is reserved from explicit and implicit method query bindings and protocol controls. Keep fresh-per-request `phantom_agent` and ephemeral lifecycle policies on key mounts.
 
-`create_route` declares a full exact POST path, not a mount suffix, and requires an ID mount. Only literals and system variables are allowed in this path. Send a JSON object with one field per user-supplied constructor parameter, as an endpoint body has one field per method parameter, for example `{"name": "first"}`; an optional parameter may be left out. Other fields, such as `env`, `config` or `keyed`, are rejected with `400`. The new agent has no key. Route authentication does not grant configuration authority. Use authorized operator REST creation or SDK creation for overrides. Creation inherits mount authentication/CORS, waits for the constructor, and returns `201 Created` with `agentId`/`agentFingerprint` JSON and an ID-mounted `Location`. `Idempotency-Key` is scoped by the signed-in caller of the route: a retry with the same key from the same user returns the agent of the first attempt, and another user with the same key gets its own agent. An anonymous caller has no scope, so its key is ignored and each retry creates a new unkeyed agent.
+`create_route` declares a full exact POST path, not a mount suffix, and requires an ID mount. Only literals and system variables are allowed in this path. Send a JSON object with one field per user-supplied constructor parameter, as an endpoint body has one field per method parameter, for example `{"name": "first"}`; an optional parameter may be left out. Other fields, such as `env`, `config` or `keyed`, are rejected with `400`. The new actor has no key. Route authentication does not grant configuration authority. Use authorized operator REST creation or SDK creation for overrides. Creation inherits mount authentication/CORS, waits for the constructor, and returns `201 Created` with `agentId`/`agentFingerprint` JSON and an ID-mounted `Location`. `Idempotency-Key` is scoped by the signed-in caller of the route: a retry with the same key from the same user returns the actor of the first attempt, and another user with the same key gets its own actor. An anonymous caller has no scope, so its key is ignored and each retry creates a new unkeyed actor.
 
-ID selection never creates an agent. File serving supports both key and ID mounts but is lookup-only: missing keys and unknown, deleted, wrong-type or wrong-environment IDs return terminal `404`, without creation or handler fallback. Missing files on an existing target retain normal mapping fallback.
+ID selection never creates an actor. File serving supports both key and ID mounts but is lookup-only: missing keys and unknown, deleted, wrong-type or wrong-environment IDs return terminal `404`, without creation or handler fallback. Missing files on an existing target retain normal mapping fallback.
 
 ## Endpoint Annotation
 
@@ -117,15 +117,15 @@ fn events(&mut self, input: AgentStream<u8>) -> AgentStream<u8>;
 - Reader and append limits must be positive and no greater than the installation maximums. Omitted values use the registry installation defaults.
 - Limits are maintained per route and worker-service node, not as a cluster-wide quota.
 
-## A New Agent per Request
+## A New Actor per Request
 
-Set `phantom_agent = true` to create a new agent without a key, with a new agent ID, for each HTTP request, enabling fully parallel processing:
+Set `phantom_agent = true` to create a new actor without a key, with a new actor ID, for each HTTP request, enabling fully parallel processing:
 
 ```rust
 #[agent_definition(mount = "/gateway/{name}", phantom_agent = true)]
 pub trait GatewayAgent {
     fn new(name: String) -> Self;
-    // Each HTTP request gets its own agent instance
+    // Each HTTP request gets its own actor instance
 }
 ```
 
@@ -267,7 +267,7 @@ httpApi:
 ## Key Constraints
 
 - A `mount` path is required on `#[agent_definition]` before any `#[endpoint]` attributes can be used
-- Key mounts bind user-supplied constructor parameters via mount path variables; ID mounts bind only the agent ID
+- Key mounts bind user-supplied constructor parameters via mount path variables; ID mounts bind only the actor ID
 - Path/query/header variable names must exactly match method parameter names
 - Catch-all path variables `{*name}` can only appear as the last path segment
 - The endpoint path must start with `/`

@@ -90,7 +90,7 @@ impl HttpRouter for StaticHttpRouterImpl {
                 "/echo/": {"post": {"operationId": "rawEcho", "responses": {"200": {"description": "echo"}}}}
             },
             "x-provider-agent": get_agent_id().uuid.to_string(),
-            "x-provider-revision": golem_rust::get_self_metadata().unwrap().component_revision
+            "x-provider-revision": golem_rust::get_self_metadata().await.unwrap().component_revision
         }).to_string()
     }
 }

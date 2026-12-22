@@ -1,6 +1,6 @@
 ---
 name: golem-durable-streams-go
-description: "Exposes stream-bearing Go agent methods over HTTP through the Durable Streams protocol. Use for golem.DurableStreams, StreamRoute and StreamSlot options, session and slot URLs, external readers or writers appending to and tailing an invocation's streams, or reading and writing any Durable Stream from inside an agent with the durablestreams package, in a Go Golem project."
+description: "Exposes stream-bearing Go actor (agent) methods over HTTP through the Durable Streams protocol. Use for golem.DurableStreams, StreamRoute and StreamSlot options, session and slot URLs, external readers or writers appending to and tailing an invocation's streams, or reading and writing any Durable Stream from inside an actor with the durablestreams package, in a Go Golem project."
 ---
 
 # Durable Streams in Go
@@ -51,7 +51,7 @@ agent.Handle(pipe.Uppercase, func(_ *golem.Context[state], in pipe.UppercaseIn) 
 })
 ```
 
-Add the agent to an `httpApi` deployment in `golem.yaml` (see `golem-add-http-endpoint-go`).
+Add the actor to an `httpApi` deployment in `golem.yaml` (see `golem-add-http-endpoint-go`).
 
 - A slot is selected by exactly one of `Input` (an `AgentStream` input field, by schema name), `Output` (an `AgentStream` field of the returned struct) or `Result: true` (the returned value: a stream, or a plain result published as JSON). A returned struct of streams gets one slot per field.
 - `Name` replaces the canonical name in URLs and OpenAPI.
@@ -70,7 +70,7 @@ Mistakes in a `StreamRoute` are definition errors reported by `golem build`.
 <base>/forks/<fork>/invocations/<session>/streams/<slot>
 ```
 
-Create or ensure the session first when not every method argument comes from the path or query. Input slots accept POST only while external writes are allowed; output slots are read-only.
+Create or ensure the session first when not every method argument comes from the path or query. A `<session>` ID is a canonical lowercase UUID; a creating PUT with any other ID returns 400. Input slots accept POST only while external writes are allowed; output slots are read-only.
 
 **Writing**
 - A JSON POST body that is an array is a batch; wrap an array-valued message in another array. Byte slots take raw bytes.
@@ -83,18 +83,18 @@ Create or ensure the session first when not every method argument comes from the
 - 404, 410, cancellation, decode and transport failures are errors, not a clean close.
 
 **Control**
-- DELETE on a slot cooperatively cancels and tombstones it; DELETE on a session cancels its open slots without interrupting arbitrary agent code.
+- DELETE on a slot cooperatively cancels and tombstones it; DELETE on a session cancels its open slots without interrupting arbitrary actor code.
 - Limits answer 429 or 413; honor `Retry-After` and do not resend an oversized body unchanged.
-- A fork is created by PUT on a fork slot with `Stream-Forked-From` (plus optional `Stream-Fork-Offset`, `Stream-Fork-Sub-Offset`, initial body and closure). Its source must have the same route, session ID and public slot name. This is unrelated to forking a Golem agent.
+- A fork is created by PUT on a fork slot with `Stream-Forked-From` (plus optional `Stream-Fork-Offset`, `Stream-Fork-Sub-Offset`, initial body and closure). Its source must have the same route, session ID and public slot name. This is unrelated to forking a Golem actor.
 
 ## Clients
 
 External programs speak the protocol over plain HTTP. To call a streaming method from a Go program instead, use the generated external Go bridge (`golem-call-from-external-go`), which runs it over an invocation session rather than Durable Streams URLs.
 
-From inside a Go agent, read and write any Durable Streams URL — this deployment's or an external one — with `github.com/golemcloud/golem/sdks/go/golem/durablestreams`. The host does the HTTP and authentication, and the reader's checkpoint and the writer's producer progress survive replay:
+From inside a Go actor, read and write any Durable Streams URL — this deployment's or an external one — with `github.com/golemcloud/golem/sdks/go/golem/durablestreams`. The host does the HTTP and authentication, and the reader's checkpoint and the writer's producer progress survive replay:
 
 ```go
-type Config struct{ ExternalAuth golem.Secret[string] } // bearer token, never revealed to the agent
+type Config struct{ ExternalAuth golem.Secret[string] } // bearer token, never revealed to the actor
 
 r := durablestreams.ReadJSON[Event](url, durablestreams.ReadOptions{
 	Auth: golem.Some(ctx.Config(Agent).ExternalAuth),

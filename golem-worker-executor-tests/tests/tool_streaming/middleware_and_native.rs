@@ -21,7 +21,7 @@ use super::support::{
     RustProviderFixture, SUSPEND_CHECK_INTERVAL, StreamEvidence, TOOL_OUTPUT_WRITE_FN,
     assert_cancelled_open_call_history, assert_evidence, describe_public_entry,
     empty_middleware_parameters, extracted_metadata, install_middleware_chain, is_start_of,
-    native_deployment_state, native_streaming_definition, nearest_entity_body,
+    merge_deployment, native_deployment_state, native_streaming_definition, nearest_entity_body,
     parameterized_middleware_parameters, rust_provider_deployment, start_held_websocket_peer,
     start_with_agent_sockets, wait_for_active_tool_operations,
     wait_for_promise_checkpoint_to_await,
@@ -65,8 +65,8 @@ const INVOCATION_REJECTED_FN: &str = "golem::tool::internal::invocation-rejected
 const PRODUCER_GATE_WINDOW: Duration = Duration::from_millis(200);
 /// How long a test waits for the result of a tool call whose body is cancelled.
 const CANCELLED_CALL_TIMEOUT: Duration = Duration::from_secs(60);
-/// How long the replayed caller must not claim its receive while the body's receive is held.
-const CLAIM_ORDER_WINDOW: Duration = Duration::from_secs(5);
+/// How long reconstruction must stay pending while the body's receive claim is held.
+const RECONSTRUCTION_WINDOW: Duration = Duration::from_secs(5);
 /// How long the native veto test watches the executing native tool keep its owner loaded.
 const VETO_WINDOW: Duration = Duration::from_secs(3);
 /// How often the native veto test samples the owner during [`VETO_WINDOW`].
@@ -223,7 +223,7 @@ fn mcp_tool_result(request: &Value, value: &str) -> axum::Json<Value> {
 fn import_only_mcp_upstream(deployment: &mut ToolDeploymentState, upstream: &LocalHttpServer) {
     deployment.registered_tools.clear();
     deployment.tool_bindings.clear();
-    deployment.tool_middleware_chains.clear();
+    deployment.tool_declaration_middleware_chains.clear();
     deployment.mcp_imports = vec![McpImport {
         url: upstream.url("/mcp"),
         auth: None,
@@ -232,6 +232,8 @@ fn import_only_mcp_upstream(deployment: &mut ToolDeploymentState, upstream: &Loc
         include: None,
         exclude: None,
         version: None,
+        initial_card: None,
+        issued_initial_card: None,
     }];
 }
 
@@ -648,7 +650,7 @@ async fn assert_uploaded_middleware_stays_uninstalled(
         uninstalled,
         [
             "leaf(sync-uninstalled)",
-            "fire-and-forget-admitted",
+            "detached-native-call-started",
             "leaf(async-uninstalled)",
         ],
         "uploaded discoverable middleware metadata must not install itself"
@@ -676,7 +678,7 @@ async fn assert_chain_dispatches_in_all_modes(
         results,
         [
             "transform-out(leaf(typed-prefix[first,second](transform-in(sync-dispatch))))",
-            "fire-and-forget-admitted",
+            "detached-native-call-started",
             "transform-out(leaf(typed-prefix[first,second](transform-in(async-dispatch))))",
         ]
     );
@@ -772,7 +774,7 @@ async fn assert_redeployed_short_circuit_applies(
         after_redeployment,
         [
             "short(sync-redeployed)",
-            "fire-and-forget-admitted",
+            "detached-native-call-started",
             "short(async-redeployed)",
         ]
     );
@@ -1547,7 +1549,10 @@ async fn cancel_body_while_receive_is_open(
     let result = within(CANCELLED_CALL_TIMEOUT, "the cancelled tool call", call)
         .await???
         .into_typed::<String>()?;
-    assert_eq!(result, "open-call-held:Err(ToolRpcError::Cancelled):None");
+    assert_eq!(
+        result,
+        "open-call-held:Err(RpcError::Cancelled(\"tool invocation cancelled\")):None"
+    );
 
     let live = executor.get_oplog(worker_id, OplogIndex::INITIAL).await?;
     assert_cancelled_open_call_history(&live, body, open_call);
@@ -1572,10 +1577,8 @@ async fn cancel_body_while_receive_is_open(
     })
 }
 
-/// During the first replay, holds the body's receive and checks that the caller does not claim
-/// its own receive, which follows the body's `Cancelled`, within [`CLAIM_ORDER_WINDOW`]; then
-/// releases the body's receive and lets the caller claim its receive. Fails when `probe`, the
-/// fresh invocation that drives the replay, ends first.
+/// Holds the body's receive during the first replay. Other owners may claim later Starts,
+/// but the fresh invocation cannot finish until reconstruction claims the body's receive.
 async fn hold_body_receive_during_replay<F>(
     probe: &mut F,
     body_receive: &mut ReplayAdmissionGateHandle,
@@ -1597,35 +1600,15 @@ where
              {result:?}"
         ),
     }
+    caller_receive.release();
     tokio::select! {
-        entered = tokio::time::timeout(CLAIM_ORDER_WINDOW, caller_receive.entered()) => {
-            if entered.is_ok() {
-                anyhow::bail!(
-                    "the replayed caller claimed its receive, which follows the body's \
-                     Cancelled, before the body claimed its in-flight receive"
-                );
-            }
-        }
+        _ = tokio::time::sleep(RECONSTRUCTION_WINDOW) => {}
         result = &mut *probe => anyhow::bail!(
             "the fresh invocation ended while the body's in-flight receive was held: \
              {result:?}"
         ),
     }
     body_receive.release();
-    tokio::select! {
-        entered = within(
-            SETTLE_TIMEOUT,
-            "the replayed caller to claim its receive after the body's receive was released",
-            caller_receive.entered(),
-        ) => {
-            entered?;
-        }
-        result = &mut *probe => anyhow::bail!(
-            "the fresh invocation ended before the replayed caller claimed its receive: \
-             {result:?}"
-        ),
-    }
-    caller_receive.release();
     Ok(())
 }
 
@@ -1698,9 +1681,7 @@ async fn dynamic_mcp_executes_genuine_monomorphic_middleware_and_replays_offline
     import_only_mcp_upstream(&mut deployment, &upstream);
     deployment
         .tool_middleware_configuration
-        .agent_bindings
-        .entry(AgentTypeName(CALLER_AGENT_TYPE.to_string()))
-        .or_default()
+        .environment_bindings
         .insert(
             ToolName::try_from(MIDDLEWARE_PROBE_TOOL).unwrap(),
             ToolBindingInput {
@@ -1844,7 +1825,7 @@ async fn overlapping_middleware_exposes_public_ancestry_across_replay(
         results,
         [
             "overlapping[leaf(overlap-left(sync-overlap))|leaf(overlap-right(sync-overlap))]",
-            "fire-and-forget-admitted",
+            "detached-native-call-started",
             "overlapping[leaf(overlap-left(async-overlap))|leaf(overlap-right(async-overlap))]",
         ]
     );
@@ -1906,7 +1887,7 @@ async fn overlapping_middleware_exposes_public_ancestry_across_replay(
         after_redeployment,
         [
             "short(sync-redeployed)",
-            "fire-and-forget-admitted",
+            "detached-native-call-started",
             "short(async-redeployed)",
         ]
     );
@@ -2738,6 +2719,77 @@ async fn typed_tool_input_stream_is_durable_through_universal_and_nonidentity_mi
 
 #[test]
 #[timeout("2m")]
+async fn rejected_tool_calls_close_unread_typed_input_streams_after_restart(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("tool_streaming_rust_provider")] provider: &PrecompiledComponent,
+    #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let mut fixture = RustProviderFixture::start(
+        deps,
+        last_unique_id,
+        provider,
+        caller,
+        TestExecutorOverrides::default(),
+    )
+    .await?;
+    fixture.deploy(fixture.provider_deployment());
+    let agent = agent_key!(CALLER_AGENT_TYPE, "rejected-typed-input");
+    let worker = fixture
+        .executor
+        .start_agent(&fixture.caller.id, agent.clone())
+        .await?;
+    for missing_tool in [true, false] {
+        let closed: bool = fixture
+            .executor
+            .invoke_and_await_agent(
+                &fixture.caller,
+                &agent,
+                "reject_typed_input",
+                data_value!(missing_tool),
+            )
+            .await?
+            .into_typed()?;
+        assert!(
+            closed,
+            "rejected input writer must observe consumer closure"
+        );
+    }
+    let live = fixture
+        .executor
+        .get_oplog(&worker, OplogIndex::INITIAL)
+        .await?;
+    fixture.executor = fixture.executor.restart(Teardown::Drop).await?;
+    assert_eq!(
+        replay_probe(&fixture.executor, &fixture.caller, &agent).await?,
+        "replayed"
+    );
+    let replayed = fixture
+        .executor
+        .get_oplog(&worker, OplogIndex::INITIAL)
+        .await?;
+    assert_eq!(
+        &replayed[..live.len()],
+        live.as_slice(),
+        "rejected input replay changed its history"
+    );
+    let retained_end = live.last().expect("recorded rejections").oplog_index;
+    assert!(
+        replayed[live.len()..]
+            .iter()
+            .all(|entry| match &entry.entry {
+                PublicOplogEntry::End(end) => end.start_index > retained_end,
+                PublicOplogEntry::Cancelled(cancel) => cancel.start_index > retained_end,
+                _ => true,
+            }),
+        "replay appended a replacement terminal for a recorded call"
+    );
+    Ok(())
+}
+
+#[test]
+#[timeout("2m")]
 async fn cancelled_typed_tool_with_an_input_stream_fails_its_session_live_and_after_restart(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
@@ -3009,14 +3061,7 @@ async fn native_entity_vetoes_owner_suspension_until_cancelled(
         streaming,
         native_test_tool_metadata(),
     );
-    state.registered_tools.extend(native.registered_tools);
-    for (owner, bindings) in native.tool_bindings {
-        state
-            .tool_bindings
-            .entry(owner)
-            .or_default()
-            .extend(bindings);
-    }
+    merge_deployment(&mut state, native);
     fixture.deploy(state);
     let agent = agent_key!(CALLER_AGENT_TYPE, "native-veto-long-clock");
     let worker = executor
@@ -3121,23 +3166,21 @@ async fn assert_executing_native_vetoes_unload<F>(
     }
 }
 
-/// An executor whose environment holds two caller components side by side, each with its own
-/// agent config and its own config key scope for the native streaming tool.
+/// Two caller components with different agent config and one shared declaration scope.
 struct NativeConfigCallers {
     executor: TestWorkerExecutor,
-    /// Config `narrowed-*`; the binding may read only `allowed`.
+    /// Config `narrowed-*`.
     narrowed: ComponentDto,
-    /// Config `empty-*`; the binding may read no key.
+    /// Config `empty-*`.
     empty: ComponentDto,
 }
 
-/// Starts an executor and stores both config callers in one environment, then binds the native
-/// streaming tool to each with its own scope, before any agent runs. A test that reads through
-/// one caller therefore also proves that the sibling's binding and config are not used.
+/// Starts both callers in one environment with the same declaration policy.
 async fn native_config_callers(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     caller: &PrecompiledComponent,
+    scope: ConfigKeyScope,
 ) -> anyhow::Result<NativeConfigCallers> {
     let context = TestContext::new(last_unique_id);
     let environment_state = Arc::new(TestEnvironmentStateService::default());
@@ -3180,18 +3223,7 @@ async fn native_config_callers(
     )
     .await?;
     let empty = store("native-config-empty", "empty-allowed", "empty-denied").await?;
-    let owner = ToolBindingOwner::AgentType {
-        agent_type_name: AgentTypeName(CALLER_AGENT_TYPE.to_string()),
-    };
-    for (component, scope) in [
-        (
-            &narrowed,
-            ConfigKeyScope::Keys(BTreeSet::from([CanonicalAgentConfigPath(vec![
-                "allowed".to_string(),
-            ])])),
-        ),
-        (&empty, ConfigKeyScope::Keys(BTreeSet::new())),
-    ] {
+    for component in [&narrowed, &empty] {
         let mut deployment = native_deployment_state(
             context.account_id,
             CALLER_AGENT_TYPE,
@@ -3199,12 +3231,13 @@ async fn native_config_callers(
             native_test_tool_metadata(),
         );
         deployment
-            .tool_bindings
-            .get_mut(&owner)
-            .unwrap()
+            .registered_tools
             .get_mut(&ToolName::try_from("native-streaming").unwrap())
             .unwrap()
-            .config_keys_readable = scope;
+            .registration
+            .configuration
+            .binding
+            .config_keys_readable = scope.clone();
         environment_state.set_tool_deployment(
             context.default_environment_id,
             component.id,
@@ -3248,7 +3281,15 @@ async fn native_tool_config_reads_only_the_narrowed_keys(
 ) -> anyhow::Result<()> {
     let NativeConfigCallers {
         executor, narrowed, ..
-    } = native_config_callers(last_unique_id, deps, caller).await?;
+    } = native_config_callers(
+        last_unique_id,
+        deps,
+        caller,
+        ConfigKeyScope::Keys(BTreeSet::from([CanonicalAgentConfigPath(vec![
+            "allowed".into(),
+        ])])),
+    )
+    .await?;
     assert_eq!(
         native_config(&executor, &narrowed, "native-config-narrowed", "allowed").await?,
         "narrowed-allowed"
@@ -3271,7 +3312,13 @@ async fn native_tool_config_with_an_empty_key_scope_reads_nothing(
 ) -> anyhow::Result<()> {
     let NativeConfigCallers {
         executor, empty, ..
-    } = native_config_callers(last_unique_id, deps, caller).await?;
+    } = native_config_callers(
+        last_unique_id,
+        deps,
+        caller,
+        ConfigKeyScope::Keys(BTreeSet::new()),
+    )
+    .await?;
     for key in ["allowed", "denied"] {
         assert_eq!(
             native_config(&executor, &empty, "native-config-empty", key).await?,

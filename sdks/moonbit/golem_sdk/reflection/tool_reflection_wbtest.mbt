@@ -55,6 +55,7 @@ fn sample_tool() -> ToolType raise {
     }),
     errors: [],
     annotations: None,
+    prompt_hint: Some("Reflection hint"),
   }
   let definition : @toolCommon.Tool = {
     version: "1",
@@ -97,16 +98,19 @@ test "reflected tool resolves aliases and rejects input before RPC" {
   let command = sample_tool().command(["r"])
   assert_eq(command.path, ["run"])
   assert_eq(command.arguments[0].name, "message")
+  assert_eq(command.body.unwrap().prompt_hint, Some("Reflection hint"))
   let invalid = @model.SchemaValue::Record([@model.SchemaValue::S32(1)])
-  match command.start_value(invalid) {
-    Err(@tool.ToolError::RemoteTool(@tool.RemoteToolError::InvalidInput(_))) =>
-      ()
-    _ => fail("expected local tool input rejection")
-  }
+  @test_support.run_async(async fn() {
+    match command.start_value(invalid) {
+      Err(@tool.ToolError::RemoteTool(@tool.RemoteToolError::InvalidInput(_))) =>
+        ()
+      _ => fail("expected local tool input rejection")
+    }
+  })
 }
 
 ///|
-test "reflected trigger rejects each required output before RPC" {
+test "reflected accepted calls allow required outputs and retain structured results" {
   let base = sample_tool()
   let nodes = base.definition.commands.nodes
   let command = nodes[1]
@@ -123,10 +127,11 @@ test "reflected trigger rejects each required output before RPC" {
   ])
   for
     output_case in [
-      (Some(required), None, "command requires caller-readable stdout"),
-      (None, Some(required), "command requires caller-readable stderr"),
+      (Some(required), None),
+      (None, Some(required)),
+      (Some(required), Some(required)),
     ] {
-    let (stdout, stderr, expected) = output_case
+    let (stdout, stderr) = output_case
     let tool : ToolType = {
       ..base,
       definition: {
@@ -139,14 +144,80 @@ test "reflected trigger rejects each required output before RPC" {
         },
       },
     }
-    match tool.command(["run"]).trigger_value(input) {
-      Err(
-        @tool.ToolError::RemoteTool(
-          @tool.RemoteToolError::InvalidInput(message),
+    @test_support.run_async(async fn() {
+      reflected_acceptance_mode(11)
+      defer reflected_acceptance_mode(0)
+      let selected = tool.command(["run"])
+      for scheduled in [false, true] {
+        prepare_reflected_invocation_id()
+        let accepted = if scheduled {
+          selected.schedule_value({ seconds: 123L, nanoseconds: 0U, }, input)
+        } else {
+          selected.trigger_value(input)
+        }
+        let handle = match accepted {
+          Ok(handle) => handle
+          Err(_) => fail("required output prevented acceptance")
+        }
+        let id = handle.id()
+        assert_eq(handle.status(), @rpc.InvocationStatus::Completed)
+        assert_true(
+          handle.await_result()
+          is Err(
+            @tool.ToolError::Rpc(
+              @tool.RpcError::Protocol("remote tool omitted a declared value"),
+            ),
+          ),
+        )
+        handle.drop()
+        prepare_reflected_invocation_id()
+        let restored = selected.get_invocation(id)
+        assert_eq(restored.id(), id)
+        assert_eq(restored.status(), @rpc.InvocationStatus::Completed)
+        assert_true(
+          restored.await_result()
+          is Err(
+            @tool.ToolError::Rpc(
+              @tool.RpcError::Protocol("remote tool omitted a declared value"),
+            ),
+          ),
+        )
+        restored.drop()
+        let payload = @model.typed_schema_value_to_wit(
+          @schema.try_into_typed_schema_value("done"),
+        )
+        assert_true(
+          selected.decode_result({
+            result: Some(payload),
+            stdout: None,
+            stderr: None,
+          })
+          is Ok(Some(String("done"))),
+        )
+      }
+      let with_stdin : ToolCommand = {
+        ..selected,
+        body: Some({ ..selected.body.unwrap(), stdin: Some(required), }),
+      }
+      assert_true(
+        with_stdin.trigger_value(input)
+        is Err(
+          @tool.ToolError::RemoteTool(
+            @tool.RemoteToolError::InvalidInput("command requires stdin"),
+          ),
         ),
-      ) => assert_eq(message, expected)
-      _ => fail("expected required output to be rejected before RPC")
-    }
+      )
+      assert_true(
+        with_stdin.schedule_value({ seconds: 123L, nanoseconds: 0U, }, input)
+        is Err(
+          @tool.ToolError::RemoteTool(
+            @tool.RemoteToolError::InvalidInput(
+              "scheduled command cannot require stdin",
+            ),
+          ),
+        ),
+      )
+    })
   }
 }
 
@@ -210,12 +281,16 @@ test "namespace-only commands expose metadata and reject invocation locally" {
   let metadata = sample_tool().command([])
   assert_true(metadata.body is None)
   assert_eq(metadata.subcommands, ["run"])
-  match metadata.start_value(@model.SchemaValue::Record([])) {
-    Err(
-      @tool.ToolError::RemoteTool(@tool.RemoteToolError::InvalidInput(message)),
-    ) => assert_true(message.contains("namespace"))
-    _ => fail("expected namespace invocation to fail locally")
-  }
+  @test_support.run_async(async fn() {
+    match metadata.start_value(@model.SchemaValue::Record([])) {
+      Err(
+        @tool.ToolError::RemoteTool(
+          @tool.RemoteToolError::InvalidInput(message),
+        ),
+      ) => assert_true(message.contains("namespace"))
+      _ => fail("expected namespace invocation to fail locally")
+    }
+  })
 }
 
 ///|
@@ -403,7 +478,7 @@ fn run_reflection_tool_async(body : async () -> Unit) -> Unit raise {
 }
 
 ///|
-test "repeated reflected convenience calls release result futures on every exit" {
+test "repeated reflected convenience calls settle native operations on every exit" {
   let command = sample_tool().command(["run"])
   let input = @model.SchemaValue::Record([
     @model.SchemaValue::String("hello"),
@@ -415,13 +490,14 @@ test "repeated reflected convenience calls release result futures on every exit"
   defer set_reflection_tool_host_mode(0)
   run_reflection_tool_async(async fn() {
     for _ in 0..<50 {
+      push_rpc_host_buffer(rpc_guest_malloc(128), 128)
       match command.invoke_value(input) {
-        Err(@tool.ToolError::Rpc(@tool.RpcError::Cancelled)) => ()
+        Err(@tool.ToolError::Rpc(@tool.RpcError::Cancelled(_))) => ()
         _ => fail("expected cancelled tool result")
       }
     }
   })
-  assert_eq(reflection_resource_drop_count(4), 50)
+  assert_eq(reflection_resource_drop_count(10), 50)
   set_reflection_tool_host_mode(2)
   run_reflection_tool_async(async fn() {
     for _ in 0..<50 {
@@ -431,7 +507,7 @@ test "repeated reflected convenience calls release result futures on every exit"
       }
     }
   })
-  assert_eq(reflection_resource_drop_count(4), 100)
+  assert_eq(reflection_resource_drop_count(10), 100)
 }
 
 ///|
@@ -581,6 +657,7 @@ fn bash_tool(repeatables~ : Bool = false) -> ToolType raise {
     result: None,
     errors: [],
     annotations: None,
+    prompt_hint: None,
   }
   let definition : @toolCommon.Tool = {
     version: "1",

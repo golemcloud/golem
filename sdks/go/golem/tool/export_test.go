@@ -21,7 +21,7 @@ import (
 	"github.com/golemcloud/golem/sdks/go/golem"
 	"github.com/golemcloud/golem/sdks/go/golem/internal/engine"
 	types "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_core_types"
-	witTypes "go.bytecodealliance.org/pkg/wit/types"
+	witTypes "github.com/golemcloud/golem/sdks/go/golem/internal/wittypes"
 )
 
 // Hooks for the external tests in this directory, which exercise the
@@ -44,8 +44,8 @@ func FilesMetadata(t *testing.T) Metadata {
 		s.Doc("Add a file")
 		s.Aliases("a")
 		s.Positional(&a.Path)
-		s.Flag(&a.Force).Short('f')
-		s.Option(&a.Retries).Default(1)
+		s.Flag(&a.Force).Short('f').Env("FILES_FORCE")
+		s.Option(&a.Retries).Default(1).Env("FILES_RETRIES")
 	})
 	_ = add.Handle(func(_ *Context, in AddArgs) (string, error) { return in.Path, nil })
 	return metadataOf(t, r, d, "files")
@@ -53,6 +53,24 @@ func FilesMetadata(t *testing.T) Metadata {
 
 // Files is the files fixture's identity type.
 type Files struct{}
+
+// PromptHintsMetadata declares callable parents and children with independent hints.
+func PromptHintsMetadata(t *testing.T) Metadata {
+	t.Helper()
+	r, d := newToolRegistry(), newDefinitions()
+	def := defineToolInto[Files](r, d, "hints", Spec{}, false)
+	_ = def.Body[golem.Unit, golem.Unit](func(_ *golem.Unit, s *CommandSpec) {
+		s.PromptHint("Use the parent only.")
+	}).Handle(func(_ *Context, _ golem.Unit) (golem.Unit, error) { return golem.Unit{}, nil })
+	_ = def.Command[golem.Unit, golem.Unit]("absent", nil).Handle(func(_ *Context, _ golem.Unit) (golem.Unit, error) { return golem.Unit{}, nil })
+	_ = def.Command[golem.Unit, golem.Unit]("empty", func(_ *golem.Unit, s *CommandSpec) {
+		s.PromptHint("")
+	}).Handle(func(_ *Context, _ golem.Unit) (golem.Unit, error) { return golem.Unit{}, nil })
+	_ = def.Group("group").Command[golem.Unit, golem.Unit]("nested", func(_ *golem.Unit, s *CommandSpec) {
+		s.PromptHint("  Use the child.\nKeep this text.  ")
+	}).Handle(func(_ *Context, _ golem.Unit) (golem.Unit, error) { return golem.Unit{}, nil })
+	return metadataOf(t, r, d, "hints")
+}
 
 // Bash is the bash fixture's identity type.
 type Bash struct{}
@@ -140,7 +158,7 @@ func metadataOf(t *testing.T, r *toolRegistry, d *definitions, name string) Meta
 
 // RecordToolCalls routes tool calls to a scripted outcome and records their
 // command paths.
-func RecordToolCalls(t *testing.T, outcome func(path []string) (witTypes.Option[types.TypedSchemaValue], *types.ToolRpcError)) *[][]string {
+func RecordToolCalls(t *testing.T, outcome func(path []string) (witTypes.Option[types.TypedSchemaValue], *types.RpcError)) *[][]string {
 	t.Helper()
 	var calls [][]string
 	prev := startToolCall
@@ -151,7 +169,7 @@ func RecordToolCalls(t *testing.T, outcome func(path []string) (witTypes.Option[
 			t.Errorf("the input graph is not rooted at a record")
 		}
 		calls = append(calls, path)
-		return toolCall{wait: func() (witTypes.Option[types.TypedSchemaValue], *types.ToolRpcError) {
+		return toolCall{wait: func() (witTypes.Option[types.TypedSchemaValue], *types.RpcError) {
 			return outcome(path)
 		}, cancel: func() {}}, nil
 	}
@@ -167,7 +185,7 @@ func RecordToolInputs(t *testing.T) *[]types.TypedSchemaValue {
 	t.Cleanup(func() { startToolCall = prev })
 	startToolCall = func(_ string, _ []string, input types.TypedSchemaValue, _ io.Reader, _ Streams) (toolCall, error) {
 		inputs = append(inputs, input)
-		return toolCall{wait: func() (witTypes.Option[types.TypedSchemaValue], *types.ToolRpcError) {
+		return toolCall{wait: func() (witTypes.Option[types.TypedSchemaValue], *types.RpcError) {
 			return witTypes.None[types.TypedSchemaValue](), nil
 		}, cancel: func() {}}, nil
 	}

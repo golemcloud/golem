@@ -1,6 +1,6 @@
 # Golem JavaScript Runtime (QuickJS)
 
-Both TypeScript and Scala (via Scala.js) Golem agents compile to JavaScript and run inside a [QuickJS](https://github.com/DelSkayn/rquickjs/)-based WebAssembly runtime provided by [wasm-rquickjs](https://github.com/golemcloud/wasm-rquickjs).
+Both TypeScript and Scala (via Scala.js) Golem actors compile to JavaScript and run inside a [QuickJS](https://github.com/DelSkayn/rquickjs/)-based WebAssembly runtime provided by [wasm-rquickjs](https://github.com/golemcloud/wasm-rquickjs).
 
 ## Language Support
 
@@ -89,12 +89,12 @@ or execute native binaries. Unsupported commands fail explicitly.
 ## Fresh JavaScript Execution
 
 `wasm-rquickjs:execution` runs asynchronous JavaScript jobs in fresh QuickJS runtimes for both
-TypeScript and Scala agents. Use `startJavaScript` for live output and cancellation, or
+TypeScript and Scala actors. Use `startJavaScript` for live output and cancellation, or
 `runJavaScript` for collected output. Entry files ending in `.ts`, `.mts`, or `.cts` are
 transformed at runtime, and inline TypeScript is accepted with `language: 'typescript'`. The same
 transformation applies to `import()` and `require()` of TypeScript files and to
 `stripTypeScriptTypes` from `node:module`. The transformation transpiles syntax but does not
-type-check or read `tsconfig.json`. Scala agents use the typed `golem.host.JavaScriptExecution`
+type-check or read `tsconfig.json`. Scala actors use the typed `golem.host.JavaScriptExecution`
 facade: `run` and `start` take `Options(Code.Source(source, Language.TypeScript))` or
 `Options(Code.Entry(path))` with optional `cwd`, `argv`, `env`, `timeoutMs`, `maxBytes`, and
 `overflow`.
@@ -105,7 +105,7 @@ security sandbox. Always provide a positive timeout for untrusted or potentially
 
 ## File I/O
 
-Use `node:fs` or `node:fs/promises` for filesystem operations. This is the standard way to read/write files in both TypeScript and Scala agents.
+Use `node:fs` or `node:fs/promises` for filesystem operations. This is the standard way to read/write files in both TypeScript and Scala actors.
 
 ### TypeScript
 

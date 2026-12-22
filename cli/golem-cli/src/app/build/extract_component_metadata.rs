@@ -13,12 +13,11 @@
 // limitations under the License.
 
 use crate::app::build::task_result_marker::ExtractComponentMetadataMarkerHash;
-use crate::app::build::up_to_date_check::new_task_up_to_date_check;
 use crate::app::context::BuildContext;
 use crate::fs;
 use crate::log::{LogColorize, log_action, log_skipping_up_to_date};
 use anyhow::Context;
-use golem_common::model::agent::extraction::ExtractedComponentMetadata;
+use golem_common::model::agent::ExtractedComponentMetadata;
 use golem_common::model::component::ComponentName;
 use golem_common::schema::AgentTypeSchema;
 
@@ -26,35 +25,26 @@ pub async fn extract_and_store_component_metadata(
     ctx: &BuildContext<'_>,
     component_name: &ComponentName,
 ) -> anyhow::Result<ExtractedComponentMetadata> {
-    if let Some(metadata) = ctx
-        .extracted_metadata
-        .lock()
-        .unwrap()
-        .get(component_name)
-        .cloned()
-    {
+    if let Some(metadata) = ctx.extracted_component_metadata(component_name) {
         return Ok(metadata);
     }
     if let Some(installed) = ctx
         .application_context()
-        .installed_components
-        .get(component_name)
+        .installed_component(component_name)
     {
         let metadata = ctx
             .component_metadata()
             .add_cached_component_metadata(component_name, installed.metadata.clone())
             .await?;
-        ctx.extracted_metadata
-            .lock()
-            .unwrap()
-            .insert(component_name.clone(), metadata.clone());
+        ctx.store_extracted_component_metadata(component_name.clone(), metadata.clone());
         return Ok(metadata);
     }
     let component = ctx.application().component(component_name);
     let wasm = component.wasm();
     let extracted_component_metadata = component.extracted_component_metadata(&wasm);
 
-    let metadata = new_task_up_to_date_check(ctx)
+    let metadata = ctx
+        .new_task_up_to_date_check()
         .with_task_result_marker(ExtractComponentMetadataMarkerHash { component_name })?
         .with_sources(|| vec![&wasm])
         .with_targets(|| vec![&extracted_component_metadata])
@@ -102,10 +92,7 @@ pub async fn extract_and_store_component_metadata(
                 .await
         }
     }?;
-    ctx.extracted_metadata
-        .lock()
-        .unwrap()
-        .insert(component_name.clone(), metadata.clone());
+    ctx.store_extracted_component_metadata(component_name.clone(), metadata.clone());
     Ok(metadata)
 }
 

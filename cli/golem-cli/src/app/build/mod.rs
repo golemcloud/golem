@@ -14,16 +14,17 @@
 
 use self::check::check_build_tool_requirements;
 use self::extract_component_metadata::extract_and_store_component_metadata;
-use crate::app::build::componentize::build_components;
+use self::plan::bridge_dependencies;
+use crate::app::build::componentize::build_component;
 use crate::app::build::gen_bridge::{
-    BridgeGenerationPlan, build_owner_components, component_tool_dependency_components,
-    gen_bridge_sdk_targets, local_tool_middleware_components, plan_custom_bridge_generation,
-    plan_dependency_guest_bridge_generation_for_components_lenient,
+    BridgeGenerationPlan, gen_bridge_sdk_targets, local_tool_middleware_components,
+    plan_custom_bridge_generation,
     plan_explicit_manifest_guest_bridge_generation_for_components_lenient,
     plan_manifest_external_bridge_generation_for_components_lenient,
-    plan_repl_bridge_generation_lenient, validate_dependency_tool_bridge_presentations,
-    validate_host_managed_bridge_targets, validate_no_ambient_tool_collisions,
-    validate_no_output_dir_collisions, validate_supported_bridge_targets, write_repl_metadata,
+    plan_repl_bridge_generation_lenient, resolve_dependency_guest_bridge_inputs,
+    validate_dependency_tool_bridge_presentations, validate_host_managed_bridge_targets,
+    validate_no_ambient_tool_collisions, validate_no_output_dir_collisions,
+    validate_supported_bridge_targets, write_repl_metadata,
 };
 use crate::app::context::BuildContext;
 use crate::bridge_gen::BridgeMode;
@@ -32,10 +33,9 @@ use crate::log::{LogColorize, LogIndent, log_action, log_error, logln};
 use crate::model::app::{
     AppBuildStep, BridgeSdkTarget, ComponentDependency, CustomBridgeSdkTarget,
 };
-use crate::model::cascade::property::Property;
 use crate::model::language::GuestLanguage;
 use golem_common::model::agent::AgentTypeName;
-use golem_common::model::agent::extraction::ExtractedComponentMetadata;
+use golem_common::model::agent::ExtractedComponentMetadata;
 use golem_common::model::component::ComponentName;
 use golem_common::model::tool::ToolName;
 use itertools::Itertools;
@@ -49,81 +49,299 @@ pub mod extract_component_metadata;
 pub mod gen_bridge;
 pub mod go_inputs;
 pub mod go_toolchain;
+pub mod plan;
 pub mod sizes;
 pub mod task_result_marker;
 pub mod up_to_date_check;
 
-pub async fn build_app(ctx: &BuildContext<'_>) -> anyhow::Result<BTreeSet<ComponentName>> {
-    if ctx.should_run_step(AppBuildStep::Check) {
-        check_build_tool_requirements(ctx).await?;
-    }
-
-    build_app_with_build_plan(ctx).await
+#[derive(Default)]
+pub struct BuildExecution {
+    progress: std::sync::Mutex<plan::BuildProgress>,
+    extracted: std::sync::Mutex<BTreeMap<ComponentName, ExtractedComponentMetadata>>,
+    resolved_tool_grants: crate::model::tool_release::ResolvedToolGrants,
+    resolved_middleware_grants: crate::command_handler::ResolvedToolMiddlewareGrants,
+    environment_tools: Option<crate::app::context::ResolvedEnvironmentTools>,
 }
 
-async fn build_app_with_build_plan(
+impl BuildExecution {
+    fn progress(&self) -> plan::BuildProgress {
+        self.progress.lock().unwrap().clone()
+    }
+
+    pub(crate) fn completed_components(&self) -> BTreeSet<ComponentName> {
+        self.progress.lock().unwrap().completed.clone()
+    }
+
+    pub(crate) fn extracted_metadata(&self) -> BTreeMap<ComponentName, ExtractedComponentMetadata> {
+        self.extracted.lock().unwrap().clone()
+    }
+
+    pub(crate) fn component_metadata(
+        &self,
+        name: &ComponentName,
+    ) -> Option<ExtractedComponentMetadata> {
+        self.extracted.lock().unwrap().get(name).cloned()
+    }
+
+    pub(crate) fn store_component_metadata(
+        &self,
+        name: ComponentName,
+        metadata: ExtractedComponentMetadata,
+    ) {
+        self.extracted.lock().unwrap().insert(name, metadata);
+    }
+
+    pub(crate) fn remove_component_metadata(&self, name: &ComponentName) {
+        self.extracted.lock().unwrap().remove(name);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_environment_tools(
+        mut self,
+        tools: crate::app::context::ResolvedEnvironmentTools,
+    ) -> Self {
+        self.environment_tools = Some(tools);
+        self
+    }
+
+    pub(crate) fn with_resolved_grants(
+        tools: crate::model::tool_release::ResolvedToolGrants,
+        middlewares: crate::command_handler::ResolvedToolMiddlewareGrants,
+    ) -> Self {
+        Self {
+            resolved_tool_grants: tools,
+            resolved_middleware_grants: middlewares,
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn resolved_tool_grants(&self) -> &crate::model::tool_release::ResolvedToolGrants {
+        &self.resolved_tool_grants
+    }
+
+    pub(crate) fn resolved_middleware_grants(
+        &self,
+    ) -> &crate::command_handler::ResolvedToolMiddlewareGrants {
+        &self.resolved_middleware_grants
+    }
+
+    pub(crate) fn environment_tools(
+        &self,
+    ) -> Option<&crate::app::context::ResolvedEnvironmentTools> {
+        self.environment_tools.as_ref()
+    }
+
+    fn bridge_dependency_is_available(
+        &self,
+        operation: &bridge_dependencies::BridgeDependencyOperation,
+    ) -> bool {
+        match operation {
+            bridge_dependencies::BridgeDependencyOperation::ToolRelease(reference) => {
+                self.resolved_tool_grants.get(reference).is_some()
+            }
+            bridge_dependencies::BridgeDependencyOperation::MiddlewareRelease(reference) => {
+                self.resolved_middleware_grants.get(reference).is_some()
+            }
+            bridge_dependencies::BridgeDependencyOperation::EnvironmentTools { .. } => {
+                self.environment_tools.is_some()
+            }
+        }
+    }
+
+    pub(crate) fn complete_environment_bridge_dependencies(
+        &mut self,
+        result: crate::app::context::ResolvedEnvironmentTools,
+    ) {
+        self.environment_tools = Some(result);
+    }
+
+    pub(crate) fn complete_tool_bridge_dependency(
+        &mut self,
+        reference: golem_common::model::tool_release::ToolReleaseReference,
+        grant: golem_common::model::environment_tool_grant::EnvironmentToolGrantWithDetails,
+    ) {
+        self.resolved_tool_grants.insert(reference, grant);
+    }
+
+    pub(crate) fn complete_middleware_bridge_dependency(
+        &mut self,
+        reference: golem_common::model::tool_middleware_release::ToolMiddlewareReleaseReference,
+        grant: golem_common::model::environment_tool_middleware_grant::EnvironmentToolMiddlewareGrantWithDetails,
+    ) {
+        self.resolved_middleware_grants.insert(reference, grant);
+    }
+}
+
+pub enum BuildAdvance {
+    Complete,
+    ResolveBridgeDependencies(BTreeSet<bridge_dependencies::BridgeDependencyId>),
+}
+
+fn check_middleware_artifacts(
     ctx: &BuildContext<'_>,
-) -> anyhow::Result<BTreeSet<ComponentName>> {
-    let explicit_bridge_component_names = ctx
-        .application_context()
-        .selected_component_names()
+    components: BTreeSet<ComponentName>,
+) -> anyhow::Result<()> {
+    if !ctx.should_run_step(AppBuildStep::GenBridge) || ctx.should_run_step(AppBuildStep::Build) {
+        return Ok(());
+    }
+    for name in components {
+        if ctx
+            .application_context()
+            .installed_component(&name)
+            .is_none()
+        {
+            check::check_requirement(
+                &plan::BuildRequirement::ExistingFile {
+                    path: ctx.application().component(&name).wasm(),
+                    build_excluded: !ctx
+                        .application()
+                        .component(&name)
+                        .build_commands()
+                        .is_empty(),
+                    component: name,
+                },
+                ctx.application_config(),
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn pending_bridge_dependencies(
+    ctx: &BuildContext<'_>,
+    checked_plan: &plan::BuildPlan,
+    extracted: &BTreeMap<ComponentName, ExtractedComponentMetadata>,
+) -> anyhow::Result<BTreeSet<bridge_dependencies::BridgeDependencyId>> {
+    if !ctx.should_run_step(AppBuildStep::GenBridge) {
+        return Ok(BTreeSet::new());
+    }
+    let selected = checked_plan.bridge_dependencies().selected(
+        ctx.application_context(),
+        &checked_plan.selected_components(extracted),
+        extracted,
+        ctx.execution().environment_tools(),
+        checked_plan.bridge_dependency_limits(),
+    )?;
+    let mut pending = BTreeSet::new();
+    for id in selected {
+        let operation = checked_plan.bridge_dependencies().operation(&id)?;
+        if !ctx.execution().bridge_dependency_is_available(operation) {
+            pending.insert(id);
+        }
+    }
+    Ok(pending)
+}
+
+/// Build and check the command-scoped plan from the loaded application snapshot.
+pub async fn inspect_build_requirements(ctx: &BuildContext<'_>) -> anyhow::Result<plan::BuildPlan> {
+    let requirements = plan::plan_build(
+        ctx,
+        ctx.should_run_step(AppBuildStep::GenBridge) || ctx.should_run_step(AppBuildStep::Check),
+    )?;
+    requirements.check_selected_stage_cycles(&BTreeMap::new())?;
+    check_middleware_artifacts(ctx, requirements.initial_middleware_components())?;
+    let selected = requirements.selected_components(&BTreeMap::new());
+    requirements.bridge_dependencies().selected(
+        ctx.application_context(),
+        &selected,
+        &BTreeMap::new(),
+        None,
+        requirements.bridge_dependency_limits(),
+    )?;
+    let mut checked_tools = if ctx.should_run_step(AppBuildStep::Check) {
+        check_build_tool_requirements(
+            ctx,
+            requirements
+                .stages()
+                .filter(|stage| stage.commands().next().is_some())
+                .map(|stage| &stage.component),
+        )?
+    } else {
+        BTreeSet::new()
+    };
+    // Conditional candidates need their tooling now, but their artifacts only
+    // when metadata activates the corresponding selection rule.
+    for requirement in requirements.requirements() {
+        if let plan::BuildRequirement::Preparation { preparation } = requirement
+            && !preparation.manifest().exists()
+        {
+            continue;
+        }
+        let tool = match requirement {
+            plan::BuildRequirement::ManagedGoToolchain
+            | plan::BuildRequirement::Preparation {
+                preparation: plan::CommonDependencies::Go(_),
+            } => Some("golem-go-toolchain"),
+            plan::BuildRequirement::Preparation {
+                preparation: plan::CommonDependencies::Npm(_),
+            } => Some("npm"),
+            plan::BuildRequirement::Preparation {
+                preparation: plan::CommonDependencies::Moon(_),
+            } => Some("moon"),
+            plan::BuildRequirement::ExistingFile { component, .. }
+                if !selected.contains(component) =>
+            {
+                continue;
+            }
+            _ => None,
+        };
+        if tool.is_none_or(|tool| checked_tools.insert(tool)) {
+            check::check_requirement(requirement, ctx.application_config())?;
+        }
+    }
+    tracing::debug!(
+        selected = ?requirements.explicit_components(),
+        requirements = ?requirements.requirements(),
+        bridge_dependencies = ?requirements.bridge_dependencies(),
+        selection_rules = ?requirements.selection_rules(),
+        "Checked host build plan"
+    );
+    for stage in requirements.stages() {
+        tracing::debug!(component = %stage.component, dependencies = ?stage.dependencies, inputs = ?stage.inputs, "Checked build stage");
+        for (index, action) in stage.actions.iter().enumerate() {
+            tracing::debug!(component = %stage.component, index, inputs = ?action.inputs, outputs = ?action.outputs, requirements = ?action.requirements, effects = ?action.effects, "Checked build action");
+        }
+    }
+    for (request, action) in requirements.bridges() {
+        tracing::debug!(?request, inputs = ?action.inputs, outputs = ?action.outputs, effects = ?action.effects, "Checked build bridge");
+    }
+    // Check inspects dependency candidates without adding their recipes to execution.
+    if ctx.should_run_step(AppBuildStep::Check) && !ctx.should_run_step(AppBuildStep::GenBridge) {
+        plan::plan_build(ctx, false)
+    } else {
+        Ok(requirements)
+    }
+}
+
+pub async fn build_app(
+    ctx: &BuildContext<'_>,
+    checked_plan: &plan::BuildPlan,
+) -> anyhow::Result<BuildAdvance> {
+    for (component, metadata) in &ctx.extracted_metadata() {
+        validate_no_ambient_tool_collisions(ctx, component, &metadata.tools)?;
+    }
+    if let BuildAdvance::ResolveBridgeDependencies(inputs) =
+        build_components_with_dependency_ordering(ctx, checked_plan).await?
+    {
+        return Ok(BuildAdvance::ResolveBridgeDependencies(inputs));
+    }
+    let explicit_bridge_component_names = checked_plan
+        .explicit_components()
         .iter()
         .cloned()
         .collect::<Vec<_>>();
-    let has_dependency_guest_request =
-        ctx.should_run_step(AppBuildStep::GenBridge)
-            && (selected_component_names_have_guest_bridge_dependencies(
-                ctx,
-                &explicit_bridge_component_names,
-            ) || ctx.custom_bridge_sdk_target().is_none()
-                && ctx.application().bridge_sdks().for_all_used_modes().any(
-                    |(_, mode, targets)| {
-                        mode == BridgeMode::Guest
-                            && targets.tools.as_ref().is_some_and(|tools| {
-                                manifest_tool_bridge_request_may_match_selected_components(
-                                    ctx,
-                                    tools,
-                                    &explicit_bridge_component_names,
-                                )
-                            })
-                    },
-                ));
-    let effective_component_names = if has_dependency_guest_request {
-        selected_component_names_with_dependencies_for_build(ctx).await?
-    } else {
-        explicit_bridge_component_names.clone()
-    };
-    let requests = if ctx.should_run_step(AppBuildStep::GenBridge) {
-        bridge_requests(ctx, &explicit_bridge_component_names)
-    } else {
-        Vec::new()
-    };
-    let mut validated_targets = Vec::<(BridgeRequestId, BridgeSdkTarget)>::new();
-    let claims = bridge_output_dir_claims(ctx, &explicit_bridge_component_names);
-    let mut pending_components = effective_component_names
-        .iter()
-        .cloned()
-        .collect::<BTreeSet<_>>();
-    let mut built_components = BTreeSet::<ComponentName>::new();
-    let mut available_guest_bridge_dependencies = BTreeSet::new();
-    let mut generated_guest_target_keys = BTreeSet::<BridgeSdkTargetKey>::new();
-    let mut completed_components = BTreeSet::new();
-
-    build_components_with_dependency_ordering(
-        ctx,
-        has_dependency_guest_request,
-        &claims,
-        &mut validated_targets,
-        &mut generated_guest_target_keys,
-        &mut pending_components,
-        &mut built_components,
-        &mut available_guest_bridge_dependencies,
-        &mut completed_components,
-    )
-    .await?;
+    let has_dependency_guest_request = checked_plan
+        .bridges()
+        .contains_key(&BridgeRequestId::DependencyGuest);
+    let plan::BuildProgress {
+        mut validated_targets,
+        mut generated_guest_target_keys,
+        completed_bridge_requests,
+        ..
+    } = ctx.execution().progress();
 
     if has_dependency_guest_request {
-        let extracted = ctx.extracted_metadata.lock().unwrap().clone();
+        let extracted = ctx.extracted_metadata();
         let targets = validated_targets
             .iter()
             .filter(|(request, _)| *request == BridgeRequestId::DependencyGuest)
@@ -138,7 +356,9 @@ async fn build_app_with_build_plan(
         BridgeRequestId::ManifestGuest,
         BridgeRequestId::Repl,
     ] {
-        if !requests.contains(&request_id) {
+        if !checked_plan.bridges().contains_key(&request_id)
+            || completed_bridge_requests.contains(&request_id)
+        {
             continue;
         }
 
@@ -155,8 +375,11 @@ async fn build_app_with_build_plan(
             request_id,
             plan.targets.clone(),
             &mut validated_targets,
-            &claims,
+            checked_plan,
             generated_target_keys,
+            ctx.execution()
+                .environment_tools()
+                .map_or(0, |tools| tools.result_count()),
         )?;
 
         let exact_targets = plan.targets.clone();
@@ -205,9 +428,13 @@ async fn build_app_with_build_plan(
             )
             .await?;
         }
+        let mut progress = ctx.execution().progress.lock().unwrap();
+        progress.validated_targets = validated_targets.clone();
+        progress.generated_guest_target_keys = generated_guest_target_keys.clone();
+        progress.completed_bridge_requests.insert(request_id);
     }
 
-    Ok(completed_components)
+    Ok(BuildAdvance::Complete)
 }
 
 fn target_dependency(target: &BridgeSdkTarget) -> ComponentDependency {
@@ -235,18 +462,24 @@ fn target_dependency(target: &BridgeSdkTarget) -> ComponentDependency {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+enum BuildWork<'a> {
+    Complete,
+    ResolveBridgeDependencies(BTreeSet<bridge_dependencies::BridgeDependencyId>),
+    ExtractMetadata(ComponentName),
+    GenerateDependencyBridges(Vec<BridgeSdkTarget>),
+    ExecuteComponentStage {
+        stage: &'a plan::BuildStage,
+        values: BTreeSet<plan::BuildValue>,
+    },
+}
+
 async fn build_components_with_dependency_ordering(
     ctx: &BuildContext<'_>,
-    has_dependency_guest_request: bool,
-    claims: &[OutputDirClaim],
-    validated_targets: &mut Vec<(BridgeRequestId, BridgeSdkTarget)>,
-    generated_guest_target_keys: &mut BTreeSet<BridgeSdkTargetKey>,
-    pending_components: &mut BTreeSet<ComponentName>,
-    built_components: &mut BTreeSet<ComponentName>,
-    available_guest_bridge_dependencies: &mut BTreeSet<ComponentDependency>,
-    completed_components: &mut BTreeSet<ComponentName>,
-) -> anyhow::Result<()> {
+    checked_plan: &plan::BuildPlan,
+) -> anyhow::Result<BuildAdvance> {
+    let has_dependency_guest_request = checked_plan
+        .bridges()
+        .contains_key(&BridgeRequestId::DependencyGuest);
     let _indent = if ctx.should_run_step(AppBuildStep::Build) {
         log_action("Building", "components");
         Some(LogIndent::new())
@@ -254,245 +487,192 @@ async fn build_components_with_dependency_ordering(
         None
     };
 
-    let owners = build_owner_components(ctx);
-    let mut extracted = BTreeMap::new();
-    while !pending_components.is_empty() {
-        if has_dependency_guest_request {
-            expand_build_component_dependencies(
-                ctx,
-                pending_components,
-                built_components,
-                &extracted,
-            )?;
-        }
-        if has_dependency_guest_request && !ctx.should_run_step(AppBuildStep::Build) {
-            for component_name in pending_components
-                .iter()
-                .filter(|name| !extracted.contains_key(*name))
-                .cloned()
-                .collect::<Vec<_>>()
-            {
-                let wasm = ctx.application().component(&component_name).wasm();
-                if !wasm.exists() {
-                    continue;
-                }
-                let metadata = extract_and_store_component_metadata(ctx, &component_name).await?;
-                extracted.insert(component_name.clone(), metadata);
-                built_components.insert(component_name);
+    loop {
+        let work = {
+            let extracted = ctx.execution().extracted.lock().unwrap();
+            let mut progress = ctx.execution().progress.lock().unwrap();
+            next_build_work(ctx, checked_plan, &mut progress, &extracted)?
+        };
+        match work {
+            BuildWork::Complete => return Ok(BuildAdvance::Complete),
+            BuildWork::ResolveBridgeDependencies(inputs) => {
+                return Ok(BuildAdvance::ResolveBridgeDependencies(inputs));
             }
-        }
-        let mut made_progress = false;
-
-        if has_dependency_guest_request
-            && generate_available_dependency_guest_bridges(
-                ctx,
-                claims,
-                validated_targets,
-                generated_guest_target_keys,
-                pending_components,
-                built_components,
-                available_guest_bridge_dependencies,
-            )
-            .await?
-        {
-            made_progress = true;
-        }
-
-        let mut buildable_components = Vec::new();
-        for component_name in pending_components.iter() {
-            if !has_dependency_guest_request
-                || component_guest_bridge_requirements(ctx, component_name)
-                    .iter()
-                    .all(|dependency| {
-                        let Some(language) =
-                            ctx.application().component(component_name).guest_language()
-                        else {
-                            return match dependency {
-                                ComponentDependency::Agent {
-                                    component_name,
-                                    agent_type_name,
-                                } => extracted.get(component_name).is_some_and(|metadata| {
-                                    metadata
-                                        .agent_types
-                                        .iter()
-                                        .any(|agent| &agent.type_name == agent_type_name)
-                                }),
-                                ComponentDependency::Tool { tool_name, .. } => {
-                                    dependency.component_name().is_none_or(|provider| {
-                                        extracted.get(provider).is_some_and(|metadata| {
-                                            metadata
-                                                .tools
-                                                .iter()
-                                                .any(|tool| tool.name() == Some(tool_name.as_str()))
-                                        })
-                                    })
-                                }
-                            };
-                        };
-                        validated_targets.iter().any(|(_, target)| {
-                            target.target_language == language
-                                && target_dependency(target) == *dependency
-                                && generated_guest_target_keys
-                                    .contains(&BridgeSdkTargetKey::from_bridge_target(ctx, target))
-                        })
-                    })
-            {
-                buildable_components.push(component_name.clone());
+            BuildWork::ExtractMetadata(component) => {
+                extract_and_check_component_metadata(ctx, checked_plan, &component).await?;
             }
-        }
-
-        for component_name in buildable_components {
-            if ctx.should_run_step(AppBuildStep::Build) {
-                ctx.extracted_metadata
-                    .lock()
-                    .unwrap()
-                    .remove(&component_name);
-                build_components(ctx, &component_name).await?;
-                completed_components.insert(component_name.clone());
-            }
-
-            pending_components.remove(&component_name);
-            built_components.insert(component_name.clone());
-            if has_dependency_guest_request {
-                let component = ctx.application().component(&component_name);
-                if component.wasm().exists() {
-                    let metadata =
-                        extract_and_store_component_metadata(ctx, &component_name).await?;
-                    validate_no_ambient_tool_collisions(ctx, &component_name, &metadata.tools)?;
-                    extracted.insert(component_name.clone(), metadata);
-                }
-                expand_build_component_dependencies(
-                    ctx,
-                    pending_components,
-                    built_components,
-                    &extracted,
-                )?;
-                let metadata = extracted.get(&component_name);
-                if !owners.contains(&component_name) {
-                    made_progress = true;
-                    continue;
-                }
-                let tool_names = component_tool_dependency_components(ctx, &component_name)
+            BuildWork::GenerateDependencyBridges(targets) => {
+                let generated = targets
                     .iter()
-                    .flat_map(|name| {
-                        ctx.application()
-                            .component(name)
-                            .properties()
-                            .dependencies
-                            .clone()
+                    .map(|target| {
+                        (
+                            BridgeSdkTargetKey::from_bridge_target(ctx, target),
+                            target_dependency(target),
+                        )
                     })
-                    .filter_map(|dependency| match dependency {
-                        ComponentDependency::Tool { tool_name, .. } => {
-                            Some(tool_name.as_str().to_string())
-                        }
-                        _ => None,
-                    })
-                    .collect::<BTreeSet<_>>();
-                if tool_names.is_empty() {
-                    made_progress = true;
-                    continue;
-                }
-                let mapping = metadata
-                    .into_iter()
-                    .flat_map(|metadata| &metadata.agent_types)
-                    .map(|agent| (agent.type_name.clone(), component_name.clone()))
-                    .collect();
-                let agents = ctx.application().resolve_agents(&mapping)?;
-                let mut bindings = component
-                    .layer_properties()
-                    .tool_bindings
-                    .value()
-                    .iter()
-                    .filter(|(name, _)| tool_names.contains(*name))
-                    .map(|(_, binding)| binding.clone())
                     .collect::<Vec<_>>();
-                for agent in metadata
-                    .into_iter()
-                    .flat_map(|metadata| &metadata.agent_types)
-                {
-                    let resolved = agents
-                        .agent(&agent.type_name)
-                        .expect("extracted agent has resolved bindings");
-                    bindings.extend(
-                        resolved
-                            .tool_bindings()
-                            .iter()
-                            .filter(|(name, _)| tool_names.contains(*name))
-                            .map(|(_, binding)| binding.clone()),
-                    );
-                }
-                for binding in bindings {
-                    pending_components.extend(
-                        local_tool_middleware_components(ctx, Some(&binding), &extracted)?
-                            .difference(built_components)
-                            .cloned(),
-                    );
+                gen_bridge_sdk_targets(ctx, targets).await?;
+                let mut progress = ctx.execution().progress.lock().unwrap();
+                for (key, dependency) in generated {
+                    progress.generated_guest_target_keys.insert(key);
+                    progress
+                        .available_guest_bridge_dependencies
+                        .insert(dependency);
                 }
             }
-            made_progress = true;
-        }
-
-        if !made_progress {
-            report_guest_bridge_dependency_ordering_cycle(
-                ctx,
-                pending_components,
-                available_guest_bridge_dependencies,
-                &extracted,
-            )?;
+            BuildWork::ExecuteComponentStage { stage, values } => {
+                if ctx.should_run_step(AppBuildStep::Build) {
+                    ctx.remove_extracted_component_metadata(&stage.component);
+                    build_component(ctx, stage).await?;
+                }
+                checked_plan.complete(
+                    &mut ctx.execution().progress.lock().unwrap(),
+                    &stage.component,
+                    &values,
+                )?;
+                if has_dependency_guest_request
+                    && ctx
+                        .application()
+                        .component(&stage.component)
+                        .wasm()
+                        .exists()
+                {
+                    extract_and_check_component_metadata(ctx, checked_plan, &stage.component)
+                        .await?;
+                }
+            }
         }
     }
-
-    Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn generate_available_dependency_guest_bridges(
+fn next_build_work<'a>(
     ctx: &BuildContext<'_>,
-    claims: &[OutputDirClaim],
-    validated_targets: &mut Vec<(BridgeRequestId, BridgeSdkTarget)>,
-    generated_guest_target_keys: &mut BTreeSet<BridgeSdkTargetKey>,
+    checked_plan: &'a plan::BuildPlan,
+    progress: &mut plan::BuildProgress,
+    extracted: &BTreeMap<ComponentName, ExtractedComponentMetadata>,
+) -> anyhow::Result<BuildWork<'a>> {
+    let pending = checked_plan
+        .selected_components(extracted)
+        .difference(&progress.completed)
+        .cloned()
+        .collect::<BTreeSet<_>>();
+    check_middleware_artifacts(ctx, checked_plan.required_middleware_components(extracted))?;
+    for name in &pending {
+        for requirement in checked_plan
+            .stage(name)?
+            .actions
+            .iter()
+            .flat_map(|action| &action.requirements)
+        {
+            if matches!(requirement, plan::BuildRequirement::ExistingFile { .. }) {
+                check::check_requirement(requirement, ctx.application_config())?;
+            }
+        }
+    }
+    let inputs = pending_bridge_dependencies(ctx, checked_plan, extracted)?;
+    if !inputs.is_empty() {
+        return Ok(BuildWork::ResolveBridgeDependencies(inputs));
+    }
+    if pending.is_empty() {
+        return Ok(BuildWork::Complete);
+    }
+    if checked_plan
+        .bridges()
+        .contains_key(&BridgeRequestId::DependencyGuest)
+    {
+        if !ctx.should_run_step(AppBuildStep::Build)
+            && let Some(name) = pending.iter().find(|name| {
+                !extracted.contains_key(*name) && ctx.application().component(name).wasm().exists()
+            })
+        {
+            return Ok(BuildWork::ExtractMetadata(name.clone()));
+        }
+        let targets = available_dependency_guest_bridge_targets(
+            ctx,
+            checked_plan,
+            &pending,
+            progress,
+            extracted,
+        )?;
+        if !targets.is_empty() {
+            return Ok(BuildWork::GenerateDependencyBridges(targets));
+        }
+    }
+    let mut values = checked_plan.metadata_values(extracted);
+    values.extend(
+        progress
+            .validated_targets
+            .iter()
+            .filter(|(_, target)| {
+                progress
+                    .generated_guest_target_keys
+                    .contains(&BridgeSdkTargetKey::from_bridge_target(ctx, target))
+            })
+            .map(|(_, target)| plan::BuildValue::GuestBridge {
+                dependency: target_dependency(target),
+                language: target.target_language,
+            }),
+    );
+    let ready = checked_plan
+        .ready_stages(progress, &values)
+        .find(|stage| pending.contains(&stage.component));
+    if let Some(stage) = ready {
+        return Ok(BuildWork::ExecuteComponentStage { stage, values });
+    }
+    report_guest_bridge_dependency_ordering_cycle(
+        ctx,
+        &pending,
+        &progress.available_guest_bridge_dependencies,
+        extracted,
+    )?;
+    anyhow::bail!(NonSuccessfulExit)
+}
+
+async fn extract_and_check_component_metadata(
+    ctx: &BuildContext<'_>,
+    checked_plan: &plan::BuildPlan,
+    component: &ComponentName,
+) -> anyhow::Result<()> {
+    let metadata = extract_and_store_component_metadata(ctx, component).await?;
+    validate_no_ambient_tool_collisions(ctx, component, &metadata.tools)?;
+    checked_plan.check_selected_stage_cycles(&ctx.execution().extracted.lock().unwrap())
+}
+
+fn available_dependency_guest_bridge_targets(
+    ctx: &BuildContext<'_>,
+    checked_plan: &plan::BuildPlan,
     pending_components: &BTreeSet<ComponentName>,
-    built_components: &BTreeSet<ComponentName>,
-    available_guest_bridge_dependencies: &mut BTreeSet<ComponentDependency>,
-) -> anyhow::Result<bool> {
-    let scope_component_names = built_components
-        .iter()
-        .chain(pending_components.iter())
+    progress: &mut plan::BuildProgress,
+    extracted: &BTreeMap<ComponentName, ExtractedComponentMetadata>,
+) -> anyhow::Result<Vec<BridgeSdkTarget>> {
+    let scope_component_names = progress
+        .completed
+        .union(pending_components)
         .cloned()
         .collect::<Vec<_>>();
-    let built_component_names = built_components.iter().cloned().collect::<Vec<_>>();
-    let source_component_names = built_component_names
+    let source_component_names = scope_component_names
         .iter()
-        .filter(|component_name| ctx.application().component(component_name).wasm().exists())
+        .filter(|component_name| extracted.contains_key(*component_name))
         .cloned()
         .collect::<Vec<_>>();
-    let plan = plan_dependency_guest_bridge_generation_for_components_lenient(
+    let targets = resolve_dependency_guest_bridge_inputs(
         ctx,
         &source_component_names,
         &scope_component_names,
-    )
-    .await?;
-
-    let new_targets = validate_and_filter_new_bridge_targets(
-        ctx,
-        BridgeRequestId::DependencyGuest,
-        plan.targets,
-        validated_targets,
-        claims,
-        generated_guest_target_keys,
+        extracted,
     )?;
 
-    if !new_targets.is_empty() {
-        gen_bridge_sdk_targets(ctx, new_targets.clone()).await?;
-    }
-
-    generated_guest_target_keys.extend(
-        new_targets
-            .iter()
-            .map(|target| BridgeSdkTargetKey::from_bridge_target(ctx, target)),
-    );
-    available_guest_bridge_dependencies.extend(new_targets.iter().map(target_dependency));
-    Ok(!new_targets.is_empty())
+    validate_and_filter_new_bridge_targets(
+        ctx,
+        BridgeRequestId::DependencyGuest,
+        targets,
+        &mut progress.validated_targets,
+        checked_plan,
+        &mut progress.generated_guest_target_keys,
+        ctx.execution()
+            .environment_tools()
+            .map_or(0, |tools| tools.result_count()),
+    )
 }
 
 fn validate_and_filter_new_bridge_targets(
@@ -500,8 +680,9 @@ fn validate_and_filter_new_bridge_targets(
     request_id: BridgeRequestId,
     targets: Vec<BridgeSdkTarget>,
     validated_targets: &mut Vec<(BridgeRequestId, BridgeSdkTarget)>,
-    claims: &[OutputDirClaim],
+    checked_plan: &plan::BuildPlan,
     generated_target_keys: &mut BTreeSet<BridgeSdkTargetKey>,
+    bridge_dependency_edges: usize,
 ) -> anyhow::Result<Vec<BridgeSdkTarget>> {
     let mut new_targets = Vec::new();
     let mut new_target_keys = BTreeSet::new();
@@ -515,6 +696,10 @@ fn validate_and_filter_new_bridge_targets(
         }
     }
 
+    checked_plan.validate_bridge_expansion(
+        validated_targets.len().saturating_add(new_targets.len()),
+        bridge_dependency_edges,
+    )?;
     let mut tagged_targets = validated_targets.clone();
     tagged_targets.extend(
         new_targets
@@ -530,7 +715,7 @@ fn validate_and_filter_new_bridge_targets(
     validate_supported_bridge_targets(&exact_targets)?;
     validate_host_managed_bridge_targets(&exact_targets)?;
     validate_no_output_dir_collisions(&exact_targets)?;
-    validate_exact_targets_against_claims(&tagged_targets, claims)?;
+    validate_exact_targets_against_claims(&tagged_targets, checked_plan.output_claims())?;
 
     for target in &new_targets {
         validated_targets.push((request_id, target.clone()));
@@ -574,7 +759,7 @@ fn report_guest_bridge_dependency_ordering_cycle(
                     .join(", "),
             ));
         }
-        let bindings = ctx.application().environment_tool_bindings();
+        let bindings = ctx.application().environment_tool_bindings()?;
         for dependency in component_guest_bridge_requirements(ctx, component_name) {
             let ComponentDependency::Tool { tool_name, .. } = dependency else {
                 continue;
@@ -681,7 +866,7 @@ fn component_environment_tool_middleware_requirements(
     component_name: &ComponentName,
     extracted: &BTreeMap<ComponentName, ExtractedComponentMetadata>,
 ) -> anyhow::Result<BTreeSet<ComponentName>> {
-    let bindings = ctx.application().environment_tool_bindings();
+    let bindings = ctx.application().environment_tool_bindings()?;
     let mut components = BTreeSet::new();
     for dependency in &ctx
         .application()
@@ -709,28 +894,34 @@ fn selected_component_names_have_guest_bridge_dependencies(
         .any(|component_name| !component_guest_bridge_requirements(ctx, component_name).is_empty())
 }
 
-async fn selected_component_names_with_dependencies_for_build(
+fn needs_dependency_guest_bridges(
     ctx: &BuildContext<'_>,
-) -> anyhow::Result<Vec<ComponentName>> {
-    let mut selected = BTreeSet::<ComponentName>::new();
-    selected.extend(
-        ctx.application_context()
-            .selected_component_names()
-            .iter()
-            .cloned(),
-    );
-    expand_build_component_dependencies(ctx, &mut selected, &BTreeSet::new(), &BTreeMap::new())?;
-    Ok(selected.into_iter().collect())
+    selected_component_names: &[ComponentName],
+) -> bool {
+    selected_component_names_have_guest_bridge_dependencies(ctx, selected_component_names)
+        || ctx.custom_bridge_sdk_target().is_none()
+            && ctx
+                .application()
+                .bridge_sdks()
+                .for_all_used_modes()
+                .any(|(_, mode, targets)| {
+                    mode == BridgeMode::Guest
+                        && targets.tools.as_ref().is_some_and(|tools| {
+                            manifest_tool_bridge_request_may_match_selected_components(
+                                ctx,
+                                tools,
+                                selected_component_names,
+                            )
+                        })
+                })
 }
 
-fn expand_build_component_dependencies(
+fn manifest_middleware_selection_rules(
     ctx: &BuildContext<'_>,
-    selected: &mut BTreeSet<ComponentName>,
-    built: &BTreeSet<ComponentName>,
-    extracted: &BTreeMap<ComponentName, ExtractedComponentMetadata>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Vec<plan::BuildSelectionRule>> {
+    let mut rules = Vec::new();
     if ctx.should_run_step(AppBuildStep::GenBridge) && ctx.custom_bridge_sdk_target().is_none() {
-        let bindings = ctx.application().environment_tool_bindings();
+        let bindings = ctx.application().environment_tool_bindings()?;
         for (_, mode, targets) in ctx.application().bridge_sdks().for_all_used_modes() {
             if mode != BridgeMode::Guest {
                 continue;
@@ -741,55 +932,45 @@ fn expand_build_component_dependencies(
                 .map(|tools| tools.clone().into_set())
                 .unwrap_or_default();
             for (name, binding) in &bindings {
-                if matchers.contains("*")
-                    || matchers.contains(name)
-                    || extracted.iter().any(|(component, metadata)| {
-                        ctx.application_context()
-                            .selected_component_names()
-                            .contains(component)
-                            && matchers.contains(component.as_str())
-                            && metadata
-                                .tools
-                                .iter()
-                                .any(|tool| tool.name() == Some(name.as_str()))
-                    })
+                if !matchers.contains("*")
+                    && !matchers.contains(name)
+                    && !ctx
+                        .application_context()
+                        .selected_component_names()
+                        .iter()
+                        .any(|owner| matchers.contains(owner.as_str()))
                 {
-                    selected.extend(
-                        local_tool_middleware_components(ctx, Some(binding), extracted)?
-                            .difference(built)
-                            .cloned(),
-                    );
+                    continue;
+                }
+                let components =
+                    local_tool_middleware_components(ctx, Some(binding), &BTreeMap::new())?;
+                if components.is_empty() {
+                    continue;
+                }
+                for owner in ctx.application_context().selected_component_names() {
+                    let subject = if matchers.contains("*") || matchers.contains(name) {
+                        None
+                    } else if matchers.contains(owner.as_str()) {
+                        Some(ComponentDependency::Tool {
+                            tool_name: name.as_str().try_into().map_err(anyhow::Error::msg)?,
+                            source: crate::model::app::SubjectSource::Local {
+                                component_name: owner.clone(),
+                            },
+                        })
+                    } else {
+                        continue;
+                    };
+                    rules.push(plan::BuildSelectionRule {
+                        owner: owner.clone(),
+                        after_metadata: subject.is_some(),
+                        subject,
+                        components: components.clone(),
+                    });
                 }
             }
         }
     }
-    loop {
-        let selected_count_before = selected.len();
-        for dependency in selected
-            .iter()
-            .flat_map(|component_name| component_guest_bridge_requirements(ctx, component_name))
-            .collect::<Vec<_>>()
-        {
-            if let Some(component_name) = dependency.component_name()
-                && !built.contains(component_name)
-            {
-                selected.insert(component_name.clone());
-            }
-        }
-        for component in selected.clone() {
-            selected.extend(
-                component_environment_tool_middleware_requirements(ctx, &component, extracted)?
-                    .difference(built)
-                    .cloned(),
-            );
-        }
-
-        if selected.len() == selected_count_before {
-            break;
-        }
-    }
-
-    Ok(())
+    Ok(rules)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
@@ -1623,8 +1804,8 @@ bridge:
                 reason: "unsupported schema".into(),
             }],
         };
-        let ctx =
-            BuildContext::new(&app_ctx, &build_config).with_environment_tools(&environment_tools);
+        let execution = BuildExecution::default().with_environment_tools(environment_tools);
+        let ctx = BuildContext::new(&app_ctx, &build_config, &execution);
 
         let error = validate_manifest_guest_matchers_resolved(&ctx, &[], &[])
             .unwrap_err()
@@ -1665,14 +1846,28 @@ bridge:
     }
 
     fn bar_agent_type() -> golem_common::schema::AgentTypeSchema {
-        let agent_types =
-            serde_json::from_str::<Vec<golem_common::schema::AgentTypeSchema>>(include_str!(
-                "../../../test-data/goldenfiles/extracted-agent-types/code_first_snippets_ts.json"
-            ))
-            .unwrap();
-        agent_types
-            .into_iter()
-            .find(|agent_type| agent_type.type_name.as_str() == "BarAgent")
-            .unwrap()
+        use golem_common::model::agent::{AgentMode, Snapshotting};
+        use golem_common::schema::agent::{AgentConstructorSchema, AgentTypeKind, InputSchema};
+        golem_common::schema::AgentTypeSchema {
+            kind: AgentTypeKind::Regular,
+            type_name: golem_common::model::agent::AgentTypeName("BarAgent".to_string()),
+            description: String::new(),
+            source_language: String::new(),
+            schema: golem_common::schema::SchemaGraph::empty(),
+            constructor: AgentConstructorSchema {
+                name: None,
+                description: String::new(),
+                prompt_hint: None,
+                input_schema: InputSchema::parameters(vec![]),
+            },
+            methods: vec![],
+            dependencies: vec![],
+            mode: AgentMode::Ephemeral,
+            serial: true,
+            http_mount: None,
+            snapshotting: Snapshotting::Disabled(golem_schema::Empty {}),
+            config: vec![],
+            a2a: None,
+        }
     }
 }

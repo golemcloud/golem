@@ -141,67 +141,6 @@ async fn counters_repository(
 #[test]
 #[tracing::instrument]
 #[timeout("4m")]
-async fn fork_interrupted_worker(
-    deps: &EnvBasedTestDependencies,
-    _tracing: &Tracing,
-) -> anyhow::Result<()> {
-    let user = deps.user().await?;
-    let (_, env) = user.app_and_env().await?;
-    let host_http_port = 8586;
-
-    let stub = PollStub::start(host_http_port);
-
-    let component = user
-        .component(&env.id, "golem_it_http_tests_release")
-        .name("golem-it:http-tests")
-        .store()
-        .await?;
-    let env = HashMap::from([("PORT".to_string(), host_http_port.to_string())]);
-
-    let source_agent_id = agent_key!("HttpClient2");
-    let agent_id = user
-        .start_agent_with(&component.id, source_agent_id.clone(), env, Vec::new())
-        .await?;
-
-    user.log_output(&agent_id).await?;
-
-    user.invoke_agent(
-        &component,
-        &source_agent_id,
-        "start_polling",
-        data_value!("first"),
-    )
-    .await?;
-
-    user.wait_for_status(&agent_id, AgentStatus::Running, STATUS_TIMEOUT)
-        .await?;
-
-    user.interrupt(&agent_id).await?;
-
-    let oplog = user.get_oplog(&agent_id, OplogIndex::INITIAL).await?;
-
-    let last_index = OplogIndex::from_u64(oplog.len() as u64);
-
-    let target_agent_id = user.fork_worker(&agent_id, last_index).await?;
-
-    stub.respond("first");
-
-    user.wait_for_status(&target_agent_id, AgentStatus::Idle, STATUS_TIMEOUT)
-        .await?;
-
-    let result = user
-        .search_oplog(&target_agent_id, "Received first")
-        .await?;
-
-    stub.server.abort();
-
-    assert_eq!(result.len(), 1);
-    Ok(())
-}
-
-#[test]
-#[tracing::instrument]
-#[timeout("4m")]
 async fn fork_running_worker_1(
     deps: &EnvBasedTestDependencies,
     _tracing: &Tracing,

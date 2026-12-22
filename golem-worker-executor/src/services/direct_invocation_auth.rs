@@ -15,7 +15,6 @@
 use crate::services::golem_config::DirectInvocationAuthCacheConfig;
 use crate::services::rpc::RpcError;
 use async_trait::async_trait;
-use golem_common::cache::{BackgroundEvictionMode, Cache, FullCacheEvictionMode, SimpleCache};
 use golem_common::model::OwnedAgentId;
 use golem_common::model::account::AccountId;
 use golem_common::model::agent::AgentTypeName;
@@ -27,6 +26,9 @@ use golem_common::model::component::ComponentId;
 use golem_service_base::clients::registry::{RegistryService, RegistryServiceError};
 use golem_service_base::model::auth::AuthCtx;
 use golem_service_base::model::component::Component;
+use golem_service_support::cache::{
+    BackgroundEvictionMode, Cache, FullCacheEvictionMode, SimpleCache,
+};
 use std::sync::Arc;
 
 /// The account that owns the environment being accessed.

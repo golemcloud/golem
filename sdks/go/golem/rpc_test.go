@@ -7,10 +7,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/golemcloud/golem/sdks/go/golem/internal/link"
 	common "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_agent_common"
 	host "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_agent_host"
 	types "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_core_types"
-	witTypes "go.bytecodealliance.org/pkg/wit/types"
+	witTypes "github.com/golemcloud/golem/sdks/go/golem/internal/wittypes"
 )
 
 // The Go SDK's tests are layered (see the go-sdk-testing-strategy notes):
@@ -198,16 +199,19 @@ func TestDecodeOutputRejectsAMismatchedRemote(t *testing.T) {
 func TestRpcErrorsMapToDistinguishableKinds(t *testing.T) {
 	for _, tc := range []struct {
 		name string
-		in   host.RpcError
+		in   types.RpcError
 		want RemoteCallErrorKind
 	}{
-		{"protocol", host.MakeRpcErrorProtocolError("bad frame"), RemoteProtocolError},
-		{"denied", host.MakeRpcErrorDenied("nope"), RemoteDenied},
-		{"not found", host.MakeRpcErrorNotFound("no such agent"), RemoteNotFound},
-		{"internal", host.MakeRpcErrorRemoteInternalError("boom"), RemoteInternalError},
-		{"conflict", host.MakeRpcErrorConflict("the key is current"), RemoteConflict},
-		{"cancelled", host.MakeRpcErrorCancelled("withdrawn"), RemoteCancelled},
-		{"cannot cancel running", host.MakeRpcErrorCannotCancelRunning("running"), RemoteCannotCancelRunning},
+		{"protocol", types.MakeRpcErrorProtocolError("bad frame"), RemoteProtocolError},
+		{"denied", types.MakeRpcErrorDenied("nope"), RemoteDenied},
+		{"not found", types.MakeRpcErrorNotFound("no such agent"), RemoteNotFound},
+		{"internal", types.MakeRpcErrorRemoteInternalError("boom"), RemoteInternalError},
+		{"conflict", types.MakeRpcErrorConflict("the key is current"), RemoteConflict},
+		{"cancelled", types.MakeRpcErrorCancelled("withdrawn"), RemoteCancelled},
+		{"cannot cancel running", types.MakeRpcErrorCannotCancelRunning("running"), RemoteCannotCancelRunning},
+		{"resource exhausted", types.MakeRpcErrorResourceExhausted("quota exceeded"), RemoteResourceExhausted},
+		{"tool error", types.MakeRpcErrorRemoteToolError(types.MakeToolErrorInvalidInput("bad tool input")), RemoteToolError},
+		{"reentrant call", types.MakeRpcErrorReentrantCall("self"), RemoteReentrantCall},
 	} {
 		err := rpcErrorToGo("agent-1", "charge", tc.in)
 		var rce *RemoteCallError
@@ -223,10 +227,52 @@ func TestRpcErrorsMapToDistinguishableKinds(t *testing.T) {
 	}
 }
 
+func TestBaseRemoteToolErrorKeepsItsCause(t *testing.T) {
+	previous := link.ToolCallError
+	link.ToolCallError = nil
+	t.Cleanup(func() { link.ToolCallError = previous })
+	payload := EncodeTypedValue("retry later")
+	for _, tc := range []struct {
+		in   types.ToolError
+		kind ToolErrorKind
+		text string
+	}{
+		{types.MakeToolErrorInvalidToolName("missing"), ToolInvalidToolName, "missing"},
+		{types.MakeToolErrorInvalidCommandPath([]string{"missing", "command"}), ToolInvalidCommandPath, "missing.command"},
+		{types.MakeToolErrorInvalidInput("bad input"), ToolInvalidInput, "bad input"},
+		{types.MakeToolErrorConstraintViolation("bad constraint"), ToolConstraintViolation, "bad constraint"},
+		{types.MakeToolErrorInvalidResult("bad result"), ToolInvalidResult, "bad result"},
+		{types.MakeToolErrorCustomError(types.CustomToolError{Name: "retry", Payload: payload.wit}), ToolCustomError, "retry"},
+	} {
+		err := rpcErrorToGo("agent-1", "charge", types.MakeRpcErrorRemoteToolError(tc.in))
+		var remote *RemoteCallError
+		var cause *ToolError
+		if !errors.As(err, &remote) || remote.Kind != RemoteToolError || !errors.As(err, &cause) || cause.Kind != tc.kind {
+			t.Fatalf("lost tool error case %v: %v", tc.kind, err)
+		}
+		if !strings.Contains(err.Error(), tc.text) {
+			t.Fatalf("lost tool error detail %q: %v", tc.text, err)
+		}
+		if tc.kind == ToolCustomError {
+			if cause.ErrorName != "retry" {
+				t.Fatalf("custom name = %q", cause.ErrorName)
+			}
+			got, decodeErr := cause.Payload().JSON()
+			if decodeErr != nil || got != "retry later" {
+				t.Fatalf("custom payload JSON = %v, %v", got, decodeErr)
+			}
+			value, decodeErr := DecodeTypedValue[string](cause.Payload())
+			if decodeErr != nil || value != "retry later" {
+				t.Fatalf("custom payload decode = %q, %v", value, decodeErr)
+			}
+		}
+	}
+}
+
 // TestRemoteAgentErrorKeepsItsCause — A remote domain error must stay inspectable rather than collapsing to a string.
 func TestRemoteAgentErrorKeepsItsCause(t *testing.T) {
-	remote := common.MakeAgentErrorInvalidMethod("no such method: charge")
-	err := rpcErrorToGo("agent-1", "charge", host.MakeRpcErrorRemoteAgentError(remote))
+	remote := types.MakeAgentErrorInvalidMethod("no such method: charge")
+	err := rpcErrorToGo("agent-1", "charge", types.MakeRpcErrorRemoteAgentError(remote))
 
 	var rce *RemoteCallError
 	if !errors.As(err, &rce) {

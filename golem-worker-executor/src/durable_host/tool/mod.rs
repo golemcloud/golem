@@ -16,9 +16,9 @@
 //!
 //! The interface is wired into the linker for every agent component. Tool
 //! discovery is implemented as a durable environment-state read. Tool
-//! invocation authorization is enforced here for every admission, including
-//! middleware underlying calls, before the invocation backend, which is
-//! implemented separately on top of sidecar instances.
+//! invocation authorization is enforced here for guest and middleware underlying
+//! calls. External roots execute their already-admitted activation. The invocation
+//! backend is implemented separately on top of sidecar instances.
 
 mod accepted;
 mod access;
@@ -31,17 +31,19 @@ mod host;
 mod native;
 mod response;
 mod sidecar;
+mod start;
+mod start_input;
 
 #[cfg(test)]
 use accepted::{publish_no_body_terminals, recorded_tool_body_is_skipped};
 #[cfg(test)]
 use call::{caller_tool_owner, describe_tool_command};
 #[cfg(test)]
-use command::option_args;
-#[cfg(test)]
 use discovery::{merge_discovered_tools, terminal_tool_discovery_error};
 #[cfg(test)]
 use endpoints::cleanup_tool_endpoints;
+#[cfg(test)]
+use golem_service_base::model::tool_command::option_args;
 #[cfg(test)]
 use native::{
     await_native_entity_body, native_output_runtime_teardown_probe, select_native_body_result,
@@ -53,7 +55,6 @@ use accepted::execute_accepted_tool_call;
 use accepted::rollback_live_attachment_admission_rejection;
 use access::ToolAccess;
 use call::dispatch_tool_attempt;
-use call::dispatch_tool_call;
 use call::invoke_tool_terminal;
 use call::read_tool_attempt;
 use call::register_tool_admission;
@@ -61,9 +62,11 @@ use call::tool_admission_activity;
 use call::tool_rpc_for_current_owner;
 use call::tool_rpc_resource;
 pub(crate) use call::{ExternalToolCall, invoke_external_tool};
-use command::resolve_tool_command;
 use command::validate_stream_attachments;
 use discovery::classify_tool_discovery_error;
+use discovery::get_all_tools_access;
+use discovery::get_tool_access;
+pub(crate) use discovery::get_tool_model_access;
 use endpoints::admit_tool_response_secret_holds;
 use endpoints::cleanup_failed_tool_dispatch;
 use endpoints::close_stdin;
@@ -73,13 +76,13 @@ use endpoints::materialize_output_writer;
 use endpoints::native_output_handles;
 use endpoints::reject_output;
 pub use execution::fence_tool_operations_for_jump;
-use execution::get_tool_invoke_results;
 use execution::observe_tool_invoke_plans;
 pub(crate) use execution::prepare_tool_parent_end;
 pub(crate) use execution::settle_tool_children;
 pub(crate) use execution::settle_tool_children_at_return;
 pub(crate) use execution::settle_tool_children_owned;
 use execution::spawn_tool_execution;
+use golem_service_base::model::tool_command::resolve_tool_command;
 use native::guest_body_accepts_admission_rejection;
 use native::guest_trap_output_failure;
 pub use native::invoke_external_tool_host;
@@ -93,8 +96,9 @@ use response::decode_typed_tool_value;
 use response::encode_tool_operation_terminal;
 use response::encode_typed_tool_value;
 use response::first_output_limit_error;
+pub(crate) use response::project_tool_error;
 use response::project_tool_response;
-use response::project_tool_unit;
+pub(crate) use response::project_tool_response_value;
 use response::publish_output_completions;
 use response::terminal_from_response;
 use response::validate_declared_tool_error;
@@ -119,7 +123,7 @@ pub use operation::{
 
 use crate::durable_host::authorization::targets::tool_target;
 use crate::durable_host::concurrent::{
-    CallReplayOutcome, Cancellable, DurableCallSession, NotCancellable,
+    Cancellable, DurableCallSession, NotCancellable,
     authorize_live_permissions_at_serialized_access,
     authorize_live_permissions_at_serialized_access_with, reserve_invocation_id_before_await,
 };
@@ -144,19 +148,19 @@ use crate::durable_host::{
     StoreReplayState,
 };
 use crate::native_tool::{NativeToolInvocation, NativeToolKey, NativeToolOutput, NativeToolStdin};
+use crate::preview2::golem::core::types::RpcError as WitRpcError;
 use crate::preview2::golem::tool::host::{
-    ByteStreamCloseCause, ByteStreamFailure, Host, HostFutureInvokeResult,
-    HostFutureInvokeResultWithStore, HostToolOutput, HostToolRpc, HostToolRpcWithStore,
-    HostToolStdin, HostToolStdinClosed, HostToolStdinClosedWithStore, HostToolStdinWriter,
-    HostToolStdinWriterWithStore, HostWithStore, InvocationResult,
-    RegisteredTool as WitRegisteredTool, StreamWriteError, ToolRpcError, TypedSchemaValue,
+    ByteStreamCloseCause, ByteStreamFailure, Host, HostToolOutput, HostToolRpc,
+    HostToolRpcWithStore, HostToolStdin, HostToolStdinClosed, HostToolStdinClosedWithStore,
+    HostToolStdinWriter, HostToolStdinWriterWithStore, HostWithStore, InvocationResult,
+    RegisteredTool as WitRegisteredTool, StreamWriteError, TypedSchemaValue,
 };
 use crate::preview2::golem::tool::streams::{
     Host as HostToolStreams, HostToolOutputWriter, HostToolOutputWriterWithStore,
 };
 use crate::preview2::golem::tool::underlying::{
     Host as HostUnderlying, HostUnderlyingInvokeResult, HostUnderlyingInvokeResultWithStore,
-    HostUnderlyingTool, HostUnderlyingToolWithStore, UnderlyingError,
+    HostUnderlyingTool, HostUnderlyingToolWithStore,
 };
 use crate::preview2::tool_guest::exports::golem::tool::guest as tool_guest_exports;
 use crate::preview2::tool_middleware_guest::exports::golem::tool::tool_middleware_guest as tool_middleware_guest_exports;
@@ -183,8 +187,6 @@ use golem_common::model::agent::ResolvedOwnerContext;
 use golem_common::model::application::ApplicationName;
 use golem_common::model::caller::Caller;
 use golem_common::model::card::owner::ToolOwnerPattern;
-use golem_common::model::card::{ToolArgPattern, ToolIdentifier, ToolInvocationValue};
-use golem_common::model::component::ComponentName;
 use golem_common::model::durable_stream::{DurableStreamHandle, SessionStreamRole, StreamError};
 use golem_common::model::entity::{
     AgentEntity, EntityCallMode, EntityInvocationDescriptor, EntityInvocationPlanReference,
@@ -211,20 +213,16 @@ use golem_common::model::tool::{
     ToolActivationSnapshot, ToolBindingOwner, ToolDeploymentState, ToolInvocationInput,
     ToolInvocationOutput, ToolName,
 };
-use golem_common::schema::render::cli_text::value_to_cli_text_unredacted;
 use golem_common::schema::tool::DiscoveredTool;
-use golem_common::schema::tool::canonical::CanonicalSurfaceRef;
-use golem_common::schema::tool::wit::wire::{Host as HostToolCommon, Tool as WitTool, ToolError};
-use golem_common::schema::tool::{FlagShape, OptionShape, OptionSpec, Tool};
+use golem_common::schema::tool::Tool;
 use golem_common::schema::validation::{is_equivalent_cross_graph, validate_graph, validate_value};
-use golem_common::schema::wit::{
-    decode_graph, decode_value_with, encode_graph, encode_value_with_streams,
-};
-use golem_common::schema::{
-    FromSchema, SchemaType, SchemaValue, TypedSchemaValue as ModelTypedSchemaValue,
-};
+use golem_common::schema::{FromSchema, SchemaType, TypedSchemaValue as ModelTypedSchemaValue};
 use golem_common::schema::{IntoTypedSchemaValue, SchemaGraph};
 use golem_schema::schema::SchemaValueStream;
+use golem_schema::schema::tool::wit::wire::{Host as HostToolCommon, Tool as WitTool, ToolError};
+use golem_schema::schema::wit::{
+    decode_graph, decode_value_with, encode_graph, encode_value_with_streams,
+};
 use golem_service_base::error::worker_executor::{GolemSpecificWasmTrap, WorkerExecutorError};
 use std::future::Future;
 use std::pin::Pin;
@@ -250,7 +248,7 @@ pub fn add_common_to_linker<Ctx: WorkerCtx>(
     linker: &mut Linker<Ctx>,
     get: fn(&mut Ctx) -> &mut DurableWorkerCtx<Ctx>,
 ) -> wasmtime::Result<()> {
-    golem_common::schema::tool::wit::wire::add_to_linker::<_, ToolCommonHost<Ctx>>(linker, get)?;
+    golem_schema::schema::tool::wit::wire::add_to_linker::<_, ToolCommonHost<Ctx>>(linker, get)?;
     crate::preview2::golem::tool::streams::add_to_linker::<_, HasSelf<DurableWorkerCtx<Ctx>>>(
         linker, get,
     )?;
@@ -268,12 +266,6 @@ pub struct ToolRpcEntry {
 #[derive(Clone)]
 struct ToolRpcOwnerContext {
     owner_id: OwnedAgentId,
-}
-
-/// Host-side resource table entry backing the
-/// `golem:tool/host.future-invoke-result` resource.
-pub struct FutureInvokeResultEntry {
-    state: FutureToolInvokeState,
 }
 
 /// Invocation-scoped capability for the next layer of a recorded middleware chain.
@@ -387,17 +379,9 @@ struct FailedRetainedEntityResources {
     parent_end_attempted: bool,
 }
 
-struct ResolvedToolCommand {
-    command_index: usize,
-    args: Vec<ToolArgPattern<ToolInvocationValue>>,
-    stdin_required: Option<bool>,
-    stdout_required: Option<bool>,
-    stderr_required: Option<bool>,
-}
-
 struct PreparedToolCall {
     stdin: Option<ToolCallStdin>,
-    permit: LiveAuthorizationPermit,
+    permit: Option<LiveAuthorizationPermit>,
     operation: operation::ProvisionalOwnerToolOperation,
     plan: EntityInvocationPlanReference,
 }
@@ -423,8 +407,8 @@ struct ToolCaller<Ctx: WorkerCtx> {
     settlement: EntitySettlementContext<Ctx>,
     primary: Arc<crate::worker::Worker<Ctx>>,
     execution: Arc<crate::worker::instance::OwnerExecution>,
-    metadata: Arc<golem_service_base::model::component::Component>,
-    revision: golem_common::model::component::ComponentRevision,
+    metadata: Option<Arc<golem_service_base::model::component::Component>>,
+    revision: Option<golem_common::model::component::ComponentRevision>,
     publication_failure: durability::PublicationFailureContext<Ctx>,
     tracker: crate::durable_host::tail_work::TailWorkTracker,
     counter: Arc<std::sync::atomic::AtomicUsize>,
@@ -441,8 +425,10 @@ impl<Ctx: WorkerCtx> ToolCaller<Ctx> {
                 settlement,
                 primary: ctx.public_state.worker(),
                 execution: ctx.owner_execution.clone(),
-                metadata: Arc::new(ctx.owner_component_metadata().clone()),
-                revision: ctx.component_metadata().revision,
+                metadata: ctx.owner_component_metadata().cloned().map(Arc::new),
+                revision: ctx
+                    .executable_component_metadata()
+                    .map(|component| component.revision),
                 publication_failure: durability::PublicationFailureContext::new(ctx),
                 tracker: ctx.tail_work_tracker(),
                 counter: ctx.state.live_host_call_counter(),

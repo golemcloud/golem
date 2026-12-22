@@ -18,19 +18,23 @@ use golem_api_grpc::proto::golem::workerexecutor::v1::{
     ResolveRevertLastInvocationsRequest, RevertWorkerRequest,
     resolve_revert_last_invocations_response, revert_worker_response,
 };
+use golem_common::model::IdempotencyKey;
 use golem_common::model::PromiseId;
 use golem_common::model::agent::AgentMode;
 use golem_common::model::agent::{RevertLastInvocations, RevertToOplogIndex, RevertWorkerTarget};
 use golem_common::model::component::{ComponentRevision, PluginInstallationId};
 use golem_common::model::component::{InstalledPlugin, PluginPriority};
 use golem_common::model::environment_plugin_grant::EnvironmentPluginGrantId;
+use golem_common::model::oplog::AgentError;
 use golem_common::model::oplog::OplogEntry;
 use golem_common::model::oplog::PublicAgentInvocation;
 use golem_common::model::oplog::PublicOplogEntry;
 use golem_common::model::plugin_registration::PluginRegistrationId;
 use golem_common::model::{AgentStatus, OplogIndex};
-use golem_common::serialization::{decode, serialize};
+use golem_common::model::{ScheduleId, ScheduledAction, ShardAssignment, ShardId};
+use golem_common::serialization::{decode, deserialize, serialize};
 use golem_common::{agent_key, data_value};
+use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_test_framework::dsl::SETTLE_TIMEOUT;
 use golem_test_framework::dsl::{TestDsl, UpdateCounts};
 use golem_test_framework::dsl::{poll_until, within};
@@ -38,7 +42,12 @@ use golem_test_framework::oplog::{Count, OplogRules};
 use golem_worker_executor::services::golem_config::OplogConfig;
 use golem_worker_executor::storage::indexed::sqlite::SqliteIndexedStorage;
 use golem_worker_executor::storage::indexed::{IndexedStorageLabelledApi, IndexedStorageNamespace};
+use golem_worker_executor::storage::scheduler::{ClaimedScheduledAction, SchedulerStorageError};
+use golem_worker_executor_test_utils::assert_worker_error;
 use golem_worker_executor_test_utils::callers;
+use golem_worker_executor_test_utils::scheduler_storage_decorator::{
+    InnerSchedulerStorage, SchedulerStorageDecorator,
+};
 use golem_worker_executor_test_utils::{
     ComponentServiceOutage, LastUniqueId, PrecompiledComponent, TestContext, TestExecutorOverrides,
     WorkerExecutorTestDependencies, start, start_with_overrides,
@@ -391,6 +400,443 @@ async fn revert_successful_invocations(
     Ok(())
 }
 
+/// A revert that drops a blocked invocation keeps the invocation queued behind it pending. The
+/// revert starts the agent again, so the queued invocation runs without a resume, and the dropped
+/// invocation does not run again.
+#[test]
+#[tracing::instrument]
+#[timeout("4m")]
+async fn revert_runs_the_invocations_it_leaves_pending(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_rpc_rust")] agent_rpc_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_rpc_rust)
+        .store()
+        .await?;
+    let agent_id = agent_key!("RpcBlockingCounter", "revert-pending");
+    let worker_id = executor
+        .start_agent(&component.id, agent_id.clone())
+        .await?;
+
+    executor
+        .invoke_and_await_agent(&component, &agent_id, "inc_by", data_value!(1u64))
+        .await?;
+    let promise = executor
+        .invoke_and_await_agent(&component, &agent_id, "create_promise", data_value!())
+        .await?
+        .into_return_value()
+        .ok_or_else(|| anyhow::anyhow!("expected a promise ID"))?;
+    let retained_index = crate::revert_replay_tail::settled_oplog(&executor, &worker_id)
+        .await?
+        .last()
+        .unwrap()
+        .oplog_index;
+
+    let (blocked, queued) = block_on_the_promise_and_queue_inc_by(
+        &executor, &component, &agent_id, &worker_id, promise,
+    )
+    .await?;
+
+    executor
+        .revert(
+            &worker_id,
+            RevertWorkerTarget::RevertToOplogIndex(RevertToOplogIndex {
+                last_oplog_index: retained_index,
+            }),
+        )
+        .await?;
+
+    // The oplog read does not start the agent, so only the revert can run the queued invocation.
+    let oplog = executor
+        .wait_for_oplog(
+            &worker_id,
+            SETTLE_TIMEOUT,
+            "the queued inc_by to finish after the revert",
+            |oplog| {
+                oplog.iter().any(|entry| {
+                    matches!(&entry.entry, PublicOplogEntry::AgentInvocationFinished(finished)
+                        if finished.invocation_id == queued)
+                })
+            },
+        )
+        .await?;
+    let revert_index = oplog
+        .iter()
+        .find(|entry| matches!(entry.entry, PublicOplogEntry::Revert(_)))
+        .expect("the revert is recorded")
+        .oplog_index;
+    let starts_after_revert = |invocation_id| {
+        oplog
+            .iter()
+            .filter(|entry| entry.oplog_index > revert_index)
+            .filter(|entry| {
+                matches!(&entry.entry, PublicOplogEntry::AgentInvocationStarted(started)
+                if started.invocation_id == invocation_id)
+            })
+            .count()
+    };
+    assert_eq!(
+        starts_after_revert(queued),
+        1,
+        "the queued inc_by runs once after the revert"
+    );
+    assert_eq!(
+        starts_after_revert(blocked),
+        0,
+        "the dropped await_promise does not run again"
+    );
+
+    let value = executor
+        .invoke_and_await_agent(&component, &agent_id, "get_value", data_value!())
+        .await?
+        .into_typed::<u64>()?;
+    assert_eq!(
+        value, 11,
+        "the retained inc_by(1) and the queued inc_by(10)"
+    );
+    executor.check_oplog_is_queryable(&worker_id).await?;
+    Ok(())
+}
+
+/// The start after a revert fails when the successor's component metadata is unavailable. The
+/// scheduled resume that the revert committed retries the start, so the queued invocation runs
+/// once the component service is back, without a resume.
+#[test]
+#[tracing::instrument]
+#[timeout("4m")]
+async fn the_scheduled_resume_of_a_revert_retries_a_failed_start(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_rpc_rust")] agent_rpc_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let outage = Arc::new(ComponentServiceOutage::default());
+    let executor = start_with_overrides(
+        deps,
+        &context,
+        TestExecutorOverrides::default().with_component_service_outage(&outage),
+    )
+    .await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_rpc_rust)
+        .store()
+        .await?;
+    let agent_id = agent_key!("RpcBlockingCounter", "revert-start-retry");
+    let worker_id = executor
+        .start_agent(&component.id, agent_id.clone())
+        .await?;
+    executor
+        .invoke_and_await_agent(&component, &agent_id, "inc_by", data_value!(1u64))
+        .await?;
+    let promise = executor
+        .invoke_and_await_agent(&component, &agent_id, "create_promise", data_value!())
+        .await?
+        .into_return_value()
+        .ok_or_else(|| anyhow::anyhow!("expected a promise ID"))?;
+    let retained_index = crate::revert_replay_tail::settled_oplog(&executor, &worker_id)
+        .await?
+        .last()
+        .unwrap()
+        .oplog_index;
+    let (_, queued) = block_on_the_promise_and_queue_inc_by(
+        &executor, &component, &agent_id, &worker_id, promise,
+    )
+    .await?;
+
+    outage.make_metadata_unavailable_after_get(component.revision);
+    executor
+        .revert(
+            &worker_id,
+            RevertWorkerTarget::RevertToOplogIndex(RevertToOplogIndex {
+                last_oplog_index: retained_index,
+            }),
+        )
+        .await?;
+    poll_until(
+        SETTLE_TIMEOUT,
+        std::time::Duration::from_millis(50),
+        "the start after the revert to fail",
+        || async {
+            Ok::<_, anyhow::Error>(if outage.refused() > 0 {
+                Ok(())
+            } else {
+                Err("no metadata fetch refused yet".to_string())
+            })
+        },
+    )
+    .await?;
+    outage.end();
+
+    // The oplog read does not start the agent, so only the scheduled resume can run it.
+    executor
+        .wait_for_oplog(
+            &worker_id,
+            SETTLE_TIMEOUT * 2,
+            "the queued inc_by to finish after the retried start",
+            |oplog| {
+                oplog.iter().any(|entry| {
+                    matches!(&entry.entry, PublicOplogEntry::AgentInvocationFinished(finished)
+                        if finished.invocation_id == queued)
+                })
+            },
+        )
+        .await?;
+    Ok(())
+}
+
+/// Claims no due action until `release_claims`, so no scheduled action is
+/// delivered before it, and signals each ack of a `StartPendingWork` action, which the scheduler
+/// writes once it has delivered the action.
+#[derive(Debug)]
+struct StartPendingWorkGate {
+    claims_released: tokio::sync::watch::Sender<bool>,
+    scheduled: std::sync::Mutex<Vec<ScheduleId>>,
+    acked: tokio::sync::Notify,
+}
+
+impl StartPendingWorkGate {
+    fn holding_claims() -> Self {
+        Self {
+            claims_released: tokio::sync::watch::Sender::new(false),
+            scheduled: Default::default(),
+            acked: Default::default(),
+        }
+    }
+
+    fn release_claims(&self) {
+        self.claims_released.send_replace(true);
+    }
+}
+
+#[async_trait::async_trait]
+impl SchedulerStorageDecorator for StartPendingWorkGate {
+    async fn claim_due(
+        &self,
+        inner: &InnerSchedulerStorage,
+        now: jiff::Timestamp,
+        assignment: &ShardAssignment,
+        limit: u32,
+        lease_ttl: std::time::Duration,
+    ) -> Result<Vec<ClaimedScheduledAction>, SchedulerStorageError> {
+        // A closed gate claims nothing instead of waiting, so a tick still ends and the scheduler
+        // can stop when the test fails before it releases the claims.
+        if !*self.claims_released.borrow() {
+            return Ok(Vec::new());
+        }
+        inner.claim_due(now, assignment, limit, lease_ttl).await
+    }
+
+    async fn insert(
+        &self,
+        inner: &InnerSchedulerStorage,
+        schedule_id: ScheduleId,
+        due_at: jiff::Timestamp,
+        shard_id: ShardId,
+        action: &[u8],
+    ) -> Result<(), SchedulerStorageError> {
+        if matches!(
+            deserialize::<ScheduledAction>(action).unwrap(),
+            ScheduledAction::StartPendingWork { .. }
+        ) {
+            self.scheduled.lock().unwrap().push(schedule_id);
+        }
+        inner.insert(schedule_id, due_at, shard_id, action).await
+    }
+
+    async fn ack(
+        &self,
+        inner: &InnerSchedulerStorage,
+        schedule_id: &ScheduleId,
+        lease_owner: uuid::Uuid,
+        now: jiff::Timestamp,
+    ) -> Result<bool, SchedulerStorageError> {
+        let acked = inner.ack(schedule_id, lease_owner, now).await;
+        if self.scheduled.lock().unwrap().contains(schedule_id) {
+            self.acked.notify_one();
+        }
+        acked
+    }
+}
+
+/// A revert cuts inside a running invocation, and its first start fails. An interrupt commits
+/// before the scheduled start of the revert runs. That start finds the agent interrupted, so it
+/// does not resume it: the oplog has no `Resumed` after the revert.
+#[test]
+#[tracing::instrument]
+#[timeout("4m")]
+async fn the_scheduled_start_of_a_revert_does_not_resume_an_interrupted_agent(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_rpc_rust")] agent_rpc_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let outage = Arc::new(ComponentServiceOutage::default());
+    let gate = Arc::new(StartPendingWorkGate::holding_claims());
+    let executor = start_with_overrides(
+        deps,
+        &context,
+        TestExecutorOverrides {
+            wrap_scheduler_storage: Some(gate.clone().wrap_scheduler_storage()),
+            ..TestExecutorOverrides::default().with_component_service_outage(&outage)
+        },
+    )
+    .await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_rpc_rust)
+        .store()
+        .await?;
+    let agent_id = agent_key!("RpcBlockingCounter", "revert-start-interrupted");
+    let worker_id = executor
+        .start_agent(&component.id, agent_id.clone())
+        .await?;
+    let promise = executor
+        .invoke_and_await_agent(&component, &agent_id, "create_promise", data_value!())
+        .await?
+        .into_return_value()
+        .ok_or_else(|| anyhow::anyhow!("expected a promise ID"))?;
+    let (blocked, _) = block_on_the_promise_and_queue_inc_by(
+        &executor, &component, &agent_id, &worker_id, promise,
+    )
+    .await?;
+    let blocked_start = executor
+        .get_oplog(&worker_id, OplogIndex::INITIAL)
+        .await?
+        .iter()
+        .find(|entry| {
+            matches!(&entry.entry, PublicOplogEntry::AgentInvocationStarted(started)
+                if started.invocation_id == blocked)
+        })
+        .expect("await_promise started")
+        .oplog_index;
+
+    // The cut keeps await_promise running, so the revert needs a start, which fails at first.
+    outage.make_metadata_unavailable_after_get(component.revision);
+    executor
+        .revert(
+            &worker_id,
+            RevertWorkerTarget::RevertToOplogIndex(RevertToOplogIndex {
+                last_oplog_index: blocked_start,
+            }),
+        )
+        .await?;
+    poll_until(
+        SETTLE_TIMEOUT,
+        std::time::Duration::from_millis(50),
+        "the start after the revert to fail",
+        || async {
+            Ok::<_, anyhow::Error>(if outage.refused() > 0 {
+                Ok(())
+            } else {
+                Err("no metadata fetch refused yet".to_string())
+            })
+        },
+    )
+    .await?;
+    outage.end();
+    // The scheduler claims no action before the interrupt returns, so the scheduled start runs
+    // after the interrupt committed.
+    executor.interrupt(&worker_id).await?;
+    gate.release_claims();
+    within(
+        SETTLE_TIMEOUT * 2,
+        "the scheduled start of the revert to be delivered",
+        gate.acked.notified(),
+    )
+    .await?;
+
+    let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
+    let revert_index = oplog
+        .iter()
+        .find(|entry| matches!(entry.entry, PublicOplogEntry::Revert(_)))
+        .expect("the revert is recorded")
+        .oplog_index;
+    assert!(
+        oplog.iter().any(|entry| entry.oplog_index > revert_index
+            && matches!(entry.entry, PublicOplogEntry::Interrupted(_))),
+        "the interrupt is recorded after the revert"
+    );
+    assert!(
+        !oplog.iter().any(|entry| entry.oplog_index > revert_index
+            && matches!(entry.entry, PublicOplogEntry::Resumed(_))),
+        "the scheduled start resumed the interrupted agent"
+    );
+    let metadata = executor.get_worker_metadata(&worker_id).await?;
+    assert_eq!(metadata.status, AgentStatus::Interrupted);
+    Ok(())
+}
+
+/// Starts `await_promise` on `promise` and queues `inc_by(10)` behind it, and returns the
+/// invocation IDs of the blocked and the queued invocation.
+async fn block_on_the_promise_and_queue_inc_by(
+    executor: &golem_worker_executor_test_utils::TestWorkerExecutor,
+    component: &golem_common::model::component::ComponentDto,
+    agent_id: &golem_common::model::agent::ParsedAgentKey,
+    worker_id: &golem_common::model::OwnedAgentId,
+    promise: golem_common::schema::SchemaValue,
+) -> anyhow::Result<(
+    golem_common::model::InvocationId,
+    golem_common::model::InvocationId,
+)> {
+    let blocked_key = IdempotencyKey::fresh();
+    executor
+        .invoke_agent_with_key(
+            component,
+            agent_id,
+            &blocked_key,
+            "await_promise",
+            crate::raw_params(vec![promise]),
+        )
+        .await?;
+    let blocked = executor
+        .external_invocation_key(&worker_id.agent_id, &blocked_key, "await_promise")
+        .await?;
+    executor
+        .wait_for_oplog(
+            worker_id,
+            SETTLE_TIMEOUT,
+            "await_promise to start",
+            |oplog| {
+                oplog.iter().any(|entry| {
+                    matches!(&entry.entry, PublicOplogEntry::AgentInvocationStarted(started)
+                    if started.invocation_id == blocked)
+                })
+            },
+        )
+        .await?;
+
+    let queued_key = IdempotencyKey::fresh();
+    executor
+        .invoke_agent_with_key(
+            component,
+            agent_id,
+            &queued_key,
+            "inc_by",
+            data_value!(10u64),
+        )
+        .await?;
+    let queued = executor
+        .external_invocation_key(&worker_id.agent_id, &queued_key, "inc_by")
+        .await?;
+    executor
+        .wait_for_oplog(worker_id, SETTLE_TIMEOUT, "inc_by to be queued", |oplog| {
+            oplog.iter().any(|entry| {
+                matches!(&entry.entry, PublicOplogEntry::PendingAgentInvocation(pending)
+                    if matches!(&pending.invocation,
+                        PublicAgentInvocation::AgentMethodInvocation(method)
+                            if method.invocation_id == queued))
+            })
+        })
+        .await?;
+    Ok((blocked, queued))
+}
+
 #[test]
 #[tracing::instrument]
 #[timeout("4m")]
@@ -610,6 +1056,128 @@ async fn a_repeated_count_based_revert_of_the_same_resolution_writes_nothing(
         "the stale revert wrote an oplog entry"
     );
 
+    Ok(())
+}
+
+/// A count-based revert drops a blocked invocation and leaves the invocation queued behind it
+/// pending, so the agent starts it after the revert. That start is progress of the applied
+/// revert, not a new request: the repeated revert of the same resolution still succeeds without
+/// writing, and does not cut the queued invocation.
+#[test]
+#[tracing::instrument]
+#[timeout("4m")]
+async fn a_repeated_count_based_revert_stays_applied_after_the_invocation_it_left_pending_starts(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_rpc_rust")] agent_rpc_rust: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_rpc_rust)
+        .store()
+        .await?;
+    let agent_id = agent_key!("RpcBlockingCounter", "repeated-revert-pending");
+    let worker_id = executor
+        .start_agent(&component.id, agent_id.clone())
+        .await?;
+    executor
+        .invoke_and_await_agent(&component, &agent_id, "inc_by", data_value!(1u64))
+        .await?;
+    let promise = executor
+        .invoke_and_await_agent(&component, &agent_id, "create_promise", data_value!())
+        .await?
+        .into_return_value()
+        .ok_or_else(|| anyhow::anyhow!("expected a promise ID"))?;
+    let (blocked, queued) = block_on_the_promise_and_queue_inc_by(
+        &executor, &component, &agent_id, &worker_id, promise,
+    )
+    .await?;
+
+    let mut client = executor.client.clone();
+    let resolved = match client
+        .resolve_revert_last_invocations(ResolveRevertLastInvocationsRequest {
+            agent_id: Some(worker_id.agent_id.into()),
+            number_of_invocations: 1,
+            environment_id: Some(context.default_environment_id.into()),
+            auth_ctx: Some(executor.auth_ctx().into()),
+        })
+        .await?
+        .into_inner()
+        .result
+    {
+        Some(resolve_revert_last_invocations_response::Result::Success(resolved)) => resolved,
+        other => anyhow::bail!("failed to resolve the revert: {other:?}"),
+    };
+    let request = RevertWorkerRequest {
+        agent_id: Some(worker_id.agent_id.into()),
+        target: Some(
+            RevertWorkerTarget::RevertLastInvocations(RevertLastInvocations {
+                number_of_invocations: 1,
+            })
+            .into(),
+        ),
+        environment_id: Some(context.default_environment_id.into()),
+        auth_ctx: Some(executor.auth_ctx().into()),
+        caller: Some(callers::user("https://idp.example", "alice").into()),
+        resolved_revert: Some(resolved),
+        expected_fingerprint: None,
+    };
+    match client
+        .revert_worker(request.clone())
+        .await?
+        .into_inner()
+        .result
+    {
+        Some(revert_worker_response::Result::Success(_)) => {}
+        other => anyhow::bail!("the first revert failed: {other:?}"),
+    }
+
+    executor
+        .wait_for_oplog(
+            &worker_id,
+            SETTLE_TIMEOUT,
+            "the queued inc_by to finish after the revert",
+            |oplog| {
+                oplog.iter().any(|entry| {
+                    matches!(&entry.entry, PublicOplogEntry::AgentInvocationFinished(finished)
+                        if finished.invocation_id == queued)
+                })
+            },
+        )
+        .await?;
+    let before = crate::revert_replay_tail::settled_oplog(&executor, &worker_id).await?;
+
+    match client.revert_worker(request).await?.into_inner().result {
+        Some(revert_worker_response::Result::Success(_)) => {}
+        other => anyhow::bail!(
+            "the repeated revert after the queued invocation started failed: {other:?}"
+        ),
+    }
+    let after = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
+    assert_eq!(
+        before.last().map(|entry| entry.oplog_index),
+        after.last().map(|entry| entry.oplog_index),
+        "the repeated revert wrote an oplog entry"
+    );
+    let revert_index = after
+        .iter()
+        .find(|entry| matches!(entry.entry, PublicOplogEntry::Revert(_)))
+        .expect("the revert is recorded")
+        .oplog_index;
+    assert!(
+        !after.iter().any(|entry| entry.oplog_index > revert_index
+            && matches!(&entry.entry, PublicOplogEntry::AgentInvocationStarted(started)
+                if started.invocation_id == blocked)),
+        "the dropped await_promise does not run again"
+    );
+
+    let value = executor
+        .invoke_and_await_agent(&component, &agent_id, "get_value", data_value!())
+        .await?
+        .into_typed::<u64>()?;
+    assert_eq!(value, 11, "the repeated revert kept the queued inc_by(10)");
     Ok(())
 }
 
@@ -960,20 +1528,15 @@ async fn revert_failed_worker_to_invoke_of_failed_invocation(
     executor.check_oplog_is_queryable(&worker_id).await?;
 
     assert!(result2.is_err());
-    {
-        let err3 = format!(
-            "{}",
-            result3.expect_err("Expected get after revert to fail")
-        );
-        assert!(
-            err3.contains("value is too large"),
-            "Expected 'value is too large' in error: {err3}"
-        );
-        assert!(
-            !err3.contains("Oplog"),
-            "Unexpected 'Oplog' in error: {err3}"
-        );
-    }
+    let err3 = result3.expect_err("Expected get after revert to fail");
+    assert_worker_error!(
+        err3,
+        WorkerExecutorError::InvocationFailed {
+            error: AgentError::DeterministicTrap(_),
+            stderr,
+        } if stderr.is_empty(),
+        "get waits behind the add that the revert kept, and fails with its repeated trap; only add carries the stderr of add"
+    );
 
     Ok(())
 }

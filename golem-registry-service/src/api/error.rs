@@ -47,13 +47,15 @@ use crate::services::token::TokenError;
 use crate::services::tool_middleware_release::ToolMiddlewareReleaseError;
 use crate::services::tool_release::ToolReleaseError;
 use golem_common::base_model::api;
-use golem_common::metrics::api::ApiErrorDetails;
 use golem_common::model::authority::GrantText;
+use golem_common::model::error::ApiErrorDetails;
 use golem_common::model::error::{ErrorBody, ErrorsBody, ForbiddenErrorBody};
 use golem_common::model::security_scheme::SecuritySchemeId;
 use golem_common::{IntoAnyhow, SafeDisplay};
 use golem_service_base::model::auth::AuthorizationError;
-use golem_service_base::model::auth::denial::{DenialRenderer, FORBIDDEN_MESSAGE, UnknownId};
+use golem_service_base::model::auth::denial::{
+    DenialRenderer, FORBIDDEN_MESSAGE, SELF_TARGET_MESSAGE, UnknownId,
+};
 use poem_openapi::ApiResponse;
 use poem_openapi::payload::Json;
 use std::sync::Arc;
@@ -250,11 +252,9 @@ fn deployment_validation_subcode(error: &DeployValidationError) -> &'static str 
         DeployValidationError::ToolUnsupportedGuestExport { .. } => {
             api::error_code::deployment_validation::TOOL_UNSUPPORTED_GUEST_EXPORT
         }
-        DeployValidationError::ToolDefinitionNameMismatch { .. } => {
-            api::error_code::deployment_validation::TOOL_DEFINITION_NAME_MISMATCH
-        }
         DeployValidationError::InvalidTool { .. }
         | DeployValidationError::UuidToolName { .. }
+        | DeployValidationError::InvalidToolInitialPermissions { .. }
         | DeployValidationError::ToolMetadataSerialization { .. }
         | DeployValidationError::ToolFilesystemRequirement { .. } => {
             api::error_code::deployment_validation::INVALID_TOOL
@@ -268,8 +268,7 @@ fn deployment_validation_subcode(error: &DeployValidationError) -> &'static str 
         DeployValidationError::RemoteToolUnavailable { .. } => {
             api::error_code::deployment_validation::REMOTE_TOOL_UNAVAILABLE
         }
-        DeployValidationError::RemoteToolNameMismatch { .. }
-        | DeployValidationError::RemoteToolDefinitionNameMismatch { .. }
+        DeployValidationError::RemoteToolDefinitionNameMismatch { .. }
         | DeployValidationError::RemoteToolVersionMismatch { .. } => {
             api::error_code::deployment_validation::REMOTE_TOOL_IDENTITY_MISMATCH
         }
@@ -294,8 +293,7 @@ fn deployment_validation_subcode(error: &DeployValidationError) -> &'static str 
         DeployValidationError::ToolBindingAccountMismatch { .. } => {
             api::error_code::deployment_validation::TOOL_BINDING_ACCOUNT_MISMATCH
         }
-        DeployValidationError::ToolBindingParametersMustBeObject { .. }
-        | DeployValidationError::ToolBindingEnvironmentMiddlewareMergeMode { .. } => {
+        DeployValidationError::ToolBindingParametersMustBeObject { .. } => {
             api::error_code::deployment_validation::TOOL_BINDING_PARAMETERS_MUST_BE_OBJECT
         }
         DeployValidationError::ToolMiddleware { .. } => {
@@ -381,6 +379,7 @@ impl From<AuthorizationError> for ApiError {
             | AuthorizationError::PermissionEvaluationFailed { .. } => {
                 RegistryDenials.forbidden(None)
             }
+            AuthorizationError::SelfTarget => RegistryDenials.self_target(),
             other => Self::forbidden(api::error_code::AUTH_FORBIDDEN, other.to_safe_string()),
         }
     }
@@ -411,6 +410,13 @@ impl DenialRenderer for RegistryDenials {
             code: api::error_code::AUTH_UNAUTHORIZED.to_string(),
             cause: None,
         }))
+    }
+
+    fn self_target(&self) -> ApiError {
+        ApiError::bad_request(
+            api::error_code::SELF_TARGET,
+            SELF_TARGET_MESSAGE.to_string(),
+        )
     }
 }
 
@@ -827,8 +833,7 @@ impl From<ComponentError> for ApiError {
             }
             ComponentError::MissingToolName
             | ComponentError::InvalidToolName { .. }
-            | ComponentError::InvalidTool { .. }
-            | ComponentError::ToolDefinitionNameMismatch { .. } => {
+            | ComponentError::InvalidTool { .. } => {
                 Self::bad_request(api::error_code::INVALID_TOOL_METADATA, error)
             }
             ComponentError::ToolsRequireSupportedGuestExport { .. } => {
@@ -1260,7 +1265,7 @@ impl From<DeploymentWriteError> for ApiError {
             DeploymentWriteError::DeploymentNotFound(_) => {
                 Self::not_found(api::error_code::DEPLOYMENT_NOT_FOUND, error)
             }
-            DeploymentWriteError::AmbientToolConflict(_)
+            DeploymentWriteError::InvalidNativeToolDeclaration { .. }
             | DeploymentWriteError::DuplicateRouterFileTarget
             | DeploymentWriteError::InvalidProcessorInstallations { .. }
             | DeploymentWriteError::DuplicateRemoteToolName(_) => {
@@ -2659,6 +2664,29 @@ mod tests {
                 other => panic!("{kind:?}: expected 404, got {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn a_self_target_refusal_is_the_registrys_bad_request() {
+        use golem_common::model::authority::Denial;
+        use golem_service_base::model::auth::denial::{DenialRenderer, SELF_TARGET_MESSAGE};
+
+        fn body(error: ApiError) -> serde_json::Value {
+            match error {
+                ApiError::BadRequest(body) => serde_json::to_value(&body.0).unwrap(),
+                other => panic!("expected 400, got {other:?}"),
+            }
+        }
+
+        let rendered = body(RegistryDenials.render(&Denial::SelfTarget, &[]));
+        assert_eq!(
+            rendered,
+            serde_json::json!({"errors": [SELF_TARGET_MESSAGE], "code": "SELF_TARGET"})
+        );
+        assert_eq!(
+            body(ApiError::from(AuthorizationError::SelfTarget)),
+            rendered
+        );
     }
 
     #[test]

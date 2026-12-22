@@ -1,0 +1,91 @@
+# What you can build
+
+Decide which requests need to share state and which can run independently. Use a [function](/v1.6/concepts/tools) for each independent request and an [actor](/v1.6/concepts/agents) for each piece of state that must survive between calls. The cost of keeping each app available matters as much as the traffic it can serve.
+
+## Temporary apps
+
+A one-day app can keep its data between visits without a dedicated database. When the event ends, you can take the app offline and decide separately how long to keep the records.
+
+### Example — admit two guests per ticket
+
+At a workshop, one ticket admits two people who may arrive separately. A staff member scans the ticket at the door for each person. Each scan asks the app whether to admit one guest.
+
+A request handler checks the scanner’s credentials and calls the actor for that event and ticket. Assign a unique ID to each physical scan and keep that ID across network retries. The actor stores the admission number for each accepted scan. Its method follows this rule.
+
+```text
+admit(scanId):
+  if scanId in accepted: return accepted[scanId]
+  if size(accepted) == 2: return denied
+  accepted[scanId] = size(accepted) + 1
+  return accepted[scanId]
+```
+
+1. Scan a ticket for the first guest. Expect admission 1. If the response is lost, repeat the request with the same scan ID. Expect the same admission number. Count it only once at the door.
+2. Between arrivals, Golem can [unload the actor](/v1.6/concepts/agent-lifecycle#active-and-suspended). The ticket still has one admission left.
+3. Scan the same ticket for the second guest with a new scan ID. Expect admission 2. A third distinct scan is denied. The actor serializes competing requests for the last place.
+
+Give the app access to the event’s ticket list and [deny unnecessary outbound connections](/v1.6/concepts/permissions). Return only the admission decision and number to the scanner. After the event, [remove the public route](/v1.6/deploy/golem-cloud#take-the-route-offline).
+
+## Personal apps
+
+An app for one person can keep that person’s data in a single actor. When no one is using it, the app can [release its compute](/v1.6/concepts/agent-lifecycle#active-and-suspended). If the app is reachable over the internet, protect both the page and its API with [sign-in](/v1.6/invoke/making-custom-apis/authentication), even if it has only one user.
+
+### Check access before calling an actor
+
+When you add users, check which records the signed-in user may access. Resolve membership from trusted data before creating the actor client. For example, a private dashboard might have one actor per account.
+
+```text
+loadReport(signedInUser, requestedAccount):
+  if requestedAccount is absent from memberships(signedInUser):
+    return forbidden
+  return account(requestedAccount).summary()
+```
+
+Give Alice and Bob separate accounts. Log in as Bob and request Alice’s report URL directly. The app should reject the request before calling the actor, even if Bob knows Alice’s ID. Repeat the test for routes that change data. The [local spending tracker](/v1.6/spending-tracker) uses one fixed actor and has no sign-in. Add these checks before exposing a similar app online.
+
+### Choose what to deploy together
+
+Use separate actors when customers share code and deployment policy. Choose separate applications or environments for independent permissions, configuration and release schedules. A single deployment can also serve [actors on different revisions](/v1.6/develop/updating).
+
+### Many independent apps
+
+A calendar, a journal and a dashboard can each have their own deployment. Give a coding agent access to [one test environment](/v1.6/cli/permissions#scope-a-builder-to-one-environment). Review its plan, deploy the calendar and make a change there. Check the journal’s revision and data before and after. A calendar release should leave both unchanged.
+
+When all requests finish and all actors unload, an app can reach zero compute. Opening one app leaves the others idle. Stored history and shared infrastructure remain. [Measure a suspension and return](/v1.6/spending-tracker#leave-and-return) before estimating costs.
+
+## Distributed services
+
+A temperature sensor keeps sending readings after a disconnect. Route each upload to the actor selected by tenant and device ID. For an ordered device stream with a persistent sequence counter, use this method logic.
+
+```text
+accept(sequence, reading):
+  if sequence <= last: return last
+  if sequence != last + 1: return requestMissing(last + 1, sequence - 1)
+  append(reading)
+  last = sequence
+  return last
+```
+
+Start at zero. Send 1 and 2, disconnect, then resend 2 and send 3. The history should contain three readings. The device needs an explicit gap policy because a reconnect can produce a new call even when [a previous call was durable](/v1.6/concepts/durable-execution).
+
+Compare two runs with the same request rate. First send all calls to one device, then spread them across distinct device IDs with the same amount of work per call. Use [ordinary methods](/v1.6/concepts/agents#one-invocation-at-a-time) and separate sequence counters per device. Compare response times and pending calls with [actor status](/v1.6/debug) and [metrics](/v1.6/operate/metrics). Independent actors can run in parallel. Adding servers cannot split one busy actor’s queue. Choose a [deployment mode](/v1.6/deploy/modes) for the capacity and availability you need.
+
+## Long-running workflows
+
+Start the [approval workflow](/v1.6/quickstart#recover-a-method-in-the-middle-of-its-work). Stop the server while the method waits. Restart it, approve the request and check the result with the same idempotency key.
+
+For a deadline, schedule a separate deadline actor to complete the same [promise](/v1.6/develop/promises) with an expired result. The first completion decides the outcome. Handle a late response as already resolved. Avoid queuing the approval behind the waiting method on the same actor.
+
+## AI agents and tools
+
+A coding agent builds software for you. To run an AI agent as the application, put the [harness](/v1.6/concepts/harnesses) in a conversation actor. Let a bound tool [read a draft and try to read a private file](/v1.6/concepts/harnesses#test-a-denied-action). Return the denial to the model and preserve the conversation. Inspect the actor’s log to distinguish an attempted call from a completed external request.
+
+## Existing web apps
+
+Keep your frontend and sign-in flow. To show progress while an actor builds a report, expose its streaming method over [HTTP Durable Streams](/v1.6/invoke/making-custom-apis/durable-streams#start-and-drive-a-session).
+
+1. Create one invocation session for the report. Save its output stream URL.
+2. Read the progress events with `GET`. After processing each batch, save the `Stream-Next-Offset` response header.
+3. Disconnect and reconnect. Send another `GET` to the same stream URL with the saved token as the `offset` query parameter. Pass the token unchanged. The next batch continues the same report.
+
+[Typed bridge clients](/v1.6/invoke/bridge-libraries#streaming-methods) use WebSockets and have their own session protocol.

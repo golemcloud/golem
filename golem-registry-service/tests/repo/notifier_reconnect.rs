@@ -25,7 +25,6 @@
 
 use crate::repo::postgres::{PostgresDb, make_pool};
 use futures::FutureExt;
-use golem_common::config::DbPostgresConfig;
 use golem_common::model::account_path::{AccountPath, AccountSegment};
 use golem_registry_service::repo::account_tree::{AccountTreeRepo, DbAccountTreeRepo};
 use golem_registry_service::repo::model::account_tree::{
@@ -43,6 +42,7 @@ use golem_registry_service::services::registry_change_notifier::{
 };
 use golem_service_base::db::postgres::PostgresPool;
 use golem_service_base::db::{Pool, PoolApi};
+use golem_service_support::config::DbPostgresConfig;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};

@@ -1,6 +1,6 @@
 # Managing Golem Plugins
 
-Plugins extend component and agent behavior without modifying application code. Currently, the only plugin type is **Oplog Processor** — a WASM component that receives and processes the operation log entries produced by agents (e.g., exporting traces, logs, or metrics).
+Plugins extend component and actor behavior without modifying application code. Currently, the only plugin type is **Oplog Processor** — a WASM component that receives and processes the operation log entries produced by actors (e.g., exporting traces, logs, or metrics).
 
 ## Built-in Plugins
 
@@ -8,7 +8,7 @@ Golem ships with the following built-in plugins, automatically registered and av
 
 | Plugin Name | Type | Description |
 |-------------|------|-------------|
-| `golem-otlp-exporter` | Oplog Processor | Exports agent telemetry (traces, logs, metrics) to any OTLP-compatible collector (Jaeger, Grafana, Datadog, etc.) |
+| `golem-otlp-exporter` | Oplog Processor | Exports actor telemetry (traces, logs, metrics) to any OTLP-compatible collector (Jaeger, Grafana, Datadog, etc.) |
 
 ### golem-otlp-exporter Parameters
 
@@ -17,11 +17,11 @@ Golem ships with the following built-in plugins, automatically registered and av
 | `endpoint` | Yes | OTLP collector endpoint URL (must start with `http://` or `https://`) |
 | `headers` | No | Comma-separated `key=value` pairs sent as HTTP headers (e.g., `x-api-key=secret,auth=token`) |
 | `signals` | No | Comma-separated telemetry types to export: `traces`, `logs`, `metrics`. Default: `traces` |
-| `service-name-mode` | No | How to set the `service.name` attribute: `agent-id` (default) uses the agent ID (a UUID), `agent-type` uses the agent type name |
+| `service-name-mode` | No | How to set the `service.name` attribute: `agent-id` (default) uses the actor ID (a UUID), `agent-type` uses the actor type name |
 
 ## Installing Plugins via golem.yaml
 
-Add plugins to a component or agent in `golem.yaml` using the `plugins` field:
+Add plugins to a component or actor in `golem.yaml` using the `plugins` field:
 
 ```yaml
 components:
@@ -55,7 +55,7 @@ agents:
 | `version` | With `name` | Plugin version string |
 | `account` | No | Account that owns the plugin (omit for built-in plugins) |
 | `component` | Instead of `name` and `version` | Name of a component of the application that implements the oplog processor interface, such as one that an installed package unpacked. The installation pins that component's revision, and `golem deploy` refreshes the pin when the component changes. |
-| `parameters` | No | Key-value map of plugin-specific configuration |
+| `parameters` | Depends on the processor schema | Typed installation config. Supply YAML literals of the declared types or a `{ $config: <name> }` reference to static data in the environment's config catalog. |
 
 ### Template Substitution in Plugin Parameters
 
@@ -118,7 +118,7 @@ Use presets and environments to vary plugin parameters across deployment targets
 Use the environment selector `app-env:production`. A plain `production` custom preset can become
 the default custom preset when it is the only one, applying the production endpoint in every environment.
 
-CLI output masking depends on the **parameter name**, not its value or the environment variable used to populate it. The OTLP plugin's `headers` parameter is not a sensitive-looking name, so credentials inside it are **not masked** in output such as `component get`, `component manifest-trace`, and deployment diffs. Environment substitution does not change this. Keep the plugin-defined name `headers`; renaming it to trigger masking breaks plugin configuration. Treat these outputs as sensitive and do not copy credential-bearing output into logs or shared transcripts.
+The CLI masks values inside records and lists in `component get`, `component manifest-trace`, and deployment diffs. For scalar parameters, masking depends on the **parameter name**. The OTLP plugin's `headers` parameter is a string with a non-sensitive name, so these outputs can show credentials inside it. Environment substitution does not change this. Keep the plugin-defined name `headers`; renaming it breaks plugin configuration. Do not copy credential-bearing output into logs or shared transcripts.
 
 ```yaml
 components:
@@ -188,16 +188,16 @@ Plugin installation is declarative. The retired `component plugin` and `project 
 
 When multiple plugins are installed, the order in the manifest's `plugins` list determines priority (first entry = highest priority).
 
-## Activating and Deactivating a Processor for One Agent
+## Activating and Deactivating a Processor for One Actor
 
-Every installation has an installation name. `golem agent activate-processor` and `golem agent deactivate-processor` take that name with `--processor-name`, and they change delivery for one agent only. Other agents keep receiving.
+Every installation has an installation name. `golem actor activate-processor` and `golem actor deactivate-processor` take that name with `--processor-name`, and they change delivery for one actor only. Other actors keep receiving.
 
 ```shell
-golem agent deactivate-processor --processor-name audit 'CounterAgent("c1")'
-golem agent activate-processor --processor-name audit 'CounterAgent("c1")'
+golem actor deactivate-processor --processor-name audit 'CounterAgent("c1")'
+golem actor activate-processor --processor-name audit 'CounterAgent("c1")'
 ```
 
-Deactivation removes the processor's checkpoint for the agent, and activation seeds a new checkpoint at the activation. The processor therefore receives the entries that the agent records after the activation, and it does not receive the entries that the agent recorded while the installation was deactivated. There is one exception. A batch that Golem was still delivering at the deactivation keeps its checkpoint until the processor confirms the batch. If you activate the installation again before that, delivery continues after that batch and includes the entries that the agent recorded in the inactive interval.
+Deactivation removes the processor's checkpoint for the actor, and activation seeds a new checkpoint at the activation. The processor therefore receives the entries that the actor records after the activation, and it does not receive the entries that the actor recorded while the installation was deactivated. There is one exception. A batch that Golem was still delivering at the deactivation keeps its checkpoint until the processor confirms the batch. If you activate the installation again before that, delivery continues after that batch and includes the entries that the actor recorded in the inactive interval.
 
 ## Documentation
 
@@ -205,4 +205,4 @@ Deactivation removes the processor's checkpoint for the agent, and activation se
 - Full docs: https://learn.golem.cloud
 
 ### Related Guides
-- For enabling the built-in `golem-otlp-exporter` plugin and exporting telemetry from agents, load the language-specific skill: [`golem-enable-otlp-rust`](/next/how-to-guides/rust/golem-enable-otlp-rust), [`golem-enable-otlp-ts`](/next/how-to-guides/ts/golem-enable-otlp-ts), [`golem-enable-otlp-scala`](/next/how-to-guides/scala/golem-enable-otlp-scala), or [`golem-enable-otlp-moonbit`](/next/how-to-guides/moonbit/golem-enable-otlp-moonbit)
+- For enabling the built-in `golem-otlp-exporter` plugin and exporting telemetry from actors, load the language-specific skill: [`golem-enable-otlp-rust`](/next/how-to-guides/rust/golem-enable-otlp-rust), [`golem-enable-otlp-ts`](/next/how-to-guides/ts/golem-enable-otlp-ts), [`golem-enable-otlp-scala`](/next/how-to-guides/scala/golem-enable-otlp-scala), or [`golem-enable-otlp-moonbit`](/next/how-to-guides/moonbit/golem-enable-otlp-moonbit)

@@ -14,7 +14,8 @@
 
 use desert_rust::BinaryCodec;
 
-use super::{AgentMethodInput, InvocationOperation, InvocationStatus};
+use super::{AgentMethodInput, InvocationOperation, InvocationStatus, TypedAgentConfigEntry};
+use crate::base_model::InvocationAncestors;
 use crate::base_model::caller::Caller;
 use crate::model::account::AccountId;
 use crate::model::card::ScopeCard;
@@ -27,6 +28,7 @@ use crate::model::oplog::payload::types::{
 use crate::model::oplog::types::AgentMetadataForGuests;
 use crate::model::oplog::{OplogEntry, OplogIndex, RawSnapshotData};
 use crate::model::tool::{ToolActivationSnapshot, ToolName};
+use crate::model::webhook::WebhookRequest;
 use crate::model::{AgentFingerprint, AgentId, InvocationId, Timestamp};
 use crate::schema::{ResultValuePayload, SchemaValue, TypedSchemaValue};
 use uuid::Uuid;
@@ -40,6 +42,7 @@ pub enum AgentInvocationKind {
     SaveSnapshot,
     ProcessOplogEntries,
     ExternalTool,
+    WebhookDelivery,
 }
 
 #[derive(Clone, Debug, PartialEq, BinaryCodec)]
@@ -55,6 +58,8 @@ pub enum AgentInvocation {
         idempotency_key: InvocationId,
         input: SchemaValue,
         invocation_context: InvocationContextStack,
+        /// The call-tree ancestry of the invocation (see [`InvocationAncestors`]).
+        ancestors: InvocationAncestors,
         caller: Caller,
     },
     AgentMethod {
@@ -63,6 +68,8 @@ pub enum AgentInvocation {
         input: AgentMethodInput,
         allow_streams: bool,
         invocation_context: InvocationContextStack,
+        /// The call-tree ancestry of the invocation (see [`InvocationAncestors`]).
+        ancestors: InvocationAncestors,
         caller: Caller,
         scope_card: Option<ScopeCard>,
     },
@@ -76,6 +83,8 @@ pub enum AgentInvocation {
         stderr: bool,
         activation: Box<ToolActivationSnapshot>,
         invocation_context: InvocationContextStack,
+        /// The call-tree ancestry of the invocation (see [`InvocationAncestors`]).
+        ancestors: InvocationAncestors,
         caller: Caller,
         scope_card: Option<ScopeCard>,
         env_overlay: EnvOverlay,
@@ -92,10 +101,19 @@ pub enum AgentInvocation {
     ProcessOplogEntries {
         idempotency_key: InvocationId,
         account_id: AccountId,
-        config: Vec<(String, String)>,
+        config: Vec<TypedAgentConfigEntry>,
         metadata: AgentMetadataForGuests,
         first_entry_index: OplogIndex,
         entries: Vec<OplogEntry>,
+        caller: Caller,
+    },
+    /// Delivers an accepted request of the owner's webhook `webhook_number`. The owner starts
+    /// it; `caller` is the provenance of the sender.
+    WebhookDelivery {
+        idempotency_key: InvocationId,
+        webhook_number: u64,
+        accepted_at: Timestamp,
+        request: Box<WebhookRequest>,
         caller: Caller,
     },
 }
@@ -140,10 +158,16 @@ pub enum AgentInvocationPayload {
     },
     ProcessOplogEntries {
         account_id: AccountId,
-        config: Vec<(String, String)>,
+        config: Vec<TypedAgentConfigEntry>,
         metadata: AgentMetadataForGuests,
         first_entry_index: OplogIndex,
         entries: Vec<crate::model::oplog::OplogEntry>,
+        caller: Caller,
+    },
+    WebhookDelivery {
+        webhook_number: u64,
+        accepted_at: Timestamp,
+        request: Box<WebhookRequest>,
         caller: Caller,
     },
 }
@@ -168,6 +192,13 @@ pub enum InvocationRequestOperation {
     LoadSnapshot,
     SaveSnapshot,
     ProcessOplogEntries,
+    /// A delivery of the webhook `webhook_number`, with the size of its request in bytes
+    /// ([`WebhookRequest::size_bytes`]), so that the queued bytes of the webhook are known
+    /// without its payload.
+    WebhookDelivery {
+        webhook_number: u64,
+        request_bytes: u64,
+    },
 }
 
 impl InvocationRequestOperation {
@@ -184,9 +215,10 @@ impl InvocationRequestOperation {
                 tool_name,
                 command_path,
             } => Some(InvocationOperation::tool(tool_name, command_path)),
-            Self::LoadSnapshot | Self::SaveSnapshot | Self::ProcessOplogEntries => {
-                Some(InvocationOperation::Internal)
-            }
+            Self::LoadSnapshot
+            | Self::SaveSnapshot
+            | Self::ProcessOplogEntries
+            | Self::WebhookDelivery { .. } => Some(InvocationOperation::Internal),
         }
     }
 
@@ -236,10 +268,15 @@ pub enum StoredAgentInvocationPayload {
     },
     ProcessOplogEntries {
         account_id: AccountId,
-        config: Vec<(String, String)>,
+        config: Vec<TypedAgentConfigEntry>,
         metadata: AgentMetadataForGuests,
         first_entry_index: OplogIndex,
         entries: Vec<crate::model::oplog::OplogEntry>,
+        caller: Caller,
+    },
+    WebhookDelivery {
+        accepted_at: Timestamp,
+        request: Box<WebhookRequest>,
         caller: Caller,
     },
 }
@@ -327,6 +364,22 @@ impl StoredAgentInvocationPayload {
                 entries,
                 caller,
             },
+            (
+                Self::WebhookDelivery {
+                    accepted_at,
+                    request,
+                    caller,
+                },
+                Op::WebhookDelivery {
+                    webhook_number,
+                    request_bytes,
+                },
+            ) if request.size_bytes() == request_bytes => AgentInvocationPayload::WebhookDelivery {
+                webhook_number,
+                accepted_at,
+                request,
+                caller,
+            },
             (payload, operation) => {
                 return Err(format!(
                     "the stored invocation payload {} does not match the operation {operation:?}",
@@ -345,6 +398,7 @@ impl StoredAgentInvocationPayload {
             Self::LoadSnapshot { .. } => "LoadSnapshot",
             Self::SaveSnapshot { .. } => "SaveSnapshot",
             Self::ProcessOplogEntries { .. } => "ProcessOplogEntries",
+            Self::WebhookDelivery { .. } => "WebhookDelivery",
         }
     }
 }
@@ -378,6 +432,14 @@ impl AgentInvocationPayload {
             Self::LoadSnapshot { .. } => InvocationRequestOperation::LoadSnapshot,
             Self::SaveSnapshot { .. } => InvocationRequestOperation::SaveSnapshot,
             Self::ProcessOplogEntries { .. } => InvocationRequestOperation::ProcessOplogEntries,
+            Self::WebhookDelivery {
+                webhook_number,
+                request,
+                ..
+            } => InvocationRequestOperation::WebhookDelivery {
+                webhook_number: *webhook_number,
+                request_bytes: request.size_bytes(),
+            },
         }
     }
 
@@ -461,6 +523,22 @@ impl AgentInvocationPayload {
                     caller,
                 },
             ),
+            Self::WebhookDelivery {
+                webhook_number,
+                accepted_at,
+                request,
+                caller,
+            } => (
+                Op::WebhookDelivery {
+                    webhook_number,
+                    request_bytes: request.size_bytes(),
+                },
+                Stored::WebhookDelivery {
+                    accepted_at,
+                    request,
+                    caller,
+                },
+            ),
         }
     }
 
@@ -484,6 +562,28 @@ impl AgentInvocationPayload {
         other: &Self,
         decode: impl Fn(&AgentMethodInput) -> Option<SchemaValue>,
         result_admits_external_rest: bool,
+    ) -> bool {
+        self.same_request_decoding(other, decode, result_admits_external_rest, true)
+    }
+
+    /// Like [`Self::same_caller_request_decoding`], for a route session: every client of a route
+    /// shares its sessions, so an agent method request is the same request from any caller. The
+    /// method, the input and the attached card are still compared.
+    pub fn same_route_session_request_decoding(
+        &self,
+        other: &Self,
+        decode: impl Fn(&AgentMethodInput) -> Option<SchemaValue>,
+        result_admits_external_rest: bool,
+    ) -> bool {
+        self.same_request_decoding(other, decode, result_admits_external_rest, false)
+    }
+
+    fn same_request_decoding(
+        &self,
+        other: &Self,
+        decode: impl Fn(&AgentMethodInput) -> Option<SchemaValue>,
+        result_admits_external_rest: bool,
+        compare_method_caller: bool,
     ) -> bool {
         match (self, other) {
             (
@@ -510,7 +610,7 @@ impl AgentInvocationPayload {
                 },
             ) => {
                 method_name == other_method
-                    && caller == other_caller
+                    && (!compare_method_caller || caller == other_caller)
                     && scope_card == other_card
                     && (input == other_input
                         || (input.is_external_rest()
@@ -558,6 +658,23 @@ impl AgentInvocationPayload {
                     && stderr == other_stderr
                     && caller == other_caller
                     && scope_card == other_card
+            }
+            // The acceptance time is the executor's, not the sender's.
+            (
+                Self::WebhookDelivery {
+                    webhook_number,
+                    request,
+                    caller,
+                    ..
+                },
+                Self::WebhookDelivery {
+                    webhook_number: other_number,
+                    request: other_request,
+                    caller: other_caller,
+                    ..
+                },
+            ) => {
+                webhook_number == other_number && request == other_request && caller == other_caller
             }
             _ => self == other,
         }
@@ -847,6 +964,7 @@ impl AgentInvocation {
         idempotency_key: InvocationId,
         payload: AgentInvocationPayload,
         invocation_context: InvocationContextStack,
+        ancestors: InvocationAncestors,
     ) -> Self {
         match payload {
             AgentInvocationPayload::ManualUpdate {
@@ -861,6 +979,7 @@ impl AgentInvocation {
                     idempotency_key,
                     input,
                     invocation_context,
+                    ancestors,
                     caller,
                 }
             }
@@ -876,6 +995,7 @@ impl AgentInvocation {
                 input,
                 allow_streams,
                 invocation_context,
+                ancestors,
                 caller,
                 scope_card,
             },
@@ -900,6 +1020,7 @@ impl AgentInvocation {
                 stderr,
                 activation,
                 invocation_context,
+                ancestors,
                 caller,
                 scope_card,
                 env_overlay,
@@ -929,10 +1050,29 @@ impl AgentInvocation {
                 entries,
                 caller,
             },
+            AgentInvocationPayload::WebhookDelivery {
+                webhook_number,
+                accepted_at,
+                request,
+                caller,
+            } => Self::WebhookDelivery {
+                idempotency_key,
+                webhook_number,
+                accepted_at,
+                request,
+                caller,
+            },
         }
     }
 
-    pub fn into_parts(self) -> (InvocationId, AgentInvocationPayload, InvocationContextStack) {
+    pub fn into_parts(
+        self,
+    ) -> (
+        InvocationId,
+        AgentInvocationPayload,
+        InvocationContextStack,
+        InvocationAncestors,
+    ) {
         match self {
             Self::ManualUpdate {
                 target_revision,
@@ -944,16 +1084,19 @@ impl AgentInvocation {
                     requester,
                 },
                 InvocationContextStack::fresh(),
+                InvocationAncestors::default(),
             ),
             Self::AgentInitialization {
                 idempotency_key,
                 input,
                 invocation_context,
+                ancestors,
                 caller,
             } => (
                 idempotency_key,
                 AgentInvocationPayload::AgentInitialization { input, caller },
                 invocation_context,
+                ancestors,
             ),
             Self::AgentMethod {
                 idempotency_key,
@@ -961,6 +1104,7 @@ impl AgentInvocation {
                 input,
                 allow_streams,
                 invocation_context,
+                ancestors,
                 caller,
                 scope_card,
             } => (
@@ -973,6 +1117,7 @@ impl AgentInvocation {
                     scope_card,
                 },
                 invocation_context,
+                ancestors,
             ),
             Self::ExternalTool {
                 idempotency_key,
@@ -984,6 +1129,7 @@ impl AgentInvocation {
                 stderr,
                 activation,
                 invocation_context,
+                ancestors,
                 caller,
                 scope_card,
                 env_overlay,
@@ -1002,6 +1148,7 @@ impl AgentInvocation {
                     env_overlay,
                 },
                 invocation_context,
+                ancestors,
             ),
             Self::LoadSnapshot {
                 idempotency_key,
@@ -1011,6 +1158,7 @@ impl AgentInvocation {
                 idempotency_key,
                 AgentInvocationPayload::LoadSnapshot { snapshot, caller },
                 InvocationContextStack::fresh(),
+                InvocationAncestors::default(),
             ),
             Self::SaveSnapshot {
                 idempotency_key,
@@ -1019,6 +1167,7 @@ impl AgentInvocation {
                 idempotency_key,
                 AgentInvocationPayload::SaveSnapshot { caller },
                 InvocationContextStack::fresh(),
+                InvocationAncestors::default(),
             ),
             Self::ProcessOplogEntries {
                 idempotency_key,
@@ -1039,6 +1188,24 @@ impl AgentInvocation {
                     caller,
                 },
                 InvocationContextStack::fresh(),
+                InvocationAncestors::default(),
+            ),
+            Self::WebhookDelivery {
+                idempotency_key,
+                webhook_number,
+                accepted_at,
+                request,
+                caller,
+            } => (
+                idempotency_key,
+                AgentInvocationPayload::WebhookDelivery {
+                    webhook_number,
+                    accepted_at,
+                    request,
+                    caller,
+                },
+                InvocationContextStack::fresh(),
+                InvocationAncestors::default(),
             ),
         }
     }
@@ -1067,6 +1234,9 @@ impl AgentInvocation {
             Self::LoadSnapshot {
                 idempotency_key, ..
             } => Some(idempotency_key),
+            Self::WebhookDelivery {
+                idempotency_key, ..
+            } => Some(idempotency_key),
             _ => None,
         }
     }
@@ -1086,6 +1256,16 @@ impl AgentInvocation {
         }
     }
 
+    /// The call-tree ancestry of the invocation. Work that Golem starts itself has none.
+    pub fn ancestors(&self) -> InvocationAncestors {
+        match self {
+            Self::AgentInitialization { ancestors, .. }
+            | Self::AgentMethod { ancestors, .. }
+            | Self::ExternalTool { ancestors, .. } => ancestors.clone(),
+            _ => InvocationAncestors::default(),
+        }
+    }
+
     pub fn kind(&self) -> AgentInvocationKind {
         match self {
             Self::ManualUpdate { .. } => AgentInvocationKind::ManualUpdate,
@@ -1095,6 +1275,7 @@ impl AgentInvocation {
             Self::LoadSnapshot { .. } => AgentInvocationKind::LoadSnapshot,
             Self::SaveSnapshot { .. } => AgentInvocationKind::SaveSnapshot,
             Self::ProcessOplogEntries { .. } => AgentInvocationKind::ProcessOplogEntries,
+            Self::WebhookDelivery { .. } => AgentInvocationKind::WebhookDelivery,
         }
     }
 
@@ -1111,6 +1292,9 @@ impl AgentInvocation {
             Self::LoadSnapshot { .. } => "load-snapshot".to_string(),
             Self::SaveSnapshot { .. } => "save-snapshot".to_string(),
             Self::ProcessOplogEntries { .. } => "process-oplog-entries".to_string(),
+            Self::WebhookDelivery { webhook_number, .. } => {
+                format!("webhook-delivery:{webhook_number}")
+            }
         }
     }
 
@@ -1121,7 +1305,8 @@ impl AgentInvocation {
             | Self::ExternalTool { caller, .. }
             | Self::LoadSnapshot { caller, .. }
             | Self::SaveSnapshot { caller, .. }
-            | Self::ProcessOplogEntries { caller, .. } => Some(caller),
+            | Self::ProcessOplogEntries { caller, .. }
+            | Self::WebhookDelivery { caller, .. } => Some(caller),
             _ => None,
         }
     }
@@ -1164,6 +1349,11 @@ pub struct PendingInvocationRef {
     pub manual_update_target_revision: Option<ComponentRevision>,
     /// What the invocation runs. `None` for a manual update.
     pub operation: Option<InvocationOperation>,
+    /// The invocations of this agent that the request's call tree lists: the subset of its
+    /// [`InvocationAncestors`] that names the agent holding the pending entry.
+    pub ancestors_here: std::collections::BTreeSet<crate::base_model::AncestorInvocation>,
+    /// Whether the caller that appended the entry waits for its result. A trigger does not.
+    pub caller_waits: bool,
 }
 
 impl PendingInvocationRef {
@@ -1191,7 +1381,8 @@ mod request_equality_tests {
     use crate::model::entity::FilesystemCapability;
     use crate::model::json::NormalizedJsonValue;
     use crate::model::tool::{
-        CompiledToolBinding, ToolBindingOwner, ToolFilesystemAccess, ToolRegistration, ToolSource,
+        CompiledToolBinding, ToolBindingOwner, ToolDeclarationConfig, ToolFilesystemAccess,
+        ToolRegistration, ToolSource,
     };
     use crate::schema::tool::{CommandTree, Tool};
     use crate::schema::{SchemaGraph, SchemaType, UnionValuePayload, VariantValuePayload};
@@ -1212,7 +1403,10 @@ mod request_equality_tests {
             stdout: false,
             stderr: false,
             activation: Box::new(ToolActivationSnapshot {
+                declaration_revision: crate::model::tool::ToolDeclarationRevision::INITIAL,
                 registered_tool: ToolRegistration {
+                    shell: false,
+                    name: tool_name.clone(),
                     deployment_revision: DeploymentRevision::INITIAL,
                     release_id: None,
                     definition: Tool {
@@ -1222,13 +1416,18 @@ mod request_equality_tests {
                         commands: CommandTree { nodes: Vec::new() },
                         schema: SchemaGraph::empty(),
                     },
-                    provision: Default::default(),
+                    configuration: ToolDeclarationConfig {
+                        tools: Default::default(),
+                        provision: Default::default(),
+                        binding: Default::default(),
+                        initial_permissions: Default::default(),
+                    },
                     source: source.clone(),
                     owner_account_id: Default::default(),
                     owner_account_email: "owner@example.com".into(),
                     metadata_version: String::new(),
                     metadata_digest: Default::default(),
-                    component_bindings: Default::default(),
+                    initial_card: None,
                 },
                 binding: CompiledToolBinding {
                     deployment_revision: DeploymentRevision::INITIAL,
@@ -1346,6 +1545,61 @@ mod request_equality_tests {
                     desert_rust::deserialize(&bytes).unwrap();
                 assert_eq!(stored.with_operation(operation).unwrap(), request);
             }
+        }
+    }
+
+    #[test]
+    fn a_route_session_request_matches_from_another_caller_but_not_with_another_input_method_or_card()
+     {
+        use crate::base_model::caller::{Principal, TokenProvenance};
+        use crate::model::card::CardId;
+        let input = |amount| -> AgentMethodInput {
+            SchemaValue::Record {
+                fields: vec![SchemaValue::U32(amount)],
+            }
+            .try_into()
+            .unwrap()
+        };
+        let card = |id| ScopeCard {
+            scope_card_id: CardId(Uuid::from_u128(id)),
+            root_card_ids: vec![],
+            lower_positive: vec![],
+            lower_negative: vec![],
+            upper_positive: vec![],
+            upper_negative: vec![],
+            expires_at: None,
+        };
+        let request = |method: &str, amount, caller: Caller, scope_card| {
+            AgentInvocationPayload::AgentMethod {
+                method_name: method.into(),
+                input: input(amount),
+                allow_streams: true,
+                caller,
+                scope_card,
+            }
+        };
+        let other_caller = Caller {
+            original: Principal::Anonymous,
+            immediate: Principal::Anonymous,
+            tokens: vec![TokenProvenance {
+                id: Uuid::from_u128(9),
+                maker: None,
+            }],
+        };
+        let accepted = request("start", 7, Caller::anonymous(), Some(card(1)));
+        let from_other_caller = request("start", 7, other_caller, Some(card(1)));
+        assert!(accepted.same_route_session_request_decoding(&from_other_caller, |_| None, false));
+        assert!(!accepted.same_caller_request_decoding(&from_other_caller, |_| None, false));
+        for changed in [
+            request("start", 8, Caller::anonymous(), Some(card(1))),
+            request("stop", 7, Caller::anonymous(), Some(card(1))),
+            request("start", 7, Caller::anonymous(), Some(card(2))),
+            request("start", 7, Caller::anonymous(), None),
+        ] {
+            assert!(
+                !accepted.same_route_session_request_decoding(&changed, |_| None, false),
+                "{changed:?}"
+            );
         }
     }
 

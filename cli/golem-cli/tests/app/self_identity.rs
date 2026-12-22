@@ -125,6 +125,10 @@ async fn self_identity_follows_durable_history(language: &str) {
         formatdoc! {r#"
         manifestVersion: {version}
         app: {app}
+        tools:
+          bash:
+            release: {{ account: builtin-tool-owner@golem.cloud, name: bash, version: "{bash_version}" }}
+            filesystemAccess: allowed
         environments:
           local:
             server: local
@@ -132,7 +136,7 @@ async fn self_identity_follows_durable_history(language: &str) {
           {component}:
             dir: "{component_dir}"
             templates: {language}
-    "#, version = versions::sdk::MANIFEST},
+    "#, version = versions::sdk::MANIFEST, bash_version = golem_common::model::tool::BUILTIN_BASH_TOOL_VERSION},
     )
     .unwrap();
     assert!(ctx.cli([flag::YES, cmd::BUILD]).await.success_or_dump());

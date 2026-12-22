@@ -29,10 +29,12 @@ use super::{
     tool_middleware_guest_exports, validate_declared_tool_error, validate_declared_tool_result,
 };
 use crate::durable_host::attribution::Attributed;
+use crate::durable_host::schema_value_stream::StoreValueResolver;
 use crate::durable_host::stream_outcome::supervise_schema_outputs;
 use crate::worker::invocation::{
     SettlementDeadline, run_guest_call_settled, run_guest_call_settled_at, run_tool_guest_call,
 };
+use crate::workerctx::EntityCallIdentity;
 use wasmtime::component::Accessor;
 
 async fn replay_disposal_termination<T>(
@@ -92,6 +94,20 @@ impl<Ctx: WorkerCtx> EntityInvocationBody<Ctx, HostResponseEntityInvocation> for
             result
         })
     }
+
+    fn call_identity(&self) -> EntityCallIdentity {
+        let position = &self.invocation.position;
+        let middleware_wrapped_tool = match position.layer() {
+            golem_common::model::entity::EntityInvocationPlanLayer::Middleware { .. } => {
+                wrapped_tool(position)
+            }
+            _ => None,
+        };
+        EntityCallIdentity {
+            caller: self.invocation.caller.clone(),
+            middleware_wrapped_tool,
+        }
+    }
 }
 
 impl Drop for EntityCancellationEpochTask {
@@ -106,11 +122,26 @@ impl Drop for UnderlyingToolRevocationGuard {
     }
 }
 
+fn returned_tool_value(
+    result: &Result<
+        golem_common::schema::tool::wit::wire::InvocationResult,
+        golem_common::schema::tool::wit::wire::ToolError,
+    >,
+) -> Option<&golem_schema::schema::wit::wire::TypedSchemaValue> {
+    match result {
+        Ok(result) => result.result.as_ref(),
+        Err(golem_common::schema::tool::wit::wire::ToolError::CustomError(error)) => {
+            Some(&error.payload)
+        }
+        Err(_) => None,
+    }
+}
+
 async fn materialize_returned_tool_response<Ctx: WorkerCtx>(
     ctx: &mut crate::durable_host::DurableWorkerCtx<Ctx>,
     result: Result<
-        golem_common::schema::tool::wit::wire::InvocationResult,
-        golem_common::schema::tool::wit::wire::ToolError,
+        golem_schema::schema::tool::wit::wire::InvocationResult,
+        golem_schema::schema::tool::wit::wire::ToolError,
     >,
     output_contract: &ToolOutputContract,
     allow_undeclared_custom_error: bool,
@@ -123,6 +154,9 @@ async fn materialize_returned_tool_response<Ctx: WorkerCtx>(
     scope.begin_return();
     let _retirement = scope.retirement();
     ctx.settle_schema_producers(Ok(()));
+    if let Some(value) = returned_tool_value(&result) {
+        ctx.await_quota_snapshots(&value.value).await;
+    }
     let response = match result {
         Ok(result) => {
             if result.stdout.is_some() || result.stderr.is_some() {
@@ -183,13 +217,23 @@ async fn materialize_returned_tool_response<Ctx: WorkerCtx>(
 pub(super) async fn materialize_guest_tool_response<Ctx: WorkerCtx>(
     accessor: &Accessor<Ctx>,
     result: Result<
-        golem_common::schema::tool::wit::wire::InvocationResult,
-        golem_common::schema::tool::wit::wire::ToolError,
+        golem_schema::schema::tool::wit::wire::InvocationResult,
+        golem_schema::schema::tool::wit::wire::ToolError,
     >,
     output_contract: &ToolOutputContract,
     allow_undeclared_custom_error: bool,
     result_streams: &crate::durable_host::durable_session::StreamSession,
 ) -> wasmtime::Result<HostResponseEntityInvocation> {
+    if let Some(value) = returned_tool_value(&result) {
+        accessor
+            .with(|mut access| {
+                access
+                    .data_mut()
+                    .durable_ctx_mut()
+                    .await_quota_snapshots(&value.value)
+            })
+            .await;
+    }
     let response = accessor
         .with(
             |mut access| -> Result<super::ToolInvokeResponse, WorkerExecutorError> {
@@ -229,7 +273,7 @@ pub(super) async fn materialize_guest_tool_response<Ctx: WorkerCtx>(
     accessor.with(|mut access| {
         let ctx = access.data_mut().durable_ctx_mut();
         let activity = ctx.tail_work_tracker().activity();
-        let revision = ctx.component_metadata().revision;
+        let revision = ctx.require_component_metadata()?.revision;
         let output_tasks = ctx.schema_output_spawner()?;
         let captured = ctx.attribution.capture();
         let task = streams::MaterializeResponse {
@@ -274,8 +318,8 @@ async fn run_tool_command<Ctx: WorkerCtx>(
         &Accessor<Ctx>,
     ) -> wasmtime::Result<
         Result<
-            golem_common::schema::tool::wit::wire::InvocationResult,
-            golem_common::schema::tool::wit::wire::ToolError,
+            golem_schema::schema::tool::wit::wire::InvocationResult,
+            golem_schema::schema::tool::wit::wire::ToolError,
         >,
     >,
     deadline: SettlementDeadline,
@@ -346,7 +390,9 @@ pub(super) async fn invoke_tool_sidecar<Ctx: WorkerCtx>(
         stdin,
         stdout,
         stderr,
-        caller,
+        // The entity Store installed the caller, and the tool that a middleware layer wraps, with
+        // the invocation, before the component started.
+        caller: _,
         output_contract,
         result_streams,
     } = invocation;
@@ -368,8 +414,12 @@ pub(super) async fn invoke_tool_sidecar<Ctx: WorkerCtx>(
     } else {
         None
     };
-    let input = encode_typed_tool_value(&input, store.data_mut().durable_ctx_mut())
-        .map_err(WorkerExecutorError::runtime)?;
+    let entity_start = operation.invocation_id().map(|id| id.start_index());
+    let input = encode_typed_tool_value(
+        &input,
+        &mut StoreValueResolver::for_entity_input(&mut store, entity_start),
+    )
+    .map_err(WorkerExecutorError::runtime)?;
     let stdout_controller = stdout.as_ref().map(ToolOutputWriterEntry::controller);
     let stderr_controller = stderr.as_ref().map(ToolOutputWriterEntry::controller);
     let stdout_observer = stdout_controller
@@ -432,18 +482,6 @@ pub(super) async fn invoke_tool_sidecar<Ctx: WorkerCtx>(
         })
         .transpose()
         .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?;
-    store
-        .data_mut()
-        .durable_ctx_mut()
-        .set_invocation_caller(Some(caller));
-    if let golem_common::model::entity::EntityInvocationPlanLayer::Middleware { .. } =
-        position.layer()
-    {
-        store
-            .data_mut()
-            .durable_ctx_mut()
-            .set_middleware_wrapped_tool(wrapped_tool(&position));
-    }
     let parent = store.data().durable_ctx().owner_invocation_id()?;
     let instance_pre = instance.instance_pre(&store);
     let replay = store.data().durable_ctx().state.replay_state.clone();
@@ -480,14 +518,23 @@ pub(super) async fn invoke_tool_sidecar<Ctx: WorkerCtx>(
     let attribution = store.data().durable_ctx().attribution.clone();
     let invocation_key = store.data().durable_ctx().invocation_key();
     let mut result = match position.layer() {
-        golem_common::model::entity::EntityInvocationPlanLayer::Tool { .. } => {
+        golem_common::model::entity::EntityInvocationPlanLayer::Tool { activation } => {
+            let golem_common::model::entity::EntityActivationPolicy::Tool {
+                implementation_name,
+                ..
+            } = activation.policy()
+            else {
+                return Err(WorkerExecutorError::runtime(
+                    "tool layer has no implementation name",
+                ));
+            };
             let guest_tool_name = store
                 .data()
                 .durable_ctx()
                 .executable_component_metadata()
                 .and_then(|component| component.package_metadata.as_ref())
-                .and_then(|package| package.tool_guest_names.get(&tool_name))
-                .unwrap_or(&tool_name)
+                .and_then(|package| package.tool_guest_names.get(implementation_name))
+                .unwrap_or(implementation_name)
                 .to_string();
             let indices =
                 tool_guest_exports::GuestIndices::new(&instance_pre).map_err(|error| {
@@ -549,9 +596,11 @@ pub(super) async fn invoke_tool_sidecar<Ctx: WorkerCtx>(
                     "failed to encode middleware tool metadata: {error}"
                 ))
             })?;
-            let parameters =
-                encode_typed_tool_value(parameters, store.data_mut().durable_ctx_mut())
-                    .map_err(WorkerExecutorError::runtime)?;
+            let parameters = encode_typed_tool_value(
+                parameters,
+                &mut StoreValueResolver::for_middleware_parameters(&mut store, entity_start),
+            )
+            .map_err(WorkerExecutorError::runtime)?;
             let underlying = UnderlyingToolEntry::new(position.clone());
             let revoke = underlying.clone();
             let wrapped = store
@@ -716,10 +765,6 @@ pub(super) async fn invoke_tool_sidecar<Ctx: WorkerCtx>(
             Err(error) => result = Err(error),
         }
     }
-    store
-        .data_mut()
-        .durable_ctx_mut()
-        .set_invocation_caller(None);
     if !matches!(&result, Ok(Ok(_))) {
         durability::abort_producer_disposals(store.data_mut().durable_ctx_mut()).await;
     }
@@ -829,11 +874,21 @@ pub(super) async fn invoke_tool_sidecar<Ctx: WorkerCtx>(
             .as_trap_type::<Ctx>()
             .expect("a failed tool guest call must classify as a trap");
             let output_failure = guest_trap_output_failure(&operation, trap.clone()).await;
+            if !matches!(output_failure, ByteStreamFailure::Cancelled) {
+                crate::durable_host::quota::schedule_quota_retry_for_trap(
+                    store.data().durable_ctx(),
+                    &error,
+                )
+                .await;
+            }
             if let Some(stdout) = stdout_controller {
                 let _ = stdout.host_fail(output_failure.clone());
             }
             if let Some(stderr) = stderr_controller {
                 let _ = stderr.host_fail(output_failure);
+            }
+            if let crate::model::TrapType::Interrupt(kind @ InterruptKind::Suspend(_)) = trap {
+                return Err(WorkerExecutorError::Interrupted { kind });
             }
             Err(trap
                 .as_golem_error("")

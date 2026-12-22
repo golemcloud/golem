@@ -116,7 +116,7 @@ This project includes coding-agent skills in `.agents/skills/`. Load a skill whe
 | `golem-get-agent-metadata` | Checking agent metadata and status |
 | `golem-debug-agent-history` | Querying the operation log |
 | `golem-undo-agent-state` | Reverting agent state by undoing operations |
-| `golem-interrupt-resume-agent` | Interrupting and resuming a Golem agent |
+| `golem-resume-agent` | Resuming a Golem agent |
 | `golem-test-crash-recovery` | Simulating a crash on an agent for testing crash recovery |
 | `golem-integration-test-setup` | Setting up a dedicated Golem environment for integration testing — isolated local server, test environment in golem.yaml, dynamic port discovery, and non-interactive deploys |
 | `golem-cancel-queued-invocation` | Canceling a pending (queued) invocation on an agent |
@@ -311,7 +311,7 @@ This project includes coding-agent skills in `.agents/skills/`. Load a skill whe
 | `golem-get-agent-metadata` | Checking agent metadata and status |
 | `golem-debug-agent-history` | Querying the operation log |
 | `golem-undo-agent-state` | Reverting agent state by undoing operations |
-| `golem-interrupt-resume-agent` | Interrupting and resuming a Golem agent |
+| `golem-resume-agent` | Resuming a Golem agent |
 | `golem-test-crash-recovery` | Simulating a crash on an agent for testing crash recovery |
 | `golem-integration-test-setup` | Setting up a dedicated Golem environment for integration testing |
 | `golem-cancel-queued-invocation` | Canceling a pending (queued) invocation on an agent |
@@ -466,7 +466,7 @@ Query binding uses the inline `?key={var}` template (e.g. `http.get('/hello?who=
 
 ## Config & Secrets
 
-Declare a single `config` record on `defineAgent`. Any field (at any depth) wrapped in `s.secret(inner)` is a secret; every other field is a plain local value. `this.config` is statically typed: local fields read their value fresh on each access, secret fields yield a lazy `Secret<T>` handle — call `.get()` to reveal the plaintext. **Never log a secret; `.get()` fresh at the point of use.**
+Declare a single `config` record on `defineAgent`. Any field (at any depth) wrapped in `s.secret(inner)` is a secret; every other field is a plain local value. `this.config` is statically typed: local fields read their value fresh on each access, secret fields yield a lazy `Secret<T>` handle — `await secret.get()` reveals the plaintext. **Never log a secret; `await .get()` fresh at the point of use.**
 
 ```typescript
 export const ConfigAgent = defineAgent({
@@ -486,7 +486,7 @@ export const ConfigAgentImpl = ConfigAgent.implement({
   init: () => ({}),
   methods: {
     greet({ who }) { return `${this.config.greeting}, ${who}!`; },
-    keyTail()      { return this.config.apiKey.get().slice(-4); },
+    async keyTail() { return (await this.config.apiKey.get()).slice(-4); },
   },
 });
 ```
@@ -495,13 +495,14 @@ Config values are provisioned via `golem.yaml` (`env`/`envDefaults`/`secretDefau
 
 ## Calling Other Agents (RPC)
 
-Every agent definition exposes a `.client` factory. Use `.upsert(id)` for the keyed agent of the constructor parameters (created when it is missing), `await .create(id, { keyed, config, env })` to create a new agent (without `keyed`, it has no key and a new agent ID; with `keyed`, an existing keyed agent rejects with a `conflict` error), or `.getById(agentId)` to address an existing agent by its ID (an unknown ID throws `not-found`). `await client.agentId()` returns a durable client's agent ID. An ephemeral agent offers only `.upsert(id)`. `await client.m(input, { signal })` invokes; aborting `signal` drops the call, and the target withdraws it if it has not started. `await client.m.trigger(input)` starts the call without awaiting its result, and `await client.m.schedule(at, input)` enqueues it for later; both return an `Invocation` handle with `id`, `status()`, `awaitResult({ signal })`, and `cancel()`. Rebuild a handle from a stored ID with `Invocation.get(id, Counter.methods.add)`. The ID only locates the invocation: only its starter or a manager can observe or cancel it. Dropping the handle or aborting its await only detaches. `cancel()` withdraws a call that has not started; a running call fails with `cannot-cancel-running`. `trigger` and `schedule` reject methods with streams and never send a scope card.
+Every agent definition exposes a `.client` factory. Use `await .upsert(id)` for the keyed agent of the constructor parameters (created when it is missing), `await .create(id, { keyed, config, env })` to create a new agent (without `keyed`, it has no key and a new agent ID; with `keyed`, an existing keyed agent rejects with a `conflict` error), or `await .getById(agentId)` to address an existing agent by its ID (an unknown ID rejects with `not-found`). `await client.agentId()` returns a durable client's agent ID. An ephemeral agent offers only `.upsert(id)`. `await client.m(input, { signal })` invokes; aborting `signal` drops the call, and the target withdraws it if it has not started. `await client.m.trigger(input)` starts the call without awaiting its result, and `await client.m.schedule(at, input)` enqueues it for later; both return an `Invocation` handle with `id`, `status()`, `awaitResult({ signal })`, and `cancel()`. Rebuild a handle from a stored ID with `Invocation.get(id, Counter.methods.add)`. The ID only locates the invocation: only its starter or a manager can observe or cancel it. Dropping the handle or aborting its await only detaches. `cancel()` withdraws a call that has not started; a running call fails with `cannot-cancel-running`. `trigger` and `schedule` reject methods with streams and never send a scope card.
 
 ```typescript
 import { Counter } from './counter-agent.js';
 
-const next = await Counter.client.upsert({ name: 'c1' }).add({ by: 5 });
-const started = await Counter.client.upsert({ name: 'c1' }).add.trigger({ by: 1 });
+const counter = await Counter.client.upsert({ name: 'c1' });
+const next = await counter.add({ by: 5 });
+const started = await counter.add.trigger({ by: 1 });
 const total = await started.awaitResult();
 ```
 

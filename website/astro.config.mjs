@@ -13,7 +13,7 @@ export default defineConfig({
     sitemap({
       filter: (page) => {
         const path = new URL(page).pathname;
-        return !path.startsWith("/home-preview") && path !== "/next" && path !== "/next/";
+        return !["/search/", "/404/", "/404.html"].includes(path);
       },
     }),
   ],

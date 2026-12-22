@@ -285,6 +285,109 @@ pub fn live_unfinished_handle_with_counter<P: DropPolicy>(
 }
 
 #[test]
+async fn deferred_completion_drains_first_and_preserves_the_failing_calls_retry_point() {
+    use crate::workerctx::default::Context;
+    use golem_common::model::oplog::{
+        HostResponseMonotonicClockTimestamp, SpanFinished, SpanOutcome,
+    };
+
+    struct Drain {
+        failure: Option<TerminalCallError>,
+        count: usize,
+    }
+
+    impl DurableContext<Context> for Drain {
+        async fn drain(&mut self) -> Result<usize, TerminalCallError> {
+            self.count += 1;
+            match self.failure.take() {
+                Some(error) => Err(error),
+                None => Ok(0),
+            }
+        }
+
+        fn with_ctx<R>(&mut self, _: impl FnOnce(&mut DurableWorkerCtx<Context>) -> R) -> R {
+            panic!("a failed completion must not begin persistence")
+        }
+
+        async fn finish_scope_with_commit(
+            &mut self,
+            _: DurableFunctionType,
+            _: bool,
+        ) -> Result<(), WorkerExecutorError> {
+            panic!("a failed completion must not close the scope")
+        }
+
+        async fn publish_direct_replay_tail(
+            &mut self,
+            _: OplogIndex,
+        ) -> Result<(), WorkerExecutorError> {
+            unreachable!()
+        }
+
+        async fn process_replay_events(&mut self) -> Result<(), WorkerExecutorError> {
+            unreachable!()
+        }
+
+        async fn agent_auth_ctx(&mut self) -> Result<AuthCtx, WorkerExecutorError> {
+            unreachable!()
+        }
+    }
+
+    let dropped = OplogIndex::from_u64(3);
+    let owner = OplogIndex::from_u64(7);
+    for with_span in [false, true] {
+        for drain_fails in [false, true] {
+            let mut access = Drain {
+                failure: drain_fails.then(|| {
+                    TerminalCallError::new(
+                        WorkerExecutorError::runtime("dropped call failed"),
+                        DurableCallTrapContext {
+                            retry_from: dropped,
+                        },
+                    )
+                }),
+                count: 0,
+            };
+            let (sink, mut events) = tokio::sync::mpsc::unbounded_channel();
+            let mut call = live_unfinished_handle::<Cancellable>(OplogIndex::from_u64(8), sink);
+            call.execution_scope.observational_owner = Some(owner);
+            if !drain_fails {
+                // An attempt to complete a replay handle fails in the terminal itself.
+                let (_, receiver) = oneshot::channel();
+                call.state =
+                    SessionState::replaying(ReplayCallHandle::new(call.start_idx, receiver));
+            }
+            let span = with_span.then(|| SpanFinished {
+                span_id: SpanId::generate(),
+                finished_at: Timestamp::now_utc(),
+                outcome: SpanOutcome::Completed,
+            });
+            let result = call
+                .complete_deferred_drained(
+                    &mut access,
+                    HostResponseMonotonicClockTimestamp { nanos: 1 },
+                    span,
+                )
+                .await;
+            let Err(error) = result else {
+                panic!("unexpected delivery token")
+            };
+            assert_eq!(access.count, 1);
+            assert_eq!(
+                error.context.retry_from,
+                if drain_fails { dropped } else { owner }
+            );
+            if drain_fails {
+                assert!(
+                    events.try_recv().is_err(),
+                    "a trap must not queue cancellation"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn extracted_execution_retains_cleanup_and_permit_after_session_drop() {
     for terminal in [false, true] {
         let (sink, mut events) = tokio::sync::mpsc::unbounded_channel();
@@ -625,6 +728,7 @@ async fn direct_claim_with_a_wrong_invocation_id_does_not_consume_the_start() {
             .unwrap();
         oplog
             .add(OplogEntry::AgentInvocationStarted {
+                ancestors: Default::default(),
                 timestamp: Timestamp::now_utc(),
                 invocation_id: uuid::Uuid::from_u128(1).into(),
                 operation: Box::new(golem_common::model::InvocationRequestOperation::SaveSnapshot),
@@ -798,7 +902,6 @@ fn a_replayed_cancellation_of_a_recorded_completion_has_the_end_as_expected_step
             end_idx: OplogIndex::from_u64(9),
             response: None,
             delivery_marker: None,
-            forced_commit: false,
         },
         Resolution::CompletedButDiscarded {
             end_idx: OplogIndex::from_u64(9),

@@ -29,10 +29,10 @@ use crate::durable_host::concurrent::Cancellable;
 use crate::durable_host::concurrent::DurableCallSession;
 use crate::durable_host::concurrent::finish_span_in_memory;
 use crate::durable_host::golem::agent::schema_value_tree_to_typed_constructor_parameters;
-use crate::preview2::golem::agent::common::AgentError as WitAgentError;
 use crate::preview2::golem::agent::host::{
     CreateOptions, Created, HostWasmRpcWithStore, InvocationResultWithMetadata, RpcError,
 };
+use crate::preview2::golem::core::types::AgentError as WitAgentError;
 use crate::services::HasWorker;
 use crate::services::rpc::RpcError as InternalRpcError;
 use crate::worker::target::{keyed_target, unkeyed_target};
@@ -50,7 +50,7 @@ use golem_common::model::oplog::payload::{
 };
 use golem_common::model::oplog::{AttributeMap, DurableFunctionType, SpanKind, SpanStarted};
 use golem_common::model::{AgentId, OwnedAgentId};
-use golem_common::schema::agent::bindings::golem::agent::common::TypedAgentConfigValue;
+use golem_component_host::bindings::golem::agent::common::TypedAgentConfigValue;
 use golem_schema::schema::wit::PermissionCardHandleRep;
 use golem_schema::schema::wit::decode_typed_rejecting_quota_with;
 use golem_schema::schema::wit::wire as core_wire;
@@ -98,6 +98,28 @@ struct LiveCreation {
 }
 
 impl<U: Send + 'static, Ctx: WorkerCtx> HostWasmRpcWithStore<U> for HasSelf<DurableWorkerCtx<Ctx>> {
+    async fn upsert(
+        accessor: &Accessor<U, Self>,
+        agent_type_name: String,
+        constructor: core_wire::SchemaValueTree,
+    ) -> anyhow::Result<Result<Resource<WasmRpcEntry>, RpcError>> {
+        super::host::upsert_access(accessor, agent_type_name, constructor).await
+    }
+
+    async fn get_by_id(
+        accessor: &Accessor<U, Self>,
+        agent_type_name: String,
+        agent_id: core_wire::AgentId,
+    ) -> anyhow::Result<Result<Resource<WasmRpcEntry>, RpcError>> {
+        super::host::get_by_id_access(accessor, agent_type_name, agent_id).await
+    }
+
+    async fn bind_self(
+        accessor: &Accessor<U, Self>,
+    ) -> anyhow::Result<Result<(core_wire::AgentId, Resource<WasmRpcEntry>), RpcError>> {
+        super::host::bind_self_access(accessor).await
+    }
+
     async fn create(
         accessor: &Accessor<U, Self>,
         agent_type_name: String,
@@ -233,7 +255,7 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostWasmRpcWithStore<U> for HasSelf<Dura
                     )
                     .await?;
                 accessor.with(|mut access| finish_span_in_memory(access.get(), span.span_id()))?;
-                return Ok(Err(error.into()));
+                return Ok(Err(accessor.with(|mut access| error.into_wit(access.get()))));
             }
         };
         let reference = RpcAgentTypeReference::from(&creation.registered);
@@ -269,7 +291,7 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostWasmRpcWithStore<U> for HasSelf<Dura
         })?;
         Ok(Ok(Created {
             client,
-            agent_id: creation.agent_id.into(),
+            agent_id: golem_component_host::agent::encode_agent_id(creation.agent_id),
         }))
     }
 
@@ -319,7 +341,9 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostWasmRpcWithStore<U> for HasSelf<Dura
                     ),
                 )))
             } else {
-                Ok(payload.remote_agent_id.agent_id.into())
+                Ok(golem_component_host::agent::encode_agent_id(
+                    payload.remote_agent_id.agent_id,
+                ))
             })
         })
     }
@@ -340,7 +364,7 @@ async fn remote_agent_type<U: Send + 'static, Ctx: WorkerCtx>(
         RemoteAgentType::from_reference(
             reference,
             &remote_component,
-            access.get().owner_component_metadata(),
+            access.get().owner_environment_identity(),
         )
     })
 }
@@ -357,7 +381,9 @@ async fn replayed_creation<U: Send + 'static, Ctx: WorkerCtx>(
         Ok(created) => created,
         Err(error) => {
             accessor.with(|mut access| finish_span_in_memory(access.get(), span_id))?;
-            return Ok(Err(InternalRpcError::from(error).into()));
+            return Ok(Err(accessor.with(|mut access| {
+                InternalRpcError::from(error).into_wit(access.get())
+            })));
         }
     };
     let Some(reference) = response.agent_type else {
@@ -385,7 +411,7 @@ async fn replayed_creation<U: Send + 'static, Ctx: WorkerCtx>(
     })?;
     Ok(Ok(Created {
         client,
-        agent_id: agent_id.into(),
+        agent_id: golem_component_host::agent::encode_agent_id(agent_id),
     }))
 }
 
@@ -408,14 +434,14 @@ async fn live_create<U: Send + 'static, Ctx: WorkerCtx>(
     let (agent_types, environment_id, owner_component_id, owner_revision) =
         accessor.with(|mut access| {
             let ctx = access.get();
-            let owner = ctx.owner_component_metadata();
-            (
+            let owner = ctx.require_owner_component_metadata()?;
+            Ok::<_, WorkerExecutorError>((
                 ctx.agent_types_service(),
                 ctx.owned_agent_id.environment_id,
                 owner.id,
                 owner.revision,
-            )
-        });
+            ))
+        })?;
     let registered = match agent_types
         .get(
             environment_id,
@@ -502,7 +528,7 @@ async fn live_create<U: Send + 'static, Ctx: WorkerCtx>(
                     .idempotency_key_position(ctx)
                     .derive(handle.start_index()),
                 ctx.clone_as_inherited_stack(span_id),
-                ctx.owner_component_metadata().clone(),
+                ctx.owner_environment_identity().clone(),
             )
         });
     let target = if keyed {
@@ -532,7 +558,7 @@ async fn live_create<U: Send + 'static, Ctx: WorkerCtx>(
     };
     let agent_id = target.owned_agent_id.agent_id;
     let owner = AgentOwnerPattern::Agent {
-        account: registered.implemented_by.account_email.clone(),
+        account: owner_component.account_email.clone(),
         application: owner_component.application_name.clone(),
         environment: owner_component.environment_name.clone(),
         component: golem_common::model::component::ComponentName(
@@ -556,7 +582,13 @@ async fn live_create<U: Send + 'static, Ctx: WorkerCtx>(
         )));
     }
     let interrupt = accessor.with(|mut access| access.get().create_interrupt_signal());
-    let rpc_caller = accessor.with(|mut access| access.get().outgoing_caller());
+    let (rpc_caller, ancestors) = accessor
+        .with(|mut access| {
+            let ctx = access.get();
+            ctx.outgoing_caller()
+                .map(|caller| (caller, ctx.outgoing_ancestors()))
+        })
+        .map_err(|error| handle.trap(error))?;
     let creation = rpc.create_and_initialize(
         target,
         true,
@@ -565,6 +597,7 @@ async fn live_create<U: Send + 'static, Ctx: WorkerCtx>(
         &env,
         stack,
         &rpc_caller,
+        &ancestors,
         config.clone(),
         &auth_ctx,
         call_key,

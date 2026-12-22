@@ -29,6 +29,7 @@ use golem_api_grpc::proto::golem::worker::InvocationStart;
 use golem_api_grpc::proto::golem::workerexecutor::v1::{
     InvocationHandleOperation, InvocationHandleSuccess, invocation_handle_success,
 };
+use golem_common::base_model::InvocationAncestors;
 use golem_common::model::account::AccountId;
 use golem_common::model::agent::{AgentMethodInput, InvocationFreshnessDisposition};
 use golem_common::model::caller::Caller;
@@ -54,20 +55,23 @@ pub struct RemoteCall {
 }
 
 impl RemoteCall {
-    pub fn of<Ctx: WorkerCtx>(ctx: &mut DurableWorkerCtx<Ctx>, span_id: &SpanId) -> Self {
-        Self {
+    pub fn of<Ctx: WorkerCtx>(
+        ctx: &mut DurableWorkerCtx<Ctx>,
+        span_id: &SpanId,
+    ) -> anyhow::Result<Self> {
+        Ok(Self {
             rpc: ctx.rpc(),
             created_by: ctx.created_by(),
             agent_id: *ctx.agent_id(),
             stack: ctx.clone_as_inherited_stack(span_id),
-            caller: ctx.outgoing_caller(),
-        }
+            caller: ctx.outgoing_caller()?,
+        })
     }
 
     pub fn capture<U: Send + 'static, Ctx: WorkerCtx>(
         accessor: &Accessor<U, HasSelf<DurableWorkerCtx<Ctx>>>,
         span_id: &SpanId,
-    ) -> Self {
+    ) -> anyhow::Result<Self> {
         with_import_access(accessor, |mut access| Self::of(access.get(), span_id))
     }
 
@@ -81,6 +85,7 @@ impl RemoteCall {
         invocation: InvocationStart,
         idempotency_key: &IdempotencyKey,
         freshness: InvocationFreshnessDisposition,
+        ancestors: &InvocationAncestors,
         auth_ctx: &AuthCtx,
     ) -> Result<Box<dyn RpcDemand>, InternalRpcError> {
         self.rpc
@@ -93,6 +98,7 @@ impl RemoteCall {
                 &prepared.env,
                 self.stack.clone(),
                 &self.caller,
+                ancestors,
                 prepared.config.clone(),
                 auth_ctx,
                 Some(idempotency_key.clone()),
@@ -124,6 +130,7 @@ impl RemoteCall {
                 &prepared.env,
                 self.stack.clone(),
                 &self.caller,
+                call.ancestors(),
                 prepared.config.clone(),
                 auth_ctx,
             )
@@ -155,6 +162,7 @@ impl RemoteCall {
             invocation_context,
             caller: self.caller.clone(),
             scope_card: None,
+            ancestors: Default::default(),
         };
         self.rpc
             .schedule_invocation(
@@ -195,23 +203,24 @@ where
 
 /// What a [`suspendable`] wait waits for.
 pub enum AwaitedRpc {
-    /// A remote step on the invocation `Some((id, auth))`, whose owner the agent registers with
-    /// as `auth` before it suspends, so that the owner wakes it.
-    Step(Option<Box<(OwnedInvocationId, AuthCtx)>>),
+    /// A remote step on the invocation `Some((id, auth, caller))`, whose owner the agent
+    /// registers with as `auth` and `caller` before it suspends, so that the owner wakes it.
+    Step(Option<Box<(OwnedInvocationId, AuthCtx, Caller)>>),
     /// The RPC task of this activity, which carries the deadline and the registration.
     Task(Option<RpcActivityRevoker>),
 }
 
 /// The target of an RPC wait on the invocation `id`: before the agent suspends, it registers
 /// as `auth` with the invocation's owner, which then wakes it when the invocation's result is
-/// committed. Any refusal or failure leaves the wait polling.
+/// committed. Any refusal or failure leaves the wait polling. `caller` is the caller that the
+/// call read when it was made, so the registration asks as the same caller as the call.
 pub fn rpc_wait_target<Ctx: WorkerCtx>(
     ctx: &DurableWorkerCtx<Ctx>,
     id: OwnedInvocationId,
     auth: AuthCtx,
+    caller: Caller,
 ) -> RpcWaitTarget {
     let rpc = ctx.rpc();
-    let caller = ctx.outgoing_caller();
     RpcWaitTarget {
         register: Arc::new(move || {
             let (rpc, id, caller, auth) = (rpc.clone(), id.clone(), caller.clone(), auth.clone());
@@ -220,6 +229,7 @@ pub fn rpc_wait_target<Ctx: WorkerCtx>(
                     .invocation_handle(
                         &id,
                         &caller,
+                        &Default::default(),
                         InvocationHandleOperation::RegisterWaiter,
                         &auth,
                     )
@@ -268,8 +278,8 @@ where
                     AwaitedRpc::Step(invocation) => RpcWaitResume::After {
                         resume_after,
                         target: invocation.map(|invocation| {
-                            let (id, auth) = *invocation;
-                            rpc_wait_target(ctx, id, auth)
+                            let (id, auth, caller) = *invocation;
+                            rpc_wait_target(ctx, id, auth, caller)
                         }),
                     },
                 };

@@ -38,6 +38,10 @@ final case class ExtendedToolType(
   /** The tool's identity: its root command name. */
   def toolName: String = commands.headOption.map(_.name).getOrElse("")
 
+  def functionName: String                           = toolName
+  def toFunction: WitTool                            = toTool
+  def tryToFunction: Either[ToolBuildError, WitTool] = tryToTool
+
   /** Like [[tryToTool]] but throws on failure. */
   def toTool: WitTool =
     tryToTool.fold(e => throw ToolBuildException(e), identity)
@@ -235,7 +239,8 @@ final case class ExtendedCommandBody(
    * authored spec so promotion is lossless. Empty for hand-built bodies and
    * ignored by canonical conversion.
    */
-  positionalPlan: List[PositionalCandidate] = Nil
+  positionalPlan: List[PositionalCandidate] = Nil,
+  promptHint: Option[String] = None
 )
 
 /**

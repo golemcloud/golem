@@ -1,5 +1,26 @@
 const Module = require("node:module");
 
+// Generated native imports capture the signal synchronously, not on a later continuation.
+const importAbort = {
+  current: undefined,
+  withSignal(signal, fn) {
+    const previous = this.current;
+    this.current = signal;
+    try { return fn(); } finally { this.current = previous; }
+  },
+  invoke(fn) {
+    const signal = this.current;
+    if (signal?.aborted) return Promise.reject(signal.reason);
+    if (!signal) return fn();
+    return new Promise((resolve, reject) => {
+      const abort = () => reject(signal.reason);
+      signal.addEventListener("abort", abort, { once: true });
+      Promise.resolve().then(fn).then(resolve, reject).finally(() => signal.removeEventListener("abort", abort));
+    });
+  },
+};
+globalThis.__golemImportAbort = importAbort;
+
 function missingHostImport(name) {
   return (...args) => {
     const implementation = globalThis.__golemScalaTestHost?.[name];
@@ -15,6 +36,9 @@ globalThis.__golemDurableStreamResources = durableStreamResources;
 
 function durableStreamResource(kind, method, requestKeys) {
   return class {
+    static async open(options, auth) {
+      return new this(options, auth);
+    }
     constructor(options, auth) {
       this.options = Object.freeze({ ...options });
       this.auth = auth;
@@ -218,6 +242,7 @@ Module._load = function (request) {
   if (request === "golem:agent/host@2.0.0") {
     return {
       getConfigValue: missingHostImport("getConfigValue"),
+      getAllAgentTypes: missingHostImport("getAllAgentTypes"),
       getAgentType: missingHostImport("getAgentType"),
       getAgentTypeByAgentId: missingHostImport("getAgentTypeByAgentId"),
       lookupAgentId: missingHostImport("lookupAgentId"),
@@ -225,12 +250,12 @@ Module._load = function (request) {
         constructor(...args) {
           this.args = args;
         }
-        static upsert(...args) {
-          globalThis.__golemScalaTestHost?.wasmRpcUpsert?.(...args);
+        static async upsert(...args) {
+          await globalThis.__golemScalaTestHost?.wasmRpcUpsert?.(...args);
           return new this("upsert", ...args);
         }
-        static getById(...args) {
-          globalThis.__golemScalaTestHost?.wasmRpcGetById?.(...args);
+        static async getById(...args) {
+          await globalThis.__golemScalaTestHost?.wasmRpcGetById?.(...args);
           return new this("get-by-id", ...args);
         }
         static async create(...args) {
@@ -267,6 +292,9 @@ Module._load = function (request) {
       caller: (...args) => (globalThis.__golemScalaTestHost?.caller ?? anonymousCaller)(...args),
     };
   }
+  if (request === "wasm-rquickjs:import-abort") {
+    return { withSignal: (signal, fn) => importAbort.withSignal(signal, fn) };
+  }
   if (request === "golem:tool/host@0.1.0") {
     return {
       createStdin: missingHostImport("createStdin"),
@@ -274,7 +302,6 @@ Module._load = function (request) {
       ToolRpc: Object.assign(missingHostImport("ToolRpc"), {
         create: missingHostImport("createToolRpc"),
       }),
-      FutureInvokeResult: {},
     };
   }
   if (request === "golem:agent/durable-streams@2.0.0") {
@@ -307,6 +334,9 @@ Module._load = function (request) {
         missingHostImport("RetryPolicyScope")();
       },
     };
+  }
+  if (request === "wasi:cli/environment@0.2.6") {
+    return { getEnvironment: missingHostImport("getEnvironment") };
   }
   if (request === "wasi:clocks/monotonic-clock@0.3.0") {
     return {

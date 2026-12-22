@@ -863,12 +863,12 @@ mod tests {
         }
 
         async fn rpc_call(&self, string: String) -> String {
-            let client = EchoClient::upsert(self.id.clone(), self.llm_config.clone());
+            let client = EchoClient::upsert(self.id.clone(), self.llm_config.clone()).await;
             client.echo(string).await
         }
 
         async fn rpc_call_trigger(&self, string: String) -> String {
-            let client = EchoClient::upsert(self.id.clone(), self.llm_config.clone());
+            let client = EchoClient::upsert(self.id.clone(), self.llm_config.clone()).await;
             let invocation: golem_rust::Invocation<String> = client
                 .trigger_echo(string)
                 .await
@@ -877,7 +877,7 @@ mod tests {
         }
 
         async fn rpc_call_schedule(&self, string: String) -> String {
-            let client = EchoClient::upsert(self.id.clone(), self.llm_config.clone());
+            let client = EchoClient::upsert(self.id.clone(), self.llm_config.clone()).await;
             let invocation: golem_rust::Invocation<String> = client
                 .schedule_echo(
                     string,
@@ -914,7 +914,7 @@ mod tests {
         }
 
         async fn remote_upsert(&mut self) -> String {
-            let client = AgentWithReservedMethodsClient::upsert1("increment".to_string());
+            let client = AgentWithReservedMethodsClient::upsert1("increment".to_string()).await;
 
             client.upsert().await
         }
@@ -1423,9 +1423,9 @@ mod tests {
         .await?;
         let _: golem_rust::AgentId = created.agent_id().await?;
         let _ = ConfigAgentClient::create(Default::default()).await?;
-        let _ = ConfigAgentClient::get_by_id(agent_id)?;
-        let _ = ConfigAgentClient::upsert();
-        let _ = ConfigAgentClient::bind_self()?;
+        let _ = ConfigAgentClient::get_by_id(agent_id).await?;
+        let _ = ConfigAgentClient::upsert().await;
+        let _ = ConfigAgentClient::bind_self().await?;
         Ok(())
     }
 
@@ -1988,14 +1988,17 @@ mod tests {
 
         async fn foo(&self, name: String) -> String {
             AgentWithContextInjection1Client::upsert(name.clone())
+                .await
                 .foo(name.clone())
                 .await;
 
             AgentWithContextInjection2Client::upsert(name.clone(), 1, "required".into())
+                .await
                 .foo(name.clone(), 1, "required".into())
                 .await;
 
             AgentWithContextInjection3Client::upsert(name.clone(), 1, Some("not-undefined".into()))
+                .await
                 .foo_without_context_1("name".into(), 1)
                 .await;
 
@@ -2023,7 +2026,9 @@ mod tests {
         }
 
         async fn create_webhook_and_trigger(&self) -> String {
-            let webhook = create_webhook().expect("webhook creation should be allowed");
+            let webhook = create_webhook()
+                .await
+                .expect("webhook creation should be allowed");
 
             webhook_placeholder(webhook.url());
 
@@ -2315,6 +2320,69 @@ mod tests {
             <SerializableAgentImpl as SerializableAgent>::__golem_auto_load_snapshot(&snapshot)
                 .unwrap();
         assert_eq!(agent2.name, "test-agent");
+    }
+
+    #[agent_definition(snapshotting = "enabled")]
+    trait CreatorAgent {
+        fn new(name: String) -> Self;
+        fn creator(&self) -> golem_rust::caller::PrincipalRef;
+    }
+
+    #[derive(serde::Serialize, serde::Deserialize)]
+    struct CreatorAgentImpl {
+        creator: golem_rust::caller::PrincipalRef,
+        approvers: Vec<golem_rust::caller::PrincipalRef>,
+    }
+
+    #[agent_implementation]
+    impl CreatorAgent for CreatorAgentImpl {
+        fn new(name: String) -> Self {
+            Self {
+                creator: golem_rust::caller::PrincipalRef::new("https://login.example/", name),
+                approvers: vec![],
+            }
+        }
+        fn creator(&self) -> golem_rust::caller::PrincipalRef {
+            self.creator.clone()
+        }
+    }
+
+    #[test]
+    fn default_snapshot_saves_and_restores_a_principal_ref() {
+        use golem_rust::agentic::snapshot_auto::SaveHelper;
+        use golem_rust::caller::PrincipalRef;
+
+        let creator = PrincipalRef::new("https://login.example/", "Subject-1");
+        let approver = PrincipalRef::new("https://other.example/", "Subject-2");
+        let agent = CreatorAgentImpl {
+            creator: creator.clone(),
+            approvers: vec![approver.clone()],
+        };
+        let SnapshotData::Json(snapshot) = SaveHelper(&agent).snapshot_save().unwrap() else {
+            panic!("expected JSON");
+        };
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&snapshot).unwrap(),
+            serde_json::json!({
+                "creator": { "issuer": "https://login.example/", "subject": "Subject-1" },
+                "approvers": [{ "issuer": "https://other.example/", "subject": "Subject-2" }],
+            })
+        );
+
+        let restored =
+            <CreatorAgentImpl as CreatorAgent>::__golem_auto_load_snapshot(&snapshot).unwrap();
+        assert!(restored.creator.equals(&creator));
+        assert!(
+            !restored
+                .creator
+                .equals(&PrincipalRef::new("https://login.example", "Subject-1"))
+        );
+        assert!(
+            !restored
+                .creator
+                .equals(&PrincipalRef::new("https://login.example/", "subject-1"))
+        );
+        assert_eq!(restored.approvers, vec![approver]);
     }
 
     #[test]

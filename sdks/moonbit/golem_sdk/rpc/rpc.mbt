@@ -36,8 +36,9 @@ pub(all) struct InvocationResult[T] {
 /// Converts a typed configuration override carrier into the leaf values sent
 /// when creating an agent. The agent code generator implements this trait for
 /// generated `*Override` types.
+#alias(ActorConfigOverrides)
 pub(open) trait AgentConfigOverrides {
-  fn typed_values(Self) -> Array[@common.TypedAgentConfigValue] raise @common.AgentError
+  fn typed_values(Self) -> Array[@common.TypedAgentConfigValue] raise @types.AgentError
 }
 
 ///|
@@ -58,7 +59,7 @@ fn make_client(
 /// Scheduled work runs after construction finishes. This does not make awaited
 /// self-calls reentrant or bypass method permissions. A different client type raises
 /// an error. Replay preserves the recorded incarnation.
-pub fn AgentClient::bind_self(agent_type_name : String) -> AgentClient raise {
+pub async fn AgentClient::bind_self(agent_type_name : String) -> AgentClient {
   let (id, rpc) = match @agentHost.WasmRpc::bind_self() {
     Ok(bound) => bound
     Err(error) => raise error
@@ -67,12 +68,12 @@ pub fn AgentClient::bind_self(agent_type_name : String) -> AgentClient raise {
   let bound_type = match @agentHost.get_agent_type_by_agent_id(id) {
     Some(registered) => registered.agent_type.type_name
     None =>
-      raise @common.AgentError::InvalidAgentId(
+      raise @types.AgentError::InvalidAgentId(
         "self binding returned an agent ID of no deployed agent type: \{@schema.AgentId::from_wit(id)}",
       )
   }
   if bound_type != agent_type_name {
-    raise @common.AgentError::InvalidType(
+    raise @types.AgentError::InvalidType(
       "self binding expects \{agent_type_name}, identity is \{bound_type}",
     )
   }
@@ -84,10 +85,10 @@ pub fn AgentClient::bind_self(agent_type_name : String) -> AgentClient raise {
 /// key. For a durable type the host creates the agent when it is missing and
 /// reuses it otherwise; for an ephemeral type every invocation runs on a new
 /// one-shot instance.
-pub fn AgentClient::upsert(
+pub async fn AgentClient::upsert(
   agent_type_name : String,
   constructor_input : @types.SchemaValueTree,
-) -> AgentClient raise @agentHost.RpcError {
+) -> AgentClient {
   match @agentHost.WasmRpc::upsert(agent_type_name, constructor_input) {
     Ok(rpc) => make_client(agent_type_name, rpc)
     Err(error) => raise error
@@ -98,10 +99,10 @@ pub fn AgentClient::upsert(
 /// Connects to the existing agent with the given ID. Never creates an agent:
 /// an unknown ID, or the ID of an agent of another type, raises
 /// `RpcError::NotFound`.
-pub fn AgentClient::get_by_id(
+pub async fn AgentClient::get_by_id(
   agent_type_name : String,
   agent_id : @schema.AgentId,
-) -> AgentClient raise @agentHost.RpcError {
+) -> AgentClient {
   match @agentHost.WasmRpc::get_by_id(agent_type_name, agent_id.to_wit()) {
     Ok(rpc) => make_client(agent_type_name, rpc)
     Err(error) => raise error
@@ -136,6 +137,7 @@ pub async fn AgentClient::create(
 /// The ID of the agent this client connects to. On a client of `upsert`, the
 /// host creates the agent when it is missing, without invoking a method. A
 /// client of an ephemeral agent type has no agent ID and raises an error.
+#alias(actor_id)
 pub async fn AgentClient::agent_id(self : AgentClient) -> @schema.AgentId {
   match self.rpc.agent_id() {
     Ok(id) => @schema.AgentId::from_wit(id)
@@ -177,7 +179,7 @@ pub fn AgentClient::check_scope_card(
 /// Invoke a method and await its result and final invocation metadata. The
 /// result is `None` when the output schema is `unit`, and `Some(tree)` for a
 /// single returned value. A remote failure raises the typed
-/// `@agentHost.RpcError`; a call that the target withdrew before it started
+/// `@types.RpcError`; a call that the target withdrew before it started
 /// raises `RpcError::Cancelled`.
 ///
 /// `scope_card` lends an invocation-local scope card (see
@@ -210,7 +212,7 @@ pub async fn AgentClient::invoke_and_await(
 /// the invocation once the target has durably accepted it. `decode` reads the
 /// result that `Invocation::await_result` returns. A trigger never attaches a
 /// scope card. A failure to start the invocation raises the typed
-/// `@agentHost.RpcError`.
+/// `@types.RpcError`.
 pub async fn[T] AgentClient::trigger(
   self : AgentClient,
   function_name : String,
@@ -228,7 +230,7 @@ pub async fn[T] AgentClient::trigger(
 /// invocation once the target has durably accepted it. The handle can cancel
 /// the invocation until it starts. `decode` reads the result that
 /// `Invocation::await_result` returns. A schedule never attaches a scope card.
-/// A failure to schedule raises the typed `@agentHost.RpcError`.
+/// A failure to schedule raises the typed `@types.RpcError`.
 pub async fn[T] AgentClient::schedule(
   self : AgentClient,
   scheduled_at : @systemClock.Instant,
@@ -254,18 +256,18 @@ pub fn AgentClient::drop(self : AgentClient) -> Unit {
 pub fn[T : @schema.IntoSchema] typed_config_value(
   path : Array[String],
   v : T,
-) -> @common.TypedAgentConfigValue raise @common.AgentError {
+) -> @common.TypedAgentConfigValue raise @types.AgentError {
   let wire = @model.typed_schema_value_to_wit(
     @schema.try_into_typed_schema_value(v),
   ) catch {
-    e => raise @common.AgentError::InvalidInput(e.to_string())
+    e => raise @types.AgentError::InvalidInput(e.to_string())
   }
   {
     path,
     value: {
       ..wire,
       graph: @schema.canonical_config_graph(wire.graph) catch {
-        error => raise @common.AgentError::InvalidInput(repr(error))
+        error => raise @types.AgentError::InvalidInput(repr(error))
       },
     },
   }

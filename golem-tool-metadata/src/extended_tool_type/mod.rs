@@ -34,6 +34,15 @@ use schema_graph::{
     option_input_graph, resolves_to_map,
 };
 mod conversion;
+pub use self::{
+    ExtendedToolType as ExtendedFunctionType, PreparedToolDescriptor as PreparedFunctionDescriptor,
+    SelectToolSchemaChecks as SelectFunctionSchemaChecks, ToolBuildCtx as FunctionBuildCtx,
+    ToolBuildError as FunctionBuildError, ToolDefinitionDescriptor as FunctionDefinitionDescriptor,
+    ToolErrorSchema as FunctionErrorSchema, ToolFormatter as FunctionFormatter,
+    ToolSchemaChecks as FunctionSchemaChecks, ToolSchemaProbe as FunctionSchemaProbe,
+    ToolSchemaRepr as FunctionSchemaRepr, native_tool_value_schema as native_function_value_schema,
+    validate_tool as validate_function,
+};
 pub use conversion::native_tool_value_schema;
 mod canonical_input;
 pub use canonical_input::{
@@ -112,6 +121,21 @@ pub struct ToolSchemaProbe<T>(pub std::marker::PhantomData<T>);
 
 #[doc(hidden)]
 pub trait SelectToolSchemaChecks {
+    fn function_schema_checks(self) -> Option<ToolSchemaChecks>
+    where
+        Self: Sized,
+    {
+        self.tool_schema_checks()
+    }
+    fn function_value_schema(
+        self,
+        fallback: impl FnOnce() -> Result<SchemaGraph, ToolBuildError>,
+    ) -> Result<SchemaGraph, ToolBuildError>
+    where
+        Self: Sized,
+    {
+        self.tool_value_schema(fallback)
+    }
     fn tool_schema_checks(self) -> Option<ToolSchemaChecks>;
     fn tool_value_schema(
         self,
@@ -157,6 +181,7 @@ pub struct ExtendedCommandBody<S: ToolSchemaRepr = SchemaGraph> {
     pub result: Option<ExtendedResultSpec<S>>,
     pub errors: Vec<ExtendedErrorCase<S>>,
     pub annotations: Option<CommandAnnotations>,
+    pub prompt_hint: Option<String>,
     /// The body's positional-eligible parameters, in declaration order, used to
     /// finalize the tail positional after inherited-global de-projection (see
     /// [`graft::reinfer_body_tail`]). The final surface of a `Vec<T>` candidate (tail

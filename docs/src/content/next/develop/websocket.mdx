@@ -2,14 +2,14 @@ import { Tabs } from "@/components/tabs"
 
 # WebSocket Client
 
-Golem agents use **WASI HTTP** for outgoing HTTP requests, but WASI HTTP does not support WebSocket upgrades.
-Golem 1.5 introduces a dedicated WebSocket client API (`golem:websocket@1.5.0`) that complements WASI HTTP and allows agents to open WebSocket connections, send and receive messages, and handle connection lifecycle events.
+Golem actors use **WASI HTTP** for outgoing HTTP requests, but WASI HTTP does not support WebSocket upgrades.
+Golem 1.5 introduces a dedicated WebSocket client API (`golem:websocket@1.5.0`) that complements WASI HTTP and allows actors to open WebSocket connections, send and receive messages, and handle connection lifecycle events.
 
 <Tabs items={["TypeScript", "Effect TypeScript", "Rust", "Scala", "MoonBit", "Go"]} storageKey="nextra-tabs-language-sdk">
 <Tabs.Tab>
     The Golem TypeScript SDK provides a WebSocket client API. `connectWebsocket` opens a
     connection and returns a `WebSocketHandle` with `send`, `receive`, `receiveWithTimeout`, and
-    `close` methods. Received messages are `{ tag: "text", val }` / `{ tag: "binary", val }`, and
+    `close` methods. All five operations are asynchronous. Received messages are `{ tag: "text", val }` / `{ tag: "binary", val }`, and
     a graceful close surfaces as a `WebsocketError` with `tag === "closed"` and a `closeInfo`.
 
     ```typescript
@@ -30,7 +30,7 @@ Golem 1.5 introduces a dedicated WebSocket client API (`golem:websocket@1.5.0`) 
         async run() {
           const ws = await connectWebsocket("wss://example.com/chat");
           console.log("Connected");
-          ws.send("Hello, server!");
+          await ws.send("Hello, server!");
           try {
             for (;;) {
               const message = await ws.receive();
@@ -81,7 +81,7 @@ Golem 1.5 introduces a dedicated WebSocket client API (`golem:websocket@1.5.0`) 
     )
     ```
 
-    This Effect runs inside an Effect Golem agent, whose runtime supplies the WebSocket host service. `Websocket.layer(...)` provides the same socket as an Effect `Layer` when layer composition is more convenient.
+    This Effect runs inside an Effect Golem actor, whose runtime supplies the WebSocket host service. `Websocket.layer(...)` provides the same socket as an Effect `Layer` when layer composition is more convenient.
 </Tabs.Tab>
 
 <Tabs.Tab>
@@ -92,9 +92,9 @@ Golem 1.5 introduces a dedicated WebSocket client API (`golem:websocket@1.5.0`) 
     use golem_rust::{WebSocketError, WebSocketMessage, WebsocketConnection};
 
     async fn run_websocket() -> Result<(), WebSocketError> {
-        let ws = WebsocketConnection::connect("wss://example.com/chat", None, None)?;
+        let ws = WebsocketConnection::connect("wss://example.com/chat", None, None).await?;
         println!("Connected");
-        ws.send(&WebSocketMessage::Text("Hello, server!".to_string()))?;
+        ws.send(&WebSocketMessage::Text("Hello, server!".to_string())).await?;
         loop {
             match ws.receive().await {
                 Ok(WebSocketMessage::Text(text)) => println!("Text: {text}"),
@@ -140,19 +140,19 @@ Golem 1.5 introduces a dedicated WebSocket client API (`golem:websocket@1.5.0`) 
 
 <Tabs.Tab>
     MoonBit uses the low-level WIT interface directly through generated bindings.
-    Assuming your generated `golem:websocket` bindings are imported as `@websocket_client`
-    and the common agent types are imported as `@common`:
+    In `moon.pkg`, import `"golemcloud/golem_sdk/interface/golem/websocket/client" @websocket_client`
+    and `"golemcloud/golem_sdk/interface/golem/core/types" @types`:
 
     ```moonbit
-    pub async fn ExampleAgent::run(self: Self) -> Unit raise @common.AgentError {
+    pub async fn ExampleAgent::run(self: Self) -> Unit raise @types.AgentError {
       let conn = match @websocket_client.WebsocketConnection::connect("wss://example.com/chat", None, None) {
         Ok(c) => c
-        Err(e) => raise @common.AgentError::InvalidInput("Connect failed: \{Repr(e)}")
+        Err(e) => raise @types.AgentError::InvalidInput("Connect failed: \{Repr(e)}")
       }
       println("Connected")
       match conn.send(Text("Hello, server!")) {
         Ok(_) => ()
-        Err(e) => raise @common.AgentError::InvalidInput("Send failed: \{Repr(e)}")
+        Err(e) => raise @types.AgentError::InvalidInput("Send failed: \{Repr(e)}")
       }
       // receive loop...
     }
@@ -253,7 +253,7 @@ const ws = await connectWebsocket("wss://example.com/chat", {
 ```
 </Tabs.Tab>
 <Tabs.Tab>
-Effect accepts the `reconstructionPolicy` option. `Websocket.isSessionLost(error)` recognizes structural tags, not class identity: a `SocketError` contains a `SocketReadError` or `SocketWriteError` in `reason`, with the plain payloadless `{ _tag: "SessionLost" }` in `reason.cause`. Explicit close through the writer propagates loss to the writer and fails the reader's deferred with the same error. The scope finalizer closes best-effort and does not surface close failures.
+Effect accepts the `reconstructionPolicy` option. `Websocket.isSessionLost(error)` recognizes structural tags, not class identity: a `SocketError` contains a `SocketReadError` or `SocketWriteError` in `reason`, with the plain payloadless `{ _tag: "SessionLost" }` in `reason.cause`. Explicit close through the writer ends the reader at once with the close event, without waiting for the host close to settle; when the host close reports a loss, only the writer receives it. The scope finalizer closes best-effort and does not surface close failures.
 
 **Supervise one Effect session generation at a time**
 
@@ -313,7 +313,7 @@ let ws = WebsocketConnection::connect(
     "wss://example.com/chat",
     None,
     Some(WebSocketReconstructionPolicy::ReportConnectionLoss),
-)?;
+).await?;
 // Match WebSocketError::SessionLost from live access.
 ```
 </Tabs.Tab>
@@ -322,16 +322,19 @@ Scala's `golem.websocket.WebsocketConnection.connect` takes an optional `reconst
 
 ```scala
 import golem.websocket.{ReconstructionPolicy, WebsocketConnection, WebsocketError, WebsocketMessage}
+import golem.concurrent.Implicits.global
 
-val ws = WebsocketConnection
-  .connect("wss://example.com/chat", reconstructionPolicy = Some(ReconstructionPolicy.ReportConnectionLoss))
-  .fold(error => throw new Exception(s"Connect failed: $error"), identity)
-ws.send(WebsocketMessage.Text("Hello, server!")) match {
-  case Left(WebsocketError.SessionLost) => // reconcile, then connect and initialize again
-  case Left(other)                      => // an ordinary connection error
+val sent = for {
+  connected <- WebsocketConnection.connect(
+    "wss://example.com/chat", reconstructionPolicy = Some(ReconstructionPolicy.ReportConnectionLoss))
+  ws = connected.fold(error => throw new Exception(s"Connect failed: $error"), identity)
+  result <- ws.send(WebsocketMessage.Text("Hello, server!"))
+} yield result match {
+  case Left(WebsocketError.SessionLost) => () // reconcile, then connect and initialize again
+  case Left(other)                      => throw new Exception(s"Send failed: $other")
   case Right(())                        => ()
 }
-// receive() and receiveWithTimeout(ms) return a Future of the same Either.
+// connect, send, close, receive and receiveWithTimeout return a Future of an Either.
 ```
 </Tabs.Tab>
 <Tabs.Tab>

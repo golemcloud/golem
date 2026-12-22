@@ -310,6 +310,10 @@ impl TestOplog {
         std::mem::take(&mut *self.read_ranges.lock().unwrap())
     }
 
+    pub(crate) fn point_read_count(&self) -> u64 {
+        self.point_reads.load(Ordering::Relaxed)
+    }
+
     /// Makes the point reads of `indices` fail as a storage that did not answer, until the next
     /// call replaces the set.
     pub(crate) fn make_reads_unavailable(&self, indices: impl IntoIterator<Item = OplogIndex>) {
@@ -637,7 +641,7 @@ impl Oplog for TestOplog {
 #[test]
 async fn test_oplog_read_exact_includes_uncommitted_entries() {
     let oplog = TestOplog::default();
-    let entry = OplogEntry::interrupted(None);
+    let entry = OplogEntry::interrupted();
     let index = oplog.add(entry.clone()).await.unwrap();
 
     let entries = oplog.read_exact(index, 1).await.unwrap();
@@ -648,7 +652,7 @@ async fn test_oplog_read_exact_includes_uncommitted_entries() {
 #[test]
 async fn test_oplog_read_exact_rejects_incomplete_range() {
     let oplog = TestOplog::default();
-    let index = oplog.add(OplogEntry::interrupted(None)).await.unwrap();
+    let index = oplog.add(OplogEntry::interrupted()).await.unwrap();
 
     let result = std::panic::AssertUnwindSafe(oplog.read_exact(index, 2))
         .catch_unwind()
@@ -664,7 +668,7 @@ async fn test_oplog_read_exact_rejects_incomplete_range() {
 async fn test_oplog_read_exact_accepts_single_entry_at_max_index() {
     let oplog = TestOplog::default();
     let index = OplogIndex::from_u64(u64::MAX);
-    let entry = OplogEntry::interrupted(None);
+    let entry = OplogEntry::interrupted();
     oplog
         .state
         .lock()
@@ -2319,7 +2323,7 @@ async fn item_payloads_are_loaded_only_for_the_requested_batch() {
     }
     for _ in 0..2050 {
         oplog
-            .add(OplogEntry::interrupted(None))
+            .add(OplogEntry::interrupted())
             .await
             .expect("oplog write");
     }
@@ -2555,7 +2559,7 @@ async fn cursor_validation_point_reads_without_historical_event_cache() {
         .value;
     for _ in 0..2050 {
         oplog
-            .add(OplogEntry::interrupted(None))
+            .add(OplogEntry::interrupted())
             .await
             .expect("oplog write");
     }
@@ -4321,6 +4325,8 @@ async fn session_record_commit_folds_a_pending_invocation_added_immediately_befo
             TraceId::generate(),
             Vec::new(),
             Vec::new(),
+            Default::default(),
+            true,
         ))
         .await
         .unwrap();
@@ -6360,6 +6366,8 @@ async fn prepared_input_registration_batch_recovers_without_duplicate_registrati
         TraceId::generate(),
         Vec::new(),
         Vec::new(),
+        Default::default(),
+        true,
     );
     let (committed, committed_rx) = oneshot::channel();
     let preparation = tokio::spawn({
@@ -6562,6 +6570,8 @@ async fn prepared_foreign_inputs_recover_the_winning_invocation_and_topology() {
         TraceId::generate(),
         vec!["winner-trace".into()],
         Vec::new(),
+        Default::default(),
+        true,
     );
     let (committed, committed_rx) = oneshot::channel();
     let preparation = tokio::spawn({

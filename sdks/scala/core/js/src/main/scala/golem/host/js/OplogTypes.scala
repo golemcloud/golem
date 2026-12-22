@@ -16,7 +16,7 @@
 
 package golem.host.js
 
-import golem.host.js.schema.JsTypedSchemaValue
+import golem.host.js.schema.{JsSchemaGraph, JsTypedSchemaValue}
 
 import scala.scalajs.js
 import scala.scalajs.js.annotation.JSName
@@ -491,14 +491,16 @@ sealed trait JsAgentInvocationFinishedParameters extends js.Object {
   def result: JsAgentInvocationResult = js.native
   def consumedFuel: js.BigInt         = js.native
   def componentRevision: js.BigInt    = js.native
+  def awaitsSettlement: Boolean       = js.native
 }
 
 @js.native
 sealed trait JsAgentInvocationFailedParameters extends js.Object {
-  def timestamp: JsDatetime = js.native
-  def invocationId: JsUuid  = js.native
-  def error: String         = js.native
-  def startIndex: js.BigInt = js.native
+  def timestamp: JsDatetime     = js.native
+  def invocationId: JsUuid      = js.native
+  def error: String             = js.native
+  def startIndex: js.BigInt     = js.native
+  def awaitsSettlement: Boolean = js.native
 }
 
 @js.native
@@ -630,6 +632,7 @@ sealed trait JsLogTraceContext extends js.Object {
 @js.native
 sealed trait JsLogParameters extends js.Object {
   def timestamp: JsDatetime                       = js.native
+  def invocationId: js.UndefOr[JsUuid]            = js.native
   def level: String                               = js.native
   def context: String                             = js.native
   def message: String                             = js.native
@@ -664,14 +667,6 @@ sealed trait JsRevertParameters extends js.Object {
   def requester: JsPublicCaller    = js.native
 }
 
-// --- InterruptedParameters ---
-
-@js.native
-sealed trait JsInterruptedParameters extends js.Object {
-  def timestamp: JsDatetime                 = js.native
-  def requester: js.UndefOr[JsPublicCaller] = js.native
-}
-
 // --- ResumedParameters ---
 
 @js.native
@@ -703,6 +698,7 @@ sealed trait JsCancelPendingInvocationParameters extends js.Object {
   def timestamp: JsDatetime                 = js.native
   def invocationId: JsUuid                  = js.native
   def requester: js.UndefOr[JsPublicCaller] = js.native
+  def removalReason: js.UndefOr[String]     = js.native
 }
 
 // --- BeginRemoteTransactionParameters ---
@@ -750,6 +746,75 @@ sealed trait JsSnapshotConfirmedParameters extends js.Object {
 sealed trait JsPeriodicSnapshotRejectionsParameters extends js.Object {
   def timestamp: JsDatetime        = js.native
   def indexes: js.Array[js.BigInt] = js.native
+}
+
+// --- Webhooks and promises ---
+
+@js.native
+sealed trait JsWebhookOptions extends js.Object {
+  def methods: js.Array[String] = js.native
+  def maxBodyBytes: js.BigInt   = js.native
+  def bufferedCount: js.BigInt  = js.native
+}
+
+@js.native
+sealed trait JsWebhookHeader extends js.Object {
+  def name: String      = js.native
+  def value: Uint8Array = js.native
+}
+
+@js.native
+sealed trait JsWebhookRequest extends js.Object {
+  def method: String                     = js.native
+  def headers: js.Array[JsWebhookHeader] = js.native
+  def body: Uint8Array                   = js.native
+}
+
+@js.native
+sealed trait JsWebhookDeliveryParameters extends js.Object {
+  def invocationId: JsUuid      = js.native
+  def webhookNumber: js.BigInt  = js.native
+  def acceptedAt: JsDatetime    = js.native
+  def request: JsWebhookRequest = js.native
+  def caller: JsPublicCaller    = js.native
+}
+
+@js.native
+sealed trait JsWebhookCreatedParameters extends js.Object {
+  def timestamp: JsDatetime                = js.native
+  def number: js.BigInt                    = js.native
+  def kind: String                         = js.native
+  def options: JsWebhookOptions            = js.native
+  def creationCardId: js.UndefOr[JsCardId] = js.native
+}
+
+@js.native
+sealed trait JsPromiseCreatedParameters extends js.Object {
+  def timestamp: JsDatetime                = js.native
+  def number: js.BigInt                    = js.native
+  def schema: JsSchemaGraph                = js.native
+  def creatingInvocationId: JsUuid         = js.native
+  def creationCardId: js.UndefOr[JsCardId] = js.native
+}
+
+@js.native
+sealed trait JsWebhookClosedParameters extends js.Object {
+  def timestamp: JsDatetime = js.native
+  def number: js.BigInt     = js.native
+}
+
+@js.native
+sealed trait JsPromiseCompletedParameters extends js.Object {
+  def timestamp: JsDatetime     = js.native
+  def number: js.BigInt         = js.native
+  def value: JsTypedSchemaValue = js.native
+}
+
+@js.native
+sealed trait JsWebhookGateParameters extends js.Object {
+  def timestamp: JsDatetime = js.native
+  def number: js.BigInt     = js.native
+  def open: Boolean         = js.native
 }
 
 // --- SecretStandInCreatedParameters ---

@@ -1,0 +1,37 @@
+[package]
+name = "golem-component-analysis"
+version = "0.0.0"
+edition = "2024"
+license-file = "../LICENSE"
+description = "Static analysis of Golem WebAssembly components"
+
+[lints]
+workspace = true
+
+[lib]
+harness = false
+
+[[test]]
+name = "component_introspection_exports"
+harness = false
+
+[[test]]
+name = "component_introspection_mems"
+harness = false
+
+[[test]]
+name = "component_introspection_metadata"
+harness = false
+
+[dependencies]
+golem-common = { workspace = true, features = ["full"] }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+wasm-metadata = { workspace = true }
+wasmparser = { workspace = true }
+wit-component = { workspace = true }
+wit-parser = { workspace = true }
+
+[dev-dependencies]
+pretty_assertions = { workspace = true }
+test-r = { workspace = true }

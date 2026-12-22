@@ -4,7 +4,7 @@ use std::env::{args, vars};
 #[agent_definition]
 pub trait Environment {
     fn new(name: String) -> Self;
-    fn create_release_promise(&self) -> PromiseId;
+    async fn create_release_promise(&self) -> PromiseId;
     fn get_environment(&self) -> Result<Vec<(String, String)>, String>;
     fn get_arguments(&self) -> Result<Vec<String>, String>;
     fn get_environment_p3(&self) -> Result<Vec<(String, String)>, String>;
@@ -30,8 +30,8 @@ impl Environment for EnvironmentImpl {
         Self { _name: name }
     }
 
-    fn create_release_promise(&self) -> PromiseId {
-        golem_rust::create_promise()
+    async fn create_release_promise(&self) -> PromiseId {
+        golem_rust::create_promise().await
     }
 
     fn get_environment(&self) -> Result<Vec<(String, String)>, String> {

@@ -20,7 +20,6 @@ use crate::base_model::diff;
 use crate::base_model::environment::EnvironmentId;
 use crate::base_model::environment_plugin_grant::EnvironmentPluginGrantId;
 use crate::base_model::json::NormalizedJsonValue;
-use crate::base_model::optional_field_update::OptionalFieldUpdate;
 use crate::base_model::path::{AgentFilePath, ArchiveFilePath};
 use crate::base_model::plugin_registration::PluginRegistrationId;
 use crate::base_model::tool::{ToolBindingInput, ToolName};
@@ -182,6 +181,9 @@ declare_structs! {
         #[serde(default)]
         #[cfg_attr(feature = "full", oai(default))]
         pub agent_types: Vec<AgentTypeSchema>,
+        /// Required when the Wasm exports an oplog processor, even if it declares no fields.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub oplog_processor_config: Option<crate::base_model::component_metadata::OplogProcessorConfigDeclaration>,
         #[serde(default)]
         #[cfg_attr(feature = "full", oai(default))]
         pub agent_type_provision_configs: BTreeMap<AgentTypeName, AgentTypeProvisionConfigCreation>,
@@ -206,12 +208,17 @@ declare_structs! {
         pub package_metadata: Option<ComponentPackageMetadata>,
         pub component_provision_config: Option<ComponentProvisionConfigCreation>,
         pub agent_types: Option<Vec<AgentTypeSchema>>,
+        /// Required with new oplog processor Wasm. Omit when updating without Wasm.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub oplog_processor_config: Option<crate::base_model::component_metadata::OplogProcessorConfigDeclaration>,
         #[serde(default)]
         #[cfg_attr(feature = "full", oai(default))]
         pub agent_type_provision_config_updates: Option<BTreeMap<AgentTypeName, AgentTypeProvisionConfigUpdate>>,
         #[serde(default)]
         #[cfg_attr(feature = "full", oai(default))]
         pub tools: Option<Vec<Tool>>,
+        /// The complete set of declarations to retain. Omission preserves declarations;
+        /// a supplied map removes declarations whose names are absent.
         #[serde(default)]
         #[cfg_attr(feature = "full", oai(default))]
         pub tool_deployment_config_updates: Option<BTreeMap<ToolName, ToolDeploymentConfigUpdate>>,
@@ -267,14 +274,16 @@ declare_structs! {
     }
 
     pub struct ToolDeploymentConfigCreation {
+        pub tool: ToolName,
         pub provision: ToolProvisionConfigCreation,
-        pub environment_binding: Option<ToolBindingInput>,
+        pub binding: ToolBindingInput,
+        pub initial_permissions: AgentTypeInitialPermissions,
         #[serde(default)]
         #[cfg_attr(feature = "full", oai(default))]
-        pub component_bindings: BTreeMap<ComponentName, ToolBindingInput>,
+        pub components: std::collections::BTreeSet<ComponentName>,
         #[serde(default)]
         #[cfg_attr(feature = "full", oai(default))]
-        pub agent_bindings: BTreeMap<AgentTypeName, ToolBindingInput>,
+        pub agents: std::collections::BTreeSet<AgentTypeName>,
     }
 
     pub struct ToolProvisionConfigCreation {
@@ -292,12 +301,12 @@ declare_structs! {
     }
 
     pub struct ToolDeploymentConfigUpdate {
+        pub tool: Option<ToolName>,
         pub provision: Option<ToolProvisionConfigUpdate>,
-        #[serde(default)]
-        #[cfg_attr(feature = "full", oai(default))]
-        pub environment_binding: OptionalFieldUpdate<ToolBindingInput>,
-        pub component_bindings: Option<BTreeMap<ComponentName, ToolBindingInput>>,
-        pub agent_bindings: Option<BTreeMap<AgentTypeName, ToolBindingInput>>,
+        pub binding: Option<ToolBindingInput>,
+        pub initial_permissions: Option<AgentTypeInitialPermissions>,
+        pub components: Option<std::collections::BTreeSet<ComponentName>>,
+        pub agents: Option<std::collections::BTreeSet<AgentTypeName>>,
     }
 
     pub struct ToolProvisionConfigUpdate {
@@ -339,6 +348,8 @@ declare_structs! {
     }
 
     #[derive(Default, Eq)]
+    #[cfg_attr(feature = "full", derive(desert_rust::BinaryCodec))]
+    #[cfg_attr(feature = "full", desert(evolution()))]
     pub struct AgentTypeInitialPermissions {
         #[serde(default)]
         #[cfg_attr(feature = "full", oai(default))]
@@ -349,6 +360,8 @@ declare_structs! {
     }
 
     #[derive(Default, Eq)]
+    #[cfg_attr(feature = "full", derive(desert_rust::BinaryCodec))]
+    #[cfg_attr(feature = "full", desert(evolution()))]
     pub struct AgentTypeInitialPermissionsBound {
         #[serde(
             default,
@@ -581,7 +594,7 @@ mod tests {
                 "agent(?env/*/*) @ * : * : *",
                 "environment(?env) @ * : * : *",
                 "component(?component) @ * : * : *",
-                "tool(?env/*/*) @ * : * : *",
+                "tool(?env/*) @ * : * : *",
                 "kv(?env) @ * : * : *.**",
                 "blob(?env) @ * : * : *.**",
                 "rdbms(?env) @ * : * : *.*.*",
@@ -606,6 +619,7 @@ mod tests {
             component_name: ComponentName("counter:ts-main".to_string()),
             component_provision_config: ComponentProvisionConfigCreation::default(),
             agent_types: Vec::new(),
+            oplog_processor_config: None,
             agent_type_provision_configs: BTreeMap::from([(
                 AgentTypeName("CounterAgent".to_string()),
                 AgentTypeProvisionConfigCreation {

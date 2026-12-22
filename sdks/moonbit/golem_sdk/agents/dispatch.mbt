@@ -14,12 +14,11 @@ pub fn decode_wire_input(
   input : @types.SchemaValueTree,
   arity : Int32,
   context : String,
-) -> WireInput raise @common.AgentError {
+) -> WireInput raise @types.AgentError {
   let reader = @schema.WireReader::new(input)
   errdefer reader.abort()
   let fields = @schema.wire_record(reader, input.root, arity, context) catch {
-    error =>
-      raise @common.AgentError::InvalidInput("\{context}: \{repr(error)}")
+    error => raise @types.AgentError::InvalidInput("\{context}: \{repr(error)}")
   }
   { reader, fields, }
 }
@@ -30,9 +29,9 @@ pub fn WireInput::abort(self : WireInput) -> Unit {
 }
 
 ///|
-pub fn WireInput::finish(self : WireInput) -> Unit raise @common.AgentError {
+pub fn WireInput::finish(self : WireInput) -> Unit raise @types.AgentError {
   self.reader.finish() catch {
-    error => raise @common.AgentError::InvalidInput(repr(error))
+    error => raise @types.AgentError::InvalidInput(repr(error))
   }
 }
 
@@ -41,17 +40,17 @@ pub fn[T : @schema.FromWire] decode_wire_param(
   input : WireInput,
   index : Int32,
   context : String,
-) -> T raise @common.AgentError {
+) -> T raise @types.AgentError {
   errdefer input.abort()
   match input.fields.get(index) {
     None =>
-      raise @common.AgentError::InvalidInput(
+      raise @types.AgentError::InvalidInput(
         "\{context}: missing parameter \{index}",
       )
     Some(node) =>
       @schema.FromWire::read_wire(input.reader, node) catch {
         error =>
-          raise @common.AgentError::InvalidInput(
+          raise @types.AgentError::InvalidInput(
             "\{context}: failed decoding parameter \{index}: \{repr(error)}",
           )
       }
@@ -65,7 +64,7 @@ pub async fn[T : @schema.IntoWire] encode_wire_output(
   errdefer @schema.release_wire(value)
   @schema.into_wire_async(value) catch {
     error =>
-      raise @common.AgentError::InvalidType(
+      raise @types.AgentError::InvalidType(
         "failed serializing return value: \{repr(error)}",
       )
   }
@@ -74,9 +73,9 @@ pub async fn[T : @schema.IntoWire] encode_wire_output(
 ///|
 pub fn encode_wire_input(
   values : Array[&@schema.IntoWire],
-) -> @types.SchemaValueTree raise @common.AgentError {
+) -> @types.SchemaValueTree raise @types.AgentError {
   @schema.into_wire_record(values) catch {
-    error => raise @common.AgentError::InvalidInput(repr(error))
+    error => raise @types.AgentError::InvalidInput(repr(error))
   }
 }
 
@@ -85,7 +84,7 @@ pub async fn encode_wire_input_async(
   values : Array[&@schema.IntoWire],
 ) -> @types.SchemaValueTree {
   @schema.into_wire_record_async(values) catch {
-    error => raise @common.AgentError::InvalidInput(repr(error))
+    error => raise @types.AgentError::InvalidInput(repr(error))
   }
 }
 
@@ -93,9 +92,9 @@ pub async fn encode_wire_input_async(
 pub fn[T : @schema.FromWire] decode_wire_output(
   output : @types.SchemaValueTree,
   context : String,
-) -> T raise @common.AgentError {
+) -> T raise @types.AgentError {
   @schema.from_wire(output) catch {
-    error => raise @common.AgentError::InvalidType("\{context}: \{repr(error)}")
+    error => raise @types.AgentError::InvalidType("\{context}: \{repr(error)}")
   }
 }
 
@@ -104,18 +103,18 @@ pub fn[T : @schema.FromWire] decode_wire_output(
 fn decode_input_record(
   input : @types.SchemaValueTree,
   context : String,
-) -> Array[@model.SchemaValue] raise @common.AgentError {
+) -> Array[@model.SchemaValue] raise @types.AgentError {
   let drops = @model_host.resource_drops()
   let value = @model_host.schema_value_from_wit(input) catch {
     e =>
-      raise @common.AgentError::InvalidInput(
+      raise @types.AgentError::InvalidInput(
         "\{context}: invalid schema value input: \{repr(e)}",
       )
   }
   let fields = @schema.expect_record(value, context) catch {
     e => {
       value.release_resources(drops)
-      raise @common.AgentError::InvalidInput(
+      raise @types.AgentError::InvalidInput(
         "\{context}: expected a record input: \{repr(e)}",
       )
     }
@@ -132,13 +131,13 @@ pub async fn decode_invocation_input(
   input : @types.SchemaValueTree,
   arity : Int32,
   context : String,
-) -> Array[@model.SchemaValue] raise @common.AgentError {
+) -> Array[@model.SchemaValue] raise @types.AgentError {
   let fields = decode_input_record(input, context)
   guard fields.length() == arity else {
     @model.SchemaValue::Record(fields).release_resources(
       @model_host.resource_drops(),
     )
-    raise @common.AgentError::InvalidInput(
+    raise @types.AgentError::InvalidInput(
       "\{context}: expected \{arity} parameter(s), got \{fields.length()}",
     )
   }
@@ -152,7 +151,7 @@ pub fn[T : @schema.FromSchema] decode_param(
   fields : Array[@model.SchemaValue],
   index : Int32,
   context : String,
-) -> T raise @common.AgentError {
+) -> T raise @types.AgentError {
   decode_param_with_resource_drops(
     fields,
     index,
@@ -167,11 +166,11 @@ fn[T : @schema.FromSchema] decode_param_with_resource_drops(
   index : Int32,
   context : String,
   drops : @model.SchemaValueResourceDrops,
-) -> T raise @common.AgentError {
+) -> T raise @types.AgentError {
   let field = @schema.record_field(fields, index, context) catch {
     e => {
       @model.SchemaValue::Record(fields).release_resources(drops)
-      raise @common.AgentError::InvalidInput(
+      raise @types.AgentError::InvalidInput(
         "\{context}: missing parameter \{index}: \{repr(e)}",
       )
     }
@@ -179,7 +178,7 @@ fn[T : @schema.FromSchema] decode_param_with_resource_drops(
   @schema.from_value_as(field) catch {
     e => {
       @model.SchemaValue::Record(fields).release_resources(drops)
-      raise @common.AgentError::InvalidInput(
+      raise @types.AgentError::InvalidInput(
         "\{context}: failed decoding parameter \{index}: \{repr(e)}",
       )
     }
@@ -197,7 +196,7 @@ pub async fn[T : @schema.IntoSchema] encode_output(
   errdefer model_value.release_resources(@model_host.resource_drops())
   @model.schema_value_to_wit_async(model_value) catch {
     e =>
-      raise @common.AgentError::InvalidType(
+      raise @types.AgentError::InvalidType(
         "failed serializing return value: \{repr(e)}",
       )
   }
@@ -209,12 +208,12 @@ pub async fn[T : @schema.IntoSchema] encode_output(
 /// `AgentError::InvalidInput`.
 pub fn encode_invocation_input(
   values : Array[@model.SchemaValue],
-) -> @types.SchemaValueTree raise @common.AgentError {
+) -> @types.SchemaValueTree raise @types.AgentError {
   let model_value = @model.SchemaValue::Record(values)
   @model.schema_value_to_wit(model_value) catch {
     e => {
       model_value.rollback_input_resources(@model_host.resource_drops())
-      raise @common.AgentError::InvalidInput(
+      raise @types.AgentError::InvalidInput(
         "failed encoding invocation input: \{repr(e)}",
       )
     }
@@ -231,7 +230,7 @@ pub async fn encode_invocation_input_async(
   errdefer model_value.rollback_input_resources(@model_host.resource_drops())
   @model.schema_value_to_wit_async(model_value) catch {
     e =>
-      raise @common.AgentError::InvalidInput(
+      raise @types.AgentError::InvalidInput(
         "failed encoding invocation input: \{repr(e)}",
       )
   }
@@ -244,18 +243,18 @@ pub async fn encode_invocation_input_async(
 pub async fn[T : @schema.FromSchema] decode_output(
   output : @types.SchemaValueTree,
   context : String,
-) -> T raise @common.AgentError {
+) -> T raise @types.AgentError {
   let drops = @model_host.resource_drops()
   let value = @model_host.schema_value_from_wit(output) catch {
     e =>
-      raise @common.AgentError::InvalidType(
+      raise @types.AgentError::InvalidType(
         "\{context}: invalid schema value output: \{repr(e)}",
       )
   }
   @schema.from_value_as(value) catch {
     e => {
       value.release_resources(drops)
-      raise @common.AgentError::InvalidType(
+      raise @types.AgentError::InvalidType(
         "\{context}: failed decoding return value: \{repr(e)}",
       )
     }

@@ -391,6 +391,12 @@ async fn mounted_read_rejects_paths_before_normalization() {
         "/public/./a",
         "public/a",
         "/public/a/",
+        // A mounted route does not take the escaped form, so it refuses the names that only the
+        // escaped form names: a control character, C1 included, and a backslash.
+        "/public/a\u{85}b",
+        "/public/a\u{7f}b",
+        "/public/a\nb",
+        "/public/a\\b",
     ] {
         assert!(matches!(
             harness

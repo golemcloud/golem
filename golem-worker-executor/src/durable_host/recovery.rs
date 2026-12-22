@@ -617,11 +617,13 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             invocation_payload,
             invocation_context,
             wallet_pin,
+            ancestors,
         } = entry;
         let agent_invocation = AgentInvocation::from_parts(
             idempotency_key,
             invocation_payload,
             invocation_context.clone(),
+            ancestors,
         );
         let kind = agent_invocation.kind();
         if agent_mode == AgentMode::Ephemeral
@@ -675,26 +677,27 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                 .as_context_mut()
                 .exclusive_ref()?
                 .component_metadata()
-                .metadata
-                .clone();
+                .map(|component| component.metadata.clone());
             let worker = store
                 .as_context_mut()
                 .exclusive_ref()?
                 .get_public_state()
                 .worker();
             let agent_id = store.as_context_mut().exclusive_ref()?.parsed_agent_id();
-            let uses_streams =
-                invocation_uses_streams(&agent_invocation, &component_metadata, agent_id.as_ref())
-                    || worker
-                        .prepared_stream_session(&idempotency_key)
-                        .await?
-                        .is_some();
+            let uses_streams = invocation_uses_streams(
+                &agent_invocation,
+                component_metadata.as_ref(),
+                agent_id.as_ref(),
+            ) || worker
+                .prepared_stream_session(&idempotency_key)
+                .await?
+                .is_some();
             let execution_input = worker
                 .rehydrate_durable_streaming_input(&agent_invocation)
                 .await?;
             let lowered = lower_invocation(
                 agent_invocation,
-                &component_metadata,
+                component_metadata.as_ref(),
                 store
                     .as_context_mut()
                     .exclusive_ref()?
@@ -893,8 +896,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                     or_return!(store.as_context_mut().exclusive_ref(), |error| {
                         ReplayedOutcome::Stop(Err(error))
                     })
-                    .component_metadata()
-                    .revision;
+                    .component_revision();
                 let mut output = AgentInvocationOutput {
                     result: *invocation_result,
                     consumed_fuel: Some(consumed_fuel),
@@ -1147,7 +1149,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                                     .exclusive_ref()?
                                     .get_public_state()
                                     .event_service()
-                                    .get_last_invocation_errors(),
+                                    .get_invocation_errors(idempotency_key),
                             },
                         });
                     }
@@ -1204,7 +1206,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                                 .exclusive_ref()?
                                 .get_public_state()
                                 .event_service()
-                                .get_last_invocation_errors();
+                                .get_invocation_errors(idempotency_key);
                             return Err(WorkerExecutorError::PreviousInvocationFailed {
                                 error,
                                 stderr,
@@ -1574,14 +1576,38 @@ impl<Ctx: WorkerCtx> ExternalOperations<Ctx> for DurableWorkerCtx<Ctx> {
             };
 
             // TODO: there is probably a race here between assignment changing and a suspended worker getting woken up.
-            if should_restart_after_shard_assignment_change(&latest_worker_status) {
+            let maintain_sessions = !latest_worker_status.never_live
+                && (latest_worker_status.has_pending_stream_session_completion()
+                    || !latest_worker_status
+                        .pending_durable_stream_cancellations
+                        .is_empty());
+            let restart = should_restart_after_shard_assignment_change(&latest_worker_status)
+                && !(maintain_sessions
+                    && matches!(
+                        latest_worker_status.status,
+                        AgentStatus::Failed | AgentStatus::Exited
+                    )
+                    && latest_worker_status.pending_updates.is_empty());
+            if restart || maintain_sessions {
                 let expected_fingerprint = worker.initial_worker_metadata.fingerprint;
-                let activation = Worker::get_existing_running_with_fingerprint(
-                    this,
-                    &owned_agent_id,
-                    expected_fingerprint,
-                )
-                .await;
+                let activation = if restart {
+                    Worker::get_existing_running_with_fingerprint(
+                        this,
+                        &owned_agent_id,
+                        expected_fingerprint,
+                    )
+                    .await
+                } else {
+                    // Acquisition starts protocol maintenance without reviving an interrupted,
+                    // failed or exited guest.
+                    this.active_agents()
+                        .get_existing_with_fingerprint(
+                            this,
+                            &owned_agent_id,
+                            Some(expected_fingerprint),
+                        )
+                        .await
+                };
                 match activation {
                     Ok(_) => {}
                     Err(error @ WorkerExecutorError::AgentNotFound { .. }) => {
@@ -1723,16 +1749,10 @@ fn is_failed_oplog(error: &WorkerExecutorError) -> bool {
 pub(in crate::durable_host) fn should_restart_after_shard_assignment_change(
     status: &AgentStatusRecord,
 ) -> bool {
-    // A never-live agent restarts only for a pending update, also when its folded status is
-    // `Interrupted`.
-    if status.never_live {
-        return !status.pending_updates.is_empty();
-    }
-    status.status != AgentStatus::Interrupted
-        && (matches!(
-            status.status,
-            AgentStatus::Running | AgentStatus::Idle | AgentStatus::Retrying
-        ) || status.has_pending_work(golem_common::model::Timestamp::now_utc()))
+    // Assignment recovery also restarts an `Idle` agent without due work, which a revert leaves
+    // unloaded.
+    status.needs_start(golem_common::model::Timestamp::now_utc())
+        || (!status.never_live && status.status == AgentStatus::Idle)
 }
 
 pub(in crate::durable_host) fn should_replay_invocation(

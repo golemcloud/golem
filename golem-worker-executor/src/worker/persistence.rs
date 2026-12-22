@@ -382,6 +382,15 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     /// Every other storage failure keeps the fail-stop behaviour of
     /// [`Self::add_to_oplog_or_retire`].
     pub async fn add_and_commit_oplog(&self, entry: OplogEntry) -> Result<OplogIndex, OplogError> {
+        // Failure publication and manual-update admission share one order. Appending outside
+        // the status job would let admission observe healthy status ahead of an accepted failure.
+        if matches!(entry, OplogEntry::Error { .. } | OplogEntry::Exited { .. }) {
+            return self
+                .state_actor
+                .append_failure(entry)
+                .await
+                .map_err(|error| self.retire_if_fenced(error));
+        }
         let index = self.add_to_oplog(entry).await?;
         self.commit_oplog_and_update_state(CommitLevel::Always)
             .await?;
@@ -512,8 +521,13 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 )
             })?;
             let component = self.current_component.load();
-            let target_context =
-                agent_monomorphization_context(&component, &self.owned_agent_id, parsed_agent_id);
+            let target_context = agent_monomorphization_context(
+                component.as_deref().ok_or_else(|| {
+                    WorkerExecutorError::invalid_request("component agent has no metadata")
+                })?,
+                &self.owned_agent_id,
+                parsed_agent_id,
+            );
             if !card_matches_agent_recipient(&card, &target_context) {
                 return Err(WorkerExecutorError::invalid_request(
                     PERMISSION_CARD_INSTALL_RECIPIENT_MISMATCH,
@@ -612,17 +626,36 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     /// Writes a *clean* status checkpoint *during* a long-running invocation, taken from the current
     /// committed in-memory status (the caller must only invoke this right after a durable commit, so
     /// `last_known_status` reflects the committed oplog tip).
-    pub(crate) async fn checkpoint_status_mid_invocation(&self) {
+    /// Storage runs independently of the Store so a suspended caller cannot retain a database
+    /// writer needed by the status actor.
+    pub(crate) async fn checkpoint_status_mid_invocation(self: &Arc<Self>) {
         if self.last_known_status_detached.load(Ordering::Acquire) {
             return;
         }
         let status = self.last_known_status.load_full();
-        self.status_checkpointer
-            .maybe_checkpoint(
-                &status,
-                status_checkpointer::CheckpointReason::MidInvocation,
-            )
-            .await;
+        let worker = self.clone();
+        let checkpoint = match self.tasks.spawn_metadata(async move {
+            worker
+                .status_checkpointer
+                .maybe_checkpoint(
+                    &status,
+                    status_checkpointer::CheckpointReason::MidInvocation,
+                )
+                .await;
+        }) {
+            Ok(checkpoint) => checkpoint,
+            Err(error) => {
+                debug!(agent_id = %self.owned_agent_id, error, "Skipped mid-invocation checkpoint after metadata admission closed");
+                return;
+            }
+        };
+        match checkpoint.await {
+            Ok(()) => {}
+            Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+            Err(error) => {
+                warn!(agent_id = %self.owned_agent_id, error = %error, "Mid-invocation checkpoint task was cancelled");
+            }
+        }
     }
     /// Synchronously persists any pending cached-status changes for this worker. Used at lifecycle
     /// boundaries (e.g. suspend) so the cached blob is up to date when the worker goes idle, rather

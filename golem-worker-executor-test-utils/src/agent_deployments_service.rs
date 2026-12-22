@@ -21,12 +21,16 @@ use golem_common::model::agent_secret::{
 use golem_common::model::card::owner::EnvironmentOwnerPattern;
 use golem_common::model::component::{ComponentDto, ComponentId, ComponentRevision};
 use golem_common::model::deployment::DeploymentRevision;
-use golem_common::model::environment::EnvironmentId;
+use golem_common::model::environment::{EnvironmentId, EnvironmentIdentity};
 use golem_common::model::mcp_import::McpImportSource;
 use golem_common::model::retry_policy::NamedRetryPolicy;
 use golem_common::model::tool::{ToolBindingOwner, ToolDeploymentState, ToolName};
 use golem_common::model::type_id::TypeId;
+use golem_common::schema::schema_value::SecretOwner;
 use golem_common::schema::tool::DiscoveredTool;
+use golem_common::schema::{
+    NamedFieldType, SchemaGraph, SchemaType, SchemaValue, SecretValuePayload, TypedSchemaValue,
+};
 use golem_service_base::clients::registry::RegistryServiceError;
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_service_base::model::AgentDeploymentDetails;
@@ -134,9 +138,14 @@ struct TestToolDeployment {
 #[derive(Default)]
 pub struct TestEnvironmentStateService {
     retry_policies: RwLock<Vec<NamedRetryPolicy>>,
+    environment_identities: RwLock<HashMap<EnvironmentId, EnvironmentIdentity>>,
+    current_tool_deployments: RwLock<HashMap<EnvironmentId, Arc<ToolDeploymentState>>>,
     environment_owners: RwLock<HashMap<EnvironmentId, EnvironmentOwnerPattern>>,
     environment_owner_calls: AtomicUsize,
     environment_owner_failures: AtomicUsize,
+    agent_deployments: RwLock<HashMap<(EnvironmentId, AgentTypeName), AgentDeploymentDetails>>,
+    agent_deployment_calls: AtomicUsize,
+    agent_deployment_gate: RwLock<Option<Arc<tokio::sync::Notify>>>,
     agent_secrets: RwLock<HashMap<EnvironmentId, HashMap<CanonicalAgentSecretPath, AgentSecret>>>,
     agent_secret_history:
         RwLock<HashMap<(EnvironmentId, AgentSecretId, AgentSecretRevision), AgentSecret>>,
@@ -173,8 +182,50 @@ pub struct TestEnvironmentStateService {
 }
 
 impl TestEnvironmentStateService {
+    pub fn for_context(context: &crate::TestContext) -> Self {
+        let service = Self::default();
+        service.set_environment_identity(EnvironmentIdentity {
+            environment_id: context.default_environment_id,
+            account_id: context.account_id,
+            account_email: "test@golem".into(),
+            application_id: context.application_id,
+            application_name: "test-app".try_into().unwrap(),
+            environment_name: "test-env".try_into().unwrap(),
+        });
+        service
+    }
+
+    pub fn set_environment_identity(&self, identity: EnvironmentIdentity) {
+        self.set_environment_owner(identity.environment_id, identity.owner_pattern());
+        self.environment_identities
+            .write()
+            .unwrap()
+            .insert(identity.environment_id, identity);
+    }
+
     pub fn set_retry_policies(&self, policies: Vec<NamedRetryPolicy>) {
         *self.retry_policies.write().unwrap() = policies;
+    }
+
+    pub fn set_agent_deployment(
+        &self,
+        environment: EnvironmentId,
+        details: AgentDeploymentDetails,
+    ) {
+        self.agent_deployments
+            .write()
+            .unwrap()
+            .insert((environment, details.agent_type_name.clone()), details);
+    }
+
+    pub fn agent_deployment_calls(&self) -> usize {
+        self.agent_deployment_calls.load(Ordering::SeqCst)
+    }
+
+    pub fn pause_next_agent_deployment(&self) -> Arc<tokio::sync::Notify> {
+        let gate = Arc::new(tokio::sync::Notify::new());
+        *self.agent_deployment_gate.write().unwrap() = Some(gate.clone());
+        gate
     }
 
     pub fn set_environment_owner(&self, id: EnvironmentId, owner: EnvironmentOwnerPattern) {
@@ -216,6 +267,28 @@ impl TestEnvironmentStateService {
             .insert(secret.path.clone(), secret);
     }
 
+    /// Deletes the secret at `path` with all its revisions, as the registry does.
+    pub fn remove_agent_secret(
+        &self,
+        environment_id: EnvironmentId,
+        path: &CanonicalAgentSecretPath,
+    ) {
+        let removed = self
+            .agent_secrets
+            .write()
+            .unwrap()
+            .get_mut(&environment_id)
+            .and_then(|secrets| secrets.remove(path));
+        if let Some(secret) = removed {
+            self.agent_secret_history
+                .write()
+                .unwrap()
+                .retain(|(environment, id, _), _| {
+                    *environment != environment_id || *id != secret.id
+                });
+        }
+    }
+
     pub fn agent_secret_revision_calls(&self) -> usize {
         self.agent_secret_revision_calls.load(Ordering::SeqCst)
     }
@@ -237,11 +310,20 @@ impl TestEnvironmentStateService {
         let key = (environment_id, component_id, component_revision);
         match deployment {
             Some(deployment) => {
-                self.tool_deployment_revisions
+                for (name, tool) in &deployment.registered_tools {
+                    self.set_tool_type_id(environment_id, name.clone(), tool.type_id);
+                }
+                self.current_tool_deployments
                     .write()
                     .unwrap()
-                    .entry((environment_id, deployment.deployment_revision))
-                    .or_insert_with(|| Arc::new(deployment.clone()));
+                    .insert(environment_id, Arc::new(deployment.clone()));
+                // The latest state set for a revision is the registry's answer for it, so a
+                // test that changes a deployment in place also changes what an admitted
+                // standalone start resolves at that revision.
+                self.tool_deployment_revisions.write().unwrap().insert(
+                    (environment_id, deployment.deployment_revision),
+                    Arc::new(deployment.clone()),
+                );
                 deployments.insert(
                     key,
                     TestToolDeployment {
@@ -252,6 +334,10 @@ impl TestEnvironmentStateService {
             }
             None => {
                 deployments.remove(&key);
+                self.current_tool_deployments
+                    .write()
+                    .unwrap()
+                    .remove(&environment_id);
             }
         }
     }
@@ -384,6 +470,31 @@ impl TestEnvironmentStateService {
 
 #[async_trait]
 impl EnvironmentStateService for TestEnvironmentStateService {
+    async fn get_environment_identity(
+        &self,
+        environment_id: EnvironmentId,
+    ) -> Result<Option<EnvironmentIdentity>, WorkerExecutorError> {
+        Ok(self
+            .environment_identities
+            .read()
+            .unwrap()
+            .get(&environment_id)
+            .cloned())
+    }
+
+    async fn get_current_tool_deployment_state(
+        &self,
+        environment_id: EnvironmentId,
+    ) -> Result<Option<Arc<ToolDeploymentState>>, ToolDiscoveryError> {
+        self.tool_deployment_calls.fetch_add(1, Ordering::SeqCst);
+        Ok(self
+            .current_tool_deployments
+            .read()
+            .unwrap()
+            .get(&environment_id)
+            .cloned())
+    }
+
     async fn get_environment_owner(
         &self,
         environment_id: EnvironmentId,
@@ -445,10 +556,20 @@ impl EnvironmentStateService for TestEnvironmentStateService {
 
     async fn get_agent_deployment(
         &self,
-        _environment_id: EnvironmentId,
-        _agent_type: &AgentTypeName,
+        environment_id: EnvironmentId,
+        agent_type: &AgentTypeName,
     ) -> Result<Option<AgentDeploymentDetails>, WorkerExecutorError> {
-        Ok(None)
+        let gate = self.agent_deployment_gate.write().unwrap().take();
+        self.agent_deployment_calls.fetch_add(1, Ordering::SeqCst);
+        if let Some(gate) = gate {
+            gate.notified().await;
+        }
+        Ok(self
+            .agent_deployments
+            .read()
+            .unwrap()
+            .get(&(environment_id, agent_type.clone()))
+            .cloned())
     }
 
     async fn get_agent_secrets(
@@ -644,4 +765,26 @@ impl EnvironmentStateService for TestEnvironmentStateService {
             .map(|deployment| deployment.discovery.clone());
         get_accessible_tool_from_snapshot(snapshot.as_deref(), owner, tool_name)
     }
+}
+
+/// The argument `{ secret }` of a test agent method that takes a handle of the environment
+/// secret `secret`, such as `SecretHandleAgent::set_secret`.
+pub fn environment_secret_argument(secret: &AgentSecret) -> TypedSchemaValue {
+    TypedSchemaValue::new(
+        SchemaGraph::anonymous(SchemaType::record(vec![NamedFieldType {
+            name: "secret".into(),
+            body: SchemaType::secret(Default::default()),
+            metadata: Default::default(),
+        }])),
+        SchemaValue::Record {
+            fields: vec![SchemaValue::Secret(SecretValuePayload {
+                secret_id: secret.id.0,
+                environment_id: secret.environment_id.0.into(),
+                owner: SecretOwner::Environment,
+                config_key: Some(secret.path.0.clone()),
+                resolved_at: jiff::Timestamp::UNIX_EPOCH,
+                category: None,
+            })],
+        },
+    )
 }

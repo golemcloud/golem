@@ -17,6 +17,7 @@
 
 use super::{OplogRetention, RetentionOplog, RetentionOplogService};
 use crate::model::ExecutionStatus;
+use crate::read_only_lock;
 use crate::services::oplog::{
     CommitLevel, DurableStreamBatchBuilder, IndexedReservedStartBuilder, OpenOplogs, Oplog,
     OplogAddPairReceipt, OplogAddReceipt, OplogCloseCompletion, OplogError, OplogFence,
@@ -44,7 +45,6 @@ use golem_common::model::type_id::TypeId;
 use golem_common::model::{
     AgentId, AgentMetadata, AgentStatusRecord, OwnedAgentId, ScanCursor, ShardEpoch, Timestamp,
 };
-use golem_common::read_only_lock;
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_service_base::storage::blob::memory::InMemoryBlobStorage;
 use std::collections::BTreeMap;
@@ -94,6 +94,7 @@ pub(crate) fn invocation_started() -> OplogEntry {
 
     OplogEntry::AgentInvocationStarted {
         timestamp: Timestamp::from(1),
+        ancestors: Default::default(),
         invocation_id: uuid::Uuid::from_u128(1).into(),
         operation: Box::new(InvocationRequestOperation::SaveSnapshot),
         payload: golem_common::model::oplog::payload::OplogPayload::Inline(Box::new(
@@ -219,7 +220,7 @@ impl RetainedOplog {
 
     pub fn metadata(&self) -> AgentMetadata {
         AgentMetadata {
-            component_id: self.component_id,
+            component_id: Some(self.component_id),
             agent_type_name: None,
             canonical_key: None,
             constructor_parameters: None,

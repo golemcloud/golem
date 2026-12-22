@@ -1,0 +1,209 @@
+---
+import type { services } from "../data/stack";
+interface Props {
+  item: (typeof services)[number];
+}
+const {
+  item: { id, icon },
+} = Astro.props;
+const labels = {
+  database: ["Search", "SQLite in actor", "Matches"],
+  queue: ["Queued", "Busy actor", "Done"],
+  schedule: ["Timer", "Idle actor", "Wakes up"],
+  worker: ["Request", "Reply", "Job runs"],
+  workflow: ["Running", "Approval", "Resume"],
+  http: ["Requests", "Router", "Functions"],
+  sandbox: ["Read file", "Function", "Blocked"],
+  files: ["Write", "Actor files", "Reopen"],
+  cache: ["Read", "Cache hit", "Still idle"],
+}[id];
+const center = ["database", "files", "sandbox"].includes(id);
+const arrow = `url(#arrow-${id})`;
+const cube = `#cube-${id}`;
+---
+
+<svg
+  class="drawing"
+  viewBox="0 0 480 206"
+  aria-hidden="true"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2.4"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+>
+  <defs>
+    <marker id={`arrow-${id}`} markerWidth="7" markerHeight="8" refX="5" refY="4" orient="auto">
+      <path d="M1 1L5 4 1 7" stroke-width="1.2"></path>
+    </marker>
+    <g id={`cube-${id}`}>
+      <path d="M0-32 33-16V16L0 32-33 16V-16Z" fill="var(--orange)"></path>
+      <path d="M0-32 33-16 0 0-33-16Z" fill="#ffac7a"></path>
+      <path d="M0 0 33-16V16L0 32Z" fill="#df470f"></path>
+    </g>
+  </defs>
+  {
+    center && (
+      <>
+        <>
+          <path d="M88 90H159" marker-end={arrow} />
+          <path d="M321 90H392" marker-end={arrow} />
+        </>
+        <g>
+          <path d="M172 54 240 22 308 54 240 86Z" fill="#ffb286" />
+          <path d="M172 54V122L240 154 308 122V54L240 86Z" fill="var(--orange)" />
+          <path d="M240 154 308 122V54L240 86Z" fill="#df470f" />
+          <path d="M184 64 240 39 296 64V115L240 141 184 115Z" fill="var(--paper)" />
+          <path
+            d={id === "sandbox" ? "M9 7l-5 5 5 5m6-10 5 5-5 5M14 4l-4 16" : icon}
+            transform="translate(206 55) scale(2.84)"
+            stroke-width="1"
+            fill="#ffe4cf"
+          />
+        </g>
+        {id === "database" && (
+          <>
+            <path d="M65 99a16 16 0 1 0-23-22a16 16 0 0 0 23 22l13 13" />
+            <path d="M404 70h42v40h-42zM404 83h42M404 96h42M418 70v40" />
+          </>
+        )}
+        {id === "files" &&
+          [55, 425].map((x) => (
+            <g transform={`translate(${x} 90)`}>
+              <path
+                d="M-17-23H5L17-11V23H-17ZM5-23V-11H17M-9-3H9M-9 6H9M-9 14H3"
+                fill="var(--paper)"
+              />
+            </g>
+          ))}
+        {id === "sandbox" && (
+          <>
+            <path d="M38 68H60L72 80V112H38ZM60 68V80H72M44 94l7 7 14-15" />
+            <path d="M401 64V116" stroke-width="5" stroke="var(--ember)" />
+            <path d="M416 80l20 20m0-20-20 20" stroke-width="3.5" />
+          </>
+        )}
+      </>
+    )
+  }
+  {
+    id === "queue" && (
+      <>
+        {[38, 80, 122].map((x) => (
+          <rect x={x - 15} y="75" width="30" height="30" rx="5" fill="var(--paper)" />
+        ))}
+        <path d="M147 90H181" marker-end={arrow} />
+        <use href={cube} transform="translate(240 90) scale(1.45)" />
+        <path d="M303 90H389" marker-end={arrow} />
+        <path d="M410 90l10 10 18-22" />
+      </>
+    )
+  }
+  {
+    id === "schedule" && (
+      <>
+        <path d={icon} transform="translate(25 60) scale(2.5)" stroke-width="1" />
+        <path d="M98 90H188" stroke-dasharray="4 7" marker-end={arrow} />
+        <path
+          d="M240 58 273 74V106L240 122 207 106V74ZM207 74 240 90 273 74M240 90V122"
+          stroke-dasharray="4 5"
+          opacity=".6"
+        />
+        <path d="M290 90H372" marker-end={arrow} />
+        <use href={cube} x="415" y="90" />
+        <path d="M415 44V28M444 51l12-11M386 51l-12-11" />
+      </>
+    )
+  }
+  {
+    id === "worker" && (
+      <>
+        <circle cx="55" cy="90" r="12" fill="var(--paper)" />
+        <path d="M67 90H199" marker-end={arrow} />
+        <path d="M123 90Q136 90 136 77V66Q136 42 160 42H381" marker-end={arrow} />
+        <use href={cube} x="420" y="42" />
+        <path d="M420 87v51" stroke-dasharray="4 7" />
+        <circle cx="420" cy="149" r="5" fill="var(--orange)" />
+        <circle cx="240" cy="90" r="23" fill="var(--paper)" />
+        <path d="M229 90l8 8 15-17" />
+      </>
+    )
+  }
+  {
+    id === "workflow" && (
+      <>
+        <use href={cube} x="58" y="90" />
+        <>
+          <path d="M102 90H201" marker-end={arrow} />
+          <path d="M279 90H371" marker-end={arrow} />
+        </>
+        <circle cx="240" cy="90" r="29" fill="var(--paper)" />
+        <path d="M228 90l9 9 16-19" />
+        <path d="M240 29V51" marker-end={arrow} />
+        <use href={cube} x="420" y="90" />
+      </>
+    )
+  }
+  {
+    id === "http" && (
+      <>
+        <rect x="211" y="33" width="58" height="114" rx="8" fill="var(--paper)" />
+        {[39, 90, 141].map((y) => (
+          <>
+            <circle cx="55" cy={y} r="7" fill="var(--ink)" />
+            <path d={`M73 ${y}H196`} marker-end={arrow} />
+            <path d={`M224 ${y}h30M282 ${y}H381`} marker-end={arrow} />
+            <use href={cube} transform={`translate(420 ${y}) scale(.67)`} />
+          </>
+        ))}
+      </>
+    )
+  }
+  {
+    id === "cache" && (
+      <>
+        <circle cx="55" cy="90" r="10" fill="var(--paper)" />
+        <path d="M70 84H201" marker-end={arrow} />
+        <path d="M240 122V129Q240 141 228 141H67Q55 141 55 129V113" marker-end={arrow} />
+        <path
+          d={icon}
+          transform="translate(210 60) scale(2.5)"
+          fill="var(--orange)"
+          stroke-width="1.2"
+        />
+        <path
+          d="M420 58 453 74V106L420 122 387 106V74ZM387 74 420 90 453 74M420 90V122"
+          stroke-dasharray="4 5"
+          opacity=".6"
+        />
+      </>
+    )
+  }
+  <g fill="currentColor" stroke="none" text-anchor="middle" font-size="19" font-weight="500">
+    {
+      labels.map((label, i) => (
+        <text x={[id === "queue" ? 80 : 57, 240, id === "schedule" ? 415 : 420][i]} y="190">
+          {label}
+        </text>
+      ))
+    }
+  </g>
+</svg>
+<style>
+  .drawing {
+    display: block;
+    width: min(100%, 540px);
+    margin: auto;
+    overflow: visible;
+  }
+  @media (max-width: 480px) {
+    text {
+      font-size: 22px;
+    }
+  }
+  @media (max-width: 360px) {
+    text {
+      font-size: 24px;
+    }
+  }
+</style>

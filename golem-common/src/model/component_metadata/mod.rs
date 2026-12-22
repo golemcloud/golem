@@ -15,11 +15,8 @@
 pub use super::parsed_function_name::{
     ParsedFunctionName, ParsedFunctionReference, ParsedFunctionSite, SemVer,
 };
-use crate::SafeDisplay;
 use crate::base_model::component::InitialAgentFile;
 pub use crate::base_model::component_metadata::*;
-use crate::component_introspection::AnalysisFailure;
-use crate::component_introspection::metadata::Producers as IntrospectionProducers;
 use crate::model::agent::{AgentTypeName, OwnerKind};
 use crate::model::card::PolymorphicCard;
 use crate::model::component::InstalledPlugin;
@@ -28,7 +25,6 @@ use crate::model::tool_middleware::{ToolMiddlewareDeploymentMetadata, ToolMiddle
 use crate::model::type_id::TypeId;
 use crate::schema::agent::{AgentTypeSchema, FieldSource, contains_stream_in_graph};
 use std::collections::BTreeMap;
-use std::fmt::{self, Debug, Display, Formatter};
 use std::sync::Arc;
 
 impl ComponentMetadata {
@@ -104,12 +100,36 @@ impl ComponentMetadata {
         tools: BTreeMap<ToolName, ToolDeploymentMetadata>,
         tool_middlewares: BTreeMap<ToolMiddlewareName, ToolMiddlewareDeploymentMetadata>,
     ) -> Self {
+        Self::from_analysed_parts(
+            known_exports,
+            vec![],
+            memories,
+            ComponentProvisionConfig::default(),
+            agent_types,
+            agent_type_provision_configs,
+            tools,
+            tool_middlewares,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_analysed_parts(
+        known_exports: KnownExports,
+        producers: Vec<Producers>,
+        memories: Vec<LinearMemory>,
+        component_provision_config: ComponentProvisionConfig,
+        agent_types: Vec<AgentTypeSchema>,
+        agent_type_provision_configs: BTreeMap<AgentTypeName, AgentTypeProvisionConfig>,
+        tools: BTreeMap<ToolName, ToolDeploymentMetadata>,
+        tool_middlewares: BTreeMap<ToolMiddlewareName, ToolMiddlewareDeploymentMetadata>,
+    ) -> Self {
         Self {
             data: Arc::new(ComponentMetadataInnerData {
                 known_exports,
-                producers: vec![],
+                oplog_processor_config: None,
+                producers,
                 memories,
-                component_provision_config: ComponentProvisionConfig::default(),
+                component_provision_config,
                 agent_method_streams: Self::derive_agent_method_streams(&agent_types),
                 agent_types,
                 agent_type_ids: BTreeMap::new(),
@@ -132,6 +152,7 @@ impl ComponentMetadata {
         Self {
             data: Arc::new(ComponentMetadataInnerData {
                 known_exports: data.known_exports.clone(),
+                oplog_processor_config: data.oplog_processor_config.clone(),
                 producers: data.producers.clone(),
                 memories: data.memories.clone(),
                 component_provision_config: data.component_provision_config.clone(),
@@ -163,6 +184,7 @@ impl ComponentMetadata {
         Self {
             data: Arc::new(ComponentMetadataInnerData {
                 known_exports: data.known_exports.clone(),
+                oplog_processor_config: data.oplog_processor_config.clone(),
                 producers: data.producers.clone(),
                 memories: data.memories.clone(),
                 component_provision_config: data.component_provision_config.clone(),
@@ -210,6 +232,14 @@ impl ComponentMetadata {
 
     pub fn known_exports(&self) -> &KnownExports {
         &self.data.known_exports
+    }
+
+    pub fn oplog_processor_config(&self) -> Option<&OplogProcessorConfigDeclaration> {
+        self.data.oplog_processor_config.as_ref()
+    }
+
+    pub fn set_oplog_processor_config(&mut self, config: OplogProcessorConfigDeclaration) {
+        Arc::make_mut(&mut self.data).oplog_processor_config = Some(config);
     }
 
     pub fn agent_types(&self) -> &[AgentTypeSchema] {
@@ -427,53 +457,8 @@ impl ComponentMetadata {
     }
 }
 
-/// Raw component metadata as returned by component introspection.
-///
-/// Carries the introspection helper's `Producers` type unchanged; the
-/// public [`ComponentMetadata`] then maps it to the `golem-common` wire-level
-/// shape.
-#[derive(Default)]
-pub struct RawComponentMetadata {
-    pub known_exports: KnownExports,
-    pub producers: Vec<IntrospectionProducers>,
-    pub memories: Vec<LinearMemory>,
-}
-
-#[derive(Debug, thiserror::Error)]
-pub enum ComponentProcessingError {
-    Parsing(String),
-    Analysis(AnalysisFailure),
-    Metadata(String),
-}
-
-impl SafeDisplay for ComponentProcessingError {
-    fn to_safe_string(&self) -> String {
-        match self {
-            ComponentProcessingError::Parsing(_) => self.to_string(),
-            ComponentProcessingError::Analysis(_) => self.to_string(),
-            ComponentProcessingError::Metadata(_) => self.to_string(),
-        }
-    }
-}
-
-impl Display for ComponentProcessingError {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        match self {
-            ComponentProcessingError::Parsing(e) => write!(f, "Parsing error: {e}"),
-            ComponentProcessingError::Analysis(source) => {
-                let AnalysisFailure { reason } = source;
-                write!(f, "Analysis error: {reason}")
-            }
-            ComponentProcessingError::Metadata(e) => write!(f, "Metadata error: {e}"),
-        }
-    }
-}
-
-mod analysis;
 mod openapi;
 mod protobuf;
-
-pub use analysis::extract_known_exports;
 
 #[cfg(test)]
 mod tests;

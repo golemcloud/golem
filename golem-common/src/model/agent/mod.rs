@@ -14,7 +14,6 @@
 
 mod agent_uuid;
 mod config;
-pub mod extraction;
 mod invocation;
 mod key;
 mod method_input;
@@ -37,15 +36,17 @@ pub use invocation::{
 pub use status::{
     AgentMetadata, AgentStatusRecord, AssistedSelection, AuthoritativeSnapshot,
     AuthoritativeSnapshotKind, AutomaticSnapshot, DEFAULT_INVOCATION_RESULT_BLOOM_BITS,
-    DEFAULT_INVOCATION_RESULT_BLOOM_HASHES, DEFAULT_RECENT_INVOCATION_RESULTS_CAPACITY,
-    DURABLE_STREAM_SESSION_RECENT_CAPACITY, DurableStreamPublicBinding, DurableStreamSessionIndex,
-    DurableStreamSessionStatus, EntityReplayBoundary, EntityReplayProgress, ExportForkAdmissions,
-    ExportForkReservation, FailedUpdateRecord, InvocationEnd, InvocationOperation,
+    DEFAULT_INVOCATION_RESULT_BLOOM_HASHES, DEFAULT_RECENT_FINISHED_TARGETS_CAPACITY,
+    DEFAULT_RECENT_INVOCATION_RESULTS_CAPACITY, DURABLE_STREAM_SESSION_RECENT_CAPACITY,
+    DurableStreamSessionIndex, DurableStreamSessionStatus, EntityReplayBoundary,
+    EntityReplayProgress, ExportForkAdmissions, ExportForkReservation, FailedUpdateRecord,
+    FinishedTarget, FinishedTargetRecord, FinishedTargets, InvocationEnd, InvocationOperation,
     InvocationRequestRef, InvocationResultBloom, InvocationResultMembership,
     InvocationResultPosition, MAX_INVOCATION_OPERATION_BYTES, OpenEntityReplayScope,
     OplogProcessorCheckpointState, PendingCardEventRef, PendingUpdateKind, PendingUpdateRef,
-    RpcWaiter, RunningInvocation, RunningInvocations, RunningPhase, SnapshotFiles,
-    SuccessfulUpdateRecord, UsableAutomaticSnapshot,
+    PromiseRecord, PromiseState, QueuedWebhookDelivery, RpcWaiter, RunningInvocation,
+    RunningInvocations, RunningPhase, SnapshotFiles, SuccessfulUpdateRecord,
+    UsableAutomaticSnapshot, WebhookRecord, WebhookState,
 };
 
 #[cfg(test)]
@@ -95,8 +96,7 @@ pub enum AgentTarget {
 #[derive(Debug, Clone, PartialEq)]
 pub enum ResolvedOwnerContext {
     Agent(Box<ParsedAgentKey>),
-    /// An external-tool owner using component-level policy without constructing an agent.
-    ComponentBaseline,
+    StandaloneTool(Box<crate::model::oplog::StandaloneToolInvocation>),
     OplogProcessor,
 }
 
@@ -116,7 +116,9 @@ impl ResolvedOwnerContext {
                 .map(Self::Agent)
                 .ok_or_else(|| "A component agent has no agent type".to_string()),
             OwnerKind::ComponentAgent => Err("Component declares no agent types".to_string()),
-            OwnerKind::StandaloneTool => Ok(Self::ComponentBaseline),
+            OwnerKind::StandaloneTool => {
+                Err("Standalone tool context requires its accepted activation".to_string())
+            }
             OwnerKind::OplogProcessor if metadata.has_oplog_processor() => Ok(Self::OplogProcessor),
             OwnerKind::OplogProcessor => {
                 Err("Component declares no oplog processor export".to_string())
@@ -127,7 +129,7 @@ impl ResolvedOwnerContext {
     pub fn agent(&self) -> Option<&ParsedAgentKey> {
         match self {
             Self::Agent(agent) => Some(agent),
-            Self::ComponentBaseline | Self::OplogProcessor => None,
+            Self::StandaloneTool(_) | Self::OplogProcessor => None,
         }
     }
 }
@@ -550,6 +552,14 @@ pub enum ScheduledAction {
         owned_agent_id: OwnedAgentId,
         fingerprint: AgentFingerprint,
     },
+    /// Starts the agent only when its status leaves work that only a start runs
+    /// (`AgentStatusRecord::needs_start`), so it never resumes an interrupted agent. A revert
+    /// schedules it to retry the start of the agent after the revert. Delivery requires the
+    /// existing incarnation identified by `target_worker_fingerprint`.
+    StartPendingWork {
+        owned_agent_id: OwnedAgentId,
+        target_worker_fingerprint: AgentFingerprint,
+    },
 }
 
 impl ScheduledAction {
@@ -566,7 +576,8 @@ impl ScheduledAction {
             | ScheduledAction::ExpireDurableStreamSession { owned_agent_id, .. } => {
                 owned_agent_id.clone()
             }
-            ScheduledAction::Resume { owned_agent_id, .. } => owned_agent_id.clone(),
+            ScheduledAction::Resume { owned_agent_id, .. }
+            | ScheduledAction::StartPendingWork { owned_agent_id, .. } => owned_agent_id.clone(),
         }
     }
 }
@@ -594,6 +605,9 @@ impl Display for ScheduledAction {
             ScheduledAction::Resume { owned_agent_id, .. } => write!(f, "resume[{owned_agent_id}]"),
             ScheduledAction::DeleteFinishedInvocation { owned_agent_id, .. } => {
                 write!(f, "delete-finished-invocation[{owned_agent_id}]")
+            }
+            ScheduledAction::StartPendingWork { owned_agent_id, .. } => {
+                write!(f, "start-pending-work[{owned_agent_id}]")
             }
         }
     }

@@ -1,5 +1,5 @@
 ///|
-/// The handle of an accepted invocation of an agent method, returned by the
+/// The handle of an accepted invocation of an agent method or tool command, returned by the
 /// `trigger_*` and `schedule_*` methods of a generated client, and rebuilt
 /// from its ID by the generated `get_*_invocation`.
 ///
@@ -9,14 +9,16 @@
 /// operation, and denies the others with `RpcError::Denied`.
 ///
 /// Dropping the handle, or cancelling a task that waits in `await_result`,
-/// only detaches the caller: the invocation keeps running. Trigger and
-/// schedule refuse a method that takes or returns a stream, and never lend a
-/// scope card. A running invocation cannot be cancelled: `cancel` raises
+/// only detaches the caller: the invocation keeps running. Agent trigger and
+/// schedule refuse streaming methods. Tool trigger supports stdin; tool schedule
+/// accepts only structured input. Neither lends a scope card.
+/// A running invocation cannot be cancelled: `cancel` raises
 /// `RpcError::CannotCancelRunning`.
 pub struct Invocation[T] {
   priv id : InvocationId
   priv raw : @agentHost.Invocation
-  priv decode : (@types.SchemaValueTree?) -> T raise
+  priv decode : (@types.InvocationOutput) -> T raise
+  priv decode_error : (@types.RpcError) -> T raise
 }
 
 ///|
@@ -26,7 +28,35 @@ pub fn[T] Invocation::from_raw(
   raw : @agentHost.Invocation,
   decode : (@types.SchemaValueTree?) -> T raise,
 ) -> Invocation[T] {
-  { id: InvocationId::from_wit(raw.id()), raw, decode, }
+  Invocation::from_output(raw, output => {
+    match output {
+      Agent(value) => decode(value)
+      Tool(value) => {
+        release_tool_output(value)
+        raise @types.RpcError::ProtocolError(
+          "expected an agent invocation output, got tool",
+        )
+      }
+    }
+  })
+}
+
+///|
+/// Owns a shared invocation and decodes its agent or tool outcome.
+pub fn[T] Invocation::from_output(
+  raw : @agentHost.Invocation,
+  decode : (@types.InvocationOutput) -> T raise,
+  decode_error~ : (@types.RpcError) -> T raise = error => raise error,
+) -> Invocation[T] {
+  { id: InvocationId::from_wit(raw.id()), raw, decode, decode_error, }
+}
+
+///|
+fn release_tool_output(value : @types.TypedSchemaValue?) -> Unit {
+  match value {
+    Some(value) => @schema.WireReader::new(value.value).abort()
+    None => ()
+  }
 }
 
 ///|
@@ -36,7 +66,36 @@ pub fn[T] Invocation::get(
   id : InvocationId,
   decode : (@types.SchemaValueTree?) -> T raise,
 ) -> Invocation[T] {
-  { id, raw: @agentHost.Invocation::get(id.to_wit()), decode, }
+  Invocation::from_raw(@agentHost.Invocation::get(id.to_wit()), decode)
+}
+
+///|
+/// Rebuilds a shared invocation without making a remote call.
+pub fn[T] Invocation::get_output(
+  id : InvocationId,
+  decode : (@types.InvocationOutput) -> T raise,
+  decode_error~ : (@types.RpcError) -> T raise = error => raise error,
+) -> Invocation[T] {
+  Invocation::from_output(
+    @agentHost.Invocation::get(id.to_wit()),
+    decode,
+    decode_error~,
+  )
+}
+
+///|
+/// Replaces the result decoder. The returned handle owns the same resource;
+/// use it instead of the original handle.
+pub fn[T, U] Invocation::map(
+  self : Invocation[T],
+  f : (T) -> U raise,
+) -> Invocation[U] {
+  {
+    id: self.id,
+    raw: self.raw,
+    decode: output => f((self.decode)(output)),
+    decode_error: error => f((self.decode_error)(error)),
+  }
 }
 
 ///|
@@ -64,7 +123,7 @@ pub async fn[T] Invocation::status(self : Invocation[T]) -> InvocationStatus {
 pub async fn[T] Invocation::await_result(self : Invocation[T]) -> T {
   match self.raw.await_() {
     Ok(output) => (self.decode)(output)
-    Err(error) => raise error
+    Err(error) => (self.decode_error)(error)
   }
 }
 
@@ -99,7 +158,7 @@ pub(all) enum InvocationStatus {
   Waiting
   /// Started and waiting to retry after a failure
   Retrying
-  /// Started, and its agent was interrupted by an operator
+  /// Started, and Golem interrupted its agent, for example to clean up an unfinished HTTP request
   Interrupted
   /// Finished with a result
   Completed

@@ -1,17 +1,17 @@
 ---
 name: golem-recurring-task-moonbit
-description: "Implementing a recurring (cron-like) task in a MoonBit Golem agent by self-scheduling future invocations. Use when the user asks about periodic tasks, recurring jobs, cron-like scheduling, polling loops, heartbeats, or self-scheduling agents."
+description: "Implementing a recurring (cron-like) task in a MoonBit Golem actor (agent) by self-scheduling future invocations. Use when the user asks about periodic tasks, recurring jobs, cron-like scheduling, polling loops, heartbeats, or self-scheduling actors."
 ---
 
 # Recurring Tasks via Self-Scheduling (MoonBit)
 
 ## Overview
 
-A Golem agent can act as its own scheduler by calling `schedule_` on its own client at the end of each invocation. This creates a durable, crash-resilient recurring task — if the agent restarts, the scheduled invocation is still pending and will fire at the designated time.
+A Golem actor can act as its own scheduler by calling `schedule_` on its own client at the end of each invocation. This creates a durable, crash-resilient recurring task — if the actor restarts, the scheduled invocation is still pending and will fire at the designated time.
 
 ## Basic Pattern
 
-The agent schedules its own method to run again after a delay. Import `"golemcloud/golem_sdk/interface/wasi/clocks/system-clock" @systemClock` in `moon.pkg`. Scoped helpers, `schedule_` methods and all their callers are async. `schedule_<method>` returns an `@rpc.Invocation` handle once the target accepted the invocation; drop it when you do not need it (dropping does not cancel the invocation). The work helpers in these fragments must also be async if they perform async I/O:
+The actor schedules its own method to run again after a delay. Import `"golemcloud/golem_sdk/interface/wasi/clocks/system-clock" @systemClock` in `moon.pkg`. Scoped helpers, `schedule_` methods and all their callers are async. `schedule_<method>` returns an `@rpc.Invocation` handle once the target accepted the invocation; drop it when you do not need it (dropping does not cancel the invocation). The work helpers in these fragments must also be async if they perform async I/O:
 
 ```moonbit
 #derive.agent
@@ -47,7 +47,7 @@ pub async fn PollerAgent::poll(self : Self) -> Unit {
 
 ## Exponential Backoff
 
-Call `start` only once per agent. These basic recipes do not support restart or
+Call `start` only once per actor. These basic recipes do not support restart or
 repeated start: another start creates a second scheduling chain.
 
 Increase the delay on repeated failures, reset on success:
@@ -138,7 +138,7 @@ pub async fn PollerAgent::cancel(self : Self) -> Unit {
 }
 ```
 
-`cancel()` returns `true` when it withdrew the tick and `false` when the tick already finished or was already cancelled. It raises `RpcError::CannotCancelRunning` for a running invocation; the agent runs one invocation at a time, so its own pending tick is not running while `cancel` runs. The agent that scheduled the tick may cancel it; other callers need management permission. Keep the `cancelled` flag as well: a tick whose ID was not stored, for example one scheduled from the CLI, still exits without doing work.
+`cancel()` returns `true` when it withdrew the tick and `false` when the tick already finished or was already cancelled. It raises `RpcError::CannotCancelRunning` for a running invocation; the actor runs one invocation at a time, so its own pending tick is not running while `cancel` runs. The actor that scheduled the tick may cancel it; other callers need management permission. Keep the `cancelled` flag as well: a tick whose ID was not stored, for example one scheduled from the CLI, still exits without doing work.
 
 ### Cancellation via State Flag
 
@@ -164,10 +164,10 @@ Schedule with an explicit idempotency key and cancel the pending invocation:
 
 ```shell
 # Schedule with a known idempotency key
-golem agent invoke --trigger --schedule-at 2026-03-15T10:30:00Z -i 'poll-next' 'PollerAgent("my-poller")' poll
+golem actor invoke --trigger --schedule-at 2026-03-15T10:30:00Z -i 'poll-next' 'PollerAgent("my-poller")' poll
 
 # Cancel the pending invocation
-golem invocation cancel --agent 'PollerAgent("my-poller")' --idempotency-key 'poll-next'
+golem invocation cancel --actor 'PollerAgent("my-poller")' --idempotency-key 'poll-next'
 ```
 
 ## Common Use Cases
@@ -199,7 +199,7 @@ pub async fn PollerAgent::poll(self : Self) -> Unit {
 
 ### Heartbeat / Keep-Alive
 
-Periodically notify an external service that the agent is alive:
+Periodically notify an external service that the actor is alive:
 
 ```moonbit
 pub async fn PollerAgent::poll(self : Self) -> Unit {
@@ -226,17 +226,18 @@ async fn PollerAgent::schedule_next(self : Self, delay_secs : Int64) -> Unit {
 
 ## Key Points
 
-- The agent is durable — if it crashes, the pending scheduled invocation still fires and the agent recovers
-- Invocations are sequential — no concurrent executions of `poll` on the same agent
+- The actor is durable — if it crashes, the pending scheduled invocation still fires and the actor recovers
+- Use schedule, not `trigger_`, for a self-loop, even to run the next step at once: every step of a trigger chain carries the full list of its predecessors in its call tree, so the list grows with every step, while a scheduled invocation starts a new call tree
+- Invocations are sequential — no concurrent executions of `poll` on the same actor
 - Each `schedule_` call waits only until the target accepted the invocation; the current invocation continues and completes when its method returns
 - Use a state flag to stop the loop gracefully
 - Keep the scheduled method idempotent — it may be retried on recovery
 
 ## Recovery & Oplog Growth
 
-Each scheduled tick (heartbeat, poll, cleanup) appends entries to the agent's oplog. For long-running or high-frequency recurring tasks, the oplog grows unboundedly, and recovery on crash will replay the full history — which becomes slow over time.
+Each scheduled tick (heartbeat, poll, cleanup) appends entries to the actor's oplog. For long-running or high-frequency recurring tasks, the oplog grows unboundedly, and recovery on crash will replay the full history — which becomes slow over time.
 
-**You cannot opt out of oplog writes for a durable agent.** The fix is **snapshot-based recovery**: enable periodic snapshotting so recovery starts from the latest snapshot instead of replaying every prior tick. See [`golem-custom-snapshot-moonbit`](../golem-custom-snapshot-moonbit/SKILL.md) for the `#derive.agent(snapshotting="every_n(N)")` attribute and the `Snapshottable` trait.
+**You cannot opt out of oplog writes for a durable actor.** The fix is **snapshot-based recovery**: enable periodic snapshotting so recovery starts from the latest snapshot instead of replaying every prior tick. See [`golem-custom-snapshot-moonbit`](../golem-custom-snapshot-moonbit/SKILL.md) for the `#derive.agent(snapshotting="every_n(N)")` attribute and the `Snapshottable` trait.
 
 For snapshots, keep only serializable state: store a pending tick as the text of
 its invocation ID, never as an `@rpc.Invocation` handle. The cleanup and heartbeat snippets are alternative `poll`

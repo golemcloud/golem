@@ -51,6 +51,20 @@ type Equal<Left, Right> =
     : false;
 type Expect<Value extends true> = Value;
 
+toolDefinition('positional-env-types').body((body) => {
+  // @ts-expect-error positional fields cannot read environment variables
+  body.positional('value', z.string(), { env: 'VALUE' });
+  // @ts-expect-error positional fields cannot read environment variables
+  body.positional('value', z.string(), { envVar: 'VALUE' });
+  // @ts-expect-error tails cannot read environment variables
+  body.tail('values', z.string(), { env: 'VALUES' });
+  // @ts-expect-error tails cannot read environment variables
+  body.tail('values', z.string(), { envVar: 'VALUES' });
+  return body.promptHint('Guidance');
+});
+// @ts-expect-error prompt hints belong to command bodies, not bodyless groups
+toolDefinition('group').promptHint('Guidance');
+
 const CommitResult = z.object({
   hash: z.string(),
   filesChanged: z.number().int(),
@@ -1046,11 +1060,7 @@ const mappedAdapterError = ToolInvokeError.tool(err('backend-failed', { code: 1 
 );
 const mappedAdapterCause:
   | { readonly tag: 'tool'; readonly error: ToolErr<'denied'> }
-  | { readonly tag: 'protocol-error'; readonly val: string }
-  | { readonly tag: 'denied'; readonly val: string }
-  | { readonly tag: 'internal-error'; readonly val: string }
-  | { readonly tag: 'cancelled' }
-  | { readonly tag: 'resource-exhausted'; readonly val: string }
+  | Exclude<import('golem:core/types@2.0.0').RpcError, { readonly tag: 'remote-tool-error' }>
   | { readonly tag: 'invalid-tool-name'; readonly val: string }
   | { readonly tag: 'invalid-command-path'; readonly val: string[] }
   | { readonly tag: 'invalid-input'; readonly val: string }

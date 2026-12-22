@@ -14,14 +14,14 @@ export class RpcHostError {
 }
 
 /** The handle of an accepted invocation. Mirrors the WIT `invocation` resource. */
-export interface RpcInvocation {
+export interface RpcInvocation<A = CoreTypes.SchemaValueTree | undefined> {
   readonly id: CoreTypes.InvocationId
   readonly status: () => Promise<AgentHost.InvocationStatus>
   /**
    * Mirrors `invocation.await`. Aborting `signal` drops the call; the invocation keeps running,
    * because the host treats a dropped await as a detach.
    */
-  readonly await: (signal: AbortSignal) => Promise<CoreTypes.SchemaValueTree | undefined>
+  readonly await: (signal: AbortSignal) => Promise<A>
   readonly cancel: () => Promise<boolean>
   readonly drop: () => void
 }
@@ -93,7 +93,16 @@ const dispose = (resource: unknown): void => {
 const wrapInvocation = (invocation: AgentHost.Invocation): RpcInvocation => ({
   id: invocation.id(),
   status: () => invocation.status(),
-  await: (signal) => withSignal(signal, () => invocation.await_()),
+  await: async (signal) => {
+    const output = await withSignal(signal, () => invocation.await_())
+    if (output.tag !== "agent") {
+      throw {
+        tag: "protocol-error",
+        val: `expected an agent invocation output, got ${output.tag}`,
+      } satisfies AgentHost.RpcError
+    }
+    return output.val
+  },
   cancel: () => invocation.cancel(),
   drop: () => dispose(invocation),
 })
@@ -112,21 +121,21 @@ export const RpcLive: Layer.Layer<RpcClient> = Layer.succeed(
   RpcClient,
   RpcClient.of({
     bindSelf: () =>
-      Effect.try({
-        try: () => {
-          const [id, rpc] = WasmRpc.bindSelf()
+      Effect.tryPromise({
+        try: async () => {
+          const [id, rpc] = await WasmRpc.bindSelf()
           return [id, wrapWasmRpc(rpc)] as const
         },
         catch: (cause) => new RpcHostError(cause, "WasmRpc.bindSelf"),
       }),
     upsert: (agentTypeName, constructorValue) =>
-      Effect.try({
-        try: () => wrapWasmRpc(WasmRpc.upsert(agentTypeName, constructorValue)),
+      Effect.tryPromise({
+        try: async () => wrapWasmRpc(await WasmRpc.upsert(agentTypeName, constructorValue)),
         catch: (cause) => new RpcHostError(cause, "WasmRpc.upsert"),
       }),
     getById: (agentTypeName, agentId) =>
-      Effect.try({
-        try: () => wrapWasmRpc(WasmRpc.getById(agentTypeName, agentId)),
+      Effect.tryPromise({
+        try: async () => wrapWasmRpc(await WasmRpc.getById(agentTypeName, agentId)),
         catch: (cause) => new RpcHostError(cause, "WasmRpc.getById"),
       }),
     create: (agentTypeName, constructorValue, options) =>

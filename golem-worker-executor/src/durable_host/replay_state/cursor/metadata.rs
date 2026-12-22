@@ -167,6 +167,7 @@ impl ReplayState {
             owned_agent_id,
             oplog,
             wallet,
+            quota_credit: Default::default(),
             bootstrap,
             never_live,
             initializer_running: AtomicBool::new(false),
@@ -187,6 +188,8 @@ impl ReplayState {
             replay_target: AtomicOplogIndex::from_oplog_index(last_oplog_index),
             transition_phase: AtomicReplayTransitionPhase::replaying(),
             state: Mutex::new(CursorState {
+                quota_starts: HashMap::new(),
+                last_quota_credit_end: None,
                 invocation_overlap,
                 skipped_regions,
                 next_skipped_region,
@@ -850,6 +853,13 @@ impl ReplayState {
         let cursor = &*self.cursor;
         self.with_tx(async |tx| {
             let old_target = cursor.replay_target();
+            if let Some(index) = tx.st.last_quota_credit_end
+                && index > new_target
+            {
+                return Err(WorkerExecutorError::runtime(format!(
+                    "cannot shrink replay target to {new_target} after applying quota credit at {index}"
+                )));
+            }
             if new_target != old_target
                 && let Some(wallet) = &cursor.wallet
             {
@@ -859,6 +869,7 @@ impl ReplayState {
                 std::cmp::Ordering::Equal => {}
                 std::cmp::Ordering::Less => {
                     tx.st.replay_buffer.clear();
+                    tx.st.quota_starts.retain(|index, _| *index <= new_target);
                     tx.prune_retained_starts(|idx| idx > new_target);
                     tx.st.owners.truncate_after(new_target);
                     tx.st.pruned_start = None;
@@ -996,6 +1007,34 @@ fn started_invocation(
 }
 
 impl ReplayCursor {
+    /// The first visible terminal (an `AgentInvocationFinished` or an invocation-local
+    /// `AgentInvocationFailed`) of the invocation started at `anchor`, after the cursor and before
+    /// `end`. Reads only the scanned invocation boundaries.
+    pub(in crate::durable_host::replay_state) fn invocation_terminal_ahead(
+        &self,
+        anchor: OplogIndex,
+        end: OplogIndex,
+        skipped_regions: &DeletedRegions,
+    ) -> Option<OplogIndex> {
+        let next = self.last_replayed_index().next().max(anchor.next());
+        if next >= end {
+            return None;
+        }
+        let boundaries = self.invocation_boundaries.lock().unwrap();
+        let invocation_id = started_invocation(&boundaries, anchor)?;
+        boundaries
+            .range(next..end)
+            .find(|(index, boundary)| {
+                boundary.invocation_id == invocation_id
+                    && matches!(
+                        boundary.kind,
+                        BoundaryKind::Finished | BoundaryKind::LocalFailure
+                    )
+                    && !skipped_regions.is_in_deleted_region(**index)
+            })
+            .map(|(index, _)| *index)
+    }
+
     /// The index of the first `AgentInvocationSettled` after `anchor` that the cursor passed,
     /// of the invocation `invocation_id`, or of any invocation without it.
     pub(in crate::durable_host::replay_state) fn settled_after(

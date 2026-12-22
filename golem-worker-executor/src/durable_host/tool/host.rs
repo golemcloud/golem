@@ -12,13 +12,17 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::durable_host::attribution::with_import_access;
+use crate::durable_host::concurrent::{
+    AccessClaimOptions, CompletionDelivery, DeferredCallReplayOutcome, access_invocation_id,
+};
+use crate::durable_host::golem::v1x::retained_access;
 use wasmtime::component::Access;
 
 use super::{
-    Accessor, AttachmentMemory, ByteStreamCloseCause, ByteStreamFailure, CallReplayOutcome,
-    DurabilityHost, DurableCallSession, DurableFunctionType, DurableWorkerCtx, EntityCallMode,
-    FutureInvokeResultEntry, FutureToolInvokeGet, FutureToolInvokeState, HasActiveAgents, HasSelf,
-    HasWorker, Host, HostFutureInvokeResult, HostFutureInvokeResultWithStore, HostRequestNoInput,
+    Accessor, AttachmentMemory, ByteStreamCloseCause, ByteStreamFailure, DurabilityHost,
+    DurableCallSession, DurableFunctionType, DurableWorkerCtx, EntityCallMode, FutureToolInvokeGet,
+    FutureToolInvokeState, HasActiveAgents, HasSelf, HasWorker, Host, HostRequestNoInput,
     HostToolCommon, HostToolOutput, HostToolOutputWriter, HostToolOutputWriterWithStore,
     HostToolRpc, HostToolRpcWithStore, HostToolStdin, HostToolStdinClosed,
     HostToolStdinClosedWithStore, HostToolStdinWriter, HostToolStdinWriterWithStore,
@@ -26,14 +30,13 @@ use super::{
     HostUnderlyingInvokeResultWithStore, HostUnderlyingTool, HostUnderlyingToolWithStore,
     HostWithStore, InvocationResult, NotCancellable, Resource, StreamReader, StreamWriteError,
     ToolCallDispatch, ToolCallStdin, ToolCallTarget, ToolCommonHost, ToolName, ToolOutputEntry,
-    ToolOutputWriterEntry, ToolRpcEntry, ToolRpcError, ToolStdinClosedEntry, ToolStdinEntry,
+    ToolOutputWriterEntry, ToolRpcEntry, ToolStdinClosedEntry, ToolStdinEntry,
     ToolStdinStreamConsumer, ToolStdinStreamPumpTask, ToolStdinWriterEntry, TypedSchemaValue,
-    UnderlyingError, UnderlyingInvokeResultEntry, UnderlyingToolEntry, WitRegisteredTool,
-    WorkerCtx, admit_tool_response_secret_holds, attachment_pair, boundary,
-    cleanup_failed_tool_dispatch, close_stdin, create_output_attachment, create_underlying_stdin,
-    dispatch_tool_attempt, dispatch_tool_call, durability, get_tool_invoke_results, input,
-    invoke_tool_terminal, mpsc, observe_tool_invoke_plans, project_tool_response,
-    project_tool_unit, read_tool_attempt, reject_output, reserve_invocation_id_before_await,
+    UnderlyingInvokeResultEntry, UnderlyingToolEntry, WitRegisteredTool, WitRpcError, WorkerCtx,
+    attachment_pair, boundary, cleanup_failed_tool_dispatch, close_stdin, create_output_attachment,
+    create_underlying_stdin, dispatch_tool_attempt, durability, get_all_tools_access,
+    get_tool_access, input, invoke_tool_terminal, mpsc, observe_tool_invoke_plans,
+    project_tool_response, read_tool_attempt, reject_output, reserve_invocation_id_before_await,
     resolve_tool_command, spawn_tool_execution, tool_admission_activity,
     tool_rpc_for_current_owner, tool_rpc_resource,
 };
@@ -254,18 +257,74 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostWithStore<U> for HasSelf<DurableWork
         Ok(stdin)
     }
 
+    async fn get_all_tools(accessor: &Accessor<U, Self>) -> anyhow::Result<Vec<WitRegisteredTool>> {
+        get_all_tools_access(accessor).await
+    }
+
+    async fn get_tool(
+        accessor: &Accessor<U, Self>,
+        name: String,
+    ) -> anyhow::Result<Option<WitRegisteredTool>> {
+        get_tool_access(accessor, name).await
+    }
+
+    async fn create_stdin(
+        accessor: &Accessor<U, Self>,
+    ) -> anyhow::Result<(
+        Resource<ToolStdinWriterEntry>,
+        Resource<ToolStdinEntry>,
+        Resource<ToolStdinClosedEntry>,
+    )> {
+        use golem_common::model::oplog::attachment::ToolAttachmentSlot;
+        use golem_common::model::oplog::host_functions::GolemToolCreateStdin;
+        use golem_common::model::oplog::payload::HostPayloadPair;
+
+        if accessor.with(|mut access| access.get().state.durability_is_suppressed()) {
+            // The snapshot hooks run read-only for now, so they refuse the constructor before
+            // it creates anything. Outside snapshotting mode the durable call below refuses it.
+            return accessor.with(|mut access| {
+                let ctx = access.get();
+                ctx.state
+                    .check_never_live_execution(GolemToolCreateStdin::FQFN)?;
+                ctx.check_read_only_allows(GolemToolCreateStdin::FQFN)
+                    .map_err(wasmtime::Error::from)?;
+                let capacity = ctx.state.config.limits.max_tool_attachment_bytes;
+                allocate_stdin(ctx, capacity, None)
+            });
+        }
+        let (created, delivery) = create_attachment_access::<_, _, GolemToolCreateStdin>(
+            accessor,
+            ToolAttachmentSlot::Stdin,
+        )
+        .await?;
+        // The endpoints exist only once the guest is admitted to receive them, so a dropped
+        // or discarded call leaves no table entries that would keep the attachment open.
+        delivery
+            .deliver_at_accessor_terminal_with_result(
+                accessor,
+                || {
+                    with_import_access(accessor, |mut access| -> anyhow::Result<_> {
+                        allocate_stdin(
+                            access.get(),
+                            usize::try_from(created.capacity_bytes)?,
+                            Some(created.attachment),
+                        )
+                    })
+                },
+                Box::new(|_| {}),
+            )
+            .await
+    }
+
     async fn create_output(
         accessor: &Accessor<U, Self>,
     ) -> anyhow::Result<(
         Resource<ToolOutputEntry>,
         StreamReader<Result<Vec<u8>, ByteStreamFailure>>,
     )> {
-        use crate::durable_host::concurrent::DeferredCallReplayOutcome;
-        use golem_common::model::oplog::HostResponseToolAttachmentCreated;
-        use golem_common::model::oplog::attachment::{ToolAttachmentId, ToolAttachmentSlot};
+        use golem_common::model::oplog::attachment::ToolAttachmentSlot;
         use golem_common::model::oplog::host_functions::GolemToolCreateOutput;
         use golem_common::model::oplog::payload::HostPayloadPair;
-        use golem_common::model::oplog::payload::tool_attachment::ToolAttachmentCreated;
 
         if accessor.with(|mut access| access.get().state.durability_is_suppressed()) {
             // The snapshot hooks run read-only for now, so they refuse the constructor before
@@ -294,18 +353,90 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostWithStore<U> for HasSelf<DurableWork
                 }
             });
         }
-        let mut call = DurableCallSession::<GolemToolCreateOutput, NotCancellable>::start_access(
+        let (created, delivery) = create_attachment_access::<_, _, GolemToolCreateOutput>(
             accessor,
-            accessor.getter(),
-            HostRequestNoInput {},
-            DurableFunctionType::WriteLocal,
+            ToolAttachmentSlot::Output,
         )
         .await?;
-        let identity = ToolAttachmentId {
-            creation_start: call.start_index(),
-            slot: ToolAttachmentSlot::Output,
+        // The endpoint and its reader exist only once the guest is admitted to receive them, so
+        // a dropped or discarded call leaves no table entry that would keep the attachment open.
+        let construct = || {
+            with_import_access(accessor, |mut access| -> anyhow::Result<_> {
+                let capacity = usize::try_from(created.capacity_bytes)?;
+                let ctx = access.get();
+                let memory = AttachmentMemory::for_store(
+                    ctx.public_state.worker().active_agents(),
+                    ctx.state.is_live(),
+                );
+                let (producer, consumer, _) = attachment_pair(capacity, memory);
+                producer.writer().set_identity(created.attachment);
+                ctx.state
+                    .replay_state
+                    .register_tool_attachment(created.attachment, &consumer.controller())?;
+                let target = ctx.table().push(ToolOutputEntry {
+                    producer: Some(producer),
+                    completion_only: false,
+                })?;
+                let input = input::AttachmentInputProducer::new(consumer, accessor.getter(), ctx)?;
+                let input = crate::durable_host::attribution::Attributed::new(
+                    ctx.attribution.clone(),
+                    input,
+                );
+                match StreamReader::new(&mut access, input) {
+                    Ok(reader) => Ok((target, reader)),
+                    Err(error) => {
+                        access.get().table().delete(target)?;
+                        Err(error.into())
+                    }
+                }
+            })
         };
-        let (created, delivery) = 'creation: {
+        delivery
+            .deliver_at_accessor_terminal_with_result(accessor, construct, Box::new(|_| {}))
+            .await
+    }
+}
+
+/// The durable call of `create-stdin` and `create-output`. It runs in a retained Store task, so a
+/// guest that drops the import does not wait for the call; the caller creates the endpoints only
+/// when the returned delivery admits the result.
+async fn create_attachment_access<U, Ctx, Pair>(
+    accessor: &Accessor<U, HasSelf<DurableWorkerCtx<Ctx>>>,
+    slot: golem_common::model::oplog::attachment::ToolAttachmentSlot,
+) -> anyhow::Result<(
+    golem_common::model::oplog::payload::tool_attachment::ToolAttachmentCreated,
+    CompletionDelivery,
+)>
+where
+    U: Send + 'static,
+    Ctx: WorkerCtx,
+    Pair: golem_common::model::oplog::payload::HostPayloadPair<
+            Req = HostRequestNoInput,
+            Resp = golem_common::model::oplog::HostResponseToolAttachmentCreated,
+        > + Sync,
+{
+    use golem_common::model::oplog::HostResponseToolAttachmentCreated;
+    use golem_common::model::oplog::attachment::ToolAttachmentId;
+    use golem_common::model::oplog::payload::tool_attachment::ToolAttachmentCreated;
+
+    let invocation_id = access_invocation_id(accessor, accessor.getter())?;
+    retained_access(accessor, "tool attachment creation", move |accessor| {
+        Box::pin(async move {
+            let mut call = DurableCallSession::<Pair, NotCancellable>::start_access_with_options(
+                accessor,
+                accessor.getter(),
+                DurableFunctionType::WriteLocal,
+                AccessClaimOptions {
+                    invocation_id,
+                    ..Default::default()
+                },
+                HostRequestNoInput {},
+            )
+            .await?;
+            let identity = ToolAttachmentId {
+                creation_start: call.start_index(),
+                slot,
+            };
             if !call.is_live() {
                 match call
                     .replay_access_deferred(accessor, accessor.getter())
@@ -314,9 +445,9 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostWithStore<U> for HasSelf<DurableWork
                     DeferredCallReplayOutcome::Replayed(response, delivery) => {
                         anyhow::ensure!(
                             response.created.attachment == identity,
-                            "tool output identity changed during replay"
+                            "tool attachment identity changed during replay"
                         );
-                        break 'creation (response.created, delivery);
+                        return Ok((response.created, delivery));
                     }
                     DeferredCallReplayOutcome::Incomplete(live) => call = live,
                 }
@@ -336,61 +467,10 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostWithStore<U> for HasSelf<DurableWork
                     },
                 )
                 .await?;
-            (response.created, delivery)
-        };
-        let output = accessor.with(|mut access| -> anyhow::Result<_> {
-            let capacity = usize::try_from(created.capacity_bytes)?;
-            let ctx = access.get();
-            let memory = AttachmentMemory::for_store(
-                ctx.public_state.worker().active_agents(),
-                ctx.state.is_live(),
-            );
-            let (producer, consumer, _) = attachment_pair(capacity, memory);
-            producer.writer().set_identity(created.attachment);
-            ctx.state
-                .replay_state
-                .register_tool_attachment(created.attachment, &consumer.controller())?;
-            let target = ctx.table().push(ToolOutputEntry {
-                producer: Some(producer),
-                completion_only: false,
-            })?;
-            let input = input::AttachmentInputProducer::new(consumer, accessor.getter(), ctx)?;
-            let input =
-                crate::durable_host::attribution::Attributed::new(ctx.attribution.clone(), input);
-            match StreamReader::new(&mut access, input) {
-                Ok(reader) => Ok((target, reader)),
-                Err(error) => {
-                    access.get().table().delete(target)?;
-                    Err(error.into())
-                }
-            }
-        });
-        let output = match output {
-            Ok(output) => output,
-            Err(error) => {
-                delivery.suppress();
-                return Err(error);
-            }
-        };
-        if delivery.is_replay_discarded() {
-            std::future::pending::<()>().await;
-        }
-        delivery.deliver_at_accessor_terminal(accessor).await?;
-        Ok(output)
-    }
-
-    async fn get_invoke_results(
-        accessor: &Accessor<U, Self>,
-        futures: Vec<Resource<FutureInvokeResultEntry>>,
-    ) -> anyhow::Result<Vec<Result<InvocationResult, ToolRpcError>>> {
-        reserve_invocation_id_before_await(accessor, accessor.getter())?;
-        accessor.with(|mut access| {
-            access
-                .get()
-                .observe_function_call("golem::tool::host", "get-invoke-results");
-        });
-        get_tool_invoke_results(accessor, &futures).await
-    }
+            Ok((response.created, delivery))
+        })
+    })
+    .await
 }
 
 impl<U: Send + 'static, Ctx: WorkerCtx> HostUnderlyingToolWithStore<U> for ToolCommonHost<Ctx> {
@@ -415,7 +495,8 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostUnderlyingToolWithStore<U> for ToolC
             accessor,
             ToolCallTarget::Underlying(underlying.clone()),
             input,
-        )?;
+        )
+        .await?;
         let mut command_path = command_path;
         let mut response_edge = None;
         if let Ok(input) = &attempt.input {
@@ -474,8 +555,11 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostUnderlyingToolWithStore<U> for ToolC
         };
         let stderr_rep = stderr.as_ref().map(Resource::rep);
         let admission_activity = tool_admission_activity(accessor);
+        let endpoints = super::endpoints::ToolAdmissionEndpoints::new(
+            accessor, stdin_rep, stdout_rep, stderr_rep,
+        )?;
         // The next layer gets the middleware's own caller: no middleware changes the roles.
-        let caller = accessor.with(|mut access| access.get().invocation_caller());
+        let caller = accessor.with(|mut access| access.get().invocation_caller())?;
         let dispatch = dispatch_tool_attempt(
             accessor,
             attempt,
@@ -489,6 +573,7 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostUnderlyingToolWithStore<U> for ToolC
             None,
         )
         .await;
+        endpoints.disarm();
         let state = match dispatch {
             Err(error) => {
                 return Err(cleanup_failed_tool_dispatch(
@@ -536,7 +621,7 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostUnderlyingInvokeResultWithStore<U>
     async fn get(
         accessor: &Accessor<U, Self>,
         self_: Resource<UnderlyingInvokeResultEntry>,
-    ) -> anyhow::Result<Result<Option<TypedSchemaValue>, UnderlyingError>> {
+    ) -> anyhow::Result<Result<Option<TypedSchemaValue>, WitRpcError>> {
         reserve_invocation_id_before_await(accessor, accessor.getter())?;
         let accessor = accessor.with_getter::<HasSelf<DurableWorkerCtx<Ctx>>>(accessor.getter());
         let (plan, response_edge) = accessor.with(|mut access| {
@@ -549,95 +634,57 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostUnderlyingInvokeResultWithStore<U>
             };
             Ok::<_, anyhow::Error>((plan, entry.response_edge.clone()))
         })?;
-        let response = observe_tool_invoke_plans(&accessor, vec![plan], async |mut responses| {
-            let response = responses
-                .pop()
-                .expect("a scalar underlying result await must return one response");
-            let response = if let Some(edge) = response_edge {
-                let mut streams =
-                    crate::durable_host::schema_value_stream::ExecutorProjectionStreams::new(
-                        &accessor,
-                    )?;
-                boundary::project_underlying_tool_response(response, &edge, &mut streams)
-            } else {
-                response
-            };
-            let response = admit_tool_response_secret_holds(
-                &accessor,
-                response,
-                crate::durable_host::concurrent::InvocationIdSource::GuestImport,
-                None,
-            )
+        let response =
+            observe_tool_invoke_plans(&accessor, vec![plan], async |mut responses, owner| {
+                let start = owner.map(|(call, _)| call.start_index());
+                let response = responses
+                    .pop()
+                    .expect("a scalar underlying result await must return one response");
+                let response = if let Some(edge) = response_edge {
+                    let mut streams =
+                        crate::durable_host::schema_value_stream::ExecutorProjectionStreams::new(
+                            &accessor,
+                        )?;
+                    boundary::project_underlying_tool_response(response, &edge, &mut streams)
+                } else {
+                    response
+                };
+                let response = super::endpoints::admit_tool_response_secret_holds_owned(
+                    &accessor,
+                    response,
+                    crate::durable_host::concurrent::InvocationIdSource::GuestImport,
+                    None,
+                    owner,
+                )
+                .await?;
+                Ok(project_tool_response(&accessor, response, start, 0))
+            })
             .await?;
-            Ok(project_tool_response(&accessor, response))
-        })
-        .await?;
-        match response {
-            Ok(result) => Ok(Ok(result.result)),
-            Err(ToolRpcError::RemoteToolError(error)) => Ok(Err(UnderlyingError::ToolError(error))),
-            Err(ToolRpcError::Cancelled) => Ok(Err(UnderlyingError::Cancelled)),
-            Err(ToolRpcError::ResourceExhausted(message)) => {
-                Ok(Err(UnderlyingError::ResourceExhausted(message)))
-            }
-            Err(ToolRpcError::ProtocolError(message)) => {
-                Ok(Err(UnderlyingError::ProtocolError(message)))
-            }
-            Err(ToolRpcError::Denied(message)) => Ok(Err(UnderlyingError::Denied(message))),
-            Err(ToolRpcError::RemoteInternalError(message)) => {
-                Ok(Err(UnderlyingError::InternalError(message)))
-            }
-            Err(ToolRpcError::NotFound(message)) => {
-                Ok(Err(UnderlyingError::InternalError(message)))
-            }
-        }
+        Ok(response.map(|result| result.result))
     }
 }
 
 impl<U: Send + 'static, Ctx: WorkerCtx> HostToolRpcWithStore<U> for HasSelf<DurableWorkerCtx<Ctx>> {
-    async fn invoke(
+    async fn schedule(
+        accessor: &Accessor<U, Self>,
+        self_: Resource<ToolRpcEntry>,
+        scheduled_time: wasmtime_wasi::p3::bindings::clocks::system_clock::Instant,
+        command_path: Vec<String>,
+        input: TypedSchemaValue,
+    ) -> anyhow::Result<Result<Resource<crate::durable_host::rpc::InvocationEntry>, WitRpcError>>
+    {
+        super::start::schedule(accessor, self_, scheduled_time, command_path, input).await
+    }
+
+    async fn trigger(
         accessor: &Accessor<U, Self>,
         self_: Resource<ToolRpcEntry>,
         command_path: Vec<String>,
         input: TypedSchemaValue,
         stdin: Option<Resource<ToolStdinEntry>>,
-    ) -> anyhow::Result<Result<(), ToolRpcError>> {
-        reserve_invocation_id_before_await(accessor, accessor.getter())?;
-        accessor.with(|mut access| {
-            access
-                .get()
-                .observe_function_call("golem::tool::host::tool-rpc", "invoke");
-        });
-        let rpc = tool_rpc_resource(accessor, &self_)?;
-        let stdin_rep = stdin.as_ref().map(Resource::rep);
-        let _admission_activity = tool_admission_activity(accessor);
-        let dispatch = dispatch_tool_call(
-            accessor,
-            ToolCallTarget::Ambient(rpc),
-            command_path,
-            input,
-            stdin,
-            false,
-            false,
-            EntityCallMode::FireAndForget,
-        )
-        .await;
-        match dispatch {
-            Err(error) => Err(cleanup_failed_tool_dispatch(
-                accessor, stdin_rep, None, None, error,
-            )),
-            Ok(dispatch) => match dispatch {
-                ToolCallDispatch::Rejected { response, stdin } => {
-                    close_stdin(accessor, stdin)?;
-                    Ok(accessor.with(|mut access| {
-                        project_tool_unit((*response).map(|_| ()), access.get())
-                    }))
-                }
-                ToolCallDispatch::Accepted(accepted) => {
-                    spawn_tool_execution(accessor, *accepted, None, None).await?;
-                    Ok(Ok(()))
-                }
-            },
-        }
+    ) -> anyhow::Result<Result<Resource<crate::durable_host::rpc::InvocationEntry>, WitRpcError>>
+    {
+        super::start::trigger(accessor, self_, command_path, input, stdin).await
     }
 
     async fn invoke_and_await(
@@ -648,7 +695,7 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostToolRpcWithStore<U> for HasSelf<Dura
         stdin: Option<Resource<ToolStdinEntry>>,
         stdout: Option<Resource<ToolOutputEntry>>,
         stderr: Option<Resource<ToolOutputEntry>>,
-    ) -> anyhow::Result<Result<InvocationResult, ToolRpcError>> {
+    ) -> anyhow::Result<Result<InvocationResult, WitRpcError>> {
         reserve_invocation_id_before_await(accessor, accessor.getter())?;
         accessor.with(|mut access| {
             access
@@ -656,97 +703,9 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostToolRpcWithStore<U> for HasSelf<Dura
                 .observe_function_call("golem::tool::host::tool-rpc", "invoke-and-await");
         });
         let rpc = tool_rpc_resource(accessor, &self_)?;
-        let response =
+        let (response, start) =
             invoke_tool_terminal(accessor, rpc, command_path, input, stdin, stdout, stderr).await?;
-        Ok(project_tool_response(accessor, response))
-    }
-
-    async fn async_invoke_and_await(
-        accessor: &Accessor<U, Self>,
-        self_: Resource<ToolRpcEntry>,
-        command_path: Vec<String>,
-        input: TypedSchemaValue,
-        stdin: Option<Resource<ToolStdinEntry>>,
-        stdout: Option<Resource<ToolOutputEntry>>,
-        stderr: Option<Resource<ToolOutputEntry>>,
-    ) -> anyhow::Result<Resource<FutureInvokeResultEntry>> {
-        reserve_invocation_id_before_await(accessor, accessor.getter())?;
-        accessor.with(|mut access| {
-            access
-                .get()
-                .observe_function_call("golem::tool::host::tool-rpc", "async-invoke-and-await");
-        });
-        let rpc = tool_rpc_resource(accessor, &self_)?;
-        let stdout_requested = stdout.is_some();
-        let stderr_requested = stderr.is_some();
-        let stdin_rep = stdin.as_ref().map(Resource::rep);
-        let stdout_rep = stdout.as_ref().map(Resource::rep);
-        let stderr_rep = stderr.as_ref().map(Resource::rep);
-        let _admission_activity = tool_admission_activity(accessor);
-        let dispatch = dispatch_tool_call(
-            accessor,
-            ToolCallTarget::Ambient(rpc),
-            command_path,
-            input,
-            stdin,
-            stdout_requested,
-            stderr_requested,
-            EntityCallMode::Asynchronous,
-        )
-        .await;
-        match dispatch {
-            Err(error) => Err(cleanup_failed_tool_dispatch(
-                accessor, stdin_rep, stdout_rep, stderr_rep, error,
-            )),
-            Ok(dispatch) => match dispatch {
-                ToolCallDispatch::Rejected { response, stdin } => {
-                    close_stdin(accessor, stdin)?;
-                    reject_output(accessor, stdout)?;
-                    reject_output(accessor, stderr)?;
-                    let response = admit_tool_response_secret_holds(
-                        accessor,
-                        *response,
-                        crate::durable_host::concurrent::InvocationIdSource::GuestImport,
-                        None,
-                    )
-                    .await?;
-                    accessor.with(|mut access| {
-                        Ok(access.get().table().push(FutureInvokeResultEntry {
-                            state: FutureToolInvokeState::Ready(Box::new(response)),
-                        })?)
-                    })
-                }
-                ToolCallDispatch::Accepted(accepted) => {
-                    let execution =
-                        spawn_tool_execution(accessor, *accepted, stdout, stderr).await?;
-                    accessor.with(|mut access| {
-                        Ok(access.get().table().push(FutureInvokeResultEntry {
-                            state: FutureToolInvokeState::Active(execution),
-                        })?)
-                    })
-                }
-            },
-        }
-    }
-}
-
-impl<U: Send + 'static, Ctx: WorkerCtx> HostFutureInvokeResultWithStore<U>
-    for HasSelf<DurableWorkerCtx<Ctx>>
-{
-    async fn get(
-        accessor: &Accessor<U, Self>,
-        self_: Resource<FutureInvokeResultEntry>,
-    ) -> anyhow::Result<Result<InvocationResult, ToolRpcError>> {
-        reserve_invocation_id_before_await(accessor, accessor.getter())?;
-        accessor.with(|mut access| {
-            access
-                .get()
-                .observe_function_call("golem::tool::host::future-invoke-result", "get");
-        });
-        let mut responses = get_tool_invoke_results(accessor, &[self_]).await?;
-        Ok(responses
-            .pop()
-            .expect("a scalar tool result await must return one response"))
+        Ok(project_tool_response(accessor, response, start, 0))
     }
 }
 
@@ -841,92 +800,7 @@ impl<Ctx: WorkerCtx> HostToolOutputWriter for DurableWorkerCtx<Ctx> {
     }
 }
 
-impl<Ctx: WorkerCtx> Host for DurableWorkerCtx<Ctx> {
-    async fn get_all_tools(&mut self) -> anyhow::Result<Vec<WitRegisteredTool>> {
-        self.get_all_tools_model()
-            .await?
-            .iter()
-            .map(|tool| WitRegisteredTool::try_from(tool.as_ref()))
-            .collect()
-    }
-
-    async fn get_tool(&mut self, name: String) -> anyhow::Result<Option<WitRegisteredTool>> {
-        self.get_tool_model(name)
-            .await?
-            .as_ref()
-            .map(|tool| WitRegisteredTool::try_from(tool.as_ref()))
-            .transpose()
-    }
-
-    async fn create_stdin(
-        &mut self,
-    ) -> anyhow::Result<(
-        Resource<ToolStdinWriterEntry>,
-        Resource<ToolStdinEntry>,
-        Resource<ToolStdinClosedEntry>,
-    )> {
-        use golem_common::model::oplog::HostResponseToolAttachmentCreated;
-        use golem_common::model::oplog::attachment::{ToolAttachmentId, ToolAttachmentSlot};
-        use golem_common::model::oplog::host_functions::GolemToolCreateStdin;
-        use golem_common::model::oplog::payload::HostPayloadPair;
-        use golem_common::model::oplog::payload::tool_attachment::ToolAttachmentCreated;
-
-        if self.state.durability_is_suppressed() {
-            // The snapshot hooks run read-only for now, so they refuse the constructor before
-            // it creates anything. Outside snapshotting mode the durable call below refuses it.
-            self.state
-                .check_never_live_execution(GolemToolCreateStdin::FQFN)?;
-            self.check_read_only_allows(GolemToolCreateStdin::FQFN)
-                .map_err(wasmtime::Error::from)?;
-            return allocate_stdin(
-                self,
-                self.state.config.limits.max_tool_attachment_bytes,
-                None,
-            );
-        }
-        let mut call = DurableCallSession::<GolemToolCreateStdin, NotCancellable>::start(
-            self,
-            HostRequestNoInput {},
-            DurableFunctionType::WriteLocal,
-        )
-        .await?;
-        let identity = ToolAttachmentId {
-            creation_start: call.start_index(),
-            slot: ToolAttachmentSlot::Stdin,
-        };
-        let created = 'creation: {
-            if !call.is_live() {
-                match call.replay(self).await? {
-                    CallReplayOutcome::Replayed(response) => {
-                        anyhow::ensure!(
-                            response.created.attachment == identity,
-                            "tool stdin identity changed during replay"
-                        );
-                        break 'creation response.created;
-                    }
-                    CallReplayOutcome::Incomplete(live) => call = live,
-                }
-            }
-            let capacity_bytes = self.state.config.limits.max_tool_attachment_bytes as u64;
-            call.complete(
-                self,
-                HostResponseToolAttachmentCreated {
-                    created: ToolAttachmentCreated {
-                        attachment: identity,
-                        capacity_bytes,
-                    },
-                },
-            )
-            .await?
-            .created
-        };
-        allocate_stdin(
-            self,
-            usize::try_from(created.capacity_bytes)?,
-            Some(created.attachment),
-        )
-    }
-}
+impl<Ctx: WorkerCtx> Host for DurableWorkerCtx<Ctx> {}
 
 impl<Ctx: WorkerCtx> HostUnderlyingTool for DurableWorkerCtx<Ctx> {
     async fn drop(&mut self, rep: Resource<UnderlyingToolEntry>) -> anyhow::Result<()> {
@@ -965,15 +839,15 @@ impl<Ctx: WorkerCtx> HostToolRpc for DurableWorkerCtx<Ctx> {
     async fn create(
         &mut self,
         tool_name: String,
-    ) -> anyhow::Result<Result<Resource<ToolRpcEntry>, ToolRpcError>> {
+    ) -> anyhow::Result<Result<Resource<ToolRpcEntry>, WitRpcError>> {
         self.observe_function_call("golem::tool::host::tool-rpc", "create");
         let tool_name = match ToolName::try_from(tool_name) {
             Ok(name) => name,
-            Err(error) => return Ok(Err(ToolRpcError::ProtocolError(error.to_string()))),
+            Err(error) => return Ok(Err(WitRpcError::ProtocolError(error.to_string()))),
         };
         let rpc = match tool_rpc_for_current_owner(self, tool_name) {
             Ok(rpc) => rpc,
-            Err(error) => return Ok(Err(ToolRpcError::ProtocolError(error.to_string()))),
+            Err(error) => return Ok(Err(WitRpcError::ProtocolError(error.to_string()))),
         };
         Ok(Ok(self.table().push(rpc)?))
     }
@@ -981,22 +855,6 @@ impl<Ctx: WorkerCtx> HostToolRpc for DurableWorkerCtx<Ctx> {
     async fn drop(&mut self, rep: Resource<ToolRpcEntry>) -> anyhow::Result<()> {
         self.observe_function_call("golem::tool::host::tool-rpc", "drop");
         let _ = self.table().delete(rep);
-        Ok(())
-    }
-}
-
-impl<Ctx: WorkerCtx> HostFutureInvokeResult for DurableWorkerCtx<Ctx> {
-    async fn cancel(&mut self, self_: Resource<FutureInvokeResultEntry>) -> anyhow::Result<()> {
-        self.observe_function_call("golem::tool::host::future-invoke-result", "cancel");
-        if let FutureToolInvokeState::Active(execution) = &self.table().get(&self_)?.state {
-            execution.cancel();
-        }
-        Ok(())
-    }
-
-    async fn drop(&mut self, rep: Resource<FutureInvokeResultEntry>) -> anyhow::Result<()> {
-        self.observe_function_call("golem::tool::host::future-invoke-result", "drop");
-        self.table().delete(rep)?;
         Ok(())
     }
 }

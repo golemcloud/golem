@@ -23,7 +23,7 @@ golem templates
 golem templates rust
 ```
 
-Create a Rust application with the default Rust agent template:
+Create a Rust application with the default Rust actor template:
 
 ```shell copy
 golem new myapp --template rust --component-name myapp:counter
@@ -63,7 +63,7 @@ golem new . --template ts --component-name myapp:frontend
 
 When a second component is added to an application whose first component lives at the root, the CLI proposes a multi-component layout upgrade. For Rust, it moves that component's `Cargo.toml`, `src`, and existing `target` directory into the component directory before generating the new component. In this example the original component moves under `counter/`. Review and confirm the plan before the files are moved.
 
-The default Rust and TypeScript templates both declare `CounterAgent`, and duplicate agent-type names across components are rejected. Before building this two-component example, rename the Rust type in `counter/src/counter_agent.rs` by updating the trait and its implementation together:
+The default Rust and TypeScript templates both declare `CounterAgent`, and duplicate actor-type names across components are rejected. Before building this two-component example, rename the Rust type in `counter/src/counter_agent.rs` by updating the trait and its implementation together:
 
 ```diff
 -pub trait CounterAgent {
@@ -89,7 +89,7 @@ golem component manifest-trace
 
 The command prints the property trace for every component. By default it reads
 only the manifest, even when a Wasm file already exists. The output sets
-`manifestOnly` to `true` and includes no agent metadata. Config appears in
+`manifestOnly` to `true` and includes no actor metadata. Config appears in
 `properties.config`, with its layer history. This is a manifest property trace,
 not schema-validated effective config: a catalog selector or a union case can
 replace inherited config.
@@ -103,22 +103,22 @@ golem component manifest-trace --build
 
 Both modes show the same manifest inputs and traces for other properties.
 With `--build`, `manifestOnly` is `false` and `agents` contains the resolved
-properties of the exported agent types.
+properties of the exported actor types.
 `resolvedConfig` is `null` in the default mode and an array in resolved mode,
 including an empty array if there are no static declarations. Resolved mode uses
 local built component metadata and evaluates manifest environment substitutions,
 just like `golem config list` and staging. It does not contact the deployed
-application or inspect agent creation overrides. Missing or invalid
+application or inspect actor creation overrides. Missing or invalid
 build output is an error; the command does not fall back to manifest-only mode.
 Each component's trace is printed when ready; a later failure can leave partial output.
 
 Config payloads are masked by default. `--show-secrets` reveals them; use it only
 in a trusted terminal and do not share credential-bearing output.
 
-Static config is stored for each agent type in the prepared component revision. A new
+Static config is stored for each actor type in the prepared component revision. A new
 declarative preparation resolves the current code defaults below the manifest
 layers; it does not reuse the previous revision's values as overrides. Existing
-revisions keep their values. Agent creation overrides remain separately recorded.
+revisions keep their values. Actor creation overrides remain separately recorded.
 An API PATCH that omits config preserves the stored bindings instead of preparing
 new values.
 
@@ -164,24 +164,24 @@ In text format, the plan is a human-readable diff of changed entries. Add `--ful
 
 `golem deploy` checks source changes and builds affected components automatically before applying the deployment.
 
-### Existing agents
+### Existing actors
 
-A normal deployment does not move existing agents to the latest component revision. Choose at most one post-deployment action:
+A normal deployment does not move existing actors to the latest component revision. Choose at most one post-deployment action:
 
 ```shell copy
 # Attempt a durable update using the selected mode
-golem deploy --update-agents auto
+golem deploy --update-actors auto
 
-# Delete and recreate existing agents; state is lost
-golem deploy --redeploy-agents
+# Delete and recreate existing actors; state is lost
+golem deploy --redeploy-actors
 
-# Deploy, then delete existing agents of the deployed components; their state is lost
+# Deploy, then delete existing actors of the deployed components; their state is lost
 golem deploy --reset
 ```
 
-Both `--redeploy-agents` and `--reset` are destructive. Review the selected environment before confirming them.
+Both `--redeploy-actors` and `--reset` are destructive. Review the selected environment before confirming them.
 
-`--reset` retains the environment. It does not clear domains, HTTP and MCP deployments, secrets, retry policies, plugins, or component revision history. The deployment still reconciles the manifest and can update these resources. Reset also permits incompatible component configuration changes and replacement of incompatible agent secrets. After deletion, agents are created again on invocation rather than recreated by the command.
+`--reset` retains the environment. It does not clear domains, HTTP and MCP deployments, secrets, retry policies, plugins, or component revision history. The deployment still reconciles the manifest and can update these resources. Reset also permits incompatible component configuration changes and replacement of incompatible actor secrets. After deletion, actors are created again on invocation rather than recreated by the command.
 
 ## Select an environment
 

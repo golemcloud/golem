@@ -1,6 +1,6 @@
 # Configuring Semantic Retry Policies (Scala)
 
-Golem provides a composable, per-environment retry policy system. Policies are evaluated against error context properties and can be defined in the application manifest, managed via CLI, or created/overridden at runtime from agent code using the SDK.
+Golem provides a composable, per-environment retry policy system. Policies are evaluated against error context properties and can be defined in the application manifest, managed via CLI, or created/overridden at runtime from actor code using the SDK.
 
 Do not predicate on `is-idempotent`; the host no longer supplies that property. The explicit
 `golem:api/host.trap` function raises a deterministic trap and is never retried, even by a catch-all policy. Host retry
@@ -106,11 +106,12 @@ Context-specific properties:
 
 | Property                | Populated in                                          |
 |-------------------------|-------------------------------------------------------|
-| `status-code`           | outgoing HTTP **response** only                       |
+| `status-code`           | outgoing HTTP **response**; RPC call refused by a full pending bound (`429`) |
 | `error-type`            | outgoing HTTP **response** only                       |
+| `error-kind`            | RPC call refused by a full pending bound (`pending-bound-full`) |
 | `function`              | worker-to-worker RPC call                             |
 | `target-component-id`   | worker-to-worker RPC call                             |
-| `target-agent-type`     | worker-to-worker RPC call (when the agent ID parses)  |
+| `target-agent-type`     | worker-to-worker RPC call (when the actor ID parses)  |
 | `db-type`               | RDBMS operations (e.g. `postgres`, `mysql`)           |
 | `trap-type`             | guest WASM trap (`transient-error`, `unknown`, …)     |
 
@@ -119,6 +120,13 @@ fires for HTTP responses. The trap path **does not** see `status-code` and silen
 policy — it does **not** error out. Likewise, a `trap-type`-keyed policy only fires from the
 trap path. Design one policy per context (or use `or`/`and` to make a policy explicitly match
 multiple contexts) rather than expecting a single policy to apply everywhere.
+
+**Back pressure of an RPC target.** When the target actor of an RPC call has too many pending
+invocations, it refuses the call, and the caller retries it with the same idempotency key under its
+retry policy. Such a refusal sets `status-code` to `429` and `error-kind` to `pending-bound-full`.
+The default policy stops after a few attempts; a policy that matches `error-kind` =
+`pending-bound-full` with no `countBox` or `timeBox` (for example a `periodic` policy) keeps
+retrying until the target has room, so the call is never lost to a full queue.
 
 ### `error-type` values
 
@@ -161,7 +169,7 @@ http-5xx-retry:
 
 ## 2. SDK: Build and Apply Retry Policies at Runtime
 
-Use `golem.Guards._` and `golem.host.Retry._` to construct and apply retry policies from agent code:
+Use `golem.Guards._` and `golem.host.Retry._` to construct and apply retry policies from actor code:
 
 ```scala
 import golem.Guards._
@@ -182,8 +190,8 @@ val policy = named(
 ### Scoped Usage with `withRetryPolicy`
 
 Apply a policy for a block of code. The block runs inside a retry policy scope: the policy
-overrides the agent-wide policy with the same name for host calls until the Future completes.
-The scope changes no agent-wide policy and records no oplog entry. Scala.js code of one agent runs
+overrides the actor-wide policy with the same name for host calls until the Future completes.
+The scope changes no actor-wide policy and records no oplog entry. Scala.js code of one actor runs
 on one component-model task, so other async work of the same invocation that runs while the
 scope is open also sees the policy:
 
@@ -238,7 +246,7 @@ Props.errorType.eq("transient") && Props.uriScheme.eq("https")
 
 ## 3. Querying Retry Policies at Runtime
 
-Use the query API to inspect active policies from agent code:
+Use the query API to inspect active policies from actor code:
 
 ```scala
 import golem.host.RetryApi
@@ -295,6 +303,6 @@ When no user-defined retry policies are set, Golem activates a default catch-all
 - Policies are defined **per-environment** — different environments can have different retry behaviors
 - Policy names must be unique within an environment
 - Higher priority policies are evaluated first; the first matching predicate wins
-- `withRetryPolicy` is scoped — the scope ends when the Future completes, and the agent-wide policies never change
+- `withRetryPolicy` is scoped — the scope ends when the Future completes, and the actor-wide policies never change
 - Inline retries (automatic transparent retries for transient network errors) already use the semantic retry policy system
-- Changes made via CLI or REST API take effect immediately for running agents
+- Changes made via CLI or REST API take effect immediately for running actors

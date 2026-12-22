@@ -1,5 +1,6 @@
 ---
 title: "Everything You Must Know About AI Agents: Hype vs. Reality"
+description: "What makes a system an AI agent? Explore the role of models, tools and application code and the limits of autonomous action."
 date: "2025-10-22"
 author: "Afsal Thaj"
 tags: ["Industry Articles"]

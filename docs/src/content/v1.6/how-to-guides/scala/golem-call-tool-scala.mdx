@@ -1,8 +1,10 @@
-# Call a Golem tool from Scala
+# Call a command-line function from Scala
+
+In Golem 1.6, a [command-line function](/v1.6/concepts/tools) appears as a **tool** in the manifest and parts of the SDK. Use the `tools` key in `golem.yaml`.
 
 ## Call an existing tool through a generated client
 
-Load [`golem-generating-tool-clients`](/v1.6/how-to-guides/common/golem-generating-tool-clients) to select a built-in release or MCP import and
+See [Generate typed clients for existing tools](/v1.6/how-to-guides/common/golem-generating-tool-clients) to select a built-in release or MCP import and
 add it to the Scala component's `dependencies.tools`. Configure its runtime binding
 separately. `golem build` automatically generates the client without an explicit
 bridge selection. Include the generated sources in the consumer build.
@@ -15,12 +17,12 @@ Compile / unmanagedSourceDirectories += (LocalRootProject / baseDirectory).value
   "golem-temp/bridge-sdk/scala/internal/bash-tool-guest-client/src/main/scala"
 ```
 
-Call the built-in `bash` release `0.2.1` inside an agent method:
+Call the built-in `bash` release `0.3.3` inside an actor method:
 
 ```scala
 import golem.bridge.client.bash.BashClient
 
-val pending = BashClient().run("printf 'hello\\n'", "", golem.UInt(600L))
+val pending = BashClient().run("printf 'hello\\n'", "", golem.UInt(600L), None)
 ```
 
 `pending` is a `Future` of an `Either`: handle the tool failure or inspect the
@@ -30,7 +32,7 @@ drain both channels concurrently and check each outcome.
 
 ## Call from a definition owned by the application
 
-`@toolDefinition` generates `<Tool>Client`. Construct it with the generated factory and call the
+`@functionDefinition` generates `<Tool>Client`. Construct it with the generated factory and call the
 typed asynchronous methods:
 
 ```scala

@@ -35,9 +35,14 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
         Self::validate_auth_ctx(&request.auth_ctx)?;
 
         if request.external_tool.is_some() {
-            return self
-                .invoke_external_tool_internal(request, acceptance_committed, accepted, scope)
-                .await;
+            return super::external_tool::invoke_external_tool_internal(
+                self,
+                request,
+                acceptance_committed,
+                accepted,
+                scope,
+            )
+            .await;
         }
 
         let freshness_disposition =
@@ -271,6 +276,7 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
                     method_name: method_name.clone(),
                     allow_streams: request.allow_streams,
                     input: super::capture_method_input(request)?,
+                    ancestors: crate::grpc::extract_ancestors(&request.ancestors)?,
                     invocation_context,
                     caller,
                     scope_card,
@@ -358,7 +364,14 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
                     let revision = prepared.attempt.invocation.target_component_revision;
                     let component = self
                         .component_service()
-                        .get_metadata(metadata.component_id, Some(revision))
+                        .get_metadata(
+                            metadata.component_id.ok_or_else(|| {
+                                WorkerExecutorError::invalid_request(
+                                    "agent method requires a component",
+                                )
+                            })?,
+                            Some(revision),
+                        )
                         .await?;
                     let durable = build_durable_streaming_request(
                         request,
@@ -633,6 +646,7 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
                     method_name,
                     allow_streams: false,
                     input: super::capture_method_input(request)?,
+                    ancestors: crate::grpc::extract_ancestors(&request.ancestors)?,
                     invocation_context,
                     caller,
                     scope_card,

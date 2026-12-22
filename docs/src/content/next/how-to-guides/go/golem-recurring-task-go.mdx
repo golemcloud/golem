@@ -4,7 +4,7 @@
 
 A recurring task is a method that **reschedules itself**: it does its work, then schedules the next run. Scheduling uses `Method.Schedule(client, at, in)`, which arranges an invocation at a future time and returns a `*golem.Invocation[Out]` handle once the target accepted it (and an error if it was not accepted; `MustSchedule` panics instead). The handle's `Cancel()` withdraws the invocation until it starts.
 
-To message itself an agent needs a client for its **own** instance. `Agent.MustGetByID(ctx.AgentID())` returns one: `ctx.AgentID()` is the running instance's agent ID, read from the host on each call, so it is also right after a snapshot restore or a fork.
+To message itself an actor needs a client for its **own** instance. `Agent.MustGetByID(ctx.AgentID())` returns one: `ctx.AgentID()` is the running instance's actor ID, read from the host on each call, so it is also right after a snapshot restore or a fork.
 
 ## Steps
 
@@ -68,9 +68,9 @@ func init() {
 }
 ```
 
-Kick off the loop by invoking `start` once (from the CLI, an HTTP endpoint, or another agent).
+Kick off the loop by invoking `start` once (from the CLI, an HTTP endpoint, or another actor).
 
-This minimal recipe requires one `start` call per agent identity; call `tick` only
+This minimal recipe requires one `start` call per actor identity; call `tick` only
 through the scheduled chain. Repeating either call creates another chain.
 Executor restarts recover the existing chain: do not call `start` again after a
 restart. The example has no stop or application-level restart method. To add
@@ -82,7 +82,7 @@ that was not withdrawn exits without doing work or scheduling another tick.
 
 - `Schedule(client, at, in) (*Invocation[Out], error)` — run at a future `time.Time`. Keep `inv.ID()` in state to cancel it in a later invocation: `poller.Tick.Invocation(id).Cancel()` returns `true` when it withdrew the tick, `false` when it already finished. `MustSchedule` panics instead of returning the error.
 - `Trigger(client, in)` / `MustTrigger(client, in)` — enqueue immediately, no delay (use it to advance a state machine to the next step now).
-- **Never self-`Call`** — a synchronous call into the same instance deadlocks (one instance processes one invocation at a time). Self-messaging must use `Trigger` or `Schedule`.
+- **Never self-`Call`** — a synchronous call into the same instance fails with a `reentrant-call` RPC error (one instance processes one invocation at a time). Self-messaging must use `Trigger` or `Schedule`; prefer `Schedule` for a loop, because every step of a trigger chain carries the full list of its predecessors.
 
 ## Key Constraints
 
@@ -94,5 +94,5 @@ that was not withdrawn exits without doing work or scheduling another tick.
 | Guide | Description |
 |-------|--------------|
 | [`golem-fire-and-forget-go`](/next/how-to-guides/go/golem-fire-and-forget-go) | Enqueue an immediate invocation (`Trigger`) |
-| [`golem-call-another-agent-go`](/next/how-to-guides/go/golem-call-another-agent-go) | Await a result from another agent |
-| [`golem-add-agent-go`](/next/how-to-guides/go/golem-add-agent-go) | Define the agent |
+| [`golem-call-another-agent-go`](/next/how-to-guides/go/golem-call-another-agent-go) | Await a result from another actor |
+| [`golem-add-agent-go`](/next/how-to-guides/go/golem-add-agent-go) | Define the actor |

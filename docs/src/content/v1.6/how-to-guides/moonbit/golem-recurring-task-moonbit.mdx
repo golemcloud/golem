@@ -2,14 +2,14 @@
 
 ## Overview
 
-A Golem agent can act as its own scheduler by calling `schedule_` on its own client at the end of each invocation. This creates a durable, crash-resilient recurring task — if the agent restarts, the scheduled invocation is still pending and will fire at the designated time.
+A Golem actor can act as its own scheduler by calling `schedule_` on its own client at the end of each invocation. This creates a durable, crash-resilient recurring task — if the actor restarts, the scheduled invocation is still pending and will fire at the designated time.
 
 ## Basic Pattern
 
-The agent schedules its own method to run again after a delay:
+The actor schedules its own method to run again after a delay:
 
 ```moonbit
-#derive.agent
+#derive.actor
 struct PollerAgent {
   name : String
 }
@@ -45,7 +45,7 @@ pub fn PollerAgent::poll(self : Self) -> Unit {
 Increase the delay on repeated failures, reset on success:
 
 ```moonbit
-#derive.agent
+#derive.actor
 struct PollerAgent {
   name : String
   mut consecutive_failures : UInt
@@ -87,7 +87,7 @@ pub fn PollerAgent::poll(self : Self) -> Unit {
 Every generated client has `schedule_cancelable_{method}` variants that return a `CancellationToken`. Call `.cancel()` on the token to prevent the scheduled invocation from firing:
 
 ```moonbit
-#derive.agent
+#derive.actor
 struct PollerAgent {
   name : String
   mut cancelled : Bool
@@ -151,10 +151,10 @@ Schedule with an explicit idempotency key and cancel the pending invocation:
 
 ```shell
 # Schedule with a known idempotency key
-golem agent invoke --trigger --schedule-at 2026-03-15T10:30:00Z -i 'poll-next' 'PollerAgent("my-poller")' poll
+golem actor invoke --trigger --schedule-at 2026-03-15T10:30:00Z -i 'poll-next' 'PollerAgent("my-poller")' poll
 
 # Cancel the pending invocation
-golem agent cancel-invocation 'PollerAgent("my-poller")' 'poll-next'
+golem actor cancel-invocation 'PollerAgent("my-poller")' 'poll-next'
 ```
 
 ## Common Use Cases
@@ -184,7 +184,7 @@ pub fn PollerAgent::cleanup(self : Self) -> Unit {
 
 ### Heartbeat / Keep-Alive
 
-Periodically notify an external service that the agent is alive:
+Periodically notify an external service that the actor is alive:
 
 ```moonbit
 pub fn PollerAgent::heartbeat(self : Self) -> Unit {
@@ -211,14 +211,14 @@ fn PollerAgent::schedule_next(self : Self, delay_secs : UInt64) -> Unit {
 
 ## Key Points
 
-- The agent is durable — if it crashes, the pending scheduled invocation still fires and the agent recovers
-- Invocations are sequential — no concurrent executions of `poll` on the same agent
+- The actor is durable — if it crashes, the pending scheduled invocation still fires and the actor recovers
+- Invocations are sequential — no concurrent executions of `poll` on the same actor
 - Each `schedule_` call is a fire-and-forget enqueue; the current invocation completes immediately
 - Use a state flag to stop the loop gracefully
 - Keep the scheduled method idempotent — it may be retried on recovery
 
 ## Recovery & Oplog Growth
 
-Each scheduled tick (heartbeat, poll, cleanup) appends entries to the agent's oplog. For long-running or high-frequency recurring tasks, the oplog grows unboundedly, and recovery on crash will replay the full history — which becomes slow over time.
+Each scheduled tick (heartbeat, poll, cleanup) appends entries to the actor's oplog. For long-running or high-frequency recurring tasks, the oplog grows unboundedly, and recovery on crash will replay the full history — which becomes slow over time.
 
-**You cannot opt out of oplog writes for a durable agent.** The fix is **snapshot-based recovery**: enable periodic snapshotting so recovery starts from the latest snapshot instead of replaying every prior tick. See [`golem-custom-snapshot-moonbit`](/v1.6/how-to-guides/moonbit/golem-custom-snapshot-moonbit) for the `#derive.agent(snapshotting="every_n(N)")` attribute and the `Snapshottable` trait.
+**You cannot opt out of oplog writes for a durable actor.** The fix is **snapshot-based recovery**: enable periodic snapshotting so recovery starts from the latest snapshot instead of replaying every prior tick. See [`golem-custom-snapshot-moonbit`](/v1.6/how-to-guides/moonbit/golem-custom-snapshot-moonbit) for the `#derive.actor(snapshotting="every_n(N)")` attribute and the `Snapshottable` trait.
