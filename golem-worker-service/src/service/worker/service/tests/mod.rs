@@ -9648,6 +9648,627 @@ async fn standalone_tool_get_routes_without_an_index_and_keeps_the_public_id() {
     assert!(got.result.is_none());
 }
 
+/// Alice, who may invoke every tool and view every environment but has no agent grant, and
+/// the standalone invocation of `weather current` that she schedules: its owner address and
+/// its public ID. The fake executor reports the invocation as pending.
+async fn standalone_invocation_of_alice(
+    harness: &RestHarness,
+) -> (AuthCtx, AgentId, golem_common::model::OwnedInvocationId) {
+    use golem_api_grpc::proto::golem::workerexecutor::v1::{
+        InvocationKind, InvocationLifecycleState,
+    };
+    harness
+        .worker_client
+        .set_metadata_component_revision(harness.component_revision);
+    let alice = auth_ctx_with_permissions(vec![
+        PermissionTarget::Tool(ClassPermissionTarget {
+            owner: golem_common::model::card::owner::ToolOwnerPattern::AnyTools,
+            verb: None,
+            resource: golem_common::model::card::ToolResourcePattern::AnyInvocation,
+        }),
+        PermissionTarget::Environment(ClassPermissionTarget {
+            owner: golem_common::model::card::owner::EnvironmentOwnerPattern::AnyEnvironments,
+            verb: Some(golem_common::model::card::EnvironmentVerb::View),
+            resource: golem_common::model::card::EnvironmentResourcePattern::Any,
+        }),
+    ]);
+    let mut request = harness.tool_request();
+    request.mode = NativeToolInvocationMode::Schedule;
+    harness
+        .worker_service
+        .invoke_tool_rest(
+            harness.environment_id,
+            request,
+            Some(RestHarness::tool_key()),
+            alice.clone(),
+            Surface::Rest,
+        )
+        .await
+        .unwrap();
+    let (owner, _) = harness.worker_client.invocation_session_start();
+    let unique = harness.worker_client.standalone_pins.lock().unwrap()[&owner].invocation_id;
+    *harness.worker_client.invocation_summary.lock().unwrap() = Some(invocation_summary_proto(
+        unique,
+        InvocationLifecycleState::Pending,
+        InvocationKind::Tool,
+        Some("tool:weather/current".into()),
+    ));
+    let id = golem_common::model::OwnedInvocationId::new(
+        golem_common::model::InvocationOwner::Tool(ToolName::try_from("weather").unwrap()),
+        unique,
+    );
+    (alice, owner, id)
+}
+
+/// Every named read of a standalone tool invocation decides on the invocation that its tool
+/// owns: the get, the lookup by tool and key, the cancel, and the read of a completed
+/// invocation's result through the owner lookup by final key.
+#[test]
+async fn standalone_tool_reads_and_cancels_decide_on_the_tool_owned_invocation() {
+    use golem_api_grpc::proto::golem::workerexecutor::v1::{
+        InvocationKind, InvocationLifecycleState,
+    };
+    use golem_common::model::authority::{
+        CatalogOperation, InvocationOwner as DecisionInvocationOwner, InvocationTarget,
+        Target as DecisionTarget, ToolTarget,
+    };
+    let harness = RestHarness::new(AgentMode::Durable);
+    let (alice, owner, id) = standalone_invocation_of_alice(&harness).await;
+    let service = &harness.worker_service;
+    let environment_id = harness.environment_id;
+    let weather = ToolName::try_from("weather").unwrap();
+    let invocation = DecisionTarget::Invocation(InvocationTarget {
+        invocation_id: id.id(),
+        owner: DecisionInvocationOwner::Tool(ToolTarget {
+            environment_id,
+            tool_name: weather.clone(),
+        }),
+    });
+    let decided = || {
+        std::mem::take(&mut *service.decisions.lock().unwrap())
+            .into_iter()
+            .map(|request| {
+                let targets = request
+                    .operation
+                    .parts()
+                    .iter()
+                    .map(|part| part.target.clone())
+                    .collect::<Vec<_>>();
+                assert_eq!(targets, std::slice::from_ref(&invocation), "{request:?}");
+                request.operation.name()
+            })
+            .collect::<Vec<_>>()
+    };
+    service.decisions.lock().unwrap().clear();
+
+    let got = service
+        .get_invocation(
+            environment_id,
+            &id,
+            ClaimVisibility::Hidden,
+            alice.clone(),
+            Surface::Rest,
+        )
+        .await
+        .unwrap();
+    assert_eq!(got.summary.invocation_id, id.to_string());
+    assert_eq!(got.summary.agent_id, owner);
+    assert!(got.result.is_none());
+    assert_eq!(decided(), [CatalogOperation::ReadInvocation]);
+
+    let found = service
+        .lookup_invocations(
+            environment_id,
+            None,
+            &RestHarness::tool_key(),
+            None,
+            Some(&weather),
+            Some("current"),
+            alice.clone(),
+            Surface::Rest,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        found
+            .iter()
+            .map(|summary| summary.invocation_id.clone())
+            .collect::<Vec<_>>(),
+        [id.to_string()]
+    );
+    assert_eq!(decided(), [CatalogOperation::ReadInvocation]);
+
+    harness.worker_client.effects.lock().unwrap().clear();
+    let cancelled = service
+        .cancel_invocation_by_id(environment_id, &id, alice.clone(), Surface::Rest)
+        .await
+        .unwrap();
+    assert_eq!(cancelled.invocation_id, id.to_string());
+    assert!(
+        harness
+            .worker_client
+            .effects
+            .lock()
+            .unwrap()
+            .contains(&"cancel-invocation")
+    );
+    assert_eq!(decided(), [CatalogOperation::CancelInvocation]);
+
+    *harness.worker_client.invocation_summary.lock().unwrap() = Some(invocation_summary_proto(
+        id.id(),
+        InvocationLifecycleState::Completed,
+        InvocationKind::Tool,
+        Some("tool:weather/current".into()),
+    ));
+    harness
+        .worker_client
+        .invocation_output
+        .lock()
+        .unwrap()
+        .result = golem_common::model::AgentInvocationResult::ExternalTool {
+        result: Ok(
+            golem_common::model::tool::SerializableToolInvocationResult {
+                result: Some(Box::new(empty_constructor_parameters())),
+            },
+        ),
+    };
+    let got = service
+        .get_invocation(
+            environment_id,
+            &id,
+            ClaimVisibility::Hidden,
+            alice,
+            Surface::Rest,
+        )
+        .await
+        .unwrap();
+    assert!(got.result.is_some());
+    assert_eq!(
+        decided(),
+        [
+            CatalogOperation::ReadInvocation,
+            CatalogOperation::ReadInvocation
+        ]
+    );
+}
+
+/// The error of `route`, which must refuse its request.
+fn refused<T>(route: &str, result: WorkerResult<T>) -> WorkerServiceError {
+    match result {
+        Ok(_) => panic!("{route} reached the owner of a standalone tool invocation"),
+        Err(error) => error,
+    }
+}
+
+/// Sends, with `auth`, every REST request that names `owner` by its agent ID, and returns each
+/// route's error with the unknown target that the request names: the owner, or its promise or
+/// its invocation.
+async fn send_every_owner_id_request(
+    harness: &RestHarness,
+    owner: AgentId,
+    auth: &AuthCtx,
+) -> Vec<(
+    &'static str,
+    golem_service_base::model::auth::denial::UnknownId,
+    WorkerServiceError,
+)> {
+    use golem_common::model::authority::DesignatedKind;
+    use golem_common::model::{InvocationId, OwnedInvocationId, PromiseId};
+    use golem_service_base::model::auth::denial::UnknownId;
+    let service = &harness.worker_service;
+    let environment_id = harness.environment_id;
+    let owned = OwnedAgentId::new(environment_id, &owner);
+    let agent = || UnknownId::new(DesignatedKind::Agent, owner);
+    let promise = PromiseId {
+        agent_id: owner,
+        fingerprint: AgentFingerprint::new(),
+        oplog_idx: OplogIndex::from_u64(7),
+    };
+    let invocation_id = InvocationId(Uuid::new_v4());
+    let path = || CanonicalFilePath::from_abs_str("/data/report.txt").unwrap();
+    let weather = ToolName::try_from("weather").unwrap();
+    let mut tool_call = harness.tool_request();
+    tool_call.agent_id = Some(owner);
+    let rest = Surface::Rest;
+    let entry = || RequestOrigin::EntryPoint;
+    vec![
+        (
+            "connect",
+            agent(),
+            refused(
+                "connect",
+                service.connect(&owned, None, auth.clone(), rest).await,
+            ),
+        ),
+        (
+            "delete",
+            agent(),
+            refused(
+                "delete",
+                service
+                    .delete(&owned, None, auth.clone(), rest, entry())
+                    .await,
+            ),
+        ),
+        (
+            "complete_promise",
+            UnknownId::new(DesignatedKind::Promise, &promise),
+            refused(
+                "complete_promise",
+                service
+                    .complete_promise(
+                        environment_id,
+                        promise.clone(),
+                        Vec::new(),
+                        auth.clone(),
+                        rest,
+                    )
+                    .await,
+            ),
+        ),
+        (
+            "simulate_crash",
+            agent(),
+            refused(
+                "simulate_crash",
+                service
+                    .simulate_crash(&owned, None, auth.clone(), rest, entry())
+                    .await,
+            ),
+        ),
+        (
+            "resume",
+            agent(),
+            refused(
+                "resume",
+                service
+                    .resume(&owned, false, false, None, None, auth.clone(), rest)
+                    .await,
+            ),
+        ),
+        (
+            "update",
+            agent(),
+            refused(
+                "update",
+                service
+                    .update(
+                        &owned,
+                        AgentUpdateMode::Automatic,
+                        harness.component_revision,
+                        false,
+                        None,
+                        None,
+                        auth.clone(),
+                        rest,
+                    )
+                    .await,
+            ),
+        ),
+        (
+            "get_oplog",
+            agent(),
+            refused(
+                "get_oplog",
+                service
+                    .get_oplog(
+                        &owned,
+                        Some(OplogIndex::from_u64(5)),
+                        None,
+                        3,
+                        None,
+                        None,
+                        ClaimVisibility::Hidden,
+                        auth.clone(),
+                        rest,
+                    )
+                    .await,
+            ),
+        ),
+        (
+            "get_oplog_entry",
+            agent(),
+            refused(
+                "get_oplog_entry",
+                service
+                    .get_oplog_entry(
+                        &owned,
+                        OplogIndex::from_u64(6),
+                        None,
+                        None,
+                        None,
+                        None,
+                        ClaimVisibility::Hidden,
+                        auth.clone(),
+                        rest,
+                    )
+                    .await,
+            ),
+        ),
+        (
+            "search_oplog",
+            agent(),
+            refused(
+                "search_oplog",
+                service
+                    .search_oplog(
+                        &owned,
+                        None,
+                        10,
+                        "report".to_string(),
+                        None,
+                        ClaimVisibility::Hidden,
+                        auth.clone(),
+                        rest,
+                    )
+                    .await,
+            ),
+        ),
+        (
+            "get_agent_log",
+            agent(),
+            refused(
+                "get_agent_log",
+                service
+                    .get_agent_log(&owned, None, 10, None, auth.clone(), rest)
+                    .await,
+            ),
+        ),
+        (
+            "get_file_system_node",
+            agent(),
+            refused(
+                "get_file_system_node",
+                service
+                    .get_file_system_node(
+                        &owned,
+                        path(),
+                        FileReadMode::NewestSnapshot,
+                        None,
+                        auth.clone(),
+                        rest,
+                    )
+                    .await,
+            ),
+        ),
+        (
+            "get_file_contents",
+            agent(),
+            refused(
+                "get_file_contents",
+                service
+                    .get_file_contents(
+                        &owned,
+                        path(),
+                        FileReadMode::NewestSnapshot,
+                        None,
+                        auth.clone(),
+                        rest,
+                    )
+                    .await,
+            ),
+        ),
+        (
+            "get_agent_wallet",
+            agent(),
+            refused(
+                "get_agent_wallet",
+                service
+                    .get_agent_wallet(&owned, None, auth.clone(), rest)
+                    .await,
+            ),
+        ),
+        (
+            "activate_plugin",
+            agent(),
+            refused(
+                "activate_plugin",
+                service
+                    .activate_plugin(&owned, PluginPriority(7), None, auth.clone(), rest)
+                    .await,
+            ),
+        ),
+        (
+            "deactivate_plugin",
+            agent(),
+            refused(
+                "deactivate_plugin",
+                service
+                    .deactivate_plugin(&owned, PluginPriority(7), None, auth.clone(), rest)
+                    .await,
+            ),
+        ),
+        (
+            "fork_worker",
+            agent(),
+            refused(
+                "fork_worker",
+                service
+                    .fork_worker(
+                        &owned,
+                        None,
+                        OplogIndex::INITIAL,
+                        None,
+                        None,
+                        auth.clone(),
+                        rest,
+                    )
+                    .await,
+            ),
+        ),
+        (
+            "revert_worker",
+            agent(),
+            refused(
+                "revert_worker",
+                service
+                    .revert_worker(
+                        &owned,
+                        RevertWorkerTarget::RevertToOplogIndex(RevertToOplogIndex {
+                            last_oplog_index: OplogIndex::INITIAL,
+                        }),
+                        None,
+                        auth.clone(),
+                        rest,
+                        entry(),
+                    )
+                    .await,
+            ),
+        ),
+        (
+            "cancel_invocation",
+            UnknownId::new(
+                DesignatedKind::Invocation,
+                OwnedInvocationId::new(owner, invocation_id),
+            ),
+            refused(
+                "cancel_invocation",
+                service
+                    .cancel_invocation(
+                        &owned,
+                        &IdempotencyKey::new(invocation_id.0.to_string()),
+                        None,
+                        None,
+                        auth.clone(),
+                        rest,
+                    )
+                    .await,
+            ),
+        ),
+        (
+            "list_invocations",
+            agent(),
+            refused(
+                "list_invocations",
+                service
+                    .list_invocations(
+                        environment_id,
+                        &owner,
+                        Default::default(),
+                        auth.clone(),
+                        rest,
+                    )
+                    .await,
+            ),
+        ),
+        (
+            "lookup_invocations",
+            agent(),
+            refused(
+                "lookup_invocations",
+                service
+                    .lookup_invocations(
+                        environment_id,
+                        Some(&owner),
+                        &RestHarness::tool_key(),
+                        None,
+                        None,
+                        None,
+                        auth.clone(),
+                        rest,
+                    )
+                    .await,
+            ),
+        ),
+        (
+            "lookup_invocations with a tool",
+            agent(),
+            refused(
+                "lookup_invocations with a tool",
+                service
+                    .lookup_invocations(
+                        environment_id,
+                        Some(&owner),
+                        &RestHarness::tool_key(),
+                        None,
+                        Some(&weather),
+                        Some("current"),
+                        auth.clone(),
+                        rest,
+                    )
+                    .await,
+            ),
+        ),
+        (
+            "invoke_tool_rest",
+            agent(),
+            refused(
+                "invoke_tool_rest",
+                service
+                    .invoke_tool_rest(environment_id, tool_call, None, auth.clone(), rest)
+                    .await,
+            ),
+        ),
+        (
+            "describe_tool_rest",
+            agent(),
+            refused(
+                "describe_tool_rest",
+                service
+                    .describe_tool_rest(
+                        environment_id,
+                        NativeToolDescribeRequest {
+                            agent_id: Some(owner),
+                            tool_name: "weather".into(),
+                        },
+                        auth.clone(),
+                        rest,
+                    )
+                    .await,
+            ),
+        ),
+    ]
+}
+
+/// A request that names the owner of a standalone tool invocation by its agent ID is refused
+/// with no effect. A caller other than the starter gets the answer of the unknown target that
+/// the request names, so the answer does not tell that the owner exists. The starter and the
+/// system get `NotAnAgent`. Alice has no agent grant, so a route that reached the 1.6 check would
+/// deny her instead.
+#[test]
+async fn owner_id_routes_hide_a_standalone_owner_then_refuse_it() {
+    use crate::api::common::{ApiEndpointError, RestDenials};
+    use golem_service_base::model::auth::denial::DenialRenderer;
+
+    /// The code and text of a not-found REST answer, else the whole answer.
+    fn answer(error: ApiEndpointError) -> Result<(String, String), String> {
+        match error {
+            ApiEndpointError::NotFound(body) => Ok((body.0.code, body.0.error)),
+            other => Err(format!("{other:?}")),
+        }
+    }
+
+    let harness = RestHarness::new(AgentMode::Durable);
+    let (alice, owner, _) = standalone_invocation_of_alice(&harness).await;
+    let bob = scoped_invocation_auth();
+    harness.worker_client.effects.lock().unwrap().clear();
+
+    let mut wrong = Vec::new();
+    for (route, unknown, error) in send_every_owner_id_request(&harness, owner, &bob).await {
+        let got = answer(error.into());
+        if got != answer(RestDenials.unknown(&unknown)) {
+            wrong.push(format!("bob, {route}: {got:?}"));
+        }
+    }
+    for (caller, auth) in [("alice", alice), ("system", AuthCtx::system())] {
+        for (route, _, error) in send_every_owner_id_request(&harness, owner, &auth).await {
+            if !matches!(
+                &error,
+                WorkerServiceError::GolemError(WorkerExecutorError::NotAnAgent { agent_id })
+                    if *agent_id == owner
+            ) {
+                wrong.push(format!("{caller}, {route}: {error:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    let effects = harness.worker_client.effects.lock().unwrap().clone();
+    assert!(
+        effects.iter().all(|effect| *effect == "metadata"),
+        "{effects:?}"
+    );
+}
+
 fn invocation_summary_proto(
     invocation_id: golem_common::model::InvocationId,
     state: golem_api_grpc::proto::golem::workerexecutor::v1::InvocationLifecycleState,

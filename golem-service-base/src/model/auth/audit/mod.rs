@@ -31,12 +31,10 @@
 //!
 //! Calls that never reach `decide` write no record:
 //! - system calls;
-//! - calls on an agent that has no type (the owner agent of a standalone tool call, an oplog
-//!   processor), and the lookup of a standalone tool, which `authorize_typeless_owner_with_1_6_check`
-//!   and the new owner agent's check answer with the 1.6 card model;
-//! - the lookup of a standalone tool's invocations by tool name, and the read or cancel of a
-//!   standalone tool invocation by its ID, which run the environment check
-//!   (`authorize_environment`) and then the 1.6 check on the standalone owner's address;
+//! - calls on an oplog processor, which `authorize_typeless_owner_with_1_6_check` answers with the
+//!   1.6 card model;
+//! - a request that names the owner of a standalone tool invocation by its agent ID, which the
+//!   check of the invocation's starter hides and then refuses;
 //! - the session-resume and Durable Streams attachment paths behind `AgentAccess::unclassified`,
 //!   which keep today's check until their operations are named;
 //! - the description of a component's tool, and tool calls, whose tool name is not a valid tool
