@@ -602,6 +602,10 @@ pub trait ScopeCardAgent {
         witness: String,
     ) -> Vec<(String, bool)>;
 
+    /// Derives a scope card and lends it to the `HeldResources` agent `target`'s
+    /// `hold_lent_scope_card`, and gives what that gives.
+    async fn lend_scope_to_held_resources(&self, target: String) -> Result<bool, String>;
+
     /// Lends the scope card lent to this invocation, and a scope card derived
     /// from it, to `witness`, and returns whether each step was permitted.
     /// Background work that becomes ready only when the method returns uses
@@ -1773,6 +1777,14 @@ impl ScopeCardAgent for ScopeCardAgentImpl {
             .await
             .with_scope_card(&scope_card)
             .use_lent_scope_handles_around_return(witness)
+            .await
+    }
+
+    async fn lend_scope_to_held_resources(&self, target: String) -> Result<bool, String> {
+        let scope_card = derive_scope_card();
+        crate::held_resources::HeldResourcesClient::upsert(target)
+            .with_scope_card(&scope_card)
+            .hold_lent_scope_card()
             .await
     }
 
