@@ -2372,3 +2372,53 @@ pub(super) async fn agent_caller_text(
         .immediate,
     ))
 }
+
+/// The parent that a call from the last `method` invocation that `history` starts on `agent`
+/// names: that invocation.
+pub(super) fn started_method_as_parent(
+    history: &[PublicOplogEntryWithIndex],
+    agent: &AgentId,
+    method: &str,
+) -> golem_common::model::oplog::PublicParentInvocation {
+    let invocation_id = history
+        .iter()
+        .filter_map(|entry| match &entry.entry {
+            PublicOplogEntry::AgentInvocationStarted(started) => match &started.invocation {
+                golem_common::model::oplog::PublicAgentInvocation::AgentMethodInvocation(
+                    invocation,
+                ) if invocation.method_name == method => Some(invocation.invocation_id),
+                _ => None,
+            },
+            _ => None,
+        })
+        .next_back()
+        .unwrap_or_else(|| panic!("{agent} started {method}"));
+    golem_common::model::oplog::PublicParentInvocation::Invocation(
+        golem_common::model::oplog::PublicParentInvocationId {
+            invocation_id: format!("{agent}.{invocation_id}"),
+        },
+    )
+}
+
+/// The parents that the pending entry and the start of the external tool invocation `id` record.
+pub(super) fn tool_invocation_parents(
+    history: &[PublicOplogEntryWithIndex],
+    id: InvocationId,
+) -> Vec<Option<golem_common::model::oplog::PublicParentInvocation>> {
+    history
+        .iter()
+        .filter_map(|entry| match &entry.entry {
+            PublicOplogEntry::PendingAgentInvocation(pending) => Some(&pending.invocation),
+            PublicOplogEntry::AgentInvocationStarted(started) => Some(&started.invocation),
+            _ => None,
+        })
+        .filter_map(|invocation| match invocation {
+            golem_common::model::oplog::PublicAgentInvocation::ExternalTool(tool)
+                if tool.invocation_id == id =>
+            {
+                Some(tool.parent_invocation.clone())
+            }
+            _ => None,
+        })
+        .collect()
+}

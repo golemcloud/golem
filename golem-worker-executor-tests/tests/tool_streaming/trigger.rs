@@ -12,7 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::support::{NativeOrderEffectGate, RustProviderFixture, set_tool_filesystem_access};
+use super::support::{
+    NativeOrderEffectGate, RustProviderFixture, set_tool_filesystem_access,
+    started_method_as_parent, tool_invocation_parents,
+};
 use super::*;
 use golem_api_grpc::proto::golem::worker::InvocationAccepted;
 use golem_common::model::card::parse_polymorphic_permission;
@@ -1032,6 +1035,19 @@ async fn detached_trigger(
     let invocation = oplog.invocation(&owned.id());
     assert_eq!(invocation.started.len(), 1, "one accepted tool execution");
     assert_eq!(invocation.terminals.len(), 1, "one recorded tool result");
+    let parents = tool_invocation_parents(&oplog, owned.id());
+    assert!(
+        !parents.is_empty(),
+        "the tool invocation is in the owner's oplog"
+    );
+    let triggering = started_method_as_parent(&oplog, &owner.agent_id, "trigger_scalar");
+    for parent in parents {
+        assert_eq!(
+            parent,
+            Some(triggering.clone()),
+            "the triggered tool invocation names the invocation that triggered it"
+        );
+    }
     executor.shutdown_and_wait_for_invocation_loops().await?;
     Ok(())
 }

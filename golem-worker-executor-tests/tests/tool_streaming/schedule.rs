@@ -4,7 +4,10 @@
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at http://license.golem.cloud/LICENSE
 
-use super::support::{RustProviderFixture, set_tool_filesystem_access};
+use super::support::{
+    RustProviderFixture, set_tool_filesystem_access, started_method_as_parent,
+    tool_invocation_parents,
+};
 use super::*;
 use golem_api_grpc::proto::golem::worker::InvocationAccepted;
 use golem_common::model::caller::Caller;
@@ -223,13 +226,19 @@ async fn hosted_schedule(
         jiff::Timestamp::now() < due,
         "restart and checks must precede the deadline"
     );
-    assert_pending(
-        &fixture
-            .executor
-            .get_oplog(&owner, OplogIndex::INITIAL)
-            .await?,
-        owned.id(),
-        due,
+    let history = fixture
+        .executor
+        .get_oplog(&owner, OplogIndex::INITIAL)
+        .await?;
+    assert_pending(&history, owned.id(), due);
+    assert_eq!(
+        tool_invocation_parents(&history, owned.id()),
+        vec![Some(started_method_as_parent(
+            &history,
+            &owner.agent_id,
+            "schedule_command"
+        ))],
+        "the scheduled tool invocation names the invocation that scheduled it"
     );
     assert_eq!(http.effects.load(Ordering::SeqCst), 0);
     if cancel {
