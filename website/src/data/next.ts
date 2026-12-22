@@ -16,7 +16,7 @@ export const hero = {
   headline: ["A cloud for", "every app,", "whoever wrote it."],
   description: site.description,
   intro:
-    "Run apps for a million people or just twelve this Saturday. Even if AI wrote every line, Golem enforces the permissions you set and resumes work after a crash.",
+    "Your app can scale to zero and pick up where it left off. Golem enforces the permissions you set, even if AI wrote every line.",
   primary: "Start building",
   secondary: "Try the demo",
   alt: "The Golem mascot holds a floating orange cube above the mountains.",
