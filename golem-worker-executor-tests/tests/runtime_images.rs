@@ -1281,13 +1281,27 @@ async fn restores_the_golem_api_resources(
         let image = fixture.image_after_last_invocation().await?;
         fixture = fixture.restart_from(image).await?;
 
-        let used: Result<(bool, bool), String> =
+        let used: Result<(bool, bool, Option<String>, Option<String>), String> =
             fixture.call("use_held_golem", data_value!()).await?;
+        let (started, context, kept, previous_use) = used.map_err(anyhow::Error::msg)?;
+        assert!(
+            started,
+            "after restart {restart}, the span starts when it started"
+        );
+        assert!(
+            context,
+            "after restart {restart}, the invocation context keeps its trace and span"
+        );
         assert_eq!(
-            used,
-            Ok((true, true)),
-            "after restart {restart}, the span starts when it started and the invocation context \
-             keeps its trace and span"
+            kept.as_deref(),
+            Some("yes"),
+            "after restart {restart}, the context gives the attribute set before the first image"
+        );
+        assert_eq!(
+            previous_use.as_deref(),
+            (restart > 1).then_some("yes"),
+            "after restart {restart}, the context gives the attribute that the use before the \
+             image set, and none before the first use"
         );
         let bumps = fixture
             .executor
