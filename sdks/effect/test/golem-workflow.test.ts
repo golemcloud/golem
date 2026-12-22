@@ -3,7 +3,7 @@
  * alone. The `workflowConformance` integration case covers both agents on a Golem server.
  */
 import { afterEach, beforeEach, describe, expect, it } from "@effect/vitest"
-import { Effect, Schema } from "effect"
+import { Effect, Schema, type Scope } from "effect"
 import { Activity, DurableDeferred, Workflow, WorkflowEngine } from "effect/workflow"
 import { __resetAgents } from "../src/Agent.js"
 import * as GolemWorkflow from "../src/GolemWorkflow.js"
@@ -181,6 +181,101 @@ describe("GolemWorkflow runner", () => {
     expect((await run())._tag).toBe("Complete")
     expect(compensations).toEqual(["refund"])
   })
+
+  it("keeps one empty scope across suspended runs, and every scope with a finalizer", async () => {
+    const scopes: Array<Scope.Closeable> = []
+    const finalized: Array<number> = []
+    const Retried = Workflow.make("RetriedScopes", {
+      payload: { id: Schema.String },
+      idempotencyKey: ({ id }) => id,
+    }).annotate(Workflow.SuspendOnFailure, true)
+    GolemWorkflow.implement(Retried, () =>
+      Effect.gen(function* () {
+        const attempt = scopes.push((yield* WorkflowEngine.WorkflowInstance).scope)
+        if (attempt === 5 || attempt === 6)
+          yield* Workflow.addFinalizer(() => Effect.sync(() => void finalized.push(attempt)))
+        if (attempt < 10) return yield* Effect.die("boom")
+      }),
+    )
+    await start("RetriedScopes")
+    await run()
+    for (let i = 0; i < 9; i++) await resume()
+    expect(scopes).toHaveLength(10)
+    // Runs 1 to 5 share one scope until run 5 fills it. Run 6 fills its own, and 7 to 10 share one.
+    expect(scopes.map((scope) => Array.from(new Set(scopes)).indexOf(scope))).toEqual([
+      0, 0, 0, 0, 0, 1, 2, 2, 2, 2,
+    ])
+    expect(await run()).toMatchObject({ _tag: "Complete", exit: { _tag: "Success" } })
+    expect(finalized).toEqual([6, 5])
+  })
+
+  it.each([
+    [1, "Success"],
+    [2, "Success"],
+    [1, "Failure"],
+    [2, "Failure"],
+  ] as const)(
+    "reports a defect of a finalizer that run %s added to a %s",
+    async (addedBy, outcome) => {
+      const finalized: Array<string> = []
+      const tag = `DyingFinalizer${addedBy}${outcome}`
+      const Dying = Workflow.make(tag, {
+        payload: { id: Schema.String },
+        error: Schema.String,
+        idempotencyKey: ({ id }) => id,
+      })
+      let attempts = 0
+      GolemWorkflow.implement(Dying, () =>
+        Effect.gen(function* () {
+          const attempt = ++attempts
+          yield* Workflow.addFinalizer(() =>
+            Effect.sync(() => void finalized.push(`other:${attempt}`)),
+          )
+          if (attempt === addedBy)
+            yield* Workflow.addFinalizer(() => Effect.die(new Error("cleanup failed")))
+          if (attempt === 1) yield* Workflow.suspend(yield* WorkflowEngine.WorkflowInstance)
+          if (outcome === "Failure") return yield* Effect.fail("rejected")
+        }),
+      )
+      await start(tag)
+      expect((await run("parent"))._tag).toBe("Suspended")
+      await resume()
+
+      const result = await run()
+      expect(result).toMatchObject({ _tag: "Complete", exit: { _tag: "Failure" } })
+      expect(JSON.stringify(result)).toContain("cleanup failed")
+      expect(JSON.stringify(result).includes("rejected")).toBe(outcome === "Failure")
+      expect(reportedResults().map((reported) => JSON.parse(reported)._tag)).toEqual([
+        "Suspended",
+        "Complete",
+      ])
+      expect(parentWakes()).toEqual(["parent:automatic"])
+      expect(finalized).toEqual(["other:2", "other:1"])
+    },
+  )
+
+  it.each([1, 2])(
+    "without CaptureDefects, a defect of a finalizer that run %s added fails the runner",
+    async (addedBy) => {
+      const tag = `UncapturedDefect${addedBy}`
+      const Uncaptured = Workflow.make(tag, {
+        payload: { id: Schema.String },
+        idempotencyKey: ({ id }) => id,
+      }).annotate(Workflow.CaptureDefects, false)
+      let attempts = 0
+      GolemWorkflow.implement(Uncaptured, () =>
+        Effect.gen(function* () {
+          const attempt = ++attempts
+          if (attempt === addedBy)
+            yield* Workflow.addFinalizer(() => Effect.die(new Error("cleanup failed")))
+          if (attempt === 1) yield* Workflow.suspend(yield* WorkflowEngine.WorkflowInstance)
+        }),
+      )
+      await start(tag)
+      expect((await run())._tag).toBe("Suspended")
+      await expect(resume()).rejects.toThrow("cleanup failed")
+    },
+  )
 
   it("starts no new activity once an interrupt is pending", async () => {
     const steps: Array<string> = []

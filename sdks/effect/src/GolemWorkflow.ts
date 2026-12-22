@@ -37,7 +37,19 @@
  *
  * @since 1.6.0
  */
-import { Clock, Context, Duration, Effect, Exit, Fiber, Layer, Option, Schema, Scope } from "effect"
+import {
+  Cause,
+  Clock,
+  Context,
+  Duration,
+  Effect,
+  Exit,
+  Fiber,
+  Layer,
+  Option,
+  Schema,
+  Scope,
+} from "effect"
 import type { PersistedQueue } from "effect/persistence"
 import { DurableDeferred, type DurableQueue, Workflow, WorkflowEngine } from "effect/workflow"
 import type * as ApiHost from "golem:api/host@1.5.0"
@@ -246,6 +258,8 @@ interface RunnerState {
    * added runs once. A completing run closes it, and a refused result replaces it for the next run.
    */
   scope: Scope.Closeable
+  /** The scope of the latest run. The next run reuses it while it is empty. */
+  runScope: Scope.Closeable | undefined
   payload: string | undefined
   /** The parent workflows to resume when this execution completes. A resumed parent leaves the map. */
   readonly parents: Map<string, Parent>
@@ -622,6 +636,40 @@ const wakeParents = (runner: RunnerState) =>
     { discard: true },
   )
 
+/**
+ * Reuses `previous` while it is an empty child of `parent`, as Effect's in-memory engine does, so
+ * that runs that suspend without a finalizer leave no scopes behind.
+ */
+const reuseOrForkScope = (previous: Scope.Closeable | undefined, parent: Scope.Scope) =>
+  previous !== undefined && previous.parent === parent && previous.state._tag === "Empty"
+    ? previous
+    : Scope.forkUnsafe(parent)
+
+/**
+ * Closes the scopes of the earlier runs when the execution completed. They close with success,
+ * which skips their compensations. A defect of their finalizers becomes part of the result, as
+ * `Workflow.intoResult` does for the finalizers of the completing run.
+ */
+const closeEarlierRuns = (
+  workflow: AnyWorkflow,
+  scope: Scope.Closeable,
+  result: Workflow.Result<unknown, unknown>,
+): Effect.Effect<Workflow.Result<unknown, unknown>> => {
+  if (result._tag === "Suspended") return Effect.succeed(result)
+  const close = Effect.as(Scope.close(scope, Exit.void), result)
+  return Context.get(workflow.annotations, Workflow.CaptureDefects)
+    ? Effect.catchCauseIf(close, Cause.hasDies, (cause) =>
+        Effect.succeed(
+          new Workflow.Complete({
+            exit: Exit.failCause(
+              Exit.isFailure(result.exit) ? Cause.combine(result.exit.cause, cause) : cause,
+            ),
+          }),
+        ),
+      )
+    : close
+}
+
 const runOnce = (
   workflow: AnyWorkflow,
   execute: (payload: unknown, executionId: string) => Effect.Effect<unknown, unknown, HostServices>,
@@ -631,8 +679,10 @@ const runOnce = (
     Effect.gen(function* () {
       const engine = yield* makeEngine(runner)
       const control = yield* Effect.orDie(controlOf(workflow._tag, runner.executionId))
+      const scope = reuseOrForkScope(runner.runScope, runner.scope)
+      runner.runScope = scope
       const instance = WorkflowEngine.WorkflowInstance.initial(workflow, runner.executionId, {
-        scope: Scope.forkUnsafe(runner.scope),
+        scope,
       })
       if ((yield* Effect.orDie(control.begin({}))) !== null) runner.interruptRequested = true
       runner.cleaningUp = false
@@ -659,13 +709,9 @@ const runOnce = (
           }),
         ),
         Workflow.intoResult,
-        // `intoResult` closed this run's scope with the execution's exit. The scopes of earlier
-        // runs close with success, which skips their compensations.
-        Effect.onExit((exit) =>
-          Exit.isSuccess(exit) && exit.value._tag === "Suspended"
-            ? Effect.void
-            : Scope.close(runner.scope, Exit.void),
-        ),
+        // `intoResult` closed this run's scope with the execution's exit.
+        Effect.onError(() => Scope.close(runner.scope, Exit.void)),
+        Effect.flatMap((result) => closeEarlierRuns(workflow, runner.scope, result)),
         Effect.provideService(WorkflowEngine.WorkflowInstance, instance),
         Effect.provideService(WorkflowEngine.WorkflowEngine, engine),
         Effect.provideService(QueueFactory, queueFactory(yield* Effect.context<EngineServices>())),
@@ -740,6 +786,7 @@ export const implement = <
         clocks: new Set(),
         outstanding: new Map(),
         scope: Scope.makeUnsafe(),
+        runScope: undefined,
         payload: undefined,
         parents: new Map(),
         result: undefined,
