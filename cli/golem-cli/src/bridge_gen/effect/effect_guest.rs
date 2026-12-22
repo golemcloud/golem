@@ -180,6 +180,12 @@ readonly {member} = (() => {{
 }})();
 "#));
         }
+        if durable {
+            let actor_id = naming.fresh("actorId");
+            writer.write_line(format!(
+                "get {actor_id}(): string {{ return this.agentId; }}"
+            ));
+        }
         writer.end_export_class();
         Ok(())
     }
@@ -245,5 +251,44 @@ readonly {member} = (() => {{
         method.write_line(format!("return new {class}(yield* base.resolveRemoteAgent({}, {payload}, {phantom}, {config}, {mode:?}));", serde_json::to_string(class)?));
         method.write_line("});");
         Ok(())
+    }
+}
+#[cfg(test)]
+mod terminology_tests {
+    use super::*;
+    use test_r::test;
+
+    #[test]
+    fn actor_identity_getter_preserves_guest_method_names() {
+        for (methods, getter) in [
+            (vec!["read"], "actorId"),
+            (vec!["actor-id", "actor-id1", "agent-id"], "actorId2"),
+        ] {
+            let schema = super::super::identity_test_schema(&methods);
+            let generator =
+                EffectGuestBridgeGenerator::new(schema.clone(), Utf8Path::new("unused"), false)
+                    .unwrap();
+            let mut writer = TsWriter::new();
+            generator.class(&mut writer).unwrap();
+            let source = writer.finish_string();
+            assert!(source.contains(&format!(
+                "get {getter}(): string {{ return this.agentId; }}"
+            )));
+            assert!(source.contains("get agentId(): string { return this.resolved.agentId; }"));
+            if methods.len() > 1 {
+                assert!(source.contains("readonly actorId ="));
+                assert!(source.contains("readonly actorId1 ="));
+                assert!(source.contains("readonly agentId1 ="));
+            }
+            let mut ephemeral = schema;
+            ephemeral.mode = AgentMode::Ephemeral;
+            let generator =
+                EffectGuestBridgeGenerator::new(ephemeral, Utf8Path::new("unused"), false).unwrap();
+            let mut writer = TsWriter::new();
+            generator.class(&mut writer).unwrap();
+            let source = writer.finish_string();
+            assert!(!source.contains("get agentId()"));
+            assert!(!source.contains(&format!("get {getter}()")));
+        }
     }
 }

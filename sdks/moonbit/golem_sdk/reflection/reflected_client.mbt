@@ -1,34 +1,39 @@
 ///|
 /// A method discovered from the runtime-owned agent schema.
+#derive(Debug, Eq)
 pub struct AgentMethod {
   name : String
   description : String
   prompt_hint : String?
   input : SchemaRef
   output : SchemaRef?
-} derive(Debug, Eq)
+}
 
 ///|
+#derive(Debug, Eq)
 pub struct ReflectedConfigDeclaration {
   path : Array[String]
   source : @common.AgentConfigSource
   schema : SchemaRef
-} derive(Debug, Eq)
+}
 
 ///|
+#derive(Debug, Eq)
 pub(all) struct ReflectedConfigJsonValue {
   path : Array[String]
   value : Json
-} derive(Debug, Eq)
+}
 
 ///|
+#derive(Debug, Eq)
 pub(all) struct ReflectedConfigValue {
   path : Array[String]
   value : @model.SchemaValue
-} derive(Debug, Eq)
+}
 
 ///|
 /// An agent type discovered from the runtime registry.
+#derive(Debug, Eq)
 pub struct AgentType {
   name : String
   description : String
@@ -38,7 +43,7 @@ pub struct AgentType {
   constructor_input : SchemaRef
   methods : Array[AgentMethod]
   config : Array[ReflectedConfigDeclaration]
-} derive(Debug, Eq)
+}
 
 ///|
 pub fn AgentMethod::name(self : AgentMethod) -> String {
@@ -140,7 +145,7 @@ pub(all) struct ReflectedAgentClient {
 ///|
 fn decode_root_type(
   decoded : @model.DecodedSchemaGraph,
-  root : Int,
+  root : Int32,
 ) -> @model.SchemaType raise ReflectError {
   guard decoded.roots.get(root) is Some(selected) else {
     raise Schema("reflected schema root index \{root} is out of range")
@@ -236,11 +241,13 @@ fn decode_agent_type(
 }
 
 ///|
+#alias(get_all_actor_types)
 pub fn get_all_agent_types() -> Array[AgentType] raise ReflectError {
   @agentHost.get_all_agent_types().map(decode_agent_type)
 }
 
 ///|
+#alias(get_actor_type)
 pub fn get_agent_type(name : String) -> AgentType? raise ReflectError {
   match @agentHost.get_agent_type(name) {
     Some(agent_type) => Some(decode_agent_type(agent_type))
@@ -249,6 +256,7 @@ pub fn get_agent_type(name : String) -> AgentType? raise ReflectError {
 }
 
 ///|
+#alias(get_actor_type_by_actor_id)
 pub fn get_agent_type_by_agent_id(
   agent_id : ParsedAgentId,
 ) -> AgentType? raise ReflectError {
@@ -264,20 +272,22 @@ pub fn AgentType::find_method(self : AgentType, name : String) -> AgentMethod? {
 }
 
 ///|
+#alias(actor_id_value)
 pub fn AgentType::agent_id_value(
   self : AgentType,
   constructor_value : @model.SchemaValue,
-  phantom_id? : @schema.Uuid? = None,
+  phantom_id~ : @schema.Uuid? = None,
 ) -> ParsedAgentId raise ReflectError {
   self.constructor_input.validate_value(constructor_value)
   ParsedAgentId::create(self.name, constructor_value, phantom_id~)
 }
 
 ///|
+#alias(actor_id_json)
 pub fn AgentType::agent_id_json(
   self : AgentType,
   constructor_json : Json,
-  phantom_id? : @schema.Uuid? = None,
+  phantom_id~ : @schema.Uuid? = None,
 ) -> ParsedAgentId raise ReflectError {
   self.agent_id_value(
     self.constructor_input.pack_json(constructor_json),

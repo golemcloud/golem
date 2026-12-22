@@ -258,6 +258,17 @@ pub trait OplogArchiveService: Debug + Send + Sync {
         agent_mode: AgentMode,
     ) -> OplogArchiveResult<OplogIndex>;
 
+    /// The last index, as [`Self::get_last_index`], read for maintenance that visits many agents
+    /// once, such as the oplog sweep. A storage that keeps per-agent resources open does not keep
+    /// them for this read.
+    async fn inspect_last_index(
+        &self,
+        owned_agent_id: &OwnedAgentId,
+        agent_mode: AgentMode,
+    ) -> OplogArchiveResult<OplogIndex> {
+        self.get_last_index(owned_agent_id, agent_mode).await
+    }
+
     /// The meta-namespace whose keys list every agent this archive holds entries for, or `None`
     /// when the storage cannot list them, as for blob-backed archives.
     fn scan_namespace(&self, _agent_mode: AgentMode) -> Option<IndexedStorageMetaNamespace> {

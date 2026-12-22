@@ -53,7 +53,7 @@ use golem_common::schema::graph::TypedSchemaValue;
 use golem_common::schema::schema_type::{NamedFieldType, SchemaType};
 use golem_common::schema::schema_value::{SchemaValue, SecretValuePayload};
 use golem_common::schema::validation::subtyping::is_equivalent_cross_graph;
-use golem_common::schema::validation::value::validate_value;
+use golem_common::schema::validation::value::{ValueError, validate_value};
 use golem_schema::schema::wit::wire as core_wire;
 use golem_schema::schema::wit::{
     decode_graph, decode_value_with, encode_typed, encode_value, encode_value_with,
@@ -88,24 +88,75 @@ pub(crate) fn schema_value_tree_to_typed_constructor_parameters<Ctx: WorkerCtx>(
     input: core_wire::SchemaValueTree,
     agent_type: &AgentTypeSchema,
     resolver: &mut DurableWorkerCtx<Ctx>,
-) -> Result<TypedSchemaValue, String> {
+) -> Result<TypedSchemaValue, ConstructorInputError> {
     // The input is a guest-owned value tree, so it is decoded through the
     // resolver-aware path: this consumes any owned `quota-token` handles it
     // carries (lifting them to trusted snapshots) so none leak. Constructor
     // parameters never legally contain a quota token, so such a value is then
     // rejected by schema validation below.
-    let schema_value =
-        decode_value_with(input, resolver).map_err(|e| format!("invalid input value tree: {e}"))?;
+    let schema_value = decode_value_with(input, resolver)
+        .map_err(|e| ConstructorInputError::InvalidValueTree(e.to_string()))?;
     validate_constructor_input_value(&schema_value, agent_type)?;
     Ok(typed_constructor_parameters(agent_type, schema_value))
+}
+
+pub(crate) enum ConstructorInputError {
+    InvalidValueTree(String),
+    NotARecord,
+    ArityMismatch { expected: usize, found: usize },
+    InvalidValue(Vec<ValueError>),
+}
+
+impl ConstructorInputError {
+    /// Leaves out every part of the rejected value, keeping only the failing paths and counts.
+    /// A rejection recorded in the oplog must not carry the caller's data.
+    pub(crate) fn redacted(&self) -> String {
+        match self {
+            ConstructorInputError::InvalidValueTree(_) => "invalid input value tree".to_string(),
+            ConstructorInputError::NotARecord | ConstructorInputError::ArityMismatch { .. } => {
+                self.to_string()
+            }
+            ConstructorInputError::InvalidValue(errors) => format!(
+                "invalid input parameter value at {}",
+                errors
+                    .iter()
+                    .map(|error| format!("${}", error.path()))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        }
+    }
+}
+
+impl std::fmt::Display for ConstructorInputError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ConstructorInputError::InvalidValueTree(error) => {
+                write!(f, "invalid input value tree: {error}")
+            }
+            ConstructorInputError::NotARecord => f.write_str("expected input parameter record"),
+            ConstructorInputError::ArityMismatch { expected, found } => {
+                write!(f, "expected {expected} parameters, got {found}")
+            }
+            ConstructorInputError::InvalidValue(errors) => write!(
+                f,
+                "invalid input parameter value: {}",
+                errors
+                    .iter()
+                    .map(|error| error.to_string())
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            ),
+        }
+    }
 }
 
 fn validate_constructor_input_value(
     input: &SchemaValue,
     agent_type: &AgentTypeSchema,
-) -> Result<(), String> {
+) -> Result<(), ConstructorInputError> {
     let SchemaValue::Record { fields } = input else {
-        return Err("expected input parameter record".to_string());
+        return Err(ConstructorInputError::NotARecord);
     };
 
     let fields_schema: Vec<_> = agent_type
@@ -121,11 +172,10 @@ fn validate_constructor_input_value(
         })
         .collect();
     if fields.len() != fields_schema.len() {
-        return Err(format!(
-            "expected {} parameters, got {}",
-            fields_schema.len(),
-            fields.len()
-        ));
+        return Err(ConstructorInputError::ArityMismatch {
+            expected: fields_schema.len(),
+            found: fields.len(),
+        });
     }
 
     let record_type = SchemaType::record(
@@ -139,16 +189,8 @@ fn validate_constructor_input_value(
             .collect(),
     );
 
-    validate_value(&agent_type.schema, &record_type, input).map_err(|errors| {
-        format!(
-            "invalid input parameter value: {}",
-            errors
-                .into_iter()
-                .map(|error| error.to_string())
-                .collect::<Vec<_>>()
-                .join("; ")
-        )
-    })
+    validate_value(&agent_type.schema, &record_type, input)
+        .map_err(ConstructorInputError::InvalidValue)
 }
 
 impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
@@ -735,9 +777,11 @@ impl<Ctx: WorkerCtx> Host for DurableWorkerCtx<Ctx> {
     ) -> anyhow::Result<Result<String, wire::AgentError>> {
         DurabilityHost::observe_function_call(self, "golem_agent", "make_agent_id");
 
-        if let Some(registered) = self
-            .get_agent_type_schema_model(AgentTypeName(agent_type_name.clone()))
-            .await?
+        if let Some(registered) = crate::durable_host::rpc::resolve_rpc_agent_type(
+            self,
+            &AgentTypeName(agent_type_name.clone()),
+        )
+        .await?
         {
             match schema_value_tree_to_typed_constructor_parameters(
                 input,
@@ -753,7 +797,7 @@ impl<Ctx: WorkerCtx> Host for DurableWorkerCtx<Ctx> {
                     .map_err(|e| anyhow::anyhow!("{e}"))?;
                     Ok(Ok(agent_id.to_string()))
                 }
-                Err(err) => Ok(Err(wire::AgentError::InvalidInput(err))),
+                Err(err) => Ok(Err(wire::AgentError::InvalidInput(err.to_string()))),
             }
         } else {
             // Unknown agent type: this returns a non-trapping `AgentError`, so
@@ -784,9 +828,8 @@ impl<Ctx: WorkerCtx> Host for DurableWorkerCtx<Ctx> {
             .find_agent_type_by_name(&agent_type_name);
         let agent_type = if let Some(local_type) = local_type {
             local_type
-        } else if let Some(registered) = self
-            .get_agent_type_schema_model(agent_type_name.clone())
-            .await?
+        } else if let Some(registered) =
+            crate::durable_host::rpc::resolve_rpc_agent_type(self, &agent_type_name).await?
         {
             registered.agent_type
         } else {
@@ -1087,6 +1130,35 @@ mod tests {
             resolved_at: Utc::now(),
             category: None,
         })
+    }
+
+    #[test]
+    fn redacted_constructor_rejection_keeps_only_paths_and_counts() {
+        use golem_common::schema::validation::value::ValuePath;
+        let caller_data = "caller-s3cr3t";
+        let invalid = ConstructorInputError::InvalidValue(vec![
+            ValueError::UnionUnknownTag {
+                path: ValuePath::new(),
+                tag: caller_data.to_string(),
+            },
+            ValueError::UrlInvalid {
+                path: ValuePath::new(),
+                url: caller_data.to_string(),
+                reason: caller_data.to_string(),
+            },
+        ]);
+        assert!(invalid.to_string().contains(caller_data));
+        assert_eq!(invalid.redacted(), "invalid input parameter value at $, $");
+        let tree = ConstructorInputError::InvalidValueTree(caller_data.to_string());
+        assert_eq!(tree.redacted(), "invalid input value tree");
+        assert_eq!(
+            ConstructorInputError::ArityMismatch {
+                expected: 1,
+                found: 0
+            }
+            .redacted(),
+            "expected 1 parameters, got 0"
+        );
     }
 
     #[test]

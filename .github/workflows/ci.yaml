@@ -36,7 +36,7 @@ permissions:
 env:
   BUILD_TARGET: "x86_64-unknown-linux-gnu"
   WASM_RQUICKJS_VERSION: "0.4.16"
-  MOONBIT_INSTALL_VERSION: "0.10.11+6ff76a5f9"
+  MOONBIT_INSTALL_VERSION: "1.0.0-rc1+3c0520448"
   WASI_SDK_VERSION: "25"
   WASI_SDK_PATH: /opt/wasi-sdk
   NPM_CONFIG_AUDIT: 'false'
@@ -1305,7 +1305,7 @@ jobs:
       matrix:
         part:
           - name: check
-            test-args: --lib --bins --test agent --test http_router --test rich_tool_conformance --test tool_canonical --test schema_reexport --test reflection_recipe_compile
+            test-args: --lib --bins --test agent --test http_router --test rich_tool_conformance --test tool_canonical --test schema_reexport --test reflection_recipe_compile --test terminology_synonyms
           - name: tool
             test-args: --test tool
           - name: ui
@@ -1337,6 +1337,7 @@ jobs:
           reflection_recipe_compile
           rich_tool_conformance
           schema_reexport
+          terminology_synonyms
           tool
           tool_canonical
           ui'

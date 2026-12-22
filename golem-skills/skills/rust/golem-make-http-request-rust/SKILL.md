@@ -1,6 +1,6 @@
 ---
 name: golem-make-http-request-rust
-description: "Makes outgoing HTTP requests from a Rust Golem agent using WASI HTTP p3. Use when calling an external API, sending HTTP requests, or reading HTTP response bodies from Rust agent code."
+description: "Makes outgoing HTTP requests from a Rust Golem actor (agent) using WASI HTTP p3. Use when calling an external API, sending HTTP requests, or reading HTTP response bodies from Rust actor code."
 ---
 
 # Making Outgoing HTTP Requests (Rust)
@@ -9,7 +9,7 @@ Use `golem_rust::http` for outgoing WASI HTTP p3 requests. It reexports standard
 
 ## GET and response bodies
 
-Run these snippets inside an async agent method. The `?` operator requires a return type that can represent request builder, SDK, and serialization errors; map them into your agent's error type as needed.
+Run these snippets inside an async actor method. The `?` operator requires a return type that can represent request builder, SDK, and serialization errors; map them into your actor's error type as needed.
 
 ```rust
 use golem_rust::http::{self, Request};
@@ -24,7 +24,7 @@ let status = response.status();
 let content_type = response.headers().get("Content-Type").cloned();
 let text = http::response_text(response).await?;
 if !status.is_success() {
-    // Map the status and, if appropriate, the error body into your agent's error type.
+    // Map the status and, if appropriate, the error body into your actor's error type.
 }
 ```
 
@@ -40,7 +40,7 @@ These helpers collect the whole response body in memory. A response can be consu
 
 ## JSON POST and authentication
 
-Serialize the request with `serde_json::to_vec` and explicitly set `Content-Type`. Authentication uses ordinary headers, not a client-specific authentication builder. Obtain credentials from agent configuration rather than embedding them in source, and never log them.
+Serialize the request with `serde_json::to_vec` and explicitly set `Content-Type`. Authentication uses ordinary headers, not a client-specific authentication builder. Obtain credentials from actor configuration rather than embedding them in source, and never log them.
 
 ```rust
 use golem_rust::http::{self, Request};
@@ -76,7 +76,7 @@ async fn create_user(
 }
 ```
 
-Use `create_user` as an internal helper and map its error into the agent's public error type. For raw request bodies, supply a `Vec<u8>` and the appropriate content type. Encode URL query parameters explicitly; there is no `.query()` convenience method.
+Use `create_user` as an internal helper and map its error into the actor's public error type. For raw request bodies, supply a `Vec<u8>` and the appropriate content type. Encode URL query parameters explicitly; there is no `.query()` convenience method.
 
 ## Errors and status codes
 
@@ -91,7 +91,7 @@ For large responses, consume `response.into_body()` incrementally with `http_bod
 
 The convenience `send` buffers the request body as `Vec<u8>`. For streaming uploads or direct protocol control, use `golem_rust::wasip3::http::client` and `golem_rust::wasip3::http::types`. The SDK also reexports `golem_rust::wasip3::http_compat` for adapting standard HTTP types to p3. Use the p3 APIs, not Preview 2 outgoing-handler or input-stream examples. Native sockets are not available.
 
-## Calling Golem agent HTTP endpoints
+## Calling Golem actor HTTP endpoints
 
 For structured endpoint bodies, send a JSON object whose top-level keys are body parameter names. Include only parameters not bound to path, query, or header values. For example, an endpoint parameter `body: String` needs `{"body":"a"}`, not a bare string. A single object parameter named `payload` needs `{"payload":{"name":"Widget","count":5}}`, not the bare inner object.
 

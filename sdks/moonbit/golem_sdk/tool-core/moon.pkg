@@ -10,6 +10,6 @@ import {
   "moonbitlang/core/string",
 }
 
-warnings = "-44"
+warnings = "-44-result_error_return"
 
 supported_targets = "+wasm"

@@ -1,7 +1,8 @@
 ///|
+#derive(Debug)
 priv suberror SnapshotLoadError {
   SnapshotLoadError(String)
-} derive(Debug)
+}
 
 ///|
 /// Tries to load a snapshot, parsing the versioned envelope and restoring agent state.
@@ -53,7 +54,7 @@ fn get_golem_agent_id() -> String raise SnapshotLoadError {
 }
 
 ///|
-fn slice_fixedarray_to_bytes(arr : FixedArray[Byte], start : Int) -> Bytes {
+fn slice_fixedarray_to_bytes(arr : FixedArray[Byte], start : Int32) -> Bytes {
   let slice : Array[Byte] = []
   for i in start..<arr.length() {
     slice.push(arr[i])
@@ -66,10 +67,10 @@ fn parse_snapshot_envelope(
   snapshot : @host.Snapshot,
 ) -> (@common.Principal, @agents.SnapshotData) raise SnapshotLoadError {
   if snapshot.mime_type.split(";").next() is Some(kind) &&
-    kind.trim().to_string().to_lower() == "multipart/mixed" {
+    kind.trim().to_owned().to_lower() == "multipart/mixed" {
     return match
       @agents.decode_multipart_snapshot(
-        Bytes::from_fixedarray(snapshot.payload),
+        Bytes::from_array(snapshot.payload),
         snapshot.mime_type,
       ) {
       Ok((principal, parts)) =>
@@ -78,7 +79,7 @@ fn parse_snapshot_envelope(
     }
   }
   if snapshot.mime_type == "application/json" {
-    let json_str = @utf8.decode(Bytes::from_fixedarray(snapshot.payload)) catch {
+    let json_str = @utf8.decode(Bytes::from_array(snapshot.payload)) catch {
       _ => raise SnapshotLoadError("Invalid snapshot JSON UTF-8")
     }
     let json = @json.parse(json_str) catch {
@@ -150,7 +151,7 @@ fn parse_snapshot_envelope(
             "Binary snapshot too short for principal data",
           )
         }
-        let principal_bytes = Bytes::from_fixedarray(data)[5:5 + principal_len]
+        let principal_bytes = Bytes::from_array(data)[5:5 + principal_len]
         let principal_str = @utf8.decode(principal_bytes) catch {
           _ => raise SnapshotLoadError("Invalid principal JSON UTF-8")
         }

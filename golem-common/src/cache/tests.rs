@@ -954,23 +954,61 @@ async fn background_eviction_older_than_ttl() {
         "bg_eviction_ttl",
     );
 
-    cache
-        .get_or_insert_simple(&1, || async { Ok(42u64) })
-        .await
-        .unwrap();
-    assert!(cache.contains_key(&1).await);
+    let loader = cache.clone();
+    assert_eq!(
+        loader
+            .get_or_insert_simple_spawned(&1, || async { Ok(42) })
+            .await,
+        Ok(42)
+    );
+    drop(loader);
 
-    // Wait for TTL + a couple eviction periods to ensure background task runs
-    tokio::time::sleep(Duration::from_millis(300)).await;
-
-    assert!(
-        !cache.contains_key(&1).await,
-        "entry should have been evicted by background task"
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while cache.contains_key(&1).await {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the background task should evict the idle entry after the load completes");
+    assert_eq!(
+        cache.get_or_insert_simple(&1, || async { Ok(17) }).await,
+        Ok(17)
     );
 
     // Explicitly drop to abort background task before test ends
     drop(cache);
     tokio::task::yield_now().await;
+}
+
+#[test]
+async fn background_eviction_releases_entries_after_last_handle_drops() {
+    let cache: Cache<u64, (), Arc<u64>, String> = Cache::new(
+        None,
+        FullCacheEvictionMode::None,
+        BackgroundEvictionMode::OlderThan {
+            ttl: Duration::from_secs(60),
+            period: Duration::from_secs(60),
+        },
+        "bg_eviction_shutdown",
+    );
+    let value = cache
+        .get_or_insert_simple(&1, || async { Ok(Arc::new(42)) })
+        .await
+        .unwrap();
+    let entry = Arc::downgrade(&value);
+    drop(value);
+    let last_handle = cache.clone();
+    drop(cache);
+    assert!(entry.upgrade().is_some());
+    drop(last_handle);
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while entry.upgrade().is_some() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the background task should release cached entries after the last handle drops");
 }
 
 #[test]
@@ -1605,4 +1643,288 @@ async fn spawned_failure_removes_pending_and_allows_retry() {
         .get_or_insert_simple_spawned(&3, || async { Ok::<u64, String>(123) })
         .await;
     assert_eq!(second, Ok(123));
+}
+
+#[test]
+async fn cancelled_inline_fill_does_not_strand_waiters_or_later_callers() {
+    let cache: Cache<u64, (), u64, String> = test_cache("cancelled_inline_fill");
+
+    let mut owner = Box::pin(cache.get_or_insert_simple(&5, async || {
+        futures::future::pending::<Result<u64, String>>().await
+    }));
+    assert!(futures::poll!(owner.as_mut()).is_pending());
+
+    // Polled to `Pending` while the owner's fill is running, so it waits on that fill.
+    let mut waiter = Box::pin(cache.get_or_insert_simple(&5, async || Ok::<u64, String>(7)));
+    assert!(futures::poll!(waiter.as_mut()).is_pending());
+
+    drop(owner);
+
+    let waited = tokio::time::timeout(Duration::from_secs(5), waiter)
+        .await
+        .expect("a waiter must not hang on a fill whose owner was cancelled");
+    assert_eq!(waited, Ok(7));
+
+    let later = tokio::time::timeout(
+        Duration::from_secs(5),
+        cache.get_or_insert_simple(&5, async || Ok::<u64, String>(0)),
+    )
+    .await
+    .expect("a later caller must not hang on a fill whose owner was cancelled");
+    assert_eq!(later, Ok(7));
+}
+
+#[test]
+async fn spawned_waiter_refills_after_cancelled_inline_owner() {
+    let cache: Cache<u64, (), u64, String> = test_cache("spawned_waiter_inline_owner");
+
+    let mut owner = Box::pin(cache.get_or_insert_simple(&6, async || {
+        futures::future::pending::<Result<u64, String>>().await
+    }));
+    assert!(futures::poll!(owner.as_mut()).is_pending());
+
+    let mut waiter =
+        Box::pin(cache.get_or_insert_simple_spawned(&6, || async { Ok::<u64, String>(11) }));
+    assert!(futures::poll!(waiter.as_mut()).is_pending());
+
+    drop(owner);
+
+    let waited = tokio::time::timeout(Duration::from_secs(5), waiter)
+        .await
+        .expect("a spawned waiter must not hang on a cancelled inline fill");
+    assert_eq!(waited, Ok(11));
+}
+
+#[test]
+async fn cancelled_inline_fill_keeps_a_newer_fill_for_the_same_key() {
+    let cache: Cache<u64, (), u64, String> = test_cache("cancelled_fill_replacement");
+
+    let mut first = Box::pin(cache.get_or_insert_simple(&8, async || {
+        futures::future::pending::<Result<u64, String>>().await
+    }));
+    assert!(futures::poll!(first.as_mut()).is_pending());
+
+    cache.remove(&8).await;
+
+    let (tx, rx) = tokio::sync::oneshot::channel::<u64>();
+    let mut second = Box::pin(
+        cache.get_or_insert_simple(&8, async move || Ok::<u64, String>(rx.await.unwrap())),
+    );
+    assert!(futures::poll!(second.as_mut()).is_pending());
+
+    drop(first);
+    assert!(
+        cache.contains_key(&8).await,
+        "a cancelled fill must not remove the newer fill of the same key"
+    );
+
+    let mut later = Box::pin(cache.get_or_insert_simple(&8, async || Ok::<u64, String>(0)));
+    assert!(futures::poll!(later.as_mut()).is_pending());
+
+    tx.send(7).unwrap();
+    let (second, later) =
+        tokio::time::timeout(Duration::from_secs(5), futures::future::join(second, later))
+            .await
+            .expect("the newer fill must complete");
+    assert_eq!(second, Ok(7));
+    assert_eq!(later, Ok(7));
+}
+
+#[test]
+async fn waiters_of_a_cancelled_inline_fill_share_one_refill() {
+    let cache: Cache<u64, (), u64, String> = test_cache("cancelled_fill_coalescing");
+
+    let mut owner = Box::pin(cache.get_or_insert_simple(&9, async || {
+        futures::future::pending::<Result<u64, String>>().await
+    }));
+    assert!(futures::poll!(owner.as_mut()).is_pending());
+
+    let (tx, rx) = tokio::sync::oneshot::channel::<u64>();
+    let mut first = Box::pin(
+        cache.get_or_insert_simple(&9, async move || Ok::<u64, String>(rx.await.unwrap())),
+    );
+    assert!(futures::poll!(first.as_mut()).is_pending());
+    let mut second = Box::pin(cache.get_or_insert_simple(&9, async || Ok::<u64, String>(0)));
+    assert!(futures::poll!(second.as_mut()).is_pending());
+
+    drop(owner);
+
+    // The first waiter starts the refill, and the second waits for it instead of filling.
+    assert!(futures::poll!(first.as_mut()).is_pending());
+    assert!(futures::poll!(second.as_mut()).is_pending());
+
+    tx.send(7).unwrap();
+    let (first, second) =
+        tokio::time::timeout(Duration::from_secs(5), futures::future::join(first, second))
+            .await
+            .expect("the refill must complete");
+    assert_eq!(first, Ok(7));
+    assert_eq!(second, Ok(7));
+}
+
+#[test]
+async fn fill_finishing_after_removal_does_not_restore_the_key() {
+    let cache: Cache<u64, (), u64, String> = test_cache("fill_after_removal");
+
+    let (tx, rx) = tokio::sync::oneshot::channel::<u64>();
+    let mut stale =
+        Box::pin(cache.get_or_insert_simple_spawned(&10, || async move {
+            Ok::<u64, String>(rx.await.unwrap())
+        }));
+    assert!(futures::poll!(stale.as_mut()).is_pending());
+
+    cache.remove(&10).await;
+
+    tx.send(1).unwrap();
+    let stale = tokio::time::timeout(Duration::from_secs(5), stale)
+        .await
+        .expect("the stale fill must complete");
+    assert_eq!(stale, Ok(1));
+    assert!(
+        !cache.contains_key(&10).await,
+        "a fill that finishes after its key was removed must not store its value"
+    );
+    assert_eq!(
+        cache
+            .get_or_insert_simple(&10, async || Ok::<u64, String>(5))
+            .await,
+        Ok(5)
+    );
+}
+
+#[test]
+async fn removing_a_pending_entry_preserves_cache_capacity() {
+    for weak in [false, true] {
+        let cache = bounded_cache(3, "pending_removal_capacity");
+        cache
+            .get_or_insert_simple(&9, async || Ok(9))
+            .await
+            .unwrap();
+
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let mut fill =
+            Box::pin(cache.get_or_insert_simple(&1, async move || Ok(rx.await.unwrap())));
+        assert!(futures::poll!(fill.as_mut()).is_pending());
+
+        if weak {
+            cache.create_weak_remover(1)();
+        } else {
+            cache.remove(&1).await;
+        }
+
+        tx.send(1).unwrap();
+        assert_eq!(fill.await, Ok(1));
+        assert!(!cache.contains_key(&1).await);
+        cache.remove(&9).await;
+
+        for key in 2..=4 {
+            cache
+                .get_or_insert_simple(&key, async || Ok(key))
+                .await
+                .unwrap();
+        }
+        for key in 2..=4 {
+            assert!(
+                cache.contains_key(&key).await,
+                "lost key {key} with weak remover = {weak}"
+            );
+        }
+    }
+}
+
+#[test]
+async fn stale_fills_do_not_replace_or_remove_a_newer_fill() {
+    let cache: Cache<u64, (), u64, String> = test_cache("stale_fills");
+
+    let (ok_tx, ok_rx) = tokio::sync::oneshot::channel::<u64>();
+    let mut stale_ok = Box::pin(cache.get_or_insert_simple_spawned(&11, || async move {
+        Ok::<u64, String>(ok_rx.await.unwrap())
+    }));
+    assert!(futures::poll!(stale_ok.as_mut()).is_pending());
+    cache.remove(&11).await;
+
+    let (err_tx, err_rx) = tokio::sync::oneshot::channel::<()>();
+    let mut stale_err = Box::pin(cache.get_or_insert_simple_spawned(&11, || async move {
+        err_rx.await.unwrap();
+        Err::<u64, String>("failed".to_string())
+    }));
+    assert!(futures::poll!(stale_err.as_mut()).is_pending());
+    cache.remove(&11).await;
+
+    let (new_tx, new_rx) = tokio::sync::oneshot::channel::<u64>();
+    let mut newer = Box::pin(cache.get_or_insert_simple_spawned(&11, || async move {
+        Ok::<u64, String>(new_rx.await.unwrap())
+    }));
+    assert!(futures::poll!(newer.as_mut()).is_pending());
+
+    ok_tx.send(1).unwrap();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), stale_ok)
+            .await
+            .expect("the stale fill must complete"),
+        Ok(1)
+    );
+    assert_eq!(
+        cache.try_get(&11).await,
+        None,
+        "a stale fill must not replace the newer pending fill"
+    );
+
+    err_tx.send(()).unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), stale_err)
+            .await
+            .expect("the stale fill must complete")
+            .is_err()
+    );
+    assert!(
+        cache.contains_key(&11).await,
+        "a failed stale fill must not remove the newer pending fill"
+    );
+
+    let mut later = Box::pin(cache.get_or_insert_simple(&11, async || Ok::<u64, String>(0)));
+    assert!(futures::poll!(later.as_mut()).is_pending());
+
+    new_tx.send(7).unwrap();
+    let (newer, later) =
+        tokio::time::timeout(Duration::from_secs(5), futures::future::join(newer, later))
+            .await
+            .expect("the newer fill must complete");
+    assert_eq!(newer, Ok(7));
+    assert_eq!(later, Ok(7));
+}
+
+#[test]
+async fn a_stored_value_ages_from_when_it_is_published() {
+    let cache: Cache<u64, (), u64, String> = test_cache("publish_age");
+
+    let (tx, rx) = tokio::sync::oneshot::channel::<u64>();
+    let mut fill = Box::pin(
+        cache.get_or_insert_simple(&12, async move || Ok::<u64, String>(rx.await.unwrap())),
+    );
+    assert!(futures::poll!(fill.as_mut()).is_pending());
+
+    // Holding the bucket keeps the finished fill waiting to publish its value.
+    let bucket = cache.state.items.get_async(&12).await.unwrap();
+    tx.send(12).unwrap();
+    assert!(futures::poll!(fill.as_mut()).is_pending());
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let released_at = Instant::now();
+    drop(bucket);
+
+    assert_eq!(fill.await, Ok(12));
+    let last_access = cache
+        .state
+        .items
+        .read_async(&12, |_, item| match item {
+            Item::Cached { last_access, .. } => Some(*last_access),
+            Item::Pending { .. } => None,
+        })
+        .await
+        .flatten()
+        .expect("the fill must store its value");
+    assert!(
+        last_access >= released_at,
+        "time spent waiting to publish must not count as idle time"
+    );
 }

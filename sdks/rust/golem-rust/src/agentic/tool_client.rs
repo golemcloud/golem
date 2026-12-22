@@ -819,6 +819,18 @@ pub trait ToolRpcClient {
     type Stdout;
     type Stderr;
 
+    async fn invoke_and_await_function(
+        &self,
+        command_path: &[String],
+        input: crate::schema::wit::wire::TypedSchemaValue,
+        stdin: Option<Self::Stdin>,
+        stdout: Option<Self::Stdout>,
+        stderr: Option<Self::Stderr>,
+    ) -> Result<host::InvocationResult, WitRpcError> {
+        self.invoke_and_await_tool(command_path, input, stdin, stdout, stderr)
+            .await
+    }
+
     async fn invoke_and_await_tool(
         &self,
         command_path: &[String],
@@ -831,6 +843,17 @@ pub trait ToolRpcClient {
 
 #[doc(hidden)]
 pub trait StartedToolRpcClient {
+    fn async_invoke_and_await_function(
+        &self,
+        command_path: &[String],
+        input: crate::schema::wit::wire::TypedSchemaValue,
+        stdin: Option<agentic_host_api::ToolStdin>,
+        stdout: Option<agentic_host_api::ToolOutput>,
+        stderr: Option<agentic_host_api::ToolOutput>,
+    ) -> agentic_host_api::FutureInvokeResult {
+        self.async_invoke_and_await_tool(command_path, input, stdin, stdout, stderr)
+    }
+
     fn async_invoke_and_await_tool(
         &self,
         command_path: &[String],

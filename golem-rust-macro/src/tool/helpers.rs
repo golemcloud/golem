@@ -60,8 +60,8 @@ fn direct_stream_type(ty: &Type) -> Option<StreamKind> {
         return None;
     };
     match path.path.segments.last()?.ident.to_string().as_str() {
-        "InputStream" | "NativeToolStdin" => Some(StreamKind::Input),
-        "OutputStream" | "NativeToolOutput" => Some(StreamKind::Output),
+        "InputStream" | "NativeToolStdin" | "NativeFunctionStdin" => Some(StreamKind::Input),
+        "OutputStream" | "NativeToolOutput" | "NativeFunctionOutput" => Some(StreamKind::Output),
         _ => None,
     }
 }

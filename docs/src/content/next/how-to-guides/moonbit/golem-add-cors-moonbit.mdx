@@ -2,7 +2,7 @@
 
 ## Mount-Level CORS
 
-Set `#derive.mount_cors(...)` on the agent struct to apply allowed origins to **all** endpoints:
+Set `#derive.mount_cors(...)` on the actor struct to apply allowed origins to **all** endpoints:
 
 ```moonbit
 #derive.agent
@@ -13,7 +13,7 @@ pub(all) struct MyAgent {
 }
 
 fn MyAgent::new(name : String) -> MyAgent {
-  { name }
+  { name, }
 }
 
 #derive.endpoint(get="/data")
@@ -42,7 +42,7 @@ pub(all) struct MyAgent {
 }
 
 fn MyAgent::new(name : String) -> MyAgent {
-  { name }
+  { name, }
 }
 
 #derive.endpoint(get="/data")

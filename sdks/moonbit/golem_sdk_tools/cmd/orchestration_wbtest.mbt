@@ -57,3 +57,39 @@ test "default generation supports agents tools and middleware together" {
   assert_true(pkg.contains("golemcloud/golem_sdk/tool-middleware"))
   remove_default_world_fixture(root)
 }
+
+///|
+test "middleware-only command generation recognizes function derives" {
+  let root = "_build/function-middleware-generation"
+  for
+    annotation in ["universal_function_middleware", "universal_tool_middleware"] {
+    remove_default_world_fixture(root)
+    @fs.create_dir(root)
+    @fs.create_dir(root + "/component")
+    @fs.write_string_to_file(
+      root + "/component/moon.pkg",
+      "options(\n  \"is-main\": true,\n)\n",
+    )
+    @fs.write_string_to_file(
+      root + "/component/source.mbt",
+      (
+        $|#derive.\{annotation}("audit")
+        $|pub async fn audit(invocation : @functionMiddleware.RawFunctionInvocation, underlying : @functionMiddleware.UnderlyingFunction) -> Result[@functionMiddleware.RawInvocationResult, @functionMiddleware.FunctionInvokeError[@functionMiddleware.RawTypedSchemaValue]] { ... }
+      ),
+    )
+    run_agents(root, "component")
+    let registration = @fs.read_file_to_string(
+      root + "/component/golem_tool_middlewares.mbt",
+    )
+    assert_true(registration.contains("audit(invocation, underlying)"))
+    assert_true(
+      registration.contains("@toolMiddleware.register_tool_middleware"),
+    )
+    let hooks = @fs.read_file_to_string(root + "/component/golem_exports.mbt")
+    assert_true(hooks.contains("@middlewareExports.invoke_tool_middleware"))
+    let pkg = @fs.read_file_to_string(root + "/component/moon.pkg")
+    assert_true(pkg.contains("golemcloud/golem_sdk/tool-middleware"))
+    assert_true(pkg.contains("golemcloud/golem_sdk/tool-middleware-exports"))
+    remove_default_world_fixture(root)
+  }
+}

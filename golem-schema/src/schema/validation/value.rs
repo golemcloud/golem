@@ -274,6 +274,49 @@ pub enum ResultSide {
     Err,
 }
 
+impl ValueError {
+    /// The failing node. Unlike the rest of the error, it holds no part of the validated value.
+    pub fn path(&self) -> &ValuePath {
+        match self {
+            ValueError::UnsupportedFeature { path, .. }
+            | ValueError::ShapeMismatch { path, .. }
+            | ValueError::VariantCaseOutOfRange { path, .. }
+            | ValueError::EnumCaseOutOfRange { path, .. }
+            | ValueError::RecordArityMismatch { path, .. }
+            | ValueError::TupleArityMismatch { path, .. }
+            | ValueError::FlagsArityMismatch { path, .. }
+            | ValueError::FixedListLengthMismatch { path, .. }
+            | ValueError::DanglingRef { path, .. }
+            | ValueError::RecursiveRef { path, .. }
+            | ValueError::UnionUnknownTag { path, .. }
+            | ValueError::UnionDiscriminatorMismatch { path, .. }
+            | ValueError::VariantPayloadPresenceMismatch { path, .. }
+            | ValueError::ResultPayloadPresenceMismatch { path, .. }
+            | ValueError::OptionInnerPresenceMismatch { path }
+            | ValueError::TextLanguageNotAllowed { path, .. }
+            | ValueError::TextTooShort { path, .. }
+            | ValueError::TextTooLong { path, .. }
+            | ValueError::TextRegexMismatch { path, .. }
+            | ValueError::BinaryMimeNotAllowed { path, .. }
+            | ValueError::BinaryTooSmall { path, .. }
+            | ValueError::BinaryTooLarge { path, .. }
+            | ValueError::PathEmpty { path }
+            | ValueError::PathExtensionNotAllowed { path, .. }
+            | ValueError::UrlEmpty { path }
+            | ValueError::UrlInvalid { path, .. }
+            | ValueError::UrlSchemeNotAllowed { path, .. }
+            | ValueError::UrlHostNotAllowed { path, .. }
+            | ValueError::UrlHostMissing { path }
+            | ValueError::QuantityUnitNotAllowed { path, .. }
+            | ValueError::QuantityOutOfRange { path, .. }
+            | ValueError::NumericOutOfRange { path, .. }
+            | ValueError::SecretCategoryMismatch { path, .. }
+            | ValueError::QuotaTokenResourceMismatch { path, .. }
+            | ValueError::PermissionCardPolymorphicMismatch { path, .. } => path,
+        }
+    }
+}
+
 impl Display for ValueError {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         match self {

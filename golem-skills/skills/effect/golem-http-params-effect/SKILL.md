@@ -1,6 +1,6 @@
 ---
 name: golem-http-params-effect
-description: "Mapping HTTP path, query, header, and body values to Effect Golem agent parameters and mapping method results to responses. Use when defining request bindings, optional parameters, JSON bodies, response schemas, or unstructured HTTP inputs with @golemcloud/effect-golem."
+description: "Mapping HTTP path, query, header, and body values to Effect Golem actor (agent) parameters and mapping method results to responses. Use when defining request bindings, optional parameters, JSON bodies, response schemas, or unstructured HTTP inputs with @golemcloud/effect-golem."
 ---
 
 # HTTP Request and Response Parameter Mapping (Effect)
@@ -10,7 +10,7 @@ method parameter and result with Effect Schema. The Golem host performs the HTTP
 response rendering; handlers receive typed values and return `Effect` values rather than reading
 or constructing raw HTTP requests and responses.
 
-Load `golem-add-http-endpoint-effect` when the agent still needs a mount, endpoint declarations,
+Load `golem-add-http-endpoint-effect` when the actor still needs a mount, endpoint declarations,
 an implementation import in `src/main.ts`, or an `httpApi` deployment.
 
 ## Path Variables
@@ -40,8 +40,8 @@ export const TaskAgent = defineAgent({
 });
 ```
 
-Every agent id field must appear in the mount path. This Effect SDK has no API for binding
-a mount header to a agent id field. Mount paths also cannot contain query parameters or
+Every actor id field must appear in the mount path. This Effect SDK has no API for binding
+a mount header to an actor id field. Mount paths also cannot contain query parameters or
 catch-all variables.
 
 An endpoint catch-all captures the remaining path and must be its final segment:

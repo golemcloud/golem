@@ -949,8 +949,12 @@ object AgentDefinitionMacro {
             }
         }
 
-        val authRequired = extractAgentDefinitionBoolArg(symbol, "auth", positionalIndex = 3).getOrElse(false)
-        val phantomAgent = extractAgentDefinitionBoolArg(symbol, "phantomAgent", positionalIndex = 5).getOrElse(false)
+        val authRequired       = extractAgentDefinitionBoolArg(symbol, "auth", positionalIndex = 3).getOrElse(false)
+        val phantomAgentOption = extractAgentDefinitionBoolArg(symbol, "phantomAgent", positionalIndex = 5)
+        val phantomActorOption = extractAgentDefinitionBoolArg(symbol, "phantomActor", positionalIndex = 13)
+        if (phantomAgentOption.isDefined && phantomActorOption.isDefined)
+          report.errorAndAbort("Specify only one of phantomAgent and phantomActor")
+        val phantomAgent = phantomAgentOption.contains(true) || phantomActorOption.contains(true)
         val corsPatterns = extractAgentDefinitionCorsArg(symbol, positionalIndex = 4)
 
         val mount = HttpMountDetails(

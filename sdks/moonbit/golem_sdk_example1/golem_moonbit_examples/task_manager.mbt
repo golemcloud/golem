@@ -1,27 +1,30 @@
 ///|
 /// Priority level for tasks
+#derive(Eq, ToJson, @json.FromJson)
 #derive.golem_schema
 pub(all) enum Priority {
   Low
   Medium
   High
-} derive(Eq, ToJson, @json.FromJson)
+}
 
 ///|
 /// Information about a task
+#derive(ToJson, @json.FromJson)
 #derive.golem_schema
 pub(all) struct TaskInfo {
   title : String
   priority : Priority
   description : String?
-} derive(ToJson, @json.FromJson)
+}
 
 ///|
 /// A task management agent
+#derive(ToJson, @json.FromJson)
 #derive.agent
 struct TaskManager {
   tasks : Array[TaskInfo]
-} derive(ToJson, @json.FromJson)
+}
 
 ///|
 /// Creates a new empty task manager

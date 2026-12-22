@@ -1,9 +1,9 @@
 ---
 name: golem-add-ignite-ts
-description: "Using golem:rdbms/ignite2 from a TypeScript Golem agent. Use when the user asks to connect to Apache Ignite 2, run SQL over Ignite, or use Ignite from TypeScript agent code."
+description: "Using golem:rdbms/ignite2 from a TypeScript Golem actor (agent). Use when the user asks to connect to Apache Ignite 2, run SQL over Ignite, or use Ignite from TypeScript actor code."
 ---
 
-# Using Apache Ignite from a TypeScript Agent
+# Using Apache Ignite from a TypeScript Actor
 
 The TypeScript SDK ships a typed Apache Ignite 2 helper built on the
 `golem:rdbms/ignite2@1.5.0` host interface. Connection queries and transaction

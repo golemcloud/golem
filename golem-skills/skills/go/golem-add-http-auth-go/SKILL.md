@@ -1,13 +1,13 @@
 ---
 name: golem-add-http-auth-go
-description: "Requiring authentication on a Go agent's HTTP endpoints. Use when the user asks to add auth, require authentication, or protect HTTP endpoints in a Go Golem project."
+description: "Requiring authentication on a Go actor's (agent's) HTTP endpoints. Use when the user asks to add auth, require authentication, or protect HTTP endpoints in a Go Golem project."
 ---
 
 # Requiring Authentication on Go HTTP Endpoints
 
 ## Overview
 
-Golem authenticates HTTP endpoints via OIDC providers. Auth is declared on the agent **definition** — mount-wide with `Mount.Auth`, or per route with `golem.EndpointAuth` — and then wired to a security scheme in the manifest's (`golem.yaml`) `httpApi` deployment. Declaring auth in code without a matching deployment configuration only advertises the requirement; serving it needs the deployment.
+Golem authenticates HTTP endpoints via OIDC providers. Auth is declared on the actor **definition** — mount-wide with `Mount.Auth`, or per route with `golem.EndpointAuth` — and then wired to a security scheme in the manifest's (`golem.yaml`) `httpApi` deployment. Declaring auth in code without a matching deployment configuration only advertises the requirement; serving it needs the deployment.
 
 ## Steps
 
@@ -17,7 +17,7 @@ Golem authenticates HTTP endpoints via OIDC providers. Auth is declared on the a
 
 ## Auth on all endpoints (mount level)
 
-Set `Auth: true` on the `Mount` to require authentication for every endpoint of the agent:
+Set `Auth: true` on the `Mount` to require authentication for every endpoint of the actor:
 
 ```go
 type ID struct{ Name string }
@@ -49,7 +49,7 @@ var (
 
 ## Overriding the mount default
 
-A per-endpoint `golem.EndpointAuth` overrides the mount's `Auth`. Use `false` to open a single route on an otherwise-protected agent:
+A per-endpoint `golem.EndpointAuth` overrides the mount's `Auth`. Use `false` to open a single route on an otherwise-protected actor:
 
 ```go
 var Agent = golem.DefineAgent[ID](golem.Spec{
@@ -68,7 +68,7 @@ var (
 
 ## Receiving the principal
 
-Read who is calling from a `golem.Principal` field of the method's input struct. The host fills it for every invocation (an `OidcPrincipal` for an authenticated user), so it is never mapped from the path, query, headers or body, and callers leave it nil. `ctx.Principal()` is the principal the agent was initialized with:
+Read who is calling from a `golem.Principal` field of the method's input struct. The host fills it for every invocation (an `OidcPrincipal` for an authenticated user), so it is never mapped from the path, query, headers or body, and callers leave it nil. `ctx.Principal()` is the principal the actor was initialized with:
 
 ```go
 type ProfileIn struct {
@@ -87,7 +87,7 @@ agent.Handle(Profile, func(ctx *golem.Context[state], in ProfileIn) string {
 })
 ```
 
-The principal is one of `golem.OidcPrincipal`, `golem.AgentPrincipal` (another agent over RPC), `golem.GolemUserPrincipal` (a Golem account, e.g. the CLI) and `golem.AnonymousPrincipal`.
+The principal is one of `golem.OidcPrincipal`, `golem.AgentPrincipal` (another actor over RPC), `golem.GolemUserPrincipal` (a Golem account, e.g. the CLI) and `golem.AnonymousPrincipal`.
 
 ## Deployment configuration
 

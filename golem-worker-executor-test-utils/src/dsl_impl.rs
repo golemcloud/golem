@@ -1116,7 +1116,10 @@ impl TestDsl for TestWorkerExecutor {
         match response.result {
             Some(update_worker_response::Result::Success(_)) => Ok(()),
             Some(update_worker_response::Result::Failure(error)) => {
-                Err(anyhow!("Failed to update worker: {error:?}"))
+                let error: WorkerExecutorError = error
+                    .try_into()
+                    .map_err(|e| anyhow!("Failed converting error: {e}"))?;
+                Err(error.into())
             }
             _ => Err(anyhow!("Failed to update worker: unknown error")),
         }

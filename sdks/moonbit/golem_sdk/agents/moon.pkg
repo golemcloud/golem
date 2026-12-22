@@ -20,4 +20,6 @@ import {
   "golemcloud/golem_sdk/internal/test_support",
 } for "wbtest"
 
+warnings = "-result_error_return"
+
 supported_targets = "+wasm"

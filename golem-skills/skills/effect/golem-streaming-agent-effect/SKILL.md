@@ -1,9 +1,9 @@
 ---
 name: golem-streaming-agent-effect
-description: "Declares, implements, and calls streaming Effect agent methods. Use for WitTypes.AgentStream, nested streams, back-pressure, interruption, generated RPC clients, bridge SDKs, or CLI streaming."
+description: "Declares, implements, and calls streaming Effect actor (agent) methods. Use for WitTypes.AgentStream, nested streams, back-pressure, interruption, generated RPC clients, bridge SDKs, or CLI streaming."
 ---
 
-# Streaming Agent Methods with Effect
+# Streaming Actor Methods with Effect
 
 Declare streams with `WitTypes.AgentStream(itemSchema)` and use native Effect `Stream` values in
 handlers. Streams are recursive schema values: they can be direct inputs or outputs or appear in
@@ -61,7 +61,7 @@ StreamingAgent.implement({
 })
 ```
 
-Local Effect streams are reusable. Streams received from an agent invocation are affine and
+Local Effect streams are reusable. Streams received from an actor invocation are affine and
 single-reader: consuming, returning, or forwarding one transfers its endpoint. Do not run a second
 consumer or reuse the original after forwarding. Returning an untouched received `Stream` forwards
 it without collecting or copying it.
@@ -78,12 +78,12 @@ later invocation.
   guarantee; drain them concurrently when either may block waiting for demand.
 - Normal completion, early downstream termination, fiber interruption, transport disconnect, and
   fatal invocation failure are distinct outcomes.
-- A bare agent stream has no recoverable error terminal. Put `Schema.Result` (or another explicit
+- A bare actor stream has no recoverable error terminal. Put `Schema.Result` (or another explicit
   result schema) in the item type when callers must handle an application error and continue.
 - A producer or item-decoding failure fails the active stream or invocation; never convert it to
   clean EOF.
 
-## Calling Through Agent RPC
+## Calling Through Actor RPC
 
 Definition clients return Effects and require a scope while live streams or clients are owned:
 
@@ -105,7 +105,7 @@ and scheduling variants are omitted, and stream-bearing constructors are unsuppo
 For external Effect applications, declare `bridge.effect.external` as described by
 `golem-call-from-external-effect`. Generated calls return scoped Effects, and streaming values are
 native `Stream`s. Scope closure aborts the transport and releases open streams; keep the scope alive
-until every output is consumed. External tool bridges are not supported, while guest tool clients
+until every output is consumed. External function bridges are not supported, while guest function clients
 can expose their separate stdin/stdout byte streams.
 
 ## CLI and MCP
@@ -115,8 +115,8 @@ stream parameter. Nested or multiple input streams require an SDK client. Struct
 sequence of lifecycle documents. Ctrl-C or disconnect detaches without cancelling the durable
 invocation; save and resume the CLI session to reconnect.
 
-MCP uses Streamable HTTP, but currently rejects agent methods whose schemas recursively contain an
-agent stream. Expose a bounded stream-free adapter when the same capability must be callable from
+MCP uses Streamable HTTP, but currently rejects actor methods whose schemas recursively contain an
+actor stream. Expose a bounded stream-free adapter when the same capability must be callable from
 MCP.
 
 ## Start and Verify
@@ -128,4 +128,4 @@ golem deploy --yes
 ```
 
 For a runnable nested input/output and early-cancellation example, see the Effect SDK's
-[streaming RPC agent](https://github.com/golemcloud/golem/blob/main/sdks/effect/integration-test/components/agents/src/p3-agent.ts).
+[streaming RPC actor](https://github.com/golemcloud/golem/blob/main/sdks/effect/integration-test/components/agents/src/p3-agent.ts).

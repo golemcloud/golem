@@ -12,7 +12,9 @@ package golem.runtime.rpc
 
 import scala.concurrent.Future
 
-final case class InvocationMetadata(agentId: String, idempotencyKey: String)
+final case class InvocationMetadata(agentId: String, idempotencyKey: String) {
+  def actorId: String = agentId
+}
 
 final case class InvocationResult[+A](metadata: InvocationMetadata, value: A)
 

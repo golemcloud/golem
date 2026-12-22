@@ -1,12 +1,12 @@
 ---
 name: golem-add-agent-effect
-description: "Adding an Effect-based agent to a Golem component. Use when creating or defining an agent type, adding agent methods, schemas, durable state, or Effect implementations in an @golemcloud/effect-golem project."
+description: "Adding an Effect-based actor (agent) to a Golem component. Use when creating or defining an actor type, adding actor methods, schemas, durable state, or Effect implementations in an @golemcloud/effect-golem project."
 ---
 
-# Adding an Agent to an Effect Golem Component
+# Adding an Actor to an Effect Golem Component
 
-Effect Golem agents declare their public contract with Effect Schema and implement every method
-as an `Effect`. A top-level `defineAgent(...).implement({ init, methods })` call registers the agent when its
+Effect Golem actors declare their public contract with Effect Schema and implement every method
+as an `Effect`. A top-level `defineAgent(...).implement({ init, methods })` call registers the actor when its
 module is imported.
 
 ## Steps
@@ -19,7 +19,7 @@ module is imported.
 5. Add `import "./<agent-name>.js"` to `src/main.ts` so the implementation registers.
 6. Run `golem build` to type-check and build the component.
 
-## Durable Agent Example
+## Durable Actor Example
 
 ```typescript
 import { Effect, Ref, Schema } from "effect";
@@ -156,13 +156,13 @@ represent normal business outcomes.
 ## Key Constraints
 
 - Import Effect APIs from `effect` and Golem APIs from `@golemcloud/effect-golem`.
-- Use Effect Schema values for every agent id field, method parameter, success, and typed
+- Use Effect Schema values for every actor id field, method parameter, success, and typed
   error.
-- Constructor parameters define durable agent identity.
+- Constructor parameters define durable actor identity.
 - Handlers return `Effect` values; do not implement them as plain `async` functions.
 - Use `Snapshot.ref<Saved>()` when a snapshotted `Ref` contains the saved schema value.
 - Keep snapshot values schema-serializable; do not put JavaScript `Map`, functions, or services in
   snapshot state.
-- Agents are created on first invocation and process invocations sequentially.
+- Actors are created on first invocation and process invocations sequentially.
 - Import every implementation module from `src/main.ts` for side-effect registration.
 - Do not edit files under `golem-temp/`.

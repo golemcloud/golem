@@ -1,10 +1,11 @@
 ///|
 /// Counter agent in MoonBit
+#derive(ToJson, @json.FromJson)
 #derive.agent(snapshotting="every_n(1)")
 struct Counter {
   name : String
   mut value : UInt64
-} derive(ToJson, @json.FromJson)
+}
 
 ///|
 /// Creates a new counter with the given name
@@ -28,9 +29,4 @@ pub fn Counter::decrement(self : Self) -> Unit {
 /// Returns the current value of the counter
 pub fn Counter::get_value(self : Self) -> UInt64 {
   self.value
-}
-
-///|
-fn main {
-
 }

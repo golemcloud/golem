@@ -409,6 +409,30 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
         &mut self,
         pending_invocation: PendingInvocationRef,
     ) -> CommandOutcome {
+        // The selection read the pending invocations before it took the queue lock, so a
+        // cancellation committed in between left this entry stale, and the invocation must not
+        // start. The check and the recorded key share the lock that `Worker::cancel_invocation`
+        // holds while it withdraws an invocation: a later cancellation finds the key and waits
+        // for its release, so the entry stays pending, and visible to an interrupt, until
+        // `AgentInvocationStarted` consumes it or the loop lets it go without starting it.
+        let still_pending = {
+            let mut taken = self.durable_invocation_taken.key.lock().await;
+            let still_pending = self.parent.get_repaired_status().await.map(|status| {
+                status
+                    .pending_invocations
+                    .iter()
+                    .any(|pending| pending.oplog_index == pending_invocation.oplog_index)
+            });
+            if matches!(still_pending, Ok(true)) {
+                *taken = pending_invocation.idempotency_key().cloned();
+            }
+            still_pending
+        };
+        match still_pending {
+            Ok(true) => {}
+            Ok(false) => return CommandOutcome::Continue,
+            Err(error) => return self.unreadable_oplog_outcome(&error).await,
+        }
         let idempotency_key = pending_invocation.idempotency_key();
         let origin = match idempotency_key {
             Some(idempotency_key) => self
@@ -434,6 +458,7 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
         {
             Ok(invocation) => invocation,
             Err(error) => {
+                self.durable_invocation_taken.release().await;
                 warn!(
                     agent_id = %self.owned_agent_id.agent_id,
                     "Failed to hydrate pending invocation from oplog: {error}"
@@ -482,6 +507,7 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
         }
         .instrument(pickup_span)
         .await;
+        self.durable_invocation_taken.release().await;
 
         match outcome {
             CommandOutcome::Continue => {

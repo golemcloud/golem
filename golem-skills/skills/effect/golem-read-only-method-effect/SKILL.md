@@ -1,6 +1,6 @@
 ---
 name: golem-read-only-method-effect
-description: Adds cacheable read-only methods to Effect Golem agents. Use for queries that do not mutate agent state.
+description: Adds cacheable read-only methods to Effect Golem actors (agents). Use for queries that do not mutate actor state.
 ---
 
 # Read-only Effect methods

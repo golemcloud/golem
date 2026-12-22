@@ -1,4 +1,4 @@
-# Calling Agents with Runtime Reflection (Rust)
+# Calling Actors with Runtime Reflection (Rust)
 
 Choose the narrowest of four client approaches:
 
@@ -9,12 +9,12 @@ Choose the narrowest of four client approaches:
 | Discovered clients | The environment's immutable metadata snapshot | Types or methods are selected at runtime and need validation or JSON projection |
 | Fully dynamic clients | Manually packed `SchemaValue` / `TypedSchemaValue` | Infrastructure deliberately retains no schema authority |
 
-A method-only agent client binds an existing durable identity and never creates
+A method-only actor client binds an existing durable identity and never creates
 or discovers one. A full client declares the type, constructor, lifecycle, and
 optional config, so it owns durable, phantom, and ephemeral creation. Dynamic
-agent clients start from an existing durable identity; the explicit ephemeral
+actor clients start from an existing durable identity; the explicit ephemeral
 constructor is a one-shot invocation address whose final identity comes from
-invocation metadata. Tool namespaces are discoverable but only nodes
+invocation metadata. Function namespaces are discoverable but only nodes
 with command bodies are callable.
 
 ## Validation and Optional Values
@@ -23,7 +23,7 @@ Validation happens at three different boundaries:
 
 | Boundary | What Rust validates | What remains authoritative remotely |
 |---|---|---|
-| Definition/build | Schema well-formedness, duplicate caller-owned tool paths, command-tree restrictions | Whether an optimistic caller-defined target is deployed |
+| Definition/build | Schema well-formedness, duplicate caller-owned function paths, command-tree restrictions | Whether an optimistic caller-defined target is deployed |
 | Pack/create/start | JSON shape, exact integer range, constructor/config shape, required stdin/stdout/stderr, defaults, `Present`, nested `ValueIs`, and command constraints | Authorization, registered lifecycle, effective config and secrets |
 | Completion | Result cardinality, resolved graph equivalence, declared custom-error payloads, and value decoding | Execution failures and undeclared remote errors |
 
@@ -32,11 +32,11 @@ treats an omitted optional record field or an explicit `null` as absent; re-enco
 may include that field with `null`, and reflection JSON Schema omits it from
 `required`. When using
 `SchemaValue` directly, use `SchemaValue::Option { inner: None }` or
-`SchemaValue::Option { inner: Some(Box::new(value)) }`. Optional tool scalar
+`SchemaValue::Option { inner: Some(Box::new(value)) }`. Optional function scalar
 positionals and options use that option carrier. Repeatable/tail inputs use an
 empty list for absence, flags use their effective boolean/count value, and an
 explicit default is represented by the default value. Do not replace an absent
-optional carrier with a zero or empty string. In tool command JSON, an omitted
+optional carrier with a zero or empty string. In function command JSON, an omitted
 scalar option, positional with a declared default, or flag takes its declared
 default, and the command input JSON Schema does not require it.
 
@@ -50,9 +50,9 @@ Capabilities, futures, and streams cannot be packed or unpacked as reflected
 JSON. Their reflection JSON Schema projection is unsatisfiable; use
 schema-native value APIs for those leaves.
 
-## Discover Agent Types
+## Discover Actor Types
 
-Discover the agent types registered in the current environment:
+Discover the actor types registered in the current environment:
 
 ```rust
 use golem_rust::{get_agent_type, get_all_agent_types};
@@ -66,7 +66,7 @@ for method in counter_type.methods() {
 }
 ```
 
-Agent type names are environment-unique. `AgentType` exposes the current
+Actor type names are environment-unique. `AgentType` exposes the current
 implementation component, lifecycle mode, constructor schema, and method
 schemas. Discovery is authoritative for reflected calls; it does not modify a
 caller-owned definition or retry a call after schema changes. Rust lookup helpers
@@ -211,7 +211,7 @@ let logical = ephemeral.new_phantom(&constructor)?;
 let known_ephemeral = ephemeral.get_phantom(phantom_id, &constructor)?;
 ```
 
-Only fully defined durable clients expose `bind`. It checks the declared agent
+Only fully defined durable clients expose `bind`. It checks the declared actor
 name and validates the parsed constructor value against `CounterId`; an ID
 with a different constructor shape is rejected before transport creation.
 Config-aware factories exist only after `.config::<C>()`, and accept
@@ -223,7 +223,7 @@ keep their established call signatures. Malformed declared remote outputs,
 including unexpected unit values on awaited or pending calls, report
 `GolemReflectError::MalformedRemoteOutput`.
 
-## Construct and Bind Agent IDs
+## Construct and Bind Actor IDs
 
 When reflected metadata is available, let the reflected constructor schema
 validate the identity:
@@ -237,7 +237,7 @@ let typed = CounterApiClient::bind(&agent_id)?;
 ```
 
 `get_agent_type_for(&agent_id)` resolves the currently registered type for an
-existing identity. It does not create the agent.
+existing identity. It does not create the actor.
 
 For fully dynamic infrastructure, construct an environment-scoped ID from a type
 name, manually packed constructor record, and optional phantom UUID:
@@ -278,7 +278,7 @@ let result = agent_id
 Dynamic methods also support `trigger_value`, `pending_value`, and
 `schedule_value`. They never use caller-authored or reflected schemas.
 
-## Discovery to a Fully Dynamic Agent
+## Discovery to a Fully Dynamic Actor
 
 Keep the discovered schemas beside the dynamic client and apply their policy
 explicitly. Moving a packed value into `DynamicAgentClient` does not make that
@@ -334,16 +334,16 @@ This awaited example owns no stream or pending handle. If packed values contain
 owned streams, transfer each input once and consume or close every returned
 stream; cancel or await any pending invocation before abandoning it.
 
-## Discover and Call Tools
+## Discover and Call Functions
 
-Tool discovery returns one immutable registration snapshot. Walk `root()` or
+Function discovery returns one immutable registration snapshot. Walk `root()` or
 `node()` to show every namespace and its documentation; check `is_callable()`
 before converting a node to a `ToolCommand`:
 
 Rust deliberately keeps metadata-only `ToolNode` separate from callable
-`ToolCommand`. Tool reflection uses `ToolReflectionError` so metadata and local
+`ToolCommand`. Function reflection uses `ToolReflectionError` so metadata and local
 input failures remain distinct from the nested transport and remote `ToolError`;
-agent schema helpers continue to use `GolemReflectError`.
+actor schema helpers continue to use `GolemReflectError`.
 
 ```rust
 use golem_rust::{SchemaValue, get_tool_type};
@@ -411,16 +411,16 @@ async fn search() -> Result<Vec<String>, Box<dyn std::error::Error>> {
 `client()` uses the definition's declared name; `client_for()` supplies a name
 for an unnamed reusable definition. Both are fallible. They validate the local
 typed schema before transport creation and invocation but intentionally do not
-discover the remote tool. Use `DynamicToolClient` only for already packed
+discover the remote function. Use `DynamicToolClient` only for already packed
 `TypedSchemaValue` inputs and explicit command paths.
 
 ## Phantom and Ephemeral Lifecycles
 
 Reflected durable factories support normal lookup, known phantom UUIDs, and
-new phantom UUIDs. A new durable phantom returns its client, reusable agent ID,
+new phantom UUIDs. A new durable phantom returns its client, reusable actor ID,
 and phantom UUID together.
 
-Create ephemeral agents through a full reflected or caller-owned client. A
+Create ephemeral actors through a full reflected or caller-owned client. A
 reflected factory returns a one-shot client without a reusable pre-invocation
 identity:
 

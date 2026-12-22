@@ -47,26 +47,49 @@ enum ResumeDecision {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum UpdateDecision {
-    Ignore,
+    Refuse(UpdateRefusal),
     Queue,
     QueueAndStart,
     QueueAndRestart,
 }
 
-fn interrupt_decision(status: &AgentStatus, recover_immediately: bool) -> InterruptDecision {
+/// Whether an `Idle` agent has pending invocations. An interrupt stops such an agent as it stops
+/// a running one. A pending manual update alone is not such work, so an interrupt of an idle
+/// agent whose only pending entry is a manual update stays ignored.
+pub(in crate::worker) fn idle_with_pending_invocations(
+    status: &golem_common::model::AgentStatusRecord,
+) -> bool {
+    status.status == AgentStatus::Idle
+        && status
+            .pending_invocations
+            .iter()
+            .any(|pending| !pending.is_manual_update())
+}
+
+/// `has_work` is whether an `Idle` agent has work that its status does not show yet: pending
+/// invocations, or one the invocation loop has taken before its `AgentInvocationStarted` entry.
+fn interrupt_decision(
+    status: &AgentStatus,
+    has_work: bool,
+    recover_immediately: bool,
+) -> InterruptDecision {
     match status {
-        AgentStatus::Exited
+        AgentStatus::Idle if !has_work => InterruptDecision::Ignore,
+        AgentStatus::Exited | AgentStatus::Failed | AgentStatus::Interrupted => {
+            InterruptDecision::Ignore
+        }
+        AgentStatus::Running
+        | AgentStatus::Suspended
+        | AgentStatus::Retrying
         | AgentStatus::Idle
-        | AgentStatus::Failed
-        | AgentStatus::Interrupted => InterruptDecision::Ignore,
-        AgentStatus::Running | AgentStatus::Suspended | AgentStatus::Retrying
             if recover_immediately =>
         {
             InterruptDecision::Restart
         }
-        AgentStatus::Running | AgentStatus::Suspended | AgentStatus::Retrying => {
-            InterruptDecision::Interrupt
-        }
+        AgentStatus::Running
+        | AgentStatus::Suspended
+        | AgentStatus::Retrying
+        | AgentStatus::Idle => InterruptDecision::Interrupt,
     }
 }
 
@@ -90,10 +113,43 @@ fn resume_decision(
     }
 }
 
+/// Why a worker's status refuses an update.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum UpdateRefusal {
+    /// A manual update runs its save hook in the failed instance. An automatic update replays
+    /// the history on the target instead, so only a manual update is refused.
+    Failed,
+    Exited,
+}
+
+impl UpdateRefusal {
+    /// The refusal of a manual update by `status`, or `None` when the status admits one.
+    pub(super) fn of_manual_update(status: AgentStatus) -> Option<Self> {
+        match status {
+            AgentStatus::Failed => Some(Self::Failed),
+            AgentStatus::Exited => Some(Self::Exited),
+            AgentStatus::Running
+            | AgentStatus::Idle
+            | AgentStatus::Suspended
+            | AgentStatus::Interrupted
+            | AgentStatus::Retrying => None,
+        }
+    }
+
+    pub(super) fn error(self) -> WorkerExecutorError {
+        WorkerExecutorError::invalid_request(match self {
+            Self::Failed => {
+                "Cannot manually update a failed worker. Use revert or an automatic update to recover it"
+            }
+            Self::Exited => "Cannot update an exited worker",
+        })
+    }
+}
+
 fn update_decision(status: &AgentStatus, mode: UpdateMode, disable_wakeup: bool) -> UpdateDecision {
     match mode {
         UpdateMode::Automatic => match status {
-            AgentStatus::Exited => UpdateDecision::Ignore,
+            AgentStatus::Exited => UpdateDecision::Refuse(UpdateRefusal::Exited),
             AgentStatus::Interrupted
             | AgentStatus::Suspended
             | AgentStatus::Retrying
@@ -106,13 +162,11 @@ fn update_decision(status: &AgentStatus, mode: UpdateMode, disable_wakeup: bool)
             }
             AgentStatus::Running | AgentStatus::Idle => UpdateDecision::QueueAndRestart,
         },
-        UpdateMode::Manual => {
-            if disable_wakeup {
-                UpdateDecision::Queue
-            } else {
-                UpdateDecision::QueueAndStart
-            }
-        }
+        UpdateMode::Manual => match UpdateRefusal::of_manual_update(*status) {
+            Some(refusal) => UpdateDecision::Refuse(refusal),
+            None if disable_wakeup => UpdateDecision::Queue,
+            None => UpdateDecision::QueueAndStart,
+        },
     }
 }
 
@@ -183,9 +237,20 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             Err(WorkerExecutorError::AgentNotFound { .. }) => return Ok(()),
             Err(error) => return Err(error),
         };
+        // The status says `Idle` until the invocation loop commits the `AgentInvocationStarted`
+        // of the invocation it took. Until then the invocation stays among the pending
+        // invocations, because `cancel_invocation` does not withdraw a taken invocation, and
+        // `Started` moves the status to `Running` and removes the pending entry in one fold. So
+        // the status and the pending invocations of one snapshot always show the work. A start
+        // that replays the history of an idle agent without pending invocations is not such
+        // work and stays ignored.
         let metadata = worker.get_latest_worker_metadata().await;
-
-        let decision = interrupt_decision(&metadata.last_known_status.status, recover_immediately);
+        let idle_with_work = idle_with_pending_invocations(&metadata.last_known_status);
+        let decision = interrupt_decision(
+            &metadata.last_known_status.status,
+            idle_with_work,
+            recover_immediately,
+        );
         if decision == InterruptDecision::Ignore {
             match metadata.last_known_status.status {
                 AgentStatus::Exited => warn!("Attempted interrupting worker which already exited"),
@@ -202,6 +267,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         if decision == InterruptDecision::Interrupt {
             match metadata.last_known_status.status {
                 AgentStatus::Suspended => debug!("Marking suspended worker as interrupted"),
+                AgentStatus::Idle => debug!("Interrupting idle worker with work in progress"),
                 AgentStatus::Retrying => {
                     debug!("Marking worker scheduled to be retried as interrupted")
                 }
@@ -308,23 +374,35 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     {
         let worker = Self::get_existing_suspended(deps, owned_agent_id, principal).await?;
         worker.ensure_component_agent_ingress("update")?;
-        let metadata = worker.get_latest_worker_metadata().await;
         if worker.deletion_owns_retirement().await {
             return Err(WorkerExecutorError::invalid_request(
                 "Worker is being deleted",
             ));
         }
 
-        if metadata.last_known_status.component_revision == target_revision {
+        // The decision, the revision comparison and the duplicate checks read a repaired status.
+        // A detached status can still show a healthy source that the oplog records as failed.
+        // Deletion can stop the state actor after the check above, so the read must not panic.
+        let status = worker.try_get_repaired_status().await?;
+        if status.component_revision == target_revision {
             return Err(WorkerExecutorError::invalid_request(
                 "Worker is already at the target version",
             ));
         }
 
-        if metadata.agent_mode == AgentMode::Ephemeral {
+        let persisted_mode = worker.agent_mode();
+        if persisted_mode == AgentMode::Ephemeral {
             return Err(WorkerExecutorError::invalid_request(
                 "Ephemeral workers cannot be updated",
             ));
+        }
+
+        // No target revision can make a refused source run an update, so the refusal does not
+        // wait for the target's metadata. A source that fails after this decision is refused by
+        // the admission's recheck in the state actor.
+        let decision = update_decision(&status.status, mode, disable_wakeup);
+        if let UpdateDecision::Refuse(refusal) = decision {
+            return Err(refusal.error());
         }
 
         // A worker's durable agent mode selects its oplog namespace and cannot change across
@@ -343,40 +421,33 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             && let Some(target_agent_type) = target_component_metadata
                 .metadata
                 .find_agent_type_by_name_ref(&agent_id.agent_type)
+            && target_agent_type.mode != persisted_mode
         {
-            let persisted_mode = metadata.agent_mode;
-            if target_agent_type.mode != persisted_mode {
-                return Err(WorkerExecutorError::invalid_request(format!(
-                    "Cannot update worker {} from {:?} to component revision {}: the agent type \
-                     '{}' has mode {:?} in the target revision but the worker was created with \
-                     mode {:?}. Changing an agent type's mode across revisions is not supported.",
-                    owned_agent_id,
-                    persisted_mode,
-                    target_revision,
-                    agent_id.agent_type,
-                    target_agent_type.mode,
-                    persisted_mode,
-                )));
-            }
+            return Err(WorkerExecutorError::invalid_request(format!(
+                "Cannot update worker {} from {:?} to component revision {}: the agent type \
+                 '{}' has mode {:?} in the target revision but the worker was created with \
+                 mode {:?}. Changing an agent type's mode across revisions is not supported.",
+                owned_agent_id,
+                persisted_mode,
+                target_revision,
+                agent_id.agent_type,
+                target_agent_type.mode,
+                persisted_mode,
+            )));
         }
 
         match mode {
             UpdateMode::Automatic => {
-                if has_duplicate_pending_update(&metadata.last_known_status, target_revision) {
+                if has_duplicate_pending_update(&status, target_revision) {
                     return Err(WorkerExecutorError::invalid_request(
                         "The same update is already in progress",
                     ));
                 }
             }
             UpdateMode::Manual => {
-                if metadata
-                    .last_known_status
-                    .pending_invocations
-                    .iter()
-                    .any(|invocation| {
-                        invocation.manual_update_target_revision == Some(target_revision)
-                    })
-                {
+                if status.pending_invocations.iter().any(|invocation| {
+                    invocation.manual_update_target_revision == Some(target_revision)
+                }) {
                     return Err(WorkerExecutorError::invalid_request(
                         "The same update is already in progress",
                     ));
@@ -384,11 +455,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             }
         }
 
-        let decision = update_decision(&metadata.last_known_status.status, mode, disable_wakeup);
         match (mode, decision) {
-            (UpdateMode::Automatic, UpdateDecision::Ignore) => Err(
-                WorkerExecutorError::invalid_request("Cannot update an exited worker"),
-            ),
             (UpdateMode::Automatic, decision) => {
                 debug!("Enqueuing update");
                 let update_attempt_index = worker.enqueue_automatic_update(target_revision).await?;
@@ -409,7 +476,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                             Self::start_if_needed(worker).await?;
                         }
                     }
-                    UpdateDecision::Ignore => unreachable!(),
+                    UpdateDecision::Refuse(_) => unreachable!(),
                 }
                 Ok(update_attempt_index)
             }
@@ -423,7 +490,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                     UpdateDecision::QueueAndStart => {
                         Self::start_if_needed(worker).await?;
                     }
-                    UpdateDecision::Ignore | UpdateDecision::QueueAndRestart => unreachable!(),
+                    UpdateDecision::Refuse(_) | UpdateDecision::QueueAndRestart => unreachable!(),
                 }
                 Ok(update_attempt_index)
             }
@@ -656,9 +723,54 @@ mod tests {
         for ((status, expected), expected_recovering) in
             STATUSES.iter().zip(expected).zip(expected_recovering)
         {
-            assert_eq!(interrupt_decision(status, false), expected);
-            assert_eq!(interrupt_decision(status, true), expected_recovering);
+            assert_eq!(interrupt_decision(status, false, false), expected);
+            assert_eq!(interrupt_decision(status, false, true), expected_recovering);
         }
+
+        // Work in progress changes only the decision for an idle status.
+        for status in STATUSES {
+            let (expected, expected_recovering) = if status == AgentStatus::Idle {
+                (InterruptDecision::Interrupt, InterruptDecision::Restart)
+            } else {
+                (
+                    interrupt_decision(&status, false, false),
+                    interrupt_decision(&status, false, true),
+                )
+            };
+            assert_eq!(interrupt_decision(&status, true, false), expected);
+            assert_eq!(interrupt_decision(&status, true, true), expected_recovering);
+        }
+    }
+
+    /// An idle agent whose only pending entry is a manual update has no work that an interrupt
+    /// stops; a pending invocation next to it is such work.
+    #[test]
+    fn a_pending_manual_update_alone_is_not_work_for_an_idle_interrupt() {
+        use golem_common::model::agent::PendingInvocationRef;
+        use golem_common::model::oplog::OplogIndex;
+
+        let manual_update = PendingInvocationRef {
+            timestamp: Timestamp::now_utc(),
+            oplog_index: OplogIndex::from_u64(5),
+            idempotency_key: None,
+            manual_update_target_revision: Some(ComponentRevision::new(1).unwrap()),
+        };
+        let invocation = PendingInvocationRef {
+            timestamp: Timestamp::now_utc(),
+            oplog_index: OplogIndex::from_u64(6),
+            idempotency_key: Some(IdempotencyKey::fresh()),
+            manual_update_target_revision: None,
+        };
+        let mut status = AgentStatusRecord {
+            status: AgentStatus::Idle,
+            pending_invocations: vec![manual_update],
+            ..AgentStatusRecord::default()
+        };
+        assert!(!idle_with_pending_invocations(&status));
+        status.pending_invocations.push(invocation);
+        assert!(idle_with_pending_invocations(&status));
+        status.status = AgentStatus::Running;
+        assert!(!idle_with_pending_invocations(&status));
     }
 
     #[test]
@@ -704,7 +816,7 @@ mod tests {
             UpdateDecision::QueueAndStart,
             UpdateDecision::QueueAndStart,
             UpdateDecision::QueueAndStart,
-            UpdateDecision::Ignore,
+            UpdateDecision::Refuse(UpdateRefusal::Exited),
         ];
         let automatic_without_wakeup = [
             UpdateDecision::QueueAndRestart,
@@ -713,27 +825,43 @@ mod tests {
             UpdateDecision::Queue,
             UpdateDecision::Queue,
             UpdateDecision::Queue,
-            UpdateDecision::Ignore,
+            UpdateDecision::Refuse(UpdateRefusal::Exited),
+        ];
+        let manual = [
+            UpdateDecision::QueueAndStart,
+            UpdateDecision::QueueAndStart,
+            UpdateDecision::QueueAndStart,
+            UpdateDecision::QueueAndStart,
+            UpdateDecision::QueueAndStart,
+            UpdateDecision::Refuse(UpdateRefusal::Failed),
+            UpdateDecision::Refuse(UpdateRefusal::Exited),
+        ];
+        let manual_without_wakeup = [
+            UpdateDecision::Queue,
+            UpdateDecision::Queue,
+            UpdateDecision::Queue,
+            UpdateDecision::Queue,
+            UpdateDecision::Queue,
+            UpdateDecision::Refuse(UpdateRefusal::Failed),
+            UpdateDecision::Refuse(UpdateRefusal::Exited),
         ];
 
-        for ((status, expected), expected_without_wakeup) in
-            STATUSES.iter().zip(automatic).zip(automatic_without_wakeup)
-        {
+        for (i, status) in STATUSES.iter().enumerate() {
             assert_eq!(
                 update_decision(status, UpdateMode::Automatic, false),
-                expected
+                automatic[i]
             );
             assert_eq!(
                 update_decision(status, UpdateMode::Automatic, true),
-                expected_without_wakeup
+                automatic_without_wakeup[i]
             );
             assert_eq!(
                 update_decision(status, UpdateMode::Manual, false),
-                UpdateDecision::QueueAndStart
+                manual[i]
             );
             assert_eq!(
                 update_decision(status, UpdateMode::Manual, true),
-                UpdateDecision::Queue
+                manual_without_wakeup[i]
             );
         }
     }
@@ -964,26 +1092,79 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             }
         }
     }
+    /// Withdraws the pending invocation with `idempotency_key` if it has not started, and returns
+    /// whether it did. An invocation that the invocation loop took stays pending until its
+    /// `AgentInvocationStarted` is committed or the loop lets it go, for example on an interrupt,
+    /// so the cancellation waits for that and then decides.
     pub async fn cancel_invocation(
+        &self,
+        idempotency_key: IdempotencyKey,
+    ) -> Result<bool, WorkerExecutorError> {
+        loop {
+            let instance_guard = self.lock_non_stopping_worker().await;
+
+            if instance_guard.ensure_not_deleting().is_err() {
+                return Err(WorkerExecutorError::invalid_request(
+                    "Cannot cancel invocation on a deleting worker",
+                ));
+            };
+            // Held until the withdrawal is committed, so the loop's recheck in
+            // `execute_selected_durable` either sees the withdrawal or records its key first.
+            let taken = match &*instance_guard {
+                WorkerInstance::Running(running) => Some(running.durable_invocation_taken.clone()),
+                _ => None,
+            };
+            let mut taken_key = match &taken {
+                Some(taken) => Some(taken.key.lock().await),
+                None => None,
+            };
+            if let Some(taken) = &taken
+                && let Some(key) = taken_key.take_if(|key| key.as_ref() == Some(&idempotency_key))
+            {
+                let released = taken.wait_for_release(key);
+                drop(instance_guard);
+                released.await;
+                continue;
+            }
+            // The invocation may have started while this waited for its release.
+            if !self
+                .get_repaired_status()
+                .await?
+                .pending_invocations
+                .iter()
+                .any(|pending| pending.idempotency_key() == Some(&idempotency_key))
+            {
+                return Ok(false);
+            }
+
+            self.add_and_commit_oplog_internal(
+                &instance_guard,
+                OplogEntry::cancel_pending_invocation(idempotency_key),
+                Some(WorkerCommand::WorkAvailable),
+            )
+            .await?;
+
+            drop(taken_key);
+            drop(instance_guard);
+            return Ok(true);
+        }
+    }
+
+    /// Removes a pending entry whose invocation already has a result. The invocation loop calls
+    /// this for an entry it took, for which [`Self::cancel_invocation`] would wait on the loop
+    /// itself.
+    pub(in crate::worker) async fn discard_pending_duplicate(
         &self,
         idempotency_key: IdempotencyKey,
     ) -> Result<(), WorkerExecutorError> {
         let instance_guard = self.lock_non_stopping_worker().await;
-
-        if instance_guard.ensure_not_deleting().is_err() {
-            return Err(WorkerExecutorError::invalid_request(
-                "Cannot cancel invocation on a deleting worker",
-            ));
-        };
-
+        instance_guard.ensure_not_deleting()?;
         self.add_and_commit_oplog_internal(
             &instance_guard,
             OplogEntry::cancel_pending_invocation(idempotency_key),
             Some(WorkerCommand::WorkAvailable),
         )
         .await?;
-
-        drop(instance_guard);
         Ok(())
     }
     pub(in crate::worker) async fn revert_to_last_oplog_index(

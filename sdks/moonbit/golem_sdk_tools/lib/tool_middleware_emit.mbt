@@ -1,7 +1,8 @@
 ///|
+#derive(Debug, Eq)
 pub suberror ToolMiddlewareEmitError {
   ToolMiddlewareEmitError(String)
-} derive(Debug, Eq)
+}
 
 ///|
 fn tool_middleware_emit_fail(
@@ -137,7 +138,7 @@ fn middleware_value_type(surface : ToolMiddlewareCommandInfo) -> ParamType? {
 
 ///|
 fn middleware_is_infallible(surface : ToolMiddlewareCommandInfo) -> Bool {
-  surface.error_type == Simple("@tool.NoToolError")
+  canonical_middleware_type(surface.error_type) == Simple("@tool.NoToolError")
 }
 
 ///|
@@ -499,6 +500,7 @@ fn emit_monomorphic_tool_middleware_registration(
 }
 
 ///|
+#alias(generate_function_middleware_registration)
 pub fn generate_tool_middleware_registration(
   middlewares : Array[ToolMiddlewareInfo],
   tools : Array[ToolInfo],

@@ -29,12 +29,12 @@
 // emits the raw integer token instead of a lossy double.
 
 ///|
-fn json_int(i : Int) -> Json {
+fn json_int(i : Int32) -> Json {
   Json::number(i.to_double(), repr=i.to_string())
 }
 
 ///|
-fn json_uint(u : UInt) -> Json {
+fn json_uint(u : UInt32) -> Json {
   Json::number(u.to_double(), repr=u.to_string())
 }
 
@@ -112,7 +112,7 @@ pub fn schema_value_check_text(value : SchemaValue) -> Unit raise {
   }
   match value {
     CharValue(v) =>
-      if !(v is (0..=0xD7FF) || v is (0xE000..=0x10FFFF)) {
+      if !(v is (0..<=0xD7FF) || v is (0xE000..<=0x10FFFF)) {
         raise BridgeError("char value is not a Unicode scalar value: \{v}")
       }
     StringValue(v) => text(v, "string value")
@@ -889,7 +889,12 @@ fn parse_schema_float(value : Json) -> Double raise {
 }
 
 ///|
-fn parse_int_range(j : Json, lo : Int, hi : Int, kind : String) -> Int raise {
+fn parse_int_range(
+  j : Json,
+  lo : Int32,
+  hi : Int32,
+  kind : String,
+) -> Int32 raise {
   let n = @string.parse_int(number_literal(j))
   if n < lo || n > hi {
     raise BridgeError("\{kind} value \{n} out of range [\{lo}, \{hi}]")

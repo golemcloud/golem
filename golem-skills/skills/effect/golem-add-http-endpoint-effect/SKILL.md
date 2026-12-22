@@ -1,29 +1,29 @@
 ---
 name: golem-add-http-endpoint-effect
-description: "Exposing an Effect-based Golem agent over HTTP. Use when adding HTTP mounts, REST endpoints, request parameter bindings, or an httpApi deployment to an @golemcloud/effect-golem agent."
+description: "Exposing an Effect-based Golem actor (agent) over HTTP. Use when adding HTTP mounts, REST endpoints, request parameter bindings, or an httpApi deployment to an @golemcloud/effect-golem actor."
 ---
 
-# Adding HTTP Endpoints to an Effect Golem Agent
+# Adding HTTP Endpoints to an Effect Golem Actor
 
-Effect agents publish HTTP route metadata with the `Http` namespace from
+Effect actors publish HTTP route metadata with the `Http` namespace from
 `@golemcloud/effect-golem`. The Golem host serves the routes, decodes path, query, header, and JSON
-body values into method parameters, invokes the agent, and maps the method result to an HTTP
+body values into method parameters, invokes the actor, and maps the method result to an HTTP
 response.
 
 ## Steps
 
-1. Define the agent and its methods with `defineAgent`, `method`, and Effect Schema.
-2. Add `http: Http.mount(...)` to the agent definition.
+1. Define the actor and its methods with `defineAgent`, `method`, and Effect Schema.
+2. Add `http: Http.mount(...)` to the actor definition.
 3. Add an `http: [Http.get(...) | Http.post(...) | ...]` array to every exposed method.
 4. Implement every handler as an `Effect` and import its module from `src/main.ts`.
-5. Add the agent type to an `httpApi` domain deployment in `golem.yaml`.
+5. Add the actor type to an `httpApi` domain deployment in `golem.yaml`.
 6. Run `golem build`, then deploy with `golem deploy --yes`.
 
 ### Related Skills
 
 | Skill                            | When to Load                                                 |
 | -------------------------------- | ------------------------------------------------------------ |
-| `golem-add-agent-effect`         | Defining the Effect agent, method schemas, and durable state |
+| `golem-add-agent-effect`         | Defining the Effect actor, method schemas, and durable state |
 | `golem-http-params-effect`       | Detailed path, query, header, body, and response mapping     |
 | `golem-make-http-request-effect` | Making outgoing HTTP requests from an Effect handler         |
 | `golem-add-http-auth-effect`     | Enabling authentication and reading the caller principal     |
@@ -32,7 +32,7 @@ response.
 
 ## Mount Path
 
-Import `Http` from the Effect Golem SDK and put one mount on the agent definition:
+Import `Http` from the Effect Golem SDK and put one mount on the actor definition:
 
 ```typescript
 import { Effect, Schema } from "effect";
@@ -59,14 +59,14 @@ export const TaskAgent = defineAgent({
 Mount rules:
 
 - The path starts with `/` and does not end with `/` unless it is exactly `/`.
-- Every agent id field appears as a `{variable}` in the mount path.
+- Every actor id field appears as a `{variable}` in the mount path.
 - Variable names use the exact TypeScript `id` keys, including casing.
 - Mount paths cannot contain query parameters or `{*rest}` catch-all variables.
 - Use `{taskName}`, not `{task-name}`, for a constructor field named `taskName`. This changes only
   the placeholder name; both forms would match the same concrete URL segment.
 
-For a fresh phantom agent instance per HTTP request, set the mount option rather than changing the
-agent mode:
+For a fresh phantom actor instance per HTTP request, set the mount option rather than changing the
+actor mode:
 
 ```typescript
 http: Http.mount("/gateway/{name}", { phantomAgent: true }),
@@ -374,7 +374,7 @@ Local imports use the emitted `.js` suffix in generated ESM projects.
 
 ## Domain Deployment
 
-Add the agent to the existing `httpApi` deployment without removing other agents:
+Add the actor to the existing `httpApi` deployment without removing other actors:
 
 ```yaml
 httpApi:
@@ -395,7 +395,7 @@ generated OpenAPI document at `/openapi.yaml` after deployment.
 - Import Effect APIs from `effect` and `defineAgent`, `Http`, `method`, and `Snapshot` from
   `@golemcloud/effect-golem`.
 - Do not use decorators or classes from `@golemcloud/golem-ts-sdk` in an Effect component.
-- Every agent id field must appear in the mount path with exact TypeScript casing.
+- Every actor id field must appear in the mount path with exact TypeScript casing.
 - Every bound path, query, or header variable must match a method parameter.
 - Unbound bodyful-method parameters use same-named camelCase JSON body fields.
 - Handlers return Effects, not plain values or `async` functions.

@@ -5241,6 +5241,7 @@
       "required": ["command"],
       "properties": {
         "command": { "type": "string" },
+        "moonbitArtifact": { "type": "string" },
         "dir": { "type": "string" },
         "env": { "$ref": "#/definitions/StringMap" },
         "rmdirs": { "type": "array", "items": { "type": "string" } },

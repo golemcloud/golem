@@ -1,5 +1,6 @@
 #derive.golem_schema
-struct Review { ok : Bool; notes : String } derive(FromJson)
+#derive(FromJson)
+struct Review { ok : Bool; notes : String }
 #derive.golem_schema
 struct Draft { text : String; review : Review }
 

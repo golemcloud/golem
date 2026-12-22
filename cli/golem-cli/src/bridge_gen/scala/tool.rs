@@ -178,8 +178,56 @@ impl ScalaToolBridgeGenerator {
             writer.blank();
             writer.line(definition);
         }
+        self.function_type_aliases(&mut writer)?;
 
         Ok(self.inner.rewrite_guest_runtime_refs(writer.finish()))
+    }
+
+    fn function_type_aliases(&self, writer: &mut ScalaWriter) -> anyhow::Result<()> {
+        let mut used = self
+            .clients
+            .values()
+            .map(|client| client.struct_name.clone())
+            .chain(self.error_names.values().cloned())
+            .chain(
+                self.inner
+                    .type_naming
+                    .types()
+                    .map(|(_, name)| name.0.clone()),
+            )
+            .chain(self.inner.multimodals.iter().map(|(_, name)| name.clone()))
+            .chain(self.inner.quantity_units.names())
+            .collect::<BTreeSet<_>>();
+        for (index, client) in &self.clients {
+            let path = command_path(&self.tool, *index)?
+                .into_iter()
+                .skip(1)
+                .collect::<Vec<_>>();
+            if let Some(preferred) = fallback_function_type_name(&self.tool_name, &path, "Client") {
+                let alias = unique_name(preferred, &mut used);
+                writer.blank();
+                writer.line(format!("type {alias} = {}", client.struct_name));
+                if *index == 0 {
+                    writer.line(format!(
+                        "val {alias}: {}.type = {}",
+                        client.struct_name, client.struct_name
+                    ));
+                }
+            }
+        }
+        for (index, error_name) in &self.error_names {
+            let path = command_path(&self.tool, *index)?
+                .into_iter()
+                .skip(1)
+                .collect::<Vec<_>>();
+            if let Some(preferred) = fallback_function_type_name(&self.tool_name, &path, "Error") {
+                let alias = unique_name(preferred, &mut used);
+                writer.blank();
+                writer.line(format!("type {alias} = {error_name}"));
+                writer.line(format!("val {alias}: {error_name}.type = {error_name}"));
+            }
+        }
+        Ok(())
     }
 
     fn client_items(&mut self, writer: &mut ScalaWriter) -> anyhow::Result<()> {
@@ -201,6 +249,11 @@ impl ScalaToolBridgeGenerator {
             if client.index == 0 {
                 writer.line(format!("object {} {{", client.struct_name));
                 writer.indent();
+                writer.line(format!(
+                    "val toolName: _root_.scala.Predef.String = {}",
+                    scala_string_literal(&self.rpc_tool_name)
+                ));
+                writer.line("def functionName: _root_.scala.Predef.String = toolName");
                 writer.line(format!(
                     "def apply(): {} = new {}(_root_.golem.runtime.tool.client.ToolRpcClient.transport({}), {LIST}())",
                     client.struct_name,
@@ -829,6 +882,21 @@ fn collect_node_names(
     Ok(())
 }
 
+fn fallback_function_type_name(tool_name: &str, path: &[String], suffix: &str) -> Option<String> {
+    let mut name = tool_name.to_upper_camel_case();
+    for segment in path {
+        name.push_str(&segment.to_upper_camel_case());
+    }
+    if name.is_empty() || !name.starts_with(|c: char| c.is_ascii_alphabetic()) {
+        Some(to_scala_type_ident(
+            &format!("Function{name}{suffix}"),
+            false,
+        ))
+    } else {
+        None
+    }
+}
+
 fn client_struct_name(tool_name: &str, path: &[String]) -> String {
     let mut name = tool_name.to_upper_camel_case();
     for segment in path {
@@ -1196,6 +1264,75 @@ mod tests {
             source.contains("sealed trait Tool123Error"),
             "missing prefixed error name:\n{source}"
         );
+        assert!(
+            source.contains("type Function123Client = Tool123Client"),
+            "{source}"
+        );
+        assert!(
+            source.contains("val Function123Client: Tool123Client.type = Tool123Client"),
+            "{source}"
+        );
+        assert!(
+            source.contains("type Function123Error = Tool123Error"),
+            "{source}"
+        );
+        assert!(
+            source.contains("val Function123Error: Tool123Error.type = Tool123Error"),
+            "{source}"
+        );
+    }
+
+    #[test]
+    fn fallback_function_aliases_preserve_existing_schema_allocations() {
+        let mut tool = grep_tool();
+        tool.commands.nodes[0].name = "123".to_string();
+        for (name, field) in [("function123Client", 0), ("function123Error", 1)] {
+            let id = TypeId::from(name);
+            tool.schema.defs.push(SchemaTypeDef {
+                id: id.clone(),
+                name: Some(name.to_string()),
+                body: SchemaType::record(vec![NamedFieldType {
+                    name: "value".to_string(),
+                    body: SchemaType::string(),
+                    metadata: MetadataEnvelope::default(),
+                }]),
+            });
+            let body = tool.commands.nodes[0].body.as_mut().unwrap();
+            if field == 0 {
+                body.positionals.fixed[0].type_ = SchemaType::ref_to(id);
+            } else {
+                body.errors[0].payload = Some(SchemaType::ref_to(id));
+            }
+        }
+        let target = generate(tool, "numeric-alias-collisions");
+        let source = std::fs::read_to_string(
+            target.join("src/main/scala/golem/bridge/client/agent_123/Tool123Client.scala"),
+        )
+        .unwrap();
+        assert!(
+            source.contains("final case class Function123Client("),
+            "{source}"
+        );
+        assert!(
+            source.contains("final case class Function123Error("),
+            "{source}"
+        );
+        assert!(
+            source.contains("type Function123Client2 = Tool123Client"),
+            "{source}"
+        );
+        assert!(
+            source.contains("type Function123Error2 = Tool123Error"),
+            "{source}"
+        );
+    }
+
+    #[test]
+    fn function_aliases_do_not_rewrite_user_tool_names() {
+        for name in ["ToolSearch", "my-tool", "tool123"] {
+            assert_eq!(fallback_function_type_name(name, &[], "Client"), None);
+            assert_eq!(fallback_function_type_name(name, &[], "Error"), None);
+        }
     }
 
     #[test]

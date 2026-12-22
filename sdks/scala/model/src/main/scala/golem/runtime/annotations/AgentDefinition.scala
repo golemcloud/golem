@@ -39,5 +39,6 @@ final class agentDefinition(
   val fileResponseHeaders: Array[(String, String)] = Array.empty,
   val phantomIdPath: String = "",
   val phantomIdQuery: String = "",
-  val phantomIdOptional: Boolean = false
+  val phantomIdOptional: Boolean = false,
+  val phantomActor: Boolean = false
 ) extends StaticAnnotation

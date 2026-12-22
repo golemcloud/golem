@@ -21,6 +21,7 @@ use crate::durable_host::concurrent::NotCancellable;
 use crate::durable_host::concurrent::drain_dropped_call_events_access;
 use crate::durable_host::concurrent::reserve_invocation_id_before_await;
 use crate::durable_host::suspendable_wait::ParkOutcome;
+use crate::durable_host::suspendable_wait::WaitBound;
 use crate::durable_host::suspendable_wait::ephemeral_sleep_too_long_error;
 use crate::durable_host::suspendable_wait::wait_for_ready;
 use crate::preview2::golem_api_1_x;
@@ -227,7 +228,7 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostGetPromiseResultWithStore<U>
             wait_for_ready(
                 mode,
                 max_sleep,
-                None,
+                WaitBound::Promise(promise_handle),
                 interrupt,
                 promise_handle.await_ready(),
             )

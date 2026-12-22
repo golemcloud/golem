@@ -166,7 +166,7 @@ pub fn universal_tool_middleware(attr: TokenStream, item: TokenStream) -> TokenS
 }
 
 #[cfg(not(test))]
-#[proc_macro_derive(ToolError, attributes(tool_error, example))]
+#[proc_macro_derive(ToolError, attributes(tool_error, function_error, example))]
 pub fn derive_tool_error(input: TokenStream) -> TokenStream {
     let guest = crate_name("golem-rust").is_ok() || crate_name("golem-native-tool").is_err();
     tool::derive_tool_error_impl(input, &get_tool_schema_crate_ident(), guest)
@@ -182,6 +182,66 @@ fn get_tool_schema_crate_ident() -> syn::Ident {
             Err(_) => syn::Ident::new("golem_rust", Span::call_site()),
         }
     }
+}
+
+#[cfg(not(test))]
+#[proc_macro_attribute]
+pub fn actor_definition(attr: TokenStream, item: TokenStream) -> TokenStream {
+    agent_definition(attr, item)
+}
+
+#[cfg(not(test))]
+#[proc_macro_attribute]
+pub fn actor_implementation(attr: TokenStream, item: TokenStream) -> TokenStream {
+    agent_implementation(attr, item)
+}
+
+#[cfg(not(test))]
+#[proc_macro_attribute]
+pub fn actor_client(attr: TokenStream, item: TokenStream) -> TokenStream {
+    agent_client(attr, item)
+}
+
+#[cfg(not(test))]
+#[proc_macro_attribute]
+pub fn function_definition(attr: TokenStream, item: TokenStream) -> TokenStream {
+    tool_definition(attr, item)
+}
+
+#[cfg(not(test))]
+#[proc_macro_attribute]
+pub fn function_implementation(attr: TokenStream, item: TokenStream) -> TokenStream {
+    tool_implementation(attr, item)
+}
+
+#[cfg(not(test))]
+#[proc_macro_attribute]
+pub fn native_function_definition(attr: TokenStream, item: TokenStream) -> TokenStream {
+    native_tool_definition(attr, item)
+}
+
+#[cfg(not(test))]
+#[proc_macro_attribute]
+pub fn native_function_implementation(attr: TokenStream, item: TokenStream) -> TokenStream {
+    native_tool_implementation(attr, item)
+}
+
+#[cfg(not(test))]
+#[proc_macro_attribute]
+pub fn function_middleware(attr: TokenStream, item: TokenStream) -> TokenStream {
+    tool_middleware(attr, item)
+}
+
+#[cfg(not(test))]
+#[proc_macro_attribute]
+pub fn universal_function_middleware(attr: TokenStream, item: TokenStream) -> TokenStream {
+    universal_tool_middleware(attr, item)
+}
+
+#[cfg(not(test))]
+#[proc_macro_derive(FunctionError, attributes(tool_error, function_error, example))]
+pub fn derive_function_error(input: TokenStream) -> TokenStream {
+    derive_tool_error(input)
 }
 
 #[doc(hidden)]

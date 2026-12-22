@@ -1,13 +1,13 @@
 ---
 name: golem-wait-for-external-input-moonbit
-description: "Waiting for external input using Golem promises in a MoonBit Golem project. Use when the user asks about promises, waiting for external events, human-in-the-loop workflows, pausing an agent until an external signal, or suspending execution until data arrives from outside."
+description: "Waiting for external input using Golem promises in a MoonBit Golem project. Use when the user asks about promises, waiting for external events, human-in-the-loop workflows, pausing an actor (agent) until an external signal, or suspending execution until data arrives from outside."
 ---
 
 # Waiting for External Input with Golem Promises (MoonBit)
 
 ## Overview
 
-A **Golem promise** lets an agent suspend its execution until an external event completes it. The agent creates a promise, passes the promise ID to an external system (another agent, a webhook, a UI, an HTTP API call), and then awaits the result. Creation does not suspend the agent. For durable agents awaiting a pending promise, suspension occurs after the suspension policy delay and frees guest execution resources; persisted state and other resources remain.
+A **Golem promise** lets an actor suspend its execution until an external event completes it. The actor creates a promise, passes the promise ID to an external system (another actor, a webhook, a UI, an HTTP API call), and then awaits the result. Creation does not suspend the actor. For durable actors awaiting a pending promise, suspension occurs after the suspension policy delay and frees guest execution resources; persisted state and other resources remain.
 
 ## API
 
@@ -24,18 +24,18 @@ All functions are in the `@api` package of the Golem MoonBit SDK:
 
 ### 1. Create a Promise and Wait
 
-Run this fragment inside an `async fn`. Any helper or agent method that waits,
+Run this fragment inside an `async fn`. Any helper or actor method that waits,
 and every caller of that helper, must also be async.
 
 ```moonbit
 let promise_id = @api.create_promise()
 // Pass promise_id to an external system...
 
-// Awaiting can suspend the durable agent after the suspension policy delay
+// Awaiting can suspend the durable actor after the suspension policy delay
 let data : Bytes = @api.await_promise(promise_id)
 ```
 
-### 2. Complete a Promise from Another Agent
+### 2. Complete a Promise from Another Actor
 
 ```moonbit
 let payload = "approved"
@@ -54,7 +54,7 @@ let data : Bytes = promise_result.get()
 
 ## PromiseId Structure
 
-A `PromiseId` contains an `agent_id` and an `oplog_idx`. To let an external system complete the promise via the Golem REST API, the agent must expose both fields. The external caller then sends:
+A `PromiseId` contains an `agent_id` and an `oplog_idx`. To let an external system complete the promise via the Golem REST API, the actor must expose both fields. The external caller then sends:
 
 ```
 POST /v1/components/{component_id}/workers/{agent_name}/complete
@@ -102,7 +102,7 @@ pub async fn WorkflowAgent::wait_for_approval(self : Self, oplog_idx : UInt64) -
 Import `"moonbitlang/core/encoding/utf8" @utf8` in `moon.pkg`.
 `get_self_metadata()` requires `self-view` in the effective permission card.
 Call `start_approval` first and publish its returned index together with the known
-component and agent IDs to the approver before invoking `wait_for_approval`.
+component and actor IDs to the approver before invoking `wait_for_approval`.
 External completion requires agent-invoke permission. Async methods propagate
 host errors; external callers must handle invocation failure rather than treating
 it as approval. Lossy decoding replaces invalid UTF-8; validate the approval value
@@ -110,5 +110,5 @@ before acting on it.
 
 - **Human-in-the-loop**: Pause a workflow until a human approves or rejects
 - **Webhook callbacks**: Wait for an external HTTP callback to arrive
-- **Inter-agent synchronization**: One agent creates a promise, another completes it
+- **Inter-actor synchronization**: One actor creates a promise, another completes it
 - **External event ingestion**: Suspend until an IoT sensor, payment gateway, or third-party API sends a signal

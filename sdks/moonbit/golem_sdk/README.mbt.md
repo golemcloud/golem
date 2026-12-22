@@ -130,12 +130,13 @@ Annotate structs and enums with `#derive.golem_schema` to make them usable as me
 
 ```moonbit nocheck
 ///|
+#derive(Eq)
 #derive.golem_schema
 pub(all) enum Priority {
   Low
   Medium
   High
-} derive(Eq)
+}
 
 ///|
 #derive.golem_schema
@@ -183,7 +184,7 @@ producer with `AgentStream::produce`, and consume it one item at a time with `re
 
 ```moonbit nocheck
 ///|
-fn stream_values(values : Array[UInt]) -> @schema.AgentStream[UInt] {
+fn stream_values(values : Array[UInt32]) -> @schema.AgentStream[UInt32] {
   @schema.AgentStream::produce(async fn(writer) {
     for value in values {
       match writer.write_one(value) {
@@ -197,8 +198,8 @@ fn stream_values(values : Array[UInt]) -> @schema.AgentStream[UInt] {
 ///|
 pub async fn Counter::sum(
   self : Self,
-  input : @schema.AgentStream[UInt],
-) -> UInt {
+  input : @schema.AgentStream[UInt32],
+) -> UInt32 {
   let _ = self
   defer input.drop()
   let mut total = 0U
@@ -284,7 +285,7 @@ pub fn Weather::weather(city : String) -> Result[String, WeatherError] {
 #derive.arg("days", scope="option", short="d", min="1", max="10")
 pub fn Weather::forecast(
   city : String,
-  days : UInt?,
+  days : UInt32?,
 ) -> Result[Array[String], WeatherError] {
   // ...
 }
@@ -603,6 +604,20 @@ This SDK is designed to be used with [`golemcloud/golem_sdk_tools`](https://moon
 - Golem CLI (`golem`) version 1.6.0+
 - `wasm-tools` for component model linking
 - `golemcloud/golem_sdk_tools` for code generation
+
+## Maintenance release dependency
+
+The RC1 SDK and tools are published after the maintenance changes merge, as part of the release
+process. Publication is not a prerequisite for merging those changes.
+
+Before shipping the maintenance CLI, publish new versions of `golemcloud/golem_sdk` and
+`golemcloud/golem_sdk_tools` from the maintenance sources. The tools publication must include the
+prebuilt `cmd` Wasm asset required by `moonx`. Update `versions::sdk::MOONBIT` in the CLI to the
+published version used for both modules. The existing `0.6.4` tools release has no such asset and
+cannot run the RC1 generation commands.
+
+Verify the pinned registry command and build a newly generated application without local SDK
+overrides before shipping the CLI. A local tools build does not verify the published asset.
 
 ## Documentation
 

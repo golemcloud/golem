@@ -116,10 +116,11 @@ pub fn[C : @schema.IntoSchema, Config : @rpc.AgentConfigOverrides] FullAgentClie
 
 ///|
 /// Constructs the reusable identity for a full caller-defined client.
+#alias(actor_id)
 pub fn[C : @schema.IntoSchema] FullAgentClient::agent_id(
   type_name : String,
   constructor_input : C,
-  phantom_id? : @schema.Uuid? = None,
+  phantom_id~ : @schema.Uuid? = None,
 ) -> ParsedAgentId raise ReflectError {
   ParsedAgentId::create(
     type_name,

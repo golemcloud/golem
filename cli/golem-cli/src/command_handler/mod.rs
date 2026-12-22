@@ -88,7 +88,7 @@ mod repl;
 mod resource_definition;
 mod retry_policy;
 mod secret;
-mod ssh;
+pub(crate) mod ssh;
 pub(crate) mod template;
 mod tool;
 

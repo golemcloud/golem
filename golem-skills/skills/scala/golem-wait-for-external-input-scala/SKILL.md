@@ -1,13 +1,13 @@
 ---
 name: golem-wait-for-external-input-scala
-description: "Waiting for external input using Golem promises in a Scala Golem project. Use when the user asks about promises, waiting for external events, human-in-the-loop workflows, pausing an agent until an external signal, or suspending execution until data arrives from outside."
+description: "Waiting for external input using Golem promises in a Scala Golem project. Use when the user asks about promises, waiting for external events, human-in-the-loop workflows, pausing an actor (agent) until an external signal, or suspending execution until data arrives from outside."
 ---
 
 # Waiting for External Input with Golem Promises (Scala)
 
 ## Overview
 
-A **Golem promise** lets an agent suspend its execution until an external event completes it. The agent creates a promise, passes the promise ID to an external system (another agent, a webhook, a UI, an HTTP API call), and then awaits the result. Creation does not suspend the agent. For durable agents awaiting a pending promise, suspension can occur after the suspension policy delay when all active work permits it. Suspension frees guest execution resources; persisted state and other resources remain.
+A **Golem promise** lets an actor suspend its execution until an external event completes it. The actor creates a promise, passes the promise ID to an external system (another actor, a webhook, a UI, an HTTP API call), and then awaits the result. Creation does not suspend the actor. For durable actors awaiting a pending promise, suspension can occur after the suspension policy delay when all active work permits it. Suspension frees guest execution resources; persisted state and other resources remain.
 
 ## API
 
@@ -46,7 +46,7 @@ import zio.blocks.schema.Schema
 val promiseId = HostApi.createPromise()
 // Pass promiseId to an external system...
 
-// Awaiting can suspend the durable agent after the suspension policy delay
+// Awaiting can suspend the durable actor after the suspension policy delay
 val data: Future[Array[Byte]] = HostApi.awaitPromise(promiseId)
 ```
 
@@ -59,7 +59,7 @@ val promiseId = HostApi.createPromise()
 val decision: Future[Decision] = HostApi.awaitPromiseJson[Decision](promiseId)
 ```
 
-### 3. Complete a Promise from Another Agent
+### 3. Complete a Promise from Another Actor
 
 ```scala
 HostApi.completePromise(promiseId, "approved".getBytes)
@@ -69,7 +69,7 @@ HostApi.completePromiseJson(promiseId, Decision("approved"))
 
 ## PromiseId Structure
 
-A `PromiseId` contains an `agentId` and an `oplogIdx`. To let an external system complete the promise via the Golem REST API, the agent must expose both fields. The external caller then sends:
+A `PromiseId` contains an `agentId` and an `oplogIdx`. To let an external system complete the promise via the Golem REST API, the actor must expose both fields. The external caller then sends:
 
 ```
 POST /v1/components/{component_id}/workers/{agent_name}/complete
@@ -120,5 +120,5 @@ class WorkflowAgentImpl(private val name: String) extends WorkflowAgent {
 
 - **Human-in-the-loop**: Pause a workflow until a human approves or rejects
 - **Webhook callbacks**: Wait for an external HTTP callback to arrive
-- **Inter-agent synchronization**: One agent creates a promise, another completes it
+- **Inter-actor synchronization**: One actor creates a promise, another completes it
 - **External event ingestion**: Suspend until an IoT sensor, payment gateway, or third-party API sends a signal

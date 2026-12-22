@@ -143,6 +143,13 @@ pub enum ToolInvokeError<E> {
 }
 
 impl<E> ToolInvokeError<E> {
+    pub fn map_function<F, O>(self, transform: F) -> ToolInvokeError<O>
+    where
+        F: FnOnce(E) -> O,
+    {
+        self.map_tool(transform)
+    }
+
     /// Transforms only the tool-defined custom error payload.
     pub fn map_tool<F, O>(self, transform: F) -> ToolInvokeError<O>
     where

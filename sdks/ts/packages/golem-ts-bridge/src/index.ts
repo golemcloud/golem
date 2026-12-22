@@ -374,6 +374,22 @@ export interface TypedSchemaValue {
 
 export type AgentInvocationMode = 'await' | 'schedule';
 
+export { agentStream as actorStream, createAgent as createActor, invokeAgent as invokeActor };
+export type {
+  AgentTypeName as ActorTypeName,
+  AgentBinary as ActorBinary,
+  AgentText as ActorText,
+  AgentStream as ActorStream,
+  AgentInvocationMode as ActorInvocationMode,
+  AgentInvocationRequest as ActorInvocationRequest,
+  AgentInvocationResult as ActorInvocationResult,
+  AgentConfigEntry as ActorConfigEntry,
+  CreateAgentRequest as CreateActorRequest,
+  CreateAgentResponse as CreateActorResponse,
+  AgentId as ActorId,
+  GolemAgentErrorDetails as GolemActorErrorDetails,
+};
+
 export interface AgentInvocationRequest {
   appName: ApplicationName;
   envName: EnvironmentName;

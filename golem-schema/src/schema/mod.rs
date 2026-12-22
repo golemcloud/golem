@@ -29,6 +29,7 @@ pub mod schema_type;
 pub mod schema_value;
 pub mod stream;
 pub mod tool;
+pub use tool as function;
 pub mod unstructured;
 pub mod validation;
 #[cfg(all(
