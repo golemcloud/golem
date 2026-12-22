@@ -23,7 +23,7 @@ const icons = [
 <figure class="scale">
   <div class="modes" role="group" aria-label="Compare app usage">
     <button type="button" aria-pressed="true">One shared app</button>
-    <button type="button" aria-pressed="false">12 personal apps</button>
+    <button type="button" aria-pressed="false">An app per person</button>
   </div>
   <svg viewBox="0 0 480 124" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
     <g class="shared">
@@ -52,16 +52,16 @@ const icons = [
   </svg>
   <figcaption aria-live="polite">
     <div>
-      <span>12 people share one running app.</span>
+      <span>One app serves everyone.</span>
       <p>
         One store gives each cart its own actor. Shoppers can update different carts in parallel.
       </p>
     </div>
     <div hidden>
-      <span>3 running · 9 idle and ready</span>
+      <span>Only active apps use compute.</span>
       <p>
-        <a class="cloud-link" href={personalHref}>Personal apps</a> wake independently. Open your calendar
-        while your journal and dashboard stay idle.
+        <a class="cloud-link" href={personalHref}>Personal apps</a> wake independently. Opening your calendar
+        doesn’t wake anyone else’s app.
       </p>
     </div>
   </figcaption>
