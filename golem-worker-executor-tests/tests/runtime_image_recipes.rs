@@ -246,6 +246,8 @@ struct Observed {
     replayed: Vec<HostResourceRecord>,
     recreated: Vec<Recreated>,
     views: Vec<NativeViews>,
+    /// The outcome of recreating each altered set of live records after replay.
+    altered: Vec<Result<(), String>>,
 }
 
 impl Observed {
@@ -356,7 +358,16 @@ impl Holder {
 
     /// Calls `held` and records the resources the agent keeps when it returns; restarts the
     /// executor, replays the agent, and recreates the records after replay.
-    async fn observe(mut self) -> anyhow::Result<Observed> {
+    async fn observe(self) -> anyhow::Result<Observed> {
+        self.observe_altered(|_| Vec::new()).await
+    }
+
+    /// Does what `observe` does, and also recreates after replay each set of records that
+    /// `alter` makes of the live records.
+    async fn observe_altered(
+        mut self,
+        alter: fn(&[HostResourceRecord]) -> Vec<Vec<HostResourceRecord>>,
+    ) -> anyhow::Result<Observed> {
         let (live_tx, live_rx) = tokio::sync::oneshot::channel();
         self.executor()
             .probe_next_agent_invocation_success(&self.worker_id.agent_id, move |ctx| {
@@ -383,7 +394,16 @@ impl Holder {
                     let replayed = record_table(ctx, &recipes).await?;
                     let recreated = recreate_and_record(ctx, &recipes, &captured).await?;
                     let views = native_views(ctx, &recreated).await;
-                    let _ = replayed_tx.send((replayed, recreated, views));
+                    let mut altered = Vec::new();
+                    for records in alter(&captured) {
+                        altered.push(
+                            recreate_and_record(ctx, &recipes, &records)
+                                .await
+                                .map(|_| ())
+                                .map_err(|error| error.to_string()),
+                        );
+                    }
+                    let _ = replayed_tx.send((replayed, recreated, views, altered));
                     Ok(())
                 })
             },
@@ -393,7 +413,7 @@ impl Holder {
             held,
             "the replayed agent holds the same resources"
         );
-        let (replayed, recreated, views) =
+        let (replayed, recreated, views, altered) =
             within(PROBE_TIMEOUT, "the replayed records", replayed_rx).await??;
         let oplog = self
             .executor()
@@ -405,6 +425,7 @@ impl Holder {
             replayed,
             recreated,
             views,
+            altered,
         })
     }
 }

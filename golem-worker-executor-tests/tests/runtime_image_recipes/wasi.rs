@@ -147,6 +147,118 @@ async fn files_are_recreated_as_replay_reconstructs_them(
     Ok(())
 }
 
+/// The payload of a `wasi:filesystem/descriptor` record. It has the shape of the executor's
+/// descriptor record, so it decodes and encodes the same bytes.
+#[derive(Clone, Debug, PartialEq, Eq, desert_rust::BinaryCodec)]
+enum DescriptorPayload {
+    Preopen {
+        path: String,
+        access: u8,
+    },
+    Opened {
+        path: String,
+        directory: bool,
+        access: u8,
+    },
+}
+
+const READ: u8 = 1;
+const READ_WRITE: u8 = 4;
+
+/// The preopen record of `live` with its payload changed by `alter`.
+fn altered_preopen(
+    live: &[HostResourceRecord],
+    alter: fn(String, u8) -> DescriptorPayload,
+) -> Vec<HostResourceRecord> {
+    live.iter()
+        .filter(|record| record.recipe == "wasi:filesystem/descriptor")
+        .filter_map(
+            |record| match desert_rust::deserialize::<DescriptorPayload>(&record.payload) {
+                Ok(DescriptorPayload::Preopen { path, access }) => Some(HostResourceRecord {
+                    payload: desert_rust::serialize_to_byte_vec(&alter(path, access))
+                        .expect("the payload encodes"),
+                    ..record.clone()
+                }),
+                _ => None,
+            },
+        )
+        .collect()
+}
+
+/// A preopen record recreates only into the preopen at the same guest path with the same access.
+/// The preopen of an agent is always the root at the empty path with read and write access, so
+/// the altered records stand for a restart whose preopen differs: each is a miss. The unaltered
+/// record alone recreates, so the miss comes from the alteration.
+#[test]
+#[timeout("4m")]
+async fn a_preopen_at_another_path_or_with_another_access_is_a_miss(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let holder = Holder::start(deps, &context, host_api_tests, "preopen").await?;
+    let held: Result<(), String> = holder
+        .call(
+            "hold_files",
+            data_value!("held".to_string(), "0123456789".to_string(), 3u64),
+        )
+        .await?;
+    assert_eq!(held, Ok(()));
+
+    let observed = holder
+        .observe_altered(|live| {
+            vec![
+                altered_preopen(live, |path, access| DescriptorPayload::Preopen {
+                    path,
+                    access,
+                }),
+                altered_preopen(live, |_, access| DescriptorPayload::Preopen {
+                    path: "/other".to_string(),
+                    access,
+                }),
+                altered_preopen(live, |path, _| DescriptorPayload::Preopen {
+                    path,
+                    access: READ,
+                }),
+            ]
+        })
+        .await?;
+
+    let preopens = observed
+        .live_of("wasi:filesystem/descriptor")
+        .into_iter()
+        .filter_map(|record| desert_rust::deserialize::<DescriptorPayload>(&record.payload).ok())
+        .filter(|payload| matches!(payload, DescriptorPayload::Preopen { .. }))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        preopens,
+        vec![DescriptorPayload::Preopen {
+            path: String::new(),
+            access: READ_WRITE,
+        }],
+        "the agent holds one preopen, the root with read and write access"
+    );
+    let [unaltered, other_path, other_access] = observed.altered.as_slice() else {
+        panic!("three altered sets were recreated: {:?}", observed.altered);
+    };
+    assert_eq!(unaltered, &Ok(()), "the unaltered preopen recreates");
+    for (outcome, what, reason) in [
+        (other_path, "another path", "not at /other"),
+        (other_access, "another access", "not the recorded one"),
+    ] {
+        let error = outcome
+            .as_ref()
+            .expect_err("a preopen with a changed identity is a miss");
+        assert!(
+            error.contains("recreation missed") && error.contains(reason),
+            "the preopen with {what} is a miss for that reason: {error}"
+        );
+    }
+    Ok(())
+}
+
 /// A connected P2 TCP socket with options set before the connect, its streams and their
 /// pollables, a streamed P2 UDP socket with a hop limit and its datagram streams with a send
 /// permit, and a lookup that gave its first address come back as replay makes them. The
