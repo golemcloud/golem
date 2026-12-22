@@ -543,10 +543,10 @@ async fn a_restart_restores_the_gc_heap_from_the_runtime_image(
     executor.resume(&worker_id, false).await?;
     assert_eq!(
         executor
-            .invoke_and_await_typed::<u32>(&component, &agent_id, "retained_kib", data_value!())
+            .invoke_and_await_typed::<u32>(&component, &agent_id, "retained_bytes", data_value!())
             .await?,
-        112,
-        "the image holds 96 KiB of GC arrays and the replayed tail adds 16"
+        112 * 1024,
+        "walking the arrays finds the 96 KiB of the image and the 16 KiB of the replayed tail"
     );
     assert_eq!(kept_recovery(&mut events).await, image);
     assert_eq!(
@@ -560,4 +560,153 @@ async fn a_restart_restores_the_gc_heap_from_the_runtime_image(
     // The restored arrays are live GC objects: the agent keeps allocating on top of them.
     assert_eq!(retain(&executor, 8).await?, 120);
     assert_settled(&executor, &worker_id).await
+}
+
+/// A start that restores the image of a GC heap and replays an allocating tail leaves the heap
+/// as large as a full replay of the same calls leaves it, and the restored arrays hold their
+/// contents. The Wasmtime fork's `a_restored_gc_heap_grows_as_the_live_heap_does` test pins the
+/// collector state that decides this growth.
+#[test]
+#[timeout("120s")]
+#[tracing::instrument]
+async fn a_restored_gc_heap_grows_as_a_full_replay_grows_it(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("gc_heap")] gc_heap: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    /// One retain and two garbage allocations come before the image.
+    const BEFORE_IMAGE: u16 = 3;
+    let context = TestContext::new(last_unique_id);
+    let executor = start_with_overrides(
+        deps,
+        &context,
+        TestExecutorOverrides::configured(|config| {
+            config.oplog.default_snapshotting = SnapshotPolicy::EveryNInvocation {
+                count: BEFORE_IMAGE,
+            };
+            config.oplog.default_snapshot_kind = SnapshotKind::RuntimeImage;
+        }),
+    )
+    .await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, gc_heap)
+        .store()
+        .await?;
+    let agent_id = agent_key!("GcHeapImageAgent", "growth");
+    let worker_id = executor.keyed_agent_id(component.environment_id, &agent_id)?;
+    let call = async |executor: &TestWorkerExecutor, method: &str, kib: Option<u32>| {
+        let input = match kib {
+            Some(kib) => data_value!(kib),
+            None => data_value!(),
+        };
+        executor
+            .invoke_and_await_agent(&component, &agent_id, method, input)
+            .await
+    };
+    let memory = async |executor: &TestWorkerExecutor| -> anyhow::Result<u64> {
+        Ok(executor
+            .get_worker_metadata(&worker_id)
+            .await?
+            .total_linear_memory_size)
+    };
+
+    // A large retained array, then garbage.
+    call(&executor, "retain", Some(410)).await?;
+    for _ in 1..BEFORE_IMAGE {
+        call(&executor, "garbage", Some(4)).await?;
+    }
+    let oplog = executor
+        .wait_for_oplog(
+            &worker_id,
+            SNAPSHOT_TIMEOUT,
+            "the runtime image after the garbage",
+            |oplog| image_records(oplog).len() == 1,
+        )
+        .await?;
+    let image = image_records(&oplog)[0].0;
+    let before_tail = memory(&executor).await?;
+
+    // The tail, which grows the heap.
+    call(&executor, "release", None).await?;
+    call(&executor, "retain", Some(176)).await?;
+    let live_memory = memory(&executor).await?;
+    assert!(
+        live_memory > before_tail,
+        "the tail grows the live heap ({before_tail} to {live_memory} bytes), so a restore that \
+         lost the measured live set would grow it differently"
+    );
+
+    // A start that restores the image and replays the tail.
+    let executor = executor.restart(Teardown::Drop).await?;
+    let restored_capacity = prepared_gc_heap_capacity(&executor, &worker_id);
+    let mut events = executor.capture_output(&worker_id).await?;
+    executor.resume(&worker_id, false).await?;
+    let restored_capacity =
+        within(STATUS_TIMEOUT, "the restored start", restored_capacity).await??;
+    assert_eq!(
+        executor
+            .invoke_and_await_typed::<u32>(&component, &agent_id, "retained_bytes", data_value!())
+            .await?,
+        176 * 1024
+    );
+    assert_eq!(kept_recovery(&mut events).await, image);
+    assert_settled(&executor, &worker_id).await?;
+
+    // A control agent makes the same calls on an executor that takes no snapshots, so its
+    // restart prepares once and replays its whole oplog, as the live agent ran it.
+    let no_snapshots = || {
+        TestExecutorOverrides::configured(|config| {
+            config.oplog.default_snapshotting = SnapshotPolicy::Disabled;
+        })
+    };
+    let executor = executor
+        .restart_with(Teardown::Drop, no_snapshots())
+        .await?;
+    let control_id = agent_key!("GcHeapImageAgent", "growth-control");
+    let control_worker = executor.keyed_agent_id(component.environment_id, &control_id)?;
+    let garbage = (1..BEFORE_IMAGE).map(|_| ("garbage", Some(4u32)));
+    let calls = std::iter::once(("retain", Some(410u32)))
+        .chain(garbage)
+        .chain([("release", None), ("retain", Some(176u32))]);
+    for (method, kib) in calls {
+        let input = match kib {
+            Some(kib) => data_value!(kib),
+            None => data_value!(),
+        };
+        executor
+            .invoke_and_await_agent(&component, &control_id, method, input)
+            .await?;
+    }
+    let executor = executor
+        .restart_with(Teardown::Drop, no_snapshots())
+        .await?;
+    let replayed_capacity = prepared_gc_heap_capacity(&executor, &control_worker);
+    executor.resume(&control_worker, false).await?;
+    let replayed_capacity = within(STATUS_TIMEOUT, "the full replay", replayed_capacity).await??;
+    assert_eq!(
+        restored_capacity, replayed_capacity,
+        "the restore and the replayed tail grow the GC heap as a full replay grows it"
+    );
+    Ok(())
+}
+
+/// The GC heap capacity of the agent's Store right after its next start prepared the instance,
+/// which includes the restore and the replay.
+fn prepared_gc_heap_capacity(
+    executor: &TestWorkerExecutor,
+    worker_id: &OwnedAgentId,
+) -> tokio::sync::oneshot::Receiver<u64> {
+    let (capacity_tx, capacity_rx) = tokio::sync::oneshot::channel();
+    executor.probe_next_instance_preparation(
+        &worker_id.agent_id,
+        |_| Box::pin(async { Ok(()) }),
+        move |store| {
+            Box::pin(async move {
+                let _ = capacity_tx.send(store.gc_heap_capacity() as u64);
+                Ok(())
+            })
+        },
+    );
+    capacity_rx
 }
