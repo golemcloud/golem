@@ -86,7 +86,7 @@ Decision models are the identifiers supported by Amp: `typesafe/jev`, `openai/gp
 
 ## Define a rule and its question
 
-Copy `rules/cli-build-context-privacy.yaml` for a basic policy check or `rules/cli-output-routing.yaml` for custom choices. `examples/sdk-rule.yaml` is an inactive SDK template. Keep one observable requirement per rule. A stable ID, language, include/exclude scope, ast-grep selector, policy, exceptions and context roles define applicability and evidence.
+`rules/` holds only rules that passed an evaluation on pull requests they were not written from. With no rules, validation passes and every changed file is reported as not reviewed. Start a new rule from the inactive templates `examples/context-rule.yaml` or `examples/sdk-rule.yaml`. When matching syntax alone decides the outcome, use the language's own linter or a test instead. Keep one observable requirement per rule. A stable ID, language, include/exclude scope, ast-grep selector, policy, exceptions and context roles define applicability and evidence.
 
 Supported languages are Rust, TypeScript, Tsx, JavaScript, Jsx, Python, Go, Scala, Java, C, Cpp and CSharp, using their usual extensions. Other languages require parser support. Globs use `*` within a directory and `**` across directories. Exclusions win. Syntax selection only identifies candidates; it does not establish a violation.
 

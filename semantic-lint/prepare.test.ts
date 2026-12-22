@@ -263,3 +263,34 @@ test("PR metadata uses exact head and merge base without checkout, and HTTP fail
   await assert.rejects(prepare({}, root, controller.signal))
   assert.deepEqual(defaults.routing.skipCompliant, false)
 })
+
+test("fixtures check selection, and an empty rule set reports every file as not reviewed", async (t) => {
+  const { root, write } = await repository(t)
+  const fixture = {
+    name: "direct print",
+    rule: "output",
+    path: "src/lib.rs",
+    sources: { "src/lib.rs": "fn target() { println!(\"direct\"); }\n" },
+    candidates: 1,
+    incomplete: false,
+    policyLabel: "violation"
+  }
+  await assert.rejects(inspect("fixtures", {}, root))
+  await write("semantic-lint/fixtures/output.yaml", JSON.stringify([]))
+  await assert.rejects(inspect("fixtures", {}, root), /No fixtures found/)
+  await write("semantic-lint/fixtures/output.yaml", JSON.stringify([fixture]))
+  assert.equal((await inspect("fixtures", {}, root) as unknown[]).length, 1)
+  await write("semantic-lint/fixtures/output.yaml", JSON.stringify([{ ...fixture, candidates: 2 }]))
+  await assert.rejects(inspect("fixtures", {}, root), /expected 2 candidates, got 1/)
+
+  await write("src/é file.rs", "fn target() { println!(\"changed\"); }\n")
+  await rm(join(root, "semantic-lint/rules/output.yaml"))
+  await write("semantic-lint/fixtures/output.yaml", JSON.stringify([]))
+  assert.deepEqual((await inspect("validate", {}, root) as { rules: string[] }).rules, [])
+  assert.deepEqual(await inspect("fixtures", {}, root), [])
+  const empty = await prepare({}, root)
+  assert.deepEqual(empty.checks, [])
+  assert.match(empty.ledger.find((entry) => entry.path === "src/é file.rs")!.coverage, /not reviewed/)
+  await rm(join(root, "semantic-lint/rules"), { recursive: true })
+  await assert.rejects(prepare({}, root), /ENOENT/)
+})

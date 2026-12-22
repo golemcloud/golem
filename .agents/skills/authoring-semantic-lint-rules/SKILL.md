@@ -5,9 +5,9 @@ description: Adds or changes YAML policies, path scopes, selectors and evidence 
 
 # Authoring semantic lint rules
 
-Rules belong in `semantic-lint/rules/`, with project defaults and presets in `semantic-lint/config.yaml`, not agent settings. Read `semantic-lint/README.md` and the nearest rule before editing. The inactive SDK and context templates are starting shapes, not established policies.
+Rules belong in `semantic-lint/rules/`, with project defaults and presets in `semantic-lint/config.yaml`, not agent settings. Read `semantic-lint/README.md` and the nearest rule, if any, before editing. The inactive SDK and context templates are starting shapes, not established policies.
 
-Define one observable requirement and its exceptions from the owning contract or nearest existing equivalent. Policies can cover architecture, error handling, SDK consistency or conventions; the shipped examples do not limit the engine. Prefer a native lint when syntax alone decides the outcome. Scope a judgment rule by directory globs and language; all matching rules apply, so exclude modules with a different contract rather than relying on an override.
+Define one observable requirement and its exceptions from the owning contract or nearest existing equivalent. Policies can cover architecture, error handling, SDK consistency or conventions. Use a native lint or a test when syntax alone decides the outcome. Scope a judgment rule by directory globs and language; all matching rules apply, so exclude modules with a different contract rather than relying on an override.
 
 Use the `policy-check` preset for a basic judgment, or configure the question, choices and exhaustive standard-outcome mapping. Execution overrides belong in YAML; run-wide budgets cannot be changed by rules. `explain --file PATH` shows resolved settings without inference. Choice maps replace rather than merge.
 

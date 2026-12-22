@@ -322,7 +322,6 @@ async function load(root: string, input: Options, signal?: AbortSignal) {
     resolveRule(config, rule, options)
     rules.push(rule)
   }
-  ensure(rules.length, "No YAML rules found")
   return { options, config, scanner, rules }
 }
 
@@ -449,7 +448,7 @@ async function fixtures(
       })
     }
   }
-  ensure(results.length, "No fixtures found")
+  ensure(results.length || !rules.length, "No fixtures found")
   return results
 }
 
