@@ -46,6 +46,7 @@ use wasmtime_wasi::p2::bindings::sockets::tcp::{HostTcpSocket, TcpSocket};
 use wasmtime_wasi::p2::bindings::sockets::udp::{HostUdpSocket, UdpSocket};
 
 pub(crate) mod golem;
+pub(crate) mod http;
 pub(crate) mod storage;
 pub(crate) mod wasi;
 
