@@ -265,6 +265,12 @@ impl Path {
         self.slots.iter().rposition(Option::is_none)
     }
 
+    /// The slot of the parent of the highest step that the walk did not place: the root, or the
+    /// step above it.
+    fn parent_slot(&self, step: usize) -> usize {
+        self.slots.get(step + 1).copied().flatten().unwrap_or(0)
+    }
+
     /// The path has a callee of `invocation` that the tree did not place yet.
     fn holds(&self, invocation: &OwnedInvocationId) -> bool {
         self.unplaced().any(|(_, _, parent)| parent == invocation)
@@ -452,12 +458,20 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
                 _ => {}
             }
             self.read_node(&mut slots, path, index).await?;
+            // Only the read of its parent places a step. When that read did not place the highest
+            // step, the walk down starts again below the parent, and does not read the rest of a
+            // tree that it discards.
+            if path
+                .highest_unplaced()
+                .is_some_and(|step| path.parent_slot(step) == index)
+            {
+                break;
+            }
             queue.extend(slots[index].children.iter().copied());
         }
         let next = path.highest_unplaced().map(|step| {
             let parent = &path.steps[step].2;
-            // The steps above the highest unplaced one are all placed.
-            let slot = path.slots.get(step + 1).copied().flatten().unwrap_or(0);
+            let slot = path.parent_slot(step);
             let stop = CallTreeStop {
                 agent_id: parent.agent_id().copied(),
                 invocation_id: Some(parent.to_string()),
