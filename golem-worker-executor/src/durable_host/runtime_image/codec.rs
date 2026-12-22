@@ -308,6 +308,8 @@ pub struct GcHeapImage {
     pub bytes: Vec<u8>,
     pub func_refs: Vec<Option<FuncRef>>,
     pub types: Vec<(u32, TypeKey)>,
+    pub capacity: u64,
+    pub last_post_gc_allocated_bytes: Option<u64>,
 }
 
 /// One slot of a component instance's handle table, as `wasmtime::snapshot::HandleSlot`.

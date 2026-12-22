@@ -184,6 +184,8 @@ pub async fn restore<T: Send>(
         let heap = snapshot::GcHeapImage {
             state: heap.state,
             bytes: heap.bytes.clone(),
+            capacity: heap.capacity,
+            last_post_gc_allocated_bytes: heap.last_post_gc_allocated_bytes,
             func_refs: heap
                 .func_refs
                 .iter()
@@ -329,6 +331,8 @@ fn gc_heap_image(heap: snapshot::GcHeapImage) -> GcHeapImage {
     GcHeapImage {
         state: heap.state,
         bytes: heap.bytes,
+        capacity: heap.capacity,
+        last_post_gc_allocated_bytes: heap.last_post_gc_allocated_bytes,
         func_refs: heap
             .func_refs
             .into_iter()

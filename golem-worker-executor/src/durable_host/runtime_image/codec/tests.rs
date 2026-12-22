@@ -111,6 +111,8 @@ fn populated() -> RuntimeImage {
             bytes: pattern(64, 9),
             func_refs: vec![None, Some(FuncRef::Trampoline(0))],
             types: vec![(7, TypeKey { instance: 1, ty: 3 })],
+            capacity: 1 << 20,
+            last_post_gc_allocated_bytes: Some(4096),
         }),
         handles: vec![InstanceHandles {
             backpressure: 1,
