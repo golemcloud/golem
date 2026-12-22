@@ -963,8 +963,12 @@ export const withPolicy = <A, E, R>(
 export {
   /**
    * Evaluate a flattened {@link RetryHost.RetryPredicate} against an
-   * in-memory property bag. Used by {@link toSchedule} to decide whether
-   * `filtered-on` sub-trees fire; also handy for tests / introspection.
+   * in-memory property bag with typed comparisons and no coercion errors.
+   * This helper does not coerce text, integers or booleans into other types.
+   * Comparisons read inherited properties; `exists` checks only own properties.
+   * Built-in schedules use a private evaluator with host coercions and
+   * missing-property rules instead. Use {@link toSchedule}, {@link useScoped}
+   * or {@link withPolicy} for those retry decisions.
    *
    * @since 1.5.0
    * @category operations
