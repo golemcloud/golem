@@ -41,6 +41,23 @@ fn encode(instance: u32, index: u32, base: &[u8], current: &[u8]) -> MemoryDelta
     MemoryDelta::encode(instance, index, base, current, None).unwrap()
 }
 
+/// Applies `delta` to `base` and gives the whole memory.
+fn applied(delta: &MemoryDelta, base: &[u8]) -> Result<Vec<u8>, ImageMiss> {
+    let mut memory = WrittenPages {
+        byte_len: base.len(),
+        pages: BTreeMap::new(),
+    };
+    delta.apply(base, &mut memory)?;
+    Ok(whole(base, &memory))
+}
+
+/// The bytes of the memory that `written` writes on top of `base`.
+fn whole(base: &[u8], written: &WrittenPages) -> Vec<u8> {
+    (0..written.byte_len / PAGE)
+        .flat_map(|page| written.page(base, page).to_vec())
+        .collect()
+}
+
 fn image(base: ImageBase, memories: Vec<MemoryDelta>) -> RuntimeImage {
     RuntimeImage {
         binding: binding(),
@@ -185,9 +202,7 @@ fn a_delta_stores_each_changed_page_xored_with_its_base() {
     expected.extend_from_slice(&current[3 * PAGE..5 * PAGE]);
     assert_eq!(decompressed(&delta), expected);
 
-    let mut restored = base.clone();
-    delta.apply(&mut restored).unwrap();
-    assert_eq!(restored, current);
+    assert_eq!(applied(&delta, &base).unwrap(), current);
 }
 
 #[test]
@@ -198,10 +213,9 @@ fn candidate_pages_limit_the_comparison_and_repeated_candidates_count_once() {
     current[3 * PAGE + 100] ^= 1;
     // Page 0 is a candidate whose bytes are unchanged: it is written but not stored. Page 2 is
     // listed twice and out of order.
-    let delta = MemoryDelta::encode(0, 0, &base, &current, Some(&[2, 0, 9, 2])).unwrap();
+    let delta = MemoryDelta::encode(0, 0, &base[..], &current, Some(&[2, 0, 9, 2])).unwrap();
     assert_eq!(delta.pages, vec![2]);
-    let mut restored = base.clone();
-    delta.apply(&mut restored).unwrap();
+    let restored = applied(&delta, &base).unwrap();
     assert_eq!(restored[2 * PAGE], current[2 * PAGE]);
     assert_eq!(restored[3 * PAGE + 100], base[3 * PAGE + 100]);
 }
@@ -212,9 +226,9 @@ fn a_chain_of_links_restores_the_same_memories_as_a_full_image() {
     let fresh_b = pattern(PAGE, 8);
     let fresh = |instance: u32, _: u32| {
         Some(if instance == 0 {
-            fresh_a.clone()
+            &fresh_a[..]
         } else {
-            fresh_b.clone()
+            &fresh_b[..]
         })
     };
     let mut a1 = fresh_a.clone();
@@ -262,8 +276,29 @@ fn a_chain_of_links_restores_the_same_memories_as_a_full_image() {
             vec![encode(0, 0, &fresh_a, &a3), encode(1, 0, &fresh_b, &b3)],
         ),
     )];
+    let wholes = |restored: RestoredMemories| -> Vec<((u32, u32), Vec<u8>)> {
+        restored
+            .into_iter()
+            .map(|(key, written)| {
+                let base = fresh(key.0, key.1).unwrap();
+                (key, whole(base, &written))
+            })
+            .collect()
+    };
+    // A restore writes only the pages that an image of the chain stores.
+    assert_eq!(
+        from_chain
+            .iter()
+            .map(|(key, written)| (*key, written.pages.keys().copied().collect::<Vec<_>>()))
+            .collect::<Vec<_>>(),
+        vec![((0, 0), vec![0, 1, 2]), ((1, 0), vec![0])]
+    );
+    let from_chain = wholes(from_chain);
     assert_eq!(from_chain, vec![((0, 0), a3.clone()), ((1, 0), b3.clone())]);
-    assert_eq!(from_chain, apply_chain(&full, fresh, BUDGET).unwrap());
+    assert_eq!(
+        from_chain,
+        wholes(apply_chain(&full, fresh, BUDGET).unwrap())
+    );
 
     // Links applied in the wrong order are refused, not silently mixed.
     let mut swapped = chain.clone();
@@ -280,9 +315,9 @@ fn a_chain_that_mixes_agents_memories_or_indices_is_a_miss() {
     let fresh_b = pattern(PAGE, 4);
     let fresh = |instance: u32, _: u32| {
         Some(if instance == 0 {
-            fresh_a.clone()
+            &fresh_a[..]
         } else {
-            fresh_b.clone()
+            &fresh_b[..]
         })
     };
     let full = at(
@@ -467,7 +502,7 @@ fn a_corrupt_delta_is_a_miss_before_anything_is_allocated() {
     let corrupt = |change: &dyn Fn(&mut MemoryDelta)| {
         let mut delta = delta.clone();
         change(&mut delta);
-        delta.apply(&mut base.clone())
+        applied(&delta, &base)
     };
 
     let decode_misses: [&dyn Fn(&mut MemoryDelta); 8] = [
@@ -502,7 +537,7 @@ fn a_corrupt_delta_is_a_miss_before_anything_is_allocated() {
         &[at(1, image(ImageBase::Full, vec![huge, other]))],
         |_, _| {
             fresh_calls.set(fresh_calls.get() + 1);
-            Some(base.clone())
+            Some(&base[..])
         },
         MAX_MEMORY_BYTES,
     );

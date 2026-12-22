@@ -122,14 +122,54 @@ pub struct MemoryDelta {
     pub xored: Vec<u8>,
 }
 
+/// The pages of a memory that a delta is encoded against or applied to.
+pub trait Pages {
+    /// The length of the memory, in bytes.
+    fn byte_len(&self) -> usize;
+
+    /// The bytes of `page`, or zeros past the end of the memory.
+    fn page(&self, page: usize) -> &[u8];
+}
+
+static ZERO_PAGE: [u8; PAGE] = [0; PAGE];
+
+impl Pages for [u8] {
+    fn byte_len(&self) -> usize {
+        self.len()
+    }
+
+    fn page(&self, page: usize) -> &[u8] {
+        self.get(page * PAGE..(page + 1) * PAGE)
+            .unwrap_or(&ZERO_PAGE)
+    }
+}
+
+/// A memory as its length and the bytes of the pages that deltas wrote on top of a base.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WrittenPages {
+    pub byte_len: usize,
+    pub pages: BTreeMap<u32, Box<[u8; PAGE]>>,
+}
+
+impl WrittenPages {
+    /// The bytes of `page`: the written bytes, else the bytes of `base`, which must be the base
+    /// the pages were written on.
+    fn page<'a>(&'a self, base: &'a (impl Pages + ?Sized), page: usize) -> &'a [u8] {
+        match self.pages.get(&(page as u32)) {
+            Some(bytes) => &bytes[..],
+            None => base.page(page),
+        }
+    }
+}
+
 impl MemoryDelta {
     /// Encodes `current` against `base`. `candidates` lists the only pages that can differ, such
-    /// as the pages written since `base` was mapped, in any order; `None` compares every page. A
+    /// as the pages written since `base` was taken, in any order; `None` compares every page. A
     /// page past the end of `base` is compared with zeros.
     pub fn encode(
         instance: u32,
         index: u32,
-        base: &[u8],
+        base: &(impl Pages + ?Sized),
         current: &[u8],
         candidates: Option<&[u32]>,
     ) -> Result<MemoryDelta, EncodeError> {
@@ -140,13 +180,7 @@ impl MemoryDelta {
             )));
         }
         let page_count = current.len() / PAGE;
-        let differs = |page: usize| {
-            let range = page * PAGE..(page + 1) * PAGE;
-            match base.get(range.clone()) {
-                Some(base_page) => base_page != &current[range],
-                None => current[range].iter().any(|byte| *byte != 0),
-            }
-        };
+        let differs = |page: usize| base.page(page) != &current[page * PAGE..(page + 1) * PAGE];
         let pages: Vec<u32> = match candidates {
             Some(candidates) => {
                 let mut candidates = candidates.to_vec();
@@ -165,16 +199,12 @@ impl MemoryDelta {
         let mut raw = Vec::with_capacity(pages.len() * PAGE);
         for page in &pages {
             let start = *page as usize * PAGE;
-            let current_page = &current[start..start + PAGE];
-            match base.get(start..start + PAGE) {
-                Some(base_page) => raw.extend(
-                    current_page
-                        .iter()
-                        .zip(base_page)
-                        .map(|(current, base)| current ^ base),
-                ),
-                None => raw.extend_from_slice(current_page),
-            }
+            raw.extend(
+                current[start..start + PAGE]
+                    .iter()
+                    .zip(base.page(*page as usize))
+                    .map(|(current, base)| current ^ base),
+            );
         }
         let xored = zstd::bulk::compress(&raw, ZSTD_LEVEL)
             .map_err(|error| EncodeError(error.to_string()))?;
@@ -212,15 +242,18 @@ impl MemoryDelta {
         Ok(self.byte_len as usize)
     }
 
-    /// Applies this delta to `memory`, which holds the base, and leaves the encoded memory in it.
-    pub fn apply(&self, memory: &mut Vec<u8>) -> Result<(), ImageMiss> {
+    /// Applies this delta to `memory`, the pages written on top of `base`, which together hold
+    /// the memory this delta was encoded against, and leaves the encoded memory in them.
+    pub fn apply(
+        &self,
+        base: &(impl Pages + ?Sized),
+        memory: &mut WrittenPages,
+    ) -> Result<(), ImageMiss> {
         let byte_len = self.check()?;
-        if byte_len < memory.len() {
+        if byte_len < memory.byte_len {
             return Err(ImageMiss::Shape(format!(
                 "memory {} of instance {} shrank from {} to {byte_len} bytes",
-                self.index,
-                self.instance,
-                memory.len()
+                self.index, self.instance, memory.byte_len
             )));
         }
         let raw_len = self.pages.len() * PAGE;
@@ -236,16 +269,18 @@ impl MemoryDelta {
                 self.pages.len()
             )));
         }
-        memory
-            .try_reserve_exact(byte_len - memory.len())
-            .map_err(|error| ImageMiss::Decode(error.to_string()))?;
-        memory.resize(byte_len, 0);
         for (page, xored) in self.pages.iter().zip(raw.as_chunks::<PAGE>().0) {
-            let start = *page as usize * PAGE;
-            for (byte, x) in memory[start..start + PAGE].iter_mut().zip(xored) {
-                *byte ^= x;
+            let mut bytes = Box::new([0u8; PAGE]);
+            for ((byte, before), x) in bytes
+                .iter_mut()
+                .zip(memory.page(base, *page as usize))
+                .zip(xored)
+            {
+                *byte = before ^ x;
             }
+            memory.pages.insert(*page, bytes);
         }
+        memory.byte_len = byte_len;
         Ok(())
     }
 }
@@ -443,20 +478,22 @@ impl RuntimeImage {
     }
 }
 
-/// The memories that a chain restores, by core instance position and memory index.
-pub type RestoredMemories = Vec<((u32, u32), Vec<u8>)>;
+/// The memories that a chain restores, by core instance position and memory index, each as the
+/// pages that the chain wrote on top of the memory of a fresh instance.
+pub type RestoredMemories = Vec<((u32, u32), WrittenPages)>;
 
-/// Rebuilds the memories of the last image of a chain. `chain` holds a full image and the links
-/// on top of it, each with the oplog index of the entry that holds it; `fresh` gives the memory
-/// of a fresh instance, by core instance position and memory index. `max_bytes` bounds the total
-/// length of the memories of each image.
+/// Rebuilds the memories of the last image of a chain as the final bytes of each page that an
+/// image of the chain stores; every other page keeps the bytes of the fresh instance. `chain`
+/// holds a full image and the links on top of it, each with the oplog index of the entry that
+/// holds it; `fresh` gives the memory of a fresh instance, by core instance position and memory
+/// index. `max_bytes` bounds the total length of the memories of each image.
 ///
 /// Every image of the chain must be bound to the same agent and hold the same memories, and each
 /// link must be based on the image before it. The whole chain is checked before any memory is
 /// built.
-pub fn apply_chain(
+pub fn apply_chain<'a, P: Pages + ?Sized + 'a>(
     chain: &[(OplogIndex, RuntimeImage)],
-    mut fresh: impl FnMut(u32, u32) -> Option<Vec<u8>>,
+    mut fresh: impl FnMut(u32, u32) -> Option<&'a P>,
     max_bytes: u64,
 ) -> Result<RestoredMemories, ImageMiss> {
     let ((_, first), links) = chain
@@ -507,29 +544,36 @@ pub fn apply_chain(
         }
     }
 
-    let mut memories: Vec<((u32, u32), Vec<u8>)> = Vec::with_capacity(keys.len());
+    let mut memories = Vec::with_capacity(keys.len());
     for delta in &first.memories {
-        let mut memory = fresh(delta.instance, delta.index).ok_or_else(|| {
+        let base = fresh(delta.instance, delta.index).ok_or_else(|| {
             ImageMiss::Shape(format!(
                 "instance {} has no memory {}",
                 delta.instance, delta.index
             ))
         })?;
-        delta.apply(&mut memory)?;
-        memories.push(((delta.instance, delta.index), memory));
+        let mut memory = WrittenPages {
+            byte_len: base.byte_len(),
+            pages: BTreeMap::new(),
+        };
+        delta.apply(base, &mut memory)?;
+        memories.push(((delta.instance, delta.index), base, memory));
     }
     for (_, link) in links {
         for delta in &link.memories {
-            let (_, memory) = memories
+            let (_, base, memory) = memories
                 .iter_mut()
-                .find(|(key, _)| *key == (delta.instance, delta.index))
+                .find(|(key, _, _)| *key == (delta.instance, delta.index))
                 .ok_or_else(|| {
                     ImageMiss::Shape("a link holds other memories than its base".to_string())
                 })?;
-            delta.apply(memory)?;
+            delta.apply(*base, memory)?;
         }
     }
-    Ok(memories)
+    Ok(memories
+        .into_iter()
+        .map(|(key, _, memory)| (key, memory))
+        .collect())
 }
 
 #[cfg(test)]
