@@ -36,7 +36,7 @@ use super::codec::{PAGE, Pages};
 use super::pagemap::written_pages;
 use golem_common::base_model::diff::Hash;
 use std::collections::HashMap;
-use std::sync::{Arc, LazyLock, Mutex, Weak};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, Weak};
 
 /// The bytes of one page.
 pub type Page = [u8; PAGE];
@@ -45,7 +45,7 @@ pub type Page = [u8; PAGE];
 #[derive(Clone)]
 pub struct MemoryBase {
     byte_len: usize,
-    shared: Arc<SharedImage>,
+    shared: Arc<SharedCell>,
     /// The pages that differ from `shared`.
     pages: HashMap<u32, Arc<Page>>,
     /// Whether the pages that the pagemap does not list in the live memory hold this base's
@@ -63,11 +63,18 @@ struct SharedImage {
     written: Vec<u32>,
 }
 
+/// The shared copy of one memory. The first caller that finds the cell empty takes the copy;
+/// the other callers for the same memory wait for it and share it.
+type SharedCell = OnceLock<SharedImage>;
+
 /// The memory that the shared data images belong to: the component's code, the core instance
 /// position and the memory index.
 pub type ImageKey = (Hash, u32, u32);
 
-static SHARED: LazyLock<Mutex<HashMap<ImageKey, Weak<SharedImage>>>> =
+/// The cells of the shared copies, by memory. The lock is held only to find or add a cell, never
+/// while a copy is taken, so the copy of one memory does not block another memory. The bases that
+/// share a copy hold its cell; the map holds only a weak reference.
+static SHARED: LazyLock<Mutex<HashMap<ImageKey, Weak<SharedCell>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 impl MemoryBase {
@@ -77,23 +84,21 @@ impl MemoryBase {
         let Some(written) = written_pages(memory) else {
             return MemoryBase::copy(memory);
         };
-        let cached = SHARED
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .get(&key)
-            .and_then(Weak::upgrade);
-        let shared = match cached {
-            Some(shared) => shared,
-            None => {
-                let shared = Arc::new(SharedImage::new(memory, written.clone()));
-                let mut cache = SHARED
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                cache.retain(|_, image| image.strong_count() > 0);
-                cache.insert(key, Arc::downgrade(&shared));
-                shared
+        let cell = {
+            let mut cells = SHARED
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            match cells.get(&key).and_then(Weak::upgrade) {
+                Some(cell) => cell,
+                None => {
+                    let cell = Arc::new(SharedCell::new());
+                    cells.retain(|_, cell| cell.strong_count() > 0);
+                    cells.insert(key, Arc::downgrade(&cell));
+                    cell
+                }
             }
         };
+        let shared = cell.get_or_init(|| SharedImage::new(memory, written.clone()));
         let page_count = memory.len() / PAGE;
         let pages = written
             .iter()
@@ -103,7 +108,7 @@ impl MemoryBase {
             .collect();
         MemoryBase {
             byte_len: memory.len(),
-            shared,
+            shared: cell,
             pages,
             tracks_writes: true,
         }
@@ -113,7 +118,7 @@ impl MemoryBase {
     fn copy(memory: &[u8]) -> MemoryBase {
         MemoryBase {
             byte_len: memory.len(),
-            shared: Arc::new(SharedImage::new(memory, Vec::new())),
+            shared: Arc::new(SharedCell::from(SharedImage::new(memory, Vec::new()))),
             pages: HashMap::new(),
             tracks_writes: false,
         }
@@ -139,6 +144,14 @@ impl MemoryBase {
     }
 }
 
+impl MemoryBase {
+    fn shared(&self) -> &SharedImage {
+        self.shared
+            .get()
+            .expect("a base holds a cell only after its copy was taken")
+    }
+}
+
 impl Pages for MemoryBase {
     fn byte_len(&self) -> usize {
         self.byte_len
@@ -150,7 +163,7 @@ impl Pages for MemoryBase {
         }
         match self.pages.get(&(page as u32)) {
             Some(bytes) => &bytes[..],
-            None => self.shared.bytes.page(page),
+            None => self.shared().bytes.page(page),
         }
     }
 }
