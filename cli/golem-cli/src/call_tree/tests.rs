@@ -33,8 +33,11 @@ use golem_common::model::invocation_context::TraceId;
 use golem_common::model::lucene::CompiledQuery;
 use golem_common::model::oplog::host_functions::{
     GolemEntityInvoke, GolemRpcWasmRpcInvokeAndAwaitResult, GolemRpcWasmRpcTrigger,
+    GolemToolRpcSchedule, GolemToolRpcTrigger,
 };
-use golem_common::model::oplog::payload::types::{PublicRpcResponse, SerializableRpcError};
+use golem_common::model::oplog::payload::types::{
+    PublicRpcResponse, SerializableDateTime, SerializableRpcError,
+};
 use golem_common::model::oplog::public_oplog_entry::{
     AgentInvocationFailedParams, AgentInvocationFinishedParams, AgentInvocationSettledParams,
     AgentInvocationStartedParams, CreateParams, EndParams, PendingAgentInvocationParams,
@@ -43,10 +46,11 @@ use golem_common::model::oplog::public_oplog_entry::{
 use golem_common::model::oplog::{
     AgentInitializationParameters, AgentInvocationOutputParameters,
     AgentMethodInvocationParameters, DurableInvocationId, ExternalToolInvocationParameters,
-    HostRequest, HostRequestGolemRpcInvoke, HostResponse, HostResponseGolemRpcInvocationAccepted,
-    OmittedOplogEntry, OplogScan, PublicAgentEntity, PublicAgentInvocationResult,
-    PublicDurableFunctionType, PublicEntityCallMode, PublicEntityInvocation,
-    PublicEntityInvocationContext,
+    HostRequest, HostRequestGolemRpcInvoke, HostRequestGolemToolInvoke,
+    HostRequestGolemToolSchedule, HostResponse, HostResponseGolemRpcInvocationAccepted,
+    HostResponseGolemToolInvocationAccepted, OmittedOplogEntry, OplogScan, PublicAgentEntity,
+    PublicAgentInvocationResult, PublicDurableFunctionType, PublicEntityCallMode,
+    PublicEntityInvocation, PublicEntityInvocationContext,
 };
 use golem_common::model::{
     IdempotencyKey, InvocationId, InvocationRequestKey, OplogIndex, Timestamp,
@@ -223,18 +227,30 @@ impl Oplog {
 
     /// The start of an invocation of the tool `tool_name` that a client made on the agent.
     fn started_external_tool(&mut self, invocation_id: Uuid, tool_name: &str) -> u64 {
+        self.started_tool_by(invocation_id, tool_name, &[], None)
+    }
+
+    /// The start of an invocation of the command `command_path` of the tool `tool_name` that
+    /// `parent` requested.
+    fn started_tool_by(
+        &mut self,
+        invocation_id: Uuid,
+        tool_name: &str,
+        command_path: &[&str],
+        parent: Option<ParentInvocation>,
+    ) -> u64 {
         self.started_invocation(
             invocation_id,
             PublicAgentInvocation::ExternalTool(ExternalToolInvocationParameters {
                 invocation_id: InvocationId(invocation_id),
                 tool_name: tool_name.to_string(),
-                command_path: vec![],
+                command_path: command_path.iter().map(|part| part.to_string()).collect(),
                 input: empty_input(),
                 trace_id: TraceId::generate(),
                 trace_states: vec![],
                 invocation_context: vec![],
                 caller: anonymous(),
-                parent_invocation: None,
+                parent_invocation: parent.as_ref().map(PublicParentInvocation::from),
             }),
         )
     }
@@ -426,6 +442,63 @@ impl Oplog {
         let response =
             HostResponse::GolemRpcInvocationAccepted(HostResponseGolemRpcInvocationAccepted {
                 result,
+            });
+        self.push(PublicOplogEntry::End(EndParams {
+            timestamp: Timestamp::from(0),
+            start_index: OplogIndex::from_u64(start_index),
+            response: Some(response.into_typed_schema_value().unwrap()),
+            forced_commit: false,
+            span_finished: None,
+            span_attributes: None,
+        }))
+    }
+
+    /// A trigger, or a schedule when `schedule` is true, of the command `command_path` of the tool
+    /// `tool_name`.
+    fn tool_call(
+        &mut self,
+        owner: Owner,
+        schedule: bool,
+        tool_name: &str,
+        command_path: &[&str],
+    ) -> u64 {
+        let invocation = HostRequestGolemToolInvoke {
+            tool_name: tool_name.to_string(),
+            command_path: command_path.iter().map(|part| part.to_string()).collect(),
+            args: vec![],
+            input: empty_input(),
+            has_stdin: false,
+            ancestors: Default::default(),
+        };
+        let (function_name, request) = if schedule {
+            (
+                GolemToolRpcSchedule::FQFN,
+                HostRequest::GolemToolSchedule(HostRequestGolemToolSchedule {
+                    invocation,
+                    scheduled_time: SerializableDateTime {
+                        seconds: 0,
+                        nanoseconds: 0,
+                    },
+                }),
+            )
+        } else {
+            (
+                GolemToolRpcTrigger::FQFN,
+                HostRequest::GolemToolInvoke(invocation),
+            )
+        };
+        self.start(
+            function_name,
+            owner,
+            request.into_typed_schema_value().unwrap(),
+        )
+    }
+
+    /// The `End` of the tool trigger or schedule that started at `start_index`.
+    fn tool_call_end(&mut self, start_index: u64, accepted: &OwnedInvocationId) -> u64 {
+        let response =
+            HostResponse::GolemToolInvocationAccepted(HostResponseGolemToolInvocationAccepted {
+                result: Ok(accepted.clone()),
             });
         self.push(PublicOplogEntry::End(EndParams {
             timestamp: Timestamp::from(0),
@@ -3665,5 +3738,232 @@ async fn from_root_shows_an_awaited_call_on_the_path_by_the_invocation_that_the_
             },
             "recreated: {recreated}"
         );
+    }
+}
+
+/// IA on A triggers or schedules the command `run` of the tool `deploy`, after `earlier` calls of
+/// the same command whose `End` records the invocations of `earlier_ids`. The tool invocation X
+/// runs on A and awaits IB on B. `recorded` is whether A recorded the `End` of the call to X.
+struct ToolCallChain {
+    ia: OwnedInvocationId,
+    x: OwnedInvocationId,
+    ib: OwnedInvocationId,
+    earlier_ids: Vec<OwnedInvocationId>,
+    oplogs: Vec<(AgentId, Oplog)>,
+}
+
+fn tool_call_chain(schedule: bool, earlier: u128, recorded: bool) -> ToolCallChain {
+    let (a, b) = (agent(1), agent(2));
+    let ia = OwnedInvocationId::new(a, InvocationId(Uuid::from_u128(0x10)));
+    let x = OwnedInvocationId::new(a, InvocationId(Uuid::from_u128(0x77)));
+    let ib = awaited_id(b, "run", 0x31);
+    let earlier_ids: Vec<_> = (0..earlier)
+        .map(|n| OwnedInvocationId::new(a, InvocationId(Uuid::from_u128(0x60 + n))))
+        .collect();
+    let mut a_oplog = Oplog::new(a);
+    let started = a_oplog.started(ia.uuid(), "run");
+    for id in &earlier_ids {
+        let call = a_oplog.tool_call(Owner::Anchor(started), schedule, "deploy", &["run"]);
+        a_oplog.tool_call_end(call, id);
+    }
+    let call = a_oplog.tool_call(Owner::Anchor(started), schedule, "deploy", &["run"]);
+    if recorded {
+        a_oplog.tool_call_end(call, &x);
+    }
+    a_oplog.settled(ia.uuid());
+    let x_started = a_oplog.started_tool_by(
+        x.uuid(),
+        "deploy",
+        &["run"],
+        Some(ParentInvocation::Invocation(ia.clone())),
+    );
+    a_oplog.awaited_call(Owner::Anchor(x_started), b, "run", 0x31);
+    a_oplog.settled(x.uuid());
+    let mut b_oplog = Oplog::new(b);
+    b_oplog.started_by(
+        ib.uuid(),
+        "run",
+        Some(ParentInvocation::Invocation(x.clone())),
+    );
+    b_oplog.settled(ib.uuid());
+    ToolCallChain {
+        ia,
+        x,
+        ib,
+        earlier_ids,
+        oplogs: vec![(a, a_oplog), (b, b_oplog)],
+    }
+}
+
+#[test]
+async fn trace_shows_a_tool_that_agent_code_triggers_or_schedules() {
+    for schedule in [false, true] {
+        let ToolCallChain {
+            ia, x, ib, oplogs, ..
+        } = tool_call_chain(schedule, 0, true);
+        let server = FakeServer::new(oplogs);
+
+        let tree = server.trace(&ia, 10).await;
+
+        assert_eq!(
+            ids(&tree.root),
+            vec![
+                (Some(ia.to_string()), false),
+                (Some(x.to_string()), false),
+                (Some(ib.to_string()), false)
+            ],
+            "schedule: {schedule}"
+        );
+        let tool = &tree.root.children[0];
+        assert_eq!(
+            tool.call,
+            Some(if schedule {
+                CallTreeCall::Schedule
+            } else {
+                CallTreeCall::Trigger
+            }),
+            "schedule: {schedule}"
+        );
+        assert_eq!(
+            tool.operation,
+            Some(InvocationOperation::tool_operation(
+                &"deploy",
+                &["run".to_string()]
+            )),
+            "schedule: {schedule}"
+        );
+        assert_eq!(tool.state, CallTreeNodeState::Read, "schedule: {schedule}");
+        assert!(tree.complete, "schedule: {schedule}");
+    }
+}
+
+#[test]
+async fn from_root_passes_a_tool_that_agent_code_triggers_or_schedules() {
+    for schedule in [false, true] {
+        for recorded in [true, false] {
+            let case = format!("schedule: {schedule}, recorded: {recorded}");
+            let ToolCallChain {
+                ia, x, ib, oplogs, ..
+            } = tool_call_chain(schedule, 0, recorded);
+            let server = FakeServer::new(oplogs);
+
+            let tree = server.trace_from_root(&ib, 10).await;
+
+            assert_eq!(tree.stopped_at, None, "{case}");
+            assert_eq!(
+                ids(&tree.root),
+                vec![
+                    (Some(ia.to_string()), false),
+                    (Some(x.to_string()), false),
+                    (Some(ib.to_string()), true)
+                ],
+                "{case}"
+            );
+            assert_eq!(
+                tree.root.children[0].state,
+                CallTreeNodeState::Read,
+                "{case}"
+            );
+        }
+    }
+}
+
+#[test]
+async fn from_root_places_a_tool_on_the_path_at_its_own_call_of_the_same_command() {
+    // An earlier call of the same command started X0. The `End` of the call to X names X, or A
+    // did not record it. With a node limit of 3, the root and the path fill the tree, so the
+    // call to X0 does not fit.
+    for recorded in [true, false] {
+        for max_nodes in [10, 3] {
+            let case = format!("recorded: {recorded}, max nodes: {max_nodes}");
+            let ToolCallChain {
+                ia,
+                x,
+                ib,
+                earlier_ids,
+                oplogs,
+            } = tool_call_chain(false, 1, recorded);
+            let server = FakeServer::new(oplogs);
+
+            let tree = server.trace_from_root(&ib, max_nodes).await;
+
+            assert_eq!(tree.stopped_at, None, "{case}");
+            let mut expected = vec![(Some(ia.to_string()), false)];
+            if max_nodes == 10 {
+                expected.push((Some(earlier_ids[0].to_string()), false));
+            }
+            expected.extend([(Some(x.to_string()), false), (Some(ib.to_string()), true)]);
+            assert_eq!(ids(&tree.root), expected, "{case}");
+            assert_eq!(tree.complete, max_nodes == 10, "{case}");
+        }
+    }
+}
+
+#[test]
+async fn from_root_reads_an_omitted_end_and_skips_a_denied_call_of_the_tool_command() {
+    // Either the `End` of the call to X is omitted from its page and readable; or A did not
+    // record it, and the host denied an earlier call of the same command below an awaited tool.
+    // With a node limit of 3, the root and the path fill the tree, so neither that tool nor the
+    // call to X fits.
+    for recorded in [true, false] {
+        let case = format!("recorded: {recorded}");
+        let (a, b) = (agent(1), agent(2));
+        let ia = OwnedInvocationId::new(a, InvocationId(Uuid::from_u128(0x10)));
+        let x = OwnedInvocationId::new(a, InvocationId(Uuid::from_u128(0x77)));
+        let ib = awaited_id(b, "run", 0x31);
+        let mut a_oplog = Oplog::new(a);
+        let started = a_oplog.started(ia.uuid(), "run");
+        if !recorded {
+            let tool = a_oplog.start(
+                GolemEntityInvoke::FQFN,
+                Owner::Anchor(started),
+                "outer".to_string().into_typed_schema_value().unwrap(),
+            );
+            let denied = a_oplog.tool_call(Owner::Anchor(tool), false, "deploy", &["run"]);
+            a_oplog.deny(denied);
+        }
+        let call = a_oplog.tool_call(Owner::Anchor(started), false, "deploy", &["run"]);
+        if recorded {
+            let end = a_oplog.tool_call_end(call, &x);
+            a_oplog.omitted.insert(end, 1);
+        }
+        a_oplog.settled(ia.uuid());
+        let x_started = a_oplog.started_tool_by(
+            x.uuid(),
+            "deploy",
+            &["run"],
+            Some(ParentInvocation::Invocation(ia.clone())),
+        );
+        a_oplog.awaited_call(Owner::Anchor(x_started), b, "run", 0x31);
+        a_oplog.settled(x.uuid());
+        let mut b_oplog = Oplog::new(b);
+        b_oplog.started_by(
+            ib.uuid(),
+            "run",
+            Some(ParentInvocation::Invocation(x.clone())),
+        );
+        b_oplog.settled(ib.uuid());
+        let server = FakeServer::new([(a, a_oplog), (b, b_oplog)]);
+
+        let tree = server
+            .trace_from_root(&ib, if recorded { 10 } else { 3 })
+            .await;
+
+        // The tree does not show the awaited tool: the denied call below it did not start X.
+        assert_eq!(
+            ids(&tree.root),
+            vec![
+                (Some(ia.to_string()), false),
+                (Some(x.to_string()), false),
+                (Some(ib.to_string()), true)
+            ],
+            "{case}"
+        );
+        assert_eq!(tree.stopped_at, None, "{case}");
+        assert_eq!(tree.complete, recorded, "{case}");
+        if recorded {
+            // The walk read the `End` that the page omitted, so it stopped at the settlement.
+            assert_eq!(tree.root.state, CallTreeNodeState::Read, "{case}");
+        }
     }
 }
