@@ -25,6 +25,7 @@ use crate::durable_host::concurrent::{
     AccessClaimOptions, DeferredCallReplayOutcome, DurableCallSession, NotCancellable, OnDelivered,
     access_invocation_id,
 };
+use crate::durable_host::runtime_image::resources::PushResource;
 use crate::model::public_oplog::OwnerStartAccess;
 use crate::model::public_oplog::PublicOplogEntryOps;
 use crate::model::public_oplog::{
@@ -1033,7 +1034,7 @@ impl<Ctx: WorkerCtx> HostGetOplog for DurableWorkerCtx<Ctx> {
         let resource = self
             .as_wasi_view()
             .table()
-            .push(GetOplogReader(Arc::new(tokio::sync::Mutex::new(entry))))?;
+            .push_resource(GetOplogReader(Arc::new(tokio::sync::Mutex::new(entry))))?;
         Ok(resource)
     }
 
@@ -1147,7 +1148,7 @@ impl<Ctx: WorkerCtx> HostSearchOplog for DurableWorkerCtx<Ctx> {
         let resource = self
             .as_wasi_view()
             .table()
-            .push(SearchOplogReader(Arc::new(tokio::sync::Mutex::new(entry))))?;
+            .push_resource(SearchOplogReader(Arc::new(tokio::sync::Mutex::new(entry))))?;
         Ok(resource)
     }
 

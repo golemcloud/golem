@@ -23,6 +23,7 @@
 //! host call.
 
 use crate::durable_host::durability::{GuestTaskContext, RetryPolicyScope};
+use crate::durable_host::runtime_image::resources::PushResource;
 use crate::durable_host::{DurabilityHost, DurableWorkerCtx};
 use crate::preview2::golem_api_1_x::retry::NamedRetryPolicy as WitNamedRetryPolicy;
 use crate::preview2::golem_api_1_x::retry_scope::{
@@ -69,7 +70,7 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostRetryPolicyScopeWithStore<U>
         Ok(access
             .get()
             .table()
-            .push(RetryPolicyScopeEntry { scope_id })?)
+            .push_resource(RetryPolicyScopeEntry { scope_id })?)
     }
 
     fn drop(

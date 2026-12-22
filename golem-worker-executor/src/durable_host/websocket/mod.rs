@@ -13,6 +13,7 @@
 // limitations under the License.
 
 pub mod client;
+pub(crate) mod recipe;
 
 use std::sync::Arc;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};

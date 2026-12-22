@@ -78,6 +78,8 @@ async fn snapshot_rejections(component: &Path, rejections: &[&str]) -> anyhow::R
             Ok(())
         },
     )?;
+    // A test host outside the worker executor, whose resources no runtime image holds.
+    #[allow(clippy::disallowed_methods)]
     context.func_wrap("current-context", |mut store, (): ()| {
         Ok((store.data_mut().table.push(())?,))
     })?;

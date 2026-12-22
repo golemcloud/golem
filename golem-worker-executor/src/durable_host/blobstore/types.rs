@@ -35,6 +35,7 @@ use crate::durable_host::concurrent::{
 };
 use crate::durable_host::deferred_bytes::DeferredByteProducer;
 use crate::durable_host::durability::GuestTaskContext;
+use crate::durable_host::runtime_image::resources::PushResource;
 use crate::durable_host::tail_work::TailActivity;
 use crate::durable_host::{DurabilityHost, DurableWorkerCtx};
 
@@ -139,7 +140,7 @@ impl<Ctx: WorkerCtx> HostOutgoingValue for DurableWorkerCtx<Ctx> {
         let outgoing_value = self
             .as_wasi_view()
             .table()
-            .push(OutgoingValueEntry::new())?;
+            .push_resource(OutgoingValueEntry::new())?;
         Ok(outgoing_value)
     }
 

@@ -22,6 +22,7 @@ use crate::durable_host::attribution::with_import_access;
 use crate::durable_host::concurrent::{
     AccessClaimOptions, CompletionDelivery, DurableContext, access_invocation_id,
 };
+use crate::durable_host::runtime_image::resources::PushResource;
 use crate::services::rdbms::{DbResultStream, DbTransaction, Rdbms};
 use golem_common::model::oplog::DeniablePair;
 use std::future::Future;
@@ -429,7 +430,7 @@ where
                         T::ENGINE,
                     );
                     Ok(with_import_access(accessor, |mut access| {
-                        access.get().as_wasi_view().table().push(entry)
+                        access.get().as_wasi_view().table().push_resource(entry)
                     })?)
                 });
             pushed.map(Ok)
@@ -1218,7 +1219,7 @@ where
     });
     drop::detach_recorded_drop(&mut access, &mut entry).await?;
     let resource = access.with_ctx(|ctx| {
-        let resource = ctx.table().push(entry)?;
+        let resource = ctx.table().push_resource(entry)?;
         ctx.table().get_mut(&resource)?.resource_rep = Some(resource.rep());
         Ok::<_, anyhow::Error>(resource)
     })?;

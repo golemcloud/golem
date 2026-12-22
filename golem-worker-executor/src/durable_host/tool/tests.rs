@@ -107,6 +107,9 @@ fn underlying_capability_clones_reject_admission_after_revocation() {
 }
 
 #[test]
+// The test pushes an entry of a fake type, which no guest can hold, so it bypasses the recipe
+// guard.
+#[allow(clippy::disallowed_methods)]
 fn underlying_capability_rejects_missing_and_wrong_type_resource_handles() {
     let mut table = ResourceTable::new();
     let missing = Resource::<UnderlyingToolEntry>::new_borrow(42);

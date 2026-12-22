@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use crate::durable_host::io::recipe::PollableOrigin;
+use crate::durable_host::runtime_image::resources::PushResource;
 use crate::wasi_oplog::sockets as wire;
 use bytes::Bytes;
 use wasmtime::component::Resource;
@@ -486,11 +487,11 @@ impl<Ctx: WorkerCtx> HostTcpSocket for DurableWorkerCtx<Ctx> {
                         let output: OutputStream = Box::<LostTcpOutputStream>::default();
                         let input = self
                             .table()
-                            .push_child(input, &socket)
+                            .push_child_resource(input, &socket)
                             .map_err(|error| SocketError::trap(wasmtime::Error::from(error)))?;
                         let output = self
                             .table()
-                            .push_child(output, &socket)
+                            .push_child_resource(output, &socket)
                             .map_err(|error| SocketError::trap(wasmtime::Error::from(error)))?;
                         (input, output)
                     }
