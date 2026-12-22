@@ -64,7 +64,6 @@ export {
 } from '../schema/agentStream';
 export type {
   ToolError as FunctionError,
-  ToolRpcError as FunctionRpcError,
   ToolInvocationResult as FunctionInvocationResult,
   RawToolInvocation as RawFunctionInvocation,
   ToolClientTransport as FunctionClientTransport,
