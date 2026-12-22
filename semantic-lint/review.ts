@@ -1,9 +1,10 @@
 import type { PluginAPI, ThreadID } from "@ampcode/plugin"
-import type { Bundle, Check } from "./prepare.ts"
+import type { Bundle, Change, Check } from "./prepare.ts"
 export interface CheckResult {
   id: string
   rule: string
   path: string
+  change: Change
   status:
     | "incomplete"
     | "pending"
@@ -92,6 +93,7 @@ export async function review(
     id: c.id,
     rule: c.state.rule.id,
     path: c.state.candidate.path,
+    change: c.change,
     status: "pending",
     incomplete: c.incomplete
   }))

@@ -36,8 +36,11 @@ export interface Evidence {
   startByte: number
   endByte: number
 }
+// Whether the candidate's own text exists in the base version of its file, not whether a finding is new.
+export type Change = "changed" | "unknown" | "unchanged"
 export interface Check {
   id: string
+  change: Change
   incomplete: string[]
   execution: Execution
   calibrationHash: string
@@ -274,7 +277,7 @@ function packet(
   missing: string[],
   execution: Execution,
   config: Config
-): Check {
+): Omit<Check, "change"> {
   for (const definition of rule.context) {
     if (!context.some((e) => e.role === definition.role)) missing.push(`Missing context role: ${definition.role}`)
   }
@@ -290,6 +293,31 @@ function packet(
     execution,
     calibrationHash: calibrationHash(rule, execution)
   }
+}
+
+async function changes(
+  rule: Rule,
+  candidates: Evidence[],
+  path: string,
+  inBase: boolean,
+  base: Source,
+  scanner: Scanner
+): Promise<Change[]> {
+  if (!inBase) return candidates.map(() => "changed")
+  let previous: string[]
+  try {
+    previous = (await scanner.evidence(base, rule.language, rule.selector, path, "candidate")).map((e) => e.text)
+  } catch {
+    base.signal?.throwIfAborted()
+    return candidates.map(() => "unknown")
+  }
+  // Each base occurrence accounts for one candidate, so an added duplicate still counts as changed.
+  return candidates.map(({ text }) => {
+    const index = previous.indexOf(text)
+    if (index < 0) return "changed"
+    previous.splice(index, 1)
+    return "unchanged"
+  })
 }
 
 async function yamlFiles(root: string, directories: string[]): Promise<string[]> {
@@ -516,10 +544,12 @@ export async function prepare(input: Options = {}, cwd = process.cwd(), signal?:
     for (const path of paths(await git(root, ["ls-files", "--cached", "-z"], signal))) all.add(path)
   }
   const baseAll = paths(await git(root, ["ls-tree", "-rz", "--name-only", "--full-tree", base], signal)).sort(compare)
+  const inBase = new Set(baseAll)
   const candidateAll = [...all].sort(compare)
   const source = new Source(root, head, config.preparation.maxSourceBytes, signal)
   const prior = new Source(root, base, config.preparation.maxSourceBytes, signal)
   const checks: Check[] = [], ledger: LedgerEntry[] = []
+  const pending: { rule: Rule; candidate: Evidence; change: Change; entry: LedgerEntry }[] = []
   for (const path of [...changed].sort(compare)) {
     const matched = rules.filter((rule) => applies(rule, path))
     const entry: LedgerEntry = {
@@ -532,7 +562,6 @@ export async function prepare(input: Options = {}, cwd = process.cwd(), signal?:
         "No applicable rule; not reviewed"
     }
     for (const rule of matched) {
-      const execution = resolveRule(config, rule, options)
       let candidates: Evidence[]
       try {
         candidates = await scanner.evidence(source, rule.language, rule.selector, path, "candidate")
@@ -541,42 +570,48 @@ export async function prepare(input: Options = {}, cwd = process.cwd(), signal?:
         entry.unavailable.push(`${rule.id}: ${String(error)}`)
         continue
       }
-      for (const candidate of candidates) {
-        if (checks.length === config.preparation.maxChecks) {
-          entry.unavailable.push(`${rule.id}: check limit ${config.preparation.maxChecks} reached`)
-          break
-        }
-        const context = await contextFor(
-          rule,
-          candidate,
-          candidateAll,
-          source,
-          scanner,
-          config.preparation.maxContextFiles,
-          "candidate"
-        )
-        const previous = await contextFor(
-          rule,
-          candidate,
-          baseAll,
-          prior,
-          scanner,
-          config.preparation.maxContextFiles,
-          "base"
-        )
-        const check = packet(
-          rule,
-          candidate,
-          [...context.context, ...previous.context],
-          [...context.missing, ...previous.missing],
-          execution,
-          config
-        )
-        checks.push(check)
-        entry.checks.push(check.id)
-      }
+      const labels = await changes(rule, candidates, path, inBase.has(path), prior, scanner)
+      candidates.forEach((candidate, i) => pending.push({ rule, candidate, change: labels[i]!, entry }))
     }
     ledger.push(entry)
+  }
+  // Order before applying the limits, so untouched code cannot use up the checks or model calls.
+  const order: Change[] = ["changed", "unknown", "unchanged"]
+  pending.sort((a, b) => order.indexOf(a.change) - order.indexOf(b.change))
+  for (const { rule, candidate, change, entry } of pending) {
+    if (checks.length === config.preparation.maxChecks) {
+      const message = `${rule.id}: check limit ${config.preparation.maxChecks} reached`
+      if (!entry.unavailable.includes(message)) entry.unavailable.push(message)
+      continue
+    }
+    const context = await contextFor(
+      rule,
+      candidate,
+      candidateAll,
+      source,
+      scanner,
+      config.preparation.maxContextFiles,
+      "candidate"
+    )
+    const previous = await contextFor(
+      rule,
+      candidate,
+      baseAll,
+      prior,
+      scanner,
+      config.preparation.maxContextFiles,
+      "base"
+    )
+    const check = packet(
+      rule,
+      candidate,
+      [...context.context, ...previous.context],
+      [...context.missing, ...previous.missing],
+      resolveRule(config, rule, options),
+      config
+    )
+    checks.push({ ...check, change })
+    entry.checks.push(check.id)
   }
   if (!head) {
     for (const [path, text] of source.cache) {

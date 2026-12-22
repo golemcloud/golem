@@ -294,3 +294,39 @@ test("fixtures check selection, and an empty rule set reports every file as not 
   await rm(join(root, "semantic-lint/rules"), { recursive: true })
   await assert.rejects(prepare({}, root), /ENOENT/)
 })
+
+test("changed candidates are labelled and checked before untouched ones", async (t) => {
+  const { root, git, write } = await repository(t)
+  const old = "fn kept() { println!(\"kept\"); }\n"
+  await write("src/a.rs", old)
+  await write("src/b.rs", old)
+  await write("src/c.rs", "fn broken(\n")
+  await git("add", ".")
+  await git("commit", "-qm", "Add existing output")
+  await write("src/a.rs", "// moved down\n" + old)
+  await write("src/b.rs", old + "fn repeated() { println!(\"kept\"); }\nfn edited() { println!(\"new\"); }\n")
+  await write("src/c.rs", "fn repaired() { println!(\"repaired\"); }\n")
+  await write("src/d.rs", old)
+  const prepared = await prepare({}, root)
+  const labels = prepared.checks.map((c) => [c.state.candidate.path, c.state.candidate.startLine, c.change])
+  assert.deepEqual(labels, [
+    ["src/b.rs", 2, "changed"],
+    ["src/b.rs", 3, "changed"],
+    ["src/d.rs", 1, "changed"],
+    ["src/c.rs", 1, "unknown"],
+    ["src/a.rs", 2, "unchanged"],
+    ["src/b.rs", 1, "unchanged"]
+  ])
+  assert(prepared.checks.every((c) => !JSON.stringify(c.state).includes("\"change\"")))
+  await write(
+    "semantic-lint/config.yaml",
+    JSON.stringify({ ruleDirs: ["semantic-lint/rules"], preparation: { maxChecks: 4 } })
+  )
+  const limited = await prepare({}, root)
+  assert.deepEqual(limited.checks.map((c) => c.id), prepared.checks.slice(0, 4).map((c) => c.id))
+  const entry = (path: string) => limited.ledger.find((e) => e.path === path)!
+  assert.deepEqual(entry("src/a.rs").unavailable, ["output: check limit 4 reached"])
+  assert.deepEqual(entry("src/b.rs").unavailable, ["output: check limit 4 reached"])
+  assert.equal(entry("src/b.rs").checks.length, 2)
+  assert.deepEqual(entry("src/d.rs").unavailable, [])
+})

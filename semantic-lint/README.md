@@ -52,7 +52,13 @@ cargo make semantic-lint-prepare-evidence --mode pr --pr 4951
 
 Rules and configuration always come from the current trusted checkout, including for historical and external source. Bundles record revisions or the index tree, source hashes, expanded rules, resolved settings and a configuration hash. Worktree reads are checked for changes during preparation. This is not an atomic filesystem snapshot; use staged/range for immutable evidence. Inspect external rules before loading their plugin.
 
-Selection covers **all matching declarations in changed files**, not only changed lines. Findings can predate the PR; compare with the base before attributing them. Deleted source is not assessed. Changes in a context file do not automatically recheck unchanged consumers. A range can have no net changes even if intermediate commits changed code.
+Selection covers **all matching declarations in changed files**, not only changed lines. Each check and result has a `change` label, and changed candidates come first, before the check and call limits apply:
+
+- `changed`: the base version of the same file has no candidate with this text for the rule. This includes added files, files moved from another path and extra copies of existing text.
+- `unchanged`: the base version already contains this text. A finding here usually predates the PR.
+- `unknown`: the base version could not be read or parsed.
+
+The label describes the candidate, not the finding. A small edit marks a whole function or `impl` as changed, so an old problem inside it still needs a comparison with the base. An unchanged candidate can become wrong when code around it changes. Models never see the label. Deleted source is not assessed. Changes in a context file do not automatically recheck unchanged consumers. A range can have no net changes even if intermediate commits changed code.
 
 ## Configure execution
 

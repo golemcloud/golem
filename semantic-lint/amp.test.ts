@@ -86,6 +86,7 @@ test("plugin uses shared preparation and saves evidence before mocked inference"
   assert.equal(saved.threadID, "T-test")
   assert.equal(saved.report.calls, 1)
   assert.equal(saved.report.results[0].status, "reviewed")
+  assert.equal(saved.report.results[0].change, "changed")
   assert.equal(saved.report.results[0].reasoner.decision, "violation")
   assert.deepEqual(result.counts, { reviewed: 1 })
 })

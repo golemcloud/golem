@@ -6,6 +6,7 @@ import { canSkip as allowSkip, review as runReview, validReasoner } from "./revi
 
 const check: Check = {
   id: "packet",
+  change: "changed",
   incomplete: [],
   calibrationHash: "evaluated-rule",
   execution: {
