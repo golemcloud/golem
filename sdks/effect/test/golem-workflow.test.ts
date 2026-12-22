@@ -19,20 +19,43 @@ const wire = (...fields: Array<SchemaValue>) => schemaValueToWit(v.record(fields
 let interrupted = false
 let interruptedUnsafely = false
 
+/** The first field of a control agent call: the deferred's name or the encoded result. */
+const textInput = (input: Parameters<typeof schemaValueFromWit>[0]) => {
+  const fields = schemaValueFromWit(input)
+  if (fields.tag !== "record" || fields.fields[0]?.tag !== "string")
+    throw new Error("Expected a record that starts with a string")
+  return fields.fields[0].value
+}
+
+/** Whether the mocked control agent has the deferred that records `interruptUnsafe`. */
+const hasDeferred = (name: string) =>
+  interruptedUnsafely && name === "GolemWorkflow/InterruptUnsafe"
+
+const isSuccess = (encoded: string) => {
+  const result = JSON.parse(encoded)
+  return result._tag === "Complete" && result.exit._tag === "Success"
+}
+
 beforeEach(async () => {
   await __resetAgents()
   __resetRpc()
   interrupted = false
   interruptedUnsafely = false
-  __setRpcResponder(({ methodName }) => ({
+  __setRpcResponder(({ methodName, input }) => ({
     tag: "ok",
     val:
       methodName === "begin"
         ? schemaValueToWit(v.bool(interrupted))
-        : methodName === "interruptedUnsafely"
-          ? schemaValueToWit(v.bool(interruptedUnsafely))
+        : methodName === "deferredExit"
+          ? schemaValueToWit(
+              v.ok(v.option(hasDeferred(textInput(input)) ? v.string("interrupt") : undefined)),
+            )
           : methodName === "reportResult"
-            ? schemaValueToWit(v.ok(v.record([])))
+            ? schemaValueToWit(
+                interruptedUnsafely && isSuccess(textInput(input))
+                  ? v.err(v.string("interrupt"))
+                  : v.ok(v.record([])),
+              )
             : undefined,
   }))
 })
@@ -156,6 +179,34 @@ describe("GolemWorkflow runner", () => {
   })
 
   it.each([
+    ["safe", ["reserve"]],
+    ["unsafe", ["reserve", "release"]],
+  ] as const)("a %s interrupt that arrives during the last activity", async (kind, expected) => {
+    const steps: Array<string> = []
+    const tag = `LastActivity${kind}`
+    const LastActivity = Workflow.make(tag, {
+      payload: { id: Schema.String },
+      idempotencyKey: ({ id }) => id,
+    })
+    GolemWorkflow.implement(LastActivity, () =>
+      Activity.make({
+        name: "reserve",
+        execute: Effect.sync(() => {
+          steps.push("reserve")
+          interrupted = true
+          interruptedUnsafely = kind === "unsafe"
+        }),
+      }).pipe(LastActivity.withCompensation(() => Effect.sync(() => void steps.push("release")))),
+    )
+    await start(tag)
+    expect(await run()).toMatchObject({
+      _tag: "Complete",
+      exit: { _tag: kind === "safe" ? "Success" : "Failure" },
+    })
+    expect(steps).toEqual(expected)
+  })
+
+  it.each([
     ["safe", []],
     ["unsafe", ["release"]],
   ] as const)("a pending %s interrupt of a run that completes", async (kind, compensations) => {
@@ -187,6 +238,35 @@ describe("GolemWorkflow runner", () => {
       exit: { _tag: kind === "safe" ? "Success" : "Failure" },
     })
     expect(steps).toEqual(compensations)
+  })
+
+  it("runs again when interruptUnsafe arrives while its finalizers run", async () => {
+    const steps: Array<string> = []
+    const Finalizing = Workflow.make("InterruptedFinalizer", {
+      payload: { id: Schema.String },
+      idempotencyKey: ({ id }) => id,
+    })
+    GolemWorkflow.implement(Finalizing, () =>
+      Effect.gen(function* () {
+        yield* Workflow.addFinalizer((exit) =>
+          Effect.sync(() => {
+            steps.push(`finalizer:${exit._tag}`)
+            interrupted = true
+            interruptedUnsafely = true
+          }),
+        )
+        yield* Activity.make({
+          name: "reserve",
+          execute: Effect.sync(() => void steps.push("reserve")),
+        }).pipe(Finalizing.withCompensation(() => Effect.sync(() => void steps.push("release"))))
+      }),
+    )
+    await start("InterruptedFinalizer")
+    const result = await run("parent")
+    expect(result).toMatchObject({ _tag: "Complete", exit: { _tag: "Failure" } })
+    expect(JSON.stringify(result)).toContain('"Interrupt"')
+    expect(steps).toEqual(["reserve", "finalizer:Success", "release", "finalizer:Failure"])
+    expect(parentWakes()).toEqual(["childCompleted"])
   })
 
   it("does not wake a parent that started it detached", async () => {

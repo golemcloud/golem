@@ -14,7 +14,7 @@
  * As in Effect's own engines, an interrupt takes effect when the run suspends: when it next waits
  * for a deferred or a clock or starts an activity, or at once when it already waits. An activity
  * that runs when the interrupt arrives finishes first, and a run that completes without suspending
- * keeps its result. `interruptUnsafe` also interrupts a run that learned of it and would complete.
+ * keeps its result. `interruptUnsafe` also interrupts a run that would complete.
  *
  * A Golem 1.6 agent runs one invocation at a time, so the two agents follow one call rule: the
  * runner may await the control agent, and the control agent never awaits the runner.
@@ -63,9 +63,15 @@ const textDecoder = strictTextDecoder()
 const toBytes = (text: string) => textEncoder.encode(text)
 const fromBytes = (bytes: Uint8Array) => textDecoder.decode(bytes)
 
-/** Promise payloads that are not encoded exits. */
+/**
+ * Promise payloads that are not encoded exits. `InterruptSignal` is also the value of the
+ * {@link InterruptUnsafe} deferred, and the error of a `reportResult` that refuses the result.
+ */
 const InterruptSignal = "interrupt"
 const DrainSignal = "drain"
+
+/** The deferred that records `interruptUnsafe`. Effect's cluster engine records interrupts alike. */
+const InterruptUnsafe = "GolemWorkflow/InterruptUnsafe"
 
 const encodePromiseId = (id: ApiHost.PromiseId): string =>
   JSON.stringify({
@@ -179,8 +185,8 @@ const makeSpecs = (tag: string) => ({
       // Marks the execution started, and returns whether an interrupt is pending.
       begin: method({ input: {}, success: Schema.Boolean }),
       interrupt: method({ input: {}, success: Schema.Void }),
-      interruptUnsafe: method({ input: {}, success: Schema.Void }),
-      interruptedUnsafely: method({ input: {}, success: Schema.Boolean }),
+      // Fails with `InterruptSignal` when `interruptUnsafe` refuses the result. The refusal is an
+      // error so that the method keeps the signature that existing control agents have.
       reportResult: method({
         input: { result: Schema.String },
         success: Schema.Void,
@@ -221,9 +227,9 @@ interface RunnerState {
    * The parent of every run's scope. The scope of a run that suspended stays open under it, so
    * that a finalizer that one run added runs when a later run completes the execution. Only the
    * completing run's scope closes with the execution's exit, so a compensation that several runs
-   * added runs once.
+   * added runs once. A completing run closes it, and a refused result replaces it for the next run.
    */
-  readonly scope: Scope.Closeable
+  scope: Scope.Closeable
   payload: string | undefined
   /** The parent workflows, which resume when this execution completes. */
   readonly parents: Map<string, Parent>
@@ -244,8 +250,6 @@ interface ControlState {
   /** Whether the execution was started. An interrupt before `execute` does nothing. */
   started: boolean
   interrupted: boolean
-  /** Whether an interrupt came from `interruptUnsafe`, which a run cannot escape by completing. */
-  interruptedUnsafely: boolean
   result: string | undefined
 }
 
@@ -320,7 +324,14 @@ const makeEngine = (
         run(Effect.flatMap(controlOf(workflow._tag, executionId), (c) => c.interrupt({}))),
 
       interruptUnsafe: (workflow, executionId) =>
-        run(Effect.flatMap(controlOf(workflow._tag, executionId), (c) => c.interruptUnsafe({}))),
+        run(
+          Effect.flatMap(controlOf(workflow._tag, executionId), (control) =>
+            Effect.andThen(
+              control.deferredDone({ name: InterruptUnsafe, exit: InterruptSignal }),
+              control.interrupt({}),
+            ),
+          ),
+        ),
 
       resume: (workflow, executionId) =>
         run(Effect.flatMap(runnerOf(workflow._tag, executionId), (r) => r.resume.trigger({}))),
@@ -554,11 +565,11 @@ const drain = (runner: RunnerState) =>
     { discard: true },
   ).pipe(Effect.ensuring(Effect.sync(() => runner.outstanding.clear())))
 
-const runOnce = <R>(
+const runOnce = (
   workflow: AnyWorkflow,
-  execute: (payload: unknown, executionId: string) => Effect.Effect<unknown, unknown, R>,
+  execute: (payload: unknown, executionId: string) => Effect.Effect<unknown, unknown, HostServices>,
   runner: RunnerState,
-) =>
+): Effect.Effect<string, never, HostServices> =>
   Effect.scoped(
     Effect.gen(function* () {
       const engine = yield* makeEngine(runner)
@@ -576,11 +587,13 @@ const runOnce = <R>(
         // unless `interruptUnsafe` sent the interrupt.
         Effect.onExit((exit) =>
           Effect.gen(function* () {
-            if (!runner.interruptRequested) return
             const suspends =
               instance.suspended ||
               (Exit.isFailure(exit) && Context.get(workflow.annotations, Workflow.SuspendOnFailure))
-            if (!suspends && !(yield* Effect.orDie(control.interruptedUnsafely({})))) return
+            const interrupts = suspends
+              ? runner.interruptRequested
+              : (yield* Effect.orDie(control.deferredExit({ name: InterruptUnsafe }))) !== null
+            if (!interrupts) return
             instance.interrupted = true
             instance.suspended = false
             yield* Effect.withFiber((fiber) => Effect.interruptible(Fiber.interrupt(fiber)))
@@ -601,8 +614,20 @@ const runOnce = <R>(
       yield* drain(runner)
 
       const encoded = yield* encodeWith(codecsOf(workflow).result, result)
+      const refused = yield* control.reportResult({ result: encoded }).pipe(
+        Effect.as(false),
+        Effect.catch((error) =>
+          error === InterruptSignal ? Effect.succeed(true) : Effect.die(error),
+        ),
+      )
+      if (refused) {
+        // As in Effect's in-memory engine, the body runs again to rebuild its compensations, and
+        // the interrupt completes that run.
+        runner.interruptRequested = true
+        runner.scope = Scope.makeUnsafe()
+        return yield* runOnce(workflow, execute, runner)
+      }
       runner.result = encoded
-      yield* Effect.orDie(control.reportResult({ result: encoded }))
       // A parent that waited for this execution suspended when it saw it suspended. Golem runs
       // the parent's `childCompleted` after the parent's current invocation, so the wake also
       // works while the parent still records its suspension.
@@ -731,13 +756,12 @@ export const implement = <
           waiters: new Map(),
           started: false,
           interrupted: false,
-          interruptedUnsafely: false,
           result: undefined,
         }
         return { owner, state }
       }),
     methods: ({ owner, state }) => {
-      const fromRunner = <A>(operation: string, f: () => Effect.Effect<A>) =>
+      const fromRunner = <A>(operation: string, f: () => Effect.Effect<A, string>) =>
         Effect.flatMap(Principal, (caller) =>
           caller.tag === "agent" &&
           caller.val.agentId.agentId === owner.agentId &&
@@ -787,6 +811,8 @@ export const implement = <
         deferredDone: ({ name, exit }) =>
           Effect.suspend(() => {
             if (state.deferreds.has(name)) return Effect.void
+            // An interrupt of an execution that was never started does nothing.
+            if (name === InterruptUnsafe && !state.started) return Effect.void
             state.deferreds.set(name, exit)
             const waiters = state.waiters.get(name)
             if (waiters === undefined) return Effect.void
@@ -799,16 +825,20 @@ export const implement = <
             return state.interrupted
           }),
         interrupt,
-        interruptUnsafe: () =>
-          Effect.suspend(() => {
-            if (state.started) state.interruptedUnsafely = true
-            return interrupt()
-          }),
-        interruptedUnsafely: () => Effect.sync(() => state.interruptedUnsafely),
         reportResult: ({ result }) =>
           fromRunner("reportResult", () =>
-            Effect.sync(() => {
+            Effect.suspend(() => {
+              // `interruptUnsafe` arrived after the body completed, while the run's finalizers ran.
+              // A failed run keeps its result, because its compensations already ran.
+              const { _tag, exit } = JSON.parse(result)
+              if (
+                _tag === "Complete" &&
+                exit._tag === "Success" &&
+                state.deferreds.has(InterruptUnsafe)
+              )
+                return Effect.fail(InterruptSignal)
               state.result = result
+              return Effect.void
             }),
           ),
         poll: () => Effect.sync(() => state.result ?? null),

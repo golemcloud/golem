@@ -776,6 +776,40 @@ GolemWorkflow.implement(InterruptActivityWorkflow, ({ id, fails }) =>
   }),
 )
 
+const InterruptLateWorkflow = Workflow.make("ConfInterruptLate", {
+  payload: {
+    id: Schema.String,
+    during: Schema.Literals(["activity", "finalizer", "compensation"]),
+  },
+  success: Schema.String,
+  error: Schema.String,
+  idempotencyKey: ({ id }) => id,
+})
+
+GolemWorkflow.implement(InterruptLateWorkflow, ({ id, during }) => {
+  const flags = flagsOf(id)
+  const gate = flags
+    .set("late", true)
+    .pipe(Effect.andThen(Effect.orDie(waitFlag(id, "release"))), Effect.asVoid)
+  return Effect.gen(function* () {
+    yield* Workflow.addFinalizer(() => (during === "finalizer" ? gate : Effect.void))
+    yield* Activity.make({
+      name: "last",
+      execute: flags
+        .increment("activity")
+        .pipe(Effect.andThen(during === "activity" ? gate : Effect.void)),
+    }).pipe(
+      InterruptLateWorkflow.withCompensation(() =>
+        flags
+          .increment("compensation")
+          .pipe(Effect.andThen(during === "compensation" ? gate : Effect.void)),
+      ),
+    )
+    if (during === "compensation") return yield* Effect.fail("rejected")
+    return "done"
+  })
+})
+
 const InterruptCompletingWorkflow = Workflow.make("ConfInterruptCompleting", {
   payload: { id: Schema.String },
   success: Schema.String,
@@ -1163,6 +1197,13 @@ const expectComplete = (result: Workflow.Result<unknown, unknown>, value: unknow
     ? expectEqual(result.exit.value, value, "result")
     : Effect.fail(
         `expected Complete(${JSON.stringify(value)}), got ${describeResult(Option.some(result))}`,
+      )
+
+const expectError = (result: Workflow.Result<unknown, unknown>, error: unknown) =>
+  result._tag === "Complete" && Exit.isFailure(result.exit) && !Exit.hasInterrupts(result.exit)
+    ? expectEqual(Option.getOrUndefined(Exit.findErrorOption(result.exit)), error, "error")
+    : Effect.fail(
+        `expected the error ${JSON.stringify(error)}, got ${describeResult(Option.some(result))}`,
       )
 
 const expectInterrupted = (result: Workflow.Result<unknown, unknown>) =>
@@ -1801,6 +1842,54 @@ const scenarios = {
         })
       yield* expectComplete(yield* complete("interrupt"), "done")
       yield* expectInterrupted(yield* complete("interruptUnsafe"))
+    }),
+
+  // Golem: the same rule for an interrupt that arrives while the run's last activity or its
+  // finalizer runs. The interrupted execution compensates once and does not repeat the activity.
+  // A failed run keeps its error when the interrupt arrives while it compensates.
+  "interrupt-late": (id: string) =>
+    Effect.gen(function* () {
+      const engine = yield* WorkflowEngine.WorkflowEngine
+      for (const during of ["activity", "finalizer", "compensation"] as const)
+        for (const kind of ["interrupt", "interruptUnsafe"] as const) {
+          const scope = `${id}-${during}-${kind}`
+          const flags = flagsOf(scope)
+          const executionId = yield* InterruptLateWorkflow.execute(
+            { id: scope, during },
+            { discard: true },
+          )
+          yield* waitFlag(scope, "late")
+          yield* engine[kind](InterruptLateWorkflow, executionId)
+          yield* flags.set("release", true)
+          const result = yield* pollUntil(InterruptLateWorkflow, executionId, "Complete")
+          if (during === "compensation") yield* expectError(result, "rejected")
+          else if (kind === "interrupt") yield* expectComplete(result, "done")
+          else yield* expectInterrupted(result)
+          yield* expectEqual(yield* flags.get("activity"), "1", `${scope}: activity runs`)
+          yield* expectEqual(
+            yield* flags.get("compensation"),
+            during !== "compensation" && kind === "interrupt" ? null : "1",
+            `${scope}: compensation runs`,
+          )
+        }
+    }),
+
+  // Golem: an interrupt of an execution that was never started does nothing, as in Effect 4.2.1's
+  // in-memory engine. The control agent exists from then on, so it must not keep the interrupt.
+  "interrupt-before-start": (id: string) =>
+    Effect.gen(function* () {
+      const engine = yield* WorkflowEngine.WorkflowEngine
+      for (const kind of ["interrupt", "interruptUnsafe"] as const) {
+        const scope = `${id}-${kind}`
+        yield* flagsOf(scope).set("recovered", true)
+        const executionId = yield* InterruptCompletingWorkflow.executionId({ id: scope })
+        yield* engine[kind](InterruptCompletingWorkflow, executionId)
+        yield* InterruptCompletingWorkflow.execute({ id: scope }, { discard: true })
+        yield* expectComplete(
+          yield* pollUntil(InterruptCompletingWorkflow, executionId, "Complete"),
+          "done",
+        )
+      }
     }),
 }
 
