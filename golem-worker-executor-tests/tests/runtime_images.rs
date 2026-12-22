@@ -28,12 +28,13 @@ use golem_common::model::agent::ParsedAgentKey;
 use golem_common::model::agent::{AgentConfigEntryDto, SnapshotKind};
 use golem_common::model::component::ComponentDto;
 use golem_common::model::oplog::{
-    OplogEntry, OplogIndex, PublicAgentInvocation, PublicOplogEntry, PublicOplogEntryWithIndex,
-    PublicSnapshotState, RuntimeImageBase, SnapshotState,
+    AgentError, OplogEntry, OplogIndex, PublicAgentInvocation, PublicOplogEntry,
+    PublicOplogEntryWithIndex, PublicSnapshotState, RuntimeImageBase, SnapshotState,
 };
 use golem_common::model::{AgentEvent, AgentStatus, OwnedAgentId};
 use golem_common::schema::{FromSchema, TypedSchemaValue};
 use golem_common::{agent_key, data_value};
+use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_test_framework::components::rdb::docker_postgres::DockerPostgresRdb;
 use golem_test_framework::dsl::{TestDsl, within};
 use golem_test_framework::local_http::LocalHttpServer;
@@ -47,7 +48,7 @@ use golem_worker_executor::services::golem_config::{
 use golem_worker_executor_test_utils::callers;
 use golem_worker_executor_test_utils::{
     LastUniqueId, PrecompiledComponent, Teardown, TestContext, TestExecutorOverrides,
-    TestWorkerExecutor, WorkerExecutorTestDependencies, start_with_overrides,
+    TestWorkerExecutor, WorkerExecutorTestDependencies, assert_worker_error, start_with_overrides,
 };
 use http::HeaderMap;
 use pretty_assertions::assert_eq;
@@ -1423,18 +1424,22 @@ async fn image_postgres() -> DockerPostgresRdb {
     DockerPostgresRdb::new(&Uuid::new_v4().to_string(), false).await
 }
 
-/// What `use_held_storage` reads: the next read of the result stream, the texts of the lazy
-/// array's children, and the bytes of the key-value and blob storage incoming values.
+/// What `use_held_storage` reads: the next read of the result stream, the texts of the kept lazy
+/// values and the shape of the kept column type, and the bytes of the key-value and blob storage
+/// incoming values.
 type HeldStorageReads = (String, Vec<String>, Vec<u8>, Vec<u8>);
 
 /// An agent that keeps storage resources restarts from its runtime image and uses them, as
 /// replay leaves them: the result stream is lost, so its next read reports `resource-lost`
-/// instead of the rows after its first batch; the kept children of the lazy array give their
-/// texts; and the key-value and blob incoming values give the stored bytes. The lazy array and
-/// the guest's handles of its children share their table entries, as in live execution and
-/// replay: after the guest drops the handle of the first child, a read of that child through
-/// the array traps on a live agent and on the restored one alike. A restore that gave the array
-/// its own copies of the children would read the dropped child.
+/// instead of the rows after its first batch; the committed transaction refuses a rollback, as
+/// on a live agent; the lazy values give their texts, whether the guest holds their children or
+/// only the parent holds them; the lazy column type gives its shape; and the key-value and blob
+/// incoming values give the stored bytes. The lazy array and the guest's handles of its children
+/// share their table entries, as in live execution and replay: after the guest drops the handle
+/// of the first child, a read of that child through the array traps on a live agent and on the
+/// restored one alike. A restore that gave the array its own copies of the children would read
+/// the dropped child. Two lazy values that share a child that no handle holds decline the
+/// capture until the guest drops one of them.
 #[test]
 #[timeout("180s")]
 #[tracing::instrument]
@@ -1489,8 +1494,9 @@ async fn restores_the_storage_resources(
     );
     assert_eq!(
         children,
-        vec!["first".to_string(), "second".to_string()],
-        "the lazy array keeps its children"
+        ["first", "second", "inner-a+inner-b", "own", "array(text)"].map(String::from),
+        "the lazy values keep their held and their inline children, and the lazy column type its \
+         nested children"
     );
     assert_eq!(
         kv, value,
@@ -1499,6 +1505,14 @@ async fn restores_the_storage_resources(
     assert_eq!(
         blob, value,
         "the blob incoming value gives the stored bytes"
+    );
+    let rolled_back: Result<(), String> = fixture
+        .call("rollback_held_transaction", data_value!())
+        .await?;
+    let refused = rolled_back.expect_err("the restored transaction is committed");
+    assert!(
+        refused.contains("Transaction terminal is already selected"),
+        "the restored transaction keeps its commit, so a rollback fails: {refused}"
     );
     assert_settled(&fixture.executor, &fixture.worker_id).await?;
 
@@ -1515,30 +1529,97 @@ async fn restores_the_storage_resources(
     assert_eq!(held, Ok(()));
     let on_live = fixture
         .executor
-        .invoke_and_await_agent(
+        .invoke_and_await_typed::<Result<(), String>>(
             &fixture.component,
             &live,
-            "drop_lazy_child_and_get",
+            "rollback_held_transaction",
             data_value!(),
         )
-        .await;
-    assert!(
-        on_live.is_err(),
-        "on a live agent, the read of a dropped child through the array traps: {on_live:?}"
+        .await?;
+    assert_eq!(
+        on_live,
+        Err(refused),
+        "a live agent refuses the rollback of the committed transaction in the same way"
     );
-    let on_restored = fixture
+    for agent in [&live, &fixture.agent_id] {
+        let trapped = fixture
+            .executor
+            .invoke_and_await_agent(
+                &fixture.component,
+                agent,
+                "drop_lazy_child_and_get",
+                data_value!(),
+            )
+            .await
+            .expect_err("the read of a dropped child through the array traps");
+        assert_worker_error!(
+            trapped,
+            WorkerExecutorError::InvocationFailed {
+                error: AgentError::Unknown(details),
+                ..
+            } if details.contains("resource not present"),
+            "the array of {agent:?} shares the child's entry with the dropped handle, so the \
+             read finds no entry, on the live agent and on the restored one alike"
+        );
+    }
+
+    let shared = agent_key!("HeldResources", "storage-shared");
+    let shared_id = fixture
         .executor
-        .invoke_and_await_agent(
-            &fixture.component,
-            &fixture.agent_id,
-            "drop_lazy_child_and_get",
-            data_value!(),
+        .start_agent(&fixture.component.id, shared.clone())
+        .await?;
+    for method in ["share_lazy_child", "release_shared_lazy_child"] {
+        let result = fixture
+            .executor
+            .invoke_and_await_typed::<Result<(), String>>(
+                &fixture.component,
+                &shared,
+                method,
+                data_value!(),
+            )
+            .await?;
+        assert_eq!(result, Ok(()), "{method}");
+    }
+    let started = |oplog: &[PublicOplogEntryWithIndex], method: &str| {
+        oplog
+            .iter()
+            .find_map(|entry| match &entry.entry {
+                PublicOplogEntry::AgentInvocationStarted(params) => match &params.invocation {
+                    PublicAgentInvocation::AgentMethodInvocation(invocation)
+                        if invocation.method_name == method =>
+                    {
+                        Some(entry.oplog_index)
+                    }
+                    _ => None,
+                },
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("the oplog has the {method} invocation"))
+    };
+    let oplog = fixture
+        .executor
+        .wait_for_oplog(
+            &shared_id,
+            SNAPSHOT_TIMEOUT,
+            "the runtime image after the agent drops one of the sharing values",
+            |oplog| {
+                image_records(oplog)
+                    .last()
+                    .is_some_and(|(image, _)| *image > started(oplog, "release_shared_lazy_child"))
+            },
         )
-        .await;
+        .await?;
+    let (shared_at, released_at) = (
+        started(&oplog, "share_lazy_child"),
+        started(&oplog, "release_shared_lazy_child"),
+    );
     assert!(
-        on_restored.is_err(),
-        "the restored array shares the child's entry with the dropped handle, so the read traps \
-         as on the live agent: {on_restored:?}"
+        image_records(&oplog)
+            .iter()
+            .all(|(image, _)| *image < shared_at || *image > released_at),
+        "the interval that ends while two lazy values share a child that no handle holds \
+         declines: {:?}",
+        image_records(&oplog)
     );
     Ok(())
 }

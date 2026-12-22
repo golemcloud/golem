@@ -81,15 +81,15 @@ pub trait Recipe<Ctx: WorkerCtx>: Send + Sync {
         rep: u32,
     ) -> BoxFuture<'a, Result<Recorded, Decline>>;
 
-    /// Records the resource at `rep` as [`Recipe::record`] does. `held` holds the representations
-    /// of every host resource that a handle of the image holds. A type whose resources share
-    /// table entries with each other, such as a value that names child values, uses it to depend
-    /// on a shared entry that a handle holds, instead of recording a copy of it.
+    /// Records the resource at `rep` as [`Recipe::record`] does, within the capture `scope`. A
+    /// type whose resources share table entries with each other, such as a value that names child
+    /// values, uses the scope to depend on a shared entry that a handle holds, instead of
+    /// recording a copy of it, and to claim each entry that it records inside its own record.
     fn record_among<'a>(
         &'a self,
         ctx: &'a mut DurableWorkerCtx<Ctx>,
         rep: u32,
-        _held: &'a HashSet<u32>,
+        _scope: &'a mut CaptureScope,
     ) -> BoxFuture<'a, Result<Recorded, Decline>> {
         self.record(ctx, rep)
     }
@@ -117,6 +117,40 @@ pub trait Recipe<Ctx: WorkerCtx>: Send + Sync {
     /// opened and the restored handle tables no longer hold. The resources that refer to it are
     /// deleted before it. A failed deletion leaves the resource and its state as they were.
     fn discard(&self, ctx: &mut DurableWorkerCtx<Ctx>, rep: u32) -> Result<(), String>;
+
+    /// Checks, before any recreation, that [`Recipe::discard`] can delete the resource at `rep`,
+    /// which the core initializer holds, without touching an entry that a recreation may take. A
+    /// failure is a miss of the restore.
+    fn check_displaced(&self, _ctx: &mut DurableWorkerCtx<Ctx>, _rep: u32) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+/// The host resources that the handles of one capture hold, and the entries that the records of
+/// the capture already hold inside them.
+pub struct CaptureScope {
+    held: HashSet<u32>,
+    claimed: HashSet<u32>,
+}
+
+impl CaptureScope {
+    pub fn new(held: impl IntoIterator<Item = u32>) -> Self {
+        Self {
+            held: held.into_iter().collect(),
+            claimed: HashSet::new(),
+        }
+    }
+
+    /// Whether a handle of the capture holds the entry at `rep`.
+    pub fn holds(&self, rep: u32) -> bool {
+        self.held.contains(&rep)
+    }
+
+    /// Claims the entry at `rep` for the record that holds it inside itself. A second claim of
+    /// the same entry fails, because a restore cannot give one entry to two records.
+    pub fn claim(&mut self, rep: u32) -> bool {
+        self.claimed.insert(rep)
+    }
 }
 
 /// Every recipe the executor has.
@@ -145,7 +179,7 @@ pub async fn record<Ctx: WorkerCtx>(
     recipes: &[Box<dyn Recipe<Ctx>>],
     handles: &[HandleInfo],
 ) -> Result<Vec<HostResourceRecord>, Decline> {
-    let held: HashSet<u32> = handles.iter().map(|info| info.rep).collect();
+    let mut scope = CaptureScope::new(handles.iter().map(|info| info.rep));
     let mut records = Vec::with_capacity(handles.len());
     for info in handles {
         let recipe = recipes
@@ -158,7 +192,7 @@ pub async fn record<Ctx: WorkerCtx>(
                 ))
             })?;
         let recorded = recipe
-            .record_among(ctx, info.rep, &held)
+            .record_among(ctx, info.rep, &mut scope)
             .await
             .map_err(|decline| {
                 Decline(format!(

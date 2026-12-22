@@ -4187,13 +4187,19 @@ reconstruction of its type and adds no behaviour of its own:
 - Key-value and blob storage values come back without a live authorization permit, as replay
   rebuilds them; a key-value cache future is recorded only after the guest took its result. An
   RDBMS connection comes back from its pool key without a pool, a closed transaction from its
-  pool key, ID and begin index (an open one declines), and a result stream as the lost stream
+  pool key, ID, begin index and selected terminal, so a second commit or rollback fails as on a
+  live agent (an open one declines), and a result stream as the lost stream
   that replay makes, whose reads report `resource-lost`.
 - A Postgres lazy value shares its children's table entries with the handles that its `get`
-  gave the guest. `Recipe::record_among` gets the representations that the image's handles
-  hold: a held child is a dependency of its parent, an unheld child is inside the parent's
-  record, and an unheld child of two parents declines, because a restore cannot give both one
-  entry.
+  gave the guest. `Recipe::record_among` gets a `CaptureScope` with the representations that
+  the image's handles hold: a held child is a dependency of its parent, and an unheld child is
+  inside the parent's record. Each record claims its unheld children in the scope once per
+  capture, so a second claim (an unheld child of two parents) declines without a scan of the
+  other trees, because a restore cannot give both parents one entry. A tree that names a dropped
+  child declines too. Before recreation, a restore calls `Recipe::check_displaced` for every
+  handle that the core initializer holds; the Postgres recipes check that the initializer's tree
+  names no dropped child, because the discard of that tree would delete an entry whose slot a
+  recreated resource took. A failed check is a miss.
 
 A payload holds no representation. A record names the resources it refers to (the socket of a
 stream, the stream of a pollable) only in `depends`, by their capture-time representations, and
