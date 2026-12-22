@@ -25,7 +25,13 @@
 //! that no handle holds is host state of its parent alone, so its record is inside the parent's
 //! record. Two values that name the same child that no handle holds decline the capture, because
 //! the restore cannot give both of them one entry. A value that names a deleted child declines it
-//! too, because a `get` would give the guest that child under its old representation.
+//! too, because a `get` would give the guest that child under its old representation. A capture
+//! claims each child that a record holds inside it once, so a second claim finds the sharing
+//! without a scan of the other trees.
+//!
+//! A restore deletes the trees that the core initializer holds after it recreated the image's
+//! trees, and a recreated entry can take the slot of a child that the initializer dropped. So the
+//! restore first checks that every child of those trees is present, and a dropped one is a miss.
 //!
 //! Lazy column types have the same shape and the same rules.
 
@@ -35,13 +41,15 @@ use super::{
 };
 use crate::durable_host::DurableWorkerCtx;
 use crate::durable_host::runtime_image::codec::Decline;
-use crate::durable_host::runtime_image::recipes::{Recipe, Recorded, declined, decode};
+use crate::durable_host::runtime_image::recipes::{
+    CaptureScope, Recipe, Recorded, declined, decode,
+};
 use crate::services::rdbms::postgres::types as postgres_types;
 use crate::workerctx::WorkerCtx;
 use desert_rust::BinaryCodec;
 use futures::future::BoxFuture;
 use golem_common::model::oplog::payload::types::{SerializableDbColumnType, SerializableDbValue};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use wasmtime::component::{Resource, ResourceTable, ResourceTableError, ResourceType};
 
 /// Where the children of a lazy value are, without their representations.
@@ -199,40 +207,37 @@ fn column_type_rep(
     })
 }
 
-/// The children of the lazy values that the held lazy values reach without passing through
-/// another held value, with the number of values that name each.
-fn unheld_children<T: 'static>(
-    table: &ResourceTable,
-    held: &HashSet<u32>,
-    children: fn(&T) -> Result<Vec<u32>, Decline>,
-) -> Result<HashMap<u32, usize>, Decline> {
-    let mut named = HashMap::new();
-    let mut pending: Vec<u32> = held.iter().copied().collect();
-    let mut seen = HashSet::new();
-    while let Some(rep) = pending.pop() {
-        let Ok(entry) = table.get(&Resource::<T>::new_borrow(rep)) else {
-            continue;
-        };
-        for child in children(entry)? {
-            if held.contains(&child) {
-                continue;
-            }
-            *named.entry(child).or_insert(0) += 1;
-            if seen.insert(child) {
-                pending.push(child);
-            }
-        }
+/// Claims the child at `child`, which no handle holds, for the record that holds it inside itself.
+fn claim(scope: &mut CaptureScope, child: u32) -> Result<(), Decline> {
+    if scope.claim(child) {
+        Ok(())
+    } else {
+        Err(Decline(format!(
+            "two lazy values name the child {child}, which no handle holds"
+        )))
     }
-    Ok(named)
 }
 
-fn check_unshared(named: &HashMap<u32, usize>, child: u32) -> Result<(), Decline> {
-    match named.get(&child) {
-        Some(count) if *count > 1 => Err(Decline(format!(
-            "{count} lazy values name the child {child}, which no handle holds"
-        ))),
-        _ => Ok(()),
+/// Checks that every child that the entry at `rep` reaches is present, so that a discard of the
+/// entry deletes only entries of its own tree. A child whose entry is gone names a slot that a
+/// recreation may take.
+fn check_tree<T: 'static>(
+    table: &ResourceTable,
+    rep: u32,
+    children: fn(&T) -> Result<Vec<u32>, Decline>,
+) -> Result<(), String> {
+    let mut pending = vec![rep];
+    let mut seen = HashSet::new();
+    while let Some(rep) = pending.pop() {
+        if !seen.insert(rep) {
+            continue;
+        }
+        let entry = table
+            .get(&Resource::<T>::new_borrow(rep))
+            .map_err(|_| format!("the lazy value names the dropped child {rep}"))?;
+        pending.extend(children(entry).map_err(|decline| decline.0)?);
     }
+    Ok(())
 }
 
 fn lazy_value_children(entry: &LazyDbValueEntry) -> Result<Vec<u32>, Decline> {
@@ -246,8 +251,7 @@ fn lazy_column_type_children(entry: &LazyDbColumnTypeEntry) -> Result<Vec<u32>, 
 fn record_value(
     table: &ResourceTable,
     rep: u32,
-    held: &HashSet<u32>,
-    named: &HashMap<u32, usize>,
+    scope: &mut CaptureScope,
     depends: &mut Vec<u32>,
 ) -> Result<LazyValueRecord, Decline> {
     let value = &table
@@ -257,16 +261,16 @@ fn record_value(
     let (children, reps) = value_children(&value.resource_rep)?;
     let mut child_records = Vec::with_capacity(reps.len());
     for child in reps {
-        if held.contains(&child) {
+        if scope.holds(child) {
             table
                 .get(&Resource::<LazyDbValueEntry>::new_borrow(child))
                 .map_err(|_| Decline(format!("the lazy value names the dropped child {child}")))?;
             depends.push(child);
             child_records.push(ValueChild::Held);
         } else {
-            check_unshared(named, child)?;
+            claim(scope, child)?;
             child_records.push(ValueChild::Inline(record_value(
-                table, child, held, named, depends,
+                table, child, scope, depends,
             )?));
         }
     }
@@ -315,8 +319,7 @@ fn recreate_value(
 fn record_column_type(
     table: &ResourceTable,
     rep: u32,
-    held: &HashSet<u32>,
-    named: &HashMap<u32, usize>,
+    scope: &mut CaptureScope,
     depends: &mut Vec<u32>,
 ) -> Result<LazyColumnTypeRecord, Decline> {
     let value = &table
@@ -330,7 +333,7 @@ fn record_column_type(
     let (children, reps) = column_type_children(&value.resource_rep)?;
     let mut child_records = Vec::with_capacity(reps.len());
     for child in reps {
-        if held.contains(&child) {
+        if scope.holds(child) {
             table
                 .get(&Resource::<LazyDbColumnTypeEntry>::new_borrow(child))
                 .map_err(|_| {
@@ -341,9 +344,9 @@ fn record_column_type(
             depends.push(child);
             child_records.push(ColumnTypeChild::Held);
         } else {
-            check_unshared(named, child)?;
+            claim(scope, child)?;
             child_records.push(ColumnTypeChild::Inline(record_column_type(
-                table, child, held, named, depends,
+                table, child, scope, depends,
             )?));
         }
     }
@@ -426,8 +429,8 @@ impl<Ctx: WorkerCtx> Recipe<Ctx> for LazyValueRecipe {
         rep: u32,
     ) -> BoxFuture<'a, Result<Recorded, Decline>> {
         Box::pin(async move {
-            let held = HashSet::from([rep]);
-            self.record_among(ctx, rep, &held).await
+            let mut scope = CaptureScope::new([rep]);
+            self.record_among(ctx, rep, &mut scope).await
         })
     }
 
@@ -435,16 +438,15 @@ impl<Ctx: WorkerCtx> Recipe<Ctx> for LazyValueRecipe {
         &'a self,
         ctx: &'a mut DurableWorkerCtx<Ctx>,
         rep: u32,
-        held: &'a HashSet<u32>,
+        scope: &'a mut CaptureScope,
     ) -> BoxFuture<'a, Result<Recorded, Decline>> {
         Box::pin(async move {
             let table = ctx.table();
             table
                 .get(&Resource::<LazyDbValueEntry>::new_borrow(rep))
                 .map_err(declined)?;
-            let named = unheld_children(table, held, lazy_value_children)?;
             let mut depends = Vec::new();
-            let record = record_value(table, rep, held, &named, &mut depends)?;
+            let record = record_value(table, rep, scope, &mut depends)?;
             Recorded::depending_on(&record, depends)
         })
     }
@@ -475,6 +477,10 @@ impl<Ctx: WorkerCtx> Recipe<Ctx> for LazyValueRecipe {
     fn discard(&self, ctx: &mut DurableWorkerCtx<Ctx>, rep: u32) -> Result<(), String> {
         discard_tree(ctx.table(), rep, lazy_value_children)
     }
+
+    fn check_displaced(&self, ctx: &mut DurableWorkerCtx<Ctx>, rep: u32) -> Result<(), String> {
+        check_tree(ctx.table(), rep, lazy_value_children)
+    }
 }
 
 struct LazyColumnTypeRecipe;
@@ -495,8 +501,8 @@ impl<Ctx: WorkerCtx> Recipe<Ctx> for LazyColumnTypeRecipe {
         rep: u32,
     ) -> BoxFuture<'a, Result<Recorded, Decline>> {
         Box::pin(async move {
-            let held = HashSet::from([rep]);
-            self.record_among(ctx, rep, &held).await
+            let mut scope = CaptureScope::new([rep]);
+            self.record_among(ctx, rep, &mut scope).await
         })
     }
 
@@ -504,16 +510,15 @@ impl<Ctx: WorkerCtx> Recipe<Ctx> for LazyColumnTypeRecipe {
         &'a self,
         ctx: &'a mut DurableWorkerCtx<Ctx>,
         rep: u32,
-        held: &'a HashSet<u32>,
+        scope: &'a mut CaptureScope,
     ) -> BoxFuture<'a, Result<Recorded, Decline>> {
         Box::pin(async move {
             let table = ctx.table();
             table
                 .get(&Resource::<LazyDbColumnTypeEntry>::new_borrow(rep))
                 .map_err(declined)?;
-            let named = unheld_children(table, held, lazy_column_type_children)?;
             let mut depends = Vec::new();
-            let record = record_column_type(table, rep, held, &named, &mut depends)?;
+            let record = record_column_type(table, rep, scope, &mut depends)?;
             Recorded::depending_on(&record, depends)
         })
     }
@@ -546,9 +551,156 @@ impl<Ctx: WorkerCtx> Recipe<Ctx> for LazyColumnTypeRecipe {
     fn discard(&self, ctx: &mut DurableWorkerCtx<Ctx>, rep: u32) -> Result<(), String> {
         discard_tree(ctx.table(), rep, lazy_column_type_children)
     }
+
+    fn check_displaced(&self, ctx: &mut DurableWorkerCtx<Ctx>, rep: u32) -> Result<(), String> {
+        check_tree(ctx.table(), rep, lazy_column_type_children)
+    }
 }
 
 pub(crate) fn add<Ctx: WorkerCtx>(recipes: &mut Vec<Box<dyn Recipe<Ctx>>>) {
     recipes.push(Box::new(LazyValueRecipe));
     recipes.push(Box::new(LazyColumnTypeRecipe));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use test_r::test;
+
+    fn text_value(table: &mut ResourceTable, text: &str) -> u32 {
+        let value = DbValueWithResourceRep::new(
+            postgres_types::DbValue::Text(text.to_string()),
+            DbValueResourceRep::None,
+        )
+        .unwrap();
+        table.push(LazyDbValueEntry::new(value)).unwrap().rep()
+    }
+
+    fn text_column_type(table: &mut ResourceTable) -> u32 {
+        let value = DbColumnTypeWithResourceRep::new(
+            postgres_types::DbColumnType::Text,
+            DbColumnTypeResourceRep::None,
+        )
+        .unwrap();
+        table.push(LazyDbColumnTypeEntry::new(value)).unwrap().rep()
+    }
+
+    /// A lazy array of one text child, which the guest dropped after `get`, and a new entry
+    /// that takes the child's slot, as a recreation during a restore does.
+    #[test]
+    fn a_tree_that_names_a_dropped_child_fails_its_check_before_a_slot_is_reused() {
+        let mut table = ResourceTable::new();
+        let child = text_value(&mut table, "first");
+        let parent = table
+            .push(LazyDbValueEntry::new(
+                DbValueWithResourceRep::new(
+                    postgres_types::DbValue::Array(vec![postgres_types::DbValue::Text(
+                        "first".to_string(),
+                    )]),
+                    DbValueResourceRep::Array(vec![child]),
+                )
+                .unwrap(),
+            ))
+            .unwrap()
+            .rep();
+        assert_eq!(check_tree(&table, parent, lazy_value_children), Ok(()));
+
+        table
+            .delete(Resource::<LazyDbValueEntry>::new_own(child))
+            .unwrap();
+        assert_eq!(
+            check_tree(&table, parent, lazy_value_children),
+            Err(format!("the lazy value names the dropped child {child}"))
+        );
+        let restored = text_value(&mut table, "restored");
+        assert_eq!(
+            restored, child,
+            "the new entry takes the dropped child's slot"
+        );
+        assert_eq!(
+            check_tree(&table, parent, lazy_value_children),
+            Ok(()),
+            "after the reuse the slot holds a live entry, so only a check before any recreation \
+             finds the dropped child"
+        );
+    }
+
+    #[test]
+    fn a_column_type_tree_that_names_a_dropped_child_fails_its_check() {
+        let mut table = ResourceTable::new();
+        let child = text_column_type(&mut table);
+        let parent = table
+            .push(LazyDbColumnTypeEntry::new(
+                DbColumnTypeWithResourceRep::new(
+                    postgres_types::DbColumnType::Array(Box::new(
+                        postgres_types::DbColumnType::Text,
+                    )),
+                    DbColumnTypeResourceRep::Array(child),
+                )
+                .unwrap(),
+            ))
+            .unwrap()
+            .rep();
+        assert_eq!(
+            check_tree(&table, parent, lazy_column_type_children),
+            Ok(())
+        );
+
+        table
+            .delete(Resource::<LazyDbColumnTypeEntry>::new_own(child))
+            .unwrap();
+        assert_eq!(
+            check_tree(&table, parent, lazy_column_type_children),
+            Err(format!("the lazy value names the dropped child {child}"))
+        );
+        let restored = text_column_type(&mut table);
+        assert_eq!(
+            restored, child,
+            "the new entry takes the dropped child's slot"
+        );
+        assert_eq!(
+            check_tree(&table, parent, lazy_column_type_children),
+            Ok(()),
+            "after the reuse the slot holds a live entry, so only a check before any recreation \
+             finds the dropped child"
+        );
+    }
+
+    /// The discard of a checked tree deletes its own entries and leaves an entry that a
+    /// recreation pushed afterwards.
+    #[test]
+    fn the_discard_of_a_checked_tree_leaves_a_recreated_entry() {
+        let mut table = ResourceTable::new();
+        let child = text_value(&mut table, "first");
+        let parent = table
+            .push(LazyDbValueEntry::new(
+                DbValueWithResourceRep::new(
+                    postgres_types::DbValue::Array(vec![postgres_types::DbValue::Text(
+                        "first".to_string(),
+                    )]),
+                    DbValueResourceRep::Array(vec![child]),
+                )
+                .unwrap(),
+            ))
+            .unwrap()
+            .rep();
+        assert_eq!(check_tree(&table, parent, lazy_value_children), Ok(()));
+        let restored = text_value(&mut table, "restored");
+
+        assert_eq!(
+            discard_tree(&mut table, parent, lazy_value_children),
+            Ok(())
+        );
+        assert!(
+            table
+                .get(&Resource::<LazyDbValueEntry>::new_borrow(child))
+                .is_err()
+        );
+        assert!(
+            table
+                .get(&Resource::<LazyDbValueEntry>::new_borrow(restored))
+                .is_ok(),
+            "the recreated entry stays"
+        );
+    }
 }

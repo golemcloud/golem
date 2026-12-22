@@ -34,9 +34,10 @@ async fn recipe_postgres() -> DockerPostgresRdb {
 }
 
 /// A key-value bucket and values, a blob container and values, a Postgres connection, a result
-/// stream that gave its first batch, a committed transaction and a lazy array value come back as
-/// replay makes them. The transaction is closed, so a recipe that reopens it records nothing, and
-/// the lazy value keeps its two children, so a recipe that drops them differs.
+/// stream that gave its first batch, a committed transaction, lazy array values and a nested lazy
+/// column type come back as replay makes them. The transaction is closed, so a recipe that reopens
+/// it records nothing, and the lazy values keep their children, so a recipe that drops them
+/// differs.
 #[test]
 #[timeout("4m")]
 async fn storage_resources_are_recreated_as_replay_reconstructs_them(
@@ -71,9 +72,11 @@ async fn storage_resources_are_recreated_as_replay_reconstructs_them(
         ("rdbms::postgres::db-connection", 1),
         ("rdbms::postgres::db-result-stream", 1),
         ("rdbms::postgres::db-transaction", 1),
-        // The harness records every table entry, and the table keeps the two children of the
-        // lazy array without guest handles.
-        ("golem:rdbms/postgres.lazy-db-value", 3),
+        // The harness records every table entry: the first array and its two children, the
+        // nested array with its child and two grandchildren, and the inline array and its child.
+        ("golem:rdbms/postgres.lazy-db-value", 9),
+        // The nested column type, its child and its grandchild.
+        ("golem:rdbms/postgres.lazy-db-column-type", 3),
     ] {
         assert_eq!(
             observed.live_of(recipe).len(),
