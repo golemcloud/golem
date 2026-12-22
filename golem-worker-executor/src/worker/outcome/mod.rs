@@ -14,7 +14,9 @@
 
 use crate::model::TrapType;
 use crate::services::golem_config::GolemConfig;
-use crate::services::oplog::{OplogPayloadDownloadError, OplogReadError, OplogReadSource};
+use crate::services::oplog::{
+    OplogPayloadDownloadError, OplogReadError, OplogReadSource, unless_retired,
+};
 use crate::services::resource_limits::{MonthlyResourceCapacityError, MonthlyResourceExhaustion};
 use crate::workerctx::WorkerCtx;
 use golem_common::model::OplogIndex;
@@ -850,8 +852,14 @@ impl InvocationResult {
                 OplogEntry::Error {
                     error, retry_from, ..
                 } => {
-                    let stderr =
-                        recover_stderr_logs(services, owned_agent_id, agent_mode, oplog_idx).await;
+                    // The stderr is read by agent ID, which a new incarnation reuses after a
+                    // deletion.
+                    let stderr = unless_retired(
+                        &*services.oplog(),
+                        owned_agent_id,
+                        OplogReadSource::Other("stderr history"),
+                        recover_stderr_logs(services, owned_agent_id, agent_mode, oplog_idx).await,
+                    )?;
                     Err(FailedInvocationResult {
                         trap_type: TrapType::Error {
                             error,
@@ -869,9 +877,17 @@ impl InvocationResult {
                     trap_type: TrapType::Exit,
                     stderr: "".to_string(),
                 }),
-                _ => panic!(
-                    "Unexpected oplog entry pointed by invocation result at index {oplog_idx} for {owned_agent_id:?}"
-                ),
+                _ => {
+                    return Err(UnreadableOplog::new(
+                        &owned_agent_id.agent_id,
+                        OplogReadError::corruption(
+                            OplogReadSource::Other("invocation result index"),
+                            format!(
+                                "the entry at oplog index {oplog_idx} is not the terminal entry that the invocation result index names"
+                            ),
+                        ),
+                    ));
+                }
             };
 
             *self = Self::Cached { result }

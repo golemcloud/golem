@@ -22,6 +22,7 @@ use crate::metrics::storage::{
 use crate::model::ExecutionStatus;
 use crate::services::oplog::reader::{
     OplogReadError, OplogReadSource, UnreadableOplog, checked_range_end, exact_from_source,
+    unless_retired,
 };
 use crate::services::oplog::{
     AutoCommitListener, CommitLevel, DurableStreamBatchBuilder, IndexedReservedStartBuilder,

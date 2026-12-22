@@ -18,7 +18,7 @@ use crate::services::oplog::multilayer::{
     OplogArchive, TransferFiber, WrappedOplogArchive, layers_fence, transfer_between_lower_layers,
 };
 use crate::services::oplog::reader::{
-    OplogRead, OplogReadError, OplogReadSource, UnreadableOplog, checked_range_end,
+    OplogRead, OplogReadError, OplogReadSource, UnreadableOplog, checked_range_end, unless_retired,
 };
 use crate::services::oplog::{
     CommitLevel, DurableStreamBatchBuilder, IndexedReservedStartBuilder, Oplog, OplogAddReceipt,
@@ -1360,6 +1360,12 @@ impl Oplog for EphemeralOplog {
         for (level, layer) in self.lower.iter().enumerate() {
             if let Some((start, count)) = read.next_range() {
                 let entries = layer.read_source(start, count).await.map_err(unreadable)?;
+                let entries = unless_retired(
+                    self,
+                    &self.owned_agent_id,
+                    OplogReadSource::Archive(level),
+                    entries,
+                )?;
                 read.add_source(OplogReadSource::Archive(level), entries)
                     .map_err(unreadable)?;
             } else {
@@ -1374,12 +1380,18 @@ impl Oplog for EphemeralOplog {
         record_oplog_call("length");
         let mut total = 0;
         for (level, layer) in self.lower.iter().enumerate() {
-            total += layer.length().await.map_err(|error| {
+            let length = layer.length().await.map_err(|error| {
                 UnreadableOplog::new(
                     &self.owned_agent_id.agent_id,
                     OplogReadError::of_archive(OplogReadSource::Archive(level), error),
                 )
             })?;
+            total += unless_retired(
+                self,
+                &self.owned_agent_id,
+                OplogReadSource::Archive(level),
+                length,
+            )?;
         }
         Ok(total)
     }

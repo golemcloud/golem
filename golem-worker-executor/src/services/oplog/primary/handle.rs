@@ -432,6 +432,10 @@ impl PrimaryOplog {
             })
     }
 
+    fn unless_retired<T>(&self, value: T) -> Result<T, UnreadableOplog> {
+        unless_retired(self, &self.owned_agent_id, OplogReadSource::Primary, value)
+    }
+
     /// The blob context for a payload download that a stopped actor fails instead of panicking.
     async fn blob_context(&self) -> Result<OplogBlobContext, String> {
         self.try_run_job(|done| OplogJob::BlobContext { done })
@@ -645,7 +649,7 @@ impl Oplog for PrimaryOplog {
         let unreadable = |error| UnreadableOplog::new(&self.owned_agent_id.agent_id, error);
         checked_range_end(oplog_index, n).map_err(unreadable)?;
         let reader = self.reader().await?;
-        let entries = reader.read_source(oplog_index, n).await;
+        let entries = self.unless_retired(reader.read_source(oplog_index, n).await)?;
         exact_from_source(OplogReadSource::Primary, oplog_index, n, entries).map_err(unreadable)
     }
 
@@ -655,7 +659,7 @@ impl Oplog for PrimaryOplog {
         n: u64,
     ) -> Result<BTreeMap<OplogIndex, OplogEntry>, UnreadableOplog> {
         let reader = self.reader().await?;
-        Ok(reader.read_source(oplog_index, n).await)
+        self.unless_retired(reader.read_source(oplog_index, n).await)
     }
 
     async fn try_read_source(
@@ -664,17 +668,21 @@ impl Oplog for PrimaryOplog {
         n: u64,
     ) -> Result<BTreeMap<OplogIndex, OplogEntry>, String> {
         let reader = self.reader().await.map_err(|error| error.to_string())?;
-        reader.try_read_source(oplog_index, n).await
+        let entries = reader.try_read_source(oplog_index, n).await?;
+        self.unless_retired(entries)
+            .map_err(|error| error.to_string())
     }
 
     async fn length(&self) -> Result<u64, UnreadableOplog> {
         let reader = self.reader().await?;
-        Ok(reader.length().await)
+        self.unless_retired(reader.length().await)
     }
 
     async fn try_length(&self) -> Result<u64, String> {
         let reader = self.reader().await.map_err(|error| error.to_string())?;
-        reader.try_length().await
+        let length = reader.try_length().await?;
+        self.unless_retired(length)
+            .map_err(|error| error.to_string())
     }
 
     async fn upload_raw_payload(&self, data: Vec<u8>) -> Result<RawOplogPayload, String> {
