@@ -49,6 +49,7 @@ import type { RpcClient } from "./host/RpcClient.js"
 import { strictTextDecoder } from "./internal/textDecoder.js"
 import { method } from "./Method.js"
 import { Principal } from "./Principal.js"
+import { SelfAgentId } from "./SelfAgentId.js"
 
 type AnyWorkflow = Workflow.Workflow<string, Workflow.AnyStructSchema, Schema.Top, Schema.Top>
 type EngineServices = RpcClient | PromiseClient
@@ -72,6 +73,14 @@ const DrainSignal = "drain"
 
 /** The deferred that records `interruptUnsafe`. Effect's cluster engine records interrupts alike. */
 const InterruptUnsafe = "GolemWorkflow/InterruptUnsafe"
+
+/**
+ * The deferred, on the parent's control agent, that records the completion of a child. Its value is
+ * the number of explicit resumes that the child sent to the parent before. A child that completes
+ * wakes its parent with the same `resume` method, and the number tells which call is that wake.
+ */
+const childCompletion = ({ componentId: { uuid }, agentId }: ApiHost.AgentId) =>
+  `GolemWorkflow/ChildCompletion/${uuid.highBits}/${uuid.lowBits}/${agentId}`
 
 const encodePromiseId = (id: ApiHost.PromiseId): string =>
   JSON.stringify({
@@ -158,7 +167,6 @@ const makeSpecs = (tag: string) => ({
         success: Schema.String,
       }),
       resume: method({ input: {}, success: Schema.Void }),
-      childCompleted: method({ input: {}, success: Schema.Void }),
     },
   }),
   control: defineAgent({
@@ -215,6 +223,16 @@ const runnerOf = (tag: string, executionId: string) =>
 const controlOf = (tag: string, executionId: string) =>
   specsOf(tag).control.client.get({ executionId })
 
+/** Identifies an execution. An agent type name has no `/`, so distinct executions stay distinct. */
+const executionKey = (tag: string, executionId: string) =>
+  `${specsOf(tag).runner.name}/${executionId}`
+
+/**
+ * The number of explicit resumes that this agent sent, by target execution. Golem runs each agent
+ * in its own instance, so the module holds the state of one agent.
+ */
+const resumesSent = new Map<string, number>()
+
 interface RunnerState {
   readonly executionId: string
   /** Completed activity results, by `name/attempt`, kept across runs of the execution. */
@@ -233,6 +251,8 @@ interface RunnerState {
   payload: string | undefined
   /** The parent workflows, which resume when this execution completes. */
   readonly parents: Map<string, Parent>
+  /** The number of `resume` calls that this runner received, by {@link childCompletion} name. */
+  readonly resumesReceived: Map<string, number>
   result: string | undefined
   /** Set when the run learns of an interrupt, which takes effect when the run suspends. */
   interruptRequested: boolean
@@ -334,7 +354,15 @@ const makeEngine = (
         ),
 
       resume: (workflow, executionId) =>
-        run(Effect.flatMap(runnerOf(workflow._tag, executionId), (r) => r.resume.trigger({}))),
+        run(
+          Effect.gen(function* () {
+            const target = yield* runnerOf(workflow._tag, executionId)
+            yield* target.resume.trigger({})
+            // Only a resume that Golem took counts, because the target counts what it receives.
+            const key = executionKey(workflow._tag, executionId)
+            resumesSent.set(key, (resumesSent.get(key) ?? 0) + 1)
+          }),
+        ).pipe(Effect.uninterruptible),
 
       activityExecute: (activity, attempt) =>
         Effect.gen(function* () {
@@ -629,17 +657,22 @@ const runOnce = (
       }
       runner.result = encoded
       // A parent that waited for this execution suspended when it saw it suspended. Golem runs
-      // the parent's `childCompleted` after the parent's current invocation, so the wake also
-      // works while the parent still records its suspension.
+      // the parent's `resume` after the parent's current invocation, so the wake also works while
+      // the parent still records its suspension.
       if (result._tag === "Complete")
         yield* Effect.forEach(
           runner.parents.values(),
           (parent) =>
-            Effect.orDie(
-              Effect.flatMap(runnerOf(parent.workflow, parent.executionId), (r) =>
-                r.childCompleted.trigger({}),
-              ),
-            ),
+            Effect.gen(function* () {
+              const sent = resumesSent.get(executionKey(parent.workflow, parent.executionId)) ?? 0
+              const parentControl = yield* controlOf(parent.workflow, parent.executionId)
+              yield* parentControl.deferredDone({
+                name: childCompletion(yield* SelfAgentId),
+                exit: String(sent),
+              })
+              const target = yield* runnerOf(parent.workflow, parent.executionId)
+              yield* target.resume.trigger({})
+            }).pipe(Effect.orDie),
           { discard: true },
         )
       return encoded
@@ -702,32 +735,45 @@ export const implement = <
         scope: Scope.makeUnsafe(),
         payload: undefined,
         parents: new Map(),
+        resumesReceived: new Map(),
         result: undefined,
         interruptRequested: false,
       }),
     methods: (state) => {
-      const resume = (wake: "explicit" | "automatic") =>
-        Effect.suspend(() => {
-          if (state.payload === undefined || state.result === undefined) return Effect.void
-          const result = JSON.parse(state.result) as { _tag: string; failed?: boolean }
-          if (result._tag === "Complete") return Effect.void
-          // As in Effect's engines, only an explicit resume or an interrupt runs an execution
-          // again that `Workflow.SuspendOnFailure` suspended.
-          if (wake === "automatic" && result.failed === true) return Effect.void
-          state.result = undefined
-          return Effect.asVoid(runOnce(self, run, state))
-        })
+      // Whether resume number `index` from a caller is the wake of a child that completed.
+      const isChildCompletion = (name: string, index: number) =>
+        Effect.gen(function* () {
+          const control = yield* controlOf(workflow._tag, state.executionId)
+          return (yield* control.deferredExit({ name })) === String(index)
+        }).pipe(Effect.scoped, Effect.orDie)
       return {
         run: ({ payload, parent }) =>
           Effect.suspend(() => {
             if (parent !== null)
-              state.parents.set(`${parent.workflow}/${parent.executionId}`, parent)
+              state.parents.set(executionKey(parent.workflow, parent.executionId), parent)
             if (state.result !== undefined) return Effect.succeed(state.result)
             state.payload ??= payload
             return runOnce(self, run, state)
           }),
-        resume: () => resume("explicit"),
-        childCompleted: () => resume("automatic"),
+        // A child that completes, an interrupt and an explicit resume all call this method.
+        resume: () =>
+          Effect.gen(function* () {
+            const caller = yield* Principal
+            const name = caller.tag === "agent" ? childCompletion(caller.val.agentId) : undefined
+            const index = name === undefined ? 0 : (state.resumesReceived.get(name) ?? 0)
+            // A call that has no effect counts too, because the sender counted it.
+            if (name !== undefined) state.resumesReceived.set(name, index + 1)
+            if (state.payload === undefined || state.result === undefined) return
+            const result = JSON.parse(state.result) as { _tag: string; failed?: boolean }
+            if (result._tag === "Complete") return
+            // As in Effect's engines, a child that completes does not run an execution again that
+            // `Workflow.SuspendOnFailure` suspended.
+            if (result.failed === true && name !== undefined) {
+              if (yield* isChildCompletion(name, index)) return
+            }
+            state.result = undefined
+            yield* runOnce(self, run, state)
+          }),
       }
     },
   })

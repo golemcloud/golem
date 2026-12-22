@@ -945,14 +945,21 @@ GolemWorkflow.implement(SharedChildParent, ({ key, name }) =>
   Effect.map(SharedChild.execute({ key }), (value) => `${name}:${value}`),
 )
 
-// keeps a failure-suspended workflow parked when a discarded child completes
+// keeps a failure-suspended workflow parked when a discarded child completes. With the
+// `childResumes` flag, the child explicitly resumes its parent before it completes.
 const ParkedChildGate = DurableDeferred.make("ParkedChildGate")
 
 const ParkedChild = Workflow.make("ConfParkedChild", {
   payload: { id: Schema.String },
   idempotencyKey: ({ id }) => id,
 })
-GolemWorkflow.implement(ParkedChild, () => DurableDeferred.await(ParkedChildGate))
+GolemWorkflow.implement(ParkedChild, ({ id }) =>
+  Effect.gen(function* () {
+    yield* DurableDeferred.await(ParkedChildGate)
+    if ((yield* flagsOf(id).get("childResumes")) !== null)
+      yield* ParkedParent.resume(yield* ParkedParent.executionId({ id }))
+  }),
+)
 
 const ParkedParent = Workflow.make("ConfParkedParent", {
   payload: { id: Schema.String },
@@ -1179,6 +1186,23 @@ const waitFlagValue = (scope: string, key: string, expected: string, seconds = 9
     }
     if (value !== expected)
       return yield* Effect.fail(`flag ${key} of ${scope} is ${value}, expected ${expected}`)
+  })
+
+/** Starts a parent that fails, then completes its child. */
+const parkThenCompleteChild = (id: string) =>
+  Effect.gen(function* () {
+    const executionId = yield* ParkedParent.execute({ id }, { discard: true })
+    const childId = yield* ParkedChild.executionId({ id })
+    yield* pollUntil(ParkedParent, executionId, "Suspended")
+    yield* DurableDeferred.succeed(ParkedChildGate, {
+      token: DurableDeferred.tokenFromExecutionId(ParkedChildGate, {
+        workflow: ParkedChild,
+        executionId: childId,
+      }),
+      value: void 0,
+    })
+    yield* expectComplete(yield* pollUntil(ParkedChild, childId, "Complete"), undefined)
+    return executionId
   })
 
 const succeedGate = (
@@ -1634,17 +1658,7 @@ const scenarios = {
   // keeps a failure-suspended workflow parked when a discarded child completes
   "failure-parked": (id: string) =>
     Effect.gen(function* () {
-      const executionId = yield* ParkedParent.execute({ id }, { discard: true })
-      const childId = yield* ParkedChild.executionId({ id })
-      yield* pollUntil(ParkedParent, executionId, "Suspended")
-      yield* DurableDeferred.succeed(ParkedChildGate, {
-        token: DurableDeferred.tokenFromExecutionId(ParkedChildGate, {
-          workflow: ParkedChild,
-          executionId: childId,
-        }),
-        value: void 0,
-      })
-      yield* expectComplete(yield* pollUntil(ParkedChild, childId, "Complete"), undefined)
+      const executionId = yield* parkThenCompleteChild(id)
       yield* Effect.sleep("3 seconds")
       yield* expectEqual(
         yield* flagsOf(id).get("failures"),
@@ -1653,6 +1667,21 @@ const scenarios = {
       )
       yield* ParkedParent.resume(executionId)
       yield* waitFlagValue(id, "failures", "2")
+    }),
+
+  // Golem: a child that explicitly resumes its failure-suspended parent runs the parent again,
+  // and the child's completion does not.
+  "failure-resumed-by-child": (id: string) =>
+    Effect.gen(function* () {
+      yield* flagsOf(id).set("childResumes", true)
+      yield* parkThenCompleteChild(id)
+      yield* waitFlagValue(id, "failures", "2")
+      yield* Effect.sleep("3 seconds")
+      yield* expectEqual(
+        yield* flagsOf(id).get("failures"),
+        "2",
+        "only the child's explicit resume may replay the failed activity",
+      )
     }),
 
   // wakes a parent when its failure-suspended child is resumed

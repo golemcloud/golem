@@ -4,13 +4,14 @@
  */
 import { beforeEach, describe, expect, it } from "@effect/vitest"
 import { Effect, Schema } from "effect"
-import { Activity, Workflow } from "effect/workflow"
+import { Activity, Workflow, WorkflowEngine } from "effect/workflow"
 import { __resetAgents } from "../src/Agent.js"
 import * as GolemWorkflow from "../src/GolemWorkflow.js"
 import { guest } from "../src/internal/guest.js"
 import { v, type SchemaValue } from "../src/internal/schema-model/model.js"
 import { schemaValueFromWit, schemaValueToWit } from "../src/internal/schema-model/wit.js"
 import { __getRecordedRpcCalls, __resetRpc, __setRpcResponder } from "./mocks/golem-agent-host.js"
+import { getSelfMetadata } from "./mocks/golem-api-host.js"
 
 const anonymous = { tag: "anonymous" } as const
 const wire = (...fields: Array<SchemaValue>) => schemaValueToWit(v.record(fields))
@@ -27,9 +28,18 @@ const textInput = (input: Parameters<typeof schemaValueFromWit>[0]) => {
   return fields.fields[0].value
 }
 
-/** Whether the mocked control agent has the deferred that records `interruptUnsafe`. */
-const hasDeferred = (name: string) =>
-  interruptedUnsafely && name === "GolemWorkflow/InterruptUnsafe"
+/** The values of the deferreds that calls to the mocked control agent completed, by name. */
+const deferreds = new Map<string, string>()
+/** Whether the next `resume` call fails before Golem takes it. */
+let failResume = false
+
+const deferredValue = (name: string) => {
+  const value =
+    interruptedUnsafely && name === "GolemWorkflow/InterruptUnsafe"
+      ? "interrupt"
+      : deferreds.get(name)
+  return value === undefined ? undefined : v.string(value)
+}
 
 const isSuccess = (encoded: string) => {
   const result = JSON.parse(encoded)
@@ -41,23 +51,35 @@ beforeEach(async () => {
   __resetRpc()
   interrupted = false
   interruptedUnsafely = false
-  __setRpcResponder(({ methodName, input }) => ({
-    tag: "ok",
-    val:
-      methodName === "begin"
-        ? schemaValueToWit(v.bool(interrupted))
-        : methodName === "deferredExit"
-          ? schemaValueToWit(
-              v.ok(v.option(hasDeferred(textInput(input)) ? v.string("interrupt") : undefined)),
-            )
-          : methodName === "reportResult"
-            ? schemaValueToWit(
-                interruptedUnsafely && isSuccess(textInput(input))
-                  ? v.err(v.string("interrupt"))
-                  : v.ok(v.record([])),
-              )
-            : undefined,
-  }))
+  deferreds.clear()
+  failResume = false
+  __setRpcResponder(({ methodName, input }) => {
+    if (methodName === "deferredDone") {
+      const fields = schemaValueFromWit(input)
+      if (fields.tag !== "record" || fields.fields[1]?.tag !== "string")
+        throw new Error("Expected a deferred's name and exit")
+      deferreds.set(textInput(input), fields.fields[1].value)
+    }
+    if (methodName === "resume" && failResume) {
+      failResume = false
+      return { tag: "throw", error: { tag: "remote-internal-error", val: "not sent" } }
+    }
+    return {
+      tag: "ok",
+      val:
+        methodName === "begin"
+          ? schemaValueToWit(v.bool(interrupted))
+          : methodName === "deferredExit"
+            ? schemaValueToWit(v.ok(v.option(deferredValue(textInput(input)))))
+            : methodName === "reportResult"
+              ? schemaValueToWit(
+                  interruptedUnsafely && isSuccess(textInput(input))
+                    ? v.err(v.string("interrupt"))
+                    : v.ok(v.record([])),
+                )
+              : undefined,
+    }
+  })
 })
 
 const start = (tag: string) =>
@@ -83,10 +105,10 @@ const run = async (parent?: string) => {
 
 const resume = () => guest.invoke("resume", wire(), anonymous)
 
-/** The calls that wake a parent execution. */
+/** The calls to a parent execution and its control agent. */
 const parentWakes = () =>
   __getRecordedRpcCalls()
-    .filter(({ agentTypeName }) => agentTypeName === "ParentTagWorkflow")
+    .filter(({ agentTypeName }) => agentTypeName.startsWith("ParentTagWorkflow"))
     .map(({ methodName }) => methodName)
 
 describe("GolemWorkflow runner", () => {
@@ -266,7 +288,7 @@ describe("GolemWorkflow runner", () => {
     expect(result).toMatchObject({ _tag: "Complete", exit: { _tag: "Failure" } })
     expect(JSON.stringify(result)).toContain('"Interrupt"')
     expect(steps).toEqual(["reserve", "finalizer:Success", "release", "finalizer:Failure"])
-    expect(parentWakes()).toEqual(["childCompleted"])
+    expect(parentWakes()).toEqual(["deferredDone", "resume"])
   })
 
   it("does not wake a parent that started it detached", async () => {
@@ -315,25 +337,97 @@ describe("GolemWorkflow runner", () => {
     expect(parentWakes()).toEqual([])
 
     await resume()
-    expect(parentWakes()).toEqual(["childCompleted", "childCompleted"])
+    expect(parentWakes()).toEqual(["deferredDone", "resume", "deferredDone", "resume"])
   })
 
-  it("resumes a failed execution only on an explicit resume", async () => {
+  it("tells a child's completion from its explicit resumes of a failed parent", async () => {
     let attempts = 0
-    const Parked = Workflow.make("Parked", {
+    const Parent = Workflow.make("ParentTag", {
       payload: { id: Schema.String },
       idempotencyKey: ({ id }) => id,
     }).annotate(Workflow.SuspendOnFailure, true)
-    GolemWorkflow.implement(Parked, () =>
-      Effect.suspend(() => (++attempts === 1 ? Effect.die("boom") : Effect.void)),
+    const Child = Workflow.make("ResumingChild", {
+      payload: { id: Schema.String },
+      idempotencyKey: ({ id }) => id,
+    })
+    GolemWorkflow.implement(Parent, () =>
+      Effect.suspend(() => {
+        attempts++
+        return Effect.die("boom")
+      }),
     )
-    await start("Parked")
+    // The first resume is not sent, and two go to other executions, so the parent receives two
+    // resumes and the completion.
+    GolemWorkflow.implement(Child, () =>
+      Effect.gen(function* () {
+        failResume = true
+        expect((yield* Effect.exit(Parent.resume("execution")))._tag).toBe("Failure")
+        yield* Parent.resume("other")
+        yield* Child.resume("execution")
+        yield* Parent.resume("execution")
+        yield* Parent.resume("execution").pipe(Effect.provide(GolemWorkflow.layer))
+      }),
+    )
+    await start("ResumingChild")
+    expect((await run("execution"))._tag).toBe("Complete")
+    expect(parentWakes().slice(-2)).toEqual(["deferredDone", "resume"])
+
+    const child = getSelfMetadata().agentId
+    const resumeAs = (agentId: typeof child) =>
+      guest.invoke("resume", wire(), { tag: "agent", val: { agentId } })
+    await __resetAgents()
+    await start("ParentTag")
+
+    // A resume that arrives before the parent runs has no effect.
+    await resumeAs(child)
     expect(await run()).toMatchObject({ _tag: "Suspended", failed: true })
-
-    await guest.invoke("childCompleted", wire(), anonymous)
     expect(attempts).toBe(1)
+    await resumeAs(child)
+    expect(attempts).toBe(2)
 
+    // Agents that recorded no completion always resume the parent, and do not change the child's count.
+    const { highBits, lowBits } = child.componentId.uuid
+    const others = [
+      { ...child, agentId: "ParentTagWorkflowControl/execution" },
+      { ...child, componentId: { uuid: { highBits, lowBits: lowBits + 1n } } },
+    ]
+    for (const other of others) for (let i = 0; i < 3; i++) await resumeAs(other)
+    expect(attempts).toBe(8)
+
+    // The child's completion does not resume the parent.
+    await resumeAs(child)
+    expect(attempts).toBe(8)
     await resume()
+    expect(attempts).toBe(9)
+  })
+
+  it("wakes a waiting parent when its child completes", async () => {
+    let attempts = 0
+    const Parent = Workflow.make("WaitingParent", {
+      payload: { id: Schema.String },
+      idempotencyKey: ({ id }) => id,
+    })
+    const Child = Workflow.make("CompletingChild", {
+      payload: { id: Schema.String },
+      idempotencyKey: ({ id }) => id,
+    })
+    GolemWorkflow.implement(Child, () => Effect.void)
+    GolemWorkflow.implement(Parent, () =>
+      Effect.gen(function* () {
+        if (++attempts === 1) yield* Workflow.suspend(yield* WorkflowEngine.WorkflowInstance)
+      }),
+    )
+    await start("CompletingChild")
+    expect((await run("waiting"))._tag).toBe("Complete")
+    expect(Array.from(deferreds.values())).toEqual(["0"])
+
+    await __resetAgents()
+    await start("WaitingParent")
+    expect((await run())._tag).toBe("Suspended")
+    await guest.invoke("resume", wire(), {
+      tag: "agent",
+      val: { agentId: getSelfMetadata().agentId },
+    })
     expect(attempts).toBe(2)
     expect((await run())._tag).toBe("Complete")
   })
