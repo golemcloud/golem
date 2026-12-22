@@ -832,10 +832,9 @@ where
         RetryContext::http(&retry_method, &retry_uri),
     )
     .await;
-    // A backoff waits durably only while the request body can become resendable
-    // (`may_replay_after_send_failure`); a body that is still streaming is drained to its terminal
-    // before the wait. Otherwise a delay above the threshold keeps the trap fallback, whose
-    // reconstruction rebuilds the body from its recording.
+    // A backoff waits durably only while the request body can become resendable.
+    // Status retries can continue its live writer; transport retries still need
+    // its terminal. Otherwise a delay above the threshold keeps the trap fallback.
     let send_waits_durably = retry_task_ctx.durable_wait;
 
     let mut send_semantic_override = None;
@@ -946,34 +945,31 @@ where
                             poison_p3_pooled_connection(&pooled_connection);
                             drop(response);
                             drop(io);
-                            match drain_retry_body(store, &mut handle, &physical.body).await? {
-                                DurableRequestBodyDrainOutcome::Replayable => {
-                                    if let Err(interrupt_kind) = wait_retry_backoff(
-                                        store,
-                                        durable_worker_ctx::<Ctx, U>,
-                                        delay,
-                                    )
-                                    .await
-                                    {
-                                        handle.abandon_for_trap();
-                                        let error: anyhow::Error = interrupt_kind.into();
-                                        return Err(HttpError::trap(wasmtime::Error::from_anyhow(
-                                            error,
-                                        )));
-                                    }
-                                    continue;
-                                }
-                                // The body cannot be resent (guest body error
-                                // or a frame-recording failure): the inline
-                                // retry is refused and the failure surfaces
-                                // through the common post-loop handling.
-                                DurableRequestBodyDrainOutcome::NotReplayable => {
-                                    break Err(ErrorCode::InternalError(Some(
-                                        "request body could not be replayed in-function"
-                                            .to_string(),
-                                    )));
-                                }
+                            let replayable = prepare_retry_body(
+                                store,
+                                &mut handle,
+                                &physical.body,
+                                physical.body.prepare_for_status_retry(),
+                            )
+                            .await?;
+                            if let Some(error) = physical.body.recovery.error() {
+                                return Err(HttpError::trap(wasmtime::Error::from_anyhow(
+                                    handle.trap(error),
+                                )));
                             }
+                            if !replayable {
+                                break Err(ErrorCode::InternalError(Some(
+                                    "request body could not be replayed in-function".to_string(),
+                                )));
+                            }
+                            if let Err(interrupt_kind) =
+                                wait_retry_backoff(store, durable_worker_ctx::<Ctx, U>, delay).await
+                            {
+                                handle.abandon_for_trap();
+                                let error: anyhow::Error = interrupt_kind.into();
+                                return Err(HttpError::trap(wasmtime::Error::from_anyhow(error)));
+                            }
+                            continue;
                         }
                         AsyncRetryDecision::FallBackToTrap(semantic_override) => {
                             let status = response.status().as_u16();
@@ -1056,12 +1052,18 @@ where
                 {
                     AsyncRetryDecision::RetryAfterDelay(delay) => {
                         // A retry needs the body terminal even if the transport stopped
-                        // polling after its last data frame. Drain recorded bodies as for
-                        // status retries; this does not require a durable backoff timer.
+                        // polling after its last data frame. Drain recorded bodies to their
+                        // terminal; this does not require a durable backoff timer.
                         let replayable = physical.body.can_replay_after_send_failure()
                             || (physical.body.may_replay_after_send_failure()
                                 && matches!(
-                                    drain_retry_body(store, &mut handle, &physical.body).await?,
+                                    prepare_retry_body(
+                                        store,
+                                        &mut handle,
+                                        &physical.body,
+                                        physical.body.drain_to_terminal(),
+                                    )
+                                    .await?,
                                     DurableRequestBodyDrainOutcome::Replayable
                                 ));
                         if !replayable {

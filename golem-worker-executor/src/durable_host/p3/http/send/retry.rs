@@ -15,11 +15,12 @@
 use super::*;
 use crate::durable_host::concurrent::DurableAccess;
 
-pub async fn drain_retry_body<Ctx, U, P>(
+pub async fn prepare_retry_body<Ctx, U, P, T>(
     store: &impl DurableAccess<U, DurableP3<Ctx>>,
     handle: &mut DurableCallSession<P3HttpClientSend, P>,
     body: &DurableRequestBody,
-) -> HttpResult<DurableRequestBodyDrainOutcome>
+    preparation: impl Future<Output = T>,
+) -> HttpResult<T>
 where
     Ctx: WorkerCtx,
     U: Send + 'static,
@@ -29,7 +30,7 @@ where
         durable_worker_ctx::<Ctx, U>(access.data_mut()).create_interrupt_signal()
     });
     body.abandon_active_live_view();
-    match select(Box::pin(body.drain_to_terminal()), interrupt).await {
+    match select(Box::pin(preparation), interrupt).await {
         Either::Left((outcome, _)) => Ok(outcome),
         Either::Right((kind, _)) => {
             handle.abandon_for_trap();

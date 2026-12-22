@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use golem_test_framework::local_http::{RawHttpServer, read_request_headers};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -137,6 +138,98 @@ impl StatusRetryServer {
             attempts: counter,
             idempotency_keys,
         }
+    }
+}
+
+pub(crate) struct OpenUploadRequest {
+    pub request_line: String,
+    pub body: Vec<u8>,
+    pub idempotency_key: Option<String>,
+}
+
+/// Answers after the first body chunk, without waiting for upload EOF. A missing
+/// status withholds the response so a test can stop an in-flight resend.
+pub(crate) struct OpenUploadRetryServer {
+    pub server: RawHttpServer,
+    pub requests: Arc<Mutex<Vec<OpenUploadRequest>>>,
+    accepted: mpsc::UnboundedReceiver<anyhow::Result<usize>>,
+}
+
+impl OpenUploadRetryServer {
+    pub(crate) async fn start(statuses: Vec<Option<u16>>) -> anyhow::Result<Self> {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let (events, accepted) = mpsc::unbounded_channel();
+        let server = RawHttpServer::serve(events.clone(), {
+            let requests = requests.clone();
+            move |mut stream| {
+                let events = events.clone();
+                let requests = requests.clone();
+                let statuses = statuses.clone();
+                async move {
+                    let mut request = read_request_headers(&mut stream).await?;
+                    let header_end = request.windows(4).position(|bytes| bytes == b"\r\n\r\n")
+                        .expect("request headers") + 4;
+                    let mut buffer = [0; 1024];
+                    let (chunk_start, chunk_len) = loop {
+                        if let Some(size_end) = request[header_end..].windows(2)
+                            .position(|bytes| bytes == b"\r\n") {
+                            let size = std::str::from_utf8(&request[header_end..header_end + size_end])?;
+                            let chunk_len = usize::from_str_radix(size, 16)?;
+                            anyhow::ensure!(chunk_len > 0, "writer closed before the response");
+                            let chunk_start = header_end + size_end + 2;
+                            if request.len() >= chunk_start + chunk_len + 2 {
+                                break (chunk_start, chunk_len);
+                            }
+                        }
+                        let count = stream.read(&mut buffer).await?;
+                        anyhow::ensure!(count != 0, "upload ended before its first chunk");
+                        request.extend_from_slice(&buffer[..count]);
+                    };
+                    anyhow::ensure!(
+                        !request[chunk_start + chunk_len + 2..].windows(5)
+                            .any(|bytes| bytes == b"0\r\n\r\n"),
+                        "writer closed before the response"
+                    );
+                    let headers = String::from_utf8_lossy(&request[..header_end]);
+                    let attempt = {
+                        let mut requests = requests.lock().unwrap();
+                        requests.push(OpenUploadRequest {
+                            request_line: headers.lines().next().unwrap().to_string(),
+                            body: request[chunk_start..chunk_start + chunk_len].to_vec(),
+                            idempotency_key: headers.lines().find_map(|line| {
+                                let (name, value) = line.split_once(':')?;
+                                name.eq_ignore_ascii_case("idempotency-key")
+                                    .then(|| value.trim().to_string())
+                            }),
+                        });
+                        requests.len()
+                    };
+                    if let Some(status) = statuses.get(attempt - 1).expect("unexpected extra attempt") {
+                        let response = format!(
+                            "HTTP/1.1 {status} Test\r\nContent-Length: 8\r\nConnection: close\r\n\r\nretry-ok"
+                        );
+                        stream.write_all(response.as_bytes()).await?;
+                    }
+                    events.send(Ok(attempt))?;
+                    while let Ok(count) = stream.read(&mut buffer).await {
+                        if count == 0 { break; }
+                    }
+                    Ok(())
+                }
+            }
+        }).await?;
+        Ok(Self {
+            server,
+            requests,
+            accepted,
+        })
+    }
+
+    pub(crate) async fn accepted(&mut self) -> anyhow::Result<usize> {
+        self.accepted
+            .recv()
+            .await
+            .expect("open-upload server stopped")
     }
 }
 

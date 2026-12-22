@@ -89,8 +89,9 @@ const REQUEST_BODY_RESEND_CACHE_BYTES: usize = 256 * 1024;
 ///
 /// The live guest body is pulled only on demand: by the active attempt's
 /// [`DurableRequestBodyView`] while the request is written to the network, or
-/// by [`Self::drain_to_terminal`] when a status-code retry must consume the
-/// rest of the body before resending. Every pulled frame is persisted as a
+/// by [`Self::drain_to_terminal`] when a complete recording is needed.
+/// A status retry replays the recorded prefix and continues the live writer
+/// without waiting for it to close. Every pulled frame is persisted as a
 /// `HostStreamFrame` hint entry (kind [`HostStreamKind::P3HttpRequestBody`])
 /// attached to the send's `Start` index, through a bounded in-flight window.
 /// Only the oplog index of each recorded frame is kept in memory — never the
@@ -303,8 +304,8 @@ impl DurableRequestBody {
         }
     }
 
-    /// Whether this body can be resent once it reaches a clean end: nothing was
-    /// pulled yet, or every pulled frame is recorded, and neither the guest
+    /// Whether this body can be resent after accepted recordings settle: nothing
+    /// was pulled yet, or every pulled frame is recorded, and neither the guest
     /// body nor a frame recording failed. Unlike
     /// [`Self::can_replay_after_send_failure`], a body still streaming counts.
     pub(super) fn may_replay_after_send_failure(&self) -> bool {
@@ -312,6 +313,13 @@ impl DurableRequestBody {
         state.recording_failed.is_none()
             && !matches!(state.terminal, Some(RequestBodyTerminal::Error(_)))
             && (self.recording_enabled || state.pulled_frames == 0)
+    }
+
+    /// Settle accepted recordings without waiting for the writer to close. The
+    /// next view replays that prefix, then continues the same live writer.
+    pub(super) async fn prepare_for_status_retry(&self) -> bool {
+        self.recovery.settle_recordings().await;
+        self.may_replay_after_send_failure()
     }
 
     /// Whether any data or trailers frames were already pulled from the live
@@ -351,9 +359,9 @@ impl DurableRequestBody {
         state.wake_all();
     }
 
-    /// Drain mode for a status-code retry: pulls the rest of the guest body
-    /// without an attempt demanding it, recording every frame, and resolves
-    /// once the terminal is known.
+    /// Drain mode for resends that require a complete recording: pulls the rest
+    /// of the guest body without an attempt demanding it, recording every frame,
+    /// and resolves once the terminal is known.
     pub(super) async fn drain_to_terminal(&self) -> DurableRequestBodyDrainOutcome {
         futures::future::poll_fn(|cx| self.poll_drain(cx)).await
     }
@@ -1002,8 +1010,10 @@ impl Drop for DurableRequestBodyView {
     fn drop(&mut self) {
         if self.live_claimed {
             let mut state = self.shared.lock_state();
-            state.active_live_view = false;
-            state.wake_all();
+            if self.epoch == state.revoke_epoch {
+                state.active_live_view = false;
+                state.wake_all();
+            }
         }
     }
 }
@@ -1039,6 +1049,11 @@ impl HttpBody for DurableRequestBodyView {
             }
             let shared = this.shared.clone();
             let mut state = shared.lock_state();
+            if this.epoch < state.revoke_epoch {
+                return Poll::Ready(Some(Err(ErrorCode::InternalError(Some(
+                    "request body attempt abandoned for retry".to_string(),
+                )))));
+            }
             if let Some(error) = &state.recording_failed {
                 return Poll::Ready(Some(Err(ErrorCode::InternalError(Some(error.to_string())))));
             }
@@ -2293,6 +2308,69 @@ mod tests {
 
     #[test]
     #[timeout("10s")]
+    async fn status_retry_replays_prefix_then_continues_open_writer() {
+        let oplog = FrameTestOplog::gated();
+        let (writer, reader) = tokio::sync::mpsc::unbounded_channel();
+        let stream = futures::stream::unfold(reader, |mut reader| async {
+            reader.recv().await.map(|frame| (frame, reader))
+        });
+        let durable = DurableRequestBody::new(
+            http_body_util::StreamBody::new(stream).boxed_unsync(),
+            oplog.clone(),
+            OplogIndex::INITIAL,
+            true,
+            Default::default(),
+        );
+        writer
+            .send(Ok(Frame::data(Bytes::from_static(b"first"))))
+            .unwrap();
+        let mut rejected = durable.replayer();
+        assert_eq!(
+            rejected
+                .frame()
+                .await
+                .unwrap()
+                .unwrap()
+                .into_data()
+                .unwrap(),
+            b"first"[..]
+        );
+        durable.abandon_active_live_view();
+        assert!(rejected.frame().await.unwrap().is_err());
+        {
+            let preparation = durable.prepare_for_status_retry();
+            tokio::pin!(preparation);
+            assert!(futures::poll!(&mut preparation).is_pending());
+            oplog.release_uploads(1);
+            assert!(preparation.await);
+        }
+        let mut retry = durable.replayer();
+        assert_eq!(
+            retry.frame().await.unwrap().unwrap().into_data().unwrap(),
+            b"first"[..]
+        );
+        assert!(futures::poll!(retry.frame()).is_pending());
+        drop(rejected);
+        writer
+            .send(Ok(Frame::data(Bytes::from_static(b"second"))))
+            .unwrap();
+        drop(writer);
+        assert!(futures::poll!(std::pin::pin!(durable.drain_to_terminal())).is_pending());
+        assert_eq!(collect_view(retry).await.0, b"second");
+        oplog.release_uploads(2);
+        wait_for_recordings(&durable).await;
+        let (frames, _, ends, errors) =
+            partition_frames(oplog.recorded_frames_for(OplogIndex::INITIAL));
+        assert_eq!(
+            frames,
+            vec![(0, b"first".to_vec()), (5, b"second".to_vec())]
+        );
+        assert_eq!(ends, 1);
+        assert_eq!(errors, 0);
+    }
+
+    #[test]
+    #[timeout("10s")]
     async fn abandoned_request_body_waits_for_accepted_append_and_refuses_late_recording() {
         let oplog = FrameTestOplog::gated();
         let tasks = Arc::new(crate::worker::tasks::RuntimeAppendTasks::default());
@@ -2414,6 +2492,7 @@ mod tests {
             DurableRequestBodyDrainOutcome::NotReplayable
         ));
         wait_for_recordings(&durable).await;
+        assert!(!durable.prepare_for_status_retry().await);
 
         let frames = oplog.recorded_frames_for(OplogIndex::INITIAL);
         assert_eq!(frames.len(), 2);
@@ -2445,6 +2524,7 @@ mod tests {
 
         assert!(oplog.recorded_frames_for(OplogIndex::INITIAL).is_empty());
         assert!(!durable.can_replay_after_send_failure());
+        assert!(!durable.prepare_for_status_retry().await);
         assert!(matches!(
             durable.drain_to_terminal().await,
             DurableRequestBodyDrainOutcome::NotReplayable
