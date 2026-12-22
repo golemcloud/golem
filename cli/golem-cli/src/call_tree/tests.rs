@@ -3234,6 +3234,117 @@ async fn from_root_walks_down_again_below_a_call_on_the_path_that_the_scan_allow
     );
 }
 
+/// A path of `parents` invocations and the traced invocation. Each parent awaits `fan_out`
+/// siblings from oplog index 3 on, and then calls the next invocation of the path at index
+/// `3 + fan_out`. Gives the invocations of the path, the root first, the siblings, and the oplogs.
+fn fan_out_path(
+    parents: u128,
+    fan_out: u128,
+) -> (Vec<OwnedInvocationId>, Vec<AgentId>, Vec<(AgentId, Oplog)>) {
+    let mut path = vec![OwnedInvocationId::new(
+        agent(1),
+        InvocationId(Uuid::from_u128(0x10)),
+    )];
+    for n in 1..=parents {
+        path.push(awaited_id(agent(n + 1), "run", 0x1000 + n));
+    }
+    let mut siblings = vec![];
+    let mut oplogs = vec![];
+    for (n, invocation) in path.iter().enumerate() {
+        let agent_id = *invocation.agent_id().unwrap();
+        let mut oplog = Oplog::new(agent_id);
+        let parent = n
+            .checked_sub(1)
+            .map(|parent| ParentInvocation::Invocation(path[parent].clone()));
+        let started = oplog.started_by(invocation.uuid(), "run", parent);
+        if let Some(callee) = path.get(n + 1) {
+            for m in 0..fan_out {
+                let sibling = agent(0x100 * (n as u128 + 1) + m);
+                let key = 0x2000 + 0x100 * n as u128 + m;
+                oplog.awaited_call(Owner::Anchor(started), sibling, "run", key);
+                siblings.push(sibling);
+                oplogs.push((sibling, callee_oplog(sibling, "run", key)));
+            }
+            let call = oplog.awaited_call(
+                Owner::Anchor(started),
+                *callee.agent_id().unwrap(),
+                "run",
+                0x1000 + n as u128 + 1,
+            );
+            assert_eq!(call as u128, 3 + fan_out);
+        }
+        oplog.settled(invocation.uuid());
+        oplogs.push((agent_id, oplog));
+    }
+    (path, siblings, oplogs)
+}
+
+#[test]
+async fn from_root_walks_down_again_before_it_reads_the_branches_that_it_discards() {
+    for (parents, fan_out) in [(2u128, 3u128), (6, 12)] {
+        let size = format!("parents: {parents}, fan out: {fan_out}");
+        // An allowance of `3 + fan_out` reaches the call on the path, and one entry less stops
+        // after the siblings.
+        for allowance in [3 + fan_out, 2 + fan_out] {
+            let (path, siblings, oplogs) = fan_out_path(parents, fan_out);
+            let traced = path.last().unwrap();
+            let mut server = FakeServer::new(oplogs);
+            server.scan_entries = allowance as u64;
+
+            let tree = server.trace_from_root(traced, 1000).await;
+
+            let reads = server.entry_reads.lock().unwrap().clone();
+            let create_reads = reads.iter().filter(|(_, index)| *index == 1).count() as u128;
+            let sibling_reads = reads
+                .iter()
+                .filter(|(agent_id, _)| siblings.iter().any(|sibling| sibling.0 == *agent_id))
+                .count();
+            let traced_nodes: Vec<_> = ids(&tree.root)
+                .into_iter()
+                .filter(|(_, traced)| *traced)
+                .collect();
+            assert_eq!(
+                traced_nodes,
+                vec![(Some(traced.to_string()), true)],
+                "{size}"
+            );
+            if allowance == 3 + fan_out {
+                assert_eq!(tree.stopped_at, None, "{size}");
+                assert_eq!(
+                    ids(&tree.root).len() as u128,
+                    parents + 1 + parents * fan_out,
+                    "{size}"
+                );
+                // The climb reads the `Create` of each invocation of the path, and the walk down
+                // reads it once for each node.
+                assert_eq!(
+                    create_reads,
+                    (parents + 1) + (parents + 1 + parents * fan_out),
+                    "{size}"
+                );
+            } else {
+                // The read of each parent ends before its call on the path. The walk down starts
+                // again below each parent, and reads no sibling of the trees that it discards.
+                let parent = &path[path.len() - 2];
+                assert_eq!(
+                    tree.stopped_at,
+                    Some(CallTreeStop {
+                        agent_id: parent.agent_id().copied(),
+                        invocation_id: Some(parent.to_string()),
+                        reason: CallTreeStopReason::Partial,
+                    }),
+                    "{size}"
+                );
+                assert_eq!(ids(&tree.root).len(), 1, "{size}");
+                assert_eq!(sibling_reads, 0, "{size}");
+                // The climb and the walks down each read the `Create` of each invocation of the
+                // path once.
+                assert_eq!(create_reads, 2 * (parents + 1), "{size}");
+            }
+        }
+    }
+}
+
 #[test]
 async fn from_root_walks_down_again_below_a_parent_that_turned_opaque() {
     for refused in [Refused::RangeRead, Refused::LaterPage] {
