@@ -98,7 +98,7 @@ export const model = {
     {
       kind: "actor",
       title: "Stateful actors",
-      copy: "An actor is an object with methods, private memory and its own filesystem. Its state survives crashes. You can even give it a shell.",
+      copy: "An actor is an object with methods, private memory and its own filesystem. Its state survives crashes. It can even run a shell.",
       caption: "Three calls, one actor",
       link: "Explore actors",
       href: `${learn}/concepts/agents`,
@@ -112,10 +112,6 @@ export const model = {
       href: `${learn}/concepts/tools`,
     },
   ],
-  payoff: "Actors and functions scale to zero.",
-  work: "An idle app can use zero CPU and RAM while its actors keep their state. Many apps need no separate database. Golem Cloud runs the servers for you.",
-  next: "How scale to zero works",
-  href: `${learn}/concepts/agent-lifecycle#active-and-suspended`,
 };
 
 export const uses = {
@@ -161,7 +157,7 @@ export const operations = {
 export const start = {
   label: "Get started",
   title: "What will you run?",
-  copy: "Run Golem locally with one binary. Host it yourself or let us run your app.",
+  copy: "Run Golem locally with one binary. Host it yourself or let Golem Cloud run the servers for you.",
   promptLabel: "Build a sample spending tracker with AI",
   promptHint:
     "Paste this into your coding agent to build the tracker on your computer with sample data.",

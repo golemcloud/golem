@@ -39,14 +39,14 @@ export const cases = [
     id: "personal",
     label: "Personal apps",
     home: {
-      copy: "Run a private journal without managing a database.",
+      copy: "Search years of journal entries without a database server.",
       href: `${learn}/workloads#personal-apps`,
     },
     title: "Keep a private app that runs once a month.",
     story:
       "Your AI writes a spending tracker you open once a month. It needs your statements. It has no business sending them anywhere.",
     design:
-      "A function passes the selected month to a household actor. Let the actor read the statement file and deny outbound HTTP. The actor remembers the transactions. You can skip the database and release the app’s CPU and RAM between visits.",
+      "A function passes the selected month to a household actor. Let the actor read the statement file and deny outbound HTTP. The actor keeps transactions in memory. For richer queries, an actor can run SQLite. Either way, the app can release its CPU and RAM between visits.",
     caption: "Household · October statement",
     events: [
       ["Import statement", "Accepted"],

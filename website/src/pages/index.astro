@@ -1,6 +1,7 @@
 ---
 import { Image } from "astro:assets";
 import BaseLayout from "../layouts/BaseLayout.astro";
+import StackExplorer from "../components/StackExplorer.astro";
 import AppScale from "../components/AppScale.astro";
 import CustomerLogos from "../components/CustomerLogos.astro";
 import guardian from "../assets/home/guardian.png";
@@ -234,10 +235,9 @@ const total = demo.categories.reduce((sum, [, amount]) => sum + amount, 0);
             ))
           }
         </div>
-        <p class="payoff"><strong>{model.payoff}</strong> {model.work}</p>
-        <a class="more" href={model.href}>{model.next}&nbsp;↗</a>
       </div>
     </section>
+    <StackExplorer />
     <section id="uses" class="frame pad split">
       <div class="use-intro">
         <p class="kicker">{uses.label}</p><h2>{uses.title}</h2><p class="lead">{uses.intro}</p>
