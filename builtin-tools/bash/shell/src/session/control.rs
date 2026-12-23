@@ -586,6 +586,26 @@ mod tests {
         );
     }
 
+    /// An end of input after a partial line ends no line also once the shell has taken those
+    /// bytes, as it takes a full queue of 64 KiB with no newline: the bytes after it join the
+    /// line.
+    #[test]
+    fn end_of_input_after_a_partial_line_that_the_shell_took_ends_no_line() {
+        let mut line = String::from("echo before");
+        line.extend(std::iter::repeat_n(' ', (64 << 10) - line.len()));
+        let run = session(vec![
+            Wait,
+            Input(line.leak()),
+            Wait,
+            Control(ControlItem::EndOfInput),
+            Input("echo after\nexit 37\n"),
+        ]);
+        assert_eq!(
+            (run.code, run.stdout.as_str(), run.stderr.as_str()),
+            (37, "$ before echo after\n$ ", "exit\n")
+        );
+    }
+
     /// A hang-up has no effect yet.
     #[test]
     fn a_hang_up_changes_nothing() {

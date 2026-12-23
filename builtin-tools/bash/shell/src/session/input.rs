@@ -44,6 +44,8 @@ struct Shared {
     /// Whether the line reader has read part of a command since the `$` prompt (see
     /// [`SessionInput::new_command`]).
     command_begun: bool,
+    /// Whether the line reader holds part of a line, with no end of input after it yet.
+    line_begun: bool,
     /// Whether a cancel came while the line reader held part of a command, and the line reader
     /// has not seen it yet.
     cancelled: bool,
@@ -288,7 +290,10 @@ impl SessionInput {
     /// Marks that the `$` prompt asks for a new command: until the line reader reads part of it,
     /// a cancel changes nothing.
     pub(crate) fn new_command(&self) {
-        self.with(|shared| shared.command_begun = false);
+        self.with(|shared| {
+            shared.command_begun = false;
+            shared.line_begun = false;
+        });
     }
 
     /// Marks that a line starts to run: an end of input from now on belongs to the line.
@@ -352,16 +357,22 @@ impl SessionInput {
 
     /// The next line, with its newline; or, when the queue is full and holds no newline, the
     /// part of a line it holds; or what is left before an end of input or the end of the input.
-    /// `None` at an end of input on an empty line, and at the end of the input. The line reader
-    /// takes no byte past the newline, so the command that the line runs reads what follows it.
-    /// Bytes it returns begin a command (see [`SessionInput::new_command`]). [`Cancelled`] once
-    /// after a cancel that came while it held part of a command, which it then holds no more.
+    /// `None` at an end of input on an empty line, and at the end of the input. An end of input
+    /// right after part of a line ends no line, whether it comes with those bytes or after the
+    /// line reader took them. The line reader takes no byte past the newline, so the command
+    /// that the line runs reads what follows it. Bytes it returns begin a command (see
+    /// [`SessionInput::new_command`]). [`Cancelled`] once after a cancel that came while it held
+    /// part of a command, which it then holds no more.
     pub(crate) async fn read_line(&self) -> Result<Option<Vec<u8>>, Cancelled> {
         std::future::poll_fn(|cx| {
             let (poll, waiting) = self.with(|shared| {
                 if std::mem::take(&mut shared.cancelled) {
                     shared.command_begun = false;
+                    shared.line_begun = false;
                     return (Poll::Ready(Err(Cancelled)), Vec::new());
+                }
+                if shared.line_begun && shared.take_end_of_input() {
+                    shared.line_begun = false;
                 }
                 let readable = shared.readable();
                 let end = match shared
@@ -374,6 +385,7 @@ impl SessionInput {
                     None if !shared.ends_of_input.is_empty() => {
                         let line: Vec<u8> = shared.take(readable).collect();
                         shared.take_end_of_input();
+                        shared.line_begun = false;
                         let line = (!line.is_empty()).then_some(line);
                         shared.command_begun |= line.is_some();
                         return (Poll::Ready(Ok(line)), std::mem::take(&mut shared.waiting));
@@ -387,8 +399,9 @@ impl SessionInput {
                 if end == 0 {
                     return (Poll::Ready(Ok(None)), Vec::new());
                 }
-                let line = shared.take(end).collect();
+                let line: Vec<u8> = shared.take(end).collect();
                 shared.command_begun = true;
+                shared.line_begun = line.last() != Some(&b'\n');
                 (
                     Poll::Ready(Ok(Some(line))),
                     std::mem::take(&mut shared.waiting),
