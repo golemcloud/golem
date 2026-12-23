@@ -64,6 +64,7 @@ fn whole(base: &[u8], written: &WrittenPages) -> Vec<u8> {
 fn image(base: ImageBase, memories: Vec<MemoryDelta>) -> RuntimeImage {
     RuntimeImage {
         binding: binding(),
+        links: u32::from(base != ImageBase::Full),
         base,
         memories,
         globals: vec![],
@@ -375,6 +376,19 @@ fn a_chain_that_mixes_agents_memories_or_indices_is_a_miss() {
     let one_missing = at(20, image(link(10), both[..1].to_vec()));
     assert!(matches!(
         apply_chain(&[full.clone(), one_missing], fresh, BUDGET),
+        Err(ImageMiss::Shape(_))
+    ));
+
+    let mut no_ordinal = good.clone();
+    no_ordinal.1.links = 0;
+    assert!(matches!(
+        apply_chain(&[full.clone(), no_ordinal], fresh, BUDGET),
+        Err(ImageMiss::Shape(_))
+    ));
+    let mut full_with_ordinal = full.clone();
+    full_with_ordinal.1.links = 1;
+    assert!(matches!(
+        apply_chain(&[full_with_ordinal, good.clone()], fresh, BUDGET),
         Err(ImageMiss::Shape(_))
     ));
 

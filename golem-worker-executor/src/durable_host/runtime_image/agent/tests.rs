@@ -214,14 +214,16 @@ async fn a_full_image_and_its_last_link_restore_after_the_initializer() {
     assert_eq!(fresh.load(12 * PAGE + 48).await, 1012);
     assert_eq!(fresh.count().await, count - 1);
 
-    // The restored chain holds one link, so the restored agent's next image is a second link on
-    // the same full image: it is encoded against the full image, not against the restored link.
+    // The restored link is the second on its full image, so with three links per full image the
+    // restored agent writes one more link on the same full image, encoded against the full image
+    // and not against the restored link, and then a full image.
     fresh.store_word(7 * PAGE, 70).await;
-    let link = fresh.capture(&mut restored, 50).await;
+    let link = fresh.capture_with(&mut restored, 50, 3).await;
     assert_eq!(link.base, on_full);
+    assert_eq!(link.links, 3);
     assert_eq!(link.memories[0].pages, vec![3, 5, 7, 17]);
     fresh.store_word(9 * PAGE, 90).await;
-    let full_again = fresh.capture(&mut restored, 60).await;
+    let full_again = fresh.capture_with(&mut restored, 60, 3).await;
     assert_eq!(full_again.base, ImageBase::Full);
 }
 
@@ -263,5 +265,66 @@ async fn a_link_as_large_as_its_full_image_makes_the_next_image_full() {
         live.capture_with(&mut images, 4, u32::MAX).await.base,
         ImageBase::Full,
         "the image after a link as large as its full image is full"
+    );
+}
+
+#[test]
+async fn an_agent_that_restarts_after_each_image_still_writes_a_full_image_every_n_links() {
+    let engine =
+        Engine::new(&golem_common::wasmtime_config::create_wasmtime_config_without_fs_cache())
+            .unwrap();
+    let component = Component::new(&engine, GUEST).unwrap();
+
+    let mut bases = Vec::new();
+    let mut chain: Vec<(OplogIndex, RuntimeImage)> = Vec::new();
+    for capture in 0..9u64 {
+        let mut agent = Agent::start(&engine, &component).await;
+        let mut images = agent.images();
+        if chain.is_empty() {
+            // The full images hold more pages than the links, so only the link count decides.
+            for page in 8..16 {
+                agent.store_word(page * PAGE, page as u32).await;
+            }
+        } else {
+            images
+                .restore(
+                    &mut agent.store.as_context_mut(),
+                    &agent.instance,
+                    &chain,
+                    &HashMap::new(),
+                    1 << 30,
+                )
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        agent.store_word(3 * PAGE, capture as u32).await;
+        let index = OplogIndex::from_u64(10 * (capture + 1));
+        let image = agent.capture_with(&mut images, index.into(), 3).await;
+        bases.push(image.base);
+        if image.base == ImageBase::Full {
+            chain = vec![(index, image)];
+        } else {
+            chain.truncate(1);
+            chain.push((index, image));
+        }
+    }
+
+    let on = |at: u64| ImageBase::Link {
+        base: OplogIndex::from_u64(at),
+    };
+    assert_eq!(
+        bases,
+        vec![
+            ImageBase::Full,
+            on(10),
+            on(10),
+            on(10),
+            ImageBase::Full,
+            on(50),
+            on(50),
+            on(50),
+            ImageBase::Full,
+        ]
     );
 }
