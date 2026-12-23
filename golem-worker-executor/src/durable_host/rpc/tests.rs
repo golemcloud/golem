@@ -12,8 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::durable_host::durability::ClassifiedHostError;
-use crate::durable_host::durability::HostFailureKind;
 use crate::durable_host::durable_session::StreamSession;
 use crate::durable_host::durable_stream::SessionError;
 use crate::services::oplog::CommitLevel;
@@ -289,7 +287,20 @@ impl RpcDemand for FixedDemand {
 
 struct FingerprintMismatchRpc {
     live_fingerprint: AgentFingerprint,
+    create_called: AtomicBool,
     invoke_called: AtomicBool,
+    dispatched_fingerprint: Mutex<Option<AgentFingerprint>>,
+}
+
+impl FingerprintMismatchRpc {
+    fn new(live_fingerprint: AgentFingerprint) -> Self {
+        Self {
+            live_fingerprint,
+            create_called: AtomicBool::new(false),
+            invoke_called: AtomicBool::new(false),
+            dispatched_fingerprint: Mutex::new(None),
+        }
+    }
 }
 
 struct ActivationFailureRpc {
@@ -339,6 +350,7 @@ impl Rpc for FingerprintMismatchRpc {
         _idempotency_key: Option<IdempotencyKey>,
         _freshness_disposition: golem_common::model::agent::InvocationFreshnessDisposition,
     ) -> Result<Box<dyn RpcDemand>, ServiceRpcError> {
+        self.create_called.store(true, Ordering::SeqCst);
         Ok(Box::new(FixedDemand {
             fingerprint: self.live_fingerprint,
         }))
@@ -349,6 +361,7 @@ impl Rpc for FingerprintMismatchRpc {
         _owned_agent_id: &OwnedAgentId,
         _idempotency_key: Option<IdempotencyKey>,
         _freshness_disposition: golem_common::model::agent::InvocationFreshnessDisposition,
+        expected_callee_fingerprint: Option<AgentFingerprint>,
         _method_name: String,
         _method_parameters: SchemaValue,
         _self_created_by: AccountId,
@@ -360,6 +373,13 @@ impl Rpc for FingerprintMismatchRpc {
         _scope_card: Option<ScopeCard>,
     ) -> Result<SchemaValue, ServiceRpcError> {
         self.invoke_called.store(true, Ordering::SeqCst);
+        *self.dispatched_fingerprint.lock().unwrap() = expected_callee_fingerprint;
+        // The callee refuses a call that names another incarnation.
+        if expected_callee_fingerprint.is_some_and(|expected| expected != self.live_fingerprint) {
+            return Err(ServiceRpcError::NotFound {
+                details: "the expected incarnation does not exist".to_string(),
+            });
+        }
         Ok(SchemaValue::Tuple { elements: vec![] })
     }
 
@@ -368,6 +388,7 @@ impl Rpc for FingerprintMismatchRpc {
         _owned_agent_id: &OwnedAgentId,
         _idempotency_key: Option<IdempotencyKey>,
         _freshness_disposition: golem_common::model::agent::InvocationFreshnessDisposition,
+        _expected_callee_fingerprint: Option<AgentFingerprint>,
         _method_name: String,
         _method_parameters: SchemaValue,
         _self_created_by: AccountId,
@@ -406,6 +427,7 @@ impl Rpc for ActivationFailureRpc {
         _owned_agent_id: &OwnedAgentId,
         _idempotency_key: Option<IdempotencyKey>,
         _freshness_disposition: golem_common::model::agent::InvocationFreshnessDisposition,
+        _expected_callee_fingerprint: Option<AgentFingerprint>,
         _method_name: String,
         _method_parameters: SchemaValue,
         _self_created_by: AccountId,
@@ -425,6 +447,7 @@ impl Rpc for ActivationFailureRpc {
         _owned_agent_id: &OwnedAgentId,
         _idempotency_key: Option<IdempotencyKey>,
         _freshness_disposition: golem_common::model::agent::InvocationFreshnessDisposition,
+        _expected_callee_fingerprint: Option<AgentFingerprint>,
         _method_name: String,
         _method_parameters: SchemaValue,
         _self_created_by: AccountId,
@@ -464,6 +487,7 @@ impl Rpc for RecordingEnvRpc {
         _owned_agent_id: &OwnedAgentId,
         _idempotency_key: Option<IdempotencyKey>,
         _freshness_disposition: golem_common::model::agent::InvocationFreshnessDisposition,
+        _expected_callee_fingerprint: Option<AgentFingerprint>,
         _method_name: String,
         _method_parameters: SchemaValue,
         _self_created_by: AccountId,
@@ -483,6 +507,7 @@ impl Rpc for RecordingEnvRpc {
         _owned_agent_id: &OwnedAgentId,
         _idempotency_key: Option<IdempotencyKey>,
         _freshness_disposition: golem_common::model::agent::InvocationFreshnessDisposition,
+        _expected_callee_fingerprint: Option<AgentFingerprint>,
         _method_name: String,
         _method_parameters: SchemaValue,
         _self_created_by: AccountId,
@@ -538,19 +563,15 @@ fn scheduled_invocation_non_owner_cannot_cancel_token() {
 }
 
 #[test]
-async fn deferred_activation_fingerprint_mismatch_is_a_host_failure_not_rpc_result() {
+async fn recorded_activation_dispatches_to_the_recorded_incarnation_without_creating_it() {
     let persisted_fingerprint = AgentFingerprint(Uuid::from_u128(10));
-    let live_fingerprint = AgentFingerprint(Uuid::from_u128(11));
-    let rpc = Arc::new(FingerprintMismatchRpc {
-        live_fingerprint,
-        invoke_called: AtomicBool::new(false),
-    });
+    let rpc = Arc::new(FingerprintMismatchRpc::new(persisted_fingerprint));
 
     let result = spawn_rpc_task_with_retry::<crate::workerctx::default::Context>(
         None,
         rpc.clone(),
         OwnedAgentId::new(EnvironmentId::new(), &agent_id("target")),
-        IdempotencyKey::new("deferred-activation-mismatch".to_string()),
+        IdempotencyKey::new("recorded-activation".to_string()),
         "run".to_string(),
         SchemaValue::Tuple { elements: vec![] },
         AccountId::new(),
@@ -565,27 +586,29 @@ async fn deferred_activation_fingerprint_mismatch_is_a_host_failure_not_rpc_resu
             env: vec![],
             config: vec![],
         }),
+        None,
         InvocationFreshnessDisposition::MayExist,
         None,
     )
     .await;
 
+    result
+        .expect("a recorded activation is not a host failure")
+        .expect("the recorded incarnation answers the call");
     assert!(
-        !rpc.invoke_called.load(Ordering::SeqCst),
-        "fingerprint mismatch must stop before dispatching the RPC method"
+        !rpc.create_called.load(Ordering::SeqCst),
+        "a recorded activation must not create the target again"
     );
-    assert!(
-        result.is_err(),
-        "fingerprint mismatch is a replay/activation violation and must be an outer host failure, not a completed RPC result: {result:?}"
+    assert_eq!(
+        *rpc.dispatched_fingerprint.lock().unwrap(),
+        Some(persisted_fingerprint)
     );
 }
 
 #[test]
 async fn first_authorized_call_activates_a_new_durable_target_without_a_prior_fingerprint() {
-    let rpc = Arc::new(FingerprintMismatchRpc {
-        live_fingerprint: AgentFingerprint(Uuid::from_u128(11)),
-        invoke_called: AtomicBool::new(false),
-    });
+    let live_fingerprint = AgentFingerprint(Uuid::from_u128(11));
+    let rpc = Arc::new(FingerprintMismatchRpc::new(live_fingerprint));
 
     let result = spawn_rpc_task_with_retry::<crate::workerctx::default::Context>(
         None,
@@ -606,13 +629,18 @@ async fn first_authorized_call_activates_a_new_durable_target_without_a_prior_fi
             env: vec![],
             config: vec![],
         }),
+        None,
         InvocationFreshnessDisposition::MayExist,
         None,
     )
     .await;
 
     result.unwrap().unwrap();
-    assert!(rpc.invoke_called.load(Ordering::SeqCst));
+    assert!(rpc.create_called.load(Ordering::SeqCst));
+    assert_eq!(
+        *rpc.dispatched_fingerprint.lock().unwrap(),
+        Some(live_fingerprint)
+    );
 }
 
 #[test]
@@ -636,10 +664,11 @@ async fn deferred_activation_create_demand_failure_is_a_host_failure_not_rpc_res
         None,
         AuthCtx::system(),
         Some(RpcTargetActivation {
-            target_fingerprint: Some(AgentFingerprint(Uuid::from_u128(10))),
+            target_fingerprint: None,
             env: vec![],
             config: vec![],
         }),
+        None,
         InvocationFreshnessDisposition::MayExist,
         None,
     )
@@ -656,19 +685,16 @@ async fn deferred_activation_create_demand_failure_is_a_host_failure_not_rpc_res
 }
 
 #[test]
-async fn deferred_activation_fingerprint_mismatch_is_permanent_host_failure() {
+async fn recorded_activation_of_a_replaced_target_is_an_rpc_not_found() {
     let persisted_fingerprint = AgentFingerprint(Uuid::from_u128(10));
     let live_fingerprint = AgentFingerprint(Uuid::from_u128(11));
-    let rpc = Arc::new(FingerprintMismatchRpc {
-        live_fingerprint,
-        invoke_called: AtomicBool::new(false),
-    });
+    let rpc = Arc::new(FingerprintMismatchRpc::new(live_fingerprint));
 
     let result = spawn_rpc_task_with_retry::<crate::workerctx::default::Context>(
         None,
         rpc.clone(),
         OwnedAgentId::new(EnvironmentId::new(), &agent_id("target")),
-        IdempotencyKey::new("deferred-activation-mismatch-classification".to_string()),
+        IdempotencyKey::new("recorded-activation-replaced".to_string()),
         "run".to_string(),
         SchemaValue::Tuple { elements: vec![] },
         AccountId::new(),
@@ -683,34 +709,34 @@ async fn deferred_activation_fingerprint_mismatch_is_permanent_host_failure() {
             env: vec![],
             config: vec![],
         }),
+        None,
         InvocationFreshnessDisposition::MayExist,
         None,
     )
     .await;
 
+    let rpc_result = result.expect("a replaced target is not a host failure");
     assert!(
-        !rpc.invoke_called.load(Ordering::SeqCst),
-        "fingerprint mismatch must stop before dispatching the RPC method"
+        matches!(rpc_result, Err(ServiceRpcError::NotFound { .. })),
+        "a replaced target must reach the guest as an RPC not-found error: {rpc_result:?}"
     );
-    let err = result.expect_err("fingerprint mismatch must be an outer host failure");
-    let classified = err.downcast_ref::<ClassifiedHostError>().expect(
-        "fingerprint mismatch must be classified so future get does not retry it as transient",
+    assert!(
+        !rpc.create_called.load(Ordering::SeqCst),
+        "a recorded activation must not create the target again"
     );
-    assert_eq!(classified.kind, HostFailureKind::Permanent);
 }
 
 #[test]
-async fn deferred_replay_activation_uses_new_env_not_async_invocation_env() {
-    let persisted_fingerprint = AgentFingerprint(Uuid::from_u128(10));
+async fn deferred_activation_uses_new_env_not_async_invocation_env() {
+    let fingerprint = AgentFingerprint(Uuid::from_u128(10));
     let env_from_wasm_rpc_new = vec![("SOURCE".to_string(), "wasm-rpc-new".to_string())];
     let env_from_async_invocation = vec![("SOURCE".to_string(), "async-invoke".to_string())];
     let rpc = Arc::new(RecordingEnvRpc {
-        fingerprint: persisted_fingerprint,
+        fingerprint,
         activation_env: Mutex::new(None),
         dispatched_scope_card: Mutex::new(None),
     });
-    let replay_pending = WasmRpcTargetActivation::ReplayPending {
-        target_fingerprint: persisted_fingerprint,
+    let deferred = WasmRpcTargetActivation::DeferredDurable {
         env: env_from_wasm_rpc_new.clone(),
         config: vec![],
     };
@@ -729,7 +755,8 @@ async fn deferred_replay_activation_uses_new_env_not_async_invocation_env() {
         InvocationContextStack::fresh(),
         None,
         AuthCtx::system(),
-        replay_pending.deferred_activation(),
+        deferred.deferred_activation(),
+        None,
         InvocationFreshnessDisposition::MayExist,
         None,
     )
@@ -741,7 +768,7 @@ async fn deferred_replay_activation_uses_new_env_not_async_invocation_env() {
     assert_eq!(
         *rpc.activation_env.lock().unwrap(),
         Some(env_from_wasm_rpc_new),
-        "deferred replay activation must use the environment captured by wasm-rpc::new, not the later async invocation environment"
+        "deferred activation must use the environment captured by wasm-rpc::new, not the later async invocation environment"
     );
 }
 
@@ -776,6 +803,7 @@ async fn await_dispatch_forwards_the_resolved_scope_card_to_the_rpc_layer() {
         InvocationContextStack::fresh(),
         None,
         AuthCtx::system(),
+        None,
         None,
         InvocationFreshnessDisposition::MayExist,
         Some(scope_card.clone()),

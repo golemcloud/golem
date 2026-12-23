@@ -12,9 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::services::oplog::Oplog;
 use crate::services::oplog::multilayer::OplogArchiveError;
-use golem_common::model::AgentId;
 use golem_common::model::oplog::{OplogEntry, OplogIndex};
+use golem_common::model::{AgentId, OwnedAgentId};
 use golem_common::serialization::{deserialize, serialize};
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use std::collections::BTreeMap;
@@ -205,6 +206,27 @@ pub(crate) fn checked_range_end(
             .map(OplogIndex::from_u64)
             .map(Some)
             .ok_or(OplogReadError::InvalidRange { start, count })
+    }
+}
+
+/// `value`, which `oplog` read from storage, unless `oplog` was retired meanwhile. Storage is keyed
+/// by agent, so a replacement generation reuses the key after a deletion. A deletion retires the
+/// generation before it removes storage, so a read that retirement overtook fails instead of
+/// returning entries of the replacement. A handle that a newer open replaced without retiring it
+/// is not covered.
+pub(crate) fn unless_retired<T>(
+    oplog: &(impl Oplog + ?Sized),
+    owned_agent_id: &OwnedAgentId,
+    source: OplogReadSource,
+    value: T,
+) -> Result<T, UnreadableOplog> {
+    if oplog.is_retired() {
+        Err(UnreadableOplog::new(
+            &owned_agent_id.agent_id,
+            OplogReadError::source_unavailable(source, "the oplog was retired while the read ran"),
+        ))
+    } else {
+        Ok(value)
     }
 }
 

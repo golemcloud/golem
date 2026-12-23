@@ -55,6 +55,14 @@ and entity bodies), `retries.md` (in-function versus trap-based retries), and
    `durable_host/rpc/mod.rs`
    (`IdempotencyKeyPosition::derive(start_index)`), `worker/mod.rs::enqueue_worker_invocation_with_effect`
    (`lookup_invocation_result` dedupe before appending `PendingAgentInvocation`).
+   A kept RPC client keeps the callee incarnation it activated: a recorded activation replays its
+   fingerprint (`durable_host/rpc/target.rs::activate_rpc_target`) and creates no callee, and later
+   durable dispatch carries `expected_callee_fingerprint`, so a deleted or replaced callee returns
+   `RpcError::NotFound` instead of reaching or creating another incarnation. A pinned call or
+   lookup that a deletion overtakes reads the stopped state actor fallibly
+   (`Worker::get_pinned_status`, `try_lookup_invocation_result`) and maps the failure with
+   `deleted_incarnation_as_not_found`: the refusal while the deletion can still fail, and
+   `NotFound` once the durable state is removed.
 
 ```diagram
 ┌──────────────┐ host call ┌──────────────────┐ append ┌──────────────┐
@@ -2833,6 +2841,19 @@ are available. This is input preflight, not speculative replay; a later replay f
 undo the committed `Revert`. After the `Revert` entry commits, the revert deletes the filesystem
 snapshot names of the dropped region that no live record outside it uses
 (`reverted_snapshot_names`, `RevertHold::delete_snapshots`). A refused commit deletes nothing.
+The revert unloads the agent and retires its `Worker`, also when `append_revert` refuses the cut.
+`Worker::revert` then acquires the same durable incarnation again and starts it when its status
+needs the invocation loop (`starts_after_revert`): it has pending work
+(`AgentStatusRecord::has_pending_work`: an invocation of the dropped region that never started
+stays pending, and so does a retained pending update), or a cut inside an invocation left it
+`Running` or `Retrying`. An `Interrupted` agent stays interrupted, as in shard recovery. A
+refused cut starts the agent only when the revert stopped its execution (a running or starting
+instance), so a refused revert of an unloaded agent leaves it unloaded. The status read uses
+`try_get_repaired_status`, so a deletion that stops the successor's state actor skips the start
+and keeps the result of the revert. Tests:
+`tests/revert.rs::{revert_starts_the_agent_for_an_invocation_that_stays_pending,
+refused_revert_starts_the_agent_it_stopped,
+refused_revert_of_an_unloaded_agent_does_not_start_queued_work}`.
 
 Guest `revert-agent` resolves a count-based target only after its call resolves as new work,
 before authorization and `Start`. The permission resource is the resolved oplog index, and the
@@ -2900,7 +2921,12 @@ Unquoted PostgreSQL relation-modifier `ONLY` in SELECT/UPDATE/DELETE fails close
 explicit `unanalyzed`; supported `LOCK TABLE ONLY` retains ordinary grants. Bare built-in
 `DEFAULT CURRENT_TIMESTAMP` works with ordinary grants alongside supported `now()`, not every
 timestamp routine or form.
-Approved regclass/UUID cast placeholders require actual built-in text values. Approved regclass
+Approved `pg_catalog.to_regclass` accepts one unnamed string literal or built-in Text placeholder,
+without computed arguments or aggregate/window forms. Unqualified calls receive `pg_catalog.`.
+The lookup shares regclass namespace normalization and parameter checks. It returns a relation
+identity or NULL, not rows, and adds no table target. Table reads and writes in the same statement
+keep their ordinary checks; relation metadata and the trusted session namespace are not isolated.
+Approved regclass/UUID cast and to_regclass placeholders require actual built-in text values. Approved regclass
 string literals normalize one-part relation names offline into safely escaped `E'public.name'`
 literals; explicitly schema-qualified literals remain unchanged. Keep these casts constant to
 preserve PostgreSQL early OID binding, stored constraints after table renames and index predicate

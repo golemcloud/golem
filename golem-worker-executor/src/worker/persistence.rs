@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::services::oplog::{OplogReadSource, unless_retired};
 use crate::worker::*;
 
 impl<Ctx: WorkerCtx> Worker<Ctx> {
@@ -81,6 +82,71 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     /// committing buffered entries. The immutable `Arc` avoids copying the large result index.
     pub async fn get_last_known_status(&self) -> Arc<AgentStatusRecord> {
         self.state_actor.status().await
+    }
+    /// [`Self::get_last_known_status`] for a caller that has not bound its task scope to this
+    /// generation, whose status actor a deletion may already have stopped. That read fails
+    /// instead of panicking: with the deletion's refusal when a deletion retired the generation,
+    /// as a failed deletion leaves it resident, and with the routing miss when the shard was lost.
+    pub(crate) async fn try_get_last_known_status(
+        &self,
+    ) -> Result<Arc<AgentStatusRecord>, WorkerExecutorError> {
+        match self.state_actor.try_status().await {
+            Err(_) if self.retired_for_lost_shard() => Err(self.retirement_error()),
+            Err(_) if self.deletion_owns_retirement().await => Err(
+                WorkerExecutorError::invalid_request("Worker is being deleted"),
+            ),
+            result => result,
+        }
+    }
+    /// The status of a generation that a caller pinned by its fingerprint. A deletion can stop
+    /// the state actor of a generation that is still cached, so such a generation is refused as
+    /// a deleting one instead of read, and answered as not found once its deletion has removed
+    /// the durable state.
+    pub(crate) async fn get_pinned_status(
+        &self,
+    ) -> Result<Arc<AgentStatusRecord>, WorkerExecutorError> {
+        let status = self.try_get_last_known_status().await;
+        self.deleted_incarnation_as_not_found(
+            Some(self.initial_worker_metadata.fingerprint),
+            status,
+        )
+        .await
+    }
+    /// [`Self::ensure_not_failed`] for a generation that a caller pinned by its fingerprint,
+    /// with `status` from [`Self::get_pinned_status`]. The failure details are read under the
+    /// agent ID, which a new incarnation reuses after a deletion. A deletion that retired this
+    /// generation while they were read answers instead, as [`Self::get_pinned_status`] does,
+    /// and the details are left out.
+    pub(crate) async fn ensure_pinned_not_failed(
+        &self,
+        status: &AgentStatusRecord,
+    ) -> Result<(), WorkerExecutorError> {
+        let result =
+            Self::ensure_not_failed(&self.deps, &self.owned_agent_id, self.agent_mode(), status)
+                .await;
+        let Err(failure) = result else {
+            return Ok(());
+        };
+        if self.retired_for_lost_shard() {
+            return Err(self.retirement_error());
+        }
+        let unretired = unless_retired(
+            &*self.oplog,
+            &self.owned_agent_id,
+            OplogReadSource::Other("failure details"),
+            failure,
+        )
+        .map_err(WorkerExecutorError::from);
+        match unretired {
+            Ok(failure) => Err(failure),
+            Err(error) => {
+                self.deleted_incarnation_as_not_found(
+                    Some(self.initial_worker_metadata.fingerprint),
+                    Err(error),
+                )
+                .await
+            }
+        }
     }
     /// The projection as [`Self::get_last_known_status`] gives it, rebuilt first when a failed
     /// rebuild left it detached. A rebuild that fails again gives the refusal, reported as in

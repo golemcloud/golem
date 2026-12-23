@@ -1,7 +1,7 @@
 /**
  * Effect workflow conformance scenarios on Golem.
  *
- * The workflows are the engine-neutral workflows of Effect 4.0.0's
+ * The workflows are the engine-neutral workflows of Effect 4.2.1's
  * `packages/effect/test/cluster/ClusterWorkflowEngine.test.ts` and
  * `packages/effect/test/workflow/WorkflowEngine.test.ts`, with their bodies unchanged except:
  *
@@ -756,6 +756,91 @@ const InterruptUnsafeWorkflow = Workflow.make("ConfInterruptUnsafe", {
 
 GolemWorkflow.implement(InterruptUnsafeWorkflow, () => DurableDeferred.await(InterruptGate))
 
+const InterruptActivityWorkflow = Workflow.make("ConfInterruptActivity", {
+  payload: { id: Schema.String, fails: Schema.Boolean },
+  idempotencyKey: ({ id }) => id,
+}).annotate(Workflow.SuspendOnFailure, true)
+
+GolemWorkflow.implement(InterruptActivityWorkflow, ({ id, fails }) =>
+  Effect.gen(function* () {
+    yield* Activity.make({
+      name: "first",
+      execute: flagsOf(id)
+        .set("first", true)
+        .pipe(
+          Effect.andThen(Effect.orDie(waitFlag(id, "release"))),
+          Effect.andThen(fails ? Effect.die("boom") : Effect.void),
+        ),
+    })
+    yield* Activity.make({ name: "second", execute: flagsOf(id).set("second", true) })
+  }),
+)
+
+const InterruptLateWorkflow = Workflow.make("ConfInterruptLate", {
+  payload: {
+    id: Schema.String,
+    during: Schema.Literals(["activity", "finalizer", "compensation"]),
+  },
+  success: Schema.String,
+  error: Schema.String,
+  idempotencyKey: ({ id }) => id,
+})
+
+GolemWorkflow.implement(InterruptLateWorkflow, ({ id, during }) => {
+  const flags = flagsOf(id)
+  const gate = flags
+    .set("late", true)
+    .pipe(Effect.andThen(Effect.orDie(waitFlag(id, "release"))), Effect.asVoid)
+  return Effect.gen(function* () {
+    yield* Workflow.addFinalizer(() => (during === "finalizer" ? gate : Effect.void))
+    yield* Activity.make({ name: "first", execute: Effect.void }).pipe(
+      InterruptLateWorkflow.withCompensation(() =>
+        Effect.andThen(
+          DurableClock.sleep({
+            name: "settle",
+            duration: "1 second",
+            inMemoryThreshold: Duration.zero,
+          }),
+          Activity.make({
+            name: "refund",
+            execute: Effect.asVoid(flags.increment("refund")),
+          }),
+        ),
+      ),
+    )
+    yield* Activity.make({
+      name: "last",
+      execute: flags
+        .increment("activity")
+        .pipe(Effect.andThen(during === "activity" ? gate : Effect.void)),
+    }).pipe(
+      InterruptLateWorkflow.withCompensation(() =>
+        Activity.make({
+          name: "compensate",
+          execute: flags
+            .increment("compensation")
+            .pipe(Effect.andThen(during === "compensation" ? gate : Effect.void)),
+        }),
+      ),
+    )
+    if (during === "compensation") return yield* Effect.fail("rejected")
+    return "done"
+  })
+})
+
+const InterruptCompletingWorkflow = Workflow.make("ConfInterruptCompleting", {
+  payload: { id: Schema.String },
+  success: Schema.String,
+  idempotencyKey: ({ id }) => id,
+}).annotate(Workflow.SuspendOnFailure, true)
+
+GolemWorkflow.implement(InterruptCompletingWorkflow, ({ id }) =>
+  Effect.gen(function* () {
+    if ((yield* flagsOf(id).get("recovered")) === null) return yield* Effect.die("boom")
+    return "done"
+  }),
+)
+
 // ---------------------------------------------------------------------------
 // DurableQueue.test.ts workflows (tags with "/" also check the agent type names)
 // ---------------------------------------------------------------------------
@@ -833,6 +918,108 @@ GolemWorkflow.implement(FanOutWorkflow, ({ id }) => {
     { concurrency: "unbounded" },
   )
 })
+
+// ---------------------------------------------------------------------------
+// WorkflowEngine.test.ts (Effect 4.2.1) workflows
+// ---------------------------------------------------------------------------
+
+// does not interrupt a detached child with its parent
+const DetachedParentGate = DurableDeferred.make("DetachedParentGate")
+const DetachedChildGate = DurableDeferred.make("DetachedChildGate")
+
+const DetachedChild = Workflow.make("ConfDetachedChild", {
+  payload: { id: Schema.String },
+  idempotencyKey: ({ id }) => id,
+})
+GolemWorkflow.implement(DetachedChild, () => DurableDeferred.await(DetachedChildGate))
+
+const DetachedParent = Workflow.make("ConfDetachedParent", {
+  payload: { id: Schema.String },
+  idempotencyKey: ({ id }) => id,
+})
+GolemWorkflow.implement(DetachedParent, ({ id }) =>
+  Effect.gen(function* () {
+    yield* DetachedChild.execute({ id }, { discard: true, detached: true })
+    yield* DurableDeferred.await(DetachedParentGate)
+  }),
+)
+
+// wakes every parent awaiting a shared child workflow
+const SharedChildGate = DurableDeferred.make("SharedChildGate", { success: Schema.String })
+
+const SharedChild = Workflow.make("ConfSharedChild", {
+  payload: { key: Schema.String },
+  success: Schema.String,
+  idempotencyKey: ({ key }) => key,
+})
+GolemWorkflow.implement(SharedChild, () => DurableDeferred.await(SharedChildGate))
+
+const SharedChildParent = Workflow.make("ConfSharedChildParent", {
+  payload: { key: Schema.String, name: Schema.String },
+  success: Schema.String,
+  idempotencyKey: ({ key, name }) => `${key}-${name}`,
+})
+GolemWorkflow.implement(SharedChildParent, ({ key, name }) =>
+  Effect.map(SharedChild.execute({ key }), (value) => `${name}:${value}`),
+)
+
+// keeps a failure-suspended workflow parked when a discarded child completes. With the
+// `childResumes` flag, the child explicitly resumes its parent before it completes.
+const ParkedChildGate = DurableDeferred.make("ParkedChildGate")
+
+const ParkedChild = Workflow.make("ConfParkedChild", {
+  payload: { id: Schema.String },
+  idempotencyKey: ({ id }) => id,
+})
+GolemWorkflow.implement(ParkedChild, ({ id }) =>
+  Effect.gen(function* () {
+    yield* DurableDeferred.await(ParkedChildGate)
+    if ((yield* flagsOf(id).get("childResumes")) !== null)
+      yield* ParkedParent.resume(yield* ParkedParent.executionId({ id }))
+  }),
+)
+
+const ParkedParent = Workflow.make("ConfParkedParent", {
+  payload: { id: Schema.String },
+  idempotencyKey: ({ id }) => id,
+}).annotate(Workflow.SuspendOnFailure, true)
+GolemWorkflow.implement(ParkedParent, ({ id }) =>
+  Effect.gen(function* () {
+    yield* ParkedChild.execute({ id }, { discard: true })
+    yield* Activity.make({
+      name: "fail",
+      execute: flagsOf(id)
+        .increment("failures")
+        .pipe(Effect.andThen(Effect.die("boom"))),
+    })
+  }),
+)
+
+// wakes a parent when its failure-suspended child is resumed. The parent awaits the child in an
+// activity, so its own result does not inherit the child's failure.
+const InheritedChild = Workflow.make("ConfInheritedChild", {
+  payload: { id: Schema.String },
+  success: Schema.Number,
+  idempotencyKey: ({ id }) => id,
+}).annotate(Workflow.SuspendOnFailure, true)
+GolemWorkflow.implement(InheritedChild, ({ id }) =>
+  Activity.make({
+    name: "flaky",
+    success: Schema.Number,
+    execute: Effect.flatMap(flagsOf(id).increment("flaky"), (attempt) =>
+      attempt === 1 ? Effect.die("boom") : Effect.succeed(attempt),
+    ),
+  }),
+)
+
+const InheritedParent = Workflow.make("ConfInheritedParent", {
+  payload: { id: Schema.String },
+  success: Schema.Number,
+  idempotencyKey: ({ id }) => id,
+})
+GolemWorkflow.implement(InheritedParent, ({ id }) =>
+  Activity.make({ name: "child", success: Schema.Number, execute: InheritedChild.execute({ id }) }),
+)
 
 // ---------------------------------------------------------------------------
 // Golem: engine regressions
@@ -918,7 +1105,7 @@ const ForgedControl = defineAgent({
   methods: {
     reportResult: method({
       input: { result: Schema.String },
-      success: Schema.Void,
+      success: Schema.Boolean,
       error: Schema.String,
     }),
     poll: method({ input: {}, success: Schema.NullOr(Schema.String) }),
@@ -1008,6 +1195,34 @@ const waitFlag = (scope: string, key: string, seconds = 90) =>
     return yield* Effect.fail(`flag ${key} of ${scope} was not set in ${seconds}s`)
   })
 
+const waitFlagValue = (scope: string, key: string, expected: string, seconds = 90) =>
+  Effect.gen(function* () {
+    let value: string | null = null
+    for (let i = 0; i < seconds * 2 && value !== expected; i++) {
+      if (i > 0) yield* Effect.sleep("500 millis")
+      value = yield* flagsOf(scope).get(key)
+    }
+    if (value !== expected)
+      return yield* Effect.fail(`flag ${key} of ${scope} is ${value}, expected ${expected}`)
+  })
+
+/** Starts a parent that fails, then completes its child. */
+const parkThenCompleteChild = (id: string) =>
+  Effect.gen(function* () {
+    const executionId = yield* ParkedParent.execute({ id }, { discard: true })
+    const childId = yield* ParkedChild.executionId({ id })
+    yield* pollUntil(ParkedParent, executionId, "Suspended")
+    yield* DurableDeferred.succeed(ParkedChildGate, {
+      token: DurableDeferred.tokenFromExecutionId(ParkedChildGate, {
+        workflow: ParkedChild,
+        executionId: childId,
+      }),
+      value: void 0,
+    })
+    yield* expectComplete(yield* pollUntil(ParkedChild, childId, "Complete"), undefined)
+    return executionId
+  })
+
 const succeedGate = (
   gate: DurableDeferred.DurableDeferred<typeof Schema.String>,
   workflow: Workflow.Any,
@@ -1024,6 +1239,13 @@ const expectComplete = (result: Workflow.Result<unknown, unknown>, value: unknow
     ? expectEqual(result.exit.value, value, "result")
     : Effect.fail(
         `expected Complete(${JSON.stringify(value)}), got ${describeResult(Option.some(result))}`,
+      )
+
+const expectError = (result: Workflow.Result<unknown, unknown>, error: unknown) =>
+  result._tag === "Complete" && Exit.isFailure(result.exit) && !Exit.hasInterrupts(result.exit)
+    ? expectEqual(Option.getOrUndefined(Exit.findErrorOption(result.exit)), error, "error")
+    : Effect.fail(
+        `expected the error ${JSON.stringify(error)}, got ${describeResult(Option.some(result))}`,
       )
 
 const expectInterrupted = (result: Workflow.Result<unknown, unknown>) =>
@@ -1286,9 +1508,9 @@ const scenarios = {
       yield* expectEqual(yield* CleanupParent.execute({ id }), [0, 1], "result")
     }),
 
-  // SuspendOnFailure. An interrupt runs the suspended execution again, as in Effect's engines,
-  // and the run suspends again because `Workflow.intoResult` applies SuspendOnFailure to the
-  // repeated activity failure.
+  // SuspendOnFailure, and "interrupts a failure-suspended workflow" of Effect 4.2.1's
+  // ClusterWorkflowEngine.test.ts: an interrupt runs the suspended execution again, which reads
+  // the stored activity failure and completes as interrupted.
   "suspend-on-failure": (id: string) =>
     Effect.gen(function* () {
       const flags = flagsOf(id)
@@ -1299,10 +1521,8 @@ const scenarios = {
       yield* check(cause?.includes("boom") === true, `cause must include boom: ${cause}`)
       yield* expectEqual(yield* flags.get("runs"), "1", "runs before the interrupt")
       yield* SuspendOnFailureWorkflow.interrupt(executionId)
-      for (let i = 0; i < 60 && (yield* flags.get("runs")) !== "2"; i++)
-        yield* Effect.sleep("500 millis")
+      yield* expectInterrupted(yield* pollUntil(SuspendOnFailureWorkflow, executionId, "Complete"))
       yield* expectEqual(yield* flags.get("runs"), "2", "runs after the interrupt")
-      yield* pollUntil(SuspendOnFailureWorkflow, executionId, "Suspended")
     }),
 
   // catchCause activity
@@ -1419,6 +1639,78 @@ const scenarios = {
         "true",
         "workflow finalizer interrupted",
       )
+    }),
+
+  // does not interrupt a detached child with its parent
+  "detached-child": (id: string) =>
+    Effect.gen(function* () {
+      const executionId = yield* DetachedParent.execute({ id }, { discard: true })
+      const childId = yield* DetachedChild.executionId({ id })
+      yield* Effect.sleep("3 seconds")
+      yield* DetachedParent.interrupt(executionId)
+      yield* expectInterrupted(yield* pollUntil(DetachedParent, executionId, "Complete"))
+      yield* DurableDeferred.succeed(DetachedChildGate, {
+        token: DurableDeferred.tokenFromExecutionId(DetachedChildGate, {
+          workflow: DetachedChild,
+          executionId: childId,
+        }),
+        value: void 0,
+      })
+      yield* expectComplete(yield* pollUntil(DetachedChild, childId, "Complete"), undefined)
+    }),
+
+  // wakes every parent awaiting a shared child workflow. Golem: the parents wait for the child
+  // instead of suspending, so the scenario waits until both run.
+  "shared-child": (id: string) =>
+    Effect.gen(function* () {
+      const childId = yield* SharedChild.execute({ key: id }, { discard: true })
+      const parentA = yield* SharedChildParent.execute({ key: id, name: "A" }, { discard: true })
+      const parentB = yield* SharedChildParent.execute({ key: id, name: "B" }, { discard: true })
+      yield* Effect.sleep("3 seconds")
+      yield* succeedGate(SharedChildGate, SharedChild, childId, "done")
+      yield* expectComplete(yield* pollUntil(SharedChild, childId, "Complete"), "done")
+      yield* expectComplete(yield* pollUntil(SharedChildParent, parentA, "Complete"), "A:done")
+      yield* expectComplete(yield* pollUntil(SharedChildParent, parentB, "Complete"), "B:done")
+    }),
+
+  // keeps a failure-suspended workflow parked when a discarded child completes
+  "failure-parked": (id: string) =>
+    Effect.gen(function* () {
+      const executionId = yield* parkThenCompleteChild(id)
+      yield* Effect.sleep("3 seconds")
+      yield* expectEqual(
+        yield* flagsOf(id).get("failures"),
+        "1",
+        "only an explicit resume may replay the failed activity",
+      )
+      yield* ParkedParent.resume(executionId)
+      yield* waitFlagValue(id, "failures", "2")
+    }),
+
+  // Golem: a child that explicitly resumes its failure-suspended parent runs the parent again,
+  // and the child's completion does not.
+  "failure-resumed-by-child": (id: string) =>
+    Effect.gen(function* () {
+      yield* flagsOf(id).set("childResumes", true)
+      yield* parkThenCompleteChild(id)
+      yield* waitFlagValue(id, "failures", "2")
+      yield* Effect.sleep("3 seconds")
+      yield* expectEqual(
+        yield* flagsOf(id).get("failures"),
+        "2",
+        "only the child's explicit resume may replay the failed activity",
+      )
+    }),
+
+  // wakes a parent when its failure-suspended child is resumed
+  "inherited-cause-parent": (id: string) =>
+    Effect.gen(function* () {
+      const executionId = yield* InheritedParent.execute({ id }, { discard: true })
+      const childId = yield* InheritedChild.executionId({ id })
+      yield* pollUntil(InheritedChild, childId, "Suspended")
+      yield* pollUntil(InheritedParent, executionId, "Suspended")
+      yield* InheritedChild.resume(childId)
+      yield* expectComplete(yield* pollUntil(InheritedParent, executionId, "Complete"), 2)
     }),
 
   // Golem: starts a workflow whose two fibers await one deferred. The harness waits until the
@@ -1553,6 +1845,100 @@ const scenarios = {
         value: void 0,
       })
       yield* expectInterrupted(yield* pollUntil(InterruptUnsafeWorkflow, executionId, "Complete"))
+    }),
+
+  // Golem: an interrupt that arrives while an activity runs starts no other activity, also when
+  // the activity then fails and `SuspendOnFailure` suspends the run.
+  "interrupt-during-activity": (id: string) =>
+    Effect.forEach(
+      [false, true],
+      (fails) =>
+        Effect.gen(function* () {
+          const scope = `${id}-${fails}`
+          const executionId = yield* InterruptActivityWorkflow.execute(
+            { id: scope, fails },
+            { discard: true },
+          )
+          yield* waitFlag(scope, "first")
+          yield* InterruptActivityWorkflow.interrupt(executionId)
+          yield* flagsOf(scope).set("release", true)
+          yield* expectInterrupted(
+            yield* pollUntil(InterruptActivityWorkflow, executionId, "Complete"),
+          )
+          yield* expectEqual(yield* flagsOf(scope).get("second"), null, `second, fails=${fails}`)
+        }),
+      { discard: true },
+    ),
+
+  // Golem: `interrupt` lets a run that completes without suspending keep its result, and
+  // `interruptUnsafe` does not, as in Effect 4.2.1's in-memory engine.
+  "interrupt-completing-run": (id: string) =>
+    Effect.gen(function* () {
+      const engine = yield* WorkflowEngine.WorkflowEngine
+      const complete = (kind: "interrupt" | "interruptUnsafe") =>
+        Effect.gen(function* () {
+          const scope = `${id}-${kind}`
+          const executionId = yield* InterruptCompletingWorkflow.execute(
+            { id: scope },
+            { discard: true },
+          )
+          yield* pollUntil(InterruptCompletingWorkflow, executionId, "Suspended")
+          yield* flagsOf(scope).set("recovered", true)
+          yield* engine[kind](InterruptCompletingWorkflow, executionId)
+          return yield* pollUntil(InterruptCompletingWorkflow, executionId, "Complete")
+        })
+      yield* expectComplete(yield* complete("interrupt"), "done")
+      yield* expectInterrupted(yield* complete("interruptUnsafe"))
+    }),
+
+  // Golem: the same rule for an interrupt that arrives while the run's last activity or its
+  // finalizer runs. The interrupted execution compensates once and does not repeat the activity.
+  // A failed run keeps its error when the interrupt arrives while it compensates, and the
+  // compensations that follow still run, also one that waits for a durable clock.
+  "interrupt-late": (id: string) =>
+    Effect.gen(function* () {
+      const engine = yield* WorkflowEngine.WorkflowEngine
+      for (const during of ["activity", "finalizer", "compensation"] as const)
+        for (const kind of ["interrupt", "interruptUnsafe"] as const) {
+          const scope = `${id}-${during}-${kind}`
+          const flags = flagsOf(scope)
+          const executionId = yield* InterruptLateWorkflow.execute(
+            { id: scope, during },
+            { discard: true },
+          )
+          yield* waitFlag(scope, "late")
+          yield* engine[kind](InterruptLateWorkflow, executionId)
+          yield* flags.set("release", true)
+          const result = yield* pollUntil(InterruptLateWorkflow, executionId, "Complete")
+          if (during === "compensation") yield* expectError(result, "rejected")
+          else if (kind === "interrupt") yield* expectComplete(result, "done")
+          else yield* expectInterrupted(result)
+          yield* expectEqual(yield* flags.get("activity"), "1", `${scope}: activity runs`)
+          for (const compensation of ["compensation", "refund"])
+            yield* expectEqual(
+              yield* flags.get(compensation),
+              during !== "compensation" && kind === "interrupt" ? null : "1",
+              `${scope}: ${compensation} runs`,
+            )
+        }
+    }),
+
+  // Golem: an interrupt of an execution that was never started does nothing, as in Effect 4.2.1's
+  // in-memory engine. The control agent exists from then on, so it must not keep the interrupt.
+  "interrupt-before-start": (id: string) =>
+    Effect.gen(function* () {
+      const engine = yield* WorkflowEngine.WorkflowEngine
+      for (const kind of ["interrupt", "interruptUnsafe"] as const) {
+        const scope = `${id}-${kind}`
+        yield* flagsOf(scope).set("recovered", true)
+        const executionId = yield* InterruptCompletingWorkflow.executionId({ id: scope })
+        yield* engine[kind](InterruptCompletingWorkflow, executionId)
+        yield* InterruptCompletingWorkflow.execute({ id: scope }, { discard: true })
+        yield* expectComplete(
+          yield* pollUntil(InterruptCompletingWorkflow, executionId, "Complete"),
+          "done",
+        )
+      }
     }),
 }
 

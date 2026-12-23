@@ -1454,6 +1454,31 @@ impl TestWorkerExecutor {
         (entered_rx, release_tx)
     }
 
+    /// Holds the next read of the failure details of `owner` before it reads the oplog. An
+    /// invocation of a failed agent reads them to answer with the agent's last error.
+    pub fn gate_next_last_error_read(
+        &self,
+        owner: &OwnedAgentId,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        self.additional_test_deps
+            .last_error_read_gates
+            .lock()
+            .unwrap()
+            .insert(
+                owner.clone(),
+                OplogReadGate {
+                    entered_tx,
+                    release_rx,
+                },
+            );
+        (entered_rx, release_tx)
+    }
+
     /// Pauses a runtime-card audit lookup only in the task that claimed its real Start.
     pub fn gate_next_runtime_card_audit_lookup(
         &self,
@@ -3603,6 +3628,16 @@ impl ExternalOperations<TestWorkerCtx> for TestWorkerCtx {
         agent_mode: AgentMode,
         latest_worker_status: &AgentStatusRecord,
     ) -> Option<LastError> {
+        let gate = this
+            .extra_deps()
+            .last_error_read_gates
+            .lock()
+            .unwrap()
+            .remove(owned_agent_id);
+        if let Some(gate) = gate {
+            let _ = gate.entered_tx.send(());
+            let _ = gate.release_rx.await;
+        }
         DurableWorkerCtx::<TestWorkerCtx>::get_last_error_and_retry_count(
             this,
             owned_agent_id,
@@ -7221,6 +7256,7 @@ pub struct AdditionalTestDeps {
     oplog_read_gates: Arc<std::sync::Mutex<HashMap<(AgentId, OplogIndex), OplogReadGate>>>,
     oplog_payload_read_gates: Arc<std::sync::Mutex<HashMap<(OwnedAgentId, Uuid), OplogReadGate>>>,
     oplog_delete_gates: Arc<std::sync::Mutex<HashMap<(OwnedAgentId, AgentMode), OplogReadGate>>>,
+    last_error_read_gates: Arc<std::sync::Mutex<HashMap<OwnedAgentId, OplogReadGate>>>,
     runtime_card_audit_gates:
         Arc<std::sync::Mutex<HashMap<(AgentId, OplogIndex), RuntimeCardAuditGate>>>,
     wallet_install_commit_gates: Arc<std::sync::Mutex<HashMap<AgentId, OplogReadGate>>>,
@@ -7308,6 +7344,7 @@ impl AdditionalTestDeps {
             oplog_read_gates: Arc::new(std::sync::Mutex::new(HashMap::new())),
             oplog_payload_read_gates: Arc::default(),
             oplog_delete_gates: Arc::default(),
+            last_error_read_gates: Arc::default(),
             runtime_card_audit_gates: Arc::new(std::sync::Mutex::new(HashMap::new())),
             wallet_install_commit_gates: Arc::new(std::sync::Mutex::new(HashMap::new())),
             prepared_instance_gates: Arc::default(),
@@ -9545,6 +9582,7 @@ impl Rpc for RecordingRpc {
         owned_agent_id: &OwnedAgentId,
         idempotency_key: Option<IdempotencyKey>,
         freshness_disposition: golem_common::model::agent::InvocationFreshnessDisposition,
+        expected_callee_fingerprint: Option<golem_common::model::AgentFingerprint>,
         method_name: String,
         method_parameters: SchemaValue,
         self_created_by: AccountId,
@@ -9563,6 +9601,7 @@ impl Rpc for RecordingRpc {
                 owned_agent_id,
                 idempotency_key,
                 freshness_disposition,
+                expected_callee_fingerprint,
                 method_name,
                 method_parameters,
                 self_created_by,
@@ -9581,6 +9620,7 @@ impl Rpc for RecordingRpc {
         owned_agent_id: &OwnedAgentId,
         idempotency_key: Option<IdempotencyKey>,
         freshness_disposition: golem_common::model::agent::InvocationFreshnessDisposition,
+        expected_callee_fingerprint: Option<golem_common::model::AgentFingerprint>,
         method_name: String,
         method_parameters: SchemaValue,
         self_created_by: AccountId,
@@ -9595,6 +9635,7 @@ impl Rpc for RecordingRpc {
                 owned_agent_id,
                 idempotency_key,
                 freshness_disposition,
+                expected_callee_fingerprint,
                 method_name,
                 method_parameters,
                 self_created_by,
@@ -9644,6 +9685,7 @@ impl Rpc for FailingRpc {
         owned_agent_id: &OwnedAgentId,
         idempotency_key: Option<IdempotencyKey>,
         freshness_disposition: golem_common::model::agent::InvocationFreshnessDisposition,
+        expected_callee_fingerprint: Option<golem_common::model::AgentFingerprint>,
         method_name: String,
         method_parameters: SchemaValue,
         self_created_by: AccountId,
@@ -9668,6 +9710,7 @@ impl Rpc for FailingRpc {
                     owned_agent_id,
                     idempotency_key,
                     freshness_disposition,
+                    expected_callee_fingerprint,
                     method_name,
                     method_parameters,
                     self_created_by,
@@ -9687,6 +9730,7 @@ impl Rpc for FailingRpc {
         owned_agent_id: &OwnedAgentId,
         idempotency_key: Option<IdempotencyKey>,
         freshness_disposition: golem_common::model::agent::InvocationFreshnessDisposition,
+        expected_callee_fingerprint: Option<golem_common::model::AgentFingerprint>,
         method_name: String,
         method_parameters: SchemaValue,
         self_created_by: AccountId,
@@ -9701,6 +9745,7 @@ impl Rpc for FailingRpc {
                 owned_agent_id,
                 idempotency_key,
                 freshness_disposition,
+                expected_callee_fingerprint,
                 method_name,
                 method_parameters,
                 self_created_by,

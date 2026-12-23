@@ -6,7 +6,7 @@
  * @since 1.5.0
  */
 
-import { Cause, Duration, Effect, Random, Schedule } from "effect"
+import { Cause, Duration, Effect, Pull, Random, Schedule } from "effect"
 import type * as RetryHost from "golem:api/retry@1.5.0"
 import {
   Policy,
@@ -365,7 +365,9 @@ const nanosToDuration = (n: bigint): Duration.Duration => Duration.nanos(n)
  * - `jitter(f, inner)` → `Schedule.modifyDelay(inner, scale ∈ [1-f, 1+f))`
  * - `filtered-on(pred, inner)` → check the predicate before stepping `inner`
  * - `and-then(a, b)` → `Schedule.andThen(a, b)`
- * - `policy-union(a, b)` → `Schedule.either(a, b)` (continues if either, MIN delay)
+ * - `policy-union(a, b)` → `union(a, b)`: step both branches on every input.
+ *   Predicate rejection skips a branch for that input only. Use the smallest
+ *   active delay; finish when both branches are done.
  * - `policy-intersect(a, b)` → `Schedule.both(a, b)` (continues if both, MAX delay)
  *
  * **Approximations vs. host execution** (the host is the canonical
@@ -411,11 +413,12 @@ export const toSchedule = <In = unknown>(
         let start: number | undefined
         let elapsed = 0
         const step = yield* Schedule.toStep(buildSchedule<In>(raw, 0, props, () => elapsed))
-        return (now: number, input: In) => {
-          start ??= now
-          elapsed = Math.max(elapsed, now - start)
-          return step(now, input)
-        }
+        return (now: number, input: In) =>
+          Effect.suspend(() => {
+            start ??= now
+            elapsed = Math.max(elapsed, now - start)
+            return step(now, input)
+          })
       }),
     )
   })
@@ -527,7 +530,7 @@ const buildSchedule = <In>(
     case "policy-union": {
       const left = buildSchedule<In>(policy, node.val[0], props, elapsed)
       const right = buildSchedule<In>(policy, node.val[1], props, elapsed)
-      return erase(Schedule.min([left, right]) as Schedule.Schedule<Duration.Duration, In>)
+      return union(left, right)
     }
     case "policy-intersect": {
       const left = buildSchedule<In>(policy, node.val[0], props, elapsed)
@@ -536,6 +539,32 @@ const buildSchedule = <In>(
     }
   }
 }
+
+// Predicate rejection skips a branch for one input. Schedule.min permanently
+// removes done branches, so step both sides on each input to retain that policy.
+const union = <In>(
+  left: Schedule.Schedule<unknown, In>,
+  right: Schedule.Schedule<unknown, In>,
+): Schedule.Schedule<unknown, In> =>
+  Schedule.fromStep(
+    Effect.gen(function* () {
+      const steps = yield* Effect.all([Schedule.toStep(left), Schedule.toStep(right)])
+      return (now: number, input: In) =>
+        Effect.forEach(steps, (step) =>
+          Pull.matchEffect(step(now, input), {
+            onSuccess: ([, delay]) => Effect.succeed(delay),
+            onDone: () => Effect.succeed(undefined),
+            onFailure: Effect.failCause,
+          }),
+        ).pipe(
+          Effect.flatMap((delays) => {
+            const active = delays.filter((delay) => delay !== undefined)
+            if (active.length === 0) return Cause.done(undefined)
+            return Effect.succeed([undefined, active.reduce(Duration.min)] as const)
+          }),
+        )
+    }),
+  )
 
 const withinElapsed = <Out, In, E, R>(
   inner: Schedule.Schedule<Out, In, E, R>,

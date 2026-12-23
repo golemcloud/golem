@@ -13,8 +13,24 @@ export const getAgentType = (name: string): any =>
 
 export const getAgentTypeByAgentId = (_agentId: string): any => registered[0]
 
-export const makeAgentId = (): string => {
+/**
+ * Settable mock for the host's `makeAgentId`. Tests register a responder via
+ * {@link __setMakeAgentIdImpl}; the default throws so forgetting to set it surfaces clearly.
+ */
+let makeAgentIdImpl: (agentTypeName: string) => string = () => {
   throw new Error("makeAgentId not mocked")
+}
+
+export const makeAgentId = (agentTypeName: string): string => makeAgentIdImpl(agentTypeName)
+
+export const __setMakeAgentIdImpl = (fn: (agentTypeName: string) => string): void => {
+  makeAgentIdImpl = fn
+}
+
+export const __resetMakeAgentIdImpl = (): void => {
+  makeAgentIdImpl = () => {
+    throw new Error("makeAgentId not mocked")
+  }
 }
 
 /**

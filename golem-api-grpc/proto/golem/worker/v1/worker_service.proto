@@ -167,6 +167,7 @@ message InvokeAgentRequest {
   InvocationFreshnessDisposition freshness_disposition = 11;
   repeated golem.worker.AgentConfigEntryDto config = 12;
   optional golem.worker.EncodedScopeCard scope_card = 13;
+  optional golem.common.UUID expected_callee_fingerprint = 14;
 }
 
 enum InvocationFreshnessDisposition {

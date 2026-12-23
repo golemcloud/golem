@@ -170,6 +170,31 @@ fn update_decision(status: &AgentStatus, mode: UpdateMode, disable_wakeup: bool)
     }
 }
 
+/// Whether a revert starts the agent it unloaded. An explicit interrupt stays, as in shard
+/// recovery. A cut inside an invocation leaves it running or retrying, and pending invocations
+/// and updates run only in the invocation loop.
+fn starts_after_revert(status: &golem_common::model::AgentStatusRecord) -> bool {
+    status.status != AgentStatus::Interrupted
+        && (matches!(status.status, AgentStatus::Running | AgentStatus::Retrying)
+            || status.has_pending_work())
+}
+
+/// The result of a revert, and whether the revert stopped an execution of the agent. A refused
+/// revert that stopped one starts the agent again, as a successful revert does.
+pub(in crate::worker) struct RevertOutcome {
+    result: Result<(), WorkerExecutorError>,
+    stopped_execution: bool,
+}
+
+impl RevertOutcome {
+    fn refused_before_the_stop(error: WorkerExecutorError) -> Self {
+        Self {
+            result: Err(error),
+            stopped_execution: false,
+        }
+    }
+}
+
 pub(super) fn has_duplicate_pending_update(
     status: &golem_common::model::AgentStatusRecord,
     target_revision: ComponentRevision,
@@ -507,9 +532,58 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     where
         T: HasAll<Ctx> + Send + Sync + Clone + 'static,
     {
-        let worker = Self::get_existing_suspended(deps, owned_agent_id, principal).await?;
+        let worker = Self::get_existing_suspended(deps, owned_agent_id, principal.clone()).await?;
         worker.ensure_component_agent_ingress("revert")?;
-        worker.revert_internal(target, resolved_revert).await
+        let fingerprint = worker.get_initial_worker_metadata().fingerprint;
+        let deps = deps.clone();
+        let owned_agent_id = owned_agent_id.clone();
+
+        // The revert stops and retires `worker`, also when it refuses the cut, and only the
+        // invocation loop runs pending work, so the same durable incarnation is started again
+        // when its status needs it. A refused revert starts it only when the revert stopped its
+        // execution, so a refused cut does not start an agent that was unloaded. A revert refused
+        // before the stop leaves `worker` cached, and it is not started. A failed start, or a
+        // deletion that stops the status of the started worker, does not change the result of
+        // the revert. The revert and the start run in one task, so a dropped request cannot
+        // retire the worker without starting it again.
+        tokio::spawn(async move {
+            let RevertOutcome {
+                result,
+                stopped_execution,
+            } = worker.revert_internal(target, resolved_revert).await;
+            if result.is_err() && !stopped_execution {
+                return result;
+            }
+            match deps
+                .active_agents()
+                .get_existing_with_fingerprint(&deps, &owned_agent_id, principal, Some(fingerprint))
+                .await
+            {
+                Ok(reverted) => {
+                    if !Arc::ptr_eq(&reverted, &worker)
+                        && reverted.get_initial_worker_metadata().fingerprint == fingerprint
+                        && reverted.agent_mode() == AgentMode::Durable
+                    {
+                        match reverted.try_get_repaired_status().await {
+                            Ok(status) if starts_after_revert(&status) => {
+                                if let Err(error) = Self::start_if_needed(reverted).await {
+                                    warn!(%error, "Failed to start a reverted worker");
+                                }
+                            }
+                            Ok(_) => {}
+                            Err(error) => {
+                                debug!(%error, "No status to decide the start after the revert")
+                            }
+                        }
+                    }
+                }
+                Err(WorkerExecutorError::AgentNotFound { .. }) => {}
+                Err(error) => warn!(%error, "Failed to load a reverted worker"),
+            }
+            result
+        })
+        .await
+        .map_err(|error| WorkerExecutorError::runtime(format!("Worker revert failed: {error}")))?
     }
 
     pub async fn resolve_revert_last_invocations<T>(
@@ -654,7 +728,8 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
 mod tests {
     use super::*;
     use golem_common::model::{
-        AgentStatusRecord, AssistedSelection, PendingUpdateRef, UsableAutomaticSnapshot,
+        AgentStatusRecord, AssistedSelection, IdempotencyKey, PendingInvocationRef,
+        PendingUpdateRef, UsableAutomaticSnapshot,
     };
     use test_r::test;
 
@@ -697,6 +772,47 @@ mod tests {
             })),
         });
         assert!(has_duplicate_pending_update(&status, target_revision));
+    }
+
+    #[test]
+    fn revert_start_policy_covers_every_status() {
+        let expected_without_work = [true, false, false, false, true, false, false];
+        let expected_with_work = [true, true, true, false, true, true, true];
+
+        for ((status, without_work), with_work) in STATUSES
+            .iter()
+            .zip(expected_without_work)
+            .zip(expected_with_work)
+        {
+            let mut record = AgentStatusRecord {
+                status: *status,
+                ..AgentStatusRecord::default()
+            };
+            assert_eq!(starts_after_revert(&record), without_work, "{status:?}");
+
+            record.pending_updates.push_back(PendingUpdateRef {
+                timestamp: Timestamp::now_utc(),
+                oplog_index: OplogIndex::from_u64(5),
+                admission_index: OplogIndex::from_u64(5),
+                target_revision: ComponentRevision::new(2).unwrap(),
+                kind: PendingUpdateKind::Automatic,
+            });
+            assert_eq!(starts_after_revert(&record), with_work, "{status:?}");
+        }
+
+        let mut interrupted = AgentStatusRecord {
+            status: AgentStatus::Interrupted,
+            ..AgentStatusRecord::default()
+        };
+        interrupted.pending_invocations.push(PendingInvocationRef {
+            timestamp: Timestamp::now_utc(),
+            oplog_index: OplogIndex::from_u64(6),
+            idempotency_key: Some(IdempotencyKey::fresh()),
+            manual_update_target_revision: None,
+        });
+        assert!(!starts_after_revert(&interrupted));
+        interrupted.status = AgentStatus::Idle;
+        assert!(starts_after_revert(&interrupted));
     }
 
     #[test]
@@ -1066,30 +1182,36 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         self: &Arc<Self>,
         target: RevertWorkerTarget,
         resolved_revert: Option<ResolvedRevert>,
-    ) -> Result<(), WorkerExecutorError> {
-        self.ensure_component_agent_ingress("revert")?;
-        match target {
-            RevertWorkerTarget::RevertToOplogIndex(target) => {
-                if resolved_revert.is_some() {
-                    return Err(WorkerExecutorError::invalid_request(
-                        "Resolved revert must only be supplied for a count-based revert",
-                    ));
+    ) -> RevertOutcome {
+        let cut = self
+            .ensure_component_agent_ingress("revert")
+            .and_then(|()| match target {
+                RevertWorkerTarget::RevertToOplogIndex(target) => {
+                    if resolved_revert.is_some() {
+                        return Err(WorkerExecutorError::invalid_request(
+                            "Resolved revert must only be supplied for a count-based revert",
+                        ));
+                    }
+                    Ok((target.last_oplog_index, None))
                 }
-                self.revert_to_last_oplog_index(target.last_oplog_index, None)
+                RevertWorkerTarget::RevertLastInvocations(_) => {
+                    let resolved_revert = resolved_revert.ok_or_else(|| {
+                        WorkerExecutorError::invalid_request(
+                            "Count-based revert requires a resolved cutoff",
+                        )
+                    })?;
+                    Ok((
+                        resolved_revert.last_oplog_index,
+                        Some(resolved_revert.observed_oplog_index),
+                    ))
+                }
+            });
+        match cut {
+            Ok((last_oplog_index, expected_oplog_index)) => {
+                self.revert_to_last_oplog_index(last_oplog_index, expected_oplog_index)
                     .await
             }
-            RevertWorkerTarget::RevertLastInvocations(_) => {
-                let resolved_revert = resolved_revert.ok_or_else(|| {
-                    WorkerExecutorError::invalid_request(
-                        "Count-based revert requires a resolved cutoff",
-                    )
-                })?;
-                self.revert_to_last_oplog_index(
-                    resolved_revert.last_oplog_index,
-                    Some(resolved_revert.observed_oplog_index),
-                )
-                .await
-            }
+            Err(error) => RevertOutcome::refused_before_the_stop(error),
         }
     }
     /// Withdraws the pending invocation with `idempotency_key` if it has not started, and returns
@@ -1171,9 +1293,9 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         self: &Arc<Self>,
         last_oplog_index: OplogIndex,
         expected_oplog_index: Option<OplogIndex>,
-    ) -> Result<(), WorkerExecutorError> {
+    ) -> RevertOutcome {
         if last_oplog_index == OplogIndex::NONE {
-            return Err(WorkerExecutorError::invalid_request(
+            return RevertOutcome::refused_before_the_stop(WorkerExecutorError::invalid_request(
                 "Cannot revert a worker before the create oplog index".to_string(),
             ));
         }
@@ -1190,65 +1312,87 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             );
             let mut cleanup = worker.owner_cleanup.lock().await;
             if worker.deletion_owns_retirement().await {
-                return Err(WorkerExecutorError::invalid_request(
-                    "Cannot revert a deleting worker",
-                ));
+                return RevertOutcome::refused_before_the_stop(
+                    WorkerExecutorError::invalid_request("Cannot revert a deleting worker"),
+                );
             }
             if *cleanup != OwnerCleanupState::PreRemoval
                 || !worker.is_current_cached_owner().await
                 || worker.owner_retirement_requested.is_cancelled()
             {
-                return Err(WorkerExecutorError::runtime("Worker owner is retiring"));
+                return RevertOutcome::refused_before_the_stop(WorkerExecutorError::runtime(
+                    "Worker owner is retiring",
+                ));
             }
-            worker.owner_retirement_requested.cancel();
-            worker.set_interrupting(InterruptKind::Restart).await?;
-            worker.durable_stream_producer.fence();
-            let forwarding = downcast_oplog::<ForwardingOplog>(&worker.oplog);
-            let retirement = worker.retire_durable_stream_producer();
-            worker
-                .stop_internal(
-                    false,
-                    None,
-                    UnloadRequest::ordinary(UnloadReason::ExplicitStop),
-                    FinalWorkerState::Unloaded {
-                        startup_failure: None,
-                    },
-                    PendingLiveInvocationDisposition::Fail,
-                )
-                .await;
-            match &*worker.lock_non_stopping_worker().await {
-                WorkerInstance::Unloaded { .. } => {}
-                WorkerInstance::CleanupFailed(error) => return Err(error.clone()),
-                _ => {
-                    return Err(WorkerExecutorError::runtime(
-                        "Cannot revert an active or deleting worker",
-                    ));
-                }
-            }
-            worker.durable_stream_attachment_reconciler.stop().await;
-            retirement.await?;
-            worker.state_actor.drain_lifecycle().await?;
-            if let Some(forwarding) = &forwarding {
-                forwarding.drain_forwarding().await;
-            }
-            worker.durable_stream_commit()(None).await;
-
+            // A refused cut restores execution only when this revert stopped it. The instance
+            // lock covers the cancel, so no start can begin between the check and the cancel.
             let instance_guard = worker.lock_non_stopping_worker().await;
-            let result = worker
-                .append_revert(last_oplog_index, expected_oplog_index)
-                .await;
+            let stopped_execution = !matches!(
+                &*instance_guard,
+                WorkerInstance::Unloaded { .. } | WorkerInstance::CleanupFailed(_)
+            );
+            worker.owner_retirement_requested.cancel();
             drop(instance_guard);
+            let result = async {
+                worker.set_interrupting(InterruptKind::Restart).await?;
+                worker.durable_stream_producer.fence();
+                let forwarding = downcast_oplog::<ForwardingOplog>(&worker.oplog);
+                let retirement = worker.retire_durable_stream_producer();
+                worker
+                    .stop_internal(
+                        false,
+                        None,
+                        UnloadRequest::ordinary(UnloadReason::ExplicitStop),
+                        FinalWorkerState::Unloaded {
+                            startup_failure: None,
+                        },
+                        PendingLiveInvocationDisposition::Fail,
+                    )
+                    .await;
+                match &*worker.lock_non_stopping_worker().await {
+                    WorkerInstance::Unloaded { .. } => {}
+                    WorkerInstance::CleanupFailed(error) => return Err(error.clone()),
+                    _ => {
+                        return Err(WorkerExecutorError::runtime(
+                            "Cannot revert an active or deleting worker",
+                        ));
+                    }
+                }
+                worker.durable_stream_attachment_reconciler.stop().await;
+                retirement.await?;
+                worker.state_actor.drain_lifecycle().await?;
+                if let Some(forwarding) = &forwarding {
+                    forwarding.drain_forwarding().await;
+                }
+                worker.durable_stream_commit()(None).await;
 
-            // Even rejected cuts retire this shell. A subsequent request reconstructs its
-            // producer and status, while the open oplog generation remains reusable.
-            worker.status_flusher.begin_delete().await;
-            worker.status_checkpointer.begin_delete().await;
-            worker.remove_from_active_agents().await;
-            *cleanup = OwnerCleanupState::Retired;
-            result.map(|reverted| revert_hold.delete_snapshots(reverted))
+                let instance_guard = worker.lock_non_stopping_worker().await;
+                let result = worker
+                    .append_revert(last_oplog_index, expected_oplog_index)
+                    .await;
+                drop(instance_guard);
+
+                // Even rejected cuts retire this shell. A subsequent request reconstructs its
+                // producer and status, while the open oplog generation remains reusable.
+                worker.status_flusher.begin_delete().await;
+                worker.status_checkpointer.begin_delete().await;
+                worker.remove_from_active_agents().await;
+                *cleanup = OwnerCleanupState::Retired;
+                result.map(|reverted| revert_hold.delete_snapshots(reverted))
+            }
+            .await;
+            RevertOutcome {
+                result,
+                stopped_execution,
+            }
         })
         .await
-        .map_err(|error| WorkerExecutorError::runtime(format!("Worker revert failed: {error}")))?
+        .unwrap_or_else(|error| RevertOutcome {
+            result: Err(WorkerExecutorError::runtime(format!(
+                "Worker revert failed: {error}"
+            ))),
+            stopped_execution: true,
+        })
     }
     /// Called only after owner writers have drained, with the stopped instance locked. Gives the
     /// filesystem snapshot names that the committed revert made unused.

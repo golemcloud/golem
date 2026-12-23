@@ -1022,6 +1022,9 @@ impl WorkerGrpcApi {
                 principal,
                 environment_id,
                 request.scope_card,
+                request
+                    .expected_callee_fingerprint
+                    .map(|fingerprint| AgentFingerprint(fingerprint.into())),
             )
             .await?;
 
