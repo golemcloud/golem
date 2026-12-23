@@ -24,7 +24,12 @@ import type { InputRecord, MethodHasHttpOf } from './method';
 import type { AgentId } from './agentId';
 import type { InvocationContext } from './caller';
 import type { RejectLiveValues } from './liveValues';
-import { registerAgentInitiator, registerAgentType, RegisteredAgent } from './runtime';
+import {
+  registerAgentInitiator,
+  registerAgentType,
+  RegisteredAgent,
+  toWitSnapshotting,
+} from './runtime';
 import { ConfigSpec, type ConfigObjectShapeOf } from './config';
 import { HttpMountSpec } from './http';
 import type { MountSpecCovering, WebhookVarsValid } from './httpTypes';
@@ -307,7 +312,8 @@ export type SnapshotPolicy =
 
 /**
  * What a periodic snapshot holds, mapped to the `kind` of the WIT `enabled-snapshotting` record.
- * Without a kind, the server default applies.
+ * Without a declared kind, an implementation with custom `snapshot` hooks and the multipart form
+ * take `'application'`, and every other agent takes `'runtime-image'`.
  * - `'application'`: the state that the agent's save hook returns.
  * - `'runtime-image'`: an image of the agent's Wasm state. Periodic snapshots then call no
  *   save or load hook. Snapshot-based manual updates still use them.
@@ -316,9 +322,9 @@ export type SnapshotKind = 'application' | 'runtime-image';
 
 /**
  * Snapshotting configuration. Use `{ policy, state }` for automatic schema-driven
- * save and restoration. A bare {@link SnapshotPolicy} requires a custom
- * `snapshot: { save, load }` implementation when enabled. `{ policy, kind: 'runtime-image' }`
- * needs no hooks, because periodic snapshots are images of the agent's Wasm state.
+ * save and restoration. An agent without custom `snapshot: { save, load }` hooks takes
+ * runtime images, so a bare {@link SnapshotPolicy} needs no hooks: periodic snapshots are
+ * images of the agent's Wasm state. With `kind: 'application'`, a bare policy requires the hooks.
  * Explicit `{ multipart: { state }, policy? }` always requires both hooks and keeps live
  * state independent of saved schema. Save returns schema input; load receives validated output.
  * Schema-backed snapshots preserve bigint values through lossless JSON encoding.
@@ -542,14 +548,16 @@ export function defineAgent<
           const policy = spec.snapshotting;
           const enabled = policy !== undefined && policy !== 'disabled';
           const hasStateSchema = typeof policy === 'object' && policy !== null && 'state' in policy;
+          const hasCustomSnapshot = impl.snapshot !== undefined;
+          // Without a declared kind, custom snapshot hooks select application snapshots.
+          if (hasCustomSnapshot)
+            registered.agentType.snapshotting = toWitSnapshotting(policy, true);
+          const snapshotting = registered.agentType.snapshotting;
           // A periodic runtime image calls no hook, but the multipart form always needs both.
           const runtimeImage =
-            typeof policy === 'object' &&
-            policy !== null &&
-            'kind' in policy &&
-            policy.kind === 'runtime-image' &&
-            !('multipart' in policy);
-          const hasCustomSnapshot = impl.snapshot !== undefined;
+            snapshotting.tag === 'enabled' &&
+            snapshotting.val.kind === 'runtime-image' &&
+            !(typeof policy === 'object' && policy !== null && 'multipart' in policy);
           if (
             hasCustomSnapshot &&
             (typeof impl.snapshot?.load !== 'function' ||

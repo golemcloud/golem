@@ -18,13 +18,26 @@ package golem.runtime
 
 import scala.concurrent.duration.{Duration, FiniteDuration}
 
-sealed trait Snapshotting
+sealed trait Snapshotting {
+
+  /**
+   * This snapshotting with its kind resolved. An enabled snapshotting without a
+   * declared kind takes application snapshots when the implementation has
+   * custom byte or multipart snapshot hooks, and runtime images otherwise.
+   */
+  def resolveKind(customHooks: Boolean): Snapshotting = this match {
+    case Snapshotting.Enabled(config, None) =>
+      Snapshotting.Enabled(config, Some(if (customHooks) SnapshotKind.Application else SnapshotKind.RuntimeImage))
+    case other => other
+  }
+}
 object Snapshotting {
   case object Disabled extends Snapshotting
 
   /**
    * Enabled snapshotting: its trigger, and what a periodic snapshot holds.
-   * `kind = None` leaves the snapshot kind to the server default.
+   * `kind = None` is an undeclared kind, which the implementation resolves (see
+   * `resolveKind`).
    */
   final case class Enabled(config: SnapshottingConfig, kind: Option[SnapshotKind] = None) extends Snapshotting
 
@@ -37,8 +50,7 @@ object Snapshotting {
 
   /**
    * Parses the `snapshotting` and `snapshotKind` values of `@agentDefinition`.
-   * An empty kind leaves the kind to the server default; a kind needs enabled
-   * snapshotting.
+   * An empty kind is an undeclared kind; a kind needs enabled snapshotting.
    */
   def parse(value: String, kind: String): Either[String, Snapshotting] =
     if (kind.trim.isEmpty) parse(value)

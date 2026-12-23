@@ -45,7 +45,7 @@ Snapshots are for durable actors only. An ephemeral actor takes no snapshots, an
 
 ### Snapshot Kind
 
-`snapshot_kind` chooses what a periodic snapshot holds: `"application"` (the state that `save_snapshot` or the serde default returns) or `"runtime-image"`. Without it, the server default applies, which is `application`. It needs an enabled `snapshotting` value.
+`snapshot_kind` chooses what a periodic snapshot holds: `"application"` (the state that `save_snapshot` or the serde default returns) or `"runtime-image"`. Without it, an implementation of `save_snapshot`/`load_snapshot` or `save_snapshot_parts`/`load_snapshot_parts` takes `"application"`, and any other implementation, also one whose struct derives serde, takes `"runtime-image"`. **Runtime images are the default.** A snapshot-assisted automatic update needs application snapshots: with runtime images, it replays the full oplog into the new revision. It needs an enabled `snapshotting` value.
 
 ```rust
 #[agent_definition(snapshotting = "periodic(30s)", snapshot_kind = "runtime-image")]
@@ -64,7 +64,7 @@ pub trait BatchAgent { ... }
 
 ## Automatic Snapshotting (Default)
 
-When snapshotting is enabled and the implementation has no custom `save_snapshot`/`load_snapshot`, the SDK provides JSON-based snapshotting — no custom code needed. Unless the agent definition declares `snapshot_kind = "runtime-image"`, the actor struct must then implement `serde::Serialize` and `serde::de::DeserializeOwned`; otherwise the build fails. The macros generate the snapshot handlers.
+When snapshotting is enabled and the implementation has no custom `save_snapshot`/`load_snapshot`, the SDK provides JSON-based snapshotting — no custom code needed. This JSON snapshot needs `snapshot_kind = "application"`: without a declared kind such an actor takes runtime images, and its save then declines, so a manual snapshot-based update fails. With `snapshot_kind = "application"`, the actor struct must implement `serde::Serialize` and `serde::de::DeserializeOwned`; otherwise the build fails. The macros generate the snapshot handlers.
 
 ```rust
 use serde::{Serialize, Deserialize};

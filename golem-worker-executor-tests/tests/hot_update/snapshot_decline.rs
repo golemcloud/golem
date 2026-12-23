@@ -14,6 +14,7 @@
 
 use super::EVERY_SECOND_INVOCATION;
 use crate::Tracing;
+use golem_common::model::agent::SnapshotKind;
 use golem_common::model::oplog::{
     OplogIndex, PublicAgentInvocation, PublicOplogEntry, UpdateFailureClass,
 };
@@ -23,7 +24,8 @@ use golem_test_framework::dsl::{
 };
 use golem_test_framework::oplog::{OplogShape, OplogView};
 use golem_worker_executor_test_utils::{
-    ExecutorTest, LastUniqueId, PrecompiledComponent, Teardown, WorkerExecutorTestDependencies,
+    ExecutorTest, LastUniqueId, PrecompiledComponent, Teardown, TestExecutorOverrides,
+    WorkerExecutorTestDependencies,
 };
 use test_r::{inherit_test_dep, test, timeout};
 
@@ -38,6 +40,25 @@ inherit_test_dep!(Tracing);
 const SNAPSHOT_DECLINE_WASM: &str = "snapshot_decline_release";
 const ONE_FAILED: UpdateCounts = UpdateCounts::new(0, 0, 1);
 const ONE_SUCCEEDED: UpdateCounts = UpdateCounts::new(0, 1, 0);
+
+/// An executor that takes an application snapshot after every second invocation. The component
+/// declares no snapshot kind, so the executor default decides it, and the save hook declines.
+async fn start_with_application_snapshots(
+    deps: &WorkerExecutorTestDependencies,
+    last_unique_id: &LastUniqueId,
+    snapshot_decline: &PrecompiledComponent,
+) -> anyhow::Result<ExecutorTest> {
+    ExecutorTest::start_with_overrides(
+        deps,
+        last_unique_id,
+        snapshot_decline,
+        TestExecutorOverrides::configured(|config| {
+            config.oplog.default_snapshotting = EVERY_SECOND_INVOCATION;
+            config.oplog.default_snapshot_kind = SnapshotKind::Application;
+        }),
+    )
+    .await
+}
 
 #[test]
 #[timeout("120s")]
@@ -104,13 +125,7 @@ async fn automatic_update_replays_when_declines_leave_no_snapshot(
         executor,
         component,
         ..
-    } = ExecutorTest::start_with_snapshot_policy(
-        deps,
-        last_unique_id,
-        snapshot_decline,
-        EVERY_SECOND_INVOCATION,
-    )
-    .await?;
+    } = start_with_application_snapshots(deps, last_unique_id, snapshot_decline).await?;
     let key = agent_key!("SnapshotDecline");
     let worker = executor.start_agent(&component.id, key.clone()).await?;
     let mut output = executor.make_worker_log_event_stream(&worker).await?;
@@ -158,13 +173,7 @@ async fn automatic_update_keeps_the_snapshot_before_a_decline(
         executor,
         component,
         ..
-    } = ExecutorTest::start_with_snapshot_policy(
-        deps,
-        last_unique_id,
-        snapshot_decline,
-        EVERY_SECOND_INVOCATION,
-    )
-    .await?;
+    } = start_with_application_snapshots(deps, last_unique_id, snapshot_decline).await?;
     let key = agent_key!("SnapshotDecline");
     let worker = executor.start_agent(&component.id, key.clone()).await?;
     executor

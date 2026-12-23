@@ -282,7 +282,8 @@ impl EphemeralSnapshotCounter for EphemeralSnapshotCounterImpl {
     }
 }
 
-#[agent_definition(snapshotting = "enabled")]
+// The durability tests read the JSON that serde derives, so periodic snapshots stay application snapshots.
+#[agent_definition(snapshotting = "enabled", snapshot_kind = "application")]
 trait JsonSnapshotCounter {
     fn new(id: String) -> Self;
     fn increment(&mut self) -> u32;

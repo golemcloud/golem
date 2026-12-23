@@ -45,7 +45,7 @@ Snapshots are for durable actors only. An ephemeral actor takes no snapshots, an
 
 ### Snapshot kind (`WithKind`)
 
-`WithKind` chooses what a periodic snapshot holds: `golem.SnapshotApplication` (the state that `Snapshotter` or the JSON default saves) or `golem.SnapshotRuntimeImage`. The zero value, `golem.SnapshotServerDefault`, leaves it to the server default, which is `application`. A kind on `golem.SnapshotDisabled` is a definition error.
+`WithKind` chooses what a periodic snapshot holds: `golem.SnapshotApplication` (the state that `Snapshotter` or the JSON default saves) or `golem.SnapshotRuntimeImage`. The zero value, `golem.SnapshotKindFromState`, chooses from the state type: a state that implements `golem.Snapshotter` or `golem.MultipartSnapshotter` takes `application`, and any other state, also one saved as the JSON of its exported fields, takes `runtime-image`. **Runtime images are the default.** A snapshot-assisted automatic update needs application snapshots: with runtime images, it replays the full oplog into the new revision. A kind on `golem.SnapshotDisabled` is a definition error.
 
 ```go
 Snapshot: golem.SnapshotPeriodic(30 * time.Second).WithKind(golem.SnapshotRuntimeImage),

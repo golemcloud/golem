@@ -245,8 +245,9 @@ pub fn parse_agent_definition_attributes(
     }
 
     let snapshotting_enabled = snapshotting_trigger.is_some();
-    let runtime_image_snapshots =
-        matches!(&snapshot_kind, Some((lit, _)) if lit.value() == "runtime-image");
+    // Without a declared kind, an implementation without snapshot hooks takes runtime images.
+    let runtime_image_snapshots = snapshotting_enabled
+        && !matches!(&snapshot_kind, Some((lit, _)) if lit.value() == "application");
     let snapshotting = match (snapshotting_trigger, snapshot_kind) {
         (None, Some((lit, _))) => {
             return Err(Error::new_spanned(
@@ -256,15 +257,24 @@ pub fn parse_agent_definition_attributes(
         }
         (None, None) => disabled_snapshotting,
         (Some(trigger), kind) => {
+            let kind_type =
+                quote! { golem_rust::golem_agentic::golem::agent::common::SnapshotKind };
+            // `_custom_snapshot_hooks` is the parameter of the generated agent type descriptor.
             let kind = match kind {
-                Some((_, kind)) => quote! { Some(#kind) },
-                None => quote! { None },
+                Some((_, kind)) => quote! { #kind },
+                None => quote! {
+                    if _custom_snapshot_hooks {
+                        #kind_type::Application
+                    } else {
+                        #kind_type::RuntimeImage
+                    }
+                },
             };
             quote! {
                 golem_rust::golem_agentic::golem::agent::common::Snapshotting::Enabled(
                     golem_rust::golem_agentic::golem::agent::common::EnabledSnapshotting {
                         trigger: #trigger,
-                        kind: #kind,
+                        kind: Some(#kind),
                     }
                 )
             }

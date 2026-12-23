@@ -79,7 +79,7 @@ object SnapshottingParseSpec extends ZIOSpecDefault {
           Right(Snapshotting.Enabled(SnapshottingConfig.Default, Some(SnapshotKind.Application)))
       )
     },
-    test("empty snapshot kind is the server default") {
+    test("empty snapshot kind is undeclared") {
       assertTrue(Snapshotting.parse("enabled", "") == Right(Snapshotting.Enabled(SnapshottingConfig.Default, None)))
     },
     test("snapshot kind needs enabled snapshotting") {

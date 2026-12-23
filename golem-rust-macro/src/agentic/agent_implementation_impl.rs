@@ -201,6 +201,13 @@ pub fn agent_implementation_impl(_attrs: TokenStream, item: TokenStream) -> Toke
     impl_block
         .items
         .push(get_agent_implementation_annotation_item());
+    let custom_snapshot_hooks = !matches!(snapshot_mode, SnapshotMode::Auto);
+    impl_block.items.push(syn::parse_quote! {
+        #[doc(hidden)]
+        fn __golem_custom_snapshot_hooks() -> bool where Self: Sized {
+            #custom_snapshot_hooks
+        }
+    });
 
     quote! {
         #impl_block

@@ -140,16 +140,26 @@ pub(crate) fn expand_agent_definition(
 
             let registration_function: syn::TraitItem = syn::parse_quote! {
                 fn __register_agent_type() where Self: Sized {
-                    fn descriptor() -> golem_rust::golem_agentic::golem::agent::common::AgentType {
+                    fn descriptor(_custom_snapshot_hooks: bool) -> golem_rust::golem_agentic::golem::agent::common::AgentType {
                         use golem_rust::agentic::{AgentParameterSchema as _, AgentParameterStreams as _};
                         let agent_type = #agent_type;
                         golem_rust::agentic::validate_wire_agent_http(&agent_type)
                             .expect("Agent HTTP configuration validation failed");
                         agent_type
                     }
+                    fn descriptor_with_hooks() -> golem_rust::golem_agentic::golem::agent::common::AgentType {
+                        descriptor(true)
+                    }
+                    fn descriptor_without_hooks() -> golem_rust::golem_agentic::golem::agent::common::AgentType {
+                        descriptor(false)
+                    }
                     golem_rust::agentic::register_wire_agent_type(
                         golem_rust::agentic::AgentTypeName(Self::__golem_agent_type_name().to_string()),
-                        descriptor,
+                        if Self::__golem_custom_snapshot_hooks() {
+                            descriptor_with_hooks
+                        } else {
+                            descriptor_without_hooks
+                        },
                     );
                 }
             };
@@ -186,6 +196,9 @@ pub(crate) fn expand_agent_definition(
             agent_definition_trait.items.push(registration_function);
             agent_definition_trait.items.push(agent_type_name_item);
             agent_definition_trait.items.push(runtime_image_item);
+            agent_definition_trait
+                .items
+                .push(get_custom_snapshot_hooks_item());
             agent_definition_trait
                 .items
                 .push(agent_implementation_annotation_item);
@@ -332,6 +345,15 @@ fn get_agent_implementation_annotation_item() -> syn::TraitItem {
     syn::parse_quote! {
         #[doc(hidden)]
         fn agent_implementation_annotation() where Self: Sized;
+    }
+}
+
+/// Whether the implementation has byte or multipart snapshot hooks. Without a declared
+/// `snapshot_kind`, it selects application snapshots; `#[agent_implementation]` implements it.
+fn get_custom_snapshot_hooks_item() -> syn::TraitItem {
+    syn::parse_quote! {
+        #[doc(hidden)]
+        fn __golem_custom_snapshot_hooks() -> bool where Self: Sized;
     }
 }
 

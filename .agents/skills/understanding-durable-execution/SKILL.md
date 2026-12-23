@@ -3911,8 +3911,11 @@ bytes and MIME type that `save-snapshot` returned, or `RuntimeImage`, an image o
 state in the payload with its size, a `base` (`Full`, or `Link` to an earlier image), a `binding`
 (component revision, Wasm hash, image format version) and the BLAKE3 `digest` of the bytes. The
 public oplog shows an image without its bytes. An agent type declares the kind of its periodic
-snapshots in `enabled-snapshotting.kind`; `None` takes the executor's `default_snapshot_kind`
-(`Application`), resolved per agent by `acquisition.rs::resolve_snapshot_kind`. The
+snapshots in `enabled-snapshotting.kind`. Every SDK writes a concrete kind: a declared one, or
+`Application` when the user wrote custom save and load hooks and `RuntimeImage` otherwise. `None`
+takes the executor's `default_snapshot_kind` (`RuntimeImage`), resolved per agent by
+`acquisition.rs::resolve_snapshot_kind`. A snapshot-assisted automatic update cannot use an image,
+so it needs `Application` snapshots; with images it replays the full oplog. The
 `AutomaticSnapshot` of the status records the kind, and the base of a link. For an agent of the
 `RuntimeImage` kind (`durable_host/runtime_image`), instance creation keeps the memories right
 after the core initializer as the base of full images (`recovery::keep_initial_bases`, right after

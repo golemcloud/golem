@@ -13,5 +13,6 @@ pub mod quota_rpc;
 mod readonly;
 mod reentrancy;
 mod rich_types;
+mod runtime_image_probe;
 mod snapshot_load;
 mod snapshot_save;
