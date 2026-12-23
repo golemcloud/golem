@@ -29,7 +29,8 @@ use crate::durable_host::DurableWorkerCtx;
 use crate::durable_host::golem::invocation_context_api::{InvocationContextEntry, SpanEntry};
 use crate::durable_host::golem::retry_scope::RetryPolicyScopeEntry;
 use crate::durable_host::golem::v1x::{
-    GetAgentsEntry, GetOplogEntry, GetPromiseResultEntry, SearchOplogEntry,
+    GetAgentsEntry, GetOplogEntry, GetOplogReader, GetPromiseResultEntry, SearchOplogEntry,
+    SearchOplogReader,
 };
 use crate::durable_host::runtime_image::codec::Decline;
 use crate::durable_host::runtime_image::recipes::{Plain, Recipe};
@@ -222,14 +223,19 @@ pub(crate) fn restore_span<Ctx: WorkerCtx>(
     span.ok_or_else(|| "the span chain is empty".to_string())
 }
 
+fn batch_in_flight() -> Decline {
+    Decline("a batch read of the oplog is in flight".to_string())
+}
+
 fn page_size(value: u64) -> Result<usize, String> {
     usize::try_from(value).map_err(|_| format!("the page size {value} is too large"))
 }
 
 pub(crate) fn add<Ctx: WorkerCtx>(recipes: &mut Vec<Box<dyn Recipe<Ctx>>>) {
-    recipes.push(Box::new(Plain::<Ctx, GetOplogEntry, OplogReadRecord> {
+    recipes.push(Box::new(Plain::<Ctx, GetOplogReader, OplogReadRecord> {
         name: "golem:api/get-oplog",
-        record: |_, entry| {
+        record: |_, reader| {
+            let entry = reader.0.try_lock().map_err(|_| batch_in_flight())?;
             Ok(OplogReadRecord {
                 owned_agent_id: entry.owned_agent_id.clone(),
                 next_oplog_index: entry.next_oplog_index,
@@ -240,20 +246,23 @@ pub(crate) fn add<Ctx: WorkerCtx>(recipes: &mut Vec<Box<dyn Recipe<Ctx>>>) {
             })
         },
         recreate: |_, record| {
-            Ok(GetOplogEntry {
-                owned_agent_id: record.owned_agent_id,
-                next_oplog_index: record.next_oplog_index,
-                current_component_revision: record.current_component_revision,
-                page_size: page_size(record.page_size)?,
-                initialized: record.initialized,
-                fingerprint: record.fingerprint,
-            })
+            Ok(GetOplogReader(std::sync::Arc::new(
+                tokio::sync::Mutex::new(GetOplogEntry {
+                    owned_agent_id: record.owned_agent_id,
+                    next_oplog_index: record.next_oplog_index,
+                    current_component_revision: record.current_component_revision,
+                    page_size: page_size(record.page_size)?,
+                    initialized: record.initialized,
+                    fingerprint: record.fingerprint,
+                }),
+            )))
         },
     }));
     recipes.push(Box::new(
-        Plain::<Ctx, SearchOplogEntry, OplogSearchRecord> {
+        Plain::<Ctx, SearchOplogReader, OplogSearchRecord> {
             name: "golem:api/search-oplog",
-            record: |_, entry| {
+            record: |_, reader| {
+                let entry = reader.0.try_lock().map_err(|_| batch_in_flight())?;
                 Ok(OplogSearchRecord {
                     read: OplogReadRecord {
                         owned_agent_id: entry.owned_agent_id.clone(),
@@ -268,16 +277,18 @@ pub(crate) fn add<Ctx: WorkerCtx>(recipes: &mut Vec<Box<dyn Recipe<Ctx>>>) {
                 })
             },
             recreate: |_, record| {
-                Ok(SearchOplogEntry {
-                    owned_agent_id: record.read.owned_agent_id,
-                    next_oplog_index: record.read.next_oplog_index,
-                    current_component_revision: record.read.current_component_revision,
-                    last_oplog_index: record.last_oplog_index,
-                    page_size: page_size(record.read.page_size)?,
-                    query: record.query,
-                    initialized: record.read.initialized,
-                    fingerprint: record.read.fingerprint,
-                })
+                Ok(SearchOplogReader(std::sync::Arc::new(
+                    tokio::sync::Mutex::new(SearchOplogEntry {
+                        owned_agent_id: record.read.owned_agent_id,
+                        next_oplog_index: record.read.next_oplog_index,
+                        current_component_revision: record.read.current_component_revision,
+                        last_oplog_index: record.last_oplog_index,
+                        page_size: page_size(record.read.page_size)?,
+                        query: record.query,
+                        initialized: record.read.initialized,
+                        fingerprint: record.read.fingerprint,
+                    }),
+                )))
             },
         },
     ));
