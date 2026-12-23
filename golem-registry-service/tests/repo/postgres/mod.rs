@@ -1554,8 +1554,10 @@ async fn test_registry_change_replay_and_broadcast(#[dimension(postgres_variant)
 }
 
 #[test]
-async fn test_registry_change_cursor_expired_detection(#[dimension(postgres_variant)] deps: &Deps) {
-    crate::repo::common::test_registry_change_cursor_expired_detection(deps).await;
+async fn test_registry_change_events_since_and_latest_id(
+    #[dimension(postgres_variant)] deps: &Deps,
+) {
+    crate::repo::common::test_registry_change_events_since_and_latest_id(deps).await;
 }
 
 #[test]

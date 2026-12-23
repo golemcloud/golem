@@ -18639,7 +18639,7 @@ pub async fn test_registry_change_replay_and_broadcast(deps: &Deps) {
     join_set.abort_all();
 }
 
-pub async fn test_registry_change_cursor_expired_detection(deps: &Deps) {
+pub async fn test_registry_change_events_since_and_latest_id(deps: &Deps) {
     let env_id = new_repo_uuid();
 
     // Insert events
@@ -18650,7 +18650,7 @@ pub async fn test_registry_change_cursor_expired_detection(deps: &Deps) {
         .record_registry_change_event(NewRegistryChangeEvent::deployment_changed(env_id, 20, 20))
         .await;
 
-    // Normal case: events exist after cursor, so no cursor_expired
+    // A cursor before the events returns them
     let events = deps
         .registry_change_repo
         .get_events_since(ChangeEventId(id1.0 - 1))
@@ -18681,14 +18681,10 @@ pub async fn test_registry_change_cursor_expired_detection(deps: &Deps) {
         .unwrap();
     assert!(latest.is_some());
     let latest_id = latest.unwrap();
-    // The cursor_expired check in gRPC handler is: latest_id > last_seen_i64 + 1
-    // With last_seen = id2 and latest >= id2, client is up to date -> not expired
+    // Other tests can insert later events, so the latest number is at least id2
     assert!(latest_id >= id2);
-    // latest_id should NOT be > id2 + 1 unless other tests inserted events,
-    // but the key invariant is: when events exist for replay, cursor is NOT expired.
 
-    // Verify the cursor_expired detection logic with a hypothetical old cursor:
-    // If events exist between old_cursor and latest, replay works -> not expired
+    // An older cursor still returns the events after it
     if id1.0 > 2 {
         let old_cursor = ChangeEventId(id1.0 - 2);
         let events = deps

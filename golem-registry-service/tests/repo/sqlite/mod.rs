@@ -933,8 +933,8 @@ async fn test_registry_change_replay_and_broadcast(deps: &Deps) {
 }
 
 #[test]
-async fn test_registry_change_cursor_expired_detection(deps: &Deps) {
-    crate::repo::common::test_registry_change_cursor_expired_detection(deps).await;
+async fn test_registry_change_events_since_and_latest_id(deps: &Deps) {
+    crate::repo::common::test_registry_change_events_since_and_latest_id(deps).await;
 }
 
 #[test]
