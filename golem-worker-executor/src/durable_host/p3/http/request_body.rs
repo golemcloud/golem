@@ -2122,6 +2122,44 @@ mod tests {
 
     #[test]
     #[timeout("10s")]
+    async fn recordings_settle_only_after_the_body_state_is_updated() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let oplog = FrameTestOplog::gated();
+        let durable = DurableRequestBody::new(
+            frame_body(vec![Frame::data(Bytes::from_static(b"upload"))], None),
+            oplog.clone(),
+            OplogIndex::INITIAL,
+            true,
+            Default::default(),
+        );
+        assert!(durable.replayer().frame().await.unwrap().is_ok());
+
+        let (locked_tx, locked_rx) = oneshot::channel();
+        let released = Arc::new(AtomicBool::new(false));
+        let holder = std::thread::spawn({
+            let durable = durable.clone();
+            let released = released.clone();
+            move || {
+                let _state = durable.lock_state();
+                locked_tx.send(()).unwrap();
+                std::thread::sleep(Duration::from_millis(200));
+                released.store(true, Ordering::SeqCst);
+            }
+        });
+        locked_rx.await.unwrap();
+        oplog.release_uploads(1);
+        durable.recovery.settle_recordings().await;
+
+        assert!(
+            released.load(Ordering::SeqCst),
+            "settlement must not finish while the body state update is delayed"
+        );
+        assert!(!durable.has_pending_recordings());
+        holder.join().unwrap();
+    }
+
+    #[test]
+    #[timeout("10s")]
     async fn transmission_settles_late_accepted_frame_upload_failure() {
         use golem_service_base::error::worker_executor::WorkerExecutorError;
         let oplog = FrameTestOplog::gated();

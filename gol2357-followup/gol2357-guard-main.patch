@@ -1,0 +1,57 @@
+diff --git a/golem-worker-executor/src/durable_host/p3/http/rebuild.rs b/golem-worker-executor/src/durable_host/p3/http/rebuild.rs
+index 0dd6a7853..32fee3c8e 100644
+--- a/golem-worker-executor/src/durable_host/p3/http/rebuild.rs
++++ b/golem-worker-executor/src/durable_host/p3/http/rebuild.rs
+@@ -47,7 +47,7 @@ pub(crate) struct P3HttpSendRebuild {
+     pub(super) recorded_request_body: OplogIndex,
+     /// The live send's in-memory request-body recorder, present only in the
+     /// session that performed the send (a replayed response carries `None`).
+-    /// Response recovery in the same session requires a fresh or completely recorded body;
++    /// Response recovery in the same session requires a completely recorded or unsent body;
+     /// after a restart the body is reconstructed from the recorded frames instead.
+     pub(super) durable_body: Option<DurableRequestBody>,
+     /// Completion of replay's request-body drain when the recorded frame stream was incomplete at
+@@ -346,12 +346,16 @@ pub async fn resend_recorded_request<Ctx: WorkerCtx, U: Send + 'static>(
+     let body = if let Some(durable_body) = &rebuild.durable_body {
+         // Response recovery cannot wait for a writer that needs the response
+         // before closing, or move its transmission result to another attempt.
+-        // Only resend a fresh or completely recorded body in the same session.
++        // Only resend a completely recorded body, or an unpulled one that the
++        // transport does not send. An unpulled body that the transport sends can
++        // still have an open writer.
+         let replayable = durable_body.prepare_for_status_retry().await;
+         if let Some(error) = recovery.error() {
+             return ResendOutcome::RecoveryRequired(error);
+         }
+-        if !durable_body.can_replay_after_send_failure() {
++        if !durable_body.can_replay_after_send_failure()
++            || (!durable_body.recording_complete() && transport_sends_body(&rebuild.request))
++        {
+             return ResendOutcome::Refused(
+                 "the request body is still open or incomplete".to_string(),
+             );
+@@ -510,6 +514,24 @@ pub async fn resend_recorded_request<Ctx: WorkerCtx, U: Send + 'static>(
+     }
+ }
+ 
++/// Whether the HTTP/1 transport reads the request body. It sends no body for a
++/// declared length of zero, or for GET, HEAD and CONNECT without a declared length.
++fn transport_sends_body(request: &SerializableP3HttpClientSend) -> bool {
++    match request
++        .headers
++        .get("content-length")
++        .and_then(|values| values.first())
++    {
++        Some(length) => length.iter().any(|digit| *digit != b'0'),
++        None => !matches!(
++            request.method,
++            SerializableHttpMethod::Get
++                | SerializableHttpMethod::Head
++                | SerializableHttpMethod::Connect
++        ),
++    }
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
