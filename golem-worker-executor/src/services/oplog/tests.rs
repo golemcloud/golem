@@ -824,6 +824,14 @@ pub(crate) struct ReadCountingIndexedStorage {
             tokio::sync::oneshot::Receiver<()>,
         )>,
     >,
+    /// Holds the next `read` before it reaches storage: it reports its start on the first sender
+    /// and reads once the second receiver gets a value.
+    pause_read: StdMutex<
+        Option<(
+            tokio::sync::oneshot::Sender<()>,
+            tokio::sync::oneshot::Receiver<()>,
+        )>,
+    >,
     hold_drop_prefix: AtomicBool,
     held_drop_prefixes: StdMutex<Vec<HeldDropPrefix>>,
     /// Fails the next release of an archive write claim, as a transfer stopped before its
@@ -864,6 +872,20 @@ impl ReadCountingIndexedStorage {
             read_error: RwLock::new(Some(error)),
             ..Self::default()
         }
+    }
+
+    /// Holds the next `read` before it reaches storage: the first receiver fires when the read
+    /// is held, and the read goes on once the sender fires.
+    fn pause_next_read(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        *self.pause_read.lock().unwrap() = Some((started_tx, release_rx));
+        (started_rx, release_tx)
     }
 
     pub(crate) fn set_read_error(&self, error: Option<IndexedStorageError>) {
@@ -1333,6 +1355,11 @@ impl IndexedStorage for ReadCountingIndexedStorage {
         end_id: u64,
     ) -> Result<Vec<(u64, Vec<u8>)>, IndexedStorageError> {
         self.count_read();
+        let pause = self.pause_read.lock().unwrap().take();
+        if let Some((started, release)) = pause {
+            let _ = started.send(());
+            let _ = release.await;
+        }
         if let Some(error) = self.read_error.read().unwrap().as_ref() {
             return Err(error.clone());
         }
@@ -3448,6 +3475,96 @@ async fn lifecycle_reader_blocks_delete_and_late_drop_cannot_remove_replacement(
     );
     reopened.commit(CommitLevel::Always).await.unwrap();
     reopened.stop_and_wait().await.unwrap();
+}
+
+#[test]
+async fn read_overtaken_by_deletion_does_not_return_replacement_entries(_tracing: &Tracing) {
+    let storage = Arc::new(ReadCountingIndexedStorage::new());
+    let service = Arc::new(
+        PrimaryOplogService::new(
+            storage.clone(),
+            Arc::new(InMemoryBlobStorage::new()),
+            100,
+            100,
+            100,
+            32,
+            RetryConfig::default(),
+        )
+        .await,
+    );
+    let account_id = AccountId::new();
+    let environment_id = EnvironmentId::new();
+    let agent_id = AgentId::from_parts(7, 10);
+    let id = OwnedAgentId::new(environment_id, &agent_id);
+    let metadata = make_agent_metadata(agent_id, account_id, environment_id);
+    let mut guard = service.lock_lifecycle(&agent_id).await;
+    let stale = service
+        .create_fresh(
+            &mut guard,
+            &id,
+            AgentMode::Durable,
+            OplogEntry::recovery_succeeded().rounded(),
+            metadata.clone(),
+            default_last_known_status(),
+            default_execution_status(AgentMode::Durable),
+            None,
+        )
+        .await
+        .unwrap();
+    drop(guard);
+
+    let (read_held, release_read) = storage.pause_next_read();
+    let read = tokio::spawn({
+        let stale = stale.clone();
+        async move { Oplog::read(&*stale, OplogIndex::INITIAL).await }
+    });
+    tokio::time::timeout(Duration::from_secs(5), read_held)
+        .await
+        .expect("the read did not reach storage")
+        .unwrap();
+
+    let mut guard = service.lock_lifecycle(&agent_id).await;
+    stale.stop_and_wait().await.unwrap();
+    service
+        .delete(&mut guard, &id, AgentMode::Durable, TEST_FINGERPRINT, None)
+        .await
+        .unwrap();
+    let replacement_entry = OplogEntry::grow_memory(97).rounded();
+    let replacement = service
+        .create_fresh(
+            &mut guard,
+            &id,
+            AgentMode::Durable,
+            replacement_entry.clone(),
+            metadata,
+            default_last_known_status(),
+            default_execution_status(AgentMode::Durable),
+            None,
+        )
+        .await
+        .unwrap();
+    drop(guard);
+
+    release_read.send(()).unwrap();
+    let result = read.await.unwrap();
+    assert!(
+        matches!(
+            &result,
+            Err(UnreadableOplog {
+                error: OplogReadError::SourceUnavailable {
+                    source: OplogReadSource::Primary,
+                    detail,
+                },
+                ..
+            }) if detail.contains("retired")
+        ),
+        "a read of the deleted generation returned {result:?}"
+    );
+    assert_eq!(
+        replacement.read(OplogIndex::INITIAL).await.unwrap(),
+        replacement_entry
+    );
+    replacement.stop_and_wait().await.unwrap();
 }
 
 #[test]

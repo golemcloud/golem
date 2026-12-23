@@ -455,6 +455,10 @@ impl PrimaryOplog {
     fn stopped(&self) -> String {
         format!("Oplog actor for {} stopped", self.key)
     }
+
+    fn unless_retired<T>(&self, value: T) -> Result<T, UnreadableOplog> {
+        unless_retired(self, &self.owned_agent_id, OplogReadSource::Primary, value)
+    }
 }
 impl Debug for PrimaryOplog {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
@@ -770,9 +774,8 @@ impl Oplog for PrimaryOplog {
         let unreadable = |error| UnreadableOplog::new(&self.owned_agent_id.agent_id, error);
         checked_range_end(oplog_index, n).map_err(unreadable)?;
         let reader = self.reader().await?;
-        let entries = reader
-            .read_source(oplog_index, n)
-            .await
+        let entries = self
+            .unless_retired(reader.read_source(oplog_index, n).await)?
             .map_err(unreadable)?;
         exact_from_source(OplogReadSource::Primary, oplog_index, n, entries).map_err(unreadable)
     }
@@ -783,9 +786,7 @@ impl Oplog for PrimaryOplog {
         n: u64,
     ) -> Result<BTreeMap<OplogIndex, OplogEntry>, UnreadableOplog> {
         let reader = self.reader().await?;
-        reader
-            .read_source(oplog_index, n)
-            .await
+        self.unless_retired(reader.read_source(oplog_index, n).await)?
             .map_err(|error| UnreadableOplog::new(&self.owned_agent_id.agent_id, error))
     }
 
@@ -795,25 +796,20 @@ impl Oplog for PrimaryOplog {
         n: u64,
     ) -> Result<BTreeMap<OplogIndex, OplogEntry>, String> {
         let reader = self.reader().await.map_err(|error| error.to_string())?;
-        reader
-            .read_source(oplog_index, n)
-            .await
+        self.unless_retired(reader.read_source(oplog_index, n).await)
+            .map_err(|error| error.to_string())?
             .map_err(|error| error.to_string())
     }
 
     async fn read(&self, oplog_index: OplogIndex) -> Result<OplogEntry, UnreadableOplog> {
         let reader = self.reader().await?;
-        reader
-            .read(oplog_index)
-            .await
+        self.unless_retired(reader.read(oplog_index).await)?
             .map_err(|error| UnreadableOplog::new(&self.owned_agent_id.agent_id, error))
     }
 
     async fn length(&self) -> Result<u64, UnreadableOplog> {
         let reader = self.reader().await?;
-        reader
-            .length()
-            .await
+        self.unless_retired(reader.length().await)?
             .map_err(|error| UnreadableOplog::new(&self.owned_agent_id.agent_id, error))
     }
 

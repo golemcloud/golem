@@ -19,7 +19,7 @@ use crate::services::oplog::multilayer::{
     OplogArchive, TransferFiber, WrappedOplogArchive, layers_fence, transfer_between_lower_layers,
 };
 use crate::services::oplog::reader::{
-    OplogRead, OplogReadError, OplogReadSource, UnreadableOplog, checked_range_end,
+    OplogRead, OplogReadError, OplogReadSource, UnreadableOplog, checked_range_end, unless_retired,
 };
 use crate::services::oplog::{
     CommitLevel, DurableStreamBatchBuilder, IndexedReservedStartBuilder, Oplog, OplogAddReceipt,
@@ -650,6 +650,17 @@ impl EphemeralOplog {
                 self.owned_agent_id
             ),
         }
+    }
+
+    /// Enqueues a job for the actor task and awaits its reply, or `None` once the actor has
+    /// stopped, for a read that a deletion can overtake.
+    async fn try_run_job<R>(
+        &self,
+        make_job: impl FnOnce(tokio::sync::oneshot::Sender<R>) -> EphemeralJob,
+    ) -> Option<R> {
+        let (done, done_rx) = tokio::sync::oneshot::channel();
+        self.jobs.send(make_job(done)).ok()?;
+        done_rx.await.ok()
     }
 
     pub async fn try_archive(this: &Arc<dyn Oplog>) -> Result<Option<bool>, String> {
@@ -1286,8 +1297,17 @@ impl Oplog for EphemeralOplog {
         // commit that runs after the snapshot only moves entries from the buffer to the archive
         // layers, and those entries are already present in the snapshot.
         let snapshot = self
-            .run_job(|done| EphemeralJob::ReadSnapshot { done })
-            .await;
+            .try_run_job(|done| EphemeralJob::ReadSnapshot { done })
+            .await
+            .ok_or_else(|| {
+                unreadable(OplogReadError::source_unavailable(
+                    OplogReadSource::EphemeralBuffer,
+                    format!(
+                        "Ephemeral oplog actor for {:?} stopped",
+                        self.owned_agent_id
+                    ),
+                ))
+            })?;
 
         let req_start: u64 = oplog_index.into();
         let req_end = checked_range_end(oplog_index, n)
@@ -1337,6 +1357,12 @@ impl Oplog for EphemeralOplog {
         for (level, layer) in self.lower.iter().enumerate() {
             if let Some((start, count)) = read.next_range() {
                 let entries = layer.read_source(start, count).await.map_err(unreadable)?;
+                let entries = unless_retired(
+                    self,
+                    &self.owned_agent_id,
+                    OplogReadSource::Archive(level),
+                    entries,
+                )?;
                 read.add_source(OplogReadSource::Archive(level), entries)
                     .map_err(unreadable)?;
             } else {
@@ -1351,12 +1377,18 @@ impl Oplog for EphemeralOplog {
         record_oplog_call("length");
         let mut total = 0;
         for (level, layer) in self.lower.iter().enumerate() {
-            total += layer.length().await.map_err(|error| {
+            let length = layer.length().await.map_err(|error| {
                 UnreadableOplog::new(
                     &self.owned_agent_id.agent_id,
                     OplogReadError::of_archive(OplogReadSource::Archive(level), error),
                 )
             })?;
+            total += unless_retired(
+                self,
+                &self.owned_agent_id,
+                OplogReadSource::Archive(level),
+                length,
+            )?;
         }
         Ok(total)
     }

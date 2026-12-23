@@ -736,7 +736,9 @@ pub trait Oplog: Any + Debug + Send + Sync {
     /// it must no longer be returned when a new worker with the same identity opens its oplog.
     fn retire(&self) {}
 
-    /// Consulted only while holding the cold lifecycle lock, never on the append/read path.
+    /// Checked after each read of storage keyed by agent (`unless_retired`). A new incarnation
+    /// reuses that storage key after a deletion, so an oplog that reads such storage must report
+    /// retirement before its storage can be removed.
     fn is_retired(&self) -> bool {
         false
     }
