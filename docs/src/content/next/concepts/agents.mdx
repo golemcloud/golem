@@ -2,9 +2,44 @@ import { Callout } from "nextra/components"
 import { Tabs } from "@/components/tabs"
 import { ThemedImage } from "@/components/themed-image"
 
-# Actors
+# Stateful actors
 
-An **actor** is the unit of code and state that Golem runs. You define an **actor type**, a class with constructor parameters, state, and methods. Golem runs any number of **actors** of that type, each with its own memory, filesystem, and history. A user, an order, a chat session, a document, or an AI assistant can each be an actor.
+A **stateful actor** is an object with methods, private memory, a filesystem and a durable history. Each actor runs in its own WebAssembly sandbox. Call the same actor tomorrow and its methods can still use the state they changed today, even after a server failure.
+
+Define an **actor type** once. Golem can run many independent instances of it. Give each user, document or conversation its own actor when its updates can proceed independently.
+
+A keyed actor has a key made from its type and constructor arguments. You can also start independent jobs without keys. See [actor identity](#actor-identity) for how to reach each one.
+
+## What each actor owns
+
+Each actor has its own:
+
+- **Memory.** No other actor can read or change it.
+- **Filesystem.** Files are private to the actor. The manifest can seed new actors with initial files.
+- **Oplog.** A record of invocations and durable operations that Golem uses for recovery and inspection.
+- **Permissions.** A wallet of permission cards that decides which effects the actor may perform. See [Permissions](/next/concepts/permissions).
+- **Configuration and secrets**, as declared in the manifest.
+
+Actors share data only deliberately: by calling each other's methods, or through PostgreSQL or MySQL databases, key-value stores, and blob storage that their permissions allow. Actors written in TypeScript, Effect, and Rust can also use an embedded SQLite database that belongs to the actor.
+
+An actor can also run a [shell](/next/cli/ssh) when the appropriate command is bound. Check its access to files, secrets and the network before running untrusted scripts. See [state and storage](/next/concepts/state-and-storage) for the choice between fields, files and SQL.
+
+## One invocation at a time
+
+By default, an actor runs one method at a time. Its methods can update private state without locks. Other calls wait in the actor's queue. For parallel work, use more actors, such as one per user or per task.
+
+TypeScript and Rust can opt into [overlapping invocations](/next/develop/defining-components#serial-and-overlapping-invocations). In this mode, methods share the same state and can interleave across waits. Recheck assumptions about shared state after a wait.
+
+To keep an interactive actor responsive, [trigger a separate actor](/next/concepts/communication#run-a-background-job) for a long job. The caller can continue before the job finishes.
+
+A method marked **read-only**, such as a counter’s `getCount`, can be answered from a cache: when a cached result exists, the call returns it without waiting in the queue; otherwise the method runs in the queue like any other call. Golem rejects outgoing HTTP, calls to other actors, and storage writes inside a read-only method. It does not stop the method from changing fields or files, so keep read-only methods free of side effects.
+
+
+## Choosing where state belongs
+
+Keep changes that must agree in one method on the actor that owns the data. For example, calling a counter’s `increment` method is safe when several callers send requests at once. Reading a value in one request and writing back a larger value in another allows other calls to intervene.
+
+A [stateless function](/next/concepts/tools) can validate each incoming request independently before calling the actor. Check the caller’s access before using an ID or key supplied by a visitor.
 
 ## Defining an actor type
 
@@ -197,7 +232,7 @@ func init() {
   </Tabs.Tab>
 </Tabs>
 
-The state is an ordinary field. There is no database call and no save step: Golem keeps the state durable, as described in [Durable execution](/next/concepts/durable-execution).
+The count is an ordinary field. You need no separate save step because Golem keeps the state durable, as described in [Durable execution](/next/concepts/durable-execution).
 
 You build one or more actor types into a **component**, the WebAssembly binary that you deploy. An **application** is a set of components plus a `golem.yaml` manifest, deployed to an **environment** such as `local` or `prod`.
 
@@ -212,7 +247,7 @@ CounterAgent("bob")
 
 Every call to `CounterAgent("alice")` reaches the same actor, whether it comes from the CLI, an HTTP endpoint, or another actor. Golem creates a keyed actor the first time it is called by its key; no "create" step is needed, and deploying an application does not start any actors. The actor keeps its actor ID for its whole life, and the ID addresses it as well as the key.
 
-From the command line:
+After deploying the counter example, increment the counter named `alice` from the command line. On a fresh actor, the first call returns 1 and the second returns 2.
 
 ```shell
 golem actor invoke 'CounterAgent("alice")' increment
@@ -223,26 +258,6 @@ Choose constructor parameters to match the thing the actor represents. One actor
 Golem compares constructor arguments exactly as given. The entries of a map argument may come in any order, but strings are compared code point by code point, with no Unicode normalization: `"é"` written as one code point and `"é"` written as `e` plus a combining accent select two different actors. If visually identical strings must reach the same actor, normalize them (for example to NFC) before you call the actor.
 
 The key of a durable actor is at most 512 bytes long, counted as the UTF-8 bytes of its canonical `Type(params)` text, the form the CLI shows. `CounterAgent("alice")` is 21 bytes. A call by a longer key fails with `Agent key is too long` and creates no actor. Keep the key to the values that select the actor, and pass larger data to its methods. The constructor arguments of an actor created without a key, and of an ephemeral actor, have no such limit.
-
-## What each actor owns
-
-Each actor has its own:
-
-- **Memory.** No other actor can read or change it.
-- **Filesystem.** Files are private to the actor. The manifest can seed new actors with initial files.
-- **Oplog.** A durable log of everything the actor has done, used for recovery and inspection.
-- **Permissions.** A wallet of permission cards that decides which effects the actor may perform. See [Permissions](/next/concepts/permissions).
-- **Configuration and secrets**, as declared in the manifest.
-
-Actors share data only deliberately: by calling each other's methods, or through PostgreSQL or MySQL databases, key-value stores, and blob storage that their permissions allow. Actors written in TypeScript, Effect, and Rust can also use an embedded SQLite database that belongs to the actor.
-
-## One invocation at a time
-
-An actor handles one method call at a time, in order, so its code needs no locks. Other calls wait in the actor's queue. For parallel work, use more actors, such as one per user or per task.
-
-For long-running work, such as an agent loop that runs for minutes, a common design is to run the work in its own actor, started with a trigger call, and report progress through a stream or a read-only method, so the actor that users talk to stays responsive.
-
-A method marked **read-only**, such as `getCount` above, can be answered from a cache: when a cached result exists, the call returns it without waiting in the queue; otherwise the method runs in the queue like any other call. Golem rejects outgoing HTTP, calls to other actors, and storage writes inside a read-only method. It does not stop the method from changing fields or files, so keep read-only methods free of side effects.
 
 ## Durable and ephemeral actors
 
@@ -281,7 +296,7 @@ TypeScript and Effect actors, and Scala actors compiled with Scala.js, run on a 
 
 ## Next
 
-[Durable execution](/next/concepts/durable-execution): how Golem keeps an actor's state and in-progress work through failures.
+[Stateless functions](/next/concepts/tools) shows how to handle a request or run a command in isolation.
 
 Related guides:
 

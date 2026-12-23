@@ -235,6 +235,10 @@ const total = demo.categories.reduce((sum, [, amount]) => sum + amount, 0);
             ))
           }
         </div>
+        <div class="continuity">
+          <h3>{model.wait.title}</h3>
+          <p>{model.wait.copy}</p>
+        </div>
       </div>
     </section>
     <StackExplorer />
@@ -266,12 +270,11 @@ const total = demo.categories.reduce((sum, [, amount]) => sum + amount, 0);
       <div class="operations-intro">
         <p class="kicker">{operations.label}</p>
         <h2 id="operations-title">{operations.title} <em>{operations.emphasis}</em></h2>
-        <p class="lead">
-          {operations.intro}
-          <a class="cloud-link" href={operations.href}>{operations.deploy}</a>.
-          {operations.access}
-          <a class="cloud-link" href={operations.accessHref}>{operations.target}</a>.
-        </p>
+        <p class="lead">{operations.intro}</p>
+        <div class="operations-links">
+          <a class="cloud-link" href={operations.href}>{operations.deploy}&#160;↗</a>
+          <a class="cloud-link" href={operations.accessHref}>{operations.access}&#160;↗</a>
+        </div>
       </div>
       <div class="operations-guides aligned-row">
         {
@@ -325,13 +328,22 @@ const total = demo.categories.reduce((sum, [, amount]) => sum + amount, 0);
           <a class="cloud-link" href="/cloud/">Explore Golem Cloud →</a>
         </p>
         <p>
-          <a class="more" href={urls.tracker}>Build the spending tracker →</a>
+          <a class="more" href={urls.tracker}>Test permissions with sample data →</a>
         </p>
         <a class="more" href={urls.quickstart}>{start.quick} →</a>
         <p class="langs mono">{start.languages.join(" · ")}</p>
       </div>
       <div class="prompt">
-        <h3>{start.promptLabel}</h3>
+        <div class="prompt-top">
+          <h3>{start.promptLabel}</h3>
+          <button
+            id="copy"
+            class="button orange"
+            data-done={start.copied}
+            data-error={start.fallback}>{start.copyButton}</button
+          >
+        </div>
+        <span id="status" role="status"></span>
         <p class="prompt-hint">{start.promptHint}</p>
         <p id="instruction">
           {
@@ -343,10 +355,6 @@ const total = demo.categories.reduce((sum, [, amount]) => sum + amount, 0);
             ))
           }
         </p>
-        <button id="copy" class="button orange" data-done={start.copied} data-error={start.fallback}
-          >{start.copyButton}</button
-        >
-        <span id="status" role="status"></span>
       </div>
     </section>
   </main>

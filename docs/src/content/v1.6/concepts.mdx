@@ -1,0 +1,47 @@
+# Programming model
+
+Build an app from **stateful actors** and **stateless functions**. Use an actor when the next request needs to know what happened on the last one. Use a function for work that can start fresh each time.
+
+Golem runs each actor and each function invocation in its own WebAssembly sandbox. It enforces the [permissions you set](/v1.6/concepts/permissions) for both.
+
+## What should your app remember between requests?
+
+Start a counter at zero. Each call adds one and returns the result. Where you keep the count determines what the next call sees.
+
+| Counter | Call 1 | Call 2 | Call 3 |
+| --- | --- | --- | --- |
+| One actor | **1** | **2** | **3** |
+| Fresh functions | **1** | **1** | **1** |
+
+- **Actor field.** Each method call starts with the value the last call saved on that actor.
+- **Function variable.** Each invocation initializes its own count to zero.
+
+[Define a counter actor](/v1.6/concepts/agents#defining-an-actor-type) or [see an HTTP handler](/v1.6/concepts/artifacts#http-routers). A function can also call the actor. Its local variables disappear when it returns, but the change to the actor lasts.
+
+## How the pieces work together
+
+A web app can check each incoming request in a fresh function. When the request changes shared state, the function calls a method on the actor that owns it.
+
+**Keep the check and the change together.** If two callers try to spend the same balance, the actor checks the balance and deducts the amount in one method. The second call sees the updated balance.
+
+The actor can also call a function to do isolated work, such as processing a file. The function gets its own memory. You decide which files it can use. Neither building block requires an AI model.
+
+## What can run inside Golem?
+
+| What you need | Where it runs |
+| --- | --- |
+| [A database](/v1.6/concepts/state-and-storage#sql-inside-an-actor) | An actor can run SQLite without a separate database server. |
+| [A queue](/v1.6/concepts/agents#one-invocation-at-a-time) | Calls wait while an actor is busy. Other actors can work in parallel. |
+| [A scheduler](/v1.6/concepts/communication#schedule-a-call) | Golem remembers when to deliver a future call. |
+| [A background worker](/v1.6/concepts/communication#run-a-background-job) | Another actor can finish a job after the client disconnects. |
+| [A workflow](/v1.6/concepts/communication#waiting-for-people-and-external-events) | A durable method can pause until a person or another system replies. |
+| [A web server](/v1.6/concepts/artifacts#http-routers) | An HTTP router can serve files or send requests to handlers. |
+| [A sandbox](/v1.6/concepts/permissions#limit-what-code-can-send) | The runtime enforces file and network permissions even on generated code. |
+| [File storage](/v1.6/develop/agent-filesystem) | Each actor has its own filesystem. |
+| [A cache](/v1.6/develop/read-only-methods#cache-policies) | A cached read can return without loading the actor. |
+
+Once all functions finish and all actors unload, [app compute can reach zero](/v1.6/concepts/agent-lifecycle#active-and-suspended). Golem retains state in storage. You can still connect a shared database or an external service when several applications depend on it.
+
+## Next
+
+[Stateful actors](/v1.6/concepts/agents) explains how to choose which data and methods belong together.

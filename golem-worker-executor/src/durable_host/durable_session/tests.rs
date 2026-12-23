@@ -8402,7 +8402,7 @@ async fn consumer_history_recovers_interleaved_records_across_oplog_windows() {
         assert!(
             matches!(
                 replay.receive_value(None).await.unwrap(),
-                Some(DurableInputEvent::Item(SchemaValue::U8(byte)))
+                Some(DurableInputEvent::Item(SchemaValue::U8(byte), ..))
                     if byte == (ordinal % 251) as u8
             ),
             "wrong byte at ordinal {ordinal} after reconstruction"

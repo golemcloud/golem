@@ -1,13 +1,40 @@
 import { Tabs } from "@/components/tabs"
-import { ThemedImage } from "@/components/themed-image"
+import { ExecutionPath } from "@/components/execution-path"
 
-# Actor communication
+# Actor calls, jobs and waits
 
-Actors work together by calling each other's methods through typed clients. An actor can also wait for something outside Golem, such as a person's approval or a webhook from a payment provider, and programs outside Golem can call actors directly. Golem delivers these calls reliably, so an application needs no message queue, job scheduler, or callback service between its actors.
+Use an actor method when work must survive a restart. A function can call the actor that owns a record, and an actor can call a function for an isolated task. Between actors, choose a call based on **when you need the result**.
+
+| Goal | Use |
+| --- | --- |
+| Get a result before continuing | [Await a method](#calling-another-actor) |
+| Let the caller continue while work runs | [Trigger a background job](#run-a-background-job) |
+| Start at a future time | [Schedule a call](#schedule-a-call) |
+| Continue when a person or system replies | [Wait on a promise](#waiting-for-people-and-external-events) |
+
+## Run a background job
+
+To generate a report after the browser closes, have the app assign a report ID and use it to identify the report actor. A request handler can **trigger** the actor’s method and return the report ID. The app chooses this ID independently of the call to Golem.
+
+**Check it.** Start a long report and close the tab after receiving the ID. Reopen the app and request that report. The handler should check the visitor’s access and return the finished file when it’s ready.
+
+A long job can keep later calls waiting in the actor’s queue. For progress while the method runs, use [a stream](#streaming) or have the job send updates to a separate actor.
+
+## Schedule a call
+
+An actor can schedule a method on another actor for a future time. Golem retains the scheduled call, so you can let the caller unload without running a separate scheduler.
+
+For example, schedule a counter’s `increment` method for one minute from now. Start with a fresh counter at zero. Let the call stand. After the scheduled method completes, read the counter and expect one. To test recovery, restart the local server with the same data directory before the call is due.
+
+For a recurring job, schedule the next run from the current one. To give a request a deadline, schedule a call on a **different** actor that can complete the waiting actor’s promise. Scheduling a second method on the waiting actor itself can leave it queued behind the wait.
+
+## When you need a queue
+
+Golem queues calls for each actor by default. If you need custom priorities, store pending jobs in fields or [embedded SQLite](/next/concepts/state-and-storage) and write a method to choose the next job. For independent consumers outside Golem, a shared broker may be a better fit.
 
 ## Calling another actor
 
-Every actor type has a generated client. A caller gets a client for the keyed actor of some constructor arguments with `upsert`, and calls its methods. If the target actor does not exist yet, Golem creates it. A client can also create a new actor without a key, or connect to an existing actor by its actor ID; see [Actor to Actor communication](/next/develop/rpc).
+Every actor type has a generated client. A caller gets a client for a keyed actor with `upsert`, and calls its methods. If the target actor does not exist yet, Golem creates it. A client can also create a new actor without a key, or connect to an existing actor by its actor ID; see [Actor to Actor communication](/next/develop/rpc).
 
 A call can be made in three ways:
 
@@ -18,6 +45,10 @@ A call can be made in three ways:
 | Schedule | Sends the call to run at a given time, and continues once the target has accepted it |
 
 Trigger and schedule return a handle of the invocation. The handle reads its status, awaits its result later, or cancels it before it starts; its ID rebuilds the handle in a later call of the same actor. The ID only locates the invocation: only the actor that started it, or a caller with management permission, can use it. Dropping a handle does not cancel the invocation.
+
+### SDK examples
+
+These excerpts show three alternatives for sending a draft to a reviewer. The scheduled example also demonstrates cancellation. To let that call run, omit the cancellation and keep the target available.
 
 <Tabs items={["TypeScript", "Effect TypeScript", "Rust", "Scala", "MoonBit", "Go"]} storageKey="nextra-tabs-language-sdk">
   <Tabs.Tab>
@@ -132,7 +163,7 @@ _, err := scheduled.Cancel()
 
 Actor-to-actor calls execute exactly once. Golem records each call in the caller's oplog and attaches a key derived from it, so retries and recovery after a failure never make the target run the call twice. Triggered and scheduled calls are stored durably until they run or are cancelled. A recurring job is a method that schedules its own next run.
 
-Each actor processes one call at a time. A call that arrives while the actor is busy waits in its queue, so a long-running method delays later calls to the same actor; read-only methods can be answered from a cache without waiting. Two actors that await each other at the same moment would wait forever, so use trigger for one direction in such cases.
+By default, an actor runs one method at a time. If actor A awaits B and B awaits a call back to A, Golem rejects the blocked callback with `reentrant-call`. Trigger or schedule the callback so B can return. See [calls back into the call tree](/next/develop/rpc#calls-back-into-the-call-tree).
 
 ## Calling across languages
 
@@ -197,21 +228,19 @@ let decision = @json.parse(payload.text())
 // Excerpt: ReportAgent waits for a manager's approval
 webhook := golem.NewWebhook[Decision]()
 sendApprovalEmail(webhook.URL()) // your own function
-decision := webhook.MustAwait()  // the actor is suspended here; the JSON body is decoded as Decision
+// Wait for approval and decode the JSON body as Decision.
+decision := webhook.MustAwait()
 ```
   </Tabs.Tab>
 </Tabs>
 
 While an actor is only waiting, Golem unloads it from memory, so a wait of minutes or months uses no compute. The wait is recorded in the oplog, so it survives server restarts and redeployments. When the promise completes, Golem loads the actor again and the `await` returns.
 
-<ThemedImage
-  lightSrc="/images/getting-started/calls-and-waits-light.webp"
-  darkSrc="/images/getting-started/calls-and-waits-dark.webp"
-  alt={`Timeline of ReportAgent("acme", "q3"). First, it awaits the review method on ReviewerAgent("finance") and receives the result; the call is recorded in its oplog. Next, ReportAgent creates a promise, sends an approval link to a person, and awaits the promise. While it waits, ReportAgent is suspended and unloaded from memory, and its oplog remains in storage. When the person approves, the promise completes, Golem rebuilds ReportAgent from its oplog, and the method continues.`}
-  caption="An awaited call to another actor, then a wait for a person while the actor is unloaded from memory."
-  width={1536}
-  height={1024}
-/>
+<ExecutionPath steps={[
+  ["Request approval", "Send the webhook URL"],
+  ["Wait", "Golem can unload the actor"],
+  ["Resume", "Read the decision from the reply"],
+]} />
 
 Deadlines and reminders are ordinary code built from these pieces. For an approval with a deadline, the waiting actor can schedule a call that completes the same promise with a default answer; whichever completion comes first wins.
 
@@ -234,7 +263,7 @@ An actor can list the actor types and functions available to it, read their meth
 
 ## Next
 
-[Artifacts](/next/concepts/artifacts): how actors serve APIs, web front-ends, files, and streams.
+[Serving applications](/next/concepts/artifacts) covers HTTP endpoints, web pages, files and streams.
 
 Related guides:
 
