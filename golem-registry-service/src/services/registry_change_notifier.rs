@@ -601,8 +601,10 @@ fn to_registry_invalidation_event(
 
 /// Serves one registry subscription.
 ///
-/// The first client frame opens the subscription. Without a cursor, the server answers with
-/// `ReloadRequired`; with one, it replays the events after it. Afterwards it forwards live events
+/// The first client frame opens the subscription. Without a cursor, or with a cursor beyond the
+/// committed number, the server answers with `ReloadRequired`; with any other cursor, it replays
+/// the events after it. A cursor beyond the committed number means that the journal moved back,
+/// for example after a database restore. Afterwards it forwards live events
 /// in number order, and every `heartbeat_interval` it reads the journal numbers, sends any event
 /// it has not sent yet and then a heartbeat. The heartbeat makes delivery independent of the
 /// notifier: a lost notification delays an event by at most one interval.
@@ -763,9 +765,13 @@ impl Subscription {
     }
 
     async fn open(&mut self, last_applied_event_id: Option<u64>) -> Result<(), Stop> {
+        let watermark = self.repo.get_watermark().await?;
         match last_applied_event_id {
-            None => {
-                let watermark = self.repo.get_watermark().await?;
+            Some(applied) if applied <= watermark.committed.0 as u64 => {
+                self.sent = ChangeEventId(applied as i64);
+                self.catch_up().await
+            }
+            _ => {
                 self.sent = watermark.committed;
                 self.send(registry_subscription_response::Frame::ReloadRequired(
                     RegistryReloadRequired {
@@ -774,18 +780,6 @@ impl Subscription {
                 ))
                 .await?;
                 self.heartbeat(watermark).await
-            }
-            Some(applied) => {
-                self.sent =
-                    ChangeEventId(i64::try_from(applied).map_err(|_| {
-                        invalid("the last applied event number is beyond the journal")
-                    })?);
-                if self.sent > self.repo.get_watermark().await?.committed {
-                    return Err(invalid(
-                        "the last applied event number is beyond the journal",
-                    ));
-                }
-                self.catch_up().await
             }
         }
     }
@@ -1355,6 +1349,25 @@ mod tests {
             vec!["reload 2", "heartbeat 2 fence 0"]
         );
         server.nothing().await;
+    }
+
+    #[test]
+    async fn serve_requires_a_reload_for_a_cursor_beyond_the_journal() {
+        let repo = Arc::new(MockRegistryChangeRepo::new());
+        repo.push(make_deployment_change_event(1));
+        repo.push(make_deployment_change_event(2));
+        let mut server = Server::start(repo.clone(), SLOW_HEARTBEAT, Some(5));
+
+        assert_eq!(
+            server.frames(2).await,
+            vec!["reload 2", "heartbeat 2 fence 0"]
+        );
+        server.renew(1, 2);
+        assert_eq!(server.frames(1).await, vec!["grant 1 through 2 for 5s"]);
+
+        repo.push(make_deployment_change_event(3));
+        server.live.send(make_deployment_change_event(3)).unwrap();
+        assert_eq!(server.frames(1).await, vec!["event 3"]);
     }
 
     #[test]

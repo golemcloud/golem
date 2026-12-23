@@ -710,8 +710,9 @@ message RegistrySubscriptionRequest {
 }
 
 message RegistrySubscriptionOpen {
-  // The number of the last event the client applied. Without it, the server answers with
-  // `reload_required`, and the client clears its caches before its first renewal.
+  // The number of the last event the client applied. Without it, or when it is beyond the
+  // committed number, the server answers with `reload_required`, and the client clears its
+  // caches before its first renewal.
   optional uint64 last_applied_event_id = 1;
 }
 
@@ -747,7 +748,8 @@ message RegistryLeaseGranted {
   google.protobuf.Duration ttl = 3;
 }
 
-// The journal no longer holds every event after the client's cursor, or the client sent none.
+// The journal no longer holds every event after the client's cursor, the cursor is beyond the
+// committed number, or the client sent none.
 // The client clears its caches, then counts every event up to `committed_event_id` as applied.
 message RegistryReloadRequired {
   uint64 committed_event_id = 1;
