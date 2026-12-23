@@ -947,6 +947,12 @@ async fn test_registry_change_lease_card_store_removals_wait_for_the_fence(deps:
 }
 
 #[test]
+async fn test_registry_change_lease_removal_fences_a_stopped_subscriber_on_one_node(deps: &Deps) {
+    crate::repo::notifier_reconnect::test_registry_change_lease_removal_fences_a_stopped_subscriber_on_one_node(deps)
+        .await;
+}
+
+#[test]
 async fn test_registry_change_replay_and_broadcast(deps: &Deps) {
     crate::repo::common::test_registry_change_replay_and_broadcast(deps).await;
 }

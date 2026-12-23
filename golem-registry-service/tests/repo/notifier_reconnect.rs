@@ -12,7 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The PostgreSQL notifier and the account tree cache across a lost listener connection.
+//! The PostgreSQL notifier and the account tree cache across a lost listener connection, and the
+//! removal fence across notifiers.
 //!
 //! The listener reaches PostgreSQL through a local proxy that the test can cut. Cutting closes
 //! the proxied connections cleanly, so the listener sees end of stream and reconnects on its
@@ -21,13 +22,19 @@
 //!
 //! The journal expiry test empties the journal, so it uses its own schema: other tests share
 //! the database but not its tables. Notifications are database-wide, so the listener still
-//! receives theirs.
+//! receives theirs. The replica fence test uses its own schema too.
 
 use crate::repo::postgres::{PostgresDb, make_pool};
+use crate::repo::{Deps, TestDb};
 use futures::FutureExt;
+use golem_common::base_model::caller::Pair;
+use golem_common::base_model::card::v2;
 use golem_common::model::account_path::{AccountPath, AccountSegment};
+use golem_common::model::agent::RegistryInvalidationEvent;
+use golem_common::model::golem_issuer::GolemIssuer;
 use golem_registry_service::config::RegistryLeaseConfig;
 use golem_registry_service::repo::account_tree::{AccountTreeRepo, DbAccountTreeRepo};
+use golem_registry_service::repo::card_store::{CardStoreRepo, DbCardStoreRepo};
 use golem_registry_service::repo::model::account_tree::{
     AccountLifecycleState, AccountNodeChange, AccountNodeRecord, AccountTreeRepoError,
     effective_state,
@@ -38,20 +45,28 @@ use golem_registry_service::repo::registry_change::{
     RegistryChangeRepo,
 };
 use golem_registry_service::services::account_tree_cache::AccountTreeCache;
+use golem_registry_service::services::card_store::CardStoreService;
 use golem_registry_service::services::registry_change_notifier::{
-    PostgresRegistryChangeNotifier, RegistryChangeNotifier, serve_local_registry_subscription,
+    PostgresRegistryChangeNotifier, RegistryChangeFence, RegistryChangeNotifier,
+    SqliteRegistryChangeNotifier, serve_local_registry_subscription,
 };
-use golem_service_base::clients::registry::RegistryInvalidationEventSubscriberConfig;
+use golem_service_base::clients::registry::{
+    RegistryInvalidationEventSubscriberConfig, RegistryInvalidationHandler,
+};
+use golem_service_base::clients::registry_subscription::run_registry_subscription;
 use golem_service_base::db::postgres::PostgresPool;
 use golem_service_base::db::{Pool, PoolApi};
+use golem_service_base::model::registry_lease::RegistryFreshness;
 use golem_service_support::config::DbPostgresConfig;
 use std::str::FromStr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{broadcast, watch};
+use tokio_util::task::AbortOnDropHandle;
 use uuid::Uuid;
 
 struct CuttableProxy {
@@ -449,6 +464,237 @@ pub async fn test_notifier_resets_cache_after_journal_expiry(db: &PostgresDb) {
     let by_path = fixture.cache.resolve(&leaf_path).await.unwrap().unwrap();
     assert!(by_path.last().unwrap().account_id == fixture.leaf.account_id);
     assert!(effective_state(&by_path) == AccountLifecycleState::Suspended);
+}
+
+/// A subscriber's caches. It records each event that it starts to apply and each event that it
+/// applied. While `stalled` is set, it never finishes an event, as a subscriber whose cache
+/// update hangs.
+#[derive(Default)]
+struct RecordingCaches {
+    stalled: AtomicBool,
+    started: Mutex<Vec<RegistryInvalidationEvent>>,
+    applied: Mutex<Vec<RegistryInvalidationEvent>>,
+}
+
+#[async_trait::async_trait]
+impl RegistryInvalidationHandler for RecordingCaches {
+    async fn on_event(&self, event: RegistryInvalidationEvent) -> anyhow::Result<()> {
+        self.started.lock().unwrap().push(event.clone());
+        if self.stalled.load(Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
+        self.applied.lock().unwrap().push(event);
+        Ok(())
+    }
+
+    async fn on_reload(&self, _through_event_id: u64) -> anyhow::Result<()> {
+        Ok(())
+    }
+}
+
+fn names_card(event: &RegistryInvalidationEvent, card: &v2::CardId) -> bool {
+    match event {
+        RegistryInvalidationEvent::WalletCardInstalled { card_id, .. }
+        | RegistryInvalidationEvent::CardTombstoned { card_id, .. } => card_id == card,
+        _ => false,
+    }
+}
+
+impl RecordingCaches {
+    fn started_tombstone_of(&self, card: &v2::CardId) -> bool {
+        self.started.lock().unwrap().iter().any(|event| {
+            matches!(event, RegistryInvalidationEvent::CardTombstoned { .. })
+                && names_card(event, card)
+        })
+    }
+
+    fn applied_install_of(&self, card: &v2::CardId) -> bool {
+        self.applied.lock().unwrap().iter().any(|event| {
+            matches!(event, RegistryInvalidationEvent::WalletCardInstalled { .. })
+                && names_card(event, card)
+        })
+    }
+}
+
+/// One registry replica: its own notifier with its own listener, on the shared database.
+fn replica(
+    config: &DbPostgresConfig,
+    journal: &Arc<dyn RegistryChangeRepo>,
+    tasks: &mut tokio::task::JoinSet<anyhow::Result<()>>,
+) -> Arc<dyn RegistryChangeNotifier> {
+    let notifier = Arc::new(PostgresRegistryChangeNotifier::new(
+        4096,
+        journal.clone(),
+        config,
+    ));
+    notifier.start_background_tasks(tasks);
+    notifier
+}
+
+fn spawn_subscriber(
+    journal: Arc<dyn RegistryChangeRepo>,
+    notifier: Arc<dyn RegistryChangeNotifier>,
+    lease: RegistryLeaseConfig,
+    caches: Arc<RecordingCaches>,
+) -> (Arc<RegistryFreshness>, AbortOnDropHandle<()>) {
+    let freshness = Arc::new(RegistryFreshness::new());
+    let task = tokio::spawn({
+        let freshness = freshness.clone();
+        async move {
+            run_registry_subscription(
+                "removal-fence-test",
+                &RegistryInvalidationEventSubscriberConfig::default(),
+                None,
+                freshness,
+                caches,
+                move |requests| {
+                    futures::future::ready(Ok(serve_local_registry_subscription(
+                        journal.clone(),
+                        notifier.as_ref(),
+                        &lease,
+                        requests,
+                    )))
+                },
+            )
+            .await
+        }
+    });
+    (freshness, AbortOnDropHandle::new(task))
+}
+
+/// One subscriber reads through `writer`, the notifier of the revoking registry, and one through
+/// `other`. The revoke returns after the lease period and the margin, without an acknowledgment
+/// from any subscriber. When it returns, the subscriber that applied the tombstone holds its
+/// lease, and the subscriber that received the tombstone but never finished it holds none.
+async fn a_revoke_fences_a_stopped_subscriber(
+    journal: Arc<dyn RegistryChangeRepo>,
+    cards: Arc<dyn CardStoreRepo>,
+    writer: Arc<dyn RegistryChangeNotifier>,
+    other: Arc<dyn RegistryChangeNotifier>,
+) {
+    let lease = RegistryLeaseConfig {
+        heartbeat_interval: Duration::from_millis(100),
+        lease_duration: Duration::from_millis(1500),
+        clock_rate_margin: Duration::from_millis(100),
+    };
+    let wait = lease.removal_wait();
+    let applying = Arc::new(RecordingCaches::default());
+    let stopping = Arc::new(RecordingCaches::default());
+    let (applying_lease, _applying) = spawn_subscriber(
+        journal.clone(),
+        writer.clone(),
+        lease.clone(),
+        applying.clone(),
+    );
+    let (stopping_lease, _stopping) =
+        spawn_subscriber(journal, other, lease.clone(), stopping.clone());
+    assert!(
+        wait_until(Duration::from_secs(10), || applying_lease.is_current()
+            && stopping_lease.is_current())
+        .await,
+        "both subscribers must get a lease"
+    );
+
+    let store = CardStoreService::new(
+        cards,
+        GolemIssuer::generate(),
+        RegistryChangeFence::new(writer, &lease),
+    );
+    let card = v2::Card {
+        id: v2::CardId::Stored(Uuid::new_v4()),
+        ancestors: Vec::new(),
+        grants: vec!["kv(?env) @ * : read : *".parse().unwrap()],
+        except: Vec::new(),
+        conditions: Vec::new(),
+        bounds: Vec::new(),
+        token_permission: false,
+        confinement: None,
+        revoked_at: None,
+    };
+    store.store(card.clone()).await.unwrap();
+    store
+        .install(
+            &Pair::new("https://login.acme.example", Uuid::new_v4().to_string()),
+            &card.id,
+        )
+        .await
+        .unwrap();
+    assert!(
+        wait_until(Duration::from_secs(10), || applying
+            .applied_install_of(&card.id)
+            && stopping.applied_install_of(&card.id))
+        .await,
+        "both subscribers must apply the installation"
+    );
+
+    stopping.stalled.store(true, Ordering::SeqCst);
+    let started = Instant::now();
+    assert!(store.revoke(&card.id).await.unwrap());
+    let elapsed = started.elapsed();
+    let leases_at_return = (applying_lease.is_current(), stopping_lease.is_current());
+
+    assert!(elapsed >= wait, "the revoke returned after {elapsed:?}");
+    assert!(
+        elapsed < wait + Duration::from_secs(5),
+        "the revoke waited for the stopped subscriber: {elapsed:?}"
+    );
+    assert!(applying.started_tombstone_of(&card.id));
+    assert!(
+        leases_at_return.0,
+        "the subscriber that applied the tombstone must keep its lease"
+    );
+    assert!(
+        wait_until(Duration::from_secs(10), || stopping
+            .started_tombstone_of(&card.id))
+        .await,
+        "the other notifier must deliver the tombstone"
+    );
+    assert!(
+        !leases_at_return.1,
+        "the subscriber that did not apply the tombstone must not hold a lease"
+    );
+}
+
+/// Two registry replicas share one PostgreSQL database, and each has its own listener. A revoke
+/// on the first replica fences the subscriber of the second replica.
+pub async fn test_registry_change_lease_removal_fences_the_subscribers_of_every_replica(
+    db: &PostgresDb,
+) {
+    let mut config = db.config.clone();
+    config.schema = Some(format!("fence_{}", Uuid::new_v4().simple()));
+    let pool = make_pool(&config).await;
+    let journal: Arc<dyn RegistryChangeRepo> = Arc::new(DbRegistryChangeRepo::new(pool.clone()));
+    let mut tasks = tokio::task::JoinSet::new();
+    let first = replica(&config, &journal, &mut tasks);
+    let second = replica(&config, &journal, &mut tasks);
+    a_revoke_fences_a_stopped_subscriber(
+        journal,
+        Arc::new(DbCardStoreRepo::logged(pool)),
+        first,
+        second,
+    )
+    .await;
+}
+
+/// A single SQLite node, as `golem server` runs it, has one in-process notifier. Its revoke
+/// fences a subscriber that stopped applying events.
+pub async fn test_registry_change_lease_removal_fences_a_stopped_subscriber_on_one_node(
+    deps: &Deps,
+) {
+    let TestDb::Sqlite(pool) = &deps.test_db else {
+        panic!("the single node runs on SQLite");
+    };
+    let journal: Arc<dyn RegistryChangeRepo> = Arc::new(DbRegistryChangeRepo::new(pool.clone()));
+    let notifier = Arc::new(SqliteRegistryChangeNotifier::new(4096, journal.clone()));
+    let mut tasks = tokio::task::JoinSet::new();
+    notifier.start_background_tasks(&mut tasks);
+    a_revoke_fences_a_stopped_subscriber(
+        journal,
+        Arc::new(DbCardStoreRepo::logged(pool.clone())),
+        notifier.clone(),
+        notifier,
+    )
+    .await;
 }
 
 async fn record_unrelated_event(db: &PostgresDb) {

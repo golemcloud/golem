@@ -2016,3 +2016,10 @@ async fn test_notifier_resets_cache_after_journal_gap(db: &PostgresDb) {
 async fn test_notifier_resets_cache_after_journal_expiry(db: &PostgresDb) {
     crate::repo::notifier_reconnect::test_notifier_resets_cache_after_journal_expiry(db).await;
 }
+
+#[test]
+async fn test_registry_change_lease_removal_fences_the_subscribers_of_every_replica(
+    db: &PostgresDb,
+) {
+    crate::repo::notifier_reconnect::test_registry_change_lease_removal_fences_the_subscribers_of_every_replica(db).await;
+}
