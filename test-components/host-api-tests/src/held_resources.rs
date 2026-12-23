@@ -18,6 +18,7 @@ use golem_rust::bindings::wasi::blobstore::container::Container;
 use golem_rust::bindings::wasi::blobstore::types::{
     IncomingValue as BlobIncoming, OutgoingValue as BlobOutgoing,
 };
+use golem_rust::bindings::wasi::keyvalue::cache;
 use golem_rust::bindings::wasi::keyvalue::eventual::{
     Bucket, IncomingValue as KvIncoming, OutgoingValue as KvOutgoing,
 };
@@ -123,6 +124,8 @@ enum Held {
     BlobIncoming(BlobIncoming),
     BlobOutgoing(BlobOutgoing),
     Container(Container),
+    /// A cache vacancy and its key.
+    Vacancy(String, cache::Vacancy),
 }
 
 /// What `hold_golem` saw of the open span and the invocation context it keeps.
@@ -203,6 +206,19 @@ pub trait HeldResources {
     /// through the array's `get`, without retries. The array and the dropped handle shared the
     /// child's entry, so the read traps.
     fn drop_lazy_child_and_get(&self) -> Result<String, String>;
+    /// Keeps the cache vacancies of the keys `available` and `filled`, which have no cached
+    /// value, after it fills the vacancy of `filled` with `value`.
+    async fn hold_vacancies(
+        &self,
+        available: String,
+        filled: String,
+        value: Vec<u8>,
+    ) -> Result<(), String>;
+    /// Fills the kept vacancy of `key` with `value`, without retries. The fill of a vacancy
+    /// that was filled before traps.
+    async fn fill_held_vacancy(&self, key: String, value: Vec<u8>) -> Result<(), String>;
+    /// The cached value of `key`.
+    async fn cached(&self, key: String) -> Result<Option<Vec<u8>>, String>;
     /// Rolls back the kept transaction, which `hold_storage` committed, and gives the error.
     async fn rollback_held_transaction(&self) -> Result<(), String>;
     /// Keeps two lazy arrays that name the same child: the second is made of the handle that the
@@ -234,6 +250,46 @@ impl HeldResourcesImpl {
     fn keep(&self, held: Held) {
         self.held.borrow_mut().push(held);
     }
+}
+
+/// A retry scope in which a failed operation is not retried.
+fn no_retries() -> RetryPolicyGuard {
+    use_retry_policy(NamedRetryPolicy {
+        name: "no-retries".to_string(),
+        priority: 10,
+        predicate: RetryPredicate {
+            nodes: vec![PredicateNode::PredTrue],
+        },
+        policy: RetryPolicy {
+            nodes: vec![
+                PolicyNode::CountBox(CountBoxConfig {
+                    max_retries: 0,
+                    inner: 1,
+                }),
+                PolicyNode::Periodic(1_000_000_000),
+            ],
+        },
+    })
+}
+
+async fn vacancy(key: String) -> Result<cache::Vacancy, String> {
+    match cache::get_or_set(key)
+        .await
+        .get()
+        .await
+        .map_err(|error| error.trace())?
+    {
+        cache::GetOrSetEntry::Vacant(vacancy) => Ok(vacancy),
+        cache::GetOrSetEntry::Occupied(_) => Err("the cache entry is occupied".to_string()),
+    }
+}
+
+async fn fill(vacancy: &cache::Vacancy, value: &[u8]) -> Result<(), String> {
+    vacancy
+        .vacancy_fill(None)
+        .await
+        .outgoing_value_write_body_sync(value)
+        .map_err(|error| error.trace())
 }
 
 fn root() -> Result<Descriptor, String> {
@@ -426,7 +482,10 @@ impl HeldResources for HeldResourcesImpl {
     }
 
     async fn hold_golem(&self, resource: String, peer: String) -> Result<(), String> {
-        let agent_id = golem_rust::get_self_metadata().await.map_err(error)?.agent_id;
+        let agent_id = golem_rust::get_self_metadata()
+            .await
+            .map_err(error)?
+            .agent_id;
         let read = GetOplog::new((&agent_id).into(), 1);
         read.get_next().await.map_err(error)?;
         let search = SearchOplog::new((&agent_id).into(), "hold");
@@ -622,10 +681,11 @@ impl HeldResources for HeldResourcesImpl {
         golem_rust::bindings::wasi::keyvalue::eventual::set(&bucket, "key".to_string(), &outgoing)
             .await
             .map_err(|error| error.trace())?;
-        let incoming = golem_rust::bindings::wasi::keyvalue::eventual::get(&bucket, "key".to_string())
-            .await
-            .map_err(|error| error.trace())?
-            .ok_or("the key has no value")?;
+        let incoming =
+            golem_rust::bindings::wasi::keyvalue::eventual::get(&bucket, "key".to_string())
+                .await
+                .map_err(|error| error.trace())?
+                .ok_or("the key has no value")?;
 
         let container = blobstore::create_container("held".to_string())
             .await
@@ -774,22 +834,7 @@ impl HeldResources for HeldResourcesImpl {
     }
 
     fn drop_lazy_child_and_get(&self) -> Result<String, String> {
-        let _no_retries = use_retry_policy(NamedRetryPolicy {
-            name: "no-retries".to_string(),
-            priority: 10,
-            predicate: RetryPredicate {
-                nodes: vec![PredicateNode::PredTrue],
-            },
-            policy: RetryPolicy {
-                nodes: vec![
-                    PolicyNode::CountBox(CountBoxConfig {
-                        max_retries: 0,
-                        inner: 1,
-                    }),
-                    PolicyNode::Periodic(1_000_000_000),
-                ],
-            },
-        });
+        let _no_retries = no_retries();
         let index = self
             .held
             .borrow()
@@ -813,6 +858,53 @@ impl HeldResources for HeldResourcesImpl {
             PgValue::Text(text) => Ok(text),
             other => Err(error(other)),
         }
+    }
+
+    async fn hold_vacancies(
+        &self,
+        available: String,
+        filled: String,
+        value: Vec<u8>,
+    ) -> Result<(), String> {
+        let available_vacancy = vacancy(available.clone()).await?;
+        let filled_vacancy = vacancy(filled.clone()).await?;
+        fill(&filled_vacancy, &value).await?;
+        self.keep(Held::Vacancy(available, available_vacancy));
+        self.keep(Held::Vacancy(filled, filled_vacancy));
+        Ok(())
+    }
+
+    async fn fill_held_vacancy(&self, key: String, value: Vec<u8>) -> Result<(), String> {
+        let _no_retries = no_retries();
+        let index = self
+            .held
+            .borrow()
+            .iter()
+            .position(|held| matches!(held, Held::Vacancy(held_key, _) if *held_key == key))
+            .ok_or("the agent keeps no vacancy of the key")?;
+        // The vacancy leaves the list during the fill, so no borrow lasts across the await.
+        let Held::Vacancy(key, vacancy) = self.held.borrow_mut().remove(index) else {
+            unreachable!("the position is of a vacancy")
+        };
+        let filled = fill(&vacancy, &value).await;
+        self.held
+            .borrow_mut()
+            .insert(index, Held::Vacancy(key, vacancy));
+        filled
+    }
+
+    async fn cached(&self, key: String) -> Result<Option<Vec<u8>>, String> {
+        cache::get(key)
+            .await
+            .get()
+            .await
+            .map_err(|error| error.trace())?
+            .map(|incoming| {
+                incoming
+                    .incoming_value_consume_sync()
+                    .map_err(|error| error.trace())
+            })
+            .transpose()
     }
 
     async fn rollback_held_transaction(&self) -> Result<(), String> {
