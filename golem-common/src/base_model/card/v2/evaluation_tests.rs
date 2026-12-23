@@ -1732,6 +1732,101 @@ fn an_authenticated_principal_that_the_directory_cannot_place_is_rejected() {
 }
 
 #[test]
+fn own_cards_support_a_part_before_presented_tokens_and_courtesy_cards() {
+    let w = world();
+    let person: Pair = PERSON.parse().unwrap();
+    let facts = Facts::of(&w);
+    let support = "agent(/acme/customer-1/-/shop/prod/Support(*))";
+    let worker = "agent(/acme/customer-1/-/shop/prod/Worker(*))";
+    let own = w.card(1, &[&format!("{support} @ {PERSON} : invoke : *")], &[]);
+    let shared = w.card(
+        2,
+        &[
+            &format!("{support} @ * : invoke : *"),
+            &format!("{worker} @ * : invoke : *"),
+        ],
+        &[],
+    );
+    let mut token = token_for(&shared, 1);
+    token.session = Some(SessionRef("s1".into()));
+    let courtesy = w.card(3, &[&format!("{support} @ * : invoke : *")], &[]);
+    let presented = [
+        Candidate {
+            card: &shared,
+            provenance: Provenance::Token(&token),
+        },
+        Candidate {
+            card: &courtesy,
+            provenance: Provenance::Courtesy,
+        },
+    ];
+    let candidates = [presented[0], presented[1], wallet(&own)];
+    let on_support = [w.invoke(0)];
+    let on_both = [w.invoke(0), w.invoke(1)];
+    let supports_of = |candidates: &[Candidate<'_>], parts: &[Part]| {
+        support_ids(&run(
+            &w,
+            &facts,
+            Some(&person),
+            candidates,
+            &[],
+            parts,
+            request(None),
+        ))
+    };
+
+    assert_eq!(
+        supports_of(&candidates, &on_support),
+        vec![(own.id.clone(), None)]
+    );
+    assert_eq!(
+        supports_of(&candidates, &on_both),
+        vec![(own.id.clone(), None), (shared.id.clone(), Some(token.id))]
+    );
+    assert_eq!(
+        supports_of(&presented, &on_support),
+        vec![
+            (shared.id.clone(), Some(token.id)),
+            (courtesy.id.clone(), None)
+        ]
+    );
+
+    // The creation card follows the supports: the own card alone admits it, and the
+    // session-bound token is refused only where it is needed.
+    let issue_on = |candidates: &[Candidate<'_>]| {
+        let Evaluation::Allow(supports) = run(
+            &w,
+            &facts,
+            Some(&person),
+            candidates,
+            &[],
+            &on_support,
+            request(None),
+        ) else {
+            panic!("denied")
+        };
+        CreationRecord::issue(
+            CreationIssuance {
+                entity: EntityRef::Promise(EntityIdText("promise-1".into())),
+                issuance: 0,
+                creator: Some(person.clone()),
+                creating_instance: None,
+                grants: vec![],
+                except: vec![],
+                bounds: vec![],
+                conditions: vec![],
+                expires_in: None,
+            },
+            &supports,
+            at(NOW),
+        )
+        .map(|record| record.bounds)
+    };
+    assert_eq!(issue_on(&candidates), Ok(vec![]));
+    assert_eq!(issue_on(&presented), Err(CreationError::SessionBoundToken));
+}
+
+#[test]
 fn supports_carry_the_full_ancestry_and_the_presenting_token() {
     let w = world();
     let person: Pair = PERSON.parse().unwrap();

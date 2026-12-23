@@ -186,9 +186,12 @@ pub enum EvaluationError {
 
 /// Evaluates the check. The request authority is the union of the usable candidates and the
 /// usable cards of the invocation wallet, each after its own `except`, intersected with every
-/// limit. A part that a candidate covers is supported by candidates only, so an invocation
-/// wallet card supports only the parts that the candidates do not cover, and the invocation
-/// wallet is observed only when such a part exists. An error in any step denies.
+/// limit. Each part is supported by the first group of cards that covers it: the principal's
+/// own cards (its wallet, its initial card and its creation cards), then the presented tokens
+/// and the courtesy cards, then the invocation wallet. Every card of that group that covers the
+/// part supports it, so a card of a later group never restricts what an issued card inherits
+/// for a part that an earlier group covers. The invocation wallet is observed only when a part
+/// needs it. An error in any step denies.
 pub fn evaluate<'a>(
     check: &Check<'a>,
     directory: &dyn Directory,
@@ -216,10 +219,16 @@ fn try_evaluate<'a>(
     if !check.parts.iter().all(in_checked_form) {
         return Err(EvaluationError::PartResource);
     }
-    let mut usable = Vec::new();
+    let mut own = Vec::new();
+    let mut presented = Vec::new();
     for candidate in check.candidates {
         if is_usable(candidate, None, check, observations)? {
-            usable.push(*candidate);
+            match candidate.provenance {
+                Provenance::Wallet | Provenance::Initial | Provenance::Creation => {
+                    own.push(*candidate)
+                }
+                Provenance::Token(_) | Provenance::Courtesy => presented.push(*candidate),
+            }
         }
     }
     let mut lent: Option<Vec<Candidate<'a>>> = None;
@@ -271,7 +280,7 @@ fn try_evaluate<'a>(
             }
             Ok(covered)
         };
-        let covered = cover(&usable)? || {
+        let covered = cover(&own)? || cover(&presented)? || {
             if lent.is_none() {
                 lent = Some(usable_lent(check, observations)?);
             }
