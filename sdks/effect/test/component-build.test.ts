@@ -16,10 +16,10 @@ import {
   __getRecordedRpcCalls,
   __resetRpc,
 } from "./mocks/golem-agent-host.js"
-import { __setEnvironment } from "./mocks/wasi-cli-environment.js"
 import { componentConfiguration } from "../build/component.mjs"
 import config from "../vitest.config.js"
-import { withCaller } from "./mocks/golem-agent-invocation-context.js"
+import { __setCaller, withCaller } from "./mocks/golem-agent-invocation-context.js"
+import { selfPrincipal } from "./callers.js"
 import { bundleSourcePath, writeBundleFixture } from "../../javascript/js-bundle-fixtures.mjs"
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..")
@@ -208,7 +208,7 @@ describe("capability-sensitive component exports", () => {
         ),
       ).toEqual(v.record([v.string("https://example.test/api"), v.bool(true)]))
       const snapshot = await runtime.saveSnapshot.save()
-      __setEnvironment([["GOLEM_AGENT_TYPE", "RuntimeMetadata"]])
+      __setCaller(selfPrincipal("RuntimeMetadata"))
       const restored = instantiate()
       await restored.loadSnapshot.load(snapshot, input)
       expect(
@@ -530,7 +530,7 @@ describe("capability-sensitive component exports", () => {
           ),
         ).toEqual(v.f64(17))
         const snapshot = await runtime.saveSnapshot.save()
-        __setEnvironment([["GOLEM_AGENT_TYPE", "CapabilityCounter"]])
+        __setCaller(selfPrincipal("CapabilityCounter"))
         const restored = instantiate()
         await restored.loadSnapshot.load(snapshot, input)
         expect(
